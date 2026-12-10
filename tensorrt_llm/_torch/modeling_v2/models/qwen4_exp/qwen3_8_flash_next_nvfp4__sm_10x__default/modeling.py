@@ -1049,32 +1049,26 @@ DP_MOE_A2A_ROWS_ENV = "TRTLLM_QWEN4_EXP_DP_MOE_A2A_ROWS"
 DP_MOE_A2A_CHECK_ENV = "TRTLLM_QWEN4_EXP_DP_MOE_A2A_CHECK"
 _DP_MOE_A2A_MODES = ("fp4", "bf16")
 _DP_MOE_A2A_DEFAULT_ROWS = 512  # capacity: the all-to-all workspace's rows a rank
-#: On by default when `DP_MOE_A2A_ENV` is engaged (unset or `all` enables all seven levers; opt-out
-#: with `=0`): levers on `DP_MOE_A2A_ENV`'s dispatch / combine (fp4 rows only, except
-#: `order`), a comma list of (or `all`):
+#: Default when unset depends on the resolved A2A deployment: at dep16/dep32 with `fp4` all seven
+#: levers are enabled (`order`, `front`, `routed`, `wide`, `fin`, `inject`, `fused_disp`); at
+#: dep16/dep32 with `bf16` only `order` is enabled; at smaller DP sizes none are enabled unless
+#: explicitly requested. Set `=0`/`off`/`none` to disable, `=all` for all seven levers, or a comma
+#: list of lever names:
 #: - `order`: the shared expert is launched on the side stream right after the dispatch instead of
-#:   before the router GEMM, as `DP_LAUNCH_ORDER_ENV` places it after the round trip's gather. The
-#:   same kernels on the same inputs: bitwise.
-#: - `front`: this rank's rows are routed and quantized by the route front in one launch
-#:   (`moe_route_front` over the rank's own rows, a window it ignores) instead of
-#:   `renorm_moe_routing_op` + `fp4_quantize`, after the step's decode router projection (the
-#:   packed gather's `mid_rows_mm` where it serves the row count, else `_decode_router`) instead of
-#:   cuBLAS. Experts, weights and codes are bitwise those two ops' over the same logits (checked at
-#:   build per row count); the logits come from another GEMM kernel (summation order), as on the
-#:   round trip, which routes with the same projection.
-#: - `routed`: the received rows' experts (int32) and bf16 weights feed the routing-only route
-#:   front directly (`ids32`), and the pre-routed runner enters at the route front's pinned tactic
-#:   over its tables (the round trip's packed-gather form), finalized into the combine payload,
-#:   instead of the runner's own routing at the AutoTuner's tactic. Bitwise the runner's own
-#:   (checked at build per gathered row count). At the gathered row counts the route front built
-#:   past its lean rows.
-#: - `wide` (with `routed`; named on its own, `all` does not take it): `routed` also at the received
-#:   row counts the route front built no default table build for: its lean rows (the routing-only
-#:   front then takes the routed rows on the default table build, clusters of 8) and the row counts
-#:   it did not build, up to `_ROUTE_FRONT_IDS32_MAX_ROWS` received rows (up to eight tokens a warp),
-#:   over tables of the lever's own at `_DP_A2A_WIDE_TACTICS`' tactic. Held at build as `routed`
-#:   is: the runner's own routing over the same experts and weights, bitwise, on two layers per row
-#:   count.
+#:   before the router GEMM (when `SHARED_BEFORE_DISP=1`, the default, the shared expert runs ahead
+#:   of dispatch).
+#: - `front`: this rank's rows are routed and quantized by `moe_route_front` in one launch
+#:   (skipped under EPLB544 physical slot remapping).
+#: - `routed`: received rows' int32 experts and bf16 weights feed the routing-only route front
+#:   (`ids32` / `route6144_ids32_fast`) and the pre-routed runner (bitwise checked at build).
+#: - `wide` (with `routed`; included in `all`): extends `routed` to row counts outside the default
+#:   route front up to `_ROUTE_FRONT_IDS32_MAX_ROWS` (12288 with `ROUTE6144_FAST`).
+#: - `fin`, `inject`: fused combine + finalize / hyper-connection inject-norm (`dep_a2a_combine_fold`),
+#:   collectively bitwise-checked at build.
+#: - `fused_disp`: fused route + quantize + dispatch (`dep_a2a_dispatch_fused`), collectively
+#:   bitwise-checked at build; when engaged also enables `FUSED_ROUTER_SHARED` (rebound fused
+#:   router + shared gate/up weight storage) and `FI_MM_384` (FlashInfer cuBLASLt for checked
+#:   384-row dense / 128-row `sh_dn` BF16 GEMMs, max|diff| < 0.05 vs cuBLAS).
 #: Read once, when the target is built.
 DP_MOE_A2A_LEVERS_ENV = "TRTLLM_QWEN4_EXP_DP_MOE_A2A_LEVERS"
 _DP_MOE_A2A_LEVERS = ("order", "front", "routed", "wide", "fin", "inject", "fused_disp")
@@ -5369,26 +5363,30 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
                 _dec = getattr(core, "_decode", None)
                 if _PACK_FUSED_RS and _dec is not None:
                     _rs_gug_w = {}
-                    for _Ly in _dec._layers:
+                    _rebound = getattr(core, "_rs_gug_fused", None) or {}
+                    for _li, _Ly in enumerate(_dec._layers):
                         if (
                             _Ly.router.dtype == torch.bfloat16
                             and _Ly.sh_gug.dtype == torch.bfloat16
                         ):
-                            _cat = torch.cat([_Ly.router.t(), _Ly.sh_gug.t()], dim=0)
-                            _pad_n = (-int(_cat.shape[0])) % 8
-                            if _pad_n:
-                                _cat = torch.cat(
-                                    [
-                                        _cat,
-                                        torch.zeros(
-                                            (_pad_n, _cat.shape[1]),
-                                            dtype=_cat.dtype,
-                                            device=_cat.device,
-                                        ),
-                                    ],
-                                    dim=0,
-                                )
-                            _rs_gug_w[_Ly.router.data_ptr()] = _cat.contiguous().t()
+                            if _li in _rebound:
+                                _rs_gug_w[_Ly.router.data_ptr()] = _rebound[_li]
+                            else:
+                                _cat = torch.cat([_Ly.router.t(), _Ly.sh_gug.t()], dim=0)
+                                _pad_n = (-int(_cat.shape[0])) % 8
+                                if _pad_n:
+                                    _cat = torch.cat(
+                                        [
+                                            _cat,
+                                            torch.zeros(
+                                                (_pad_n, _cat.shape[1]),
+                                                dtype=_cat.dtype,
+                                                device=_cat.device,
+                                            ),
+                                        ],
+                                        dim=0,
+                                    )
+                                _rs_gug_w[_Ly.router.data_ptr()] = _cat.contiguous().t()
                     pk.rs_gug_w = _rs_gug_w
         except Exception as e:  # noqa: BLE001 -- every rank decides together below
             error = f"{type(e).__name__}: {e}"
@@ -6788,6 +6786,35 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             self._hc_first["mtp_mhc"] = fuse(w[f"{p}mhc_down"], w[f"{p}mhc_inject"])
             self._hc_first["mtp_fhc"] = fuse(w[f"{p}fhc_down"])
 
+    def _fuse_router_shared_projections(self) -> None:
+        """Concatenate each layer's `router` and `sh_gu` weights into one contiguous storage
+        (padded to a multiple of 8 rows when needed) and rebind `w[l{i}_router].data` and
+        `w[l{i}_sh_gu].data` as row views so fused router+shared GEMMs add no duplicate weight
+        memory before KV-cache sizing."""
+        if not (_FUSED_ROUTER_SHARED or _PACK_FUSED_RS):
+            return
+        if getattr(self, "_rs_gug_fused", None) is not None:
+            return
+        w = self.w
+        fused: dict[int, torch.Tensor] = {}
+        for i in range(self.num_layers):
+            rk, sk = f"l{i}_router", f"l{i}_sh_gu"
+            if rk not in w or sk not in w:
+                continue
+            rw, sw = w[rk], w[sk]
+            if rw.dtype != torch.bfloat16 or sw.dtype != torch.bfloat16:
+                continue
+            e_rows, s_rows = int(rw.shape[0]), int(sw.shape[0])
+            pad_n = (-(e_rows + s_rows)) % 8
+            parts = [rw.data, sw.data]
+            if pad_n:
+                parts.append(torch.zeros((pad_n, rw.shape[1]), dtype=rw.dtype, device=rw.device))
+            both = torch.cat(parts, dim=0).contiguous()
+            rw.data = both[:e_rows]
+            sw.data = both[e_rows : e_rows + s_rows]
+            fused[i] = both.t()
+        self._rs_gug_fused = fused
+
     def post_load_weights(self) -> None:
         """Derive what the targets read, then build them, now that the weights are real.
 
@@ -6882,6 +6909,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self._cos_sin = self._index_rope_table(self.theta, device)
         # Before the draft layer's views, which read its fused first projections.
         self._fuse_hc_first_projections()
+        # Rebind router + shared gate/up parameters onto shared storage before decode/prefill views.
+        self._fuse_router_shared_projections()
         if self.mtp_enabled:
             # The draft layer's index plane rotates at the module's own rope base, like its
             # attention rope.
@@ -11529,7 +11558,10 @@ def _dp_a2a_build(core, device) -> "_DpA2a | None":
                 f"DEP_CUTEDSL_MOE materialized CuTeDSL-layout weights for {DP_MOE_A2A_ENV}={mode}, "
                 f"but all-to-all cannot engage ({why}); set TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=0"
             )
-        logger.warning(f"{DP_MOE_A2A_ENV}={mode} is set but ignored: {why}")
+        if os.environ.get(DP_MOE_A2A_ENV, "").strip():
+            logger.warning(f"{DP_MOE_A2A_ENV}={mode} is set but ignored: {why}")
+        else:
+            logger.warning(f"{DP_MOE_A2A_ENV} default ({mode} at dep{core.dp_size}) ignored: {why}")
         return None
     raw_rows = os.environ.get(DP_MOE_A2A_ROWS_ENV, "").strip()
     rows = int(raw_rows) if raw_rows else _DP_MOE_A2A_DEFAULT_ROWS
@@ -11675,7 +11707,13 @@ def _dp_a2a_routed(
             core, fold, forms, padded, rows, None, unfin, site, operands, None, close_cpp=False
         )
     sf_cols = core.hidden // _SF_VEC
-    tables = a2a.front.get(rows) if x.stride(0) == core.hidden and x.stride(1) == 1 else None
+    tables = (
+        a2a.front.get(rows)
+        if x.stride(0) == core.hidden
+        and x.stride(1) == 1
+        and getattr(core, "num_experts_phys", core.num_experts) == core.num_experts
+        else None
+    )
     if tables is not None:
         # `front`: the step's router projection, then routing + NVFP4 codes in one launch.
         logits = _dp_a2a_router(core, x, L).contiguous()
@@ -11807,13 +11845,18 @@ def _dp_a2a_combine(comm, out, rows: int, pad_rows: int) -> torch.Tensor:
     return mine if not pad_rows else mine[:rows]
 
 
-def _dp_a2a_levers_wanted() -> frozenset:
-    """`DP_MOE_A2A_LEVERS_ENV` as a set of `_DP_MOE_A2A_LEVERS`; ValueError on another name."""
+def _dp_a2a_levers_wanted(dp_size: int = 16, fp4: bool = True) -> frozenset:
+    """`DP_MOE_A2A_LEVERS_ENV` as a set of `_DP_MOE_A2A_LEVERS`; ValueError on another name.
+
+    When unset: all seven levers at dep16/dep32 with `fp4`, `order` at dep16/dep32 with `bf16`,
+    and none at smaller DP sizes."""
     raw = os.environ.get(DP_MOE_A2A_LEVERS_ENV, "").strip().lower()
     if raw in ("0", "off", "none"):
         return frozenset()
     if not raw:
-        return frozenset(_DP_MOE_A2A_LEVERS)
+        if dp_size in (16, 32):
+            return frozenset(_DP_MOE_A2A_LEVERS) if fp4 else frozenset(("order",))
+        return frozenset()
     got = {v.strip() for v in raw.split(",") if v.strip()}
     if "all" in got:
         got = (got - {"all"}) | set(_DP_MOE_A2A_LEVERS_ALL)
@@ -12120,6 +12163,30 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
             for ctas in sorted({fold.ctas(r) for r in rows_list}):
                 for f, i in forms:
                     fold.compiled(ctas, f, i)
+        if _fold_op._COMM_2K and any(r >= 24 or fold.world > 16 for r in rows_list):
+            _fdev = device.index if device.index is not None else torch.cuda.current_device()
+            _cpush = (
+                _fold_op._FOLD2K_CPUSH
+                if _fold_op._FOLD2K_CPUSH is not None
+                else max(1, fold.world - 1)
+            )
+            for f, i in forms:
+                _fold_op._compile_push_2k(
+                    (fold.rank, fold.world, _fdev, fold.hidden, fold.topk, int(_cpush), f, fold.pdl)
+                )
+                _fold_op._compile_poll_2k(
+                    (
+                        fold.rank,
+                        fold.world,
+                        _fdev,
+                        fold.hidden,
+                        fold.topk,
+                        fold.hc_count,
+                        f,
+                        i,
+                        fold.pdl,
+                    )
+                )
     except Exception as e:  # noqa: BLE001 -- every rank decides together below
         error = f"{type(e).__name__}: {e}"
     errors = [e for e in dist.tp_allgather(error) if e]
@@ -12167,37 +12234,74 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
             )
             if disp.world <= 16:
                 disp.compiled(True, 2)
-            if _DISP2K_INLINE_PASS1:
-                _dev_chk = device.index if device.index is not None else torch.cuda.current_device()
-                _disp_op._compile_dpush(
-                    (
-                        disp.rank,
-                        disp.world,
-                        _dev_chk,
-                        disp.hidden,
-                        disp.num_experts,
-                        disp.topk,
-                        True,
-                        disp.pdl,
-                        True,
-                        getattr(core, "_eplb544_luts", None) is not None,
-                        int(os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPUSH", "1")),
-                    )
-                )
-                _disp_op._compile_dpoll(
-                    (
-                        disp.rank,
-                        disp.world,
-                        _dev_chk,
-                        disp.hidden,
-                        disp.topk,
-                        int(os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPOLL", "1")),
-                        disp.pdl,
-                        core.local_experts,
-                        True,
-                        0,
-                    )
-                )
+            _dev_chk = device.index if device.index is not None else torch.cuda.current_device()
+            _use_lut = getattr(core, "_eplb544_luts", None) is not None
+            _epr = disp.num_experts // disp.world
+            _pf_opts = (0, _DISP_PF_LINES) if _DISP_PF_LINES > 0 else (0,)
+            _inl_opts = (False, True) if _DISP2K_INLINE_PASS1 else (False,)
+            if _disp_op._COMM_2K or _use_lut:
+                _cpush_i = _disp_op._DISP2K_CPUSH
+                _cpoll_i = _disp_op._DISP2K_CPOLL
+                for _inl in _inl_opts:
+                    if _disp_op._DISP2K_ZC and disp.zc_ws is not None:
+                        _disp_op._compile_dpush_zc(
+                            (
+                                disp.rank,
+                                disp.world,
+                                _dev_chk,
+                                disp.hidden,
+                                disp.num_experts,
+                                disp.topk,
+                                disp.pdl,
+                                _inl,
+                                _use_lut,
+                            )
+                        )
+                        for _pfl in _pf_opts:
+                            _disp_op._compile_dpoll_zc(
+                                (
+                                    disp.rank,
+                                    disp.world,
+                                    _dev_chk,
+                                    disp.hidden,
+                                    disp.topk,
+                                    disp.pdl,
+                                    _epr,
+                                    _inl,
+                                    _pfl,
+                                )
+                            )
+                    else:
+                        _disp_op._compile_dpush(
+                            (
+                                disp.rank,
+                                disp.world,
+                                _dev_chk,
+                                disp.hidden,
+                                disp.num_experts,
+                                disp.topk,
+                                True,
+                                disp.pdl,
+                                _inl,
+                                _use_lut,
+                                _cpush_i,
+                            )
+                        )
+                        for _pfl in _pf_opts:
+                            _disp_op._compile_dpoll(
+                                (
+                                    disp.rank,
+                                    disp.world,
+                                    _dev_chk,
+                                    disp.hidden,
+                                    disp.topk,
+                                    _cpoll_i,
+                                    disp.pdl,
+                                    _epr,
+                                    _inl,
+                                    _pfl,
+                                )
+                            )
         except Exception as e:
             derr = f"{type(e).__name__}: {e}"
         derrs = [e for e in dist.tp_allgather(derr) if e]
@@ -12209,28 +12313,55 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
             ok_rows = []
             for r in fd_rows:
                 g_r = core.dp_size * r
-                rxq = torch.empty((g_r, core.hidden // 2), dtype=torch.uint8, device=device)
-                rxsf = torch.empty((g_r, core.hidden // _SF_VEC), dtype=torch.uint8, device=device)
-                rids = torch.empty((g_r, core.topk), dtype=torch.int32, device=device)
-                rwts = torch.empty((g_r, core.topk), dtype=torch.bfloat16, device=device)
                 L0 = core._decode._layers[0]
-                x_t = (torch.randn([r, core.hidden], generator=gen, device=device) * 0.7).to(
-                    torch.bfloat16
-                )
-                lg_t = torch.randn([r, core.num_experts], generator=gen, device=device).to(
-                    torch.bfloat16
-                )
-                ids_r, wts_r = renorm_moe_routing_op(
-                    lg_t, topk=core.topk, output_dtype=torch.bfloat16
-                )
-                ids_r, wts_r = (
-                    _eplb544_map_ids(
-                        core, 0, ids_r.to(torch.int32), rank_phase=core.dp_rank
-                    ).contiguous(),
-                    wts_r.contiguous(),
-                )
-                xq_r, xsf_r = fp4_quantize(x_t, L0.moe_gscale, _SF_VEC, False, False)
-                xsf_r = xsf_r.view(torch.uint8).view(r, core.hidden // _SF_VEC)
+                prep_err = ""
+                rxq = rxsf = rids = rwts = x_t = lg_t = ids_r = wts_r = xq_r = xsf_r = None
+                _check_inline = False
+                _check_part = None
+                try:
+                    rxq = torch.empty((g_r, core.hidden // 2), dtype=torch.uint8, device=device)
+                    rxsf = torch.empty(
+                        (g_r, core.hidden // _SF_VEC), dtype=torch.uint8, device=device
+                    )
+                    rids = torch.empty((g_r, core.topk), dtype=torch.int32, device=device)
+                    rwts = torch.empty((g_r, core.topk), dtype=torch.bfloat16, device=device)
+                    x_t = (torch.randn([r, core.hidden], generator=gen, device=device) * 0.7).to(
+                        torch.bfloat16
+                    )
+                    lg_t = torch.randn([r, core.num_experts], generator=gen, device=device).to(
+                        torch.bfloat16
+                    )
+                    ids_r, wts_r = renorm_moe_routing_op(
+                        lg_t, topk=core.topk, output_dtype=torch.bfloat16
+                    )
+                    ids_r, wts_r = (
+                        _eplb544_map_ids(
+                            core, 0, ids_r.to(torch.int32), rank_phase=core.dp_rank
+                        ).contiguous(),
+                        wts_r.contiguous(),
+                    )
+                    xq_r, xsf_r = fp4_quantize(x_t, L0.moe_gscale, _SF_VEC, False, False)
+                    xsf_r = xsf_r.view(torch.uint8).view(r, core.hidden // _SF_VEC)
+                    _check_inline = (
+                        _DISP2K_INLINE_PASS1
+                        and _COMM_2K
+                        and r >= 24
+                        and r % (64 // core.dp_size) == 0
+                        and (g_r * core.topk) % 256 == 0
+                        and 1 <= core.local_experts <= 128
+                    )
+                    if _check_inline:
+                        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import (
+                            get_part_buf,
+                        )
+
+                        _check_part = get_part_buf(device, core.local_experts, 64)
+                except Exception as e:  # noqa: BLE001 -- abort round on every rank before collective
+                    prep_err = f"{type(e).__name__}: {e}"
+                prep_errs = [e for e in dist.tp_allgather(prep_err) if e]
+                if prep_errs:
+                    notes.append(f"fused_disp at {r} own rows: {prep_errs[0]}")
+                    continue
                 gx, gsf, gid, gw = a2a.comm.dispatch(xq_r, xsf_r, ids_r, wts_r, [r] * core.dp_size)
                 out_r = a2a.comm.get_combine_payload_tensor_in_workspace(
                     r, core.hidden, torch.bfloat16
@@ -12239,21 +12370,6 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                 _dp_a2a_routed_front(core, a2a, L0, r, gx.view(xq_r.dtype), gsf, gid, gw, out_r)
                 ref_routed = a2a.comm.combine(out_r).clone()
                 ferr = ""
-                _check_inline = (
-                    _DISP2K_INLINE_PASS1
-                    and _COMM_2K
-                    and r >= 24
-                    and r % (64 // core.dp_size) == 0
-                    and (g_r * core.topk) % 256 == 0
-                    and 1 <= core.local_experts <= 128
-                )
-                _check_part = None
-                if _check_inline:
-                    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import (
-                        get_part_buf,
-                    )
-
-                    _check_part = get_part_buf(device, core.local_experts, 64)
                 for _ep in range(4 if _check_inline else 2):
                     _inline_check = _ep >= 2
                     _parts = _check_part if _inline_check else None
@@ -12303,62 +12419,20 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                     notes.append(f"fused_disp at {r} own rows: {ferrs[0]}")
             if ok_rows:
                 a2a.fused_disp = disp
-                if (
-                    _DISP2K_INLINE_PASS1
-                    and core.dp_size in (4, 8, 16, 32)
-                    and core.local_experts <= 128
-                ):
-                    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.dep_a2a_dispatch_fused import (
-                        _compile_dpoll,
-                        _compile_dpush,
-                    )
-
-                    _dev_i = (
-                        device.index if device.index is not None else torch.cuda.current_device()
-                    )
-                    _cp_i = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPOLL", "1"))
-                    _e_ph = getattr(core, "num_experts_phys", core.num_experts)
-                    _use_l = getattr(core, "_eplb544_luts", None) is not None
-                    _cpush_i = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPUSH", "1"))
-                    _compile_dpush(
-                        (
-                            disp.rank,
-                            disp.world,
-                            _dev_i,
-                            disp.hidden,
-                            _e_ph,
-                            disp.topk,
-                            True,
-                            disp.pdl,
-                            True,
-                            _use_l,
-                            _cpush_i,
-                        )
-                    )
-                    _pfl_i = _DISP_PF_LINES
-                    _compile_dpoll(
-                        (
-                            disp.rank,
-                            disp.world,
-                            _dev_i,
-                            disp.hidden,
-                            disp.topk,
-                            _cp_i,
-                            disp.pdl,
-                            _e_ph // disp.world,
-                            True,
-                            _pfl_i,
-                        )
-                    )
                 if _FUSED_ROUTER_SHARED:
                     a2a.rs_gug_w = {}
-                    for _Ly in core._decode._layers:
+                    _rebound_a2a = getattr(core, "_rs_gug_fused", None) or {}
+                    for _li, _Ly in enumerate(core._decode._layers):
                         if (
                             _Ly.router.dtype == torch.bfloat16
                             and _Ly.sh_gug.dtype == torch.bfloat16
                         ):
                             a2a.rs_gug_w[_Ly.router.data_ptr()] = (
-                                torch.cat([_Ly.router.t(), _Ly.sh_gug.t()], dim=0).contiguous().t()
+                                _rebound_a2a[_li]
+                                if _li in _rebound_a2a
+                                else torch.cat([_Ly.router.t(), _Ly.sh_gug.t()], dim=0)
+                                .contiguous()
+                                .t()
                             )
                 if _fi_mm_enabled() and not _FI_MM_SHAPES:
                     import flashinfer
@@ -12778,17 +12852,15 @@ def _dp_a2a_fc12_build(core, a2a: _DpA2a, device, notes: list[str]) -> None:
 
 def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
     """`DP_MOE_A2A_LEVERS_ENV` at build (after the route front and the packed gather): `order` as
-    set; `front` compiled and checked (`_dp_a2a_front_check`) at every own row count a CUDA-graph
-    batch size gives up to `a2a.max_rows`; `routed` compiled (`ids32`) and checked
-    (`_dp_a2a_routed_check`, two layers) at every gathered row count the route front built past
-    its lean rows whose own rows a graph batch gives. A row count that fails keeps the dispatch's
-    own form there (one warning); no collective: each rank routes its own rows and serves its own
-    window, so a per-rank choice changes no other rank's inputs."""
-    want = _dp_a2a_levers_wanted()
+    set; `front` compiled and checked (`_dp_a2a_front_check`, skipped under EPLB544 physical slots);
+    `routed` / `wide` compiled and checked (`_dp_a2a_routed_check`, two layers); `fin` / `inject` /
+    `fused_disp` built and collectively checked (`_dp_a2a_fold_build`)."""
+    want = _dp_a2a_levers_wanted(core.dp_size, a2a.fp4)
     if not want:
         return
-    if not a2a.fp4 and want & {"front", "routed"}:
-        logger.warning(f"{DP_MOE_A2A_LEVERS_ENV}: front / routed serve fp4 rows only; ignored")
+    if not a2a.fp4 and (want - {"order"}):
+        dropped = ", ".join(sorted(want - {"order"}))
+        logger.warning(f"{DP_MOE_A2A_LEVERS_ENV}: {dropped} serve fp4 rows only; ignored")
         want = want & {"order"}
     sizes = getattr(core.model_config, "cuda_graph_batch_sizes", None) or ()
     own = sorted({core.max_verify_rows * int(b) for b in sizes} & set(range(1, a2a.max_rows + 1)))
@@ -12797,22 +12869,29 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
     notes, front, routed = [], {}, set()
     with torch.cuda.device(device):
         if "front" in want:
-            for r in own:
-                try:
-                    if not _route_front_compile(
-                        r, core.hidden, core.hidden, core.local_experts, _DP_A2A_FRONT_TILE, 0
-                    ):
-                        notes.append(f"front at {r} own rows: the route front does not take it")
+            if getattr(core, "num_experts_phys", core.num_experts) != core.num_experts:
+                notes.append(
+                    "front skipped: EPLB544 physical slots require logical-to-physical remap"
+                )
+            else:
+                for r in own:
+                    try:
+                        if not _route_front_compile(
+                            r, core.hidden, core.hidden, core.local_experts, _DP_A2A_FRONT_TILE, 0
+                        ):
+                            notes.append(f"front at {r} own rows: the route front does not take it")
+                            continue
+                        n = sum(table_sizes(r, core.topk, core.local_experts, _DP_A2A_FRONT_TILE))
+                        tables = torch.zeros(n, dtype=torch.int32, device=device)
+                        bad = _dp_a2a_front_check(
+                            core, layers[r % len(layers)], r, tables, gen, device
+                        )
+                    except Exception as e:  # noqa: BLE001 -- that row count keeps the dispatch's form
+                        bad = f"{type(e).__name__}: {e}"
+                    if bad:
+                        notes.append(f"front at {r} own rows: {bad}")
                         continue
-                    n = sum(table_sizes(r, core.topk, core.local_experts, _DP_A2A_FRONT_TILE))
-                    tables = torch.zeros(n, dtype=torch.int32, device=device)
-                    bad = _dp_a2a_front_check(core, layers[r % len(layers)], r, tables, gen, device)
-                except Exception as e:  # noqa: BLE001 -- that row count keeps the dispatch's form
-                    bad = f"{type(e).__name__}: {e}"
-                if bad:
-                    notes.append(f"front at {r} own rows: {bad}")
-                    continue
-                front[r] = tables
+                    front[r] = tables
         st = getattr(core, "_route_front", None)
         cands = {}
         if "routed" in want and st is not None:
@@ -13911,7 +13990,7 @@ def _score_and_select(
                 row_starts[a:b],
                 selected[a:b],
                 live_cols,
-                context=context_rows,
+                context=(_TOPK_WIDE_CTX and context_rows),
             )
 
 
@@ -16823,7 +16902,6 @@ class DecodeTarget:
                     core.compress_ratio,
                     core.token_topk,
                     row_order=_ro,
-                    context=(_TOPK_WIDE_CTX and scores.shape[0] >= 256 and _ro is None),
                 )
             else:
                 selected = torch.empty(
@@ -17509,7 +17587,6 @@ class DecodeTarget:
                         topk_indices,
                         core.compress_ratio,
                         core.token_topk,
-                        context=(_TOPK_WIDE_CTX and scores.shape[0] >= 256),
                     )
                 else:
                     selected = torch.empty(
@@ -20260,6 +20337,68 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                 f"moe_config.backend={model_config.moe_backend_requested!r}; at {layout} the "
                 f"target runs the trunk's routed experts on {', '.join(moe_backends)}"
             )
+        # Validate DEP CuTeDSL MoE and static EPLB544 requirements before any weights load.
+        dp_size = mapping.dp_size if mapping.enable_attention_dp else 1
+        raw_dep_cd = os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "").strip().lower()
+        a2a_mode = _dp_a2a_mode(dp_size)
+        if raw_dep_cd:
+            want_dep_cd = raw_dep_cd in ("1", "true", "yes", "on")
+        else:
+            want_dep_cd = dp_size in (16, 32) and a2a_mode == "fp4"
+        if want_dep_cd:
+            if dp_size <= 1:
+                raise NoTarget(
+                    f"TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=1 at {layout}: DEP CuTeDSL MoE requires "
+                    "an attention-DP deployment (dp_size > 1)"
+                )
+            capability = torch.cuda.get_device_capability()
+            if capability != archs.SM_103:
+                raise NoTarget(
+                    f"DEP CuTeDSL MoE at {layout} on sm_{''.join(map(str, capability))}: "
+                    "DEP CuTeDSL MoE requires SM103 (set TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=0)"
+                )
+            if a2a_mode != "fp4":
+                raise NoTarget(
+                    f"DEP CuTeDSL MoE at {layout} with {DP_MOE_A2A_ENV}={a2a_mode or '0'}: "
+                    "DEP CuTeDSL MoE requires fp4 NVLink all-to-all"
+                )
+            from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import (
+                NVLinkOneSided,
+            )
+            from tensorrt_llm._utils import mpi_disabled
+
+            if mpi_disabled():
+                raise NoTarget(
+                    f"DEP CuTeDSL MoE at {layout}: NVLink all-to-all requires MPI "
+                    "(set TRTLLM_QWEN4_EXP_DP_MOE_A2A=0 and TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=0)"
+                )
+            if not NVLinkOneSided.is_platform_supported():
+                raise NoTarget(
+                    f"DEP CuTeDSL MoE at {layout}: NVLink all-to-all requires MNNVL "
+                    "(set TRTLLM_QWEN4_EXP_DP_MOE_A2A=0 and TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=0)"
+                )
+            raw_a2a_rows = os.environ.get(DP_MOE_A2A_ROWS_ENV, "").strip()
+            a2a_rows = int(raw_a2a_rows) if raw_a2a_rows else _DP_MOE_A2A_DEFAULT_ROWS
+            if a2a_rows < 1:
+                raise NoTarget(
+                    f"{DP_MOE_A2A_ROWS_ENV}={a2a_rows} at {layout}: must be >= 1 for DEP CuTeDSL MoE"
+                )
+        e544 = _weights._eplb544()
+        if (
+            e544 is not None
+            and mapping.moe_ep_size == int(e544["num_ranks"])
+            and text.num_experts == int(e544["logical_experts"])
+        ):
+            if int(e544["physical_experts"]) <= int(e544["logical_experts"]):
+                raise NoTarget(
+                    f"TRTLLM_QWEN4_EXP_EPLB544_JSON has physical_experts={e544['physical_experts']} "
+                    f"<= logical_experts={e544['logical_experts']}"
+                )
+            if not want_dep_cd:
+                raise NoTarget(
+                    f"TRTLLM_QWEN4_EXP_EPLB544_JSON at {layout}: static EPLB544 requires DEP "
+                    "CuTeDSL MoE with fp4 NVLink all-to-all"
+                )
         state_dtype = effective_mamba_ssm_cache_dtype(
             model_config, llm_args.kv_cache_config.mamba_ssm_cache_dtype
         )

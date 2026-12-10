@@ -854,17 +854,18 @@ def _eplb544():
       `dep_a2a_dispatch_fused` for fused 2-kernel A2A dispatch).
     """
     global _EPLB544_CACHE
-    if _EPLB544_CACHE is not None:
-        return _EPLB544_CACHE or None
     path = os.environ.get("TRTLLM_QWEN4_EXP_EPLB544_JSON", "").strip()
+    if _EPLB544_CACHE is not None and _EPLB544_CACHE[0] == path:
+        return _EPLB544_CACHE[1]
     if not path:
-        _EPLB544_CACHE = False
+        _EPLB544_CACHE = ("", None)
         return None
     import json as _j544
 
     with open(path) as _f544:
-        _EPLB544_CACHE = _j544.load(_f544)
-    return _EPLB544_CACHE
+        data = _j544.load(_f544)
+    _EPLB544_CACHE = (path, data)
+    return data
 
 
 def _eplb_perm() -> list[list[int]] | None:

@@ -1,33 +1,38 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import cutlass.cute as cute
-from cutlass import Int32
+from cutlass import Int32, Int64
 
 try:
-    from .dep_a2a_dispatch_fused import (
-        _DATA_SENTINEL,
-        _SPIN_LIMIT,
-        _ldv_v4,
-        _pending_s,
-        _sel_i,
-        _trap,
-    )
+    from .dep_a2a_dispatch_fused import _DATA_SENTINEL, _clock64, _ldv_v4, _pending_s, _sel_i, _trap
 except ImportError:
-    from dep_a2a_dispatch_fused import (
-        _DATA_SENTINEL,
-        _SPIN_LIMIT,
-        _ldv_v4,
-        _pending_s,
-        _sel_i,
-        _trap,
-    )
+    from dep_a2a_dispatch_fused import _DATA_SENTINEL, _clock64, _ldv_v4, _pending_s, _sel_i, _trap
 
 
 @cute.jit
 def _poll_all_3(
-    a0, a1, a2, r0, r1, r2, w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3, w2_0, w2_1, w2_2, w2_3
+    a0,
+    a1,
+    a2,
+    r0,
+    r1,
+    r2,
+    w0_0,
+    w0_1,
+    w0_2,
+    w0_3,
+    w1_0,
+    w1_1,
+    w1_2,
+    w1_3,
+    w2_0,
+    w2_1,
+    w2_2,
+    w2_3,
+    timeout_cycles: Int64,
 ):
     sent = Int32(_DATA_SENTINEL)
+    t0 = _clock64()
     spins = Int32(0)
     while (
         _pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent)
@@ -53,8 +58,9 @@ def _poll_all_3(
         w2_2 = _sel_i(p2, n2_2, w2_2)
         w2_3 = _sel_i(p2, n2_3, w2_3)
         spins = spins + 1
-        if spins > _SPIN_LIMIT:
-            _trap()
+        if (spins & Int32(1023)) == Int32(0):
+            if _clock64() - t0 > timeout_cycles:
+                _trap()
     return (
         w0_0,
         w0_1,
@@ -115,8 +121,10 @@ def _poll_all_7(
     w6_1,
     w6_2,
     w6_3,
+    timeout_cycles: Int64,
 ):
     sent = Int32(_DATA_SENTINEL)
+    t0 = _clock64()
     spins = Int32(0)
     while (
         _pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent)
@@ -170,8 +178,9 @@ def _poll_all_7(
         w6_2 = _sel_i(p6, n6_2, w6_2)
         w6_3 = _sel_i(p6, n6_3, w6_3)
         spins = spins + 1
-        if spins > _SPIN_LIMIT:
-            _trap()
+        if (spins & Int32(1023)) == Int32(0):
+            if _clock64() - t0 > timeout_cycles:
+                _trap()
     return (
         w0_0,
         w0_1,
@@ -296,8 +305,10 @@ def _poll_all_15(
     w14_1,
     w14_2,
     w14_3,
+    timeout_cycles: Int64,
 ):
     sent = Int32(_DATA_SENTINEL)
+    t0 = _clock64()
     spins = Int32(0)
     while (
         _pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent)
@@ -407,8 +418,9 @@ def _poll_all_15(
         w14_2 = _sel_i(p14, n14_2, w14_2)
         w14_3 = _sel_i(p14, n14_3, w14_3)
         spins = spins + 1
-        if spins > _SPIN_LIMIT:
-            _trap()
+        if (spins & Int32(1023)) == Int32(0):
+            if _clock64() - t0 > timeout_cycles:
+                _trap()
     return (
         w0_0,
         w0_1,
@@ -523,8 +535,10 @@ def _poll_all_8(
     w7_1,
     w7_2,
     w7_3,
+    timeout_cycles: Int64,
 ):
     sent = Int32(_DATA_SENTINEL)
+    t0 = _clock64()
     spins = Int32(0)
     while (
         _pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent)
@@ -585,8 +599,9 @@ def _poll_all_8(
         w7_2 = _sel_i(p7, n7_2, w7_2)
         w7_3 = _sel_i(p7, n7_3, w7_3)
         spins = spins + 1
-        if spins > _SPIN_LIMIT:
-            _trap()
+        if (spins & Int32(1023)) == Int32(0):
+            if _clock64() - t0 > timeout_cycles:
+                _trap()
     return (
         w0_0,
         w0_1,

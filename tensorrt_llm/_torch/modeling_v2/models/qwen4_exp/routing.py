@@ -40,10 +40,11 @@ _LAYOUTS = {
 }
 
 
-#: Off by default (experiment). Set to 1, attention DP with the routed experts split by expert over
-#: sixteen ranks across nodes (dep16: four GB300 trays of one NVLink domain, 32 experts a rank) is
-#: served as well, with the dep8 transport and decode forms; a form keyed on dep8's expert window
-#: declines there as it does at any other size. Read at routing.
+#: Off by default (experiment). Set to 1 to route 16-rank attention-DP / EP16 across nodes (four
+#: GB300 trays in one NVLink domain, 32 experts a rank). By default at dep16 the NVFP4 target runs
+#: the NVFP4 NVLink all-to-all + DEP CuTeDSL MoE stack (which requires SM103, MPI, and MNNVL;
+#: checked in `check_deployment`, or set `TRTLLM_QWEN4_EXP_DP_MOE_A2A=0` for the dep8 round trip).
+#: Read once at routing.
 DEP16_ENV = "TRTLLM_QWEN4_EXP_DEP16"
 #: Off by default (experiment). Set to 1 to route 32-rank attention-DP / EP32 (16 experts a rank,
 #: eight GB300 trays in one NVLink domain); read once at routing.

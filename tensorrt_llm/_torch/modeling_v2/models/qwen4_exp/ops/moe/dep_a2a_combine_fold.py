@@ -75,9 +75,18 @@ MAX_ROWS = _rs.MAX_ROWS
 CTAS_PER_SM = 2
 #: Sources a slot sums in one group (the stock combine's).
 _GROUP = 8
-#: Poll spins before a launch gives up (traps): ~seconds.
-_SPIN_LIMIT = 1 << 26
+_NOMINAL_CLOCK_HZ = 2_000_000_000
+_DEFAULT_TIMEOUT_SEC = 300
 _raw_stream = torch._C._cuda_getCurrentRawStream
+
+
+def _timeout_cycles() -> int:
+    """Current MoE A2A timeout budget in SM cycles at the nominal 2 GHz clock."""
+    try:
+        sec = int(torch.ops.trtllm.moe_a2a_get_timeout())
+    except Exception:  # noqa: BLE001 - fallback when native op is unavailable
+        sec = 0
+    return (sec if sec > 0 else _DEFAULT_TIMEOUT_SEC) * _NOMINAL_CLOCK_HZ
 
 
 # ------------------------------------------------------------------------------ PTX helpers
@@ -355,20 +364,15 @@ def _epoch_add(state, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _clock64(*, loc=None, ip=None):
+    return cutlass.Int64(
+        _hn._asm(T.i64(), [], "mov.u64 $0, %clock64;", "=l", loc, ip, side_effects=True)
+    )
+
+
+@dsl_user_op
 def _trap(*, loc=None, ip=None):
     _hn._asm(T.i32(), [], "{ trap; mov.u32 $0, 0; }", "=r", loc, ip, side_effects=True)
-
-
-@cute.jit
-def _poll(addr: cutlass.Int64, pred: cutlass.Int32, w0, w1, w2, w3):
-    """The vector at `addr` once none of its words is the sentinel (`w*`: its first probe)."""
-    spins = cutlass.Int32(0)
-    while _pending(pred, w0, w1, w2, w3) == 1:
-        w0, w1, w2, w3 = _ldv_v4(addr, pred)
-        spins = spins + 1
-        if spins > _SPIN_LIMIT:
-            _trap()
-    return w0, w1, w2, w3
 
 
 def _any_pending(*rw):
@@ -441,11 +445,13 @@ def _poll_all(
     w91,
     w92,
     w93,
+    timeout_cycles: cutlass.Int64,
 ):
     """C3's poll of up to 10 landing vectors together (`a*` addresses, `r*` 1 where polled, `w*`
     their first probes): every spin reloads every vector still holding the sentinel, as the stock
     kernel's `pollUntilArrived` does, so late sources cost one round trip, not one each. Explicit
     scalars: the DSL carries named values through its `while`."""
+    t0 = _clock64()
     spins = cutlass.Int32(0)
     while (
         _any_pending(
@@ -563,8 +569,9 @@ def _poll_all(
         w92 = _sel_i(p9, n92, w92)
         w93 = _sel_i(p9, n93, w93)
         spins = spins + 1
-        if spins > _SPIN_LIMIT:
-            _trap()
+        if (spins & cutlass.Int32(1023)) == cutlass.Int32(0):
+            if _clock64() - t0 > timeout_cycles:
+                _trap()
     return (
         w00,
         w01,
@@ -700,6 +707,7 @@ def _a2a_fold_kernel(
     rs_base: cutlass.Int64,
     ids_base: cutlass.Int64,
     ids_set: cutlass.Int64,
+    timeout_cycles: cutlass.Int64,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
     W: cutlass.Constexpr[int],
@@ -736,7 +744,7 @@ def _a2a_fold_kernel(
     s_raw = cutlass.Array(cutlass.Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
     s_sl = cutlass.Array(cutlass.Int32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     s_sw = cutlass.Array(cutlass.Float32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
-    s_cn = cutlass.Array(cutlass.Int32, 8, space=cutlass.AddressSpace.smem, alignment=16)
+    s_cn = cutlass.Array(cutlass.Int32, max(16, NR), space=cutlass.AddressSpace.smem, alignment=16)
     s_cs = cutlass.Array(cutlass.Int32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     s_cw = cutlass.Array(cutlass.Float32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     in_tok = _flag(t, local, "lt")
@@ -772,28 +780,31 @@ def _a2a_fold_kernel(
     # ---- compaction (smem): the slot's target ranks in top-k slot order (C1's list) and with
     # `fin` each row's picks in this rank's window, in slot order (the finalize's order).
     # One warp a list: lane k keeps entry k where it is valid, at its rank among the valid lanes.
+    num_warps: cutlass.Constexpr = (N // _VEC) // 32
     warp_i = tidx // 32
     lane = tidx % 32
-    if warp_i == NR:
-        r = _ld_lane(s_raw, lane, TOPK)
-        keep = _flag(r, cutlass.Int32(0), "ge")
-        m, pos = _ballot_rank(keep)
-        if keep == 1:
-            s_lst[pos] = r
-        if lane == 0:
-            s_m[2] = _popc(m)
-    if cutlass.const_expr(FIN):
-        if warp_i < NR:
-            ok_l = _flag(lane, cutlass.Int32(TOPK), "lt")
-            idx = warp_i * TOPK + lane * ok_l
-            sl = _sel_i(ok_l, s_sl[idx], cutlass.Int32(-1))
-            wv = s_sw[idx]
-            m, pos = _ballot_rank(_flag(sl, cutlass.Int32(0), "ge"))
-            if sl >= 0:
-                s_cs[warp_i * TOPK + pos] = sl
-                s_cw[warp_i * TOPK + pos] = wv
+    for base in cutlass.range_constexpr(0, NR + 1, num_warps):
+        li = base + warp_i
+        if li == NR:
+            r = _ld_lane(s_raw, lane, TOPK)
+            keep = _flag(r, cutlass.Int32(0), "ge")
+            m, pos = _ballot_rank(keep)
+            if keep == 1:
+                s_lst[pos] = r
             if lane == 0:
-                s_cn[warp_i] = _popc(m)
+                s_m[2] = _popc(m)
+        if cutlass.const_expr(FIN):
+            if li < NR:
+                ok_l = _flag(lane, cutlass.Int32(TOPK), "lt")
+                idx = li * TOPK + lane * ok_l
+                sl = _sel_i(ok_l, s_sl[idx], cutlass.Int32(-1))
+                wv = s_sw[idx]
+                m, pos = _ballot_rank(_flag(sl, cutlass.Int32(0), "ge"))
+                if sl >= 0:
+                    s_cs[li * TOPK + pos] = sl
+                    s_cw[li * TOPK + pos] = wv
+                if lane == 0:
+                    s_cn[li] = _popc(m)
     cute.arch.sync_threads()
     _dbg_point(DBG, dbg, cta, t, C, 2, False)
     mlo = s_m[0]
@@ -891,6 +902,7 @@ def _a2a_fold_kernel(
         *(rems + [z32] * pad),
         *[x for pr in probes for x in pr],
         *([z32] * (4 * pad)),
+        timeout_cycles,
     )
     vals = []
     for j in cutlass.range_constexpr(KMAX):
@@ -1054,6 +1066,7 @@ def _a2a_fold(
     rs_base: cutlass.Int64,
     ids_base: cutlass.Int64,
     ids_set: cutlass.Int64,
+    timeout_cycles: cutlass.Int64,
     stream: cuda.CUstream,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
@@ -1095,6 +1108,7 @@ def _a2a_fold(
         rs_base,
         ids_base,
         ids_set,
+        timeout_cycles,
         N,
         ME,
         W,
@@ -1153,6 +1167,7 @@ def _a2a_fold_strided_kernel(
     rs_base: cutlass.Int64,
     ids_base: cutlass.Int64,
     ids_set: cutlass.Int64,
+    timeout_cycles: cutlass.Int64,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
     W: cutlass.Constexpr[int],
@@ -1421,6 +1436,7 @@ def _a2a_fold_strided_kernel(
             *(rems + [z32] * pad),
             *[x for pr in probes for x in pr],
             *([z32] * (4 * pad)),
+            timeout_cycles,
         )
         vals = []
         for j in cutlass.range_constexpr(KMAX):
@@ -1538,6 +1554,7 @@ def _a2a_fold_strided(
     rs_base: cutlass.Int64,
     ids_base: cutlass.Int64,
     ids_set: cutlass.Int64,
+    timeout_cycles: cutlass.Int64,
     stream: cuda.CUstream,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
@@ -1580,6 +1597,7 @@ def _a2a_fold_strided(
         rs_base,
         ids_base,
         ids_set,
+        timeout_cycles,
         N,
         ME,
         W,
@@ -1646,6 +1664,7 @@ def _compile(key):
         cutlass.Int64(p),
         cutlass.Int64(p),
         cutlass.Int64(p),
+        cutlass.Int64(_DEFAULT_TIMEOUT_SEC * _NOMINAL_CLOCK_HZ),
         make_fake_stream(),
         hidden,
         rank,
@@ -1749,6 +1768,7 @@ class A2aFold:
     pending: bool = False
     #: Test aid: an int64 buffer `[T * C * 8]` the launch stamps its phases into (0: off).
     dbg: int = 0
+    _epoch_done_cnt: object = None
 
     def compiled(self, ctas: int, fin: bool, inject: bool):
         return _compile(
@@ -1864,6 +1884,7 @@ class A2aFold:
             ws + self.state_off,
             ws + self.ids_off,
             self.ids_set,
+            _timeout_cycles(),
             stream,
         )
         # The closer first (behind `pre`, beside the dispatch), then C4's epoch advance: one thread
@@ -1999,6 +2020,7 @@ def build(comm, rank: int, world: int, hidden: int, topk: int, hc_count: int, pd
         scratch_off=scratch,
         scratch_a=a,
         scratch_b=b,
+        _epoch_done_cnt=torch.zeros((1,), dtype=torch.int32, device=dev),
     )
 
 
@@ -2254,6 +2276,7 @@ def _a2a_fold_poll_kernel(
     ids_base: cutlass.Int64,
     ids_set: cutlass.Int64,
     done_cnt_base: cutlass.Int64,
+    timeout_cycles: cutlass.Int64,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
     W: cutlass.Constexpr[int],
@@ -2264,8 +2287,10 @@ def _a2a_fold_poll_kernel(
     PDL: cutlass.Constexpr[bool],
 ):
     """Kernel 2 (POLL + OWN + INJECT + C4 RE-ARM): grid = `(1, slots, 1)`, block = `(N // _VEC, 1, 1)`.
-    1026243 (real 16-GPU W=16 R=384, mism=0): NO `griddepcontrol_wait()` needed because `_poll_all`
-    synchronizes every landing slot via sentinel polling -> overlaps directly onto `fold_push`'s tail wave!"""
+    Calls `griddepcontrol_wait()` before reading this rank's own `src_base`, `e2p_base`, and `fw_base`
+    so predecessor FC2 stores are visible before the local finalize/own-row reads."""
+    if cutlass.const_expr(PDL):
+        cute.arch.griddepcontrol_wait()
     tidx, _, _ = cute.arch.thread_idx()
     _, t, _ = cute.arch.block_idx()
     SPP: cutlass.Constexpr = HC
@@ -2386,6 +2411,7 @@ def _a2a_fold_poll_kernel(
         *(rems + [z32] * pad),
         *[x for pr in probes for x in pr],
         *([z32] * (4 * pad)),
+        timeout_cycles,
     )
     vals = []
     for j in cutlass.range_constexpr(KMAX):
@@ -2570,6 +2596,7 @@ def _a2a_fold_poll_entry(
     ids_base: cutlass.Int64,
     ids_set: cutlass.Int64,
     done_cnt_base: cutlass.Int64,
+    timeout_cycles: cutlass.Int64,
     stream: cuda.CUstream,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
@@ -2607,6 +2634,7 @@ def _a2a_fold_poll_entry(
         ids_base,
         ids_set,
         done_cnt_base,
+        timeout_cycles,
         N,
         ME,
         W,
@@ -2673,6 +2701,7 @@ def _compile_poll_2k(key):
         cutlass.Int64(p),
         cutlass.Int64(p),
         cutlass.Int64(p),
+        cutlass.Int64(_DEFAULT_TIMEOUT_SEC * _NOMINAL_CLOCK_HZ),
         make_fake_stream(),
         hidden,
         rank,
@@ -2736,7 +2765,7 @@ def run_2k(
         stream,
     )
     _inline_ep = (not close_cpp) and _FOLD2K_INLINE_EPOCH
-    if _inline_ep and not hasattr(fold, "_epoch_done_cnt"):
+    if _inline_ep and fold._epoch_done_cnt is None:
         fold._epoch_done_cnt = torch.zeros((1,), dtype=torch.int32, device=dev)
     done_ptr = fold._epoch_done_cnt.data_ptr() if _inline_ep else 0
     f_poll(
@@ -2766,6 +2795,7 @@ def run_2k(
         ws + fold.ids_off,
         fold.ids_set,
         done_ptr,
+        _timeout_cycles(),
         stream,
     )
     if close_cpp:

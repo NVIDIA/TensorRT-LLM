@@ -32,11 +32,21 @@ from tensorrt_llm._torch.kernels.blackwell.moe_decode_front import _ld_f32, _nvf
 from tensorrt_llm._torch.kernels.blackwell.moe_route_front import route_one_token
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import qwen4_exp_hc_inject_norm as _hn
 
-_SPIN_LIMIT = 1 << 26
+_NOMINAL_CLOCK_HZ = 2_000_000_000
+_DEFAULT_TIMEOUT_SEC = 300
 _IDS_SENTINEL = -2004318072  # 0x88888888 as signed int32
 _DATA_SENTINEL = -1  # 0xFFFFFFFF as signed int32
 _NVFP4_XOR = 0x77777777
 _raw_stream = torch._C._cuda_getCurrentRawStream
+
+
+def _timeout_cycles() -> int:
+    """Current MoE A2A timeout budget in SM cycles at the nominal 2 GHz clock."""
+    try:
+        sec = int(torch.ops.trtllm.moe_a2a_get_timeout())
+    except Exception:  # noqa: BLE001 - fallback when native op is unavailable
+        sec = 0
+    return (sec if sec > 0 else _DEFAULT_TIMEOUT_SEC) * _NOMINAL_CLOCK_HZ
 
 
 # ------------------------------------------------------------------------------ PTX helpers
@@ -311,19 +321,26 @@ def _any_ne4(a, b, c, d, inv, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _clock64(*, loc=None, ip=None):
+    return Int64(_hn._asm(T.i64(), [], "mov.u64 $0, %clock64;", "=l", loc, ip, side_effects=True))
+
+
+@dsl_user_op
 def _trap(*, loc=None, ip=None):
     _hn._asm(T.i32(), [], "{ trap; mov.u32 $0, 0; }", "=r", loc, ip, side_effects=True)
 
 
 @cute.jit
-def _poll_one(addr: Int64, pred: Int32, sent: Int32):
+def _poll_one(addr: Int64, pred: Int32, sent: Int32, timeout_cycles: Int64):
     w0, w1, w2, w3 = _ldv_v4(addr, pred)
+    t0 = _clock64()
     spins = Int32(0)
     while _pending_s(pred, w0, w1, w2, w3, sent) == 1:
         w0, w1, w2, w3 = _ldv_v4(addr, pred)
         spins = spins + 1
-        if spins > _SPIN_LIMIT:
-            _trap()
+        if (spins & Int32(1023)) == Int32(0):
+            if _clock64() - t0 > timeout_cycles:
+                _trap()
     return w0, w1, w2, w3
 
 
@@ -369,6 +386,7 @@ def _a2a_dispatch_kernel(
     slots: Int32,
     local: Int32,
     invalid_id: Int32,
+    timeout_cycles: Int64,
     H: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
     W: cutlass.Constexpr[int],
@@ -674,7 +692,7 @@ def _a2a_dispatch_kernel(
             + (t64 * Int64(W) + Int64(src)) * Int64(IDS_ROW_B)
             + Int64(iv * 16)
         )
-        i0, i1, i2, i3 = _poll_one(id_addr, do_poll, Int32(_IDS_SENTINEL))
+        i0, i1, i2, i3 = _poll_one(id_addr, do_poll, Int32(_IDS_SENTINEL), timeout_cycles)
         if do_poll == 1:
             if _any_ne4(i0, i1, i2, i3, invalid_id) == 1:
                 my_src_bit = my_src_bit | (one << src)
@@ -736,7 +754,7 @@ def _a2a_dispatch_kernel(
             srcs.append(s_rk)
             probes.append(_ldv_v4(a, valid))
         poller = _get_poller(MAX_REM)
-        flat = poller(*addrs, *rems, *[x for pr in probes for x in pr])
+        flat = poller(*addrs, *rems, *[x for pr in probes for x in pr], timeout_cycles)
         for j in cutlass.range_constexpr(MAX_REM):
             valid = rems[j]
             s_rk = srcs[j]
@@ -764,7 +782,7 @@ def _a2a_dispatch_kernel(
                     + (t64 * Int64(W) + Int64(s_rk)) * Int64(IDS_ROW_B)
                     + Int64(wv * 16)
                 )
-                g0, g1, g2, g3 = _poll_one(w_addr, valid, neg)
+                g0, g1, g2, g3 = _poll_one(w_addr, valid, neg, timeout_cycles)
                 if valid == 1:
                     recv_row = Int64(s_rk) * T64 + t64
                     r_wt_row = rwts_base + recv_row * Int64(TOPK * 2)
@@ -816,6 +834,7 @@ def _a2a_dispatch(
     slots: Int32,
     local: Int32,
     invalid_id: Int32,
+    timeout_cycles: Int64,
     stream: cuda.CUstream,
     H: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
@@ -849,6 +868,7 @@ def _a2a_dispatch(
         slots,
         local,
         invalid_id,
+        timeout_cycles,
         H,
         ME,
         W,
@@ -885,6 +905,7 @@ def _compile(key):
         Int32(1),
         Int32(1),
         Int32(-1),
+        Int64(_DEFAULT_TIMEOUT_SEC * _NOMINAL_CLOCK_HZ),
         make_fake_stream(),
         hidden,
         rank,
@@ -942,6 +963,7 @@ class A2aDispatchFused:
     zc_sf_sz: int = 0
     zc_wt_sz: int = 0
     zc_set: int = 0
+    _tmask_buf: object = None
 
     def compiled(self, fused_route: bool, spc: int = 1):
         return _compile(
@@ -983,7 +1005,7 @@ class A2aDispatchFused:
             or int(logits.shape[1]) != self.num_experts
             or (_COMM_2K and (slots >= 24 or self.world > 16))
         ):
-            if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
+            if self._tmask_buf is None or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty(
                     (max(slots, 512),), dtype=torch.int32, device=x.device
                 )
@@ -1059,6 +1081,7 @@ class A2aDispatchFused:
             int(slots),
             int(local),
             int(self.invalid_id),
+            _timeout_cycles(),
             _raw_stream(dev_idx),
         )
         return rxq, rxsf, rids, rwts
@@ -1077,7 +1100,7 @@ class A2aDispatchFused:
     ):
         """Drop-in single-phase 16-src parallel dispatch over pre-quantized NVFP4 inputs."""
         if _COMM_2K and (slots >= 24 or self.world > 16):
-            if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
+            if self._tmask_buf is None or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty(
                     (max(slots, 512),), dtype=torch.int32, device=xq.device
                 )
@@ -1124,6 +1147,7 @@ class A2aDispatchFused:
             int(slots),
             int(local),
             int(self.invalid_id),
+            _timeout_cycles(),
             _raw_stream(dev_idx),
         )
         return rxq, rxsf, rids, rwts
@@ -1204,6 +1228,7 @@ def build(
         zc_sf_sz=zc_sf_sz,
         zc_wt_sz=zc_wt_sz,
         zc_set=zc_set,
+        _tmask_buf=torch.empty((max(smax, 512),), dtype=torch.int32, device=ws.device),
     )
 
 
@@ -1632,6 +1657,7 @@ def _a2a_disp_poll_kernel(
     pf_bytes: Int32,
     slots: Int32,
     invalid_id: Int32,
+    timeout_cycles: Int64,
     H: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
     W: cutlass.Constexpr[int],
@@ -1697,7 +1723,7 @@ def _a2a_disp_poll_kernel(
             + (t64 * Int64(W) + Int64(src)) * Int64(IDS_ROW_B)
             + Int64(iv * 16)
         )
-        i0, i1, i2, i3 = _poll_one(id_addr, do_poll, Int32(_IDS_SENTINEL))
+        i0, i1, i2, i3 = _poll_one(id_addr, do_poll, Int32(_IDS_SENTINEL), timeout_cycles)
         if do_poll == 1:
             if _any_ne4(i0, i1, i2, i3, invalid_id) == 1:
                 my_src_bit = my_src_bit | (one << src)
@@ -1829,7 +1855,7 @@ def _a2a_disp_poll_kernel(
                     valid = _flag(Int32(_b0), num_src, "lt")
                     s_rk = _sel_i(valid, s_sources[_b0], zero)
                     a = reg_base + (t64 * Int64(W) + Int64(s_rk)) * row_b64
-                    w0, w1, w2, w3 = _poll_one(a, valid, neg)
+                    w0, w1, w2, w3 = _poll_one(a, valid, neg, timeout_cycles)
                     if valid == 1:
                         if is_p == 1:
                             w0 = w0 ^ xor_c
@@ -1854,7 +1880,7 @@ def _a2a_disp_poll_kernel(
                         srcs.append(s_rk)
                         probes.append(_ldv_v4(a, valid))
                     poller = _get_poller(_b_n)
-                    flat = poller(*addrs, *rems, *[x for pr in probes for x in pr])
+                    flat = poller(*addrs, *rems, *[x for pr in probes for x in pr], timeout_cycles)
                     for _bj in cutlass.range_constexpr(_b_n):
                         if rems[_bj] == 1:
                             w0 = flat[4 * _bj + 0]
@@ -1889,7 +1915,7 @@ def _a2a_disp_poll_kernel(
                         + (t64 * Int64(W) + Int64(s_rk)) * Int64(IDS_ROW_B)
                         + Int64(iv * 16)
                     )
-                    w0, w1, w2, w3 = _poll_one(wt_addr, valid, neg)
+                    w0, w1, w2, w3 = _poll_one(wt_addr, valid, neg, timeout_cycles)
                     if valid == 1:
                         recv_row = Int64(s_rk) * T64 + t64
                         r_wt_row = rwts_base + recv_row * Int64(TOPK * 2)
@@ -2018,6 +2044,7 @@ def _a2a_disp_poll_entry(
     pf_bytes: Int32,
     slots: Int32,
     invalid_id: Int32,
+    timeout_cycles: Int64,
     stream: cuda.CUstream,
     H: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
@@ -2050,6 +2077,7 @@ def _a2a_disp_poll_entry(
         pf_bytes,
         slots,
         invalid_id,
+        timeout_cycles,
         H,
         ME,
         W,
@@ -2133,6 +2161,7 @@ def _compile_dpoll(key):
         Int32(0),
         Int32(1),
         Int32(-1),
+        Int64(_DEFAULT_TIMEOUT_SEC * _NOMINAL_CLOCK_HZ),
         make_fake_stream(),
         hidden,
         rank,
@@ -2271,6 +2300,7 @@ def run_disp_2k(
         int(pf_bytes),
         int(slots),
         int(disp.invalid_id),
+        _timeout_cycles(),
         stream,
     )
     return rxq, rxsf, rids, rwts
@@ -2574,6 +2604,7 @@ def _a2a_disp_poll_zc_kernel(
     pf_bytes: Int32,
     slots: Int32,
     invalid_id: Int32,
+    timeout_cycles: Int64,
     H: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
     W: cutlass.Constexpr[int],
@@ -2628,7 +2659,7 @@ def _a2a_disp_poll_zc_kernel(
             + (t64 * Int64(W) + Int64(src)) * Int64(IDS_ROW_B)
             + Int64(iv * 16)
         )
-        i0, i1, i2, i3 = _poll_one(id_addr, do_poll, Int32(_IDS_SENTINEL))
+        i0, i1, i2, i3 = _poll_one(id_addr, do_poll, Int32(_IDS_SENTINEL), timeout_cycles)
         if do_poll == 1:
             if _any_ne4(i0, i1, i2, i3, invalid_id) == 1:
                 my_src_bit = my_src_bit | (one << src)
@@ -2785,6 +2816,7 @@ def _a2a_disp_poll_zc_entry(
     pf_bytes: Int32,
     slots: Int32,
     invalid_id: Int32,
+    timeout_cycles: Int64,
     stream: cuda.CUstream,
     H: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
@@ -2809,6 +2841,7 @@ def _a2a_disp_poll_zc_entry(
         pf_bytes,
         slots,
         invalid_id,
+        timeout_cycles,
         H,
         ME,
         W,
@@ -2864,6 +2897,7 @@ def _compile_dpoll_zc(key):
         Int32(0),
         Int32(1),
         Int32(-1),
+        Int64(_DEFAULT_TIMEOUT_SEC * _NOMINAL_CLOCK_HZ),
         make_fake_stream(),
         hidden,
         rank,
@@ -2968,6 +3002,7 @@ def run_disp_2k_zc(
         int(pf_bytes),
         int(slots),
         int(disp.invalid_id),
+        _timeout_cycles(),
         stream,
     )
     g = disp.world * int(slots)

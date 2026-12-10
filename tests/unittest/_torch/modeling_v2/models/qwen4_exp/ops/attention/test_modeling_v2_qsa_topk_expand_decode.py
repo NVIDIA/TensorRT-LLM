@@ -217,10 +217,11 @@ def compiled_keys(monkeypatch):
     ],
     ids=["deep", "mixed", "table end"],
 )
+@pytest.mark.parametrize("wide_768", ["0", "1"], ids=["wide768_off", "wide768_on"])
 def test_context_launch_is_the_decode_launch(
-    monkeypatch, width: int, fill: str, requests, compiled_keys
+    monkeypatch, wide_768: str, width: int, fill: str, requests, compiled_keys
 ) -> None:
-    monkeypatch.setenv("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "0")
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", wide_768)
     """A context chunk on the context launch (smaller CTAs, no window cache, the bound from all
     lanes) selects exactly what the decode launch selects: block lists and token selections,
     over ties, flat and clustered rows, relu-sparse rows with negative zeros, windows of fewer
@@ -233,12 +234,16 @@ def test_context_launch_is_the_decode_launch(
     ctx = op(*ctx_args, context=True)
     dec_args = _build(spec, seed=seed)
     dec = op(*dec_args)
-    # The context call ran the context configuration, the decode call the decode one.
+    # The context call always takes the context configuration even when wide_768 is enabled;
+    # the decode call takes the decode configuration for the active wide_768 setting.
     assert [key[-1] for key in compiled_keys] == [
         _CONTEXT_CONFIG,
         _module._wide_config(rows, ctx.device),
     ]
-    assert compiled_keys[1][-1][0] == _module._WIDE_THREADS and not compiled_keys[1][-1][-1]
+    if wide_768 == "0":
+        assert compiled_keys[1][-1][0] == _module._WIDE_THREADS and not compiled_keys[1][-1][-1]
+    else:
+        assert compiled_keys[1][-1] == (768, 2, True, False, True)
     assert torch.equal(ctx_args[4], dec_args[4]), "block list"
     assert torch.equal(ctx, dec), "token selection"
     want_topk, want_sel = op.reference(*_build(spec, seed=seed))

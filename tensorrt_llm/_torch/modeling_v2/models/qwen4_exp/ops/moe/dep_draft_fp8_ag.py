@@ -149,6 +149,7 @@ def _draft_fp8_ag_kernel(
     ids_out: Int64,
     wts_out: Int64,
     rows: Int32,
+    timeout_cycles: Int64,
     ME: cutlass.Constexpr[int],
     W: cutlass.Constexpr[int],
     TOPK: cutlass.Constexpr[int],
@@ -291,7 +292,7 @@ def _draft_fp8_ag_kernel(
             srcs.append(src)
             probes.append(_df._ldv_v4(a, one))
         poller = _df._get_poller(W - 1)
-        flat = poller(*addrs, *rems, *[x for pr in probes for x in pr])
+        flat = poller(*addrs, *rems, *[x for pr in probes for x in pr], timeout_cycles)
         for j in cutlass.range_constexpr(W - 1):
             r0 = flat[4 * j + 0]
             r1 = flat[4 * j + 1]
@@ -363,7 +364,7 @@ def _draft_fp8_ag_kernel(
         ticket = _atom_add_gpu(state_base + Int64(4), one)
         if ticket == rows * Int32(C_AG) - one:
             _st_s32_rlx(state_base + Int64(4), zero)
-            _st_s32_rlx(state_base, ep + one)
+            _st_s32_rlx(state_base, (ep + one) % Int32(_SLOTS))
     if cutlass.const_expr(PDL):
         cute.arch.griddepcontrol_launch_dependents()
 
@@ -384,6 +385,7 @@ def _draft_fp8_ag_entry(
     ids_out: Int64,
     wts_out: Int64,
     rows: Int32,
+    timeout_cycles: Int64,
     stream: cuda.CUstream,
     ME: cutlass.Constexpr[int],
     W: cutlass.Constexpr[int],
@@ -407,6 +409,7 @@ def _draft_fp8_ag_entry(
         ids_out,
         wts_out,
         rows,
+        timeout_cycles,
         ME,
         W,
         TOPK,
@@ -443,6 +446,17 @@ class DraftFp8AllGather:
 
         comm = MnnvlMemory.get_comm(mapping)
         pdl = bool(get_env_enable_pdl())
+        try:
+            from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import (
+                _TIMEOUT_PROXY,
+            )
+            from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import (
+                register_moe_comm_timeout_proxy,
+            )
+
+            register_moe_comm_timeout_proxy(_TIMEOUT_PROXY)
+        except Exception:  # noqa: BLE001 - best-effort timeout proxy registration
+            pass
         rank_stride = ((max_rows * _ROW_B + 255) // 256) * 256
         slot_stride = world * rank_stride
         total_b = _SLOTS * slot_stride
@@ -483,6 +497,7 @@ class DraftFp8AllGather:
                     _draft_fp8_ag_entry,
                     *([i64] * 13),
                     Int32(1),
+                    Int64(_df._DEFAULT_TIMEOUT_SEC * _df._NOMINAL_CLOCK_HZ),
                     make_fake_stream(),
                     rank,
                     world,
@@ -561,6 +576,7 @@ class DraftFp8AllGather:
             all_ids.data_ptr(),
             all_wts.data_ptr(),
             rows,
+            _df._timeout_cycles(),
             stream,
         )
         return all_xq, all_xsf, all_ids, all_wts
