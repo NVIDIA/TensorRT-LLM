@@ -25,12 +25,12 @@ from tensorrt_llm.serve.responses_utils import \
 from .._utils import nvtx_range_debug
 from ..executor import (DetokenizedGenerationResultBase, GenerationResult,
                         GenerationResultBase)
-from ..executor.postproc_worker import PostprocArgs
-from ..executor.result import Logprob, TokenLogprobs
+from ..executor.request import PostprocArgs
 from ..llmapi import SamplingParams
 from ..llmapi.disagg_utils import (get_usage_tokens_from_ctx,
                                    rewrite_usage_info_from_ctx,
                                    rewrite_usage_response_from_ctx)
+from ..llmapi.engine_client.result import Logprob, TokenLogprobs
 from ..llmapi.reasoning_parser import (BaseReasoningParser,
                                        ReasoningParserFactory,
                                        ReasoningParserResult)

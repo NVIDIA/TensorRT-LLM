@@ -22,7 +22,7 @@ from .minimax_m3_parser import MiniMaxM3ToolParser
 from .mistral_large_4_parser import MistralLarge4ToolParser
 from .musespark_parser import MuseSparkToolParser
 from .poolside_v1_parser import PoolsideV1ToolParser
-from .qwen3_coder_parser import Qwen3CoderToolParser
+from .qwen3_coder_parser import Qwen3CoderToolParser, Qwen4ToolParser
 from .qwen3_tool_parser import Qwen3ToolParser
 
 MODEL_TYPE_TO_TOOL_PARSER: dict[str, str] = {
@@ -56,6 +56,9 @@ MODEL_TYPE_TO_TOOL_PARSER: dict[str, str] = {
     # the Qwen3-Coder <tool_call><function=...><parameter=...> XML shape,
     # not JSON, so it shares that parser.
     "nemotron_h_omni": "qwen3_coder",
+    "qwen3_5_moe_text": "qwen3_coder",
+    "qwen4_exp": "qwen3_coder",
+    "qwen4_moe": "qwen4",
 }
 
 
@@ -76,6 +79,7 @@ class ToolParserFactory:
     parsers: dict[str, Type[BaseToolParser]] = {
         "qwen3": Qwen3ToolParser,
         "qwen3_coder": Qwen3CoderToolParser,
+        "qwen4": Qwen4ToolParser,
         "kimi_k2": KimiK2ToolParser,
         "kimi_k3": KimiK3ToolParser,
         "deepseek_v3": DeepSeekV3Parser,
