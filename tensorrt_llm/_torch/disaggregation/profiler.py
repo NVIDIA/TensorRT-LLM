@@ -536,7 +536,8 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
                             )
                     elif (
                         req.state == LlmRequestState.DISAGG_TRANS_ERROR
-                        or getattr(req, "py_kv_transfer_committed_cause", None) == "error"
+                        or getattr(req, "py_kv_transfer_committed_cause", None)
+                        in ("error", "timeout")
                         or getattr(req, "py_kv_receive_cancel_outcome", None)
                         is ReceiveCancellation.FAILED
                     ):

@@ -1060,13 +1060,20 @@ def test_cancel_request_keeps_a_committed_legacy_receive_outcome(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("writer_failed", [False, True], ids=["clean-cancel", "writer-failed"])
+@pytest.mark.parametrize(
+    "committed_cause", [None, "error", "timeout"], ids=["clean-cancel", "writer-failed", "timeout"]
+)
 def test_profiled_direct_legacy_receive_cancel(
-    monkeypatch: pytest.MonkeyPatch, writer_failed: bool
+    monkeypatch: pytest.MonkeyPatch, committed_cause: str | None
 ) -> None:
-    """Direct cancellation traces a previously failed writer once when the receive retires."""
+    """Direct cancellation traces the committed receive outcome once, after writer release."""
     rid = 84
-    session = _make_rx_session(_LegacyReceiverProbe(), rid)
+    session = RxSession(
+        request_id=rid,
+        params=DisaggregatedParams(disagg_request_id=rid),
+        receiver=_LegacyReceiverProbe(),
+        timeout_s=0.05,
+    )
     owner, _ = _legacy_cancel_transceiver(rid, session)
     req = owner._recv_reqs[rid]
     req.prompt_len = 1
@@ -1079,21 +1086,29 @@ def test_profiled_direct_legacy_receive_cancel(
 
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
         wrapper.request_and_receive_async(req)
-        if writer_failed:
+        if committed_cause is not None:
             _publish_report_tokens(session, ranks=range(1))
+            if committed_cause == "timeout":
+                owner._ever_had_recv_session = True
+                owner._gen_need_sync = False
+                owner._gen_allgather = Mock(side_effect=AssertionError("unexpected collective"))
+                assert session.mark_transferring(0)
+                assert wrapper.check_gen_transfer_status(None) == ([], [], [])
+                assert session.timed_out and owner.has_inflight_transfer(req)
             _report_writer(session, 0, AgentResult.FAILED)
             assert session.status is SessionStatus.ERROR
-        assert wrapper.cancel_request(req) is True
+        with torch.profiler.record_function("test::direct_cancel"):
+            assert wrapper.cancel_request(req) is True
         assert session.status is SessionStatus.CANCELLED
-        assert req.py_kv_transfer_committed_cause == ("error" if writer_failed else None)
+        assert req.py_kv_transfer_committed_cause == committed_cause
         assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
         assert owner._recv_sessions == owner._recv_reqs == {}
         assert wrapper.cancel_request(req) is True
 
-    assert [e.name for e in profile.events() if e.name.startswith("trtllm::kv_transfer_")] == [
-        "trtllm::kv_transfer_submit",
-        "trtllm::kv_transfer_failed" if writer_failed else "trtllm::kv_transfer_cancelled",
-    ]
+    terminal = "kv_transfer_failed" if committed_cause is not None else "kv_transfer_cancelled"
+    assert [
+        e.name for e in profile.events() if e.name.startswith(("trtllm::kv_transfer_", "test::"))
+    ] == ["trtllm::kv_transfer_submit", "test::direct_cancel", f"trtllm::{terminal}"]
 
 
 @pytest.mark.cpu_only
