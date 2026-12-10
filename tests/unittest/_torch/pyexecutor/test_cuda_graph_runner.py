@@ -785,6 +785,7 @@ def test_buffers_hardening_shared_pool_device_and_oom_eviction(
     assert empty_cache_calls == [1]
     assert "idle_other" not in bufs.buffers
     assert bufs.buffers["reserved_other"][0].buffer is reserved_other
+    assert any(b.buffer is other_dev_tensor for b in bufs.buffers["dev_buf"])
 
     # 4. During stream capture, OOM must propagate without calling empty_cache() or evicting.
     bufs.buffers["idle_capture"] = [
