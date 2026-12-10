@@ -274,6 +274,8 @@ class Distributed(ABC):
 
         This is used when both TP and CP parallelism are enabled (e.g., helix parallelism).
         First broadcasts within the TP group, then within the CP group.
+        ``root`` is reused as a local rank in each group. Use ``root=0`` for
+        the TP/CP leader; other values are not ranks in the combined mesh.
         """
         if self.tp_size > 1:
             obj = self.tp_broadcast(obj, root=root, **kwargs)
