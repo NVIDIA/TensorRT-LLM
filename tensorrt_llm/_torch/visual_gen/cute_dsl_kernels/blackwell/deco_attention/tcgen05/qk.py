@@ -980,6 +980,7 @@ class QkMxf8(QkK64):
                 f8,
                 f8,
                 self.sf_dtype,
+                self.sf_vec_size,
                 (*self.mma_tiler_mnk[:2], 64),
                 cta_group,
                 a_source,
