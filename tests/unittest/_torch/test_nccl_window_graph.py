@@ -229,6 +229,53 @@ def test_graph_capture_sets_and_restores_owner(monkeypatch):
     ]
 
 
+def test_graph_capture_tracks_capture_pool_and_clears_on_release(monkeypatch):
+    from tensorrt_llm._torch.memory_buffer_utils import (
+        BufferBlock,
+        get_capture_pool,
+        get_memory_buffers,
+    )
+
+    pool = (54321, 9876)
+    seen_pools = []
+
+    @contextlib.contextmanager
+    def capture(captured_graph, *, pool, **kwargs):
+        yield
+
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "set_nccl_window_graph_owner", lambda _: None
+    )
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "get_nccl_window_buffer_release_epoch", lambda: 0
+    )
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm,
+        "promote_nccl_window_buffer_releases",
+        lambda _dev, _ep: None,
+    )
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "release_nccl_window_graph_owner", lambda _: None
+    )
+    monkeypatch.setattr(nccl_window_graph.torch.cuda, "graph", capture)
+
+    assert get_capture_pool() is None
+    with nccl_window_graph.nccl_window_graph_capture(object(), pool):
+        seen_pools.append(get_capture_pool())
+    assert seen_pools == [pool]
+    assert get_capture_pool() is None
+
+    bufs = get_memory_buffers()
+    bufs.buffers["__test_nccl_graph_pool__"] = [
+        BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=pool)
+    ]
+    try:
+        nccl_window_graph.release_nccl_window_graph_owner(pool)
+        assert "__test_nccl_graph_pool__" not in bufs.buffers
+    finally:
+        bufs.buffers.pop("__test_nccl_graph_pool__", None)
+
+
 def test_graph_owner_sets_and_restores_owner(monkeypatch):
     pool = (51234, 6789)
     owner = nccl_window_graph._shared_pool_owner(pool)

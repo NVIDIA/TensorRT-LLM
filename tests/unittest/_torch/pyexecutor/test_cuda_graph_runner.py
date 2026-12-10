@@ -883,28 +883,89 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
     import weakref
 
     runner = _empty_runner()
-    runner.memory_pool = None
+    runner.memory_pool = (77, 1)
     runner.graphs = {}
     runner.graph_outputs = {}
     runner._step_input_prologue_keys = {}
     runner._prologue_copiers = {}
     runner._hostfunc_graph_keys = set()
     runner.forward_scratch_buffers = Buffers()
+    runner.cuda_graph_meta_buffers = Buffers()
     scratch = torch.empty(16)
-    reference = weakref.ref(scratch)
+    private_meta = torch.empty(16)
+    pool_owned = torch.empty(16)
+    other_pool_owned = torch.empty(16)
+    scratch_ref = weakref.ref(scratch)
+    private_meta_ref = weakref.ref(private_meta)
+    pool_owned_ref = weakref.ref(pool_owned)
+    other_pool_ref = weakref.ref(other_pool_owned)
+
     runner.forward_scratch_buffers.buffers["scratch"] = [
         BufferBlock(buffer=scratch, is_reserved=True)
+    ]
+    runner.cuda_graph_meta_buffers.buffers["meta"] = [
+        BufferBlock(buffer=private_meta, is_reserved=True)
+    ]
+    global_buffers = get_memory_buffers()
+    global_buffers.buffers["__test_graph_pool_lifecycle__"] = [
+        BufferBlock(buffer=pool_owned, is_reserved=True, pool_id=(77, 1)),
+        BufferBlock(buffer=other_pool_owned, is_reserved=True, pool_id=(77, 2)),
     ]
     runner.graph_metadata = {
         0: {"attn_metadata": SimpleNamespace(forward_scratch={"scratch": scratch})}
     }
     runner.reset_padding_dummies = lambda: None
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    del scratch
+    del scratch, private_meta, pool_owned, other_pool_owned
 
-    runner.clear()
-    assert reference() is None
-    assert not runner.forward_scratch_buffers.buffers
+    try:
+        runner.clear(release_nccl_window_owners=False)
+        assert scratch_ref() is None
+        assert private_meta_ref() is None
+        assert pool_owned_ref() is None
+        assert other_pool_ref() is not None
+        assert not runner.forward_scratch_buffers.buffers
+        assert not runner.cuda_graph_meta_buffers.buffers
+        assert len(global_buffers.buffers["__test_graph_pool_lifecycle__"]) == 1
+    finally:
+        global_buffers.buffers.pop("__test_graph_pool_lifecycle__", None)
+
+
+@pytest.mark.cpu_only
+def test_encoder_runner_clear_releases_private_and_pool_owned_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import weakref
+
+    runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner.memory_pool = (88, 1)
+    runner.graphs = {}
+    runner.graph_outputs = {}
+    runner.graph_metadata = {}
+    runner.cuda_graph_meta_buffers = Buffers()
+    private_meta = torch.empty(16)
+    pool_owned = torch.empty(16)
+    private_meta_ref = weakref.ref(private_meta)
+    pool_owned_ref = weakref.ref(pool_owned)
+
+    runner.cuda_graph_meta_buffers.buffers["meta"] = [
+        BufferBlock(buffer=private_meta, is_reserved=True)
+    ]
+    global_buffers = get_memory_buffers()
+    global_buffers.buffers["__test_encoder_graph_pool_lifecycle__"] = [
+        BufferBlock(buffer=pool_owned, is_reserved=True, pool_id=(88, 1))
+    ]
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    del private_meta, pool_owned
+
+    try:
+        runner.clear(release_nccl_window_owners=False)
+        assert private_meta_ref() is None
+        assert pool_owned_ref() is None
+        assert not runner.cuda_graph_meta_buffers.buffers
+        assert "__test_encoder_graph_pool_lifecycle__" not in global_buffers.buffers
+    finally:
+        global_buffers.buffers.pop("__test_encoder_graph_pool_lifecycle__", None)
 
 
 class KvRegimeGraphKeyTestCase(unittest.TestCase):

@@ -22,6 +22,8 @@ from typing import Any, Iterator
 
 import torch
 
+from .memory_buffer_utils import clear_memory_buffers_for_pool, with_capture_pool
+
 _EAGER_OWNER = -1
 _OWNER_BASE = 1 << 62
 _next_pool_owner = _OWNER_BASE
@@ -114,7 +116,11 @@ def nccl_window_graph_capture(
         release_epoch = torch.ops.trtllm.get_nccl_window_buffer_release_epoch()
         # CUDA tensor finalizers can invalidate capture. Restore automatic GC only
         # after torch.cuda.graph has completed its exit or exception cleanup.
-        with defer_capture_gc(), torch.cuda.graph(graph, pool=pool, **capture_kwargs):
+        with (
+            defer_capture_gc(),
+            torch.cuda.graph(graph, pool=pool, **capture_kwargs),
+            with_capture_pool(pool),
+        ):
             # capture_begin has synchronized PyTorch warmup work. Promote explicitly
             # released windows before the captured body can request them.
             torch.ops.trtllm.promote_nccl_window_buffer_releases(device, release_epoch)
@@ -142,12 +148,14 @@ def abandon_nccl_window_graph_owner(pool: Any) -> None:
     changing later best-fit selection; communicator teardown reclaims them.
     """
     key = _pool_key(pool)
+    clear_memory_buffers_for_pool(key)
     with _pool_owners_lock:
         _pool_owners.pop(key, None)
 
 
 def release_nccl_window_graph_owner(pool: Any) -> None:
     key = _pool_key(pool)
+    clear_memory_buffers_for_pool(key)
     with _pool_owners_lock:
         owner = _pool_owners.get(key)
         if owner is not None:

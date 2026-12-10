@@ -1,7 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import contextlib
 import math
+import operator
+import threading
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Iterator, Optional
 
 import torch
 
@@ -12,11 +17,55 @@ def get_size_in_byte(target_shape: list[int], target_dtype: torch.dtype):
     return math.prod(target_shape) * target_dtype.itemsize
 
 
+def _normalize_pool_id(pool: Any) -> Optional[tuple[int, int]]:
+    """Return a normalized ``(int, int)`` pool id, or ``None`` if not a pool handle."""
+    if pool is None:
+        return None
+    if hasattr(pool, "id"):
+        pool = pool.id
+    if isinstance(pool, tuple) and len(pool) == 2:
+        try:
+            return operator.index(pool[0]), operator.index(pool[1])
+        except TypeError:
+            return None
+    return None
+
+
+_capture_pool = threading.local()
+
+
+def get_capture_pool() -> Optional[tuple[int, int]]:
+    """Return the CUDA graph pool id active on this thread, or ``None``."""
+    return getattr(_capture_pool, "value", None)
+
+
+@contextlib.contextmanager
+def with_capture_pool(pool: Any) -> Iterator[None]:
+    """Record the CUDA graph pool handle active during capture on this thread."""
+    previous = get_capture_pool()
+    _capture_pool.value = _normalize_pool_id(pool)
+    try:
+        yield
+    finally:
+        _capture_pool.value = previous
+
+
+def _active_capture_pool_id() -> Optional[tuple[int, int]]:
+    """Return the capturing graph's pool id only while stream capture is active."""
+    pool_id = get_capture_pool()
+    if pool_id is None:
+        return None
+    if not torch.cuda.is_current_stream_capturing():
+        return None
+    return pool_id
+
+
 @dataclass
 class BufferBlock:
     """A container for a buffer tensor and its state."""
     buffer: torch.Tensor = None
     is_reserved: bool = False
+    pool_id: Optional[tuple[int, int]] = None
 
 
 class Buffers:
@@ -61,11 +110,19 @@ class Buffers:
         required_memory_size = math.prod(tensor_shape) * dtype.itemsize
 
         candidate_blocks = self.buffers.get(buffer_name, [])
+        active_capture_pool = _active_capture_pool_id()
 
         # Find the best-fit available buffer.
         best_fit_block: Optional[BufferBlock] = None
         smallest_sufficient_size = float('inf')
         for block in candidate_blocks:
+            # Never bake a tensor from another private CUDA graph pool into a
+            # newly captured graph: resetting the first pool would invalidate
+            # addresses recorded by the second graph.
+            if (active_capture_pool is not None and block.pool_id is not None
+                    and block.pool_id != active_capture_pool):
+                continue
+
             # Skip buffers that are too small.
             if block.buffer.numel() < required_memory_size:
                 continue
@@ -98,11 +155,15 @@ class Buffers:
         # No suitable buffer was found, so allocate a new one.
         # The new buffer is created with uint8 to represent raw bytes.
         new_buffer_tensor = None
+        allocated_pool_id = active_capture_pool
         try:
-            with torch.cuda.memory.use_mem_pool(get_shared_pool()):
+            shared_pool = get_shared_pool()
+            with torch.cuda.memory.use_mem_pool(shared_pool):
                 new_buffer_tensor = torch.empty((required_memory_size, ),
                                                 device='cuda',
                                                 dtype=torch.uint8)
+            if allocated_pool_id is None:
+                allocated_pool_id = _normalize_pool_id(shared_pool)
         except Exception as ex:
             # Need to check if this is an OOM exception
             logger.debug(
@@ -115,11 +176,54 @@ class Buffers:
                                             dtype=torch.uint8)
 
         new_block = BufferBlock(buffer=new_buffer_tensor,
-                                is_reserved=reserve_buffer)
+                                is_reserved=reserve_buffer,
+                                pool_id=allocated_pool_id)
 
         # Add the new buffer to the pool for this name.
         self.buffers.setdefault(buffer_name, []).append(new_block)
         return self._view_as(new_block.buffer, tensor_shape, dtype)
+
+    def clear_unreserved(self) -> None:
+        """Release all non-reserved buffers in this pool."""
+        for buffer_name, blocks in list(self.buffers.items()):
+            remaining = [b for b in blocks if b.is_reserved]
+            freed = [b for b in blocks if not b.is_reserved]
+            for block in freed:
+                del block.buffer
+            if remaining:
+                self.buffers[buffer_name] = remaining
+            else:
+                del self.buffers[buffer_name]
+
+    def clear_all(self) -> None:
+        """Release all buffers (including reserved ones) in this pool."""
+        for blocks in self.buffers.values():
+            for block in blocks:
+                del block.buffer
+        self.buffers.clear()
+
+    def clear_for_pool(self, pool: Any) -> int:
+        """Release all buffers owned by ``pool`` (including reserved ones).
+
+        Returns the number of released blocks.
+        """
+        pool_id = _normalize_pool_id(pool)
+        if pool_id is None:
+            return 0
+        released = 0
+        for buffer_name, blocks in list(self.buffers.items()):
+            remaining = []
+            for block in blocks:
+                if block.pool_id == pool_id:
+                    del block.buffer
+                    released += 1
+                else:
+                    remaining.append(block)
+            if remaining:
+                self.buffers[buffer_name] = remaining
+            else:
+                del self.buffers[buffer_name]
+        return released
 
 
 _buffer = Buffers()
@@ -140,15 +244,18 @@ def clear_memory_buffers():
     for activations during inference.
     """
     global _buffer
-    for buffer_name, blocks in list(_buffer.buffers.items()):
-        remaining = [b for b in blocks if b.is_reserved]
-        freed = [b for b in blocks if not b.is_reserved]
-        for block in freed:
-            del block.buffer
-        if remaining:
-            _buffer.buffers[buffer_name] = remaining
-        else:
-            del _buffer.buffers[buffer_name]
+    _buffer.clear_unreserved()
+
+
+def clear_memory_buffers_for_pool(pool: Any) -> int:
+    """Release all global buffer blocks allocated from ``pool``.
+
+    Called when a CUDA graph pool is reset so reserved tensors cached in the
+    process-wide ``Buffers`` singleton do not pin the dead graph pool's
+    segments.
+    """
+    global _buffer
+    return _buffer.clear_for_pool(pool)
 
 
 _shared_pool = None

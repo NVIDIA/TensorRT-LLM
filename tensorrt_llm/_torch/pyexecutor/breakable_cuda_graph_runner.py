@@ -14,6 +14,7 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 from tensorrt_llm.logger import logger
 
 from ..attention.backends.interface import AttentionMetadata
+from ..memory_buffer_utils import clear_memory_buffers_for_pool
 from ..models.modeling_utils import timing_metric
 from ..nccl_window_graph import (
     abandon_nccl_window_graph_owner,
@@ -569,6 +570,10 @@ class BreakableCUDAGraphRunner:
             raise RuntimeError(f"Cannot clear BCG while runner is {self._state.value}")
         for graph in self._graphs.values():
             graph.reset()
+        if self._memory_pool is not None:
+            clear_memory_buffers_for_pool(self._memory_pool)
+        if self._break_graph_pool is not None:
+            clear_memory_buffers_for_pool(self._break_graph_pool)
         if release_nccl_window_owners and self._memory_pool is not None:
             release_nccl_window_graph_owner(self._memory_pool)
         self._graphs.clear()

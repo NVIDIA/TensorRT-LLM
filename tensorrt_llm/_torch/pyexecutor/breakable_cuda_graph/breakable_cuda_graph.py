@@ -16,6 +16,7 @@ from cuda.bindings import runtime as rt
 
 from tensorrt_llm._utils import CUASSERT
 
+from ...memory_buffer_utils import with_capture_pool
 from ...nccl_window_graph import defer_capture_gc, nccl_window_graph_owner
 from ...utils import make_weak_ref
 
@@ -210,7 +211,8 @@ class _GraphedBreak:
             with defer_capture_gc():
                 graph.capture_begin(pool=capture_pool)
                 try:
-                    self._graph_fn()
+                    with with_capture_pool(capture_pool):
+                        self._graph_fn()
                 finally:
                     graph.capture_end()
             self.graphs[key] = graph
@@ -386,6 +388,7 @@ class BreakableCUDAGraphCapture:
             # Finalizing a dead CUDAGraph during capture invalidates it; enter before
             # _begin_new_segment() so __exit__ restores GC only after _end_current_segment().
             stack.enter_context(defer_capture_gc())
+            stack.enter_context(with_capture_pool(self._pool))
             if self._stream is not None:
                 stack.enter_context(torch.cuda.stream(self._stream))
             capture_token = _current_capture.set(self)
