@@ -273,6 +273,16 @@ or firewall admission: the setup's connection does. For ``ZeroMqQueue`` that is
 a hello the leader puts on each remote follower's queue at setup; a follower
 that does not get it within the bound keeps every rank on the original wait.
 
+A ``ZeroMqQueue`` follower's socket stays bound while its queue is open, and
+ZeroMQ admits a new peer whenever the leader's connection is down. Each
+notification queue therefore sets two limits before it binds or connects: a
+receive queue of one frame, which holds the protocol's one outstanding notice,
+and a frame size of the largest hello or notice. ZeroMQ disconnects a peer that
+sends a larger frame. ``ZeroMqQueue`` checks each frame's HMAC before it
+unpickles it; a follower drops a frame that fails the check, logs the first
+drop and then each power of two, and keeps waiting, so a peer without the key
+cannot end its loop.
+
 An address may be local only inside a VRF, as on hosts that put each rail's
 RoCE virtual functions in a per-plane VRF: a plain bind of it fails and the
 main routing table has no route to the peers. NIQL then binds a follower's

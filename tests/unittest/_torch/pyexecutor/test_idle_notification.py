@@ -1580,6 +1580,7 @@ def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypat
 
     class Queue:
         def __init__(self, **kwargs):
+            _check_queue_limits(kwargs["socket_options"])
             self.address = ("tcp://192.0.2.1:1234", b"test-only-authentication")
             self.socket = Mock()
             self.closed = False
@@ -1619,17 +1620,170 @@ def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypat
     comm.Free.assert_not_called()
 
 
+def _check_queue_limits(socket_options) -> None:
+    """A notification queue sets the runtime's ZeroMQ limits before it binds or connects."""
+    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _zmq_queue_limits
+
+    assert socket_options == _zmq_queue_limits()
+
+
+@pytest.mark.parametrize("phase", ["hello", "notice", "silent"])
+def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, phase) -> None:
+    """A frame that fails the follower's ZeroMqQueue HMAC check, at setup or in a parked
+    follower's wait, is dropped and logged at the first drop and each power of two, and the wait
+    goes on to the leader's frame; a setup that never gets the hello names the drops. Any other
+    error still ends the wait. Fail-before: the check's error kept every rank on the existing
+    wait at setup and ended a parked follower's loop."""
+    from queue import Empty
+
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor import ipc
+    from tensorrt_llm.logger import logger
+
+    forged = RuntimeError(runtime._ZMQ_HMAC_FAILURE)
+    frames = {
+        "hello": [forged] * 3 + [runtime._ZMQ_HELLO, (0, True, 2)],
+        "notice": [runtime._ZMQ_HELLO] + [forged] * 4 + [(0, True, 2)],
+        "silent": [forged] * 2,
+    }[phase] + [RuntimeError("closed")]
+
+    class Queue:
+        def __init__(self, **kwargs):
+            _check_queue_limits(kwargs["socket_options"])
+            self.address = ("tcp://192.0.2.1:1234", b"test-only-authentication")
+            self.socket = Mock()
+
+        def get(self, timeout=None):
+            frame = frames.pop(0)
+            if phase == "silent" and frame is not forged:
+                raise Empty  # past the forged frames, the hello never comes
+            if isinstance(frame, Exception):
+                raise frame
+            return frame
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
+    monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.2)
+    warning, info = Mock(), Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    monkeypatch.setattr(logger, "info", info)
+    comm = SimpleNamespace(
+        allgather=Mock(side_effect=lambda failure: [None, failure]),
+        gather=Mock(return_value=None),
+        Free=Mock(),
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
+    )
+    executor = SimpleNamespace(
+        dist=SimpleNamespace(rank=1),
+        request_broadcaster=SimpleNamespace(idle_notification=None),
+        _event_loop_completed=True,
+    )
+    with IdleNotificationRuntime(comm, "192.0.2.1").worker(executor):
+        notification = executor.request_broadcaster.idle_notification
+        if phase == "silent":
+            assert notification is None
+        else:
+            assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
+            with pytest.raises(RuntimeError, match="closed"):
+                notification.count(1, [], Mock(return_value=-1), None)
+
+    drops = {"hello": 3, "notice": 4, "silent": 2}[phase]
+    assert [call.args[0] for call in warning.call_args_list] == [
+        f"MPI idle notification: remote follower 1 dropped {count} frame(s) that failed its "
+        "ZeroMqQueue's HMAC check"
+        for count in (1, 2, 4)
+        if count <= drops
+    ]
+    hello_outcome = comm.allgather.call_args.args[0]
+    if phase == "silent":
+        assert hello_outcome == (
+            "remote follower 1 got no ZeroMqQueue hello within 0.2 s; it dropped 2 frame(s) "
+            "that failed the HMAC check"
+        )
+        assert [call.args[0] for call in info.call_args_list] == [
+            f"MPI idle notification inactive (auto): {hello_outcome}; keeping existing wait"
+        ]
+    else:
+        assert hello_outcome is None
+
+
+def test_queue_limits_pass_the_largest_frames_and_refuse_one_byte_more() -> None:
+    """The limits hold the hello and the largest notice the leader sends, over real queues set up
+    as the runtime sets them up, and nothing larger: a peer the follower's queue accepts later is
+    disconnected for a frame one byte over, before the frame is queued. Fail-before: without the
+    limits, that frame reached the follower's queue."""
+    from queue import Empty
+
+    import zmq
+    from zmq.utils.monitor import recv_monitor_message
+
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor import ipc
+
+    limits = runtime._zmq_queue_limits()
+    assert limits[zmq.RCVHWM] == 1
+    follower = ipc.ZeroMqQueue(
+        address=("tcp://127.0.0.1:*", None),
+        is_server=True,
+        name="idle-request-notification",
+        socket_options=limits,
+    )
+    monitor = follower.socket.get_monitor_socket(zmq.EVENT_ACCEPTED | zmq.EVENT_DISCONNECTED)
+    leader = ipc.ZeroMqQueue(
+        address=follower.address,
+        is_server=False,
+        name="idle-request-notification",
+        socket_options=limits,
+    )
+    peer_context = zmq.Context()
+    peer = peer_context.socket(zmq.PAIR)
+
+    def wait_for(event: int) -> None:
+        while monitor.poll(timeout=5000):
+            if recv_monitor_message(monitor)["event"] == event:
+                return
+        pytest.fail(f"no socket event {event} within 5 s")
+
+    largest = (2**64 - 1, True, runtime.NODE_NOTICE_MAX_COUNT)
+    try:
+        for frame in (runtime._ZMQ_HELLO, largest, (0, False, None)):
+            leader.put(frame)
+            assert follower.get(timeout=5) == frame
+        leader.socket.setsockopt(zmq.LINGER, 0)
+        leader.close()
+        wait_for(zmq.EVENT_DISCONNECTED)
+        peer.connect(follower.address[0])
+        wait_for(zmq.EVENT_ACCEPTED)
+        peer.send(b"\0" * (limits[zmq.MAXMSGSIZE] + 1))
+        wait_for(zmq.EVENT_DISCONNECTED)
+        with pytest.raises(Empty):
+            follower.get(timeout=0)
+    finally:
+        peer.close(linger=0)
+        peer_context.term()
+        if leader.socket is not None:
+            leader.socket.setsockopt(zmq.LINGER, 0)
+        leader.close()
+        follower.socket.disable_monitor()
+        monitor.close(linger=0)
+        follower.socket.setsockopt(zmq.LINGER, 0)
+        follower.close()
+
+
 class _HeldNoticeQueue:
     """A leader's ZeroMqQueue to one remote follower: the setup's hello reaches it at once, and a
     later notice waits, as with a follower that reads only after the leader's loop ends. close()
     sends what waits only within a linger above zero, as ZeroMqQueue's does."""
 
-    def __init__(self, delivered, address, is_server, name):
+    def __init__(self, delivered, address, is_server, name, socket_options):
         import zmq
 
         from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
 
         assert not is_server
+        _check_queue_limits(socket_options)
 
         class Socket:
             def __init__(self) -> None:
@@ -1672,7 +1826,9 @@ def _held_notice_group(monkeypatch, met: bool):
     monkeypatch.setattr(
         ipc,
         "ZeroMqQueue",
-        lambda address, is_server, name: _HeldNoticeQueue(delivered, address, is_server, name),
+        lambda address, is_server, name, socket_options: _HeldNoticeQueue(
+            delivered, address, is_server, name, socket_options
+        ),
     )
     comm = SimpleNamespace(
         allgather=Mock(return_value=[None, None]),
@@ -2456,8 +2612,9 @@ def test_leader_sends_socket_notices_then_one_node_wake(monkeypatch) -> None:
     group = _FakeNodeGroup(operations)
 
     class Queue:
-        def __init__(self, address, is_server, name):
+        def __init__(self, address, is_server, name, socket_options):
             assert not is_server and address == ("tcp://192.0.2.2:1234", b"key")
+            _check_queue_limits(socket_options)
             self.socket = Mock()
             operations.append("connect")
 
@@ -3484,8 +3641,8 @@ def test_zeromq_queue_screens_the_leaders_dial_by_the_port_the_queue_took(monkey
     monkeypatch.setattr(
         ipc,
         "ZeroMqQueue",
-        lambda address, is_server, name: _ThreadQueue(
-            address, is_server, name, boxes=boxes, made=made
+        lambda address, is_server, name, socket_options: _ThreadQueue(
+            address, is_server, name, socket_options, boxes=boxes, made=made
         ),
     )
     monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.2)
@@ -3535,6 +3692,7 @@ class _ThreadQueue:
         address,
         is_server,
         name,
+        socket_options,
         *,
         boxes,
         made,
@@ -3545,6 +3703,7 @@ class _ThreadQueue:
     ):
         import zmq
 
+        _check_queue_limits(socket_options)
         if is_server and _RANK.value in refuse_bind:
             raise zmq.ZMQError(errno.EADDRNOTAVAIL)
         if not is_server and address[0] in refuse_dial:
@@ -3597,10 +3756,11 @@ def test_a_zeromq_queue_that_is_not_proven_keeps_every_rank_on_the_existing_wait
     monkeypatch.setattr(
         ipc,
         "ZeroMqQueue",
-        lambda address, is_server, name: _ThreadQueue(
+        lambda address, is_server, name, socket_options: _ThreadQueue(
             address,
             is_server,
             name,
+            socket_options,
             boxes=boxes,
             made=made,
             lost=("tcp://fake:1",) if case in ("hello", "close") else (),
@@ -3667,7 +3827,8 @@ def test_one_remote_setup_failure_keeps_zeromq_queue_on_every_rank(monkeypatch, 
     class Queue:
         """ZeroMqQueue between threads: a server's address names its box, by its rank."""
 
-        def __init__(self, address, is_server, name):
+        def __init__(self, address, is_server, name, socket_options):
+            _check_queue_limits(socket_options)
             if is_server:
                 self.address = (f"tcp://fake:{_RANK.value}", b"key")
                 boxes[self.address[0]] = queue.Queue()
@@ -3775,8 +3936,9 @@ def test_remote_zmq_selection_keeps_zeromq_queue(monkeypatch) -> None:
     puts = []
 
     class Queue:
-        def __init__(self, address, is_server, name):
+        def __init__(self, address, is_server, name, socket_options):
             assert not is_server and address == endpoint
+            _check_queue_limits(socket_options)
             self.socket = Mock()
 
         def put(self, notice) -> None:
