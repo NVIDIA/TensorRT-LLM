@@ -2225,7 +2225,11 @@ def _send_rsp_to_postproc(
         worker, response: Union[tllm.Response, ResponseWrapper, ErrorResponse],
         postproc_batches: Optional[List[List["PostprocWorker.Input"]]]):
     """Shard a raw response to the postproc workers (batched or direct put)."""
-    if isinstance(response, ErrorResponse):
+    result = worker._results.get(response.client_id, None)
+    if result is None and isinstance(response, ErrorResponse):
+        # The error of a request that registered no result, such as one its
+        # submit rejected: the postproc worker passes an ErrorResponse through
+        # to the proxy without reading any parameters.
         inp = PostprocWorker.Input(response)
     else:
         sampling_params, postproc_params, disaggregated_params = (
@@ -2239,7 +2243,7 @@ def _send_rsp_to_postproc(
             sampling_params=sampling_params,
             postproc_params=postproc_params,
             disaggregated_params=disaggregated_params,
-            streaming=worker._results.get(response.client_id, None)._streaming)
+            streaming=result._streaming)
 
     # Group the responses into buckets for the postprocessing steps.
     # Bucketing is used instead of random dispatching because the
@@ -2266,12 +2270,12 @@ def _send_rsp(
     # raw responses must go to the postproc workers first — their finished
     # Output records re-enter the result_queue via the collector thread
     # (see RpcWorkerMixin.init_postproc_workers). ErrorResponse records are
-    # exempt when a direct route exists: PostprocWorker reads input.rsp.result,
-    # which they lack, so they ride the result queue instead (the proxy demux
-    # already terminates on them). Note the direct route can overtake earlier
-    # responses of the same client still queued for postproc; the proxy pops
-    # the record on the error, so a trailing Output may log a benign
-    # "unknown client_id" warning.
+    # exempt when a direct route exists: they ride the result queue, whose
+    # proxy demux terminates on them. Without one, a postproc worker passes
+    # them on to the proxy as they are. Note the direct route can overtake
+    # earlier responses of the same client still queued for postproc; the
+    # proxy pops the record on the error, so a trailing Output may log a
+    # benign "unknown client_id" warning.
     _error_with_direct_route = (isinstance(response, ErrorResponse)
                                 and (worker.frontend_result_queues is not None
                                      or worker.result_queue is not None))
