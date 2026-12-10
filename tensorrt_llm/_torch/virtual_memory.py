@@ -19,8 +19,8 @@ from .memory.monitor import triggers as monitor_triggers
 
 __all__ = [
     "RestoreMode", "TaggedMemoryResource", "MemoryReleaseAbortedError",
-    "maybe_scope", "scope", "preserve_contents", "release_with_tag",
-    "materialize_with_tag", "release_host_backups_with_tag"
+    "backup_bytes", "maybe_scope", "scope", "preserve_contents",
+    "release_with_tag", "materialize_with_tag", "release_host_backups_with_tag"
 ]
 
 
@@ -65,10 +65,14 @@ class _MultiPoolProxy:
     the proxy.
     """
 
-    def __init__(self, tag: str, mode: RestoreMode) -> None:
+    def __init__(self,
+                 tag: str,
+                 mode: RestoreMode,
+                 disk_backup_dir: str | None = None) -> None:
         self._pools: list[torch.cuda.MemPool] = []
         self.tag = tag
         self.mode = mode
+        self.disk_backup_dir = disk_backup_dir
 
     def _add(self, pool: torch.cuda.MemPool):
         self._pools.append(pool)
@@ -85,7 +89,10 @@ _pool_stack: list[tuple[contextlib.AbstractContextManager, _MultiPoolProxy,
 
 def _scope(
     tag: str,
-    mode: RestoreMode = RestoreMode.NONE
+    mode: RestoreMode = RestoreMode.NONE,
+    *,
+    disk_backup_dir: str | None = None,
+    immutable: bool = False,
 ) -> Generator[_MultiPoolProxy, None, None]:
     """A context manager that routes allocations to virtual memory allocator
     using given tag and backed mode.  Supports nesting.
@@ -97,18 +104,24 @@ def _scope(
     # TODO(ytong): Remove these ugly code after we upgrade to PyTorch 2.10,
     #  which natively supports MemPool nesting:
     #  https://github.com/pytorch/pytorch/commit/d038b0130ec7c20ebcac219301292fd8e98a1ace
+    if immutable and tag not in ("model_weights", "draft_model_weights"):
+        raise ValueError(
+            "Only model weight allocations can be declared immutable")
     if _pool_stack:
-        parent_ctx, _, _ = _pool_stack[-1]
+        parent_ctx, parent_proxy, _ = _pool_stack[-1]
+        if disk_backup_dir is None:
+            disk_backup_dir = parent_proxy.disk_backup_dir
         parent_ctx.__exit__(None, None, None)
 
     pushed_allocator = False
     child_pushed = False
     try:
         stream = torch.cuda.current_stream()
-        push_virtual_memory_allocator(tag, mode, stream.cuda_stream)
+        push_virtual_memory_allocator(tag, mode, stream.cuda_stream,
+                                      disk_backup_dir or "", immutable)
         pushed_allocator = True
 
-        proxy = _MultiPoolProxy(tag, mode)
+        proxy = _MultiPoolProxy(tag, mode, disk_backup_dir)
         pool = torch.cuda.MemPool(
             _get_torch_pluggable_virtual_memory_allocator())
         # Lets the memory monitor name this pool and track its release.
@@ -154,7 +167,9 @@ def preserve_contents() -> Generator[None, None, None]:
         yield
         return
     parent = _pool_stack[-1][1]
-    with scope(parent.tag, RestoreMode.CPU) as proxy:
+    preserve_mode = (RestoreMode.DISK
+                     if parent.disk_backup_dir is not None else RestoreMode.CPU)
+    with scope(parent.tag, preserve_mode) as proxy:
         try:
             yield
         finally:
@@ -171,6 +186,17 @@ def maybe_scope(
         yield from _scope(tag, mode)
     else:
         yield
+
+
+def backup_bytes(tags: list[str]) -> dict[str, int]:
+    """Count valid VMM backups once per tag on this rank."""
+    manager = get_virtual_memory_manager()
+    host_bytes = disk_bytes = 0
+    for tag in set(tags):
+        host, disk = manager.backup_bytes(tag)
+        host_bytes += host
+        disk_bytes += disk
+    return {"host_backup_bytes": host_bytes, "disk_backup_bytes": disk_bytes}
 
 
 class TaggedMemoryResource(Protocol):

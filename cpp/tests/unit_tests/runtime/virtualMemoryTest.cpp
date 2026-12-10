@@ -28,8 +28,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <fcntl.h>
 #include <future>
 #include <random>
+#include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
 #include <vector>
@@ -253,6 +255,72 @@ TEST_P(VirtualMemoryOffloadConfigurator, Test)
 
 INSTANTIATE_TEST_SUITE_P(
     Backends, VirtualMemoryOffloadConfigurator, ::testing::Values(MemoryType::kCPU, MemoryType::kPINNED));
+
+#ifdef __linux__
+TEST_F(VirtualMemoryTest, DiskBackupPaddingShortReadAndCleanup)
+{
+    constexpr size_t kLength = 65537;
+    auto buffer = BufferManager::gpuSync(kLength);
+    auto const address = reinterpret_cast<CUdeviceptr>(buffer->data());
+    CudaStream stream;
+    auto const directory = ::testing::TempDir();
+    EXPECT_THROW(DiskOffloadConfigurator(address, kLength, "/dev/null", stream.get()), std::exception);
+    int fd = -1;
+    {
+        DiskOffloadConfigurator backup(address, kLength, directory, stream.get());
+        fd = backup.mFd;
+
+        struct stat info;
+
+        ASSERT_EQ(::fstat(fd, &info), 0);
+        EXPECT_EQ(info.st_nlink, 0U);
+        EXPECT_EQ(info.st_size, 131072);
+        EXPECT_EQ(backup.diskBackupBytes(), 0U);
+        backup.teardown({}, false);
+        EXPECT_EQ(backup.diskBackupBytes(), 131072U);
+        EXPECT_EQ(backup.hostBackupBytes(), 0U);
+        ASSERT_EQ(::ftruncate(fd, 0), 0);
+        EXPECT_THROW(backup.setup({}), std::exception);
+
+        // /dev/full provides a deterministic ENOSPC during the next mutable save.
+        int const full = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
+        ASSERT_GE(full, 0);
+        ASSERT_EQ(::dup2(full, fd), fd);
+        ASSERT_EQ(::close(full), 0);
+        EXPECT_THROW(backup.teardown({}, false), std::exception);
+        EXPECT_EQ(backup.diskBackupBytes(), 0U);
+    }
+    EXPECT_EQ(::fcntl(fd, F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+}
+#endif
+
+TEST_F(VirtualMemoryTest, DetachedImmutableHostBackupIsRecreated)
+{
+    auto buffer = BufferManager::gpuSync(1);
+    auto const pointer = reinterpret_cast<CUdeviceptr>(buffer->data());
+    CudaStream stream;
+    OffloadConfigurator backup(pointer, 1, MemoryType::kCPU, stream.get(), false, true);
+    auto save = [&](uint8_t value)
+    {
+        TLLM_CU_CHECK(cuMemsetD8(pointer, value, 1));
+        backup.teardown({}, false);
+    };
+    auto readBack = [&]()
+    {
+        backup.setup({});
+        stream.synchronize();
+        uint8_t value{};
+        TLLM_CU_CHECK(cuMemcpyDtoH(&value, pointer, 1));
+        return value;
+    };
+    save(17);
+    save(29);
+    EXPECT_EQ(readBack(), 17);
+    EXPECT_NE(backup.detachHostBackup(), nullptr);
+    save(29);
+    EXPECT_EQ(readBack(), 29);
+}
 
 TEST_P(VirtualMemoryOffloadConfigurator, DetachWaitsForRestoreStream)
 {

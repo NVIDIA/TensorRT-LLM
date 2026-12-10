@@ -86,6 +86,7 @@ def allocate_model_on_cuda(
     load_format: LoadFormat,
     model_weights_memory_tag: Optional[ExecutorMemoryType],
     model_weights_restore_mode: Optional[RestoreMode],
+    immutable_weights: bool = False,
 ) -> Optional["_MultiPoolProxy"]:
     """Move every model tensor to CUDA.
 
@@ -114,6 +115,7 @@ def allocate_model_on_cuda(
             load_format=load_format,
             model_weights_memory_tag=model_weights_memory_tag,
             model_weights_restore_mode=model_weights_restore_mode,
+            immutable_weights=immutable_weights,
         )
     elif is_meta_init:
         init_meta_tensors_on_cuda(model)
@@ -161,6 +163,7 @@ def _allocate_weights_in_tagged_scope(
     load_format: LoadFormat,
     model_weights_memory_tag: ExecutorMemoryType,
     model_weights_restore_mode: Optional[RestoreMode],
+    immutable_weights: bool = False,
 ) -> "_MultiPoolProxy":
     """Allocate model weights in the tagged virtual memory scope.
 
@@ -181,7 +184,9 @@ def _allocate_weights_in_tagged_scope(
     # left them real on purpose (e.g. created with ``ones`` or ``full``).
     need_initialized_weights = load_format not in (LoadFormat.AUTO, LoadFormat.DUMMY)
     copy_real_weight_values = need_initialized_weights or is_meta_init
-    with virtual_memory_scope(model_weights_memory_tag, model_weights_restore_mode) as pool:
+    with virtual_memory_scope(
+        model_weights_memory_tag, model_weights_restore_mode, immutable=immutable_weights
+    ) as pool:
         model._apply(
             functools.partial(
                 _allocate_weight_on_cuda,

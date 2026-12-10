@@ -566,7 +566,7 @@ def test_executor_startup_releases_encoder_profile_after_failure(
     entered_memory_scopes = []
 
     @contextmanager
-    def record_memory_scope(stage, _restore_mode):
+    def record_memory_scope(stage, _restore_mode, *, disk_backup_dir=None):
         entered_memory_scopes.append(stage)
         memory_scopes.append(stage)
         try:

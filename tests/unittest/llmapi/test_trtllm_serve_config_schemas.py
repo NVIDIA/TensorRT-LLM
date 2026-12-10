@@ -80,6 +80,33 @@ _COLD_PAGE_FORMAT_CASES = [
     ("filename", "config", "valid"),
     [
         (generator.SERVE_SCHEMA, {}, True),
+        (
+            generator.SERVE_SCHEMA,
+            {"sleep_config": {"restore_modes": {"model": "DISK"}, "disk_backup_dir": "/raid/vmm"}},
+            True,
+        ),
+        (generator.SERVE_SCHEMA, {"sleep_config": {"restore_modes": {"model": "DISK"}}}, False),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "sleep_config": {
+                    "restore_modes": {"kv_cache": "DISK"},
+                    "disk_backup_dir": "/raid/vmm",
+                }
+            },
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"sleep_config": {"restore_modes": {"kv_cache": "invalid"}}},
+            False,
+        ),
+        (generator.SERVE_SCHEMA, {"sleep_config": {"disk_backup_dir": "relative"}}, False),
+        (
+            generator.SERVE_SCHEMA,
+            {"sleep_config": {"immutable_weights": True}, "moe_config": {"load_balancer": {}}},
+            False,
+        ),
         (generator.SERVE_SCHEMA, {"max_batch_size": 8}, True),
         (generator.SERVE_SCHEMA, {"max_batch_szie": 8}, False),
         (generator.SERVE_SCHEMA, {"max_batch_size": "eight"}, False),

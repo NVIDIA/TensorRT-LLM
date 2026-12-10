@@ -1331,7 +1331,10 @@ def _create_py_executor(
                 yield
             else:
                 restore_mode = sleep_config.restore_modes[current_stage]
-                with virtual_memory_scope(stage, restore_mode) as memory_pool:
+                directory = sleep_config.disk_backup_dir
+                with virtual_memory_scope(
+                        stage, restore_mode,
+                        disk_backup_dir=directory) as memory_pool:
                     # Repeated stages can retain startup tensors from distinct
                     # pools; transfer every pool owner to executor teardown.
                     vm_pools.setdefault(stage, []).append(memory_pool)

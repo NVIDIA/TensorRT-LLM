@@ -5736,15 +5736,47 @@ class SleepConfig(StrictBaseModel):
     """Configuration for the LLM sleep/wakeup feature."""
 
     restore_modes: dict[
-        ExecutorMemoryType, Literal["NONE", "MEMSET", "CPU", "PINNED"]
+        ExecutorMemoryType, Literal["NONE", "MEMSET", "CPU", "PINNED", "DISK"]
         | _VirtualMemoryRestoreMode] = Field(
             default_factory=lambda: SleepConfig._make_defaulted_restore_modes(),
             description="Per-component RestoreMode for the sleep feature. "
             "Keys are ExecutorMemoryType values (e.g. 'model', 'kv_cache'), "
-            "values can be RestoreMode names (NONE, MEMSET, CPU, PINNED) or "
+            "values can be RestoreMode names (NONE, MEMSET, CPU, PINNED, DISK) or "
             "RestoreMode enum values. "
             "Unlisted entries default to the suitable mode selected between "
             "PINNED and CPU.")
+
+    disk_backup_dir: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        telemetry=False,
+        description=
+        "Local direct-I/O directory for DISK backups and preserved allocations inside discard scopes.",
+    )
+
+    immutable_weights: bool = Field(
+        default=False,
+        description=
+        "Back up explicitly tagged model weights only once. Requires fixed weights for the worker lifetime.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_disk_backing(self) -> "SleepConfig":
+        from tensorrt_llm._torch.virtual_memory import RestoreMode
+
+        modes = self.restore_modes
+        default = modes.default_factory() if isinstance(
+            modes, defaultdict) and modes.default_factory else None
+        if modes.get(ExecutorMemoryType.KV_CACHE, default) == RestoreMode.DISK:
+            raise ValueError("KV_CACHE cannot use DISK backing")
+        if self.disk_backup_dir is None:
+            if RestoreMode.DISK in modes.values(
+            ) or default == RestoreMode.DISK:
+                raise ValueError("DISK backing requires disk_backup_dir")
+        elif not Path(self.disk_backup_dir).is_absolute():
+            raise ValueError(
+                "disk_backup_dir must be an absolute path on each worker")
+        return self
 
     DEFAULT_RESTORE_MODES: ClassVar[dict[str, str]] = {
         ExecutorMemoryType.KV_CACHE: "NONE",
@@ -11043,6 +11075,16 @@ class TorchLlmArgs(BaseLlmArgs):
                 "because load-balancer device state is not included in the "
                 "committed GMS layout. Disable moe_config.load_balancer or "
                 "use LoadFormat.AUTO.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_immutable_sleep_weights(self) -> "TorchLlmArgs":
+        if (self.sleep_config and self.sleep_config.immutable_weights
+                and (self.ray_worker_extension_cls is not None
+                     or self.moe_config.load_balancer is not None)):
+            raise ValueError(
+                "Immutable weights require a worker without weight-update extensions or MoE load balancing"
+            )
         return self
 
     @model_validator(mode="after")

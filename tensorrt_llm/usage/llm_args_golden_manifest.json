@@ -1854,6 +1854,11 @@
       "path": "skip_tokenizer_init"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "sleep_config.immutable_weights"
+    },
+    {
       "allowed_values": [
         "csa2",
         "dsa",

@@ -251,6 +251,18 @@ def _launch_rules() -> list[dict]:
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
         {
+            "if": _is_set_to(
+                "sleep_config",
+                {"type": "object", **_is_set_to("immutable_weights", {"const": True})},
+            ),
+            "then": {
+                "properties": {
+                    "ray_worker_extension_cls": {"type": "null"},
+                    "moe_config": {"properties": {"load_balancer": {"type": "null"}}},
+                }
+            },
+        },
+        {
             "if": _is_set_to("kv_cache_config", defer),
             "then": {
                 "properties": {
@@ -267,7 +279,8 @@ def _cross_field_rules(definitions: dict) -> None:
 
     They hold only for values the YAML sets; defaults are taken from the models.
     """
-    from tensorrt_llm.llmapi.llm_args import SchedulerConfig, WaitingQueuePolicy
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SchedulerConfig, WaitingQueuePolicy
 
     def default(model: type, name: str) -> dict:
         return {"const": model.model_fields[name].default}
@@ -275,6 +288,25 @@ def _cross_field_rules(definitions: dict) -> None:
     def when(condition: dict, then: dict) -> dict:
         return {"if": condition, "then": then}
 
+    sleep = definitions["SleepConfig"]
+    modes = sleep["properties"]["restore_modes"]
+    modes.update(
+        type="object",
+        propertyNames={"enum": [tag.value for tag in ExecutorMemoryType]},
+        additionalProperties={"enum": [mode.name for mode in RestoreMode]},
+        properties={
+            "kv_cache": {"enum": [mode.name for mode in RestoreMode if mode != RestoreMode.DISK]}
+        },
+    )
+    sleep["properties"]["disk_backup_dir"]["pattern"] = "^/"
+    sleep.setdefault("allOf", []).append(
+        when(
+            _is_set_to(
+                "restore_modes", {"not": {"additionalProperties": {"not": {"const": "DISK"}}}}
+            ),
+            _is_set_to("disk_backup_dir", {"type": "string"}),
+        )
+    )
     # RemoteCacheConfig.validate_remote_cache().
     definitions["RemoteCacheConfig"]["anyOf"] = [
         {"required": ["donor"], "properties": {"donor": {"type": "object"}}},

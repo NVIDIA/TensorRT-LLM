@@ -80,6 +80,8 @@ void initBindings(nb::module_& m)
         .def(nb::self == nb::self);
 
     nb::class_<tr::CudaVirtualMemoryManager>(m, "CudaVirtualMemoryManager")
+        .def("backup_bytes", &tr::CudaVirtualMemoryManager::backupBytes, nb::arg("tag"),
+            nb::call_guard<nb::gil_scoped_release>())
         .def("release_with_tag", &tr::CudaVirtualMemoryManager::releaseWithTag, nb::arg("tag"),
             nb::call_guard<nb::gil_scoped_release>())
         .def("materialize_with_tag", &tr::CudaVirtualMemoryManager::materializeWithTag, nb::arg("tag"),
@@ -137,21 +139,26 @@ void initBindings(nb::module_& m)
         .value("NONE", tr::CudaVirtualMemoryAllocator::RestoreMode::NONE)
         .value("CPU", tr::CudaVirtualMemoryAllocator::RestoreMode::CPU)
         .value("PINNED", tr::CudaVirtualMemoryAllocator::RestoreMode::PINNED)
-        .value("MEMSET", tr::CudaVirtualMemoryAllocator::RestoreMode::MEMSET);
+        .value("MEMSET", tr::CudaVirtualMemoryAllocator::RestoreMode::MEMSET)
+        .value("DISK", tr::CudaVirtualMemoryAllocator::RestoreMode::DISK);
 
     m.def("get_virtual_memory_manager", &tr::getVirtualMemoryManager, "Get the virtual memory manager",
         nb::rv_policy::reference);
 
     m.def(
         "push_virtual_memory_allocator",
-        [](std::string const& tag, tr::CudaVirtualMemoryAllocator::RestoreMode mode, uintptr_t stream)
+        [](std::string const& tag, tr::CudaVirtualMemoryAllocator::RestoreMode mode, uintptr_t stream,
+            std::string diskDirectory, bool immutable)
         {
             static_assert(sizeof(uintptr_t) == sizeof(cudaStream_t));
             tr::pushVirtualMemoryAllocator(tag, mode,
                 std::make_shared<tr::CudaStream>(
-                    reinterpret_cast<cudaStream_t>(stream), tensorrt_llm::common::getDevice(), false));
+                    reinterpret_cast<cudaStream_t>(stream), tensorrt_llm::common::getDevice(), false),
+                std::move(diskDirectory), immutable);
         },
-        "Push a virtual memory allocator onto the allocator stack.", nb::call_guard<nb::gil_scoped_release>());
+        nb::arg("tag"), nb::arg("mode"), nb::arg("stream"), nb::arg("disk_backup_dir") = "",
+        nb::arg("immutable") = false, "Push a virtual memory allocator onto the allocator stack.",
+        nb::call_guard<nb::gil_scoped_release>());
 
     m.def("pop_virtual_memory_allocator", &tr::popVirtualMemoryAllocator,
         "Pop the top virtual memory allocator from the allocator stack", nb::call_guard<nb::gil_scoped_release>());

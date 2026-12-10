@@ -80,6 +80,30 @@ def test_basic(process_gpu_memory_info_available):
         assert memory_usage_begin == memory_usage_end
 
 
+@pytest.mark.parametrize(("tag", "immutable"), [("model", False),
+                                                ("model_weights", False),
+                                                ("model_weights", True)])
+def test_disk_backup_two_cycles(tmp_path, tag, immutable):
+    with virtual_memory.scope(tag,
+                              virtual_memory.RestoreMode.DISK,
+                              disk_backup_dir=str(tmp_path),
+                              immutable=immutable) as pool:
+        tensor = torch.full((65537, ), 17, dtype=torch.uint8, device="cuda")
+    address = tensor.data_ptr()
+    for value in (17, 29):
+        tensor.fill_(value)
+        torch.cuda.synchronize()
+        virtual_memory.release_with_tag(tag)
+        usage = virtual_memory.backup_bytes([tag])
+        assert usage["disk_backup_bytes"] >= tensor.numel()
+        assert usage["host_backup_bytes"] == 0
+        virtual_memory.materialize_with_tag(tag)
+        assert tensor.data_ptr() == address
+        assert torch.all(tensor == (17 if immutable else value)).item()
+    del tensor, pool
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_nested_scope(process_gpu_memory_info_available):
     memory_usage_begin = get_current_process_gpu_memory()
 
