@@ -11,7 +11,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import torch
 
@@ -402,6 +402,16 @@ class ScheduledEncoderExecutor:
         if result_wait_queue is not None:
             self._response_channel.register([request_id], result_wait_queue)
         return request_id
+
+    @overload
+    def await_responses(
+        self, id: int | None = None, timeout: datetime.timedelta | None = None
+    ) -> list[LlmResponse]: ...
+
+    @overload
+    def await_responses(
+        self, id: list[int], timeout: datetime.timedelta | None = None
+    ) -> list[list[LlmResponse]]: ...
 
     def await_responses(
         self,

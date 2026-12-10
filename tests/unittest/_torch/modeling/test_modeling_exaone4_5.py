@@ -17,6 +17,7 @@ from utils.llm_data import llm_models_root
 
 try:
     from transformers import (
+        # pyrefly: ignore [missing-module-attribute]
         Exaone4_5_ForConditionalGeneration as HFExaone4_5ForConditionalGeneration,
     )
 except ImportError:
@@ -229,7 +230,9 @@ def test_exaone4_5_config_normalizes_trailing_mtp_layer_types():
     text_config = config["text_config"]
     text_config["_num_mtp_layers"] = 1
     text_config["num_nextn_predict_layers"] = 1
-    text_config["layer_types"].append("sliding_attention")
+    layer_types = text_config["layer_types"]
+    assert isinstance(layer_types, list)
+    layer_types.append("sliding_attention")
 
     hf_config = Exaone4_5Config(**config)
 
@@ -247,7 +250,9 @@ def test_exaone4_5_config_preserves_unexpected_layer_type_mismatch():
     text_config = config["text_config"]
     text_config["_num_mtp_layers"] = 1
     text_config["num_nextn_predict_layers"] = 1
-    text_config["layer_types"].extend(["sliding_attention", "sliding_attention"])
+    layer_types = text_config["layer_types"]
+    assert isinstance(layer_types, list)
+    layer_types.extend(["sliding_attention", "sliding_attention"])
 
     with pytest.raises(StrictDataclassClassValidationError, match="number of layer types"):
         Exaone4_5Config(**config)

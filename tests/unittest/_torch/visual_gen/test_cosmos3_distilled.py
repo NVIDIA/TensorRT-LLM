@@ -15,7 +15,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from cosmos3_fixtures import bare_resolver, write_checkpoint_files
-from diffusers import FlowMatchEulerDiscreteScheduler, UniPCMultistepScheduler
+from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
+    FlowMatchEulerDiscreteScheduler,
+)
+from diffusers.schedulers.scheduling_unipc_multistep import UniPCMultistepScheduler
 
 from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import COSMOS3_DEFAULTS
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
@@ -242,9 +245,10 @@ class TestMalformedRecipeValidation:
         """Canary: the policy reads keys diffusers does not know from ``scheduler.config``.
         If an upgrade drops unknown keys, the malformed-recipe checks stop firing."""
         scheduler = FlowMatchEulerDiscreteScheduler.from_config(DISTILLED_SCHEDULER_CONFIG)
-        assert scheduler.config.fixed_step_requires_explicit_sigmas is True
-        assert scheduler.config.fixed_step_sampler_config["sample_type"] == "sde"
-        assert scheduler.config.stochastic_sampling is True
+        assert isinstance(scheduler, FlowMatchEulerDiscreteScheduler)
+        assert scheduler.config["fixed_step_requires_explicit_sigmas"] is True
+        assert scheduler.config["fixed_step_sampler_config"]["sample_type"] == "sde"
+        assert scheduler.config["stochastic_sampling"] is True
 
     def test_t_list_on_unipc_raises(self):
         """UniPC cannot honor the distilled policy (no seeded step noise,
@@ -352,7 +356,7 @@ class TestFlowShift:
         rebuilt = policy.set_flow_shift(scheduler, _resolved(policy, 3.0))
         assert rebuilt is not scheduler
         assert isinstance(rebuilt, UniPCMultistepScheduler)
-        assert float(rebuilt.config.flow_shift) == 3.0
+        assert float(rebuilt.config["flow_shift"]) == 3.0
 
     def test_current_shift_read_from_scheduler_config(self):
         """No separate shift-tracking state: a second call with the same target
@@ -375,6 +379,7 @@ class TestSetTimesteps:
     def test_distilled_programs_fixed_sigmas(self):
         policy = _distilled_policy()
         scheduler = FlowMatchEulerDiscreteScheduler.from_config(DISTILLED_SCHEDULER_CONFIG)
+        assert isinstance(scheduler, FlowMatchEulerDiscreteScheduler)
         policy.set_timesteps(scheduler, num_inference_steps=4, device="cpu", schedule=_FIXED)
         expected = [s * 1000.0 for s in DISTILLED_SIGMAS]
         assert torch.allclose(scheduler.timesteps.float(), torch.tensor(expected), atol=1e-3)
@@ -399,6 +404,7 @@ class TestStochasticStepDeterminism:
     def _run_steps(self, seed):
         policy = _distilled_policy()
         scheduler = FlowMatchEulerDiscreteScheduler.from_config(DISTILLED_SCHEDULER_CONFIG)
+        assert isinstance(scheduler, FlowMatchEulerDiscreteScheduler)
         policy.set_timesteps(scheduler, num_inference_steps=4, device="cpu", schedule=_FIXED)
         generator = torch.Generator().manual_seed(seed)
         kwargs = policy.scheduler_step_kwargs(generator)

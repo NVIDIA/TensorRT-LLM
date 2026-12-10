@@ -3,6 +3,7 @@
 """CSA2 indexer contracts, candidate selection, native kernels and runtime workflows."""
 
 import dataclasses
+from collections.abc import Callable
 
 import pytest
 import torch
@@ -566,6 +567,11 @@ def _index_pages_from_rows(rows):
 class _StridedOwner:
     """GLOBAL main/index fixture over the native index pages."""
 
+    max_total_draft_tokens: int
+    owner_buffers: dict[int, torch.Tensor]
+    epoch: int
+    request_epoch: Callable[[int], int]
+
     tokens_per_block = 128
 
     def __init__(self, layout, rows):
@@ -896,9 +902,12 @@ def test_multi_rank_candidate_publication_and_reindex(count, chunk_size, mixed, 
         metadata.mapping = Mapping(world_size=world_size, rank=mpi_rank(), tp_size=world_size)
         metadata.csa2_kv_sources = {0: 0, 1: 0}
         metadata.csa2_num_context_requests = 1
-        metadata.csa2_request_query_ranges = [(0, count)]
-        metadata.csa2_request_start_positions = [59]
-        metadata.csa2_request_lengths = [count]
+        query_ranges = [(0, count)]
+        start_positions = [59]
+        request_lengths = [count]
+        metadata.csa2_request_query_ranges = query_ranges
+        metadata.csa2_request_start_positions = start_positions
+        metadata.csa2_request_lengths = request_lengths
         metadata.csa2_global_max_positions = {0: 128}
         metadata.csa2_global_page_sizes = {0: 128}
         metadata.csa2_global_page_tables = {0: torch.zeros(1, 1, device="cuda", dtype=torch.int32)}
@@ -906,9 +915,9 @@ def test_multi_rank_candidate_publication_and_reindex(count, chunk_size, mixed, 
         metadata.csa2_visible_lengths = {0: visible, 1: visible}
         metadata.csa2_token_requests = torch.zeros(count, device="cuda", dtype=torch.int64)
         if mixed:
-            metadata.csa2_request_query_ranges.append((count, total))
-            metadata.csa2_request_start_positions.append(42)
-            metadata.csa2_request_lengths.append(1)
+            query_ranges.append((count, total))
+            start_positions.append(42)
+            request_lengths.append(1)
             metadata.csa2_global_page_tables[0] = torch.zeros(
                 2, 1, device="cuda", dtype=torch.int32
             )

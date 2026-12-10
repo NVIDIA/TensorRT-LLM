@@ -26,6 +26,7 @@ import weakref
 from contextlib import contextmanager
 from functools import partial
 from types import SimpleNamespace
+from weakref import WeakKeyDictionary
 
 import pytest
 import torch
@@ -57,6 +58,9 @@ WINDOW = 64
 CHUNK = 40  # not a page multiple: exercises partial pages and stale tokens
 
 
+_cache_specs: WeakKeyDictionary[BlockCausalKVCacheManager, RolloutSpec] = WeakKeyDictionary()
+
+
 def spec_for(max_pin_tokens=PROMPT_CAPACITY, causal_blocks=None, window_tokens=WINDOW, chunk=CHUNK):
     """The tests' spec: a denoising step over the whole chunk and four causal blocks of
     a quarter chunk, unless ``causal_blocks`` says otherwise."""
@@ -70,7 +74,7 @@ def spec_for(max_pin_tokens=PROMPT_CAPACITY, causal_blocks=None, window_tokens=W
 
 def make_cache(tokens_per_page, pin_tokens=PROMPT_CAPACITY, spec=None, num_layers=1, dtype=DTYPE):
     """A cache whose pool is sized for ``spec`` (default: the tests' spec with up to
-    ``pin_tokens`` pinned). The spec rides on the cache for ``open_with_prompt``."""
+    ``pin_tokens`` pinned)."""
     spec = spec or spec_for(max_pin_tokens=pin_tokens)
     cache = BlockCausalKVCacheManager(
         num_layers=num_layers,
@@ -82,7 +86,7 @@ def make_cache(tokens_per_page, pin_tokens=PROMPT_CAPACITY, spec=None, num_layer
             spec, tokens_per_page=tokens_per_page
         ),
     )
-    cache.test_spec = spec
+    _cache_specs[cache] = spec
     return cache
 
 
@@ -159,7 +163,7 @@ def rand_qkv(n, dtype=DTYPE):
 def open_with_prompt(cache, prompt_len):
     """Open the cache's spec pinning ``prompt_len`` tokens, write a random prompt at
     position 0 and commit it; returns its K and V."""
-    cache.open(cache.test_spec, pin_tokens=prompt_len)
+    cache.open(_cache_specs[cache], pin_tokens=prompt_len)
     pk, pv = rand_qkv(prompt_len)[1:]
     cache.write_range(0, 0, pk, pv)
     if prompt_len:
@@ -429,7 +433,7 @@ def test_each_block_sees_exactly_its_window(cache, backend, num_causal_blocks, c
     def keys(n):
         return torch.randn(n, NUM_KV_HEADS, HEAD_DIM, device=DEVICE, dtype=DTYPE)
 
-    cache.open(cache.test_spec, pin_tokens=prompt + sink)
+    cache.open(_cache_specs[cache], pin_tokens=prompt + sink)
     cache.write_range(0, 0, keys(prompt), indicator_values(watch, 0, prompt))
     cache.commit(prompt)
     for c in range(commits):

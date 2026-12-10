@@ -125,15 +125,12 @@ async def test_http_cluster_storage_request_is_proxied_to_coordinator():
         receive,
     )
     server = OpenAIDisaggServer.__new__(OpenAIDisaggServer)
-    server._coordinator = SimpleNamespace(
-        proxy_cluster_storage_request=AsyncMock(
-            return_value=(b'{"result":true}', 200, "application/json")
-        )
-    )
+    proxy_request = AsyncMock(return_value=(b'{"result":true}', 200, "application/json"))
+    server._coordinator = SimpleNamespace(proxy_cluster_storage_request=proxy_request)
 
     response = await server._proxy_cluster_storage_request(request)
 
-    server._coordinator.proxy_cluster_storage_request.assert_awaited_once_with(
+    proxy_request.assert_awaited_once_with(
         "POST", "/set", [("source", "worker")], payload, "application/json"
     )
     assert response.status_code == 200
@@ -582,7 +579,9 @@ async def test_stream_closed_before_iteration_closes_upstream(kind, streaming_se
 
     response = await wrapper(request, _streaming_raw_request())
     assert isinstance(response, StreamingResponse)
-    await response.body_iterator.aclose()
+    body = response.body_iterator
+    assert isinstance(body, AsyncGenerator)
+    await body.aclose()
 
     assert closed == [True]
 
@@ -659,6 +658,7 @@ async def test_responses_stream_failing_before_first_frame_ends_with_error_event
         async for frame in response.body_iterator:
             frames.append(frame)
     assert len(frames) == 1
+    assert isinstance(frames[0], bytes)
     assert frames[0].startswith(b"event: error")
     assert json.loads(frames[0].decode().split("data: ", 1)[1])["sequence_number"] == 0
 
@@ -716,6 +716,7 @@ async def test_anthropic_stream_failing_before_first_chunk_ends_with_error_event
 
     assert isinstance(response, StreamingResponse)
     frames = [frame async for frame in response.body_iterator]
+    assert isinstance(frames[-1], str)
     assert frames[-1].startswith("event: error")
     assert json.loads(frames[-1].split("data: ", 1)[1])["error"]["type"] == "api_error"
 

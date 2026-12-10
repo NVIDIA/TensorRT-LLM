@@ -2551,6 +2551,7 @@ class TestNemotronEpdEvs:
         processor = self._processor(counts)
         tokens = [101] + [600] * len(counts) + [102]
         if not tokenized:
+            assert isinstance(processor.tokenizer, mock.Mock)
             processor.tokenizer.encode.side_effect = lambda text, **kwargs: (
                 tokens if text == "prompt" else [100]
             )

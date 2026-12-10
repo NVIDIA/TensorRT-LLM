@@ -60,6 +60,9 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancerIterContext,
     maybe_create_moe_load_balancer,
 )
+from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.manager import (
+    PerLayerDynamicMoeLoadBalancer,
+)
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, mpi_rank
@@ -288,6 +291,7 @@ def _run_forwards(
         moe.create_weights()
         moe.load_weights([weights])
         moe.post_load_weights()
+        assert isinstance(balancer, PerLayerDynamicMoeLoadBalancer)
         (layer,) = balancer.single_layer_load_balancers
         records = _record_routes(layer, capture_only=parent_graph)
         ref_moe = quantize_util.create_ref_module(routing_method, ref_cls=ref_cls)

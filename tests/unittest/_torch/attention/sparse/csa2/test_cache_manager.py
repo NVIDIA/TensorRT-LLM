@@ -372,6 +372,7 @@ def test_embedded_draft_layers_preserve_target_mapping_and_native_transfer(monke
         layer_specs=draft_specs,
     )
     try:
+        assert isinstance(manager, CSA2CacheManager)
         assert manager.get_draft_kv_cache_view() is manager
         assert manager.pp_layers == [0, 1]
         assert manager.draft_layer_ids == (2, 3, 4)

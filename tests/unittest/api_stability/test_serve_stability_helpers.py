@@ -52,6 +52,7 @@ def test_stability_option_stamps_attribute():
     def toy(threshold): ...
 
     option = next(p for p in toy.params if p.name == "threshold")
+    assert isinstance(option, click.Option)
     assert get_option_stability(option) == "prototype"
     assert option.help.startswith(":tag:`prototype`")
 
@@ -82,6 +83,7 @@ def test_get_option_stability_reads_legacy_help_tag():
     def toy(legacy): ...
 
     option = next(p for p in toy.params if p.name == "legacy")
+    assert isinstance(option, click.Option)
     assert get_option_stability(option) == "stable"
 
 
@@ -91,6 +93,7 @@ def test_get_option_stability_returns_none_for_untagged():
     def toy(bare): ...
 
     option = next(p for p in toy.params if p.name == "bare")
+    assert isinstance(option, click.Option)
     assert get_option_stability(option) is None
 
 
@@ -175,6 +178,7 @@ def test_legacy_tag_must_be_a_prefix():
     def toy(no_prefix): ...
 
     option = next(p for p in toy.params if p.name == "no_prefix")
+    assert isinstance(option, click.Option)
     assert get_option_stability(option) is None
 
 

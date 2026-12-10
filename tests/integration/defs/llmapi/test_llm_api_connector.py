@@ -178,6 +178,7 @@ def model_with_connector(use_kv_cache_manager_v2):
             # degrades into a second V1 run.
             kv_cache_config = merged_kwargs.get("kv_cache_config")
             if kv_cache_config is not None:
+                assert isinstance(kv_cache_config, KvCacheConfig)
                 kv_cache_config.use_kv_cache_manager_v2 = use_kv_cache_manager_v2
 
             model = LLM(*args, **merged_kwargs)

@@ -22,6 +22,9 @@ from tensorrt_llm.contracts.engine.v1 import _native
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 
+__extra_import_path__ = ["."]
+from _zmq_wire_test_helpers import require_step_result  # noqa: E402
+
 pytestmark = pytest.mark.cpu_only
 
 _MsgT = TypeVar("_MsgT", bound=ProtoMessage)
@@ -57,6 +60,8 @@ def _norm_float(v: float | None) -> str | bytes | None:
 
 
 def _row_key(row: wc.FrameRow) -> tuple[object, ...]:
+    extra = row.extra
+    assert extra is None or isinstance(extra, pb.output_pb2.RowExtra)
     return (
         row.handle,
         list(row.tokens),
@@ -73,7 +78,7 @@ def _row_key(row: wc.FrameRow) -> tuple[object, ...]:
         None
         if row.lp_topk is None
         else [[(cid, _norm_float(lp)) for cid, lp in cands] for cands in row.lp_topk],
-        None if row.extra is None else row.extra.SerializeToString(),
+        None if extra is None else extra.SerializeToString(),
         _norm_float(row.avg_decoded_tokens_per_iter),
     )
 
@@ -99,7 +104,7 @@ def _is_repeated(field: FieldDescriptor) -> bool:
     is_repeated = getattr(field, "is_repeated", None)
     if is_repeated is not None:
         return bool(is_repeated)
-    return field.label == FieldDescriptor.LABEL_REPEATED
+    return field.is_repeated
 
 
 def _random_message(message: _MsgT, rng: random.Random, depth: int = 0) -> _MsgT:
@@ -828,18 +833,20 @@ def test_step_fast_path_encode_decode_parity(native: ModuleType) -> None:
     assert fseq_cpp == 7
     assert len(dec_cpp) == 3  # beam rows for client 103 coalesced into 1 response
     assert dec_cpp[0].client_id == 101
-    assert dec_cpp[0].result.output_token_ids == [[42, 43]]
-    assert dec_cpp[0].result.cached_tokens == 16
-    assert dec_cpp[0].result.decoding_iter == 5
+    assert require_step_result(dec_cpp[0]).output_token_ids == [[42, 43]]
+    assert require_step_result(dec_cpp[0]).cached_tokens == 16
+    assert require_step_result(dec_cpp[0]).decoding_iter == 5
     assert dec_cpp[0].result.context_phase_params is None
     assert dec_cpp[1].client_id == 102
-    assert dec_cpp[1].result.sequence_index == 1
-    assert math.isclose(dec_cpp[1].result.cum_log_probs[0], -0.5, rel_tol=1e-6)
-    assert math.isclose(dec_cpp[1].result.log_probs[0][0], -0.5, rel_tol=1e-6)
+    assert require_step_result(dec_cpp[1]).sequence_index == 1
+    assert math.isclose(require_step_result(dec_cpp[1]).cum_log_probs[0], -0.5, rel_tol=1e-6)
+    assert math.isclose(require_step_result(dec_cpp[1]).log_probs[0][0], -0.5, rel_tol=1e-6)
     assert dec_cpp[2].client_id == 103
-    assert dec_cpp[2].result.output_token_ids == [[50], [60]]
-    assert dec_cpp[2].result.log_probs[1][0][60].rank == 9
-    assert math.isclose(dec_cpp[2].result.log_probs[1][0][60].logprob, -2.1, rel_tol=1e-5)
+    assert require_step_result(dec_cpp[2]).output_token_ids == [[50], [60]]
+    assert require_step_result(dec_cpp[2]).log_probs[1][0][60].rank == 9
+    assert math.isclose(
+        require_step_result(dec_cpp[2]).log_probs[1][0][60].logprob, -2.1, rel_tol=1e-5
+    )
 
     # simple_format collapses dict logprobs to flat floats inside C++ decoder.
     results_map_simple = {
@@ -851,8 +858,8 @@ def test_step_fast_path_encode_decode_parity(native: ModuleType) -> None:
         cpp_bytes, results_map=results_map_simple, backend="cpp"
     )
     assert pre_fin_simple is True
-    assert math.isclose(dec_simple[2].result.log_probs[0][0], -0.4, rel_tol=1e-5)
-    assert math.isclose(dec_simple[2].result.log_probs[1][0], -2.1, rel_tol=1e-5)
+    assert math.isclose(require_step_result(dec_simple[2]).log_probs[0][0], -0.4, rel_tol=1e-5)
+    assert math.isclose(require_step_result(dec_simple[2]).log_probs[1][0], -2.1, rel_tol=1e-5)
 
     # 2. Serialized C++ LlmResult._result bytes fast path matches Python encoder after deserialize.
     raw_res_bytes = _pack_cpp_result_bytes(
@@ -939,7 +946,10 @@ def test_step_fast_path_encode_decode_parity(native: ModuleType) -> None:
     )
     fseq_f, dec_f, pre_fin_f = decode_step_server_message_bytes(final_bytes, backend="cpp")
     assert fseq_f == 1 and pre_fin_f is False and len(dec_f) == 1
-    assert dec_f[0].result.is_final is True and dec_f[0].result.is_request_done is True
+    assert (
+        require_step_result(dec_f[0]).is_final is True
+        and require_step_result(dec_f[0]).is_request_done is True
+    )
 
     # 4. Any non-None _additional_*_outputs on PyResult (even empty {} or {"hidden": []}) or
     #    routed_experts MUST trigger fallback (return None) so Python preserves empty dicts,
@@ -1239,9 +1249,11 @@ def test_step_fast_path_encode_decode_parity(native: ModuleType) -> None:
     assert proxy_decoded is not None
     assert len(proxy_decoded) == 3  # beam rows for client 103 coalesced identically to dict
     assert proxy_decoded[2].client_id == 103
-    assert proxy_decoded[2].result.output_token_ids == [[50], [60]]
-    assert proxy_decoded[2].result.log_probs[1][0][60].rank == 9
-    assert math.isclose(proxy_decoded[2].result.log_probs[1][0][60].logprob, -2.1, rel_tol=1e-5)
+    assert require_step_result(proxy_decoded[2]).output_token_ids == [[50], [60]]
+    assert require_step_result(proxy_decoded[2]).log_probs[1][0][60].rank == 9
+    assert math.isclose(
+        require_step_result(proxy_decoded[2]).log_probs[1][0][60].logprob, -2.1, rel_tol=1e-5
+    )
 
     proxy_results_map_simple = types.MappingProxyType(results_map_simple)
     assert (
@@ -1265,8 +1277,12 @@ def test_step_fast_path_encode_decode_parity(native: ModuleType) -> None:
     )
     assert proxy_decoded_simple is not None
     assert len(proxy_decoded_simple) == 3
-    assert math.isclose(proxy_decoded_simple[2].result.log_probs[0][0], -0.4, rel_tol=1e-5)
-    assert math.isclose(proxy_decoded_simple[2].result.log_probs[1][0], -2.1, rel_tol=1e-5)
+    assert math.isclose(
+        require_step_result(proxy_decoded_simple[2]).log_probs[0][0], -0.4, rel_tol=1e-5
+    )
+    assert math.isclose(
+        require_step_result(proxy_decoded_simple[2]).log_probs[1][0], -2.1, rel_tol=1e-5
+    )
 
     # 8. Empty-string error_msg="" matches Response.has_error() (error_msg is not None) and bails
     #    out of encode_step_fast for both instance-dict and slotted responses.
@@ -1375,19 +1391,30 @@ def test_step_fast_decode_strips_disagg_leading_nan_logprob(native: ModuleType) 
     assert len(dec_cpp) == len(dec_py) == 2
 
     # Client 401: dict/top-k logprobs have length 2 (aligned with tokens [11, 12]), no leading NaN.
-    assert dec_cpp[0].result.output_token_ids == [[10, 11, 12]]
-    assert len(dec_cpp[0].result.log_probs[0]) == len(dec_py[0].result.log_probs[0]) == 2
-    assert set(dec_cpp[0].result.log_probs[0][0].keys()) == {11, 99}
-    assert math.isclose(dec_cpp[0].result.log_probs[0][0][11].logprob, -0.25, rel_tol=1e-5)
-    assert dec_cpp[0].result.log_probs[0][0][11].rank == 1
-    assert math.isclose(dec_cpp[0].result.log_probs[0][0][99].logprob, -1.5, rel_tol=1e-5)
-    assert math.isclose(dec_cpp[0].result.log_probs[0][1][12].logprob, -0.75, rel_tol=1e-5)
-    assert dec_cpp[0].result.log_probs[0][1][12].rank == 1
+    assert require_step_result(dec_cpp[0]).output_token_ids == [[10, 11, 12]]
+    assert (
+        len(require_step_result(dec_cpp[0]).log_probs[0])
+        == len(require_step_result(dec_py[0]).log_probs[0])
+        == 2
+    )
+    first_token_logprobs, second_token_logprobs = require_step_result(dec_cpp[0]).log_probs[0]
+    assert isinstance(first_token_logprobs, dict)
+    assert isinstance(second_token_logprobs, dict)
+    assert set(first_token_logprobs) == {11, 99}
+    assert math.isclose(first_token_logprobs[11].logprob, -0.25, rel_tol=1e-5)
+    assert first_token_logprobs[11].rank == 1
+    assert math.isclose(first_token_logprobs[99].logprob, -1.5, rel_tol=1e-5)
+    assert math.isclose(second_token_logprobs[12].logprob, -0.75, rel_tol=1e-5)
+    assert second_token_logprobs[12].rank == 1
 
     # Client 402: simple float logprobs have length 1 (aligned with token [21]), no leading NaN.
-    assert dec_cpp[1].result.output_token_ids == [[20, 21]]
-    assert len(dec_cpp[1].result.log_probs[0]) == len(dec_py[1].result.log_probs[0]) == 1
-    assert math.isclose(dec_cpp[1].result.log_probs[0][0], -0.5, rel_tol=1e-5)
+    assert require_step_result(dec_cpp[1]).output_token_ids == [[20, 21]]
+    assert (
+        len(require_step_result(dec_cpp[1]).log_probs[0])
+        == len(require_step_result(dec_py[1]).log_probs[0])
+        == 1
+    )
+    assert math.isclose(require_step_result(dec_cpp[1]).log_probs[0][0], -0.5, rel_tol=1e-5)
 
     # logprobs_simple_format=True: C++ fast path must also strip leading NaN and match Python.
     results_map_simple = {
@@ -1406,11 +1433,11 @@ def test_step_fast_decode_strips_disagg_leading_nan_logprob(native: ModuleType) 
         wire_bytes, results_map=results_map_simple, backend="cpp"
     )
     assert pre_fin_simple is True
-    assert len(dec_cpp_simple[0].result.log_probs[0]) == 2
-    assert math.isclose(dec_cpp_simple[0].result.log_probs[0][0], -0.25, rel_tol=1e-5)
-    assert math.isclose(dec_cpp_simple[0].result.log_probs[0][1], -0.75, rel_tol=1e-5)
-    assert len(dec_cpp_simple[1].result.log_probs[0]) == 1
-    assert math.isclose(dec_cpp_simple[1].result.log_probs[0][0], -0.5, rel_tol=1e-5)
+    assert len(require_step_result(dec_cpp_simple[0]).log_probs[0]) == 2
+    assert math.isclose(require_step_result(dec_cpp_simple[0]).log_probs[0][0], -0.25, rel_tol=1e-5)
+    assert math.isclose(require_step_result(dec_cpp_simple[0]).log_probs[0][1], -0.75, rel_tol=1e-5)
+    assert len(require_step_result(dec_cpp_simple[1]).log_probs[0]) == 1
+    assert math.isclose(require_step_result(dec_cpp_simple[1]).log_probs[0][0], -0.5, rel_tol=1e-5)
 
     # Compare against Python proxy_decode_raw_frame path (forced fallback via MappingProxyType).
     hmac_key = b"test-hmac-key"
@@ -1420,11 +1447,11 @@ def test_step_fast_decode_strips_disagg_leading_nan_logprob(native: ModuleType) 
     )
     assert dec_py_simple is not None
     assert len(dec_py_simple) == 2
-    assert len(dec_py_simple[0].result.log_probs[0]) == 2
-    assert math.isclose(dec_py_simple[0].result.log_probs[0][0], -0.25, rel_tol=1e-5)
-    assert math.isclose(dec_py_simple[0].result.log_probs[0][1], -0.75, rel_tol=1e-5)
-    assert len(dec_py_simple[1].result.log_probs[0]) == 1
-    assert math.isclose(dec_py_simple[1].result.log_probs[0][0], -0.5, rel_tol=1e-5)
+    assert len(require_step_result(dec_py_simple[0]).log_probs[0]) == 2
+    assert math.isclose(require_step_result(dec_py_simple[0]).log_probs[0][0], -0.25, rel_tol=1e-5)
+    assert math.isclose(require_step_result(dec_py_simple[0]).log_probs[0][1], -0.75, rel_tol=1e-5)
+    assert len(require_step_result(dec_py_simple[1]).log_probs[0]) == 1
+    assert math.isclose(require_step_result(dec_py_simple[1]).log_probs[0][0], -0.5, rel_tol=1e-5)
 
 
 def test_step_fast_decode_bails_on_repeated_nonzero_beam_seq(native: ModuleType) -> None:
@@ -1508,9 +1535,9 @@ def test_step_fast_decode_bails_on_repeated_nonzero_beam_seq(native: ModuleType)
     assert decoded is not None
     assert len(decoded) == 2
     assert decoded[0].client_id == 950
-    assert decoded[0].result.output_token_ids == [[100], [200]]
+    assert require_step_result(decoded[0]).output_token_ids == [[100], [200]]
     assert decoded[1].client_id == 950
-    assert decoded[1].result.output_token_ids == [[201]]
+    assert require_step_result(decoded[1]).output_token_ids == [[201]]
 
 
 def test_step_fast_encode_ctx_chunk_stats_and_spec_dec(native: ModuleType) -> None:
@@ -2187,16 +2214,16 @@ def test_step_fast_encode_bails_on_non_serialized_is_sequence_final(native: Modu
     assert cpp_bytes == py_bytes
 
     kind, parsed = wc.parse_server_message(cpp_bytes, backend="python")
-    assert kind == "frame" and len(parsed.rows) == 1
+    assert kind == "frame" and isinstance(parsed, wc.DecodedFrame) and len(parsed.rows) == 1
     assert (parsed.rows[0].row_flags & wc.ROW_FLAG_SEQ_FINAL) != 0
     assert (parsed.rows[0].row_flags & wc.ROW_FLAG_REQUEST_DONE) == 0
 
     fseq, dec, pre_fin = decode_step_server_message_bytes(cpp_bytes, backend="cpp")
     assert fseq == 60 and pre_fin is False and len(dec) == 1
-    assert (dec[0].result.row_flags & wc.ROW_FLAG_SEQ_FINAL) != 0
-    assert dec[0].result.is_final is True
-    assert dec[0].result.is_request_done is False
-    assert dec[0].result.output_token_ids == [[77]]
+    assert (require_step_result(dec[0]).row_flags & wc.ROW_FLAG_SEQ_FINAL) != 0
+    assert require_step_result(dec[0]).is_final is True
+    assert require_step_result(dec[0]).is_request_done is False
+    assert require_step_result(dec[0]).output_token_ids == [[77]]
     assert dec[0].result.per_pos_drafted == [4, 3]
 
     # When is_sequence_final is False (and no cold fields), the fast path remains active.
@@ -2275,8 +2302,8 @@ def test_step_fast_decode_offline_mixed_beam_rows_match_python(native: ModuleTyp
     )
     assert cpp_proxy is not None and py_proxy is not None
     assert (
-        [r.result.output_token_ids for r in cpp_proxy]
-        == [r.result.output_token_ids for r in py_proxy]
+        [require_step_result(r).output_token_ids for r in cpp_proxy]
+        == [require_step_result(r).output_token_ids for r in py_proxy]
         == [[[10]], [[20]]]
     )
 
@@ -2296,8 +2323,8 @@ def test_step_fast_decode_offline_mixed_beam_rows_match_python(native: ModuleTyp
     )
     assert cpp_three is not None and py_three is not None
     assert (
-        [r.result.output_token_ids for r in cpp_three]
-        == [r.result.output_token_ids for r in py_three]
+        [require_step_result(r).output_token_ids for r in cpp_three]
+        == [require_step_result(r).output_token_ids for r in py_three]
         == [[[10]], [[20], [30]]]
     )
 
@@ -2315,8 +2342,8 @@ def test_step_fast_decode_offline_mixed_beam_rows_match_python(native: ModuleTyp
     py_rev = proxy_decode_raw_frame(signed_rev, hmac_key, results_map=types.MappingProxyType({}))
     assert cpp_rev is not None and py_rev is not None
     assert (
-        [r.result.output_token_ids for r in cpp_rev]
-        == [r.result.output_token_ids for r in py_rev]
+        [require_step_result(r).output_token_ids for r in cpp_rev]
+        == [require_step_result(r).output_token_ids for r in py_rev]
         == [[[10], [20]]]
     )
 
@@ -2386,8 +2413,9 @@ def test_step_fast_encode_unranked_target_alongside_ranked_topk(native: ModuleTy
         fseq, decoded, _ = decode_step_server_message_bytes(cpp_bytes, backend=backend)
         assert fseq == 80
         assert len(decoded) == 1
-        lp_dict = decoded[0].result.log_probs[0][0]
-        assert set(lp_dict.keys()) == {10, 20, 99}
+        lp_dict = require_step_result(decoded[0]).log_probs[0][0]
+        assert isinstance(lp_dict, dict)
+        assert set(lp_dict) == {10, 20, 99}
         assert lp_dict[10].rank == 1
         assert lp_dict[20].rank == 2
         assert lp_dict[99].rank is None
@@ -3029,7 +3057,7 @@ def test_step_fast_decode_simple_logprobs_uses_topk_over_nan_or_mismatched_sampl
         signed_frame, hmac_key, results_map=types.MappingProxyType(results_map)
     )
     assert dec_py is not None and len(dec_py) == 1
-    py_lps = dec_py[0].result.log_probs[0]
+    py_lps = require_step_result(dec_py[0]).log_probs[0]
     assert len(py_lps) == 3
     for got, want in zip(cpp_lps, py_lps):
         assert math.isclose(got, want, rel_tol=1e-5)
@@ -3040,7 +3068,7 @@ def test_step_fast_decode_simple_logprobs_uses_topk_over_nan_or_mismatched_sampl
     )
     assert pre_fin is True
     assert len(dec_cpp_helper) == 1
-    for got, want in zip(dec_cpp_helper[0].result.log_probs[0], py_lps):
+    for got, want in zip(require_step_result(dec_cpp_helper[0]).log_probs[0], py_lps):
         assert math.isclose(got, want, rel_tol=1e-5)
 
 
@@ -3341,7 +3369,9 @@ def test_step_fast_decode_multibeam_merges_row_metadata_matching_python(
         "is_request_done",
         "is_final",
     ):
-        assert getattr(cpp_proxy_2[0].result, attr) == getattr(py_proxy_2[0].result, attr)
+        assert getattr(require_step_result(cpp_proxy_2[0]), attr) == getattr(
+            require_step_result(py_proxy_2[0]), attr
+        )
 
     # Case 2: 3-beam frame verifying max semantics (cached_tokens, decoding_iter),
     # bitwise OR (row_flags), and first-non-sentinel preservation (stop_index, replace_from).
@@ -3388,13 +3418,15 @@ def test_step_fast_decode_multibeam_merges_row_metadata_matching_python(
     )
     assert cpp_proxy_3 is not None and py_proxy_3 is not None
     assert len(cpp_proxy_3) == len(py_proxy_3) == 1
-    assert cpp_proxy_3[0].result.stop_index == 2
-    assert cpp_proxy_3[0].result.replace_from == 1
-    assert cpp_proxy_3[0].result.decoding_iter == 5
-    assert cpp_proxy_3[0].result.cached_tokens == 16
-    assert cpp_proxy_3[0].result.row_flags == (wc.ROW_FLAG_SEQ_FINAL | wc.ROW_FLAG_REQUEST_DONE)
-    assert cpp_proxy_3[0].result.is_request_done is True
-    assert cpp_proxy_3[0].result.is_final is True
+    assert require_step_result(cpp_proxy_3[0]).stop_index == 2
+    assert require_step_result(cpp_proxy_3[0]).replace_from == 1
+    assert require_step_result(cpp_proxy_3[0]).decoding_iter == 5
+    assert require_step_result(cpp_proxy_3[0]).cached_tokens == 16
+    assert require_step_result(cpp_proxy_3[0]).row_flags == (
+        wc.ROW_FLAG_SEQ_FINAL | wc.ROW_FLAG_REQUEST_DONE
+    )
+    assert require_step_result(cpp_proxy_3[0]).is_request_done is True
+    assert require_step_result(cpp_proxy_3[0]).is_final is True
     for attr in (
         "output_token_ids",
         "sequence_index",
@@ -3406,7 +3438,9 @@ def test_step_fast_decode_multibeam_merges_row_metadata_matching_python(
         "is_request_done",
         "is_final",
     ):
-        assert getattr(cpp_proxy_3[0].result, attr) == getattr(py_proxy_3[0].result, attr)
+        assert getattr(require_step_result(cpp_proxy_3[0]), attr) == getattr(
+            require_step_result(py_proxy_3[0]), attr
+        )
 
 
 def test_step_fast_encode_dict_logprob_descriptor_rank_and_logprob_parity(
@@ -3523,8 +3557,9 @@ def test_step_fast_encode_dict_logprob_descriptor_rank_and_logprob_parity(
         fseq, decoded, _ = decode_step_server_message_bytes(cpp_bytes, backend=backend)
         assert fseq == 240
         assert len(decoded) == 1
-        tok0_lps = decoded[0].result.log_probs[0][0]
-        assert set(tok0_lps.keys()) == {60, 61, 62}
+        tok0_lps = require_step_result(decoded[0]).log_probs[0][0]
+        assert isinstance(tok0_lps, dict)
+        assert set(tok0_lps) == {60, 61, 62}
         assert tok0_lps[61].rank == 1
         assert tok0_lps[62].rank == 2
         assert tok0_lps[60].rank == 9
@@ -3532,13 +3567,15 @@ def test_step_fast_encode_dict_logprob_descriptor_rank_and_logprob_parity(
         assert math.isclose(tok0_lps[62].logprob, -0.75, rel_tol=1e-5)
         assert math.isclose(tok0_lps[60].logprob, -3.5, rel_tol=1e-5)
 
-        tok1_lps = decoded[0].result.log_probs[0][1]
-        assert set(tok1_lps.keys()) == {70}
+        tok1_lps = require_step_result(decoded[0]).log_probs[0][1]
+        assert isinstance(tok1_lps, dict)
+        assert set(tok1_lps) == {70}
         assert tok1_lps[70].rank == 7
         assert math.isclose(tok1_lps[70].logprob, -1.25, rel_tol=1e-5)
 
-        tok2_lps = decoded[0].result.log_probs[0][2]
-        assert set(tok2_lps.keys()) == {80, 81}
+        tok2_lps = require_step_result(decoded[0]).log_probs[0][2]
+        assert isinstance(tok2_lps, dict)
+        assert set(tok2_lps) == {80, 81}
         assert tok2_lps[81].rank == 1
         assert tok2_lps[80].rank is None
         assert math.isclose(tok2_lps[81].logprob, -0.5, rel_tol=1e-5)
@@ -3712,7 +3749,7 @@ def test_step_fast_decode_preserves_genuine_leading_nan_vs_disagg_sentinel(
         msg.ParseFromString(wire_bytes)
         py_decoded = decode_step_frame(msg)
         assert len(py_decoded) == 1
-        py_lps = py_decoded[0].result.log_probs[0]
+        py_lps = require_step_result(py_decoded[0]).log_probs[0]
         assert len(py_lps) == 2
         assert isinstance(py_lps[0], float) and math.isnan(py_lps[0])
         assert math.isclose(py_lps[1], -0.5, rel_tol=1e-5)
@@ -3746,9 +3783,9 @@ def test_step_fast_decode_preserves_genuine_leading_nan_vs_disagg_sentinel(
                 wire_bytes, results_map=results_map, backend="cpp"
             )
             assert fseq_dec == 270 and pre_fin is True and len(dec_cpp) == 1
-            assert len(dec_cpp[0].result.log_probs[0]) == 2
-            assert math.isnan(dec_cpp[0].result.log_probs[0][0])
-            assert math.isclose(dec_cpp[0].result.log_probs[0][1], -0.5, rel_tol=1e-5)
+            assert len(require_step_result(dec_cpp[0]).log_probs[0]) == 2
+            assert math.isnan(require_step_result(dec_cpp[0]).log_probs[0][0])
+            assert math.isclose(require_step_result(dec_cpp[0]).log_probs[0][1], -0.5, rel_tol=1e-5)
 
     # 2. Disaggregated omitted-first-token row (len(lp_seq) == len(tokens) - 1) encoded via
     #    encode_step_responses_bytes still strips the leading sentinel in both C++ and Python.
@@ -3778,8 +3815,8 @@ def test_step_fast_decode_preserves_genuine_leading_nan_vs_disagg_sentinel(
         disagg_msg.ParseFromString(disagg_wire)
         py_disagg = decode_step_frame(disagg_msg)
         assert len(py_disagg) == 1
-        assert len(py_disagg[0].result.log_probs[0]) == 1
-        assert math.isclose(py_disagg[0].result.log_probs[0][0], -0.5, rel_tol=1e-5)
+        assert len(require_step_result(py_disagg[0]).log_probs[0]) == 1
+        assert math.isclose(require_step_result(py_disagg[0]).log_probs[0][0], -0.5, rel_tol=1e-5)
 
         for simple_fmt in (False, True):
             results_map = {
@@ -3914,9 +3951,9 @@ def test_step_fast_encode_respects_falsy_logprob_storage(native: ModuleType) -> 
 
     fseq, decoded, pre_fin = decode_step_server_message_bytes(cpp_bytes, backend="cpp")
     assert fseq == 280 and pre_fin is True and len(decoded) == 1
-    assert decoded[0].result.output_token_ids == [[55, 56]]
-    assert decoded[0].result.log_probs is None
-    assert decoded[0].result.cum_log_probs is None
+    assert require_step_result(decoded[0]).output_token_ids == [[55, 56]]
+    assert require_step_result(decoded[0]).log_probs is None
+    assert require_step_result(decoded[0]).cum_log_probs is None
 
 
 def test_step_fast_decode_single_token_disagg_omitted_logprobs_roundtrip(
@@ -3974,8 +4011,8 @@ def test_step_fast_decode_single_token_disagg_omitted_logprobs_roundtrip(
 
         py_decoded = decode_step_frame(msg)
         assert len(py_decoded) == 1
-        assert py_decoded[0].result.output_token_ids == [[42]]
-        assert py_decoded[0].result.log_probs == [[]]
+        assert require_step_result(py_decoded[0]).output_token_ids == [[42]]
+        assert require_step_result(py_decoded[0]).log_probs == [[]]
 
         for simple_fmt in (False, True):
             results_map = {
@@ -4004,7 +4041,7 @@ def test_step_fast_decode_single_token_disagg_omitted_logprobs_roundtrip(
                 wire_bytes, results_map=results_map, backend="cpp"
             )
             assert fseq_dec == 290 and pre_fin is True and len(dec_cpp) == 1
-            assert dec_cpp[0].result.log_probs == [[]]
+            assert require_step_result(dec_cpp[0]).log_probs == [[]]
 
 
 def test_step_fast_decode_simple_logprobs_missing_tok_with_nan_sampled_returns_nan(
@@ -4070,7 +4107,7 @@ def test_step_fast_decode_simple_logprobs_missing_tok_with_nan_sampled_returns_n
         signed_frame, hmac_key, results_map=types.MappingProxyType(results_map)
     )
     assert dec_py is not None and len(dec_py) == 1
-    py_lps = dec_py[0].result.log_probs[0]
+    py_lps = require_step_result(dec_py[0]).log_probs[0]
     assert len(py_lps) == 2
     assert math.isclose(py_lps[0], -0.10, rel_tol=1e-5)
     assert isinstance(py_lps[1], float) and math.isnan(py_lps[1])
@@ -4079,7 +4116,7 @@ def test_step_fast_decode_simple_logprobs_missing_tok_with_nan_sampled_returns_n
         raw_msg, results_map=results_map, backend="cpp"
     )
     assert pre_fin is True and len(dec_cpp_helper) == 1
-    helper_lps = dec_cpp_helper[0].result.log_probs[0]
+    helper_lps = require_step_result(dec_cpp_helper[0]).log_probs[0]
     assert len(helper_lps) == 2
     assert math.isclose(helper_lps[0], -0.10, rel_tol=1e-5)
     assert isinstance(helper_lps[1], float) and math.isnan(helper_lps[1])
@@ -4144,8 +4181,8 @@ def test_step_fast_decode_disagg_omitted_first_with_canonical_nan_logprob(
 
         py_decoded = decode_step_frame(msg)
         assert len(py_decoded) == 1
-        assert py_decoded[0].result.output_token_ids == [[10, 20]]
-        py_lps = py_decoded[0].result.log_probs[0]
+        assert require_step_result(py_decoded[0]).output_token_ids == [[10, 20]]
+        py_lps = require_step_result(py_decoded[0]).log_probs[0]
         assert len(py_lps) == 1
         assert isinstance(py_lps[0], float) and math.isnan(py_lps[0])
 
@@ -4180,7 +4217,7 @@ def test_step_fast_decode_disagg_omitted_first_with_canonical_nan_logprob(
                 wire_bytes, results_map=results_map, backend="cpp"
             )
             assert fseq_dec == 292 and pre_fin is True and len(dec_cpp) == 1
-            helper_lps = dec_cpp[0].result.log_probs[0]
+            helper_lps = require_step_result(dec_cpp[0]).log_probs[0]
             assert len(helper_lps) == 1
             assert isinstance(helper_lps[0], float) and math.isnan(helper_lps[0])
 
@@ -4188,7 +4225,7 @@ def test_step_fast_decode_disagg_omitted_first_with_canonical_nan_logprob(
                 signed_frame, hmac_key, results_map=types.MappingProxyType(results_map)
             )
             assert dec_py_proxy is not None and len(dec_py_proxy) == 1
-            proxy_lps = dec_py_proxy[0].result.log_probs[0]
+            proxy_lps = require_step_result(dec_py_proxy[0]).log_probs[0]
             assert len(proxy_lps) == 1
             assert isinstance(proxy_lps[0], float) and math.isnan(proxy_lps[0])
 
@@ -4309,7 +4346,7 @@ def test_step_fast_decode_unranked_single_entry_logprob_preserves_none_rank(
     msg.ParseFromString(cpp_bytes)
     py_decoded = decode_step_frame(msg)
     assert len(py_decoded) == 1
-    py_lp_dict = py_decoded[0].result.log_probs[0][0]
+    py_lp_dict = require_step_result(py_decoded[0]).log_probs[0][0]
     assert isinstance(py_lp_dict, dict)
     assert set(py_lp_dict.keys()) == {42}
     assert math.isclose(py_lp_dict[42].logprob, -0.5, rel_tol=1e-5)
@@ -4335,7 +4372,7 @@ def test_step_fast_decode_unranked_single_entry_logprob_preserves_none_rank(
 
     fseq_dec, dec_cpp, pre_fin = decode_step_server_message_bytes(cpp_bytes, backend="cpp")
     assert fseq_dec == 296 and pre_fin is True and len(dec_cpp) == 1
-    helper_lp_dict = dec_cpp[0].result.log_probs[0][0]
+    helper_lp_dict = require_step_result(dec_cpp[0]).log_probs[0][0]
     assert isinstance(helper_lp_dict, dict)
     assert set(helper_lp_dict.keys()) == {42}
     assert math.isclose(helper_lp_dict[42].logprob, -0.5, rel_tol=1e-5)
@@ -4399,7 +4436,7 @@ def test_step_fast_decode_simple_logprobs_duplicate_tok_id_last_wins(
         signed_frame, hmac_key, results_map=types.MappingProxyType(results_map)
     )
     assert dec_py is not None and len(dec_py) == 1
-    py_lps = dec_py[0].result.log_probs[0]
+    py_lps = require_step_result(dec_py[0]).log_probs[0]
     assert len(py_lps) == 1
     assert math.isclose(py_lps[0], -0.75, rel_tol=1e-5)
     assert math.isclose(cpp_lps[0], py_lps[0], rel_tol=1e-5)
@@ -4408,7 +4445,7 @@ def test_step_fast_decode_simple_logprobs_duplicate_tok_id_last_wins(
         raw_msg, results_map=results_map, backend="cpp"
     )
     assert fseq_helper == 297 and pre_fin is True and len(dec_cpp_helper) == 1
-    assert math.isclose(dec_cpp_helper[0].result.log_probs[0][0], -0.75, rel_tol=1e-5)
+    assert math.isclose(require_step_result(dec_cpp_helper[0]).log_probs[0][0], -0.75, rel_tol=1e-5)
 
 
 def test_step_fast_encode_checks_has_error_before_error_msg_on_slotted_response(
@@ -4463,7 +4500,7 @@ def test_step_fast_encode_checks_has_error_before_error_msg_on_slotted_response(
     fseq, dec, _ = decode_step_server_message_bytes(fast_bytes, backend="cpp")
     assert fseq == 298 and len(dec) == 1
     assert dec[0].client_id == 980
-    assert dec[0].result.output_token_ids == [[55]]
+    assert require_step_result(dec[0]).output_token_ids == [[55]]
 
     # When has_error() is True, encode_step_fast bails out without calling error_msg.
     err_rsp = _CppLikeResponse(981, None, has_err=True)
@@ -4610,7 +4647,7 @@ def test_row_flag_has_logprobs_three_row_roundtrip_parity(native: ModuleType) ->
             wire_bytes, results_map=results_map, backend="cpp"
         )
         assert fseq_h == 310 and pre_fin is True and len(dec_h) == 3
-        assert dec_h[1].result.log_probs is None
+        assert require_step_result(dec_h[1]).log_probs is None
 
 
 def test_step_fast_decode_out_of_topk_sampled_token_is_first_dict_key(
@@ -4644,7 +4681,8 @@ def test_step_fast_decode_out_of_topk_sampled_token_is_first_dict_key(
     msg.ParseFromString(wire_bytes)
 
     py_rsps = decode_step_frame(msg)
-    py_dict = py_rsps[0].result.log_probs[0][0]
+    py_dict = require_step_result(py_rsps[0]).log_probs[0][0]
+    assert isinstance(py_dict, dict)
     assert list(py_dict.keys()) == [500, 10, 20]
     assert py_dict[500].logprob == pytest.approx(-4.25) and py_dict[500].rank == 9
 
@@ -4948,7 +4986,8 @@ def test_step_fast_encode_nan_target_logprob_parity(native: ModuleType) -> None:
     for backend in ("python", "cpp"):
         fseq, decoded, _ = decode_step_server_message_bytes(cpp_bytes, backend=backend)
         assert fseq == 341
-        lp_dict = decoded[0].result.log_probs[0][0]
+        lp_dict = require_step_result(decoded[0]).log_probs[0][0]
+        assert isinstance(lp_dict, dict)
         assert list(lp_dict.keys()) == [10, 20]
         assert math.isnan(lp_dict[10].logprob)
         assert lp_dict[10].rank == 1
@@ -5153,18 +5192,18 @@ def test_step_fast_encode_decode_preserves_genuine_nan_cum_logprob(native: Modul
         assert pre_fin is expected_pre_fin
         assert len(dec) == 3
 
-        assert dec[0].result.cum_log_probs is not None
+        assert require_step_result(dec[0]).cum_log_probs is not None
         assert len(dec[0].result.cum_log_probs) == 1
         assert math.isnan(dec[0].result.cum_log_probs[0])
-        assert (dec[0].result.row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) != 0
+        assert (require_step_result(dec[0]).row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) != 0
 
-        assert dec[1].result.cum_log_probs is None
-        assert (dec[1].result.row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) == 0
+        assert require_step_result(dec[1]).cum_log_probs is None
+        assert (require_step_result(dec[1]).row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) == 0
 
-        assert dec[2].result.cum_log_probs is not None
+        assert require_step_result(dec[2]).cum_log_probs is not None
         assert len(dec[2].result.cum_log_probs) == 1
         assert math.isclose(dec[2].result.cum_log_probs[0], -1.75, rel_tol=1e-6)
-        assert (dec[2].result.row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) != 0
+        assert (require_step_result(dec[2]).row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) != 0
 
     assert dec_fast[0].result.cum_log_probs is not None
     assert math.isnan(dec_fast[0].result.cum_log_probs[0])

@@ -43,7 +43,7 @@ from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MiniMaxM3SparseAttentionConfig
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import _introspection
+from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, _introspection
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_100f(), reason="M3 offload needs an SM100-family GPU"
@@ -597,6 +597,8 @@ def test_m3_offload_matches_resident_across_partial_blocks_eviction_and_reseatin
             for buffer in layer.buffers:
                 assert buffer.is_sparse == (sparse and buffer.role != Role.INDEX_KEY)
             if sparse:
+                assert isinstance(layer, AttentionLayerConfig)
+                assert layer.sparse_cache is not None
                 assert layer.sparse_cache.include_partial_units
                 assert layer.sparse_cache.num_selected_blocks == TOPK * heads
                 assert layer.sparse_cache.max_cached_units == TOPK * heads + 1
@@ -907,8 +909,10 @@ def test_m3_offload_matches_resident_across_partial_blocks_eviction_and_reseatin
         assert permuted
         # What the fetches copied, in slices of one head's data for one unit. A unit read through
         # every head costs all of them; units some heads never read cost less.
-        _, misses = state.batch.peek_hit_miss_counter()
-        slices = state.batch.peek_copied_slices()
+        batch = state.batch
+        assert batch is not None
+        _, misses = batch.peek_hit_miss_counter()
+        slices = batch.peek_copied_slices()
         assert misses > 0
         assert misses <= slices <= misses * heads, (misses, slices, heads)
         if pattern == "shared":

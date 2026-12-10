@@ -205,12 +205,14 @@ class TestRequestTransferMetrics:
         self, collector, scrape, request_type
     ):
         from tensorrt_llm.disaggregated_params import DisaggregatedParams
-        from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
+        from tensorrt_llm.executor.request import GenerationRequest
+        from tensorrt_llm.llmapi.engine_client.result import GenerationResult
         from tensorrt_llm.sampling_params import SamplingParams
 
-        result = GenerationResultBase(id=1, sampling_params=SamplingParams())
-        result._disaggregated_params = DisaggregatedParams(request_type=request_type)
-        result.prompt_token_ids = [1, 2]
+        request = GenerationRequest([1, 2], SamplingParams()).set_id(1)
+        result = GenerationResult(
+            request, disaggregated_params=DisaggregatedParams(request_type=request_type)
+        )
         output = SimpleNamespace(
             finish_reason="end_id",
             token_ids=[3, 4],
@@ -1123,13 +1125,14 @@ class TestCollectedRequestRecords:
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
 
-        from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
+        from tensorrt_llm.executor.request import GenerationRequest
+        from tensorrt_llm.llmapi.engine_client.result import GenerationResult
         from tensorrt_llm.metrics.perf import PerfMetricsCollector, PerfMetricsRecord
         from tensorrt_llm.sampling_params import SamplingParams
 
-        result = GenerationResultBase(id=1, sampling_params=SamplingParams())
-        result.finished = True
-        result.prompt_token_ids = [1, 2]
+        request = GenerationRequest([1, 2], SamplingParams()).set_id(1)
+        result = GenerationResult(request)
+        result._done = True
         result.per_pos_drafted = [4, 2]
         result.per_pos_accepted = [3, 1]
         output = SimpleNamespace(

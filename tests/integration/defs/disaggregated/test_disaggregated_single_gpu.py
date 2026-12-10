@@ -182,7 +182,7 @@ def mpi_send_termination_request(intercomm):
         intercomm.Disconnect()
 
 
-def mpi_wait_for_workers_ready(intercomm: MPI.Comm) -> None:
+def mpi_wait_for_workers_ready(intercomm: MPI.Intercomm) -> None:
     """Drain every startup outcome before allowing requests or collective shutdown."""
     errors = []
     for _ in range(intercomm.Get_remote_size()):

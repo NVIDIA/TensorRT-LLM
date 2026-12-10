@@ -9,6 +9,7 @@ import inspect
 import os
 import unittest
 import weakref
+from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
 from itertools import product
@@ -64,6 +65,8 @@ class TuningConfig(SimpleNamespace):
 
 
 class TunableRunner:
+    forward: Callable[..., Tensor | None]
+
     def __call__(self, inputs, **kwargs):
         return self.forward(inputs, **kwargs)
 

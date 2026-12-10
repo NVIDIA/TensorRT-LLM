@@ -731,7 +731,9 @@ def _build_distilled_test_models(device):
 
 def _run_distilled_loop(model, device) -> torch.Tensor:
     """The 4-step fixed-sigma SDE denoise loop the distilled checkpoints run."""
-    from diffusers import FlowMatchEulerDiscreteScheduler
+    from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
+        FlowMatchEulerDiscreteScheduler,
+    )
 
     from tensorrt_llm._torch.visual_gen.models.cosmos3.sampling import (
         Cosmos3SamplingPolicy,
@@ -739,6 +741,7 @@ def _run_distilled_loop(model, device) -> torch.Tensor:
     )
 
     scheduler = FlowMatchEulerDiscreteScheduler.from_config(_DISTILLED_SCHEDULER_CONFIG)
+    assert isinstance(scheduler, FlowMatchEulerDiscreteScheduler)
     policy = Cosmos3SamplingPolicy.from_scheduler(scheduler, fixed_sigmas=_DISTILLED_SIGMAS)
     policy.set_timesteps(
         scheduler,
@@ -768,7 +771,7 @@ def _run_distilled_loop(model, device) -> torch.Tensor:
         with torch.inference_mode():
             velocity = model(
                 hidden_states=latents,
-                timestep=raw_timestep / scheduler.config.num_train_timesteps,
+                timestep=raw_timestep / scheduler.config["num_train_timesteps"],
                 raw_timestep=raw_timestep,
                 text_ids=text_ids,
                 text_mask=text_mask,

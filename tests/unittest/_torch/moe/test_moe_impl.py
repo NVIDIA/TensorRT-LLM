@@ -7126,7 +7126,8 @@ def _run_megamoe_prologue_helper() -> Callable[[int, bool, int], torch.Tensor]:
                 actual_expert_shape=None,
                 block_idx=cute.arch.block_idx(),
                 smem_workspace=self.smem,
-                smem_base=storage.buffer.data_ptr(),
+                # CuTe returns the generated SmemStorage instance for a struct allocation.
+                smem_base=storage.buffer.data_ptr(),  # pyrefly: ignore [missing-attribute]
                 device_workspace=self.device,
             )
             pipeline_init_arrive(cluster_shape_mn=(1, 1), is_relaxed=True)
@@ -10351,6 +10352,7 @@ def test_mxfp4_fp8_trtllm_gen_forwards_lean_intermediate_size(
     )
     out = leaf.run_moe(ctx)
 
+    assert isinstance(out, torch.Tensor)
     assert out.shape == (2, 2048)
     assert captured["intermediate_size"] == padded_intermediate
     assert captured["valid_hidden_size"] == 2048

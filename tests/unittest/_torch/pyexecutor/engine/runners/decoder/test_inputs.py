@@ -34,6 +34,7 @@ from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
 from tensorrt_llm._torch.pyexecutor import step_inputs
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
     _NO_EXTRA_INPUTS,
     DecoderInputBuffers,
@@ -785,7 +786,9 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         model_engine, kv_cache_manager = self.enterContext(
             create_model_engine_and_kvcache(spec_config=SADecodingConfig(max_draft_len=3))
         )
-        preparer = model_engine._runner._inputs
+        runner = model_engine._runner
+        assert isinstance(runner, DecoderRunner)
+        preparer = runner._inputs
         buffers = preparer._buffers
         resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager})
         tokens_per_step = 4
@@ -1811,7 +1814,9 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 preparer, manager, metadata = self._setup_mrope_inputs(
                     1024, use_mrope=False, disable_overlap_scheduler=True
                 )
-                manager.has_private_swa_suffix = Mock(return_value=True)
+                self.enterContext(
+                    patch.object(manager, "has_private_swa_suffix", return_value=True, create=True)
+                )
                 preparer.model.model_config.pretrained_config.rope_scaling = None
                 preparer.model.model = SimpleNamespace(
                     ced_kv_precompute=True, decoder_replay_split=20
@@ -1847,7 +1852,9 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 preparer, manager, metadata = self._setup_mrope_inputs(
                     5001, use_mrope=False, disable_overlap_scheduler=not overlap
                 )
-                manager.has_private_swa_suffix = Mock(return_value=True)
+                self.enterContext(
+                    patch.object(manager, "has_private_swa_suffix", return_value=True, create=True)
+                )
                 preparer.model.model_config.pretrained_config.rope_scaling = None
                 preparer.model.model = SimpleNamespace(
                     ced_kv_precompute=True, decoder_replay_split=20

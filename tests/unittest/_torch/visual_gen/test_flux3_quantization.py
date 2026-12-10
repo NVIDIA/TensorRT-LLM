@@ -1187,6 +1187,7 @@ def test_fused_blocks_compile_once(tmp_path, monkeypatch, variant):
 
     torch._dynamo.reset()
     counter = CompileCounter()
+    first = 0
     with torch.inference_mode():
         for index, block in enumerate(blocks):
             torch.compile(block, backend=counter)(hidden, rope, mod)

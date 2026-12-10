@@ -331,6 +331,7 @@ def _logic_attn2d_replicated_kv_unequal_lengths_impl(
             expected_kv_seq_lens = [5] if rank == 0 else [2, 5]
         else:
             expected_kv_seq_lens = [7, 10]
+        assert isinstance(inner, _LSEVanillaAttention)
         assert inner.kv_seq_lens == expected_kv_seq_lens
         assert not inner.saw_key_padding_mask
 

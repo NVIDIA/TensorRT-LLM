@@ -431,6 +431,7 @@ def _run_create_py_executor(
         llm_args=llm_args,
         checkpoint_dir=None,
     )
+    assert isinstance(py_executor, _DummyPyExecutor)
     assert created_executors == [py_executor]
     kv_cache_manager = py_executor.resource_manager.get_resource_manager(
         ResourceManagerType.KV_CACHE_MANAGER

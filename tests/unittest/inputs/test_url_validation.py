@@ -392,6 +392,7 @@ class TestSafeAiohttpGet:
         async def check():
             session = await media_io_module._get_aiohttp_session()
             try:
+                assert isinstance(session.connector, aiohttp.TCPConnector)
                 assert isinstance(session.connector._resolver, _ValidatingResolver)
             finally:
                 await media_io_module._close_aiohttp_session()

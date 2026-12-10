@@ -12,6 +12,7 @@ import json
 import struct
 import threading
 import time
+from collections.abc import AsyncIterator
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
@@ -850,7 +851,7 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
         class _SessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -961,8 +962,10 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
             load = await ctrl.get_load()
             assert load_info_proto_to_iteration_stat(load)["numActiveRequests"] == 2
             stats_resp = await ctrl.get_iteration_stats()
+            assert isinstance(stats_resp, pb.control_pb2.GetIterationStatsResponse)
             assert iteration_stats_proto_to_native(stats_resp.stats[0])["iter"] == 7
             cap_resp = await ctrl.get_kv_capacity()
+            assert isinstance(cap_resp, pb.control_pb2.KvCapacityResponse)
             assert cap_resp.tokens_per_block == 32
 
             sess = SessionClient(channel, endpoint=f"127.0.0.1:{port}")
@@ -1028,7 +1031,7 @@ def test_session_submit_ack_batch_seq_zero_does_not_crash_reader_loop() -> None:
         class _ZeroBatchSeqSessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()

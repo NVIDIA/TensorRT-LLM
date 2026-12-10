@@ -158,6 +158,7 @@ def test_homogeneous_replacement_head_uses_its_checkpoint(
     assert draft.owns_lm_head == owns_head
     assert (draft.lm_head is target_head) == (not owns_head)
     if owns_head:
+        assert isinstance(draft.lm_head.quant_config, QuantConfig)
         assert draft.lm_head.quant_config.quant_algo == head_algo
         packed = head_algo == QuantAlgo.W4A16_NVFP4
         assert draft.lm_head.weight.shape == (32, 8 if packed else 16)

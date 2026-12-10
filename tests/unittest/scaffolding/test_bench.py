@@ -22,9 +22,6 @@ from typing import Iterator, List
 import numpy as np
 import pytest
 
-from tensorrt_llm.executor.request import GenerationRequest
-from tensorrt_llm.llmapi.engine_client.result import GenerationResult
-from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.scaffolding import (GenerationTask,
                                       NativeGenerationController,
                                       ScaffoldingBenchRequest, ScaffoldingLlm,
@@ -98,10 +95,6 @@ def _mock_benchmark_clock() -> Iterator[None]:
 class DummyWorker(Worker):
 
     async def dummy_generation_handler(self, task: GenerationTask):
-        task.result = GenerationResult(
-            GenerationRequest(prompt_token_ids=[0],
-                              sampling_params=SamplingParams()))
-        task.result._done = True
         task.output_str = OUTPUT_STR
         return TaskStatus.SUCCESS
 
@@ -118,6 +111,7 @@ class DummyTaskCollection(TaskCollection):
         pass
 
     def after_yield(self, tasks: List[Task]):
+        assert isinstance(tasks[0], GenerationTask)
         self.output_len = len(tasks[0].output_str)
 
 

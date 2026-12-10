@@ -377,6 +377,7 @@ class DecoderForwardTestCase(unittest.TestCase):
 
     def test_forward_allows_guided_context_logits_on_graph_hit(self) -> None:
         engine, kv_cache_manager, resource_manager, graph_runner = self._make_engine()
+        assert isinstance(engine._runner, DecoderRunner)
         engine._runner.guided_decoder = Mock()
         context = self._request([11, 22, 33, 44], 1, seq_slot=0)
         self._prefill_all_but_last_token(engine, kv_cache_manager, resource_manager, context)
@@ -1028,7 +1029,9 @@ class ModelEngineTestCase(unittest.TestCase):
 
         # Test with a huge batch size. The warmup run should bail out of
         # warmup instead of crashing (there's not enough KV cache space for this).
-        model_engine._runner._config.cuda_graph_batch_sizes.append(1000000000)
+        runner = model_engine._runner
+        assert isinstance(runner, DecoderRunner)
+        runner._config.cuda_graph_batch_sizes.append(1000000000)
 
         num_free_before = kv_cache_manager.get_num_free_blocks()
         model_engine.warmup(resource_manager)
@@ -1491,11 +1494,13 @@ def test_engine_forward_preserves_raw_decoder_outputs(
 ) -> None:
     engine, resources = _model_engine_with_runner(None, kv_cache_manager=object())
     engine._warmup_depth = int(is_dummy)
-    engine._runner._forward_decoder = Mock(return_value=raw_output)
+    assert isinstance(engine._runner, DecoderRunner)
+    forward_decoder = Mock(return_value=raw_output)
+    engine._runner._forward_decoder = forward_decoder
 
     assert engine.forward(ScheduledRequests(), resources, runtime_draft_len=2) is raw_output
-    assert engine._runner._forward_decoder.call_args.args[0].runtime_draft_len == 2
-    assert engine._runner._forward_decoder.call_args.kwargs == {"is_dummy": is_dummy}
+    assert forward_decoder.call_args.args[0].runtime_draft_len == 2
+    assert forward_decoder.call_args.kwargs == {"is_dummy": is_dummy}
 
 
 @pytest.mark.cpu_only

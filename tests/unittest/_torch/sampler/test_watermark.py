@@ -460,7 +460,9 @@ class TestHandler:
             fallback = torch.randint(0, 3, (4,), device="cuda", dtype=torch.int32)
             rows = reference.plan_reference(slots, enabled)
             draw = rows.seeds if rows.draw_seeds is None else rows.draw_seeds
-            routed += int((rows.draw_seeds != rows.seeds).sum()) if routing else 0
+            if routing:
+                assert rows.draw_seeds is not None
+                routed += int((rows.draw_seeds != rows.seeds).sum())
             keyed = gumbel_sample_reference(probs, draw[:, 0])
             expected = torch.where(rows.active[:, 0], keyed.to(torch.int32), fallback)
             reference.commit_reference(rows, expected)
@@ -506,6 +508,7 @@ class TestHandler:
             slots, enabled = _device([0]), _device([True], torch.bool)
             drafts = torch.zeros(1, 39, dtype=torch.int64, device="cuda")
             rows = handler.plan(slots, enabled, drafts)
+            assert rows.draw_seeds is not None and rows.seeds_secondary is not None
             picked = (rows.draw_seeds == rows.seeds_secondary).cpu().numpy()[0]
             assert (picked == routed[generated : generated + 40]).all()
             reference = handler.plan_reference(slots, enabled, drafts)

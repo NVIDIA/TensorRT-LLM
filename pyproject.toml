@@ -862,6 +862,7 @@ project-excludes = [
     "tensorrt_llm/_torch/attention/kernels/**",
     "tensorrt_llm/_torch/attention/backends/prims_ts/**",
     "tensorrt_llm/_torch/modeling_v2/**",
+    "tests/integration/defs/thirdparty/**",
     "tests/unittest/_torch/modeling_v2/**",
 ]
 # Keep test helper paths out of product import resolution.
@@ -930,6 +931,38 @@ ignore-missing-imports = [
     "modelexpress.load_strategy",
     "modelexpress.engines",
     "bindings.internal.batch_manager.kv_cache_manager_v2",
+    # Third-party imports that may be absent in the release-check environment.
+    "aiohttp",
+    "aiohttp.test_utils",
+    "annotated_types",
+    "cupti",
+    "google.protobuf",
+    "google.protobuf.descriptor",
+    "google.protobuf.message",
+    "grpc",
+    "grpc.*",
+    "grpc_health.v1",
+    "httpx",
+    "huggingface_hub",
+    "huggingface_hub.errors",
+    "ml_dtypes",
+    "mpi4py",
+    "mpi4py.MPI",
+    "mpi4py.util",
+    "nccl.ep",
+    "numpy",
+    "numpy.typing",
+    "nvtx",
+    "pynvml",
+    "scipy",
+    "strenum",
+    "tokenizers",
+    "tokenizers.models",
+    "tqdm",
+    "transformers",
+    "urllib3.util.retry",
+    "zmq",
+    "zmq.asyncio",
 ]
 
 [tool.pyrefly.errors]
@@ -944,14 +977,11 @@ missing-argument = "error"
 unexpected-keyword = "error"
 unexpected-positional-argument = "error"
 
-[[tool.pyrefly.sub-config]]
-matches = "tests/**"
-[tool.pyrefly.sub-config.errors]
-missing-attribute = "ignore"
-
 # Test settings are read by scripts/run_pyrefly.sh, not by Pyrefly directly.
 [tool.pyrefly-tests]
 project-includes = ["tests"]
+# Match the minimum Python version declared in setup.py.
+python-version = "3.12"
 # Paths are relative to the repository root and apply only to the test pass.
 # The wrapper appends literal __extra_import_path__ directories found under tests/.
 # Ancestor directories use fallback resolution instead of becoming global roots.
@@ -980,6 +1010,7 @@ enable-fallback-search-path = true
 
 # Diagnostics for dynamically loaded modules and unresolved names.
 [tool.pyrefly-exclusions]
+modules = ["grpc"]
 symbols = [
     "etcd3.*",
     "PreTrainedConfig",

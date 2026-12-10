@@ -157,6 +157,7 @@ def test_layouts_name_a_torch_element_type_without_its_module():
 def test_token_major_split_resolves_its_tokens_from_the_buffer():
     layout = ByHead(token_major=True).resolve(_site(1024, kv_heads=(4, 8), ranks=2, tokens=16))
 
+    assert isinstance(layout, ByHead)
     assert layout.tokens == 16
     layout.check(1024)
 
@@ -344,6 +345,7 @@ def test_rescale_lays_the_same_space_out_over_another_rank_count():
     # Sections split by byte: 32, 16 and 16 bytes per rank over TP2 are 16, 8 and 8 over 4.
     sections = Sectioned((32, 16, 16))
     scaled, size = sections.rescale(64, 2, 4)
+    assert isinstance(scaled, Sectioned)
     assert (scaled.section_bytes, size) == ((16, 8, 8), 32)
     assert scaled.space(size, 4) == sections.space(64, 2)
     assert scaled.pieces(size, 4, 3) == (Piece(48, 0, 16), Piece(88, 16, 8), Piece(120, 24, 8))

@@ -514,7 +514,7 @@ def _run_shared_moe(
     indirect=["parallel_moe_executor"],
 )
 def test_deepseek_v41_shared_moe(
-    parallel_moe_executor: MPIPoolExecutor | None,
+    parallel_moe_executor: tuple[MPIPoolExecutor, int] | None,
     ep_size: int,
     attention_dp: bool,
     moe_backend: str,
@@ -525,8 +525,8 @@ def test_deepseek_v41_shared_moe(
     if parallel_moe_executor is None:
         _run_shared_moe(ep_size, attention_dp, moe_backend, comm_method, num_tokens, nvfp4_input)
         return
-    world_size = parallel_moe_executor.num_workers
-    results = parallel_moe_executor.map(
+    executor, world_size = parallel_moe_executor
+    results = executor.map(
         _run_shared_moe,
         repeat(ep_size, world_size),
         repeat(attention_dp, world_size),

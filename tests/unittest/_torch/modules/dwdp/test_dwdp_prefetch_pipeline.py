@@ -41,6 +41,8 @@ class _Event:
 
 
 class _Stream:
+    device: torch.device
+
     def __init__(self, name: str, log: List[Tuple[str, ...]]) -> None:
         self.name = name
         self._log = log

@@ -488,7 +488,9 @@ def test_who_asked_survives_the_mapping():
 
     session.cancel_local(by_peer=True)
 
-    assert handle.poll().by_peer is True
+    outcome = handle.poll()
+    assert isinstance(outcome, Cancelled)
+    assert outcome.by_peer is True
 
 
 def test_a_piece_that_broke_on_its_own_is_not_relabelled_by_a_later_cancel():
@@ -949,8 +951,9 @@ def test_delivered_outcome_precedes_later_session_terminal_events(ending: str) -
     else:
         session.cancel_local(by_peer=ending == "peer_cancel")
 
-    assert isinstance(handle.poll(), Delivered)
-    assert handle.poll().token_end == TOKENS
+    outcome = handle.poll()
+    assert isinstance(outcome, Delivered)
+    assert outcome.token_end == TOKENS
 
 
 def test_delivered_sender_piece_survives_a_direct_sibling_failure_without_polling() -> None:

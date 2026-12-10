@@ -15,6 +15,7 @@ neither GPUs nor models.
 import datetime
 import queue as _stdlib_queue
 import threading
+from collections.abc import Callable
 
 import pytest
 
@@ -27,6 +28,8 @@ pytestmark = pytest.mark.cpu_only
 
 class _EngineStub:
     """Stub for self.worker.engine: returns whatever the test plugged in."""
+
+    can_enqueue_requests: Callable[[], bool]
 
     def __init__(
         self,

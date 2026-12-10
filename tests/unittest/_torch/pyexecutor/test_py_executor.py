@@ -4489,7 +4489,6 @@ def _make_adp_executor(
         if enable_non_overlap_adp_forward_intent is None
         else enable_non_overlap_adp_forward_intent
     )
-    executor.add_dummy_calls = []
     executor.model_engine = Mock(
         max_num_tokens=max_num_tokens,
         max_seq_len=max_seq_len,
@@ -4527,7 +4526,6 @@ def _make_adp_executor(
     kv_cache_manager.is_context_only_cache = False
 
     def _add_dummy(**kwargs):
-        executor.add_dummy_calls.append(kwargs)
         state = _STATE_GENERATION_IN_PROGRESS if kwargs["is_gen"] else LlmRequestState.CONTEXT_INIT
         req = _make_adp_request(
             state,
@@ -4544,6 +4542,12 @@ def _make_adp_executor(
     executor.resource_manager = Mock()
     executor.resource_manager.get_resource_manager.return_value = None
     return executor
+
+
+def _recorded_dummy_calls(executor: PyExecutor) -> list[dict[str, object]]:
+    manager = executor.kv_cache_manager
+    assert isinstance(manager, Mock)
+    return [call.kwargs for call in manager.add_dummy_requests.call_args_list]
 
 
 def _run_pad(stub: PyExecutor) -> None:
@@ -4566,7 +4570,7 @@ def test_pad_dummy_skipped_for_single_rank_attention_dp():
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert stub.active_requests == []
 
 
@@ -4580,7 +4584,7 @@ def test_pad_dummy_single_rank_attention_dp_with_kv_connector(capacity_only: boo
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == (0 if capacity_only else 1)
+    assert len(_recorded_dummy_calls(stub)) == (0 if capacity_only else 1)
 
 
 def test_adp_dummy_role_set_to_ctx_on_context_only_request():
@@ -4671,7 +4675,7 @@ def test_disabled_adp_dummy_fix_gate_preserves_pp_behavior(state):
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert len(stub.active_requests) == 1
 
 
@@ -4686,7 +4690,7 @@ def test_pad_dummy_added_when_only_to_complete_requests_disagg():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     assert len(stub.active_requests) == 2
 
 
@@ -4707,7 +4711,7 @@ def test_pad_dummy_tolerates_active_request_overshoot():
 
     # Both requests are schedulable, so no dummy is added; pin it so the test
     # cannot pass on an early return or a stray pad.
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert len(stub.active_requests) == 2
 
 
@@ -4724,7 +4728,7 @@ def test_pad_dummy_added_when_overshoot_has_no_schedulable_requests():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     assert len(stub.active_requests) == 3
 
 
@@ -4740,7 +4744,7 @@ def test_pad_dummy_added_when_only_wait_scheduler_requests_disagg():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     assert len(stub.active_requests) == 2
 
 
@@ -4758,7 +4762,7 @@ def test_pad_dummy_tolerates_surplus_over_expected_on_busy_rank() -> None:
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert len(stub.active_requests) == 3
     # Tolerating must not leak a mutated expectation to downstream consumers.
     assert stub.expected_num_active_requests == 2
@@ -4775,7 +4779,7 @@ def test_pad_dummy_still_added_when_surplus_requests_are_unschedulable() -> None
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     assert stub.expected_num_active_requests == 2
 
 
@@ -4790,7 +4794,7 @@ def test_encoder_init_uses_encoder_decoder_scheduler_state_window():
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert len(stub.active_requests) == 1
 
 
@@ -4813,7 +4817,7 @@ def test_encoder_decoder_disagg_wait_and_transfer_states_are_not_schedulable(sta
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     assert len(stub.active_requests) == 2
 
 
@@ -4827,7 +4831,7 @@ def test_decoder_context_waiting_for_encoder_output_is_not_counted():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     assert len(stub.active_requests) == 2
 
 
@@ -4844,7 +4848,7 @@ def test_pad_does_not_warn_when_surplus_is_only_retiring_requests():
         _run_pad(stub)
 
     assert mock_logger.warning.call_count == 0
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
 
 
 def test_pad_still_warns_on_a_genuine_routable_surplus():
@@ -4994,7 +4998,11 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
     ):
         admitted = PyExecutor._fetch_new_requests(stub, waiting_queue, retiring)
 
-    assert [item.id for item in admitted] == expected_admitted_ids
+    admitted_ids = []
+    for item in admitted:
+        assert isinstance(item, RequestQueueItem)
+        admitted_ids.append(item.id)
+    assert admitted_ids == expected_admitted_ids
     assert [item.id for item in waiting_queue] == [10, 11, 12, 13][len(expected_admitted_ids) :]
     assert live == [4]
     assert stub.num_fetch_requests == len(expected_admitted_ids)
@@ -5014,8 +5022,8 @@ def test_generic_disagg_adp_mixed_rank_states_stay_queueable():
     _run_pad(busy_rank)
     _run_pad(terminal_rank)
 
-    assert busy_rank.add_dummy_calls == []
-    assert len(terminal_rank.add_dummy_calls) == 1
+    assert _recorded_dummy_calls(busy_rank) == []
+    assert len(_recorded_dummy_calls(terminal_rank)) == 1
     rank_batch_sizes = [
         busy_rank._count_schedulable_active_requests(),
         terminal_rank._count_schedulable_active_requests(),
@@ -5108,10 +5116,10 @@ def test_adp_pad_dummy_ctx_preserves_helix_two_token_minimum():
     stub.kv_cache_manager.get_num_available_tokens.assert_called_once_with(
         token_num_upper_bound=2, max_num_draft_tokens=0
     )
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     # add_dummy_requests applies the same Helix minimum when constructing the
     # request; keep the caller's generic context minimum at one token.
-    assert stub.add_dummy_calls[0]["token_nums"] == [1]
+    assert _recorded_dummy_calls(stub)[0]["token_nums"] == [1]
 
 
 def test_adp_pad_dummy_checks_full_generation_capacity():
@@ -5237,7 +5245,7 @@ def test_pad_dummy_skips_when_active_request_present():
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert len(stub.active_requests) == 1
 
 
@@ -5266,8 +5274,8 @@ def test_pad_dummy_ctx_uses_minimal_prompt_independent_of_configured_limits(
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    call = stub.add_dummy_calls[0]
+    assert len(_recorded_dummy_calls(stub)) == 1
+    call = _recorded_dummy_calls(stub)[0]
     assert call["token_nums"] == [1]
     assert call["is_gen"] is False
     assert stub.active_requests[-1].state == LlmRequestState.CONTEXT_INIT
@@ -5280,8 +5288,8 @@ def test_pad_dummy_gen_keeps_default_token_nums():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    call = stub.add_dummy_calls[0]
+    assert len(_recorded_dummy_calls(stub)) == 1
+    call = _recorded_dummy_calls(stub)[0]
     assert call["token_nums"] is None
     assert call["is_gen"] is True
     assert stub.active_requests[-1].state == _STATE_GENERATION_IN_PROGRESS
@@ -5356,9 +5364,9 @@ def test_overlap_adp_preserves_legacy_role_without_forward_intent_collective():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    assert stub.add_dummy_calls[0]["token_nums"] == [1]
-    assert stub.add_dummy_calls[0]["is_gen"] is False
+    assert len(_recorded_dummy_calls(stub)) == 1
+    assert _recorded_dummy_calls(stub)[0]["token_nums"] == [1]
+    assert _recorded_dummy_calls(stub)[0]["is_gen"] is False
     stub.dist.tp_allreduce.assert_not_called()
 
 
@@ -5371,8 +5379,8 @@ def test_pad_dummy_ctx_uses_minimal_prompt_when_max_num_tokens_missing():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    assert stub.add_dummy_calls[0]["token_nums"] == [1]
+    assert len(_recorded_dummy_calls(stub)) == 1
+    assert _recorded_dummy_calls(stub)[0]["token_nums"] == [1]
 
 
 def test_pad_dummy_not_added_when_all_ranks_only_await_kv_transfer():
@@ -5385,7 +5393,7 @@ def test_pad_dummy_not_added_when_all_ranks_only_await_kv_transfer():
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert stub._adp_dummy_is_gen is True
     stub.dist.tp_allreduce.assert_called_once_with(int(_ADPForwardIntent.NONE), op=ReduceOp.MAX)
 
@@ -5401,9 +5409,9 @@ def test_pad_dummy_context_role_re_evaluated_while_local_rank_drains():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    assert stub.add_dummy_calls[0]["token_nums"] == [1]
-    assert stub.add_dummy_calls[0]["is_gen"] is False
+    assert len(_recorded_dummy_calls(stub)) == 1
+    assert _recorded_dummy_calls(stub)[0]["token_nums"] == [1]
+    assert _recorded_dummy_calls(stub)[0]["is_gen"] is False
 
 
 def test_compute_adp_dummy_tokens_splits_context_and_generation_work():
@@ -5443,7 +5451,7 @@ def test_pad_dummy_no_op_when_attention_dp_disabled():
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
 
 
 # ---------------------------------------------------------------------------
@@ -5485,8 +5493,8 @@ def test_pad_empty_batch_adds_generation_dummy_to_scheduled_batch(has_local_requ
     assert dummy in stub.active_requests
     # Post-schedule padding uses a generation dummy for both a starved owner
     # and an owner left empty by cancellation.
-    assert stub.add_dummy_calls[0]["is_gen"] is True
-    assert stub.add_dummy_calls[0]["token_nums"] is None
+    assert _recorded_dummy_calls(stub)[0]["is_gen"] is True
+    assert _recorded_dummy_calls(stub)[0]["token_nums"] is None
 
 
 def test_pad_empty_batch_uses_context_dummy_on_context_only_cache():
@@ -5502,7 +5510,7 @@ def test_pad_empty_batch_uses_context_dummy_on_context_only_cache():
     dummy = scheduled_batch.context_requests[0]
     assert dummy.is_attention_dp_dummy is True
     assert dummy in stub.active_requests
-    call = stub.add_dummy_calls[0]
+    call = _recorded_dummy_calls(stub)[0]
     assert call["is_gen"] is False
     assert call["token_nums"] == [1]
     assert call["max_num_draft_tokens"] == 0
@@ -5524,8 +5532,8 @@ def test_pad_dummy_is_context_on_context_only_cache(
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    call = stub.add_dummy_calls[0]
+    assert len(_recorded_dummy_calls(stub)) == 1
+    call = _recorded_dummy_calls(stub)[0]
     assert call["is_gen"] is False
     assert call["token_nums"] == [1]
     assert stub._adp_dummy_is_gen is False
@@ -5537,8 +5545,8 @@ def test_pad_dummy_keeps_generation_role_on_full_cache():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    assert stub.add_dummy_calls[0]["is_gen"] is True
+    assert len(_recorded_dummy_calls(stub)) == 1
+    assert _recorded_dummy_calls(stub)[0]["is_gen"] is True
 
 
 def test_pad_empty_batch_context_dummy_checks_capacity_without_draft_reserve():
@@ -5565,7 +5573,7 @@ def test_pad_empty_batch_no_op_when_batch_is_not_empty():
 
     _run_pad_empty(stub, scheduled_batch)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert scheduled_batch.generation_requests == []
 
 
@@ -5576,7 +5584,7 @@ def test_pad_empty_batch_no_op_for_single_rank_attention_dp():
 
     _run_pad_empty(stub, scheduled_batch)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert scheduled_batch.batch_size == 0
     assert stub._pending_adp_dummy_request is None
 
@@ -5600,7 +5608,7 @@ def test_pad_empty_batch_no_op_when_attention_dp_disabled():
 
     _run_pad_empty(stub, scheduled_batch)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert scheduled_batch.batch_size == 0
 
 
@@ -5611,7 +5619,7 @@ def test_pad_empty_batch_no_op_when_no_rank_has_active_requests() -> None:
 
     _run_pad_empty(stub, scheduled_batch)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert stub.active_requests == []
     assert scheduled_batch.batch_size == 0
 
@@ -5626,7 +5634,7 @@ def test_pad_empty_batch_respects_max_num_active_requests():
 
     _run_pad_empty(stub, scheduled_batch)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert scheduled_batch.batch_size == 0
 
 
@@ -5638,7 +5646,7 @@ def test_pad_empty_batch_skips_when_dummy_already_active():
 
     _run_pad_empty(stub, scheduled_batch)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
 
 
 def test_pad_empty_batch_degrades_when_kv_cache_cannot_afford_dummy():
@@ -6056,7 +6064,7 @@ def test_native_release_abort_restores_earlier_resources(monkeypatch, rollback_f
     assert (ExecutorMemoryType.KV_CACHE in executor._sleeping_memory_tags) == rollback_fails
     assert ExecutorMemoryType.MODEL_ENGINE_MAIN in executor._sleeping_memory_tags
     assert executor._pp_rebalance_drain_iters == 3
-    if not rollback_fails:
+    if isinstance(caught.value, virtual_memory.MemoryReleaseAbortedError):
         assert caught.value.reuse_state_changed
 
 

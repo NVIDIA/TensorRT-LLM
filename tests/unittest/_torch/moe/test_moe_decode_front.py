@@ -212,7 +212,7 @@ def test_route_front_router_gemm(m):
     x, w, _ = _inputs(m, seed=21 + m)
     rg = df.RouteFrontRouterGemm()
     a = rg(x, w)
-    assert a is not None and torch.equal(a, rg(x, w))
+    assert isinstance(a, torch.Tensor) and torch.equal(a, rg(x, w))
     exact = x.float() @ w.float().t()
     err = (a.float() - exact).abs().max().item()
     err_ref = (_cublas(x, w).float() - exact).abs().max().item()
@@ -1064,7 +1064,8 @@ def test_decode_front_engine_route_gate(
     engine = path[0] == "engine_router"
     # The engine's hand-off is an EngineRouting carrying the candidates; otherwise a plain PreroutedRouting.
     assert isinstance(seen[0], EngineRouting) == engine
-    assert not engine or seen[0].candidates is cand
+    if isinstance(seen[0], EngineRouting):
+        assert seen[0].candidates is cand
 
 
 def test_engine_route_decision_is_kept_per_token_count(monkeypatch: pytest.MonkeyPatch) -> None:

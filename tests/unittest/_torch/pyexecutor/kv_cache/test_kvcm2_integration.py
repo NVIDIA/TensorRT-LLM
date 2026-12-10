@@ -689,10 +689,9 @@ def test_base_config_uses_local_attention_window_order() -> None:
         pp_layers=[3, 4],
     )
 
-    assert [layer.sliding_window_size for layer in config.layers] == [
-        128,
-        None,
-    ]
+    for layer, expected in zip(config.layers, (128, None), strict=True):
+        assert isinstance(layer, AttentionLayerConfig)
+        assert layer.sliding_window_size == expected
 
 
 @pytest.mark.parametrize("kv_cache_type", [CacheType.SELF, CacheType.SELFKONLY])
@@ -765,10 +764,9 @@ def test_zero_size_layers_are_removed_before_pool_allocation(
         assert manager.head_dim_per_layer == [head_dim[2], head_dim[4]]
         assert manager.max_attention_window_vec == [None, TOKENS_PER_BLOCK]
         assert [layer.layer_id for layer in config.layers] == [0, 1]
-        assert [layer.sliding_window_size for layer in config.layers] == [
-            None,
-            TOKENS_PER_BLOCK,
-        ]
+        for layer, expected in zip(config.layers, (None, TOKENS_PER_BLOCK), strict=True):
+            assert isinstance(layer, AttentionLayerConfig)
+            assert layer.sliding_window_size == expected
         assert config.initial_pool_ratio == pytest.approx([0.5, 0.5])
         assert all(buffer.size > 0 for layer in config.layers for buffer in layer.buffers)
         assert set(manager.layer_to_pool_mapping_dict) == {0, 1}
@@ -1313,6 +1311,8 @@ def test_zero_size_filter_keeps_a_sparse_fetch_path() -> None:
 
     kept, emptied = manager._remove_zero_size_buffers(config).layers
 
+    assert isinstance(kept, AttentionLayerConfig)
+    assert isinstance(emptied, AttentionLayerConfig)
     assert kept.sparse_cache is not None
     assert kept.sparse_cache.max_cached_units == 2
     assert emptied.sparse_cache is None
@@ -1718,7 +1718,9 @@ def test_one_model_prompt_lookahead_configures_reuse_backoff(
         tokens_per_block=TOKENS_PER_BLOCK,
         cache_tiers=[GpuCacheTierConfig(quota=1 << 30)],
     )
-    assert core_config.layers[0].sliding_window_size == expected_windows[0]
+    layer = core_config.layers[0]
+    assert isinstance(layer, AttentionLayerConfig)
+    assert layer.sliding_window_size == expected_windows[0]
     assert core_config.reuse_match_backoff == 1
     assert replace(core_config, commit_min_snapshot=True).reuse_match_backoff == 1
 
@@ -3675,7 +3677,7 @@ def test_disagg_generation_drafter_writes_stay_on_its_own_draft_pages(
         spec_metadata = DFlashSpecMetadata(
             max_num_requests=2, max_draft_len=max_draft_len, max_total_draft_tokens=max_draft_len
         )
-        spec_metadata._dflash_worker = worker
+        setattr(spec_metadata, "_dflash_worker", worker)
 
         def prepare(request_ids: list[int]) -> None:
             """DFlashSpecMetadata.prepare() for a batch of generation rows at
@@ -3890,7 +3892,7 @@ def test_trailing_drafter_slot_reads_only_pages_its_request_holds(
         spec_metadata = DFlashSpecMetadata(
             max_num_requests=2, max_draft_len=max_draft_len, max_total_draft_tokens=max_draft_len
         )
-        spec_metadata._dflash_worker = worker
+        setattr(spec_metadata, "_dflash_worker", worker)
         spec_metadata.request_ids = [request.py_request_id]
         spec_metadata.num_generations = 1
         spec_metadata.seq_lens = [max_draft_len + 1]
@@ -4416,6 +4418,7 @@ def test_adp_dummy_grows_unpaired_draft_mirror(path: str) -> None:
             cleanup, spec, joint_reuse=False, transactional=path == "transactional"
         )
         draft = executor.draft_kv_cache_manager
+        assert isinstance(executor.scheduler, KVCacheV2Scheduler)
         assert executor.scheduler._joint_draft_manager is None
 
         previous_batch = None
@@ -6921,6 +6924,7 @@ def test_sparse_ordinal_overflow_fails_startup_on_every_rank(local_overflow: boo
     config = _sparse_arena_config(2, False)
     # Only the token-sparse rank exceeds the limit; the four-token units fit.
     layer = config.layers[0]
+    assert isinstance(layer, AttentionLayerConfig)
     layer.sparse_cache = SparseCacheConfig(
         num_selected_blocks=2, max_cached_units=4, unit_tokens=1 if local_overflow else 4
     )
@@ -9330,7 +9334,8 @@ class TestLongPrefillDemotion:
         items = []
         for request_id, conversation_id, prompt in turns:
             request = trtllm.Request(input_token_ids=prompt, max_tokens=1)
-            request.py_scheduling_params = None
+            request.py_scheduling_params = None  # pyrefly: ignore [missing-attribute]
+            # pyrefly: ignore [missing-attribute]
             request.py_conversation_params = ConversationParams(conversation_id=conversation_id)
             items.append(RequestQueueItem(request_id, request))
         router.route_requests([RankState(rank=0)], items, max_num_active_requests=8)

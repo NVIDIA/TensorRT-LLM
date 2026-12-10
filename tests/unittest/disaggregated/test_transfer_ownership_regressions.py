@@ -132,6 +132,10 @@ class _TrackingLock:
 class _ReceiverProbe:
     """Minimal receiver that publishes one destination to two writers."""
 
+    _agent: SimpleNamespace
+    _registrar: Mock
+    _get_session: Callable[[int], RxSession]
+
     def __init__(self) -> None:
         self._enforce_physical_ownership = True
         self._session: RxSession | None = None
@@ -1612,7 +1616,8 @@ def test_concurrent_shutdown_is_serialized() -> None:
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
     transceiver._shutdown_complete = False
-    transceiver._shutdown_lock = _TrackingLock(lock_events)
+    shutdown_lock = _TrackingLock(lock_events)
+    transceiver._shutdown_lock = shutdown_lock
     transceiver._send_sessions = {}
     transceiver._send_reqs = {}
     transceiver._recv_sessions = {}
@@ -1625,7 +1630,7 @@ def test_concurrent_shutdown_is_serialized() -> None:
     assert entered.wait(timeout=10)
 
     def second_shutdown() -> None:
-        transceiver._shutdown_lock.tracked_thread_id = threading.get_ident()
+        shutdown_lock.tracked_thread_id = threading.get_ident()
         transceiver.shutdown()
 
     second = _start_checked_thread(second_shutdown, thread_results)
@@ -2788,6 +2793,7 @@ def test_pre_cancelled_sender_does_not_publish_from_transceiver() -> None:
     transceiver.respond_and_send_async(request)
 
     session = transceiver._send_sessions[rid]
+    assert isinstance(session, transfer_mod.TxSession)
     assert session.status == SessionStatus.CANCELLED
     outcome = session._logical_outcomes.terminal
     assert outcome.status is SessionStatus.CANCELLED
@@ -5329,7 +5335,8 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
     sender._recover_agent = Mock()
     race = queue.Queue()
     receiver = object.__new__(Receiver)
-    receiver._sessions_lock = _TrackingLock(race)
+    sessions_lock = _TrackingLock(race)
+    receiver._sessions_lock = sessions_lock
     receiver._sessions = {0: object()}
     receiver._pre_cancelled_rids = {}
     receiver._shutdown = False
@@ -5342,7 +5349,7 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
     admissions = queue.Queue()
 
     def admit_second_peer():
-        receiver._sessions_lock.tracked_thread_id = threading.get_ident()
+        sessions_lock.tracked_thread_id = threading.get_ident()
         try:
             receiver.setup_session(late_receive)
         except transfer_mod.ReceiveAdmissionFenced:
@@ -5358,8 +5365,10 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
         fence()
         admissions.put(thread)
 
-    sender._fence_unless_receiving = lambda fence: receiver.run_without_live_sessions(
-        lambda: admit_then_fence(fence)
+    setattr(
+        sender,
+        "_fence_unless_receiving",
+        lambda fence: receiver.run_without_live_sessions(lambda: admit_then_fence(fence)),
     )
     sender._agent = Mock()
     sender._agent.load_remote_agent.side_effect = RuntimeError("NIXL_ERR_INVALID_PARAM")

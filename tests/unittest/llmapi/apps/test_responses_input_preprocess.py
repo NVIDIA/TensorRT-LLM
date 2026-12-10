@@ -24,6 +24,7 @@ import asyncio
 
 import pytest
 import torch
+from openai.types.responses import ResponseFunctionToolCall
 
 from tensorrt_llm.inputs.utils import MultimodalDataTracker
 from tensorrt_llm.serve.chat_utils import parse_chat_message_content
@@ -192,6 +193,7 @@ def test_assistant_item_keeps_its_id():
         ],
     )
     items = request.input
+    assert isinstance(items, list)
     assistant = items[1]
     assistant = assistant if isinstance(assistant, dict) else assistant.model_dump()
     assert assistant.get("id") == "msg_a", "assistant id must survive"
@@ -347,8 +349,13 @@ def test_null_optionals_on_echoed_function_call_are_unset():
             },
         ],
     )
+    assert isinstance(request.input, list)
     call = request.input[1]
-    call_id = call["call_id"] if isinstance(call, dict) else call.call_id
+    if isinstance(call, dict):
+        call_id = call["call_id"]
+    else:
+        assert isinstance(call, ResponseFunctionToolCall)
+        call_id = call.call_id
     assert call_id == "call_0123456789abcdef"
 
 
@@ -517,6 +524,10 @@ def _additional_tools_item(tools):
 
 
 def _namespace(name, *functions):
+    from openai.types.responses import tool
+
+    if not hasattr(tool, "NamespaceTool"):
+        pytest.skip("The installed OpenAI SDK does not support namespace tools")
     return {
         "type": "namespace",
         "name": name,
@@ -543,8 +554,11 @@ def test_additional_tools_are_hoisted_after_the_declared_tools():
         ],
     )
 
-    assert [item.get("type") for item in request.input] == [None]
-    assert [t.name for t in request.tools] == ["existing", "collaboration"]
+    (item,) = request.input
+    assert isinstance(item, dict) and item.get("type") is None
+    existing, collaboration = request.tools
+    assert existing.type == "namespace" and collaboration.type == "namespace"
+    assert [existing.name, collaboration.name] == ["existing", "collaboration"]
     offered = [t.function.name for t in _get_chat_completion_function_tools(request.tools)]
     assert offered == ["existing.a", "collaboration.spawn_agent"]
     resolution = _tool_resolution(request.tools)

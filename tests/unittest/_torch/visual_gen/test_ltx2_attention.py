@@ -102,6 +102,7 @@ def test_attention_ignore_survives_stage2_topology(
     assert model.active_topology == "stage2"
     assert isinstance(attention.attn, UlyssesAttention)
     stage2 = attention.attn.inner_backend
+    assert isinstance(stage2, ToyAttentionBackend)
     assert stage2 is not default and stage2.num_heads == 1
     assert (stage2.quant_attention_config is None) == excluded
     model.set_ulysses_topology(is_stage2=False)

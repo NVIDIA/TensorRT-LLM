@@ -10,9 +10,9 @@ import hashlib
 import hmac
 import json
 import weakref
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import pytest
 
@@ -20,7 +20,7 @@ grpc = pytest.importorskip(  # noqa: E402
     "grpc", reason='gRPC runtime not installed (pip install "grpcio>=1.73.1,<2")'
 )
 pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
-from conftest import AbortError, FakeServicerContext  # noqa: E402
+from servicer_context import AbortError, FakeServicerContext  # noqa: E402
 
 import tensorrt_llm.grpc.openengine.disagg as oe_disagg  # noqa: E402
 import tensorrt_llm.grpc.openengine.formatting as oe_formatting  # noqa: E402
@@ -94,7 +94,17 @@ def _fake_llm_args(**overrides: Any) -> SimpleNamespace:
     return args
 
 
+if TYPE_CHECKING:
+
+    class _GetStats(Protocol):
+        def __call__(self, timeout: float) -> list[dict[str, int]]: ...
+
+
 class _FakeLlm:
+    llm_id: str
+    _check_health: Callable[[], bool]
+    get_stats: "_GetStats"
+
     def __init__(self, results: list[Any]) -> None:
         self.args = _fake_llm_args()
         self.tokenizer = _FakeTokenizer()
@@ -688,6 +698,7 @@ def test_generate_aborts_when_response_stream_closes() -> None:
         responses = servicer.Generate(request, FakeServicerContext())
         response = await responses.__anext__()
         assert response.HasField("token")
+        assert isinstance(responses, AsyncGenerator)
         await responses.aclose()
 
     asyncio.run(close_after_first_response())
@@ -905,6 +916,7 @@ def test_generate_aborts_on_transport_cancellation(cancel_point: str) -> None:
         finally:
             await server.stop(0)
             for stream in streams:
+                assert isinstance(stream, AsyncGenerator)
                 await stream.aclose()
         assert servicer.active_request_count() == 0
 
@@ -939,6 +951,7 @@ def test_generate_aborts_stalled_response_consumer(monkeypatch: pytest.MonkeyPat
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         stalled_response = await responses.__anext__()
+        assert isinstance(responses, AsyncGenerator)
         await responses.aclose()
         return stalled_response
 
@@ -1556,9 +1569,11 @@ def test_stalled_stream_cleanup_does_not_untrack_a_resubmission(
         assert (await second.__anext__()).HasField("token")
         assert servicer.active_request_count() == 1
 
+        assert isinstance(first, AsyncGenerator)
         await first.aclose()
         tracked_after_cleanup = servicer.active_request_count()
         aborted = servicer.abort_request_by_id("dup")
+        assert isinstance(second, AsyncGenerator)
         await second.aclose()
         assert aborted, "the replacement must still be abortable"
         return tracked_after_cleanup

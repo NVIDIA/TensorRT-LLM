@@ -244,6 +244,7 @@ def test_sender_late_done_reports_physical_failure_only(
     )
     sender._sessions[401] = session
     if not auxiliary:
+        assert isinstance(task, transfer_mod.KVSendTask)
         task.expected_transfers = 1
     status = Mock(wait=Mock(return_value=False), is_completed=Mock(return_value=False))
     status.last_status_str.return_value = "ERROR"
@@ -298,6 +299,7 @@ def test_sender_late_done_reports_physical_failure_only(
     messages = [call.args[0] for call in dealer.send.call_args_list]
     if auxiliary:
         assert [message[-1].decode() for message in messages] == ["IN_DOUBT", "FAILED_QUIESCED"]
+        assert isinstance(task, transfer_mod.AuxSendTask)
         assert task._transfer_count == 1
         session._claim_aux_terminal_result.assert_called_once_with(7)
     else:
@@ -307,6 +309,7 @@ def test_sender_late_done_reports_physical_failure_only(
             transfer_mod.AgentResult.FAILED_QUIESCED,
         ]
         assert decoded[1][:3] == (7, 401, 3)
+        assert isinstance(task, transfer_mod.KVSendTask)
         assert task.transferred_count == 1
 
 
@@ -447,9 +450,11 @@ def test_committed_session_outcome_survives_late_settlement(
     if cancelled:
         assert session.cancel_local(by_peer=terminal_kind == "peer_cancel")
     if direction == "send":
+        assert isinstance(task, transfer_mod.KVSendTask)
         task.mark_physical_operation_in_doubt(7)
         task.fail(RuntimeError("backend outcome ambiguous"))
     else:
+        assert isinstance(session, transfer_mod.RxSession)
         _publish_report_tokens(session)
         session.process_kv_agent_result(
             7,
@@ -463,12 +468,14 @@ def test_committed_session_outcome_survives_late_settlement(
     if poll_early:
         early_outcome = handle.poll()
         assert isinstance(early_outcome, expected_type)
-        if cancelled:
+        if isinstance(early_outcome, Cancelled):
             assert early_outcome.by_peer is (terminal_kind == "peer_cancel")
     assert not task.resources_drained
     if direction == "send":
+        assert isinstance(task, transfer_mod.KVSendTask)
         assert task.poll_in_doubt_physical_operation(7)
     else:
+        assert isinstance(session, transfer_mod.RxSession)
         _publish_report_tokens(session)
         session.process_kv_agent_result(
             7,
@@ -481,7 +488,7 @@ def test_committed_session_outcome_survives_late_settlement(
     assert task.resources_drained
     for outcome in (handle.poll(), TaskHandle(session, task, token_end=16).poll()):
         assert isinstance(outcome, expected_type)
-        if cancelled:
+        if isinstance(outcome, Cancelled):
             assert outcome.by_peer is (terminal_kind == "peer_cancel")
     assert session.close()
 

@@ -209,6 +209,15 @@ def _build(
     monkeypatch.setitem(sys.modules, _BREAKABLE_PACKAGE, breakable)
 
     class Config:
+        max_tokens_per_rank: int
+        topk: int
+        ctas: int
+        ep_size: int
+        logical_expert_count: int
+        extra_slots_per_rank: int
+        local_rank: int
+        threads: int
+
         def __init__(self, **values: int) -> None:
             self.__dict__.update(values)
             self.route_count = self.max_tokens_per_rank * self.topk

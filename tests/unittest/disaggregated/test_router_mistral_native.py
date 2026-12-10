@@ -139,7 +139,8 @@ def _server_fingerprint(model_dir: str, checkpoint_format: str, resources=None):
 @pytest.fixture
 def same_server(router, checkpoint):
     """The router's server reports the fingerprint of a server of the same checkpoint."""
-    fingerprint = _server_fingerprint(*checkpoint, router._render_resources("m"))
+    model_dir, checkpoint_format = checkpoint
+    fingerprint = _server_fingerprint(model_dir, checkpoint_format, router._render_resources("m"))
     router._server_info = {_SERVER: {"render_fingerprint": fingerprint}}
     yield fingerprint
     router._server_info = {}
@@ -232,6 +233,7 @@ def test_a_generation_router_leaves_the_relayed_context_ids_to_the_worker(router
     request = service._get_gen_request(
         ChatCompletionRequest(model="m", messages=messages), context_response, 1
     )
+    assert isinstance(request, ChatCompletionRequest)
     assert len(request.messages) == 1
     assert router._routing_key_sync(request)["num_tokens"] == len(context_ids)
     # The worker decodes the relayed ids only when the request carries no plain ids.

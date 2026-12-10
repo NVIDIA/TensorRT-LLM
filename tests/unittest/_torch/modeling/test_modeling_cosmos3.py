@@ -121,6 +121,7 @@ def test_cosmos3_preserves_prepared_video_frame_count(
     monkeypatch.setattr(media_io, "_get_cv2", lambda: _FakeCv2(prepared_frame_count))
     decoded_video = media_io._load_video_by_cv2("prepared-video.mp4", **media_io_kwargs["video"])
 
+    assert isinstance(decoded_video.frames, np.ndarray)
     assert decoded_video.frames.shape[0] == prepared_frame_count
     assert decoded_video.metadata["frames_indices"] == list(range(prepared_frame_count))
 

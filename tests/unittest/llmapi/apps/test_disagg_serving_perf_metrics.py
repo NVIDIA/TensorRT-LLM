@@ -186,12 +186,14 @@ async def send_request(
             stream=stream,
         )
         if stream:
+            assert isinstance(completion, openai.AsyncStream)
             output = []
             async for chunk in completion:
                 output.append(chunk.choices[0].text)
             assert len(output) > 0
             message = "".join(output)
         else:
+            assert isinstance(completion, openai.types.Completion)
             assert completion.id is not None
             message = completion.choices[0].text
         # Qwen3-0.6B (migrated from TinyLlama) answers "2" without a

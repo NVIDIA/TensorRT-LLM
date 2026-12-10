@@ -1022,6 +1022,7 @@ def test_final_completion_precedes_delayed_perf_logging(final_piece: str, monkey
 
     def delayed_diagnostic(*args):
         if final_piece.startswith("send"):
+            assert isinstance(session, transfer_mod.TxSession)
             session._sender._get_result_dealer.return_value.send.assert_called_once()
         clock.return_value = 100.0
         watchdog.progress()

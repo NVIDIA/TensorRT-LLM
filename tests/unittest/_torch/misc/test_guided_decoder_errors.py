@@ -68,10 +68,9 @@ def _request(request_id: int):
     )
 
 
-def _batch(*requests, batch_no: int = 0) -> ScheduledRequests:
+def _batch(*requests) -> ScheduledRequests:
     batch = ScheduledRequests()
     batch.generation_requests = list(requests)
-    batch.batch_no = batch_no
     return batch
 
 
@@ -138,7 +137,6 @@ def _loop_executor(monkeypatch, decoder, batches, log):
     profiler = MagicMock()
     profiler.__enter__.return_value = Mock()
     executor._profiler = Mock(return_value=profiler)
-    executor._profile_enabled = False
     executor._overlap_loop_stream_scope = MagicMock()
     executor.hang_detector = MagicMock()
     executor._step_scope = MagicMock()
@@ -192,18 +190,20 @@ def _loop_executor(monkeypatch, decoder, batches, log):
     executor._can_queue = Mock(return_value=(True, True))
     executor._kv_connector_start_batch = Mock(return_value=(True, True))
     executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
+    batch_numbers = {batch: number for number, batch in enumerate(batches, start=1)}
     current = {"batch_no": None}
 
     def forward_step(scheduled_batch, *args):
         # The model engine hands every forwarded batch to the decoder.
         decoder.add_batch()
-        current["batch_no"] = scheduled_batch.batch_no
-        log.append(("forward", scheduled_batch.batch_no))
+        current["batch_no"] = batch_numbers[scheduled_batch]
+        log.append(("forward", current["batch_no"]))
         return {"logits": object()}
 
     def sample_async(scheduled_batch, batch_outputs):
-        log.append(("sample", scheduled_batch.batch_no))
-        return SimpleNamespace(batch_no=scheduled_batch.batch_no, device=None)
+        batch_no = batch_numbers[scheduled_batch]
+        log.append(("sample", batch_no))
+        return SimpleNamespace(batch_no=batch_no, device=None)
 
     def update_requests(sample_state, *args):
         log.append(("synchronize", sample_state.batch_no))
@@ -214,7 +214,9 @@ def _loop_executor(monkeypatch, decoder, batches, log):
     def handle_responses(**kwargs):
         previous = executor.previous_batch
         batch_no = (
-            previous.scheduled_requests.batch_no if previous is not None else current["batch_no"]
+            batch_numbers[previous.scheduled_requests]
+            if previous is not None
+            else current["batch_no"]
         )
         log.append(("responses", batch_no))
         return []
@@ -269,7 +271,7 @@ def _loop_executor(monkeypatch, decoder, batches, log):
 
 def _three_batches():
     """The same two generation requests scheduled three iterations in a row."""
-    return [_batch(_request(7), _request(8), batch_no=n) for n in (1, 2, 3)]
+    return [_batch(_request(7), _request(8)) for _ in range(3)]
 
 
 def _between(log, event, after, before):
@@ -320,7 +322,7 @@ def test_pp_executed_batch_fails_the_request_once_its_batch_is_synchronized(monk
     handles the batch, before its responses."""
     log = []
     decoder = _FakeCapturableDecoder({1: [(7, _ERROR)]})
-    batch = _batch(_request(7), _request(8), batch_no=1)
+    batch = _batch(_request(7), _request(8))
     executor = _loop_executor(monkeypatch, decoder, [batch], log)
     executor._handle_responses = lambda **kwargs: log.append(("responses", 1)) or []
     executor.dist = Mock(is_last_pp_rank=True, is_second_last_pp_rank=False)
@@ -351,11 +353,13 @@ def test_overlap_loop_withholds_the_first_token_of_a_failed_request(monkeypatch)
     responses, once the batch is synchronized."""
     log = []
     decoder = _FakeCapturableDecoder({1: [(7, _ERROR)]})
-    executor = _loop_executor(monkeypatch, decoder, _three_batches()[:2], log)
+    batches = _three_batches()[:2]
+    executor = _loop_executor(monkeypatch, decoder, batches, log)
     executor.enable_early_first_token_response = True
 
     def emit_first_token_responses(batch, skip_request_ids=frozenset()):
-        log.append(("first_tokens", batch.batch_no, frozenset(skip_request_ids)))
+        batch_no = batches.index(batch) + 1
+        log.append(("first_tokens", batch_no, frozenset(skip_request_ids)))
 
     executor._emit_first_token_responses = emit_first_token_responses
 

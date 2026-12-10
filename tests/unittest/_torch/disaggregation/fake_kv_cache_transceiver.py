@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from typing import Dict, List, Optional
+from unittest.mock import Mock
 
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     CtxTransferStatus,
@@ -44,6 +45,9 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
     Requests are tracked by ``py_request_id``; test requests only need
     ``py_request_id`` and a writable ``state`` attribute.
     """
+
+    _fp4_mla_bridge_enabled: bool
+    _describe_transfer_timeout: Mock
 
     kv_transfer_poll_interval_ms = 1000
 

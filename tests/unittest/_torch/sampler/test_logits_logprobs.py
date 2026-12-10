@@ -336,6 +336,7 @@ def test_sampled_token_always_in_logprobs(logprobs_k: int, logprobs_mode: str, s
         )
 
         for token_idx, (sampled_token_id, token_logprobs) in enumerate(zip(token_ids, logprobs)):
+            assert isinstance(token_logprobs, dict)
             print(
                 f"\n  Token {token_idx}: "
                 f"ID={sampled_token_id}, "
@@ -416,6 +417,7 @@ def test_sampled_token_always_in_prompt_logprobs(logprobs_k: int, simple_llm: LL
         )
 
         for token_idx, (sampled_token_id, token_logprobs) in enumerate(zip(token_ids, logprobs)):
+            assert isinstance(token_logprobs, dict)
             print(
                 f"\n  Token {token_idx}: "
                 f"ID={sampled_token_id}, "
@@ -640,6 +642,8 @@ def test_logprobs_against_logits(
         if prompt_logprobs_k is not None and logprobs_k is not None:
             last_context_logprob = output.outputs[0].prompt_logprobs[-1]
             first_generation_logprob = output.outputs[0].logprobs[0]
+            assert isinstance(last_context_logprob, dict)
+            assert isinstance(first_generation_logprob, dict)
             less_prompt_logprobs = prompt_logprobs_k <= logprobs_k
             expected = last_context_logprob if less_prompt_logprobs else first_generation_logprob
             compare = first_generation_logprob if less_prompt_logprobs else last_context_logprob
@@ -953,6 +957,7 @@ def test_processed_logprobs_e2e(logprobs_k: int, simple_llm: LLM):
             expected_logprobs = torch.nn.functional.log_softmax(
                 adjusted_logits_for_token, dim=-1
             ).to(device="cpu")
+            assert isinstance(token_logprobs_dict, dict)
             for logprob_token, logprob_values in token_logprobs_dict.items():
                 expected_logprob = expected_logprobs[logprob_token]
                 returned_logprob = logprob_values.logprob
@@ -991,9 +996,11 @@ def test_logprobs_match_hf_tp2():
     output = list(llm.generate(prompts, sampling_params=sampling_params))[0]
 
     trtllm_token_ids = output.outputs[0].token_ids
-    trtllm_logprobs = torch.tensor(
-        [list(lp.values())[0].logprob for lp in output.outputs[0].logprobs]
-    )
+    logprobs = []
+    for entry in output.outputs[0].logprobs:
+        assert isinstance(entry, dict)
+        logprobs.append(next(iter(entry.values())).logprob)
+    trtllm_logprobs = torch.tensor(logprobs)
 
     base_ids = hf_tokenizer.encode(prompts[0], return_tensors="pt").to("cuda")
     hf_logprobs = []

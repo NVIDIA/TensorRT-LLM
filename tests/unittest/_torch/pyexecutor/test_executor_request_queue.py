@@ -105,8 +105,8 @@ def test_checkpoint_private_permit_is_single_use(executor_queue, legacy):
                      max_tokens=2,
                      sampling_config=SamplingConfig())
     if legacy:
-        native.py_checkpoint_validation_token = "private"
-        native.py_prompt_trimmed_prefix = 1
+        native.py_checkpoint_validation_token = "private"  # pyrefly: ignore [missing-attribute]
+        native.py_prompt_trimmed_prefix = 1  # pyrefly: ignore [missing-attribute]
         request = ExecutorRequest.adapt(native)
     else:
         request = ExecutorRequest(

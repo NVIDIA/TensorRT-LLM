@@ -33,7 +33,7 @@ import threading
 import time
 import unittest
 from dataclasses import replace
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from unittest import mock
 
 import cuda.bindings.driver as drv
@@ -205,6 +205,9 @@ def tearDownModule() -> None:
 
 class _Transport:
     """A test class's transport (set per class by _per_transport), its module directory and its remote tier."""
+
+    if TYPE_CHECKING:
+        skipTest = unittest.TestCase.skipTest
 
     transport: str = "nixl"
 

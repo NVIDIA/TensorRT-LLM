@@ -148,10 +148,21 @@ class FrameRow:
     lp_rank: list[int] | None = None
     # Per-token top-k list: list[list[tuple[int, float]]] aligned with `tokens`
     lp_topk: list[list[tuple[int, float]]] | None = None
-    # output_pb2.RowExtra, its serialized bytes, or None
     extra: ProtoMessage | bytes | bytearray | memoryview | None = None
     # Average decoded tokens per iteration so far (optional; NaN when omitted)
     avg_decoded_tokens_per_iter: float | None = None
+
+    def parsed_extra(self) -> pb.output_pb2.RowExtra | None:
+        """Return a local RowExtra from a message or serialized row metadata."""
+        extra = self.extra
+        if extra is None or isinstance(extra, pb.output_pb2.RowExtra):
+            return extra
+        if isinstance(extra, (bytes, bytearray, memoryview)):
+            return pb.output_pb2.RowExtra.FromString(bytes(extra))
+        expected = pb.output_pb2.RowExtra.DESCRIPTOR.full_name
+        if extra.DESCRIPTOR.full_name != expected:
+            raise TypeError(f"Expected {expected}, got {extra.DESCRIPTOR.full_name}")
+        return pb.output_pb2.RowExtra.FromString(extra.SerializeToString())
 
 
 def encode_frame(
@@ -165,7 +176,7 @@ def encode_frame(
     iteration_stats: Sequence[ProtoMessage | bytes | bytearray | memoryview] = (),
     lora_set_changed: Sequence[ProtoMessage | bytes | bytearray | memoryview] = (),
     backend: str | None = None,
-) -> ProtoMessage:
+) -> pb.output_pb2.Frame:
     """Encode a sequence of FrameRow objects into a columnar output_pb2.Frame.
 
     ``backend`` selects the codec implementation (``'auto'``, ``'cpp'``, or ``'python'``).
@@ -206,7 +217,7 @@ def _encode_frame_python(
     acks: Sequence[ProtoMessage | bytes | bytearray | memoryview],
     iteration_stats: Sequence[ProtoMessage | bytes | bytearray | memoryview],
     lora_set_changed: Sequence[ProtoMessage | bytes | bytearray | memoryview],
-) -> ProtoMessage:
+) -> pb.output_pb2.Frame:
     n = len(rows)
     frame = pb.output_pb2.Frame(
         frame_seq=frame_seq,
@@ -384,7 +395,7 @@ def _encode_frame_python(
     return frame
 
 
-def decode_frame(frame: ProtoMessage, *, backend: str | None = None) -> list[FrameRow]:
+def decode_frame(frame: pb.output_pb2.Frame, *, backend: str | None = None) -> list[FrameRow]:
     """Decode a columnar output_pb2.Frame into FrameRow objects with strict CSR validation.
 
     ``backend`` selects the codec implementation (``'auto'``, ``'cpp'``, or ``'python'``).
@@ -400,12 +411,11 @@ def _parse_row_extras(rows: list[FrameRow]) -> list[FrameRow]:
     """Turn the serialized RowExtra the native decoder leaves on rows into messages."""
     for row in rows:
         if isinstance(row.extra, (bytes, bytearray, memoryview)):
-            raw = row.extra if isinstance(row.extra, bytes) else bytes(row.extra)
-            row.extra = pb.output_pb2.RowExtra.FromString(raw)
+            row.extra = row.parsed_extra()
     return rows
 
 
-def _decode_frame_python(frame: ProtoMessage) -> list[FrameRow]:
+def _decode_frame_python(frame: pb.output_pb2.Frame) -> list[FrameRow]:
     n = int(frame.n_rows)
     if n == 0:
         if len(frame.extras) > 0:
@@ -599,11 +609,11 @@ class ClientMessageView:
 
     kind: str | None
     consumed_frame_seq: int = 0
-    requests: list[ProtoMessage] = dataclasses.field(default_factory=list)
+    requests: list[pb.request_pb2.Request] = dataclasses.field(default_factory=list)
     cancels: list[tuple[int, int]] = dataclasses.field(default_factory=list)
     cancel_all: bool = False
     cancel_all_reason: int = 0
-    open: ProtoMessage | None = None
+    open: pb.session_pb2.SessionOpen | None = None
 
 
 _SERVER_PAYLOAD_TYPES: dict[str, type[ProtoMessage]] = {
@@ -654,7 +664,7 @@ def _decoded_frame_from_native(
     )
 
 
-def _decoded_frame_from_message(frame: ProtoMessage) -> DecodedFrame:
+def _decoded_frame_from_message(frame: pb.output_pb2.Frame) -> DecodedFrame:
     return DecodedFrame(
         frame_seq=frame.frame_seq,
         iter_first=frame.iter_first,
@@ -964,12 +974,14 @@ def raw_bytes_to_tensor(
     return np.frombuffer(raw, dtype=np.dtype(np_name)).reshape(shape_tuple).copy()
 
 
-def tensor_to_inline_tensor(tensor: object) -> ProtoMessage:
+def tensor_to_inline_tensor(tensor: object) -> pb.common_pb2.InlineTensor:
     dt, shape, raw = tensor_to_raw_bytes(tensor)
     return pb.common_pb2.InlineTensor(dtype=dt, shape=shape, data=raw)
 
 
-def inline_tensor_to_tensor(msg: ProtoMessage, *, prefer_torch: bool = True) -> object:
+def inline_tensor_to_tensor(
+    msg: pb.common_pb2.InlineTensor, *, prefer_torch: bool = True
+) -> object:
     return raw_bytes_to_tensor(msg.dtype, list(msg.shape), msg.data, prefer_torch=prefer_torch)
 
 
@@ -1030,7 +1042,7 @@ def _write_all_fd(fd: int, mv: memoryview) -> None:
 
 def write_shm_bytes(
     raw: bytes | bytearray | memoryview, *, prefix: str = _SHM_DEFAULT_PREFIX
-) -> ProtoMessage:
+) -> pb.common_pb2.ShmLocation:
     """Write raw bytes-like buffer to a shared-memory file and return common_pb2.ShmLocation.
 
     Uses ``posix_fallocate`` + ``mmap`` on the primary path when supported, and falls back to
@@ -1111,7 +1123,7 @@ def sweep_shm_token(token: str) -> int:
 
 
 def _open_shm_readonly_fd(
-    loc: ProtoMessage,
+    loc: pb.common_pb2.ShmLocation,
     *,
     required_prefix: str = _SHM_DEFAULT_PREFIX,
 ) -> tuple[int, int]:
@@ -1207,7 +1219,7 @@ def _read_shm_fd_slice(
 
 
 def _read_shm_into_bytearray(
-    loc: ProtoMessage,
+    loc: pb.common_pb2.ShmLocation,
     *,
     unlink: bool = False,
     max_bytes: int | None = None,
@@ -1235,7 +1247,7 @@ def _read_shm_into_bytearray(
 
 
 def read_shm_bytes(
-    loc: ProtoMessage,
+    loc: pb.common_pb2.ShmLocation,
     *,
     unlink: bool = False,
     max_bytes: int | None = None,
@@ -1249,7 +1261,7 @@ def read_shm_bytes(
 
 
 def read_shm_bytearray(
-    loc: ProtoMessage,
+    loc: pb.common_pb2.ShmLocation,
     *,
     unlink: bool = False,
     max_bytes: int | None = None,
@@ -1261,7 +1273,9 @@ def read_shm_bytearray(
     )
 
 
-def unlink_shm(loc: ProtoMessage, *, required_prefix: str = _SHM_DEFAULT_PREFIX) -> None:
+def unlink_shm(
+    loc: pb.common_pb2.ShmLocation, *, required_prefix: str = _SHM_DEFAULT_PREFIX
+) -> None:
     path = _shm_path_for_name(loc.name, required_prefix=required_prefix)
     try:
         st = os.lstat(path)
@@ -1674,7 +1688,7 @@ def close_cuda_ipc_handle(ptr: int) -> None:
     _CUDA_IPC.close_mem_handle(ptr)
 
 
-def make_cuda_ipc_ref(tensor: object) -> tuple[ProtoMessage, object] | None:
+def make_cuda_ipc_ref(tensor: object) -> tuple[pb.common_pb2.TensorRef, object] | None:
     """Create a TensorRef using raw CUDA Runtime IPC if ``tensor`` is a CUDA torch.Tensor.
 
     Returns ``(TensorRef, keepalive)`` or ``None`` if CUDA IPC is unavailable, where ``keepalive``
@@ -1750,7 +1764,7 @@ def make_cuda_ipc_ref(tensor: object) -> tuple[ProtoMessage, object] | None:
 
 
 def open_cuda_ipc_ref(
-    ref: ProtoMessage,
+    ref: pb.common_pb2.TensorRef,
     *,
     byte_offset: int = 0,
     byte_length: int = 0,
@@ -1865,7 +1879,7 @@ def python_to_typed_value(
     value: object,
     *,
     expected_kind: int | None = None,
-) -> ProtoMessage:
+) -> pb.common_pb2.TypedValue:
     """Convert a Python scalar/bytes/list/JSON value to common_pb2.TypedValue.
 
     When ``value`` is an empty list/tuple, ``expected_kind`` disambiguates between ``I64List``
@@ -1911,7 +1925,7 @@ def python_to_typed_value(
     return pb.common_pb2.TypedValue(json=json.dumps(value, sort_keys=True, separators=(",", ":")))
 
 
-def typed_value_to_python(tv: ProtoMessage) -> object:
+def typed_value_to_python(tv: pb.common_pb2.TypedValue) -> object:
     kind = tv.WhichOneof("value")
     if kind == "bool_value":
         return bool(tv.bool_value)
@@ -1937,7 +1951,7 @@ def dict_to_typed_extension(
     mapping: Mapping[str, object],
     *,
     key_kinds: Mapping[str, int] | None = None,
-) -> ProtoMessage:
+) -> pb.common_pb2.TypedExtension:
     entries = [
         pb.common_pb2.ExtensionEntry(
             key=str(k),
@@ -1951,7 +1965,7 @@ def dict_to_typed_extension(
     return pb.common_pb2.TypedExtension(ext_namespace=namespace, entries=entries)
 
 
-def typed_extension_to_dict(ext: ProtoMessage) -> dict[str, object]:
+def typed_extension_to_dict(ext: pb.common_pb2.TypedExtension) -> dict[str, object]:
     return {e.key: typed_value_to_python(e.value) for e in ext.entries}
 
 
@@ -1963,8 +1977,8 @@ _SIGNED_HANDOFF_DOMAIN = b"trtllm.engine.v1.SignedHandoff\x00"
 
 
 def sign_handoff(
-    handoff_msg: ProtoMessage, key: bytes | None = None, key_id: str = ""
-) -> ProtoMessage:
+    handoff_msg: pb.disagg_pb2.KvHandoff, key: bytes | None = None, key_id: str = ""
+) -> pb.disagg_pb2.SignedHandoff:
     """Wrap KvHandoff in SignedHandoff. When key is None/empty, emits an unsigned envelope."""
     raw = handoff_msg.SerializeToString()
     if not key:
@@ -1979,11 +1993,11 @@ def sign_handoff(
 
 
 def verify_and_unpack_handoff(
-    signed: ProtoMessage,
+    signed: pb.disagg_pb2.SignedHandoff,
     keys: Mapping[str, bytes] | None = None,
     *,
     require_signature: bool | None = None,
-) -> ProtoMessage:
+) -> pb.disagg_pb2.KvHandoff:
     """Verify MAC (if keys configured, required, or present) before parsing KvHandoff."""
     must_verify = bool(keys) if require_signature is None else bool(require_signature)
     if signed.key_id and not signed.mac:

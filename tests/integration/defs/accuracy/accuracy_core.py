@@ -315,6 +315,7 @@ def assert_kv_cache_reuse_for_llm(
 
 
 class AccuracyTask:
+    EVALUATE_KWARGS: dict[str, object]
     REFERENCE_DIR = f"{os.path.dirname(__file__)}/references"
 
     # Dataset

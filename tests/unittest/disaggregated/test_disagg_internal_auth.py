@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
+from test_common.serve.fakes import FakeLLM
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.conversation_id import SUBAGENT_AFFINITY_HEADER
@@ -274,6 +275,7 @@ def test_completion_handler_passes_affinity_to_generate(tmp_path) -> None:
             headers={"content-type": "application/json", **headers},
         )
         assert response.status_code == 200, response.text
+        assert isinstance(server.generator, FakeLLM)
         (call,) = server.generator.generate_calls
         assert call.kwargs["scheduling_params"].subagent_affinity_id == "parent"
 

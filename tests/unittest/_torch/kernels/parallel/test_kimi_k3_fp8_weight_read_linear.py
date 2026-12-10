@@ -106,9 +106,10 @@ def test_fine_grained_mxfp8_preserves_cancellation(m: int, n: int, k: int) -> No
         )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     saw_split_k_four = False
+    saved_activation = None
     if m == 8:
         activation_bytes = activation.view(torch.uint8)
-        original_bytes = activation_bytes.clone()
+        saved_activation = activation_bytes, activation_bytes.clone()
     for config in tactics:
         tactic = config[0][1]
         is_split_k_four = tactic[0] == "base" and tactic[8] == 4
@@ -120,7 +121,8 @@ def test_fine_grained_mxfp8_preserves_cancellation(m: int, n: int, k: int) -> No
                 activation, weight_fp8, activation_scale, weight_scale, fine_grained_m=True
             )
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        if m == 8:
+        if saved_activation is not None:
+            activation_bytes, original_bytes = saved_activation
             graph = torch.cuda.CUDAGraph()
             with tuner.replay(config), torch.cuda.graph(graph):
                 replayed = torch.ops.trtllm.cute_dsl_mxfp8_gemm_rubin(
@@ -285,7 +287,7 @@ def test_forward_prequantized_matches_bf16():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @RUBIN
-def test_forward_uses_specialized_quant():
+def test_forward_uses_specialized_quant(monkeypatch):
     """Every call must use the specialized quantizer and fine-M runner."""
     _, mod = _make(512, 1024, seed=8)
     x = torch.randn((64, 1024), device="cuda", dtype=torch.bfloat16)
@@ -306,14 +308,11 @@ def test_forward_uses_specialized_quant():
             fine_grained_m.append(kwargs["fine_grained_m"])
             return real_gemm(*args, **kwargs)
 
-    torch.ops.trtllm.fp8_quantize_1x128_cutedsl_ue8m0 = _QuantSpy()
-    torch.ops.trtllm.cute_dsl_mxfp8_gemm_rubin = _GemmSpy()
-    try:
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.ops.trtllm, "fp8_quantize_1x128_cutedsl_ue8m0", _QuantSpy())
+        patch.setattr(torch.ops.trtllm, "cute_dsl_mxfp8_gemm_rubin", _GemmSpy())
         mod(x)
         mod(x)
-    finally:
-        torch.ops.trtllm.fp8_quantize_1x128_cutedsl_ue8m0 = real_quant
-        torch.ops.trtllm.cute_dsl_mxfp8_gemm_rubin = real_gemm
 
     assert quant_calls == [64, 64]
     assert fine_grained_m == [True, True]

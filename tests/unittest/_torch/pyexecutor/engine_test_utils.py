@@ -106,14 +106,12 @@ def _create_request(num_tokens: int, req_id: int) -> LlmRequest:
         ),
         "is_streaming": False,
     }
-    result = LlmRequest(**kwargs)
-    result.paged_kv_block_ids = []
-    return result
+    return LlmRequest(**kwargs)
 
 
 def _create_request_with_tokens(tokens: list[int], req_id: int) -> LlmRequest:
     sampling_params = SamplingParams()
-    request = LlmRequest(
+    return LlmRequest(
         request_id=req_id,
         max_new_tokens=1,
         input_tokens=tokens,
@@ -122,8 +120,6 @@ def _create_request_with_tokens(tokens: list[int], req_id: int) -> LlmRequest:
         ),
         is_streaming=False,
     )
-    request.paged_kv_block_ids = []
-    return request
 
 
 def _make_request_stub(req_id: int, prompt_len: int = 4) -> SimpleNamespace:

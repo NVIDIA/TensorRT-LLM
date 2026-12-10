@@ -16,6 +16,8 @@ from mpi4py import MPI
 from test_common import cluster_env
 from test_common.http_utils import wait_for_endpoint_down, wait_for_endpoint_ready
 
+from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionClient
+
 __extra_import_path__ = ["~/tests/unittest/llmapi/apps"]
 from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
 
@@ -190,6 +192,7 @@ def test_mistral_large4_disagg(tmp_path: Path, capfd: pytest.CaptureFixture[str]
     assert get_sm_version() == 103
     session = create_mpi_comm_session(8)
 
+    assert isinstance(session, RemoteMpiCommSessionClient)
     workers = sorted(session.submit_sync(_worker_info))
     assert len(workers) == 8 and [rank for rank, _, _ in workers] == list(range(8)), workers
     hosts = [host for _, host, _ in workers]

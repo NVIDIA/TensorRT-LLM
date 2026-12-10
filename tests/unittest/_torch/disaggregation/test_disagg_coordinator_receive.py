@@ -1608,7 +1608,7 @@ def test_adp_close_out_stats_are_published_before_the_idle_wait(
 
     assert _published_adp_rows(executors[0]) == published
     executors[1]._append_stats_rows.assert_not_called()
-    assert [len(executor.dist.calls) for executor in executors] == [exchanges] * 2
+    assert [len(group.rank(rank).calls) for rank in range(len(executors))] == [exchanges] * 2
     pending = [executor._adp_iter_stats.next_payload() is not None for executor in executors]
     assert pending == [not idle_wait_follows] * 2
 
@@ -1629,8 +1629,8 @@ def test_adp_idle_stats_exchanges_do_not_wait_for_helix_cp_peers() -> None:
 
     assert _published_adp_rows(executors[0]) == [(7, 0), (7, 1)]
     tp_exchanges = [
-        sum(collective == "tp_allgather" for collective, _ in executor.dist.calls)
-        for executor in executors
+        sum(collective == "tp_allgather" for collective, _ in group.rank(rank).calls)
+        for rank in range(len(executors))
     ]
     # Rank 0's group: one exchange to reach its peer, one to fan out, one that
     # shows rank 0 has nothing left.

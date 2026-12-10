@@ -8,7 +8,6 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-from tensorrt_llm._torch.pyexecutor.runtime_hooks import SpecStepFold
 from tensorrt_llm._torch.pyexecutor.sampler import TorchSampler
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.spec_sampler_base import SpecSampler
@@ -23,6 +22,8 @@ SEQ_SLOTS = [4, 1]
 
 class _RecordingStepFold:
     """A SpecStepFold whose store decisions are fixed per test; it records what the sampler asks."""
+
+    store_copies_done: torch.cuda.Event
 
     def __init__(self, rows_stored: bool = False, scatter_taken: bool = False) -> None:
         self._rows_stored = rows_stored
@@ -74,7 +75,7 @@ class _RecordingStepFold:
         return self._scatter_taken
 
 
-def _fold(**kwargs: bool) -> SpecStepFold:
+def _fold(**kwargs: bool) -> _RecordingStepFold:
     return _RecordingStepFold(**kwargs)
 
 

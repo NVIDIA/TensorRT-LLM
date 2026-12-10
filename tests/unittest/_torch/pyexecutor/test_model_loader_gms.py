@@ -18,6 +18,7 @@ from tensorrt_llm._torch import memory as memory_mod
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.models.checkpoints import memory_init, model_hooks
 from tensorrt_llm._torch.models.checkpoints.gms import model_loading as gms_loading
+from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
 from tensorrt_llm._torch.models.checkpoints.mx import model_loading as mx_loading
 from tensorrt_llm._torch.models.checkpoints.mx.checkpoint_loader import MXCheckpointLoader
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
@@ -377,6 +378,7 @@ def test_gms_checkpoint_policy_records_only_writer_disk_load(
         None, "HF", load_format=LoadFormat.GMS, checkpoint_io_policy="auto"
     )
     weight_loader = checkpoint_loader.weight_loader
+    assert isinstance(weight_loader, HfWeightLoader)
     expected = {
         "requested": "auto",
         "selected": "native",

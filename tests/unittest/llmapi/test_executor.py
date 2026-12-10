@@ -475,8 +475,8 @@ def test_handle_response_postproc_adds_prompt_tokens():
     the Prometheus prefix hit rate has no denominator.
     """
     sampling_params = SamplingParams(max_tokens=10)
-    result = GenerationResultBase(id=1, sampling_params=sampling_params)
-    result.prompt_token_ids = list(range(300))
+    request = GenerationRequest(list(range(300)), sampling_params).set_id(1)
+    result = GenerationResult(request)
 
     result._handle_response(
         PostprocWorker.Output(client_id=1,

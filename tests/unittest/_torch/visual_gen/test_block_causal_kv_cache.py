@@ -15,6 +15,8 @@
 """BlockCausalKVCacheManager: pages, the fixed region, the rolling window, and the
 causal block page lists attention reads."""
 
+from weakref import WeakKeyDictionary
+
 import pytest
 import torch
 
@@ -33,6 +35,9 @@ DEVICE = torch.device("cuda")
 DTYPE = torch.float16  # integer stamps up to 2048 stay exact; bf16 loses them above 256
 
 
+_cache_specs: WeakKeyDictionary[BlockCausalKVCacheManager, RolloutSpec] = WeakKeyDictionary()
+
+
 def spec_for(*, max_pin_tokens, window_tokens, max_staged_tokens, causal_block_sizes):
     """A spec with every size allowed as many causal blocks as fit the staged tokens."""
     return RolloutSpec(
@@ -44,8 +49,7 @@ def spec_for(*, max_pin_tokens, window_tokens, max_staged_tokens, causal_block_s
 
 
 def make_cache_for(tpb, *, max_pin_tokens, window_tokens, max_staged_tokens, causal_block_sizes):
-    """A cache whose pool is sized for exactly this spec. The spec rides on the object
-    so ``open_cache`` can open it (tests only)."""
+    """A cache whose pool is sized for exactly this spec."""
     spec = spec_for(
         max_pin_tokens=max_pin_tokens,
         window_tokens=window_tokens,
@@ -60,8 +64,7 @@ def make_cache_for(tpb, *, max_pin_tokens, window_tokens, max_staged_tokens, cau
         tokens_per_page=tpb,
         pool_tokens=BlockCausalKVCacheManager.pool_tokens_for(spec, tokens_per_page=tpb),
     )
-    cache.test_spec = spec
-    cache.test_max_pin = max_pin_tokens
+    _cache_specs[cache] = spec
     return cache
 
 
@@ -79,7 +82,7 @@ def make_cache(tokens_per_page: int):
 
 
 def open_cache(cache, pin_tokens=0):
-    cache.open(cache.test_spec, pin_tokens=pin_tokens)
+    cache.open(_cache_specs[cache], pin_tokens=pin_tokens)
 
 
 @pytest.fixture(params=[32, 128], ids=["tpb32", "tpb128"])
@@ -163,8 +166,8 @@ def test_implements_the_rollout_interface():
 def test_geometry_holds_fixed_window_stale_and_chunk(cache):
     tpb = cache.tokens_per_page
     assert cache.page_view_scale == NUM_LAYERS, "layers share a slot; one layer's view is strided"
-    open_cache(cache, pin_tokens=cache.test_max_pin)
-    tokens = cache.test_max_pin + cache.window_tokens + cache.max_staged_tokens
+    open_cache(cache, pin_tokens=_cache_specs[cache].max_pin_tokens)
+    tokens = _cache_specs[cache].max_pin_tokens + cache.window_tokens + cache.max_staged_tokens
     assert cache.num_pages == -(-tokens // tpb) + 1
     assert cache.capacity == cache.num_pages * tpb
     # Worst case resident: full fixed region, window plus a page of stale, a chunk.
@@ -174,11 +177,11 @@ def test_geometry_holds_fixed_window_stale_and_chunk(cache):
 def test_open_is_a_context_manager_that_closes_on_exit(cache):
     """``with cache.open(...)`` yields the open cache and closes it on exit, also when
     the block raises, so a failed request cannot leave the rollout open."""
-    with cache.open(cache.test_spec) as opened:
+    with cache.open(_cache_specs[cache]) as opened:
         assert opened is cache and cache.is_open
     assert not cache.is_open
     with pytest.raises(RuntimeError, match="boom"):
-        with cache.open(cache.test_spec):
+        with cache.open(_cache_specs[cache]):
             raise RuntimeError("boom")
     assert not cache.is_open
     with pytest.raises(RuntimeError, match="not open"):
@@ -252,7 +255,7 @@ def test_pinned_tokens_are_the_first_committed_and_never_evicted(cache):
     """``open(pin_tokens)`` pins the first tokens committed, whatever they are: a
     prompt in one commit, then generated tokens up to the pin size inside a later
     commit, which splits it. They survive every rotation, in every layer."""
-    tpb, chunk = cache.tokens_per_page, cache.test_spec.max_staged_tokens
+    tpb, chunk = cache.tokens_per_page, _cache_specs[cache].max_staged_tokens
     unopened = make_cache(tpb)
     try:
         with pytest.raises(RuntimeError):
@@ -260,8 +263,8 @@ def test_pinned_tokens_are_the_first_committed_and_never_evicted(cache):
     finally:
         unopened.shutdown()
     with pytest.raises(ValueError, match="max_pin_tokens"):
-        open_cache(cache, pin_tokens=cache.test_max_pin + 1)
-    prompt, sink = cache.test_max_pin - 8, 8
+        open_cache(cache, pin_tokens=_cache_specs[cache].max_pin_tokens + 1)
+    prompt, sink = _cache_specs[cache].max_pin_tokens - 8, 8
     open_cache(cache, pin_tokens=prompt + sink)
     prompts = layer_kv(prompt)
     for layer, (pk, pv) in enumerate(prompts):
@@ -288,12 +291,13 @@ def test_pinned_tokens_are_the_first_committed_and_never_evicted(cache):
 
 
 def test_commit_beyond_a_chunk_only_into_the_pinned_part(cache):
-    chunk = cache.test_spec.max_staged_tokens
-    open_cache(cache, pin_tokens=cache.test_max_pin)
+    spec = _cache_specs[cache]
+    pin, chunk = spec.max_pin_tokens, spec.max_staged_tokens
+    open_cache(cache, pin_tokens=pin)
     with pytest.raises(ValueError):
-        cache.commit(cache.test_max_pin + chunk + 1)  # more than a chunk past the pin
-    cache.commit(cache.test_max_pin + chunk)  # pinned part plus exactly one chunk
-    assert (cache.fixed_tokens, cache.history_tokens) == (cache.test_max_pin, chunk)
+        cache.commit(pin + chunk + 1)  # more than a chunk past the pin
+    cache.commit(pin + chunk)  # pinned part plus exactly one chunk
+    assert (cache.fixed_tokens, cache.history_tokens) == (pin, chunk)
 
 
 def test_write_range_matches_indexed_write(cache):
@@ -365,7 +369,7 @@ def page_list_stamps(cache, layer, size, i, plane):
 def test_edits_to_committed_tokens_reach_the_private_copies(cache):
     """write_range and zero_values on committed tokens update the private copies the
     causal blocks read, not only the home slots. Chunk tokens and other layers stay."""
-    chunk = cache.test_spec.max_staged_tokens
+    chunk = _cache_specs[cache].max_staged_tokens
     sizes = (chunk, chunk // 4)
     open_with_fixed(cache, 20)
     for _ in range(3):  # past the window, so both the fixed tail and the window edge are copies
@@ -471,7 +475,7 @@ def check_page_lists_present_exactly_the_window(cache, fixed, size, steps=8, exp
     of history before it (or fewer while the window fills), the earlier causal blocks it
     may see and itself; nothing stale, nothing later, nothing twice. Checked by stamping
     every token with its position and layer."""
-    chunk, window = cache.test_spec.max_staged_tokens, cache.test_spec.window_tokens
+    chunk, window = _cache_specs[cache].max_staged_tokens, _cache_specs[cache].window_tokens
     num_causal_blocks = chunk // size
     open_cache(cache, pin_tokens=fixed)
     for layer in range(NUM_LAYERS):
@@ -557,7 +561,7 @@ def host_model_page_lists(cache, size):
 def test_device_layout_matches_the_host_model(cache):
     """The layout kernel's page lists, lengths and committed_private copies agree with the host model across
     commits, with and without eviction and with a fixed tail on a shared page."""
-    chunk = cache.test_spec.max_staged_tokens
+    chunk = _cache_specs[cache].max_staged_tokens
     open_with_fixed(cache, 13)
     for _ in range(5):
         for size in (chunk, chunk // 4):
@@ -596,7 +600,7 @@ def test_device_layout_matches_the_host_model(cache):
 
 
 def test_causal_block_page_lists_present_exactly_the_window(cache):
-    chunk = cache.test_spec.max_staged_tokens
+    chunk = _cache_specs[cache].max_staged_tokens
     check_page_lists_present_exactly_the_window(cache, fixed=13, size=chunk // 4)
     with pytest.raises(ValueError, match="not declared"):
         cache.causal_block_lengths(chunk // 2)
@@ -803,7 +807,7 @@ def test_each_spec_keeps_its_device_state(cache):
         max_pin_tokens=5,
     )
     open_cache(cache, pin_tokens=9)
-    size = min(cache.test_spec.causal_block_sizes)
+    size = min(_cache_specs[cache].causal_block_sizes)
     pages_a, (_, lkv_a) = cache.causal_block_pages(size), cache.causal_block_lengths(size)
     table_ptr = cache.table.data_ptr()
     cache.write_range(0, 0, *rand_kv(9))
@@ -859,7 +863,7 @@ def test_commit_checks_what_was_staged(cache):
     count."""
     open_with_fixed(cache, 9)
     chunk = cache.max_staged_tokens
-    small = min(cache.test_spec.causal_block_sizes)
+    small = min(_cache_specs[cache].causal_block_sizes)
     with pytest.raises(ValueError, match="nothing was staged"):
         cache.commit()
     for layer in range(NUM_LAYERS):
@@ -884,7 +888,7 @@ def test_plan_follows_the_open_spec(cache):
     declare and goes stale when another spec is opened."""
     open_with_fixed(cache, 9)
     chunk = cache.max_staged_tokens
-    small = min(cache.test_spec.causal_block_sizes)
+    small = min(_cache_specs[cache].causal_block_sizes)
     plan = cache.plan(chunk, small)
     assert (plan.num_tokens, plan.causal_block_size, plan.num_causal_blocks) == (
         chunk,

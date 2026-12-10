@@ -27,9 +27,7 @@ def test_vc_token_permutation(cell):
     generator = torch.Generator(device=v.device).manual_seed(125)
     oracle_rng = torch.Generator(device=v.device).set_state(generator.get_state())
     initial_rng = generator.get_state()
-    if fixed:
-        cpu_rng = torch.get_rng_state()
-        cuda_rng = torch.cuda.get_rng_state(v.device)
+    fixed_rng = (torch.get_rng_state(), torch.cuda.get_rng_state(v.device)) if fixed else None
     initial_copy = initial.clone() if initial is not None else None
     call_rng = None if fixed else generator
     vc_token_permutation.is_valid(v, init_centroids=initial, generator=call_rng)
@@ -39,7 +37,8 @@ def test_vc_token_permutation(cell):
     )
     torch.testing.assert_close(permutation, expected_indices, rtol=0, atol=0)
     torch.testing.assert_close(centroids, expected_centroids, rtol=0, atol=0)
-    if fixed:
+    if fixed_rng is not None:
+        cpu_rng, cuda_rng = fixed_rng
         assert torch.equal(torch.get_rng_state(), cpu_rng)
         assert torch.equal(torch.cuda.get_rng_state(v.device), cuda_rng)
     else:

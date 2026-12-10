@@ -75,7 +75,7 @@ finally:
         sys.path.remove(_TEST_DIR)
 
 with temporary_sys_path(_TEST_DIR):
-    from kernels import check_values, fill_values
+    from _kvcm2_test_kernels import check_values, fill_values
 
 
 class Step(NamedTuple):

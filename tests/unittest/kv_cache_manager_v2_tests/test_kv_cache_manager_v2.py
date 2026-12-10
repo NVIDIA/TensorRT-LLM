@@ -181,8 +181,8 @@ finally:
         sys.path.remove(_TEST_DIR)
 
 with temporary_sys_path(_TEST_DIR):
+    from _kvcm2_test_kernels import HostGate, enable_kernel_delay
     from fake_engine import FakeEngine, Role, Step
-    from kernels import HostGate, enable_kernel_delay
 
 
 # A Batch that is only inspected, never published, still has to name a stream. The null

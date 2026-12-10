@@ -543,6 +543,7 @@ def test_per_row_rng_ignores_row_position(
         offset=torch.full((rows,), 64, dtype=torch.int64, device=dev),
     )
     tokens = out[0] if with_probs else out
+    assert isinstance(tokens, torch.Tensor)
     assert torch.equal(tokens, tokens[:1].expand(rows))
 
 
