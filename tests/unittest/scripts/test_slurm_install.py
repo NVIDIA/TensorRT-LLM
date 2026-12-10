@@ -1640,10 +1640,13 @@ def test_fat_build_inline_forwards_pip_index_url_to_enroot_start(
     base_sqsh = tmp_path / "base.sqsh"
     base_sqsh.write_text("", encoding="utf-8")
 
-    env = os.environ.copy()
-    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ("ARTIFACTORY_NETRC", "BASH_ENV") and not name.startswith("SLURM_")
+    }
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', os.defpath)}"
     env["FAT_FETCH_HELPER_PATH"] = str(fake_fetch)
-    env.pop("ARTIFACTORY_NETRC", None)
     if pip_index_url:
         env["PIP_INDEX_URL"] = pip_index_url
     else:
