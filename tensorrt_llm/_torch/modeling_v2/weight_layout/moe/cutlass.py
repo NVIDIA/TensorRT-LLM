@@ -272,12 +272,13 @@ def prepare_wfp4_a16_tp_shard(
     if tensor.shape[-len(shape) :] != shape:
         raise ValueError(f"Expected WFP4A16 {projection} {component} trailing shape {shape}")
     padded_hidden = wt.round_up(hidden_size, 128)
+    if bias and not fc1:
+        return wt.Pad(exact_sizes=((-1, padded_hidden),)).apply(tensor)
+
     padded_inter = wt.round_up(intermediate_size // tp_size, 128)
     shard_channels = wt.round_up(ceil_div(intermediate_size, tp_size), 32)
     if shard_channels > padded_inter:
         raise ValueError("WFP4A16 intermediate channels do not fit the padded TP slots")
-    if bias and not fc1:
-        return wt.Pad(exact_sizes=((-1, padded_hidden),)).apply(tensor)
 
     local_rows, local_cols = (padded_inter, padded_hidden) if fc1 else (padded_hidden, padded_inter)
     target = (local_rows,) if bias else (local_rows, local_cols // group)

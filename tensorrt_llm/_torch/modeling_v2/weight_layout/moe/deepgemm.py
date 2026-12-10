@@ -104,14 +104,15 @@ def _deepgemm_fp8_block_scales(params: _LayoutParams) -> MoEWeightLayout:
     if params.sm is not None and not (is_sm_100f(params.sm) or is_sm_120f(params.sm)):
         return layout
     # Resmoothing groups the merged [up; gate] weights in contiguous 128-row blocks.
-    if params.inter_part % 128:
+    alignments = MoEAlignments(fc1_n=128)
+    if params.inter_part % alignments.fc1_n:
         raise ValueError(
             "DeepGEMM FP8 resmoothing requires a 128-row aligned FC1 projection boundary"
         )
     scale = deepgemm_tma_ue8m0_scale_transform()
     return MoEWeightLayout(
         layout.fc1_half_order,
-        layout.alignments,
+        alignments,
         layout.fc1_weight,
         layout.fc2_weight,
         scale,

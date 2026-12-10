@@ -110,6 +110,13 @@ class MoEWeightLayout:
                 raise ValueError(
                     f"{prefix} joint_transforms requires both weight and scale tensors"
                 )
+            if prefix == "fc1" and self.fc1_half_order != "single":
+                alignment = self.alignments.fc1_n
+                if weight.ndim < 2 or weight.size(-2) % (2 * alignment):
+                    raise ValueError(
+                        f"FC1 joint transform needs two {alignment}-row aligned projections, "
+                        f"got weight shape {tuple(weight.shape)}"
+                    )
             for joint in self.joint_transforms:
                 weight, scale = joint.apply_pair(weight, scale, ctx)
         packed_weight = weight_tf.apply(weight, ctx)

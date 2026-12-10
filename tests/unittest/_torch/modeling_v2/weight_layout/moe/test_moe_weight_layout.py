@@ -617,6 +617,28 @@ def test_deepgemm_fp8_resmooth_rejects_mixed_projection_block(sm: int) -> None:
             "DeepSeekFP8BlockScalesFusedMoEMethodDeepGemm", sm=sm, inter_part=96, fused_gate_up=True
         )
 
+    layout = build_moe_weight_layout(
+        "DeepSeekFP8BlockScalesFusedMoEMethodDeepGemm", sm=sm, inter_part=128
+    )
+    weight = torch.full((1, 192, 128), 448.0, dtype=_FP8)
+    scale = torch.tensor([[[1.0], [4.0]]])
+    with pytest.raises(ValueError, match="two 128-row aligned projections"):
+        layout.apply_fc1(weight, scale)
+
+    aligned = weight.new_full((1, 256, 128), 448.0)
+    packed_weight, packed_scale, _ = layout.apply_fc1(aligned, scale)
+    _assert_bytes(packed_weight, aligned)
+    assert packed_scale is not None
+    fc1_exponents = torch.tensor([127, 129], dtype=_I32).repeat_interleave(128)
+    _assert_bytes(packed_scale, fc1_exponents.view(1, 256, 1))
+
+    # FC2 uses one projection: its last block can have fewer than 128 rows.
+    packed_weight, packed_scale, _ = layout.apply_fc2(weight, scale)
+    _assert_bytes(packed_weight, weight)
+    assert packed_scale is not None
+    expected_exponents = torch.tensor([127] * 128 + [129] * 64, dtype=_I32).view(1, 192, 1)
+    _assert_bytes(packed_scale, expected_exponents)
+
 
 @pytest.mark.parametrize(
     "scale_shape",

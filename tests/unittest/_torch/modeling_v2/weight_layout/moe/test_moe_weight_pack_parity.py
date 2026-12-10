@@ -592,6 +592,23 @@ def test_wfp4_a16_shards_share_checkpoint_channels(tp_size: int, shard_channels:
 
 
 @pytest.mark.cpu_only
+def test_wfp4_a16_fc2_bias_is_replicated_with_insufficient_tp_storage() -> None:
+    bias = torch.arange(1, 33, dtype=torch.bfloat16)
+    expected = torch.cat((bias, bias.new_zeros(96)))
+    for rank in range(2):
+        actual = prepare_wfp4_a16_tp_shard(
+            bias,
+            projection="fc2",
+            component="bias",
+            hidden_size=32,
+            intermediate_size=257,
+            tp_size=2,
+            tp_rank=rank,
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
 def test_wfp4_a16_rejects_insufficient_tp_storage() -> None:
     with pytest.raises(ValueError, match="do not fit"):
         prepare_wfp4_a16_tp_shard(
