@@ -25,7 +25,8 @@ from ..cute_dsl_utils import (
     IS_CUTLASS_DSL_AVAILABLE,
     IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE,
     IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
-    IS_CUTLASS_DSL_RUBIN_AVAILABLE, MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS,
+    IS_CUTLASS_DSL_RUBIN_AVAILABLE, MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS,
+    MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS, MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS,
     reserved_max_active_clusters, sm_reserve)
 from ..locality_domain.autotune import tune_locality_domain_concurrent
 from ..locality_domain.runtime import LocalityDomainRuntime
@@ -97,6 +98,25 @@ def _canonicalize_situ_beta(situ_beta: float) -> Optional[float]:
 
 
 _KIMI_K3_MXFP8_TUNING_BUCKETS = (1, 2, 4, 8, *range(16, 193, 16))
+
+
+def _new_mxfp8_fused_fc12_fc1_scratch(
+        m: int, interm_size: int, sf_vec: int, fc1_a: torch.Tensor,
+        fc1_sfa: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """One call's FC1 intermediate (the FC2 A operand) and its swizzled block
+    scales for the MXFP8 fused FC12 runners: the kernel writes them in FC1 and
+    reads them back in FC2, so they are plain uninitialized scratch.
+
+    Both runners allocate it through their ``new_fc1_scratch`` attribute, so a
+    test can wrap the allocation (e.g. to poison it).
+    """
+    return (
+        torch.empty(m, interm_size, dtype=fc1_a.dtype, device=fc1_a.device),
+        torch.empty(m * interm_size // sf_vec,
+                    dtype=fc1_sfa.dtype,
+                    device=fc1_sfa.device),
+    )
+
 
 # Both dense MXFP8 wrappers pass a scalar one to the CuTe kernel. Keep one
 # read-only tensor per CUDA device so steady-state calls, including CUDA graph
@@ -10366,9 +10386,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             by exactly one of them, so the scores do not depend on it.
 
             The compile allocates, so it must not land inside a CUDA graph
-            capture. It does not: CUDAGraphRunner.capture runs eager warmup
-            forwards first, and those cover every geometry the graphs it then
-            captures will replay.
+            capture. It does not: before any capture, the warmup-only pass runs
+            an eager forward of every geometry the captured graphs replay.
             """
             _, num_heads, head_dim = idx_q.shape
             key = (idx_q.dtype, num_heads, max_decode_query_len, head_dim,
@@ -11375,9 +11394,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 (True, 0, 0, False),
                 (False, 0, 0, False),
             )
-            supported_sm_versions = (100, 103)
+            supported_sm_versions = MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS
             # The FC1 SFA gather fetches 16-byte chunks of scales per row.
             fc1_k_alignment = 16 * MXFP8_FUSED_FC12_BW_SF_VEC_SIZE
+            # FC1 intermediate and its scales, allocated per call.
+            new_fc1_scratch = staticmethod(_new_mxfp8_fused_fc12_fc1_scratch)
 
             def __init__(
                 self,
@@ -11632,13 +11653,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
                 # FC1 intermediate (FC2 A operand) and its swizzled block
                 # scales: written and re-read by the kernel, so plain scratch.
-                fc1_c = torch.empty(m,
-                                    interm_size,
-                                    dtype=fc1_a.dtype,
-                                    device=fc1_a.device)
-                fc1_sfc = torch.empty(m * interm_size // sf_vec,
-                                      dtype=fc1_sfa.dtype,
-                                      device=fc1_sfa.device)
+                fc1_c, fc1_sfc = type(self).new_fc1_scratch(
+                    m, interm_size, sf_vec, fc1_a, fc1_sfa)
                 # Per-launch zeroed workspace: FC1->FC2 readiness counters (one
                 # per 128-row M tile) and the two L2-atomic work-ID counters on
                 # their own 128 B lines.
@@ -14272,9 +14288,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             that needed a larger workspace would resize the buffer, dangling
             the address baked into every previously captured graph.
 
-            # cuda graph capture(B=8):   eager warmup N times  →  capture graph_8
-            # cuda graph capture(B=4):   eager warmup N times  →  capture graph_4
-            # ...
+            # warmup-only pass:  eager forward of B=8, then of B=4, ...
+            # capture pass:      capture graph_8, then graph_4, ...
             # cuda graph replay
             # A later capture with a bigger workspace would resize it, so the
             # bound covers every batch size up-front; ``forward`` lowers
@@ -20664,6 +20679,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # weights come from HBM as in serving, where a layer's experts
                 # leave L2 before the layer runs again.
                 cold_l2_flush_bytes = 256 << 20
+                supported_sm_versions = MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS
                 fc1_k_alignment = MXFP8_FUSED_FC12_K_ALIGNMENT
                 # Int32 slots per 128-byte line: the work-ID counters each
                 # take a line of their own in the per-launch workspace.
@@ -20702,10 +20718,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self.swiglu_limit = swiglu_limit if swiglu_limit >= 0 else float(
                         "inf")
 
-                    if (sm_version := get_sm_version()) != 107:
+                    if (sm_version :=
+                            get_sm_version()) not in self.supported_sm_versions:
                         raise ValueError(
-                            f"{self.__class__.kernel_class.__name__} supports SM 107 "
-                            f"(Rubin) only, but got SM {sm_version}")
+                            f"{self.__class__.kernel_class.__name__} supports SM "
+                            f"{self.supported_sm_versions} (Rubin) only, "
+                            f"but got SM {sm_version}")
                     # tile_M == inst_M: 128 (1-CTA MMA) or 256 (2-CTA MMA).
                     if self.tile_size not in (128, 256):
                         raise ValueError(
@@ -20728,6 +20746,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         self.zero_output,
                         self.skip_reset,
                     )
+
+                # FC1 intermediate and its scales, allocated per call like the
+                # workspace below.
+                new_fc1_scratch = staticmethod(
+                    _new_mxfp8_fused_fc12_fc1_scratch)
 
                 @classmethod
                 def new_sync_workspace(
@@ -21187,13 +21210,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
                     # FC1 intermediate (FC2 A operand) and its swizzled block
                     # scales: written and re-read by the kernel, so plain scratch.
-                    fc1_c = torch.empty(m,
-                                        interm_size,
-                                        dtype=fc1_a.dtype,
-                                        device=fc1_a.device)
-                    fc1_sfc = torch.empty(m * interm_size // sf_vec,
-                                          dtype=fc1_sfa.dtype,
-                                          device=fc1_sfa.device)
+                    fc1_c, fc1_sfc = self.__class__.new_fc1_scratch(
+                        m, interm_size, sf_vec, fc1_a, fc1_sfa)
                     # Per-launch zeroed workspace, cleared by one reset launch
                     # below (no fill kernels). Allocated per call, see
                     # new_sync_workspace. Locality-domain shards skip their own

@@ -31,6 +31,7 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/executor/executor.h"
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -526,6 +527,12 @@ public:
         return mNumReusableTokensBeforePruning;
     }
 
+    // Internal diagnostic (see BlockRadixTree::ReuseMatch::numReusableTokensBeforeAlignment).
+    int numReusableTokensBeforeAlignment() const noexcept
+    {
+        return mNumReusableTokensBeforeAlignment;
+    }
+
     std::vector<TokenIdExt> const& committedTokens() const noexcept
     {
         return mCommittedTokens;
@@ -906,6 +913,8 @@ private:
     std::vector<executor::RetentionPriorityAndDuration> mPromptRetentions;
     std::optional<CUstream> mCudaStream;
     Status mStatus;
+    // Set with mStatus = CLOSED and never cleared, so the destructor can read it without the API lock.
+    std::atomic<bool> mClosed{false};
     CommitState mCommitState;
     BeamIndex mBeamWidth;
     int mCapacity;
@@ -939,6 +948,7 @@ private:
     bool mTextOnly = false;
     int mNumReusableTokensBeforeHybridPruning;
     int mNumReusableTokensBeforePruning;
+    int mNumReusableTokensBeforeAlignment;
     bool mEnableRequestStats = false;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;

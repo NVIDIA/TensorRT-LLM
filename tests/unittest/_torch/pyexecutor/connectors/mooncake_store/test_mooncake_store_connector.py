@@ -25,6 +25,7 @@ plain integers, which is all the addressing arithmetic needs.
 """
 
 import contextlib
+import dataclasses
 import json
 import os
 import threading
@@ -53,13 +54,19 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.addressing import 
     allocation_spans,
     split_at_cuts,
 )
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.codec_staging import (
+    plan_encoded_batches,
+)
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.gpudirect import (
     RangeFacts,
     allocation_range,
     describe_range,
     format_diagnosis,
 )
-from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.keys import BlockHashChain
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.keys import (
+    BlockHashChain,
+    KeyNamespace,
+)
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.metadata import (
     PageTransfer,
     RequestTransfers,
@@ -310,7 +317,7 @@ def fake_store(monkeypatch):
     monkeypatch.setattr(worker_module, "_open_store", lambda _config: (store, "10.0.0.1"))
     # The node budget is a property of the machine the test happens to run on,
     # which is not what any of these tests are about.
-    monkeypatch.setattr(worker_module, "validate_node_budget", lambda _config: None)
+    monkeypatch.setattr(worker_module, "validate_node_budget", lambda _config, **_kwargs: None)
     yield store
     for worker in store.workers:
         worker.shutdown()
@@ -969,13 +976,17 @@ def test_worker_zero_copy_load_refuses_to_run_unordered(store_config, fake_store
 class AllocationFence:
     """Stands in for the KV cache manager's fence, noting each wait."""
 
-    def __init__(self, store):
+    def __init__(self, store, codec=None):
         self._store = store
+        self._codec = codec
         self.reads_before_wait = []
+        self.decodes_before_wait = []
         self.waited_for = []
 
     def __call__(self, request_ids):
         self.reads_before_wait.append(len(self._store.get_calls))
+        if self._codec is not None:
+            self.decodes_before_wait.append(len(self._codec.calls))
         self.waited_for.append(set(request_ids))
 
 
@@ -1702,3 +1713,1015 @@ def test_scheduler_bypasses_multimodal_requests_it_cannot_identify(store_config)
     assert metadata.saves == []
     # Nothing was handed to a save thread, so nothing pins its pages either.
     assert scheduler.request_finished(request, [7, 8, 9]) is False
+
+
+# ---- cold-page codec ----
+
+
+class FakeCodec:
+    """Stands in for `KvCachePageCodec`: fixed encoded sizes, calls recorded."""
+
+    def __init__(self, page_bytes, identity="fake-0123"):
+        self._page_bytes = dict(page_bytes)
+        self.identity = identity
+        self.calls = []
+        self.closed = False
+
+    def page_bytes(self, layer_group_id):
+        return self._page_bytes[layer_group_id]
+
+    def encoding(self, layer_group_id):
+        return f"{self.identity}.r{layer_group_id}"
+
+    def describe(self):
+        return self.identity
+
+    def encode(self, layer_group_id, base, slots, pages, stream):
+        self.calls.append(("encode", layer_group_id, base, list(slots), list(pages)))
+
+    def decode(self, layer_group_id, base, pages, slots, stream):
+        self.calls.append(("decode", layer_group_id, base, list(pages), list(slots)))
+
+    def close(self):
+        self.closed = True
+
+
+def codec_layout(codec, **kwargs):
+    return dataclasses.replace(make_layout(**kwargs), page_codec=codec)
+
+
+def test_codec_worker_registers_its_arenas_and_no_kv_pool(store_config, fake_store):
+    """Encoded pages pass through staging, so the store never reaches the KV pools."""
+    layout = codec_layout(FakeCodec({0: 24, 1: 40}), num_groups=2)
+    with make_worker(fake_store, layout=layout) as worker:
+        arenas = {worker._load_arena.base, worker._save_arena.base}
+        assert {address for address, _ in fake_store.registered} == arenas
+        assert worker._registered_ranges == []
+
+
+def test_codec_keys_name_the_encoding_and_the_encoded_size(store_config, fake_store):
+    with make_worker(fake_store, layout=codec_layout(FakeCodec({0: 24}))) as worker:
+        encoded_key = worker._namespaces[0].key(b"\x01" * 16)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        raw_key = worker._namespaces[0].key(b"\x01" * 16)
+
+    assert f"/t{TOKENS_PER_BLOCK}b24/efake-0123.r0/" in encoded_key
+    # Uncompressed pages carry no `/e` encoding segment.
+    assert "/e" not in raw_key
+    assert f"/t{TOKENS_PER_BLOCK}b64/" in raw_key
+
+
+def test_codec_save_encodes_only_the_pages_the_pool_lacks(store_config, fake_store):
+    codec = FakeCodec({0: 24, 1: 40})
+    with make_worker(fake_store, layout=codec_layout(codec, num_groups=2)) as worker:
+        stored, fresh, later = b"\x01" * 16, b"\x02" * 16, b"\x03" * 16
+        fake_store.objects.add(worker._namespaces[0].key(stored))
+        worker._put(
+            [
+                RequestTransfers(
+                    1,
+                    [
+                        PageTransfer(stored, 0, 1),
+                        PageTransfer(fresh, 0, 3),
+                        PageTransfer(fresh, 1, 5),
+                        PageTransfer(later, 0, 2),
+                    ],
+                )
+            ]
+        )
+        arena = worker._save_arena.base
+        expected_keys = [
+            worker._namespaces[0].key(fresh),
+            worker._namespaces[1].key(fresh),
+            worker._namespaces[0].key(later),
+        ]
+
+    # One codec call per layer group; each group packs its pages from an
+    # aligned base at its own encoded size, which is how the codec addresses them.
+    assert codec.calls == [
+        ("encode", 0, arena, [0, 1], [3, 2]),
+        ("encode", 1, arena + 256, [0], [5]),
+    ]
+    (keys, addresses, sizes) = fake_store.put_calls[0]
+    assert keys == expected_keys
+    assert addresses == [[arena], [arena + 256], [arena + 24]]
+    assert sizes == [[24], [40], [24]]
+
+
+def test_codec_save_of_pages_already_stored_encodes_nothing(store_config, fake_store):
+    codec = FakeCodec({0: 24})
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        block_hash = b"\x04" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        worker._put([RequestTransfers(1, [PageTransfer(block_hash, 0, 1)])])
+    assert codec.calls == []
+    assert fake_store.put_calls == []
+
+
+def test_codec_load_reads_into_the_arena_then_decodes(store_config, fake_store):
+    codec = FakeCodec({0: 24, 1: 40})
+    with make_worker(fake_store, layout=codec_layout(codec, num_groups=2)) as worker:
+        first, second = b"\x05" * 16, b"\x06" * 16
+        for layer_group_id, block_hash in ((0, first), (1, first), (0, second)):
+            fake_store.objects.add(worker._namespaces[layer_group_id].key(block_hash))
+        worker.bind_connector_meta(
+            SimpleNamespace(
+                loads=[
+                    RequestTransfers(
+                        7,
+                        [
+                            PageTransfer(first, 0, 4),
+                            PageTransfer(first, 1, 6),
+                            PageTransfer(second, 0, 5),
+                        ],
+                    )
+                ],
+                saves=[],
+            )
+        )
+        worker.bind_allocation_fence(AllocationFence(fake_store))
+        worker.start_load_kv(None)
+        arena = worker._load_arena.base
+
+    (_keys, addresses, sizes) = fake_store.get_calls[0]
+    assert addresses == [[arena], [arena + 256], [arena + 24]]
+    assert sizes == [[24], [40], [24]]
+    assert codec.calls == [
+        ("decode", 0, arena, [4, 5], [0, 1]),
+        ("decode", 1, arena + 256, [6], [0]),
+    ]
+
+
+def test_codec_load_decodes_nothing_when_a_page_is_missing(store_config, fake_store):
+    codec = FakeCodec({0: 24})
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        worker.bind_connector_meta(
+            SimpleNamespace(
+                loads=[RequestTransfers(7, [PageTransfer(b"\x07" * 16, 0, 1)])], saves=[]
+            )
+        )
+        worker.bind_allocation_fence(AllocationFence(fake_store))
+        with pytest.raises(RuntimeError, match="already reported as computed"):
+            worker.start_load_kv(None)
+    assert codec.calls == []
+
+
+def test_codec_refuses_a_page_index_outside_the_layer_group(store_config, fake_store):
+    """The codec addresses pages unchecked, so a bad index must not reach it."""
+    codec = FakeCodec({0: 24})
+    with make_worker(fake_store, layout=codec_layout(codec, num_slots=8)) as worker:
+        with pytest.raises(IndexError, match="out of range"):
+            worker._put([RequestTransfers(1, [PageTransfer(b"\x08" * 16, 0, 8)])])
+    assert codec.calls == []
+    assert fake_store.exist_calls == []
+
+
+def test_codec_prefix_hit_looks_up_the_encoded_keys(store_config, fake_store):
+    with make_worker(fake_store, layout=codec_layout(FakeCodec({0: 24}))) as worker:
+        hashes = [bytes([index]) * 16 for index in range(2)]
+        for block_hash in hashes:
+            fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        assert worker.count_prefix_hit(hashes) == 2
+
+
+def test_codec_arena_covers_a_full_batch_of_the_largest_page(store_config, fake_store):
+    codec = FakeCodec({0: 24, 1: 40})
+    with make_worker(fake_store, layout=codec_layout(codec, num_groups=2)) as worker:
+        batch = worker._config.transfer_batch_size
+        assert worker._save_arena.capacity // 2 >= batch * 40
+        assert worker._load_arena.capacity // 2 >= batch * 40
+        assert worker._load_arena.capacity == worker._save_arena.capacity
+
+
+def test_codec_arena_stays_under_the_pinned_ceiling(store_config, fake_store, monkeypatch):
+    monkeypatch.setattr(worker_module, "MAX_STAGING_BUFFER_BYTES", 4096)
+    codec = FakeCodec({0: 600})
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        assert worker._save_arena.capacity == 4096
+
+
+def test_codec_arena_holds_at_least_one_page_per_half(store_config, fake_store, monkeypatch):
+    """A ceiling below two pages is raised to two rather than refused."""
+    monkeypatch.setattr(worker_module, "MAX_STAGING_BUFFER_BYTES", 1024)
+    codec = FakeCodec({0: 600})
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        assert worker._save_arena.capacity == 2 * 768
+
+
+def test_codec_save_alternates_arena_halves(store_config, fake_store):
+    """The next batch is encoded into one half while the previous one is written from the other."""
+    set_pool_setting(store_config, transfer_batch_size=1)
+    codec = FakeCodec({0: 24})
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        hashes = [bytes([index + 1]) * 16 for index in range(3)]
+        worker._put(
+            [RequestTransfers(1, [PageTransfer(h, 0, page) for h, page in zip(hashes, [4, 5, 6])])]
+        )
+        arena, half = worker._save_arena.base, worker._save_arena.capacity // 2
+        expected_keys = [[worker._namespaces[0].key(h)] for h in hashes]
+
+    assert [call[2] for call in codec.calls] == [arena, arena + half, arena]
+    assert [call[4] for call in codec.calls] == [[4], [5], [6]]
+    assert [keys for keys, _, _ in fake_store.put_calls] == expected_keys
+    assert [addresses for _, addresses, _ in fake_store.put_calls] == [
+        [[arena]],
+        [[arena + half]],
+        [[arena]],
+    ]
+
+
+def test_codec_load_waits_for_the_allocation_then_alternates_halves(store_config, fake_store):
+    """The load orders its decodes by the cache's fence rather than by the forward stream."""
+    set_pool_setting(store_config, transfer_batch_size=1)
+    codec = FakeCodec({0: 24})
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        hashes = [bytes([index + 9]) * 16 for index in range(3)]
+        for block_hash in hashes:
+            fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        fence = AllocationFence(fake_store, codec=codec)
+        worker.bind_allocation_fence(fence)
+        worker.bind_connector_meta(
+            SimpleNamespace(
+                loads=[
+                    RequestTransfers(
+                        7, [PageTransfer(h, 0, page) for h, page in zip(hashes, [1, 2, 3])]
+                    )
+                ],
+                saves=[],
+            )
+        )
+        worker.start_load_kv(None)
+        arena, half = worker._load_arena.base, worker._load_arena.capacity // 2
+
+    # Once, after the first read and before the first decode: the read only
+    # writes the arena, and the fence wait overlaps it.
+    assert fence.reads_before_wait == [1]
+    assert fence.decodes_before_wait == [0]
+    assert fence.waited_for == [{7}]
+    assert [addresses for _, addresses, _ in fake_store.get_calls] == [
+        [[arena]],
+        [[arena + half]],
+        [[arena]],
+    ]
+    assert [(call[2], call[3]) for call in codec.calls] == [
+        (arena, [1]),
+        (arena + half, [2]),
+        (arena, [3]),
+    ]
+
+
+def test_codec_load_without_an_allocation_fence_is_refused(store_config, fake_store):
+    """Nothing else orders a decode after the GPU work that still owns its pages."""
+    codec = FakeCodec({0: 24})
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        bind_one_load(worker, fake_store, b"\x0a" * 16)
+        with pytest.raises(RuntimeError, match="no allocation fence"):
+            worker.start_load_kv(None)
+    assert fake_store.get_calls == []
+    assert codec.calls == []
+
+
+def test_codec_load_treats_a_short_read_as_a_failure(store_config, fake_store, monkeypatch):
+    """The slot would still hold an older page, which decodes into plausible but wrong KV."""
+    codec = FakeCodec({0: 24})
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        bind_one_load(worker, fake_store, b"\x0b" * 16)
+        worker.bind_allocation_fence(AllocationFence(fake_store))
+        monkeypatch.setattr(
+            fake_store,
+            "batch_get_into_multi_buffers",
+            lambda keys, addresses, sizes: [sum(size) - 1 for size in sizes],
+        )
+        with pytest.raises(RuntimeError, match="already reported as computed"):
+            worker.start_load_kv(None)
+    assert codec.calls == []
+
+
+def test_codec_load_stops_at_the_first_failed_batch(store_config, fake_store, monkeypatch):
+    """Batches before the failure are decoded and drained on the load stream; nothing after it is
+    read or decoded."""
+    set_pool_setting(store_config, transfer_batch_size=1)
+    codec = FakeCodec({0: 24})
+    events: list[str] = []
+    monkeypatch.setattr(worker_module, "_record_event", lambda _stream: None)
+    monkeypatch.setattr(worker_module, "_wait_event", lambda _event: None)
+
+    class RecordingLoadStream:
+        cuda_stream = 23
+
+        def synchronize(self):
+            events.append("sync")
+
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        worker._load_stream = RecordingLoadStream()
+        hashes = [bytes([index + 20]) * 16 for index in range(3)]
+        for block_hash in hashes:
+            fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        fake_store.fail_gets_for.add(worker._namespaces[0].key(hashes[1]))
+        worker.bind_allocation_fence(AllocationFence(fake_store))
+        worker.bind_connector_meta(
+            SimpleNamespace(
+                loads=[
+                    RequestTransfers(
+                        7, [PageTransfer(h, 0, page) for h, page in zip(hashes, [1, 2, 3])]
+                    )
+                ],
+                saves=[],
+            )
+        )
+        with pytest.raises(RuntimeError, match="already reported as computed"):
+            worker.start_load_kv(None)
+        events.append("raised")
+        assert events == ["sync", "raised"]
+    assert len(fake_store.get_calls) == 2
+    assert [call[3] for call in codec.calls] == [[1]]
+
+
+def test_codec_save_writes_every_page_when_the_probe_answers_short(
+    store_config, fake_store, monkeypatch
+):
+    """An existence answer that does not line up with the keys drops no page."""
+    codec = FakeCodec({0: 24})
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        monkeypatch.setattr(fake_store, "batch_is_exist", lambda keys: [1])
+        hashes = [bytes([index + 12]) * 16 for index in range(2)]
+        worker._put(
+            [RequestTransfers(1, [PageTransfer(h, 0, page) for h, page in zip(hashes, [4, 5])])]
+        )
+        expected = [worker._namespaces[0].key(h) for h in hashes]
+    assert fake_store.put_calls[0][0] == expected
+
+
+def test_codec_is_closed_when_the_worker_shuts_down(store_config, fake_store):
+    """The cache manager frees its pools next; no save may start an encode over them."""
+    codec = FakeCodec({0: 24})
+    with make_worker(fake_store, layout=codec_layout(codec)):
+        pass
+    assert codec.closed
+
+
+def test_codec_is_closed_when_a_worker_without_a_save_thread_shuts_down(store_config, fake_store):
+    """A consumer only loads, so it has no save thread, and its decodes must stop all the same."""
+    set_pool_setting(store_config, role="consumer")
+    codec = FakeCodec({0: 24})
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        assert worker._save_thread is None
+    assert codec.closed
+
+
+def test_codec_save_drains_save_stream_when_store_put_raises(store_config, fake_store, monkeypatch):
+    """If the previous batch's store put raises after the next encode is queued, the save stream
+    must be synchronized before `_drain_saves` retires the request in `get_finished`."""
+    set_pool_setting(store_config, transfer_batch_size=1)
+    codec = FakeCodec({0: 24})
+    sync_entered = threading.Event()
+    release_sync = threading.Event()
+    monkeypatch.setattr(worker_module, "_record_event", lambda _stream: None)
+    monkeypatch.setattr(worker_module, "_wait_event", lambda _event: None)
+
+    class GatedStream:
+        cuda_stream = 17
+
+        def synchronize(self):
+            sync_entered.set()
+            assert release_sync.wait(timeout=5.0), "save-stream synchronize gate timed out"
+
+    def failing_put(*_args, **_kwargs):
+        raise RuntimeError("store put exploded")
+
+    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", failing_put)
+
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        # Install the gated stream directly on the worker used by the background save thread.
+        worker._save_stream = GatedStream()
+        hashes = [b"\x21" * 16, b"\x22" * 16]
+        transfer = RequestTransfers(1, [PageTransfer(h, 0, p) for h, p in zip(hashes, [4, 5])])
+        with worker._save_lock:
+            worker._outstanding_saves[1] += 1
+        worker._save_queue.put((SimpleNamespace(synchronize=lambda: None), [transfer]))
+
+        try:
+            assert sync_entered.wait(timeout=5.0), "failed put did not reach save-stream sync"
+            # While the save stream is still draining, the request must NOT be retired yet.
+            assert worker.get_finished([1], []) == ([], [])
+            assert len(codec.calls) == 2
+        finally:
+            release_sync.set()
+
+        deadline = time.monotonic() + 5.0
+        while worker._outstanding_saves.get(1) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert worker.get_finished([], []) == ([1], [])
+
+
+def test_encoded_staging_arena_closes_buffer_when_store_registration_fails(monkeypatch):
+    """When Mooncake refuses to register the staging arena, the pinned buffer is closed once."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import codec_staging
+
+    closed = []
+
+    class FakePinnedBuffer:
+        def __init__(self, nbytes: int):
+            self.nbytes = nbytes
+            self.address = 0x20000
+            self.device_address = 0x20000
+            self.numa_node = 0
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(codec_staging, "PinnedHostBuffer", FakePinnedBuffer)
+    refusing_store = SimpleNamespace(register_buffer=lambda _addr, _size: -1)
+    with pytest.raises(RuntimeError, match="register_buffer failed with status -1"):
+        codec_staging.EncodedStagingArena(capacity_bytes=4096, store=refusing_store, label="load")
+    assert closed == [True]
+
+
+@pytest.mark.parametrize(
+    "close_result", [-1, RuntimeError("close failed")], ids=["nonzero", "raises"]
+)
+def test_shutdown_retains_staging_arenas_when_store_close_fails(
+    store_config, fake_store, monkeypatch, close_result
+):
+    """Staging arenas stay mapped if `store.close()` fails so the fabric cannot hit freed memory."""
+    codec = FakeCodec({0: 24})
+    freed = []
+
+    def close_store():
+        if isinstance(close_result, BaseException):
+            raise close_result
+        return close_result
+
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        for arena in (worker._load_arena, worker._save_arena):
+            orig_free = arena.free_after_store_closed
+            monkeypatch.setattr(
+                arena,
+                "free_after_store_closed",
+                lambda orig=orig_free: (freed.append(True), orig())[1],
+            )
+        monkeypatch.setattr(fake_store, "close", close_store)
+        worker.shutdown()
+        assert freed == []
+        assert worker._store is fake_store
+        assert worker._load_arena is not None and worker._save_arena is not None
+        # Repeated shutdown (for example from __del__) keeps the arenas until close succeeds.
+        worker.shutdown()
+        assert freed == []
+        assert worker._store is fake_store
+        assert worker._load_arena is not None and worker._save_arena is not None
+        # Once close succeeds, shutdown releases both arenas cleanly.
+        monkeypatch.setattr(fake_store, "close", lambda: 0)
+        worker.shutdown()
+        assert len(freed) == 2
+        assert worker._store is None
+        assert worker._load_arena is None and worker._save_arena is None
+
+
+@pytest.mark.parametrize(
+    ("compression", "kv_dtype", "kv_quant_algo", "expected"),
+    [
+        (None, "auto", None, False),
+        (SimpleNamespace(algorithm="triattention"), "auto", None, False),
+        (
+            SimpleNamespace(algorithm="quantization_for_cold_page", quant="nvfp4"),
+            "auto",
+            None,
+            True,
+        ),
+        (
+            SimpleNamespace(algorithm="quantization_for_cold_page", quant="nvfp4"),
+            "nvfp4",
+            None,
+            False,
+        ),
+        (
+            SimpleNamespace(algorithm="quantization_for_cold_page", quant="nvfp4"),
+            "auto",
+            "NVFP4",
+            False,
+        ),
+        (
+            SimpleNamespace(algorithm="quantization_for_cold_page", quant="turboquant"),
+            "auto",
+            None,
+            True,
+        ),
+        ("configured", "auto", None, True),
+    ],
+    ids=[
+        "plain",
+        "triattention",
+        "nvfp4_cold_auto",
+        "nvfp4_cold_active_nvfp4_dtype",
+        "nvfp4_cold_active_nvfp4_quant_algo",
+        "turboquant_cold",
+        "unknown",
+    ],
+)
+def test_the_worker_tells_the_node_check_whether_pages_may_be_encoded(
+    store_config, fake_store, monkeypatch, compression, kv_dtype, kv_quant_algo, expected
+):
+    """The codec's arenas count against the node's memory only when compression can supply a codec."""
+    seen = []
+    monkeypatch.setattr(
+        worker_module, "validate_node_budget", lambda _config, **kwargs: seen.append(kwargs)
+    )
+    llm_args = make_llm_args()
+    llm_args.kv_cache_compression_config = compression
+    llm_args.kv_cache_config.dtype = kv_dtype
+    if kv_quant_algo is not None:
+        llm_args.quant_config = SimpleNamespace(kv_cache_quant_algo=kv_quant_algo)
+    worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(worker)
+    worker.shutdown()
+    assert seen == [{"may_encode_pages": expected}]
+
+
+def test_codec_keys_separate_incompatible_kv_row_orders(store_config, fake_store):
+    """Holding model key, codec fingerprint, dtype, and page sizes fixed, HND and NHD never share keys."""
+    from tensorrt_llm._torch.pyexecutor.connectors.page_codec import KvCachePageCodec
+
+    class _FakeCache:
+        def cold_page_bytes(self, _lg):
+            return 24
+
+        def cold_page_index_location(self, _lg):
+            return 0
+
+        def encode_cold_pages(self, *_args):
+            return True
+
+        def decode_cold_pages(self, *_args):
+            return True
+
+    hnd_codec = KvCachePageCodec(
+        _FakeCache(),
+        identity="quantization_for_cold_page-abc",
+        layer_group_ids=[0],
+        raw_bytes_per_page={0: 64},
+        kv_dtype="FP8",
+        kv_layout="HND",
+    )
+    nhd_codec = KvCachePageCodec(
+        _FakeCache(),
+        identity="quantization_for_cold_page-abc",
+        layer_group_ids=[0],
+        raw_bytes_per_page={0: 64},
+        kv_dtype="FP8",
+        kv_layout="NHD",
+    )
+    block_hash = b"\x33" * 16
+    with make_worker(fake_store, layout=codec_layout(hnd_codec)) as writer:
+        fake_store.objects.add(writer._namespaces[0].key(block_hash))
+        assert writer.count_prefix_hit([block_hash]) == 1
+    with make_worker(fake_store, layout=codec_layout(nhd_codec)) as nhd_reader:
+        assert nhd_reader.count_prefix_hit([block_hash]) == 0
+    # Dense VANILLA attention backend stores NHD even when the base cache manager reports HND.
+    vanilla_args = make_llm_args()
+    vanilla_args.attn_backend = "VANILLA"
+    vanilla_worker = MooncakeStoreConnectorWorker(vanilla_args)
+    fake_store.workers.append(vanilla_worker)
+    vanilla_worker.register_kv_cache_layout(codec_layout(hnd_codec))
+    try:
+        assert vanilla_worker.count_prefix_hit([block_hash]) == 0
+        assert ".NHD/" in vanilla_worker._namespaces[0].key(block_hash)
+    finally:
+        vanilla_worker.shutdown()
+
+    # With MiniMax-M3 sparse attention under attn_backend="VANILLA", the sparse registry
+    # dispatches to MSA (HND) or Triton (NHD for FP8), so the worker must preserve the
+    # cache manager's physical layout instead of overriding both to NHD.
+    m3_sparse = SimpleNamespace(algorithm="minimax_m3", sparse_disable_index_value=True)
+    m3_msa_args = make_llm_args()
+    m3_msa_args.attn_backend = "VANILLA"
+    m3_msa_args.sparse_attention_config = m3_sparse
+    m3_triton_args = make_llm_args()
+    m3_triton_args.attn_backend = "VANILLA"
+    m3_triton_args.sparse_attention_config = m3_sparse
+    m3_msa_writer = MooncakeStoreConnectorWorker(m3_msa_args)
+    m3_msa_reader = MooncakeStoreConnectorWorker(m3_msa_args)
+    m3_triton_reader = MooncakeStoreConnectorWorker(m3_triton_args)
+    fake_store.workers.extend([m3_msa_writer, m3_msa_reader, m3_triton_reader])
+    m3_msa_writer.register_kv_cache_layout(codec_layout(hnd_codec))
+    m3_msa_reader.register_kv_cache_layout(codec_layout(hnd_codec))
+    m3_triton_reader.register_kv_cache_layout(codec_layout(nhd_codec))
+    try:
+        m3_hash = b"\x34" * 16
+        fake_store.objects.add(m3_msa_writer._namespaces[0].key(m3_hash))
+        assert ".HND/" in m3_msa_writer._namespaces[0].key(m3_hash)
+        assert ".NHD/" in m3_triton_reader._namespaces[0].key(m3_hash)
+        assert m3_msa_reader.count_prefix_hit([m3_hash]) == 1
+        assert m3_triton_reader.count_prefix_hit([m3_hash]) == 0
+    finally:
+        m3_msa_writer.shutdown()
+        m3_msa_reader.shutdown()
+        m3_triton_reader.shutdown()
+
+
+def test_codec_transfers_use_host_base_for_store_and_device_base_for_codec(
+    store_config, fake_store, monkeypatch
+):
+    """Mooncake always receives the host-mapped address; codec calls always receive the device alias."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import codec_staging
+
+    pairs = iter([(0x100000, 0x900000), (0x200000, 0xA00000)])
+
+    class AliasedPinnedBuffer:
+        def __init__(self, nbytes: int):
+            self.nbytes = nbytes
+            self.address, self.device_address = next(pairs)
+            self.numa_node = 0
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(codec_staging, "PinnedHostBuffer", AliasedPinnedBuffer)
+    codec = FakeCodec({0: 24})
+    block_hash = b"\x44" * 16
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        load_host, load_dev = worker._load_arena.base, worker._load_arena.device_base
+        save_host, save_dev = worker._save_arena.base, worker._save_arena.device_base
+        assert load_host != load_dev and save_host != save_dev
+        assert [addr for addr, _ in fake_store.registered] == [load_host, save_host]
+
+        worker._put([RequestTransfers(1, [PageTransfer(block_hash, 0, 3)])])
+        assert fake_store.put_calls[-1][1] == [[save_host]]
+        assert codec.calls[-1][0] == "encode" and codec.calls[-1][2] == save_dev
+
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        worker.bind_allocation_fence(AllocationFence(fake_store))
+        worker.bind_connector_meta(
+            SimpleNamespace(
+                loads=[RequestTransfers(2, [PageTransfer(block_hash, 0, 5)])],
+                saves=[],
+            )
+        )
+        worker.start_load_kv(None)
+        assert fake_store.get_calls[-1][1] == [[load_host]]
+        assert codec.calls[-1][0] == "decode" and codec.calls[-1][2] == load_dev
+
+
+def test_oversized_codec_arena_rechecks_node_budget_for_both_directions(
+    store_config, fake_store, monkeypatch
+):
+    """When one aligned encoded page forces an arena above MAX_STAGING_BUFFER_BYTES, registration
+    re-checks the node budget with the actual oversized per-direction size across both directions."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import validation
+
+    set_pool_setting(store_config, global_segment_size=0)
+    monkeypatch.setattr(staging_module, "MAX_STAGING_BUFFER_BYTES", 1024)
+    monkeypatch.setattr(worker_module, "MAX_STAGING_BUFFER_BYTES", 1024)
+    # Startup budget for a `both` rank is 2 * 1024 = 2048 B, whereas a 600 B encoded page needs
+    # 2 * 768 = 1536 B per direction (3072 B across both directions).
+    tight_available = validation.NODE_BUDGET_RESERVE_BYTES + 2 * 1024
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **kwargs: validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=tight_available, **kwargs
+        ),
+    )
+    codec = FakeCodec({0: 600})
+    llm_args = make_llm_args()
+    llm_args.kv_cache_compression_config = "configured"
+    worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(worker)
+    try:
+        with pytest.raises(ValueError, match="cannot afford"):
+            worker.register_kv_cache_layout(codec_layout(codec))
+        assert fake_store.registered == []
+    finally:
+        worker.shutdown()
+
+    # With room for both oversized directions (2 * 1536 = 3072 B), registration succeeds.
+    enough_available = validation.NODE_BUDGET_RESERVE_BYTES + 2 * 1536
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **kwargs: validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=enough_available, **kwargs
+        ),
+    )
+    with make_worker(fake_store, layout=codec_layout(codec)) as ok_worker:
+        assert ok_worker._load_arena.capacity == 1536
+        assert ok_worker._save_arena.capacity == 1536
+
+
+def test_oversized_codec_arena_does_not_double_charge_mounted_segment(
+    store_config, fake_store, monkeypatch
+):
+    """After `_open_store()` has mounted the local segment, the oversized-arena budget recheck
+    counts only the outstanding staging arenas against post-mount `MemAvailable`."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import codec_staging, validation
+
+    gib = 1 << 30
+    segment = 24 * gib
+    page_bytes = 576 << 20  # 2 * 576 MiB = 1152 MiB per direction -> 2.25 GiB for `both`
+    both_arenas = 2 * (2 * page_bytes)  # 2.25 GiB
+    set_pool_setting(store_config, global_segment_size=segment)
+
+    class StubPinnedBuffer:
+        def __init__(self, nbytes: int):
+            self.nbytes = nbytes
+            self.address = 0x300000
+            self.device_address = 0x300000
+            self.numa_node = 0
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(codec_staging, "PinnedHostBuffer", StubPinnedBuffer)
+    codec = FakeCodec({0: page_bytes})
+
+    # Before mount: reserve + 48 GiB (covers 24 GiB segment + 24 GiB remaining).
+    # After mount: reserve + 24 GiB (24 GiB headroom >= 2.25 GiB arenas -> must succeed).
+    readings_ok = iter(
+        [
+            validation.NODE_BUDGET_RESERVE_BYTES + 48 * gib,
+            validation.NODE_BUDGET_RESERVE_BYTES + 24 * gib,
+        ]
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **kwargs: validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=next(readings_ok), **kwargs
+        ),
+    )
+    llm_args = make_llm_args()
+    llm_args.kv_cache_compression_config = "configured"
+    worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(worker)
+    try:
+        worker.register_kv_cache_layout(codec_layout(codec))
+        assert worker._load_arena.capacity == 2 * page_bytes
+        assert worker._save_arena.capacity == 2 * page_bytes
+    finally:
+        worker.shutdown()
+
+    # Post-mount headroom below 2.25 GiB must be rejected.
+    readings_tight = iter(
+        [
+            validation.NODE_BUDGET_RESERVE_BYTES + 48 * gib,
+            validation.NODE_BUDGET_RESERVE_BYTES + both_arenas - 1,
+        ]
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **kwargs: validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=next(readings_tight), **kwargs
+        ),
+    )
+    tight_worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(tight_worker)
+    try:
+        with pytest.raises(ValueError, match="cannot afford"):
+            tight_worker.register_kv_cache_layout(codec_layout(codec))
+    finally:
+        tight_worker.shutdown()
+
+
+def test_sm107_fallback_codec_rechecks_node_budget_when_startup_skipped_staging(
+    store_config, fake_store, monkeypatch
+):
+    """If startup skipped staging (active NVFP4 + cold-page NVFP4, stage_through_host=False)
+    but a runtime fallback still creates a codec, `_open_encoded_staging` must re-check the node
+    budget even when `capacity <= MAX_STAGING_BUFFER_BYTES`."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import validation
+
+    set_pool_setting(store_config, global_segment_size=0, transfer_batch_size=1)
+    codec = FakeCodec({0: 256})  # capacity = 2 * 512 = 1024 B per direction -> 2048 B for `both`
+    llm_args = make_llm_args()
+    llm_args.kv_cache_config.dtype = "nvfp4"
+    llm_args.kv_cache_compression_config = SimpleNamespace(
+        algorithm="quantization_for_cold_page", quant="nvfp4"
+    )
+
+    # Not enough headroom for both 1024 B arenas -> must be refused at layout registration.
+    tight_available = validation.NODE_BUDGET_RESERVE_BYTES + 1024
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **kwargs: validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=tight_available, **kwargs
+        ),
+    )
+    worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(worker)
+    assert worker._budgeted_staging is False
+    try:
+        with pytest.raises(ValueError, match="cannot afford"):
+            worker.register_kv_cache_layout(codec_layout(codec))
+        assert fake_store.registered == []
+    finally:
+        worker.shutdown()
+
+    # With enough headroom for both 1024 B arenas (2048 B), registration succeeds.
+    enough_available = validation.NODE_BUDGET_RESERVE_BYTES + 2048
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **kwargs: validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=enough_available, **kwargs
+        ),
+    )
+    ok_worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(ok_worker)
+    try:
+        ok_worker.register_kv_cache_layout(codec_layout(codec))
+        assert ok_worker._load_arena.capacity == 1024
+        assert ok_worker._save_arena.capacity == 1024
+    finally:
+        ok_worker.shutdown()
+
+
+def test_staggered_local_ranks_do_not_double_count_oversized_arenas(
+    store_config, fake_store, monkeypatch
+):
+    """Two staggered local ranks checking oversized arenas synchronize before either allocates,
+    so rank 1 does not double-count rank 0's resident arenas (and both fail cleanly if tight)."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import codec_staging, validation
+
+    gib = 1 << 30
+    page_bytes = 576 << 20  # 1152 MiB/dir -> 2.25 GiB per `both` rank; 4.5 GiB for 2 ranks
+    set_pool_setting(store_config, global_segment_size=0)
+    codec = FakeCodec({0: page_bytes})
+
+    def run_two_staggered_ranks(headroom_bytes: int):
+        available = [validation.NODE_BUDGET_RESERVE_BYTES + headroom_bytes]
+        lock = threading.Lock()
+        barrier = threading.Barrier(2, timeout=5.0)
+        rank0_checked = threading.Event()
+
+        class TrackingPinnedBuffer:
+            def __init__(self, nbytes: int):
+                self.nbytes = nbytes
+                self.address = 0x400000
+                self.device_address = 0x400000
+                self.numa_node = 0
+                with lock:
+                    available[0] -= nbytes
+
+            def close(self):
+                pass
+
+        def fake_budget(config, **kwargs):
+            with lock:
+                cur = available[0]
+            try:
+                validation.validate_node_budget(
+                    config, ranks_on_node=2, available_bytes=cur, **kwargs
+                )
+            finally:
+                if kwargs.get("include_segment") is False:
+                    rank0_checked.set()
+
+        monkeypatch.setattr(codec_staging, "PinnedHostBuffer", TrackingPinnedBuffer)
+        monkeypatch.setattr(worker_module, "validate_node_budget", fake_budget)
+        monkeypatch.setattr(worker_module, "_sync_local_ranks", barrier.wait)
+
+        llm_args = make_llm_args()
+        llm_args.kv_cache_compression_config = "configured"
+        workers = [MooncakeStoreConnectorWorker(llm_args) for _ in range(2)]
+        fake_store.workers.extend(workers)
+        outcomes: list[object] = [None, None]
+
+        def register(idx: int):
+            if idx == 1:
+                assert rank0_checked.wait(timeout=5.0)
+            try:
+                workers[idx].register_kv_cache_layout(codec_layout(codec))
+                outcomes[idx] = "ok"
+            except Exception as exc:
+                outcomes[idx] = exc
+
+        threads = [threading.Thread(target=register, args=(i,)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive()
+        for w in workers:
+            w.shutdown()
+        return outcomes
+
+    # 5 GiB headroom >= 4.5 GiB (2 ranks x 2.25 GiB): both staggered ranks must succeed.
+    assert run_two_staggered_ranks(5 * gib) == ["ok", "ok"]
+    # 4 GiB headroom < 4.5 GiB: both ranks reject without deadlocking.
+    tight_outcomes = run_two_staggered_ranks(4 * gib)
+    assert all(isinstance(o, ValueError) and "cannot afford" in str(o) for o in tight_outcomes)
+
+
+def test_node_budget_counts_codec_arenas_without_stage_through_host():
+    """A cold-page codec stages through pinned arenas whatever stage_through_host says."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import validation
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.staging import (
+        MAX_STAGING_BUFFER_BYTES,
+    )
+
+    config = SimpleNamespace(
+        global_segment_size=0,
+        stage_through_host=False,
+        role=SimpleNamespace(loads=True, saves=True),
+    )
+    # Room for the reserve and less than one rank's two arenas.
+    available = validation.NODE_BUDGET_RESERVE_BYTES + MAX_STAGING_BUFFER_BYTES
+    validation.validate_node_budget(config, ranks_on_node=1, available_bytes=available)
+    with pytest.raises(ValueError, match="cannot afford"):
+        validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=available, may_encode_pages=True
+        )
+
+
+@pytest.mark.parametrize("quant", ["nvfp4", "turboquant", None])
+def test_every_cold_page_format_is_accepted_without_a_cold_tier(quant):
+    """The pool is the cache's cold tier, and every cold-page format names its pages for it."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import validation
+
+    llm_args = make_llm_args()
+    llm_args.kv_cache_config = SimpleNamespace(
+        tokens_per_block=TOKENS_PER_BLOCK, host_cache_size=0, disk_cache_size=0
+    )
+    llm_args.kv_cache_compression_config = (
+        None
+        if quant is None
+        else SimpleNamespace(algorithm="quantization_for_cold_page", quant=quant)
+    )
+    validation.validate_llm_args(llm_args)
+
+
+# ---- encoded batch planning ----
+
+
+def plan(items, page_bytes, *, arena_bytes=4096, max_pages=64, base=0x10000):
+    return list(plan_encoded_batches(items, page_bytes.__getitem__, base, arena_bytes, max_pages))
+
+
+def test_plan_keeps_the_callers_page_order():
+    items = [("a", 1, 10), ("b", 0, 11), ("c", 1, 12)]
+    (batch,) = plan(items, {0: 32, 1: 48})
+    assert batch.keys == ["a", "b", "c"]
+    # Group 1 is laid out first, since its page came first.
+    assert batch.addresses == [0x10000, 0x10000 + 256, 0x10000 + 48]
+    assert [(g.layer_group_id, g.base, g.slots, g.pages) for g in batch.groups] == [
+        (1, 0x10000, [0, 1], [10, 12]),
+        (0, 0x10000 + 256, [0], [11]),
+    ]
+
+
+def test_plan_closes_a_batch_at_the_page_limit():
+    items = [(str(index), 0, index) for index in range(5)]
+    batches = plan(items, {0: 16}, max_pages=2)
+    assert [batch.keys for batch in batches] == [["0", "1"], ["2", "3"], ["4"]]
+    # Every batch starts over at the arena base.
+    assert [batch.addresses[0] for batch in batches] == [0x10000] * 3
+
+
+def test_plan_closes_a_batch_when_the_arena_is_full():
+    items = [(str(index), 0, index) for index in range(3)]
+    # Two 200 B pages fill 512 B once aligned; a third needs 768 B.
+    batches = plan(items, {0: 200}, arena_bytes=512)
+    assert [batch.keys for batch in batches] == [["0", "1"], ["2"]]
+
+
+def test_plan_counts_each_groups_alignment_against_the_arena():
+    # Each group alone fits; together their aligned regions do not.
+    items = [("a", 0, 1), ("b", 1, 2)]
+    batches = plan(items, {0: 200, 1: 200}, arena_bytes=256)
+    assert [batch.keys for batch in batches] == [["a"], ["b"]]
+
+
+def test_plan_refuses_a_page_larger_than_the_arena():
+    with pytest.raises(ValueError, match="more than the 256 B staging arena"):
+        plan([("a", 0, 1)], {0: 300}, arena_bytes=256)
+
+
+def test_raw_key_namespace_is_spelled_as_before():
+    namespace = KeyNamespace(
+        namespace="trtllm",
+        model_key="m",
+        rank=1,
+        world_size=2,
+        layer_group_id=0,
+        tokens_per_block=32,
+        bytes_per_page=4096,
+    )
+    assert namespace.prefix == "trtllm/m/w2r1/lg0/t32b4096"
+
+
+def test_encoded_key_namespace_adds_the_encoding_last():
+    namespace = KeyNamespace(
+        namespace="trtllm",
+        model_key="m",
+        rank=1,
+        world_size=2,
+        layer_group_id=0,
+        tokens_per_block=32,
+        bytes_per_page=1168,
+        encoding="quantization_for_cold_page-0011223344556677.r4096",
+    )
+    assert namespace.prefix == (
+        "trtllm/m/w2r1/lg0/t32b1168/equantization_for_cold_page-0011223344556677.r4096"
+    )

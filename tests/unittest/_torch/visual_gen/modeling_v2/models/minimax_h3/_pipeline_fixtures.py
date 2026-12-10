@@ -31,29 +31,27 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import
 from tensorrt_llm._torch.visual_gen.offloading import PipelineOffloader
 
 
-class _FakeMiniMaxH3Transformer:
+class _FakeMiniMaxH3Transformer(torch.nn.Module):
     def __init__(self) -> None:
+        super().__init__()
         self.device = torch.device("cpu")
         self.config = SimpleNamespace(patch_size=(1, 2, 2))
-        self.training = True
+        self.static_context: tuple[torch.Tensor, torch.Tensor] | None = None
         self.static_context_calls = 0
         self.forward_calls = 0
         self.inference_modes: list[bool] = []
         self.attention_timesteps: list[torch.Tensor] = []
 
-    def eval(self) -> "_FakeMiniMaxH3Transformer":
-        self.training = False
-        return self
-
     def prepare_static_context(
         self,
-        prompt_embeds: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.static_context_calls += 1
-        return prompt_embeds, position_ids
+        self.static_context = (encoder_hidden_states, position_ids)
+        return self.static_context
 
-    def __call__(
+    def forward(
         self,
         *,
         hidden_states: torch.Tensor,
@@ -62,7 +60,7 @@ class _FakeMiniMaxH3Transformer:
         **kwargs: object,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.attention_timesteps.append(kwargs["timestep"].clone())
-        assert static_context is not None
+        assert static_context is self.static_context
         self.forward_calls += 1
         self.inference_modes.append(torch.is_inference_mode_enabled())
         # Non-zero: an all-zero velocity is what _check_denoise_step treats
