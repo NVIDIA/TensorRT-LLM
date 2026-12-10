@@ -10,7 +10,6 @@ Not an entry: holds ``MoeCommWorkspace`` (built at load by ``build_moe_comm_work
 
 from __future__ import annotations
 
-import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Optional
@@ -71,15 +70,13 @@ def build_moe_comm_workspace(hidden: int, max_rows: int, rank: int, world: int) 
     launch). Returns once every rank's slots hold the sentinel, so no rank's first row lands on
     unfilled memory.
 
-    A group this call brought up (``ensure_process_group``) is torn down before it returns, and
-    the rendezvous address it set is taken back out of the environment: nothing after the
-    rendezvous uses the group (the kernels reach the peers through ``peers`` and synchronize
-    in-band). A group that was already up is left as it is.
+    A group this call brought up (``ensure_process_group``) is torn down before it returns:
+    nothing after the rendezvous uses the group (the kernels reach the peers through ``peers``
+    and synchronize in-band). A group that was already up is left as it is.
     """
     import torch.distributed as dist
     import torch.distributed._symmetric_memory as symm_mem
 
-    address = {key: os.environ.get(key) for key in ("MASTER_ADDR", "MASTER_PORT")}
     already_up = dist.is_initialized()
     ensure_process_group(rank, world)
     created = not already_up
@@ -98,11 +95,6 @@ def build_moe_comm_workspace(hidden: int, max_rows: int, rank: int, world: int) 
     dist.barrier(group=group, device_ids=[dev.index])
     if created:
         dist.destroy_process_group()
-        for key, value in address.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
     return MoeCommWorkspace(
         hidden=hidden,
         max_rows=max_rows,

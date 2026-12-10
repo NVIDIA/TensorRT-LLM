@@ -372,7 +372,6 @@ def check_unified_moe_dispatch_c10d_ragged() -> None:
         ensure_process_group,
     )
 
-    address = {key: os.environ.get(key) for key in ("MASTER_ADDR", "MASTER_PORT")}
     created = not dist.is_initialized()
     ensure_process_group(RANK, WORLD)
     try:
@@ -398,11 +397,6 @@ def check_unified_moe_dispatch_c10d_ragged() -> None:
     finally:
         if created:
             dist.destroy_process_group()
-            for key, value in address.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
 
 
 MPI_CHECKS: List[Callable[[], None]] = [

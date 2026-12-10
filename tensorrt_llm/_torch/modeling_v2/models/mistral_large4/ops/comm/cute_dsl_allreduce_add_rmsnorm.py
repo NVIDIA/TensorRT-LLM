@@ -271,22 +271,22 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
       two-shot ready flags, in symmetric memory: 1.27 GiB per rank at 9216 rows
       (world 4), 4.50 GiB at 32768 (world 4), 9.00 GiB at 32768 (world 8), with
       the flags taking under 200 KiB.
-    - Under MPI, every rank must bring the group up the same way:
-      `ensure_process_group` takes the rendezvous address from the
-      environment when `MASTER_ADDR`, `MASTER_PORT`, `RANK` and `WORLD_SIZE`
-      are all set and `RANK` / `WORLD_SIZE` are this rank and the group's
-      size, and broadcasts rank 0's over the engine's MPI communicator
-      otherwise. The measurement below predates the size and rank test,
-      which sends the per-node values it describes to the broadcast on every
-      rank. The two-node session
-      the world-8 cells ran on sets all four in each node's environment (on
-      the first node: `MASTER_ADDR` that node, `MASTER_PORT` 64710, `RANK`
-      0, `WORLD_SIZE` 2). Measured: with them removed on the first node
-      only, its ranks took the broadcast and the other node's dialled the
-      environment's address until their 600 s timeout; rank 0 failed after
-      601 s with "4/8 clients joined". A launcher that forwards one node's
-      environment to every rank keeps the ranks in one case; the world-8
-      cells removed the four on every rank and ran the broadcast.
+    - Under MPI, `ensure_process_group` hosts a fresh OS-assigned `TCPStore`
+      on port 0 on rank 0 (preserving `MASTER_ADDR` only when a matching
+      launcher environment is set, and otherwise discovering a routable
+      address via `get_local_ip`) and broadcasts the endpoint over the
+      configured model MPI communicator without mutating `os.environ`
+      (delegating to `ensure_lamport_torch_distributed` when available).
+      Historically, before the fresh-store rendezvous, `ensure_process_group`
+      took the address from the environment when `MASTER_ADDR`, `MASTER_PORT`,
+      `RANK`, and `WORLD_SIZE` were all set and broadcast rank 0's otherwise;
+      on the two-node session the world-8 cells ran on (setting `MASTER_ADDR`,
+      `MASTER_PORT` 64710, `RANK` 0, `WORLD_SIZE` 2 on the first node),
+      removing them on the first node only caused its ranks to take the
+      broadcast while the other node's ranks dialled the environment's address
+      until their 600 s timeout (rank 0 failed after 601 s with "4/8 clients
+      joined"), so the world-8 cells removed those four variables on every rank
+      and ran the broadcast.
     - The one-shot publish is a multicast store when the build finds a
       multicast address on every rank's buffer (agreed across the group),
       and per-peer stores otherwise. Every cell ran with multicast on, which

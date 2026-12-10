@@ -29,7 +29,9 @@ Not an entry: it holds what the entries are handed, and no entry owns it.
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import socket
 from dataclasses import dataclass
 
 import cutlass
@@ -38,6 +40,7 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
 from . import _tp4_allreduce_fused_rms_kernel as _ar
+from ._lamport_topology import check_lamport_topology
 
 _PING_PONG = 3
 _SIGNAL_STATE = 6
@@ -67,76 +70,126 @@ _FUSED_OPTIONS = dict(
 TWOSHOT_ABOVE = 3072
 
 
-def _rendezvous_env_describes(rank: int, world: int) -> bool:
-    """Whether the environment's rendezvous address is this group's: all four variables set,
-    `RANK` this rank, `WORLD_SIZE` this group's size and `MASTER_PORT` a port number."""
-    if not all(os.environ.get(k) for k in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE")):
-        return False
+def _is_loopback_address(addr: str) -> bool:
+    """True when ``addr`` is a loopback IP literal or ``localhost``."""
+    if addr.lower() == "localhost":
+        return True
     try:
-        int(os.environ["MASTER_PORT"])
-        return int(os.environ["RANK"]) == rank and int(os.environ["WORLD_SIZE"]) == world
+        return ipaddress.ip_address(addr).is_loopback
     except ValueError:
         return False
 
 
-def ensure_process_group(rank: int, world: int) -> bool:
-    """Bring up `torch.distributed` for this rank if nothing has yet; True if this call did.
+def _has_matching_launcher_env(rank: int, world: int) -> bool:
+    """True when the process environment carries a valid rendezvous for (rank, world)."""
+    master_addr = os.environ.get("MASTER_ADDR", "").strip()
+    master_port = os.environ.get("MASTER_PORT", "").strip()
+    env_rank = os.environ.get("RANK", "").strip()
+    env_world = os.environ.get("WORLD_SIZE", "").strip()
+    if not (master_addr and master_port and env_rank and env_world):
+        return False
+    try:
+        port = int(master_port)
+        parsed_rank = int(env_rank)
+        parsed_world = int(env_world)
+    except ValueError:
+        return False
+    return 0 < port <= 65535 and parsed_rank == rank and parsed_world == world
+
+
+def ensure_process_group(rank: int, world: int) -> None:
+    """Bring up `torch.distributed` for this rank if nothing has yet.
 
     `symm_mem.rendezvous` needs a process group. The engine's ranks are
     MPI-spawned and TRT-LLM's collectives use their own transport, so there may
-    be none. Three cases, in order:
-
-    * A group is already up (the engine brought one up, or a test launcher
-      did): it has to be this rank in a group of `world`, and is used as is.
-    * The rendezvous address in the environment describes this group
-      (`MASTER_ADDR`, `MASTER_PORT`, `RANK` this rank, `WORLD_SIZE` this
-      group's size): the group comes up from it. MPI is not touched.
-    * Otherwise (the engine under MPI): rank 0 draws a free port and the
-      address is broadcast over the engine's MPI communicator,
-      `tensorrt_llm._utils.mpi_comm()`, as TRT-LLM's MegaMoE path does over
-      its world. That communicator is `MPI.COMM_WORLD`, or this server's part
-      of it when one MPI world holds several (a disaggregated launch's context
-      and generation servers each `set_mpi_comm` their own), and a launcher's
-      `RANK` / `WORLD_SIZE` then describe the whole world, not this group.
-      Only this case needs MPI, so only it checks that the communicator is the
-      group.
+    be none. Uses `ensure_lamport_torch_distributed` when available, and
+    otherwise mirrors its fresh OS-assigned `TCPStore` rendezvous (binding port
+    0 on rank 0, preserving a matching launcher `MASTER_ADDR` when present,
+    broadcasting over `mpi_comm()`, and never mutating `os.environ`).
     """
+    from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
+    from tensorrt_llm._torch.distributed import initialization as dist_init
+
+    ensure_shared = getattr(dist_init, "ensure_lamport_torch_distributed", None)
+    if ensure_shared is not None:
+        ensure_shared(rank, world, resolve_host=get_local_ip)
+        return
+
     import torch.distributed as dist
+    from torch.distributed.constants import default_pg_timeout
 
     if dist.is_initialized():
         assert dist.get_world_size() == world and dist.get_rank() == rank, (
             f"the process group is rank {dist.get_rank()} of {dist.get_world_size()}; "
             f"the collective was built for rank {rank} of {world}"
         )
-        return False
-    if not _rendezvous_env_describes(rank, world):
-        from tensorrt_llm._utils import mpi_comm
+        return
 
-        comm = mpi_comm()
-        assert comm.Get_size() == world and comm.Get_rank() == rank, (
-            f"the engine's MPI communicator is rank {comm.Get_rank()} of {comm.Get_size()}; "
-            f"the collective was built for rank {rank} of {world}"
+    device_id = torch.device("cuda", torch.cuda.current_device())
+    from tensorrt_llm._utils import mpi_comm
+
+    comm = mpi_comm()
+    if comm.Get_size() == 1 and world > 1 and _has_matching_launcher_env(rank, world):
+        dist_init.init_torch_distributed(
+            backend="nccl",
+            rank=rank,
+            world_size=world,
+            device_id=device_id,
         )
-        addr = None
-        if rank == 0:
-            import socket
+        return
 
-            from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
+    if comm.Get_size() != world or comm.Get_rank() != rank:
+        raise RuntimeError(
+            f"[Lamport] configured MPI communicator is rank {comm.Get_rank()} of "
+            f"{comm.Get_size()}, expected rank {rank} of {world}."
+        )
 
-            with socket.socket() as sock:
-                sock.bind(("", 0))
-                port = sock.getsockname()[1]
-            addr = (get_local_ip(), port)
-        host, port = comm.bcast(addr, root=0)
-        os.environ["MASTER_ADDR"] = host
-        os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(
+    store = None
+    payload = None
+    if rank == 0:
+        try:
+            launcher_addr = (
+                os.environ["MASTER_ADDR"].strip()
+                if _has_matching_launcher_env(rank, world)
+                else None
+            )
+            addr = launcher_addr if launcher_addr is not None else get_local_ip()
+            loopback = _is_loopback_address(addr)
+            store = dist.TCPStore(
+                addr,
+                0,
+                world,
+                is_master=True,
+                timeout=default_pg_timeout,
+                wait_for_workers=False,
+            )
+            payload = (addr, store.port, loopback, None)
+        except Exception as err:
+            payload = (None, None, False, repr(err))
+    host, port, loopback, error = comm.bcast(payload, root=0)
+    if error is not None:
+        raise RuntimeError(
+            f"[Lamport] rank 0 could not host the torch.distributed rendezvous store: {error}"
+        )
+    if loopback:
+        hostnames = comm.allgather(socket.gethostname())
+        if any(name != hostnames[0] for name in hostnames):
+            raise RuntimeError(
+                f"[Lamport] rank 0's hostname {hostnames[0]!r} does not resolve to an "
+                f"address other hosts can reach (got loopback {host}), so it can only "
+                f"serve the torch.distributed rendezvous on loopback, but the MPI "
+                f"ranks span several hosts ({sorted(set(hostnames))}). "
+                f"Map rank 0's hostname to a routable address."
+            )
+    if store is None:
+        store = dist.TCPStore(host, port, world, is_master=False, timeout=default_pg_timeout)
+    dist_init.init_torch_distributed(
         backend="nccl",
+        store=store,
         rank=rank,
         world_size=world,
-        device_id=torch.device("cuda", torch.cuda.current_device()),
+        device_id=device_id,
     )
-    return True
 
 
 @dataclass(frozen=True)
@@ -190,7 +243,7 @@ def build_workspace(
     rank, and compiles four CuTe DSL kernels (pure, fused, fused+quant, fused two-shot)
     for this rank on the current device, and with `add_second_input` a fifth, the
     one-shot fused kernel over two inputs.
-    Launches nothing beyond the buffer fills and the one-element multicast agreement.
+    Checks that cross-host ranks can exchange peer memory before their first rendezvous.
 
     The multicast decision is agreed across the group: a rank compiling the multicast
     variant while a peer did not would wait on a store that never lands.
@@ -200,14 +253,15 @@ def build_workspace(
 
     ensure_process_group(rank, world)
     dev = torch.device("cuda", torch.cuda.current_device())
-    numel = max_rows * hidden
-    buffer = symm_mem.empty((_PING_PONG, world, numel), dtype=torch.bfloat16, device=dev)
-    # Every slot starts not-ready, or the first exchange reads uninitialized memory as data.
-    buffer.view(torch.int16).fill_(_NEG_ZERO_BF16)
     flag_blocks = max(1, (max_rows + _TWOSHOT_ROWS_PER_CTA - 1) // _TWOSHOT_ROWS_PER_CTA)
     flags = symm_mem.empty(
         (_PING_PONG, _TWOSHOT_FLAG_REGIONS, flag_blocks), dtype=torch.int32, device=dev
     ).zero_()
+    check_lamport_topology(flags, world)
+    numel = max_rows * hidden
+    buffer = symm_mem.empty((_PING_PONG, world, numel), dtype=torch.bfloat16, device=dev)
+    # Every slot starts not-ready, or the first exchange reads uninitialized memory as data.
+    buffer.view(torch.int16).fill_(_NEG_ZERO_BF16)
     group = dist.group.WORLD
     name = getattr(group, "group_name", group)
     bh = symm_mem.rendezvous(buffer, group=name)
