@@ -220,6 +220,7 @@ l0_b200:
   - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_noaux_tc_op.py::test_kimi_k3_config
   - unittest/_torch/modeling_v2/quantization/test_modeling_v2_mxfp8_quantize.py::test_kimi_k3_routed_hidden
   - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_mxe4m3_mxe2m1_block_scale_moe_runner.py
+  - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_trtllm_gen_mxfp4_moe.py
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_thop_attention.py::test_kimi_k3_mla_context_bf16_page64
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_thop_attention.py::test_kimi_k3_mla_generation_bf16_page64
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_mla_rope_generation.py
@@ -783,6 +784,7 @@ l0_b200:
   - unittest/_torch/moe/test_kimi_k3_situ_moe.py
   - unittest/_torch/moe/test_kimi_k3_mlp.py
   - unittest/_torch/moe/test_moe_routing.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py
   - unittest/_torch/moe/test_moe_backend.py::test_cutlass_moe_routing_round_trip
   - unittest/_torch/moe/test_moe_backend.py::test_cutlass_moe_public_activation_ids
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_bf16_unquantized_moe

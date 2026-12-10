@@ -32,6 +32,14 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.catalog.weight_layout import transform as wt
+from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.spec import (
+    prepare_logical_fc1,
+    prepare_logical_fc2,
+)
+from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.trtllm_gen import (
+    assert_trtllm_gen_mxfp4_weights_match_layout,
+)
 from tensorrt_llm._torch.modeling_v2.models.gpt_oss import routing
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
     _get_weight_alignment,
@@ -121,7 +129,7 @@ def test_intermediate_shard_is_the_builtin_one(moe_tp):
     for rank in range(moe_tp):
         if _requires_rank_local_tp_padding(module, 32, 128):
             per = _INTER // moe_tp
-            expected = (rank * per, per, D._pad_up(per, 128))
+            expected = (rank * per, per, wt.round_up(per, 128))
         else:
             align = _get_weight_alignment(128, 32, moe_tp, _INTER)
             per = math.ceil(_INTER / align) * align // moe_tp
@@ -321,3 +329,85 @@ def test_attention_shares_reassemble_the_projections(layout):
     assert torch.equal(torch.cat(vs), v)
     assert torch.equal(torch.cat(ss), sinks.float())
     assert torch.equal(torch.cat(os_, dim=1), o)
+
+
+@pytest.mark.parametrize("layout", _EXPERT_LAYOUTS, ids=_layout_id)
+def test_expert_operands_match_moe_weight_layout_and_bind_contract(layout):
+    """Loader transforms match ``trtllm_gen_mxfp4`` MoEWeightLayout bit-for-bit and bind cleanly."""
+    cfg = _cfg(hidden_size=512, num_local_experts=8)
+    ckpt = _checkpoint(cfg, seed=19)
+    for rank in range(layout[0]):
+        core = _default_core(layout, rank, cfg)
+        d = core.dims
+        spec = d.moe_load_layout
+        align = spec.alignments
+
+        fc1_b_blocks = D._experts(ckpt["fc1_w"], d).reshape(
+            d.local_experts, 2 * d.inter, d.hidden // 2
+        )
+        up_w, gate_w = D._split_gate_up(fc1_b_blocks)
+        up_s, gate_s = D._split_gate_up(D._experts(ckpt["fc1_s"], d))
+        up_b, gate_b = D._split_gate_up(D._experts(ckpt["fc1_b"], d).float())
+        down_w = D._experts(ckpt["fc2_w"], d).reshape(d.local_experts, d.hidden, d.inter // 2)
+        down_s = D._experts(ckpt["fc2_s"], d)
+        down_b = D._experts(ckpt["fc2_b"], d).float()
+
+        fc1_args = dict(
+            half_order=spec.fc1_half_order,
+            row_align=align.fc1_n,
+            tp_size=d.moe_tp,
+            tp_rank=d.moe_tp_rank,
+            pad_before_tp=align.pad_before_tp,
+        )
+        fc2_args = dict(
+            row_align=align.fc2_n,
+            tp_size=d.moe_tp,
+            tp_rank=d.moe_tp_rank,
+            pad_before_tp=align.pad_before_tp,
+        )
+        ref_fc1_w, ref_fc1_s, ref_fc1_b = spec.apply_fc1(
+            prepare_logical_fc1(up_w, gate_w, col_align=align.fc1_k // 2, **fc1_args),
+            prepare_logical_fc1(up_s, gate_s, col_align=align.fc1_k // 32, **fc1_args),
+            prepare_logical_fc1(
+                up_b.unsqueeze(-1), gate_b.unsqueeze(-1), col_align=1, **fc1_args
+            ).squeeze(-1),
+        )
+        ref_fc2_w, ref_fc2_s, ref_fc2_b = spec.apply_fc2(
+            prepare_logical_fc2(down_w, col_align=align.fc2_k // 2, **fc2_args),
+            prepare_logical_fc2(down_s, col_align=align.fc2_k // 32, **fc2_args),
+            down_b,
+        )
+
+        got_fc1_w = D._prep_fc1_weight(ckpt["fc1_w"], core)
+        got_fc1_s = D._prep_fc1_scale(ckpt["fc1_s"], core)
+        got_fc1_b = D._prep_fc1_bias(ckpt["fc1_b"], core)
+        got_fc2_w = D._prep_fc2_weight(ckpt["fc2_w"], core)
+        got_fc2_s = D._prep_fc2_scale(ckpt["fc2_s"], core)
+        got_fc2_b = D._prep_fc2_bias(ckpt["fc2_b"], core)
+
+        for got, ref, name in (
+            (got_fc1_w, ref_fc1_w, "fc1_w"),
+            (got_fc1_s, ref_fc1_s, "fc1_s"),
+            (got_fc1_b, ref_fc1_b, "fc1_b"),
+            (got_fc2_w, ref_fc2_w, "fc2_w"),
+            (got_fc2_s, ref_fc2_s, "fc2_s"),
+            (got_fc2_b, ref_fc2_b, "fc2_b"),
+        ):
+            assert ref is not None
+            assert torch.equal(got, ref), (layout, rank, name)
+            assert got.stride() == ref.stride(), (layout, rank, name)
+
+        w_dict = {
+            "l0_fc1_w": got_fc1_w,
+            "l0_fc1_s": got_fc1_s,
+            "l0_fc1_b": got_fc1_b,
+            "l0_fc2_w": got_fc2_w,
+            "l0_fc2_s": got_fc2_s,
+            "l0_fc2_b": got_fc2_b,
+        }
+        ones = torch.ones(d.local_experts, dtype=torch.float32)
+        bundle = D.MODEL_WEIGHTS.MOE_SPEC.bind_layer(
+            w_dict, d, 0, fc1_alpha=ones, fc1_beta=ones, fc1_clamp_limit=ones
+        )
+        assert bundle.layout is d.moe_launch_layout
+        assert_trtllm_gen_mxfp4_weights_match_layout(bundle, d.moe_launch_layout)

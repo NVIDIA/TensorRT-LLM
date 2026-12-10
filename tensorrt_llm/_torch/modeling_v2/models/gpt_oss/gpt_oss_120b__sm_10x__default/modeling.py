@@ -67,14 +67,20 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.mxe4m3_mxe2m1_block_scale_moe_r
     ACT_TYPE_SWIGLU,
     ROUTING_METHOD_RENORMALIZE,
     glu_vectors,
-    mxe4m3_mxe2m1_block_scale_moe_runner,
+)
+from tensorrt_llm._torch.modeling_v2.catalog.moe.trtllm_gen_mxfp4_moe import (  # noqa: E501
+    trtllm_gen_mxfp4_moe,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (  # noqa: E501
     flashinfer_fused_add_rmsnorm,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
+from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.trtllm_gen import (  # noqa: E501
+    assert_trtllm_gen_mxfp4_weights_match_layout,
+)
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.moe.core.trtllm_gen.mxfp4 import TrtllmGenMxfp4Weights
 from tensorrt_llm._utils import mpi_disabled
 
 from . import weights as _weights
@@ -161,8 +167,9 @@ ResidualNorm = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], tuple]
 
 class _LayerWeights(NamedTuple):
     """One decoder layer's weights at this rank's share, as the views the ops read: `.t()` for
-    the GEMM operands, and the *next* layer's input norm (the final norm on the last layer) as
-    `norm_next`. `o_bias` is None off attention TP rank 0."""
+    the GEMM operands, a bound ``TrtllmGenMxfp4Weights`` for the MoE runner, and the *next*
+    layer's input norm (the final norm on the last layer) as `norm_next`. `o_bias` is None off
+    attention TP rank 0."""
 
     qkv: torch.Tensor
     qkv_bias: torch.Tensor
@@ -172,16 +179,21 @@ class _LayerWeights(NamedTuple):
     norm2: torch.Tensor
     router: torch.Tensor
     router_bias: torch.Tensor
-    fc1_w: torch.Tensor
-    fc1_s: torch.Tensor
-    fc1_b: torch.Tensor
-    fc2_w: torch.Tensor
-    fc2_s: torch.Tensor
-    fc2_b: torch.Tensor
+    moe: TrtllmGenMxfp4Weights
     norm_next: torch.Tensor
 
 
-def _layer_views(w, num_layers: int, attn_tp_rank: int) -> list[_LayerWeights]:
+def _layer_views(
+    core: "GptOssDefaultModelingV2",
+    glu_alpha: torch.Tensor,
+    glu_beta: torch.Tensor,
+    glu_limit: torch.Tensor,
+) -> list[_LayerWeights]:
+    w = core.w
+    cfg = core.model_config.pretrained_config
+    d = core.dims
+    num_layers = cfg.num_hidden_layers
+    attn_tp_rank = d.attn_tp_rank
     # Row-parallel o_proj: each attention TP rank holds a slice of the input
     # columns, so the bias is added on one rank and the allreduce carries it
     # to the rest.
@@ -195,12 +207,13 @@ def _layer_views(w, num_layers: int, attn_tp_rank: int) -> list[_LayerWeights]:
             norm2=w[f"l{i}_norm2"],
             router=w[f"l{i}_router"].t(),
             router_bias=w[f"l{i}_router_bias"],
-            fc1_w=w[f"l{i}_fc1_w"],
-            fc1_s=w[f"l{i}_fc1_s"],
-            fc1_b=w[f"l{i}_fc1_b"],
-            fc2_w=w[f"l{i}_fc2_w"],
-            fc2_s=w[f"l{i}_fc2_s"],
-            fc2_b=w[f"l{i}_fc2_b"],
+            moe=_weights.MODEL_WEIGHTS.moe_weights(
+                core,
+                i,
+                fc1_alpha=glu_alpha,
+                fc1_beta=glu_beta,
+                fc1_clamp_limit=glu_limit,
+            ),
             norm_next=w[f"l{i + 1}_norm1"] if i + 1 < num_layers else w["final_norm"],
         )
         for i in range(num_layers)
@@ -441,13 +454,13 @@ class PrefillTarget:
         self._yarn_attn_factor = yarn_attn_factor
 
         self._norm0 = w["l0_norm1"]
-        self._layers = _layer_views(w, cfg.num_hidden_layers, d.attn_tp_rank)
         # fused_qk_norm_rope requires valid q/k norm weight tensors even when is_qk_norm=False, where
         # the values are unused.
         self._no_qk_norm = torch.zeros(cfg.head_dim, dtype=dtype, device=device)
         self._glu_alpha, self._glu_beta, self._glu_limit = glu_vectors(
             d.local_experts, cfg.swiglu_limit, device
         )
+        self._layers = _layer_views(core, self._glu_alpha, self._glu_beta, self._glu_limit)
 
         self._residual_norm = _residual_norm(core)
         self._moe_block = self._moe_attention_dp if core.dp_size > 1 else self._moe_on_every_token
@@ -460,32 +473,16 @@ class PrefillTarget:
         # on this routing method.
         router_logits = cublas_mm(x, L.router, L.router_bias)
         hidden_fp8, hidden_sf = mxfp8_quantize(x, _SF_LINEAR, _FC1_K_ALIGN)
-        return mxe4m3_mxe2m1_block_scale_moe_runner(
-            routing_logits=router_logits,
-            routing_bias=None,
+        return trtllm_gen_mxfp4_moe(
             hidden_states=hidden_fp8,
             hidden_states_scale=hidden_sf,
-            gemm1_weights=L.fc1_w,
-            gemm1_weights_scale=L.fc1_s,
-            gemm1_bias=L.fc1_b,
-            gemm1_alpha=self._glu_alpha,
-            gemm1_beta=self._glu_beta,
-            gemm1_clamp_limit=self._glu_limit,
-            gemm2_weights=L.fc2_w,
-            gemm2_weights_scale=L.fc2_s,
-            gemm2_bias=L.fc2_b,
+            weights=L.moe,
             num_experts=cfg.num_local_experts,
-            top_k=cfg.num_experts_per_tok,
-            n_group=None,
-            topk_group=None,
-            intermediate_size=d.inter_pad,
-            valid_hidden_size=cfg.hidden_size,
-            valid_intermediate_size=d.inter_valid,
             local_expert_offset=d.expert_offset,
-            local_num_experts=d.local_experts,
-            routed_scaling_factor=None,
-            routing_method_type=ROUTING_METHOD_RENORMALIZE,
+            top_k=cfg.num_experts_per_tok,
             act_type=ACT_TYPE_SWIGLU,
+            routing_method_type=ROUTING_METHOD_RENORMALIZE,
+            routing_logits=router_logits,
         )
 
     def _moe_on_every_token(self, o: torch.Tensor, pad_rows: int, L: _LayerWeights) -> torch.Tensor:
@@ -521,6 +518,10 @@ class PrefillTarget:
             self.step_args(md)
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
+        for layer in self._layers:
+            assert_trtllm_gen_mxfp4_weights_match_layout(
+                layer.moe, self.core.dims.moe_launch_layout
+            )
         self._contract_pending = False
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
@@ -676,13 +677,13 @@ class DecodeTarget:
         self._yarn_attn_factor = yarn_attn_factor
 
         self._norm0 = w["l0_norm1"]
-        self._layers = _layer_views(w, cfg.num_hidden_layers, d.attn_tp_rank)
         # fused_qk_norm_rope requires valid q/k norm weight tensors even when is_qk_norm=False, where
         # the values are unused.
         self._no_qk_norm = torch.zeros(cfg.head_dim, dtype=dtype, device=device)
         self._glu_alpha, self._glu_beta, self._glu_limit = glu_vectors(
             d.local_experts, cfg.swiglu_limit, device
         )
+        self._layers = _layer_views(core, self._glu_alpha, self._glu_beta, self._glu_limit)
 
         # A second call with the same mapping reuses the workspace the prefill
         # target's call built, so both targets hold the same one.
@@ -697,32 +698,16 @@ class DecodeTarget:
         # on this routing method.
         router_logits = cublas_mm(x, L.router, L.router_bias)
         hidden_fp8, hidden_sf = mxfp8_quantize(x, _SF_LINEAR, _FC1_K_ALIGN)
-        return mxe4m3_mxe2m1_block_scale_moe_runner(
-            routing_logits=router_logits,
-            routing_bias=None,
+        return trtllm_gen_mxfp4_moe(
             hidden_states=hidden_fp8,
             hidden_states_scale=hidden_sf,
-            gemm1_weights=L.fc1_w,
-            gemm1_weights_scale=L.fc1_s,
-            gemm1_bias=L.fc1_b,
-            gemm1_alpha=self._glu_alpha,
-            gemm1_beta=self._glu_beta,
-            gemm1_clamp_limit=self._glu_limit,
-            gemm2_weights=L.fc2_w,
-            gemm2_weights_scale=L.fc2_s,
-            gemm2_bias=L.fc2_b,
+            weights=L.moe,
             num_experts=cfg.num_local_experts,
-            top_k=cfg.num_experts_per_tok,
-            n_group=None,
-            topk_group=None,
-            intermediate_size=d.inter_pad,
-            valid_hidden_size=cfg.hidden_size,
-            valid_intermediate_size=d.inter_valid,
             local_expert_offset=d.expert_offset,
-            local_num_experts=d.local_experts,
-            routed_scaling_factor=None,
-            routing_method_type=ROUTING_METHOD_RENORMALIZE,
+            top_k=cfg.num_experts_per_tok,
             act_type=ACT_TYPE_SWIGLU,
+            routing_method_type=ROUTING_METHOD_RENORMALIZE,
+            routing_logits=router_logits,
         )
 
     def _moe_on_every_token(self, o: torch.Tensor, pad_rows: int, L: _LayerWeights) -> torch.Tensor:
@@ -758,6 +743,10 @@ class DecodeTarget:
             self.step_args(md)
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
+        for layer in self._layers:
+            assert_trtllm_gen_mxfp4_weights_match_layout(
+                layer.moe, self.core.dims.moe_launch_layout
+            )
         self._contract_pending = False
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:

@@ -13,9 +13,9 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.common import SWIZZLE_128X4
 from tensorrt_llm._torch.modeling_v2.models.gpt_oss.gpt_oss_120b__sm_10x__default import (  # noqa: E501
     native_ops,
-    weights,
 )
 
 assert torch.cuda.is_available(), "the gpt_oss family library needs a CUDA device"
@@ -27,12 +27,12 @@ pytestmark = pytest.mark.skipif(
 def test_swizzle_block_scales():
     g = torch.Generator(device="cuda").manual_seed(0)
     # gpt-oss-120b's FC1 and FC2 scales (FC2's 90 scales per row padded to 96), and no experts:
-    # the kernel, on the device, against the torch permutation the loader runs on the host.
+    # the kernel, on the device, against the weight_layout SWIZZLE_128X4 reference on CPU.
     for shape in ((4, 5888, 92), (3, 384, 96), (0, 128, 4)):
         s = torch.randint(0, 256, shape, generator=g, device="cuda", dtype=torch.uint8)
-        assert torch.equal(weights._swizzle_scales(s).cpu(), weights._swizzle_scales(s.cpu())), (
-            shape
-        )
+        assert torch.equal(
+            native_ops.swizzle_block_scales(s).cpu(), SWIZZLE_128X4.apply(s.cpu())
+        ), shape
 
     def scales(rows, cols):
         return torch.zeros(2, rows, cols, device="cuda", dtype=torch.uint8)

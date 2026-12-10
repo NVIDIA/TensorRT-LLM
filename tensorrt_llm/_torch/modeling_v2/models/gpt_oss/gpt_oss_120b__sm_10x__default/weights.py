@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Weight table: gpt-oss-120b / sm_10x / default.
 
-One `W` per weight role, carrying its shape, checkpoint source, dtype and
-load-time transform, declared at this rank's share. Every share is computed
-once, in `dims`, from the engine's `Mapping`; on one rank every share is the
-whole tensor. Storage layout is HF [out, in] row-major, so the attention,
-router and embed copies are layout-preserving.
+One `W` per standalone weight role and one `MoEWeightsSpec` tying the six routed-expert
+projections to ``build_moe_weight_layout("trtllm_gen_mxfp4", ...)`` and packing them
+through ``moe/core/trtllm_gen/mxfp4.py``. Every share is computed once, in `dims`, from
+the engine's `Mapping`; on one rank every share is the whole tensor. Storage layout for
+non-MoE weights is HF [out, in] row-major.
 
 * **Attention heads** are split over the attention TP group, which is the
   whole TP group without attention DP and a group of one with it. A rank holds
@@ -18,17 +18,12 @@ router and embed copies are layout-preserving.
 * **Experts** are split over the MoE EP group: a rank holds the contiguous id
   window `[expert_offset, expert_offset + local_experts)`.
 
-* **The expert intermediate** is split over the MoE TP group, along the FC1
-  output rows and the FC2 input columns. The MXFP4 layout fixes how: one e8m0
-  scale covers 32 intermediate values, and the kernel wants the padded width
-  128-aligned. When `I / moe_tp` is a whole number of scale groups, each rank
-  takes its logical slice and pads it locally (moe_tp=2: 1440 -> 1536). When it
-  is not (moe_tp=4: 720 is 22.5 groups), the intermediate is first padded to a
-  width every rank can split on group boundaries, then split (3072 / 4 = 768;
-  the last rank holds 576 real columns). This is the same rule as the built-in
-  `MXFP4WeightTRTLLMGenFusedMoEMethod`, so the shard boundaries match it.
-  FC2's bias is divided by moe_tp: every MoE TP rank adds it, and the
-  partial sums meet in the allreduce or reduce-scatter that follows.
+* **The expert intermediate** is split over the MoE TP group according to the
+  ``trtllm_gen_mxfp4`` ``MoEWeightLayout`` alignments (``pad_before_tp`` when the
+  per-rank slice is not a whole number of 32-element MXFP4 scale groups, otherwise
+  logical slice + local padding to 128). FC2's bias is divided by moe_tp: every
+  MoE TP rank adds it, and the partial sums meet in the allreduce or
+  reduce-scatter that follows.
 
 Everything else -- embedding, norms, router -- is replicated. lm_head is the
 shell's: vocab-parallel under TP, whole under attention DP; `load` below
@@ -36,12 +31,12 @@ slices it to whatever the shell built.
 
 The parity trap in the MXFP4 expert operands: this checkpoint's `2I` axis
 runs (gate, up, gate, up, ...) -- HF reads `gate = gate_up[..., ::2]`, `up =
-gate_up[..., 1::2]` -- while the kernel's interleave wants destination row
-`2i` = **up** `i` and `2i+1` = gate `i`. Getting it backwards is finite,
-plausibly scaled and invisible to a boot check.
+gate_up[..., 1::2]` -- while the ``trtllm_gen_mxfp4`` layout specifies
+``up_gate`` interleaved as ``2i = up i, 2i+1 = gate i``.
 """
 
-import math
+from __future__ import annotations
+
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -49,7 +44,28 @@ from typing import Any, Callable
 import torch
 import torch.nn as nn
 
-from . import native_ops
+from tensorrt_llm._torch.modeling_v2.catalog.weight_layout import transform as wt
+from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.registry import (
+    build_moe_weight_layout,
+)
+from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.spec import (
+    MoEAlignments,
+    MoEWeightLayout,
+    prepare_logical_fc1,
+    prepare_logical_fc2,
+)
+from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.trtllm_gen import (
+    build_trtllm_gen_mxfp4_launch_layout,
+)
+from tensorrt_llm._torch.moe.core.trtllm_gen.mxfp4 import (
+    TrtllmGenMxfp4Weights,
+    pack_trtllm_gen_mxfp4_fc1_bias,
+    pack_trtllm_gen_mxfp4_fc1_scale,
+    pack_trtllm_gen_mxfp4_fc1_weight,
+    pack_trtllm_gen_mxfp4_fc2_bias,
+    pack_trtllm_gen_mxfp4_fc2_scale,
+    pack_trtllm_gen_mxfp4_fc2_weight,
+)
 
 #: `layers=ALL_LAYERS` is the common case and the default. A sentinel rather
 #: than a lambda so the table reads as data, and rather than `True` so the
@@ -102,36 +118,41 @@ class W:
 
 SCALE_BLOCK = 32  # mxfp4: one E8M0 exponent per 32 elements along K
 
-# FC1's K alignment for the trtllm-gen MXFP4 weight family. It sizes the
-# declared expert operands here and is the alignment mxfp8_quantize pads the
-# hidden states up to in modeling.py; the two must be the same number.
-FC1_K_ALIGN = 512
-
-# The kernel's row alignment for both GEMMs' intermediate axis.
-WEIGHT_ALIGN = 128
+# Default reference layout alignments (mirrored on dims.moe_load_layout.alignments).
+_DEFAULT_ALIGNMENTS = build_moe_weight_layout("trtllm_gen_mxfp4", with_bias=True).alignments
+FC1_K_ALIGN = _DEFAULT_ALIGNMENTS.fc1_k
+WEIGHT_ALIGN = _DEFAULT_ALIGNMENTS.fc1_n
 
 
-def _pad_up(x: int, align: int) -> int:
-    return (x + align - 1) // align * align
-
-
-def intermediate_shard(inter: int, moe_tp: int, moe_tp_rank: int) -> tuple[int, int, int]:
+def intermediate_shard(
+    inter: int,
+    moe_tp: int,
+    moe_tp_rank: int,
+    *,
+    align: MoEAlignments | None = None,
+) -> tuple[int, int, int]:
     """`(start, valid, padded)` of this rank's slice of the expert intermediate.
 
-    `start` and `valid` are in logical columns of the checkpoint's intermediate;
-    `padded` is the width the kernel operands are declared at, the same on
-    every rank. Mirrors `_requires_rank_local_tp_padding` and
-    `_get_weight_alignment` in `_torch/moe/fused_moe/quantization.py`.
+    Derived from the ``trtllm_gen_mxfp4`` ``MoEWeightLayout`` alignments: whole
+    32-value scale-group shards slice at logical offsets and pad locally;
+    otherwise the global intermediate axis is aligned to ``fc1_n * moe_tp``
+    before computing each rank's slice.
     """
+    if align is None:
+        align = build_moe_weight_layout(
+            "trtllm_gen_mxfp4",
+            inter_part=inter // moe_tp,
+            tp_size=moe_tp,
+            intermediate_size=inter,
+            with_bias=True,
+        ).alignments
     if moe_tp == 1:
-        return 0, inter, _pad_up(inter, WEIGHT_ALIGN)
-    if inter % moe_tp == 0 and (inter // moe_tp) % SCALE_BLOCK == 0:
+        return 0, inter, wt.round_up(inter, align.fc1_n)
+    if not align.pad_before_tp:
         per = inter // moe_tp
-        return moe_tp_rank * per, per, _pad_up(per, WEIGHT_ALIGN)
-    align = math.lcm(WEIGHT_ALIGN, SCALE_BLOCK, moe_tp)
-    per = _pad_up(inter, align) // moe_tp
-    if per % WEIGHT_ALIGN != 0:
-        per = _pad_up(per, WEIGHT_ALIGN)
+        return moe_tp_rank * per, per, wt.round_up(per, align.fc1_n)
+    global_pad = wt.round_up(inter, align.fc1_n * moe_tp)
+    per = global_pad // moe_tp
     start = moe_tp_rank * per
     valid = max(0, min(inter, start + per) - start)
     return start, valid, per
@@ -142,143 +163,240 @@ def _split_gate_up(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return t[:, 1::2], t[:, 0::2]
 
 
-def _pad_rows_cols(t: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
-    """Zero-pad a `[E, R, C]` stack to `[E, rows, cols]`."""
-    out = torch.zeros(t.shape[0], rows, cols, dtype=t.dtype, device=t.device)
-    out[:, : t.shape[1], : t.shape[2]] = t
-    return out
-
-
-def _pad_cols(t: torch.Tensor, cols: int) -> torch.Tensor:
-    """Zero-pad a `[E, C]` stack to `[E, cols]`."""
-    out = torch.zeros(t.shape[0], cols, dtype=t.dtype, device=t.device)
-    out[:, : t.shape[1]] = t
-    return out
-
-
-def _block32_perm(rows: int, device) -> torch.Tensor:
-    """Gather index of the 32-row block shuffle: inside each aligned block of
-    32 rows, source row `4u + v` (0<=u<8, 0<=v<4) lands at destination row
-    `8v + u`."""
-    assert rows % 32 == 0, rows
-    src = torch.arange(32)
-    dst = (src % 4) * 8 + src // 4
-    idx = torch.empty(32, dtype=torch.long)
-    idx[dst] = src
-    blocks = rows // 32
-    return (idx.repeat(blocks) + torch.arange(blocks).repeat_interleave(32) * 32).to(device)
-
-
-def _interleave_perm(rows: int, device) -> torch.Tensor:
-    """Gather index that interleaves the `[up | gate]` halves of a `2*I_pad`
-    row stack into up0, gate0, up1, gate1, ..."""
-    p = torch.empty(rows, dtype=torch.long)
-    p[0::2] = torch.arange(0, rows // 2)
-    p[1::2] = torch.arange(rows // 2, rows)
-    return p.to(device)
-
-
-def _fc1_perm(rows: int, device) -> torch.Tensor:
-    """Interleave then 32-row block shuffle, composed into one gather."""
-    return _interleave_perm(rows, device)[_block32_perm(rows, device)]
-
-
-def _swizzle_scales(s: torch.Tensor) -> torch.Tensor:
-    """Per-expert 128x4 block-scale swizzle, viewed back as `[E, M, C]`: the
-    byte at `(m, c)` moves to flat offset `(m//128)*512*(C//4) + (c//4)*512
-    + (m%32)*16 + ((m%128)//32)*4 + (c%4)`. On the device this target's own
-    kernel (csrc/swizzleBlockScales.cu) moves it in one pass; on the host,
-    a torch permutation does."""
-    if s.is_cuda:
-        return native_ops.swizzle_block_scales(s)
-    e, m, c = s.shape
-    assert m % 128 == 0 and c % 4 == 0, (m, c)
-    v = s.reshape(e, m // 128, 4, 32, c // 4, 4)  # (e, m/128, (m%128)/32, m%32, c/4, c%4)
-    return v.permute(0, 1, 4, 3, 2, 5).reshape(e, m, c).contiguous()
-
-
 def _experts(t: torch.Tensor, d) -> torch.Tensor:
     """This rank's expert window, dim 0."""
     return t[d.expert_offset : d.expert_offset + d.local_experts]
 
 
-def _inter_rows(t: torch.Tensor, d) -> torch.Tensor:
-    """This rank's intermediate slice along dim 1, in logical rows."""
-    return t[:, d.inter_start : d.inter_start + d.inter_valid]
-
-
 def _prep_fc1_weight(blocks: torch.Tensor, core) -> torch.Tensor:
     """[E, 2I, H/32, 16] uint8 blocks -> this rank's kernel FC1 operand."""
     d = core.dims
+    layout = d.moe_load_layout
+    align = layout.alignments
     b = _experts(blocks, d).reshape(d.local_experts, 2 * d.inter, d.hidden // 2)
     up, gate = _split_gate_up(b)
-    cols = d.fc1_k_pad // 2
-    w = torch.cat(
-        [
-            _pad_rows_cols(_inter_rows(up, d), d.inter_pad, cols),
-            _pad_rows_cols(_inter_rows(gate, d), d.inter_pad, cols),
-        ],
-        dim=1,
+    row_align = d.inter_pad if d.moe_tp == 1 else align.fc1_n
+    logical = prepare_logical_fc1(
+        up,
+        gate,
+        half_order=layout.fc1_half_order,
+        row_align=row_align,
+        col_align=align.fc1_k // 2,
+        tp_size=d.moe_tp,
+        tp_rank=d.moe_tp_rank,
+        pad_before_tp=align.pad_before_tp,
     )
-    return torch.index_select(w, 1, _fc1_perm(w.shape[1], w.device)).contiguous()
+    return pack_trtllm_gen_mxfp4_fc1_weight(logical)
 
 
 def _prep_fc1_scale(scales: torch.Tensor, core) -> torch.Tensor:
     """[E, 2I, H/32] uint8 E8M0 scales -> this rank's kernel FC1 scale operand."""
     d = core.dims
+    layout = d.moe_load_layout
+    align = layout.alignments
     up, gate = _split_gate_up(_experts(scales, d))
-    cols = d.fc1_k_pad // SCALE_BLOCK
-    s = torch.cat(
-        [
-            _pad_rows_cols(_inter_rows(up, d), d.inter_pad, cols),
-            _pad_rows_cols(_inter_rows(gate, d), d.inter_pad, cols),
-        ],
-        dim=1,
+    row_align = d.inter_pad if d.moe_tp == 1 else align.fc1_n
+    logical = prepare_logical_fc1(
+        up,
+        gate,
+        half_order=layout.fc1_half_order,
+        row_align=row_align,
+        col_align=align.fc1_k // SCALE_BLOCK,
+        tp_size=d.moe_tp,
+        tp_rank=d.moe_tp_rank,
+        pad_before_tp=align.pad_before_tp,
     )
-    return _swizzle_scales(torch.index_select(s, 1, _fc1_perm(s.shape[1], s.device)))
+    return pack_trtllm_gen_mxfp4_fc1_scale(logical)
 
 
 def _prep_fc1_bias(bias: torch.Tensor, core) -> torch.Tensor:
     """[E, 2I] bf16 biases -> this rank's fp32 kernel FC1 bias."""
     d = core.dims
+    layout = d.moe_load_layout
+    align = layout.alignments
     up, gate = _split_gate_up(_experts(bias, d).float())
-    b = torch.cat(
-        [
-            _pad_cols(_inter_rows(up, d), d.inter_pad),
-            _pad_cols(_inter_rows(gate, d), d.inter_pad),
-        ],
-        dim=1,
-    )
-    return torch.index_select(b, 1, _fc1_perm(b.shape[1], b.device)).contiguous()
+    row_align = d.inter_pad if d.moe_tp == 1 else align.fc1_n
+    logical = prepare_logical_fc1(
+        up.unsqueeze(-1),
+        gate.unsqueeze(-1),
+        half_order=layout.fc1_half_order,
+        row_align=row_align,
+        col_align=1,
+        tp_size=d.moe_tp,
+        tp_rank=d.moe_tp_rank,
+        pad_before_tp=align.pad_before_tp,
+    ).squeeze(-1)
+    return pack_trtllm_gen_mxfp4_fc1_bias(logical)
 
 
 def _prep_fc2_weight(blocks: torch.Tensor, core) -> torch.Tensor:
-    """[E, H, I/32, 16] uint8 blocks -> this rank's kernel FC2 operand.
-
-    The intermediate is FC2's K axis, packed two values per byte, so the slice
-    is taken in bytes."""
+    """[E, H, I/32, 16] uint8 blocks -> this rank's kernel FC2 operand."""
     d = core.dims
+    layout = d.moe_load_layout
+    align = layout.alignments
     w = _experts(blocks, d).reshape(d.local_experts, d.hidden, d.inter // 2)
-    w = w[:, :, d.inter_start // 2 : (d.inter_start + d.inter_valid) // 2]
-    w = _pad_rows_cols(w, d.fc2_rows_pad, d.inter_pad // 2)
-    return torch.index_select(w, 1, _block32_perm(d.fc2_rows_pad, w.device)).contiguous()
+    col_align = d.inter_pad if d.moe_tp == 1 else align.fc2_k
+    logical = prepare_logical_fc2(
+        w,
+        row_align=align.fc2_n,
+        col_align=col_align // 2,
+        tp_size=d.moe_tp,
+        tp_rank=d.moe_tp_rank,
+        pad_before_tp=align.pad_before_tp,
+    )
+    return pack_trtllm_gen_mxfp4_fc2_weight(logical)
 
 
 def _prep_fc2_scale(scales: torch.Tensor, core) -> torch.Tensor:
     """[E, H, I/32] uint8 E8M0 scales -> this rank's kernel FC2 scale operand."""
     d = core.dims
-    s = _experts(scales, d)
-    s = s[:, :, d.inter_start // SCALE_BLOCK : (d.inter_start + d.inter_valid) // SCALE_BLOCK]
-    s = _pad_rows_cols(s, d.fc2_rows_pad, d.inter_pad // SCALE_BLOCK)
-    return _swizzle_scales(torch.index_select(s, 1, _block32_perm(d.fc2_rows_pad, s.device)))
+    layout = d.moe_load_layout
+    align = layout.alignments
+    col_align = d.inter_pad if d.moe_tp == 1 else align.fc2_k
+    logical = prepare_logical_fc2(
+        _experts(scales, d),
+        row_align=align.fc2_n,
+        col_align=col_align // SCALE_BLOCK,
+        tp_size=d.moe_tp,
+        tp_rank=d.moe_tp_rank,
+        pad_before_tp=align.pad_before_tp,
+    )
+    return pack_trtllm_gen_mxfp4_fc2_scale(logical)
 
 
 def _prep_fc2_bias(bias: torch.Tensor, core) -> torch.Tensor:
-    """[E, H] bf16 biases -> this rank's fp32 kernel FC2 bias, divided by
-    moe_tp so the MoE TP ranks' partial sums add it exactly once."""
+    """[E, H] bf16 biases -> this rank's fp32 kernel FC2 bias, divided by moe_tp."""
     d = core.dims
-    b = _pad_cols(_experts(bias, d).float() / d.moe_tp, d.fc2_rows_pad)
-    return torch.index_select(b, 1, _block32_perm(d.fc2_rows_pad, b.device)).contiguous()
+    align = d.moe_load_layout.alignments
+    b = _experts(bias, d).float() / d.moe_tp
+    pad_rows = (-b.shape[-1]) % align.fc2_n
+    if pad_rows:
+        b = torch.nn.functional.pad(b, (0, pad_rows))
+    return pack_trtllm_gen_mxfp4_fc2_bias(b)
+
+
+@dataclass(frozen=True)
+class MoEWeightsSpec:
+    """Bind the six MoE parameter entries to a single ``MoEWeightLayout`` contract."""
+
+    layout_method: str = "trtllm_gen_mxfp4"
+    fc1_weight_name: str = "fc1_w"
+    fc1_scale_name: str = "fc1_s"
+    fc1_bias_name: str = "fc1_b"
+    fc2_weight_name: str = "fc2_w"
+    fc2_scale_name: str = "fc2_s"
+    fc2_bias_name: str = "fc2_b"
+    fc1_weight_src: str = "{p}.mlp.experts.gate_up_proj_blocks"
+    fc1_scale_src: str = "{p}.mlp.experts.gate_up_proj_scales"
+    fc1_bias_src: str = "{p}.mlp.experts.gate_up_proj_bias"
+    fc2_weight_src: str = "{p}.mlp.experts.down_proj_blocks"
+    fc2_scale_src: str = "{p}.mlp.experts.down_proj_scales"
+    fc2_bias_src: str = "{p}.mlp.experts.down_proj_bias"
+
+    def build_layouts(
+        self,
+        *,
+        hidden: int,
+        inter: int,
+        moe_tp: int,
+        moe_tp_rank: int,
+        local_experts: int,
+    ) -> tuple[MoEWeightLayout, MoEWeightLayout, tuple[int, int, int]]:
+        """Build the loading and launch ``MoEWeightLayout``s plus shard bounds."""
+        load_layout = build_moe_weight_layout(
+            self.layout_method,
+            hidden_size=hidden,
+            inter_part=inter // moe_tp,
+            tp_size=moe_tp,
+            intermediate_size=inter,
+            num_experts=local_experts,
+            with_bias=True,
+        )
+        inter_start, inter_valid, inter_pad = intermediate_shard(
+            inter, moe_tp, moe_tp_rank, align=load_layout.alignments
+        )
+        launch_layout = build_trtllm_gen_mxfp4_launch_layout(
+            hidden,
+            inter_pad,
+            is_gated=True,
+            with_fc1_bias=True,
+            with_fc2_bias=True,
+        )
+        return load_layout, launch_layout, (inter_start, inter_valid, inter_pad)
+
+    def entries(self) -> tuple[W, ...]:
+        """Expand the bound MoE group into flat ``W`` entries for ``ParameterDict``."""
+        return (
+            W(
+                self.fc1_weight_name,
+                shape=lambda d: (d.local_experts, d.fc1_rows, d.fc1_k_pad // 2),
+                dtype=torch.uint8,
+                src=self.fc1_weight_src,
+                transform=_prep_fc1_weight,
+            ),
+            W(
+                self.fc1_scale_name,
+                shape=lambda d: (d.local_experts, d.fc1_rows, d.fc1_k_pad // SCALE_BLOCK),
+                dtype=torch.uint8,
+                src=self.fc1_scale_src,
+                transform=_prep_fc1_scale,
+            ),
+            W(
+                self.fc1_bias_name,
+                shape=lambda d: (d.local_experts, d.fc1_rows),
+                dtype=torch.float32,
+                src=self.fc1_bias_src,
+                transform=_prep_fc1_bias,
+            ),
+            W(
+                self.fc2_weight_name,
+                shape=lambda d: (d.local_experts, d.fc2_rows_pad, d.inter_pad // 2),
+                dtype=torch.uint8,
+                src=self.fc2_weight_src,
+                transform=_prep_fc2_weight,
+            ),
+            W(
+                self.fc2_scale_name,
+                shape=lambda d: (d.local_experts, d.fc2_rows_pad, d.inter_pad // SCALE_BLOCK),
+                dtype=torch.uint8,
+                src=self.fc2_scale_src,
+                transform=_prep_fc2_scale,
+            ),
+            W(
+                self.fc2_bias_name,
+                shape=lambda d: (d.local_experts, d.fc2_rows_pad),
+                dtype=torch.float32,
+                src=self.fc2_bias_src,
+                transform=_prep_fc2_bias,
+            ),
+        )
+
+    def bind_layer(
+        self,
+        w: nn.ParameterDict,
+        d: SimpleNamespace,
+        layer_idx: int,
+        *,
+        fc1_alpha: torch.Tensor,
+        fc1_beta: torch.Tensor,
+        fc1_clamp_limit: torch.Tensor,
+    ) -> TrtllmGenMxfp4Weights:
+        """Bind layer ``layer_idx``'s loaded MoE parameters and layout contract."""
+        return TrtllmGenMxfp4Weights(
+            fc1_weight=w[f"l{layer_idx}_{self.fc1_weight_name}"],
+            fc1_weight_scale=w[f"l{layer_idx}_{self.fc1_scale_name}"],
+            fc2_weight=w[f"l{layer_idx}_{self.fc2_weight_name}"],
+            fc2_weight_scale=w[f"l{layer_idx}_{self.fc2_scale_name}"],
+            fc1_bias=w[f"l{layer_idx}_{self.fc1_bias_name}"],
+            fc2_bias=w[f"l{layer_idx}_{self.fc2_bias_name}"],
+            fc1_alpha=fc1_alpha,
+            fc1_beta=fc1_beta,
+            fc1_clamp_limit=fc1_clamp_limit,
+            hidden_size=d.hidden,
+            intermediate_size_per_partition=d.inter_pad,
+            valid_intermediate_size_per_partition=d.inter_valid,
+            layout=d.moe_launch_layout,
+        )
 
 
 def _qkv_rows(t: tuple[torch.Tensor, torch.Tensor, torch.Tensor], core) -> torch.Tensor:
@@ -319,12 +437,14 @@ def _qkv_src(kind: str):
 class GptOssDefaultWeights:
     """gpt-oss-120b / sm_10x / default.
 
-    The table, and the passes over it: `dims` computes this rank's share,
-    `declare` allocates every weight the table names at that share,
-    `manifest` maps checkpoint keys onto them, `load` fills them. `declare`
-    and `manifest` share one "which parameters exist" decision (`_targets`),
-    so they cannot disagree about a weight.
+    The table, and the passes over it: `dims` computes this rank's share and
+    binds `moe_load_layout` / `moe_launch_layout`, `declare` allocates every
+    weight the table names at that share, `manifest` maps checkpoint keys onto
+    them, `load` fills them, and `moe_weights` binds each layer's packed MoE
+    operands into a `TrtllmGenMxfp4Weights`.
     """
+
+    MOE_SPEC = MoEWeightsSpec()
 
     WEIGHTS: tuple[W, ...] = (
         W("norm1", shape=lambda d: (d.hidden,), src="{p}.input_layernorm.weight"),
@@ -357,48 +477,7 @@ class GptOssDefaultWeights:
         W("norm2", shape=lambda d: (d.hidden,), src="{p}.post_attention_layernorm.weight"),
         W("router", shape=lambda d: (d.num_experts, d.hidden), src="{p}.mlp.router.weight"),
         W("router_bias", shape=lambda d: (d.num_experts,), src="{p}.mlp.router.bias"),
-        W(
-            "fc1_w",
-            shape=lambda d: (d.local_experts, d.fc1_rows, d.fc1_k_pad // 2),
-            dtype=torch.uint8,
-            src="{p}.mlp.experts.gate_up_proj_blocks",
-            transform=_prep_fc1_weight,
-        ),
-        W(
-            "fc1_s",
-            shape=lambda d: (d.local_experts, d.fc1_rows, d.fc1_k_pad // 32),
-            dtype=torch.uint8,
-            src="{p}.mlp.experts.gate_up_proj_scales",
-            transform=_prep_fc1_scale,
-        ),
-        W(
-            "fc1_b",
-            shape=lambda d: (d.local_experts, d.fc1_rows),
-            dtype=torch.float32,
-            src="{p}.mlp.experts.gate_up_proj_bias",
-            transform=_prep_fc1_bias,
-        ),
-        W(
-            "fc2_w",
-            shape=lambda d: (d.local_experts, d.fc2_rows_pad, d.inter_pad // 2),
-            dtype=torch.uint8,
-            src="{p}.mlp.experts.down_proj_blocks",
-            transform=_prep_fc2_weight,
-        ),
-        W(
-            "fc2_s",
-            shape=lambda d: (d.local_experts, d.fc2_rows_pad, d.inter_pad // 32),
-            dtype=torch.uint8,
-            src="{p}.mlp.experts.down_proj_scales",
-            transform=_prep_fc2_scale,
-        ),
-        W(
-            "fc2_b",
-            shape=lambda d: (d.local_experts, d.fc2_rows_pad),
-            dtype=torch.float32,
-            src="{p}.mlp.experts.down_proj_bias",
-            transform=_prep_fc2_bias,
-        ),
+        *MOE_SPEC.entries(),
         W("final_norm", shape=lambda d: (d.hidden,), src="model.norm.weight", layers=None),
         W(
             "embed",
@@ -426,13 +505,20 @@ class GptOssDefaultWeights:
         heads_q = cfg.num_attention_heads // attn_tp
         heads_kv = cfg.num_key_value_heads // attn_tp
         local_experts = cfg.num_local_experts // m.moe_ep_size
-        inter_start, inter_valid, inter_pad = intermediate_shard(
-            cfg.intermediate_size, m.moe_tp_size, m.moe_tp_rank
+        moe_load_layout, moe_launch_layout, (inter_start, inter_valid, inter_pad) = (
+            self.MOE_SPEC.build_layouts(
+                hidden=cfg.hidden_size,
+                inter=cfg.intermediate_size,
+                moe_tp=m.moe_tp_size,
+                moe_tp_rank=m.moe_tp_rank,
+                local_experts=local_experts,
+            )
         )
         assert inter_valid > 0, (
             f"moe_tp rank {m.moe_tp_rank} of {m.moe_tp_size} holds only padding "
             f"of intermediate {cfg.intermediate_size}"
         )
+        align = moe_load_layout.alignments
         return SimpleNamespace(
             num_layers=cfg.num_hidden_layers,
             hidden=cfg.hidden_size,
@@ -450,15 +536,37 @@ class GptOssDefaultWeights:
             local_experts=local_experts,
             expert_offset=m.moe_ep_rank * local_experts,
             moe_tp=m.moe_tp_size,
+            moe_tp_rank=m.moe_tp_rank,
             inter=cfg.intermediate_size,
             inter_start=inter_start,
             inter_valid=inter_valid,
             inter_pad=inter_pad,
             fc1_rows=2 * inter_pad,
-            fc1_k_pad=_pad_up(cfg.hidden_size, FC1_K_ALIGN),
-            fc2_rows_pad=_pad_up(cfg.hidden_size, WEIGHT_ALIGN),
+            fc1_k_pad=wt.round_up(cfg.hidden_size, align.fc1_k),
+            fc2_rows_pad=wt.round_up(cfg.hidden_size, align.fc2_n),
+            moe_load_layout=moe_load_layout,
+            moe_launch_layout=moe_launch_layout,
             vocab=cfg.vocab_size,
             dtype=core.model_config.torch_dtype,
+        )
+
+    def moe_weights(
+        self,
+        core,
+        layer_idx: int,
+        *,
+        fc1_alpha: torch.Tensor,
+        fc1_beta: torch.Tensor,
+        fc1_clamp_limit: torch.Tensor,
+    ) -> TrtllmGenMxfp4Weights:
+        """Assemble layer ``layer_idx``'s bound ``TrtllmGenMxfp4Weights`` view."""
+        return self.MOE_SPEC.bind_layer(
+            core.w,
+            core.dims,
+            layer_idx,
+            fc1_alpha=fc1_alpha,
+            fc1_beta=fc1_beta,
+            fc1_clamp_limit=fc1_clamp_limit,
         )
 
     def declare(self, d: SimpleNamespace) -> nn.ParameterDict:

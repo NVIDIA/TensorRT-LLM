@@ -158,6 +158,11 @@ l0_cpu:
   - unittest/_torch/modeling_v2/test_modeling_v2_env_scope.py
   - unittest/_torch/modeling_v2/test_modeling_v2_reference_precision.py
   - unittest/_torch/modeling_v2/moe/test_modeling_v2_fp4_test_helpers.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_layout.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_trtllm_gen_mxfp4_weight_layout.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_trtllm_gen_nvfp4_weight_layout.py
+  - unittest/_torch/modeling_v2/weight_layout/test_weight_transform.py
   - unittest/_torch/modeling_v2/test_modeling_v2_routing.py
   - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_eplb.py
   - unittest/_torch/modeling_v2/test_modeling_v2_mnnvl_workspace.py
