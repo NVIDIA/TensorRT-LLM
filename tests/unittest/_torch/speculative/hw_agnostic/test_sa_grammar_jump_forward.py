@@ -189,13 +189,31 @@ def test_requests_that_start_without_drafts_compile_nothing() -> None:
 
 @pytest.mark.cpu_only
 def test_drafts_after_shutdown() -> None:
-    """The executor shuts the drafter down when it releases its resources after KV cache estimation, then serves."""
+    """The executor shuts the drafter down when it releases its resources after KV cache estimation, then serves.
+
+    A compile still queued at shutdown is cancelled; the request that waits for it and its cache entry go with it.
+    """
     drafter = JumpForwardDrafter(_compiler(), _encode)
+    gate = threading.Event()
     try:
-        pool = drafter._compile_pool
+        # Both compile threads wait on the gate, so the schema's compile stays queued.
+        for _ in range(2):
+            drafter._compile_pool.submit(gate.wait)
+        context = GuidedRequest(
+            guided_decoding_params=_params(),
+            request_id=1,
+            seq_slot=0,
+            is_context_init_state=True,
+            is_last_context_chunk=True,
+        )
+        drafter.propose([context], [TOK["{"]], [1], 8)
+        assert drafter.num_requests == 1
+        queued = drafter._grammar_cache[SCHEMA]
+
         drafter.shutdown()
-        with pytest.raises(RuntimeError):
-            pool.submit(lambda: None)
+        gate.set()
+        assert queued.cancelled()
+        assert drafter.num_requests == 0
 
         answer = '{"city": "Paris", "days": 3}'
         committed, steps, proposals = _decode(drafter, answer)
@@ -203,6 +221,7 @@ def test_drafts_after_shutdown() -> None:
         assert 2 * steps <= len(answer)
         assert _encode(', "days": ')[:8] in proposals
     finally:
+        gate.set()
         drafter.shutdown()
 
 
