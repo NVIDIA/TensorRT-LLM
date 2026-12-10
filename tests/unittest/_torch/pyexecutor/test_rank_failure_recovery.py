@@ -1914,6 +1914,9 @@ def _original_rank(monkeypatch, rank, restore_bytes=6 * MIB, peer=_FITTING_PEER)
     )[1]
     executor.model_engine.moe_load_balancer = MagicMock(spec=MoeLoadBalancer)
     executor.model_engine.moe_load_balancer.expert_restore = expert_restore
+    executor.model_engine.moe_load_balancer.abandon_iterations = lambda: steps.append(
+        "abandon iterations"
+    )
     r.client.bind = Mock(side_effect=lambda *args, **kwargs: steps.append("bind"))
     for name, value in (
         ("membership_client", lambda: r.client),
@@ -1937,9 +1940,17 @@ def test_original_rank_binds_client_after_startup(
         ResourceManagerType.KV_CACHE_MANAGER: KVCacheManagerV2.__new__(KVCacheManagerV2)
     }
     RankFailureRecovery.create(r.executor)
-    # Each rank publishes its tuned tactics for its replacement before it reports that it started.
+    # The warm-up's EPLB iterations end before the check reads the placement. Each rank publishes
+    # its tuned tactics for its replacement before it reports that it started.
     tactics = f"tactics of rank {rank}"
-    assert steps == ["restore fits", "store", tactics, "every rank started", "bind"]
+    assert steps == [
+        "abandon iterations",
+        "restore fits",
+        "store",
+        tactics,
+        "every rank started",
+        "bind",
+    ]
     # The check shrank the KV cache pool for the largest failure's restore and took its quota back.
     assert _resizes(device) == [54 * MIB, STARTUP_MEMORY.kv_cache_quota]
     expected = {"agreed_startup": b"published"}
@@ -1993,7 +2004,7 @@ def test_startup_rejects_unrestorable_largest_failure(
     with pytest.raises(ValueError, match=re.escape(f"on ranks {[0] if peer[0] else [1]}")) as error:
         RankFailureRecovery.create(r.executor)
     assert advice in str(error.value)
-    assert steps == ["restore fits"]
+    assert steps == ["abandon iterations", "restore fits"]
     assert device.calls.count("suspend") == 1
     # The pool tried the largest failure's quota and took its startup quota back.
     assert _resizes(device)[0] == 64 * MIB - restore_bytes - 4 * MIB

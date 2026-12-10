@@ -323,11 +323,9 @@ def _configure_parser_special_token_decoding(
         sampling_params.spaces_between_special_tokens = False
 
 
-def _stream_error_events(error: Exception) -> List[str]:
-    """Return the SSE events that end a stream whose request failed.
+def _stream_error_event(error: Exception) -> str:
+    """Return the SSE error event for a stream whose request failed.
 
-    The client receives an OpenAI error object, then [DONE]. A streaming
-    completion reports a failure the same way once HTTP 200 has been sent.
     The object carries the message of a RequestError, which the executor
     reports for this request alone. Any other exception is an internal failure
     whose text can hold internal detail, such as a dead worker's rank and
@@ -345,7 +343,15 @@ def _stream_error_events(error: Exception) -> List[str]:
             "param": None,
         }
     })
-    return [f"data: {error_data}\n\n", "data: [DONE]\n\n"]
+    return f"data: {error_data}\n\n"
+
+
+def _stream_error_events(error: Exception) -> List[str]:
+    """Return the SSE events that end a stream whose request failed.
+
+    The client receives an OpenAI error object, then [DONE].
+    """
+    return [_stream_error_event(error), "data: [DONE]\n\n"]
 
 
 def _record_generator_termination(generator) -> None:
@@ -3437,8 +3443,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 # chunk, so we cannot change the status code.  Yield
                 # an SSE error event so the stream terminates cleanly
                 # instead of breaking the HTTP connection.
-                for event in _stream_error_events(e):
-                    yield event
+                # generator_wrapper appends the closing [DONE] event.
+                yield _stream_error_event(e)
 
         async def merge_generators(generators: List[AsyncIterator[Any]]):
             result_queue = asyncio.Queue()

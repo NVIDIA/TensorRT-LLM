@@ -18,6 +18,8 @@ import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
+from .checkpoint_format import CheckpointFormat
+
 if TYPE_CHECKING:
     from .llmapi.llm_args import TorchLlmArgs
 
@@ -63,6 +65,17 @@ def check_fault_tolerance_requirements(checks: Sequence[tuple[bool, str]]) -> No
         )
 
 
+def _is_built_in_hf_checkpoint_loader(checkpoint_loader: object) -> bool:
+    """Return whether ``checkpoint_loader`` is the built-in HF loader with the built-in weight loader."""
+    # Imported when used: the loaders import torch, which this module does not need otherwise.
+    from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckpointLoader
+    from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
+
+    return type(checkpoint_loader) is HfCheckpointLoader and (
+        type(checkpoint_loader.weight_loader) is HfWeightLoader
+    )
+
+
 def check_llm_args(llm_args: "TorchLlmArgs") -> None:
     """Check the LLM arguments that Wide-EP fault tolerance requires.
 
@@ -96,6 +109,17 @@ def check_llm_args(llm_args: "TorchLlmArgs") -> None:
     # The TLLM_MEM_MONITOR variables are folded into the configuration before this check.
     memory_monitor = llm_args.memory_monitor_config
     memory_monitor_mode = None if memory_monitor is None else memory_monitor.mode
+    # An unset checkpoint_format is HF by now, unless a checkpoint_loader is given.
+    checkpoint_loader = llm_args.checkpoint_loader
+    if checkpoint_loader is None:
+        built_in_loader = llm_args.checkpoint_format == CheckpointFormat.HF
+        loader_in_use = f"checkpoint_format={str(llm_args.checkpoint_format)!r}"
+    else:
+        built_in_loader = _is_built_in_hf_checkpoint_loader(checkpoint_loader)
+        loader_in_use = (
+            f"a checkpoint_loader of {type(checkpoint_loader).__name__} with a "
+            f"{type(getattr(checkpoint_loader, 'weight_loader', None)).__name__}"
+        )
     rejection_method = getattr(spec_config, "rejection_sample_method", "standard")
     adp_routing = [
         name
@@ -105,6 +129,12 @@ def check_llm_args(llm_args: "TorchLlmArgs") -> None:
             "kv_cache_routing_conversation_affinity",
         )
         if adp_config is not None and getattr(adp_config, name)
+    ]
+    # These two variables decide which GPU each CUDA device index names.
+    gpu_selection_overrides = [
+        name
+        for name in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER")
+        if name in (llm_args.env_overrides or {})
     ]
     compile_config = llm_args.torch_compile_config
     # An unset max_num_tokens means the default token budget.
@@ -209,6 +239,12 @@ def check_llm_args(llm_args: "TorchLlmArgs") -> None:
                 "pool that a membership change resizes would also hold the compressed pages",
             ),
             (
+                built_in_loader,
+                "the built-in HF checkpoint loader (checkpoint_format='HF', or a checkpoint_loader "
+                f"of HfCheckpointLoader with an HfWeightLoader; not {loader_in_use}), because a "
+                "replacement compares its checkpoint with rank 0's by the files that loader reads",
+            ),
+            (
                 spec_blocker is None,
                 "speculative decoding that supports fault tolerance (speculative_config: none, or "
                 "one whose wide_ep_fault_tolerance_blocker() is None; not "
@@ -278,6 +314,14 @@ def check_llm_args(llm_args: "TorchLlmArgs") -> None:
                 "token-level rejection sampling (speculative_config.rejection_sample_method="
                 f"'standard', not {rejection_method!r}), because block verification is not tested "
                 "with fault tolerance",
+            ),
+            (
+                not gpu_selection_overrides,
+                "CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER, if set, from the launch environment "
+                "and the same for every rank of a node, not from env_overrides (which sets "
+                f"{', '.join(gpu_selection_overrides)}), because the node supervisor, which checks "
+                "that no process runs on a replacement's GPU, finds that GPU in the launch "
+                "environment, while the replacement selects its GPU after applying env_overrides",
             ),
         ]
     )

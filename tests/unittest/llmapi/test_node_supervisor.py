@@ -68,7 +68,8 @@ _SUPERVISOR = _LLMAPI / "_llmapi_node_supervisor.py"
 _spec = importlib.util.spec_from_file_location("_llmapi_node_supervisor", _SUPERVISOR)
 supervisor_module = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(supervisor_module)
-# The NVML query that the autouse fixture _free_gpus replaces.
+# The CUDA and NVML queries that the autouse fixture _free_gpus replaces.
+_cuda_gpu_uuids = supervisor_module._cuda_gpu_uuids
 _gpu_compute_processes = supervisor_module._gpu_compute_processes
 
 NODE, NODES, GPUS = 1, 2, 2  # node 1 runs ranks 2 and 3 of 4
@@ -89,7 +90,18 @@ def _timings(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _free_gpus(monkeypatch):
-    """Report every GPU free, since the fake ranks use none."""
+    """Report every GPU free, since the fake ranks use none.
+
+    Each GPU's UUID is its CUDA_VISIBLE_DEVICES entry. Without the variable, CUDA lists the node's
+    GPUS GPUs: the supervisor then checks GPUs on any host with /dev/nvidia devices, and there a
+    shorter listing would give two ranks one GPU and refuse every replacement.
+    """
+    gpus = ",".join(map(str, range(GPUS)))
+    monkeypatch.setattr(
+        supervisor_module,
+        "_cuda_gpu_uuids",
+        lambda environ: environ.get("CUDA_VISIBLE_DEVICES", gpus).split(","),
+    )
     monkeypatch.setattr(supervisor_module, "_gpu_compute_processes", lambda gpu: [])
 
 
@@ -1187,6 +1199,226 @@ def test_restarted_supervisor_replaces_no_rank_on_unchecked_gpu(monkeypatch, nvm
     assert supervisor._given_up == {3}
 
 
+# A fake cuda.bindings.driver for the process that lists the ranks' GPUs. CUDA numbers the GPUs
+# whose UUIDs FAKE_CUDA_GPUS lists, in that order. Importing it prints the bytes of FAKE_CUDA_STDOUT,
+# if set, as a library or a sitecustomize may. cuInit returns the error FAKE_CUDA_INIT_ERROR, if set.
+_FAKE_CUDA_DRIVER = r"""
+import os, sys, uuid
+from types import SimpleNamespace
+
+if b"FAKE_CUDA_STDOUT" in os.environb:
+    sys.stdout.buffer.write(os.environb[b"FAKE_CUDA_STDOUT"] + b"\n")
+CUresult = SimpleNamespace(CUDA_SUCCESS=0)
+_uuids = [
+    uuid.UUID(gpu.removeprefix("GPU-")) for gpu in os.environ["FAKE_CUDA_GPUS"].split(",") if gpu
+]
+
+
+def cuInit(flags):
+    return (int(os.environ.get("FAKE_CUDA_INIT_ERROR", "0")),)
+
+
+def cuDeviceGetCount():
+    return 0, len(_uuids)
+
+
+def cuDeviceGet(ordinal):
+    return 0, ordinal
+
+
+def cuDeviceGetUuid(device):
+    return 0, SimpleNamespace(bytes=_uuids[device].bytes)
+"""
+
+
+def _fake_cuda_environ(tmp_path, monkeypatch, gpus, **extra):
+    """Return the ranks' environment, in which a fake CUDA driver lists ``gpus`` as UUIDs."""
+    package = tmp_path / "cuda" / "bindings"
+    package.mkdir(parents=True)
+    (package.parent / "__init__.py").write_text("")
+    (package / "__init__.py").write_text("")
+    (package / "driver.py").write_text(_FAKE_CUDA_DRIVER)
+    monkeypatch.setenv(SHARED_SECRET_ENV, secrets.token_hex(32))
+    return {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(filter(None, (str(tmp_path), os.environ.get("PYTHONPATH")))),
+        "CUDA_VISIBLE_DEVICES": "0,1",
+        "FAKE_CUDA_GPUS": ",".join(gpus),
+        **extra,
+    }
+
+
+def test_restarted_supervisor_checks_gpu_by_its_cuda_uuid(tmp_path, monkeypatch):
+    """Check the GPU that CUDA gives the rank in the ranks' environment, found in NVML by its UUID.
+
+    By default CUDA numbers the GPUs fastest first and NVML by PCI bus id, so one index can name
+    different GPUs to the two.
+    """
+    held = "GPU-8932f937-d72c-4106-c12f-20bd9faed9f6"
+    free = "GPU-3a5c1f2e-7b4d-4e6f-9a8b-0c1d2e3f4a5b"
+    # CUDA numbers the held GPU 1, the GPU of rank 3, and NVML numbers it 0.
+    environ = _fake_cuda_environ(tmp_path, monkeypatch, [free, held])
+    processes = {held: [SimpleNamespace(pid=4242)], free: []}
+    nvml = SimpleNamespace(
+        NVMLError=_NVMLError,
+        nvmlInit=lambda: None,
+        nvmlShutdown=lambda: None,
+        nvmlDeviceGetHandleByIndex=lambda index: [held, free][index],
+        nvmlDeviceGetHandleByUUID=lambda uuid: uuid,
+        nvmlDeviceGetComputeRunningProcesses=lambda handle: processes[handle],
+    )
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    monkeypatch.setattr(supervisor_module, "_cuda_gpu_uuids", _cuda_gpu_uuids)
+    monkeypatch.setattr(supervisor_module, "_gpu_compute_processes", _gpu_compute_processes)
+    supervisor = supervisor_module.NodeSupervisor(NODE, NODES, GPUS, [], environ)
+    started = []
+    monkeypatch.setattr(supervisor, "_start", lambda rank, replacement: started.append(rank))
+    record = _record(active_mask=0b0011)
+    for rank in RANKS:
+        supervisor._replace_when_due(rank, record, 0.0)
+    assert started == [2]
+    assert supervisor._failed_replacements == {}
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        # The child's environment gets these bytes as is: a byte order mark, and 0xff, which is not
+        # valid UTF-8.
+        {"FAKE_CUDA_STDOUT": os.fsdecode(b"\xef\xbb\xbfcuda ready \xff")},
+        # Python then writes a byte order mark before any text on stdout.
+        {"PYTHONIOENCODING": "utf-8-sig"},
+    ],
+    ids=["banner", "byte-order-mark"],
+)
+def test_restarted_supervisor_lists_gpus_whatever_child_prints(tmp_path, monkeypatch, stdout):
+    """List the GPUs from the child's own pipe, whatever the child's startup prints to stdout."""
+    free = "GPU-3a5c1f2e-7b4d-4e6f-9a8b-0c1d2e3f4a5b"
+    other = "GPU-8932f937-d72c-4106-c12f-20bd9faed9f6"
+    environ = _fake_cuda_environ(tmp_path, monkeypatch, [free, other], **stdout)
+    monkeypatch.setattr(supervisor_module, "_cuda_gpu_uuids", _cuda_gpu_uuids)
+    monkeypatch.setattr(supervisor_module, "_gpu_compute_processes", lambda gpu: [])
+    supervisor = supervisor_module.NodeSupervisor(NODE, NODES, GPUS, [], environ)
+    started = []
+    monkeypatch.setattr(supervisor, "_start", lambda rank, replacement: started.append(rank))
+    record = _record(active_mask=0b0011)
+    for rank in RANKS:
+        supervisor._replace_when_due(rank, record, 0.0)
+    assert started == [2, 3]
+    assert supervisor._failed_replacements == {}
+    assert _cuda_gpu_uuids(environ) == [free, other]
+
+
+@pytest.mark.parametrize(
+    "gpus, driver, error",
+    [
+        ([], {}, "CUDA lists no GPUs"),
+        (
+            ["GPU-3a5c1f2e-7b4d-4e6f-9a8b-0c1d2e3f4a5b"],
+            {"FAKE_CUDA_INIT_ERROR": "100"},
+            r"cannot list the GPUs \(exit status 1\): 100",
+        ),
+    ],
+    ids=["no-gpus", "driver-error"],
+)
+def test_restarted_supervisor_starts_nothing_on_failed_gpu_listing(
+    tmp_path, monkeypatch, gpus, driver, error
+):
+    """Start no replacement when the CUDA driver lists no GPUs or fails.
+
+    The listing counts as a replacement that could not start.
+    """
+    environ = _fake_cuda_environ(tmp_path, monkeypatch, gpus, **driver)
+    monkeypatch.setattr(supervisor_module, "_cuda_gpu_uuids", _cuda_gpu_uuids)
+    monkeypatch.setattr(supervisor_module, "_gpu_compute_processes", lambda gpu: [])
+    supervisor = supervisor_module.NodeSupervisor(NODE, NODES, GPUS, [], environ)
+    started = []
+    monkeypatch.setattr(supervisor, "_start", lambda rank, replacement: started.append(rank))
+    record = _record(active_mask=0b0011)
+    for rank in RANKS:
+        supervisor._replace_when_due(rank, record, 0.0)
+    assert started == []
+    assert supervisor._failed_replacements == {2: 1, 3: 1}
+    with pytest.raises(RuntimeError, match=error):
+        _cuda_gpu_uuids(environ)
+
+
+def test_restarted_supervisor_starts_nothing_when_ranks_share_a_gpu(tmp_path, monkeypatch):
+    """Start no replacement when CUDA lists fewer GPUs than the node has ranks.
+
+    Both ranks would map to the one listed GPU, so it would be checked twice and the other GPU not
+    at all. Each rank's replacement counts as one that could not start.
+    """
+    environ = _fake_cuda_environ(
+        tmp_path, monkeypatch, ["GPU-3a5c1f2e-7b4d-4e6f-9a8b-0c1d2e3f4a5b"]
+    )
+    monkeypatch.setattr(supervisor_module, "_cuda_gpu_uuids", _cuda_gpu_uuids)
+    monkeypatch.setattr(supervisor_module, "_gpu_compute_processes", lambda gpu: [])
+    supervisor = supervisor_module.NodeSupervisor(NODE, NODES, GPUS, [], environ)
+    started = []
+    monkeypatch.setattr(supervisor, "_start", lambda rank, replacement: started.append(rank))
+    record = _record(active_mask=0b0011)
+    for rank in RANKS:
+        supervisor._replace_when_due(rank, record, 0.0)
+    assert started == []
+    assert supervisor._failed_replacements == {2: 1, 3: 1}
+    with pytest.raises(
+        RuntimeError,
+        match=r"ranks \[2, 3\] share GPU-3a5c1f2e-7b4d-4e6f-9a8b-0c1d2e3f4a5b: CUDA lists 1 GPUs for 2",
+    ):
+        supervisor._map_ranks_to_gpus(["GPU-3a5c1f2e-7b4d-4e6f-9a8b-0c1d2e3f4a5b"])
+
+
+def test_restarted_supervisor_starts_no_replacement_after_signal_during_gpu_check(monkeypatch):
+    """Start no replacement once a signal arrived while the GPU check ran.
+
+    The handler only records the signal, and the loop acts on it at its next step, which stops the
+    node. The check may take seconds, so the replacement must not start in between.
+    """
+    monkeypatch.setenv(SHARED_SECRET_ENV, secrets.token_hex(32))
+    supervisor = supervisor_module.NodeSupervisor(
+        NODE, NODES, GPUS, [], {"CUDA_VISIBLE_DEVICES": "0,1"}
+    )
+
+    def compute_processes(gpu):
+        supervisor.on_signal(signal.SIGTERM)
+        return []
+
+    monkeypatch.setattr(supervisor_module, "_gpu_compute_processes", compute_processes)
+    started = []
+    monkeypatch.setattr(supervisor, "_start", lambda rank, replacement: started.append(rank))
+    supervisor._replace_when_due(3, _record(active_mask=0b0111), 0.0)
+    assert started == []
+    assert supervisor._failed_replacements == {}
+    assert supervisor._step(1.0) == 128 + signal.SIGTERM
+
+
+def test_restarted_supervisor_checks_no_more_gpus_after_signal(monkeypatch):
+    """Check no further rank's GPU once a signal arrived while one GPU check ran.
+
+    A listing that failed is not kept, so each further rank would list the GPUs again, for up to
+    the listing's timeout each, before the next step stops the node.
+    """
+    monkeypatch.setenv(SHARED_SECRET_ENV, secrets.token_hex(32))
+    supervisor = supervisor_module.NodeSupervisor(1, 2, 4, [], {"CUDA_VISIBLE_DEVICES": "0,1,2,3"})
+    listings = []
+
+    def list_gpus(environ):
+        listings.append(environ)
+        supervisor.on_signal(signal.SIGTERM)
+        raise RuntimeError("the CUDA driver cannot list the GPUs: timed out")
+
+    monkeypatch.setattr(supervisor_module, "_cuda_gpu_uuids", list_gpus)
+    started = []
+    monkeypatch.setattr(supervisor, "_start", lambda rank, replacement: started.append(rank))
+    record = _record(active_mask=0b00001111, incarnations=(0,) * 8)
+    for rank in supervisor._ranks:
+        supervisor._replace_when_due(rank, record, 0.0)
+    assert len(listings) == 1
+    assert started == []
+    assert supervisor._step(1.0) == 128 + signal.SIGTERM
+
+
 def test_rank_runs_only_with_parent_death_signal(tmp_path):
     """Run no rank's command without the parent-death signal that ends it with its supervisor."""
     marker = tmp_path / "ran"
@@ -1206,6 +1438,34 @@ def test_rank_runs_only_with_parent_death_signal(tmp_path):
     assert result.returncode == 1
     assert "would outlive its node supervisor" in result.stderr
     assert not marker.exists()
+
+
+def test_gpu_listing_runs_only_with_parent_death_signal(tmp_path, monkeypatch):
+    """Load no CUDA driver in a GPU listing without the parent-death signal that ends it."""
+    environ = _fake_cuda_environ(
+        tmp_path,
+        monkeypatch,
+        ["GPU-3a5c1f2e-7b4d-4e6f-9a8b-0c1d2e3f4a5b"],
+        FAKE_CUDA_STDOUT="cuda loaded",
+    )
+    code = (
+        "import runpy, sys\n"
+        f"sys.path.insert(0, {str(_LLMAPI)!r})\n"
+        "import _llmapi_process_guard\n"
+        "_llmapi_process_guard._arm_parent_death_signal = lambda: False\n"
+        f"runpy.run_path({str(_SUPERVISOR)!r})['_list_gpu_uuids'](int(sys.argv[1]), 1)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(os.getpid())],
+        env=environ,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 1
+    assert "would outlive its node supervisor" in result.stderr
+    # The fake driver prints once loaded, and the listing writes its records to stdout.
+    assert result.stdout == ""
 
 
 def test_rejoining_node_starts_replacements(tmp_path, deployment, monkeypatch):

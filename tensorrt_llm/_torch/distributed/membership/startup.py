@@ -225,6 +225,8 @@ AGREED_STARTUP_KEY = "agreed_startup"
 WORKER_ARGS_KEY = "worker_args"
 # Each rank's tuned tactics, which a replacement of the rank takes. Format with the rank.
 TUNED_TACTICS_KEY = "tuned_tactics/{}"
+# The bytes of each weight file that the startup fingerprint reads at its start and at its end.
+_FINGERPRINT_SAMPLE_BYTES = 1 << 20
 
 _HOST_WEIGHTS_CHECK_S = 1.0
 
@@ -281,12 +283,57 @@ def _peers_to_wait_for(ranks_without_host_weights: Callable[[], list[int]]) -> l
 
 
 def startup_fingerprint(worker_main_args: dict) -> str:
-    """Return a digest of the TensorRT-LLM version and the checkpoint's ``config.json``."""
+    """Return a digest of the TensorRT-LLM version and the checkpoints this rank loads.
+
+    The checkpoints are the model (``hf_model_dir``) and, when the speculative decoding
+    configuration names one in ``speculative_model``, the draft model. Each checkpoint directory
+    adds its part to the digest under its role, so a draft model cannot stand in for the model.
+    A part covers each top-level JSON file (``config.json``, the quantization configuration, the
+    SafeTensors index) by its bytes, so a copy must have the same JSON files, and each weight file
+    that the built-in HF checkpoint loader reads by its name, its size and its first and last MiB.
+    Those are the SafeTensors files (the consolidated one only if no other exists), or without
+    them the ``.bin`` files, or else the ``.pth`` files, so a copy with extra weight files that
+    the loader ignores still matches. Neither counts hidden files, which the loader does not read.
+    The blocks hold tensor data, so checkpoints of one architecture whose files have the same
+    names and sizes differ in them. The digest leaves out the rest of the weights, which take
+    minutes to read, and modification times, which differ between copies of the checkpoint on
+    different nodes.
+    """
     digest = hashlib.sha256(__version__.encode())
-    model_dir = worker_main_args.get("hf_model_dir")
-    if model_dir is not None and Path(model_dir, "config.json").is_file():
-        digest.update(Path(model_dir, "config.json").read_bytes())
+    llm_args = worker_main_args.get("llm_args")
+    speculative_config = getattr(llm_args, "speculative_config", None)
+    checkpoint_dirs = {
+        "model": worker_main_args.get("hf_model_dir"),
+        "draft_model": getattr(speculative_config, "speculative_model", None),
+    }
+    for role, checkpoint_dir in checkpoint_dirs.items():
+        if checkpoint_dir is not None:
+            digest.update(_checkpoint_digest(role, Path(checkpoint_dir)))
     return digest.hexdigest()
+
+
+def _checkpoint_digest(role: str, checkpoint_dir: Path) -> bytes:
+    """Return the digest of the files of the checkpoint in ``checkpoint_dir``, which ``role`` names."""
+    digest = hashlib.sha256(f"{role}\0".encode())
+    for path in sorted(checkpoint_dir.glob("*.json")):
+        if path.is_file() and not path.name.startswith("."):
+            data = path.read_bytes()
+            digest.update(f"{path.name}\0{len(data)}\0".encode())
+            digest.update(data)
+    # The loaders import torch and the executor, which this module does not need until now.
+    from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
+
+    # The files that the built-in HF checkpoint loader reads, with its default of no consolidated
+    # SafeTensors file.
+    for name in HfWeightLoader.selected_weight_files(str(checkpoint_dir), use_consolidated=False):
+        path = Path(name)
+        size = path.stat().st_size
+        digest.update(f"{path.name}\0{size}\0".encode())
+        with path.open("rb") as shard:
+            digest.update(shard.read(_FINGERPRINT_SAMPLE_BYTES))
+            shard.seek(max(size - _FINGERPRINT_SAMPLE_BYTES, 0))
+            digest.update(shard.read(_FINGERPRINT_SAMPLE_BYTES))
+    return digest.digest()
 
 
 def start_rank(worker_main_args: dict) -> None:

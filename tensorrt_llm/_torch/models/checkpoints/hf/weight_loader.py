@@ -465,17 +465,10 @@ class HfWeightLoader(BaseWeightLoader):
         and read only its rank-local shard (e.g. Kimi K3 expert-parallel
         expert slices) without ever holding the full checkpoint in RAM.
         """
-        weight_files = sorted(glob.glob(f"{checkpoint_dir}/*.safetensors"))
+        weight_files = self._selected_safetensors_files(checkpoint_dir,
+                                                        use_consolidated)
         if not weight_files:
             raise ModelLoadError(f"No safetensors files in {checkpoint_dir}.")
-        # Same sharded-vs-consolidated selection as the eager path below:
-        # when both flavors are present, keep only the requested one.
-        filtered_weight_files = [
-            x for x in weight_files
-            if ("consolidated" in os.path.split(x)[1]) == use_consolidated
-        ]
-        if len(filtered_weight_files) > 0:
-            weight_files = filtered_weight_files
         weights: dict[str, Any] = {}
         handles = []
         for file_name in weight_files:
@@ -671,11 +664,29 @@ class HfWeightLoader(BaseWeightLoader):
     def _selected_safetensors_files(checkpoint_dir: str,
                                     use_consolidated: bool) -> list[str]:
         weight_files = sorted(glob.glob(f"{checkpoint_dir}/*.safetensors"))
+        # Some model checkpoint directories contain not only the sharded safetensors, but one
+        # consolidated tensor. In the presence of both, we favor the former unless specified explicitly, as there really is no need
+        # to prefetch the (usually) ridiculously large consolidated tensor into memory in such a case.
         filtered_weight_files = [
             path for path in weight_files
             if ("consolidated" in os.path.split(path)[1]) == use_consolidated
         ]
         return filtered_weight_files or weight_files
+
+    @staticmethod
+    def selected_weight_files(checkpoint_dir: str,
+                              use_consolidated: bool) -> list[str]:
+        """Return the checkpoint files that the native load reads, by name.
+
+        These are the SafeTensors files, only the consolidated ones when
+        ``use_consolidated`` and only the others when not, unless that leaves
+        none; without SafeTensors files, the ``.bin`` files, or else the
+        ``.pth`` files. Hidden files are left out.
+        """
+        return (HfWeightLoader._selected_safetensors_files(
+            checkpoint_dir, use_consolidated)
+                or sorted(glob.glob(f"{checkpoint_dir}/*.bin"))
+                or sorted(glob.glob(f"{checkpoint_dir}/*.pth")))
 
     def _files_with_key_prefixes(
             self, weight_files: list[str],
@@ -1044,16 +1055,16 @@ class HfWeightLoader(BaseWeightLoader):
         """Load weights with the native (no read-ahead) I/O policy."""
         if self._requires_lazy_safetensors(checkpoint_dir):
             return self._load_lazy_safetensors(checkpoint_dir, use_consolidated)
-        weight_files = glob.glob(f"{checkpoint_dir}/*.safetensors")
-        # Some model checkpoint directories contain not only the sharded safetensors, but one
-        # consolidated tensor. In the presence of both, we favor the former unless specified explicitly, as there really is no need
-        # to prefetch the (usually) ridiculously large consolidated tensor into memory in such a case.
-        filtered_weight_files = [
-            x for x in weight_files
-            if ("consolidated" in os.path.split(x)[1]) == use_consolidated
-        ]
-        if len(filtered_weight_files) > 0:
-            weight_files = filtered_weight_files
+        weight_files = self.selected_weight_files(checkpoint_dir,
+                                                  use_consolidated)
+        if weight_files and not weight_files[0].endswith(".safetensors"):
+            return self._with_weight_cache(
+                weight_files,
+                use_consolidated,
+                mirror_load_collectives=False,
+                load_fn=lambda: self._load_weights_in_parallel(
+                    weight_files, self._load_bin_or_path_file,
+                    "Loading bin weights in parallel"))
         try:
             weight_files = self._files_with_key_prefixes(
                 weight_files, key_prefixes)
@@ -1078,19 +1089,6 @@ class HfWeightLoader(BaseWeightLoader):
                 load_fn=lambda: self._prefetch_and_load(
                     weight_files, _local_communicator, _allow_prefetch),
                 local_communicator=_local_communicator)
-
-        weight_files = glob.glob(f"{checkpoint_dir}/*.bin")
-        if not weight_files:
-            weight_files = glob.glob(f"{checkpoint_dir}/*.pth")
-
-        if weight_files:
-            return self._with_weight_cache(
-                weight_files,
-                use_consolidated,
-                mirror_load_collectives=False,
-                load_fn=lambda: self._load_weights_in_parallel(
-                    weight_files, self._load_bin_or_path_file,
-                    "Loading bin weights in parallel"))
 
         raise ModelLoadError(f"No weight files found in {checkpoint_dir}.")
 

@@ -33,6 +33,7 @@ import subprocess  # nosec B404
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from types import FrameType
 from typing import TYPE_CHECKING, Callable, NoReturn
@@ -56,6 +57,11 @@ _MAX_FAILED_REPLACEMENTS = 3
 _HEALTHY_SERVING_S = 600.0
 # Run as ``_SCRIPT --exec-rank <supervisor PID> <command>``, this script execs a rank's command.
 _EXEC_RANK = "--exec-rank"
+# Run as ``_SCRIPT --gpu-uuids <supervisor PID> <fd>``, this script writes the UUIDs of the GPUs in
+# CUDA's numbering to file descriptor ``fd``.
+_GPU_UUIDS = "--gpu-uuids"
+# How long the CUDA driver may take to list the GPUs, while the supervisor's loop waits.
+_GPU_UUIDS_TIMEOUT_S = 10.0
 _SCRIPT = os.path.abspath(__file__)
 
 
@@ -164,6 +170,9 @@ class NodeSupervisor:
         self._replacement_due_s: dict[int, float] = {}
         # Per rank this supervisor has not started, since when a process runs on its GPU.
         self._gpu_in_use_since_s: dict[int, float] = {}
+        # The UUID of each rank's GPU, from the GPUs that CUDA lists in the ranks' environment at
+        # the first check of a GPU.
+        self._rank_gpus: dict[int, str] | None = None
         self._first_failure: int | None = None
         self._signum: int | None = None
         self._signal_handled = False
@@ -574,7 +583,8 @@ class NodeSupervisor:
 
     def _replace_when_due(self, rank: int, record: "MembershipRecord", now_s: float) -> None:
         """Replace ``rank`` if the membership left it out and its backoff has passed."""
-        if record.is_active(rank) or rank in self._given_up:
+        # After a signal, the next step stops the node. Each GPU check until then may take seconds.
+        if self._signum is not None or record.is_active(rank) or rank in self._given_up:
             return
         due_s = self._replacement_due_s.get(rank, 0.0)
         if now_s < due_s:
@@ -619,7 +629,9 @@ class NodeSupervisor:
         )
 
     def _replace(self, rank: int, now_s: float) -> None:
-        if self._waits_for_gpu(rank, now_s):
+        # The GPU check may take seconds, so a signal may have arrived meanwhile. The next step
+        # stops the node.
+        if self._waits_for_gpu(rank, now_s) or self._signum is not None:
             return
         try:
             self._logger.warning(f"Starting a replacement of rank {rank}")
@@ -627,6 +639,29 @@ class NodeSupervisor:
         except (OSError, subprocess.SubprocessError) as error:
             self._logger.error(f"Cannot start a replacement of rank {rank}: {error!r}")
             self._count_failed_replacement(rank, f"it could not start: {error!r}", now_s)
+
+    def _map_ranks_to_gpus(self, uuids: list[str]) -> dict[int, str]:
+        """Return the UUID of the GPU of each rank of this node, given the GPUs that CUDA lists.
+
+        A rank's worker selects the GPU numbered ``rank % len(uuids)``, as
+        ``BaseWorker._configure_device`` does.
+
+        Raises:
+            RuntimeError: Two ranks of this node map to the same GPU, so one GPU would be checked
+                twice and another not at all.
+        """
+        gpus = {rank: uuids[rank % len(uuids)] for rank in self._ranks}
+        ranks_of_gpu: dict[str, list[int]] = {}
+        for rank, gpu in gpus.items():
+            ranks_of_gpu.setdefault(gpu, []).append(rank)
+        shared = [
+            f"ranks {ranks} share {gpu}" for gpu, ranks in ranks_of_gpu.items() if len(ranks) > 1
+        ]
+        if shared:
+            raise RuntimeError(
+                f"{'; '.join(shared)}: CUDA lists {len(uuids)} GPUs for {len(self._ranks)} ranks"
+            )
+        return gpus
 
     def _waits_for_gpu(self, rank: int, now_s: float) -> bool:
         """Return whether ``rank``'s replacement waits until no process runs on its GPU.
@@ -636,30 +671,24 @@ class NodeSupervisor:
         wait for the GPU, up to the rendezvous timeout. Then give the rank up.
 
         Any process on the GPU counts. Each rank holds a context only on its own GPU, and NVML may
-        report the PIDs of another PID namespace. A GPU that NVML cannot check counts as a
-        replacement that could not start.
+        report the PIDs of another PID namespace. NVML finds the GPU by the UUID that CUDA gives it
+        in the ranks' environment, since NVML may number the GPUs differently. A GPU that CUDA
+        cannot list or NVML cannot check, or a listing that gives two ranks the same GPU, counts as
+        a replacement that could not start.
         """
-        if rank in self._processes:
+        if rank in self._processes or not _local_gpu_count(self._environ):
             return False
-        visible = self._environ.get("CUDA_VISIBLE_DEVICES")
-        if visible is None:
-            gpus = [str(index) for index in range(_local_gpu_count(self._environ))]
-        else:
-            gpus = [device for device in visible.split(",") if device]
-        if not gpus:
-            return False
-        # The GPU that the rank's worker selects, as BaseWorker._configure_device does.
-        gpu = gpus[rank % len(gpus)]
         try:
+            if self._rank_gpus is None:
+                self._rank_gpus = self._map_ranks_to_gpus(_cuda_gpu_uuids(self._environ))
+            gpu = self._rank_gpus[rank]
             pids = _gpu_compute_processes(gpu)
         except RuntimeError as error:
             self._logger.error(
                 f"Cannot start a replacement of rank {rank}: cannot check that no process runs on "
-                f"its GPU {gpu}: {error}"
+                f"its GPU: {error}"
             )
-            self._count_failed_replacement(
-                rank, f"its GPU {gpu} could not be checked: {error}", now_s
-            )
+            self._count_failed_replacement(rank, f"its GPU could not be checked: {error}", now_s)
             return True
         if not pids:
             return False
@@ -1051,8 +1080,89 @@ def _local_gpu_count(environ: dict[str, str]) -> int:
     return len(glob.glob("/dev/nvidia[0-9]*"))
 
 
+def _cuda_gpu_uuids(environ: dict[str, str]) -> list[str]:
+    """Return the UUIDs of the GPUs that CUDA numbers 0, 1, ... in a process with ``environ``.
+
+    NVML numbers the GPUs its own way. CUDA numbers them fastest first unless CUDA_DEVICE_ORDER is
+    PCI_BUS_ID, and then as CUDA_VISIBLE_DEVICES lists them, by index in that order or by UUID,
+    possibly abbreviated. The supervisor uses no GPU, so a child process with ``environ`` asks the
+    CUDA driver, which needs no context on a GPU to answer. The child writes the UUIDs to a pipe of
+    their own, since anything that runs at its startup, such as a sitecustomize, may print to stdout.
+
+    Raises:
+        RuntimeError: The CUDA driver cannot list them or lists none, or the child writes anything
+            but one GPU UUID per line.
+    """
+    try:
+        returncode, records, stderr = _run_gpu_listing(environ)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"the CUDA driver cannot list the GPUs: {error}") from error
+    if returncode != 0:
+        raise RuntimeError(
+            f"the CUDA driver cannot list the GPUs (exit status {_exit_status(returncode)}): "
+            f"{stderr.strip()}"
+        )
+    uuids = records.decode("ascii", errors="replace").splitlines()
+    # Any other record would shift the list, and the supervisor would check another rank's GPU.
+    if not all(map(_is_gpu_uuid, uuids)):
+        raise RuntimeError(f"the CUDA driver listed the GPUs in an unexpected form: {records!r}")
+    if not uuids:
+        raise RuntimeError("CUDA lists no GPUs")
+    return uuids
+
+
+def _run_gpu_listing(environ: dict[str, str]) -> tuple[int, bytes, str]:
+    """Run :func:`_list_gpu_uuids` in a child process with ``environ``.
+
+    Returns:
+        The child's exit code, the records it wrote, and its stderr.
+    """
+    read_fd, write_fd = os.pipe()
+    try:
+        try:
+            child = subprocess.Popen(  # nosec B603
+                [sys.executable, _SCRIPT, _GPU_UUIDS, str(os.getpid()), str(write_fd)],
+                env=environ,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                pass_fds=(write_fd,),
+            )
+        finally:
+            os.close(write_fd)
+        try:
+            _, stderr = child.communicate(timeout=_GPU_UUIDS_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+            raise
+        # The child has ended, so its records are in the pipe, but a process it left behind may
+        # still hold the write end.
+        os.set_blocking(read_fd, False)
+        records = b""
+        with contextlib.suppress(BlockingIOError):
+            while chunk := os.read(read_fd, 65536):
+                records += chunk
+        return child.returncode, records, stderr
+    finally:
+        os.close(read_fd)
+
+
+def _is_gpu_uuid(text: str) -> bool:
+    """Return whether ``text`` is a GPU UUID in the form that :func:`_list_gpu_uuids` writes."""
+    digits = text.removeprefix("GPU-")
+    if digits == text:
+        return False
+    try:
+        return str(uuid.UUID(digits)) == digits
+    except ValueError:
+        return False
+
+
 def _gpu_compute_processes(gpu: str) -> list[int]:
-    """Return the PIDs of the compute processes on ``gpu``, an index or a UUID.
+    """Return the PIDs of the compute processes on the GPU with UUID ``gpu``.
 
     Raises:
         RuntimeError: NVML cannot list them.
@@ -1064,10 +1174,7 @@ def _gpu_compute_processes(gpu: str) -> list[int]:
     try:
         pynvml.nvmlInit()
         try:
-            if gpu.isdigit():
-                handle = pynvml.nvmlDeviceGetHandleByIndex(int(gpu))
-            else:
-                handle = pynvml.nvmlDeviceGetHandleByUUID(gpu)
+            handle = pynvml.nvmlDeviceGetHandleByUUID(gpu)
             return [process.pid for process in pynvml.nvmlDeviceGetComputeRunningProcesses(handle)]
         finally:
             pynvml.nvmlShutdown()
@@ -1123,21 +1230,48 @@ def stop_session_node_supervisor(supervisor: subprocess.Popen, grace_s: float | 
         supervisor.wait()
 
 
-def _exec_rank(supervisor: int, command: list[str]) -> NoReturn:
-    """Run a rank's ``command`` in place of this process, to end once ``supervisor`` ends."""
-    # The process guard sits next to this script, and this script runs without site packages.
+def _end_with_supervisor(supervisor: int, process: str) -> None:
+    """Make this process, which ``process`` names, end once ``supervisor`` ends, or exit with 1."""
+    # The process guard sits next to this script, which may run without site packages.
     from _llmapi_process_guard import _arm_parent_death_signal
 
-    # Only this signal ends the rank, and so frees its GPU, once its supervisor ends. A replacement
-    # that the next supervisor starts would otherwise share the GPU with it.
     if not _arm_parent_death_signal():
-        print("Cannot start the rank, which would outlive its node supervisor", file=sys.stderr)
+        print(f"Cannot start {process}, which would outlive its node supervisor", file=sys.stderr)
         sys.stderr.flush()
         os._exit(1)
     # The supervisor ended before the parent-death signal was armed.
     if os.getppid() != supervisor:
         os._exit(1)
+
+
+def _exec_rank(supervisor: int, command: list[str]) -> NoReturn:
+    """Run a rank's ``command`` in place of this process, to end once ``supervisor`` ends."""
+    # Only the parent-death signal ends the rank, and so frees its GPU, once its supervisor ends. A
+    # replacement that the next supervisor starts would otherwise share the GPU with it.
+    _end_with_supervisor(supervisor, "the rank")
     os.execvp(command[0], command)  # nosec B606
+
+
+def _list_gpu_uuids(supervisor: int, fd: int) -> None:
+    """Write the UUID of each GPU that CUDA numbers 0, 1, ... in this process to ``fd``, one per line.
+
+    The listing ends once ``supervisor`` ends, since the CUDA driver may not answer.
+    """
+    _end_with_supervisor(supervisor, "the GPU listing")
+    # The script's directory must not shadow the modules that the CUDA bindings import.
+    del sys.path[0]
+    from cuda.bindings import driver
+
+    def checked(result: tuple):
+        error, *values = result
+        if error != driver.CUresult.CUDA_SUCCESS:
+            sys.exit(repr(error))
+        return values[0] if values else None
+
+    checked(driver.cuInit(0))
+    for ordinal in range(checked(driver.cuDeviceGetCount())):
+        device_uuid = checked(driver.cuDeviceGetUuid(checked(driver.cuDeviceGet(ordinal))))
+        os.write(fd, f"GPU-{uuid.UUID(bytes=device_uuid.bytes)}\n".encode("ascii"))
 
 
 def main(argv: list[str] | None = None) -> NoReturn:
@@ -1256,6 +1390,9 @@ def main(argv: list[str] | None = None) -> NoReturn:
 if __name__ == "__main__":
     if sys.argv[1:2] == [_EXEC_RANK]:
         _exec_rank(int(sys.argv[2]), sys.argv[3:])
-    # The script's directory must not shadow the modules TensorRT-LLM imports.
-    del sys.path[0]
-    main()
+    elif sys.argv[1:2] == [_GPU_UUIDS]:
+        _list_gpu_uuids(int(sys.argv[2]), int(sys.argv[3]))
+    else:
+        # The script's directory must not shadow the modules TensorRT-LLM imports.
+        del sys.path[0]
+        main()

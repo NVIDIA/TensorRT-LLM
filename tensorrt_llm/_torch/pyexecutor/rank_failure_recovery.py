@@ -261,7 +261,8 @@ class RankFailureRecovery:
         - closes the startup record, and checks that no torch.distributed group exists;
         - checks that every KV cache manager can defer its reuse commits, and that the drafter
           keeps its KV cache in the target's manager;
-        - on an original rank with an MoE load balancer, checks that the largest failure fits;
+        - on an original rank with an MoE load balancer, ends the warm-up's EPLB iterations and
+          checks that the largest failure fits;
         - publishes this rank's tuned tactics and, on rank 0, the startup record, for replacements;
         - on an original rank, reports it started and waits until every rank has;
         - binds the membership client's callbacks to the returned object (:meth:`start`), after
@@ -308,6 +309,9 @@ class RankFailureRecovery:
         startup_memory = StartupMemory(executor.kv_cache_manager.gpu_quota)
         moe_execution_state = moe_comms(executor.model_engine.model)[0].execution_state
         if not replacement and balancer is not None:
+            # The weight updates of the warm-up's online EPLB iterations may still swap the
+            # placement that the check reads.
+            balancer.abandon_iterations()
             check_largest_failure_fits(executor, balancer, startup_memory, moe_execution_state)
         store = rendezvous_store()
         publish_tuned_tactics(store, dist.rank)

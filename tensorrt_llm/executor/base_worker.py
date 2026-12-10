@@ -21,11 +21,12 @@ import time
 import traceback
 import uuid
 import weakref
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Lock
-from typing import (TYPE_CHECKING, Dict, List, Literal, Optional, Set, Tuple,
-                    Union)
+from threading import Condition, Lock
+from typing import (TYPE_CHECKING, Dict, Iterator, List, Literal, Optional, Set,
+                    Tuple, Union)
 
 import torch
 
@@ -153,6 +154,11 @@ class BaseWorker(GenerationExecutor):
         self._results: Dict[int, GenerationResult] = {}
         # mapping: client_id from Proxy -> request_id returned from runtime backend
         self._client_id_to_request_id: Dict[int, int] = {}
+        # The executor may take a request before its enqueue returns the
+        # request id, so outstanding_requests waits for the enqueues in
+        # progress.
+        self._enqueues_in_progress: Set[object] = set()
+        self._enqueue_ended = Condition()
         # Requests already answered with an error by _maybe_wrap_response and
         # aborted; their remaining engine responses are dropped.
         self._refused_client_ids: Set[int] = set()
@@ -364,14 +370,37 @@ class BaseWorker(GenerationExecutor):
         """Map request id to client id for every request without a final response.
 
         A request has a result until its final response. The submit may store
-        the request id after that response, so the result decides.
+        the request id after that response, so the result decides. The
+        executor may already hold the request of an enqueue in progress, so
+        the map waits until those enqueues store their request ids.
         """
+        with self._enqueue_ended:
+            in_progress = set(self._enqueues_in_progress)
+            self._enqueue_ended.wait_for(
+                lambda: in_progress.isdisjoint(self._enqueues_in_progress))
+            request_ids = dict(self._client_id_to_request_id)
         return {
             request_id: client_id
-            for client_id, request_id in dict(
-                self._client_id_to_request_id).items()
+            for client_id, request_id in request_ids.items()
             if client_id in self._results
         }
+
+    @contextmanager
+    def _enqueue_in_progress(self) -> Iterator[None]:
+        """Have outstanding_requests wait until this context ends.
+
+        An enqueue enters it where the executor can take the request and
+        exits it once the request id is stored.
+        """
+        enqueue = object()
+        with self._enqueue_ended:
+            self._enqueues_in_progress.add(enqueue)
+        try:
+            yield
+        finally:
+            with self._enqueue_ended:
+                self._enqueues_in_progress.discard(enqueue)
+                self._enqueue_ended.notify_all()
 
     def resubmit(self, client_id: int, request: GenerationRequest) -> bool:
         """Enqueue ``request`` again for ``client_id``, whose result is pending.
@@ -384,11 +413,13 @@ class BaseWorker(GenerationExecutor):
                 or client_id not in self._client_id_to_request_id):
             return False
         try:
-            request_id = self._enqueue_request(request)
+            with ExitStack() as until_id_stored:
+                request_id = self._enqueue_request(
+                    request, until_id_stored=until_id_stored)
+                self._client_id_to_request_id[client_id] = request_id
         except RequestError as error:
             logger.warning(f"Could not resubmit request {client_id}: {error}")
             return False
-        self._client_id_to_request_id[client_id] = request_id
         return True
 
     def _has_background_error(self) -> bool:
@@ -451,7 +482,8 @@ class BaseWorker(GenerationExecutor):
 
     def _enqueue_request(self,
                          request: GenerationRequest,
-                         result_wait_queue=None) -> int:
+                         result_wait_queue=None,
+                         until_id_stored: Optional[ExitStack] = None) -> int:
         assert request.id is not None
         if request.prompt_adapter_request is not None:
             raise RequestError(
@@ -661,6 +693,9 @@ class BaseWorker(GenerationExecutor):
                 ),
             )
 
+            if until_id_stored is not None:
+                # The executor can take the request from here on.
+                until_id_stored.enter_context(self._enqueue_in_progress())
             if result_wait_queue is not None:
                 req_id = self.engine.enqueue_request(
                     executor_request, result_wait_queue=result_wait_queue)
@@ -700,15 +735,18 @@ class BaseWorker(GenerationExecutor):
 
         enqueued = False
         try:
-            request_id = self._enqueue_request(request)
+            with ExitStack() as until_id_stored:
+                request_id = self._enqueue_request(
+                    request, until_id_stored=until_id_stored)
+                # request_id returned from backend is necessary for the
+                # abort_request method.
+                self._client_id_to_request_id[client_id] = request_id
             enqueued = True
         finally:
             if not enqueued:
                 self._results.pop(client_id, None)
                 if self._rank_failure_requests is not None:
                     self._rank_failure_requests.stop_tracking(client_id)
-        # request_id returned from backend is necessary for the abort_request method.
-        self._client_id_to_request_id[client_id] = request_id
 
         self._handle_background_error()
 

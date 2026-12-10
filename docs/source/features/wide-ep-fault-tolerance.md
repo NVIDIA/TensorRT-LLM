@@ -44,9 +44,17 @@ reason, but not all of them: see [Limitations](#limitations) for what it checks 
   attention-DP routing or admission, KV cache events, KV cache connector or compression, NUMA binding of the host cache
   tier (`host_cache_bind_to_gpu_numa_node`), KV pool rebalance (`enable_kv_pool_rebalance`), disaggregated serving,
   sleep mode, routed-expert capture (`enable_return_routed_experts`) or `modeling_v2: require`.
+- `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER`, if set, from the launch environment and the same for every rank of a
+  node, not from `env_overrides`, because the node supervisor finds each rank's GPU in the launch environment.
 - Each node's GPUs given to one deployment. A restarted node supervisor starts a rank's replacement only once NVML
   lists no compute process on that rank's GPU. A GPU that NVML cannot check counts as a replacement that could not
   start.
+- The built-in HF checkpoint loader (`checkpoint_format: HF`, the default, and no `checkpoint_loader` of another class
+  or with another weight loader), and the same checkpoint on every node, and with DSpark the same drafter checkpoint,
+  unchanged while the deployment runs. A replacement loads them again from rank 0's model path and drafter path, and
+  starts only if, in each checkpoint, the non-hidden top-level JSON files, and the name, size, first MiB and last MiB
+  of each weight file the built-in HF checkpoint loader reads (its SafeTensors files, or without them its `.bin` files,
+  or else its `.pth` files), match rank 0's. It does not detect a change confined to the rest of a weight file.
 - Room in each rank's KV cache pool for its share of a lost node's experts, which startup checks: a refusal names the
   GiB a rank needs and, when a `free_gpu_memory_fraction` of at most 1 would give it, that fraction; otherwise it
   asks for more ranks. For DeepSeek-R1 NVFP4 with `num_slots: 256`

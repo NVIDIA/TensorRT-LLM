@@ -7,9 +7,10 @@ import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from queue import Queue
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -872,8 +873,8 @@ def test_prompt_adapter_rejected_before_loading_or_changing_tokens() -> None:
                        _client_id_to_request_id={},
                        _handle_background_error=None)
     worker._get_logprob_params.return_value = None
-    worker._enqueue_request.side_effect = lambda req: BaseWorker._enqueue_request(
-        worker, req)
+    worker._enqueue_request.side_effect = lambda req, **kwargs: BaseWorker._enqueue_request(
+        worker, req, **kwargs)
     with pytest.raises(RequestError, match="Prompt adapters are not supported"):
         BaseWorker.submit(worker, request)
     assert worker._results == {}
@@ -897,7 +898,7 @@ def test_submit_cleans_up_failed_enqueue(
     worker._get_logprob_params.return_value = None
     error = error_type("enqueue failed") if error_type else None
 
-    def enqueue(req: GenerationRequest) -> int:
+    def enqueue(req: GenerationRequest, **kwargs) -> int:
         assert worker._results[req.id]._generation_request is req
         if error is not None:
             raise error
@@ -1200,7 +1201,8 @@ def test_worker_reenqueues_multimodal_input(monkeypatch):
     params = SimpleNamespace(multimodal_input=multimodal_input)
     enqueued = []
 
-    def enqueue(request):  # The enqueue consumes the multimodal input.
+    def enqueue(request, **kwargs):
+        # The enqueue consumes the multimodal input.
         enqueued.append((request.multimodal_params,
                          request.multimodal_params.multimodal_input))
         request.multimodal_params.multimodal_input = None
@@ -1362,7 +1364,7 @@ def test_worker_ends_request_after_rank_failure(monkeypatch, case):
     _submit(worker, 7)
     during_enqueue = case == "cancelled_during_enqueue"
     if during_enqueue:
-        worker._enqueue_request.side_effect = lambda request: (
+        worker._enqueue_request.side_effect = lambda request, **kwargs: (
             worker.abort_request(7), 101)[1]
     elif case == "cancelled":
         worker.abort_request(7)
@@ -1436,7 +1438,7 @@ def test_worker_fails_request_before_id_stored(monkeypatch):
     """Check that a request a rank failure ended before its submit returned is not resubmitted."""
     worker, helper = _ipc_worker(monkeypatch)
 
-    def enqueue(request):
+    def enqueue(request, **kwargs):
         if worker._enqueue_request.call_count == 1:
             helper.handle_for_ipc_batched([_ended_by_rank_failure(7, 100)])
         return 99 + worker._enqueue_request.call_count
@@ -1495,6 +1497,131 @@ def test_worker_gives_engine_its_outstanding_requests(monkeypatch,
         recovery.set_outstanding_requests.assert_called_once()
         outstanding, = recovery.set_outstanding_requests.call_args.args
         assert outstanding() == {100: 7}
+
+
+def _worker_enqueueing_to_engine(monkeypatch):
+    """Return the worker, the outstanding requests its engine's rank failure recovery reads, and request 7.
+
+    The worker prepares a request and enqueues it to the engine, which numbers
+    the requests from 100 on. Preparing request 7 loads its LoRA adapter.
+    """
+    worker, _ = _ipc_worker(monkeypatch)
+    recovery = Mock()
+    _set_up_engine(monkeypatch, worker, recovery)
+    outstanding, = recovery.set_outstanding_requests.call_args.args
+    del worker._enqueue_request
+    worker.engine.is_generation_model = True
+    worker.engine.enqueue_request = Mock(side_effect=range(100, 200))
+    worker._lora_manager = Mock(cpp_lora_config={"3": None})
+    worker._load_lora_adapter = Mock()
+    lora_request = LoRARequest("adapter", 3, "/adapter")
+    request = GenerationRequest([10, 11],
+                                SamplingParams(max_tokens=1),
+                                lora_request=lora_request)
+    return worker, outstanding, request.set_id(7)
+
+
+def _start(function, *args):
+    """Call ``function(*args)`` on a thread; return the thread and a list that gets the result.
+
+    The list gets the RequestError that the call raises instead.
+    """
+    outcome = []
+
+    def call():
+        try:
+            outcome.append(function(*args))
+        except RequestError as error:
+            outcome.append(error)
+
+    thread = Thread(target=call, daemon=True)
+    thread.start()
+    return thread, outcome
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("resubmit", [False, True])
+def test_outstanding_requests_do_not_wait_for_a_request_in_preparation(
+        monkeypatch, resubmit):
+    """Check that the outstanding requests do not wait for an enqueue that prepares its request.
+
+    Preparing a request, such as loading its LoRA adapter from disk, may take
+    long, and the executor cannot take the request before it is prepared. The
+    rank failure recovery reads the outstanding requests without it.
+    """
+    worker, outstanding, request = _worker_enqueueing_to_engine(monkeypatch)
+    if resubmit:
+        worker.submit(request)
+    preparing, prepared = Event(), Event()
+
+    def load_lora_adapter(lora_request):
+        preparing.set()
+        prepared.wait()
+
+    worker._load_lora_adapter = load_lora_adapter
+    enqueue, _ = _start(
+        partial(worker.resubmit, 7) if resubmit else worker.submit, request)
+    try:
+        assert preparing.wait(timeout=5)
+        reader, read = _start(outstanding)
+        reader.join(timeout=5)
+        assert not reader.is_alive()
+        assert read == [{100: 7} if resubmit else {}]
+    finally:
+        prepared.set()
+    enqueue.join(timeout=5)
+    assert not enqueue.is_alive()
+    assert outstanding() == {101 if resubmit else 100: 7}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("enqueued", [True, False])
+@pytest.mark.parametrize("resubmit", [False, True])
+def test_outstanding_requests_wait_for_an_enqueue_in_progress(
+        monkeypatch, resubmit, enqueued):
+    """Check that the outstanding requests include an enqueue in progress.
+
+    The executor may take a request, and the request's rank may fail, before
+    the submit or resubmit stores the request id. The rank failure recovery
+    then reads the outstanding requests on the executor thread and must find
+    the request under that id, so that it ends the request with a rank failure
+    error. A failed enqueue stores no request id and does not keep the
+    recovery waiting.
+    """
+    worker, outstanding, request = _worker_enqueueing_to_engine(monkeypatch)
+    if resubmit:
+        worker.submit(request)
+    taken, release = Event(), Event()
+    number = worker.engine.enqueue_request
+
+    def enqueue_request(executor_request):
+        # The executor can take the request before the enqueue returns its id.
+        taken.set()
+        release.wait()
+        if not enqueued:
+            raise RuntimeError("enqueue failed")
+        return number(executor_request)
+
+    worker.engine.enqueue_request = enqueue_request
+    enqueue, _ = _start(
+        partial(worker.resubmit, 7) if resubmit else worker.submit, request)
+    try:
+        assert taken.wait(timeout=5)
+        reader, read = _start(outstanding)
+        reader.join(timeout=0.1)
+        assert reader.is_alive()
+    finally:
+        release.set()
+    reader.join(timeout=5)
+    enqueue.join(timeout=5)
+    assert not reader.is_alive()
+    assert not enqueue.is_alive()
+    if enqueued:
+        assert read == [{101 if resubmit else 100: 7}]
+    else:
+        # A failed resubmit keeps the request id of the first enqueue.
+        assert read == [{100: 7} if resubmit else {}]
+        assert worker._client_id_to_request_id == ({7: 100} if resubmit else {})
 
 
 @pytest.mark.cpu_only
