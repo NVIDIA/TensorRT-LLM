@@ -15,12 +15,7 @@ from tensorrt_llm.mapping import Mapping, MpiTopology
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from .linear_strategies import (
-    H3Bf16LinearStrategy,
-    H3Fp8BlockLinearStrategy,
-    H3LinearStrategy,
-    build_linear_strategy,
-)
+from .linear_strategies import H3LinearStrategy, build_linear_strategy
 from .projection_weights import load_projection
 
 
@@ -69,7 +64,11 @@ class TensorParallelSum(nn.Module):
         return tensor
 
     def output_allocation(self) -> tuple[int, list[int] | None]:
-        if self._engine is not None and self._engine.uses_nccl_symmetric_memory_window():
+        if (
+            self._engine is not None
+            and self._engine.uses_nccl_symmetric_memory_window()
+            and isinstance(self.mapping, MpiTopology)
+        ):
             return int(BufferKind.NCCL_WINDOW), self.mapping.tp_group
         return int(BufferKind.DEFAULT), None
 
@@ -119,9 +118,6 @@ class Linear(nn.Module):
         allreduce_strategy=AllReduceStrategy.AUTO,
         override_tp_sharding: tuple[int, int] | dict[str, tuple[int, int]] | None = None,
         fused_weight_shard_indices_mapping: dict[str, tuple[int, int]] | None = None,
-        fuse_gemm_allreduce: bool = False,
-        use_rubin_fp8: bool = False,
-        nvfp4_backends: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__()
         self.dtype = dtype
@@ -161,12 +157,7 @@ class Linear(nn.Module):
         )
         # Set by the loader when the checkpoint carries a calibrated NVFP4 activation scale.
         self.has_static_input_scale = False
-        self._strategy: H3LinearStrategy = build_linear_strategy(
-            self,
-            fuse_gemm_allreduce=fuse_gemm_allreduce,
-            use_rubin_fp8=use_rubin_fp8,
-            nvfp4_backends=nvfp4_backends,
-        )
+        self._strategy: H3LinearStrategy = build_linear_strategy(self)
         self._weights_created = False
         self._weights_transformed = False
         if not skip_create_weights_in_init:
@@ -198,24 +189,14 @@ class Linear(nn.Module):
 
     @property
     def packed_sm100(self) -> bool:
-        return isinstance(self._strategy, H3Fp8BlockLinearStrategy) and self._strategy.packed_sm100
-
-    @property
-    def use_quack_bf16_gemm(self) -> bool:
-        return (
-            isinstance(self._strategy, H3Bf16LinearStrategy) and self._strategy.use_quack_bf16_gemm
-        )
-
-    @property
-    def use_fused_gemm_allreduce(self) -> bool:
-        return self._strategy.fuses_all_reduce
+        return self._strategy.packed_sm100
 
     def disable_quantization(self) -> None:
         if self.quant_config is None:
             return
         self.quant_config = QuantConfig(kv_cache_quant_algo=self.quant_config.kv_cache_quant_algo)
         self.has_static_input_scale = False
-        self._strategy = H3Bf16LinearStrategy(self)
+        self._strategy = build_linear_strategy(self)
         if self._weights_created:
             self._parameters.clear()
             self._weights_created = False
@@ -261,7 +242,7 @@ class Linear(nn.Module):
         self._strategy.post_load_weights(self)
         self._weights_transformed = True
 
-    def _output_allocation(self) -> tuple[int, list[int] | None]:
+    def output_allocation(self) -> tuple[int, list[int] | None]:
         if self.all_reduce is not None:
             return self.all_reduce.output_allocation()
         return int(BufferKind.DEFAULT), None
@@ -269,6 +250,6 @@ class Linear(nn.Module):
     def forward(self, x: torch.Tensor | tuple) -> torch.Tensor:
         bias = self.bias if self.tp_mode != "row" or self.tp_rank == 0 else None
         y = self._strategy.forward(self, x, bias)
-        if self.all_reduce is not None and not self._strategy.fuses_all_reduce:
+        if self.all_reduce is not None:
             y = self.all_reduce(y)
         return y

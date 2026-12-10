@@ -11,10 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from tensorrt_llm._torch.cute_dsl_utils import (
-    IS_CUTLASS_DSL_AVAILABLE,
-    IS_CUTLASS_DSL_RUBIN_AVAILABLE,
-)
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modules.low_m_gemm import low_m_gemm_dispatcher, low_m_gemm_takes_rows
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.gemm.bf16_gemm_quack import bf16_gemm_quack
@@ -28,12 +25,10 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.quantization.fp8_quantiz
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.quantization.fp8_static_quantize import (
     fp8_static_quantize,
 )
-from tensorrt_llm._utils import get_sm_version, is_sm_100f, mpi_disabled
-from tensorrt_llm.bindings import ipc_nvls_supported
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.bindings.internal.thop import BufferKind
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..ops.nvfp4_gemm_allreduce import nvfp4_gemm_allreduce
 from ..ops.quantized_gemm import fp8_block_gemm, fp8_scaled_gemm, low_m_limit, tunable_fp4_quantize
 
 if TYPE_CHECKING:
@@ -57,7 +52,7 @@ def _low_m_runner_for(linear: Linear, x: torch.Tensor):
 class H3LinearStrategy:
     """Base contract for quantization-specific weight allocation, packing, and GEMM execution."""
 
-    fuses_all_reduce: bool = False
+    packed_sm100: bool = False
 
     def create_weights(self, linear: Linear) -> None:
         raise NotImplementedError
@@ -109,10 +104,9 @@ class H3Bf16LinearStrategy(H3LinearStrategy):
 class H3Fp8QdqLinearStrategy(H3LinearStrategy):
     """Per-tensor FP8 QDQ projection with optional static/dynamic activation quantization."""
 
-    def __init__(self, *, use_rubin_fp8: bool = False) -> None:
+    def __init__(self) -> None:
         sm = get_sm_version() if torch.cuda.is_available() else 0
         self.enable_cuda_core = sm in (89, 120, 121)
-        self.use_rubin_fp8 = bool(sm == 107 and IS_CUTLASS_DSL_RUBIN_AVAILABLE and use_rubin_fp8)
 
     def create_weights(self, linear: Linear) -> None:
         n, k = linear.out_features, linear.in_features
@@ -154,7 +148,7 @@ class H3Fp8QdqLinearStrategy(H3LinearStrategy):
                 x = fp8_static_quantize(x, scale)
             else:
                 x = native_static_fp8_per_tensor_quantize(x, scale)
-        kind, group = linear._output_allocation()
+        kind, group = linear.output_allocation()
         output = fp8_scaled_gemm(
             x,
             linear.weight,
@@ -162,7 +156,6 @@ class H3Fp8QdqLinearStrategy(H3LinearStrategy):
             linear.weight_scale,
             linear.dtype,
             self.enable_cuda_core and x.shape[0] <= 8,
-            self.use_rubin_fp8,
             kind,
             group,
         )
@@ -219,26 +212,9 @@ class H3Fp8BlockLinearStrategy(H3LinearStrategy):
 
 
 class H3Nvfp4LinearStrategy(H3LinearStrategy):
-    """NVFP4 weight/activation projection with explicit backend list and optional fused all-reduce."""
+    """NVFP4 weight/activation projection."""
 
-    def __init__(
-        self,
-        linear: Linear,
-        *,
-        fuse_gemm_allreduce: bool = False,
-        nvfp4_backends: tuple[str, ...] | None = None,
-    ) -> None:
-        self.nvfp4_backends = ",".join(nvfp4_backends or DEFAULT_NVFP4_BACKENDS)
-        self.fuses_all_reduce = bool(
-            fuse_gemm_allreduce
-            and linear.all_reduce is not None
-            and not mpi_disabled()
-            and linear.dtype in (torch.bfloat16, torch.float16)
-            and linear.in_features % 128 == 0
-            and linear.out_features % 64 == 0
-            and get_sm_version() >= 100
-            and ipc_nvls_supported()
-        )
+    nvfp4_backends: str = ",".join(DEFAULT_NVFP4_BACKENDS)
 
     def create_weights(self, linear: Linear) -> None:
         n, k = linear.out_features, linear.in_features
@@ -282,63 +258,41 @@ class H3Nvfp4LinearStrategy(H3LinearStrategy):
             scale = (448.0 * 6.0) / amax
             alpha = (amax / (448.0 * 6.0)) * linear.weight_scale_2
         q, sf = tunable_fp4_quantize(x, scale, 16)
-        if self.fuses_all_reduce:
-            output = nvfp4_gemm_allreduce(
-                q,
-                linear.weight,
-                sf,
-                linear.weight_scale,
-                alpha,
-                linear.dtype,
-                linear.tp_rank,
-                getattr(linear.mapping, "tp_group", None),
-            )
-        else:
-            kind, group = linear._output_allocation()
-            fuse_bias = (
-                bias is not None
-                and kind == int(BufferKind.DEFAULT)
-                and linear.weight.shape[0] == linear.out_features
-            )
-            output = nvfp4_gemm(
-                q,
-                linear.weight,
-                sf,
-                linear.weight_scale,
-                alpha,
-                linear.dtype,
-                kind,
-                self.nvfp4_backends,
-                group,
-                bias if fuse_bias else None,
-            )
-            if fuse_bias:
-                bias = None
+        kind, group = linear.output_allocation()
+        fuse_bias = (
+            bias is not None
+            and kind == int(BufferKind.DEFAULT)
+            and linear.weight.shape[0] == linear.out_features
+        )
+        output = nvfp4_gemm(
+            q,
+            linear.weight,
+            sf,
+            linear.weight_scale,
+            alpha,
+            linear.dtype,
+            kind,
+            self.nvfp4_backends,
+            group,
+            bias if fuse_bias else None,
+        )
+        if fuse_bias:
+            bias = None
         output = (
             output[..., : linear.out_features].contiguous().reshape(*orig[:-1], linear.out_features)
         )
         return output + bias if bias is not None else output
 
 
-def build_linear_strategy(
-    linear: Linear,
-    *,
-    fuse_gemm_allreduce: bool = False,
-    use_rubin_fp8: bool = False,
-    nvfp4_backends: tuple[str, ...] | None = None,
-) -> H3LinearStrategy:
+def build_linear_strategy(linear: Linear) -> H3LinearStrategy:
     """Resolve the quantization GEMM strategy for ``linear`` once at load time."""
     algo = linear.quant_algo
     if algo is None:
         return H3Bf16LinearStrategy(linear)
     if algo == QuantAlgo.FP8:
-        return H3Fp8QdqLinearStrategy(use_rubin_fp8=use_rubin_fp8)
+        return H3Fp8QdqLinearStrategy()
     if algo == QuantAlgo.FP8_BLOCK_SCALES:
         return H3Fp8BlockLinearStrategy()
     if algo == QuantAlgo.NVFP4:
-        return H3Nvfp4LinearStrategy(
-            linear,
-            fuse_gemm_allreduce=fuse_gemm_allreduce,
-            nvfp4_backends=nvfp4_backends,
-        )
+        return H3Nvfp4LinearStrategy()
     raise ValueError(f"Unsupported H3 projection quantization {algo}")
