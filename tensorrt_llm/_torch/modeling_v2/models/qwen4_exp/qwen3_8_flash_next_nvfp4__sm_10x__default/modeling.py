@@ -7125,6 +7125,28 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             self._xlayer_pf = _xlayer_pf_build(self, device)
         if device.type == "cuda":
             _precompile_rng_v4(self, device)
+            if (
+                _DRAFT_MOE_FAST
+                and self.mtp_enabled
+                and getattr(self, "_mtp", None) is not None
+                and self._mtp.moe_gscale is None
+                and self.mtp_local_experts in (16, 32, 64, 128)
+                and self.topk == 10
+                and self.moe_inter == 640
+            ):
+                from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp8_draft_moe_fast import (
+                    precompile_fp8_draft_moe_fast,
+                )
+
+                precompile_fp8_draft_moe_fast(
+                    device,
+                    self.hidden,
+                    self.moe_inter,
+                    self.mtp_local_experts,
+                    self.topk,
+                    bm=_DRAFT_MOE_BM,
+                    exact_requant_y1=True,
+                )
         if device.type == "cuda" and not one_rank:
             logger.info(_decode_forms(self))
 

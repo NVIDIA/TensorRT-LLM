@@ -293,7 +293,7 @@ def _r2_entry(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M_IN"])
 def _fp8_draft_fc1_flat_k(
     x_ptr,
     xs_ptr,
@@ -422,7 +422,7 @@ def _fp8_draft_fc2_flat_k(
     )  # noqa: E501
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M_IN"])
 def _draft_finalize_bf16_k(
     fc2_out_ptr,
     tok_map_ptr,
@@ -444,8 +444,181 @@ def _draft_finalize_bf16_k(
     tl.store(out_ptr + t.to(tl.int64) * H + offs, acc.to(tl.bfloat16))
 
 
+MAX_FAST_ROWS = 2048
+_FIXED_N_CHUNKS = 32
+_FIXED_CHUNK = MAX_FAST_ROWS // _FIXED_N_CHUNKS  # 64; both route kernels guard `t < M_IN`
 _ROUTE_CACHE: dict = {}
 _WS_CACHE: dict = {}
+_TRITON_WARMED: set = set()
+
+
+def _get_route_kernels(
+    dev: torch.device,
+    n_chunks: int,
+    chunk: int,
+    local_num_experts: int,
+    top_k: int,
+    bm: int,
+):
+    dev_idx = dev.index or 0
+    rkey = (dev_idx, n_chunks, chunk, local_num_experts, top_k, bm, False)
+    rfns = _ROUTE_CACHE.get(rkey)
+    if rfns is None:
+        cutlass.cuda.initialize_cuda_context(dev_idx)
+        st0 = cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
+        p = Int64(1 << 20)
+        f1 = cute.compile(
+            _r1_entry,
+            p,
+            p,
+            p,
+            Int32(MAX_FAST_ROWS),
+            Int32(0),
+            st0,
+            n_chunks,
+            chunk,
+            local_num_experts,
+            top_k,
+            False,
+            options="--enable-tvm-ffi",
+        )  # noqa: E501
+        f2 = cute.compile(
+            _r2_entry,
+            *([p] * 10),
+            Int32(MAX_FAST_ROWS),
+            Int32(0),
+            st0,
+            n_chunks,
+            chunk,
+            local_num_experts,
+            top_k,
+            bm,
+            False,
+            options="--enable-tvm-ffi",
+        )  # noqa: E501
+        rfns = (f1, f2)
+        _ROUTE_CACHE[rkey] = rfns
+    return rfns
+
+
+def _get_workspace(
+    dev: torch.device,
+    h: int,
+    i_dim: int,
+    local_num_experts: int,
+    top_k: int,
+    bm: int,
+    min_m: int,
+    n_chunks: int = _FIXED_N_CHUNKS,
+) -> dict:
+    dev_idx = dev.index or 0
+    wkey = (dev_idx, h, i_dim, local_num_experts, top_k, bm)
+    ws = _WS_CACHE.get(wkey)
+    if ws is None or ws["max_m"] < min_m:
+        ws_m = max(min_m, MAX_FAST_ROWS) if not torch.cuda.is_current_stream_capturing() else min_m
+        ws_rows = ws_m * top_k
+        ws_mt = (ws_rows + bm - 1) // bm + local_num_experts
+        ws = dict(
+            max_m=ws_m,
+            part=torch.empty((n_chunks, local_num_experts), dtype=torch.int32, device=dev),
+            tok_cnt=torch.empty((ws_m,), dtype=torch.int32, device=dev),
+            tok_ids=torch.empty((ws_rows,), dtype=torch.int32, device=dev),
+            tok_wts=torch.empty((ws_rows,), dtype=torch.float32, device=dev),
+            tok_map=torch.empty((ws_m, top_k), dtype=torch.int32, device=dev),
+            tile_exp=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
+            tile_m0=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
+            tile_mcnt=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
+            num_mtiles=torch.empty((1,), dtype=torch.int32, device=dev),
+            mid_q=torch.empty((ws_rows, i_dim), dtype=torch.float8_e4m3fn, device=dev),
+            mid_s=torch.empty((ws_rows, i_dim // 128), dtype=torch.float32, device=dev),
+            fc2_out=torch.empty((ws_rows, h), dtype=torch.bfloat16, device=dev),
+        )
+        if not torch.cuda.is_current_stream_capturing():
+            _WS_CACHE[wkey] = ws
+    return ws
+
+
+def precompile_fp8_draft_moe_fast(
+    device: torch.device,
+    h: int,
+    i_dim: int,
+    local_num_experts: int,
+    top_k: int = 10,
+    bm: int = 32,
+    exact_requant_y1: bool = True,
+) -> None:
+    """Compile route kernels (fixed CHUNK=64 covering m <= 2048), allocate the 2048-row workspace
+    before KV-cache sizing, and warm the three Triton kernels once at load (idempotent)."""
+    if local_num_experts not in (16, 32, 64, 128) or bm <= 0:
+        return
+    dev_idx = device.index or 0
+    _get_route_kernels(device, _FIXED_N_CHUNKS, _FIXED_CHUNK, local_num_experts, top_k, bm)
+    ws = _get_workspace(device, h, i_dim, local_num_experts, top_k, bm, MAX_FAST_ROWS)
+    tkey = (dev_idx, h, i_dim, top_k, bm, bool(exact_requant_y1))
+    if tkey in _TRITON_WARMED:
+        return
+    ws["num_mtiles"].zero_()
+    ws["tok_cnt"][:1].zero_()
+    xq = torch.empty((1, h), dtype=torch.float8_e4m3fn, device=device)
+    xsf = torch.empty((h // 128, 1), dtype=torch.float32, device=device)
+    w1 = torch.empty((1, 2 * i_dim, h), dtype=torch.float8_e4m3fn, device=device)
+    s1 = torch.empty((1, 2 * i_dim // 128, h // 128), dtype=torch.float32, device=device)
+    w2 = torch.empty((1, h, i_dim), dtype=torch.float8_e4m3fn, device=device)
+    s2 = torch.empty((1, h // 128, i_dim // 128), dtype=torch.float32, device=device)
+    out = torch.empty((1, h), dtype=torch.bfloat16, device=device)
+    _fp8_draft_fc1_flat_k[(1, i_dim // 128)](
+        xq,
+        xsf,
+        w1,
+        s1,
+        ws["tok_ids"],
+        ws["tile_exp"],
+        ws["tile_m0"],
+        ws["tile_mcnt"],
+        ws["num_mtiles"],
+        ws["mid_q"],
+        ws["mid_s"],
+        1,
+        H=h,
+        I=i_dim,
+        BM=bm,
+        BN=128,
+        BK=128,
+        EXACT_REQUANT_Y1=exact_requant_y1,
+        num_warps=4,
+        num_stages=3,
+    )
+    _fp8_draft_fc2_flat_k[(1, h // 128)](
+        ws["mid_q"],
+        ws["mid_s"],
+        w2,
+        s2,
+        ws["tok_wts"],
+        ws["tile_exp"],
+        ws["tile_m0"],
+        ws["tile_mcnt"],
+        ws["num_mtiles"],
+        ws["fc2_out"],
+        H=h,
+        I=i_dim,
+        BM=bm,
+        BN=128,
+        BK=128,
+        num_warps=4,
+        num_stages=3,
+    )
+    _draft_finalize_bf16_k[(1, h // 512)](
+        ws["fc2_out"],
+        ws["tok_map"],
+        ws["tok_cnt"],
+        out,
+        1,
+        H=h,
+        MAX_K=top_k,
+        BLOCK_H=512,
+        num_warps=4,
+    )
+    _TRITON_WARMED.add(tkey)
 
 
 def fp8_draft_moe_fast(
@@ -467,74 +640,16 @@ def fp8_draft_moe_fast(
     m, h = int(xq.shape[0]), int(xq.shape[1])
     i_dim = int(w2.shape[2])
     dev = xq.device
-    dev_idx = dev.index or 0
-    n_chunks = 32
-    chunk = max(1, (m + n_chunks - 1) // n_chunks)
+    n_chunks = _FIXED_N_CHUNKS
+    chunk = (
+        _FIXED_CHUNK if m <= MAX_FAST_ROWS else max(_FIXED_CHUNK, (m + n_chunks - 1) // n_chunks)
+    )
     assert chunk <= 128 and local_num_experts in (16, 32, 64, 128)
     max_rows = m * top_k
     max_mt = (max_rows + bm - 1) // bm + local_num_experts
 
-    rkey = (dev_idx, n_chunks, chunk, local_num_experts, top_k, bm, False)
-    rfns = _ROUTE_CACHE.get(rkey)
-    if rfns is None:
-        cutlass.cuda.initialize_cuda_context(dev_idx)
-        st0 = cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
-        p = Int64(1 << 20)
-        f1 = cute.compile(
-            _r1_entry,
-            p,
-            p,
-            p,
-            Int32(m),
-            Int32(0),
-            st0,
-            n_chunks,
-            chunk,
-            local_num_experts,
-            top_k,
-            False,
-            options="--enable-tvm-ffi",
-        )  # noqa: E501
-        f2 = cute.compile(
-            _r2_entry,
-            *([p] * 10),
-            Int32(m),
-            Int32(0),
-            st0,
-            n_chunks,
-            chunk,
-            local_num_experts,
-            top_k,
-            bm,
-            False,
-            options="--enable-tvm-ffi",
-        )  # noqa: E501
-        rfns = (f1, f2)
-        _ROUTE_CACHE[rkey] = rfns
-
-    wkey = (dev_idx, h, i_dim, local_num_experts, top_k, bm)
-    ws = _WS_CACHE.get(wkey)
-    if ws is None or ws["max_m"] < m:
-        ws_m = max(m, 2048) if not torch.cuda.is_current_stream_capturing() else m
-        ws_rows = ws_m * top_k
-        ws_mt = (ws_rows + bm - 1) // bm + local_num_experts
-        ws = dict(
-            max_m=ws_m,
-            part=torch.empty((n_chunks, local_num_experts), dtype=torch.int32, device=dev),
-            tok_cnt=torch.empty((ws_m,), dtype=torch.int32, device=dev),
-            tok_ids=torch.empty((ws_rows,), dtype=torch.int32, device=dev),
-            tok_wts=torch.empty((ws_rows,), dtype=torch.float32, device=dev),
-            tok_map=torch.empty((ws_m, top_k), dtype=torch.int32, device=dev),
-            tile_exp=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
-            tile_m0=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
-            tile_mcnt=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
-            num_mtiles=torch.empty((1,), dtype=torch.int32, device=dev),
-            mid_q=torch.empty((ws_rows, i_dim), dtype=torch.float8_e4m3fn, device=dev),
-            mid_s=torch.empty((ws_rows, i_dim // 128), dtype=torch.float32, device=dev),
-            fc2_out=torch.empty((ws_rows, h), dtype=torch.bfloat16, device=dev),
-        )
-        if not torch.cuda.is_current_stream_capturing():
-            _WS_CACHE[wkey] = ws
+    rfns = _get_route_kernels(dev, n_chunks, chunk, local_num_experts, top_k, bm)
+    ws = _get_workspace(dev, h, i_dim, local_num_experts, top_k, bm, m, n_chunks=n_chunks)
 
     if pre_routed is not None:
         topk_ids, topk_wts = pre_routed
