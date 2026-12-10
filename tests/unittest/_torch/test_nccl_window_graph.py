@@ -25,7 +25,7 @@ def test_capture_defers_gc_and_restores_state(
     original_gc_enabled = gc.isenabled()
 
     @contextlib.contextmanager
-    def capture(graph: torch.cuda.CUDAGraph, *, pool: tuple[int, int]) -> Iterator[None]:
+    def capture(graph: torch.cuda.CUDAGraph, *, pool: tuple[int, int], **_kwargs) -> Iterator[None]:
         assert not gc.isenabled()
         if failure == "enter":
             raise RuntimeError("capture failed")
@@ -101,6 +101,10 @@ def test_capture_gc_defers_cyclic_finalizers_until_last_capture() -> None:
             gc.disable()
 
 
+def _fake_capture_stream(device: int) -> tuple[str, int]:
+    return ("graph_capture_stream", device)
+
+
 @pytest.fixture(autouse=True)
 def reset_nccl_window_state(monkeypatch):
     with nccl_window_graph._pool_owners_lock:
@@ -118,6 +122,7 @@ def reset_nccl_window_state(monkeypatch):
         lambda _device, _release_epoch: None,
     )
     monkeypatch.setattr(nccl_window_graph.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(nccl_window_graph, "graph_capture_stream", _fake_capture_stream)
     yield
     with nccl_window_graph._pool_owners_lock:
         nccl_window_graph._pool_owners.clear()
@@ -220,7 +225,7 @@ def test_graph_capture_sets_and_restores_owner(monkeypatch):
             "capture",
             graph,
             pool,
-            {"capture_error_mode": "thread_local"},
+            {"capture_error_mode": "thread_local", "stream": _fake_capture_stream(0)},
         ),
         ("promote_releases", 0, 17),
         ("body",),
@@ -280,7 +285,7 @@ def test_graph_capture_abandons_new_owner_when_capture_entry_fails(monkeypatch):
     owner = events[0][1]
     assert events == [
         ("owner", owner),
-        ("capture", graph, pool, {}),
+        ("capture", graph, pool, {"stream": _fake_capture_stream(0)}),
         ("owner", nccl_window_graph._EAGER_OWNER),
     ]
     assert nccl_window_graph._pool_key(pool) not in nccl_window_graph._pool_owners

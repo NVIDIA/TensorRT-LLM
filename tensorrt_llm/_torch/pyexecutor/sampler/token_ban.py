@@ -272,10 +272,12 @@ class TokenBanHandler(ABC):
                 continue
 
             pending = pending_steps[index] if pending_steps is not None else 0
+            # The C++ orig_prompt_len keeps the user's prompt length across a
+            # recompute; py_orig_prompt_len grows to include the replayed output.
             for beam_idx in range(num_beams[index]):
                 for step in range(num_steps[index]):
                     if (
-                        r.get_num_tokens(beam_idx) - r.py_orig_prompt_len
+                        r.get_num_tokens(beam_idx) - r.orig_prompt_len
                     ) + pending + step < r.py_min_length:
                         row = request_offset + num_steps[index] * beam_idx + step
                         for token_id in banned_ids:
