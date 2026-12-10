@@ -760,6 +760,11 @@ public:
 
     int updateBasePageIndex(BeamIndex bi, BlockOrdinal ord, LifeCycleId lc, int value);
 
+    void notifyPageStorageChanged() noexcept
+    {
+        _onPageStorageChanged();
+    }
+
     std::optional<RequestIdType> id; // opaque identifier (mirrors Python's id field)
 
 private:
