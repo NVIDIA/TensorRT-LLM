@@ -693,6 +693,9 @@ for layers that share cached K/V. The remaining feature and kernel checks still 
 
 ##### 3.2.2.1 Selection order (`TLLM_FMHA_LIBS`)
 
+Use the per-layer `fmha_libs` argument to select and order FMHA libraries because
+`TLLM_FMHA_LIBS` will be deprecated in a future release.
+
 `TLLM_FMHA_LIBS` accepts an exact list of registered names in selection order
 or a list of `+name` and `-name` entries. An exact list replaces the base
 candidates, including any anonymous classes supplied through `fmha_libs`.
