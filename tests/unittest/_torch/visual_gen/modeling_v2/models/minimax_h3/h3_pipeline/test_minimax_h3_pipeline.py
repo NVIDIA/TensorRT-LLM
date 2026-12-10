@@ -543,6 +543,57 @@ def test_trtllm_attention_accepts_supported_gpu(
     MiniMaxH3Pipeline(config)
 
 
+def test_trtllm_attention_validates_configured_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        family_pipeline.BasePipeline,
+        "__init__",
+        lambda self, config: torch.nn.Module.__init__(self),
+    )
+
+    def _cfg(device: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            device=device,
+            extra_attrs={},
+            mapping=SimpleNamespace(world_size=1, tp_size=1),
+            visual_gen_mapping=None,
+            parallel=ParallelConfig(),
+            attention=SimpleNamespace(backend="TRTLLM"),
+            cache=None,
+            cpu_offload_config=SimpleNamespace(enable=False),
+            cuda_graph=SimpleNamespace(enable=False),
+        )
+
+    queried: list[object] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for capability in ((10, 0), (10, 3)):
+        queried.clear()
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_capability",
+            lambda dev=None, _cap=capability: queried.append(dev) or _cap,
+        )
+        MiniMaxH3Pipeline(_cfg("cuda:1"))
+        assert queried == ["cuda:1"]
+
+    queried.clear()
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda dev=None: queried.append(dev) or (12, 0),
+    )
+    with pytest.raises(NotImplementedError, match="SM100"):
+        MiniMaxH3Pipeline(_cfg("cuda:1"))
+    assert queried == ["cuda:1"]
+
+    def _forbid_query(*_args, **_kwargs):
+        pytest.fail("get_device_capability must not be called for CPU or unavailable CUDA")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", _forbid_query)
+    MiniMaxH3Pipeline(_cfg("cpu"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    MiniMaxH3Pipeline(_cfg("cuda:1"))
+
+
 def test_text_encoder_residency_skips_non_owner_rank(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

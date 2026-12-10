@@ -151,3 +151,49 @@ def test_attach_layout_info_rejects_out_of_range_token_tags(monkeypatch):
             audio_indices=layout.audio_indices,
             text_indices=layout.text_indices,
         )
+
+
+@pytest.mark.cpu_only
+def test_gated_mlp_respects_down_proj_quant_exclusion(monkeypatch):
+    _patch_cpu_ops(monkeypatch)
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        linear as h3_linear_mod,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        mlp as h3_mlp_mod,
+    )
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    monkeypatch.setattr(h3_linear_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(h3_linear_mod, "is_sm_100f", lambda: True)
+    monkeypatch.setattr(h3_linear_mod, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(h3_mlp_mod, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(
+        h3_mlp_mod,
+        "swiglu_block_fp8",
+        lambda *_a, **_kw: pytest.fail("swiglu_block_fp8 must not run after down_proj exclusion"),
+    )
+
+    cfg = DiffusionModelConfig(
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
+    )
+    mlp = h3_mlp_mod.GatedMLP(
+        hidden_size=128,
+        intermediate_size=128,
+        bias=False,
+        dtype=torch.bfloat16,
+        config=cfg,
+    )
+    assert mlp.down_proj.has_fp8_block_scales
+    assert mlp.down_proj.packed_sm100
+
+    # Mirror apply_quant_config_exclude_modules() disabling quantization after __init__.
+    mlp.gate_up_proj.disable_quantization()
+    mlp.down_proj.disable_quantization()
+    assert not mlp.down_proj.has_fp8_block_scales
+
+    out = mlp(torch.zeros((1, 4, 128), dtype=torch.bfloat16))
+    assert out.shape == (1, 4, 128)
+    assert out.dtype == torch.bfloat16
