@@ -11,19 +11,16 @@ from types import SimpleNamespace
 from typing import Optional
 
 import torch
+from _gemma_test_utils import build_gemma4_kv_cache_manager
 from transformers import Gemma4ForCausalLM as HFGemma4
 from transformers import Gemma4TextConfig
 
-import tensorrt_llm
 from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.checkpoints.hf.gemma4_weight_mapper import Gemma4HfWeightMapper
 from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
-from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 _GEMMA4_PLE_CONFIG = {
@@ -60,24 +57,6 @@ _GEMMA4_PLE_CONFIG = {
 }
 
 
-def _build_kv_cache_manager(config: Gemma4TextConfig, num_blocks: int, batch_size: int):
-    tokens_per_block = 32
-    max_seq_len = num_blocks * tokens_per_block
-    kv_cache_config = KvCacheConfig(max_tokens=max_seq_len, enable_block_reuse=False)
-    return KVCacheManagerV2(
-        kv_cache_config,
-        tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-        num_layers=config.num_hidden_layers,
-        num_kv_heads=config.num_key_value_heads,
-        head_dim=config.head_dim,
-        tokens_per_block=tokens_per_block,
-        max_seq_len=max_seq_len,
-        max_batch_size=batch_size,
-        mapping=Mapping(world_size=1, tp_size=1, rank=0),
-        dtype=tensorrt_llm.bindings.DataType.BF16,
-    )
-
-
 def _make_ple_model() -> tuple[Gemma4ForCausalLM, Gemma4TextConfig]:
     config = Gemma4TextConfig(**_GEMMA4_PLE_CONFIG)
     dtype = config.torch_dtype
@@ -104,7 +83,7 @@ def _gemma4_context_logits(
     ple_input_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run one context pass; overlay ``embed_rows`` as the engine does."""
-    kv_cache_manager = _build_kv_cache_manager(config, num_blocks=2, batch_size=len(seq_lens))
+    kv_cache_manager = build_gemma4_kv_cache_manager(config, num_blocks=2, batch_size=len(seq_lens))
     try:
         request_ids = list(range(1, len(seq_lens) + 1))
         kv_cache_manager.add_dummy_requests(request_ids, seq_lens)

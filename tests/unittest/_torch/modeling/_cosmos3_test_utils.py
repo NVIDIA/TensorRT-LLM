@@ -17,11 +17,14 @@ from abc import ABC
 from dataclasses import dataclass
 
 import torch
-from _torch.helpers import create_mock_cuda_graph_runner
-from test_modeling_multimodal import MultimodalScenario, TestModelingMultimodal
+from test_modeling_multimodal import (
+    MultimodalForwardInputs,
+    MultimodalScenario,
+    TestModelingMultimodal,
+)
 
-from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 COSMOS3_BASE_CONFIG = {
     "architectures": ["Cosmos3ForConditionalGeneration"],
@@ -97,14 +100,16 @@ class Cosmos3Scenario(MultimodalScenario):
 
 
 class Cosmos3MropeTestBase(TestModelingMultimodal, ABC):
+    cuda_graph_use_mrope = True
+
     def get_trtllm_inputs(
         self,
-        input_ids,
-        multimodal_params_list,
+        input_ids: torch.Tensor,
+        multimodal_params_list: list[MultimodalParams],
         is_gen: bool = False,
-        num_cached_tokens_per_seq: list[int] | None = None,
+        num_cached_tokens_per_seq: int | list[int] | None = None,
         total_prompt_len: int | None = None,
-    ):
+    ) -> MultimodalForwardInputs:
         trtllm_inputs = super().get_trtllm_inputs(
             input_ids,
             multimodal_params_list,
@@ -143,7 +148,7 @@ class Cosmos3MropeTestBase(TestModelingMultimodal, ABC):
             elif isinstance(num_cached_tokens_per_seq, int):
                 begin_offsets = [num_cached_tokens_per_seq] * len(multimodal_params_list)
             else:
-                begin_offsets = list(num_cached_tokens_per_seq)
+                begin_offsets = num_cached_tokens_per_seq
             mrope_position_ids = []
             for multimodal_param, begin in zip(multimodal_params_list, begin_offsets):
                 full_mrope = multimodal_param.multimodal_data["mrope_config"]["mrope_position_ids"]
@@ -155,48 +160,8 @@ class Cosmos3MropeTestBase(TestModelingMultimodal, ABC):
 
         return trtllm_inputs
 
-    def init_kv_cache_manager(self, scenario: Cosmos3Scenario):
-        cache_config = self.get_kv_cache_config(scenario)
-        tokens_per_block = cache_config["tokens_per_block"]
-        max_seq_len = cache_config["max_seq_len"]
-        batch_size = cache_config["batch_size"]
-        num_blocks = (max_seq_len + tokens_per_block - 1) // tokens_per_block
-
-        self.kv_cache_manager = self.get_kv_cache_manager(
-            dtype=self.model_config.pretrained_config.torch_dtype,
-            config=self.model_config.pretrained_config,
-            tokens_per_block=tokens_per_block,
-            max_seq_len=max_seq_len,
-            batch_size=batch_size,
-            num_blocks=num_blocks,
-        )
-        self.kv_cache_manager.add_dummy_requests(
-            request_ids=[1],
-            token_nums=[max_seq_len],
-            use_mrope=True,
-        )
-
-    def run_trtllm_forward(self, trtllm_inputs, use_cuda_graph: bool = False):
-        if not use_cuda_graph:
-            trtllm_inputs["attn_metadata"].prepare()
-            return self.trtllm_model.forward(**trtllm_inputs)
-
-        graph_runner = create_mock_cuda_graph_runner(1, True)
-        trtllm_inputs["attn_metadata"] = trtllm_inputs["attn_metadata"].create_cuda_graph_metadata(
-            1
-        )
-        trtllm_inputs["attn_metadata"].prepare()
-
-        key = KeyType(batch_size=1, draft_len=0)
-        graph_runner.capture(
-            key=key,
-            forward_fn=lambda inputs: self.trtllm_model.forward(**inputs),
-            initial_inputs=trtllm_inputs,
-        )
-        for _ in range(2):
-            trtllm_inputs["attn_metadata"].prepare()
-            logits = graph_runner.replay(key=key, current_inputs=trtllm_inputs)
-        return logits.clone()
+    def _dummy_request_kwargs(self, scenario: MultimodalScenario) -> dict[str, bool]:
+        return {"use_mrope": True}
 
     def get_scenarios(self) -> list[Cosmos3Scenario]:
         scenarios = [

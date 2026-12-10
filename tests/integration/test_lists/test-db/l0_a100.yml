@@ -78,6 +78,8 @@ l0_a100:
     - unittest/_torch/modeling/test_modeling_minicpmv4_6.py
     - unittest/_torch/modeling/test_multimodal_encoder_mixin.py
     - unittest/_torch/modeling/test_modeling_qwen3.py
+    - unittest/_torch/modeling/test_modeling_qwen3_5_vl.py
+    - unittest/_torch/modeling/test_modeling_qwen3vl.py
     - unittest/_torch/modeling/test_modeling_out_of_tree.py
     - unittest/_torch/modeling/test_modeling_speculative.py
     - unittest/_torch/sampler/test_token_ban.py

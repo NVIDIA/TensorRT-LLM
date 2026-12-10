@@ -5,10 +5,10 @@ import os
 import weakref
 from types import SimpleNamespace
 
-import _cosmos3_test_utils
 import pytest
 import torch
-from _cosmos3_test_utils import Cosmos3Scenario
+from _cosmos3_test_utils import Cosmos3MropeTestBase, Cosmos3Scenario
+from test_modeling_multimodal import MultimodalForwardInputs
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm._torch.attention.backends.interface import RopeParams
@@ -400,9 +400,7 @@ def test_patch_merger_intermediate_width_is_optional():
     assert Qwen3VLVisionPatchMerger.__init__.__defaults__[-2:] == (None, None)
 
 
-# Cosmos3MropeTestBase is a unittest.TestCase. Reference it through the module so pytest
-# does not collect it again from this file.
-class TestCosmos3Edge(_cosmos3_test_utils.Cosmos3MropeTestBase):
+class TestCosmos3Edge(Cosmos3MropeTestBase):
     def setUp(self):
         checkpoint = cosmos3_edge_checkpoint()
         if not os.path.isdir(os.path.join(checkpoint, "transformer")):
@@ -523,7 +521,9 @@ class TestCosmos3Edge(_cosmos3_test_utils.Cosmos3MropeTestBase):
             first.to(dtype=prepared.inputs_embeds.dtype),
         )
 
-    def run_trtllm_forward(self, trtllm_inputs, use_cuda_graph: bool = False):
+    def run_trtllm_forward(
+        self, trtllm_inputs: MultimodalForwardInputs, use_cuda_graph: bool = False
+    ) -> torch.Tensor:
         logits = super().run_trtllm_forward(trtllm_inputs, use_cuda_graph=use_cuda_graph)
         self.assert_outputs_finite(logits)
         return logits
