@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -30,9 +31,8 @@ if TYPE_CHECKING:
 
 def unshared_multimodal_hashes(num_items: int) -> List[List[int]]:
     """One random digest for the items of a request, so they share no cache entries."""
-    vals = np.random.randint(
-        np.iinfo(np.int32).min, np.iinfo(np.int32).max, size=8, dtype=np.int32
-    ).tolist()
+    # From the OS: a seeded or forked NumPy state would repeat the digest.
+    vals = np.frombuffer(os.urandom(32), dtype=np.int32).tolist()
     return [vals] * num_items
 
 
