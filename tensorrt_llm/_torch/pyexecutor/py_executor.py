@@ -11005,15 +11005,66 @@ class PyExecutor:
                                    None) or 1000
         return datetime.timedelta(milliseconds=poll_interval_ms)
 
-    def _fetch_drain_cancellations(
-            self, waiting_queue: WaitingQueue) -> List[RequestQueueItem]:
-        """Fetch only cancellations for work already on this side of the control."""
+    def _drain_cancellation_targets(self, waiting_queue: WaitingQueue):
+        """This rank's ids that a cancellation behind a drain control may name.
+
+        Its waiting, active and retained requests' ids, and its retained
+        requests' client ids.
+        """
         retained = self.async_transfer_manager.requests_in_transfer().values()
         request_ids = {item.id for item in waiting_queue}
         request_ids.update(
             req.parent_request_id if req.is_child else req.py_request_id
             for req in itertools.chain(self.active_requests, retained))
         client_ids = {req.py_client_id for req in retained}
+        return request_ids, client_ids
+
+    def _cancels_drain_target(self, item: RequestQueueItem, request_ids,
+                              client_ids) -> bool:
+        """Whether ``item`` cancels work already on this side of the control."""
+        matches_existing = (item.id in request_ids
+                            if item.cancel_context_client_id is None else
+                            item.cancel_context_client_id in client_ids)
+        return item.is_canceled_request and matches_existing
+
+    def _holds_drain_cancellations(self) -> bool:
+        """Whether rank 0 holds a cancellation that a pending drain's next fetch may take.
+
+        Such a cancellation came with or after the control and waits in
+        ``request_accumulated``. Nothing rings for it: only the next fetch
+        (``_fetch_drain_cancellations``) advances it. With attention DP that
+        fetch also takes cancellations of other ranks' requests, which only its
+        allgather shows, so every held cancellation counts while the drain's
+        fetch runs; a cancellation that it then defers only keeps the fixed
+        pacing.
+        """
+        controls = getattr(self, "control_requests", None)
+        if (not controls or not controls[0].control_requires_drain
+                or self.dist.rank != 0):
+            return False
+        held = [
+            item for item in self.request_accumulated
+            if item.is_canceled_request
+        ]
+        if not held:
+            return False
+        if self.enable_attention_dp:
+            # As _fetch_and_enqueue_requests: the drain's fetch runs only then.
+            transceiver = self.kv_cache_transceiver
+            return (self.kv_connector_manager is None
+                    and transceiver is not None and
+                    transceiver.supports_idle_request_cancellation() is True)
+        waiting = self.waiting_queue if self.waiting_queue is not None else ()
+        request_ids, client_ids = self._drain_cancellation_targets(waiting)
+        return any(
+            self._cancels_drain_target(item, request_ids, client_ids)
+            for item in held)
+
+    def _fetch_drain_cancellations(
+            self, waiting_queue: WaitingQueue) -> List[RequestQueueItem]:
+        """Fetch only cancellations for work already on this side of the control."""
+        request_ids, client_ids = self._drain_cancellation_targets(
+            waiting_queue)
         if self.enable_attention_dp:
             # Every bridge rank enters this fixed drain-fetch slot, including
             # empty ranks. Rank zero need not own the request being cancelled.
@@ -11028,10 +11079,7 @@ class PyExecutor:
         cancellations = []
         deferred = []
         for item in self.request_accumulated:
-            matches_existing = (item.id in request_ids
-                                if item.cancel_context_client_id is None else
-                                item.cancel_context_client_id in client_ids)
-            if item.is_canceled_request and matches_existing:
+            if self._cancels_drain_target(item, request_ids, client_ids):
                 cancellations.append(item)
             else:
                 # In particular, a cancel for a submit behind the control must

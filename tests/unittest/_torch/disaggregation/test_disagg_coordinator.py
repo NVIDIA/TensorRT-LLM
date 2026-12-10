@@ -70,6 +70,7 @@ def test_executor_facing_surface_is_a_closed_set() -> None:
         "remove",
         "canceled_request_ids",
         "has_queued_requests",
+        "holds_drain_cancellations",
     }
 
 

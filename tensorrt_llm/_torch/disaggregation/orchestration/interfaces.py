@@ -94,3 +94,11 @@ class ActiveRequestRegistry(Protocol):
         A resource governor request that the next loop head drains counts too.
         """
         ...
+
+    def holds_drain_cancellations(self) -> bool:
+        """Whether this rank holds a cancellation that a pending drain's next fetch may take.
+
+        It waits behind the drain's control, and nothing rings for it: only
+        polling advances it.
+        """
+        ...
