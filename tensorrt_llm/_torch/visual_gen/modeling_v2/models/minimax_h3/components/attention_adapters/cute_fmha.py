@@ -29,6 +29,19 @@ def run_cute_fmha(
     recipe: QuantAttentionConfig | None = None,
     threshold: float | None = None,
 ) -> torch.Tensor:
+    """Run ``cute_fmha`` on ``[B, S, H, D]`` tensors and restore the input dtype.
+
+    Args:
+        q, k, v: Query, key, and value tensors of shape ``[B, S, H, D]``; inputs outside
+            ``float16``/``bfloat16`` are cast to ``bfloat16`` for the kernel call.
+        scale: Softmax scale factor passed as ``sm_scale``.
+        recipe: Optional quantization configuration supplying ``qk_dtype`` and
+            ``v_scale_granularity``.
+        threshold: Optional skip-softmax threshold scale factor.
+
+    Returns:
+        Attention output tensor with the same shape and dtype as ``q``.
+    """
     from .....catalog.attention.cute_fmha import cute_fmha
 
     dtype = q.dtype

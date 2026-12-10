@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from contextlib import nullcontext
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
@@ -226,8 +226,10 @@ def test_deco_v1_and_v2_share_host_threshold_and_validation() -> None:
 
 
 @pytest.mark.cpu_only
-def test_deco_eligibility_without_kernels_and_is_valid_fails_loudly(monkeypatch) -> None:
-    def _raise_import_error():
+def test_deco_eligibility_without_kernels_and_is_valid_fails_loudly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _raise_import_error() -> ModuleType:
         raise ImportError("cutlass unavailable")
 
     monkeypatch.setattr(deco_attention_module, "_kernels", _raise_import_error)
@@ -262,7 +264,7 @@ def test_deco_eligibility_without_kernels_and_is_valid_fails_loudly(monkeypatch)
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("mask_dtype", [torch.int32, torch.int64])
 def test_deco_run_self_attention_preserves_key_padding_mask_identity(
-    monkeypatch, mask_dtype: torch.dtype
+    monkeypatch: pytest.MonkeyPatch, mask_dtype: torch.dtype
 ) -> None:
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention as kernels
 
@@ -272,7 +274,16 @@ def test_deco_run_self_attention_preserves_key_padding_mask_identity(
     mask = torch.tensor([[2, 2, 2, 2, 2, 0, 0, 0]], dtype=mask_dtype)
     captured: dict[str, object] = {}
 
-    def _fake_basis_inputs(q_in, k_in, resolved_rank, tokens, valid_seq_lens, token_tags, **kwargs):
+    def _fake_basis_inputs(
+        q_in: torch.Tensor,
+        k_in: torch.Tensor,
+        resolved_rank: tuple[int, int],
+        tokens: torch.Tensor | None,
+        valid_seq_lens: torch.Tensor | None,
+        token_tags: torch.Tensor | None,
+        **kwargs: object,
+    ) -> tuple[None, None]:
+        del q_in, k_in, resolved_rank, token_tags, kwargs
         captured["tokens"] = tokens
         captured["valid_seq_lens"] = valid_seq_lens
         return None, None

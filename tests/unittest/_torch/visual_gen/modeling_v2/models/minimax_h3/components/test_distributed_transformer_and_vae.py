@@ -4,6 +4,7 @@
 """Real NCCL coverage of H3 TP, Ulysses padding and distributed spatial VAE tiles."""
 
 import os
+from collections.abc import Callable
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -402,7 +403,10 @@ def _logic_h3_deco_ulysses_quant_exclusions(
 @pytest.mark.parametrize("async_ulysses", [False, True], ids=["nccl", "async"])
 @pytest.mark.parametrize("mode", ["ignore", "ignore_steps"])
 def test_h3_deco_ulysses_quant_exclusions(
-    mode: str, async_ulysses: bool, run_h3_ranks, require_deco_kernels
+    mode: str,
+    async_ulysses: bool,
+    run_h3_ranks: Callable[..., None],
+    require_deco_kernels: Callable[..., torch.device],
 ) -> None:
     require_deco_kernels()
     if torch.cuda.device_count() < 2:

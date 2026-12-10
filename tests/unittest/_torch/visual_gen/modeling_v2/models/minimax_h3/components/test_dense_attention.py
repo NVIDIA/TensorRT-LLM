@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import itertools
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -767,7 +768,7 @@ def test_h3_dense_attention_padding(backend):
 
 
 @pytest.mark.cpu_only
-def test_h3_quant_ignore_and_ignore_steps_cpu(monkeypatch):
+def test_h3_quant_ignore_and_ignore_steps_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
         cute_fmha as cute_fmha_catalog,
     )
@@ -943,7 +944,9 @@ def test_h3_quant_ignore_and_ignore_steps_cpu(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_h3_cudnn_ignore_shares_caches_without_mutating_model_config(monkeypatch):
+def test_h3_cudnn_ignore_shares_caches_without_mutating_model_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(vg_args, "get_sm_version", lambda: 100)
     pretrained_config = SimpleNamespace(
         num_attention_heads=2,
@@ -1000,7 +1003,9 @@ def test_h3_cudnn_ignore_shares_caches_without_mutating_model_config(monkeypatch
     assert refiner_attn.runner._scales is not block1_attn.runner._scales
 
 
-def test_h3_deco_unpadded_ignore_steps_cuda(require_deco_kernels):
+def test_h3_deco_unpadded_ignore_steps_cuda(
+    require_deco_kernels: Callable[..., torch.device],
+) -> None:
     """Run an 8192-token unpadded H3 DeCo step switch on SM100/SM103/SM120."""
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention as kernels
     from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.deco_attention import (
@@ -1054,7 +1059,9 @@ def test_h3_deco_unpadded_ignore_steps_cuda(require_deco_kernels):
     assert rel_err < max(0.5 * uniform_err, 0.02)
 
 
-def test_h3_deco_padded_ignore_steps_cuda(require_deco_kernels):
+def test_h3_deco_padded_ignore_steps_cuda(
+    require_deco_kernels: Callable[..., torch.device],
+) -> None:
     """Padded DeCo ignore_steps switches adapters, zeros padded rows, and blocks NaN leakage."""
     from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.deco_attention import (
         deco_attention,
@@ -1110,7 +1117,7 @@ def test_h3_deco_padded_ignore_steps_cuda(require_deco_kernels):
         )
 
 
-def test_h3_trtllm_sage_ignore_steps_cuda():
+def test_h3_trtllm_sage_ignore_steps_cuda() -> None:
     """Real TRTLLM Sage ignore_steps isolates BF16 metadata state and validates both steps."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
         (10, 0),

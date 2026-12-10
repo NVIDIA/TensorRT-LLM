@@ -32,7 +32,8 @@ def ineligible_reason(
     """Return why ``(q, k, v)`` cannot run quantized DeCo self-attention, or ``None`` if eligible.
 
     Args:
-        q, k, v: Query, key, and value tensors in ``[B, S, H, D]`` layout.
+        q, k, v: Query, key, and value tensors (eligible inputs are CUDA ``bfloat16`` tensors of
+            matching shape ``[B, S, H, 128]``).
         quantize_min_seq_len: Minimum sequence length threshold for routing to quantized kernels.
     """
     if q.ndim != 4:

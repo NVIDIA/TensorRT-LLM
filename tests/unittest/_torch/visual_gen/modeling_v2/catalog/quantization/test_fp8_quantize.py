@@ -59,7 +59,9 @@ def test_tuned_fp8(cell, tactic, monkeypatch):
 
 
 @pytest.mark.parametrize("tactic", ["trtllm", "te"])
-def test_tuned_fp8_preserves_scale_between_bf16_values(tactic, monkeypatch):
+def test_tuned_fp8_preserves_scale_between_bf16_values(
+    tactic: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Both tactics return an FP32 descale consistent with the FP8 codes they produced."""
     from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -116,7 +118,9 @@ def test_tuned_fp8_preserves_scale_between_bf16_values(tactic, monkeypatch):
         torch.testing.assert_close(consumer_scale.reshape_as(v2_scale), v2_scale, rtol=0, atol=0)
 
 
-def test_te_tactic_keeps_fp32_scale_inv_without_bf16_truncation(monkeypatch):
+def test_te_tactic_keeps_fp32_scale_inv_without_bf16_truncation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Both shared and V2 TE tactics preserve FP32 _scale_inv instead of casting to BF16."""
     from types import SimpleNamespace
 

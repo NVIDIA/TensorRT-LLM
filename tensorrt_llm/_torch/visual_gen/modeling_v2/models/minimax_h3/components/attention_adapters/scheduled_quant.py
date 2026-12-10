@@ -30,6 +30,14 @@ class H3ScheduledQuantAttention:
         unquantized: H3QuantChild,
         state: dict[str, Any],
     ) -> None:
+        """Initialize the step-scheduled quantized/unquantized attention router.
+
+        Args:
+            quantized: Attention adapter executed on active quantized steps.
+            unquantized: Attention adapter executed when ``attention_quant_ignored`` is set.
+            state: Component ``attention_metadata_state`` dict carrying
+                ``attention_quant_ignored``.
+        """
         if quantized.heads_first != unquantized.heads_first:
             raise ValueError(
                 "H3ScheduledQuantAttention requires matching heads_first layouts for quantized "

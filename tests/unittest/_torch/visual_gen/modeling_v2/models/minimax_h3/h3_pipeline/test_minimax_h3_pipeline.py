@@ -17,6 +17,7 @@
 
 import itertools
 import json
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -2006,7 +2007,9 @@ def test_h3_forward_combined_linear_and_attention_ignore_steps_and_releases_befo
     for name, model, state in (("quantized", quantized, quant_state), ("bf16", bf16, bf16_state)):
         model.attach_layout_info = _attach_layout_info
 
-        def _make_prepare(_name: str, _model: _FakeMiniMaxH3Transformer, _state: dict):
+        def _make_prepare(
+            _name: str, _model: _FakeMiniMaxH3Transformer, _state: dict[str, object]
+        ) -> Callable[[torch.Tensor, torch.Tensor], _TrackableContext]:
             def _prepare(
                 encoder_hidden_states: torch.Tensor, position_ids: torch.Tensor
             ) -> _TrackableContext:
@@ -2020,7 +2023,9 @@ def test_h3_forward_combined_linear_and_attention_ignore_steps_and_releases_befo
 
             return _prepare
 
-        def _make_forward(_name: str, _state: dict):
+        def _make_forward(
+            _name: str, _state: dict[str, object]
+        ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
             def _forward(
                 *,
                 hidden_states: torch.Tensor,
@@ -2048,7 +2053,7 @@ def test_h3_forward_combined_linear_and_attention_ignore_steps_and_releases_befo
     decode_alive_counts: list[int] = []
     orig_decode_latents = pipeline.decode_latents
 
-    def _checking_decode_latents(*args: object, **kwargs: object):
+    def _checking_decode_latents(*args: object, **kwargs: object) -> object:
         gc.collect()
         decode_alive_counts.append(sum(ref() is not None for ref in prepared_refs))
         return orig_decode_latents(*args, **kwargs)

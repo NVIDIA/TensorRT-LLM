@@ -98,6 +98,12 @@ class H3DeCoUnquantizedAttention(H3AdapterBase):
     accepted_inputs = frozenset({"key_padding_mask", "token_tags"})
 
     def __init__(self, *, num_heads: int, head_dim: int) -> None:
+        """Initialize the unquantized DeCo fallback adapter.
+
+        Args:
+            num_heads: Local query head count.
+            head_dim: Per-head channel width.
+        """
         from .....catalog.attention.cute_fmha import is_cute_fmha_supported
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)

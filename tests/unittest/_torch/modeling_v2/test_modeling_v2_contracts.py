@@ -89,7 +89,7 @@ def _catalog_entries() -> list[tuple[Path, ast.ClassDef]]:
     return found
 
 
-def test_catalog_entries_include_attention_op_wrapper_subclasses():
+def test_catalog_entries_include_attention_op_wrapper_subclasses() -> None:
     names = {cls.name for _, cls in _catalog_entries()}
     assert "DeCoAttention" in names
     assert "FlashAttention4" in names
