@@ -1111,9 +1111,8 @@ bool KvCache::prefetch(CacheLevel target)
         {
             continue;
         }
-        // A page in a level of the other precision below level 0 cannot be converted into `target`, and a page
-        // of a layer group that skips `target` has no slot there; both stay.
-        // The transition matrix decides which pairs a prefetch may take (kReturn, kAlgorithm, kBoth).
+        // Skip pages whose transition to `target` is disallowed by the transition matrix (kReturn, kAlgorithm, kBoth)
+        // or whose layer group skips `target`.
         if (page->cacheLevel < target
             || (page->cacheLevel != target && !storageMgr.prefetchAllowed(target, page->cacheLevel))
             || !storageMgr.holdsLayerGroup(target, page->lifeCycle) || !seen.insert(page.get()).second)
@@ -1492,16 +1491,13 @@ void KvCache::_recordMigratedSlots(
     KVCacheStatsDelta stats{};
     IterationStatsByLifeCycle iterationStatsByLifeCycle{};
     bool recorded = false;
-    // Offload = a page leaves the device levels, onboard = it enters them. Without a level table the only device
-    // level is the hot one and the conditions below are the ones that were here before. With one, a move between
-    // the two GPU levels is neither; StorageManager::deviceLevelMoves() counts those.
+    // Offload = leaving device levels; onboard = entering any device level (gpu:0 or gpu:1..k).
+    // Intra-GPU moves between different device levels are counted by StorageManager::deviceLevelMoves().
     bool const srcOnDevice = mManager->storage().isDeviceLevel(srcLevel);
     bool const dstOnDevice = mManager->storage().isDeviceLevel(dstLevel);
     for (auto const& page : pages)
     {
         LifeCycleId const lifeCycle = page->lifeCycle;
-        bool const isAttention = std::holds_alternative<AttnLifeCycle>(mManager->lifeCycles().getLifeCycle(lifeCycle));
-
         if (srcOnDevice && !dstOnDevice)
         {
             auto& iterationStats = iterationStatsByLifeCycle[lifeCycle];
@@ -1509,11 +1505,19 @@ void KvCache::_recordMigratedSlots(
             iterationStats.iterOffloadBytes += sumSlotBytes(mManager->storage(), dstLevel, lifeCycle);
             recorded = true;
         }
-        else if (dstLevel == kHotLevel)
+        else if (!srcOnDevice && dstOnDevice)
+        {
+            auto& iterationStats = iterationStatsByLifeCycle[lifeCycle];
+            iterationStats.iterOnboardBlocks += 1;
+            iterationStats.iterOnboardBytes += sumSlotBytes(mManager->storage(), srcLevel, lifeCycle);
+            recorded = true;
+        }
+
+        if (dstLevel == kHotLevel)
         {
             // Global cache-hit accounting is attention-only. SSM movement is
             // reported by lifecycle/pool-group iteration statistics instead.
-            if (isAttention)
+            if (std::holds_alternative<AttnLifeCycle>(mManager->lifeCycles().getLifeCycle(lifeCycle)))
             {
                 stats.allocTotalBlocks += 1;
                 stats.allocNewBlocks += 1;
@@ -1521,24 +1525,11 @@ void KvCache::_recordMigratedSlots(
             auto& iterationStats = iterationStatsByLifeCycle[lifeCycle];
             iterationStats.iterAllocTotalBlocks += 1;
             iterationStats.iterAllocNewBlocks += 1;
-            if (!srcOnDevice)
-            {
-                iterationStats.iterOnboardBlocks += 1;
-                iterationStats.iterOnboardBytes += sumSlotBytes(mManager->storage(), srcLevel, lifeCycle);
-            }
-            else if (srcLevel == kHotLevel)
+            if (srcLevel == kHotLevel)
             {
                 iterationStats.iterIntraDeviceCopyBlocks += 1;
                 iterationStats.iterIntraDeviceCopyBytes += sumSlotBytes(mManager->storage(), kHotLevel, lifeCycle);
             }
-            recorded = true;
-        }
-        else if (!srcOnDevice && dstOnDevice)
-        {
-            // Level table only: a page copied up into the low GPU level, where it is read in place.
-            auto& iterationStats = iterationStatsByLifeCycle[lifeCycle];
-            iterationStats.iterOnboardBlocks += 1;
-            iterationStats.iterOnboardBytes += sumSlotBytes(mManager->storage(), srcLevel, lifeCycle);
             recorded = true;
         }
     }
