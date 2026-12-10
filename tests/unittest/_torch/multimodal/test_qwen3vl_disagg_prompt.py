@@ -743,6 +743,8 @@ def test_prefill_drops_consumed_layout_before_executor(video_handoff, preprocess
         ("preprocessed_inputs", "shutdown"),
         ("preprocessed_token_only", "too_long"),
         ("preprocessed_token_only", "shutdown"),
+        ("cpu_duplicate_raw", "shutdown"),
+        ("cpu_shared_prepared_and_raw", "too_long"),
         ("generate_async", None),
     ],
 )
@@ -771,6 +773,49 @@ def test_prefill_releases_each_handoff_export_it_does_not_submit(
             "storage_handle": "handle",
             "storage_device": 0,
         }
+
+    if entry in ("cpu_duplicate_raw", "cpu_shared_prepared_and_raw"):
+        cpu_view = torch.zeros((4, 16), dtype=torch.float32)
+        if entry == "cpu_duplicate_raw":
+            # Two independent dump_to_dict() calls on the same CPU view produce equal
+            # descriptors, each incrementing the shared-storage refcount once.
+            exports = [
+                SharedTensorContainer.from_tensor(cpu_view).dump_to_dict(),
+                SharedTensorContainer.from_tensor(cpu_view).dump_to_dict(),
+            ]
+            assert exports[0] == exports[1]
+            handoff = DisaggregatedParams(
+                request_type="context_and_generation",
+                multimodal_embedding_handles=exports,
+            )
+            inputs = {"prompt": "video prompt"}
+        else:
+            single_export = SharedTensorContainer.from_tensor(cpu_view).dump_to_dict()
+            exports = [single_export]
+            handoff = DisaggregatedParams(
+                request_type="context_and_generation",
+                multimodal_embedding_handles=[dict(single_export)],
+            )
+            inputs = PreprocessedInputs(
+                prompt_token_ids=token_ids,
+                multimodal_params=MultimodalParams(
+                    multimodal_data={"multimodal_embedding": [single_export]}
+                ),
+            )
+        released = []
+        real_release = SharedTensorContainer.release_dict
+
+        def record_cpu_release(handle):
+            real_release(handle)
+            released.append(handle)
+
+        monkeypatch.setattr(SharedTensorContainer, "release_dict", record_cpu_release)
+        with pytest.raises((ValueError, RuntimeError), match="too long|shutting down"):
+            llm.generate_async(inputs, disaggregated_params=handoff)
+        assert not llm._executor.generate_async.called
+        assert len(released) == len(exports)
+        assert released == exports
+        return
 
     width = 17 if rejection == "invalid_hidden" else 16
     handoff = DisaggregatedParams(

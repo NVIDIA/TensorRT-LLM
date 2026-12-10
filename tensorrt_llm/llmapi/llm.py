@@ -107,19 +107,27 @@ def _release_unsubmitted_exports(
     """Release exports when frontend setup fails before ``_executor.generate_async``.
 
     Detaches exports owned by ``multimodal_params`` first so subsequent cleanup
-    is idempotent, then releases each unique export across ``multimodal_params``
-    and ``handoff`` once.
+    is idempotent, then matches them one-for-one against ``handoff`` so
+    duplicate independent exports (e.g. two CPU handles for the same view) each
+    receive their own release while an export shared across both views is
+    released once.
     """
     from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-    handles: list[dict[str, Any]] = []
+    detached: list[dict[str, Any]] = []
     if multimodal_params is not None:
         try:
-            handles.extend(multimodal_params._detach_handles())
+            detached = multimodal_params._detach_handles()
         except Exception as error:
             logger.error(
                 f"Failed to detach unsubmitted request exports: {error}")
+    unmatched = list(detached)
+    handles = list(detached)
     for handle in _handoff_exports(handoff):
-        if handle not in handles:
+        for idx, owned in enumerate(unmatched):
+            if handle is owned or handle == owned:
+                unmatched.pop(idx)
+                break
+        else:
             handles.append(handle)
     for handle in handles:
         try:
@@ -1089,7 +1097,9 @@ class BaseLLM:
                     "the context request's.")
 
             if (disaggregated_params is not None
-                    and multimodal_params is not None
+                    and disaggregated_params.mrope_position_ids_handle is None
+                    and disaggregated_params.mrope_position_deltas_handle
+                    is None and multimodal_params is not None
                     and multimodal_params.multimodal_data is not None):
                 mrope_config = multimodal_params.multimodal_data.get(
                     "mrope_config")
@@ -1098,11 +1108,7 @@ class BaseLLM:
                     mrope_position_deltas = mrope_config.get(
                         "mrope_position_deltas")
                     if (mrope_position_ids is not None
-                            and mrope_position_deltas is not None and
-                        (disaggregated_params.mrope_position_ids_handle
-                         is not mrope_position_ids
-                         or disaggregated_params.mrope_position_deltas_handle
-                         is not mrope_position_deltas)):
+                            and mrope_position_deltas is not None):
                         # Copy before attaching mRoPE handles so P -> D propagation
                         # never mutates a caller-owned DisaggregatedParams.
                         disaggregated_params = replace(
@@ -1448,6 +1454,8 @@ class BaseLLM:
                 # Feature-driven encoder but no features: reject now, before the
                 # request reaches the encoder step where feeding tokens as
                 # encoder input would fail the whole co-scheduled batch.
+                if multimodal_params is not None and not is_mm_disagg:
+                    multimodal_params.release_handles()
                 raise ValueError(
                     "This encoder-decoder model takes its encoder input from "
                     "multi_modal_data (e.g. audio), not from prompt tokens; "
@@ -1457,8 +1465,13 @@ class BaseLLM:
                 # feeds the encoder; the decoder starts from its start token
                 # plus any forced decoder prefix (e.g. BART forced BOS).
                 normalized_encoder_input_token_ids = prompt_token_ids
-                prompt_token_ids = self._get_decoder_prompt_token_ids(
-                    sampling_params)
+                try:
+                    prompt_token_ids = self._get_decoder_prompt_token_ids(
+                        sampling_params)
+                except BaseException:
+                    if multimodal_params is not None and not is_mm_disagg:
+                        multimodal_params.release_handles()
+                    raise
 
         return (prompt_token_ids, prompt, multimodal_params,
                 normalized_encoder_input_token_ids)
