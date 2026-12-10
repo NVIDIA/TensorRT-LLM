@@ -8,6 +8,8 @@ import pytest
 
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import cache_manager
 
+pytestmark = pytest.mark.cpu_only
+
 KVM = cache_manager.MiniMaxM3KVCacheManagerV2
 
 
