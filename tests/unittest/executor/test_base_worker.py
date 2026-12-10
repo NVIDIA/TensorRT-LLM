@@ -1003,6 +1003,51 @@ def test_submit_cleans_up_failed_enqueue(
         assert worker._client_id_to_request_id == {7: 70, 8: 80}
 
 
+@pytest.mark.cpu_only
+def test_submit_rejection_reaches_postproc_worker() -> None:
+    """The error of a request its submit rejected takes the request's postproc lane.
+
+    The rejection leaves no result behind, and with postproc workers but no
+    direct result route the postproc workers are the error's only way to the
+    proxy; they pass an ErrorResponse through without request parameters.
+    """
+    request = GenerationRequest(prompt_token_ids=[10, 11],
+                                sampling_params=SamplingParams(max_tokens=8))
+    request.set_id(7)
+    worker = MagicMock(
+        rank=0,
+        _results={},
+        _client_id_to_request_id={},
+        frontend_result_queues=None,
+        result_queue=None,
+        postproc_config=SimpleNamespace(num_postprocess_workers=2))
+    worker._handle_background_error = MethodType(lambda self: None, worker)
+    worker._get_logprob_params.return_value = None
+    worker._enqueue_request.side_effect = RequestError(
+        context_length_exceeded_message(max_context_length=131072,
+                                        num_prompt_tokens=131263))
+    with pytest.raises(RequestError) as exc_info:
+        BaseWorker.submit(worker, request)
+    assert worker._results == {}
+
+    # What worker_main queues for the rejected request.
+    error = ErrorResponse(request.id, exc_info.value, request.id)
+    postproc_batches = [[], []]
+    rsp_batch = []
+    base_worker._send_rsp(worker,
+                          error,
+                          postproc_batches=postproc_batches,
+                          rsp_batch=rsp_batch)
+
+    assert postproc_batches[0] == []
+    assert rsp_batch == []
+    (inp, ) = postproc_batches[1]
+    assert inp.rsp is error
+    assert inp.sampling_params is None
+    assert inp.postproc_params is None
+    assert inp.disaggregated_params is None
+
+
 def _load_ray_executor(monkeypatch: pytest.MonkeyPatch) -> type:
     """Load the real Ray executor with cluster-only imports stubbed."""
     importlib.import_module("tensorrt_llm.executor.ray.utils")
