@@ -5903,7 +5903,17 @@ class PyExecutor:
                 self._handle_guided_decoder_errors(
                     scheduled_requests, executed_batch.guided_decoder_failures)
                 if self.kv_cache_transceiver:
-                    finished_ctx_reqs = scheduled_requests.context_requests_last_chunk
+                    # A failed request's result is its error: it sends no KV.
+                    failed_ids = {
+                        request_id
+                        for request_id, _ in
+                        executed_batch.guided_decoder_failures
+                    }
+                    finished_ctx_reqs = [
+                        req for req in
+                        scheduled_requests.context_requests_last_chunk
+                        if req.py_request_id not in failed_ids
+                    ]
                     self._send_kv_async(finished_ctx_reqs)
                 self._flush_pending_transfer_responses()
                 self._handle_canceled_requests()

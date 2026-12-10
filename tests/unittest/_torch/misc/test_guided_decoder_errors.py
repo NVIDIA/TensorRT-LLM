@@ -332,12 +332,14 @@ def test_pp_executed_batch_fails_the_request_once_its_batch_is_synchronized(monk
         sample_state=SimpleNamespace(batch_no=1, device=None, requests=[], host=None),
         guided_batch_id=1,
         microbatch_id=0,
+        guided_decoder_failures=[(8, _ERROR)],
     )
 
     PyExecutor._ring_broadcast_sample_state(executor, executed_batch)
     PyExecutor._handle_executed_batch(executor, executed_batch)
 
-    assert executor.dist.isend_object.call_args.args[0][2] == [(7, _ERROR)]
+    # The eager decoder's failures stay alongside the capturable one.
+    assert executor.dist.isend_object.call_args.args[0][2] == [(8, _ERROR), (7, _ERROR)]
     _between(log, ("fail", (7,), False), after=("synchronize", 1), before=("responses", 1))
     assert decoder.completed_batch_ids == [1]
 

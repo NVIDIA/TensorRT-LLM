@@ -6337,18 +6337,23 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
 
 
 def test_pp_guided_failure_is_relayed_and_failed_when_its_microbatch_is_handled():
-    """Only the last PP rank finds guided decoding failures; the others fail them from the relay."""
-    request = types.SimpleNamespace(py_request_id=7, py_result=MagicMock())
+    """Only the last PP rank finds guided decoding failures; the others fail them from the relay.
+
+    A failed request sends no KV, and its error precedes the batch's KV send and response flush.
+    """
+    request, sibling = (
+        types.SimpleNamespace(py_request_id=i, py_result=MagicMock()) for i in (7, 8)
+    )
     batch = ScheduledRequests()
-    batch.generation_requests = [request]
+    batch.context_requests_last_chunk = [request, sibling]
     executed = BatchStatePP(
         scheduled_requests=batch,
-        sample_state=types.SimpleNamespace(requests=[request], host=None),
+        sample_state=types.SimpleNamespace(requests=[request, sibling], host=None),
         microbatch_id=0,
     )
     executor = MagicMock(enable_iter_perf_stats=False, _disagg_pp_termination_handler=None)
     executor.dist = MagicMock(is_last_pp_rank=False, is_second_last_pp_rank=False)
-    executor.dist.recv_object.return_value = ("host", [None], [(7, "bad grammar")])
+    executor.dist.recv_object.return_value = ("host", [None, None], [(7, "bad grammar")])
     executor.send_handles = [None]
     executor._handle_guided_decoder_errors = types.MethodType(
         PyExecutor._handle_guided_decoder_errors, executor
@@ -6362,8 +6367,11 @@ def test_pp_guided_failure_is_relayed_and_failed_when_its_microbatch_is_handled(
     executor._handle_errors.assert_called_once_with(
         "bad grammar", requests=[request], charge_budget=False
     )
+    executor._send_kv_async.assert_called_once_with([sibling])
     calls = [name for name, *_ in executor.method_calls]
-    assert calls.index("_handle_errors") < calls.index("_handle_responses")
+    assert calls.index("_handle_errors") < calls.index("_send_kv_async")
+    assert calls.index("_send_kv_async") < calls.index("_flush_pending_transfer_responses")
+    assert calls.index("_flush_pending_transfer_responses") < calls.index("_handle_responses")
 
 
 # -- first-token logprobs and logits transferred from prefill -----------------
