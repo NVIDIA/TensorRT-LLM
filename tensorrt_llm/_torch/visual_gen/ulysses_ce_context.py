@@ -104,6 +104,8 @@ class HeadChunkedUlysses:
             local_error = f"cannot identify the local node: {exc}"
         if self.device.type == "cuda":
             try:
+                if self.device.index is None:
+                    self.device = torch.device("cuda", torch.cuda.current_device())
                 props = torch.cuda.get_device_properties(self.device)
                 sm_count = props.multi_processor_count
                 arch = (props.major, props.minor)

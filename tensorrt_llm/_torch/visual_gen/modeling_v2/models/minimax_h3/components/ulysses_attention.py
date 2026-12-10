@@ -101,8 +101,8 @@ class H3UlyssesAttention:
         ):
             self._ce_unavailable("this H3 attention call is ineligible")
             return None
-        if torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3)):
-            self._ce_unavailable("SM100 or SM103 is required")
+        if q.device != exchange.device:
+            self._ce_unavailable("Q/K/V device differs from the prepared CE transport")
             return None
         groups = plan_head_groups(
             self.inner.num_heads,
@@ -155,8 +155,6 @@ class H3UlyssesAttention:
             out = self._try_head_groups(q, k, v, kwargs)
             if out is not None:
                 return out
-            if self.head_plan != "auto":
-                self._ce_unavailable("this H3 attention call could not run the CE exchange")
         batch, local_rows = q.shape[:2]
         seq = local_rows * self.size
         if self.inner.support_fused_qkv():

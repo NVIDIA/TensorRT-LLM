@@ -538,26 +538,10 @@ class UlyssesAttention(AttentionBackend):
         # grouped-query models take the per-tensor path, and so does the K/V cache
         # path, whose backends take q, k, v separately.
         kv = kwargs.get("kv")
-        exchange = self._ce_exchange
-        if exchange is not None:
-            reason = self._head_group_ineligibility_reason(q, k, v, kwargs)
-            if reason is not None:
-                self._ce_unavailable(reason)
-            elif not exchange.sm_count:
-                self._ce_unavailable(
-                    exchange.unavailable_reason
-                    or "the CE transport was not prepared or is unavailable"
-                )
-            elif reason := self._ce_input_ineligibility_reason(q, k, v, kwargs):
-                self._ce_unavailable(reason)
-            elif torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3)):
-                self._ce_unavailable("SM100 or SM103 is required")
-            else:
-                output = self._try_head_groups(q, k, v, kwargs)
-                if output is not None:
-                    return output
-                if exchange.plan != "auto":
-                    self._ce_unavailable("this attention call could not run the CE exchange")
+        if self._ce_exchange is not None:
+            output = self._try_head_groups(q, k, v, kwargs)
+            if output is not None:
+                return output
         if self.inner_backend.support_fused_qkv() and q.shape[2] == k.shape[2] and kv is None:
             out = self._forward_fused(q, k, v, **kwargs)
         elif kv is None and self._supports_packed_self_attention(q, k, v, kwargs):
@@ -606,11 +590,20 @@ class UlyssesAttention(AttentionBackend):
         kwargs: dict[str, object],
     ) -> torch.Tensor | None:
         exchange = self._ce_exchange
-        if (
-            exchange is None
-            or not exchange.sm_count
-            or not self._supports_head_groups(q, k, v, kwargs)
-        ):
+        assert exchange is not None
+        if reason := self._head_group_ineligibility_reason(q, k, v, kwargs):
+            self._ce_unavailable(reason)
+            return None
+        if not exchange.sm_count:
+            self._ce_unavailable(
+                exchange.unavailable_reason or "the CE transport was not prepared or is unavailable"
+            )
+            return None
+        if reason := self._ce_input_ineligibility_reason(q, k, v, kwargs):
+            self._ce_unavailable(reason)
+            return None
+        if q.device != exchange.device:
+            self._ce_unavailable("Q/K/V device differs from the prepared CE transport")
             return None
         groups = plan_head_groups(
             self.sharded_num_heads,
@@ -716,9 +709,6 @@ class UlyssesAttention(AttentionBackend):
         ):
             return None
         return "CuTe FP8 head groups need FP32 scalar Q/K/V scales, except for unscaled whole"
-
-    def _supports_head_groups(self, q, k, v, kwargs) -> bool:
-        return self._head_group_ineligibility_reason(q, k, v, kwargs) is None
 
     def _supports_packed_self_attention(
         self,

@@ -591,7 +591,9 @@ def _logic_whole_group_dynamic_fp8(rank: int, world_size: int) -> None:
             ulysses_head_plan="per_head",
             ulysses_ce_context=context,
         )
-        assert not split._supports_head_groups(q, k, v, {})
+        assert split._head_group_ineligibility_reason(q, k, v, {}) == (
+            "CuTe FP8 head groups need FP32 scalar Q/K/V scales, except for unscaled whole"
+        )
     finally:
         context.close()
 
