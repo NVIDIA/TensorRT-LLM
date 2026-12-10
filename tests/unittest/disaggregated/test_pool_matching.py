@@ -460,7 +460,7 @@ def test_mixed_mapper_kinds_are_rejected(self_mapper_kind, peer_mapper_kind):
         reg.get_kv_map(peer_ri, (0, 0), (0, 0))
 
 
-def test_state_group_unmatched_role_on_shared_layer_raises():
+def test_state_group_unmatched_role_on_shared_layer_raises() -> None:
     """Unmatched transferable STATE views raise on shared layers and skip disjoint PP stages."""
     conv = _pool_view(
         0,

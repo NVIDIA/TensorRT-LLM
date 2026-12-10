@@ -30,7 +30,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     MapperKind,
     PoolView,
 )
-from tensorrt_llm._torch.disaggregation.resource.utils import find_role_mismatch
+from tensorrt_llm._torch.disaggregation.resource.utils import find_role_mismatch_sides
 from tensorrt_llm._utils import nvtx_range
 
 
@@ -511,6 +511,10 @@ class MambaPolicy:
         under heterogeneous TP — exactly the configuration where the
         TP-mismatch mappers would compute shard offsets past the end of the
         slot, silently corrupting the state — and is rejected here.
+
+        It also rejects any transferable STATE role (after ignored-role
+        filtering) declared on only one side for shared global layers, while
+        allowing disjoint pipeline-parallel stages.
         """
         self_mlg = MambaPolicy._find_mamba_layer_group(self_page_table)
         peer_mlg = MambaPolicy._find_mamba_layer_group(peer_page_table)
@@ -599,10 +603,31 @@ class MambaPolicy:
         # Every transferable STATE role (after ignored-role filtering) must be
         # declared on both sides for shared global layers; a one-sided role
         # would otherwise leave the receiver with stale or zeroed state.
-        differing = find_role_mismatch(self_page_table, peer_page_table, CacheKind.STATE)
-        if differing:
+        local_only, peer_only = find_role_mismatch_sides(
+            self_page_table, peer_page_table, CacheKind.STATE
+        )
+        if local_only or peer_only:
+            max_layers = 8
+
+            def _fmt_side(side: dict[tuple[str, ...], list[int]]) -> str:
+                parts = []
+                for role, gids in side.items():
+                    shown = gids[:max_layers]
+                    suffix = f", ... ({len(gids)} total)" if len(gids) > max_layers else ""
+                    layer_str = ", ".join(str(g) for g in shown) + suffix
+                    parts.append(f"{list(role)} on layers [{layer_str}]")
+                return "; ".join(parts)
+
+            details = []
+            if local_only:
+                details.append(f"local_only={{{_fmt_side(local_only)}}}")
+            if peer_only:
+                details.append(f"peer_only={{{_fmt_side(peer_only)}}}")
             raise ValueError(
-                f"MambaPolicy.validate_peer_compatible: roles differ on overlapping layers: {differing}"
+                "MambaPolicy.validate_peer_compatible: roles differ on overlapping layers "
+                f"({', '.join(details)}); both workers must declare the same transferable "
+                "recurrent-state roles (list generation-only buffers in "
+                "get_disagg_ignored_roles())"
             )
 
     @staticmethod

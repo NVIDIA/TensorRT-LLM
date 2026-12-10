@@ -665,8 +665,6 @@ def test_construction_rejects_a_manager_class_that_holds_no_recurrent_state():
 
 def _expected_role_layout_from_state_plane(plane: StatePlaneSpec, num_shards: int) -> RoleLayoutV2:
     """Derive the expected ``RoleLayoutV2`` of a declared ``StatePlaneSpec`` on one rank."""
-    if isinstance(num_shards, bool) or num_shards < 1:
-        raise ValueError(f"num_shards must be a positive int, got {num_shards!r}")
     axis = plane.shard.axis
     if axis is None:
         return Replicated()

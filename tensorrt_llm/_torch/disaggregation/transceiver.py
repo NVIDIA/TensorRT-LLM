@@ -965,14 +965,18 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         kinds = [lg.kind for lg in layer_groups]
         for idx, lg in enumerate(layer_groups):
             if lg.kind == CacheKind.STATE:
-                slot = (
-                    self._kv_cache_manager.get_request_state_slot(
+                if lg.pool_views:
+                    slot = self._kv_cache_manager.get_request_state_slot(
                         req.py_request_id, layer_group_id=idx
                     )
-                    if lg.pool_views
-                    else None
-                )
-                group = np.array([slot], dtype=np.int64) if slot is not None else empty
+                    if slot is None:
+                        raise RuntimeError(
+                            f"request {req.py_request_id} has no active recurrent-state slot "
+                            f"in layer group {idx}"
+                        )
+                    group = np.array([slot], dtype=np.int64)
+                else:
+                    group = empty
             else:
                 # Block lists carry beam 0 only (beam-search attention reads
                 # prompt positions through beam 0's block table), so the

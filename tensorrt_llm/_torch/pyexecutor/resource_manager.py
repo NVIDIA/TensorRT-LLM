@@ -306,13 +306,6 @@ class BaseResourceManager(ABC):
     def on_state_transfer_complete(self, request_ids: list[int]) -> None:
         """Notify optional state owners after a disaggregated transfer."""
 
-    def get_request_state_slot(
-            self,
-            request_id: int,
-            layer_group_id: Optional[int] = None) -> Optional[int]:
-        """Return the recurrent-state slot index for ``request_id`` in ``layer_group_id``."""
-        return None
-
     def prepare_resources(self, scheduled_batch: ScheduledRequests):
         pass
 

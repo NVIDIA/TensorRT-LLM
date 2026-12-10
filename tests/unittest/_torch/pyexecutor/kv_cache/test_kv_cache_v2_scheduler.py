@@ -256,6 +256,7 @@ def make_gen_request(
     req.is_context_init_state = False
     req.is_generation_in_progress_state = True
     req.is_generation_to_complete_state = False
+    req.is_context_only_request = False
     req.is_first_context_chunk = is_first_context_chunk
     req.py_encoder_output_ready_event = None
     req.py_multimodal_data = None
@@ -1196,6 +1197,32 @@ class TestKVCacheFailuresGen:
         assert ids(out.paused_requests) == [0]
         assert out.recompute_paused_requests == []
         mgr.free_resources.assert_not_called()
+
+    def test_eviction_skips_generation_to_complete_context_only_request(self) -> None:
+        """A context-only request in GENERATION_TO_COMPLETE stays active until its KV send runs."""
+        mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda req: False, can_evict=True)
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        gen_req = make_gen_request(0)
+        ctx_only = make_gen_request(1)
+        ctx_only.state_value = GEN_TO_COMPLETE
+        ctx_only.is_generation_to_complete_state = True
+        ctx_only.is_context_only_request = True
+        mgr.kv_cache_map[ctx_only.py_request_id].is_active = True
+
+        out = sched.schedule_request([gen_req, ctx_only], set())
+
+        assert not sched._is_evictable(ctx_only, set())
+        assert mgr.is_request_active(ctx_only.py_request_id)
+        assert ctx_only.py_request_id not in ids(out.paused_requests)
+        assert ids(out.paused_requests) == [0]
+
+        # Aggregated (non-context-only) GENERATION_TO_COMPLETE requests remain evictable.
+        agg_finishing = make_gen_request(2)
+        agg_finishing.state_value = GEN_TO_COMPLETE
+        agg_finishing.is_generation_to_complete_state = True
+        agg_finishing.is_context_only_request = False
+        mgr.kv_cache_map[agg_finishing.py_request_id].is_active = True
+        assert sched._is_evictable(agg_finishing, set())
 
     def test_recompute_frontier_survives_ordinary_frontier_shrink(self):
         """Recompute still sees a suspended tail after ordinary eviction skips it."""

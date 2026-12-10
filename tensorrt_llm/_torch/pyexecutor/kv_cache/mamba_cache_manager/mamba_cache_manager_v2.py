@@ -1616,16 +1616,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         return False
 
     @override
-    def get_request_state_slot(
-        self, request_id: int, layer_group_id: int | None = None
-    ) -> int | None:
-        if layer_group_id is None:
-            if self.local_num_mamba_layers == 0 or self.ssm_layer_group_id is None:
-                return None
-            layer_group_id = self.ssm_layer_group_id
-        return super().get_request_state_slot(request_id, layer_group_id)
-
-    @override
     def get_state_indices(
         self, request_ids: Optional[List[int]] = None, is_padding: Optional[List[bool]] = None
     ):

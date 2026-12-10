@@ -524,7 +524,11 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
             ]
 
             # A life cycle is recurrent when its layers carry SsmLayerConfig.
-            # Virtual layers past config.layers are attention layers.
+            # Recurrent and attention layers never share a life cycle: their
+            # buffer configs differ, so V2 groups them apart. Appended
+            # high-precision layers (mixed-precision KV, FP4-MLA rings) are
+            # appended inside config.layers as AttentionLayerConfig; any id
+            # outside config.layers is also treated as non-recurrent.
             is_recurrent = any(
                 _is_recurrent_layer(int(layer_id)) for layer_id in all_internal_layer_ids
             )

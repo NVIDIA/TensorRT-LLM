@@ -466,7 +466,9 @@ def test_mamba_policy_rejects_incompatible_replicated_side_state():
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("drop_index", [0, 1], ids=["missing_conv", "missing_ssm"])
 @pytest.mark.parametrize("missing_on_peer", [True, False], ids=["peer_missing", "local_missing"])
-def test_mamba_policy_rejects_one_sided_sharded_state_role(drop_index, missing_on_peer):
+def test_mamba_policy_rejects_one_sided_sharded_state_role(
+    drop_index: int, missing_on_peer: bool
+) -> None:
     """Any one-sided transferable STATE role on a shared layer is rejected in both directions."""
     rank_info = _make_rank_info(tp_size=1)
     pt_full = _make_side_state_page_table(include_side=False)
@@ -474,7 +476,11 @@ def test_mamba_policy_rejects_one_sided_sharded_state_role(drop_index, missing_o
     pt_partial.layer_groups[0].pool_views.pop(drop_index)
 
     local_pt, peer_pt = (pt_full, pt_partial) if missing_on_peer else (pt_partial, pt_full)
-    with pytest.raises(ValueError, match="roles differ on overlapping layers"):
+    expected_side = "local_only" if missing_on_peer else "peer_only"
+    with pytest.raises(
+        ValueError,
+        match=rf"roles differ on overlapping layers.*{expected_side}=.*get_disagg_ignored_roles\(\)",
+    ):
         peer.MambaPolicy.validate_peer_compatible(rank_info, rank_info, local_pt, peer_pt)
 
     # Disjoint PP stages have no shared layers and remain accepted.
