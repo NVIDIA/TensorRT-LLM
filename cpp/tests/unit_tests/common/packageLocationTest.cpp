@@ -32,6 +32,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -86,7 +87,7 @@ private:
 class ScopedEnvVar
 {
 public:
-    ScopedEnvVar(std::string name, std::string const& newValue)
+    ScopedEnvVar(std::string name, std::optional<std::string> const& newValue)
         : mName(std::move(name))
     {
         char const* existing = std::getenv(mName.c_str());
@@ -95,7 +96,14 @@ public:
             mHadOriginal = true;
             mOriginalValue = existing;
         }
-        setenv(mName.c_str(), newValue.c_str(), 1);
+        if (newValue.has_value())
+        {
+            setenv(mName.c_str(), newValue->c_str(), 1);
+        }
+        else
+        {
+            unsetenv(mName.c_str());
+        }
     }
 
     ~ScopedEnvVar()
@@ -180,6 +188,10 @@ class PackageLocationTest : public ::testing::Test
 protected:
     void SetUp() override
     {
+#if !defined(_WIN32)
+        mBashEnvGuard.emplace("BASH_ENV", std::nullopt);
+        mShEnvGuard.emplace("ENV", std::nullopt);
+#endif
         auto const now = std::chrono::steady_clock::now().time_since_epoch().count();
         std::mt19937_64 rng(static_cast<std::uint64_t>(now) ^ std::random_device{}());
         for (int attempt = 0; attempt < 32; ++attempt)
@@ -206,6 +218,10 @@ protected:
             std::error_code errorCode;
             fs::remove_all(mTempDir, errorCode);
         }
+#if !defined(_WIN32)
+        mShEnvGuard.reset();
+        mBashEnvGuard.reset();
+#endif
     }
 
     [[nodiscard]] fs::path const& tempDir() const noexcept
@@ -227,6 +243,10 @@ protected:
 
 private:
     fs::path mTempDir;
+#if !defined(_WIN32)
+    std::optional<ScopedEnvVar> mBashEnvGuard;
+    std::optional<ScopedEnvVar> mShEnvGuard;
+#endif
 };
 
 TEST_F(PackageLocationTest, LoadedLibraryPathResolvesExistingBinary)
