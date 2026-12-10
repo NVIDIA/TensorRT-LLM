@@ -18,7 +18,6 @@ l0_l40s:
   # ------------- PyTorch tests ---------------
   # Multimodal modeling tests
   - unittest/_torch/modeling/test_modeling_siglip.py
-  - unittest/_torch/modeling/test_modeling_nemotron_h_multimodal.py
   - unittest/_torch/modeling/test_modeling_qwen3vl_moe.py::TestQwen3VLMoe::test_all
   - unittest/_torch/modeling/test_modeling_qwen3vl.py::TestQwen3VL::test_all
   - unittest/_torch/modeling/test_modeling_qwen3vl.py::test_qwen3vl_init_preserves_caller_quant_config
@@ -75,6 +74,7 @@ l0_l40s:
       stage: post_merge
       backend: pytorch
   tests:
+  - unittest/_torch/modeling/test_modeling_nemotron_h_multimodal.py
   # Whisper (encoder-decoder) — customer-side deployment targets L40S/H200
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_beam_search[fp32-kv-v2-graphs-off-beam2]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_beam_search[bf16-kv-v2-decoder-graphs-on-beam2]
