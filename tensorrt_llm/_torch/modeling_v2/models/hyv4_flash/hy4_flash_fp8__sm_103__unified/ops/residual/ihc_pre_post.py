@@ -42,11 +42,11 @@ def _dot4_row(x0, x1, x2, x3, fn_row_ptr, cols, mask, HIDDEN: tl.constexpr):
     w0 = tl.load(fn_row_ptr + 0 * HIDDEN + cols, mask=mask, other=0.0).to(tl.float32)
     acc = x0 * w0
     w1 = tl.load(fn_row_ptr + 1 * HIDDEN + cols, mask=mask, other=0.0).to(tl.float32)
-    acc = acc + x1 * w1
+    acc = tl.fma(x1, w1, acc)
     w2 = tl.load(fn_row_ptr + 2 * HIDDEN + cols, mask=mask, other=0.0).to(tl.float32)
-    acc = acc + x2 * w2
+    acc = tl.fma(x2, w2, acc)
     w3 = tl.load(fn_row_ptr + 3 * HIDDEN + cols, mask=mask, other=0.0).to(tl.float32)
-    acc = acc + x3 * w3
+    acc = tl.fma(x3, w3, acc)
     return tl.sum(acc, axis=0)
 
 
@@ -107,10 +107,10 @@ def _ihc_boundary_kernel(
         # Round the updated residual to the stream dtype once on store, then read the
         # rounded stream values into pre-mapping so the fused boundary matches the
         # two-step post -> pre sequence identically.
-        u0 = (p0 * sub + r0).to(out_res_ptr.dtype.element_ty)
-        u1 = (p1 * sub + r1).to(out_res_ptr.dtype.element_ty)
-        u2 = (p2 * sub + r2).to(out_res_ptr.dtype.element_ty)
-        u3 = (p3 * sub + r3).to(out_res_ptr.dtype.element_ty)
+        u0 = tl.fma(p0, sub, r0).to(out_res_ptr.dtype.element_ty)
+        u1 = tl.fma(p1, sub, r1).to(out_res_ptr.dtype.element_ty)
+        u2 = tl.fma(p2, sub, r2).to(out_res_ptr.dtype.element_ty)
+        u3 = tl.fma(p3, sub, r3).to(out_res_ptr.dtype.element_ty)
 
         ores_row = out_res_ptr + t * stride_ores_t
         tl.store(ores_row + 0 * stride_ores_s + cols, u0, mask=mask)
@@ -128,7 +128,7 @@ def _ihc_boundary_kernel(
         x2 = tl.load(res_row + 2 * stride_res_s + cols, mask=mask, other=0.0).to(tl.float32)
         x3 = tl.load(res_row + 3 * stride_res_s + cols, mask=mask, other=0.0).to(tl.float32)
 
-    sum_sq = tl.sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3, axis=0)
+    sum_sq = tl.sum(tl.fma(x3, x3, tl.fma(x2, x2, tl.fma(x1, x1, x0 * x0))), axis=0)
     rstd = 1.0 / tl.sqrt(sum_sq / (4.0 * HIDDEN) + rms_norm_eps)
 
     pre_scale = tl.load(scale_ptr + 0).to(tl.float32)
@@ -139,15 +139,15 @@ def _ihc_boundary_kernel(
 
     d1 = _dot4_row(x0, x1, x2, x3, fn_ptr + 1 * stride_fn_c, cols, mask, HIDDEN)
     pre1 = _sigmoid_f32((d1 * rstd) * pre_scale + tl.load(base_ptr + 1).to(tl.float32)) + hc_eps
-    y = y + pre1 * x1
+    y = tl.fma(pre1, x1, y)
 
     d2 = _dot4_row(x0, x1, x2, x3, fn_ptr + 2 * stride_fn_c, cols, mask, HIDDEN)
     pre2 = _sigmoid_f32((d2 * rstd) * pre_scale + tl.load(base_ptr + 2).to(tl.float32)) + hc_eps
-    y = y + pre2 * x2
+    y = tl.fma(pre2, x2, y)
 
     d3 = _dot4_row(x0, x1, x2, x3, fn_ptr + 3 * stride_fn_c, cols, mask, HIDDEN)
     pre3 = _sigmoid_f32((d3 * rstd) * pre_scale + tl.load(base_ptr + 3).to(tl.float32)) + hc_eps
-    y = y + pre3 * x3
+    y = tl.fma(pre3, x3, y)
 
     tl.store(out_ptr + t * stride_out_t + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
 
@@ -217,7 +217,11 @@ def _ihc_post_kernel(
     for s in tl.static_range(4):
         p = tl.load(p_row + s).to(tl.float32)
         r = tl.load(res_row + s * stride_res_s + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(out_row + s * stride_out_s + cols, (p * sub + r).to(out_ptr.dtype.element_ty), mask=mask)
+        tl.store(
+            out_row + s * stride_out_s + cols,
+            tl.fma(p, sub, r).to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
 
 
 def _check_streams(hidden_streams: torch.Tensor, name: str = "hidden_streams") -> tuple[int, int]:
