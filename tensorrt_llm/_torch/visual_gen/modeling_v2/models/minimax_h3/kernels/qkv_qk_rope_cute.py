@@ -94,8 +94,31 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
         n_t = r // gm
         return m_c, n_t
 
+    _RN = cute.math.RoundingMode.NEAREST_EVEN
+
     def _round_bf16(frag):
         frag.store(frag.load().to(BF16).to(F32))
+
+    def _sum8_sq(e0, e1, e2, e3, e4, e5, e6, e7):
+        q0 = cute.math.mul(e0, e0, rounding=_RN)
+        q1 = cute.math.mul(e1, e1, rounding=_RN)
+        q2 = cute.math.mul(e2, e2, rounding=_RN)
+        q3 = cute.math.mul(e3, e3, rounding=_RN)
+        q4 = cute.math.mul(e4, e4, rounding=_RN)
+        q5 = cute.math.mul(e5, e5, rounding=_RN)
+        q6 = cute.math.mul(e6, e6, rounding=_RN)
+        q7 = cute.math.mul(e7, e7, rounding=_RN)
+        even = cute.math.add(
+            cute.math.add(q0, q2, rounding=_RN),
+            cute.math.add(q4, q6, rounding=_RN),
+            rounding=_RN,
+        )
+        odd = cute.math.add(
+            cute.math.add(q1, q3, rounding=_RN),
+            cute.math.add(q5, q7, rounding=_RN),
+            rounding=_RN,
+        )
+        return cute.math.add(even, odd, rounding=_RN)
 
     def _clc_next(clc_response_ptr, cluster_m):
         # CLC response: ctaid of the first CTA of the canceled cluster; tile id = x / cluster_m.
@@ -672,20 +695,52 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
                         sin_v = cute.logical_divide(mSin[(row_ld, None)], cute.make_layout(32))
 
                         # pass 1: per-head 1/rms of the bf16-rounded projection
+                        # (bit-exact match to stock Triton _minimax_h3_qk_norm_rope_kernel.ptx)
                         rstd = []
                         for h in cutlass.range_constexpr(2):
-                            ss = F32(0.0)
+                            chunks = []
                             for c in cutlass.range_constexpr(4):
                                 cute.copy(
                                     tiled_copy_t2r,
                                     tTR_tAcc[(None, None, None, 0, h * 4 + c, acc_stage)],
                                     rOwn,
                                 )
-                                v = rOwn.load().to(BF16).to(F32)
-                                ss = ss + (v * v).reduce(cute.ReductionOp.ADD, F32(0.0), 0)
-                            rstd.append(
-                                cute.math.rsqrt(ss * F32(1.0 / HEAD_DIM) + F32(EPS), fastmath=True)
+                                _round_bf16(rOwn)
+                                for half in cutlass.range_constexpr(2):
+                                    b0 = 16 * half
+                                    r_lo = _sum8_sq(
+                                        rOwn[b0 + 0],
+                                        rOwn[b0 + 1],
+                                        rOwn[b0 + 2],
+                                        rOwn[b0 + 3],
+                                        rOwn[b0 + 4],
+                                        rOwn[b0 + 5],
+                                        rOwn[b0 + 6],
+                                        rOwn[b0 + 7],
+                                    )
+                                    r_hi = _sum8_sq(
+                                        rOwn[b0 + 8],
+                                        rOwn[b0 + 9],
+                                        rOwn[b0 + 10],
+                                        rOwn[b0 + 11],
+                                        rOwn[b0 + 12],
+                                        rOwn[b0 + 13],
+                                        rOwn[b0 + 14],
+                                        rOwn[b0 + 15],
+                                    )
+                                    chunks.append(cute.math.add(r_lo, r_hi, rounding=_RN))
+                            s04 = cute.math.add(chunks[0], chunks[4], rounding=_RN)
+                            s26 = cute.math.add(chunks[2], chunks[6], rounding=_RN)
+                            s15 = cute.math.add(chunks[1], chunks[5], rounding=_RN)
+                            s37 = cute.math.add(chunks[3], chunks[7], rounding=_RN)
+                            ss = cute.math.add(
+                                cute.math.add(s04, s26, rounding=_RN),
+                                cute.math.add(s15, s37, rounding=_RN),
+                                rounding=_RN,
                             )
+                            mean = cute.math.div(ss, F32(float(HEAD_DIM)), full=True)
+                            mean_eps = cute.math.add(mean, F32(EPS), rounding=_RN)
+                            rstd.append(cute.math.rsqrt(mean_eps, approx=True, ftz=True))
 
                         # pass 2: rotary subtiles (cols 0..95), cos/sin shared by both heads
                         for s in cutlass.range_constexpr(3):
@@ -733,12 +788,21 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
                                     j = 32 * s + i
                                     pj = j + HALF_ROT if j < HALF_ROT else j - HALF_ROT
                                     xp = rPlo[i] if i < 16 else rPhi[i - 16]
-                                    a = rOwn[i] * r * sW[wbase + j]
-                                    b = xp * r * sW[wbase + pj]
+                                    a = cute.math.mul(
+                                        cute.math.mul(rOwn[i], r, rounding=_RN),
+                                        sW[wbase + j],
+                                        rounding=_RN,
+                                    )
+                                    b = cute.math.mul(
+                                        cute.math.mul(xp, r, rounding=_RN),
+                                        sW[wbase + pj],
+                                        rounding=_RN,
+                                    )
                                     if cutlass.const_expr(j < HALF_ROT):
-                                        rOwn[i] = a * rCos[i] - b * rSin[i]
+                                        tmp = cute.math.mul(-b, rSin[i], rounding=_RN)
                                     else:
-                                        rOwn[i] = a * rCos[i] + b * rSin[i]
+                                        tmp = cute.math.mul(b, rSin[i], rounding=_RN)
+                                    rOwn[i] = cute.math.fma(a, rCos[i], tmp, rounding=_RN)
                                 _store_sub(
                                     tiled_copy_r2s, tRS_rC, tRS_sC, rOwn, (2 * s + h) % C_STAGES
                                 )
@@ -771,7 +835,11 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
                             _round_bf16(rOwn)
                             r = rstd[h]
                             for i in cutlass.range_constexpr(32):
-                                rOwn[i] = rOwn[i] * r * sW[wbase + 96 + i]
+                                rOwn[i] = cute.math.mul(
+                                    cute.math.mul(rOwn[i], r, rounding=_RN),
+                                    sW[wbase + 96 + i],
+                                    rounding=_RN,
+                                )
                             _store_sub(tiled_copy_r2s, tRS_rC, tRS_sC, rOwn, (6 + h) % C_STAGES)
                             _stage_and_store(
                                 epi_barrier,
