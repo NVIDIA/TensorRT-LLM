@@ -10,8 +10,10 @@ produces tp_size duplicate requests, but the scheduler distributes them
 share, not all copies.
 """
 
+import gc
 import inspect
-from contextlib import nullcontext
+import weakref
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -19,6 +21,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
 import tensorrt_llm.bindings.internal.batch_manager as batch_manager
 from tensorrt_llm._errors import ResourceError
@@ -27,7 +30,10 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.model_config import KVCacheLayerSpec as ModelKVCacheLayerSpec
 from tensorrt_llm._torch.model_config import ModelConfig, _get_kv_cache_layer_specs
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+    MultimodalModelMixin,
+    make_multimodal_encoder_model_config,
+)
 from tensorrt_llm._torch.pyexecutor._util import (
     _NO_CTX_MLA_KV_LEN_CAP,
     CacheCost,
@@ -52,7 +58,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerSpec as KVCacheStorageLayerSpec,
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
-from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.inputs.multimodal import MultimodalParams
@@ -312,18 +318,25 @@ def _make_reserve_creator(
     )
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["unset", "active_disabled_flag"])
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
     monkeypatch,
+    explicit,
+    compiled,
 ):
-    scope = MagicMock()
+    active_inputs = []
+
+    @contextmanager
+    def discard(inputs):
+        active_inputs.extend(inputs)
+        yield
+        active_inputs.clear()
 
     class _InputProcessor:
-        def __init__(self):
-            self.calls = []
-
         def get_mm_max_tokens_per_item(self, max_num_encoder_tokens=None):
             del max_num_encoder_tokens
-            return {"image": 4096}
+            return {"image": 4096, "video": 10001}
 
         def get_dummy_mm_data(
             self,
@@ -332,37 +345,52 @@ def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
             mm_counts,
             dtype,
         ):
-            self.calls.append((max_num_encoder_tokens, mm_counts, dtype))
+            assert max_num_encoder_tokens == 10000
+            assert dtype == torch.float16
+            assert mm_counts == {"image": 2}
             item_count = mm_counts["image"]
             return {"image": {"item_count": item_count}}
 
-    class _Model(MultimodalModelMixin):
+    class _Model(MultimodalModelMixin, torch.nn.Module):
         dtype = torch.float16
         mm_encoder = object()
 
-        def __init__(self):
-            self.forwarded_item_counts = []
-            self.last_output = None
-
         def encode_multimodal_inputs(self, multimodal_params):
-            assert scope.__enter__.called
-            assert not scope.__exit__.called
+            assert active_inputs == multimodal_params
             count = multimodal_params[0].multimodal_data["image"]["item_count"]
-            self.forwarded_item_counts.append(count)
             self.last_output = torch.arange(count * 4).reshape(count, 4)
             return self.last_output
 
     input_processor = _InputProcessor()
     model = _Model()
-    model.model_config = SimpleNamespace(pretrained_config=SimpleNamespace(vocab_size=128))
+    args = TorchLlmArgs(
+        model="dummy",
+        checkpoint_format="HF",
+        disable_mm_encoder=explicit,
+        tensor_parallel_size=2,
+        multimodal_config=MultimodalConfig(encoder_data_parallel_size=2 if explicit else None),
+    )
+    if explicit:
+        model.supports_mm_encoder_data_parallel = True
+        model.model_config = ModelConfig(
+            pretrained_config=SimpleNamespace(vocab_size=128),
+            mapping=Mapping(world_size=2, tp_size=2),
+            multimodal_config=args.multimodal_config,
+            disable_mm_encoder=True,
+        )
+        make_multimodal_encoder_model_config(model.model_config)
+    else:
+        model.model_config = SimpleNamespace(
+            pretrained_config=SimpleNamespace(vocab_size=128), extra_attrs={}
+        )
     creator = object.__new__(KvCacheCreator)
     creator._model_engine = SimpleNamespace(
-        model=model,
+        model=torch.compile(model, backend="eager") if compiled else model,
         input_processor=input_processor,
         encoder_batch_size=4,
-        encoder_max_num_tokens=8192,
+        encoder_max_num_tokens=10000,
     )
-    creator._llm_args = TorchLlmArgs(model="dummy", checkpoint_format="HF")
+    creator._llm_args = args
     creator._profiling_stage_data = {"enable_mm_reqs": True}
     creator._mapping = SimpleNamespace(enable_attention_dp=False)
     creator._max_num_tokens = 18
@@ -370,26 +398,214 @@ def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
 
     # The LLM dummy remains text-only and is not allowed to shrink the
     # independent encoder profiling budget.
-    requests = creator._create_dummy_context_requests(input_seq_len=18)
+    with patch.object(input_processor, "get_dummy_mm_data") as get_dummy_mm_data:
+        requests = creator._create_dummy_context_requests(input_seq_len=18)
+        get_dummy_mm_data.assert_not_called()
     assert sum(len(request.input_token_ids) for request in requests) == 18
-    assert input_processor.calls == []
     assert all(getattr(request, "py_multimodal_data", None) is None for request in requests)
 
-    creator._dummy_encoder_inputs = creator._create_dummy_encoder_inputs()
-    encoder_inputs = creator._dummy_encoder_inputs
-    assert input_processor.calls == [(8192, {"image": 2}, torch.float16)]
-
+    model._encoder_forward_context = Mock(side_effect=AssertionError("Unexpected profiling timer"))
     monkeypatch.setattr(MultimodalParams, "to_device", lambda self, *args, **kwargs: self)
     with patch(
         "tensorrt_llm._torch.pyexecutor._util.discard_nccl_window_tensor_outputs",
-        return_value=scope,
-    ) as make_scope:
+        discard,
+    ):
         retained_output = creator._encode_dummy_inputs()
-    make_scope.assert_called_once_with(encoder_inputs)
-    scope.__exit__.assert_called_once_with(None, None, None)
-    assert model.forwarded_item_counts == [2]
+    model._encoder_forward_context.assert_not_called()
+    if compiled and not explicit:
+        assert retained_output is None
+        assert not model.model_config.extra_attrs
+        return
+    assert not active_inputs
+    assert model.model_config.extra_attrs["encoder_max_num_tokens"] == 8192
+    assert model.model_config.extra_attrs["encoder_batch_size"] == 4
+    assert retained_output.shape == (2, 4)
     assert retained_output.data_ptr() != model.last_output.data_ptr()
-    assert creator._dummy_encoder_inputs == []
+
+
+@pytest.mark.parametrize(
+    ("fraction", "decoder_workspace", "cache_bytes", "item_scheduling", "expected_quota"),
+    [
+        pytest.param(0.5, 32 << 20, 0, False, 396 << 20, id="encoder_peak"),
+        pytest.param(
+            0.3, 1000 << 20, 0, False, int(728 * 0.3 * (1 << 20)), id="decoder_peak_control"
+        ),
+        pytest.param(0.5, 32 << 20, 128 << 20, False, 332 << 20, id="inline_encoder_store"),
+        pytest.param(
+            0.5, 32 << 20, 128 << 20, True, (364 << 20) - 256, id="item_encoder_store_and_joins"
+        ),
+    ],
+)
+def test_multimodal_profiling_sizes_cache_without_a_temporary_pool(
+    monkeypatch, fraction, decoder_workspace, cache_bytes, item_scheduling, expected_quota
+):
+    """Price both forward peaks without requiring the encoder to fit beside the probe cache."""
+    memory = SimpleNamespace(total=2048 << 20, current=128 << 20, peak=128 << 20, temporary_cache=0)
+
+    def record_workspace(size):
+        if memory.current + memory.temporary_cache + size > memory.total:
+            raise torch.OutOfMemoryError("Encoder workspace does not fit beside the probe cache")
+        memory.peak = max(memory.peak, memory.current + size)
+
+    class InputProcessor:
+        def get_mm_max_tokens_per_item(self, max_num_encoder_tokens=None):
+            return {"image": 4}
+
+        def get_dummy_mm_data(self, *, max_num_encoder_tokens, mm_counts, dtype):
+            return {"image": {"item_count": mm_counts["image"]}}
+
+    class Model(_MultimodalModel):
+        dtype = torch.float32
+        mm_encoder = object()
+
+        def encode_multimodal_inputs(self, multimodal_params):
+            assert multimodal_params[0].multimodal_data["image"]["item_count"] == 2
+            record_workspace(1000 << 20)
+            memory.current += 64 << 20
+            return torch.zeros((2, 8 << 20), dtype=self.dtype)
+
+    model = Model(encoder_cache_max_bytes=0)
+    model.model_config.pretrained_config = PretrainedConfig(
+        vocab_size=128,
+        hidden_size=128,
+        num_hidden_layers=32,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=131072,
+    )
+    model.model_config.attn_backend = "TRTLLM"
+    model_engine = SimpleNamespace(
+        model=model,
+        input_processor=InputProcessor(),
+        encoder_batch_size=2,
+        encoder_max_num_tokens=8,
+        batch_size=2,
+        max_seq_len=131072,
+        max_cuda_graph_batch_size=2,
+        attn_runtime_features=AttentionRuntimeFeatures(chunked_prefill=False),
+        mm_encoder_cache=SimpleNamespace(max_bytes=cache_bytes) if cache_bytes else None,
+        mm_encoder_item_scheduling_enabled=item_scheduling,
+        bytes_per_mm_encoder_embedding=64,
+    )
+    kv_cache_config = KvCacheConfig(
+        free_gpu_memory_fraction=fraction,
+        use_kv_cache_manager_v2=True,
+    )
+    llm_args = TorchLlmArgs(model="dummy", checkpoint_format="HF")
+    profiling_data = {"enable_mm_reqs": True}
+    creator = KvCacheCreator(
+        model_engine=model_engine,
+        mapping=Mapping(),
+        net_max_seq_len=131072,
+        kv_connector_manager=None,
+        max_num_tokens=4,
+        max_beam_width=1,
+        tokens_per_block=64,
+        max_seq_len=131072,
+        max_batch_size=2,
+        kv_cache_config=kv_cache_config,
+        llm_args=llm_args,
+        speculative_config=None,
+        sparse_attention_config=None,
+        profiling_stage_data=profiling_data,
+        is_disagg=False,
+    )
+
+    def memory_stats():
+        return {
+            "allocated_bytes.all.current": memory.current,
+            "allocated_bytes.all.peak": memory.peak,
+        }
+
+    def reset_peak():
+        memory.peak = memory.current
+
+    def await_responses(request_ids):
+        assert retained_output() is not None
+        record_workspace(decoder_workspace)
+        return []
+
+    def release_resources():
+        memory.temporary_cache = 0
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset_peak)
+    monkeypatch.setattr(torch.cuda, "memory_stats", memory_stats)
+    monkeypatch.setattr(
+        torch.cuda,
+        "mem_get_info",
+        lambda: (memory.total - memory.current - memory.temporary_cache, memory.total),
+    )
+    monkeypatch.setattr(MultimodalParams, "to_device", lambda self, *args, **kwargs: self)
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor._util.get_sm_version", lambda: 90)
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor._util.prefer_pinned", lambda: False)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor._util.discard_nccl_window_tensor_outputs",
+        lambda inputs: nullcontext(),
+    )
+
+    assert creator.try_prepare_estimation()
+    assert isinstance(creator._encoder_profile_output, torch.Tensor)
+    retained_output = weakref.ref(creator._encoder_profile_output)
+    assert (
+        creator._encoder_profile_output.numel() * creator._encoder_profile_output.element_size()
+        == 64 << 20
+    )
+    memory.temporary_cache = kv_cache_config.max_gpu_total_bytes
+    memory.current += 128 << 20
+    kv_manager = SimpleNamespace(
+        get_kv_cache_stats=lambda: SimpleNamespace(allocated_bytes=memory.temporary_cache)
+    )
+    executor = SimpleNamespace(
+        sampler=None,
+        enable_iter_perf_stats=False,
+        dist=SimpleNamespace(mapping=Mapping(), broadcast=lambda value, root: value),
+        resource_manager=SimpleNamespace(
+            resource_managers={ResourceManagerType.KV_CACHE_MANAGER: kv_manager}
+        ),
+        set_gather_responses=Mock(),
+        enqueue_requests=Mock(return_value=[1]),
+        warmup_scope=nullcontext,
+        start_worker=Mock(),
+        await_responses=await_responses,
+        release_resources=release_resources,
+    )
+    creator.configure_kv_cache_capacity(executor)
+    assert kv_cache_config.max_gpu_total_bytes == expected_quota
+    assert retained_output() is None
+    expected_activation = max(1000 << 20, (64 << 20) + decoder_workspace)
+    assert profiling_data["activation_bytes"] == expected_activation
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("collective", [False, True], ids=["local", "shared_encoder_tp"])
+def test_encoder_profiling_counts_gathered_inputs_of_shared_encoder_tp(collective, monkeypatch):
+    input_bytes = 4 << 20
+
+    class _Model(MultimodalModelMixin):
+        def encode_multimodal_inputs(self, multimodal_params):
+            self.allocated_in_forward = torch.cuda.memory_allocated()
+            return torch.zeros(4, 4, device="cuda")
+
+    model = _Model()
+    pixels = torch.zeros(input_bytes // 4, device="cuda")
+    creator = object.__new__(KvCacheCreator)
+    creator._model_engine = SimpleNamespace(model=model, mm_encoder_collective_required=collective)
+    inputs = [MultimodalParams(multimodal_data={"image": {"pixel_values": pixels}})]
+    monkeypatch.setattr(MultimodalParams, "to_device", lambda self, *args, **kwargs: self)
+    monkeypatch.setattr(creator, "_create_dummy_encoder_inputs", lambda: (inputs, 4, 1))
+    # Free earlier tests' CUDA tensors now, so no collection runs inside the measured call.
+    gc.collect()
+    before = torch.cuda.memory_allocated()
+    with patch(
+        "tensorrt_llm._torch.pyexecutor._util.discard_nccl_window_tensor_outputs",
+        return_value=nullcontext(),
+    ):
+        creator._encode_dummy_inputs()
+
+    # A shared encoder TP pass holds this rank's inputs and the gathered group
+    # inputs at once, so the profiled forward holds one more copy of the inputs.
+    assert model.allocated_in_forward - before == (input_bytes if collective else 0)
 
 
 def _make_creator(
@@ -592,7 +808,7 @@ def test_kv_cache_estimation_skips_multimodal_reserve_when_encoder_disabled():
     )
 
     assert model.model_config.multimodal_config.encoder_cache_max_bytes == 0
-    assert creator._create_dummy_encoder_inputs() == []
+    assert creator._create_dummy_encoder_inputs() is None
     assert creator._get_multimodal_encoder_memory_reserve() == 0
 
 
@@ -1258,6 +1474,7 @@ def test_creator_uses_v2_affine_cache_cost():
             return 20, 21
 
     creator = object.__new__(KvCacheCreator)
+    creator._model_engine = None
     creator._mapping = Mock()
     creator._tokens_per_block = 64
     creator._max_seq_len = 1024
@@ -2441,7 +2658,14 @@ def test_derive_v2_windows_skip_hybrid_linear_configs() -> None:
     manager indexes them by global layer id, so the two would disagree."""
     model_config = Mock()
     model_config.pretrained_config = _mixed_schedule_pretrained(
-        [_SLIDING, _FULL, _SLIDING, _FULL], hybrid_override_pattern="M*M*"
+        [_SLIDING, _FULL, _SLIDING, _FULL],
+        architectures=["NemotronHForCausalLM"],
+        hybrid_override_pattern="M*M*",
+        ssm_state_size=16,
+        conv_kernel=4,
+        mamba_num_heads=4,
+        n_groups=1,
+        mamba_head_dim=8,
     )
 
     assert (
@@ -2564,6 +2788,55 @@ def test_unified_estimation_scales_by_target_pool_groups_only(
     assert (
         unified._get_token_num_for_estimation()
         == (target_groups + (0 if hosting else 1)) * baseline._get_token_num_for_estimation()
+    )
+
+
+def test_unified_estimation_adds_appended_draft_groups_when_manager_describes_target_layers() -> (
+    None
+):
+    """A manager declaring ``describes_own_target_layers = True`` adds the draft specs' pool
+    groups on top of the target model's groups instead of counting the draft specs alone."""
+
+    class SelfDescribingManager(KVCacheManagerV2):
+        describes_own_target_layers = True
+
+    tpb = 32
+    spec_config = SimpleNamespace(
+        tokens_per_gen_step=1,
+        spec_dec_mode=SimpleNamespace(is_dflash=lambda: True, use_one_engine=lambda: False),
+    )
+    # Two target pool groups (sliding + full) plus one appended draft pool group = 3 groups.
+    max_seq_len = 2048
+    max_attention_window = [64, max_seq_len]
+    baseline = _make_creator(
+        tpb,
+        [_make_mock_request(128)],
+        False,
+        1,
+        model_max_seq_len=max_seq_len,
+        max_attention_window=max_attention_window,
+    )
+    baseline._kv_cache_manager_cls = SelfDescribingManager
+    baseline._speculative_config = spec_config
+    baseline._build_unified_dflash_layer_specs = lambda kv_cache_config: ()
+
+    unified = _make_creator(
+        tpb,
+        [_make_mock_request(128)],
+        False,
+        1,
+        model_max_seq_len=max_seq_len,
+        max_attention_window=max_attention_window,
+    )
+    unified._kv_cache_manager_cls = SelfDescribingManager
+    unified._speculative_config = spec_config
+    draft_only_specs = (_fp8_target_bf16_draft_specs(draft_window=128)[-1],)
+    unified._build_unified_dflash_layer_specs = lambda kv_cache_config: draft_only_specs
+
+    # Baseline scales by the 2 target pool groups; unified adds the 1 draft pool group.
+    assert _get_num_storage_pool_groups(draft_only_specs, tpb) == 1
+    assert unified._get_token_num_for_estimation() * 2 == (
+        baseline._get_token_num_for_estimation() * 3
     )
 
 

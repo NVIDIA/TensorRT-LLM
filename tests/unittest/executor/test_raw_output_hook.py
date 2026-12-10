@@ -29,24 +29,28 @@ from types import SimpleNamespace
 
 import pytest
 
-import tensorrt_llm.executor.raw_output_hook as raw_output_hook
+import tensorrt_llm.llmapi.engine_client.raw_output_hook as raw_output_hook
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
-from tensorrt_llm.executor.executor import GenerationExecutor
-from tensorrt_llm.executor.postproc_worker import PostprocParams, PostprocWorker
-from tensorrt_llm.executor.postprocessor_hook import (
+from tensorrt_llm.executor.request import PostprocParams
+from tensorrt_llm.executor.utils import ErrorResponse, RequestError
+from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
+from tensorrt_llm.llmapi.engine_client.postprocessor_hook import (
     apply_post_processor_hook,
     end_post_processor_hook,
     load_post_processor_hook,
 )
-from tensorrt_llm.executor.raw_output_hook import RAW_OUTPUT_DIR_ENV, RawOutputDump
-from tensorrt_llm.executor.result import CompletionOutput, DetokenizedGenerationResultBase
-from tensorrt_llm.executor.utils import ErrorResponse, RequestError
+from tensorrt_llm.llmapi.engine_client.raw_output_hook import RAW_OUTPUT_DIR_ENV, RawOutputDump
+from tensorrt_llm.llmapi.engine_client.result import (
+    CompletionOutput,
+    DetokenizedGenerationResultBase,
+)
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
 
-HOOK_PATH = "tensorrt_llm.executor.raw_output_hook.RawOutputDump"
+HOOK_PATH = "tensorrt_llm.llmapi.engine_client.raw_output_hook.RawOutputDump"
 
 
 class FakeResult:

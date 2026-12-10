@@ -278,7 +278,7 @@ def is_candidate_valid(
     except ValueError as exc:
         return False, str(exc)
 
-    if model.post_expert_norm_eps is not None:
+    if model.routing_method == "MUSE_SPARK_OPEN":
         pure_ep = moe_tp == 1 and moe_ep == world_size
         pure_tp = moe_ep == 1 and moe_tp == world_size and not enable_dp
         if not (pure_ep or pure_tp):

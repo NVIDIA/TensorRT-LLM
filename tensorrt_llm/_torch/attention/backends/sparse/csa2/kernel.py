@@ -443,6 +443,9 @@ def _glue_kernels():
             else:
                 dst = tensor1d(out, dst_base + Int64(width))
             src = tensor1d(base, src_base + Int64(columns))
+            begin = Int32(0)
+            end = Int32(0)
+            scratch_pages = Int32(0)
             if cutlass.const_expr(self.with_scratch):
                 scratch_row = Int64(param_t[table, 3]) * Int64(seqs) + Int64(seq)
                 scratch_pages = Int32(param_t[table, 4])
@@ -461,7 +464,7 @@ def _glue_kernels():
                 if page != bad:
                     value = page * scale + offset
                 if cutlass.const_expr(self.with_scratch):
-                    if (page == bad) & (column >= begin) & (column < end):
+                    if (scratch_pages > 0) & (page == bad) & (column >= begin) & (column < end):
                         total = (column - begin) * scratch_pages
                         slot = Int32(
                             slots[scratch_row * Int64(slot_stride) + Int64(total // scale)]
@@ -2390,6 +2393,12 @@ def _compile(factory, traced_args):
     return ns.cute.compile(factory(), *traced, options="--enable-tvm-ffi")
 
 
+def _launch_compiled(key: tuple, *args) -> bool:
+    """Whether a TVM-FFI kernel specialization for ``(key, args)`` is already compiled."""
+    signature = tuple(arg[1] if type(arg) is tuple else None for arg in args)
+    return (key, signature) in _COMPILED
+
+
 def _launch(key: tuple, factory, *args) -> None:
     """Compile once per ``key`` and pointer signature (never inside a capture), then launch.
 
@@ -4144,11 +4153,12 @@ def _cache_kernels():
         quantization groups reduce with butterfly shuffles.
         """
 
-        def __init__(self, jobs, pdl: bool = False):
+        def __init__(self, jobs, pdl: bool = False, release_after_wait: bool = False):
             if not 1 <= len(jobs) <= _MAX_QUANTIZE_JOBS:
                 raise ValueError("A CSA2 quantize launch takes one to four jobs")
             self.jobs = tuple(jobs)
             self.pdl = pdl
+            self.release_after_wait = release_after_wait
             self.threads = max(job.threads for job in self.jobs)
             # A norm row wider than a warp reduces through ``partial`` and a CTA barrier, so it
             # cannot share its CTA with other rows.
@@ -4346,7 +4356,7 @@ def _cache_kernels():
         ):
             cta, _, _ = cute.arch.block_idx()
             tid, _, _ = cute.arch.thread_idx()
-            pdl_prologue(self.pdl, False)
+            pdl_prologue(self.pdl, self.release_after_wait)
             smem = SmemAllocator()
             partial = smem.allocate_tensor(
                 Float32, cute.make_layout(max(self.threads // 32, 1)), 16
@@ -4728,8 +4738,8 @@ def _cache_kernels():
 
         THREADS = 256
 
-        def __init__(self, jobs, pdl: bool = False):
-            super().__init__(jobs, pdl)
+        def __init__(self, jobs, pdl: bool = False, release_after_wait: bool = False):
+            super().__init__(jobs, pdl, release_after_wait)
             if any(job.head_dim not in (128, 512) for job in self.jobs):
                 raise ValueError("QuantizeScatterVecKernel takes 128- or 512-channel rows")
             self.threads = self.THREADS
@@ -7685,8 +7695,9 @@ def split_job(values: torch.Tensor, data: torch.Tensor, scales: torch.Tensor) ->
     )
 
 
-def quantize_scatter_jobs(jobs) -> None:
-    """Run up to four quantize jobs (``None`` entries skipped) as one launch."""
+def quantize_scatter_jobs(jobs, *, release_after_wait: bool = False) -> None:
+    """Run up to four quantize jobs (``None`` entries skipped) as one launch; with
+    ``release_after_wait`` (under PDL) the next kernel may launch right after its wait."""
     jobs = [job for job in jobs if job is not None]
     if not jobs:
         return
@@ -7709,14 +7720,15 @@ def quantize_scatter_jobs(jobs) -> None:
             job.eps,
         ]
     pdl = _pdl()
+    release = pdl and release_after_wait
     vec = (
         all(job.vec_ok for job in jobs)
         and sum(job.rows * job.spec.head_dim for job in jobs) >= _QUANTIZE_VEC_MIN_ELEMENTS
     )
     kernel = ns.QuantizeScatterVecKernel if vec else ns.QuantizeScatterKernel
     _launch(
-        ("quantize", vec, tuple(job.spec for job in jobs), pdl, device.index),
-        lambda: kernel([job.spec for job in jobs], pdl),
+        ("quantize", vec, tuple(job.spec for job in jobs), pdl, release, device.index),
+        lambda: kernel([job.spec for job in jobs], pdl, release),
         *args,
         _stream(device),
     )
@@ -8260,7 +8272,141 @@ def stage_selected_rows(
     bmm2 = metadata.mla_bmm2_scale if fp8 else placeholder
     logical_int64 = logical.dtype == torch.int64
     table_ptr, table_rows, table_cols, table_stride, page_size, max_positions = table_args
+
+    from .sm103_support import sm103_indexer_supported
+
+    token = (id(scratch), scratch.get("serial"))
+    reuse = has_main and not compact and metadata.__dict__.get("_csa2_staged_group") == token
+    page_size_int = int(page_size)
+    page_size_pow2 = 0 < page_size_int < (1 << 30) and (page_size_int & (page_size_int - 1)) == 0
+    count_i = int(count)
+    cap_i = int(capacity)
+    # Only check properties not already guaranteed by upstream callers so eager decode
+    # stays low-overhead (C++ op TORCH_CHECKs remain as backstop):
+    # - metadata.stage_selected guarantees pool/slot device, rank, width, and FP32 scalar scales;
+    # - _page_mapping_args guarantees int32 2D table on device and contiguous int64 requests/visible;
+    # - _mapping_args guarantees main_slots rows and logical shape;
+    # - metadata._allocate & _stage_scratch guarantee staging/scratch buffer dtypes, devices, and extents.
+    sm103_stage_ok = (
+        fp8
+        and has_main
+        and dedup
+        and not premapped
+        and swa_pool.is_cuda
+        and sm103_indexer_supported(device)
+        and count_i > 0
+        and 0 <= swa_width <= 128
+        and cap_i >= 128
+        and 0 < main_width <= 512
+        and swa_pool.element_size() == 1
+        and main_pool.element_size() == 1
+        and int(swa_pool.shape[0]) < (1 << 30)
+        and int(main_pool.shape[0]) < (1 << 30)
+        and page_size_pow2
+        and swa_slots.stride(1) == 1
+        and logical.dtype == torch.int32
+        and logical.stride(1) == 1
+        and main_mapping is not None
+        and main_mapping[0].stride(1) == 1
+        and metadata.swa_pool.data_ptr() % 32 == 0
+        and metadata.extra_pool.data_ptr() % 32 == 0
+        and swa_pool.data_ptr() % 16 == 0
+        and swa_pool.stride(0) % 16 == 0
+        and main_pool.data_ptr() % 16 == 0
+        and main_pool.stride(0) % 16 == 0
+    )
+    if sm103_stage_ok:
+        need_compact = (
+            compact or (not reuse) or scratch.get("_csa2_stage_format") != ("sm103", token)
+        )
+        staged = metadata._csa2_staged_scales
+        slot = metadata.__dict__.get("_csa2_staged_slot", 0)
+        use_pdl = _pdl()
+        early = bank_extra != 0
+        fixup_q = fixup_scale = None
+        if q_fixup is not None:
+            fixup_q, fixup_scale = q_fixup
+            _check(
+                fixup_q.dtype == torch.float8_e4m3fn
+                and fixup_q.is_contiguous()
+                and fixup_q.numel() % 16 == 0
+                and fixup_q.data_ptr() % 16 == 0
+                and fixup_q.device == device
+                and fixup_scale.dtype == torch.float32
+                and fixup_scale.is_contiguous()
+                and fixup_scale.numel() >= 1
+                and fixup_scale.device == device,
+                "CSA2 staged Q rescale needs a contiguous 16-byte aligned E4M3 Q and an FP32 scale",
+            )
+        if need_compact:
+            # Mark scratch as SM103-encoded and invalidate prior staging identity before
+            # mutating compact buffers so neither a failed dequant nor a subsequent
+            # fallback layer with compact=False can misread SM103-encoded scratch.
+            metadata._csa2_staged_group = None
+            scratch["_csa2_stage_format"] = ("sm103", token)
+            torch.ops.trtllm.csa2_stage_compact_dedup_sm103(
+                swa_slots,
+                logical,
+                requests,
+                visible,
+                main_mapping[0],
+                tags,
+                row_slots,
+                scratch["own_blocks"],
+                metadata.prepared_lens,
+                metadata.prepared_indices,
+                count_i,
+                int(swa_width),
+                int(main_width),
+                cap_i,
+                int(swa_pool.shape[0]),
+                int(main_pool.shape[0]),
+                page_size_int,
+                int(max_positions),
+                int(bank_extra),
+                bool(use_pdl),
+            )
+        torch.ops.trtllm.csa2_stage_dequant_sm103(
+            swa_pool,
+            main_pool,
+            swa_slots,
+            row_slots,
+            tags,
+            scratch["own_blocks"],
+            metadata.swa_pool,
+            metadata.extra_pool,
+            metadata.prepared_counter,
+            quant,
+            staged,
+            q_dequant,
+            dequant,
+            bmm1,
+            bmm2,
+            int(count),
+            int(swa_width),
+            int(capacity),
+            int(slot),
+            float(softmax_scale),
+            not need_compact,
+            bool(early),
+            bool(use_pdl),
+            fixup_q,
+            fixup_scale,
+        )
+        metadata._csa2_staged_slot = 1 - slot
+        metadata._csa2_staged_group = token
+        return
+
+    stage_format = scratch.get("_csa2_stage_format")
+    if isinstance(stage_format, tuple) and stage_format[0] == "sm103":
+        # An earlier layer wrote SM103-encoded tags/row_slots and skipped counts/refs;
+        # force fallback compaction so StageDequantKernel never reads SM103 scratch.
+        compact = True
     if compact:
+        # Clear any prior SM103 format marker and staged-group reuse identity before
+        # mutating compact buffers so a failed compact/dedup cannot leave stale state.
+        scratch.pop("_csa2_stage_format", None)
+        metadata._csa2_staged_group = None
         _launch(
             ("stage_compact", fp8, has_main, premapped, device.index),
             lambda: ns.StageCompactKernel(fp8, has_main, premapped),
@@ -8311,6 +8457,7 @@ def stage_selected_rows(
                 int(slot_cs),
                 _stream(device),
             )
+        scratch["_csa2_stage_format"] = ("fallback", token)
     extra_rows = int(metadata.extra_pool.shape[1])
     _check(
         swa_pool.data_ptr() % 16 == 0

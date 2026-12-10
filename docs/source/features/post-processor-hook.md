@@ -17,7 +17,7 @@ This feature is a prototype and its interface may change in a future release.
 ```
 
 For the interface definitions referenced below, see
-[`tensorrt_llm/executor/postprocessor_hook.py`](../../../tensorrt_llm/executor/postprocessor_hook.py).
+[`tensorrt_llm/llmapi/engine_client/postprocessor_hook.py`](../../../tensorrt_llm/llmapi/engine_client/postprocessor_hook.py).
 
 ## Enabling the hook
 
@@ -49,7 +49,7 @@ A hook implements a single required method, `__call__(self, chunk) -> verdict` (
 state* for the optional `on_request_end`):
 
 ```python
-from tensorrt_llm.executor.postprocessor_hook import (
+from tensorrt_llm.llmapi.engine_client.postprocessor_hook import (
     PostProcessorHookChunk,
     PostProcessorHookVerdict,
     emit,
@@ -67,7 +67,7 @@ class MyPostProcessorHook:
 
 The payload handed to the hook for one output chunk — `request_id`, `output_index`, `text_diff`,
 `text`, `token_ids_diff`, `is_final`, `aborted`, `streaming`, and `disagg_request_id`. See the
-`PostProcessorHookChunk` dataclass in [`postprocessor_hook.py`](../../../tensorrt_llm/executor/postprocessor_hook.py)
+`PostProcessorHookChunk` dataclass in [`postprocessor_hook.py`](../../../tensorrt_llm/llmapi/engine_client/postprocessor_hook.py)
 for the authoritative field-by-field descriptions.
 
 ### Verdicts
@@ -89,7 +89,7 @@ Verdicts are **per chunk**: `suppress()` withholds the current chunk, and `termi
 A stateless hook that upper-cases every chunk:
 
 ```python
-from tensorrt_llm.executor.postprocessor_hook import PostProcessorHookChunk, PostProcessorHookVerdict, emit
+from tensorrt_llm.llmapi.engine_client.postprocessor_hook import PostProcessorHookChunk, PostProcessorHookVerdict, emit
 
 
 class UpperCaseHook:
@@ -103,7 +103,7 @@ This hook accumulates text per request (keyed by `request_id`), stops the stream
 phrase appears, and releases its state when the request finishes:
 
 ```python
-from tensorrt_llm.executor.postprocessor_hook import (
+from tensorrt_llm.llmapi.engine_client.postprocessor_hook import (
     PostProcessorHookChunk, PostProcessorHookVerdict, emit, terminate,
 )
 
@@ -137,7 +137,7 @@ class BannedPhraseGuard:
 A hook that withholds all client-visible text:
 
 ```python
-from tensorrt_llm.executor.postprocessor_hook import PostProcessorHookChunk, PostProcessorHookVerdict, suppress
+from tensorrt_llm.llmapi.engine_client.postprocessor_hook import PostProcessorHookChunk, PostProcessorHookVerdict, suppress
 
 
 class SuppressHook:
@@ -147,7 +147,7 @@ class SuppressHook:
 
 ## Built-in hook: raw output dump
 
-`tensorrt_llm.executor.raw_output_hook.RawOutputDump` ships with TensorRT LLM. It records what the
+`tensorrt_llm.llmapi.engine_client.raw_output_hook.RawOutputDump` ships with TensorRT LLM. It records what the
 model generated for each request — after detokenization, and before the reasoning and tool-call
 parsers and the response formatter — without changing the served output. Comparing a record with the
 response a client received tells an error in the generated output from one introduced by a parser or
@@ -158,7 +158,7 @@ It records only when both the environment variable and the flag are set:
 ```bash
 export TRTLLM_RAW_OUTPUT_DIR=/path/to/raw_output
 trtllm-serve <model> \
-    --post_processor_hook tensorrt_llm.executor.raw_output_hook.RawOutputDump
+    --post_processor_hook tensorrt_llm.llmapi.engine_client.raw_output_hook.RawOutputDump
 ```
 
 With `TRTLLM_RAW_OUTPUT_DIR` unset, the hook logs a warning when it is built, then passes every chunk

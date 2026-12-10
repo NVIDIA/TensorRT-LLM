@@ -46,7 +46,7 @@ def publish(ptr,score,tau,active,index,cursor,capacity,dtype,finite,skip_empty=F
           cutlass.Float32(score).ir_value(loc=loc,ip=ip),cutlass.Float32(tau).ir_value(loc=loc,ip=ip),
           cutlass.Int32(active).ir_value(loc=loc,ip=ip),cutlass.Int32(index).ir_value(loc=loc,ip=ip),
           cutlass.Int32(cursor).ir_value(loc=loc,ip=ip),cutlass.Int32(capacity).ir_value(loc=loc,ip=ip)]
-    return cutlass.Int32(llvm.inline_asm(cutlass.Int32.mlir_type,args,asm,'=r,l,f,f,r,r,r,r,~{memory}',has_side_effects=True,loc=loc,ip=ip))
+    return cutlass.Int32(llvm.inline_asm(cutlass.Int32.mlir_type,args,asm,'=&r,l,f,f,r,r,r,r,~{memory}',has_side_effects=True,loc=loc,ip=ip))
 
 @dsl_user_op
 def publish_pair(ptr0,ptr1,score0,score1,tau0,tau1,active0,active1,index,cursor0,cursor1,capacity,dtype,skip_empty,packed=False,ordered_threshold=False,bounds=None,*,loc=None,ip=None):
@@ -102,7 +102,7 @@ def publish_pair(ptr0,ptr1,score0,score1,tau0,tau1,active0,active1,index,cursor0
     if bounds is not None:
         args += [cutlass.Int32(x).ir_value(loc=loc,ip=ip) for x in bounds]
     result=llvm.inline_asm(ir.Type.parse('!llvm.struct<(i32,i32)>'),args,asm,
-        '=r,=r,l,l,f,f,f,f,r,r,r,r,r,r'+(',r,r,r,r' if bounds is not None else '')+',~{memory}',has_side_effects=True,loc=loc,ip=ip)
+        '=&r,=&r,l,l,f,f,f,f,r,r,r,r,r,r'+(',r,r,r,r' if bounds is not None else '')+',~{memory}',has_side_effects=True,loc=loc,ip=ip)
     return tuple(cutlass.Int32(llvm.extractvalue(cutlass.Int32.mlir_type,result,[i],loc=loc,ip=ip)) for i in range(2))
 
 @dsl_user_op
