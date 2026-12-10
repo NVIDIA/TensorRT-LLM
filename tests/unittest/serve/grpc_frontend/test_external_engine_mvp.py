@@ -858,26 +858,36 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                         await asyncio.sleep(0.05)
                     assert cancelled, "Expected CancelBatch handle on external engine"
 
-                    # 7b. Unsupported control endpoints return HTTP 501; /memory_report keeps auth dep
+                    # 7b. Unsupported control endpoints return HTTP 501; auth-protected routes keep auth dep
+                    r_501 = await client.get("/v1/data_transceiver_state")
+                    assert r_501.status_code == 501, (
+                        "GET",
+                        "/v1/data_transceiver_state",
+                        r_501.status_code,
+                        r_501.text,
+                    )
                     for method, path in (
-                        ("GET", "/v1/data_transceiver_state"),
+                        ("GET", "/memory_report"),
                         ("POST", "/start_profile"),
                         ("POST", "/stop_profile"),
                     ):
-                        r_501 = await client.request(method, path)
-                        assert r_501.status_code == 501, (
+                        r_unauth = await client.request(method, path)
+                        assert r_unauth.status_code == 401, (
                             method,
                             path,
-                            r_501.status_code,
-                            r_501.text,
+                            r_unauth.status_code,
+                            r_unauth.text,
                         )
-                    r_mem_unauth = await client.get("/memory_report")
-                    assert r_mem_unauth.status_code == 401, r_mem_unauth.text
-                    auth_headers = build_runtime_control_auth_headers(
-                        runtime_control_key, "GET", "/memory_report", b""
-                    )
-                    r_mem_auth = await client.get("/memory_report", headers=auth_headers)
-                    assert r_mem_auth.status_code == 501, r_mem_auth.text
+                        auth_headers = build_runtime_control_auth_headers(
+                            runtime_control_key, method, path, b""
+                        )
+                        r_auth = await client.request(method, path, headers=auth_headers)
+                        assert r_auth.status_code == 501, (
+                            method,
+                            path,
+                            r_auth.status_code,
+                            r_auth.text,
+                        )
 
                     # 8. /server_info reflects live session disconnected state
                     await facade.session.close(cancel_inflight=True)
