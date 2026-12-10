@@ -225,6 +225,9 @@ def CBTS_COVERAGE = "cbts_coverage"
 def DISABLE_CBTS = "disable_cbts"
 @Field
 def INFRA_DRY_RUN = "infra_dry_run"
+// Passed to L0_Test in testFilter: "only" or "skip" the package sanity check stages.
+@Field
+def PACKAGE_SANITY_PHASE = "package_sanity_phase"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
@@ -2686,6 +2689,64 @@ def findCachedPLCSourceScanResult(commit, scanMode) {
     return [result: buildInfo.result, url: buildInfo.url]
 }
 
+// Whether this pre-merge pipeline starts the SBSA package sanity checks in a single-GPU run of
+// their own, alongside Build-SBSA: they build their own wheel and need no build artifact. Other
+// pipelines, and selections without them, keep them in the run after the build.
+def startsPackageSanityEarly(testFilter, boolean dockerImagesOnly, boolean runContainerScanning)
+{
+    if (env.JOB_NAME ==~ /.*PostMerge.*/ || runMode == "nightly_release" || testFilter[(IS_POST_MERGE)]) {
+        return false
+    }
+    if (GEN_POST_MERGE_BUILDS_ONLY || dockerImagesOnly || runContainerScanning || testFilter[INFRA_DRY_RUN]) {
+        return false
+    }
+    if (SBSA_TEST_CHOICE == STAGE_CHOICE_SKIP || testFilter[(ONLY_MULTI_GPU_TEST)]) {
+        return false
+    }
+    if (testFilter[(CBTS_RESULT)]?.sanity_required == false) {
+        return false
+    }
+    def stageList = testFilter[(TEST_STAGE_LIST)]
+    if (stageList != null) {
+        def selectors = stageList + (testFilter[(EXTRA_STAGE_LIST)] ?: [])
+        return selectors.any { it.contains("PackageSanityCheck") || it.contains("*") }
+    }
+    return true
+}
+
+// Runs the SBSA package sanity checks in a single-GPU run of their own, and records in state how
+// it ended for the multi-GPU gate. A failure is thrown on, so fail-fast stops the build and the
+// other tests as it would inside one single-GPU run.
+def runPackageSanityEarly(pipeline, testFilter, globalVars, enableFailFast, Map state)
+{
+    stage("[Test-SBSA-Package-Sanity] Remote Run") {
+        try {
+            def additionalParameters = [
+                'testFilter': writeJSON(returnText: true, json: testFilter + [(PACKAGE_SANITY_PHASE): "only"]),
+                "dockerImage": globalVars["LLM_SBSA_DOCKER_IMAGE"],
+                'wheelDockerImage': globalVars["LLM_SBSA_WHEEL_DOCKER_IMAGE"],
+            ]
+            // launchJob returns UNSTABLE (without throwing) when the run was infra-incomplete.
+            state.status = launchJob(pipeline, "L0_Test-SBSA-Single-GPU", false, enableFailFast, globalVars, additionalParameters)
+        } catch (InterruptedException e) {
+            state.status = "ABORTED"
+            throw e
+        } catch (Exception e) {
+            if (SBSA_TEST_CHOICE == STAGE_CHOICE_IGNORE) {
+                state.status = "IGNORED"
+                catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                    error "SBSA package sanity check failed but ignored due to Jenkins configuration"
+                }
+            } else {
+                state.status = "FAILURE"
+                throw e
+            }
+        } finally {
+            state.done = true
+        }
+    }
+}
+
 def launchJob(pipeline, jobName, reuseBuild, enableFailFast, globalVars, additionalParameters = [:], boolean propagateFailure = true) {
     def parameters = getCommonParameters()
     // Build a local copy to avoid racey growth from shared parallel mutations.
@@ -3075,216 +3136,246 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                 // CBTS deliberately does NOT short-circuit the SBSA Build —
                 // see x86 track above for the rationale.
 
-                def testStageName = "[Build-SBSA] Remote Run"
-                def buildInfraIncomplete = false
-                stage(testStageName) {
-                    def additionalParameters = [
-                        "dockerImage": globalVars["LLM_SBSA_DOCKER_IMAGE"],
-                        // Off unless resolveBoltConsume() allowed it. Post-merge is
-                        // allowed only together with boltPublishVariant below, which
-                        // keeps canonical -- the BOLT-Profile-Gen input -- un-BOLTed.
-                        'boltConsume': globalVars[BOLT_CONSUME_BUILD],
-                        'boltPublishVariant': globalVars[BOLT_PUBLISH_VARIANT],
-                    ]
-                    // launchJob returns UNSTABLE (without throwing) when the build
-                    // sub-job was infra-incomplete: only infra aborts, no genuine
-                    // build failure (see runBranchesWithInfraDefer in Build.groovy).
-                    def buildStatus = launchJob(pipeline, "/LLM/helpers/Build-SBSA", reuseBuild, enableFailFast, globalVars, additionalParameters)
-                    buildInfraIncomplete = (buildStatus == "UNSTABLE")
-                }
-
-                if (GEN_POST_MERGE_BUILDS_ONLY) {
-                    echo "Skipping SBSA tests (GenPostMergeBuilds mode: builds only)"
-                    return
-                }
-
-                if (runContainerScanning && runMode != "nightly_release") {
-                    echo "Skipping SBSA tests (PLC container scanning)"
-                    return
-                }
-                if (dockerImagesOnly) {
-                    echo "Skipping SBSA tests (Build-Docker-Images only: build stage only supplies the wheel tarball)"
-                    return
-                }
-                if (testFilter[INFRA_DRY_RUN]) {
-                    def imageParameters = [
-                        "dockerImage": globalVars["LLM_SBSA_DOCKER_IMAGE"],
-                        'wheelDockerImage': globalVars["LLM_SBSA_WHEEL_DOCKER_IMAGE"],
-                    ]
-                    launchInfraDryRunTestJob(pipeline, "SBSA", testFilter, globalVars, imageParameters)
-                    return
-                }
-
-                // BOLT profile generation (producer): refreshes the branch-keyed
-                // `latest` bundle the BOLT consumers pull, on this pipeline's
-                // cadence. Post-merge only -- it profiles the SBSA build just
-                // built under three multi-hour GPU workloads, so it must never
-                // land on a pre-merge /bot run. Best-effort: the producer depends
-                // on external SLURM health and bundles are drift-tolerant, so a
-                // failure just leaves `latest` where it was; it must not fail
-                // post-merge nor block the tests behind it.
-                if (env.JOB_NAME ==~ /.*PostMerge.*/) {
-                    stage("[BOLT-Profile-Gen] Remote Run") {
-                        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-                            def additionalParameters = [
-                                "dockerImage": globalVars["LLM_SBSA_DOCKER_IMAGE"],
-                                'targetArch': "aarch64-linux-gnu",
-                                'branch': globalVars[BUILD_BRANCH],
-                                'promote': "true",
-                                // Exactly ONE writer publishes a BOLTed build per
-                                // commit, and this launch site is where that choice
-                                // is made. The SBSA build stage is that writer (see
-                                // BOLT_PUBLISH_VARIANT): it publishes
-                                // bolted-<tarName> and leaves canonical un-BOLTed on
-                                // purpose, canonical being this job's own input and
-                                // what every consumer not yet migrated still
-                                // fetches. BoltProfileGen's canonical repush is the
-                                // other writer and would overwrite exactly that.
-                                // Already its default, but sent explicitly: the
-                                // default lives in a job config editable outside
-                                // this repo, and a flip there would silently put
-                                // both writers on the same object.
-                                'boltPublishCanonical': "false",
-                            ]
-                            launchJob(pipeline, "/LLM/helpers/BoltProfileGen", false, false, globalVars, additionalParameters)
-                        }
+                // In pre-merge, the package sanity checks build their own wheel and test it
+                // from a checkout, so they start in a run of their own alongside Build-SBSA
+                // instead of after it.
+                def earlySanity = startsPackageSanityEarly(testFilter, dockerImagesOnly, runContainerScanning)
+                def sanityState = [done: !earlySanity, status: "SUCCESS"]
+                def buildAndTests = {
+                    def testStageName = "[Build-SBSA] Remote Run"
+                    def buildInfraIncomplete = false
+                    stage(testStageName) {
+                        def additionalParameters = [
+                            "dockerImage": globalVars["LLM_SBSA_DOCKER_IMAGE"],
+                            // Off unless resolveBoltConsume() allowed it. Post-merge is
+                            // allowed only together with boltPublishVariant below, which
+                            // keeps canonical -- the BOLT-Profile-Gen input -- un-BOLTed.
+                            'boltConsume': globalVars[BOLT_CONSUME_BUILD],
+                            'boltPublishVariant': globalVars[BOLT_PUBLISH_VARIANT],
+                        ]
+                        // launchJob returns UNSTABLE (without throwing) when the build
+                        // sub-job was infra-incomplete: only infra aborts, no genuine
+                        // build failure (see runBranchesWithInfraDefer in Build.groovy).
+                        def buildStatus = launchJob(pipeline, "/LLM/helpers/Build-SBSA", reuseBuild, enableFailFast, globalVars, additionalParameters)
+                        buildInfraIncomplete = (buildStatus == "UNSTABLE")
                     }
-                }
 
-                // Build was infra-incomplete (UNSTABLE): the wheel/tar this arch's
-                // test sub-jobs would consume was never produced, so launching them
-                // can only fail on a missing artifact. Skip them WITHOUT throwing --
-                // throwing is exactly what trips the arch-level failFast and cancels
-                // the healthy sibling architecture and its consumers. Keep the build
-                // UNSTABLE (already set by launchJob); do NOT escalate to FAILURE.
-                // Unlike the single-GPU-infra-incomplete policy below, post-merge
-                // skips too: with no artifact there is no signal to be had.
-                if (buildInfraIncomplete) {
-                    stage("[Test-SBSA] Blocked - build infra-incomplete") {
-                        echo "SBSA build was infra-incomplete (UNSTABLE); skipping SBSA test sub-jobs (no artifact to test). Build stays UNSTABLE."
-                    }
-                    return
-                }
-
-                testStageName = "[Test-SBSA-Single-GPU] Remote Run"
-                def singleGpuTestFailed = false
-                def singleGpuInfraIncomplete = false
-                stage(testStageName) {
-                    if (SBSA_TEST_CHOICE == STAGE_CHOICE_SKIP) {
-                        echo "SBSA test job is skipped due to Jenkins configuration"
+                    if (GEN_POST_MERGE_BUILDS_ONLY) {
+                        echo "Skipping SBSA tests (GenPostMergeBuilds mode: builds only)"
                         return
                     }
-                    try {
-                        String testFilterJson = writeJSON returnText: true, json: testFilter
-                        def additionalParameters = [
-                            'testFilter': testFilterJson,
+
+                    if (runContainerScanning && runMode != "nightly_release") {
+                        echo "Skipping SBSA tests (PLC container scanning)"
+                        return
+                    }
+                    if (dockerImagesOnly) {
+                        echo "Skipping SBSA tests (Build-Docker-Images only: build stage only supplies the wheel tarball)"
+                        return
+                    }
+                    if (testFilter[INFRA_DRY_RUN]) {
+                        def imageParameters = [
                             "dockerImage": globalVars["LLM_SBSA_DOCKER_IMAGE"],
                             'wheelDockerImage': globalVars["LLM_SBSA_WHEEL_DOCKER_IMAGE"],
                         ]
+                        launchInfraDryRunTestJob(pipeline, "SBSA", testFilter, globalVars, imageParameters)
+                        return
+                    }
 
-                        // launchJob returns UNSTABLE (without throwing) when the single-GPU
-                        // sub-job was infra-incomplete: only infra aborts, no real failure.
-                        def singleGpuStatus = launchJob(pipeline, "L0_Test-SBSA-Single-GPU", false, enableFailFast, globalVars, additionalParameters)
-                        singleGpuInfraIncomplete = (singleGpuStatus == "UNSTABLE")
-                    } catch (InterruptedException e) {
-                        throw e
-                    } catch (Exception e) {
-                        if (SBSA_TEST_CHOICE == STAGE_CHOICE_IGNORE) {
-                            catchError(
-                                buildResult: 'SUCCESS',
-                                stageResult: 'FAILURE') {
-                                error "SBSA test failed but ignored due to Jenkins configuration"
+                    // BOLT profile generation (producer): refreshes the branch-keyed
+                    // `latest` bundle the BOLT consumers pull, on this pipeline's
+                    // cadence. Post-merge only -- it profiles the SBSA build just
+                    // built under three multi-hour GPU workloads, so it must never
+                    // land on a pre-merge /bot run. Best-effort: the producer depends
+                    // on external SLURM health and bundles are drift-tolerant, so a
+                    // failure just leaves `latest` where it was; it must not fail
+                    // post-merge nor block the tests behind it.
+                    if (env.JOB_NAME ==~ /.*PostMerge.*/) {
+                        stage("[BOLT-Profile-Gen] Remote Run") {
+                            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                                def additionalParameters = [
+                                    "dockerImage": globalVars["LLM_SBSA_DOCKER_IMAGE"],
+                                    'targetArch': "aarch64-linux-gnu",
+                                    'branch': globalVars[BUILD_BRANCH],
+                                    'promote': "true",
+                                    // Exactly ONE writer publishes a BOLTed build per
+                                    // commit, and this launch site is where that choice
+                                    // is made. The SBSA build stage is that writer (see
+                                    // BOLT_PUBLISH_VARIANT): it publishes
+                                    // bolted-<tarName> and leaves canonical un-BOLTed on
+                                    // purpose, canonical being this job's own input and
+                                    // what every consumer not yet migrated still
+                                    // fetches. BoltProfileGen's canonical repush is the
+                                    // other writer and would overwrite exactly that.
+                                    // Already its default, but sent explicitly: the
+                                    // default lives in a job config editable outside
+                                    // this repo, and a flip there would silently put
+                                    // both writers on the same object.
+                                    'boltPublishCanonical': "false",
+                                ]
+                                launchJob(pipeline, "/LLM/helpers/BoltProfileGen", false, false, globalVars, additionalParameters)
                             }
-                        } else {
-                            catchError(
-                                buildResult: 'FAILURE',
-                                stageResult: 'FAILURE') {
-                                error "SBSA single-GPU test failed"
+                        }
+                    }
+
+                    // Build was infra-incomplete (UNSTABLE): the wheel/tar this arch's
+                    // test sub-jobs would consume was never produced, so launching them
+                    // can only fail on a missing artifact. Skip them WITHOUT throwing --
+                    // throwing is exactly what trips the arch-level failFast and cancels
+                    // the healthy sibling architecture and its consumers. Keep the build
+                    // UNSTABLE (already set by launchJob); do NOT escalate to FAILURE.
+                    // Unlike the single-GPU-infra-incomplete policy below, post-merge
+                    // skips too: with no artifact there is no signal to be had.
+                    if (buildInfraIncomplete) {
+                        stage("[Test-SBSA] Blocked - build infra-incomplete") {
+                            echo "SBSA build was infra-incomplete (UNSTABLE); skipping SBSA test sub-jobs (no artifact to test). Build stays UNSTABLE."
+                        }
+                        return
+                    }
+
+                    testStageName = "[Test-SBSA-Single-GPU] Remote Run"
+                    def singleGpuTestFailed = false
+                    def singleGpuInfraIncomplete = false
+                    stage(testStageName) {
+                        if (SBSA_TEST_CHOICE == STAGE_CHOICE_SKIP) {
+                            echo "SBSA test job is skipped due to Jenkins configuration"
+                            return
+                        }
+                        try {
+                            def singleGpuFilter = earlySanity ? testFilter + [(PACKAGE_SANITY_PHASE): "skip"] : testFilter
+                            String testFilterJson = writeJSON returnText: true, json: singleGpuFilter
+                            def additionalParameters = [
+                                'testFilter': testFilterJson,
+                                "dockerImage": globalVars["LLM_SBSA_DOCKER_IMAGE"],
+                                'wheelDockerImage': globalVars["LLM_SBSA_WHEEL_DOCKER_IMAGE"],
+                            ]
+
+                            // launchJob returns UNSTABLE (without throwing) when the single-GPU
+                            // sub-job was infra-incomplete: only infra aborts, no real failure.
+                            def singleGpuStatus = launchJob(pipeline, "L0_Test-SBSA-Single-GPU", false, enableFailFast, globalVars, additionalParameters)
+                            singleGpuInfraIncomplete = (singleGpuStatus == "UNSTABLE")
+                        } catch (InterruptedException e) {
+                            throw e
+                        } catch (Exception e) {
+                            if (SBSA_TEST_CHOICE == STAGE_CHOICE_IGNORE) {
+                                catchError(
+                                    buildResult: 'SUCCESS',
+                                    stageResult: 'FAILURE') {
+                                    error "SBSA test failed but ignored due to Jenkins configuration"
+                                }
+                            } else {
+                                catchError(
+                                    buildResult: 'FAILURE',
+                                    stageResult: 'FAILURE') {
+                                    error "SBSA single-GPU test failed"
+                                }
+                                singleGpuTestFailed = true
                             }
+                        }
+                    }
+
+                    // The multi-GPU gate below treats the package sanity run like the
+                    // single-GPU run.
+                    if (earlySanity) {
+                        waitUntil(initialRecurrencePeriod: 15000) { sanityState.done }
+                        if (sanityState.status == "UNSTABLE") {
+                            singleGpuInfraIncomplete = true
+                        } else if (!(sanityState.status in ["SUCCESS", "IGNORED"])) {
                             singleGpuTestFailed = true
                         }
                     }
-                }
 
-                uploadArchCoverage("SBSA", pipeline, testFilter)
+                    uploadArchCoverage("SBSA", pipeline, testFilter)
 
-                def requireMultiGpuTesting = currentBuild.description?.contains("Require SBSA Multi-GPU Testing") ?: false
-                echo "requireMultiGpuTesting: ${requireMultiGpuTesting}"
-                if (!requireMultiGpuTesting) {
-                    if (singleGpuTestFailed) {
-                        error "SBSA single-GPU test failed"
-                    }
-                    return
-                }
-
-                if (singleGpuTestFailed) {
-                    if (env.JOB_NAME ==~ /.*PostMerge.*/) {
-                        echo "In the official post-merge pipeline, SBSA single-GPU test failed, whereas multi-GPU test is still kept running."
-                    } else {
-                        stage("[Test-SBSA-Multi-GPU] Blocked") {
-                            error "This pipeline requires running SBSA multi-GPU test, but SBSA single-GPU test has failed."
+                    def requireMultiGpuTesting = currentBuild.description?.contains("Require SBSA Multi-GPU Testing") ?: false
+                    echo "requireMultiGpuTesting: ${requireMultiGpuTesting}"
+                    if (!requireMultiGpuTesting) {
+                        if (singleGpuTestFailed) {
+                            error "SBSA single-GPU test failed"
                         }
                         return
                     }
-                }
 
-                // Single-GPU was infra-incomplete (UNSTABLE): its coverage is a
-                // prerequisite for multi-GPU. In pre-merge, explicitly block multi-GPU
-                // rather than mark it skipped: it is required but cannot run until the
-                // single-GPU sub-job is re-run. Post-merge keeps running multi-GPU for
-                // maximum signal, mirroring the single-GPU-failed policy.
-                if (singleGpuInfraIncomplete) {
-                    if (env.JOB_NAME ==~ /.*PostMerge.*/) {
-                        echo "In the official post-merge pipeline, SBSA single-GPU test was infra-incomplete (UNSTABLE); multi-GPU test is still kept running."
-                    } else {
+                    if (singleGpuTestFailed) {
+                        if (env.JOB_NAME ==~ /.*PostMerge.*/) {
+                            echo "In the official post-merge pipeline, SBSA single-GPU test failed, whereas multi-GPU test is still kept running."
+                        } else {
+                            stage("[Test-SBSA-Multi-GPU] Blocked") {
+                                error "This pipeline requires running SBSA multi-GPU test, but SBSA single-GPU test has failed."
+                            }
+                            return
+                        }
+                    }
+
+                    // Single-GPU was infra-incomplete (UNSTABLE): its coverage is a
+                    // prerequisite for multi-GPU. In pre-merge, explicitly block multi-GPU
+                    // rather than mark it skipped: it is required but cannot run until the
+                    // single-GPU sub-job is re-run. Post-merge keeps running multi-GPU for
+                    // maximum signal, mirroring the single-GPU-failed policy.
+                    if (singleGpuInfraIncomplete) {
+                        if (env.JOB_NAME ==~ /.*PostMerge.*/) {
+                            echo "In the official post-merge pipeline, SBSA single-GPU test was infra-incomplete (UNSTABLE); multi-GPU test is still kept running."
+                        } else {
+                            stage("[Test-SBSA-Multi-GPU] Blocked") {
+                                catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                                    error "This pipeline requires running SBSA multi-GPU test, but SBSA single-GPU test is infra-incomplete (UNSTABLE)."
+                                }
+                            }
+                            return
+                        }
+                    }
+
+                    def sbsaLabelBlock = requireMultiGpuApprovalLabel(pipeline, globalVars, "SBSA")
+                    if (sbsaLabelBlock) {
                         stage("[Test-SBSA-Multi-GPU] Blocked") {
                             catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-                                error "This pipeline requires running SBSA multi-GPU test, but SBSA single-GPU test is infra-incomplete (UNSTABLE)."
+                                error sbsaLabelBlock
                             }
                         }
                         return
                     }
-                }
 
-                def sbsaLabelBlock = requireMultiGpuApprovalLabel(pipeline, globalVars, "SBSA")
-                if (sbsaLabelBlock) {
-                    stage("[Test-SBSA-Multi-GPU] Blocked") {
-                        catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-                            error sbsaLabelBlock
+                    testStageName = "[Test-SBSA-Multi-GPU] Remote Run"
+                    stage(testStageName) {
+                        if (SBSA_TEST_CHOICE == STAGE_CHOICE_SKIP) {
+                            echo "SBSA test job is skipped due to Jenkins configuration"
+                            return
                         }
-                    }
-                    return
-                }
+                        try {
+                            def testFilterJson = writeJSON returnText: true, json: testFilter
+                            def additionalParameters = [
+                                'testFilter': testFilterJson,
+                                "dockerImage": globalVars["LLM_SBSA_DOCKER_IMAGE"],
+                                'wheelDockerImage': globalVars["LLM_SBSA_WHEEL_DOCKER_IMAGE"],
+                            ]
 
-                testStageName = "[Test-SBSA-Multi-GPU] Remote Run"
-                stage(testStageName) {
-                    if (SBSA_TEST_CHOICE == STAGE_CHOICE_SKIP) {
-                        echo "SBSA test job is skipped due to Jenkins configuration"
-                        return
-                    }
-                    try {
-                        def testFilterJson = writeJSON returnText: true, json: testFilter
-                        def additionalParameters = [
-                            'testFilter': testFilterJson,
-                            "dockerImage": globalVars["LLM_SBSA_DOCKER_IMAGE"],
-                            'wheelDockerImage': globalVars["LLM_SBSA_WHEEL_DOCKER_IMAGE"],
-                        ]
+                            launchJob(pipeline, "L0_Test-SBSA-Multi-GPU", false, enableFailFast, globalVars, additionalParameters)
 
-                        launchJob(pipeline, "L0_Test-SBSA-Multi-GPU", false, enableFailFast, globalVars, additionalParameters)
-
-                    } catch (InterruptedException e) {
-                        throw e
-                    } catch (Exception e) {
-                        if (SBSA_TEST_CHOICE == STAGE_CHOICE_IGNORE) {
-                            catchError(
-                                buildResult: 'SUCCESS',
-                                stageResult: 'FAILURE') {
-                                error "SBSA test failed but ignored due to Jenkins configuration"
-                            }
-                        } else {
+                        } catch (InterruptedException e) {
                             throw e
+                        } catch (Exception e) {
+                            if (SBSA_TEST_CHOICE == STAGE_CHOICE_IGNORE) {
+                                catchError(
+                                    buildResult: 'SUCCESS',
+                                    stageResult: 'FAILURE') {
+                                    error "SBSA test failed but ignored due to Jenkins configuration"
+                                }
+                            } else {
+                                throw e
+                            }
                         }
                     }
+                }
+                if (earlySanity) {
+                    parallel(
+                        "SBSA build and tests": buildAndTests,
+                        "SBSA package sanity": {
+                            runPackageSanityEarly(pipeline, testFilter, globalVars, enableFailFast, sanityState)
+                        },
+                        failFast: enableFailFast,
+                    )
+                } else {
+                    buildAndTests()
                 }
             }
         },
