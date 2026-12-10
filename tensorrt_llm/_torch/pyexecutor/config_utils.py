@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, List, Optional, Protocol, Sequence, Union
 import torch
 import transformers
 
+from tensorrt_llm._torch.deepseekv4_config import resolve_deepseek_v4_config
 from tensorrt_llm._utils import str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
@@ -1310,6 +1311,13 @@ def load_pretrained_config(model_name_or_path: str,
         from tensorrt_llm._torch.configs import MuseSparkOpenConfig
         model_config = MuseSparkOpenConfig.from_open_format(config_dict)
         model_config.architectures = ["MuseSparkForConditionalGeneration"]
+    elif (model_type == "deepseek_v4"
+          and (v4_config := resolve_deepseek_v4_config(
+              model_name_or_path,
+              trust_remote_code=trust_remote_code,
+              config_dict=config_dict,
+          )) is not None):
+        model_config = v4_config
     elif model_type in _CONFIG_REGISTRY:
         config_class = _CONFIG_REGISTRY[model_type]
         model_config = config_class.from_pretrained(model_name_or_path,
@@ -1348,38 +1356,28 @@ def load_pretrained_config(model_name_or_path: str,
         }
         model_config = CONFIG_MAPPING[model_type].from_dict(patched_dict)
     else:
-        from tensorrt_llm._torch.deepseekv4_config import \
-            resolve_deepseek_v4_config
-        model_config = resolve_deepseek_v4_config(
-            model_name_or_path,
-            trust_remote_code=trust_remote_code,
-            config_dict=config_dict,
-        )
-        if model_config is None:
-            try:
-                model_config = transformers.AutoConfig.from_pretrained(
-                    model_name_or_path, trust_remote_code=trust_remote_code)
-            except Exception as exc:
-                # Retried only on failure, so a transformers that parses the
-                # checkpoint itself never reaches this. Broad by necessity: the
-                # vocabulary mismatch surfaces as a strict-dataclass validation
-                # error from the built-in config, or as an AssertionError raised
-                # by a checkpoint's own remote code.
-                renamed = nemotron_h_legacy_layer_types(config_dict)
-                if renamed is None:
-                    raise
-                from transformers.models.auto.configuration_auto import \
-                    CONFIG_MAPPING
-                model_config = CONFIG_MAPPING[model_type].from_dict(
-                    renamed, **kwargs)
-                cause = (str(exc).splitlines() or [""])[0]
-                logger.warning(
-                    f"{model_name_or_path} uses the transformers>=5.13 "
-                    f"Nemotron-H layer vocabulary; rebuilt it with the legacy "
-                    f"names after {type(exc).__name__}: {cause} -- "
-                    f"hybrid_override_pattern="
-                    f"{getattr(model_config, 'hybrid_override_pattern', None)!r}"
-                )
+        try:
+            model_config = transformers.AutoConfig.from_pretrained(
+                model_name_or_path, trust_remote_code=trust_remote_code)
+        except Exception as exc:
+            # Retried only on failure, so a transformers that parses the
+            # checkpoint itself never reaches this. Broad by necessity: the
+            # vocabulary mismatch surfaces as a strict-dataclass validation
+            # error from the built-in config, or as an AssertionError raised
+            # by a checkpoint's own remote code.
+            renamed = nemotron_h_legacy_layer_types(config_dict)
+            if renamed is None:
+                raise
+            from transformers.models.auto.configuration_auto import \
+                CONFIG_MAPPING
+            model_config = CONFIG_MAPPING[model_type].from_dict(
+                renamed, **kwargs)
+            cause = (str(exc).splitlines() or [""])[0]
+            logger.warning(
+                f"{model_name_or_path} uses the transformers>=5.13 Nemotron-H "
+                f"layer vocabulary; rebuilt it with the legacy names after "
+                f"{type(exc).__name__}: {cause} -- hybrid_override_pattern="
+                f"{getattr(model_config, 'hybrid_override_pattern', None)!r}")
 
     # Transformers 5.x sets rope_scaling to {"rope_type": "default"} instead
     # of None for models with standard RoPE (no scaling).  Clear it so that

@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from os import PathLike
+from typing import Any
+
 from transformers.configuration_utils import PretrainedConfig
-from transformers.utils import logging
-
-logger = logging.get_logger(__name__)
-
 
 # Default Engram embedding vocabulary size per n-gram level.
 # Derived from the DeepSeek-V3 tokenizer vocab size (129280) scaled by 5.
@@ -179,17 +178,30 @@ class DeepseekV4Config(PretrainedConfig):
 
 
 def resolve_deepseek_v4_config(
-    pretrained_model_name_or_path,
+    pretrained_model_name_or_path: str | PathLike[str],
     *,
     trust_remote_code: bool = False,
-    config_dict: dict | None = None,
+    config_dict: dict[str, Any] | None = None,
+    require_bare_config_error: bool = False,
 ) -> DeepseekV4Config | None:
-    """Return a local DeepseekV4Config when HF has no applicable provider.
+    """Return a local DeepseekV4Config when Hugging Face has no applicable provider.
 
     Avoids importing ``tensorrt_llm._torch.configs`` or mutating
-    ``transformers.CONFIG_MAPPING``; returns ``None`` to delegate to Hugging
-    Face whenever ``deepseek_v4`` is already in ``CONFIG_MAPPING`` or the
-    checkpoint declares a trusted ``auto_map["AutoConfig"]`` provider.
+    ``transformers.CONFIG_MAPPING``. Returns ``None`` to delegate to Hugging
+    Face when: (1) ``deepseek_v4`` is already in ``CONFIG_MAPPING``, (2)
+    ``config.json`` cannot be read or its ``model_type`` is not
+    ``"deepseek_v4"``, (3) the checkpoint declares ``auto_map["AutoConfig"]``
+    and ``trust_remote_code`` is ``True``, or (4) ``require_bare_config_error``
+    is ``True`` and bare ``PretrainedConfig.from_dict`` does not raise the
+    missing ``max_position_embeddings`` ``AttributeError``.
+
+    Args:
+        pretrained_model_name_or_path: Local checkpoint path or Hub model id.
+        trust_remote_code: Whether the caller allows checkpoint ``auto_map`` code.
+        config_dict: Pre-parsed ``config.json`` dictionary, if already loaded.
+        require_bare_config_error: When ``True``, only return a fallback config
+            if ``PretrainedConfig.from_dict`` reproduces the bare-config
+            ``max_position_embeddings`` ``AttributeError``.
     """
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
@@ -210,13 +222,39 @@ def resolve_deepseek_v4_config(
     if has_remote_config and trust_remote_code:
         return None
 
+    if require_bare_config_error:
+        try:
+            PretrainedConfig.from_dict(dict(config_dict))
+        except AttributeError as bare_exc:
+            if (
+                bare_exc.name != "max_position_embeddings"
+                or type(bare_exc.obj) is not PretrainedConfig
+            ):
+                return None
+        else:
+            return None
+
     config_copy = dict(config_dict)
     config_copy["_name_or_path"] = str(pretrained_model_name_or_path)
     return DeepseekV4Config.from_dict(config_copy)
 
 
-def auto_tokenizer_from_pretrained(pretrained_model_name_or_path, *args, **kwargs):
-    """Load an HF AutoTokenizer, falling back to local DeepseekV4Config on bare-config failure."""
+def auto_tokenizer_from_pretrained(
+    pretrained_model_name_or_path: str | PathLike[str],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Load an HF AutoTokenizer with a per-load DeepseekV4Config fallback.
+
+    Calls ``transformers.AutoTokenizer.from_pretrained`` first and retries with
+    a local ``DeepseekV4Config`` only when bare-config parsing raises
+    ``AttributeError`` for ``max_position_embeddings``.
+
+    Args:
+        pretrained_model_name_or_path: Local checkpoint path or Hub model id.
+        *args: Positional arguments forwarded to ``AutoTokenizer.from_pretrained``.
+        **kwargs: Keyword arguments forwarded to ``AutoTokenizer.from_pretrained``.
+    """
     from transformers import AutoTokenizer
 
     try:
@@ -231,9 +269,9 @@ def auto_tokenizer_from_pretrained(pretrained_model_name_or_path, *args, **kwarg
         fallback_config = resolve_deepseek_v4_config(
             pretrained_model_name_or_path,
             trust_remote_code=bool(kwargs.get("trust_remote_code", False)),
+            require_bare_config_error=True,
         )
         if fallback_config is None:
             raise
-        return AutoTokenizer.from_pretrained(
-            pretrained_model_name_or_path, *args, config=fallback_config, **kwargs
-        )
+        retry_kwargs = {**kwargs, "config": fallback_config}
+        return AutoTokenizer.from_pretrained(pretrained_model_name_or_path, *args, **retry_kwargs)
