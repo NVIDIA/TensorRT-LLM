@@ -114,7 +114,8 @@ from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
 from .breakable_cuda_graph.breakable_cuda_graph import SegmentReplayError
 from .config_utils import is_decode_only
-from .connectors.kv_cache_connector import KvCacheConnectorManager
+from .connectors.kv_cache_connector import (KvCacheConnectorManager,
+                                            is_one_token_request)
 from .connectors.kv_cache_layout import (build_kv_cache_layout_v2,
                                          has_state_layers)
 from .context_logits_plan import FULL_CONTEXT_LOGITS_KEY, context_logits_rows
@@ -10365,12 +10366,8 @@ class PyExecutor:
         if getattr(connector, "context_only", False) is not True:
             return
         request_type = request.py_llm_request_type
-        one_shot = (request_type
-                    == LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION
-                    and request.max_new_tokens == 1
-                    and request.py_beam_width == 1)
         if (request_type != LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
-                and not one_shot):
+                and not is_one_token_request(request)):
             raise ValueError(
                 "kv_connector_config.context_only: this server runs only "
                 "context phases; send context-only requests "

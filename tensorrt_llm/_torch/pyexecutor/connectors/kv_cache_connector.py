@@ -46,7 +46,7 @@ from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.bindings.internal.batch_manager import (
     KvCacheConnectorManager as KvCacheConnectorManagerCpp,
 )
-from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
+from tensorrt_llm.bindings.internal.batch_manager import LlmRequest, LlmRequestType
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
@@ -73,6 +73,20 @@ def _is_dummy_request(request: LlmRequest) -> bool:
     if isinstance(request, PythonLlmRequest):
         return request.is_dummy_request or request.is_attention_dp_dummy
     return request.is_dummy_request is True
+
+
+def is_one_token_request(request: LlmRequest) -> bool:
+    """Whether a combined request ends with its context phase.
+
+    A beam-width-one context-and-generation request with max_tokens=1 takes its
+    token from the prefill, so it runs no generation step and rejects no draft
+    token. A context-only server admits it, e.g. for /health_generate.
+    """
+    return (
+        request.py_llm_request_type == LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION
+        and request.max_new_tokens == 1
+        and request.py_beam_width == 1
+    )
 
 
 # Used to store data for a single inflight request.
@@ -728,17 +742,31 @@ class KvCacheConnectorSchedulerOutputRequest:
 
         is_v2 = isinstance(kv_cache_manager, KVCacheManagerV2)
         tokens = req.get_tokens(0)
+        in_context = req.state in (
+            LlmRequestState.CONTEXT_INIT,
+            LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+        )
 
         new_block_ids_by_layer_group: List[List[int]] = []
         if is_v2:
             # Block hashes have no V2 accessor yet.
             block_hashes = []
             indices_by_group = kv_cache_manager.get_page_indices_by_layer_group(req)
+            # A context chunk can be allocated pages past the tokens it computes,
+            # e.g. for a drafter's lookahead. A connector would save such a
+            # page before its KV is written, so a page is reported from the
+            # step that computes into its block.
+            reported_blocks = None
+            if req.state == LlmRequestState.CONTEXT_INIT:
+                computed_end = req.context_current_position + min(
+                    req.context_remaining_length, req.context_chunk_size
+                )
+                reported_blocks = -(-computed_end // kv_cache_manager.tokens_per_block)
             while len(self.block_ids_by_layer_group) < len(indices_by_group):
                 self.block_ids_by_layer_group.append([])
             for layer_group_id, indices in enumerate(indices_by_group):
                 seen = self.block_ids_by_layer_group[layer_group_id]
-                new_ids = indices[len(seen) :]
+                new_ids = indices[len(seen) : reported_blocks]
                 seen.extend(new_ids)
                 new_block_ids_by_layer_group.append(new_ids)
             # A page index is scoped to a layer group, so several groups cannot
@@ -763,10 +791,7 @@ class KvCacheConnectorSchedulerOutputRequest:
         new_tokens = tokens[len(self.tokens) :]
         self.tokens.extend(new_tokens)
 
-        if req.state in (
-            LlmRequestState.CONTEXT_INIT,
-            LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
-        ):
+        if in_context:
             computed_position = req.context_current_position
             num_scheduled_tokens = min(req.context_remaining_length, req.context_chunk_size)
         else:
@@ -1480,6 +1505,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             and not self.capacity_only
             and not _is_dummy_request(request)
             and request.is_context_only_request is not True
+            and not (self.context_only and is_one_token_request(request))
         )
 
     def _validate_speculative_prefill_request(self, request: LlmRequest) -> None:

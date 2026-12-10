@@ -252,6 +252,7 @@ def test_connector_retention_request_validation(
 
 def test_single_group_priorities_follow_new_page_ordinals() -> None:
     manager = Mock(spec=KVCacheManagerV2)
+    manager.tokens_per_block = 16
     cache = Mock()
     manager.kv_cache_map = {7: cache}
     manager.get_page_indices_by_layer_group.return_value = [[12, 4]]
@@ -284,3 +285,32 @@ def test_single_group_priorities_follow_new_page_ordinals() -> None:
     assert unchanged.new_block_ids == []
     assert unchanged.priorities == []
     cache.get_page_priorities.assert_not_called()
+
+
+def test_a_page_is_reported_once_its_chunk_computes_into_it() -> None:
+    """Pages allocated past a chunk, as for a drafter's lookahead, wait for their chunk."""
+    manager = Mock(spec=KVCacheManagerV2)
+    manager.tokens_per_block = 64
+    req = Mock(
+        request_id=7,
+        py_request_id=7,
+        state=LlmRequestState.CONTEXT_INIT,
+        context_current_position=0,
+        context_remaining_length=129,
+        context_chunk_size=64,
+        kv_cache_retention_config=None,
+        cache_salt=None,
+    )
+    req.get_tokens.return_value = list(range(129))
+    tracker = KvCacheConnectorSchedulerOutputRequest()
+
+    # The first chunk computes block 0; the lookahead already gave block 1 a page.
+    manager.get_page_indices_by_layer_group.return_value = [[4, 5]]
+    assert tracker.update_and_build_data(req, manager).new_block_ids == [4]
+
+    req.context_current_position, req.context_remaining_length = 64, 65
+    manager.get_page_indices_by_layer_group.return_value = [[4, 5, 6]]
+    assert tracker.update_and_build_data(req, manager).new_block_ids == [5]
+
+    req.context_current_position, req.context_remaining_length = 128, 1
+    assert tracker.update_and_build_data(req, manager).new_block_ids == [6]
