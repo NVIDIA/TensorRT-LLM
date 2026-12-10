@@ -55,3 +55,15 @@ def test_a_manifest_without_its_file_list_fails(repo: Path):
     result = _check(repo)
     assert result.returncode == 1
     assert "no files: section" in result.stderr
+
+
+def test_a_path_listed_twice_fails(repo: Path):
+    """A stale sha256 followed by the right one for the same path must not pass."""
+    manifest = repo / NIQL / "NIQL_VERSION"
+    lines = manifest.read_text().splitlines(keepends=True)
+    at = next(i for i, line in enumerate(lines) if line.split()[-1:] == ["README.md"])
+    lines.insert(at, f"{'0' * 64}  README.md\n")
+    manifest.write_text("".join(lines))
+    result = _check(repo)
+    assert result.returncode == 1
+    assert "README.md is listed twice" in result.stderr
