@@ -479,7 +479,9 @@ __device__ inline void applyMaskFromInputSlidingAndSpecDec(Warp const& warp, War
     uint16_t const* uint16Mask = reinterpret_cast<uint16_t const*>(mask);
     constexpr uint64_t fullMask = ~uint64_t{0};
     Range const tileRange = {warpTileTokenBeg, warpTileTokenBeg + warpTile.x};
-    Range const maxMaskOutRange = {0, mha::max(0, tok0WinBeg) + (nbValidRows / MMAS_N_PER_MASK - 1)};
+    // Query token r masks out the first (tok0WinBeg + r) keys, so the last query token (actualQSeqLen - 1) has the
+    // largest leading mask and decides whether a tile needs it.
+    Range const maxMaskOutRange = {0, uint32_t(mha::max(0, tok0WinBeg)) + (actualQSeqLen - 1)};
     bool const ctaNeedBegMask = tileRange.beg < maxMaskOutRange.end;
     assert(ctaNeedBegMask == overlap(tileRange, maxMaskOutRange));
     int32_t const tok0NbMaskOut = int32_t(tok0WinBeg) - int32_t(warpTileTokenBeg);
