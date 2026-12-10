@@ -900,21 +900,27 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                             for k_tile in cutlass.range(P, k_tile_cnt - P, 1, unroll=1):
                                 h = ab_consumer.wait_and_advance()
                                 if cutlass.const_expr(self.a_collector):
+                                    # pyrefly: ignore [unbound-name]
                                     soff = cutlass.Int32(h.index) * stage_bytes
+                                    # pyrefly: ignore [unbound-name]
                                     da = desc_a_root.advance_start_address(soff)
+                                    # pyrefly: ignore [unbound-name]
                                     db0 = desc_b_roots[0].advance_start_address(soff)
                                     db1 = desc_b_roots[1].advance_start_address(soff)
                                     if prims.elect_sync():
-                                        for kp in cutlass.range_constexpr(num_kphase):
+                                        for kp in cutlass.range_constexpr(
+                                            num_kphase,  # pyrefly: ignore [unbound-name]
+                                        ):
+                                            # pyrefly: ignore [unbound-name]
                                             koff = kp * kphase_bytes
                                             dak = da.advance_start_address(koff)
                                             prims.tcgen05_mma(
                                                 prims.Tcgen05MMAKind.F16,
                                                 prims.CTAGroup.CTA_2,
-                                                acc_tmem[0],
+                                                acc_tmem[0],  # pyrefly: ignore [unbound-name]
                                                 dak,
                                                 db0.advance_start_address(koff),
-                                                idesc,
+                                                idesc,  # pyrefly: ignore [unbound-name]
                                                 True,
                                                 collector_op=prims.Tcgen05MMACollectorOp.FILL,
                                             )

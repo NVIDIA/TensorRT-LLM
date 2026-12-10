@@ -140,13 +140,14 @@ class LlmManager:
                 _postproc_params=post_proc_params,
                 streaming=self.streaming,
                 lora_request=request.lora_request)
+            response = None
             if self.streaming:
                 async for stream_output in output:
                     if time_on_first_token is None:
                         time_on_first_token = time.perf_counter_ns()
                         response = stream_output
-            else:
-                response: RequestOutput = await output.aresult()
+            if response is None:
+                response = await output.aresult()
 
         response_end_timestamp = time.perf_counter_ns()
 

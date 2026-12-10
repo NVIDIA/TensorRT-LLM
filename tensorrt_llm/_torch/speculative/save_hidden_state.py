@@ -1,6 +1,6 @@
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional, Set
+from typing import TYPE_CHECKING, Collection, List, Optional
 
 import torch
 
@@ -135,7 +135,7 @@ class SaveHiddenStatesSpecMetadata(SpecMetadata):
     Captures hidden states from specified layers during forward pass.
     """
     # The layers to capture hidden states from
-    layers_to_capture: Optional[Set[int]] = None
+    layers_to_capture: Optional[Collection[int]] = None
     # The hidden size
     hidden_size: int = 0
     # Max number of tokens
@@ -158,12 +158,11 @@ class SaveHiddenStatesSpecMetadata(SpecMetadata):
             self.layers_to_capture = _get_eagle3_default_capture_layers(
                 self.num_model_layers) + (-1, )
         else:
-            self.layers_to_capture = sorted(list(self.layers_to_capture))
+            layers = sorted(self.layers_to_capture)
             # Handle -1 (last layer) - move to end of list
-            if self.layers_to_capture and self.layers_to_capture[0] == -1:
-                self.layers_to_capture = self.layers_to_capture[1:] + [
-                    self.layers_to_capture.pop(0)
-                ]
+            if layers and layers[0] == -1:
+                layers.append(layers.pop(0))
+            self.layers_to_capture = layers
         self.num_capture_layers = len(self.layers_to_capture)
 
     def is_layer_capture(self, layer_id: int):

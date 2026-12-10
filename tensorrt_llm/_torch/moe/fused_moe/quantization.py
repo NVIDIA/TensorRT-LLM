@@ -494,6 +494,7 @@ class FusedMoEMethodBase(ABC):
         for local_slot_id, expert_id in enumerate(load_expert_ids):
             # expert_idx is the local slot index of current rank
             expert_idx = local_slot_id
+            w1_bias = w3_bias = w2_bias = None
 
             if weight_loading_mode in [
                     MoEWeightLoadingMode.VANILLA,
@@ -620,6 +621,7 @@ class FusedMoEMethodBase(ABC):
                     device='cpu')
                 setattr(module, 'local_shared_w2_tensors',
                         local_shared_w2_tensors)
+            local_shared_w3_w1_bias_tensors = local_shared_w2_bias_tensors = None
             if module.bias:
                 if getattr(module, 'local_shared_w3_w1_bias_tensors',
                            None) is not None:
@@ -2132,6 +2134,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
         assert self.device.type == "cuda"
 
         # fc31 scales
+        all_w3_w1_weight_scale_2_greater = all_w2_weight_scale_2 = None
         w4a8_custom = module.weight_loading_mode == MoEWeightLoadingMode.W4A8_CUSTOM
         has_pre_quant_scale = (module.sm_version != 90
                                or module.quant_config.pre_quant_scale

@@ -237,6 +237,7 @@ def _bmm_chunk_fwd(a,
     has_groups = a.dim() == 4
     if not has_groups:
         batch, seqlen, k = a.shape
+        ngroups = 1
     else:
         batch, seqlen, ngroups, k = a.shape
     assert b.shape == a.shape

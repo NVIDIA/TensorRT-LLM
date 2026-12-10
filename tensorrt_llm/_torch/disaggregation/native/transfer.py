@@ -28,7 +28,18 @@ from collections import OrderedDict, defaultdict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Optional, Set, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Set,
+    Union,
+    cast,
+)
 
 import msgpack
 import numpy as np
@@ -110,6 +121,7 @@ from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggSchedul
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.disaggregation.base.agent import TransferStatus
+    from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import BindingsNixlTransferAgent
 
 AttentionTypeCpp = tensorrt_llm.bindings.internal.batch_manager.AttentionType
 LlmRequestType = tensorrt_llm.bindings.internal.batch_manager.LlmRequestType
@@ -1754,7 +1766,9 @@ class Sender(SenderBase):
                         wait_s = 0.0
                         submit_started_at = time.monotonic()
                         try:
-                            status = self._agent.submit_transfer_requests(member)
+                            # Direct recovery runs only with the native agent, whose wait is interruptible.
+                            agent = cast("BindingsNixlTransferAgent", self._agent)
+                            status = agent.submit_transfer_requests(member)
                             if index == 0 and on_submitted is not None:
                                 with disagg_diagnostics.suppress_diagnostic_errors():
                                     on_submitted()
@@ -2847,6 +2861,7 @@ class Sender(SenderBase):
             src_block_ids = src_block_ids_per_groups[self_lg]
             dst_block_ids = dst_block_ids_per_groups[peer_lg]
 
+            ring_blocks = None
             # Extract regions: STATE = per-layer ptrs, PAGED = per-block ptrs
             if lg_info.kind == CacheKind.STATE:
                 if src_block_ids.size == 0 or dst_block_ids.size == 0:
@@ -2881,10 +2896,14 @@ class Sender(SenderBase):
                     continue
                 src_region = extractor.extract(src_block_ids, self_lg, self_pi)
                 dst_region = peer_extractor.extract(dst_block_ids, peer_lg, peer_pi)
+                ring_blocks = (paired, helix_stride, tpb)
 
             # Map and collect fragments (same for all layer types)
             mapper = self._registrar.get_kv_map(peer_ri, (self_lg, self_pi), (peer_lg, peer_pi))
             if isinstance(mapper, RingMapper):
+                if ring_blocks is None:
+                    raise ValueError("Ring mapping requires a paged cache group")
+                paired, helix_stride, tpb = ring_blocks
                 # A ring holds positions, not a region: move the positions both
                 # rings retain at the end of this piece into each side's slots.
                 global_ordinals = (
@@ -3173,11 +3192,13 @@ class Sender(SenderBase):
     def _handle_cancel_session(self, message: list[bytes]):
         unique_rid = int(message[1])
         routed = len(message) == 4
+        route = None
         marker = None
         if routed:
             rank = int(message[3])
             peer = self._registrar.get_peer_rank_info(message[2].decode(), rank)
-            marker = _SessionQuiescence(unique_rid, rank, peer.self_endpoint)
+            route = _SessionQuiescence(unique_rid, rank, peer.self_endpoint)
+            marker = route
         unsubmitted = []
         expired_proof = None
         with self._sessions_lock:
@@ -3202,9 +3223,9 @@ class Sender(SenderBase):
             ):
                 with self._peer_requests_lock:
                     unsubmitted = list(self._peer_requests.get(unique_rid, {}).values())
-            if routed:
+            if route is not None:
                 expired_proof = getattr(self, "_expired_bounce_requests", {}).get(
-                    (unique_rid, rank)
+                    (unique_rid, route.peer_rank)
                 )
         try:
             if session is not None:
@@ -3224,11 +3245,11 @@ class Sender(SenderBase):
                 self._send_failed_result_to_receiver(
                     info, include_aux=info.aux_slot is not None and info.slice_id == 0
                 )
-        if expired_proof is not None:
+        if expired_proof is not None and route is not None:
             _, slice_id, token = expired_proof
             message = self._no_submission_msg(unique_rid, slice_id, token)
-            self._send_task_queues[hash((unique_rid, rank)) % self._num_threads].put(
-                (peer.self_endpoint, message)
+            self._send_task_queues[hash((unique_rid, route.peer_rank)) % self._num_threads].put(
+                (route.endpoint, message)
             )
 
     def _queue_session_quiescence(
@@ -4837,13 +4858,13 @@ class Receiver(ReceiverBase):
             and params.schedule_style == DisaggScheduleStyle.CONTEXT_FIRST
         )
         try:
-            if protected_context_first:
-                info_endpoint = self._extract_info_endpoint(params)
+            info_endpoint = self._extract_info_endpoint(params) if protected_context_first else None
+            if info_endpoint is not None:
                 cached_error = self._context_first_incompatible_peers.get(info_endpoint)
                 if cached_error is not None:
                     raise PeerIncompatibleError(cached_error)
             peer_infos: RankInfo = self._get_sender_info(params)
-            if protected_context_first:
+            if info_endpoint is not None:
                 try:
                     validate_context_first_peer(self._registrar.self_rank_info, peer_infos)
                 except ValueError as error:
@@ -4884,6 +4905,7 @@ class Receiver(ReceiverBase):
         if sender_dp_rank is not None:
             # Normal path: ctx_dp_rank is known, send to overlapping ranks.
             peer_overlap = self._registrar.get_peer_overlap(peer_infos, sender_dp_rank)
+            task.expected_transfers = len(peer_overlap.ranks)
         else:
             # Gen-first with ADP: ctx_dp_rank unknown — broadcast REQUEST_DATA
             # to ALL ctx sender ranks so every DP group receives it.
@@ -4902,12 +4924,7 @@ class Receiver(ReceiverBase):
             )
             peer_overlap = type(dp0_overlap)(ranks=all_ranks)
 
-        # In gen-first ADP broadcast, peer_overlap contains the union of all DP
-        # groups, but expected_transfers should reflect per-DP-group count since
-        # only one DP group will actually process the context request.
-        if sender_dp_rank is not None:
-            task.expected_transfers = len(peer_overlap.ranks)
-        else:
+            # A single DP group serves the broadcast request.
             task.expected_transfers = len(dp0_overlap.ranks)
         session = self._get_session(task._unique_rid)
         if session is None:

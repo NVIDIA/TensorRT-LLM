@@ -133,12 +133,17 @@ def stage_spec_overlap_inputs(
     length (minus ``tokens_per_step`` for the kv lengths) in its rows, counted from
     ``first_previous_row``, and zero everywhere else.
     """
-    total = segment_ends[-1]
-    batch = segment_ends[3] - segment_ends[2]
+    ids_end, drafts_end, accepted_end, slots_end, positions_end, total = segment_ends
+    batch = slots_end - accepted_end
     count = max(total, batch * tokens_per_step, position_offsets.numel(), kv_lens_offsets.numel())
     _stage_kernel[(triton.cdiv(count, _BLOCK),)](
         slab,
-        *segment_ends,
+        ids_end,
+        drafts_end,
+        accepted_end,
+        slots_end,
+        positions_end,
+        total,
         input_ids,
         draft_tokens,
         num_accepted_draft_tokens,

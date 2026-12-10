@@ -1434,10 +1434,12 @@ class NVLinkOneSided(Communication):
         if addend is not None and addend_ready is not None:
             torch.cuda.current_stream().wait_event(addend_ready)
         out = torch.empty((local_num_tokens, hidden), dtype=payload.dtype, device=payload.device)
+        target_ranks, send_indices = metadata
         return pull_reduce(
             payload[self.ep_rank],
             peer_payload[self.ep_rank],
-            *metadata,
+            target_ranks,
+            send_indices,
             self.ep_rank,
             out,
             addend,

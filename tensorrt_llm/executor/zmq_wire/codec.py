@@ -123,7 +123,7 @@ class _BlobStoreProtocol(Protocol):
         session_id: int = 0,
         handle: Optional[int] = None,
         expected_digest: bytes = b"",
-    ) -> ProtoMessage: ...
+    ) -> pb.common_pb2.BlobLocation: ...
 
     def get_blob(
         self,
@@ -134,10 +134,10 @@ class _BlobStoreProtocol(Protocol):
         length: int = 0,
     ) -> tuple[bytes, bytes]: ...
 
-    def track_shm(self, session_id: int, handle: int, loc: ProtoMessage) -> None: ...
+    def track_shm(self, session_id: int, handle: int, loc: pb.common_pb2.ShmLocation) -> None: ...
 
     def remove_shm(
-        self, session_id: int, handle: int, loc: ProtoMessage, *, unlink: bool = True
+        self, session_id: int, handle: int, loc: pb.common_pb2.ShmLocation, *, unlink: bool = True
     ) -> bool: ...
 
     def remove_blob(self, blob_id: int, *, session_id: int = 0) -> bool: ...
@@ -240,7 +240,7 @@ def encode_tensor_ref(
     blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     handle: Optional[int] = None,
-) -> ProtoMessage:
+) -> pb.common_pb2.TensorRef:
     """Encode a tensor (RawTensor / torch.Tensor / np.ndarray) into common_pb2.TensorRef."""
     if isinstance(tensor, pb.common_pb2.TensorRef):
         return tensor
@@ -302,7 +302,7 @@ _TRACKED_ENCODE_ROLLBACK = threading.local()
 
 @dataclasses.dataclass(slots=True)
 class _EncodeRollbackJournal:
-    shm: list[tuple[_BlobStoreProtocol, int, int, ProtoMessage]] = dataclasses.field(
+    shm: list[tuple[_BlobStoreProtocol, int, int, pb.common_pb2.ShmLocation]] = dataclasses.field(
         default_factory=list
     )
     blobs: list[tuple[_BlobStoreProtocol, int, int]] = dataclasses.field(default_factory=list)
@@ -351,7 +351,7 @@ def _record_encode_rollback(callback: Callable[[], None]) -> None:
 
 
 def _record_tracked_shm(
-    store: _BlobStoreProtocol, session_id: int, handle: int, loc: ProtoMessage
+    store: _BlobStoreProtocol, session_id: int, handle: int, loc: pb.common_pb2.ShmLocation
 ) -> None:
     journal: Optional[_EncodeRollbackJournal] = getattr(_TRACKED_ENCODE_ROLLBACK, "journal", None)
     if journal is not None:
@@ -386,16 +386,16 @@ def _record_tracked_cuda_ipc(
             journal.cuda_ipc.append(entry)
 
 
-def _record_untracked_shm(loc: ProtoMessage) -> None:
+def _record_untracked_shm(loc: pb.common_pb2.ShmLocation) -> None:
     written = getattr(_UNTRACKED_SHM, "locations", None)
     if written is not None:
         written.append(loc)
 
 
 @contextlib.contextmanager
-def capture_untracked_shm() -> Iterator[list[ProtoMessage]]:
+def capture_untracked_shm() -> Iterator[list[pb.common_pb2.ShmLocation]]:
     """Collect SHM locations written on this thread so callers can unlink them on send failure."""
-    captured: list[ProtoMessage] = []
+    captured: list[pb.common_pb2.ShmLocation] = []
     outer = getattr(_UNTRACKED_SHM, "locations", None)
     _UNTRACKED_SHM.locations = captured
     try:
@@ -418,7 +418,7 @@ def capture_encode_rollback() -> Iterator[_EncodeRollbackJournal]:
         _TRACKED_ENCODE_ROLLBACK.journal = outer
 
 
-def unlink_untracked_shm(locations: Sequence[ProtoMessage]) -> None:
+def unlink_untracked_shm(locations: Sequence[pb.common_pb2.ShmLocation]) -> None:
     """Unlink SHM segments of an encoded frame that will not reach its reader."""
     for loc in locations:
         try:
@@ -427,9 +427,9 @@ def unlink_untracked_shm(locations: Sequence[ProtoMessage]) -> None:
             logger.warning("Failed to unlink serve_engine SHM segment %s: %s", loc.name, exc)
 
 
-def shm_locations_in(message: ProtoMessage) -> list[ProtoMessage]:
+def shm_locations_in(message: ProtoMessage) -> list[pb.common_pb2.ShmLocation]:
     """Return every common_pb2.ShmLocation inside a protobuf message."""
-    found: list[ProtoMessage] = []
+    found: list[pb.common_pb2.ShmLocation] = []
     stack: list[ProtoMessage] = [message]
     while stack:
         msg = stack.pop()
@@ -450,7 +450,7 @@ def shm_locations_in(message: ProtoMessage) -> list[ProtoMessage]:
 
 
 def decode_tensor_ref(
-    ref: ProtoMessage,
+    ref: pb.common_pb2.TensorRef,
     *,
     blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
@@ -489,7 +489,7 @@ def decode_tensor_ref(
     raise ValueError(f"TensorRef missing location oneof (got {loc_kind!r})")
 
 
-def encode_inline_tensor(tensor: object) -> ProtoMessage:
+def encode_inline_tensor(tensor: object) -> pb.common_pb2.InlineTensor:
     if isinstance(tensor, pb.common_pb2.InlineTensor):
         return tensor
     dt, shape, raw_buf, _dev = _tensor_to_raw_view(tensor)
@@ -497,7 +497,7 @@ def encode_inline_tensor(tensor: object) -> ProtoMessage:
     return pb.common_pb2.InlineTensor(dtype=dt, shape=shape, data=raw)
 
 
-def decode_inline_tensor(msg: ProtoMessage, *, prefer_torch: bool = True) -> object:
+def decode_inline_tensor(msg: pb.common_pb2.InlineTensor, *, prefer_torch: bool = True) -> object:
     return _raw_to_tensor(msg.dtype, list(msg.shape), msg.data, prefer_torch=prefer_torch)
 
 
@@ -691,7 +691,7 @@ class DecodedRequest:
     # Same-machine monotonic steady-clock arrival timestamp (ns); None when unset
     arrival_time_ns: Optional[int] = None
     # Raw protobuf message preserved for zero-loss inspection / digest computation
-    raw_proto: Optional[ProtoMessage] = None
+    raw_proto: pb.request_pb2.Request | None = None
 
 
 @dataclasses.dataclass(slots=True)
@@ -709,9 +709,9 @@ class DecodedCancelBatch:
 # ============================================================================
 
 
-def _extract_logit_bias(sp: object) -> list[ProtoMessage]:
+def _extract_logit_bias(sp: object) -> list[pb.request_pb2.LogitBias]:
     """Extract sparse logit_bias entries from sparse pairs, dict, or dense tensor/list."""
-    entries: list[ProtoMessage] = []
+    entries: list[pb.request_pb2.LogitBias] = []
     # Explicit sparse list/dict on sampling_params if present (e.g. logit_bias)
     sparse = getattr(sp, "logit_bias", None)
     if sparse is not None:
@@ -767,7 +767,9 @@ def _extract_logit_bias(sp: object) -> list[ProtoMessage]:
     return entries
 
 
-def _encode_sampling_params(sp: object, msg: Optional[ProtoMessage] = None) -> ProtoMessage:
+def _encode_sampling_params(
+    sp: object, msg: Optional[pb.request_pb2.SamplingParams] = None
+) -> pb.request_pb2.SamplingParams:
     """Encode SamplingParams (all 23 proto fields) into request_pb2.SamplingParams."""
     if msg is None:
         msg = pb.request_pb2.SamplingParams()
@@ -841,7 +843,9 @@ def _encode_sampling_params(sp: object, msg: Optional[ProtoMessage] = None) -> P
     return msg
 
 
-def _encode_stop_params(sp: object, msg: Optional[ProtoMessage] = None) -> ProtoMessage:
+def _encode_stop_params(
+    sp: object, msg: pb.request_pb2.StopParams | None = None
+) -> pb.request_pb2.StopParams:
     """Encode StopParams (all 7 fields) into request_pb2.StopParams."""
     if msg is None:
         msg = pb.request_pb2.StopParams()
@@ -895,7 +899,7 @@ def _encode_stop_params(sp: object, msg: Optional[ProtoMessage] = None) -> Proto
     return msg
 
 
-def _encode_output_options(sp: object, req: object) -> Optional[ProtoMessage]:
+def _encode_output_options(sp: object, req: object) -> pb.request_pb2.OutputOptions | None:
     """Encode OutputOptions into request_pb2.OutputOptions."""
     msg = pb.request_pb2.OutputOptions()
     has_any = False
@@ -982,7 +986,7 @@ def _encode_output_options(sp: object, req: object) -> Optional[ProtoMessage]:
     return msg if has_any else None
 
 
-def _encode_guided_decoding(gd: object) -> Optional[ProtoMessage]:
+def _encode_guided_decoding(gd: object) -> Optional[pb.request_pb2.GuidedDecoding]:
     """Encode GuidedDecoding (all 6 kinds including choice)."""
     if gd is None:
         return None
@@ -1096,7 +1100,7 @@ def _encode_processors(sp: object, req: object, *, strict: bool) -> list[str]:
     return named_procs
 
 
-def _encode_lora(lora: object) -> Optional[ProtoMessage]:
+def _encode_lora(lora: object) -> pb.request_pb2.LoraRef | None:
     if lora is None:
         return None
     if isinstance(lora, pb.request_pb2.LoraRef):
@@ -1121,7 +1125,7 @@ def _encode_lora(lora: object) -> Optional[ProtoMessage]:
     return msg
 
 
-def _encode_scheduling(req: object) -> Optional[ProtoMessage]:
+def _encode_scheduling(req: object) -> pb.request_pb2.SchedulingParams | None:
     sched = getattr(req, "scheduling_params", None)
     conv = getattr(req, "conversation_params", None)
     priority = getattr(req, "priority", None)
@@ -1192,7 +1196,7 @@ def _timedelta_or_int_to_u32_ms(dur: object, field_name: str) -> int:
     return ms
 
 
-def _encode_kv_params(req: object) -> Optional[ProtoMessage]:
+def _encode_kv_params(req: object) -> Optional[pb.request_pb2.KvParams]:
     salt = getattr(req, "cache_salt", None)
     ret = getattr(req, "kv_cache_retention_config", None)
     hints = getattr(req, "kv_hints", None)
@@ -1308,7 +1312,7 @@ def _encode_kv_params(req: object) -> Optional[ProtoMessage]:
     return msg
 
 
-def _encode_trace(headers: object) -> Optional[ProtoMessage]:
+def _encode_trace(headers: object) -> pb.request_pb2.TraceContext | None:
     if not headers:
         return None
     if isinstance(headers, pb.request_pb2.TraceContext):
@@ -1328,7 +1332,7 @@ def _encode_multimodal(
     blob_store: Optional[_BlobStoreProtocol],
     session_id: int,
     handle: int,
-) -> Optional[ProtoMessage]:
+) -> pb.request_pb2.MultimodalInput | None:
     """Encode MultimodalInput (MEDIA or PREPROCESSED + CAP-20 extensions + large tensors)."""
     if mm_params is None:
         return None
@@ -1732,7 +1736,7 @@ def _encode_multimodal(
         else:
             raise TypeError(f"Unsupported model_input value at {path!r}: {type(val).__name__}")
 
-    def _encode_item_metadata(meta: object, dst: ProtoMessage) -> None:
+    def _encode_item_metadata(meta: object, dst: pb.request_pb2.MultimodalItemMetadata) -> None:
         if meta is None:
             return
         for mod, idx in getattr(meta, "item_refs", ()):
@@ -1874,7 +1878,7 @@ def encode_generation_requests(
     ),
     max_inline_bytes: int = 256 * 1024,
     strict: bool = True,
-) -> ProtoMessage:
+) -> pb.session_pb2.ClientMessage:
     """Encode GenerationRequest objects into session_pb2.ClientMessage(submit_batch=...).
 
     Raises DisaggNotSupportedError for a request whose disaggregated-serving state has no
@@ -1886,7 +1890,7 @@ def encode_generation_requests(
     batch = cmsg.submit_batch
     batch.consumed_frame_seq = int(consumed_frame_seq)
     seen_handles: set[int] = set()
-    written_shm: list[ProtoMessage] = []
+    written_shm: list[pb.common_pb2.ShmLocation] = []
     outer_shm = getattr(_UNTRACKED_SHM, "locations", None)
     _UNTRACKED_SHM.locations = written_shm
     rollback_journal = _EncodeRollbackJournal()
@@ -1922,7 +1926,7 @@ def encode_generation_requests(
 
 
 def _encode_requests_into(
-    batch: ProtoMessage,
+    batch: pb.session_pb2.SubmitBatch,
     requests: Sequence[object],
     seen_handles: set[int],
     *,
@@ -2060,7 +2064,7 @@ def _encode_requests_into(
 # ============================================================================
 
 
-def _decode_sampling_params(msg: ProtoMessage) -> dict[str, object]:
+def _decode_sampling_params(msg: pb.request_pb2.SamplingParams) -> dict[str, object]:
     out: dict[str, object] = {
         "num_sequences": int(msg.num_sequences) if msg.num_sequences else 1,
         "beam_width": int(msg.beam_width) if msg.beam_width else 0,
@@ -2093,7 +2097,7 @@ def _decode_sampling_params(msg: ProtoMessage) -> dict[str, object]:
     return out
 
 
-def _decode_stop_params(msg: ProtoMessage) -> dict[str, object]:
+def _decode_stop_params(msg: pb.request_pb2.StopParams) -> dict[str, object]:
     return {
         "max_tokens": int(msg.max_tokens) if msg.HasField("max_tokens") else None,
         "min_tokens": int(msg.min_tokens) if msg.HasField("min_tokens") else None,
@@ -2105,7 +2109,7 @@ def _decode_stop_params(msg: ProtoMessage) -> dict[str, object]:
     }
 
 
-def _decode_output_options(msg: ProtoMessage) -> dict[str, object]:
+def _decode_output_options(msg: pb.request_pb2.OutputOptions) -> dict[str, object]:
     logprob_rank_val = bool(msg.logprob_rank) if msg.HasField("logprob_rank") else True
     return {
         "logprobs": int(msg.logprobs) if msg.HasField("logprobs") else None,
@@ -2133,7 +2137,7 @@ def _decode_output_options(msg: ProtoMessage) -> dict[str, object]:
     }
 
 
-def _decode_guided(msg: ProtoMessage) -> Optional[dict[str, object]]:
+def _decode_guided(msg: pb.request_pb2.GuidedDecoding) -> Optional[dict[str, object]]:
     kind = msg.WhichOneof("kind")
     if kind is None:
         return None
@@ -2143,7 +2147,7 @@ def _decode_guided(msg: ProtoMessage) -> Optional[dict[str, object]]:
 
 
 def _decode_multimodal(
-    msg: ProtoMessage,
+    msg: pb.request_pb2.MultimodalInput,
     *,
     blob_store: Optional[_BlobStoreProtocol],
     session_id: int,
@@ -2273,7 +2277,7 @@ def _decode_multimodal(
 
 
 def decode_request_proto(
-    req: ProtoMessage,
+    req: pb.request_pb2.Request,
     *,
     blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
@@ -2423,7 +2427,7 @@ def decode_request_proto(
 
 
 def decode_submit_batch(
-    batch: ProtoMessage,
+    batch: pb.session_pb2.SubmitBatch | pb.session_pb2.ClientMessage,
     *,
     blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
@@ -2467,7 +2471,7 @@ def encode_cancel_batch(
     all_flag: bool = False,
     all_reason: Optional[int] = None,
     consumed_frame_seq: int = 0,
-) -> ProtoMessage:
+) -> pb.session_pb2.ClientMessage:
     """Encode a CancelBatch inside session_pb2.ClientMessage."""
     cb = pb.session_pb2.CancelBatch(
         all=bool(all_flag),
@@ -2480,7 +2484,9 @@ def encode_cancel_batch(
     return pb.session_pb2.ClientMessage(cancel_batch=cb)
 
 
-def decode_cancel_batch(msg: ProtoMessage) -> DecodedCancelBatch:
+def decode_cancel_batch(
+    msg: pb.session_pb2.CancelBatch | pb.session_pb2.ClientMessage,
+) -> DecodedCancelBatch:
     """Decode session_pb2.CancelBatch (or ClientMessage) into DecodedCancelBatch."""
     if isinstance(msg, pb.session_pb2.ClientMessage):
         if msg.WhichOneof("payload") != "cancel_batch":
@@ -2628,7 +2634,7 @@ def encode_prompt_logprobs(
     blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     handle: Optional[int] = None,
-) -> ProtoMessage:
+) -> pb.output_pb2.PromptLogprobs:
     """Encode prompt logprobs into output_pb2.PromptLogprobs (inline, SHM, or Blob)."""
     count = len(entries)
     if len(target_token_ids) != count:
@@ -2709,7 +2715,7 @@ def encode_prompt_logprobs(
 
 
 def decode_prompt_logprobs(
-    msg: ProtoMessage,
+    msg: pb.output_pb2.PromptLogprobs,
     *,
     blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
@@ -2901,6 +2907,20 @@ class _FastZmqStepResult:
         "avg_decoded_tokens_per_iter",
     )
 
+    is_final: bool
+    is_request_done: bool
+    sequence_index: int
+    output_token_ids: list[list[int]]
+    cum_log_probs: Optional[list[float]]
+    log_probs: Optional[list[list[float | dict[int, ZmqLogprob]]]]
+    finish_reasons: list[object]
+    stop_index: int
+    replace_from: int
+    row_flags: int
+    cached_tokens: int
+    decoding_iter: int
+    avg_decoded_tokens_per_iter: Optional[float]
+
     context_phase_params: object = None
     signed_handoff: object = None
     context_logits: object = None
@@ -2960,7 +2980,7 @@ class ZmqStepResponse:
 # ============================================================================
 
 
-def _encode_timing(timing: object) -> ProtoMessage:
+def _encode_timing(timing: object) -> pb.output_pb2.RequestTiming:
     if isinstance(timing, pb.output_pb2.RequestTiming):
         return timing
     # Native C++ bindings.executor.RequestPerfMetrics has .timing_metrics & .kv_cache_metrics
@@ -3135,7 +3155,7 @@ def _encode_time_breakdown(
     blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     handle: Optional[int] = None,
-) -> ProtoMessage:
+) -> pb.output_pb2.TimeBreakdown:
     if isinstance(tb, pb.output_pb2.TimeBreakdown):
         return tb
     msg = pb.output_pb2.TimeBreakdown(
@@ -3322,7 +3342,9 @@ def _has_ctx_chunk_stats(res: object) -> bool:
     return _ctx_chunk_stats_triple(res) is not None
 
 
-def _populate_ctx_chunk_stats(target: ProtoMessage, res: object) -> None:
+def _populate_ctx_chunk_stats(
+    target: pb.output_pb2.PromptInfo | pb.output_pb2.FinalInfo, res: object
+) -> None:
     """Copy chunked-context prefill counters from ``res`` onto ``target.ctx_chunks``."""
     stats = _ctx_chunk_stats_triple(res)
     if stats is None:
@@ -3335,7 +3357,7 @@ def _populate_ctx_chunk_stats(target: ProtoMessage, res: object) -> None:
     cc.num_chunks = num_chunks
 
 
-def _restore_ctx_chunk_stats(res: ZmqStepResult, cc: ProtoMessage) -> None:
+def _restore_ctx_chunk_stats(res: ZmqStepResult, cc: pb.output_pb2.ContextChunkStats) -> None:
     """Restore chunked-context prefill counters from a decoded ContextChunkStats message."""
     res.ctx_computed_tokens = int(cc.computed_tokens)
     res.ctx_first_begin = int(cc.first_begin) if cc.HasField("first_begin") else -1
@@ -3775,9 +3797,9 @@ def _build_frame_rows(
                     flags |= wc.ROW_FLAG_OMIT_FIRST_LOGPROB
 
             # Lazily allocate RowExtra only when at least one cold field is emitted.
-            extra: ProtoMessage | None = None
+            extra: pb.output_pb2.RowExtra | None = None
 
-            def _ensure_extra() -> ProtoMessage:
+            def _ensure_extra() -> pb.output_pb2.RowExtra:
                 nonlocal extra
                 if extra is None:
                     extra = pb.output_pb2.RowExtra()
@@ -4381,7 +4403,7 @@ def encode_step_responses_bytes(
             if fast_bytes is not None:
                 return fast_bytes
 
-    written_shm: list[ProtoMessage] = []
+    written_shm: list[pb.common_pb2.ShmLocation] = []
     outer_shm = getattr(_UNTRACKED_SHM, "locations", None)
     _UNTRACKED_SHM.locations = written_shm
     rollback_journal = _EncodeRollbackJournal()
@@ -4456,13 +4478,13 @@ def encode_step_responses(
     streaming_cids: Optional[Collection[int]] = None,
     prompt_len_by_client: Optional[Mapping[int, int]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
-) -> ProtoMessage:
+) -> pb.session_pb2.ServerMessage:
     """Encode step responses (LlmResponse / ZmqStepResponse / dict) into ServerMessage(frame=...).
 
     Raises DisaggNotSupportedError for a result whose disaggregated-serving state has no
     serve_engine.v1 field (see disagg_codec.unsupported_result_reason).
     """
-    written_shm: list[ProtoMessage] = []
+    written_shm: list[pb.common_pb2.ShmLocation] = []
     outer_shm = getattr(_UNTRACKED_SHM, "locations", None)
     _UNTRACKED_SHM.locations = written_shm
     rollback_journal = _EncodeRollbackJournal()
@@ -4516,7 +4538,7 @@ def encode_step_responses(
 # ============================================================================
 
 
-def _decode_timing(msg: ProtoMessage) -> dict[str, object]:
+def _decode_timing(msg: pb.output_pb2.RequestTiming) -> dict[str, object]:
     out: dict[str, object] = {
         "host_accept_ns": int(msg.host_accept_ns),
         "kv_cache_hit_rate": float(msg.kv_cache_hit_rate),
@@ -4547,7 +4569,7 @@ def _decode_timing(msg: ProtoMessage) -> dict[str, object]:
 
 
 def _decode_time_breakdown(
-    msg: ProtoMessage,
+    msg: pb.output_pb2.TimeBreakdown,
     *,
     blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
@@ -4590,7 +4612,7 @@ def _decode_time_breakdown(
             _allow_indirection=False,
         )
 
-    def _dec_step(st: ProtoMessage) -> dict[str, object]:
+    def _dec_step(st: pb.output_pb2.StepTiming) -> dict[str, object]:
         d: dict[str, object] = {
             "forward_start_us": int(st.forward_start_us),
             "forward_end_us": int(st.forward_end_us),
@@ -4625,6 +4647,7 @@ def _decode_single_non_error_row(
     fseq: int,
     fr_map: Mapping[int, object],
     *,
+    extra: pb.output_pb2.RowExtra | None,
     blob_store: Optional[_BlobStoreProtocol],
     session_id: int,
     unlink_shm: bool,
@@ -4632,8 +4655,6 @@ def _decode_single_non_error_row(
 ) -> ZmqStepResponse:
     """Decode one validated non-error ``FrameRow`` into a ``ZmqStepResponse``."""
     from . import disagg_codec
-
-    extra = row.extra
 
     # Reconstruct per-token logprobs
     log_probs_out: Optional[list[list[float | dict[int, ZmqLogprob]]]] = None
@@ -4846,7 +4867,7 @@ def _decode_frame_rows(
     fr_map = _get_finish_reason_map()
 
     for row in rows:
-        extra = row.extra
+        extra = row.parsed_extra()
         # Error termination row (or unknown finish enum value treated as ERROR per common.proto)
         if row.finish == pb.common_pb2.FINISH_REASON_ERROR or row.finish not in fr_map:
             if row.finish == pb.common_pb2.FINISH_REASON_ERROR:
@@ -4888,6 +4909,7 @@ def _decode_frame_rows(
                     row,
                     fseq,
                     fr_map,
+                    extra=extra,
                     blob_store=blob_store,
                     session_id=session_id,
                     unlink_shm=True,
@@ -4928,6 +4950,7 @@ def _decode_frame_rows(
                 row,
                 fseq,
                 fr_map,
+                extra=extra,
                 blob_store=blob_store,
                 session_id=session_id,
                 unlink_shm=False,
@@ -5065,7 +5088,7 @@ def decode_step_server_message_bytes(
 
 
 def decode_step_frame(
-    frame: ProtoMessage,
+    frame: pb.output_pb2.Frame | pb.session_pb2.ServerMessage,
     *,
     blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,

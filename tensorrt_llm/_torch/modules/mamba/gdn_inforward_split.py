@@ -304,13 +304,18 @@ def gather_tail_tokens(
         qk_row = query.shape[2] * query.shape[3]
         v_row = value.shape[2] * value.shape[3]
         g_row = g.shape[2]
+        tail_q, tail_k, tail_v, tail_g, tail_beta = outs
         _tail_token_gather_kernel[(nt, triton.cdiv(max(qk_row, v_row, g_row), _BLOCK))](
             query,
             key,
             value,
             g,
             beta,
-            *outs,
+            tail_q,
+            tail_k,
+            tail_v,
+            tail_g,
+            tail_beta,
             split.tail_tok,
             query.stride(1),
             key.stride(1),

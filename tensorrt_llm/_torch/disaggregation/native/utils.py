@@ -1,10 +1,10 @@
+import socket
+
 from tensorrt_llm import logger
 
 
 def get_local_ip() -> str:
     try:
-        import socket
-
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("10.255.255.255", 1))
             ip = s.getsockname()[0]

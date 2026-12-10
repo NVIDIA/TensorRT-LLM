@@ -19,7 +19,7 @@ import traceback
 from functools import wraps
 from pathlib import Path
 from queue import Queue
-from typing import TYPE_CHECKING, Any, List, Optional, Type
+from typing import TYPE_CHECKING, Any, List, Optional, TypeVar
 
 import ray
 import torch
@@ -49,6 +49,8 @@ if TYPE_CHECKING:
 # Bound lazily in __init__ because Ray cannot pickle the logger; declared for type checkers.
 logger: "Logger"
 
+_WorkerT = TypeVar("_WorkerT", bound=BaseWorker)
+
 __all__ = [
     "RayGPUWorker",
     "RayWorkerWrapper",
@@ -65,7 +67,8 @@ def resolve_obj_by_qualname(qualname: str) -> Any:
 @ray.remote
 class RayWorkerWrapper:
 
-    def __init__(self, worker_cls, worker_kwargs, world_size, rank):
+    def __init__(self, worker_cls: type["RayGPUWorker"], worker_kwargs,
+                 world_size, rank):
         llm_args = worker_kwargs.get("llm_args")
         launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
         if llm_args is not None and llm_args.env_overrides:
@@ -232,8 +235,8 @@ class RayWorkerWrapper:
 
     @staticmethod
     def _inject_worker_extension(
-            worker_class: Type[BaseWorker],
-            extension_cls_name: Optional[str]) -> Type[BaseWorker]:
+            worker_class: type[_WorkerT],
+            extension_cls_name: Optional[str]) -> type[_WorkerT]:
         """Inject worker extension into the worker class if specified."""
         if not extension_cls_name:
             return worker_class

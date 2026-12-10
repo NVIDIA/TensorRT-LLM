@@ -310,7 +310,6 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     "for vision-conditioned request."
                 )
                 old_encoder = self.text_encoder
-                err: Exception | None = None
                 try:
                     if old_encoder is not None:
                         old_encoder.to("cpu")
@@ -321,20 +320,20 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     )
                 except Exception as exc:
                     err = exc
-                if err is not None:
-                    # Break traceback references so any partially loaded candidate is freed before rollback.
-                    err.__traceback__ = None
-                    gc.collect()
-                    if self.device.type == "cuda":
-                        torch.cuda.empty_cache()
-                    if old_encoder is not None:
-                        old_encoder.to(self.device)
-                        self.text_encoder = old_encoder
-                    raise err
-                self.text_encoder = candidate
-                del old_encoder
-                self._text_encoder_is_fused = False
-                return embeds
+                else:
+                    self.text_encoder = candidate
+                    del old_encoder
+                    self._text_encoder_is_fused = False
+                    return embeds
+                # Break traceback references so any partially loaded candidate is freed before rollback.
+                err.__traceback__ = None
+                gc.collect()
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                if old_encoder is not None:
+                    old_encoder.to(self.device)
+                    self.text_encoder = old_encoder
+                raise err
             input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
             with self.offloader.context_if_requested("text_encoder"):
                 return self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)

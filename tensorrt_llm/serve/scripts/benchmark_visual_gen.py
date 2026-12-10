@@ -1014,8 +1014,8 @@ async def _write_media(
         suffix = (
             f".{output_format}" if output_format else (".mp4" if modality == "video" else ".png")
         )
-        if kind == "path":
-            source = Path(value)
+        source = Path(value) if kind == "path" else None
+        if source is not None:
             if not source.is_file():
                 raise ValueError(
                     f"--output-media-dir cannot take requests[{index}]: the server answered with "
@@ -1025,7 +1025,7 @@ async def _write_media(
                 )
             suffix = source.suffix or suffix
         destination = out_dir / f"{index:04d}_{i}{suffix}"
-        if kind == "path":
+        if source is not None:
             await asyncio.to_thread(shutil.copyfile, source, destination)
         elif kind == "bytes":
             await asyncio.to_thread(destination.write_bytes, value)

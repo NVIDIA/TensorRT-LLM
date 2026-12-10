@@ -90,10 +90,7 @@ def nvfp4_marlin_process_global_scale(global_scale: torch.Tensor) -> torch.Tenso
     """Adjust global scale with exponent bias for BF16/FP16 dequantization."""
     assert global_scale.dtype in [torch.half, torch.bfloat16]
     fp4_exponent = 2
-    if global_scale.dtype == torch.half:
-        target_exponent = 5
-    elif global_scale.dtype == torch.bfloat16:
-        target_exponent = 8
+    target_exponent = 5 if global_scale.dtype == torch.half else 8
     exponent_bias = 2 ** (target_exponent - 1) - 2 ** (fp4_exponent - 1)
     return global_scale * (2.0 ** (exponent_bias - 7))
 

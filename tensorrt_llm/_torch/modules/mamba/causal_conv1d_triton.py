@@ -122,6 +122,10 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
 
     w_base = w_ptr + (idx_feats * stride_w_dim)  # [BLOCK_N,]
 
+    # Without a cached prefix, the convolution starts with a zero window.
+    col0 = tl.zeros((BLOCK_N,), dtype=x_ptr.dtype.element_ty)
+    col1, col2, col3 = col0, col0, col0
+
     # Does 2 things:
     # 1. READ prior-block init-state data - [done by every Triton programs]
     # 2. update conv_state with new data [only by the Triton program handles chunk_offset=0]
@@ -158,18 +162,6 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
                 conv_states_ptrs = prior_tokens - 3 * stride_conv_state_tok  # [BLOCK_N]
                 col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
-        else:
-            # No cached prefix: start the convolution window from zeros.
-            if KERNEL_WIDTH >= 2:  # STRATEGY1
-                # first chunk and does not have prior-token, so just set to 0
-                col0 = tl.zeros((BLOCK_N,), dtype=x_ptr.dtype.element_ty)
-            if KERNEL_WIDTH >= 3:  # STRATEGY1
-                col1 = tl.zeros((BLOCK_N,), dtype=x_ptr.dtype.element_ty)
-            if KERNEL_WIDTH >= 4:  # STRATEGY1
-                col2 = tl.zeros((BLOCK_N,), dtype=x_ptr.dtype.element_ty)
-            if KERNEL_WIDTH >= 5:  # STRATEGY1
-                col3 = tl.zeros((BLOCK_N,), dtype=x_ptr.dtype.element_ty)
-
         # STEP 2:
         # here prepare data for updating conv_state
         if state_len <= seqlen:  # SMALL_CACHE=True (only move part of 'x' into conv_state cache)
@@ -304,11 +296,10 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
 
     # PRE-LOAD WEIGHTS
     mask_w = idx_feats < dim
-    if KERNEL_WIDTH >= 2:
-        w_ptrs = w_base + (0 * stride_w_width)  # [BLOCK_N] tensor
-        w_col0 = tl.load(w_ptrs, mask_w, other=0.0)
-        w_ptrs = w_base + (1 * stride_w_width)  # [BLOCK_N] tensor
-        w_col1 = tl.load(w_ptrs, mask_w, other=0.0)
+    tl.static_assert(2 <= KERNEL_WIDTH and KERNEL_WIDTH <= 5)
+    w_col0 = tl.load(w_base, mask_w, other=0.0)
+    w_col1 = tl.load(w_base + stride_w_width, mask_w, other=0.0)
+    w_col2, w_col3 = w_col0, w_col0
     if KERNEL_WIDTH >= 3:
         w_ptrs = w_base + (2 * stride_w_width)  # [BLOCK_N] tensor
         w_col2 = tl.load(w_ptrs, mask_w, other=0.0)
@@ -644,12 +635,15 @@ def _causal_conv1d_update_kernel(
         conv_state_batch_coord = tl.load(
             conv_state_indices_ptr + idx_seq * stride_state_indices
         ).to(tl.int64)
-        if SAVE_INTERMEDIATE:
-            intermediate_state_batch_coord = tl.load(
-                intermediate_state_indices_ptr + idx_seq * stride_intermediate_state_indices
-            ).to(tl.int64)
     else:
         conv_state_batch_coord = idx_seq
+    intermediate_state_batch_coord = (
+        tl.load(intermediate_state_indices_ptr + idx_seq * stride_intermediate_state_indices).to(
+            tl.int64
+        )
+        if SAVE_INTERMEDIATE and intermediate_state_indices_ptr is not None
+        else idx_seq
+    )
     if USE_PAD_SLOT:  # noqa
         if conv_state_batch_coord == pad_slot_id:
             # not processing as this is not the actual sequence
@@ -682,9 +676,8 @@ def _causal_conv1d_update_kernel(
     mask_w = idx_feats < dim
 
     prior_tokens = conv_states_base + conv_state_token_offset * stride_conv_state_tok
-    if KERNEL_WIDTH >= 2:
-        conv_states_ptrs = prior_tokens  # [BLOCK_N]
-        col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
+    col0 = tl.load(prior_tokens, mask_w, 0.0)
+    col1, col2 = col0, col0
     if KERNEL_WIDTH >= 3:
         conv_states_ptrs = prior_tokens + 1 * stride_conv_state_tok  # [BLOCK_N]
         col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
@@ -785,11 +778,10 @@ def _causal_conv1d_update_kernel(
 
     w_base = w_ptr + (idx_feats * stride_w_dim)  # [BLOCK_N,]
     mask_w = idx_feats < dim
-    if KERNEL_WIDTH >= 2:
-        w_ptrs = w_base + (0 * stride_w_width)  # [BLOCK_N] tensor
-        w_col0 = tl.load(w_ptrs, mask_w, other=0.0)
-        w_ptrs = w_base + (1 * stride_w_width)  # [BLOCK_N] tensor
-        w_col1 = tl.load(w_ptrs, mask_w, other=0.0)
+    tl.static_assert(2 <= KERNEL_WIDTH and KERNEL_WIDTH <= 5)
+    w_col0 = tl.load(w_base, mask_w, other=0.0)
+    w_col1 = tl.load(w_base + stride_w_width, mask_w, other=0.0)
+    w_col2, w_col3 = w_col0, w_col0
     if KERNEL_WIDTH >= 3:
         w_ptrs = w_base + (2 * stride_w_width)  # [BLOCK_N] tensor
         w_col2 = tl.load(w_ptrs, mask_w, other=0.0)
@@ -808,19 +800,22 @@ def _causal_conv1d_update_kernel(
             # set the parent index of the next token in the eagle tree
             # next token's parent is the current token
             retrieve_next_token_idx = tl.sum(
+                # pyrefly: ignore [unbound-name]
                 tl.where(idx_tokens == idx_token, retrieve_next_tokens, 0)
             )
             if retrieve_next_token_idx != -1:  # pad slot id
                 parent_idx_tokens = tl.where(
                     idx_tokens == retrieve_next_token_idx,
                     idx_token,
-                    parent_idx_tokens,
+                    parent_idx_tokens,  # pyrefly: ignore [unbound-name]
                 )
             # next token's parent is the parent of the current token
             retrieve_sibling_token_idx = tl.sum(
+                # pyrefly: ignore [unbound-name]
                 tl.where(idx_tokens == idx_token, retrieve_next_siblings, 0)
             )
             if retrieve_sibling_token_idx != -1:  # pad slot id
+                # pyrefly: ignore [unbound-name]
                 parent_idx_token = tl.sum(tl.where(idx_tokens == idx_token, parent_idx_tokens, 0))
                 parent_idx_tokens = tl.where(
                     idx_tokens == retrieve_sibling_token_idx,
@@ -832,8 +827,12 @@ def _causal_conv1d_update_kernel(
             _idx_token = idx_token
             x_ptrs_1d = x_base_1d + _idx_token * stride_x_token  # [BLOCK_N]
             matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+            tl.static_assert(
+                KERNEL_WIDTH <= 4, "EAGLE tree convolution supports widths 2 through 4"
+            )
             # convolution operation: itself * wcol[-1] + parent * wcol[-2] + grand-parent * wcol[-3] + ...
             for j in tl.static_range(KERNEL_WIDTH):
+                matrix_w = w_col0
                 if KERNEL_WIDTH == 2:
                     if j == 0:
                         matrix_w = w_col1
@@ -878,6 +877,7 @@ def _causal_conv1d_update_kernel(
 
                 # move to parent for next iteration
                 if _idx_token > 0:
+                    # pyrefly: ignore [unbound-name]
                     _idx_token = tl.sum(tl.where(idx_tokens == _idx_token, parent_idx_tokens, 0))
                     x_ptrs_1d = x_base_1d + _idx_token * stride_x_token  # [BLOCK_N]
                     matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
@@ -927,7 +927,7 @@ def _causal_conv1d_update_kernel(
                     elif j == 3:
                         matrix_w = w_col3
                         if HOIST_X:
-                            matrix_x = xs_hoisted[idx_token]
+                            matrix_x = xs_hoisted[idx_token]  # pyrefly: ignore [unbound-name]
                         else:
                             x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
                             matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
@@ -978,8 +978,8 @@ def _causal_conv1d_update_kernel(
                 retrieve_parent_token_ptr
                 + idx_seq * stride_retrieve_parent_token_seq
                 + idx_tokens * stride_retrieve_parent_token_token,
-                parent_idx_tokens,
-                mask=mask_retrieve,
+                parent_idx_tokens,  # pyrefly: ignore [unbound-name]
+                mask=mask_retrieve,  # pyrefly: ignore [unbound-name]
             )
 
 

@@ -1,4 +1,10 @@
-def suggest_spec_config(max_batch_size: int) -> "DecodingBaseConfig":
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import SADecodingConfig
+
+
+def suggest_spec_config(max_batch_size: int) -> "SADecodingConfig":
     """
     Suggests a reasonable draft model free speculation scheme.
     Used when the user specifies spec_mode == AUTO.

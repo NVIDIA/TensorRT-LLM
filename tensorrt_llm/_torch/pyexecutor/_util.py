@@ -2609,6 +2609,8 @@ class KvCacheCreator:
         budget_before = kv_cache_max_memory
         workspace_reserve = 0
         local_cap = _NO_CTX_MLA_KV_LEN_CAP
+        reserve_kwargs = None
+        k_bytes_per_token = 0
         if w_bytes_per_token > 0 and kv_len_cap:
             kv_cost = self._get_kv_size_per_token()
             k_bytes_per_token = kv_cost.slope
@@ -2669,7 +2671,7 @@ class KvCacheCreator:
                     "raise kv_cache_config.free_gpu_memory_fraction.")
             if cap >= _NO_CTX_MLA_KV_LEN_CAP:
                 self._fp8_ctx_mla_kv_len_cap = None
-            elif cap != local_cap and w_bytes_per_token > 0 and kv_len_cap:
+            elif cap != local_cap and reserve_kwargs is not None:
                 # Another rank admits fewer tokens: reserve only the staging
                 # that the agreed cap needs on this rank.
                 workspace_reserve, self._fp8_ctx_mla_kv_len_cap = (
@@ -2680,7 +2682,9 @@ class KvCacheCreator:
                                                       **reserve_kwargs))
             else:
                 self._fp8_ctx_mla_kv_len_cap = int(cap)
-        if w_bytes_per_token > 0 and kv_len_cap:
+        if reserve_kwargs is not None:
+            min_workspace_tokens = reserve_kwargs["min_workspace_tokens"]
+            profiled_tokens = reserve_kwargs["profiled_workspace_tokens"]
             if workspace_reserve > 0:
                 kv_cache_max_memory = int(budget_before - workspace_reserve)
                 floor_description = (

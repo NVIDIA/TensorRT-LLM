@@ -417,9 +417,10 @@ def generate_int8(
     """
 
     # compute weight scaling factors for fp->int8 and int8->fp
+    scale_w_q = scale_w_k = scale_w_v = None
     if is_qkv and not multi_query_mode:
         scale_w_orig_quant_t = 127. / act_range["w"].reshape(3, -1).max(
-            dim=-1, keepdims=True)[0]
+            dim=-1, keepdim=True)[0]
         scale_w_orig_quant_c = 127. / act_range["w"].reshape(3, -1)
     elif is_qkv and multi_query_mode:
         hidden_dim = weights.shape[0]
@@ -538,10 +539,14 @@ def get_tllm_linear_weight(weight,
             results[prefix + postfix] = weight
             torch_weight_scales = weight_scale.to(torch.float32)
         else:
-            processed_torch_weights, torch_weight_scales = fp8_per_channel_quant_weight_gpu(
-                weight, clamp_value)
-            results[prefix + postfix] = processed_torch_weights
-            torch_weight_scales = torch_weight_scales.to(torch.float32)
+            fp8_dtype = torch.float8_e4m3fn
+            fp8_max = torch.finfo(fp8_dtype).max
+            clamped = weight.float().clamp(*clamp_value)
+            row_max = clamped.abs().amax(dim=-1, keepdim=True)
+            scales = (row_max / fp8_max).clamp_min(1 / (fp8_max * 512))
+            quantized = (clamped / scales).clamp(-fp8_max, fp8_max)
+            results[prefix + postfix] = quantized.to(fp8_dtype).cpu()
+            torch_weight_scales = scales.flatten().cpu()
 
         if quant_scale_name is not None:
             results[quant_scale_name] = torch_weight_scales

@@ -76,7 +76,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, TypedDict, Union
 
 import torch
 import torch.distributed as dist
@@ -370,6 +370,18 @@ def _replica_slots(table: torch.Tensor, expert_ids: torch.Tensor, num_experts: i
     meta = table[expert_ids.long()].long()
     copy = (((rows * 0x9E3779B1) & 0xFFFFFFFF) >> 16) % (meta >> 16)
     return table[num_experts + (meta & 0xFFFF) + copy].to(torch.int32)
+
+
+class _ProfilingScratchKwargs(TypedDict):
+    process_group: dist.ProcessGroup
+    world_size: int
+    rank: int
+    hidden_size: int
+    max_tokens_per_rank: int
+    num_topk: int
+    output_dtype: torch.dtype
+    combine_format: str
+    shared_workspace_bytes: int
 
 
 class _QuantizedRows(NamedTuple):
@@ -898,7 +910,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # goes dead (no per-module teardown). Materialized lazily by the
         # deferred factory in ``_launch_megamoe_kernel``.
         self._profiling_scratch_provider_ref = None
-        self._profiling_scratch_kwargs = None
+        self._profiling_scratch_kwargs: _ProfilingScratchKwargs | None = None
         # Cute views of this module's weights, reused across launches.
         self._cute_weight_cache: Dict[tuple, Any] = {}
         self._weights_loaded = False
@@ -1568,7 +1580,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 )
         if self.tactic_autotune:
             # A single deferred scratch provider covers all tuned buckets.
-            self._profiling_scratch_kwargs = dict(
+            self._profiling_scratch_kwargs = _ProfilingScratchKwargs(
                 process_group=self._ep_pg,
                 world_size=self.ep_size,
                 rank=self.ep_rank,
@@ -2444,8 +2456,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                     get_megamoe_profiling_scratch,
                 )
 
+                scratch_kwargs = self._profiling_scratch_kwargs
+
                 def _deferred_scratch_factory(_self=self, _get=get_megamoe_profiling_scratch):
-                    provider = _get(**_self._profiling_scratch_kwargs)
+                    provider = _get(**scratch_kwargs)
                     _self._profiling_scratch_provider_ref = weakref.ref(provider)
                     return provider.get_regions()
 

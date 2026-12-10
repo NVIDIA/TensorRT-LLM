@@ -546,6 +546,7 @@ class DeepseekV3WeightLoader:
                     if not is_lite and nvfp4_fused_a:
                         nvfp4_fused_a = weights[
                             f"{'.'.join(names[:-1])}.q_a_proj.weight"].dtype == fp4_utils.float4_e2m1x2
+                    q_a_proj = q_a_proj_scale = q_a_proj_scale_2 = None
                     if nvfp4_fused_a:
                         ########### input_scale
                         kv_a_proj_with_mqa_input_scale = weights[

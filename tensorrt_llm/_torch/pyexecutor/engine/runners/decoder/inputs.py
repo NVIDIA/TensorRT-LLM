@@ -2393,6 +2393,7 @@ class DecoderInputPreparer:
         _has_any_multimodal_request = any(
             r.py_multimodal_data is not None for r in generation_requests
         )
+        beam_width = 1
         if _n_gen > 0:
             # The whole batch is laid out with request 0's beam width: every
             # generation request contributes exactly this many rows to
@@ -2531,6 +2532,7 @@ class DecoderInputPreparer:
                             and mrope_position_delta.device == mrope_position_buffer.device
                             and mrope_position_delta.dtype == mrope_position_buffer.dtype
                         )
+                        gen_mrope_position_ids = None
                         if not can_batch_mrope:
                             gen_mrope_position_ids = (
                                 past_seen_token_num + mrope_position_delta
@@ -2558,7 +2560,8 @@ class DecoderInputPreparer:
                         for beam in range(beam_width):
                             # Locate this beam's single token in the flat array.
                             token_start = len(position_ids) - beam_width + beam
-                            if can_batch_mrope and batched_mrope_generation_updates is not None:
+                            if gen_mrope_position_ids is None:
+                                assert batched_mrope_generation_updates is not None
                                 batched_mrope_generation_updates.append(
                                     (token_start, past_seen_token_num, mrope_position_delta)
                                 )

@@ -2899,13 +2899,14 @@ def _s34_task_identity(
     )  # write the normalized output (FULL mode, or a split-mode request with one task)
     if cutlass.const_expr(split_mode):
         unused = split >= ctm.Int32(1 << 15)
-        direct = ctm.Boolean(request_tasks == ctm.Int32(1))
+        direct = ctm.Boolean(request_tasks == ctm.Int32(1))  # pyrefly: ignore [unbound-name]
         begin_tile = split * tiles_per_task
         chunk_tiles = ctm.min(tiles_per_task, total_tiles - begin_tile)
         if tiles_per_task == ctm.Int32(0):
             # Ranges plan (mixed / heterogeneous splits, harness/mla4x_plan.py): plan[0] == 0 flags two extra per-slot
             # tables appended after the fp4_mla_packed_reduce layout, tile_begin[cap] and tile_count[cap]; the task
             # covers tiles [tile_begin, +tile_count) of its pair, clipped as before. The reducer never reads plan[0].
+            # pyrefly: ignore [unbound-name]
             begin_tile = mPlan_i[tables + ctm.Int32(3) * task_capacity + task]
             chunk_tiles = ctm.min(
                 mPlan_i[tables + ctm.Int32(4) * task_capacity + task], total_tiles - begin_tile

@@ -560,6 +560,7 @@ class RouteTables:
             )
         tables = prerouted_table_views(flat, m, top_k, num_local, tile)
         quant = x is not None
+        xq = xsf = None
         if quant:
             assert global_scale is not None and x.dtype == torch.bfloat16 and x.shape[0] == m
             assert x.stride(1) == 1 and router_front_supports(x.shape[1])

@@ -1,11 +1,14 @@
 import random
 from collections import Counter, deque
 from dataclasses import dataclass, field
-from typing import List, Mapping
+from typing import TYPE_CHECKING, List, Mapping
 
 import numpy as np
 
 from tensorrt_llm.scaffolding import Task, extract_answer_from_boxed
+
+if TYPE_CHECKING:
+    from tensorrt_llm.executor.logprobs import Logprob
 
 
 @dataclass

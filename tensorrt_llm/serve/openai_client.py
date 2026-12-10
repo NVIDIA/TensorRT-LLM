@@ -898,8 +898,8 @@ class OpenAIHttpClient(OpenAIClient):
             headers.update(self._get_request_headers(request))
             response_started = False
             streaming_status_rejected = False
+            lines_yielded = 0
             try:
-                lines_yielded = 0
                 start_time = get_steady_clock_now_in_seconds()
                 async with self._post(
                     url,
@@ -1088,6 +1088,7 @@ class OpenAIHttpClient(OpenAIClient):
         )
         # Also read by the except block below.
         pending = b""
+        metrics_event = b""
         try:
             last_token_time = start_time
             chunk_count = 0
@@ -1096,7 +1097,6 @@ class OpenAIHttpClient(OpenAIClient):
             awaiting_output = isinstance(request, ResponsesRequest)
             marker = f"event: {SSE_METRICS_EVENT}\n".encode()
             event_delimiter = b"\n\n"
-            metrics_event = b""
             async for chunk in http_response.content.iter_any():
                 now_time = get_steady_clock_now_in_seconds()
                 if awaiting_output and chunk:

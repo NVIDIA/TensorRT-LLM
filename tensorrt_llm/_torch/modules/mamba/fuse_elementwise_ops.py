@@ -253,6 +253,7 @@ def _fused_gdn_post_conv_kernel(
     total_tokens = num_prefill_tokens + num_decode_tokens
     token_mask = token_offsets < total_tokens
     is_prefill = token_offsets < num_prefill_tokens
+    is_decode = False
     if HAS_DECODE:
         is_decode = ~is_prefill & token_mask
 

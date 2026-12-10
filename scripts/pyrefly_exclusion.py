@@ -21,8 +21,10 @@ import importlib.util
 import json
 import os
 import re
+from collections.abc import Callable
+from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 try:
     import tomllib
@@ -31,6 +33,9 @@ except ModuleNotFoundError:
 
 NAME_PATTERN = re.compile(r"`([^`]+)`|\"([^\"]+)\"")
 SYMBOL_PATTERN = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\.\*)?")
+MODULE_OWNER_PATTERN = re.compile(
+    r"^(?:No attribute `[^`]+` in module|Could not import `[^`]+` from|Cannot find module) `([^`]+)`$"
+)
 MISSING_ATTRIBUTE_PATTERN = re.compile(
     r"^(?:Object of (?:class|type)|Class) `([^`]+)` has no (?:class )?attribute `([^`]+)`$"
 )
@@ -64,6 +69,7 @@ TRITON_LAUNCH_KWARGS = frozenset(
         "enable_warp_specialization",
         "enable_fp_fusion",
         "launch_cooperative_grid",
+        "launch_pdl",
         "extern_libs",
         "warmup",
     }
@@ -149,11 +155,15 @@ def is_uninstalled_dependency(error: dict, missing: set[str], project_root: Path
     return True
 
 
-def load_exclusions(config_path: Path) -> tuple[str, ...]:
-    """Load and validate custom symbol exclusions from pyproject.toml."""
+def load_exclusions(config_path: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Load custom symbol patterns and fully qualified module names."""
     config = tomllib.loads(config_path.read_text())
     exclusions = config.get("tool", {}).get("pyrefly-exclusions")
-    if not isinstance(exclusions, dict) or set(exclusions) != {"symbols"}:
+    if (
+        not isinstance(exclusions, dict)
+        or "symbols" not in exclusions
+        or exclusions.keys() - {"symbols", "modules"}
+    ):
         raise ValueError(f"{config_path}: expected [tool.pyrefly-exclusions] with a symbols array")
     entries = exclusions["symbols"]
     if not isinstance(entries, list) or any(
@@ -165,7 +175,13 @@ def load_exclusions(config_path: Path) -> tuple[str, ...]:
     for pattern in entries:
         if SYMBOL_PATTERN.fullmatch(pattern) is None:
             raise ValueError(f"{config_path}: invalid symbol pattern: {pattern}")
-    return tuple(entries)
+    modules = exclusions.get("modules", [])
+    if not isinstance(modules, list) or any(
+        not isinstance(module, str) or not all(part.isidentifier() for part in module.split("."))
+        for module in modules
+    ):
+        raise ValueError(f"{config_path}: modules must contain dotted Python module names")
+    return tuple(entries), tuple(modules)
 
 
 def load_excluded_paths(config_path: Path) -> set[Path]:
@@ -313,18 +329,34 @@ def matches_symbol_reference(name: str, patterns: tuple[str, ...]) -> bool:
     return False
 
 
+def is_module_symbol(name: str, modules: tuple[str, ...]) -> bool:
+    return any(name.startswith(f"{module}.") for module in modules) and (
+        SYMBOL_PATTERN.fullmatch(name) is not None
+    )
+
+
 def is_excluded_symbol(
     error: dict[str, Any],
     patterns: tuple[str, ...],
     project_root: Path,
     scopes_by_path: dict[str, ImportScope | None],
+    modules: tuple[str, ...] = (),
 ) -> bool:
     description = str(error.get("concise_description") or error.get("description", ""))
+    owner = MODULE_OWNER_PATTERN.fullmatch(description)
+    if owner and (owner[1] in modules or is_module_symbol(owner[1], modules)):
+        return True
+
+    def matches_reference(name: str) -> bool:
+        return matches_symbol_reference(name, patterns) or (
+            owner is None and is_module_symbol(name, modules)
+        )
+
     line = error.get("line")
     path = str(error.get("path", ""))
     for first, second in NAME_PATTERN.findall(description):
         name = first or second
-        if matches_symbol_reference(name, patterns):
+        if matches_reference(name):
             return True
         if error.get("name") == "missing-import" and any(
             pattern.startswith(f"{name}.") for pattern in patterns
@@ -345,28 +377,49 @@ def is_excluded_symbol(
         scope = scopes_by_path[path]
         imported_name = scope.resolve(local_name, line) if scope and isinstance(line, int) else None
         resolved_name = imported_name + separator + remainder if imported_name else None
-        if resolved_name and matches_symbol_reference(resolved_name, patterns):
+        if resolved_name and matches_reference(resolved_name):
             return True
     return False
 
 
-def load_triton_launch_kwargs(source_path: Path) -> set[tuple[int, str]]:
-    """Collect (line, kwarg) pairs for Triton launch kwargs in subscript kernel calls."""
+class TritonSource(NamedTuple):
+    grid_keywords: set[tuple[int, int]]
+    kernels: set[str]
+
+
+def load_triton_source(source_path: Path) -> TritonSource:
+    """Index grid call arguments (including **options) and JIT kernel definitions."""
     try:
         tree = ast.parse(source_path.read_text())
     except (OSError, SyntaxError, UnicodeError):
-        return set()
-    return {
-        (kw.lineno, kw.arg)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
-        for kw in node.keywords
-        if kw.arg in TRITON_LAUNCH_KWARGS
-    }
+        return TritonSource(set(), set())
+    imports = ImportScope(tree)
+
+    def is_triton_jit(decorator: ast.expr) -> bool:
+        fn = decorator.func if isinstance(decorator, ast.Call) else decorator
+        root, dot, name = ast.unparse(fn).partition(".")
+        module = imports.resolve(root, fn.lineno)
+        return module is not None and module + dot + name in {
+            "triton.jit",
+            "triton.runtime.jit.jit",
+            "triton.experimental.gluon.jit",
+        }
+
+    sites = TritonSource(set(), set())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript):
+            sites.grid_keywords.update(
+                (kw.lineno, kw.col_offset + 1)
+                for kw in node.keywords
+                if kw.arg is None or kw.arg in TRITON_LAUNCH_KWARGS
+            )
+        elif isinstance(node, ast.FunctionDef) and any(map(is_triton_jit, node.decorator_list)):
+            sites.kernels.add(node.name)
+    return sites
 
 
 def exclude_uninformative_missing_attribute(
-    error: dict[str, Any], symbols: tuple[str, ...]
+    error: dict[str, Any], symbols: tuple[str, ...], modules: tuple[str, ...] = ()
 ) -> bool:
     """Suppress missing-attribute when every concrete receiver type is low-signal or excluded."""
     if error.get("name") != "missing-attribute":
@@ -384,8 +437,10 @@ def exclude_uninformative_missing_attribute(
     for member in members:
         if member == "Unknown":
             continue
-        if member in UNINFORMATIVE_MISSING_ATTRIBUTE_TYPES or matches_symbol_reference(
-            member, symbols
+        if (
+            member in UNINFORMATIVE_MISSING_ATTRIBUTE_TYPES
+            or matches_symbol_reference(member, symbols)
+            or is_module_symbol(member, modules)
         ):
             matched_concrete = True
             continue
@@ -396,9 +451,9 @@ def exclude_uninformative_missing_attribute(
 def exclude_triton_launch_kwargs(
     error: dict[str, Any],
     project_root: Path,
-    sites_by_path: dict[str, set[tuple[int, str]]],
+    source_info: Callable[[Path], TritonSource],
 ) -> bool:
-    """Suppress unexpected-keyword for Triton launch kwargs in subscript kernel calls."""
+    """Match launch options only at grid calls to a resolved Triton kernel."""
     if error.get("name") != "unexpected-keyword":
         return False
     description = str(error.get("concise_description") or error.get("description", ""))
@@ -412,14 +467,22 @@ def exclude_triton_launch_kwargs(
         or not path
     ):
         return False
-    if path not in sites_by_path:
-        source_path = relative_source_path(path, project_root)
-        sites_by_path[path] = (
-            load_triton_launch_kwargs(project_root / source_path)
-            if source_path is not None
-            else set()
-        )
-    return (line, match.group(1)) in sites_by_path[path]
+    relative = relative_source_path(path, project_root)
+    if relative is None:
+        return False
+    source_path = project_root / relative
+    if (line, error.get("column")) not in source_info(source_path).grid_keywords:
+        return False
+    parts = match.group(2).split(".")
+    if not all(part.isidentifier() for part in parts):
+        return False
+    # Pyrefly reports the defining module for an imported kernel, even when it was aliased.
+    definition = source_path
+    if len(parts) > 1:
+        module = project_root.joinpath(*parts[:-1])
+        package_init = module / "__init__.py"
+        definition = package_init if package_init.is_file() else module.with_suffix(".py")
+    return parts[-1] in source_info(definition).kernels
 
 
 def filter_report(
@@ -438,10 +501,10 @@ def filter_report(
         result = json.loads(output)
         if not isinstance(result, dict) or not isinstance(result.get("errors"), list):
             raise ValueError("Pyrefly JSON output must contain an errors array")
-        symbols = load_exclusions(config_path)
+        symbols, modules = load_exclusions(config_path)
         excluded_paths = load_excluded_paths(config_path)
         scopes_by_path: dict[str, ImportScope | None] = {}
-        triton_sites_by_path: dict[str, set[tuple[int, str]]] = {}
+        triton_source = cache(load_triton_source)
         missing_dependencies = (
             uninstalled_dependencies(project_root) if ignore_uninstalled_dependencies else set()
         )
@@ -455,9 +518,9 @@ def filter_report(
             )
             if (
                 excluded_path
-                or exclude_uninformative_missing_attribute(error, symbols)
-                or exclude_triton_launch_kwargs(error, project_root, triton_sites_by_path)
-                or is_excluded_symbol(error, symbols, project_root, scopes_by_path)
+                or exclude_uninformative_missing_attribute(error, symbols, modules)
+                or exclude_triton_launch_kwargs(error, project_root, triton_source)
+                or is_excluded_symbol(error, symbols, project_root, scopes_by_path, modules)
                 or is_uninstalled_dependency(error, missing_dependencies, project_root)
             ):
                 excluded_count += 1

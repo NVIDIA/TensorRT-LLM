@@ -2098,6 +2098,8 @@ def worker_publish_responses(
     emit_ts = time.monotonic_ns()
     try:
         for fid, lane_rsps in by_lane.items():
+            smsg_bytes = None
+            written_shm = []
             seq = lane_seqs[fid]
             lane_suppress = suppress_ctx_chunks_by_lane.get(fid)
             lane_beam = beam_cids_by_lane.get(fid)
@@ -2422,6 +2424,8 @@ def worker_publish_responses(
                                     prompt_len_by_client=lane_prompt_len,
                                     prior_token_counts=lane_prior,
                                 )
+            if smsg_bytes is None:
+                raise RuntimeError(f"No response frame was encoded for lane {fid}")
             deferred_cids = deferred_tok_cids_by_lane.get(fid)
             if deferred_cids:
                 deferred_updates = _extract_frame_token_updates(

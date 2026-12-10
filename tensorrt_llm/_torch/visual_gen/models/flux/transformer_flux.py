@@ -953,10 +953,12 @@ class FluxTransformer2DModel(BaseDiffusionModel):
         if not capturing and cache is not None and all(a is b for a, b in zip(cache[0], inputs)):
             return cache[1]
 
-        if guidance is not None:
-            guidance = guidance.to(dtype) * 1000
-        if self.config.guidance_embeds and guidance is not None:
-            conditions = self.time_text_embed.embed_conditions(pooled_projections, guidance)
+        if isinstance(self.time_text_embed, CombinedTimestepGuidanceTextProjEmbeddings):
+            if guidance is None:
+                raise ValueError("guidance is required for a FLUX model with guidance embeddings")
+            conditions = self.time_text_embed.embed_conditions(
+                pooled_projections, guidance.to(dtype) * 1000
+            )
         else:
             conditions = self.time_text_embed.embed_conditions(pooled_projections)
 

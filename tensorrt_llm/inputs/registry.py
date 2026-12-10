@@ -128,6 +128,17 @@ class InputProcessor(Protocol):
     config: any
     tokenizer: any
 
+    if TYPE_CHECKING:
+
+        def __init__(self,
+                     model_path: str,
+                     config: PretrainedConfig,
+                     tokenizer,
+                     *,
+                     trust_remote_code: bool = True,
+                     **kwargs) -> None:
+            ...
+
     def __call__(
         self, inputs: TextPrompt, sampling_params: SamplingParams
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:

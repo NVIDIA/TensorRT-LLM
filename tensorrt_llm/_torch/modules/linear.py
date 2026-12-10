@@ -1957,35 +1957,36 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
         # Consumers that read UE8M0 scales from the FP32 K128 layout (e.g. the
         # fused shared FC12 kernel) ask for the rounding alone.
         round_to_ue8m0 = getattr(module, "round_block_scales_to_ue8m0", False)
-        if use_deep_gemm_layout or use_indexer_q_cutedsl_layout or round_to_ue8m0:
-            weight, weight_scale = resmooth_to_fp8_e8m0(module.weight,
-                                                        module.weight_scale)
-            if use_deep_gemm_layout and _uses_fp8_small_m_gemm(module):
-                # The small-M kernel reads the power-of-two 128x128 scales as FP32.
-                _set_weight_scale_block128(module, weight_scale)
+        if not (use_deep_gemm_layout or use_indexer_q_cutedsl_layout
+                or round_to_ue8m0):
+            return
+        weight, weight_scale = resmooth_to_fp8_e8m0(module.weight,
+                                                    module.weight_scale)
+        if use_deep_gemm_layout and _uses_fp8_small_m_gemm(module):
+            # The small-M kernel reads the power-of-two 128x128 scales as FP32.
+            _set_weight_scale_block128(module, weight_scale)
 
-            if use_indexer_q_cutedsl_layout:
-                # Native SM100 MXF8 MMA consumes one scale per 32 K values.
-                # The checkpoint/production quantization contract remains
-                # 128x128: expand each row block and repeat each K scale four
-                # times, then materialize CUTLASS/CuTe's 128x4 swizzle once at
-                # weight-load time.
-                n = weight.shape[0]
-                scale_cutedsl = weight_scale.repeat_interleave(128, dim=0)[:n]
-                scale_cutedsl = scale_cutedsl.repeat_interleave(4, dim=1)
-                scale_cutedsl = torch.ops.trtllm.block_scale_interleave(
-                    scale_cutedsl.to(torch.float8_e8m0fnu).view(torch.uint8))
-                module.register_buffer(
-                    "indexer_q_weight_scale_cutedsl",
-                    scale_cutedsl,
-                    persistent=False,
-                )
-                module.register_buffer(
-                    "indexer_q_alpha_cutedsl",
-                    torch.ones((1, ), dtype=torch.float32,
-                               device=weight.device),
-                    persistent=False,
-                )
+        if use_indexer_q_cutedsl_layout:
+            # Native SM100 MXF8 MMA consumes one scale per 32 K values.
+            # The checkpoint/production quantization contract remains
+            # 128x128: expand each row block and repeat each K scale four
+            # times, then materialize CUTLASS/CuTe's 128x4 swizzle once at
+            # weight-load time.
+            n = weight.shape[0]
+            scale_cutedsl = weight_scale.repeat_interleave(128, dim=0)[:n]
+            scale_cutedsl = scale_cutedsl.repeat_interleave(4, dim=1)
+            scale_cutedsl = torch.ops.trtllm.block_scale_interleave(
+                scale_cutedsl.to(torch.float8_e8m0fnu).view(torch.uint8))
+            module.register_buffer(
+                "indexer_q_weight_scale_cutedsl",
+                scale_cutedsl,
+                persistent=False,
+            )
+            module.register_buffer(
+                "indexer_q_alpha_cutedsl",
+                torch.ones((1, ), dtype=torch.float32, device=weight.device),
+                persistent=False,
+            )
 
         if use_deep_gemm_layout:
             transformed_scale = transform_sf_into_required_layout(
@@ -4950,6 +4951,10 @@ class Linear(nn.Module):
                 slice_start, slice_end = self.tp_sharding
             elif isinstance(self.tp_sharding, dict):
                 slice_start, slice_end = self.tp_sharding[name]
+            else:
+                raise TypeError(
+                    f"Unsupported tensor-parallel sharding: {type(self.tp_sharding)}"
+                )
 
             if scale_span:
                 assert slice_end % scale_span == 0 and slice_start % scale_span == 0

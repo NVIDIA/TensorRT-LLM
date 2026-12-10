@@ -628,6 +628,8 @@ class WanBlock(nn.Module):
         timestep=None,
     ):
         pertoken_adaln = self._pertoken_adaln.prepare(x, temb, self.scale_shift_table)
+        shift_msa = scale_msa = gate_msa = None
+        c_shift_msa = c_scale_msa = c_gate_msa = None
         if pertoken_adaln is None:
             if temb.ndim == 4:
                 # temb: batch_size, seq_len, 6, hidden_size

@@ -561,6 +561,7 @@ class MnnvlMemory:
         try:
             local_error = None
             local_handle_data = None
+            allocation_prop = None
             local_pid = None
             try:
                 dev_id = int(_check_cu_result(cuda.cuCtxGetDevice()))
@@ -664,6 +665,7 @@ class MnnvlMemory:
                     )
                 all_handles_data = remote_fds
 
+            assert allocation_prop is not None
             access_desc = cuda.CUmemAccessDesc()
             access_desc.location = allocation_prop.location
             access_desc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE

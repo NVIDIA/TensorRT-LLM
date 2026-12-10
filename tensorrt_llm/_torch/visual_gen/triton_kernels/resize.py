@@ -401,12 +401,12 @@ def _area3_kernel(
         r5 = (o5 + HALF - 1 + ((o5 >> BITS) & 1)) >> BITS
 
     if F == 2:
-        r6 = (o6 + 2) >> 2
-        r7 = (o7 + 2) >> 2
-        r8 = (o8 + 2) >> 2
-        r9 = (o9 + 2) >> 2
-        r10 = (o10 + 2) >> 2
-        r11 = (o11 + 2) >> 2
+        r6 = (o6 + 2) >> 2  # pyrefly: ignore [unbound-name]
+        r7 = (o7 + 2) >> 2  # pyrefly: ignore [unbound-name]
+        r8 = (o8 + 2) >> 2  # pyrefly: ignore [unbound-name]
+        r9 = (o9 + 2) >> 2  # pyrefly: ignore [unbound-name]
+        r10 = (o10 + 2) >> 2  # pyrefly: ignore [unbound-name]
+        r11 = (o11 + 2) >> 2  # pyrefly: ignore [unbound-name]
         dst32 = dst.to(tl.pointer_type(tl.int32))
         ow = row * (DW * 3) // 4 + p * 3
         tl.store(dst32 + ow, r0 | (r1 << 8) | (r2 << 16) | (r3 << 24), mask=m)
@@ -539,6 +539,7 @@ def _cubic_kernel(
             ax = tl.load(xc + j * DW * C + offs, mask=m, other=0)
             hA += tl.load(src + rowA + tx, mask=m, other=0).to(tl.int32) * ax
             if R == 2:
+                # pyrefly: ignore [unbound-name]
                 hB += tl.load(src + rowB + tx, mask=m & mB, other=0).to(tl.int32) * ax
         if TAIL:
             vA_int += hA * byA
@@ -547,7 +548,7 @@ def _cubic_kernel(
         )
         if R == 2:
             if TAIL:
-                vB_int += hB * byB
+                vB_int += hB * byB  # pyrefly: ignore [unbound-name]
             vB_flt = libdevice.add_rn(
                 libdevice.mul_rn(hB.to(tl.float32), byB.to(tl.float32) * INV), vB_flt
             )

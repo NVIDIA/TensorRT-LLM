@@ -61,6 +61,7 @@ class CnnDailymail(Evaluator):
 
     def compute_score(self, outputs: List[RequestOutput],
                       references: List[str]) -> float:
+        rouge1 = None
         for beam_idx in range(len(outputs[0].outputs)):
             metrics = self.rouge.compute(
                 predictions=[output.outputs[0].text for output in outputs],
@@ -70,6 +71,8 @@ class CnnDailymail(Evaluator):
                 logger.info(f"\t{key}: {metrics[key]*100:.3f}")
             if beam_idx == 0:
                 rouge1 = metrics["rouge1"] * 100
+        if rouge1 is None:
+            raise ValueError("ROUGE scoring requires at least one output beam")
         return rouge1
 
     @click.command("cnn_dailymail")

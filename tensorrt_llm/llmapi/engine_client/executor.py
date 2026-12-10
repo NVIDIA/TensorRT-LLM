@@ -836,8 +836,8 @@ class GenerationExecutor(ABC):
 
         # clear already-finished requests
         for f in futures:
-            if f._done:
-                wait_set.pop(f)
+            if f._done and f in wait_set:
+                wait_set.remove(f)
                 yield f
 
         # wait remaining active requests

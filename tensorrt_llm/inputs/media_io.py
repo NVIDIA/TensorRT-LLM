@@ -527,13 +527,14 @@ def extract_audio_from_video(
     concatenation_reservation: Optional[_DecodedMemoryReservation] = None
 
     def append_frame(frame) -> None:
+        retained_bytes = None
         if decoded_memory_reserver is not None:
             channels = 1 if mono else len(frame.layout.channels)
             retained_bytes = frame.samples * channels * np.dtype(np.float32).itemsize
             reservation = decoded_memory_reserver(retained_bytes, retained_bytes)
             reservations.append((reservation, retained_bytes))
         chunk = _audio_frame_to_array(frame, mono)
-        if decoded_memory_reserver is not None and (
+        if retained_bytes is not None and (
             chunk.dtype != np.float32 or chunk.nbytes != retained_bytes
         ):
             raise ValueError("Decoded audio chunk does not match its float32 reservation")

@@ -530,13 +530,14 @@ def autotune(tune_mode: bool = True,
     """
     autotuner = AutoTuner.get()
     log_bounds = logger.debug if quiet else logger.info
+    saved_state = None
     if post_tune_merge_dist is not None:
         # Save the singleton's prior state: the full-world dist attached for the
         # merge is temporary and must not leak into later sessions. Attach the
         # real (world-sized) mapping now for a correct rank, but with no dist
         # yet: _is_distributed() stays False so per-op sync is skipped while a
         # non-SPMD pipeline tunes; the dist is attached at exit to merge.
-        prev_mapping, prev_dist = autotuner.mapping, autotuner._dist
+        saved_state = (autotuner.mapping, autotuner._dist)
         autotuner.setup_distributed_state(post_tune_merge_dist.mapping, None)
     rank = autotuner.mapping.rank
 
@@ -608,9 +609,8 @@ def autotune(tune_mode: bool = True,
         finally:
             # Restore the singleton's prior distributed state (see enter) so the
             # temporary full-world state does not persist past this context.
-            if post_tune_merge_dist is not None:
-                autotuner.mapping = prev_mapping
-                autotuner._dist = prev_dist
+            if saved_state is not None:
+                autotuner.mapping, autotuner._dist = saved_state
 
 
 @dataclass

@@ -1502,6 +1502,7 @@ class CapturableGuidedDecoder(GuidedDecoder):
     def fetch_draft_batch(self, draft_step: int = 0) -> None:
         batch_size = len(self.requests_hostfunc)
         new_tokens_list = self.new_tokens[0, :batch_size].tolist()
+        num_accepted_tokens_list = None
         if draft_step == 0:
             num_accepted_tokens_list = self.num_accepted_tokens[:
                                                                 batch_size].tolist(

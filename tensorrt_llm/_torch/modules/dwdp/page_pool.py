@@ -36,7 +36,7 @@ whole reservation.
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import TYPE_CHECKING, List, Tuple
 
 from tensorrt_llm.logger import logger
 
@@ -48,6 +48,9 @@ from .vmm import (
     release_handle,
     unmap_va,
 )
+
+if TYPE_CHECKING:
+    from .specs import PageAlignedLayout
 
 #: Bytes of page handles whose release raised, over every pool this process
 #: has released. Such memory may still be mapped, and the pool that held it

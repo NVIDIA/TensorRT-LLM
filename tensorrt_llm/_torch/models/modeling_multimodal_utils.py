@@ -1285,6 +1285,7 @@ def multiscale_forward(model,
         s2_batched_forward(model, x, b) if split_forward else model(x)
         for x in input_multiscale
     ]
+    outs_prefix_multiscale = []
     if num_prefix_token > 0:
         outs_prefix_multiscale = [
             out[:, :num_prefix_token] for out in outs_multiscale

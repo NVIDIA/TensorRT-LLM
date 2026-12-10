@@ -839,7 +839,7 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
                 temporal_patch_size > 1, enables temporal compression.
         """
         T = self.temporal_patch_size
-        packed_batch_size = None  # set when we pack tubelets
+        packed_shape = None
 
         x = self.patch_generator(x,
                                  image_sizes=image_sizes,
@@ -847,6 +847,7 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
 
         if num_frames is not None and T > 1:
             packed_batch_size, seq_per_tubelet, hidden_size = x.shape
+            packed_shape = (packed_batch_size, seq_per_tubelet, hidden_size)
             # Pack all tubelets into one sequence for attention.
             x = x.reshape(1, -1, hidden_size)
             seq_lengths = [seq_per_tubelet] * packed_batch_size
@@ -872,8 +873,8 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
         x = self._run_blocks(x, attn_metadata)
 
         # Reshape back from flattened.
-        if packed_batch_size is not None:
-            x = x.reshape(packed_batch_size, seq_per_tubelet, hidden_size)
+        if packed_shape is not None:
+            x = x.reshape(packed_shape)
         elif image_sizes is not None:
             x = x.reshape(1, -1, hidden_size)
         else:

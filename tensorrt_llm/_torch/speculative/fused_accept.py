@@ -76,8 +76,8 @@ def _strict_accept_rows(
     cols = tl.arange(0, BLOCK_K)
     col_ok = cols < (K + 1)
     draft_col_ok = cols < K
-    if FORCE == 2:
-        counter = tl.load(counter_ptr) + 1
+    tl.static_assert(FORCE == 0 or FORCE == 1 or FORCE == 2)
+    counter = tl.load(counter_ptr) + 1 if FORCE == 2 else 0
     for g0 in range(0, num_gens, BLOCK_B):
         g = g0 + tl.arange(0, BLOCK_B)
         g_ok = g < num_gens

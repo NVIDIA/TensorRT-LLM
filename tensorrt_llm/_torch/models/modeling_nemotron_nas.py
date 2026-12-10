@@ -216,6 +216,7 @@ class NemotronNASModel(DecoderModel):
         ]
 
         vocab_size = config.vocab_size
+        weight = None
         self.has_custom_embed_tokens = False
         if hasattr(
                 model_config,
@@ -235,7 +236,7 @@ class NemotronNASModel(DecoderModel):
             dtype=config.torch_dtype,
         )
 
-        if self.has_custom_embed_tokens:
+        if weight is not None:
             with torch.no_grad():
                 if model_config.mapping.tp_size > 1:
                     weight = split_matrix_tp(

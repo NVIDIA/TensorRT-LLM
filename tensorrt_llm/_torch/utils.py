@@ -8,7 +8,7 @@ import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum, IntEnum
+from enum import Enum, IntEnum, auto
 from typing import Dict, List, Optional
 
 import torch
@@ -23,30 +23,41 @@ from tensorrt_llm.quantization.utils import fp4_utils
 is_torch_compiling_flag = False
 is_piecewise_running_flag = False
 
-aux_stream_name_list = [
-    'Attention',
-    'MoeShared',
-    'MoeChunkingOverlap',
-    'MoeBalancer',
-    'MoeOutputMemset',
-    'MoeFc2Alpha',
-    'EngramPrecompute',
-    'MlaIndexer',
-    'MlaIndexerAux',
-    'MlaCompressor',
-    'MoeSharedGate',
-    'MoeExpertPrefetch',
-    'MhcCoefficients',
-]
-AuxStreamType = Enum(
-    'AuxStreamType',
-    aux_stream_name_list,
-)
-EventType = Enum(
-    'EventType',
-    ['Main', *aux_stream_name_list],
-    start=0,
-)
+
+class AuxStreamType(Enum):
+    Attention = auto()
+    MoeShared = auto()
+    MoeChunkingOverlap = auto()
+    MoeBalancer = auto()
+    MoeOutputMemset = auto()
+    MoeFc2Alpha = auto()
+    EngramPrecompute = auto()
+    MlaIndexer = auto()
+    MlaIndexerAux = auto()
+    MlaCompressor = auto()
+    MoeSharedGate = auto()
+    MoeExpertPrefetch = auto()
+    MhcCoefficients = auto()
+
+
+aux_stream_name_list = list(AuxStreamType.__members__)
+
+
+class EventType(Enum):
+    Main = 0
+    Attention = AuxStreamType.Attention.value
+    MoeShared = AuxStreamType.MoeShared.value
+    MoeChunkingOverlap = AuxStreamType.MoeChunkingOverlap.value
+    MoeBalancer = AuxStreamType.MoeBalancer.value
+    MoeOutputMemset = AuxStreamType.MoeOutputMemset.value
+    MoeFc2Alpha = AuxStreamType.MoeFc2Alpha.value
+    EngramPrecompute = AuxStreamType.EngramPrecompute.value
+    MlaIndexer = AuxStreamType.MlaIndexer.value
+    MlaIndexerAux = AuxStreamType.MlaIndexerAux.value
+    MlaCompressor = AuxStreamType.MlaCompressor.value
+    MoeSharedGate = AuxStreamType.MoeSharedGate.value
+    MoeExpertPrefetch = AuxStreamType.MoeExpertPrefetch.value
+    MhcCoefficients = AuxStreamType.MhcCoefficients.value
 
 
 def is_gdn_replay_enabled() -> bool:

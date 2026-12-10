@@ -32,8 +32,7 @@ def copy_rows(
     """Copy mixed-precision high pool rows `slot` to scratch rows `scratch_row` (FP8)."""
     src = kv_cache_ptr + slot[:, None] * ROW_WIDTH
     dst = scratch_ptr + scratch_row.to(tl.int64)[:, None] * ROW_WIDTH
-    if APPLY_SCALE:
-        scale = tl.load(scale_ptr)
+    scale = tl.load(scale_ptr) if APPLY_SCALE else 1.0
     for start in range(0, ROW_WIDTH, BLOCK_W):
         cols = start + tl.arange(0, BLOCK_W)
         mask = valid[:, None] & (cols < ROW_WIDTH)[None, :]

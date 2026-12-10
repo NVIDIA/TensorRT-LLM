@@ -174,7 +174,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         self,
         config: DisaggServerConfig,
         coordinator: "DisaggCoordinator",
-        client_factory: Callable[[Router, ServerRole], OpenAIClient],
+        client_factory: Callable[[Router, ServerRole, int], OpenAIClient],
         req_timeout_secs: int = 180,
     ):
         # schedule_style may have been overridden (CLI -s, TLLM_DISAGG_SCHEDULE_STYLE) after parsing.

@@ -864,6 +864,7 @@ def m3_mx_gemv_kernel(
                         qz_item, qz_t, qz_kb, qz_i, qz_vecs, qz_wvecs = qz_loaded[qz_g]
                         qz_vals = []
                         qz_amax = cutlass.Float32(0.0)
+                        qz_rs = None
                         if cutlass.const_expr(din):
                             qz_rs = din_rs.load(
                                 idx=cutlass.select_(qz_t < num_tokens, qz_t, cutlass.Int32(0))
