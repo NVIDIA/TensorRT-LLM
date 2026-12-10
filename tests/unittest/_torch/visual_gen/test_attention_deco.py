@@ -318,8 +318,9 @@ def test_deco_cross_attention_layers_run_on_vanilla(require_deco_kernels, deco_r
 
 def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls: list) -> None:
     """A layer needs a DeCo-Attention config with a kernel on this GPU (NVFP4 PV: SM120 only)
-    and no more compensation channels than its kernels offer. A layer whose head dimension or
-    K/V head count the kernels do not take is built and runs all its calls on VANILLA."""
+    and no more compensation channels than its kernels offer. A layer whose head dimension the
+    kernels do not take is built and runs all its calls on VANILLA. A layer with grouped K/V
+    heads runs on the kernels."""
     device = require_deco_kernels()
     args = dict(num_heads=4, head_dim=HEAD_DIM, quant_attention_config=deco_recipe())
     with pytest.raises(ValueError, match="needs a DeCoQuantAttentionConfig"):
@@ -340,7 +341,7 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
     else:
         assert DeCoAttention(**wide_args)._rank == (64, default_rank)
 
-    for geometry in ({"head_dim": 64}, {"num_kv_heads": 2}):
+    for geometry in ({"head_dim": 64}, {"head_dim": 64, "num_kv_heads": 2}):
         attn = DeCoAttention(**{**args, **geometry})
         head_dim, num_kv_heads = attn.head_dim, attn.num_kv_heads
 
@@ -366,6 +367,18 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
         with pytest.raises(ValueError, match="key_padding_mask"):
             attn.forward(q, k, v, key_padding_mask=mask[:, :-1])
         assert not kernel_calls
+
+    # Grouped K/V heads run on the kernels, each K/V head repeated for its Q heads. The output
+    # equals that of the call with the repeated heads, with and without padding.
+    grouped = DeCoAttention(**{**args, "num_kv_heads": 2})
+    q, k, v = _random_qkv(1, 2048, 4, device)
+    k, v = k[:, :, ::2].contiguous(), v[:, :, ::2].contiguous()
+    repeated = [x.repeat_interleave(2, dim=2) for x in (k, v)]
+    mask = torch.arange(2048, device=device)[None] < 1000
+    for kwargs in ({}, {"key_padding_mask": mask}):
+        out = grouped.forward(q, k, v, **kwargs)
+        assert torch.equal(out, DeCoAttention(**args).forward(q, *repeated, **kwargs))
+    assert len(kernel_calls) == 4
 
 
 def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_inputs: list) -> None:

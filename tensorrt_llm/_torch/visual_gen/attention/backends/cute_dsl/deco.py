@@ -16,8 +16,8 @@
 
 The CuTe DSL kernels take BF16 Q in [B, S, H, 128] layout and K/V in [B, Sk, H, 128]
 layout. Cross-attention runs on them without a key padding mask or token tags.
-Self-attention interprets a key padding mask as one valid prefix per sample, including
-GQA layers that delegate to VANILLA.
+Self-attention interprets a key padding mask as one valid prefix per sample. A layer with
+grouped K/V heads runs on the kernels with each K/V head repeated for its Q heads.
 
 Tagged Q/K Grams weight the mean outer products of sampled visual rows by 0.7
 and those of all valid text/audio rows by the remaining weight. A single valid group gets
@@ -113,13 +113,13 @@ class DeCoAttention(AttentionBackend):
         )
 
         kernel_head_dim = deco_attention.constants.HEAD_DIM
-        self._has_kernel_geometry = head_dim == kernel_head_dim and num_kv_heads == num_heads
+        self._has_kernel_geometry = head_dim == kernel_head_dim and num_heads % num_kv_heads == 0
         if not self._has_kernel_geometry:
             logger.warning_once(
                 f"DeCo-Attention runs the attention layers with head_dim {head_dim}, {num_heads} "
                 f"Q heads and {num_kv_heads} K/V heads unquantized on VANILLA (first seen in "
-                f"layer {layer_idx}); its kernels take head_dim {kernel_head_dim} and as many "
-                "K/V heads as Q heads.",
+                f"layer {layer_idx}); its kernels take head_dim {kernel_head_dim} and a Q head "
+                "count that is a multiple of the K/V head count.",
                 key=f"deco_attention_geometry_{head_dim}_{num_heads}_{num_kv_heads}",
             )
         self._noted_unquantized = False
@@ -171,9 +171,9 @@ class DeCoAttention(AttentionBackend):
         key_padding_mask: torch.Tensor | None,
         token_tags: torch.Tensor | None,
     ) -> str | None:
-        if k.shape != v.shape or (q.shape[0], q.shape[2]) != (k.shape[0], k.shape[2]):
+        if k.shape != v.shape or q.shape[0] != k.shape[0] or q.shape[2] % k.shape[2]:
             return "q, k and v of mismatched shapes"
-        if q.shape != k.shape and not (key_padding_mask is None and token_tags is None):
+        if q.shape[1] != k.shape[1] and not (key_padding_mask is None and token_tags is None):
             return "cross-attention with a key padding mask or token tags"
         if not q.is_cuda:
             return "inputs that are not on a CUDA device"
@@ -234,6 +234,10 @@ class DeCoAttention(AttentionBackend):
                 dim=1, dtype=torch.int32
             )
 
+        groups = num_heads // k.shape[2]
+        if groups > 1:
+            # The kernels take one K/V head per Q head. Q head i attends K/V head i // groups.
+            k, v = (x.repeat_interleave(groups, dim=2) for x in (k, v))
         q, k, v = map(_as_kernel_input, (q, k, v))
         config = self.quant_attention_config
         rows, grams = kernels.basis_inputs(
