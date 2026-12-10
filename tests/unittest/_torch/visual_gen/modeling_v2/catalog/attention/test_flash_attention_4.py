@@ -83,6 +83,31 @@ def test_importing_flash_attention_4_has_no_env_or_loader_side_effects(monkeypat
         assert calls == [1]
     finally:
         monkeypatch.setattr(cute_dsl_utils, "load_flash_attn_cute_forward", orig_loader)
+        fa4.load_flash_attn_cute_forward = orig_loader
         fa4._flash_attn_fwd = orig_fwd
         fa4._flash_attn_fwd_import_error = orig_err
         fa4._flash_attn_initialized = orig_init
+    assert cute_dsl_utils.load_flash_attn_cute_forward is orig_loader
+    assert fa4.load_flash_attn_cute_forward is orig_loader
+
+
+@pytest.mark.cpu_only
+def test_flash_attention_4_caches_lazy_loader_failure(monkeypatch):
+    calls: list[int] = []
+    boom = OSError("missing fa4 runtime")
+
+    def failing_loader():
+        calls.append(1)
+        raise boom
+
+    monkeypatch.setattr(fa4, "load_flash_attn_cute_forward", failing_loader)
+    monkeypatch.setattr(fa4, "_flash_attn_fwd", None)
+    monkeypatch.setattr(fa4, "_flash_attn_fwd_import_error", None)
+    monkeypatch.setattr(fa4, "_flash_attn_initialized", False)
+
+    q = torch.zeros(1, 4, 1, 64, dtype=torch.bfloat16)
+    for _ in range(2):
+        with pytest.raises(ImportError, match="missing fa4 runtime") as exc_info:
+            fa4._run_fa4(q, q, q, 0.125, False, None)
+        assert exc_info.value.__cause__ is boom
+    assert calls == [1]

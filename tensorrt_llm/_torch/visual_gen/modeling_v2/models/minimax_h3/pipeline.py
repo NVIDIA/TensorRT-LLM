@@ -215,8 +215,7 @@ class H3PipelineBase(BasePipeline):
         if self._sleep_manager is None:
             raise RuntimeError("Pipeline sleep was not enabled during loading")
         self._check_sleep_world_size()
-        self._release_attention_runtimes()
-        self._sleep_manager.sleep()
+        self._sleep_manager.sleep(on_drained=self._release_attention_runtimes)
 
     def wake_up(self) -> None:
         """Restore managed GPU memory before admitting more inference."""
@@ -752,14 +751,15 @@ class H3PipelineBase(BasePipeline):
             self._audio_decode_stream = stream
         return stream
 
-    def _release_attention_runtimes(self) -> None:
+    def _transformer_variants(self) -> tuple[object, ...]:
         dispatchers = getattr(self, "_transformer_quant_dispatchers", {})
         if "transformer" in dispatchers:
-            models = tuple(dispatchers["transformer"].variants.values())
-        else:
-            transformer = getattr(self, "transformer", None)
-            models = (transformer,) if transformer is not None else ()
-        for model in models:
+            return tuple(dispatchers["transformer"].variants.values())
+        transformer = getattr(self, "transformer", None)
+        return (transformer,) if transformer is not None else ()
+
+    def _release_attention_runtimes(self) -> None:
+        for model in self._transformer_variants():
             cleanup = getattr(model, "cleanup", None)
             if callable(cleanup):
                 cleanup()
@@ -1115,9 +1115,10 @@ class H3PipelineBase(BasePipeline):
                     extra_stream_timesteps={"audio": self.audio_scheduler.timesteps},
                 )
         finally:
-            runtime = getattr(getattr(self, "transformer", None), "attention_runtime", None)
-            if runtime is not None:
-                runtime.denoise_step = None
+            for model in self._transformer_variants():
+                runtime = getattr(model, "attention_runtime", None)
+                if runtime is not None:
+                    runtime.denoise_step = None
             adaln_plan = None
             static_context = None
         if step_check_tensors:

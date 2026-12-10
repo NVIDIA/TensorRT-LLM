@@ -222,3 +222,44 @@ def test_vc_denoising_schedule(monkeypatch, prims_available, steps):
         perm, demean = impl._run_dense(v, v, v)
         assert torch.equal(perm, expected_perm)
         assert demean == expected_demean
+
+
+def test_vc_denoising_schedule_prefers_runtime_step_over_legacy_metadata(
+    monkeypatch, prims_available
+):
+    from tensorrt_llm._torch.attention.backends.prims_ts.vc_attention import (
+        quantization as provider,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3AttentionRuntime,
+    )
+
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    recipe = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
+    runtime = H3AttentionRuntime()
+    legacy_state: dict = {}
+    impl = prims_dense.H3PrimsDenseAttention(
+        num_heads=1,
+        head_dim=2,
+        recipe=recipe,
+        attention_metadata_state=legacy_state,
+        runtime=runtime,
+    )
+    monkeypatch.setattr(
+        provider, "vc_quantize", lambda k, v, *, perm, demean: (perm.clone(), demean)
+    )
+    monkeypatch.setattr(
+        prims_dense,
+        "prims_dense_attention",
+        lambda q, k, v, *, vc_permutation, vc_demean, **kwargs: (vc_permutation.clone(), vc_demean),
+    )
+    rows = torch.arange(97, dtype=torch.bfloat16)
+    values = torch.stack((rows, rows * 0.5), dim=-1).view(1, 97, 1, 2)
+
+    runtime.denoise_step = (10, 20)
+    _, demean_runtime_only = impl._run_dense(values, values, values)
+    assert demean_runtime_only is False
+
+    legacy_state["denoise_step"] = (0, 20)
+    _, demean_runtime_wins = impl._run_dense(values, values, values)
+    assert demean_runtime_wins is False

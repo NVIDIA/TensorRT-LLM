@@ -417,6 +417,11 @@ def test_create_h3_attention_builds_skip_softmax_and_scheduled_sparse_wrappers(m
         assert resolved == H3SkipSoftmax(6.0, 0.5)
 
     sol = SolAttentionConfig(tau=0.5, thresh_type="exact", disabled_until_timestep=0.6)
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3AttentionRuntime,
+    )
+
+    bf16_runtime = H3AttentionRuntime()
     bf16_sol = create_h3_attention(
         _cpu_model_config(
             AttentionConfig.model_construct(backend="TRTLLM", sparse_attention_config=sol)
@@ -425,12 +430,16 @@ def test_create_h3_attention_builds_skip_softmax_and_scheduled_sparse_wrappers(m
         head_dim=128,
         layer_idx=0,
         module_name="attn",
+        runtime=bf16_runtime,
     )
     assert isinstance(bf16_sol, H3ScheduledSparseAttention)
     assert isinstance(bf16_sol.dense, H3TrtllmContextAttention)
     assert isinstance(bf16_sol.sparse, H3PrimsRoutedAttention)
+    assert bf16_sol.dense.runtime is bf16_runtime
+    assert bf16_sol.sparse.runtime is bf16_runtime
 
     fp8 = QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")
+    fp8_runtime = H3AttentionRuntime()
     fp8_sol = create_h3_attention(
         _cpu_model_config(
             AttentionConfig.model_construct(
@@ -443,10 +452,13 @@ def test_create_h3_attention_builds_skip_softmax_and_scheduled_sparse_wrappers(m
         head_dim=128,
         layer_idx=0,
         module_name="attn",
+        runtime=fp8_runtime,
     )
     assert isinstance(fp8_sol, H3ScheduledSparseAttention)
     assert isinstance(fp8_sol.dense, H3PrimsDenseAttention)
     assert isinstance(fp8_sol.sparse, H3PrimsRoutedAttention)
+    assert fp8_sol.dense.runtime is fp8_runtime
+    assert fp8_sol.sparse.runtime is fp8_runtime
 
     calls: list[tuple[str, object]] = []
     q = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
@@ -597,6 +609,11 @@ def test_trtllm_sol_skips_unreachable_child_when_not_needed(monkeypatch):
         FMHA_LIBS["prims_ts_block_sparse"], "is_available", staticmethod(lambda layer: False)
     )
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts,-prims_ts_block_sparse")
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3AttentionRuntime,
+    )
+
+    dense_only_runtime = H3AttentionRuntime()
     dense_only_sol = create_h3_attention(
         _cpu_model_config(
             AttentionConfig.model_construct(
@@ -611,8 +628,10 @@ def test_trtllm_sol_skips_unreachable_child_when_not_needed(monkeypatch):
         head_dim=128,
         layer_idx=0,
         module_name="attn",
+        runtime=dense_only_runtime,
     )
     assert isinstance(dense_only_sol, H3PrimsDenseAttention)
+    assert dense_only_sol.runtime is dense_only_runtime
     dense_out = torch.ones(1, 8, 256, dtype=torch.bfloat16)
     monkeypatch.setattr(dense_only_sol, "_run_dense", lambda *a, **kw: dense_out.view(1, 8, 2, 128))
     assert torch.equal(dense_only_sol.forward(q, q, q, batch_size=1, seq_len=8), dense_out)
@@ -852,7 +871,9 @@ def test_h3_attention_runtime_owns_caches_without_mutating_config_and_cleans_up(
     pipeline.transformer = model
     pipeline.vae = None
     pipeline._audio_decode_stream = None
-    pipeline._sleep_manager = SimpleNamespace(sleep=lambda: None)
+    pipeline._sleep_manager = SimpleNamespace(
+        sleep=lambda *, on_drained=None: on_drained() if on_drained is not None else None
+    )
     pipeline._check_sleep_world_size = lambda: None
     pipeline.sleep()
     assert not model.attention_runtime.cudnn_graphs
@@ -868,3 +889,79 @@ def test_h3_attention_runtime_owns_caches_without_mutating_config_and_cleans_up(
     pipeline.cleanup()
     assert w_tmp.scratch is None
     assert not model.attention_runtime.thop_workspaces
+
+
+@pytest.mark.cpu_only
+def test_h3_sleep_drains_active_generation_before_releasing_attention_runtime(monkeypatch):
+    import threading
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen import sleep as sleep_mod
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3AttentionRuntime,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
+        MiniMaxH3Pipeline,
+    )
+
+    monkeypatch.setattr(sleep_mod.torch.cuda, "device", lambda _d: nullcontext())
+    monkeypatch.setattr(sleep_mod.torch.cuda, "synchronize", lambda _d=None: None)
+    monkeypatch.setattr(sleep_mod.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(sleep_mod.virtual_memory, "scope", lambda _tag, _mode: nullcontext())
+    monkeypatch.setattr(sleep_mod.virtual_memory, "release_with_tag", lambda _tag: 1)
+
+    manager = sleep_mod.PipelineSleepManager("CPU", torch.device("cpu"))
+    with manager.loading():
+        pass
+    runtime = H3AttentionRuntime()
+    workspace = runtime.get_thop_workspace(torch.device("cpu"), 1, 64)
+    workspace.scratch = torch.zeros(4)
+
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = SimpleNamespace(cleanup=runtime.cleanup)
+    pipeline._sleep_manager = manager
+    pipeline._check_sleep_world_size = lambda: None
+
+    workspace_acquired = threading.Event()
+    allow_forward_finish = threading.Event()
+    errors: list[BaseException] = []
+
+    def active_generation() -> None:
+        try:
+            with manager.generation():
+                ws = runtime.get_thop_workspace(torch.device("cpu"), 1, 64)
+                workspace_acquired.set()
+                assert allow_forward_finish.wait(timeout=5.0)
+                assert ws.scratch is not None
+        except BaseException as exc:  # pragma: no cover - surfaced on main thread
+            errors.append(exc)
+
+    def run_sleep() -> None:
+        try:
+            pipeline.sleep()
+        except BaseException as exc:  # pragma: no cover - surfaced on main thread
+            errors.append(exc)
+
+    gen_thread = threading.Thread(target=active_generation)
+    gen_thread.start()
+    assert workspace_acquired.wait(timeout=5.0)
+
+    sleep_thread = threading.Thread(target=run_sleep)
+    sleep_thread.start()
+    with manager._condition:
+        assert manager._condition.wait_for(lambda: manager._state == "sleeping", timeout=5.0)
+    assert workspace.scratch is not None
+    with pytest.raises(RuntimeError, match="sleeping"):
+        manager.ensure_awake()
+
+    allow_forward_finish.set()
+    gen_thread.join(timeout=5.0)
+    sleep_thread.join(timeout=5.0)
+    assert not gen_thread.is_alive()
+    assert not sleep_thread.is_alive()
+    assert not errors
+    assert pipeline.is_sleeping
+    assert workspace.scratch is None
+    assert not runtime.thop_workspaces
