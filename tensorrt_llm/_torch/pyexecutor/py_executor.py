@@ -4033,12 +4033,6 @@ class PyExecutor:
                 release_compression_manager(observer)
         if self._torch_mem_fraction is not None:
             self._release_torch_mem_fraction()
-        from tensorrt_llm._torch.distributed.peer_offload_v2 import \
-            close_peer_offload_v2_channels
-
-        dist_mapping = getattr(getattr(self, "dist", None), "mapping", None)
-        if dist_mapping is not None:
-            close_peer_offload_v2_channels(dist_mapping)
         self._closed = True
         _LIVE_EXECUTORS.discard(self)
         self._mm_encoder_reuse_cache = None
@@ -4382,6 +4376,16 @@ class PyExecutor:
                 collective_safe = False
             else:
                 collective_safe = collective_safe and manager_safe
+
+        peer_offload_session = getattr(self, "_peer_offload_session", None)
+        if peer_offload_session is not None:
+            try:
+                peer_offload_session.close_collective(
+                    collective_safe=collective_safe)
+            except BaseException as error:
+                collective_errors.append(error)
+                collective_safe = False
+            self._peer_offload_session = None
 
         if prepare_errors:
             raise prepare_errors[0]
@@ -15373,6 +15377,13 @@ class PyExecutor:
             # The rank-crash watchdog releases peers waiting for this rank's generation.
             raise
         except Exception as e:
+            from tensorrt_llm._torch.distributed.peer_offload_v2 import \
+                PeerOffloadTimeoutError
+
+            if isinstance(e, PeerOffloadTimeoutError):
+                # Re-raise into _event_loop_wrapper's rank-crash watchdog so a peer
+                # cannot strand in the next model collective.
+                raise
             self._maybe_record_hang_diagnostic_phase("forward_error",
                                                      scheduled_requests)
             if route_capture is not None:
@@ -15571,6 +15582,10 @@ class PyExecutor:
                          sample_state: SampleState,
                          resource_manager: Optional[ResourceManager] = None):
         """Apply sampled results and route sampling errors to the executor."""
+        peer_offload_session = getattr(self, "_peer_offload_session", None)
+        if peer_offload_session is not None:
+            # Check post-forward mapped fault flag before committing sampled tokens.
+            peer_offload_session.check_fault()
         try:
             self.sampler.update_requests(sample_state, resource_manager)
             failing = self._nonfinite_failing_ids(sample_state)
