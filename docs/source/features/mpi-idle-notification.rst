@@ -437,8 +437,11 @@ them closes, for at most two seconds: a follower that closed its queue pair
 while the leader's flush was still under way would fail that flush, and
 ``ZeroMqQueue`` confirms no delivery, while its close sends a queued notice
 only within its bounded linger. If a rank does not arrive in time (its loop
-failed), the others log it and close as a failed loop does, without retiring
-the communicator. If the leader also could not confirm its last notices to a
+failed), the others log it and close as a failed loop does. Teardown never
+frees the group's communicator: MPI defines that free as collective, and a
+rank whose meeting timed out cannot know whether another rank saw it complete,
+so no rank frees it alone. ``MPI_Finalize`` releases it with the process. If
+the leader also could not confirm its last notices to a
 remote follower, even with one more look after the meeting, that follower may
 still be waiting for them; without the meeting, no ``ZeroMqQueue`` follower is
 confirmed. The leader's executor then fails as a crashed loop does and the
