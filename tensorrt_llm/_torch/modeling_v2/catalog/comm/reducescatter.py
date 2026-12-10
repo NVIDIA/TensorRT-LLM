@@ -43,10 +43,12 @@ class Reducescatter(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
 
-    # deepseek-r1 at dep4 and the gpt-oss default target under attention DP
-    # are the callers, and both always pass `sizes=None`: each pads to a
-    # common height first. The row counts are the full heights an
-    # attention-DP step reduces, which is the rank count times a slice.
+    # deepseek-r1 at dep4, the gpt-oss default target under attention DP, and
+    # hy4-flash at dep4 (latent MoE reduce-scatter at width 1536 and hidden
+    # width 3072) are the callers, and all always pass `sizes=None`: each pads
+    # to a common height first. The row counts span one decode token through
+    # the 8192-token prefill chunk envelope; the full input height is world
+    # size times `rows_per_rank`.
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="decode: one row per rank after the split, hidden 7168",
@@ -60,13 +62,78 @@ class Reducescatter(OpWrapper):
             why="prefill chunk height",
             spec=dict(rows_per_rank=2048, trailing=(7168,), dtype=torch.bfloat16, sizes=None),
         ),
+        Cell(
+            why="dep4 latent MoE reduce-scatter: one decode row per rank, width 1536, bf16",
+            spec=dict(rows_per_rank=1, trailing=(1536,), dtype=torch.bfloat16, sizes=None),
+        ),
+        Cell(
+            why="dep4 latent MoE reduce-scatter: max decode batch per rank, width 1536, bf16",
+            spec=dict(rows_per_rank=64, trailing=(1536,), dtype=torch.bfloat16, sizes=None),
+        ),
+        Cell(
+            why="dep4 latent MoE reduce-scatter: mid prefill chunk per rank, width 1536, bf16",
+            spec=dict(rows_per_rank=512, trailing=(1536,), dtype=torch.bfloat16, sizes=None),
+        ),
+        Cell(
+            why="dep4 latent MoE reduce-scatter: envelope max prefill chunk per rank, width 1536, bf16",
+            spec=dict(rows_per_rank=8192, trailing=(1536,), dtype=torch.bfloat16, sizes=None),
+        ),
+        Cell(
+            why="dep4 hidden reduce-scatter: one decode row per rank, width 3072, bf16",
+            spec=dict(rows_per_rank=1, trailing=(3072,), dtype=torch.bfloat16, sizes=None),
+        ),
+        Cell(
+            why="dep4 hidden reduce-scatter: max decode batch per rank, width 3072, bf16",
+            spec=dict(rows_per_rank=64, trailing=(3072,), dtype=torch.bfloat16, sizes=None),
+        ),
+        Cell(
+            why="dep4 hidden reduce-scatter: mid prefill chunk per rank, width 3072, bf16",
+            spec=dict(rows_per_rank=512, trailing=(3072,), dtype=torch.bfloat16, sizes=None),
+        ),
+        Cell(
+            why="dep4 hidden reduce-scatter: envelope max prefill chunk per rank, width 3072, bf16",
+            spec=dict(rows_per_rank=8192, trailing=(3072,), dtype=torch.bfloat16, sizes=None),
+        ),
     )
 
     note = """
-    The ragged form and dtypes other than bf16 work and are exercised by the op
-    matrix, but no shipped target reaches them, so they are not cells. CUDA
-    graph behaviour is carried by the matrix's own named checks rather than as
-    a cell axis.
+    Compiled-in C++ wheel ops (`cpp/tensorrt_llm/thop/reducescatterOp.cpp`, no
+    JIT): `torch.ops.trtllm.reducescatter` (`ReducescatterOp`, MPI-session NCCL
+    communicator via `ncclReduceScatter` for uniform splits and grouped
+    `ncclReduce` for ragged splits) and `torch.ops.trtllm.reducescatter_pg`
+    (`ReducescatterPgOp`, c10d `ProcessGroup::reduce_scatter`).
+    `getDtypeMap()` in `cpp/tensorrt_llm/common/ncclCommUtils.cpp` maps
+    `bfloat16` (and the other `_SUMMABLE_DTYPES`) to native NCCL types so
+    `ncclSum` performs true floating-point or integer summation. `is_valid`
+    admits all widths in `CELLS` -- including `(1536,)` and `(3072,)` -- while
+    guarding 0-d inputs, non-contiguous views, non-summable dtypes, non-divisible
+    uniform row counts, and mismatched `sizes`.
+
+    Certified at world=4 on SM_103 bitwise against `reference` for all cells in
+    `CELLS`, up to `rows_per_rank=8192, trailing=(3072,), bfloat16`
+    (100,663,296 input elements, 201,326,592 bytes; 25,165,824 output elements).
+    On general bf16 payloads without exact partial sums, NCCL accumulates
+    sequentially in bf16 ring order within `(WORLD - 1) * 2^-8 * sum_r |x_r|`.
+
+    CUDA graph behaviour -- cold first capture, capture at every engine batch
+    size, replays surviving eager calls of other shapes, captured `sizes`
+    retention, and capture/replay across the Hy4-Flash `(1536,)` and `(3072,)`
+    bf16 shapes -- is carried by the matrix's own named checks rather than as a
+    cell axis.
+
+    Uncertified:
+    - The MPI-session symbol (`process_group=None`): the certification matrix
+      spawns ranks with `TLLM_DISABLE_MPI=1` and drives `reducescatter_pg`;
+      both symbols wrap NCCL reduce-scatter in
+      `cpp/tensorrt_llm/thop/reducescatterOp.cpp`.
+    - World sizes other than 4 for `CELLS` (e.g. world=2 or world=8; the matrix
+      checks 2-rank subsets at hidden 2560 bf16 only).
+    - Ragged `sizes` vectors and dtypes outside `bfloat16` (exercised in the
+      matrix's non-cell checks at hidden 2560, not in `CELLS`).
+    - Trailing widths outside `{1536, 3072, 7168}` and `rows_per_rank > 8192`
+      (`ReducescatterOp::run_list` accumulates trailing `numel_base` with a
+      32-bit `int` initial value `1` in `std::accumulate` on the ragged path,
+      unreachable within widths <= 7168).
     """
 
     def __call__(
