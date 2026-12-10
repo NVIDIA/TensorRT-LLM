@@ -44,6 +44,19 @@ class MediaProcessor(PlainRopeProcessor):
         return [1, 91, 2], {"multimodal_data": {"image": {"pixel_values": torch.zeros(1)}}}
 
 
+class NoItemsProcessor(PlainRopeProcessor):
+    """Returns multimodal data without items for a text prompt, as EXAONE 4.5 does."""
+
+    def get_vocab_size(self):
+        return 100
+
+    def get_mm_special_token_ids(self):
+        return None
+
+    def __call__(self, *args, **kwargs):
+        return [1, 2, 3], {"multimodal_data": {}}
+
+
 class VocabProcessor(Processor):
     """Reports no media token IDs; media tokens are at or above the vocabulary size."""
 
@@ -319,6 +332,25 @@ def test_generation_first_decides_from_carried_media(llm):
     media = PreprocessedInputs([1, 91, 2], MultimodalParams(multimodal_data=data))
     with pytest.raises(ValueError, match="which this worker could not compute"):
         submit(llm, media, gen_first)
+
+
+def test_text_request_with_empty_media_needs_no_cache_identity(llm, monkeypatch):
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+
+    # The hashing wrapper adds an all-zero embedding mask to the processor's
+    # empty multimodal data. That metadata is not media.
+    monkeypatch.setattr(MultimodalParams, "to_handle", lambda self, element: None)
+    llm.input_processor = NoItemsProcessor()
+    llm.args.multimodal_config = None
+    request = {"prompt": "text", "multi_modal_data": {}}
+    for style in DisaggScheduleStyle:
+        disagg = DisaggregatedParams(request_type="generation_only", schedule_style=style)
+        submitted = submit(llm, request, disagg)
+        assert not submitted.multimodal_data["multimodal_embed_mask_cumsum"].any()
+        # Served as text: no identity is required, and KV reuse stays on.
+        assert submitted.multimodal_input is None
+        assert llm._executor.requests[-1]["cache_salt"] is None
 
 
 def test_media_without_cache_identity_gets_private_salt(llm):

@@ -1419,7 +1419,12 @@ class BaseLLM:
         if (has_mrope or not needs_mrope) and not needs_identity:
             return
 
-        has_media = bool(multimodal_params is not None or has_handles
+        # Metadata alone is not media: a processor can return an all-zero
+        # embedding mask for a text prompt.
+        has_media = bool((multimodal_params is not None and
+                          (multimodal_params.multimodal_input is not None
+                           or self._carries_media(multimodal_params)))
+                         or has_handles
                          or disaggregated_params.multimodal_input is not None
                          or disaggregated_params.multimodal_positions)
         if not has_media:
