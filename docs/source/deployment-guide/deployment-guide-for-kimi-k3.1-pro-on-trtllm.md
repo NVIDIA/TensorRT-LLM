@@ -22,12 +22,13 @@ Kimi K3.1 Pro builds on Kimi K3, a hybrid Mixture-of-Experts (MoE) model with 89
 ## Models
 
 * **Kimi K3.1 Pro checkpoint**, [moonshotai/Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro), in Hugging Face format. This is the model TensorRT LLM serves.
-* **DSpark draft model**: the Kimi K3 DSpark draft, [Inferact/Kimi-K3-DSpark](https://huggingface.co/Inferact/Kimi-K3-DSpark), a separate checkpoint used for speculative decoding. Support for a Kimi K3.1 Pro DSpark draft model will be added later.
+* **DSpark draft model**: the Kimi K3 DSpark draft, [Inferact/Kimi-K3-DSpark](https://huggingface.co/Inferact/Kimi-K3-DSpark), a separate checkpoint used for speculative decoding. The configurations in this guide use it. The Kimi K3.1 Pro DSpark draft, [Inferact/Kimi-K3.1-Pro-DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark), can be used instead; see [Serving with the Kimi K3.1 Pro DSpark Draft Model](#serving-with-the-kimi-k31-pro-dspark-draft-model).
 
 | Checkpoint | Weights | Features | Deployments |
 | :-- | :-- | :-- | :-- |
 | Kimi K3.1 Pro | Routed experts pre-quantized to MXFP4; BF16 attention, shared expert and vision encoder | Text, images (DEP16 deployments), DSpark speculative decoding, contexts up to 1,048,576 tokens | All [supported configurations](#supported-configurations) |
 | Kimi K3 DSpark draft | Draft layers of the Kimi K3 DSpark model | DSpark speculative decoding | All [supported configurations](#supported-configurations) |
+| Kimi K3.1 Pro DSpark draft | Draft layers of the Kimi K3.1 Pro DSpark model, in the speculators format | DSpark speculative decoding | See [Serving with the Kimi K3.1 Pro DSpark Draft Model](#serving-with-the-kimi-k31-pro-dspark-draft-model) |
 
 ### Download the Checkpoint
 
@@ -526,7 +527,7 @@ These options are set in the YAML files passed to `trtllm-serve --config`. See t
 
 #### `speculative_config`
 
-* **Description:** DSpark with `max_draft_len` equal to `block_size` and `speculative_model` set to the draft model. `context_kv_dtype: fp8` stores the draft's context KV in FP8. `context_kv_only: true` makes the context servers build that KV during prefill without drafting. `advanced_sampling_mode` on the generation servers selects the sampling kernels: `full` (TEP generation servers) applies `top_k`, `top_p` and `min_p`; `no_topk` (DEP16 generation server) skips `top_k`.
+* **Description:** DSpark with `max_draft_len` equal to `block_size` and `speculative_model` set to the draft model. `context_kv_dtype: fp8` stores the draft's context KV in FP8. `context_kv_only: true` makes the context servers build that KV during prefill without drafting. `advanced_sampling_mode` on the generation servers selects the sampling kernels: `full` (TEP generation servers) applies `top_k`, `top_p` and `min_p`; `no_topk` (DEP16 generation server) skips `top_k`. `context_kv_dtype` and `context_kv_only` are for the Kimi K3 DSpark draft; the Kimi K3.1 Pro DSpark draft is configured without them (see [Serving with the Kimi K3.1 Pro DSpark Draft Model](#serving-with-the-kimi-k31-pro-dspark-draft-model)).
 
 #### `prefill_cuda_graph_backend`, `prefill_capture_num_tokens`, `disable_mm_encoder`
 
@@ -666,6 +667,61 @@ lm_eval --model local-completions \
     --tasks gsm8k --gen_kwargs max_gen_toks=256 --output_path ./kimi-k31-gsm8k
 ```
 
+## Serving with the Kimi K3.1 Pro DSpark Draft Model
+
+The configurations in this guide use the Kimi K3 DSpark draft. Kimi K3.1 Pro can also be served with the DSpark draft model that is trained for it, [Inferact/Kimi-K3.1-Pro-DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark). In the validation runs, more of its draft tokens were accepted per decode step than with the Kimi K3 draft at the same draft length.
+
+The two draft models differ in their attention. The Kimi K3 draft has MLA layers and stores one latent per token and layer. The Kimi K3.1 Pro draft has grouped-query attention (GQA) layers that attend a causal sliding window of 2048 positions, and it stores keys and values. Its checkpoint is in the speculators format, which TensorRT LLM reads as downloaded.
+
+* **Software:** the release container listed in [Install TensorRT LLM](#install-tensorrt-llm) predates the support for this draft model. Build the current `feat/kimi-k3.1-pro` branch from source, as in [Build from Source](#build-from-source).
+* **Validated:** disaggregated serving with one TEP8 context server and one generation server on 8 GPUs (TEP8, and [Helix](../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.md) with `context_parallel_size: 8`), at `max_draft_len: 5`. The TEP16, TEP32 and DEP16 servers of this guide have not been validated with this draft model.
+
+### Configuration Changes
+
+Download the draft model to the shared filesystem and use its directory as `<DSPARK_DRAFT_MODEL_DIR>`:
+
+```bash
+huggingface-cli download Inferact/Kimi-K3.1-Pro-DSpark --local-dir <DSPARK_DRAFT_MODEL_DIR>
+```
+
+In the configuration file of every context and generation server, `speculative_config` becomes:
+
+```yaml
+speculative_config:
+  decoding_type: DSpark
+  max_draft_len: 5
+  block_size: 5
+  speculative_model: <DSPARK_DRAFT_MODEL_DIR>
+```
+
+Compared with the files in [Configuration Files](#configuration-files):
+
+* **Remove `context_kv_only` and `context_kv_dtype`.** Both are implemented for MLA draft models only. A server that sets one of them with this draft model stops at startup with `speculative_config.context_kv_only is implemented for standalone MLA DSpark drafters only.` (or the same message for `context_kv_dtype`). Without `context_kv_only`, a context server loads the whole draft model; it still builds the draft's context keys and values during prefill and transfers them with the KV cache. They are stored in FP8, as before, without `context_kv_dtype`.
+* **Keep `max_draft_len` equal to `block_size`**, with the same value on the context and generation servers.
+* **Keep `advanced_sampling_mode`** on the generation servers.
+
+### Check the Startup Log
+
+Each server logs one line when it reads the draft model's configuration (`trtllm-serve` logs at the `info` level by default):
+
+```text
+<DSPARK_DRAFT_MODEL_DIR>: speculators-format DSpark drafter, read as qwen3 with target_layer_ids [75, 79, 83, 87, 91] (aux_hidden_state_layer_ids - 1) and a causal sliding window of 2048 positions
+```
+
+The line must end with `a causal sliding window of 2048 positions`. A line without that part comes from a build that predates the support for this draft model: the servers start and answer, but the draft model runs without its causal window and fewer draft tokens are accepted.
+
+### Optional Draft Switches
+
+Three environment variables shorten the draft model's share of each decode step. All are off by default. To use them, export them with the value `1` in the launch command of the context and generation servers, next to `UCX_CUDA_IPC_ENABLE_MNNVL=y`. Each one logs a line when its code path is taken.
+
+| Environment variable | Effect | Log line |
+| :-- | :-- | :-- |
+| `TLLM_DSPARK_GQA_TP_FUSIONS` | Where the draft layers run tensor-parallel (TEP servers and Helix generation servers; no effect with attention DP), each rank projects its own share of the captured target hidden states and one all-reduce sums the parts. Each all-reduce of the draft layers also adds the residual and applies the RMSNorm that follows. | `GQADSparkForCausalLM: fc split over tp_size=8: this rank projects input features [0, 4480) of 35840.` on rank 0 of an 8-GPU server, and the same line with its own range on every other rank |
+| `TLLM_DFLASH_KV_STORE_ONE_LAUNCH` | The draft's context keys and values of all draft layers are stored in one kernel launch, and the keys, values and query of a draft block in one launch per layer. | `DFlash: context K and V rows of every layer stored in one launch.` and, once draft blocks are decoded, `DFlash: block K and V page writes and query cast in one launch per layer.` |
+| `TLLM_DFLASH_KV_PREPARE_ONE_LAUNCH` | The draft's inputs of a generation step are prepared in one kernel launch. | `DFlash: generation steps prepare the drafter's separate K and V pages in one launch.` |
+
+The switches change the rounding of the draft tokens only. The target model verifies every draft token, so the output distribution is unchanged. They were validated together, on the 8-GPU servers named above, with `TLLM_DSPARK_DRAFT_FP8=1` also set on the generation server; with that variable and `TLLM_DSPARK_GQA_TP_FUSIONS`, the large projections of the draft layers read FP8 copies of their weights. In those runs the decode step was 0.3 to 0.5 ms shorter with the three switches set.
+
 ## Known Limitations
 
 * **Aggregated serving does not reach 1M tokens per request.** An aggregated DEP16 server fits about 500k tokens per request in its KV cache; the disaggregated deployments serve the full 1,048,576.
@@ -674,6 +730,7 @@ lm_eval --model local-completions \
 * **Validated on GB300 NVL72 only**, with each disaggregated deployment in one rack.
 * **Structured outputs** are not validated with these configurations, which set no `guided_decoding_backend`.
 * **Sampling:** on the DEP16 generation server (`advanced_sampling_mode: no_topk`), `top_k` is ignored and `min_p` needs `full`.
+* **The Kimi K3.1 Pro DSpark draft is validated on 8-GPU generation servers only.** The suggested configurations in this guide use the Kimi K3 DSpark draft; see [Serving with the Kimi K3.1 Pro DSpark Draft Model](#serving-with-the-kimi-k31-pro-dspark-draft-model).
 
 ## Troubleshooting Tips
 
@@ -689,4 +746,5 @@ lm_eval --model local-completions \
 | CUDA out-of-memory at startup of an aggregated DEP16 server with `max_seq_len: 1048576` | Use `kv_cache_config.free_gpu_memory_fraction: 0.5` and `moe_config.max_num_tokens: 32768`; 0.7 does not fit. The KV cache then holds about 500k tokens per request, and longer prompts are rejected (HTTP 400); serve 1M-token prompts with the disaggregated deployments. |
 | Stale file handle errors during startup | Point the JIT caches (`TRITON_CACHE_DIR`, `FLASHINFER_WORKSPACE_BASE`) at node-local storage. |
 | Model fails to load | Set `trust_remote_code: true`, keep `use_kv_cache_manager_v2: true`, and check that the checkpoint and the draft model are complete. |
+| A server stops at startup with `speculative_config.context_kv_only is implemented for standalone MLA DSpark drafters only.` (or the same message for `context_kv_dtype`) | `speculative_model` is the Kimi K3.1 Pro DSpark draft and the configuration still has the options of the Kimi K3 DSpark draft. Remove both; see [Serving with the Kimi K3.1 Pro DSpark Draft Model](#serving-with-the-kimi-k31-pro-dspark-draft-model). |
 | Ranks cannot reach each other | Check that the container image, checkpoint, draft model, configuration files and, for a source build, the repository resolve to the same paths on all trays, and that the rank count equals `tensor_parallel_size`. |
