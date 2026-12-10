@@ -283,13 +283,13 @@ def test_legacy_load_cancellation_retains_locally_finished_ownership(manager, re
     req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
     assert manager.defer_load_termination(req)
     manager.worker.legacy_finished = ([], [req.request_id])
-    remote_finished = ([], [])
+    remote_finished = ([], [], False)
     monkeypatch.setattr(connector, "mpi_allgather", lambda value: [value, remote_finished])
     manager.get_finished()
     assert req.request_id in manager.local_finished_async_requests.loading
     assert manager.has_pending_load(req)
     assert manager.take_finished_load_terminations() == []
-    remote_finished = ([], [req.request_id])
+    remote_finished = ([], [req.request_id], False)
     manager.get_finished()
     assert manager.take_finished_load_terminations() == [req]
     assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
@@ -338,7 +338,9 @@ def test_ranks_that_disagree_about_capacity_only_are_rejected(
     "index, declaration, consequence",
     [
         (2, "requires_block_aligned_reuse", "prefixes of different lengths"),
-        (3, "reports_failed_loads", "poll for failed loads"),
+        (3, "drops_reuse_match_backoff", "prefixes of different lengths"),
+        (4, "requires_completion_reservation", "admit different requests"),
+        (5, "reports_failed_loads", "poll for failed loads"),
     ],
 )
 def test_a_split_declaration_names_its_own_consequence(
@@ -454,3 +456,44 @@ def test_allocation_fence_is_the_cache_managers(manager):
     manager.build_scheduler_output(ScheduledRequests(), None)
     manager.handle_metadata()
     assert manager.worker.get_allocation_fence() is None
+
+
+@pytest.mark.parametrize("reported, released", [(None, True), (True, True), (False, False)])
+def test_shutdown_reports_a_worker_that_may_still_write_the_pools(
+    manager: connector.KvCacheConnectorManager,
+    monkeypatch: pytest.MonkeyPatch,
+    reported: bool | None,
+    released: bool,
+) -> None:
+    """Only an explicit False keeps the pools; the base worker's None releases them."""
+    monkeypatch.setattr(manager.worker, "shutdown", lambda: reported)
+    assert manager.shutdown() is released
+
+
+@pytest.mark.parametrize("own_fails", [True, False], ids=["this_rank", "peer_rank"])
+def test_get_finished_joins_the_allgather_before_raising(manager, monkeypatch, own_fails):
+    """A worker error is raised only after every rank exchanged its status.
+
+    A tensor-parallel rank whose shard failed would otherwise raise before the
+    allgather, while its peers waited there for it. Every rank raises instead:
+    the one that failed with its own error, the others naming it.
+    """
+    gathered = []
+
+    def gather(value):
+        gathered.append(value)
+        return [value, ([], [], not own_fails)]
+
+    monkeypatch.setattr(connector, "mpi_allgather", gather)
+    if own_fails:
+
+        def lost_shard(*_args):
+            raise RuntimeError("lost a shard")
+
+        monkeypatch.setattr(manager.worker, "get_finished", lost_shard)
+        expected = "lost a shard"
+    else:
+        expected = r"get_finished failed on rank\(s\) \[1\]"
+    with pytest.raises(RuntimeError, match=expected):
+        manager.get_finished()
+    assert [failed for _, _, failed in gathered] == [own_fails]

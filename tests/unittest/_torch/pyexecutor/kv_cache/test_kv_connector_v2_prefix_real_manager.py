@@ -66,12 +66,16 @@ OFFER_TOKENS = 32
 class FakeConnectorManager:
     """Records what the prefix path tells the connector, in order."""
 
+    requires_completion_reservation = False
     requires_block_aligned_reuse = False
+    drops_reuse_match_backoff = False
     reports_failed_loads = False
 
     def __init__(self, num_matched: int = OFFER_TOKENS, load_async: bool = False) -> None:
         self.prefix_reservations_enabled = False
         self.capacity_only = False
+        # Each admission-time query test turns it on.
+        self.admission_query_capable = False
         self.reservations = {}
         self.reservation_requests = {}
         self.next_reservation_id = 1
@@ -202,6 +206,25 @@ def make_request(request_id: int = 1, prompt_len: int = PROMPT_LEN) -> LlmReques
 def schedule(manager: KVCacheManagerV2, request: LlmRequest, num_tokens: int | None = None) -> bool:
     """One scheduling pass: prepare the cache and size it for the chunk."""
     assert manager.prepare_context(request)
+    if num_tokens is None:
+        num_tokens = request.context_remaining_length
+    return manager.resize_context(request, num_tokens)
+
+
+def schedule_reserving(
+    manager: KVCacheManagerV2, request: LlmRequest, num_tokens: int | None = None
+) -> bool:
+    """One scheduling pass that first reserves completion headroom, as the V2 scheduler does.
+
+    A deferred first chunk is rolled back like `release_context_admission`.
+    """
+    if manager.completion_admission_blocked(request):
+        return False
+    assert manager.prepare_context(request)
+    if not manager.reserve_context_completion(request):
+        manager.free_resources(request)
+        rewind_context_after_cache_drop(request, manager.tokens_per_block)
+        return False
     if num_tokens is None:
         num_tokens = request.context_remaining_length
     return manager.resize_context(request, num_tokens)
@@ -436,16 +459,21 @@ def test_a_dropped_context_allocation_commits_nothing_and_is_asked_again(
 
 
 @pytest.mark.parametrize(
-    ("requires", "expected_local_end", "expected_backoff"),
+    ("requires", "drops", "expected_local_end", "expected_backoff"),
     [
-        (False, 4 * TOKENS_PER_BLOCK - 1, 1),
-        (True, 3 * TOKENS_PER_BLOCK, 1),
+        # A one-token backoff leaves a match of four whole blocks one short.
+        (False, False, 4 * TOKENS_PER_BLOCK - 1, 1),
+        # Aligned down: the connector serves the trimmed block and the rest.
+        (True, False, 3 * TOKENS_PER_BLOCK, 1),
+        # The backoff is dropped, so the whole local match is used.
+        (True, True, 4 * TOKENS_PER_BLOCK, 0),
     ],
-    ids=["no_declaration", "align"],
+    ids=["no_declaration", "align", "off"],
 )
 def test_whole_block_connector_is_queried_from_a_block_boundary(
     monkeypatch: pytest.MonkeyPatch,
     requires: bool,
+    drops: bool,
     expected_local_end: int,
     expected_backoff: int,
 ) -> None:
@@ -461,6 +489,7 @@ def test_whole_block_connector_is_queried_from_a_block_boundary(
     torch.cuda.empty_cache()
     connector = FakeConnectorManager(num_matched=0)
     connector.requires_block_aligned_reuse = requires
+    connector.drops_reuse_match_backoff = drops
     manager = make_manager(
         connector,
         # The whole-block declaration must override partial reuse.
@@ -1013,6 +1042,107 @@ def test_real_kv_pressure_rejects_reserved_prefix_without_transmission() -> None
 # -- failed loads, retained allocations and the external-prefix backoff -----------
 
 
+@pytest.mark.parametrize("enable_block_reuse", [False, True])
+@pytest.mark.parametrize("reserve_completion", [False, True])
+def test_connector_prefill_admission_preserves_full_restore_under_pressure(
+    reserve_completion: bool, enable_block_reuse: bool
+) -> None:
+    """Two first chunks fit, but both stored prefixes do not fit at once.
+
+    The control, whose worker does not declare `requires_completion_reservation`, keeps
+    unreserved admission and shows a truncated restore against real device pools. The reservation
+    must defer the second request before the connector is asked, hold later requests behind it,
+    and honor the full offer once the first request releases its KV.
+    """
+    connector = FakeConnectorManager()
+    connector.requires_completion_reservation = reserve_completion
+    manager = make_manager(
+        connector,
+        kv_cache_config=KvCacheConfig(
+            enable_block_reuse=enable_block_reuse,
+            host_cache_size=0,
+            max_gpu_total_bytes=4 << 20,
+            max_util_for_resume=1.0,
+        ),
+        max_seq_len=65536,
+        max_num_tokens=TOKENS_PER_BLOCK,
+        is_disagg=True,
+    )
+    try:
+        assert bool(manager._disagg_completion_pool_counts) is reserve_completion
+        total_blocks = manager.get_kv_cache_stats().max_num_blocks
+        prompt_len = (total_blocks // 2 + 1) * TOKENS_PER_BLOCK
+        assert 3 * TOKENS_PER_BLOCK < prompt_len < manager.max_seq_len
+        connector.num_matched = prompt_len - TOKENS_PER_BLOCK
+        first = make_request(1001, prompt_len)
+        second = make_request(1002, prompt_len)
+        short = make_request(1003, TOKENS_PER_BLOCK)
+
+        assert schedule_reserving(manager, first, TOKENS_PER_BLOCK)
+        # Reserving future growth must not allocate it.
+        assert manager.kv_cache_map[first.py_request_id].capacity < prompt_len
+        assert connector.queries == []
+        assert schedule_reserving(manager, second, TOKENS_PER_BLOCK) is not reserve_completion
+        if reserve_completion:
+            assert second.py_request_id not in manager.kv_cache_map
+            assert second.py_request_id not in manager._disagg_completion_limits
+            assert not schedule_reserving(manager, short, TOKENS_PER_BLOCK)
+            run(manager, first)
+        else:
+            run(manager, first, second)
+        assert connector.commits[0] == (first.py_request_id, connector.num_matched, False)
+        if not reserve_completion:
+            assert connector.commits[1][1] < connector.num_matched
+            return
+
+        assert connector.queries == [(first.py_request_id, 0)]
+        manager.free_resources(first)
+        assert first.py_request_id not in manager._disagg_completion_limits
+        assert schedule_reserving(manager, second, TOKENS_PER_BLOCK)
+        run(manager, second)
+        assert connector.commits[-1] == (second.py_request_id, connector.num_matched, False)
+        assert second.context_current_position == connector.num_matched
+        slots = manager.get_page_indices_by_layer_group(second)
+        # Every group holds a page for each restored block, so the index check
+        # below cannot pass over an empty or truncated page list.
+        assert len(slots) == len(manager.impl.layer_grouping)
+        restored_blocks = connector.num_matched // TOKENS_PER_BLOCK
+        assert all(len(group) >= restored_blocks for group in slots)
+        assert all(index != BAD_PAGE_INDEX for group in slots for index in group)
+        manager.free_resources(second)
+        assert schedule_reserving(manager, short, TOKENS_PER_BLOCK)
+        manager.free_resources(short)
+        assert not manager._disagg_completion_limits
+        assert manager.get_kv_cache_stats().free_num_blocks == total_blocks
+    finally:
+        manager.shutdown()
+
+
+def test_refuted_connector_chunk_releases_unused_completion_reservation() -> None:
+    """Returning a first chunk to the queue must not retain a hidden quota."""
+    connector = FakeConnectorManager()
+    connector.requires_completion_reservation = True
+    manager = make_manager(
+        connector,
+        kv_cache_config=KvCacheConfig(max_tokens=2048, enable_block_reuse=True, host_cache_size=0),
+        is_disagg=True,
+    )
+    request = make_request(1004)
+    try:
+        assert schedule_reserving(manager, request, TOKENS_PER_BLOCK)
+        assert request.py_request_id in manager._disagg_completion_limits
+        assert manager.revert_allocate_context(request)
+        assert request.py_request_id not in manager._disagg_completion_limits
+        assert connector.queries == []
+        assert schedule_reserving(manager, request, TOKENS_PER_BLOCK)
+        run(manager, request)
+        assert connector.commits == [(request.py_request_id, OFFER_TOKENS, False)]
+        manager.free_resources(request)
+        assert not manager._disagg_completion_limits
+    finally:
+        manager.shutdown()
+
+
 class _FailedLoadScheduler(KvCacheConnectorScheduler):
     def __init__(self, load_async: bool) -> None:
         super().__init__(None)
@@ -1168,15 +1298,26 @@ def test_skipped_generation_retains_pages_and_mooncake_save_ownership(
     executor.kv_connector_manager = connector
     executor.kv_cache_manager = manager
     executor._is_kv_manager_v2 = True
+    executor.enable_joint_kv_cache_reuse = False
     executor._num_skipped_forward_ctx_chunks = 0
     executor._num_reverted_ctx_tokens = 0
-    executor.enable_joint_kv_cache_reuse = False
     request = make_request(prompt_len=TOKENS_PER_BLOCK)
-    # The real Mooncake scheduler logic, without an external store.
+    # The real Mooncake scheduler logic, without an external store. Mirror the
+    # state `__init__` sets; the fake worker reports which bound saves it queued.
+    submitted: list[set[int]] = []
     store_scheduler = object.__new__(MooncakeStoreConnectorScheduler)
     store_scheduler._config = MooncakeStoreConnectorConfig(master_server_address="unused:1")
     store_scheduler._tokens_per_block = TOKENS_PER_BLOCK
+    store_scheduler._prompt_lookahead = 0
+    store_scheduler._chunk_tail_breaks_draft_kv = False
     store_scheduler._requests = {}
+    store_scheduler._worker = SimpleNamespace(
+        take_submitted_saves=lambda: submitted.pop(0) if submitted else set()
+    )
+    store_scheduler._unconfirmed_saves = {}
+    store_scheduler._unconfirmed_unsafe = {}
+    store_scheduler._async_load = False
+    store_scheduler._pending_async_loads = []
     state = store_scheduler._state_for(request, request.get_tokens(0), ReuseScope())
     reset = Mock(wraps=store_scheduler.request_reset)
     monkeypatch.setattr(connector.scheduler, "request_reset", reset)
@@ -1197,6 +1338,10 @@ def test_skipped_generation_retains_pages_and_mooncake_save_ownership(
         saves = store_scheduler.build_connector_meta(before)
         assert saves.saves
         assert state.emitted_saves
+        assert state.saved_upto == 0
+        # The forward that bound the save ran and the worker queued it; the
+        # skipped passes below submit nothing.
+        submitted.append({request.request_id})
         pages = manager.get_page_indices_by_layer_group(request)
         tokens = list(state.tokens)
         published = connector.scheduler_output_manager.requests[request.request_id]
@@ -1222,6 +1367,8 @@ def test_skipped_generation_retains_pages_and_mooncake_save_ownership(
             assert after.cached_requests[0].new_tokens == []
             assert all(not group for group in after.cached_requests[0].new_block_ids_by_layer_group)
             assert not store_scheduler.build_connector_meta(after).saves
+            # Confirmed by the first skipped pass's build, and not moved by the others.
+            assert state.saved_upto == 1
             assert state.tokens == tokens
             assert state.pages == dict(enumerate(pages))
         assert store_scheduler.request_finished(request, [])
@@ -1296,3 +1443,134 @@ def test_external_prefix_backoff_recomputes_unsafe_block(
         manager.free_resources(request)
     finally:
         manager.shutdown()
+
+
+# -- admission-time connector queries ----------------------------------------------
+
+
+def _admission_scheduler(manager: KVCacheManagerV2, **kwargs):
+    """A real KVCacheV2Scheduler that admits one-block context chunks."""
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+    from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
+
+    return KVCacheV2Scheduler(
+        max_batch_size=4,
+        max_num_tokens=TOKENS_PER_BLOCK,
+        kv_cache_manager=manager,
+        scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+        ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, TOKENS_PER_BLOCK),
+        **kwargs,
+    )
+
+
+def test_admission_books_a_shifting_offer_on_real_pages(
+    manager: KVCacheManagerV2, connector: FakeConnectorManager
+) -> None:
+    """The window an offer moves the chunk to is allocated while the request is admitted."""
+    connector.num_matched = 64
+    connector.admission_query_capable = True
+    request = make_request()
+    scheduler = _admission_scheduler(manager, connector_admission_query=True)
+
+    output = scheduler.schedule_request([request], set())
+
+    assert [req.py_request_id for req in output.context_requests] == [request.py_request_id]
+    kv_cache = manager.kv_cache_map[request.py_request_id]
+    assert kv_cache.capacity >= 64 + TOKENS_PER_BLOCK
+    # Only the capacity moved: the served prefix is placed in prepare_resources.
+    assert kv_cache.history_length == 0
+    assert connector.queries == [(request.py_request_id, 0)]
+    assert scheduler.uncharged_park_ids == frozenset()
+
+    run(manager, request)
+
+    # The admission-time answer was used, not asked again.
+    assert connector.queries == [(request.py_request_id, 0)]
+    assert request.context_current_position == 64
+    assert request.context_chunk_size == TOKENS_PER_BLOCK
+    assert kv_cache.history_length == 64
+    assert connector.commits == [(request.py_request_id, 64, False)]
+
+
+def test_admission_deferral_releases_real_pages() -> None:
+    """A first chunk whose offer cannot be covered gives its real pages back and is asked afresh."""
+    connector = FakeConnectorManager(num_matched=64)
+    connector.admission_query_capable = True
+    torch.cuda.init()
+    gc.collect()
+    torch.cuda.empty_cache()
+    manager = make_manager(
+        connector,
+        # The request resumes into a nearly full pool.
+        kv_cache_config=KvCacheConfig(
+            max_tokens=2048, enable_block_reuse=True, max_util_for_resume=1.0
+        ),
+    )
+    blocker = None
+    try:
+        # Leave exactly one free block: the one-block chunk fits, the window
+        # its offer moves it to does not.
+        available_blocks = manager.get_num_free_blocks()
+        blocker = manager.impl.create_kv_cache()
+        assert blocker.resume(manager._stream.cuda_stream)
+        for num_blocks in range(1, available_blocks + 2):
+            if not blocker.resize(num_blocks * TOKENS_PER_BLOCK):
+                break
+        else:
+            pytest.fail("The blocker did not exhaust the resolved KV pool")
+        held_blocks = num_blocks - 1
+        assert held_blocks > 1
+        assert blocker.resize((held_blocks - 1) * TOKENS_PER_BLOCK)
+
+        request = make_request()
+        scheduler = _admission_scheduler(
+            manager, connector_admission_query=True, max_connector_offer_deferrals=1
+        )
+
+        output = scheduler.schedule_request([request], set())
+
+        assert output.context_requests == []
+        assert request.py_request_id not in manager.kv_cache_map
+        assert connector.forgotten == [request.py_request_id]
+        assert request.py_connector_offer_deferrals == 1
+        assert request.context_current_position == 0
+        assert connector.queries == [(request.py_request_id, 0)]
+
+        # At the bound the request is admitted with the pages its chunk holds.
+        output = scheduler.schedule_request([request], set())
+
+        assert [req.py_request_id for req in output.context_requests] == [request.py_request_id]
+        assert request.py_request_id in manager.kv_cache_map
+        run(manager, request)
+        assert connector.queries == [(request.py_request_id, 0)] * 2
+        # The shifted window cannot grow and the capped fallback cannot advance.
+        assert connector.commits == [(request.py_request_id, 0, False)]
+        assert request.context_current_position == 0
+        manager.free_resources(request)
+    finally:
+        if blocker is not None:
+            blocker.close()
+        manager.shutdown()
+        del manager
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def test_admission_off_keeps_the_final_batch_query(
+    manager: KVCacheManagerV2, connector: FakeConnectorManager
+) -> None:
+    """Without kv_connector_config.admission_query a capable connector is asked in prepare_resources only."""
+    connector.num_matched = 64
+    connector.admission_query_capable = True
+    request = make_request()
+    scheduler = _admission_scheduler(manager)
+
+    output = scheduler.schedule_request([request], set())
+
+    assert [req.py_request_id for req in output.context_requests] == [request.py_request_id]
+    assert connector.queries == []
+
+    run(manager, request)
+
+    assert connector.queries == [(request.py_request_id, 0)]
+    assert connector.commits == [(request.py_request_id, 64, False)]

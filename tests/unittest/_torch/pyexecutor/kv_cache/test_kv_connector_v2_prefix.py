@@ -106,6 +106,7 @@ class FakeRequest:
         self.py_num_connector_matched_tokens = 0
         self.py_connector_allocation_reported = False
         self.py_connector_load_failed = False
+        self.py_connector_admission_offer = None
         self.py_served_prefix_end = 0
         self.py_ctx_pre_resize_cap = None
         self.py_draft_tokens = []
@@ -163,6 +164,7 @@ class FakeConnectorManager:
         # Read by the prefix path to align matches.
         self.requires_block_aligned_reuse = False
         self.prefix_reservations_enabled = False
+        self.admission_query_capable = False
         self.reservations = {}
         self.reservation_requests = {}
         self.next_reservation_id = 1
@@ -291,6 +293,8 @@ def make_manager(connector, num_extra_kv_tokens=0, is_draft=False):
     manager._pending_preemption = {}
     manager._early_freed_index_requests = set()
     manager.impl = Mock()
+    # The real property reads `impl.init_config.layers`; the Mock has no layers.
+    manager._has_windowed_layer_groups = False
     manager.index_mapper = Mock()
     manager._fill_fresh_kv_pages = Mock()
     manager._log_window_crossing = Mock()
@@ -1235,6 +1239,291 @@ class TestPrefixReservations:
         assert not cache.closed
         assert other_cache.closed
         assert other.context_current_position == 0
+
+
+class TestAdmissionQuery:
+    """kv_connector_config.admission_query: the scheduler asks at admission, and prepare reuses that answer."""
+
+    @staticmethod
+    def _admitted(num_matched=64, load_async=True, capable=True, committed=0):
+        connector = FakeConnectorManager(num_matched=num_matched, load_async=load_async)
+        connector.admission_query_capable = capable
+        manager = make_manager(connector)
+        req = FakeRequest()
+        kv_cache = FakeKvCache(committed=committed, capacity=PROMPT_LEN)
+        manager.kv_cache_map[req.py_request_id] = kv_cache
+        req.context_current_position = committed
+        req.set_prepopulated_prompt_len(committed, TOKENS_PER_BLOCK)
+        manager.begin_connector_admission_pass()
+        return connector, manager, req, kv_cache
+
+    def test_an_async_answer_parks_and_is_not_asked_again(self):
+        connector, manager, req, _ = self._admitted()
+        assert manager.query_connector_at_admission(req)
+        assert connector.queries == [(0, 0)]
+
+        manager._run_kv_connector_hooks(scheduled(req))
+
+        assert connector.queries == [(0, 0)]
+        assert connector.commits == [(0, 64, True)]
+        assert len(connector.allocs) == 1
+        assert req.py_connector_admission_offer is None
+
+    @pytest.mark.parametrize("num_matched, load_async", [(64, False), (0, False)])
+    def test_sync_and_miss_answers_do_not_park_and_are_used_once(self, num_matched, load_async):
+        connector, manager, req, _ = self._admitted(num_matched, load_async)
+        assert not manager.query_connector_at_admission(req)
+
+        manager._run_kv_connector_hooks(scheduled(req))
+
+        assert connector.queries == [(0, 0)]
+        assert connector.commits == [(0, num_matched, False)]
+
+    def test_no_capability_means_no_admission_query(self):
+        connector, manager, req, _ = self._admitted(capable=False)
+        assert not manager.query_connector_at_admission(req)
+        assert connector.queries == []
+        assert req.py_connector_admission_offer is None
+
+    @pytest.mark.parametrize(
+        "guard", ["reservations", "draft", "reported", "no_add_sequence", "capacity_only"]
+    )
+    def test_every_guard_blocks_the_query(self, guard):
+        connector, manager, req, _ = self._admitted()
+        if guard == "reservations":
+            connector.prefix_reservations_enabled = True
+        elif guard == "draft":
+            manager.is_draft = True
+        elif guard == "reported":
+            req.py_connector_allocation_reported = True
+        elif guard == "no_add_sequence":
+            connector.add_sequence = False
+        else:
+            connector.capacity_only = True
+        assert not manager.query_connector_at_admission(req)
+        assert connector.queries == []
+
+    def test_a_blocked_query_drops_an_old_answer(self):
+        _, manager, req, _ = self._admitted()
+        assert manager.query_connector_at_admission(req)
+        assert req.py_connector_admission_offer is not None
+        req.py_connector_allocation_reported = True
+        assert not manager.query_connector_at_admission(req)
+        assert req.py_connector_admission_offer is None
+
+    def test_an_answer_from_an_earlier_pass_is_asked_again(self):
+        """A request dropped before prepare (e.g. by the total-KV cap) is asked afresh next pass,
+        and its pages are still reported once."""
+        connector, manager, req, _ = self._admitted()
+        assert manager.query_connector_at_admission(req)
+        manager.begin_connector_admission_pass()
+
+        manager._run_kv_connector_hooks(scheduled(req))
+
+        assert connector.queries == [(0, 0), (0, 0)]
+        assert len(connector.allocs) == 1
+        assert req.py_connector_admission_offer is None
+
+    def test_a_moved_cache_is_refused(self):
+        _, manager, req, kv_cache = self._admitted()
+        assert manager.query_connector_at_admission(req)
+        kv_cache.num_committed_tokens = TOKENS_PER_BLOCK
+        with pytest.raises(RuntimeError, match="admission-time connector answer"):
+            manager._run_kv_connector_hooks(scheduled(req))
+
+    def test_releasing_the_allocation_drops_the_answer(self):
+        _, manager, req, _ = self._admitted()
+        assert manager.query_connector_at_admission(req)
+        manager.kv_cache_map.pop(req.py_request_id)
+        manager.free_resources(req)
+        assert req.py_connector_admission_offer is None
+
+    @pytest.mark.parametrize(
+        "change",
+        [None, "no_connector", "draft", "not_capable", "capacity_only", "reservations"],
+    )
+    def test_connector_admission_query_enabled_gates(self, change):
+        connector, manager, _, _ = self._admitted()
+        if change == "no_connector":
+            manager.kv_connector_manager = None
+        elif change == "draft":
+            manager.is_draft = True
+        elif change == "not_capable":
+            connector.admission_query_capable = False
+        elif change == "capacity_only":
+            connector.capacity_only = True
+        elif change == "reservations":
+            connector.prefix_reservations_enabled = True
+        assert manager.connector_admission_query_enabled() is (change is None)
+
+
+class TestAdmissionGrow:
+    """`cover_admission_offer`: an admission-time offer past the chunk gets its pages before later admissions."""
+
+    @staticmethod
+    def _asked(
+        num_matched=128,
+        grow_ok=True,
+        capacity=64,
+        chunk=64,
+        scratch_reuse=False,
+        windowed=False,
+        backoff=0,
+    ):
+        connector = FakeConnectorManager(num_matched=num_matched, load_async=True)
+        connector.admission_query_capable = True
+        manager = make_manager(connector)
+        manager.enable_swa_scratch_reuse = scratch_reuse
+        manager._has_windowed_layer_groups = windowed
+        manager.reuse_match_backoff = backoff
+        req = FakeRequest()
+        req.context_chunk_size = chunk
+        kv_cache = FakeKvCache(committed=0, capacity=capacity, grow_ok=grow_ok)
+        manager.kv_cache_map[req.py_request_id] = kv_cache
+        manager.begin_connector_admission_pass()
+        assert manager.query_connector_at_admission(req) == (num_matched > 0)
+        return connector, manager, req, kv_cache
+
+    def test_a_shifting_offer_is_covered_at_admission_and_served_in_full(self):
+        connector, manager, req, kv_cache = self._asked()
+
+        assert manager.cover_admission_offer(req)
+        # The shifted window [128, 192): capacity only, the history stays at the local match.
+        assert kv_cache.resize_calls == [(192, None)]
+        assert kv_cache.history_length == 0
+        assert req.py_ctx_pre_resize_cap == 64
+
+        manager._run_kv_connector_hooks(scheduled(req))
+
+        assert req.context_current_position == 128 and req.context_chunk_size == 64
+        assert kv_cache.capacity == 192
+        assert connector.commits == [(0, 128, True)]
+
+    def test_without_pages_the_cover_fails_and_leaves_the_allocation(self):
+        _, manager, req, kv_cache = self._asked(grow_ok=False)
+
+        assert not manager.cover_admission_offer(req)
+
+        assert kv_cache.capacity == 64 and kv_cache.history_length == 0
+        assert req.py_ctx_pre_resize_cap is None
+
+    @pytest.mark.parametrize("num_matched", [0, 32])
+    def test_a_miss_or_an_offer_inside_the_chunk_needs_no_pages(self, num_matched):
+        _, manager, req, kv_cache = self._asked(num_matched=num_matched, grow_ok=False)
+        assert manager.cover_admission_offer(req)
+        assert kv_cache.resize_calls == []
+
+    def test_an_answer_from_an_earlier_pass_is_not_covered(self):
+        _, manager, req, kv_cache = self._asked(grow_ok=False)
+        manager.begin_connector_admission_pass()
+        assert manager.cover_admission_offer(req)
+        assert kv_cache.resize_calls == []
+
+    def test_the_target_matches_the_prepare_time_grow(self):
+        """Extra KV tokens and, on a final chunk, draft tokens: the prepare-time resize must not grow again."""
+        connector = FakeConnectorManager(num_matched=192, load_async=True)
+        connector.admission_query_capable = True
+        manager = make_manager(connector, num_extra_kv_tokens=3)
+        req = FakeRequest()
+        req.py_draft_tokens = [0, 0]
+        req.context_chunk_size = 64
+        kv_cache = FakeKvCache(committed=0, capacity=67)
+        manager.kv_cache_map[req.py_request_id] = kv_cache
+        manager.begin_connector_admission_pass()
+        assert manager.query_connector_at_admission(req)
+
+        assert manager.cover_admission_offer(req)
+        # Offer 192 shifts the 64-token chunk to the prompt end: 256 + 3 extra + 2 draft.
+        assert kv_cache.capacity == PROMPT_LEN + 5
+
+        manager._run_kv_connector_hooks(scheduled(req))
+        assert [capacity for capacity, _ in kv_cache.resize_calls] == [PROMPT_LEN + 5] * 2
+        assert req.context_current_position == 192 and req.context_chunk_size == 64
+
+    def test_a_revert_undoes_the_admission_grow(self):
+        _, manager, req, kv_cache = self._asked()
+        assert manager.cover_admission_offer(req)
+        assert manager.revert_allocate_context(req)
+        assert kv_cache.capacity == 64
+
+    @pytest.mark.parametrize("grow_ok", [True, False])
+    def test_a_backed_off_offer_at_the_chunk_end_needs_no_pages(self, grow_ok):
+        """The cover trims the offer as prepare_resources does.
+
+        An offer of 64 ends at the chunk end, but the backoff trims it to the
+        block at 32, inside the chunk: nothing shifts, so nothing is grown or
+        deferred.
+        """
+        connector, manager, req, kv_cache = self._asked(num_matched=64, grow_ok=grow_ok, backoff=1)
+
+        assert manager.cover_admission_offer(req)
+        assert kv_cache.resize_calls == []
+
+        manager._run_kv_connector_hooks(scheduled(req))
+
+        assert (req.context_current_position, req.context_chunk_size) == (32, 32)
+        assert kv_cache.capacity == 64
+        assert connector.commits == [(0, 32, True)]
+
+    def test_after_a_failed_load_nothing_is_booked_or_served(self):
+        """Both sites zero an offer for a request whose earlier load failed."""
+        connector, manager, req, kv_cache = self._asked(num_matched=128)
+        req.py_connector_load_failed = True
+
+        assert manager.cover_admission_offer(req)
+        assert kv_cache.resize_calls == []
+
+        manager._run_kv_connector_hooks(scheduled(req))
+
+        assert req.context_current_position == 0
+        assert kv_cache.capacity == 64
+        # The asynchronous load is still awaited, so its flag passes through.
+        assert connector.commits == [(0, 0, True)]
+
+    def test_a_backed_off_shift_books_the_prepare_time_capacity(self):
+        """Offer 128 trims to 96, so the shifted window is [96, 160), not [128, 192)."""
+        connector, manager, req, kv_cache = self._asked(num_matched=128, backoff=1)
+
+        assert manager.cover_admission_offer(req)
+        assert kv_cache.resize_calls == [(160, None)]
+
+        manager._run_kv_connector_hooks(scheduled(req))
+
+        assert kv_cache.resize_calls == [(160, None), (160, 96)]
+        assert (req.context_current_position, req.context_chunk_size) == (96, 64)
+        assert connector.commits == [(0, 96, True)]
+
+    @pytest.mark.parametrize("grow_ok", [True, False])
+    @pytest.mark.parametrize("layout", ["swa_scratch_reuse", "windowed_layer_group"])
+    def test_swa_layouts_leave_the_shift_to_prepare(self, grow_ok, layout):
+        """Neither SWA layout grows at admission.
+
+        Under SWA scratch reuse a grow past the cursor would be replayed exactly
+        as a pre-grown chunk. A sliding-window layer group would need a page per
+        block of the offer before its history moves at prepare time.
+        """
+        connector, manager, req, kv_cache = self._asked(
+            grow_ok=grow_ok,
+            scratch_reuse=layout == "swa_scratch_reuse",
+            windowed=layout == "windowed_layer_group",
+        )
+
+        assert manager.cover_admission_offer(req)
+        assert kv_cache.resize_calls == []
+        assert req.py_ctx_pre_resize_cap is None
+
+        manager._run_kv_connector_hooks(scheduled(req))
+
+        if grow_ok:
+            # As in TestChunkedBeyondTheChunk: the window shifts at prepare time.
+            assert (req.context_current_position, req.context_chunk_size) == (128, 64)
+            assert kv_cache.capacity == 192
+            assert connector.commits == [(0, 128, True)]
+        else:
+            # The grow fails at prepare time and the capped fallback applies.
+            assert (req.context_current_position, req.context_chunk_size) == (32, 32)
+            assert kv_cache.capacity == 64
+            assert connector.commits == [(0, 32, True)]
 
 
 def test_disagg_metadata_build_keeps_pending_context_reservation() -> None:
