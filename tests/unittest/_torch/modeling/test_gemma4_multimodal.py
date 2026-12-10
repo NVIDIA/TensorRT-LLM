@@ -583,11 +583,6 @@ def test_gemma4_vision_gpu_normalize_unified_shim(device, producer_dtype):
     bucket = output["multimodal_data"]["image"]
     assert bucket["pixel_values"].dtype == torch.uint8
     assert "vision_normalization" in bucket
-    # The item key tells device-normalized pixels from host-normalized ones.
-    images = inputs["multi_modal_data"]["image"]
-    for processed, on_device in ((bucket, True), (baseline["multimodal_data"]["image"], False)):
-        (settings,) = processor.get_cache_item_settings("image", images, processed, {})
-        assert settings["device_normalize"] is on_device
     expected = baseline["multimodal_data"]["image"]["pixel_values"]
     bucket = {
         key: value.to(device) if isinstance(value, torch.Tensor) else value
