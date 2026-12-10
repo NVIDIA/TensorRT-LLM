@@ -2575,11 +2575,20 @@ def test_bounce_sender_reports_physical_failure_only_after_drain(monkeypatch, sc
         sender._deliver_kv_to_agent(write_to(74, 5))
         assert dealer.send.call_count == 2
         assert _kv_result_code(dealer.send.call_args.args[0]) is AgentResult.SUCCESS
+        # Each settlement step the send status poll must see rings the executor's doorbell: the
+        # backend's completion, and the final report that a retry gets through. A poll that
+        # changes nothing rings nothing.
+        rings = []
+        monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
         sender._poll_in_doubt_transfers(thread)
-        assert dealer.send.call_count == 2
+        assert dealer.send.call_count == 2 and rings == []
         assert KvCacheTransceiverV2._retirement_blocked(gen_session)
         status.wait_for_bounce_scatter_drain.return_value = True
+        dealer.send.side_effect = [ConnectionResetError("the receiver is restarting"), None]
         sender._poll_in_doubt_transfers(thread)
+        assert rings == [1] and sender._pending_settlements[thread]
+        sender._poll_in_doubt_transfers(thread)
+        assert rings == [1, 1]
         settlement = dealer.send.call_args.args[0]
         assert _kv_result_code(settlement) is AgentResult.FAILED_QUIESCED
         assert not sender._pending_settlements[thread]
@@ -3877,6 +3886,41 @@ def test_failed_aux_receive_bounds_its_wait_for_a_silent_aux_writer(
         # The lost writer may still write the slot, so it is never handed out again.
         with pytest.raises(ValueError, match="No free auxiliary buffer slots"):
             aux.alloc_slot()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("first", [AgentResult.SUCCESS, AgentResult.FAILED], ids=["ok", "failed"])
+def test_the_receivers_listener_rings_for_a_failure_and_the_last_result(monkeypatch, first):
+    """The receiver's real listener rings for a writer's failure and for the last result.
+
+    For a receive from two writers, a success that leaves the other writer to report rings
+    nothing, since the receive status poll would read nothing new. The last result rings, and so
+    does a failure, with a writer still out.
+    """
+    rings = []
+    monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
+    rid = 143
+    receiver, session, _, _ = _two_writer_receive_failed_by_one(rid, first_result=False)
+    listeners = []
+    receiver._messenger = SimpleNamespace(start_listener=listeners.append)
+    receiver._start_listener()
+    (listen,) = listeners
+
+    def result(peer_rank, outcome):
+        return [
+            b"ctx",
+            *transfer_mod._make_kv_result_msg(
+                peer_rank, rid, 0, True, outcome, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+            ),
+        ]
+
+    assert listen(result(3, first)) is True
+    if first is AgentResult.FAILED:
+        assert rings == [1] and session.has_failed()
+        return
+    assert rings == [] and not session.settled
+    assert listen(result(4, AgentResult.SUCCESS)) is True
+    assert rings == [1] and session.settled
 
 
 @pytest.mark.cpu_only
