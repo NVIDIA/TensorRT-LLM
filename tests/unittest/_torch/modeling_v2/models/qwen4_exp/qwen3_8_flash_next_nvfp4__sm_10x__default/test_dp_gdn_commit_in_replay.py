@@ -231,6 +231,8 @@ def test_ikc_bind_silent_when_unset_and_norm_follows_commit_mapping(monkeypatch)
     assert small_core._gdn_ikc is None and warned == []
 
     # When commit-in-replay mapping does not support norm (`tpc=4`), step.rnorm stays False.
+    monkeypatch.delenv(M.DP_LOWROWS_ENV, raising=False)
+    monkeypatch.setattr(M, "_gdn_lean_seen", lambda *a: None)
     core = _core(ikc=(16, 32, dict(tpc=4, warps=4, pf=0, minb=4, early_acc=True)))
     core._gdn_rnorm = frozenset({16})
     core._gdn_ikc_norm_ok = False
