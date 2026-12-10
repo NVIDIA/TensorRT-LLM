@@ -1162,6 +1162,7 @@ def _published_receive(
         aux,
         timeout_s=1.0 if watchdog is not None else None,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
 
     def publish(task: KVRecvTask) -> None:

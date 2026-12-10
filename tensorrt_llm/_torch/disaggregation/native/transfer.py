@@ -70,7 +70,6 @@ from tensorrt_llm._torch.disaggregation.native.auxiliary import (
     AuxBuffer,
     build_aux_transfer_layout,
     get_non_empty_aux_indices,
-    prompt_embeds_identity,
 )
 from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
     validate_context_first_peer,
@@ -107,6 +106,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._utils import CUASSERT, nvtx_range
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+from tensorrt_llm.inputs.prompt_embeds import prompt_embeds_transfer_identity
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.disaggregation.base.agent import TransferStatus
@@ -274,6 +274,10 @@ class RecvReqInfo:
     # Single-use token the receiver minted for this writer; echoed in every
     # KV result. Carried as a separate REQUEST_DATA frame, not in to_bytes().
     kv_result_report_token: bytes = field(default=b"", repr=False, compare=False)
+    # SHA-256 of the prompt_embeds identity of a generation_first receive whose
+    # request carries prompt_embeds. The writer fails the transfer unless it
+    # equals its own request's digest. Packed only when set.
+    prompt_embeds_digest: Optional[bytes] = None
 
     def to_bytes(self) -> bytes:
         return msgpack.packb(
@@ -290,6 +294,11 @@ class RecvReqInfo:
                 "slice_id": self.slice_id,
                 "context_first": self.context_first,
                 **({"wants_no_submission_result": True} if self.wants_no_submission_result else {}),
+                **(
+                    {"prompt_embeds_digest": self.prompt_embeds_digest}
+                    if self.prompt_embeds_digest is not None
+                    else {}
+                ),
             }
         )
 
@@ -2912,7 +2921,55 @@ class Sender(SenderBase):
         if first_error is not None:
             raise first_error
 
+    def _refuse_prompt_embeds_mismatch(
+        self, task: KVSendTask | AuxSendTask, info: RecvReqInfo
+    ) -> bool:
+        """Refuse a generation_first publication whose prompt_embeds differ from the request's.
+
+        The first refusal of a peer reports a terminal failure to it and fails
+        the session. Absent prompt_embeds on one side only is a mismatch.
+
+        Returns:
+            Whether ``info`` was refused, in which case nothing may be written to it.
+        """
+        if (
+            task._params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST
+            or info.context_first
+        ):
+            return False
+        with self._sessions_lock:
+            session = self._get_session(task._unique_rid)
+        if not isinstance(session, TxSession) or (
+            info.prompt_embeds_digest == session._prompt_embeds_digest
+        ):
+            return False
+        include_aux: Optional[bool] = None
+        with session.lock:
+            first = info.instance_rank not in session._prompt_embeds_refused_peer_ranks
+            if first:
+                session._prompt_embeds_refused_peer_ranks.add(info.instance_rank)
+                include_aux = session._claim_unwritten_peer_failure_locked(info)
+        if not first:
+            return True
+        if session._prompt_embeds_digest is None:
+            detail = "only the generation request carries prompt_embeds"
+        elif info.prompt_embeds_digest is None:
+            detail = "only the context request carries prompt_embeds"
+        else:
+            detail = "the two requests carry different prompt_embeds"
+        reason = (
+            f"prompt_embeds mismatch for disagg_request_id={session.disagg_request_id}: {detail} "
+            f"(generation peer {info.instance_name} rank {info.instance_rank})"
+        )
+        logger.error(reason)
+        if include_aux is not None:
+            self._send_failed_result_to_receiver(info, include_aux=include_aux)
+        session.set_exception(reason)
+        return True
+
     def _dispatch_task_to_peer(self, task: KVSendTask | AuxSendTask, info: RecvReqInfo) -> None:
+        if self._refuse_prompt_embeds_mismatch(task, info):
+            return
         owned = False
         if self._owns_task(task):
             admission = self._begin_task_operation(task, info.instance_rank)
@@ -3607,10 +3664,14 @@ class TxSession(TxSessionBase):
         overall_timeout_s: Optional[float] = None,
         *,
         retirement_watchdog: Optional[RetirementWatchdog] = None,
+        prompt_embeds_digest: Optional[bytes],
     ):
         super().__init__(sender, SessionArgsBase(params, prompt_len=prompt_len))
         self._timeout_s = timeout_s
         self._overall_timeout_s = overall_timeout_s
+        # Compared with every generation_first REQUEST_DATA before any write to it.
+        self._prompt_embeds_digest = prompt_embeds_digest
+        self._prompt_embeds_refused_peer_ranks: set[int] = set()
         self._deadline_monotonic_s: Optional[float] = None
         self._need_aux = params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
         self._enforce_physical_ownership = Sender.ownership_enabled(
@@ -3900,6 +3961,20 @@ class TxSession(TxSessionBase):
     def _claim_unsubmitted_aux_failure(self, info: RecvReqInfo) -> bool:
         with self.lock:
             return bool(self._claim_unsubmitted_aux_failures_locked((info,)))
+
+    def _claim_unwritten_peer_failure_locked(self, info: RecvReqInfo) -> Optional[bool]:
+        """Claim the terminal failure report for a publication no write was dispatched to.
+
+        The caller holds ``lock``. Returns None when an in-flight write to the
+        peer reports for it instead, otherwise whether the report must also
+        carry an auxiliary failure.
+        """
+        if not info.wants_no_submission_result:
+            return bool(self._claim_unsubmitted_aux_failures_locked((info,)))
+        if info.instance_rank in self._kv_settled_peer_ranks:
+            # The peer is fenced, so this publication is never written.
+            return bool(self._claim_unsubmitted_aux_failures_locked((info,)))
+        return self._settle_unsubmitted_peer_locked(info.instance_rank)
 
     def _report_unsubmitted_aux_failures(self, req_infos: list[RecvReqInfo]) -> None:
         for info in req_infos:
@@ -4330,6 +4405,8 @@ class KVRecvTask(_LogicalTask):
         # Per-writer report tokens this receiver published for the task.
         self._kv_result_report_tokens: dict[int, bytes] = {}
         self._legacy_published = False
+        # Sent in this task's REQUEST_DATA; see RecvReqInfo.prompt_embeds_digest.
+        self._prompt_embeds_digest: Optional[bytes] = None
 
     def fail(self, exc: Exception) -> None:
         """Mark the task ERROR.
@@ -4652,6 +4729,11 @@ class Receiver(ReceiverBase):
             wants_no_submission_result=(
                 not task._enforce_physical_ownership
                 and getattr(getattr(self, "_agent", None), "bounce_enabled", False) is True
+            ),
+            prompt_embeds_digest=(
+                getattr(task, "_prompt_embeds_digest", None)
+                if task._params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+                else None
             ),
         )
 
@@ -5215,14 +5297,12 @@ class RxSession(RxSessionBase):
         prompt_len: Optional[int] = None,
         *,
         retirement_watchdog: Optional[RetirementWatchdog] = None,
-        prompt_embeds_identity: Optional[bytes] = None,
+        prompt_embeds_digest: Optional[bytes],
     ):
         super().__init__(receiver, SessionArgsBase(params, prompt_len=prompt_len))
         self._timeout_s = timeout_s
         self._need_aux = params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
-        # Checked against the sender's record when the auxiliary data lands;
-        # None skips the check.
-        self._prompt_embeds_identity = prompt_embeds_identity
+        self._prompt_embeds_digest = prompt_embeds_digest
         self._enforce_physical_ownership = Receiver.ownership_enabled(
             receiver, params.schedule_style == DisaggScheduleStyle.CONTEXT_FIRST
         )
@@ -5539,6 +5619,7 @@ class RxSession(RxSessionBase):
         )
         task.bind_logical_outcomes(self._logical_outcomes)
         task._enforce_physical_ownership = self._enforce_physical_ownership
+        task._prompt_embeds_digest = self._prompt_embeds_digest
         self._kv_tasks.append(task)
         self._receiver.dispatch_task(task)
 
@@ -5560,6 +5641,7 @@ class RxSession(RxSessionBase):
             )
             task.bind_logical_outcomes(self._logical_outcomes)
             task._enforce_physical_ownership = self._enforce_physical_ownership
+            task._prompt_embeds_digest = self._prompt_embeds_digest
             task.begin_publication()
             self._kv_tasks.append(task)
             if self._retirement is not None and chunk.is_last:
@@ -5839,20 +5921,9 @@ class RxSession(RxSessionBase):
             if status == AgentResult.SUCCESS:
                 self._aux_count += 1
 
-                aux_complete = (self._aux_physical_owner is not None and all_succeeded) or (
+                if (self._aux_physical_owner is not None and all_succeeded) or (
                     self._aux_physical_owner is None and self._aux_count == task.expected_transfers
-                )
-                if aux_complete and self._prompt_embeds_identity_mismatch():
-                    self._aux_status = TaskStatus.ERROR
-                    self._exception = RuntimeError(
-                        f"Session {self.request_id}: prompt_embeds of the generation request "
-                        "do not match the context request's"
-                    )
-                    self._logical_outcomes.fail(self._exception)
-                    if self._terminal_status is None:
-                        self._terminal_status = SessionStatus.ERROR
-                    logger.error(str(self._exception))
-                elif aux_complete:
+                ):
                     self._aux_status = TaskStatus.TRANSFERRED
                     aux_logical_index = getattr(self, "_aux_logical_index", None)
                     if aux_logical_index is not None:
@@ -5880,14 +5951,6 @@ class RxSession(RxSessionBase):
     @property
     def exception(self) -> Optional[Exception]:
         return self._exception
-
-    def _prompt_embeds_identity_mismatch(self) -> bool:
-        """Whether the sender's prompt_embeds identity differs from this request's."""
-        if not self._need_aux or self._prompt_embeds_identity is None or self._aux_buffer is None:
-            return False
-        assert self.aux_slot is not None, "No aux_slot set for this session"
-        received = self._aux_buffer.get_slot_prompt_embeds_identity(self.aux_slot)
-        return received != self._prompt_embeds_identity
 
     def unpack_aux(self, request: LlmRequest) -> None:
         """Read token data from the aux buffer slot into the given request."""
@@ -6562,6 +6625,11 @@ class TransferWorker:
             prompt_len=request.prompt_len,
             overall_timeout_s=self._config.tx_overall_timeout_s,
             retirement_watchdog=getattr(self, "_retirement_watchdog", None),
+            prompt_embeds_digest=(
+                prompt_embeds_transfer_identity(request.py_prompt_embeds)
+                if params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+                else None
+            ),
         )
 
     def create_receive_retirement(self, request_id: int) -> RetirementDeadline:
@@ -6609,7 +6677,11 @@ class TransferWorker:
             timeout_s=self._config.rx_timeout_s,
             prompt_len=request.prompt_len,
             retirement_watchdog=getattr(self, "_retirement_watchdog", None),
-            prompt_embeds_identity=prompt_embeds_identity(request),
+            prompt_embeds_digest=(
+                prompt_embeds_transfer_identity(request.py_prompt_embeds)
+                if params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+                else None
+            ),
         )
 
     def has_all_peer_req_infos_for_send(self, unique_rid: int) -> bool:

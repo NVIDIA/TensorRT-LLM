@@ -268,6 +268,15 @@ def prebuild_prompt_embeds(
     return token_ids, PrebuiltPromptEmbeds(**fields)
 
 
+def prompt_embeds_transfer_identity(prompt_embeds: PromptEmbeds | None) -> bytes | None:
+    """Return the identity the two disaggregated roles compare, or None without prompt_embeds.
+
+    It is the raw 32-byte form of ``digest``, so it covers the dtype, shape,
+    positions and rows.
+    """
+    return None if prompt_embeds is None else bytes.fromhex(prompt_embeds.digest)
+
+
 def prompt_embeds_cache_salt(user_salt: str | None, digest: str) -> str:
     """Return the cache salt that scopes reuse to identical embeddings.
 

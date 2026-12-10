@@ -16,17 +16,13 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-import torch
 
 from tensorrt_llm._torch.disaggregation.native.auxiliary import (
-    PROMPT_EMBEDS_IDENTITY_SIZE,
     AuxBuffer,
     AuxBufferMeta,
     AuxSlot,
     build_aux_transfer_layout,
-    prompt_embeds_identity,
 )
-from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
 pytestmark = pytest.mark.cpu_only
 
@@ -103,9 +99,9 @@ def test_aux_buffer_meta_property():
     buf = AuxBuffer(max_slot_num=4, beam_width=2, max_draft_len=8, device="cpu")
     meta = buf.meta
     assert isinstance(meta, AuxBufferMeta)
-    assert len(meta.ptrs) == 5
-    assert len(meta.size) == 5
-    assert len(meta.item_sizes) == 5
+    assert len(meta.ptrs) == 4
+    assert len(meta.size) == 4
+    assert len(meta.item_sizes) == 4
     assert meta.device == "cpu"
     # Verify sizes are positive
     assert all(s > 0 for s in meta.size)
@@ -123,7 +119,6 @@ def test_fill_slot_get_slot_tokens_round_trip():
     mock_request.prompt_len = 128
     mock_request.cached_tokens = 9
     mock_request.py_disaggregated_params = None
-    mock_request.py_prompt_embeds = None
 
     buf.fill_slot(slot.id, mock_request)
     first_tokens, draft_tokens = buf.get_slot_tokens(slot.id)
@@ -170,7 +165,6 @@ def test_aux_buffer_zero_max_draft_len_round_trip():
     mock_request.prompt_len = 16
     mock_request.cached_tokens = 0
     mock_request.py_disaggregated_params = None
-    mock_request.py_prompt_embeds = None
 
     buf.fill_slot(slot.id, mock_request)
     first_tokens, draft_tokens = buf.get_slot_tokens(slot.id)
@@ -198,31 +192,10 @@ def test_aux_transfer_layout_ctx_no_spec_gen_sa():
     gen = AuxBuffer(max_slot_num=4, beam_width=1, max_draft_len=2, device="cpu")
     layout = build_aux_transfer_layout(ctx.meta, gen.meta)
 
-    # Buffer order: [first_tokens, draft_tokens, token_counts, prompt_token_counts,
-    # prompt_embeds_identity]; the draft_tokens entry (index 1) is dropped.
-    expected_keep = [0, 2, 3, 4]
+    # Buffer order: [first_tokens, draft_tokens, token_counts, prompt_token_counts];
+    # the draft_tokens entry (index 1) is dropped.
+    expected_keep = [0, 2, 3]
     np.testing.assert_array_equal(layout.src_item_sizes, ctx.meta.item_sizes[expected_keep])
     np.testing.assert_array_equal(layout.dst_item_sizes, gen.meta.item_sizes[expected_keep])
     np.testing.assert_array_equal(layout.src_base_ptrs, ctx.meta.ptrs[expected_keep])
     np.testing.assert_array_equal(layout.dst_base_ptrs, gen.meta.ptrs[expected_keep])
-
-
-def test_prompt_embeds_identity_round_trips_through_slot():
-    """The slot carries an explicit no-embeds record and the identity digest."""
-    _, pe = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
-    buf = AuxBuffer(max_slot_num=2, beam_width=1, max_draft_len=0, device="cpu")
-    request = MagicMock()
-    request.get_last_tokens.return_value = [1]
-    request.py_draft_tokens = []
-    request.py_disaggregated_params = None
-
-    for prompt_embeds, expected in [
-        (None, bytes(PROMPT_EMBEDS_IDENTITY_SIZE)),
-        (pe.identity_only(), b"\x01" + bytes.fromhex(pe.digest)),
-    ]:
-        request.py_prompt_embeds = prompt_embeds
-        slot = buf.alloc_slot()
-        buf.fill_slot(slot.id, request)
-        assert prompt_embeds_identity(request) == expected
-        assert buf.get_slot_prompt_embeds_identity(slot.id) == expected
-        buf.free_slot(slot.id)

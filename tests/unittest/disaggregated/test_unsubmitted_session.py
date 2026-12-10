@@ -23,7 +23,7 @@ import msgpack
 import numpy as np
 import pytest
 
-from tensorrt_llm._torch.disaggregation.base import TokenRange
+from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
 from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
@@ -140,7 +140,7 @@ def test_pre_session_cancel_acknowledges_without_waiting_for_scheduler(cancel_fi
         sender._handle_cancel_session(_cancel(routing=True))
     _assert_session_ack(sender)
     assert not sender._sessions
-    late = transfer_mod.TxSession(401, _params(), sender)
+    late = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
     try:
         assert late.status is SessionStatus.CANCELLED
         if not cancel_first:
@@ -210,7 +210,7 @@ def test_worker_orders_session_ack_after_piece_reports(
     monkeypatch.setattr(transfer_mod, "CUASSERT", Mock())
     session = None
     if pending_settlement:
-        session = transfer_mod.TxSession(401, _params(), sender)
+        session = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
         task = transfer_mod.KVSendTask(Chunk([], [], TokenRange(0, 16), True), _params(), 0)
         task.bind_logical_outcomes(session._logical_outcomes)
         session.kv_tasks.append(task)
@@ -278,11 +278,11 @@ def test_worker_orders_session_ack_after_piece_reports(
 def test_pre_session_cancel_remains_closed_after_late_session_cleanup() -> None:
     sender = _sender()
     sender._handle_cancel_session(_cancel())
-    first = transfer_mod.TxSession(401, _params(), sender)
+    first = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
     assert first.status is SessionStatus.CANCELLED
     assert first.close()
 
-    second = transfer_mod.TxSession(401, _params(), sender)
+    second = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
     try:
         assert second.status is SessionStatus.CANCELLED, (
             "session cleanup reopened cancelled admission"
@@ -295,12 +295,12 @@ def test_pre_session_cancel_remains_closed_after_late_session_cleanup() -> None:
 
 def test_existing_session_cancel_remains_closed_after_cleanup() -> None:
     sender = _sender()
-    first = transfer_mod.TxSession(401, _params(), sender)
+    first = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
     sender._handle_cancel_session(_cancel())
     assert first.status is SessionStatus.CANCELLED
     assert first.close()
 
-    second = transfer_mod.TxSession(401, _params(), sender)
+    second = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
     try:
         assert second.status is SessionStatus.CANCELLED
         assert second.cancelled_by_peer
@@ -315,7 +315,7 @@ def test_repeated_cancel_preserves_first_origin(cancelled_by_peer: bool) -> None
     sender._pre_cancelled_rids[401] = cancelled_by_peer
     for _ in range(2):
         sender._handle_cancel_session(_cancel())
-        session = transfer_mod.TxSession(401, _params(), sender)
+        session = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
         try:
             assert session.status is SessionStatus.CANCELLED
             assert session.cancelled_by_peer is cancelled_by_peer
@@ -326,13 +326,13 @@ def test_repeated_cancel_preserves_first_origin(cancelled_by_peer: bool) -> None
 def test_legacy_sender_still_consumes_pre_cancel_once() -> None:
     sender = _sender(ownership=False)
     sender._handle_cancel_session(_cancel())
-    first = transfer_mod.TxSession(401, _params(), sender)
+    first = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
     assert first.status is SessionStatus.CANCELLED
     assert first.cancelled_by_peer
     assert 401 not in sender._pre_cancelled_rids
     assert first.close()
 
-    second = transfer_mod.TxSession(401, _params(), sender)
+    second = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
     try:
         assert second.status is SessionStatus.INIT
     finally:
@@ -347,7 +347,7 @@ def test_metadata_expiry_does_not_remove_cancelled_admission_fence() -> None:
     sender.sweep_stale_req_infos()
     assert sender._get_req_info(401) is None
 
-    session = transfer_mod.TxSession(401, _params(), sender)
+    session = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
     try:
         assert session.status is SessionStatus.CANCELLED
         assert sender._pre_cancelled_rids.get(401) is True
@@ -357,7 +357,7 @@ def test_metadata_expiry_does_not_remove_cancelled_admission_fence() -> None:
 
 def test_cancel_does_not_acknowledge_while_a_physical_write_is_unproven() -> None:
     sender = _sender()
-    session = transfer_mod.TxSession(401, _params(), sender)
+    session = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
     task = transfer_mod.SendTaskBase(_params())
     task.bind_logical_outcomes(session._logical_outcomes)
     session.kv_tasks.append(task)
@@ -376,7 +376,7 @@ def test_cancel_does_not_acknowledge_while_a_physical_write_is_unproven() -> Non
     assert task._physical_operations[0].status is status
     assert not session.close()
     with pytest.raises(RuntimeError):
-        transfer_mod.TxSession(401, _params(), sender)
+        transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
     assert sender._get_session(401) is session
     assert task._physical_operations[0].request is request
 
@@ -390,7 +390,7 @@ def test_cancel_does_not_acknowledge_while_a_physical_write_is_unproven() -> Non
 @pytest.mark.parametrize("state", ["admitted", "submitting"])
 def test_session_ack_waits_for_admitted_and_submitting_pieces(piece: str, state: str) -> None:
     sender = _sender()
-    session = transfer_mod.TxSession(401, _params(), sender)
+    session = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None)
     task = transfer_mod.SendTaskBase(_params())
     task.bind_logical_outcomes(session._logical_outcomes)
     if piece == "kv":
@@ -428,7 +428,7 @@ def test_cancel_wins_while_late_session_creation_waits_for_the_lock(
     def create_session() -> None:
         assert locked.wait(5)
         creating.set()
-        created.put(transfer_mod.TxSession(401, _params(), sender))
+        created.put(transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=None))
 
     monkeypatch.setattr(sender, "_get_session", get_session)
     thread = threading.Thread(target=create_session)
@@ -465,7 +465,12 @@ def _receive_session(
     )
     receiver._get_or_connect_dealer = Mock(return_value=Mock())
     session = transfer_mod.RxSession(
-        401, _params(), receiver, timeout_s=1.0, retirement_watchdog=watchdog
+        401,
+        _params(),
+        receiver,
+        timeout_s=1.0,
+        retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), True))
     assert task is not None
@@ -681,3 +686,121 @@ def test_request_data_from_an_older_generation_server_fails_it_at_once(
     ]
     assert len(errors) == 1
     assert errors[0].startswith("Failing every request from generation server gen rank 0")
+
+
+def _digest_request_data(digest: bytes | None) -> list[bytes]:
+    info = _request_info()
+    info.prompt_embeds_digest = digest
+    return [transfer_mod.MessageType.REQUEST_DATA, info.to_bytes(), _KV_RESULT_REPORT_TOKEN]
+
+
+def test_request_info_packs_prompt_embeds_digest_only_when_set() -> None:
+    plain = _request_info().to_bytes()
+    assert "prompt_embeds_digest" not in msgpack.unpackb(plain, raw=False)
+    assert transfer_mod.RecvReqInfo.from_bytes(plain).prompt_embeds_digest is None
+    digest = bytes(range(32))
+    restored = transfer_mod.RecvReqInfo.from_bytes(_digest_request_data(digest)[1])
+    assert restored.prompt_embeds_digest == digest
+
+
+@pytest.mark.parametrize("style", list(DisaggScheduleStyle))
+def test_receiver_sends_prompt_embeds_digest_only_for_generation_first(
+    style: DisaggScheduleStyle,
+) -> None:
+    receiver = object.__new__(transfer_mod.Receiver)
+    receiver._registrar = SimpleNamespace(
+        self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0)
+    )
+    task = transfer_mod.KVRecvTask(
+        401,
+        _piece(),
+        0,
+        DisaggregatedParams(disagg_request_id=401, schedule_style=style),
+        aux_slot=None,
+    )
+    task._enforce_physical_ownership = False
+    task._prompt_embeds_digest = bytes(32)
+    info = receiver._build_recv_req_info(task)
+    expected = bytes(32) if style == DisaggScheduleStyle.GENERATION_FIRST else None
+    assert info.prompt_embeds_digest == expected
+
+
+@pytest.mark.parametrize("ownership", [False, True])
+@pytest.mark.parametrize("request_data_first", [False, True])
+@pytest.mark.parametrize(
+    ("ctx_digest", "gen_digest"),
+    [
+        (None, None),
+        (b"a" * 32, b"a" * 32),
+        (b"a" * 32, None),
+        (None, b"a" * 32),
+        (b"a" * 32, b"b" * 32),
+    ],
+)
+def test_sender_refuses_mismatched_prompt_embeds_before_writing(
+    ownership: bool,
+    request_data_first: bool,
+    ctx_digest: bytes | None,
+    gen_digest: bytes | None,
+) -> None:
+    # Both arrival orders reach the check before any write is dispatched; a
+    # mismatch fails the peer's KV and auxiliary results and the TxSession.
+    sender = _sender(ownership=ownership)
+    dealer = Mock()
+    sender._dealers = {"tcp://gen:1234": dealer}
+    sender._build_kv_write_meta = Mock(return_value="write")
+    sender._enqueue = Mock()
+    if request_data_first:
+        sender._respond_with_kv(b"gen", _digest_request_data(gen_digest))
+    session = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=ctx_digest)
+    try:
+        session.send(_piece())
+        if not request_data_first:
+            sender._respond_with_kv(b"gen", _digest_request_data(gen_digest))
+        sent = [message for _endpoint, message in _drain(sender._send_task_queues[0])]
+        sent += [call.args[0] for call in dealer.send.call_args_list]
+        if ctx_digest == gen_digest:
+            sender._enqueue.assert_called_once_with("write")
+            assert not sent
+            assert not session.has_failed()
+            return
+        sender._enqueue.assert_not_called()
+        assert sent == [
+            transfer_mod._make_kv_result_msg(
+                7,
+                401,
+                0,
+                True,
+                transfer_mod.AgentResult.FAILED,
+                kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+            ),
+            transfer_mod._make_aux_result_msg(7, 401, transfer_mod.AgentResult.FAILED),
+        ]
+        assert session.status is SessionStatus.ERROR
+        assert "prompt_embeds mismatch for disagg_request_id=401" in str(session.exception)
+        # A later dispatch to the refused peer neither writes nor reports again.
+        reports = dealer.send.call_count
+        with pytest.raises(RuntimeError):
+            session.send_aux()
+        sender._enqueue.assert_not_called()
+        assert sender._send_task_queues[0].empty()
+        assert dealer.send.call_count == reports
+    finally:
+        session._closed = True
+        sender._sessions.clear()
+
+
+def _piece() -> Chunk:
+    return Chunk(
+        block_ids_per_layer_groups=[np.array([1])],
+        kind_per_layer_group=[CacheKind.PAGED],
+        token_range=TokenRange(0, 4),
+        is_last=True,
+    )
+
+
+def _drain(work_queue: "queue.Queue") -> list:
+    items = []
+    while not work_queue.empty():
+        items.append(work_queue.get_nowait())
+    return items

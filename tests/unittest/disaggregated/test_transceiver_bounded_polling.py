@@ -349,6 +349,7 @@ def test_timeout_description_selects_local_session_without_polling(context: bool
                 setup_session=Mock(),
                 clear_session=Mock(),
             ),
+            prompt_embeds_digest=None,
         )
     )
     progress = f"progress_at_observation={'tx' if context else 'rx'}"
@@ -926,6 +927,7 @@ def test_tx_session_first_send_anchors_deadline_once(monkeypatch) -> None:
         prompt_len=8,
         timeout_s=0.25,
         overall_timeout_s=2.0,
+        prompt_embeds_digest=None,
     )
 
     assert session._deadline_monotonic_s is None
@@ -1204,6 +1206,7 @@ def test_transfer_worker_passes_overall_timeout_to_tx_session(monkeypatch) -> No
         prompt_len=128,
         overall_timeout_s=60.0,
         retirement_watchdog=None,
+        prompt_embeds_digest=None,
     )
 
 
@@ -1777,6 +1780,7 @@ def test_sync_receive_timeout_keeps_destination_until_silent_writer_reports(
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=receiver,
         timeout_s=0.01,
+        prompt_embeds_digest=None,
     )
 
     def publish(task: KVRecvTask) -> None:

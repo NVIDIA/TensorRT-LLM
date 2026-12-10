@@ -320,7 +320,9 @@ def test_receiver_late_settlement_retains_logical_failure_and_quarantine(auxilia
     receiver._shutdown = False
     receiver._ownership_admission_lock = threading.Lock()
     receiver._ownership_poisoned = None
-    session = transfer_mod.RxSession(request_id=401, params=_params(), receiver=receiver)
+    session = transfer_mod.RxSession(
+        request_id=401, params=_params(), receiver=receiver, prompt_embeds_digest=None
+    )
     task = session.prepare_receive(_chunk())
     assert task is not None
     task.expected_transfers = 1
@@ -425,7 +427,9 @@ def test_committed_session_outcome_survives_late_settlement(
         sender = Mock()
         sender._enforce_physical_ownership = True
         sender._get_req_info.return_value = {}
-        session = transfer_mod.TxSession(request_id=401, params=_params(), sender=sender)
+        session = transfer_mod.TxSession(
+            request_id=401, params=_params(), sender=sender, prompt_embeds_digest=None
+        )
         session.send(_chunk())
         task = session.kv_tasks[0]
         task.expected_transfers = 1
@@ -438,7 +442,9 @@ def test_committed_session_outcome_survives_late_settlement(
         receiver._enforce_physical_ownership = True
         receiver._ownership_poisoned = None
         receiver._get_ownership_admission_lock.return_value = threading.Lock()
-        session = transfer_mod.RxSession(request_id=401, params=_params(), receiver=receiver)
+        session = transfer_mod.RxSession(
+            request_id=401, params=_params(), receiver=receiver, prompt_embeds_digest=None
+        )
         task = session.prepare_receive(_chunk())
         assert task is not None
         task.expected_transfers = 1

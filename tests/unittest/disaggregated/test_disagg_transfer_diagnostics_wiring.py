@@ -1623,6 +1623,7 @@ def test_native_writer_result_precedes_local_destination_completion(
         request_id=31,
         params=DisaggregatedParams(disagg_request_id=request_id),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
 
     report_token = b"report-token-123"
@@ -1715,6 +1716,7 @@ def test_native_deadline_diagnostics_preserve_fixed_nonterminal_timeout(
         sender=sender,
         timeout_s=0.1,
         overall_timeout_s=1.0,
+        prompt_embeds_digest=None,
     )
     session.send(_extent(7).local)
     session.send(_extent(7).local)

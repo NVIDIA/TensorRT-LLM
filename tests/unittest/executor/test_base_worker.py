@@ -1224,6 +1224,47 @@ def test_worker_enqueues_serializable_python_input_envelope(
 
 
 @pytest.mark.cpu_only
+def test_generation_only_request_keeps_only_prompt_embeds_identity() -> None:
+    # A generation_first generation-only request carries the rows; the worker
+    # enqueues only their identity.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, embeds = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    stub = _prompt_embeds_worker("float16")
+    captured = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.llm_args = stub.llm_args
+    worker._cache_manager_keys_rows = stub._cache_manager_keys_rows
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        model_engine=stub.engine.model_engine,
+        enqueue_request=lambda request: captured.append(request) or 42)
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=2),
+        prompt_embeds=embeds,
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            first_gen_tokens=[4],
+            ctx_request_id=5,
+            disagg_request_id=5,
+            schedule_style=base_worker.DisaggScheduleStyle.GENERATION_FIRST),
+    ).set_id(11)
+
+    assert worker._enqueue_request(request) == 42
+    enqueued = captured[0].inputs.prompt_embeds
+    assert enqueued.embeds is None
+    assert enqueued.digest == embeds.digest
+    assert enqueued.row_digests == embeds.row_digests
+    assert request.prompt_embeds.embeds is None
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
 def test_first_postproc_params_carry_prompt_embeds_identity(
         request_type: str) -> None:

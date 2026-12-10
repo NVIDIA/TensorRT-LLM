@@ -25,14 +25,12 @@ from unittest.mock import DEFAULT, Mock
 
 import numpy as np
 import pytest
-import torch
 
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_mod
 import tensorrt_llm._torch.disaggregation.transceiver as transceiver_mod
 from tensorrt_llm import DisaggregatedParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
-from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBuffer, prompt_embeds_identity
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
@@ -47,7 +45,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
 from tensorrt_llm.bindings import DataType, LlmRequestState
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
-from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
 _KV_RESULT_REPORT_TOKEN = b"report-token-123"
 
@@ -178,6 +175,7 @@ def _make_rx_session(receiver: object, rid: int) -> RxSession:
         request_id=rid,
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
 
 
@@ -566,6 +564,7 @@ def test_gen_first_no_retry_adp_count_seal_waits_for_one_writer_group(
             schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
         ),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(_sole_piece())
     assert task is not None
@@ -698,6 +697,7 @@ def test_partial_publication_waits_for_queued_writer_success(
             schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
         ),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
 
     with pytest.raises(RuntimeError, match="writer 1 publication failed"):
@@ -864,6 +864,7 @@ def test_cancel_after_publication_cannot_overtake_request_data(
         request_id=rid,
         params=DisaggregatedParams(disagg_request_id=rid, ctx_dp_rank=0),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
     publication_lock = _TrackingLock(race_outcomes)
     session._publication_lock = publication_lock
@@ -2037,7 +2038,7 @@ def test_legacy_routed_cancel_drains_admitted_writes_and_fences_late_writes(aux)
     dealer = Mock()
     sender._get_or_connect_thread_dealer = Mock(return_value=dealer)
     params = DisaggregatedParams(disagg_request_id=rid)
-    session = transfer_mod.TxSession(rid, params, sender)
+    session = transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
     task = transfer_mod.SendTaskBase(params)
     if aux:
         session.aux_task = task
@@ -2094,7 +2095,7 @@ def test_routed_cancel_preserves_fence_during_ack_registration(retired) -> None:
     params = DisaggregatedParams(
         disagg_request_id=rid, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
     )
-    session = transfer_mod.TxSession(rid, params, sender)
+    session = transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
 
     assert session.has_failed()
     assert sender._send_session_quiesced(sender._send_task_queues[0].get_nowait())
@@ -2112,6 +2113,7 @@ def test_bounce_adp_success_closes_after_the_selected_group_finishes():
             disagg_request_id=rid, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
         ),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
     session.receive(_sole_piece())
     _publish_report_tokens(session, ranks=(0, 1))
@@ -2192,7 +2194,9 @@ def test_unclaimed_routed_cancel_reclaims_extra_state_but_keeps_the_fence(monkey
     sender.sweep_stale_req_infos()
     assert not sender._routed_cancels
     assert set(sender._pre_cancelled_rids) == set(range(5))
-    session = transfer_mod.TxSession(4, DisaggregatedParams(disagg_request_id=4), sender)
+    session = transfer_mod.TxSession(
+        4, DisaggregatedParams(disagg_request_id=4), sender, prompt_embeds_digest=None
+    )
     assert session.has_failed()
 
 
@@ -2221,7 +2225,7 @@ def _make_bounce_ctx(
     params = DisaggregatedParams(disagg_request_id=rid)
     if aux:
         params.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
-    return sender, transfer_mod.TxSession(rid, params, sender)
+    return sender, transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
 
 
 def _capture_bounce_results(sender: transfer_mod.Sender, monkeypatch) -> Mock:
@@ -2294,6 +2298,7 @@ def _make_one_writer_bounce_rx(rid: int, *, aux: bool) -> tuple[_ReceiverProbe, 
         request_id=rid,
         params=DisaggregatedParams(disagg_request_id=rid, schedule_style=schedule_style),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
     session.receive(_sole_piece())
     _publish_report_tokens(session, ranks=(0,))
@@ -2363,7 +2368,9 @@ def test_routed_bounce_cancel_during_a_write_reports_after_that_write(monkeypatc
 def test_context_first_bounce_request_after_retirement_reports_no_submission():
     rid = 133
     sender = _make_bounce_ctx_sender()
-    ctx = transfer_mod.TxSession(rid, DisaggregatedParams(disagg_request_id=rid), sender)
+    ctx = transfer_mod.TxSession(
+        rid, DisaggregatedParams(disagg_request_id=rid), sender, prompt_embeds_digest=None
+    )
     assert ctx.cancel_local()
     sender.clear_session(rid)
     receiver, session = _make_one_writer_bounce_rx(rid, aux=False)
@@ -2398,7 +2405,9 @@ def test_healthy_adp_candidate_fence_expires_on_the_unselected_rank(monkeypatch)
     evidence = [sender._send_task_queues[0].get_nowait() for _ in rids]
     assert {_kv_result_code(message) for _, message in evidence} == {AgentResult.NOT_SUBMITTED}
     # The fence still refuses a late session while the evidence is fresh.
-    late = transfer_mod.TxSession(200, DisaggregatedParams(disagg_request_id=200), sender)
+    late = transfer_mod.TxSession(
+        200, DisaggregatedParams(disagg_request_id=200), sender, prompt_embeds_digest=None
+    )
     assert late.has_failed()
     sender.clear_session(200)
 
@@ -2603,7 +2612,9 @@ def test_bounce_sender_reports_physical_failure_only_after_drain(monkeypatch, sc
 def test_retired_sender_retains_compact_peer_publication_evidence(ranks, evidence):
     rid = 117
     sender = _make_owned_sender()
-    session = transfer_mod.TxSession(rid, DisaggregatedParams(disagg_request_id=rid), sender)
+    session = transfer_mod.TxSession(
+        rid, DisaggregatedParams(disagg_request_id=rid), sender, prompt_embeds_digest=None
+    )
     sender._peer_requests[rid] = dict.fromkeys(ranks)
     assert session.close()
     retired = sender._retired_rids[rid]
@@ -2623,7 +2634,9 @@ def test_mixed_bounce_rank_receives_proof_for_fenced_first_publication(
 ):
     rid = 114
     sender = _make_legacy_sender()
-    ctx = transfer_mod.TxSession(rid, DisaggregatedParams(disagg_request_id=rid), sender)
+    ctx = transfer_mod.TxSession(
+        rid, DisaggregatedParams(disagg_request_id=rid), sender, prompt_embeds_digest=None
+    )
     sender._peer_requests[rid] = {0: SimpleNamespace(instance_rank=0)}
     sender._handle_cancel_session([MessageType.CANCEL_SESSION, b"114", b"gen", b"0"])
     if sender_retired:
@@ -2687,7 +2700,7 @@ def test_shutdown_waits_for_routed_legacy_write_without_agent_recovery(monkeypat
     sender = _make_owned_sender()
     sender._enforce_physical_ownership = False
     params = DisaggregatedParams(disagg_request_id=113)
-    session = transfer_mod.TxSession(113, params, sender)
+    session = transfer_mod.TxSession(113, params, sender, prompt_embeds_digest=None)
     task = transfer_mod.SendTaskBase(params)
     session.kv_tasks.append(task)
     task._native_inflight = 1
@@ -2782,7 +2795,9 @@ def test_pre_cancelled_sender_does_not_publish_from_transceiver() -> None:
     transceiver._validate_bridge_req = Mock(return_value=True)
     sweep_stale_req_infos = Mock()
     transceiver._transfer_worker = SimpleNamespace(
-        create_tx_session=lambda _request: transfer_mod.TxSession(rid, params, sender),
+        create_tx_session=lambda _request: transfer_mod.TxSession(
+            rid, params, sender, prompt_embeds_digest=None
+        ),
         sweep_stale_req_infos=sweep_stale_req_infos,
     )
     transceiver._create_cache_extent = Mock()
@@ -3132,6 +3147,7 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
             ),
             receiver=receiver,
             aux_buffer=aux,
+            prompt_embeds_digest=None,
         )
     else:
         session = _make_rx_session(receiver, gen_rid)
@@ -3161,7 +3177,7 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
                 else DisaggScheduleStyle.CONTEXT_FIRST
             ),
         )
-        tx = transfer_mod.TxSession(ctx_rid, params, sender)
+        tx = transfer_mod.TxSession(ctx_rid, params, sender, prompt_embeds_digest=None)
         tx._terminal_status = SessionStatus.CANCELLED
         sender._sessions[ctx_rid] = tx
     del sender._send_failed_result_to_receiver  # use the real reply path
@@ -3234,7 +3250,9 @@ def test_recovery_cancel_before_writer_result_retains_gen_pages(monkeypatch) -> 
     sender._get_or_connect_dealer = Mock(
         return_value=Mock(send=Mock(side_effect=receiver._handle_cancel_session))
     )
-    tx = transfer_mod.TxSession(rid, DisaggregatedParams(disagg_request_id=rid), sender)
+    tx = transfer_mod.TxSession(
+        rid, DisaggregatedParams(disagg_request_id=rid), sender, prompt_embeds_digest=None
+    )
     task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=rid))
     task._native_inflight = 1  # The native WRITE has not retired or reported its result.
     tx.kv_tasks = [task]
@@ -3273,7 +3291,7 @@ def test_legacy_send_cancellation_waits_for_active_write() -> None:
     sender = _make_sender_with_cleared_session(rid)
     sender.setup_session = Mock()
     sender.shutdown = Mock()
-    session = transfer_mod.TxSession(rid, params, sender)
+    session = transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
     task = transfer_mod.SendTaskBase(params)
     task.status = transfer_mod.TaskStatus.TRANSFERRING
     session.kv_tasks = [task]
@@ -3320,6 +3338,7 @@ def _two_writer_receive_failed_by_one(
         receiver=receiver,
         aux_buffer=aux_buffer,
         timeout_s=timeout_s,
+        prompt_embeds_digest=None,
     )
 
     def publish(task: KVRecvTask) -> None:
@@ -4421,7 +4440,7 @@ def test_receiver_in_doubt_retains_destination_and_closes_admission(
         disagg_request_id=rid,
         schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
     )
-    session = RxSession(request_id=rid, params=params, receiver=receiver)
+    session = RxSession(request_id=rid, params=params, receiver=receiver, prompt_embeds_digest=None)
     task = session.prepare_receive(_sole_piece())
     assert task is not None
     task.expected_transfers = 1
@@ -4453,56 +4472,10 @@ def test_receiver_in_doubt_retains_destination_and_closes_admission(
             request_id=rid + 1,
             params=DisaggregatedParams(disagg_request_id=rid + 1),
             receiver=receiver,
+            prompt_embeds_digest=None,
         )
 
     # This test intentionally models evidence that never settles.
-    session._closed = True
-    receiver._sessions.clear()
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("matching", [True, False])
-def test_owned_receiver_checks_prompt_embeds_identity(matching: bool) -> None:
-    # Under physical ownership the auxiliary writer settles through the owner,
-    # and a differing prompt_embeds identity still fails the receive.
-    rid = 104
-    receiver = _make_owned_receiver()
-    aux = AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=0, device="cpu")
-    request = SimpleNamespace(
-        get_last_tokens=lambda: [7],
-        py_draft_tokens=[],
-        py_disaggregated_params=None,
-        prompt_len=2,
-        cached_tokens=0,
-        py_prompt_embeds=build_prompt_embeds([1, 2], torch.ones(2, 4))[1].identity_only(),
-    )
-    session = RxSession(
-        request_id=rid,
-        params=DisaggregatedParams(
-            disagg_request_id=rid, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
-        ),
-        receiver=receiver,
-        aux_buffer=aux,
-        prompt_embeds_identity=prompt_embeds_identity(request),
-    )
-    task = session.prepare_receive(_sole_piece())
-    assert task is not None
-    task.expected_transfers = 1
-    assert session.try_begin_transfer(task.slice_id, set(), writer_cohort={0})
-    if not matching:
-        request.py_prompt_embeds = None
-    aux.fill_slot(session.aux_slot, request)
-
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
-
-    if matching:
-        assert session._aux_status == transfer_mod.TaskStatus.TRANSFERRED
-    else:
-        assert session._aux_status == transfer_mod.TaskStatus.ERROR
-        assert session.status == SessionStatus.ERROR
-        assert "prompt_embeds" in str(session.exception)
-    assert session._aux_physical_owner.resources_drained
-
     session._closed = True
     receiver._sessions.clear()
 
@@ -4524,6 +4497,7 @@ def test_receiver_setup_rejection_releases_aux_slot() -> None:
             ),
             receiver=receiver,
             aux_buffer=aux_buffer,
+            prompt_embeds_digest=None,
         )
 
     aux_buffer.free_slot.assert_called_once_with(7)
@@ -4882,6 +4856,7 @@ def test_gen_first_aux_owner_uses_anonymous_no_retry_writer_count() -> None:
             schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
         ),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(_sole_piece())
     assert task is not None
@@ -5577,6 +5552,7 @@ def test_interrupted_bounce_request_fan_out_stops_awaiting_only_unasked_writers(
         request_id=rid,
         params=DisaggregatedParams(disagg_request_id=rid, ctx_dp_rank=0),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
     with pytest.raises(RuntimeError, match="send interrupted") as raised:
         session.receive(_sole_piece())

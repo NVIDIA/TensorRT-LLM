@@ -115,8 +115,8 @@ class TokensPrompt(TypedDict):
     takes the identity from the context result's ``disaggregated_params`` and
     needs no rows (any it passes must match). With ``generation_first``
     scheduling no context result exists yet, so the generation-only request
-    must carry the same prompt_embeds as the context request, or neither may;
-    the transfer fails otherwise. CSA2 remote-tail replay
+    and the context request must carry the same prompt_embeds, or neither
+    carries any; the context worker fails both otherwise. CSA2 remote-tail replay
     (DeepSeek-V4.1 disaggregated serving) does not take prompt_embeds.
     """
 

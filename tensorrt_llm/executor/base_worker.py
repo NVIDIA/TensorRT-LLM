@@ -478,9 +478,9 @@ class BaseWorker(GenerationExecutor):
         if isinstance(model_dtype, str):
             model_dtype = getattr(torch, model_dtype, None)
         # The overlay casts rows to the model dtype, where values beyond its
-        # range become inf. A generation-only request carries no rows to
-        # check. The extremes compare as Python floats: the float16 limit
-        # rounds up to 65536 as a bfloat16 scalar.
+        # range become inf. A context_first generation-only request carries
+        # no rows to check. The extremes compare as Python floats: the float16
+        # limit rounds up to 65536 as a bfloat16 scalar.
         if (model_dtype in (torch.float16, torch.bfloat16)
                 and prompt_embeds.embeds is not None
                 and prompt_embeds.dtype != model_dtype
@@ -596,6 +596,12 @@ class BaseWorker(GenerationExecutor):
             if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
                 context_phase_params = request.disaggregated_params.get_context_phase_params(
                 )
+                if (request.prompt_embeds is not None
+                        and request.prompt_embeds.embeds is not None):
+                    # The generation worker needs only the identity (it never
+                    # prefills); the rows were range-checked above.
+                    request.prompt_embeds = request.prompt_embeds.identity_only(
+                    )
 
         assert request.id is not None
 
