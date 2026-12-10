@@ -17,8 +17,8 @@
 
 pre-commit exports the range given to ``pre-commit run --from-ref A --to-ref B``
 as PRE_COMMIT_FROM_REF / PRE_COMMIT_TO_REF:
-  * Set (CI): ``git diff A B``. release_check.py passes the PR fork point as A
-    and the PR head as B.
+  * Set (PR CI): ``git diff A B``. The workflow uses the target-side parent as A
+    and the PR merge commit as B.
   * Not set (local commit): ``git diff HEAD``. pre-commit stashes unstaged
     changes, so this is exactly the staged change.
   * ``--from-ref`` / ``--to-ref`` are the same range for a direct run, used
