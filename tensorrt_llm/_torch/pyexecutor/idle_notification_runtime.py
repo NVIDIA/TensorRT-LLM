@@ -820,6 +820,46 @@ def _pin_state(
     return choice.pin < 0 or choice.off_card, f"unpinned ({what}: {choice.why} at {choice.end})"
 
 
+def _listener_ports(channel: remote_wake.Channel) -> tuple[int, int]:
+    """A follower's TCP channel's listener ports, ``(plain, pinned)``; 0 where it has none.
+
+    Raises:
+        OSError: NIQL cannot report them.
+    """
+    info = channel.info()
+    return int(info["tcp_port"]), int(info["tcp_pin_port"])
+
+
+def _port_refusal(
+    address: str,
+    source: str | None,
+    ports: tuple[int, int],
+    device: str | None,
+    strict: bool,
+    allow_frontend: bool,
+) -> str | None:
+    """Why the leader may not dial a follower's listener, judged by the port it listens on, or None.
+
+    The early screen runs before the follower's sockets have ports, and policy
+    routing can pick a route by destination port, so the listener the leader
+    dials is screened again with its port: the plain one (from ``source``, as
+    the early screen) unless the pair is strict, and the pinned one, through
+    the pin's ``device``, where it is. A strict pair whose follower offers no
+    pinned listener is left to NIQL, whose strict dial then refuses with no
+    connection at all.
+    """
+    plain, pinned = ports
+    if not strict:
+        if not plain:
+            return f"{_LEADER_PATH} (its listener's port is unknown)"
+        why = remote_wake.refused_egress(address, source, allow_frontend, port=plain)
+    elif pinned:
+        why = remote_wake.refused_egress(address, None, allow_frontend, oif=device, port=pinned)
+    else:
+        return None
+    return None if why is None else f"{_LEADER_PATH} by the port it listens on ({why})"
+
+
 def _lost_pin(refused: str | None, channel: remote_wake.Channel) -> str | None:
     """Why a pair that may use only its pinned path cannot be served, or ``None``.
 
@@ -1482,6 +1522,8 @@ class IdleNotificationRuntime:
         # descriptor for each follower (or why there is none).
         dialing = None
         plans: dict[int, tuple[str | None, remote_wake.PairChoice | None, str | None]] = {}
+        # Each dialed follower's address and the plain dial's source, for the port screen.
+        screens: dict[int, tuple[str, str | None]] = {}
         # The leader's: each measured follower given no TCP channel, and why.
         unmeasured: dict[int, str] = {}
         if rank == 0:
@@ -1542,6 +1584,7 @@ class IdleNotificationRuntime:
                 gap = 0 if choice is None else choice.measure_gap_ns
                 dialing[follower] = (None if source is None else source.data, note, gap, strict)
                 plans[follower] = (bound, choice, note)
+                screens[follower] = (address, local if vrf else None)
         dialing = self._comm.bcast(dialing, root=0)
         # Each pair's follower card, as this rank knows it: the leader all, a follower its own.
         offers_card = (
@@ -1581,7 +1624,11 @@ class IdleNotificationRuntime:
                 else:
                     key = remote_wake.new_key()
                     links.append((rank, channel, key))
-                    ours = (channel.blob(), key)
+                    # The leader screens its dial by the ports the listeners took.
+                    try:
+                        ours = (channel.blob(), key, _listener_ports(channel))
+                    except OSError as error:
+                        mine = f"listen: {_error_name(error)}"
             theirs = self._comm.gather(ours, root=0)
             blobs = None
             peers: dict[int, bytes] = {}
@@ -1593,6 +1640,13 @@ class IdleNotificationRuntime:
                         continue  # its own failure arrives in the allgather
                     local, choice, _ = plans[follower]
                     pin = choice.src_bind if choice is not None and choice.pin == 1 else None
+                    strict = dialing[follower][3] is not None
+                    refusal = _port_refusal(
+                        *screens[follower], theirs[follower][2], pin, strict, self._allow_frontend
+                    )
+                    if refusal is not None:
+                        led[follower] = refusal
+                        continue
                     try:
                         if local not in on_address:
                             on_address[local] = remote_wake.TcpDomain(local)
@@ -1603,7 +1657,7 @@ class IdleNotificationRuntime:
                             receive=False,
                             bind_device=pin,
                             pinned=pin is not None,
-                            strict=dialing[follower][3] is not None,
+                            strict=strict,
                         )
                     except OSError as error:
                         led[follower] = f"the leader's endpoint: {_error_name(error)}"
