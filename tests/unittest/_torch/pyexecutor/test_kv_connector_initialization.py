@@ -287,8 +287,8 @@ def test_single_group_priorities_follow_new_page_ordinals() -> None:
     cache.get_page_priorities.assert_not_called()
 
 
-def test_a_page_is_reported_once_its_chunk_computes_into_it() -> None:
-    """Pages allocated past a chunk, as for a drafter's lookahead, wait for their chunk."""
+def test_a_page_is_reported_once_every_row_of_its_block_is_computed() -> None:
+    """Pages past a chunk (a drafter's lookahead) or half computed by it wait for a later chunk."""
     manager = Mock(spec=KVCacheManagerV2)
     manager.tokens_per_block = 64
     req = Mock(
@@ -312,5 +312,32 @@ def test_a_page_is_reported_once_its_chunk_computes_into_it() -> None:
     manager.get_page_indices_by_layer_group.return_value = [[4, 5, 6]]
     assert tracker.update_and_build_data(req, manager).new_block_ids == [5]
 
+    # The last chunk completes the prompt, including its partial final block.
     req.context_current_position, req.context_remaining_length = 128, 1
     assert tracker.update_and_build_data(req, manager).new_block_ids == [6]
+
+
+def test_a_chunk_that_ends_inside_a_block_reports_only_the_blocks_it_completed() -> None:
+    """A local match backed off by one token makes a chunk end one row short of block 1."""
+    manager = Mock(spec=KVCacheManagerV2)
+    manager.tokens_per_block = 64
+    req = Mock(
+        request_id=7,
+        py_request_id=7,
+        state=LlmRequestState.CONTEXT_INIT,
+        context_current_position=63,
+        context_remaining_length=4 * 64 - 63,
+        context_chunk_size=64,
+        kv_cache_retention_config=None,
+        cache_salt=None,
+    )
+    req.get_tokens.return_value = list(range(4 * 64))
+    tracker = KvCacheConnectorSchedulerOutputRequest()
+
+    # The chunk computes rows 63..126; row 127 of block 1 has yet to run.
+    manager.get_page_indices_by_layer_group.return_value = [[4, 5, 6]]
+    assert tracker.update_and_build_data(req, manager).new_block_ids == [4]
+
+    req.context_current_position, req.context_remaining_length = 127, 4 * 64 - 127
+    manager.get_page_indices_by_layer_group.return_value = [[4, 5, 6, 7]]
+    assert tracker.update_and_build_data(req, manager).new_block_ids == [5]

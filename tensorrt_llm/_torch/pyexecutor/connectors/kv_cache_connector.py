@@ -753,15 +753,22 @@ class KvCacheConnectorSchedulerOutputRequest:
             block_hashes = []
             indices_by_group = kv_cache_manager.get_page_indices_by_layer_group(req)
             # A context chunk can be allocated pages past the tokens it computes,
-            # e.g. for a drafter's lookahead. A connector would save such a
-            # page before its KV is written, so a page is reported from the
-            # step that computes into its block.
+            # e.g. for a drafter's lookahead, and can end inside a block. A
+            # connector would save such a page before all of its KV is written,
+            # so a page is reported once every row of its block is computed, or
+            # with the last chunk, which completes the prompt's final block.
             reported_blocks = None
             if req.state == LlmRequestState.CONTEXT_INIT:
+                last_chunk = req.context_remaining_length <= req.context_chunk_size
                 computed_end = req.context_current_position + min(
                     req.context_remaining_length, req.context_chunk_size
                 )
-                reported_blocks = -(-computed_end // kv_cache_manager.tokens_per_block)
+                tokens_per_block = kv_cache_manager.tokens_per_block
+                reported_blocks = (
+                    -(-computed_end // tokens_per_block)
+                    if last_chunk
+                    else computed_end // tokens_per_block
+                )
             while len(self.block_ids_by_layer_group) < len(indices_by_group):
                 self.block_ids_by_layer_group.append([])
             for layer_group_id, indices in enumerate(indices_by_group):
