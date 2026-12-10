@@ -25,9 +25,9 @@ from fastapi.testclient import TestClient
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
-from tensorrt_llm.commands.serve import _apply_fastapi_middlewares
 from tensorrt_llm.commands.serve import main as serve_main
 from tensorrt_llm.llmapi import llm_args as llm_args_module
+from tensorrt_llm.serve.middleware.user_middleware import _apply_fastapi_middlewares
 
 from .yaml_validation_harness import (
     assert_no_default_valued_leaves,
@@ -112,6 +112,13 @@ def _get_default_values_for_config(config_path: Path) -> dict:
     model = entry["model"]
     arch = entry["arch"]
     model_cls = get_registered_model_class(arch)
+    if model_cls is None and model == "moonshotai/Kimi-K3.1-Pro":
+        # The GB300 DEP16 recipe uses a modeling_v2-only architecture.
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__dep.modeling import (
+            ModelingV2KimiK31ProMxfp4Sm103Dep,
+        )
+
+        model_cls = ModelingV2KimiK31ProMxfp4Sm103Dep
     if not model_cls or not hasattr(model_cls, "get_model_defaults"):
         return global_default
 
@@ -303,7 +310,7 @@ def test_serve_cli_passes_middlewares_to_launch_server():
         )
 
     assert mock_launch_server.call_count == 1
-    assert mock_launch_server.call_args.args[4] == middleware
+    assert mock_launch_server.call_args.kwargs["middleware"] == middleware
 
 
 def test_serve_cli_enable_visual_gen_routes_to_visual_gen():
@@ -324,12 +331,29 @@ def test_serve_cli_enable_visual_gen_routes_to_visual_gen():
 
     mock_launch_server.assert_not_called()
     mock_launch_visual_gen_server.assert_called_once()
-    assert mock_launch_visual_gen_server.call_args.args[:4] == (
-        "localhost",
-        8000,
-        "dummy/model",
-        None,
-    )
+    visual_gen_kwargs = mock_launch_visual_gen_server.call_args.kwargs
+    assert visual_gen_kwargs["host"] == "localhost"
+    assert visual_gen_kwargs["port"] == 8000
+    assert visual_gen_kwargs["model"] == "dummy/model"
+    assert visual_gen_kwargs["visual_gen_args"] is None
+
+
+def test_serve_cli_forwards_the_media_load_pool_size_to_visual_gen():
+    with (
+        mock.patch(
+            "tensorrt_llm.commands.serve.get_is_diffusion_only_model",
+            return_value=False,
+        ),
+        mock.patch(
+            "tensorrt_llm.commands.serve.launch_visual_gen_server"
+        ) as mock_launch_visual_gen_server,
+    ):
+        serve_main(
+            args=["dummy/model", "--enable_visual_gen", "--num_media_load_workers", "3"],
+            standalone_mode=False,
+        )
+
+    assert mock_launch_visual_gen_server.call_args.kwargs["media_load_workers"] == 3
 
 
 def test_serve_cli_rejects_middleware_with_grpc():

@@ -539,6 +539,56 @@ def test_non_dwdp_ctx_servers_keep_one_node_slice_each(submit_module: ModuleType
     assert hardware["total_nodes"] == 16 + 3 * 2
 
 
+def _two_worker_disagg_config(gpus_per_node, ctx_tp, gen_tp, single_node=True):
+    hardware = {"gpus_per_node": gpus_per_node, "num_ctx_servers": 1, "num_gen_servers": 1}
+    if single_node:
+        hardware["single_node"] = True
+    return {
+        "hardware": hardware,
+        "worker_config": {
+            "ctx": {"tensor_parallel_size": ctx_tp},
+            "gen": {"tensor_parallel_size": gen_tp},
+        },
+    }
+
+
+@pytest.mark.parametrize(("gpus_per_node", "ctx_tp", "gen_tp"), ((8, 4, 4), (4, 2, 2), (4, 1, 2)))
+def test_single_node_disagg_runs_as_one_task_on_one_node(
+    local_submit_module: ModuleType, gpus_per_node, ctx_tp, gen_tp
+):
+    config = _two_worker_disagg_config(gpus_per_node, ctx_tp, gen_tp)
+    hardware = _disagg_hardware(local_submit_module, config)
+    assert hardware["total_nodes"] == 2
+    single = local_submit_module.single_node_disagg_hardware(config, "e2e", hardware)
+    assert single["total_nodes"] == 1
+    assert single["total_gpus"] == gpus_per_node
+    assert single["gpus_per_node_per_server"] == 1
+
+
+def test_disagg_that_fits_one_node_keeps_per_role_launch_without_flag(
+    local_submit_module: ModuleType,
+):
+    config = _two_worker_disagg_config(4, 1, 2, single_node=False)
+    hardware = _disagg_hardware(local_submit_module, config)
+    assert local_submit_module.single_node_disagg_hardware(config, "e2e", hardware) is None
+
+
+@pytest.mark.parametrize(
+    ("gpus_per_node", "ctx_tp", "gen_tp", "benchmark_mode", "message"),
+    (
+        (4, 4, 4, "e2e", "need 8 GPUs"),
+        (8, 4, 4, "gen_only", "e2e mode only"),
+    ),
+)
+def test_single_node_disagg_rejects_unlaunchable_configs(
+    local_submit_module: ModuleType, gpus_per_node, ctx_tp, gen_tp, benchmark_mode, message
+):
+    config = _two_worker_disagg_config(gpus_per_node, ctx_tp, gen_tp)
+    hardware = _disagg_hardware(local_submit_module, config, benchmark_mode)
+    with pytest.raises(ValueError, match=message):
+        local_submit_module.single_node_disagg_hardware(config, benchmark_mode, hardware)
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     (
@@ -832,3 +882,28 @@ def test_local_submit_adds_eplb_shm_mount_to_launch_script(
     local_submit_module.main()
     content = launch.read_text()
     assert f'"--container-mounts=/a:/a,{REPO_ROOT}:{REPO_ROOT},tmpfs:/dev/shm:size=640G"' in content
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("ctx_transceiver", "expected"),
+    [
+        ({"kv_transfer_timeout_ms": None}, {"kv_transfer_timeout_ms": None}),
+        ({}, None),
+        (None, None),
+    ],
+    ids=["null", "unset", "no_transceiver"],
+)
+def test_example_server_config_copies_a_null_ctx_kv_transfer_timeout(
+    example_submit_module: ModuleType, ctx_transceiver, expected
+):
+    """An explicit null (no timeout) must reach the orchestrator, or it assumes the 60 s default."""
+    allocations = {
+        "CTX": {0: {"nodes": {"n0": [0]}, "port": 8001}},
+        "GEN": {0: {"nodes": {"n1": [0]}, "port": 8002}},
+    }
+    config = example_submit_module.convert_allocations_to_server_config(
+        allocations, ctx_cache_transceiver_config=ctx_transceiver
+    )
+    assert config["context_servers"].get("cache_transceiver_config") == expected
+    assert "cache_transceiver_config" not in config["generation_servers"]

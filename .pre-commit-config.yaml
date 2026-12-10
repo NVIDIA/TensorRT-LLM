@@ -334,6 +334,7 @@ common-files: &common_files |
         tensorrt_llm/commands/bench.py |
         tensorrt_llm/commands/eval.py |
         tensorrt_llm/commands/serve.py |
+        tensorrt_llm/commands/serve_cli/_net.py |
         tensorrt_llm/evaluate/__init__.py |
         tensorrt_llm/evaluate/cnn_dailymail.py |
         tensorrt_llm/evaluate/interface.py |
@@ -345,21 +346,16 @@ common-files: &common_files |
         tensorrt_llm/evaluate/mmlu.py |
         tensorrt_llm/executor/__init__.py |
         tensorrt_llm/executor/base_worker.py |
-        tensorrt_llm/executor/executor.py |
         tensorrt_llm/executor/ipc.py |
-        tensorrt_llm/executor/postproc_worker.py |
-        tensorrt_llm/executor/proxy.py |
-        tensorrt_llm/executor/ray/executor.py |
+        tensorrt_llm/executor/mpi_session.py |
         tensorrt_llm/executor/ray/gpu_worker.py |
         tensorrt_llm/executor/ray/stub.py |
         tensorrt_llm/executor/ray/utils.py |
         tensorrt_llm/executor/request.py |
-        tensorrt_llm/executor/result.py |
         tensorrt_llm/executor/rpc/__init__.py |
         tensorrt_llm/executor/rpc/rpc_client.py |
         tensorrt_llm/executor/rpc/rpc_common.py |
         tensorrt_llm/executor/rpc/rpc_server.py |
-        tensorrt_llm/executor/rpc_proxy.py |
         tensorrt_llm/executor/rpc_worker.py |
         tensorrt_llm/executor/utils.py |
         tensorrt_llm/executor/worker.py |
@@ -372,6 +368,12 @@ common-files: &common_files |
         tensorrt_llm/inputs/utils.py |
         tensorrt_llm/llmapi/__init__.py |
         tensorrt_llm/llmapi/disagg_utils.py |
+        tensorrt_llm/llmapi/engine_client/executor.py |
+        tensorrt_llm/llmapi/engine_client/postproc_worker.py |
+        tensorrt_llm/llmapi/engine_client/proxy.py |
+        tensorrt_llm/llmapi/engine_client/ray_executor.py |
+        tensorrt_llm/llmapi/engine_client/result.py |
+        tensorrt_llm/llmapi/engine_client/rpc_proxy.py |
         tensorrt_llm/llmapi/kv_cache_type.py |
         tensorrt_llm/llmapi/llm.py |
         tensorrt_llm/llmapi/llm_args.py |
@@ -379,7 +381,6 @@ common-files: &common_files |
         tensorrt_llm/llmapi/mgmn_leader_node.py |
         tensorrt_llm/llmapi/mgmn_worker_node.py |
         tensorrt_llm/llmapi/mm_encoder.py |
-        tensorrt_llm/llmapi/mpi_session.py |
         tensorrt_llm/llmapi/reasoning_parser.py |
         tensorrt_llm/llmapi/serialization.py |
         tensorrt_llm/llmapi/tokenizer.py |
@@ -436,6 +437,8 @@ common-files: &common_files |
         tensorrt_llm/serve/disagg_auto_scaling.py |
         tensorrt_llm/serve/harmony_adapter.py |
         tensorrt_llm/serve/metadata_server.py |
+        tensorrt_llm/serve/middleware/arrival_time.py |
+        tensorrt_llm/serve/middleware/user_middleware.py |
         tensorrt_llm/serve/openai_disagg_server.py |
         tensorrt_llm/serve/openai_protocol.py |
         tensorrt_llm/serve/openai_server.py |
@@ -512,13 +515,11 @@ common-files: &common_files |
         tests/integration/defs/test_e2e.py |
         tests/integration/defs/test_fmha.py |
         tests/integration/defs/test_list_parser.py |
-        tests/integration/defs/test_list_validation.py |
         tests/integration/defs/test_sanity.py |
         tests/integration/defs/test_unittests.py |
         tests/integration/defs/triton_server/__init__.py |
         tests/integration/defs/triton_server/common.py |
         tests/integration/defs/triton_server/conftest.py |
-        tests/integration/defs/triton_server/test_list_parser.py |
         tests/integration/defs/triton_server/trt_test_alternative.py |
         tests/integration/defs/trt_test_alternative.py |
         tests/integration/defs/utils/__init__.py |
@@ -537,6 +538,7 @@ common-files: &common_files |
         tests/unittest/_torch/attention/test_vanilla_attention.py |
         tests/unittest/_torch/compilation/test_add_norm.py |
         tests/unittest/_torch/debugger/test_debugger_addon.py |
+        tests/unittest/_torch/disaggregation/test_cache_transceiver_comm.py |
         tests/unittest/_torch/helpers.py |
         tests/unittest/_torch/kernels/parallel/deep_gemm_tests.py |
         tests/unittest/_torch/kernels/parallel/test_dsv3_fused_a_gemm.py |
@@ -616,7 +618,6 @@ common-files: &common_files |
         tests/unittest/_torch/ray_orchestrator/multi_gpu/test_executor.py |
         tests/unittest/_torch/ray_orchestrator/multi_gpu/test_mapping.py |
         tests/unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py |
-        tests/unittest/_torch/ray_orchestrator/single_gpu/test_cache_transceiver_comm.py |
         tests/unittest/_torch/sampler/test_beam_search.py |
         tests/unittest/_torch/sampler/test_best_of_n.py |
         tests/unittest/_torch/speculative/test_eagle3.py |
@@ -1058,6 +1059,7 @@ legacy-files: &legacy_files |
         tensorrt_llm/commands/bench.py |
         tensorrt_llm/commands/eval.py |
         tensorrt_llm/commands/serve.py |
+        tensorrt_llm/commands/serve_cli/_net.py |
         tensorrt_llm/evaluate/__init__.py |
         tensorrt_llm/evaluate/cnn_dailymail.py |
         tensorrt_llm/evaluate/interface.py |
@@ -1069,21 +1071,16 @@ legacy-files: &legacy_files |
         tensorrt_llm/evaluate/mmlu.py |
         tensorrt_llm/executor/__init__.py |
         tensorrt_llm/executor/base_worker.py |
-        tensorrt_llm/executor/executor.py |
         tensorrt_llm/executor/ipc.py |
-        tensorrt_llm/executor/postproc_worker.py |
-        tensorrt_llm/executor/proxy.py |
-        tensorrt_llm/executor/ray/executor.py |
+        tensorrt_llm/executor/mpi_session.py |
         tensorrt_llm/executor/ray/gpu_worker.py |
         tensorrt_llm/executor/ray/stub.py |
         tensorrt_llm/executor/ray/utils.py |
         tensorrt_llm/executor/request.py |
-        tensorrt_llm/executor/result.py |
         tensorrt_llm/executor/rpc/__init__.py |
         tensorrt_llm/executor/rpc/rpc_client.py |
         tensorrt_llm/executor/rpc/rpc_common.py |
         tensorrt_llm/executor/rpc/rpc_server.py |
-        tensorrt_llm/executor/rpc_proxy.py |
         tensorrt_llm/executor/rpc_worker.py |
         tensorrt_llm/executor/utils.py |
         tensorrt_llm/executor/worker.py |
@@ -1096,6 +1093,12 @@ legacy-files: &legacy_files |
         tensorrt_llm/inputs/utils.py |
         tensorrt_llm/llmapi/__init__.py |
         tensorrt_llm/llmapi/disagg_utils.py |
+        tensorrt_llm/llmapi/engine_client/executor.py |
+        tensorrt_llm/llmapi/engine_client/postproc_worker.py |
+        tensorrt_llm/llmapi/engine_client/proxy.py |
+        tensorrt_llm/llmapi/engine_client/ray_executor.py |
+        tensorrt_llm/llmapi/engine_client/result.py |
+        tensorrt_llm/llmapi/engine_client/rpc_proxy.py |
         tensorrt_llm/llmapi/kv_cache_type.py |
         tensorrt_llm/llmapi/llm.py |
         tensorrt_llm/llmapi/llm_args.py |
@@ -1103,7 +1106,6 @@ legacy-files: &legacy_files |
         tensorrt_llm/llmapi/mgmn_leader_node.py |
         tensorrt_llm/llmapi/mgmn_worker_node.py |
         tensorrt_llm/llmapi/mm_encoder.py |
-        tensorrt_llm/llmapi/mpi_session.py |
         tensorrt_llm/llmapi/reasoning_parser.py |
         tensorrt_llm/llmapi/serialization.py |
         tensorrt_llm/llmapi/tokenizer.py |
@@ -1160,6 +1162,8 @@ legacy-files: &legacy_files |
         tensorrt_llm/serve/disagg_auto_scaling.py |
         tensorrt_llm/serve/harmony_adapter.py |
         tensorrt_llm/serve/metadata_server.py |
+        tensorrt_llm/serve/middleware/arrival_time.py |
+        tensorrt_llm/serve/middleware/user_middleware.py |
         tensorrt_llm/serve/openai_disagg_server.py |
         tensorrt_llm/serve/openai_protocol.py |
         tensorrt_llm/serve/openai_server.py |
@@ -1236,13 +1240,11 @@ legacy-files: &legacy_files |
         tests/integration/defs/test_e2e.py |
         tests/integration/defs/test_fmha.py |
         tests/integration/defs/test_list_parser.py |
-        tests/integration/defs/test_list_validation.py |
         tests/integration/defs/test_sanity.py |
         tests/integration/defs/test_unittests.py |
         tests/integration/defs/triton_server/__init__.py |
         tests/integration/defs/triton_server/common.py |
         tests/integration/defs/triton_server/conftest.py |
-        tests/integration/defs/triton_server/test_list_parser.py |
         tests/integration/defs/triton_server/trt_test_alternative.py |
         tests/integration/defs/trt_test_alternative.py |
         tests/integration/defs/utils/__init__.py |
@@ -1261,6 +1263,7 @@ legacy-files: &legacy_files |
         tests/unittest/_torch/attention/test_vanilla_attention.py |
         tests/unittest/_torch/compilation/test_add_norm.py |
         tests/unittest/_torch/debugger/test_debugger_addon.py |
+        tests/unittest/_torch/disaggregation/test_cache_transceiver_comm.py |
         tests/unittest/_torch/helpers.py |
         tests/unittest/_torch/kernels/parallel/deep_gemm_tests.py |
         tests/unittest/_torch/kernels/parallel/test_dsv3_fused_a_gemm.py |
@@ -1340,7 +1343,6 @@ legacy-files: &legacy_files |
         tests/unittest/_torch/ray_orchestrator/multi_gpu/test_executor.py |
         tests/unittest/_torch/ray_orchestrator/multi_gpu/test_mapping.py |
         tests/unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py |
-        tests/unittest/_torch/ray_orchestrator/single_gpu/test_cache_transceiver_comm.py |
         tests/unittest/_torch/sampler/test_beam_search.py |
         tests/unittest/_torch/sampler/test_best_of_n.py |
         tests/unittest/_torch/speculative/test_eagle3.py |
@@ -1465,11 +1467,11 @@ legacy-files: &legacy_files |
     )$
 # <<<< END AUTO-GENERATED >>>>
 
-# Full-project Pyrefly scans use the file set in pyproject.toml. The pre-commit
+# Full-project Pyrefly scans use product/test settings in pyproject.toml. The pre-commit
 # hook passes changed paths to the script's default changed-file mode.
 
 # Global exclude: vendored code + trtllm-gen FMHA artifacts (cubin pointers, export headers, cuda_ptx)
-exclude: '(^tensorrt_llm/_torch/attention/kernels/blackwell/kimi_k3_kda/kda_chunked_bt16(_small_bh)?\.py$|^cpp/tensorrt_llm/common/sha256/|^triton_kernels/|^tensorrt_llm/_torch/attention/backends/prims_ts/|^tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/sol_attn/|^tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/|^tensorrt_llm/_torch/moe/kernels/megamoe_scheduler/|^tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk/|trtllmGenKernels/fmha/cubin/kernelMetaInfo\.h$|cubin\.cpp$|cubin\.h$|trtllmGenKernels/fmha/trtllmGen_fmha_export/|trtllmGenKernels/fmha/cuda_ptx/|trtllmGenKernels/batchedGemm/trtllmGen_bmm_export/KernelMetaInfo\.h$|trtllmGenKernels/gemm/trtllmGen_gemm_export/KernelMetaInfo\.h$|\.cubin\.tar\.zst$)'
+exclude: '(^tensorrt_llm/_torch/attention/kernels/blackwell/kimi_k3_kda/kda_chunked_bt16(_small_bh)?\.py$|^cpp/tensorrt_llm/common/sha256/|^triton_kernels/|^tensorrt_llm/_torch/attention/backends/prims_ts/|^tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/sol_attn/|^tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/|^tensorrt_llm/_torch/moe/kernels/megamoe_scheduler/|^tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk/|^tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/(kernels/k3r_attn_res/ull/|kernels/k3r_common/ull/|kernels/k3r_gemm/ull/|kernels/k3r_kda/ull/|kernels/k3r_moe/ull/(?!nv_experts\.py$)|kernels/k3r_oproj/ull/|kernels/k3r_comm/ull_twoshot\.py$|ops/chain/k3_ull_prefetch\.py$|ops/chain/k3_ull_providers\.py$|ops/common/k3_ull_cute_host\.py$|ops/common/k3_ull_decode_shapes\.py$)|^tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/kernels/(k3r_attn_res/k3_attn_res_ull|k3r_common/k3_launch_attrs|k3r_fp4_mla/fp4_mla_kernels|k3r_gemm/k3_dense0|k3r_gemm/k3_fp8w_lowm_mxfp8_ull|k3r_helix/k3_helix_tail_ull|k3r_mla_decode/cute_dsl_mla|k3r_mla_decode/mla_decode_fp8|k3r_mla_decode/mla_helpers|k3r_mla_q/k3_mla_q_fused_ull|k3r_moe/k3_moe_tail1|k3r_moe/k3_shared_persist|k3r_spec/dspark_draft3|k3r_spec/dspark_ull2|k3r_spec/spec_tail_kernels_ull|k3r_spec/vocab_parallel|k3r_step/input_commit|k3r_step/step_upload_kernels)\.py$|trtllmGenKernels/fmha/cubin/kernelMetaInfo(Sm[0-9]+[a-z]?)?\.h$|cubin\.cpp$|cubin\.h$|trtllmGenKernels/fmha/trtllmGen_fmha_export/|trtllmGenKernels/fmha/cuda_ptx/|trtllmGenKernels/batchedGemm/trtllmGen_bmm_export/KernelMetaInfo\.h$|trtllmGenKernels/gemm/trtllmGen_gemm_export/KernelMetaInfo\.h$|\.cubin\.tar\.zst$)'
 
 default_install_hook_types: [pre-commit, commit-msg]
 repos:
@@ -1495,6 +1497,9 @@ repos:
     -   id: check-symlinks
     -   id: detect-private-key
     -   id: end-of-file-fixer
+        # NVSkills CI writes skills/<name>/skill.oms.sig without a final newline;
+        # editing it would need another signing run, which writes it the same way.
+        exclude: '^skills/[^/]+/skill\.oms\.sig$'
     -   id: check-yaml
         args: [--allow-multiple-documents, --unsafe]
         exclude: ".*/gitlab/.*.yml"
@@ -1528,7 +1533,10 @@ repos:
         - tomli
         # add ignore words list
         args: ["-L", "Mor,ans,thirdparty,subtiles,PARD,pard,indx,therefrom,alog", "--skip", "ATTRIBUTIONS-*.md,*.svg", "--skip", "security_scanning/*", "--skip", "tensorrt_llm/_torch/visual_gen/jit_kernels/*"]
-        exclude: 'scripts/attribution/data/cas/.*$'
+        # Also skip the reports NVSkills CI generates and signs under skills/<name>/:
+        # their generated text (e.g. truncated findings) trips codespell, and any
+        # edit invalidates the signature.
+        exclude: '(scripts/attribution/data/cas/.*|^skills/[^/]+/(BENCHMARK|skill-card)\.md)$'
 -   repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.9.4
     hooks:
@@ -1539,6 +1547,13 @@ repos:
         exclude: *legacy_files
 -   repo: local
     hooks:
+    -   id: check-cpp-licenses
+        name: check C++ license headers
+        entry: python scripts/check_cpp_licenses.py --files
+        language: python
+        files: ^cpp/(include|tensorrt_llm)/.*\.(h|cpp|cuh|cu|inl|map|py)$
+        types: []
+        types_or: [file, symlink]
     -   id: ruff-legacy
         name: ruff-legacy (baseline-gated lint for legacy files)
         entry: python scripts/legacy_utils.py lint-precommit
@@ -1583,14 +1598,9 @@ repos:
         entry: ./scripts/format_test_list.py
         language: script
         files: tests/integration/test_lists/.*\.txt$
-    -   id: waive list check
-        name: Checks for duplicated test items in waives.txt
-        entry: ./scripts/check_test_list.py --check-duplicate-waives
-        language: script
-        pass_filenames: false
     -   id: validate-test-lists
-        name: Validate test list entries exist in source files (AST)
-        entry: ./scripts/check_test_list.py --validate
+        name: Validate test list entries (AST) and duplicate waives
+        entry: ./scripts/check_test_list.py --validate --check-duplicate-waives
         language: script
         pass_filenames: false
     -   id: check-binding-stubs
@@ -1634,13 +1644,13 @@ repos:
         - PyYAML
         pass_filenames: false
         files: >-
-          ^(\.claude/skills/[^/]+/SKILL\.md|\.claude/agents/.*\.md|scripts/check_skill_naming_convention\.py)$
+          ^(\.claude/skills/[^/]+/SKILL\.md|skills/[^/]+/SKILL\.md|\.claude/agents/.*\.md|scripts/check_skill_naming_convention\.py)$
     -   id:  type-check
-        name: Record advisory Pyrefly type-check report
+        name: Record advisory Pyrefly and mock-interface report
         entry: scripts/run_pyrefly.sh
         language: script
         verbose: true
         require_serial: true
-        # Pass changed paths; the wrapper skips non-product Python inputs.
+        # Type-check supplied files and verify all registered mock interfaces.
         pass_filenames: true
-        files: ^(tensorrt_llm/.*\.pyi?$|pyproject\.toml$|scripts/(run_pyrefly\.sh|pyrefly_exclusion\.py)$|\.pre-commit-config\.yaml$)
+        files: (\.pyi?$|^pyproject\.toml$|^scripts/run_pyrefly\.sh$|^\.pre-commit-config\.yaml$)

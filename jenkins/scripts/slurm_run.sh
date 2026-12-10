@@ -18,6 +18,26 @@
 set -xEeuo pipefail
 trap 'rc=$?; echo "Error in file ${BASH_SOURCE[0]} on line $LINENO: $BASH_COMMAND (exit $rc)"; exit $rc' ERR
 
+_run_phase_now_ms() {
+    local ms
+    ms=$(date +%s%3N 2>/dev/null || true)
+    if [[ "$ms" =~ ^[0-9]{13,}$ ]]; then
+        echo "$ms"
+    else
+        echo "$(date +%s)000"
+    fi
+}
+
+_emit_run_phase_line() {
+    if [ "${SLURM_PROCID:-0}" -ne 0 ] || [ -z "${jobWorkspace:-}" ]; then
+        return 0
+    fi
+    mkdir -p "$jobWorkspace" 2>/dev/null || true
+    printf '%s\n' "$1" >> "$jobWorkspace/phase_timeline.jsonl" 2>/dev/null || true
+}
+
+_emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"script_start\",\"ts_ms\":$(_run_phase_now_ms)}"
+
 cd $resourcePathNode
 llmSrcNode=$resourcePathNode/TensorRT-LLM/src
 
@@ -153,19 +173,59 @@ slurm_wait_all_ranks() {
     done
 }
 
+_sync_ntasks="${SLURM_NTASKS:-1}"
+_sync_start_ms=$(_run_phase_now_ms)
 slurm_wait_all_ranks
+if [ "$_sync_ntasks" -gt 1 ]; then
+    _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"rank_sync\",\"start_ms\":${_sync_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"ntasks\":${_sync_ntasks}}}"
+fi
 
 # Turn off "exit on error" so the following lines always run
 set +e
 
 pytest_exit_code=0
 
-eval $pytestCommand
-pytest_exit_code=$?
+if [ "${useRunTests:-false}" = "true" ]; then
+    # Single-node stages: run_tests.py renders the shard and runs regular,
+    # isolated and rerun pytest sessions, then merges the results.
+    runTestsArgs=(
+        python3 "$llmSrcNode/jenkins/scripts/run_tests.py"
+        --test-db-list "$testListPathNode"
+        --splits "${testSplits:-1}"
+        --group "${testGroup:-1}"
+        --pytest-base-cmd "$pytestCommand"
+        --stage-name "$stageName"
+        --output-dir "$jobWorkspace"
+        --working-dir "$llmSrcNode/tests/integration/defs"
+        --fail-signatures "${failSignaturesList:-}"
+    )
+    if [ -n "${testDurationsPath:-}" ]; then
+        runTestsArgs+=(--durations-path "$testDurationsPath")
+    fi
+    for target in ${pytestTargets:-}; do
+        runTestsArgs+=(--pytest-target "$target")
+    done
+    "${runTestsArgs[@]}" || pytest_exit_code=$?
+else
+    # Multi-node and perf-sanity launches: pytestCommand carries the test list,
+    # shard and trtllm-llmapi-launch, so every rank runs it as a single session.
+    eval "$pytestCommand || pytest_exit_code=\$?"
+fi
 echo "Rank${SLURM_PROCID} Pytest finished execution with exit code $pytest_exit_code"
 if [ "${SLURM_PROCID:-0}" -eq 0 ]; then
+    _drain_start_ms=$(_run_phase_now_ms)
     python3 "$llmSrcNode/tests/test_common/s3_output.py" \
         --drain-spool "$jobWorkspace" || true
+    _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"post_pytest_drain\",\"start_ms\":${_drain_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"pytest_exit_code\":${pytest_exit_code}}}"
+fi
+
+# Only single-task pytest failures are eligible for a TOT waive check. The refresh
+# also verifies report completeness; this file carries the compute-node GPU SM.
+if [ "${SLURM_PROCID:-0}" -eq 0 ] && [ "${SLURM_NTASKS:-1}" -eq 1 ] && \
+        { [ "$pytest_exit_code" -eq 1 ] || \
+          { [ "${useRunTests:-false}" = "true" ] && [ "$pytest_exit_code" -eq 4 ]; }; }; then
+    timeout 10s nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 \
+        > "$jobWorkspace/tot_waive_eligible.txt" || true
 fi
 
 echo "Rank${SLURM_PROCID} Final Slurm run finished execution with exit code $pytest_exit_code"

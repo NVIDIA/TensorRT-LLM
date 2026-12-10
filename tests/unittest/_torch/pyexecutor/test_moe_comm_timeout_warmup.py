@@ -18,7 +18,9 @@ from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import (
 )
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
+from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
 
@@ -59,6 +61,7 @@ class _GraphRunnerStub:
     reset_padding_dummies = CUDAGraphRunner.reset_padding_dummies
 
     def __init__(self) -> None:
+        self.enabled = True
         self.is_warmup_only = False
         self.padding_dummy_requests: dict[str, object] = {"stale": object()}
 
@@ -72,11 +75,15 @@ class _CaptureGraphsStub(DecoderCudaGraphs):
 
     def __init__(self, guard: MoECommTimeoutGuard) -> None:
         self.cuda_graph_runner = _GraphRunnerStub()
+        self._agreement = WarmupAgreement(None, Mapping())
         self.passes: list[tuple[bool, bool]] = []
         self._guard = guard
 
     def run_cuda_graph_warmup(self, resource_manager: object) -> None:
         self.passes.append((self.cuda_graph_runner.is_warmup_only, self._guard.in_warmup))
+
+    def _warm_inforward_split(self, resource_manager: object) -> None:
+        pass
 
 
 def test_warmup_scope_switches_the_timeouts_both_ways(guard: MoECommTimeoutGuard) -> None:

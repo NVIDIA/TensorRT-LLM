@@ -214,6 +214,243 @@ _PREFILL_MODULE: Optional[ModuleType] = None
 _PREFILL_IMPORT_ERROR: Optional[Exception] = None
 
 
+# The per-request vectors are the generation rows of whole-batch tensors, sliced
+# from row ``num_contexts`` (``update_mamba_states``), so their alignment follows
+# the batch, as ``num_requests`` does; neither is part of the compile key.
+@triton.jit(
+    do_not_specialize=["num_requests"],
+    do_not_specialize_on_alignment=["state_indices_ptr", "num_accepted_ptr", "is_dummy_ptr"],
+)
+def _record_kda_replay_acceptance_kernel(
+    prev_num_accepted_ptr,
+    prev_num_accepted_stride,
+    state_indices_ptr,
+    num_accepted_ptr,
+    is_dummy_ptr,
+    num_requests,
+    num_bonus_tokens,
+    HAS_DUMMY: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = rows < num_requests
+    if HAS_DUMMY:
+        mask = mask & (tl.load(is_dummy_ptr + rows, mask=mask, other=1) == 0)
+    slots = tl.load(state_indices_ptr + rows, mask=mask, other=0).to(tl.int64)
+    num_accepted = tl.load(num_accepted_ptr + rows, mask=mask, other=0)
+    accepted_drafts = tl.maximum((num_accepted - num_bonus_tokens).to(tl.int32), 0)
+    tl.store(prev_num_accepted_ptr + slots * prev_num_accepted_stride, accepted_drafts, mask=mask)
+
+
+_KDA_ACCEPTANCE_INDEX_DTYPES = (torch.int32, torch.int64)
+_KDA_ACCEPTANCE_BLOCK = 256
+
+
+def _is_dense_vector(tensor: torch.Tensor, device: torch.device, dtypes: tuple) -> bool:
+    return (
+        tensor.device == device
+        and tensor.dtype in dtypes
+        and tensor.dim() == 1
+        and (tensor.stride(0) == 1 or tensor.numel() <= 1)
+    )
+
+
+def _is_supported_acceptance_layout(
+    prev_num_accepted_tokens: torch.Tensor,
+    state_indices: torch.Tensor,
+    num_accepted: torch.Tensor,
+    is_dummy_request: Optional[torch.Tensor],
+) -> bool:
+    device = prev_num_accepted_tokens.device
+    return (
+        device.type == "cuda"
+        and prev_num_accepted_tokens.dtype == torch.int32
+        and prev_num_accepted_tokens.dim() == 1
+        and _is_dense_vector(state_indices, device, _KDA_ACCEPTANCE_INDEX_DTYPES)
+        and _is_dense_vector(num_accepted, device, _KDA_ACCEPTANCE_INDEX_DTYPES)
+        and num_accepted.numel() == state_indices.numel()
+        and (
+            is_dummy_request is None
+            or (
+                _is_dense_vector(is_dummy_request, device, (torch.bool,))
+                and is_dummy_request.numel() == state_indices.numel()
+            )
+        )
+    )
+
+
+def record_kda_replay_acceptance(
+    prev_num_accepted_tokens: torch.Tensor,
+    state_indices: torch.Tensor,
+    num_accepted: torch.Tensor,
+    is_dummy_request: Optional[torch.Tensor],
+    num_bonus_tokens: int,
+) -> None:
+    """Record each request's accepted drafts for the next KDA replay in one launch.
+
+    For every request ``i`` that is not a dummy,
+    ``prev_num_accepted_tokens[state_indices[i]] =
+    max(int32(num_accepted[i] - num_bonus_tokens), 0)``; a dummy request's slot
+    keeps its value. The launch shape depends only on the host-side length, so
+    the call is CUDA-graph capturable.
+
+    Dummy rows are not written at all. This relies on the V2 manager's slot
+    assignment (``_setup_state_indices``): dummy and CUDA-graph padding
+    requests own the reserved dummy slots (``_num_reserved_dummy_slots``),
+    which several dummy rows may share but which never alias a real
+    request's slot, so no real request's count is written by a dummy row.
+
+    Args:
+        prev_num_accepted_tokens: ``[num_slots]`` int32, may be strided (a
+            column of a per-slot state pool).
+        state_indices: ``[batch]`` int32/int64 destination slots, contiguous.
+        num_accepted: ``[batch]`` int32/int64 accepted counts, contiguous.
+        is_dummy_request: ``[batch]`` bool, contiguous, or None (no dummies).
+        num_bonus_tokens: subtracted from ``num_accepted`` to get the
+            accepted drafts (1 for accepted-token counts that include the
+            target's own token, 0 for draft counts).
+
+    Raises:
+        ValueError: if a tensor is not on ``prev_num_accepted_tokens``'s CUDA
+            device or does not have the dtype, rank, contiguity or length
+            listed above.
+    """
+    if not _is_supported_acceptance_layout(
+        prev_num_accepted_tokens, state_indices, num_accepted, is_dummy_request
+    ):
+        described = ", ".join(
+            f"{name}={tuple(t.shape)}:{t.dtype}:stride{tuple(t.stride())}@{t.device}"
+            for name, t in (
+                ("prev_num_accepted_tokens", prev_num_accepted_tokens),
+                ("state_indices", state_indices),
+                ("num_accepted", num_accepted),
+                ("is_dummy_request", is_dummy_request),
+            )
+            if t is not None
+        )
+        raise ValueError(f"record_kda_replay_acceptance: unsupported tensor layout ({described})")
+    num_requests = state_indices.numel()
+    if num_requests == 0:
+        return
+    has_dummy = is_dummy_request is not None
+    with torch.cuda.device(prev_num_accepted_tokens.device.index):
+        _record_kda_replay_acceptance_kernel[(triton.cdiv(num_requests, _KDA_ACCEPTANCE_BLOCK),)](
+            prev_num_accepted_tokens,
+            prev_num_accepted_tokens.stride(0),
+            state_indices,
+            num_accepted,
+            is_dummy_request if has_dummy else state_indices,
+            num_requests,
+            num_bonus_tokens,
+            HAS_DUMMY=has_dummy,
+            BLOCK=_KDA_ACCEPTANCE_BLOCK,
+        )
+
+
+# The slot vectors are the generation rows of whole-batch tensors, sliced from
+# row ``num_contexts``, so their alignment follows the batch, as
+# ``num_requests`` does; neither is part of the compile key.
+@triton.jit(
+    do_not_specialize=["num_requests"],
+    do_not_specialize_on_alignment=["state_indices_ptr", "replay_indices_ptr"],
+)
+def _build_kda_mtp_replay_work_items_kernel(
+    work_items_ptr,
+    state_indices_ptr,
+    replay_indices_ptr,
+    history_len_ptr,
+    history_len_stride,
+    num_requests,
+    POSITION: tl.constexpr,
+    CACHE_SLOT: tl.constexpr,
+    HISTORY_LEN: tl.constexpr,
+    UNUSED: tl.constexpr,
+    REPLAY_SLOT: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = rows < num_requests
+    slots = tl.load(state_indices_ptr + rows, mask=mask, other=0).to(tl.int32)
+    replay_slots = tl.load(replay_indices_ptr + rows, mask=mask, other=0).to(tl.int32)
+    lengths = tl.load(
+        history_len_ptr + replay_slots.to(tl.int64) * history_len_stride, mask=mask, other=0
+    )
+    row = work_items_ptr + rows * WIDTH
+    tl.store(row + POSITION, rows, mask=mask)
+    tl.store(row + CACHE_SLOT, slots, mask=mask)
+    tl.store(row + HISTORY_LEN, lengths, mask=mask)
+    tl.store(row + UNUSED, tl.zeros_like(rows), mask=mask)
+    tl.store(row + REPLAY_SLOT, replay_slots, mask=mask)
+
+
+def build_kda_mtp_replay_work_items(
+    state_indices: torch.Tensor,
+    replay_indices: torch.Tensor,
+    history_len: torch.Tensor,
+    work_items: torch.Tensor,
+) -> None:
+    """Snapshot the rows the KDA MTP commit processes, in one launch.
+
+    Row ``i`` of ``work_items`` becomes (decode position ``i``, recurrent-state
+    slot, accepted history length at replay, 0, replay slot), the ``WI_*``
+    columns of the KDA MTP commit. The launch shape depends only on the
+    host-side length, so the call is CUDA-graph capturable.
+
+    Args:
+        state_indices: ``[batch]`` int32/int64 recurrent-state slots, contiguous.
+        replay_indices: ``[batch]`` int32/int64 replay slots, contiguous.
+        history_len: ``[replay_slots]`` int32, may be strided (a column of the
+            per-slot replay count rows).
+        work_items: ``[>= batch, WI_MIN_WIDTH]`` contiguous int32.
+    """
+    from tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_kda_mtp_commit import (
+        WI_HISTORY_LEN,
+        WI_MIN_WIDTH,
+        WI_POSITION,
+        WI_REPLAY_SLOT,
+        WI_STATE_SLOT,
+        WI_UNUSED,
+    )
+
+    device = history_len.device
+    num_requests = state_indices.numel()
+    if not (
+        _is_dense_vector(state_indices, device, _KDA_ACCEPTANCE_INDEX_DTYPES)
+        and _is_dense_vector(replay_indices, device, _KDA_ACCEPTANCE_INDEX_DTYPES)
+        and replay_indices.numel() == num_requests
+        and history_len.dtype == torch.int32
+        and history_len.dim() == 1
+        and work_items.device == device
+        and work_items.dtype == torch.int32
+        and work_items.dim() == 2
+        and work_items.shape[0] >= num_requests
+        and work_items.shape[1] == WI_MIN_WIDTH
+        and work_items.is_contiguous()
+    ):
+        raise ValueError("build_kda_mtp_replay_work_items: unsupported tensor layout")
+    if num_requests == 0:
+        return
+    with torch.cuda.device(device.index):
+        _build_kda_mtp_replay_work_items_kernel[
+            (triton.cdiv(num_requests, _KDA_ACCEPTANCE_BLOCK),)
+        ](
+            work_items,
+            state_indices,
+            replay_indices,
+            history_len,
+            history_len.stride(0),
+            num_requests,
+            POSITION=WI_POSITION,
+            CACHE_SLOT=WI_STATE_SLOT,
+            HISTORY_LEN=WI_HISTORY_LEN,
+            UNUSED=WI_UNUSED,
+            REPLAY_SLOT=WI_REPLAY_SLOT,
+            WIDTH=WI_MIN_WIDTH,
+            BLOCK=_KDA_ACCEPTANCE_BLOCK,
+        )
+
+
 def _load_prefill_module() -> ModuleType:
     """Import the in-tree prefill custom-op module (registers the op)."""
     global _PREFILL_MODULE, _PREFILL_IMPORT_ERROR
@@ -477,6 +714,7 @@ class KDAKernelDispatch:
         cu_seqlens: Optional[torch.Tensor],
         chunk_indices: Optional[torch.Tensor] = None,
         chunk_size: int = 64,
+        cu_seqlens_cpu: Optional[torch.Tensor] = None,
         state_pool: Optional[torch.Tensor] = None,
         state_indices: Optional[torch.Tensor] = None,
         varlen_is_aligned: Optional[bool] = None,
@@ -490,6 +728,8 @@ class KDAKernelDispatch:
 
         FlashInfer updates indexed BF16/FP32 V-first state directly; FLA uses
         dense FP32 initial/final states. Both normalize Q/K internally.
+        ``cu_seqlens_cpu``, the host copy of ``cu_seqlens``, keeps FLA from
+        reading the sequence lengths back from the GPU in every KDA layer.
 
         ``sm_reserve`` SMs are left out of the optimized kernels' persistent
         grids for a kernel that runs concurrently with prefill.
@@ -541,6 +781,7 @@ class KDAKernelDispatch:
             lower_bound=lower_bound,
             state_v_first=True,
             cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
 
     def decode_kda(self, **kwargs) -> torch.Tensor:

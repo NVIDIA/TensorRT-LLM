@@ -155,6 +155,7 @@ class SnapshotConfig:
 
 CONFIGS: Tuple[SnapshotConfig, ...] = (
     SnapshotConfig("llm", "openai_server", AggConfig()),
+    SnapshotConfig("llm_checkpoint", "openai_server", AggConfig(checkpoint=True)),
     SnapshotConfig("llm_context", "openai_server", AggConfig(role=ServerRole.CONTEXT)),
     SnapshotConfig("llm_generation", "openai_server", AggConfig(role=ServerRole.GENERATION)),
     SnapshotConfig("llm_gpt_oss", "openai_server", AggConfig(model_type="gpt_oss")),
@@ -166,6 +167,7 @@ CONFIGS: Tuple[SnapshotConfig, ...] = (
     SnapshotConfig("llm_governor", "openai_server", AggConfig(governor_queue=True)),
     SnapshotConfig("llm_rl_control", "openai_server", AggConfig(rl_control=True)),
     SnapshotConfig("llm_runtime_control", "openai_server", AggConfig(runtime_control=True)),
+    SnapshotConfig("llm_memory_report", "openai_server", AggConfig(memory_report=True)),
     SnapshotConfig(
         "llm_rl_and_runtime_control",
         "openai_server",

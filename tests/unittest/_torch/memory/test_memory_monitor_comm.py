@@ -1,0 +1,367 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Communication buffers outside the PyTorch allocator.
+
+Multicast buffers need several GPUs to create, so the providers' reading of
+the owning objects is checked against stand-ins shaped like them.
+"""
+
+import threading
+
+import pytest
+import torch
+from memory_monitor_test_utils import MB
+
+from tensorrt_llm._torch.memory.monitor import tagging
+from tensorrt_llm._torch.memory.monitor.providers import default_providers
+from tensorrt_llm._torch.memory.monitor.providers.comm import (
+    IpcMemoryProvider,
+    McastAllReduceProvider,
+    SymmMemProvider,
+)
+from tensorrt_llm._torch.memory.monitor.schema import Basis, Category
+from tensorrt_llm._torch.memory.monitor.summary import GROUP_OF, Group
+
+
+@pytest.fixture(autouse=True)
+def _monitor_on(monkeypatch):
+    monkeypatch.setenv("TLLM_MEM_MONITOR", "1")
+    tagging.clear_claims()
+    yield
+    tagging.clear_claims()
+
+
+@pytest.mark.cpu_only
+def test_symm_mem_counts_registered_shared_buffers_once(monkeypatch):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.distributed import symm_mem_allreduce as symm
+    from tensorrt_llm._torch.memory.monitor import providers
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 0))
+    monkeypatch.setattr(symm.torch_symm_mem, "enable_symm_mem_for_group", lambda group: None)
+    monkeypatch.setattr(
+        symm.torch_symm_mem, "rendezvous", lambda *args: SimpleNamespace(multicast_ptr=1)
+    )
+    buffers = [torch.empty(8 * MB, dtype=torch.uint8), torch.empty(2 * MB, dtype=torch.uint8)]
+    # A smaller view at offset 0 of buffers[0] must not overwrite the 8 MiB size.
+    allocations = [buffers[0], buffers[0][: 1 * MB], buffers[1]]
+    monkeypatch.setattr(symm.torch_symm_mem, "empty", lambda *args, **kwargs: allocations.pop(0))
+    token = providers.begin_executor()
+    modules = [
+        symm.SymmetricMemoryAllReduce(
+            SimpleNamespace(tp_size=6, tp_rank=0), group=SimpleNamespace(group_name="test")
+        )
+        for _ in range(3)
+    ]
+    provider = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
+    (entry,) = provider.collect()
+    assert entry.size_bytes == 10 * MB and entry.basis is Basis.REQUESTED
+    assert entry.category is Category.COMM_SYMM_MEM
+    other = providers.begin_executor()
+    ignored = torch.empty(MB, dtype=torch.uint8)
+    providers.register_component(SymmMemProvider, ignored, 0)
+    assert provider.collect()[0].size_bytes == 10 * MB
+    providers.end_executor(other)
+    del modules, buffers
+    assert provider.collect() == []
+    providers.end_executor(token)
+    assert all(not isinstance(p, SymmMemProvider) for p in default_providers())
+
+    # MegaMoE symmetric memory allocation, cache-hit re-registration, and
+    # process-cached re-registration across executors (even without cache hits).
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe
+
+    if hasattr(megamoe, "MegaMoeSymmMemProvider"):
+        with monkeypatch.context() as m:
+            m.setattr(megamoe.dist, "is_available", lambda: True)
+            m.setattr(megamoe.dist, "is_initialized", lambda: True)
+            m.setattr(megamoe.torch.cuda, "current_device", lambda: 0)
+            m.setattr(megamoe.torch_symm_mem, "enable_symm_mem_for_group", lambda _g: None)
+            megamoe_allocs = [
+                torch.empty(4 * MB, dtype=torch.uint8),
+                torch.empty(2 * MB, dtype=torch.uint8),
+            ]
+            m.setattr(
+                megamoe.torch_symm_mem,
+                "empty",
+                lambda nbytes, **kw: megamoe_allocs.pop(0),
+            )
+            m.setattr(
+                megamoe.torch_symm_mem,
+                "rendezvous",
+                lambda buf, _g: SimpleNamespace(buffer_ptrs=[buf.data_ptr(), buf.data_ptr()]),
+            )
+            m.setattr(megamoe, "_MEGAMOE_SYMM_PROVIDER_CACHE", {})
+            m.setattr(megamoe, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {})
+            pg = SimpleNamespace(group_name="ep_test")
+            exec1 = providers.begin_executor()
+            try:
+                kw = dict(
+                    process_group=pg,
+                    world_size=2,
+                    rank=0,
+                    hidden_size=128,
+                    max_tokens_per_rank=4,
+                    num_topk=2,
+                    output_dtype=torch.bfloat16,
+                    combine_format="bf16",
+                    shared_workspace_bytes=1024,
+                )
+                p1 = megamoe.get_megamoe_symm_provider(**kw)
+                s1 = megamoe.get_megamoe_profiling_scratch(**kw)
+                symm_p = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
+                assert symm_p.collect()[0].size_bytes == 6 * MB
+            finally:
+                providers.end_executor(exec1)
+            # A subsequent monitored executor inherits live process-cached MegaMoE buffers
+            # immediately via begin_executor() even before hitting those cache keys.
+            exec2 = providers.begin_executor()
+            try:
+                symm_p2 = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
+                assert symm_p2.collect()[0].size_bytes == 6 * MB
+                # Explicit cache-hit paths also re-register if a buffer was discarded.
+                symm_p2.discard(p1._buf)
+                symm_p2.discard(s1._buf)
+                assert symm_p2.collect() == []
+                assert megamoe.get_megamoe_symm_provider(**kw) is p1
+                assert megamoe.get_megamoe_profiling_scratch(**kw) is s1
+                symm_p3 = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
+                assert symm_p3.collect()[0].size_bytes == 6 * MB
+            finally:
+                providers.end_executor(exec2)
+
+
+def _workspace(nbytes):
+    return {"uc_buffer": torch.empty(nbytes // 4, dtype=torch.float32), "buffer_size_bytes": 0}
+
+
+@pytest.mark.cpu_only
+def test_mcast_allreduce_counts_active_and_retired_workspaces(monkeypatch):
+    from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
+
+    kinds = {type(p) for p in default_providers()}
+    assert {McastAllReduceProvider, IpcMemoryProvider} <= kinds
+
+    def workspaces(active, retired):
+        monkeypatch.setattr(MNNVLAllReduce, "allreduce_mnnvl_workspaces", active)
+        monkeypatch.setattr(MNNVLAllReduce, "allreduce_mnnvl_retired_workspaces", retired)
+        return McastAllReduceProvider().collect()
+
+    assert workspaces({}, {}) == [], "no workspace exists"
+
+    # Retired by a resize but kept alive for captured graphs: still held.
+    entries = workspaces({"tp0": _workspace(12 * MB)}, {"tp0": [_workspace(6 * MB)]})
+    assert entries[0].size_bytes == 18 * MB
+    assert entries[0].category is Category.COMM_NVLS
+    assert entries[0].basis is Basis.REQUESTED
+
+    # The view spans every Lamport buffer; reading buffer_size_bytes
+    # alone would count one of three.
+    ws = _workspace(12 * MB)
+    ws["buffer_size_bytes"] = 4 * MB
+    assert workspaces({"tp0": ws}, {})[0].size_bytes == 12 * MB
+
+    # The executor thread retires another mapping's workspace while a report
+    # reads the dict; the report must not see the dict change size under it.
+    retired = {}
+
+    class _RetiredWhileRead(list):
+        def __iter__(self):
+            retired.setdefault("tp1", []).append(_workspace(MB))
+            return super().__iter__()
+
+    retired["tp0"] = _RetiredWhileRead([_workspace(6 * MB)])
+    assert workspaces({}, retired)[0].size_bytes == 6 * MB
+
+
+@pytest.mark.cpu_only
+def test_nccl_window_counts_pooled_buffers_whether_or_not_checked_out(monkeypatch):
+    from tensorrt_llm._torch.memory.monitor.providers.comm import NcclWindowProvider
+
+    def collect(usage):
+        monkeypatch.setattr(NcclWindowProvider, "_op", staticmethod(lambda: lambda _d: usage))
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        return NcclWindowProvider().collect()
+
+    (entry,) = collect([3, 96 * MB, 32 * MB])
+    assert entry.size_bytes == 96 * MB
+    assert GROUP_OF[entry.category] is Group.COMMUNICATION
+    assert collect([0, 0, 0]) == [], "no buffers, no row"
+
+
+def _ipc_stand_in(label, device, nbytes):
+    from tensorrt_llm._ipc_utils import IpcMemory
+
+    ipc = object.__new__(IpcMemory)
+    ipc.label, ipc.device, ipc.nbytes, ipc.open_ipc = label, device, nbytes, False
+    return ipc
+
+
+@pytest.mark.cpu_only
+def test_a_relabelled_ipc_buffer_is_counted_under_its_new_name(monkeypatch):
+    """The custom allreduce Lamport buffer is created without a label and named afterwards."""
+    from tensorrt_llm._ipc_utils import IpcMemory
+
+    monkeypatch.setattr(IpcMemory, "_live", {})
+    ipc = _ipc_stand_in("IPC peer buffers", 0, 6 * MB)
+    ipc._track()
+    ipc.relabel("custom allreduce workspace")
+    assert IpcMemory.live_allocations(0) == {"custom allreduce workspace": (1, 6 * MB)}
+
+
+@pytest.mark.cpu_only
+def test_ipc_buffers_are_counted_by_purpose_on_this_device(monkeypatch):
+    from tensorrt_llm._ipc_utils import IpcMemory
+
+    monkeypatch.setattr(IpcMemory, "_live", {})
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    held = [
+        _ipc_stand_in("custom allreduce workspace", 0, 64 * MB),
+        _ipc_stand_in("custom allreduce workspace", 0, 2 * MB),
+        _ipc_stand_in("TP peer exchange buffers", 0, 4 * MB),
+        # Another rank's GPU in the same process is not this device's memory.
+        _ipc_stand_in("custom allreduce workspace", 1, 64 * MB),
+    ]
+    for ipc in held:
+        ipc._track()
+    entries = {e.owner: e for e in IpcMemoryProvider().collect()}
+    assert entries["custom allreduce workspace"].size_bytes == 66 * MB
+    assert entries["TP peer exchange buffers"].size_bytes == 4 * MB
+    assert GROUP_OF[entries["TP peer exchange buffers"].category] is Group.COMMUNICATION
+    assert entries["TP peer exchange buffers"].basis is Basis.PHYSICAL_BACKING
+    held.clear()
+    assert IpcMemoryProvider().collect() == [], "freed buffers leave the report"
+
+
+@pytest.mark.cpu_only
+def test_ipc_buffers_can_be_read_while_other_threads_create_and_free_them(monkeypatch):
+    """Reports read the live buffers on their own threads while the executor creates and frees them."""
+    from tensorrt_llm._ipc_utils import IpcMemory
+
+    monkeypatch.setattr(IpcMemory, "_live", {})
+    stop = threading.Event()
+
+    def churn():
+        while not stop.is_set():
+            held = [_ipc_stand_in("churn", 0, MB) for _ in range(64)]
+            for ipc in held:
+                ipc._track()
+            held.clear()
+
+    writer = threading.Thread(target=churn)
+    writer.start()
+    try:
+        for _ in range(20000):
+            count, nbytes = IpcMemory.live_allocations(0).get("churn", (0, 0))
+            assert nbytes == count * MB
+    finally:
+        stop.set()
+        writer.join()
+
+
+class _Cudart:
+    """The CUDA runtime calls ``PeerBuffers`` makes, on device 3, with no GPU."""
+
+    cudaIpcMemLazyEnablePeerAccess = 1
+
+    def __init__(self):
+        self.freed = []
+        self.closed = []
+
+    def cudaMalloc(self, size):
+        return 0, 0x1000
+
+    def cudaMemset(self, ptr, value, size):
+        return (0,)
+
+    def cudaIpcGetMemHandle(self, ptr):
+        return 0, object()
+
+    def cudaIpcOpenMemHandle(self, handle, flags):
+        return 0, 0x2000
+
+    def cudaGetDevice(self):
+        return 0, 3
+
+    def cudaFree(self, ptr):
+        self.freed.append(ptr)
+        return (0,)
+
+    def cudaIpcCloseMemHandle(self, ptr):
+        self.closed.append(ptr)
+        return (0,)
+
+
+class _TpGroup:
+    def tp_allgather(self, value):
+        return [value, value]
+
+    def tp_barrier(self):
+        pass
+
+
+@pytest.mark.cpu_only
+def test_peer_buffers_list_the_buffer_they_allocate_themselves(monkeypatch):
+    """``PeerBuffers`` allocates its local buffer itself, outside ``open_ipc_memory``."""
+    from types import SimpleNamespace
+
+    import tensorrt_llm._ipc_utils as ipc_utils
+    from tensorrt_llm._ipc_utils import IpcMemory
+    from tensorrt_llm._torch.distributed import communicator
+    from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
+
+    cudart = _Cudart()
+    monkeypatch.setattr(IpcMemory, "_live", {})
+    monkeypatch.setattr(ipc_utils, "cudart", cudart)
+    monkeypatch.setattr(ipc_utils, "_raise_if_error", lambda error: None)
+    monkeypatch.setattr(ipc_utils, "_ipc_mem_handle_to_bytes", lambda handle: b"h")
+    monkeypatch.setattr(ipc_utils, "_ipc_mem_handle_from_bytes", lambda data: data)
+    monkeypatch.setattr(communicator.Distributed, "get", lambda mapping: _TpGroup())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    mapping = SimpleNamespace(tp_size=2, gpus_per_node=8, tp_rank=0)
+
+    buffers = PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
+
+    assert buffers.peer_ptrs == [0x1000, 0x2000]
+    # Rounded up to the 2 MiB IPC alignment, on the device that allocated it.
+    assert IpcMemory.live_allocations(3) == {"TP peer buffers": (1, 4 * MB)}
+    del buffers
+    assert IpcMemory.live_allocations(3) == {}
+    assert (cudart.freed, cudart.closed) == ([0x1000], [0x2000])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_ipc_memory_records_the_size_it_allocated():
+    from tensorrt_llm._ipc_utils import IpcMemory
+    from tensorrt_llm._torch.memory.monitor.capability import nvml_process_usage
+    from tensorrt_llm.mapping import Mapping
+
+    device = torch.cuda.current_device()
+    before = IpcMemory.live_allocations(device).get("unit", (0, 0))
+    # This process's usage, which other processes on the GPU cannot change.
+    used_before = nvml_process_usage(device)[0]
+    ipc = IpcMemory(Mapping(world_size=1, rank=0, tp_size=1), 3 * MB, True, "unit")
+    assert ipc.open_ipc
+    count, nbytes = IpcMemory.live_allocations(device)["unit"]
+    # Rounded up to the 2 MiB IPC alignment ...
+    assert (count, nbytes) == (before[0] + 1, before[1] + 4 * MB)
+    used_after = nvml_process_usage(device)[0]
+    if used_before is not None and used_after is not None:
+        # ... and at least as much as this process now holds more.
+        assert used_after - used_before >= 4 * MB
+    del ipc
+    assert IpcMemory.live_allocations(device).get("unit", (0, 0)) == before

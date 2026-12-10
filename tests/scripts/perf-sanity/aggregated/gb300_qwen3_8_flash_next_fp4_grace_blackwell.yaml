@@ -10,7 +10,8 @@
 #   input projection for decode rows, and NVFP4 copies of the MTP draft layer's routed
 #   experts and of the draft head (the last two change acceptance, not outputs);
 # - TRTLLM MoE and breakable prefill CUDA graphs up to max_num_tokens.
-# Acceptance is not pinned, so d_al tracks MTP acceptance.
+# The accepted draft length is pinned to 3 of 3, as in the B200 and Rubin cases, so
+# throughput does not depend on the random prompts' acceptance rate.
 # enable_block_reuse is kept from the recipe; main disables reuse for this
 # hybrid model until kv_cache_config.mamba_state_config sets a snapshot policy.
 metadata:
@@ -22,6 +23,7 @@ hardware:
 server_configs:
 - name: qwen3_8_flash_next_fp4_mv2_tp1_mtp3_8k1k
   server_env_var: >-
+    TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3
     TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1
     TRTLLM_MODELING_V2_DENSE_FP8=1
     TRTLLM_MODELING_V2_GDN_INPROJ_NVFP4=1

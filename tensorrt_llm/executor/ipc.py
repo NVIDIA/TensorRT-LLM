@@ -15,13 +15,14 @@
 import asyncio
 import hashlib
 import hmac
+import math
 import os
 import pickle  # nosec B403
 import threading
 import time
 import traceback
 from queue import Queue
-from typing import Any, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 import zmq
 import zmq.asyncio
@@ -35,6 +36,20 @@ from ..llmapi.utils import (ManagedThread, enable_llm_debug, logger_debug,
 # Linger applied by ZeroMqQueue.close() to a socket still at zmq's infinite
 # default, so closing never waits forever for a peer that has exited.
 CLOSE_LINGER_MS = 1000
+# Protocol 5 writes large buffers (PickleBuffer) into the payload without an extra copy.
+_PICKLE_PROTOCOL = pickle.HIGHEST_PROTOCOL
+
+# serve_engine.v1 frames (tensorrt_llm/executor/zmq_wire/transport.py) start with this
+# magic byte and one of these channel tags; pickled messages start with 0x80.
+SERVE_ENGINE_FRAME_MAGIC = 0x53
+SERVE_ENGINE_CHANNEL_TAGS = frozenset((1, 2, 3, 4, 5))
+# 6-byte header + 32-byte HMAC-SHA256.
+SERVE_ENGINE_MIN_FRAME_SIZE = 38
+
+
+class RawServeEngineFrame(NamedTuple):
+    """An authenticated serve_engine.v1 frame returned by ZeroMqQueue.get() unparsed."""
+    data: bytes
 
 
 class ZeroMqQueue:
@@ -48,6 +63,11 @@ class ZeroMqQueue:
         zmq.DEALER: "DEALER",
     }
 
+    _zmq_debug_enabled: bool = False
+    _zmq_thread_id: Optional[int] = None
+    _serve_engine_wire_enabled = False
+    _serve_engine_wire_strict = False
+
     def __init__(self,
                  address: Optional[tuple[str, Optional[bytes]]] = None,
                  *,
@@ -55,7 +75,10 @@ class ZeroMqQueue:
                  is_server: bool,
                  is_async: bool = False,
                  name: Optional[str] = None,
-                 use_hmac_encryption: bool = True):
+                 use_hmac_encryption: bool = True,
+                 serve_engine_wire_enabled: bool = False,
+                 serve_engine_wire_strict: bool = False,
+                 socket_options: Optional[dict[int, int]] = None):
         '''
         Parameters:
             address (tuple[str, Optional[bytes]], optional): The address (tcp-ip_port, hmac_auth_key) for the IPC. Defaults to None. If hmac_auth_key is None and use_hmac_encryption is False, the queue will not use HMAC encryption.
@@ -64,6 +87,11 @@ class ZeroMqQueue:
             is_async (bool): Whether to use asyncio for the socket. Defaults to False.
             name (str, optional): The name of the queue. Defaults to None.
             use_hmac_encryption (bool): Whether to use HMAC encryption for pickled data. Defaults to True.
+            serve_engine_wire_enabled (bool): Whether get() returns authenticated serve_engine.v1
+                frames (magic 0x53) as RawServeEngineFrame instead of unpickling them. Defaults to False.
+            serve_engine_wire_strict (bool): Whether get() rejects every message that is not a
+                serve_engine.v1 frame before unpickling it. Defaults to False.
+            socket_options (dict[int, int], optional): ZMQ socket options to apply before bind or connect. Defaults to None.
         '''
 
         if not use_hmac_encryption:
@@ -83,12 +111,20 @@ class ZeroMqQueue:
         self.name = name
         self.socket = self.context.socket(socket_type)
         self.socket.set_hwm(0)
+        if socket_options:
+            for option, value in socket_options.items():
+                self.socket.setsockopt(option, value)
 
         # For ROUTER sockets, track the last identity to enable replies. For now we assume there is only one client in our case.
         self._last_identity = None
 
         self.hmac_key = address[1] if address is not None else None
         self.use_hmac_encryption = use_hmac_encryption
+        self._serve_engine_wire_enabled = bool(serve_engine_wire_enabled
+                                               or serve_engine_wire_strict)
+        self._serve_engine_wire_strict = bool(serve_engine_wire_strict)
+        # Run on the receiving thread between receiving a message and parsing it.
+        self.parse_gate: Optional[Callable[[], None]] = None
 
         self._setup_lock = threading.Lock()
 
@@ -105,6 +141,9 @@ class ZeroMqQueue:
             raise ValueError(
                 "Server and client should not receive HMAC key when encryption is disabled"
             )
+        if self._serve_engine_wire_strict and not self.use_hmac_encryption:
+            raise ValueError(
+                "serve_engine_wire_strict requires use_hmac_encryption=True")
 
         if self.should_bind_socket():
             self.socket.bind(
@@ -188,6 +227,15 @@ class ZeroMqQueue:
                 f"but accessed from thread {current_thread_id}. "
                 f"ZMQ sockets are not thread-safe!")
 
+    def transfer_thread_ownership(self) -> None:
+        """Clear the recorded owning thread after a full memory barrier (e.g. thread join).
+
+        libzmq permits migrating a socket across threads when synchronized by a
+        full barrier such as ``Thread.join()``. Call this only after the prior
+        owning thread has exited and will no longer touch the socket.
+        """
+        self._zmq_thread_id = None
+
     def poll(self, timeout: int) -> bool:
         """
         Parameters:
@@ -212,7 +260,7 @@ class ZeroMqQueue:
                 self._send_data(data, routing_id=routing_id)
             else:
                 # Standard socket without encryption - use pyobj directly
-                self.socket.send_pyobj(obj)
+                self.socket.send_pyobj(obj, protocol=_PICKLE_PROTOCOL)
 
     def put_nowait(self, obj: Any, routing_id: Optional[bytes] = None):
         """Send an object without waiting for a writable peer.
@@ -227,7 +275,9 @@ class ZeroMqQueue:
                 data = self._prepare_data(obj)
                 self._send_data(data, flags=zmq.NOBLOCK, routing_id=routing_id)
             else:
-                self.socket.send_pyobj(obj, flags=zmq.NOBLOCK)
+                self.socket.send_pyobj(obj,
+                                       flags=zmq.NOBLOCK,
+                                       protocol=_PICKLE_PROTOCOL)
 
     def put_noblock(self,
                     obj: Any,
@@ -270,7 +320,7 @@ class ZeroMqQueue:
                 await self._send_data_async(data, routing_id=routing_id)
             else:
                 # Standard socket without encryption
-                await self.socket.send_pyobj(obj)
+                await self.socket.send_pyobj(obj, protocol=_PICKLE_PROTOCOL)
         except TypeError as e:
             logger.error(f"Cannot pickle {obj}")
             raise e
@@ -286,11 +336,13 @@ class ZeroMqQueue:
         self._check_thread_safety()
         try:
             if self.use_hmac_encryption:
-                data = pickle.dumps(obj)  # nosec B301
+                data = pickle.dumps(obj, _PICKLE_PROTOCOL)  # nosec B301
                 signed_data = self._sign_data(data)
                 await self.socket.send(signed_data, flags=zmq.NOBLOCK)
             else:
-                await self.socket.send_pyobj(obj, flags=zmq.NOBLOCK)
+                await self.socket.send_pyobj(obj,
+                                             flags=zmq.NOBLOCK,
+                                             protocol=_PICKLE_PROTOCOL)
         except Exception as e:
             logger.error(f"Error sending object: {e}")
             logger.error(traceback.format_exc())
@@ -369,6 +421,11 @@ class ZeroMqQueue:
                         if self.use_hmac_encryption:
                             data = await self.socket.recv(flags=zmq.NOBLOCK)
                             obj = self._parse_data(data)
+                        elif self._serve_engine_wire_strict:
+                            from .zmq_wire.transport import StrictProtoWireError
+                            raise StrictProtoWireError(
+                                "Strict serve_engine ZMQ mode forbids unencrypted recv_pyobj()"
+                            )
                         else:
                             obj = await self.socket.recv_pyobj(flags=zmq.NOBLOCK
                                                                )
@@ -408,12 +465,12 @@ class ZeroMqQueue:
         message addressed to a peer that has already exited cannot block
         teardown forever. A linger set explicitly by the caller is kept.
         """
-        if self.socket:
+        if getattr(self, "socket", None):
             if self.socket.getsockopt(zmq.LINGER) < 0:
                 self.socket.setsockopt(zmq.LINGER, CLOSE_LINGER_MS)
             self.socket.close()
             self.socket = None
-        if self.context:
+        if getattr(self, "context", None):
             self.context.term()
             self.context = None
 
@@ -428,18 +485,33 @@ class ZeroMqQueue:
                                   hashlib.sha256).digest()
         return data_before_encoding + hmac_signature
 
+    def abandon_on_del(self) -> None:
+        """Suppress socket/context teardown in ``__del__``.
+
+        Use only when another live thread is still blocked on the underlying
+        ZMQ socket past shutdown timeout so GC finalization cannot trigger a
+        cross-thread ``close()``/``term()`` on libzmq.
+        """
+        self._skip_del_close = True
+
     def __del__(self):
+        if getattr(self, "_skip_del_close", False):
+            return
         self.close()
 
     def _prepare_data(self, obj: Any) -> bytes:
         """Serialize object and optionally add HMAC signature."""
-        data = pickle.dumps(obj)  # nosec B301
+        data = pickle.dumps(obj, _PICKLE_PROTOCOL)  # nosec B301
         if self.use_hmac_encryption:
             return self._sign_data(data)
         return data
 
     def _parse_data(self, data: bytes) -> Any:
         """Parse data and optionally verify HMAC signature."""
+        if self._serve_engine_wire_enabled:
+            raw = self._parse_serve_engine_frame(data)
+            if raw is not None:
+                return raw
         if self.use_hmac_encryption:
             # Split data and HMAC
             message_data = data[:-32]
@@ -453,6 +525,38 @@ class ZeroMqQueue:
         else:
             return pickle.loads(data)  # nosec B301
 
+    def _parse_serve_engine_frame(
+            self, data: bytes) -> Optional["RawServeEngineFrame"]:
+        """Return an authenticated serve_engine.v1 frame, or None for a pickled message.
+
+        The HMAC of a serve_engine.v1 frame is verified before the frame is returned. Frames
+        starting with the serve_engine magic byte (0x53) are never passed to pickle.loads:
+        truncated frames and unknown channel tags raise FrameFormatError, and bad signatures
+        raise FrameAuthError (a RuntimeError subclass). In strict mode any other message is
+        also rejected before pickle.loads.
+        """
+        if (self.use_hmac_encryption and data
+                and data[0] == SERVE_ENGINE_FRAME_MAGIC):
+            from .zmq_wire.transport import FrameAuthError, FrameFormatError
+            if len(data) < SERVE_ENGINE_MIN_FRAME_SIZE:
+                raise FrameFormatError(
+                    f"Truncated serve_engine frame: {len(data)}B < minimum "
+                    f"{SERVE_ENGINE_MIN_FRAME_SIZE}B")
+            if not self.hmac_key or not self._verify_hmac(
+                    data[:-32], data[-32:]):
+                raise FrameAuthError("HMAC verification failed")
+            if data[1] not in SERVE_ENGINE_CHANNEL_TAGS:
+                raise FrameFormatError(
+                    f"Unknown serve_engine channel_tag {data[1]!r} in frame")
+            return RawServeEngineFrame(data)
+        if self._serve_engine_wire_strict:
+            from .zmq_wire.transport import StrictProtoWireError
+            raise StrictProtoWireError(
+                f"Strict serve_engine ZMQ mode rejected a non-serve_engine message "
+                f"(len={len(data)}, first_byte={data[0] if data else None!r}) "
+                "before pickle.loads")
+        return None
+
     def _send_data(self,
                    data: bytes,
                    flags: int = 0,
@@ -465,6 +569,110 @@ class ZeroMqQueue:
             self.socket.send_multipart([identity, data], flags=flags)
         else:
             self.socket.send(data, flags=flags)
+
+    def send_raw(self, data: bytes) -> None:
+        """Send pre-serialized bytes, such as a signed serve_engine.v1 frame."""
+        self.setup_lazily()
+        self._check_thread_safety()
+        self._send_data(data)
+
+    def send_raw_noblock(self,
+                         data: bytes,
+                         *,
+                         retry: int = 1,
+                         wait_time: float = 0.001,
+                         timeout_ms: Optional[int] = None) -> bool:
+        """Send pre-serialized bytes without blocking, retrying like ``put_noblock``.
+
+        When ``timeout_ms`` is provided, polls for ``zmq.POLLOUT`` up to that
+        bounded budget so lazy connection handshakes and transient backpressure
+        succeed without blocking indefinitely.
+
+        Returns whether the bytes were sent; like ``put_noblock`` it logs
+        instead of raising when the peer does not take them.
+        """
+        if self.socket is None:
+            logger.warning(
+                f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
+            )
+            return False
+        try:
+            self.setup_lazily()
+        except (AttributeError, zmq.ZMQError) as exc:
+            if isinstance(exc, zmq.ZMQError) and exc.errno not in (zmq.ENOTSOCK,
+                                                                   zmq.ETERM):
+                raise
+            logger.warning(
+                f"Failed to send {len(data)} raw bytes on {self.name}: {exc}")
+            return False
+        self._check_thread_safety()
+        if timeout_ms is not None:
+            if timeout_ms < 0:
+                raise ValueError(f"timeout_ms must be >= 0, got {timeout_ms}")
+            deadline = time.monotonic() + (timeout_ms / 1000.0)
+            while True:
+                sock = self.socket
+                if sock is None:
+                    logger.warning(
+                        f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
+                    )
+                    return False
+                try:
+                    try:
+                        self._send_data(data, flags=zmq.NOBLOCK)
+                        return True
+                    except zmq.Again:
+                        remaining_s = deadline - time.monotonic()
+                        if remaining_s <= 0:
+                            break
+                        remaining_ms = max(1, math.ceil(remaining_s * 1000))
+                        events = sock.poll(remaining_ms, zmq.POLLOUT)
+                except AttributeError:
+                    logger.warning(
+                        f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
+                    )
+                    return False
+                except zmq.ZMQError as exc:
+                    if exc.errno in (zmq.ENOTSOCK, zmq.ETERM):
+                        logger.warning(
+                            f"Failed to send {len(data)} raw bytes on {self.name}: {exc}"
+                        )
+                        return False
+                    raise
+                if events == 0 and time.monotonic() >= deadline:
+                    break
+            logger.warning(
+                f"Failed to send {len(data)} raw bytes on {self.name} within {timeout_ms}ms"
+            )
+            return False
+
+        assert 0 <= retry <= 10, "Retry must be between 0 and 10, adjust the wait_time if needed"
+        for attempt in range(retry + 1):
+            if self.socket is None:
+                logger.warning(
+                    f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
+                )
+                return False
+            try:
+                self._send_data(data, flags=zmq.NOBLOCK)
+                return True
+            except zmq.Again:
+                if attempt < retry:
+                    time.sleep(wait_time)
+            except AttributeError:
+                logger.warning(
+                    f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
+                )
+                return False
+            except zmq.ZMQError as exc:
+                if exc.errno in (zmq.ENOTSOCK, zmq.ETERM):
+                    logger.warning(
+                        f"Failed to send {len(data)} raw bytes on {self.name}: {exc}"
+                    )
+                    return False
+                raise
+        logger.error(f"Failed to send {len(data)} raw bytes on {self.name}")
+        return False
 
     async def _send_data_async(self,
                                data: bytes,
@@ -483,6 +691,7 @@ class ZeroMqQueue:
         if self.socket_type == zmq.ROUTER:
             identity, data = self.socket.recv_multipart()
             self._last_identity = identity  # Store for replies
+            self._wait_for_parse_gate()
             obj = self._parse_data(data)
             if return_identity:
                 return obj, identity
@@ -490,13 +699,23 @@ class ZeroMqQueue:
         else:
             if self.use_hmac_encryption:
                 data = self.socket.recv()
+                self._wait_for_parse_gate()
                 obj = self._parse_data(data)
+            elif self._serve_engine_wire_strict:
+                from .zmq_wire.transport import StrictProtoWireError
+                raise StrictProtoWireError(
+                    "Strict serve_engine ZMQ mode forbids unencrypted recv_pyobj()"
+                )
             else:
                 obj = self.socket.recv_pyobj()
 
             if return_identity:
                 return obj, None
             return obj
+
+    def _wait_for_parse_gate(self):
+        if self.parse_gate is not None:
+            self.parse_gate()
 
     async def _recv_data_async(self, return_identity: bool = False) -> Any:
         """Async version of _recv_data."""
@@ -511,6 +730,11 @@ class ZeroMqQueue:
             if self.use_hmac_encryption:
                 data = await self.socket.recv()
                 obj = self._parse_data(data)
+            elif self._serve_engine_wire_strict:
+                from .zmq_wire.transport import StrictProtoWireError
+                raise StrictProtoWireError(
+                    "Strict serve_engine ZMQ mode forbids unencrypted recv_pyobj()"
+                )
             else:
                 obj = await self.socket.recv_pyobj()
 
@@ -610,14 +834,25 @@ class FusedIpcQueue:
             batch = obj if isinstance(obj, list) else [obj]
             self.queue.put(batch)
 
-    def get(self) -> Any:
-        return self.queue.get()
+    def get(self, timeout: Optional[float] = None) -> object:
+        if timeout is None:
+            return self.queue.get()
+        return self.queue.get(timeout=timeout)
 
     @property
     def address(self) -> tuple[str, Optional[bytes]]:
         return self.queue.address
 
+    def abandon_on_del(self) -> None:
+        """Suppress queue teardown in ``__del__`` when a live thread still uses the socket."""
+        self._skip_del_close = True
+        abandon = getattr(self.queue, "abandon_on_del", None)
+        if callable(abandon):
+            abandon()
+
     def __del__(self):
+        if getattr(self, "_skip_del_close", False):
+            return
         self.close()
 
     def print_fuse_stats(self):

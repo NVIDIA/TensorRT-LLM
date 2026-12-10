@@ -15,9 +15,9 @@ from starlette.types import Message
 
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.executor.request import GenerationRequest
-from tensorrt_llm.executor.result import GenerationResult
 from tensorrt_llm.executor.utils import context_length_exceeded_message
 from tensorrt_llm.llmapi.disagg_utils import DisaggServerConfig, ServerRole
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 from tensorrt_llm.serve.openai_client import OpenAIHttpClient
@@ -62,8 +62,7 @@ async def test_ctx_failure_releases_pending_gen_placement(
                 body["role"], body["routing_key"], body["req_id"], body["exclude_server"]
             )
 
-        if reserved_before_cancel:
-            selected = await reserve()
+        selected = await reserve() if reserved_before_cancel else None
         selection_paused.set()
         await release_selection.wait()
         if not reserved_before_cancel:
