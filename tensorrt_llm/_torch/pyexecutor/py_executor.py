@@ -194,6 +194,7 @@ if TYPE_CHECKING:
 
     from tensorrt_llm.bindings import MpiProgressThread
 
+    from ..disaggregation.transceiver import KvCacheTransceiverV2
     from ..moe.fused_moe.communication.base import CheckpointableCommunication
     from .checkpoint import NativeCheckpoint
     from .store_host_donor import StoreHostDonor
@@ -3860,7 +3861,7 @@ class PyExecutor:
         self.executor_request_queue.begin_sleep_transition(tag.value
                                                            for tag in tags)
 
-    def _sleep_transceiver(self):
+    def _sleep_transceiver(self) -> Optional["KvCacheTransceiverV2"]:
         transceiver = getattr(self, "kv_cache_transceiver", None)
         if transceiver is None:
             return None
@@ -3869,6 +3870,13 @@ class PyExecutor:
         if isinstance(transceiver, KvCacheTransceiverV2):
             return transceiver
         return None
+
+    def _require_wake_transceiver(self) -> "KvCacheTransceiverV2":
+        transceiver = self._sleep_transceiver()
+        if transceiver is None:
+            raise RuntimeError(
+                "KV transport wake requires a Python V2 transceiver")
+        return transceiver
 
     def needs_transport_resume(self, tags: list[ExecutorMemoryType]) -> bool:
         transceiver = self._sleep_transceiver()
@@ -6139,8 +6147,9 @@ class PyExecutor:
                                     raise RuntimeError(
                                         "KV registration requires completed materialization"
                                     )
-                                self.kv_cache_transceiver.rebuild_after_kv_map()
-                                transport_endpoint = self.kv_cache_transceiver.wake_endpoints(
+                                transceiver = self._require_wake_transceiver()
+                                transceiver.rebuild_after_kv_map()
+                                transport_endpoint = transceiver.wake_endpoints(
                                 )
                             elif target_action == _SleepWakeupAction.WAKEUP:
                                 if action == _SleepWakeupAction.MATERIALIZE:
@@ -6158,7 +6167,8 @@ class PyExecutor:
                                 else:
                                     materialized_op_id = None
                                     if "transport_endpoints" in msg:
-                                        self.kv_cache_transceiver.publish_wake_endpoints(
+                                        self._require_wake_transceiver(
+                                        ).publish_wake_endpoints(
                                             msg["transport_endpoints"])
                                     self._run_mnnvl_checkpoint_resources(
                                         target_action, tags)
