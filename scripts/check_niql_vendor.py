@@ -35,7 +35,10 @@ def read_manifest(path: Path) -> dict[str, str]:
         fields = line.split(None, 1)
         if len(fields) != 2 or len(fields[0]) != 64:
             raise ValueError(f"{path}: malformed line {line!r}")
-        files[fields[1].strip()] = fields[0]
+        name = fields[1].strip()
+        if name in files:
+            raise ValueError(f"{path}: {name} is listed twice")
+        files[name] = fields[0]
     return files
 
 
