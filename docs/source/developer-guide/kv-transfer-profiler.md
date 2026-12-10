@@ -119,11 +119,13 @@ separate from CPU contract tests.
 
 With `kv` selected, PyTorch-enabled native builds emit `trtllm::kv_cache_offload`
 (GPU to host) and `trtllm::kv_cache_onboard` (host to GPU) at the existing copy
-submission boundaries. The V1 manager emits one scope per pool copy; V2
-emits one scope per direct batched transfer. These scopes work independently of
-the NCCL and nanobind profiling build options. The existing native shared library
-owns the single cached selector and scope implementation; non-PyTorch builds
-omit these probes.
+submission boundaries. V1 emits one scope per direct GPU/host pool copy.
+Copies involving a managed-memory primary pool (`useUvm=true`) are
+excluded. V2 emits one scope per direct batch between the hot GPU level and a
+host tier. Transfers between a cold GPU tier and a host tier are excluded.
+These scopes work independently of the NCCL and nanobind profiling build
+options. The native shared library owns the cached selector and scope
+implementation. Non-PyTorch builds omit these probes.
 
 The `TRTLLM1` payload identifies `kv.operation`, `kv.source_tier`,
 `kv.destination_tier`, `kv.manager_version` (`v1` or `v2`), `kv.copy_count`,

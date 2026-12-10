@@ -21,6 +21,7 @@
 #include "kv_cache_manager_v2/storageManager.h"
 #include "tensorrt_llm/batch_manager/kvCacheTransferManager.h"
 #include "tensorrt_llm/common/profiler.h"
+#include "tensorrt_llm/common/tllmException.h"
 #include "tensorrt_llm/runtime/cudaStream.h"
 
 #include <cuda_runtime_api.h>
@@ -490,6 +491,50 @@ class LegacyKvOffloadProfilerTest
 {
 };
 
+TEST_F(KvOffloadProfilerTest, LegacySizeRequiresAPositiveBlockDimension)
+{
+    tr::BufferManager buffers(std::make_shared<tr::CudaStream>());
+    legacy::KVCacheTransferManager manager(buffers);
+    auto layersOnly = tr::ITensor::makeShape({2});
+    // Unused dimension slots are not part of a tensor's shape.
+    layersOnly.d[1] = 1;
+    for (auto const& shape : {layersOnly, tr::ITensor::makeShape({2, 0})})
+    {
+        legacy::KVCacheBlockPool pool(2, 2, 1, 4, 8, tr::BufferManager::cpu(shape, tensorrt_llm::DataType::kFLOAT));
+        pool.layerFirstLayout = true;
+        EXPECT_EQ(tensorrt_llm::testing::KVCacheTransferManagerTestAccess::transferBytes(manager, {pool}, 0), 0U);
+    }
+}
+
+TEST_F(KvOffloadProfilerTest, LegacyMissingPoolPreservesCopyError)
+{
+    tr::BufferManager buffers(std::make_shared<tr::CudaStream>());
+    legacy::KVCacheTransferManager manager(buffers);
+    legacy::KVCacheBlockPool pool(
+        1, 2, 1, 4, 8, buffers.gpu(tr::ITensor::makeShape({1, 1, 2, 32}), tensorrt_llm::DataType::kFLOAT));
+    auto primary = std::make_shared<legacy::KVCacheBlock>(11, tensorrt_llm::kernels::KVCacheIndex(0));
+    auto secondary = std::make_shared<legacy::KVCacheBlock>(12, tensorrt_llm::kernels::KVCacheIndex(0, true));
+    auto expectSliceError = [](auto copy)
+    {
+        try
+        {
+            copy();
+            FAIL() << "Expected the copy to reject the missing secondary pool";
+        }
+        catch (tc::TllmException const& error)
+        {
+            EXPECT_NE(std::string_view{error.what()}.find("Assertion failed: tensor"), std::string_view::npos)
+                << error.what();
+        }
+    };
+    auto offload = [&] { manager.offload(primary, secondary, {pool}, 0); };
+    expectSliceError(offload);
+    CallbackGuard callback;
+    expectSliceError(offload);
+    expectSliceError([&] { manager.onboard(secondary, primary, {pool}, 0); });
+    EXPECT_TRUE(observations().empty());
+}
+
 //! Check copied and restored byte ranges plus optional metadata across V1 layout and dtype branches.
 void expectLegacyRoundTrip(
     bool layerFirst, bool scales, int tokens, int expectedBytes, tensorrt_llm::DataType dtype, bool selected)
@@ -527,19 +572,7 @@ void expectLegacyRoundTrip(
             : index >= 2 * blockBytes && index < 3 * blockBytes && payloadAt(index - 2 * blockBytes);
         EXPECT_EQ(hostBytes[index], copied ? 0x5A : 0) << "host byte " << index;
     }
-    if (selected)
-    {
-        ASSERT_EQ(observations().size(), 1);
-        expectField(observations()[0], "\"kv.payload_bytes\":" + std::to_string(expectedBytes));
-        expectField(observations()[0], "\"kv.manager_version\":\"v1\"");
-        expectField(observations()[0], "\"kv.pool_index\":0");
-        expectField(observations()[0], "\"kv.source_block_id\":11");
-        EXPECT_EQ(observations()[0].name, "trtllm::kv_cache_offload");
-    }
-    else
-    {
-        EXPECT_TRUE(observations().empty());
-    }
+    ASSERT_EQ(observations().size(), selected ? 1U : 0U);
     ASSERT_EQ(cudaMemset(primary->data(), 0, primary->getSizeInBytes()), cudaSuccess);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     manager.onboard(dst, src, {pool}, tokens);
@@ -548,15 +581,29 @@ void expectLegacyRoundTrip(
     auto const stats = manager.getAndResetTransferStats();
     EXPECT_EQ(stats.offloadBytes, static_cast<std::size_t>(expectedBytes));
     EXPECT_EQ(stats.onboardBytes, static_cast<std::size_t>(expectedBytes));
-    if (selected)
+    ASSERT_EQ(observations().size(), selected ? 2U : 0U);
+    for (std::size_t index = 0; index < observations().size(); ++index)
     {
-        ASSERT_EQ(observations().size(), 2);
-        EXPECT_EQ(observations()[1].name, "trtllm::kv_cache_onboard");
-        expectField(observations()[1], "\"kv.payload_bytes\":" + std::to_string(expectedBytes));
-    }
-    else
-    {
-        EXPECT_TRUE(observations().empty());
+        bool const offload = index == 0;
+        auto const& value = observations()[index];
+        SCOPED_TRACE(value.name);
+        EXPECT_EQ(value.name, offload ? "trtllm::kv_cache_offload" : "trtllm::kv_cache_onboard");
+        expectField(value, offload ? "\"kv.operation\":\"offload\"" : "\"kv.operation\":\"onboard\"");
+        expectField(value, offload ? "\"kv.source_tier\":\"gpu\"" : "\"kv.source_tier\":\"host\"");
+        expectField(value, offload ? "\"kv.destination_tier\":\"host\"" : "\"kv.destination_tier\":\"gpu\"");
+        expectField(value, offload ? "\"kv.source_block_id\":11" : "\"kv.source_block_id\":12");
+        expectField(value, offload ? "\"kv.destination_block_id\":12" : "\"kv.destination_block_id\":11");
+        expectField(value, offload ? "\"kv.source_block_index\":1" : "\"kv.source_block_index\":2");
+        expectField(value, offload ? "\"kv.destination_block_index\":2" : "\"kv.destination_block_index\":1");
+        expectField(value, "\"kv.manager_version\":\"v1\"");
+        expectField(value, "\"kv.pool_index\":0");
+        expectField(value, "\"kv.num_layers\":2");
+        expectField(value, "\"kv.tokens_per_block\":8");
+        expectField(value, "\"kv.requested_tokens\":" + std::to_string(tokens));
+        expectField(value, "\"kv.copied_tokens\":" + std::to_string(partial ? tokens : 8));
+        expectField(value, "\"kv.copy_count\":1");
+        expectField(value, "\"kv.bytes_per_copy\":" + std::to_string(expectedBytes));
+        expectField(value, "\"kv.payload_bytes\":" + std::to_string(expectedBytes));
     }
     auto check = tr::BufferManager::pinned(primary->getSizeInBytes());
     ASSERT_EQ(cudaMemcpy(check->data(), primary->data(), check->getSizeInBytes(), cudaMemcpyDeviceToHost), cudaSuccess);
