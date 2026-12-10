@@ -587,6 +587,78 @@ def test_generation_only_submits_no_context_identity_fields(decode_reuse):
         assert bound.multimodal_hashes == [[9] * 8]
 
 
+def test_decode_binds_context_hashes_without_a_layout():
+    from dataclasses import replace
+
+    from tensorrt_llm.llmapi.llm import (BaseLLM, PreprocessedInputs,
+                                         RequestOutput)
+
+    llm = object.__new__(BaseLLM)
+    llm.shutdown = Mock()
+    llm._encode_only = False
+    llm._executor = Mock()
+    llm._executor.is_shutdown.return_value = False
+    llm._check_arguments = Mock()
+    llm._is_encoder_decoder_model = Mock(return_value=False)
+    llm._tokenizer = None
+    llm._post_processor_hook = None
+    llm.args = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(enable_block_reuse=True),
+        mm_encoder_only=False,
+        return_perf_metrics=False)
+    sampling = SamplingParams(max_tokens=1)
+    llm._prepare_sampling_params = Mock(return_value=sampling)
+    # Decode prepared two images itself. The first one spans two runs.
+    ids = [1, 7, 2, 7, 3, 7]
+    spans = dict(multimodal_positions=[1, 5],
+                 multimodal_lengths=[2, 1],
+                 multimodal_item_run_cu_offsets=[0, 2, 3],
+                 multimodal_run_positions=[1, 3, 5],
+                 multimodal_run_lengths=[1, 1, 1])
+    local, context = [[9] * 8, [8] * 8], [[5] * 8, [6] * 8]
+    # An earlier context worker returns hashes and item spans, and no layout.
+    handoff = DisaggregatedParams(request_type="generation_only",
+                                  ctx_request_id=1,
+                                  first_gen_tokens=[3],
+                                  opaque_state=b"state",
+                                  multimodal_hashes=context,
+                                  multimodal_positions=[1, 5],
+                                  multimodal_lengths=[2, 1])
+
+    def submit(params, prepared=True):
+        inputs = ids
+        if prepared:
+            mm_input = MultimodalInput(local, **spans)
+            inputs = PreprocessedInputs(ids, MultimodalParams(mm_input))
+        with patch.object(RequestOutput, "_from_generation_result"):
+            llm.generate_async(inputs, sampling, disaggregated_params=params)
+        call = llm._executor.generate_async.call_args
+        assert call.kwargs["disaggregated_params"].multimodal_hashes is None
+        return call.kwargs["multimodal_params"].multimodal_input
+
+    # The worker gets the context hashes on the prepared spans and runs.
+    bound = submit(handoff)
+    assert bound is not None and bound.multimodal_hashes == context
+    assert {name: getattr(bound, name) for name in spans} == spans
+    # Token ids alone have no spans, so the handoff's spans carry the hashes.
+    bound = submit(handoff, prepared=False)
+    assert bound.multimodal_hashes == context
+    assert bound.multimodal_positions == [1, 5]
+    assert bound.multimodal_run_positions is None
+    # Without context spans the order of its hashes is unknown, so a random
+    # digest keeps the media out of shared KV reuse.
+    unverified = replace(handoff,
+                         multimodal_positions=None,
+                         multimodal_lengths=None)
+    first, second = submit(unverified), submit(unverified)
+    assert first.multimodal_run_positions == [1, 3, 5]
+    assert first.multimodal_hashes != second.multimodal_hashes
+    assert not any(digest in local + context
+                   for digest in first.multimodal_hashes)
+    with pytest.raises(ValueError, match="processed prompt"):
+        submit(replace(handoff, multimodal_positions=[1, 4]))
+
+
 @pytest.mark.parametrize("decode_reuse", [False, True])
 def test_decode_places_resent_prompt_embeds_by_the_context_layout(decode_reuse):
     import torch
