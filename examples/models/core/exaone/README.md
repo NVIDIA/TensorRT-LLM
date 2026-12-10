@@ -344,11 +344,13 @@ Start all components in the following order:
 # 1. Start context server (GPUs 0-3)
 CUDA_VISIBLE_DEVICES=0,1,2,3 trtllm-serve $HF_MODEL_DIR \
     --host localhost --port 8001 --enable_chunked_prefill \
+    --server_role context \
     --extra_llm_api_options ./ctx_extra-llm-api-config.yaml &> log_ctx.log &
 
 # 2. Start generation server (GPUs 4-7)
 CUDA_VISIBLE_DEVICES=4,5,6,7 trtllm-serve $HF_MODEL_DIR \
     --host localhost --port 8002 --enable_chunked_prefill \
+    --server_role generation \
     --extra_llm_api_options ./gen_extra-llm-api-config.yaml &> log_gen.log &
 
 # 3. Start disaggregated orchestrator
