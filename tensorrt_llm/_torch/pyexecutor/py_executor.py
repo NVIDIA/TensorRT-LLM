@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
@@ -156,14 +157,15 @@ from .perf_metrics_manager import PerfMetricsManager
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
                        make_mpi_progress_exit_hook, make_mpi_progress_pump)
 from .profiling import ProfileController, PyExecutorProfileManager
-from .request_delivery import ResponseChannel
+from .request_delivery import ResponseChannel, mark_shutdown
 from .request_utils import (RequestBroadcaster,
                             derive_attention_dp_per_rank_request_cap,
                             drain_queued_items, get_from_waiting_queue,
                             get_num_child_requests, merge_requests)
-from .resource_manager import (KVCacheManager, NoFreeSlotsError,
-                               ResourceManager, ResourceManagerType,
-                               is_context_only_kv_cache, request_context)
+from .resource_manager import (BaseResourceManager, KVCacheManager,
+                               NoFreeSlotsError, ResourceManager,
+                               ResourceManagerType, is_context_only_kv_cache,
+                               request_context)
 from .response_utils import prepare_response, publish_execution_metadata
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
 from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
@@ -538,6 +540,36 @@ KV_POOL_REBALANCE_CHECK_INTERVAL = 10
 # are enabled (see PyExecutor._plan_idle_heartbeat_wait).
 IDLE_HEARTBEAT_PERIOD_S = 1.0
 
+# Longest time IterationStats.gpu_mem_usage may lag the device. Chosen longer
+# than IDLE_HEARTBEAT_PERIOD_S so even idle heartbeats avoid querying the CUDA
+# driver lock on every beat while keeping Prometheus/metrics readings fresh.
+_GPU_MEM_USAGE_REFRESH_INTERVAL_S = 2.0
+
+
+class _GpuMemUsageSampler:
+    """Device-wide GPU memory in use (total - free), throttled per interval.
+
+    cudaMemGetInfo takes a driver lock that other processes on the node can hold
+    for tens of milliseconds. Reading it on every iteration stalls the executor
+    loop and every rank waiting at the next collective whenever they do.
+    """
+
+    def __init__(
+        self,
+        refresh_interval_s: float = _GPU_MEM_USAGE_REFRESH_INTERVAL_S,
+    ) -> None:
+        self._refresh_interval_s = refresh_interval_s
+        self._used_bytes = 0
+        self._next_refresh_time = -math.inf
+
+    def get(self) -> int:
+        now = time.monotonic()
+        if now >= self._next_refresh_time:
+            free_bytes, total_bytes = torch.cuda.mem_get_info()
+            self._used_bytes = total_bytes - free_bytes
+            self._next_refresh_time = now + self._refresh_interval_s
+        return self._used_bytes
+
 
 def _sleep_wakeup_ack_filter(source, expected_op_id, expected_phase):
 
@@ -899,6 +931,11 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     ]
 
 
+_TORCH_MEM_FRACTION_LOCK = threading.Lock()
+_ACTIVE_TORCH_MEM_FRACTIONS: dict[int, weakref.WeakKeyDictionary["PyExecutor",
+                                                                 float]] = {}
+
+
 class PyExecutor:
     # Requests generate tokens, rather than finish after one forward.
     is_generation_model = True
@@ -977,6 +1014,8 @@ class PyExecutor:
     _fetch_may_block = False
     # Holds context final windows across passes when that empties decoder passes (set by __init__).
     ctx_decoder_batcher: Optional[CtxDecoderBatcher] = None
+    # Process-wide PyTorch CUDA memory fraction applied for this executor on creation.
+    _torch_mem_fraction: Optional[float] = None
 
     def __init__(
         self,
@@ -1411,15 +1450,14 @@ class PyExecutor:
         self._finish_inforward_snapshots = (
             self._is_kv_manager_v2
             and self.kv_cache_manager.inforward_snapshot_rows > 0)
-        # A request's unique tokens are read only by block reuse, V1 managers
-        # and a transceiver that keys transfers on them; otherwise none are built.
-        self.track_unique_tokens = any(
-            not isinstance(manager, KVCacheManagerV2)
-            or manager.enable_block_reuse
-            for manager in (self.kv_cache_manager, self.draft_kv_cache_manager)
-            if manager is not None) or (
-                self.kv_cache_transceiver is not None
-                and self.kv_cache_transceiver.reads_unique_tokens)
+        cross_kv_cache_manager = self.resource_manager.resource_managers.get(
+            ResourceManagerType.CROSS_KV_CACHE_MANAGER)
+        self.track_unique_tokens = self._should_track_unique_tokens(
+            self.kv_cache_manager,
+            self.draft_kv_cache_manager,
+            cross_kv_cache_manager,
+            self.kv_cache_transceiver,
+        )
         self.enable_joint_kv_cache_reuse = (
             self._is_kv_manager_v2
             and self.kv_cache_manager.enable_joint_kv_cache_reuse)
@@ -1862,6 +1900,7 @@ class PyExecutor:
 
         self.stats_lock = threading.Lock()
         self.stats = []
+        self._gpu_mem_usage_sampler = _GpuMemUsageSampler()
         self._pending_rank_observations: Dict[int, dict] = {}
         self._latest_kv_iter_stats = None
         self._last_kv_iter_stats_fetch_iter = None
@@ -3146,6 +3185,63 @@ class PyExecutor:
             self.executed_batch_response_queue = None
         self._resources_released = True
 
+    def register_torch_mem_fraction(self, fraction: Optional[float]) -> None:
+        """Record this executor as an active memory-cap owner on its CUDA device."""
+        self._torch_mem_fraction = fraction
+        with _TORCH_MEM_FRACTION_LOCK:
+            owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
+            if fraction is None:
+                if owners is not None:
+                    owners.pop(self, None)
+                    if not owners:
+                        _ACTIVE_TORCH_MEM_FRACTIONS.pop(self.device_id, None)
+                return
+            if owners is None:
+                owners = weakref.WeakKeyDictionary()
+                _ACTIVE_TORCH_MEM_FRACTIONS[self.device_id] = owners
+            owners[self] = fraction
+
+    def _release_torch_mem_fraction(self) -> None:
+        """Release this executor's memory-cap ownership on its CUDA device."""
+        own_fraction = self._torch_mem_fraction
+        self._torch_mem_fraction = None
+        if own_fraction is None:
+            return
+        with _TORCH_MEM_FRACTION_LOCK:
+            owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
+            if owners is not None:
+                owners.pop(self, None)
+                if not owners:
+                    _ACTIVE_TORCH_MEM_FRACTIONS.pop(self.device_id, None)
+            remaining_caps = list(owners.values()) if owners else []
+            if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+                return
+            try:
+                current = torch.cuda.get_per_process_memory_fraction(
+                    self.device_id)
+                if remaining_caps:
+                    if math.isclose(current,
+                                    own_fraction,
+                                    rel_tol=0.0,
+                                    abs_tol=1e-6):
+                        target = min(remaining_caps)
+                        if not math.isclose(
+                                current, target, rel_tol=0.0, abs_tol=1e-6):
+                            torch.cuda.set_per_process_memory_fraction(
+                                target, device=self.device_id)
+                elif math.isclose(current,
+                                  own_fraction,
+                                  rel_tol=0.0,
+                                  abs_tol=1e-6):
+                    torch.cuda.set_per_process_memory_fraction(
+                        1.0, device=self.device_id)
+            except RuntimeError as exc:
+                logger.warning(
+                    "Failed to restore PyTorch CUDA memory fraction on device %s: %s",
+                    self.device_id,
+                    exc,
+                )
+
     def shutdown(self) -> None:
         """Finally close the executor; closed executors cannot be rebound."""
         if self._closed:
@@ -3168,6 +3264,8 @@ class PyExecutor:
                     release_model_owned_graphs=True)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
+        if self._torch_mem_fraction is not None:
+            self._release_torch_mem_fraction()
         self._closed = True
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.
@@ -3298,6 +3396,12 @@ class PyExecutor:
         # resource managers start freeing GPU-backed workspaces.
         if torch.cuda.is_available():
             torch.cuda.synchronize()
+        # The guided decoders keep the native fill's threads until the process exits unless released here; captured
+        # host functions would otherwise keep their factories alive.
+        for guided in (getattr(self, "guided_decoder", None),
+                       getattr(self, "capturable_guided_decoder", None)):
+            if guided is not None:
+                guided.close()
         if self.kv_cache_transceiver is not None:
             self.kv_cache_transceiver.prepare_shutdown()
         if self.resource_manager is not None:
@@ -4189,8 +4293,7 @@ class PyExecutor:
         stats.max_num_active_requests = self.max_num_active_requests
 
         if consume_deltas:
-            free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info()
-            self._last_gpu_mem_usage = total_gpu_memory - free_gpu_memory
+            self._last_gpu_mem_usage = self._gpu_mem_usage_sampler.get()
         stats.gpu_mem_usage = self._last_gpu_mem_usage
         stats.cpu_mem_usage = 0
         stats.pinned_mem_usage = 0
@@ -4909,9 +5012,7 @@ class PyExecutor:
         # work below. If wait_on_pp_send_handles hangs (e.g. after a
         # crash leaves PP send handles in a bad state), the await loop
         # must not hang with it.
-        with self._response_channel.response_cv:
-            self.is_shutdown = True
-            self._response_channel.response_cv.notify_all()
+        mark_shutdown(self, self._response_channel)
         # A request-intake thread waiting for a GPU wait parses now.
         self._intake_window.set()
         self.shutdown_event.set()
@@ -9969,6 +10070,11 @@ class PyExecutor:
             raise ValueError(
                 "CSA2 disaggregated remote-tail replay currently supports text prompts only"
             )
+        if getattr(request, "py_prompt_embeds", None) is not None:
+            # A generation-only request holds only the rows' identity, not the rows to replay.
+            raise ValueError(
+                "CSA2 disaggregated remote-tail replay does not support prompt_embeds"
+            )
         request.py_csa2_remote_tail_mode = mode
         request.py_csa2_remote_tail_start = remote_tail_start
         request.py_csa2_remote_tail_split = split
@@ -11348,7 +11454,9 @@ class PyExecutor:
                 finished_prefix_load_ids.extend(
                     req_item.finished_prefix_load_ids)
             elif req_item.is_shutdown_request:
-                self.is_shutdown = True
+                # Response waiters wait for a response or for shutdown, and an
+                # empty response batch does not wake them, so wake them here.
+                mark_shutdown(self, getattr(self, "_response_channel", None))
                 break
             elif req_item.is_canceled_request:
                 if req_item.cancel_context_client_id is None:
@@ -13901,7 +14009,8 @@ class PyExecutor:
         if is_fatal:
             if self._fatal_error is None:
                 self._fatal_error = RuntimeError(f"Fatal error: {error_msg}")
-            self.is_shutdown = True
+            # Wake the response waiters, as a shutdown request does.
+            mark_shutdown(self, getattr(self, "_response_channel", None))
             logger.error(
                 f"Fatal error detected, initiating shutdown: {error_msg}")
             requests = None
@@ -14817,7 +14926,10 @@ class PyExecutor:
                 f'after gather, rank = {self.dist.rank}, responses = {responses}'
             )
 
-        if self.dist.rank == 0 or self.gather_all_responses:
+        # Every response waiter waits for a response or for shutdown, and
+        # shutdown wakes the waiters itself, so an empty batch is neither
+        # routed nor delivered: delivering it would only wake them.
+        if responses and (self.dist.rank == 0 or self.gather_all_responses):
             # Look up the result queues now: a staged response is published after
             # its request may have terminated, which drops the request's queue.
             routed = self._response_channel.route(responses)
@@ -14862,6 +14974,28 @@ class PyExecutor:
                     or now >= deadline):
                 return
             self._intake_window.wait(deadline - now)
+
+    @staticmethod
+    def _should_track_unique_tokens(
+        kv_cache_manager: Optional[BaseResourceManager],
+        draft_kv_cache_manager: Optional[BaseResourceManager],
+        cross_kv_cache_manager: Optional[BaseResourceManager],
+        kv_cache_transceiver: Optional[KvCacheTransceiver],
+    ) -> bool:
+        """Whether admitted requests must build C++ UniqueToken vectors.
+
+        KVCacheManagerV2 keys block reuse on raw prompt token views rather than
+        LlmRequest unique tokens (and cross-attention encoder unique tokens are
+        populated independently of ``mTrackUniqueTokens``). Tracking remains
+        enabled whenever any V1 KV cache manager or a transceiver that reads
+        unique tokens is active.
+        """
+        if any(not isinstance(manager, KVCacheManagerV2)
+               for manager in (kv_cache_manager, draft_kv_cache_manager,
+                               cross_kv_cache_manager) if manager is not None):
+            return True
+        return (kv_cache_transceiver is not None
+                and kv_cache_transceiver.reads_unique_tokens)
 
     @nvtx_range("_handle_first_token_response")
     def _handle_first_token_response(self,
@@ -15152,8 +15286,15 @@ class PyExecutor:
             id,
             timeout,
             is_shutdown=lambda: self.is_shutdown,
-            read_error=lambda: self._event_loop_error,
-            mark_error_delivered=self._event_loop_error_delivered.set)
+            # The shutdown wake can reach a waiter before the loop records its
+            # error, or before a fatal error's responses are published.
+            read_error=lambda: self.execution_error,
+            mark_error_delivered=self._mark_loop_error_delivered)
+
+    def _mark_loop_error_delivered(self, error: BaseException) -> None:
+        # The mark lets the rank-crash kill stand down, so only the loop's recorded error may set it.
+        if error is self._event_loop_error:
+            self._event_loop_error_delivered.set()
 
     def _terminate_requests(
             self, requests_to_terminate: Iterable[LlmRequest]) -> None:
@@ -15205,16 +15346,26 @@ class PyExecutor:
         Each rank runs its own scheduler, so the ranks agree only while every
         decision reads rank-invariant inputs; a divergence would otherwise show
         up as a hang or corrupt KV in the next CP collective. Every rank raises
-        together, since each compares the same gathered summaries.
+        together, since each compares the same gathered summaries. A paired
+        draft pool is not CP-sharded, so its committed depth is compared too:
+        ranks that reuse different draft prefixes draft from different K/V.
 
         Only the non-PP executor loops run it: with pipeline parallelism the
         first rank schedules and broadcasts the result. Set
         TLLM_HELIX_AGG_CHECK_SCHEDULE on every rank, since a rank without it
         skips the gather and the others wait on it.
         """
+        draft_caches = (self.draft_kv_cache_manager.kv_cache_map
+                        if self.enable_joint_kv_cache_reuse else {})
+
+        def draft_committed_tokens(request: LlmRequest) -> Optional[int]:
+            kv_cache = draft_caches.get(request.py_request_id)
+            return None if kv_cache is None else kv_cache.num_committed_tokens
+
         summary = (
             tuple((r.py_request_id, r.context_current_position,
-                   r.context_chunk_size, r.prompt_len, r.total_input_len_cp)
+                   r.context_chunk_size, r.prompt_len, r.total_input_len_cp,
+                   draft_committed_tokens(r))
                   for r in scheduled_batch.context_requests),
             tuple((r.py_request_id, r.py_helix_decode_group_index)
                   for r in scheduled_batch.generation_requests),
@@ -15227,7 +15378,7 @@ class PyExecutor:
         # under-size the global ledger.
         sliced = [
             request_id
-            for request_id, _, _, prompt_len, total_len in summaries[0][0]
+            for request_id, _, _, prompt_len, total_len, _ in summaries[0][0]
             if prompt_len != total_len
         ]
         if sliced or any(s != summaries[0] for s in summaries[1:]):

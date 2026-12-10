@@ -3,10 +3,15 @@
 """Etcd3ClusterStorage on a fake etcd client: connecting, logging in and signed records."""
 
 import asyncio
+import concurrent.futures
+import gc
 import json
 import secrets
 import threading
+import weakref
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import grpc
@@ -604,3 +609,646 @@ async def test_without_a_key_records_are_stored_as_given():
     client.callbacks[PREFIX](SimpleNamespace(events=[PutEvent(f"{PREFIX}/b", "plain")]))
     events = await asyncio.wait_for(handle.drain(), 1)
     assert [e.storage_item.value for e in events] == ["plain"]
+
+
+_LEASE_NOT_FOUND_ERROR = _RpcError(
+    grpc.StatusCode.NOT_FOUND, "etcdserver: requested lease not found"
+)
+
+
+def _keepalive(*responses: SimpleNamespace) -> Iterator[SimpleNamespace]:
+    yield from responses
+
+
+class _FakeEtcdServer:
+    """Shared fake etcd server state backing serving and cleanup clients."""
+
+    def __init__(self, lease_ids: list[int] | None = None) -> None:
+        self.data: dict[str, str] = {}
+        self.live_leases: dict[int, int] = {}
+        self.key_leases: dict[str, int] = {}
+        self.expired_leases: set[int] = set()
+        self.revoked_leases: list[int] = []
+        self.submitted_lease_ids: list[int] = []
+        self.refreshed_lease_ids: list[int] = []
+        self._lease_ids = iter(lease_ids) if lease_ids is not None else iter(range(101, 1000))
+
+    def grant(self, ttl: int) -> SimpleNamespace:
+        lease_id = next(self._lease_ids)
+        self.live_leases[lease_id] = ttl
+        return SimpleNamespace(id=lease_id)
+
+    def revoke(self, lease_id: int) -> None:
+        self.revoked_leases.append(lease_id)
+        self.live_leases.pop(lease_id, None)
+        self.expired_leases.add(lease_id)
+        for key in [k for k, lid in self.key_leases.items() if lid == lease_id]:
+            self.data.pop(key, None)
+            self.key_leases.pop(key, None)
+
+    def expire_lease(self, lease_id: int) -> None:
+        self.live_leases.pop(lease_id, None)
+        self.expired_leases.add(lease_id)
+        for key in [k for k, lid in self.key_leases.items() if lid == lease_id]:
+            self.data.pop(key, None)
+            self.key_leases.pop(key, None)
+
+
+class _StatefulLeaseEtcdClient(FakeEtcdClient):
+    """FakeEtcdClient with lease grant, revoke, expiry, and NOT_FOUND validation."""
+
+    def __init__(
+        self,
+        lease_ids: list[int] | None = None,
+        server: _FakeEtcdServer | None = None,
+        netloc: str = "etcd-host:2379",
+    ) -> None:
+        self.server = _FakeEtcdServer(lease_ids) if server is None else server
+        super().__init__(data=self.server.data)
+        self.endpoint_in_use = SimpleNamespace(netloc=netloc)
+        self.closed = False
+        self.revoke_calls: list[int] = []
+        self.write_hook = None
+        self.revoke_hook = None
+        self.close_hook = None
+
+    @property
+    def key_leases(self) -> dict[str, int]:
+        return self.server.key_leases
+
+    @property
+    def submitted_lease_ids(self) -> list[int]:
+        return self.server.submitted_lease_ids
+
+    @property
+    def refreshed_lease_ids(self) -> list[int]:
+        return self.server.refreshed_lease_ids
+
+    def lease(self, ttl: int) -> SimpleNamespace:
+        return self.server.grant(ttl)
+
+    def expire_lease(self, lease_id: int) -> None:
+        self.server.expire_lease(lease_id)
+
+    def revoke_lease(self, lease_id: int) -> None:
+        self.revoke_calls.append(lease_id)
+        if self.revoke_hook is not None:
+            self.revoke_hook(lease_id)
+            return
+        self.server.revoke(lease_id)
+
+    def close(self) -> None:
+        self.closed = True
+        if self.close_hook is not None:
+            self.close_hook()
+
+    def _store(self, key: str, value: str, lease: SimpleNamespace | None) -> None:
+        if lease is not None:
+            self.server.submitted_lease_ids.append(lease.id)
+            if lease.id in self.server.expired_leases:
+                raise _LEASE_NOT_FOUND_ERROR
+        super().put(key, value, lease=lease)
+        if lease is not None:
+            self.server.key_leases[key] = lease.id
+
+    def put(self, key: str, value: str, lease: SimpleNamespace | None = None) -> None:
+        def apply_write() -> None:
+            self._store(key, value, lease)
+
+        if self.write_hook is not None:
+            self.write_hook(apply_write)
+            return
+        apply_write()
+
+    def put_if_not_exists(self, key: str, value: str, lease: SimpleNamespace | None = None) -> bool:
+        def apply_write() -> bool:
+            if key in self.data:
+                return False
+            self._store(key, value, lease)
+            return True
+
+        if self.write_hook is not None:
+            return self.write_hook(apply_write)
+        return apply_write()
+
+    def refresh_lease(self, lease_id: int) -> Iterator[SimpleNamespace]:
+        self.server.refreshed_lease_ids.append(lease_id)
+        ttl = 0 if lease_id in self.server.expired_leases else 5
+        return _keepalive(SimpleNamespace(ID=lease_id, TTL=ttl))
+
+
+@pytest.mark.asyncio
+async def test_expire_returns_false_without_cached_lease() -> None:
+    client = mock.MagicMock()
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        assert await storage.expire(f"{PREFIX}/missing", ttl=5) is False
+    client.lease.assert_not_called()
+    client.refresh_lease.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "responses",
+    [
+        pytest.param([SimpleNamespace(TTL=0)], id="ttl-0"),
+        pytest.param([], id="empty-stream"),
+    ],
+)
+async def test_expire_reports_lapsed_lease_and_drops_it(
+    responses: list[SimpleNamespace],
+) -> None:
+    client = mock.MagicMock()
+    lease_1, lease_2 = SimpleNamespace(id=101), SimpleNamespace(id=202)
+    client.lease.side_effect = [lease_1, lease_2]
+    refresh_calls: list[int] = []
+
+    def refresh_lease(lease_id: int) -> Iterator[SimpleNamespace]:
+        refresh_calls.append(lease_id)
+        if lease_id == 101:
+            return _keepalive(*responses)
+        return _keepalive(SimpleNamespace(ID=lease_id, TTL=5))
+
+    client.refresh_lease.side_effect = refresh_lease
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key = f"{PREFIX}/worker"
+        assert await storage.set(key, "alive", overwrite_if_exists=True, ttl=5) is True
+        assert client.put.call_args.kwargs["lease"] is lease_1
+        assert await storage.expire(key, ttl=5) is False
+        assert await storage.expire(key, ttl=5) is False
+        assert await storage.set(key, "recovered", overwrite_if_exists=True, ttl=5) is True
+        assert client.put.call_args.kwargs["lease"] is lease_2
+        assert await storage.expire(key, ttl=5) is True
+    assert refresh_calls == [101, 202]
+
+
+@pytest.mark.asyncio
+async def test_expire_does_not_drain_stream_after_positive_keepalive() -> None:
+    closed = False
+
+    def keepalive_stream(lease_id: int) -> Iterator[SimpleNamespace]:
+        nonlocal closed
+        try:
+            yield SimpleNamespace(ID=lease_id, TTL=5)
+            raise cluster_storage.etcd3.exceptions.ConnectionTimeoutError()
+        finally:
+            closed = True
+
+    stream = keepalive_stream(77)
+    client = mock.MagicMock()
+    client.lease.return_value = SimpleNamespace(id=77)
+    client.refresh_lease.return_value = stream
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key = f"{PREFIX}/worker"
+        assert await storage.set(key, "alive", overwrite_if_exists=True, ttl=5) is True
+        assert await storage.expire(key, ttl=5) is True
+        # Keep a strong reference to ``stream`` until after the check so CPython
+        # finalization cannot mask a missing explicit close().
+        assert closed is True
+    assert stream is not None
+
+
+@pytest.mark.asyncio
+async def test_set_revokes_unused_leases_off_serving_client_across_rejections() -> None:
+    server = _FakeEtcdServer()
+    created: list[_StatefulLeaseEtcdClient] = []
+
+    def make_client(*args: Any, **kwargs: Any) -> _StatefulLeaseEtcdClient:
+        client = _StatefulLeaseEtcdClient(server=server)
+        created.append(client)
+        return client
+
+    with mock.patch.object(Etcd3ClusterStorage, "_connect", side_effect=make_client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        contested = f"{PREFIX}/contested"
+        server.data[contested] = "held-by-other"
+
+        # 1. Eight rejected conditional writes with alternating TTLs leave zero
+        # outstanding server leases, keep expire() False, and never revoke on
+        # the shared serving client.
+        for ttl in (300, 301, 300, 301, 300, 301, 300, 301):
+            assert await storage.set(contested, "v", overwrite_if_exists=False, ttl=ttl) is False
+            assert await storage.expire(contested, ttl=ttl) is False
+        serving_client = created[0]
+        assert server.live_leases == {}
+        assert serving_client.revoke_calls == []
+        assert len(created) == 9
+        assert all(c.closed for c in created[1:])
+
+        # When the key becomes free, registration attaches a fresh lease.
+        server.data.pop(contested)
+        assert await storage.set(contested, "v", overwrite_if_exists=False, ttl=12) is True
+        assert await storage.get(contested) == "v"
+        assert await storage.expire(contested, ttl=12) is True
+        owned_lease_id = server.key_leases[contested]
+        assert server.live_leases == {owned_lease_id: 12}
+
+        # Failed conditional write on an already-owned key does not revoke its lease.
+        count_before = len(created)
+        assert await storage.set(contested, "v2", overwrite_if_exists=False, ttl=12) is False
+        assert len(created) == count_before
+        assert await storage.expire(contested, ttl=12) is True
+
+        # 2. Eight pre-apply PERMISSION_DENIED writes leave zero extra leases.
+        denied = _RpcError(grpc.StatusCode.PERMISSION_DENIED, "etcdserver: permission denied")
+        serving_client.write_hook = lambda apply_write: (_ for _ in ()).throw(denied)
+        denied_key = f"{PREFIX}/denied"
+        for ttl in (300, 301, 300, 301, 300, 301, 300, 301):
+            with pytest.raises(grpc.RpcError):
+                await storage.set(denied_key, "v", overwrite_if_exists=True, ttl=ttl)
+            assert await storage.expire(denied_key, ttl=ttl) is False
+        assert server.live_leases == {owned_lease_id: 12}
+        assert serving_client.revoke_calls == []
+        assert all(c.closed for c in created[1:])
+
+        # 3. Ambiguous write errors (timeout or quota after commit) must neither
+        # revoke the lease nor open a cleanup client.
+        def apply_then_timeout(apply_write: Callable[[], Any]) -> Any:
+            apply_write()
+            raise cluster_storage.etcd3.exceptions.ConnectionTimeoutError()
+
+        def apply_then_quota(apply_write: Callable[[], Any]) -> Any:
+            apply_write()
+            raise _RpcError(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                "etcdserver: mvcc: database space exceeded",
+            )
+
+        count_before = len(created)
+        serving_client.write_hook = apply_then_timeout
+        timeout_key = f"{PREFIX}/timeout"
+        assert await storage.set(timeout_key, "v-to", overwrite_if_exists=True, ttl=300) is False
+        assert await storage.get(timeout_key) == "v-to"
+        assert len(created) == count_before
+
+        serving_client.write_hook = apply_then_quota
+        quota_key = f"{PREFIX}/quota"
+        with pytest.raises(grpc.RpcError):
+            await storage.set(quota_key, "v-q", overwrite_if_exists=True, ttl=300)
+        assert await storage.get(quota_key) == "v-q"
+        assert len(created) == count_before
+
+    # 4. Both INVALID_ARGUMENT meanings on a logged-in client: empty-key revokes
+    # off the serving client and propagates; stale-auth skips revoke and
+    # reconnects via handle_etcd_error.
+    auth_server = _FakeEtcdServer()
+    auth_clients: list[_StatefulLeaseEtcdClient] = []
+
+    def make_auth_client(*args: Any, **kwargs: Any) -> _StatefulLeaseEtcdClient:
+        client = _StatefulLeaseEtcdClient(server=auth_server)
+        auth_clients.append(client)
+        return client
+
+    with mock.patch.object(Etcd3ClusterStorage, "_connect", side_effect=make_auth_client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c", **LOGIN)
+        auth_server.data[f"{PREFIX}/live"] = "ok"
+        assert await storage.get(f"{PREFIX}/live") == "ok"
+        serving = auth_clients[0]
+
+        empty_err = _RpcError(grpc.StatusCode.INVALID_ARGUMENT, "etcdserver: key is not provided")
+        serving.write_hook = lambda apply_write: (_ for _ in ()).throw(empty_err)
+        with pytest.raises(grpc.RpcError) as exc_info:
+            await storage.set("", "v", overwrite_if_exists=True, ttl=300)
+        assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+        assert auth_server.live_leases == {}
+        assert serving.revoke_calls == []
+        assert len(auth_clients) == 2
+        assert auth_clients[1].closed is True
+
+        stale_err = _RpcError(
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "etcdserver: revision of auth store is old",
+        )
+        serving.write_hook = lambda apply_write: (_ for _ in ()).throw(stale_err)
+        assert await storage.set(f"{PREFIX}/auth", "v", overwrite_if_exists=True, ttl=300) is False
+        assert serving.closed is True
+        assert len(auth_clients) == 2
+        assert await storage.get(f"{PREFIX}/live") == "ok"
+        assert len(auth_clients) == 3
+
+
+@pytest.mark.asyncio
+async def test_slow_or_failing_revoke_does_not_block_or_invalidate_serving_client() -> None:
+    loop = asyncio.get_running_loop()
+    server = _FakeEtcdServer()
+    live_key = f"{PREFIX}/live"
+    other_key = f"{PREFIX}/other-worker"
+    contested = f"{PREFIX}/contested"
+    server.data[live_key] = "live-val"
+    server.data[contested] = "held"
+
+    serving = _StatefulLeaseEtcdClient(server=server)
+
+    # First cleanup client blocks until released, then fails with timeout.
+    revoke_1_started = asyncio.Event()
+    release_1 = threading.Event()
+    cleanup_1 = _StatefulLeaseEtcdClient(server=server)
+
+    def slow_failing_revoke(lease_id: int) -> None:
+        loop.call_soon_threadsafe(revoke_1_started.set)
+        assert release_1.wait(timeout=5)
+        raise cluster_storage.etcd3.exceptions.ConnectionTimeoutError()
+
+    cleanup_1.revoke_hook = slow_failing_revoke
+
+    # Second cleanup client blocks while caller cancels set(), then fails and closes.
+    revoke_2_started = asyncio.Event()
+    cleanup_2_closed = asyncio.Event()
+    release_2 = threading.Event()
+    cleanup_2 = _StatefulLeaseEtcdClient(server=server)
+
+    def cancel_failing_revoke(lease_id: int) -> None:
+        loop.call_soon_threadsafe(revoke_2_started.set)
+        assert release_2.wait(timeout=5)
+        raise cluster_storage.etcd3.exceptions.ConnectionFailedError()
+
+    cleanup_2.revoke_hook = cancel_failing_revoke
+    cleanup_2.close_hook = lambda: loop.call_soon_threadsafe(cleanup_2_closed.set)
+
+    replacement = _StatefulLeaseEtcdClient(server=server)
+
+    with _connect(serving, cleanup_1, cleanup_2, replacement):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        assert await storage.set(other_key, "worker", overwrite_if_exists=True, ttl=2) is True
+
+        # Start slow revoke on contested key; another worker's expire() and get()
+        # must complete on the event loop while revoke is still blocked.
+        slow_set = asyncio.create_task(
+            storage.set(contested, "v", overwrite_if_exists=False, ttl=300)
+        )
+        await asyncio.wait_for(revoke_1_started.wait(), timeout=5)
+        assert not release_1.is_set()
+        assert await storage.expire(other_key, ttl=2) is True
+        assert await storage.get(live_key) == "live-val"
+
+        release_1.set()
+        assert await slow_set is False
+        assert cleanup_1.closed is True
+        assert serving.closed is False
+        assert serving.revoke_calls == []
+        # Next read immediately succeeds on the untouched serving client.
+        assert await storage.get(live_key) == "live-val"
+
+        # Cancel set() mid-revoke; cleanup still closes its own client and
+        # leaves the serving client intact.
+        cancelled_set = asyncio.create_task(
+            storage.set(contested, "v", overwrite_if_exists=False, ttl=300)
+        )
+        await asyncio.wait_for(revoke_2_started.wait(), timeout=5)
+        cancelled_set.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled_set
+        release_2.set()
+        await asyncio.wait_for(cleanup_2_closed.wait(), timeout=5)
+        assert cleanup_2.closed is True
+        assert serving.closed is False
+        assert await storage.get(live_key) == "live-val"
+
+        # After reconnect, no closed serving or cleanup client is retained.
+        refs = [weakref.ref(serving), weakref.ref(cleanup_1), weakref.ref(cleanup_2)]
+        storage.reconnect()
+        assert await storage.get(live_key) == "live-val"
+
+    del serving, cleanup_1, cleanup_2, replacement
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overwrite_if_exists", [False, True])
+async def test_set_retries_once_with_fresh_lease_on_not_found(
+    overwrite_if_exists: bool,
+) -> None:
+    client = _StatefulLeaseEtcdClient([11, 22])
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key = f"{PREFIX}/worker"
+        assert await storage.set(key, "v1", overwrite_if_exists=overwrite_if_exists, ttl=5) is True
+        assert await storage.get(key) == "v1"
+        if not overwrite_if_exists:
+            assert await storage.set(key, "blocked", overwrite_if_exists=False, ttl=5) is False
+            assert await storage.get(key) == "v1"
+
+        client.expire_lease(11)
+        assert await storage.get(key) is None
+        assert await storage.set(key, "v2", overwrite_if_exists=overwrite_if_exists, ttl=5) is True
+        assert await storage.get(key) == "v2"
+        assert await storage.expire(key, ttl=5) is True
+    assert client.key_leases[key] == 22
+    assert client.submitted_lease_ids == [11, 11, 22]
+    assert client.refreshed_lease_ids == [22]
+
+
+@pytest.mark.asyncio
+async def test_set_discards_rejected_lease_when_retry_also_fails() -> None:
+    client = mock.MagicMock()
+    client.lease.side_effect = [
+        SimpleNamespace(id=11),
+        SimpleNamespace(id=22),
+        SimpleNamespace(id=33),
+    ]
+    submitted_ids: list[int] = []
+
+    def put(key: str, value: str, lease: SimpleNamespace | None = None) -> None:
+        assert lease is not None
+        submitted_ids.append(lease.id)
+        if lease.id in (11, 22):
+            raise _LEASE_NOT_FOUND_ERROR
+
+    client.put.side_effect = put
+    client.refresh_lease.side_effect = lambda lease_id: _keepalive(
+        SimpleNamespace(ID=lease_id, TTL=5)
+    )
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key = f"{PREFIX}/worker"
+        with pytest.raises(grpc.RpcError):
+            await storage.set(key, "v1", overwrite_if_exists=True, ttl=5)
+        assert await storage.expire(key, ttl=5) is False
+        assert await storage.set(key, "v2", overwrite_if_exists=True, ttl=5) is True
+        assert await storage.expire(key, ttl=5) is True
+    assert submitted_ids == [11, 22, 33]
+    client.refresh_lease.assert_called_once_with(lease_id=33)
+
+
+@pytest.mark.asyncio
+async def test_reconnect_preserves_live_lease_and_drops_expired_lease() -> None:
+    first_client, second_client, third_client = (
+        mock.MagicMock(),
+        mock.MagicMock(),
+        mock.MagicMock(),
+    )
+    lease_1, lease_2 = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    first_client.lease.return_value = lease_1
+    second_client.refresh_lease.side_effect = lambda lease_id: _keepalive(
+        SimpleNamespace(ID=lease_id, TTL=5)
+    )
+    third_client.refresh_lease.side_effect = lambda lease_id: _keepalive(
+        SimpleNamespace(ID=lease_id, TTL=0)
+    )
+    third_client.lease.return_value = lease_2
+    with _connect(first_client, second_client, third_client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key = f"{PREFIX}/worker"
+        assert await storage.set(key, "v1", overwrite_if_exists=True, ttl=5) is True
+        assert first_client.put.call_args.kwargs["lease"] is lease_1
+        storage.reconnect()
+        assert await storage.expire(key, ttl=5) is True
+        second_client.refresh_lease.assert_called_once_with(lease_id=1)
+
+        storage.reconnect()
+        assert await storage.expire(key, ttl=5) is False
+        third_client.refresh_lease.assert_called_once_with(lease_id=1)
+        assert await storage.set(key, "v2", overwrite_if_exists=True, ttl=5) is True
+        assert third_client.put.call_args.kwargs["lease"] is lease_2
+
+
+@pytest.mark.asyncio
+async def test_delete_and_non_ttl_set_clear_per_key_lease() -> None:
+    client = mock.MagicMock()
+    client.lease.side_effect = [
+        SimpleNamespace(id=1),
+        SimpleNamespace(id=2),
+        SimpleNamespace(id=3),
+    ]
+    refresh_calls: list[int] = []
+
+    def refresh_lease(lease_id: int) -> Iterator[SimpleNamespace]:
+        refresh_calls.append(lease_id)
+        return _keepalive(SimpleNamespace(ID=lease_id, TTL=5))
+
+    client.refresh_lease.side_effect = refresh_lease
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key_keep, key_del, key_nottl = f"{PREFIX}/keep", f"{PREFIX}/del", f"{PREFIX}/nottl"
+        assert await storage.set(key_keep, "v", overwrite_if_exists=True, ttl=5) is True
+        assert await storage.set(key_del, "v", overwrite_if_exists=True, ttl=5) is True
+        assert await storage.set(key_nottl, "v", overwrite_if_exists=True, ttl=5) is True
+
+        await storage.delete(key_del)
+        assert await storage.set(key_nottl, "v2", overwrite_if_exists=True, ttl=-1) is True
+        assert await storage.expire(key_del, ttl=5) is False
+        assert await storage.expire(key_nottl, ttl=5) is False
+        assert await storage.expire(key_keep, ttl=5) is True
+    assert refresh_calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_targets_endpoint_in_use_not_full_cluster_uri() -> None:
+    serving = mock.MagicMock(spec=cluster_storage.etcd3.MultiEndpointEtcd3Client)
+    serving.endpoint_in_use = SimpleNamespace(netloc="good-host:2379")
+    serving.lease.return_value = SimpleNamespace(id=505)
+    serving.put_if_not_exists.return_value = False
+    cleanup = mock.MagicMock()
+
+    connect_uris: list[str] = []
+
+    def fake_connect(cluster_uri: str, **kwargs: Any) -> mock.MagicMock:
+        connect_uris.append(cluster_uri)
+        return serving if len(connect_uris) == 1 else cleanup
+
+    with mock.patch.object(Etcd3ClusterStorage, "_connect", side_effect=fake_connect):
+        storage = Etcd3ClusterStorage("etcd://dead-host:2379,etcd://good-host:2379", "c")
+        assert (
+            await storage.set(f"{PREFIX}/contested", "v", overwrite_if_exists=False, ttl=300)
+            is False
+        )
+
+    assert connect_uris == [
+        "etcd://dead-host:2379,etcd://good-host:2379",
+        "etcd://good-host:2379",
+    ]
+    cleanup.revoke_lease.assert_called_once_with(505)
+    cleanup.close.assert_called_once()
+    serving.revoke_lease.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_executor_starts_still_revokes_unused_lease() -> None:
+    loop = asyncio.get_running_loop()
+    server = _FakeEtcdServer()
+    live_key = f"{PREFIX}/live"
+    contested = f"{PREFIX}/contested"
+    server.data[live_key] = "live-val"
+    server.data[contested] = "held"
+
+    serving = _StatefulLeaseEtcdClient(server=server)
+    connected = False
+    cleanup_clients: list[_StatefulLeaseEtcdClient] = []
+    all_closed = asyncio.Event()
+
+    def make_client(*args: Any, **kwargs: Any) -> _StatefulLeaseEtcdClient:
+        nonlocal connected
+        if not connected:
+            connected = True
+            return serving
+        client = _StatefulLeaseEtcdClient(server=server)
+        cleanup_clients.append(client)
+
+        def on_close() -> None:
+            if len(cleanup_clients) == 4 and all(c.closed for c in cleanup_clients):
+                loop.call_soon_threadsafe(all_closed.set)
+
+        client.close_hook = on_close
+        return client
+
+    blocker_started = asyncio.Event()
+    release_blocker = threading.Event()
+
+    def hold_worker() -> None:
+        loop.call_soon_threadsafe(blocker_started.set)
+        assert release_blocker.wait(timeout=5)
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    real_run_in_executor = loop.run_in_executor
+
+    def redirect_to_pool(
+        executor: concurrent.futures.Executor | None,
+        func: Callable[..., Any],
+        *args: Any,
+    ) -> asyncio.Future[Any]:
+        return real_run_in_executor(pool if executor is None else executor, func, *args)
+
+    try:
+        with (
+            mock.patch.object(loop, "run_in_executor", side_effect=redirect_to_pool),
+            mock.patch.object(Etcd3ClusterStorage, "_connect", side_effect=make_client),
+        ):
+            storage = Etcd3ClusterStorage(ETCD_URI, "c")
+            # Connect before holding the sole executor worker.
+            assert await storage.get(live_key) == "live-val"
+
+            blocker = loop.run_in_executor(None, hold_worker)
+            await asyncio.wait_for(blocker_started.wait(), timeout=5)
+
+            tasks = [
+                asyncio.create_task(storage.set(contested, "v", overwrite_if_exists=False, ttl=300))
+                for _ in range(4)
+            ]
+            # Let every caller grant its lease, see put_if_not_exists == False,
+            # and enqueue its revoke on the blocked executor before cancelling.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert len(server.live_leases) == 4
+            assert cleanup_clients == []
+
+            for task in tasks:
+                task.cancel()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            assert all(isinstance(r, asyncio.CancelledError) for r in results)
+
+            # Releasing the blocked worker must run all 4 queued revokes.
+            release_blocker.set()
+            await asyncio.wait_for(blocker, timeout=5)
+            await asyncio.wait_for(all_closed.wait(), timeout=5)
+
+            assert server.live_leases == {}
+            assert len(cleanup_clients) == 4
+            assert all(c.closed for c in cleanup_clients)
+            assert serving.revoke_calls == []
+            assert await storage.get(live_key) == "live-val"
+    finally:
+        release_blocker.set()
+        pool.shutdown(wait=True)
