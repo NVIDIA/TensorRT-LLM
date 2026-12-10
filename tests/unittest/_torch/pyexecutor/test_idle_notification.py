@@ -7025,7 +7025,8 @@ def _run_pin_pair(
 
     ``followers`` maps each follower's rank to its card and netdev, and ``rails`` lists the
     leader's cards (device, netdev, address), one per rail. NIQL's descriptions (``describe``:
-    (rank, device) or rank -> Endpoint or OSError; by default each card above) and its verdict
+    (rank, device) or rank -> Endpoint, OSError, or a function of the ``local_ip`` asked for;
+    by default each card above) and its verdict
     (``choice``: a PairChoice, or a function of the two endpoints) are stubbed and recorded.
     ``pins``: each rank's pin outcome as NIQL reports it (``_FakeNiql``'s). ``egress`` stands in
     for the leader's route screen (``remote_wake.refused_egress``; by default it refuses nothing).
@@ -7070,7 +7071,8 @@ def _run_pin_pair(
         found = describe.get((_RANK.value, device), describe.get(_RANK.value))
         if isinstance(found, Exception):
             raise found
-        return found
+        # A function stands for a card that holds several addresses: it gets local_ip.
+        return found(kwargs.get("local_ip")) if callable(found) else found
 
     monkeypatch.setattr(remote_wake, "describe", fake_describe)
     verdicts = []
@@ -7444,6 +7446,42 @@ def test_an_end_without_a_matching_descriptor_keeps_the_pair_unpinned(monkeypatc
         ("info", f"MPI idle notification TCP pin at rank 1: unpinned (no verdict: {follower})"),
         ("info", f"MPI idle notification TCP pin for rank 1: unpinned (no verdict: {leader})"),
     ]
+
+
+def test_an_end_describes_its_card_with_its_socket_address(monkeypatch) -> None:
+    """A RoCE card holds two IPv4 GIDs, and the follower's socket address is the second, which its
+    address-map entry chose. NIQL describes the card with the address it is asked for, or else
+    with its first GID, so each end asks for its channel's address: the descriptor then matches
+    and the pair pins. Fail-before: the follower's descriptor carried the first GID, so the pair
+    had no verdict and stayed unpinned."""
+
+    def two_gids(local_ip):
+        return _endpoint("host1", "mlx5_0", "ib_p1r1", local_ip or "192.0.2.7")
+
+    describe = {0: _endpoint("host0", "mlx5_0", "ib_p1r1", "127.0.0.1"), 1: two_gids}
+    run = _run_pin_pair(monkeypatch, _pin_choice(**_PINNED), describe=describe)
+    assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
+    assert run.described == [(1, "mlx5_0"), (0, "mlx5_0")]
+    assert len(run.verdicts) == 2
+    assert run.pinned == [(1, True), (0, True)]
+
+
+def test_describe_passes_its_address_to_niql(monkeypatch) -> None:
+    """``describe`` hands NIQL the address it is given as the options' ``local_ip``, and none when
+    it is given none (NIQL's own pick)."""
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    asked = []
+
+    def endpoint_describe(options, rack_id, out):
+        asked.append(options._obj.local_ip)
+        return 0
+
+    library = SimpleNamespace(endpoint_describe=endpoint_describe)
+    monkeypatch.setattr(remote_wake, "pair_library", lambda: library)
+    remote_wake.describe(None, "mlx5_0", local_ip="192.0.2.9")
+    remote_wake.describe(None, "mlx5_0")
+    assert asked == [b"192.0.2.9", None]
 
 
 def test_an_endpoint_reads_its_descriptor_and_refuses_a_short_one() -> None:

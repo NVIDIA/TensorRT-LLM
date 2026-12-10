@@ -1158,7 +1158,13 @@ class Endpoint:
         )
 
 
-def describe(gpu_pci: str | None, device: str, *, sys_root: str | None = None) -> Endpoint:
+def describe(
+    gpu_pci: str | None,
+    device: str,
+    *,
+    local_ip: str | None = None,
+    sys_root: str | None = None,
+) -> Endpoint:
     """This thread's endpoint on the card ``device`` (``niql_endpoint_describe``).
 
     The device list holds ``device`` alone, so the descriptor's card is the
@@ -1170,6 +1176,8 @@ def describe(gpu_pci: str | None, device: str, *, sys_root: str | None = None) -
     Args:
         gpu_pci: The caller's GPU (:func:`gpu_pci_address`), ``None`` if unknown.
         device: The card's RDMA device name.
+        local_ip: The address the caller's channel uses, which picks the card's
+            GID where it holds several (a RoCE card); ``None``: NIQL's pick.
         sys_root: A root for the ``/sys`` and ``/proc`` reads (tests).
 
     Raises:
@@ -1182,6 +1190,7 @@ def describe(gpu_pci: str | None, device: str, *, sys_root: str | None = None) -
         cpu=-1,
         numa=-1,
         gpu_pci=None if gpu_pci is None else gpu_pci.encode(),
+        local_ip=None if local_ip is None else local_ip.encode(),
         devices=device.encode(),
         sys_root=None if sys_root is None else sys_root.encode(),
     )
