@@ -346,6 +346,78 @@ def test_stop_ends_the_thread_after_the_fences_queued_before_and_a_later_fence_s
         _stop(doorbell)
 
 
+def test_a_fence_thread_that_cannot_start_leaves_none_behind(doorbell, monkeypatch):
+    """A fence helper that cannot start (no thread left to start) raises to the caller, which fails
+    its loop, and leaves no queue that nothing reads: the next fence starts a thread that rings,
+    and stop has a thread to end. Fail-before: the next fence went onto the dead queue and never
+    rang, and stop raised that it cannot join a thread that never started."""
+    real_thread = threading.Thread
+    starts = []
+
+    class FirstStartFails(real_thread):
+        def start(self):
+            starts.append(self.name)
+            if len(starts) == 1:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(progress_module.threading, "Thread", FirstStartFails)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        doorbell._ring_when_done(_DoneFence())
+    assert doorbell._fence_thread is None and doorbell._fences is None
+    since = doorbell.rings()
+    doorbell._ring_when_done(_DoneFence())
+    try:
+        assert doorbell.wait(since, 5.0) is True
+        assert len(starts) == 2
+    finally:
+        _stop(doorbell)
+
+
+def test_a_wait_for_a_deadline_days_away_polls_within_polls_limit(doorbell):
+    """poll(2) takes its timeout as a C int of milliseconds, and CPython refuses a longer one with
+    OverflowError. A transfer timeout of days (a context send may wait three of them for its peer)
+    makes such a wait, given as a timeout or registered as a deadline: it polls up to poll's
+    limit, and the loop's next pace waits again. Fail-before: the wait asked poll for about
+    3e9 ms, which raises."""
+    asked = []
+
+    class Recorder:
+        def poll(self, timeout_ms):
+            asked.append(timeout_ms)
+            return []
+
+    assert doorbell.wait(doorbell.rings(), 3e6, poller=Recorder()) is False
+    doorbell.wake_by(time.monotonic() + 3e6)
+    assert doorbell.wait(doorbell.rings(), None, poller=Recorder()) is False
+    doorbell.drop_deadlines(time.monotonic() + 4e6)
+    assert asked == [2**31 - 1, 2**31 - 1]
+
+
+def test_a_second_waiter_takes_the_fixed_sleep_while_one_is_parked(doorbell):
+    """The doorbell is one per process, and so are its poll set and armed flag, while two
+    executors of one process (in-process workers) can pace at once. One parks; the other sleeps
+    the fixed pacing's 1 ms instead of polling the same set, which CPython refuses (RuntimeError,
+    a concurrent poll) and which would let the first to return disarm the other. Fail-before:
+    the second polled the same set."""
+    poll = doorbell._poller = _ArmedPoll(doorbell._poller, release=threading.Event())
+    since = doorbell.rings()
+    first = []
+    parked = threading.Thread(target=lambda: first.append(doorbell.wait(since, 5.0)))
+    parked.start()
+    try:
+        assert poll.armed.wait(5), "the first waiter did not arm"
+        start = time.monotonic()
+        assert doorbell.wait(since, 5.0) is False  # no ring: it slept and returned
+        assert time.monotonic() - start < 1.0
+        assert poll.returned == []  # only the first waiter polls, and it is still parked
+    finally:
+        poll.release.set()
+        doorbell.ring()
+        parked.join(5)
+    assert first == [True] and len(poll.returned) == 1
+
+
 class _GatedFences(queue.SimpleQueue):
     """The fence helper's queue, whose fence puts wait at ``gate`` while it is closed."""
 
