@@ -752,3 +752,119 @@ def test_h3_dense_attention_padding(backend):
     else:
         actual = attention.forward(q, k, v, key_padding_mask=mask).transpose(1, 2)
     torch.testing.assert_close(actual.float(), expected.float(), rtol=0.02, atol=0.02)
+
+
+@pytest.mark.cpu_only
+def test_h3_attention_runtime_owns_caches_without_mutating_config_and_cleans_up():
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        MAX_THOP_WORKSPACES,
+        H3AttentionRuntime,
+        H3CudnnAttention,
+        H3FlashInferAttention,
+        H3TrtllmContextAttention,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.transformer import (
+        MiniMaxH3Transformer3DModel,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
+        MiniMaxH3Pipeline,
+    )
+
+    # 1. Bounded LRU eviction releases scratch on evicted entries and on cleanup().
+    runtime = H3AttentionRuntime(max_thop_workspaces=2)
+    assert MAX_THOP_WORKSPACES == 4
+    w1 = runtime.get_thop_workspace(torch.device("cpu"), 1, 64)
+    w1.scratch = torch.zeros(4)
+    w2 = runtime.get_thop_workspace(torch.device("cpu"), 1, 128)
+    w2.scratch = torch.zeros(4)
+    # Touch w1 so w2 becomes LRU.
+    assert runtime.get_thop_workspace(torch.device("cpu"), 1, 64) is w1
+    w3 = runtime.get_thop_workspace(torch.device("cpu"), 1, 256)
+    w3.scratch = torch.zeros(4)
+    assert list(runtime.thop_workspaces.keys()) == [
+        (torch.device("cpu"), 1, 64),
+        (torch.device("cpu"), 1, 256),
+    ]
+    assert w2.scratch is None
+    assert w1.scratch is not None and w3.scratch is not None
+
+    # 2. CUDNN, FLASHINFER, and TRTLLM adapters never mutate config.attention_metadata_state.
+    for backend, expected_cls in (
+        ("CUDNN", H3CudnnAttention),
+        ("FLASHINFER", H3FlashInferAttention),
+        ("TRTLLM", H3TrtllmContextAttention),
+    ):
+        cfg = DiffusionModelConfig(
+            attention=AttentionConfig(backend=backend),
+            attention_metadata_state=None,
+        )
+        adapter = create_h3_attention(
+            cfg,
+            num_heads=2,
+            head_dim=128,
+            layer_idx=0,
+            module_name="attn",
+            runtime=runtime,
+        )
+        assert isinstance(adapter, expected_cls)
+        assert cfg.attention_metadata_state is None
+        assert adapter.runtime is runtime
+
+    # 3. Transformer shares one runtime across refiner + trunk and pipeline cleanup()/sleep() clear it.
+    model_cfg = DiffusionModelConfig(
+        pretrained_config=SimpleNamespace(
+            num_attention_heads=2,
+            attention_head_dim=128,
+            hidden_size=256,
+            num_layers=2,
+            num_refiner_layers=1,
+            ffn_dim=32,
+            in_channels=2,
+            audio_in_channels=3,
+            patch_size=(1, 1, 1),
+            text_dim=5,
+            freq_dim=8,
+            time_embed_hidden_dim=12,
+            time_embed_dim=6,
+            rope_freq_dim=16,
+            rope_theta=10000.0,
+            norm_eps=1e-5,
+            qk_norm_eps=1e-5,
+            final_norm_eps=1e-5,
+        ),
+        attention=AttentionConfig(backend="CUDNN"),
+        attention_metadata_state=None,
+        skip_create_weights_in_init=True,
+    )
+    model = MiniMaxH3Transformer3DModel(model_cfg)
+    assert model_cfg.attention_metadata_state is None
+    assert model.token_refiner.refiner_blocks[0].attn.attn.runtime is model.attention_runtime
+    assert model.transformer_blocks[0].attn.attn.runtime is model.attention_runtime
+    assert model.transformer_blocks[1].attn.attn.runtime is model.attention_runtime
+
+    model.attention_runtime.cudnn_graphs["k"] = object()
+    model.attention_runtime.flashinfer_plans["k"] = object()
+    model.attention_runtime.denoise_step = (2, 10)
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = model
+    pipeline.vae = None
+    pipeline._audio_decode_stream = None
+    pipeline._sleep_manager = SimpleNamespace(sleep=lambda: None)
+    pipeline._check_sleep_world_size = lambda: None
+    pipeline.sleep()
+    assert not model.attention_runtime.cudnn_graphs
+    assert not model.attention_runtime.flashinfer_plans
+    assert model.attention_runtime.denoise_step is None
+
+    w_tmp = model.attention_runtime.get_thop_workspace(torch.device("cpu"), 1, 32)
+    w_tmp.scratch = torch.zeros(4)
+    pipeline._profiler = SimpleNamespace(close_window=lambda: None)
+    pipeline.offloader = SimpleNamespace(cleanup=lambda: None)
+    pipeline._nccl_window_tensor_scope_hooks = []
+    pipeline._cuda_graph_runners = {}
+    pipeline.cleanup()
+    assert w_tmp.scratch is None
+    assert not model.attention_runtime.thop_workspaces

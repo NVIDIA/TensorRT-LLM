@@ -20,6 +20,7 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
 from .....catalog.attention import KeyPadding
 from .....catalog.attention.prims_dense_attention import prims_dense_attention, vc_token_permutation
 from .fmha_registry import H3FmhaRegistry
+from .runtime import H3AttentionRuntime
 from .skip_softmax_threshold import H3SkipSoftmax, resolve_skip_softmax_params
 from .trtllm_common import (
     H3TrtllmAttentionBase,
@@ -78,6 +79,7 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3PrimsDenseAttention:
         """Construct ``H3PrimsDenseAttention`` from a model config."""
         recipe = config.attention.quant_attention_config
@@ -88,6 +90,7 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
             num_kv_heads=num_heads,
             head_dim=head_dim,
             recipe=recipe,
+            runtime=runtime,
             attention_metadata_state=config.attention_metadata_state,
             sparse_params=resolve_skip_softmax_params(config, module_name=module_name),
         )
@@ -98,7 +101,8 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
         num_heads: int,
         head_dim: int,
         recipe: QuantAttentionConfig | VCQuantAttentionConfig,
-        attention_metadata_state: dict,
+        runtime: H3AttentionRuntime | None = None,
+        attention_metadata_state: dict | None = None,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
         sparse_params: H3SkipSoftmax | None = None,
@@ -109,7 +113,9 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
             num_heads: Local query head count.
             head_dim: Per-head channel width.
             recipe: Per-tensor FP8 or VC quantization configuration.
-            attention_metadata_state: Model-scoped mutable cache carrying ``denoise_step``.
+            runtime: Model-owned ``H3AttentionRuntime`` holding dense plans and ``denoise_step``.
+            attention_metadata_state: Optional legacy state dict used only as a read-only
+                ``denoise_step`` fallback when ``runtime.denoise_step`` is unset.
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
             sparse_params: Optional resolved skip-softmax schedule; rejected because dense PrimTS
@@ -118,6 +124,7 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
         super().__init__(
             num_heads=num_heads,
             head_dim=head_dim,
+            runtime=runtime,
             attention_metadata_state=attention_metadata_state,
             layer_idx=layer_idx,
             num_kv_heads=num_kv_heads,
@@ -136,7 +143,7 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
             raise RuntimeError(
                 f"{label} requires an available dense PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
             )
-        self.dense_plans: dict = {}
+        self.dense_plans = self.runtime.prims_dense_plans
         self.vc_shape: tuple[int, ...] | None = None
         self.vc_grouping: PrimTSValueGrouping | None = None
         self.vc_step: int | None = None
@@ -157,7 +164,9 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
                     self.vc_step = None
                     self.vc_last_step = None
                     self.vc_needs_cold_start = False
-                step = self.metadata_state.get("denoise_step")
+                step = self.runtime.denoise_step
+                if step is None and self.metadata_state is not None:
+                    step = self.metadata_state.get("denoise_step")
                 if step is not None:
                     if self.vc_last_step is not None and step[0] < self.vc_last_step:
                         self.vc_needs_cold_start = True

@@ -72,16 +72,13 @@ class H3UlyssesAttention:
         return self._run(q, k, v, batch, self.size * rows, kwargs)
 
 
-def wrap_parallel_attention(inner, *, visual_gen_mapping, async_ulysses, config):
+def wrap_parallel_attention(inner, *, visual_gen_mapping, async_ulysses, runtime=None):
     if visual_gen_mapping is None or visual_gen_mapping.ulysses_size == 1:
         return inner
     stream = None
     if async_ulysses:
-        if config.attention_metadata_state is None:
-            config.attention_metadata_state = {}
-        streams = config.attention_metadata_state.setdefault("h3_ulysses_streams", {})
-        device = torch.cuda.current_device()
-        if device not in streams:
-            streams[device] = torch.cuda.Stream(device=device)
-        stream = streams[device]
+        if runtime is not None:
+            stream = runtime.get_ulysses_stream()
+        else:
+            stream = torch.cuda.Stream(device=torch.cuda.current_device())
     return H3UlyssesAttention(inner, visual_gen_mapping.ulysses_group, stream)

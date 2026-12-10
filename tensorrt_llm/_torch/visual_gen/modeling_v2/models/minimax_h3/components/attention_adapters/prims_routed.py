@@ -32,6 +32,7 @@ from .....catalog.attention.prims_routed_attention import (
 )
 from ...ops.vsa import H3VSARoutes
 from .fmha_registry import H3FmhaRegistry
+from .runtime import H3AttentionRuntime
 from .skip_softmax_threshold import (
     H3SkipSoftmax,
     normalize_sol_params,
@@ -113,6 +114,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3PrimsRoutedAttention:
         """Construct ``H3PrimsRoutedAttention`` from a model config."""
         sparse = config.attention.sparse_attention_config
@@ -125,6 +127,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             num_kv_heads=num_heads,
             head_dim=head_dim,
             recipe=config.attention.quant_attention_config,
+            runtime=runtime,
             attention_metadata_state=config.attention_metadata_state,
             sparse_params=resolve_skip_softmax_params(config, module_name=module_name),
             sol_params=sol_params,
@@ -135,7 +138,8 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
         *,
         num_heads: int,
         head_dim: int,
-        attention_metadata_state: dict,
+        runtime: H3AttentionRuntime | None = None,
+        attention_metadata_state: dict | None = None,
         recipe: BaseQuantAttentionConfig | None = None,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
@@ -147,7 +151,8 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
         Args:
             num_heads: Local query head count.
             head_dim: Per-head channel width.
-            attention_metadata_state: Model-scoped mutable cache holding block-sparse plans.
+            runtime: Model-owned ``H3AttentionRuntime`` holding block-sparse plans.
+            attention_metadata_state: Optional legacy state dict (not mutated).
             recipe: Optional per-tensor FP8 or Sage quantization configuration.
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
@@ -157,6 +162,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
         super().__init__(
             num_heads=num_heads,
             head_dim=head_dim,
+            runtime=runtime,
             attention_metadata_state=attention_metadata_state,
             layer_idx=layer_idx,
             num_kv_heads=num_kv_heads,
@@ -258,7 +264,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             q,
             k,
             v,
-            plans=self.metadata_state.setdefault("h3_block_sparse_plans", {}),
+            plans=self.runtime.block_sparse_plans,
             quantization=quantization,
             **(routes or {}),
         )

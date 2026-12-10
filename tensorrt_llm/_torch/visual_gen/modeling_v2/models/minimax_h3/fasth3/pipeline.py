@@ -16,10 +16,7 @@
 # limitations under the License.
 
 
-from tensorrt_llm._torch.visual_gen.config import (
-    DiffusionPipelineConfig,
-    create_attention_metadata_state,
-)
+from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm.visual_gen.args import AttentionConfig
 from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
@@ -56,14 +53,8 @@ def configure_checkpoint(config: DiffusionPipelineConfig, manifest: dict) -> Non
         raise ValueError("FastH3 requires VSA with the TRTLLM or CUTEDSL attention backend.")
     adapter_cls.check_device_support(config.device)
     config.attention = resolved_attention
-    # Resolve defaults before constructing the transformer and loading its trained gate.
-    if adapter_cls.needs_metadata_state and config.attention_metadata_state is None:
-        config.attention_metadata_state = create_attention_metadata_state()
     for model_config in config.model_configs.values():
         model_config.attention = config.attention.model_copy(deep=True)
-        if adapter_cls.needs_metadata_state and model_config.attention_metadata_state is None:
-            model_config.attention_metadata_state = create_attention_metadata_state()
-    config.primary_pretrained_config._fasth3_manifest = manifest
 
 
 class FastH3Pipeline(H3PipelineBase):
@@ -80,11 +71,7 @@ class FastH3Pipeline(H3PipelineBase):
         )
 
     def load_standard_components(self, checkpoint_dir, device, skip_components=None, **kwargs):
-        pretrained = getattr(self.pipeline_config, "primary_pretrained_config", None)
-        manifest = getattr(pretrained, "_fasth3_manifest", None)
-        self._fastvideo_inference = (
-            manifest if manifest is not None else load_fasth3_manifest(checkpoint_dir)
-        )
+        self._fastvideo_inference = load_fasth3_manifest(checkpoint_dir)
         return super().load_standard_components(checkpoint_dir, device, skip_components, **kwargs)
 
     @property

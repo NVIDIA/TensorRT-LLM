@@ -51,3 +51,38 @@ def test_valid_key_length_fits_kv():
         fa4.flash_attention_4.is_valid(
             q, q, q, softmax_scale=0.125, seqused_k=torch.tensor([5], dtype=torch.int32)
         )
+
+
+@pytest.mark.cpu_only
+def test_importing_flash_attention_4_has_no_env_or_loader_side_effects(monkeypatch):
+    import importlib
+    import os
+
+    from tensorrt_llm._torch import cute_dsl_utils
+
+    calls: list[int] = []
+    orig_loader = cute_dsl_utils.load_flash_attn_cute_forward
+    orig_fwd = fa4._flash_attn_fwd
+    orig_err = fa4._flash_attn_fwd_import_error
+    orig_init = fa4._flash_attn_initialized
+    monkeypatch.delenv("FA_DISABLE_2CTA", raising=False)
+    monkeypatch.setattr(
+        cute_dsl_utils,
+        "load_flash_attn_cute_forward",
+        lambda: (calls.append(1), None)[1],
+    )
+    try:
+        reloaded = importlib.reload(fa4)
+        assert "FA_DISABLE_2CTA" not in os.environ
+        assert reloaded._flash_attn_initialized is False
+        assert calls == []
+
+        reloaded._ensure_flash_attn_fwd()
+        assert os.environ.get("FA_DISABLE_2CTA") == "1"
+        assert reloaded._flash_attn_initialized is True
+        assert calls == [1]
+    finally:
+        monkeypatch.setattr(cute_dsl_utils, "load_flash_attn_cute_forward", orig_loader)
+        fa4._flash_attn_fwd = orig_fwd
+        fa4._flash_attn_fwd_import_error = orig_err
+        fa4._flash_attn_initialized = orig_init

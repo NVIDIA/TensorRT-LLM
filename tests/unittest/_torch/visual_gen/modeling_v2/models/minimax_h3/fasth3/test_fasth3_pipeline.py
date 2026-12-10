@@ -207,13 +207,8 @@ def test_fasth3_manifest_metadata_controls_pipeline_defaults(
     assert config.attention.sparse_attention_config.algorithm == "vsa"
     assert config.attention.sparse_attention_config.vsa_sparsity == expected_sparsity
     assert config.primary_model_config.attention == config.attention
-    if expected_backend == "TRTLLM":
-        assert config.attention_metadata_state == {"metadata_cache": {}}
-        assert config.primary_model_config.attention_metadata_state == {"metadata_cache": {}}
-        assert (
-            config.primary_model_config.attention_metadata_state
-            is not config.attention_metadata_state
-        )
+    assert config.attention_metadata_state is None
+    assert not hasattr(config.primary_pretrained_config, "_fasth3_manifest")
 
     assert "fastvideo_inference" not in config.extra_attrs
     pipeline = SyntheticFastH3Pipeline()
@@ -301,4 +296,5 @@ def test_fasth3_configure_checkpoint_accepts_quantized_trtllm_vsa(
     assert route(config, str(tmp_path)) is FastH3Pipeline
     assert type(config.attention.quant_attention_config).__name__ == expected_type
     assert resolve_h3_attention_cls(config.attention) is H3PrimsRoutedAttention
-    assert config.attention_metadata_state == {"metadata_cache": {}}
+    assert config.attention_metadata_state is None
+    assert not hasattr(config.primary_pretrained_config, "_fasth3_manifest")

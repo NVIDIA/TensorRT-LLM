@@ -15,11 +15,9 @@ from tensorrt_llm.visual_gen.args import AttentionConfig, SageQuantAttentionConf
 from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
 
 from .....catalog.attention import KeyPadding
-from .....catalog.attention.trtllm_context_attention import (
-    TrtllmContextWorkspace,
-    trtllm_context_attention,
-)
+from .....catalog.attention.trtllm_context_attention import trtllm_context_attention
 from .fmha_registry import H3FmhaRegistry
+from .runtime import H3AttentionRuntime
 from .skip_softmax_threshold import (
     H3SkipSoftmax,
     resolve_skip_softmax_params,
@@ -71,6 +69,7 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3TrtllmContextAttention:
         """Construct ``H3TrtllmContextAttention`` from a model config."""
         return cls(
@@ -80,6 +79,7 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
             head_dim=head_dim,
             quant_config=config.quant_config,
             attention_config=config.attention,
+            runtime=runtime,
             attention_metadata_state=config.attention_metadata_state,
             sparse_params=resolve_skip_softmax_params(config, module_name=module_name),
         )
@@ -89,7 +89,8 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
         *,
         num_heads: int,
         head_dim: int,
-        attention_metadata_state: dict,
+        runtime: H3AttentionRuntime | None = None,
+        attention_metadata_state: dict | None = None,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
         quant_config: QuantConfig | None = None,
@@ -101,7 +102,8 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
         Args:
             num_heads: Local query head count.
             head_dim: Per-head channel width.
-            attention_metadata_state: Model-scoped mutable cache holding native workspaces.
+            runtime: Model-owned ``H3AttentionRuntime`` holding bounded native workspaces.
+            attention_metadata_state: Optional legacy state dict (not mutated).
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
             quant_config: Optional model quantization config supplying ``layer_quant_mode``.
@@ -111,6 +113,7 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
         super().__init__(
             num_heads=num_heads,
             head_dim=head_dim,
+            runtime=runtime,
             attention_metadata_state=attention_metadata_state,
             layer_idx=layer_idx,
             num_kv_heads=num_kv_heads,
@@ -144,10 +147,7 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
     ) -> torch.Tensor:
         if not self.fmha.fallback_enabled:
             raise RuntimeError("Uncached H3 context attention requires the fallback FMHA library.")
-        cache = self.metadata_state.setdefault("h3_thop", {})
-        key = (q.device, batch, length)
-        if key not in cache:
-            cache[key] = TrtllmContextWorkspace(batch, length, q.device)
+        workspace = self.runtime.get_thop_workspace(q.device, batch, length)
         if self.skip_stats is None or self.skip_stats.device != q.device:
             self.skip_stats = q.new_zeros((2,), dtype=torch.uint32)
         if self.print_stats:
@@ -158,7 +158,7 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
             q.view(batch, length, packed_heads, self.head_dim),
             k.view(batch, length, self.num_kv_heads, self.head_dim) if k is not None else None,
             v.view(batch, length, self.num_kv_heads, self.head_dim) if v is not None else None,
-            cache[key],
+            workspace,
             self.skip_stats,
             num_heads=self.num_heads,
             layer_idx=self.layer_idx,

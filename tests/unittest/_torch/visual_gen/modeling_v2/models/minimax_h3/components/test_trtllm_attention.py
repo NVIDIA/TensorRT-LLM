@@ -406,3 +406,40 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
         rtol=0,
     )
     assert not torch.equal(cute_sparse_out, cute_dense_out)
+
+
+def test_h3_trtllm_workspace_lru_bounds_gpu_memory_and_cleans_up():
+    """A4: bounded h3_thop LRU keeps GPU workspace allocation steady across varying sequence lengths."""
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        MAX_THOP_WORKSPACES,
+        H3AttentionRuntime,
+    )
+
+    runtime = H3AttentionRuntime()
+    attn = H3TrtllmContextAttention(num_heads=4, head_dim=128, runtime=runtime)
+    torch.cuda.synchronize()
+    baseline_bytes = torch.cuda.memory_allocated()
+
+    lengths = [256 + 64 * i for i in range(MAX_THOP_WORKSPACES + 4)]
+    retained_after_cap = 0
+    for idx, seq_len in enumerate(lengths):
+        q = torch.randn(1, seq_len, 4, 128, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn_like(q)
+        v = torch.randn_like(q)
+        out = attn.forward(q, k, v, batch_size=1, seq_len=seq_len)
+        assert torch.isfinite(out).all()
+        del q, k, v, out
+        torch.cuda.synchronize()
+        assert len(runtime.thop_workspaces) <= MAX_THOP_WORKSPACES
+        if idx == MAX_THOP_WORKSPACES - 1:
+            retained_after_cap = torch.cuda.memory_allocated()
+
+    steady_bytes = torch.cuda.memory_allocated()
+    assert len(runtime.thop_workspaces) == MAX_THOP_WORKSPACES
+    # Steady memory with 8 distinct lengths stays bounded close to the 4-entry cap (not linear growth).
+    assert steady_bytes <= max(retained_after_cap * 2, baseline_bytes + 64 * 1024 * 1024)
+
+    runtime.cleanup()
+    torch.cuda.synchronize()
+    assert len(runtime.thop_workspaces) == 0
+    assert torch.cuda.memory_allocated() <= baseline_bytes + 4 * 1024 * 1024

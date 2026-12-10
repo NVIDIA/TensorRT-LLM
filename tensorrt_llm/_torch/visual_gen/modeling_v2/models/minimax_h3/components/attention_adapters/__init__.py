@@ -22,6 +22,7 @@ from .fa4 import H3FA4Attention
 from .flashinfer import H3FlashInferAttention
 from .prims_dense import H3PrimsDenseAttention, PrimTSValueGrouping
 from .prims_routed import H3PrimsRoutedAttention
+from .runtime import MAX_THOP_WORKSPACES, H3AttentionRuntime
 from .scheduled_sparse import H3ScheduledSparseAttention
 from .skip_softmax_threshold import H3SkipSoftmax
 from .sol import H3SolAttention
@@ -31,6 +32,7 @@ from .vanilla import H3VanillaAttention
 __all__ = [
     "H3AdapterBase",
     "H3AttentionAdapter",
+    "H3AttentionRuntime",
     "H3BlockSparseAttention",
     "H3CudnnAttention",
     "H3CuteFMHAAttention",
@@ -45,6 +47,7 @@ __all__ = [
     "H3SolAttention",
     "H3TrtllmContextAttention",
     "H3VanillaAttention",
+    "MAX_THOP_WORKSPACES",
     "PADDED_ATTENTION",
     "PrimTSValueGrouping",
     "create_h3_attention",

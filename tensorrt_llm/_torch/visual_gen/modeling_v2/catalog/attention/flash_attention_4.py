@@ -49,24 +49,38 @@ def _install_flash_attn_tile_scheduler_compatibility() -> None:
     work_tile_info.is_valid_tile = property(is_valid_tile)
 
 
-# FA4 reads this setting when its CuTe interface is first imported.
-os.environ.setdefault("FA_DISABLE_2CTA", "1")
+_flash_attn_fwd = None
 _flash_attn_fwd_import_error = None
-try:
-    _flash_attn_fwd = load_flash_attn_cute_forward()
-    _install_flash_attn_tile_scheduler_compatibility()
-except (AttributeError, ImportError, OSError) as e:
-    _flash_attn_fwd = None
-    _flash_attn_fwd_import_error = e
+_flash_attn_initialized = False
+
+
+def _ensure_flash_attn_fwd():
+    """Load FA4 and install CUTLASS tile-scheduler compatibility lazily on first call."""
+    global _flash_attn_fwd, _flash_attn_fwd_import_error, _flash_attn_initialized
+    if _flash_attn_fwd is not None or _flash_attn_fwd_import_error is not None:
+        return _flash_attn_fwd
+    if _flash_attn_initialized:
+        return _flash_attn_fwd
+    _flash_attn_initialized = True
+    # FA4 reads this setting when its CuTe interface is first imported.
+    os.environ.setdefault("FA_DISABLE_2CTA", "1")
+    try:
+        _flash_attn_fwd = load_flash_attn_cute_forward()
+        _install_flash_attn_tile_scheduler_compatibility()
+    except (AttributeError, ImportError, OSError) as e:
+        _flash_attn_fwd = None
+        _flash_attn_fwd_import_error = e
+    return _flash_attn_fwd
 
 
 @torch.compiler.disable
 def _run_fa4(q, k, v, softmax_scale, causal, seqused_k):
-    if _flash_attn_fwd is None:
+    fwd = _ensure_flash_attn_fwd()
+    if fwd is None:
         raise ImportError(
             f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"
         ) from _flash_attn_fwd_import_error
-    output, lse, *_ = _flash_attn_fwd(
+    output, lse, *_ = fwd(
         q,
         k,
         v,

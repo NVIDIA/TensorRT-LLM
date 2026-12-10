@@ -29,6 +29,7 @@ from ..ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rota
 from ..ops.vsa import H3VSAMetadata, h3_vsa_attention
 from .attention_adapters.base import filter_adapter_inputs
 from .attention_adapters.dispatch import create_h3_attention
+from .attention_adapters.runtime import H3AttentionRuntime
 from .linear import Linear, shard_bounds
 from .norm import PerHeadRMSNorm
 from .ulysses_attention import wrap_parallel_attention
@@ -96,6 +97,7 @@ class MiniMaxH3Attention(nn.Module):
         model_config: DiffusionModelConfig,
         layer_idx: int,
         module_name: str,
+        attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
         super().__init__()
         self.head_dim = attention_head_dim
@@ -184,15 +186,17 @@ class MiniMaxH3Attention(nn.Module):
                 )
             ]
         )
+        runtime = attention_runtime if attention_runtime is not None else H3AttentionRuntime()
         inner = create_h3_attention(
             self._inner_attention_config(model_config),
             num_heads=self.local_num_attention_heads // u,
             head_dim=attention_head_dim,
             layer_idx=layer_idx,
             module_name=module_name,
+            runtime=runtime,
         )
         self.attn = wrap_parallel_attention(
-            inner, visual_gen_mapping=vgm, async_ulysses=self.use_async_ulysses, config=model_config
+            inner, visual_gen_mapping=vgm, async_ulysses=self.use_async_ulysses, runtime=runtime
         )
 
     def _inner_attention_config(self, model_config: DiffusionModelConfig) -> DiffusionModelConfig:
