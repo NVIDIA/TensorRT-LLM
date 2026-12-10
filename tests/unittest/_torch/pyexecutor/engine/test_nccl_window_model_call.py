@@ -190,6 +190,15 @@ def test_engine_scopes_unwind_nested_failure_before_next_forward(scope_calls: li
         ((), True, 1),
         ((), True, 0),
     ]
-    assert scope_calls[0][2] == 0
-    assert scope_calls[-1][2:] == ((id(output),), False, 0)
+    recovered_inputs = (id(hidden), id(seq_lens))
+    nested_inputs = (id(hidden),)
+    recovered_outputs = (id(output),)
+    assert scope_calls == [
+        ("begin", recovered_inputs, 0),
+        ("begin", nested_inputs, 1),
+        ("begin", nested_inputs, 2),
+        ("end", nested_inputs, recovered_outputs, False, 2),
+        ("end", nested_inputs, recovered_outputs, False, 1),
+        ("end", recovered_inputs, recovered_outputs, False, 0),
+    ]
     assert metadata.request_ids.visits == 2
