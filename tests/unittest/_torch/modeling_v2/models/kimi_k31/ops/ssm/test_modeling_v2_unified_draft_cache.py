@@ -37,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_man
     MambaHybridCacheManagerV2,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState, get_draft_token_length
+from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.mapping import Mapping
@@ -235,6 +236,27 @@ def test_a_history_behind_the_committed_cache_needs_only_the_kept_window(
     pages[2] = BAD_PAGE_INDEX
     with pytest.raises(ValueError, match="missing pages"):
         manager.get_draft_block_indices([7])
+
+
+class _StoringWorker(UnifiedDraftCacheWorkerMixin, DFlashWorker):
+    """The mixin over the engine worker, built without its constructor."""
+
+
+@pytest.mark.parametrize("cp_size", [1, 8])
+def test_a_helix_context_store_fits_a_prompt_past_the_window(cp_size: int) -> None:
+    """A table entry is one ledger block (``cp_size`` pages of 64), so a prompt past the drafter's window fits the
+    allocation the context store checks; a store refused as overflowing leaves the slot at length 0, and the first
+    generation step then writes into the window-released leading page (-1)."""
+    page_size, prompt = 64, 1500
+    blocks = -(-prompt // (page_size * cp_size))
+    worker = object.__new__(_StoringWorker)
+    worker._ctx_kv_manager = SimpleNamespace(has_standalone_draft_cache=True)
+    worker._helix_mapping = SimpleNamespace(cp_size=cp_size, cp_rank=3) if cp_size > 1 else None
+    worker._ctx_page_size = page_size
+    worker._ctx_block_tables = torch.zeros((1, blocks), dtype=torch.int32)
+    worker._ctx_block_counts = torch.tensor([blocks])
+    assert worker._ctx_store_capacity(1) == [blocks * page_size * cp_size]
+    assert worker._ctx_store_capacity(1)[0] >= prompt
 
 
 def test_a_dummy_requests_draft_table_lists_the_pages_it_holds():

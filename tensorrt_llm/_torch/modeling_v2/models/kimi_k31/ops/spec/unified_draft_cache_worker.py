@@ -233,6 +233,15 @@ class UnifiedDraftCacheWorkerMixin:
         )
         self._write_slot_values(self._ctx_position_offset, self._context_position_offsets)
 
+    def _ctx_store_capacity(self, num_contexts: int) -> Optional[list[int]]:
+        """The engine's per-row allocation, in global positions under Helix: a table entry is one ledger block,
+        whose ``cp_size`` rank-local pages cover ``cp_size`` times the positions of this rank's page."""
+        alloc = super()._ctx_store_capacity(num_contexts)
+        shard = self._helix_shard() if self._has_unified_draft_cache() else None
+        if alloc is None or shard is None:
+            return alloc
+        return [positions * shard.cp_size for positions in alloc]
+
     def _drop_overflowing_chunk(
         self, req_id: int, slot: int, chunk_end: int, ctx_len_updates: dict
     ) -> bool:

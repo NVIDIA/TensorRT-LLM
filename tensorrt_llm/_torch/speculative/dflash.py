@@ -1914,6 +1914,13 @@ class DFlashWorker(SpecWorkerBase):
             return None
         return -(-start // self._ctx_page_size)
 
+    def _ctx_store_capacity(self, num_contexts: int) -> Optional[list[int]]:
+        """Positions each of the first ``num_contexts`` rows' block-table allocation holds, or None
+        without a manager block table. One tolist() for the whole context store."""
+        if self._ctx_block_tables is None:
+            return None
+        return (self._ctx_block_counts[:num_contexts] * self._ctx_page_size).tolist()
+
     def _seed_generation_slot(self, slot: int, position: int, updates: dict, bases: dict) -> None:
         """Record the context length and base of a slot newly assigned to a
         generation row whose first token sits at absolute ``position``.
@@ -2226,11 +2233,7 @@ class DFlashWorker(SpecWorkerBase):
         # it must fit that row's allocation as well as the arena's length.
         # One tolist() for the whole loop: the lengths themselves come from
         # _ctx_len_host, so the loop body below stays sync-free.
-        ctx_alloc = (
-            (self._ctx_block_counts[:num_contexts] * self._ctx_page_size).tolist()
-            if self._ctx_block_tables is not None
-            else None
-        )
+        ctx_alloc = self._ctx_store_capacity(num_contexts)
         for i in range(num_contexts):
             req_id = spec_metadata.request_ids[i]
             slen = int(attn_metadata._seq_lens[i])
