@@ -142,6 +142,12 @@ processor's own normalization, so the encoder input is the same. Item digests
 read processor settings only through these two hooks and
 `mm_processor_kwargs`.
 
+`decode_videos(inputs)` returns the request with its encoded videos decoded.
+The hashing wrapper calls it before it computes the item digests, so every
+digest is known before the processor runs. The default decodes video bytes
+with the standard decoder. A processor with its own video decoder sets
+`decodes_video_bytes` and overrides it, as Kimi K2.5 does.
+
 `get_mm_framing_token_ids()` returns the token ID sequences that open and that
 close one item of each modality, as `{modality: (openings, closings)}`. The
 item search reads it for a prompt that holds multimodal special tokens when
