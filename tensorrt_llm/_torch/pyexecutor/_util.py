@@ -4846,23 +4846,29 @@ class KvCacheCreator:
             remote_donor=self._remote_donor,
         )
 
-    def expand_managers(self, resources: Dict, final_max_seq_len: int) -> None:
+    def expand_managers(self, resources: Dict, final_max_seq_len: int) -> bool:
         """Expand the preserved estimation-phase KVCacheManagerV2 in place.
 
         Args:
             resources: Resource dictionary holding the preserved ``KV_CACHE_MANAGER``.
             final_max_seq_len: Final serving maximum sequence length.
+
+        Returns:
+            ``True`` if expanded in place, or ``False`` if in-place resize was
+            rejected on any rank and the caller should fall back to rebuilding.
         """
         kv_cache_manager = resources[ResourceManagerType.KV_CACHE_MANAGER]
         assert isinstance(kv_cache_manager, KVCacheManagerV2)
         self._max_seq_len = final_max_seq_len
         self._warn_if_admitted_concurrency_outruns_graph_capture()
-        kv_cache_manager.expand_from_estimation(
-            self._kv_cache_config,
-            max_seq_len=final_max_seq_len,
-        )
+        if not kv_cache_manager.expand_from_estimation(
+                self._kv_cache_config,
+                max_seq_len=final_max_seq_len,
+        ):
+            return False
         self._max_seq_len = kv_cache_manager.max_seq_len
         kv_cache_manager.fp8_ctx_mla_kv_len_cap = self._fp8_ctx_mla_kv_len_cap
+        return True
 
     def teardown_managers(self, resources: Dict) -> None:
         """Clean up KV caches for model, draft model, and cross pool."""

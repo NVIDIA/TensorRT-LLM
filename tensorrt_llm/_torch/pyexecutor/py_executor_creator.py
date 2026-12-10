@@ -1924,8 +1924,16 @@ def _create_py_executor(
 
             with allocation_scope(ExecutorMemoryType.KV_CACHE):
                 if reuse_kv_cache_manager:
-                    kv_cache_creator.expand_managers(resources,
-                                                     model_engine_max_seq_len)
+                    if not kv_cache_creator.expand_managers(
+                            resources, model_engine_max_seq_len):
+                        # In-place resize rejected the final quota (e.g. quota
+                        # below the estimation min_slots floor); fall back to
+                        # tearing down and rebuilding the final managers.
+                        kv_cache_creator.teardown_managers(resources)
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                        kv_cache_creator._max_seq_len = model_engine_max_seq_len
+                        kv_cache_creator.build_managers(resources, False)
                 else:
                     # Before estimating KV cache size, a minimal KV cache has been allocated using
                     # create_kv_cache_manager above, which caps kv_cache_creator.max_seq_len. Restoring
@@ -1970,7 +1978,7 @@ def _create_py_executor(
             # Also past the final build, whose target manager's shutdown would withdraw the donation unmarked.
             kv_cache_creator.close_remote_donor(error)
             try:
-                if reuse_kv_cache_manager and py_executor._resources_released:
+                if reuse_kv_cache_manager and py_executor.resource_manager is None:
                     kv_cache_creator.teardown_managers(resources)
             finally:
                 py_executor.shutdown()

@@ -3548,9 +3548,11 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
     expected_igpu_host = int(((32 << 30) + (64 << 20)) * 0.5)
     igpu_mgr.impl.resize.assert_any_call(CACHE_LEVEL1, expected_igpu_host)
 
-    # 2c. Host-resize failure after successful GPU growth restores the previous
-    #     host quota, keeps estimation mode enabled, and does not publish final max_seq_len.
+    # 2c. Host-resize rejection after successful GPU growth restores both GPU and
+    #     host quotas, keeps estimation mode enabled, returns False (so caller
+    #     falls back to rebuild), and does not publish final max_seq_len.
     fail_mgr = _make_v2_stub(with_host_tier=True)
+    orig_gpu_quota = fail_mgr.impl.get_quota(GPU_LEVEL)
     orig_host_quota = fail_mgr.impl.get_quota(CACHE_LEVEL1)
     base_resize = fail_mgr.impl.resize.side_effect
     host_resize_calls: list[tuple[int, int]] = []
@@ -3573,10 +3575,9 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
             "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.is_device_integrated",
             return_value=False,
         ),
-        pytest.raises(RuntimeError, match="failed to resize host KV cache tier"),
     ):
-        fail_mgr.expand_from_estimation(base_cfg, max_seq_len=2048)
-    assert fail_mgr.impl.get_quota(GPU_LEVEL) == 512 << 20
+        assert fail_mgr.expand_from_estimation(base_cfg, max_seq_len=2048) is False
+    assert fail_mgr.impl.get_quota(GPU_LEVEL) == orig_gpu_quota
     assert fail_mgr.impl.get_quota(CACHE_LEVEL1) == orig_host_quota
     assert host_resize_calls == [(CACHE_LEVEL1, 512 << 20), (CACHE_LEVEL1, orig_host_quota)]
     assert fail_mgr.is_estimating_kv_cache is True
@@ -3748,7 +3749,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
     # Clamping stub verifies max_seq_len and max_blocks_per_seq follow post-expansion capacity.
     mgr2.impl.clamp_max_seq_len_for_mem = lambda _bs, upper: min(float(upper), 1500.0)
     page_count[0] = 256
-    creator.expand_managers(resources, final_max_seq_len=2048)
+    assert creator.expand_managers(resources, final_max_seq_len=2048) is True
     assert resources[ResourceManagerType.KV_CACHE_MANAGER] is mgr2
     assert mgr2.is_estimating_kv_cache is False
     assert mgr2.pool_generation == 1

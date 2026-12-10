@@ -1115,6 +1115,7 @@ def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place):
 
         def expand_managers(self, resources, final_max_seq_len):
             events.append(("expand", final_max_seq_len))
+            return True
 
         def teardown_managers(self, resources):
             events.append(("teardown", None))
@@ -1227,6 +1228,7 @@ def test_failed_resource_transition_closes_executor(monkeypatch, failure_stage):
             if failure_stage == "profiling":
                 raise RuntimeError("startup failure")
             if preserve_kv_cache_managers:
+                executor.resource_manager = None
                 executor._resources_released = True
 
         def teardown_managers(self, resources):

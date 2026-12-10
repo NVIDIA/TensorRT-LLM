@@ -5472,7 +5472,7 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache_config: KvCacheConfig,
         *,
         max_seq_len: int,
-    ) -> None:
+    ) -> bool:
         """Expand an estimation-phase V2 manager in place for serving.
 
         Collective across ``self.mapping`` when ``world_size > 1``. Flushes
@@ -5480,13 +5480,19 @@ class KVCacheManagerV2(BaseResourceManager):
         non-reserved profiling KV caches are closed across every rank, resets
         reuse state, and resizes the existing GPU (and optional host) VMM pools
         to the final capacity without rebuilding the native manager, preserving
-        every pool's virtual base address. On GPU or host resize failure, rolls
-        back the failed tier's quota, leaves ``is_estimating_kv_cache`` True,
-        and raises ``RuntimeError`` on every rank.
+        every pool's virtual base address. On GPU or host resize rejection (for
+        example when the requested quota is below the tier's ``min_slots`` floor
+        where construction clamps upward), rolls back the resized tier(s),
+        leaves ``is_estimating_kv_cache`` True, and returns ``False`` on every
+        rank so the caller can fall back to rebuilding the manager.
 
         Args:
             kv_cache_config: Final serving KV cache configuration.
             max_seq_len: Target maximum sequence length for serving.
+
+        Returns:
+            ``True`` if expanded in place, or ``False`` if any rank's tier
+            resize was rejected and the caller should fall back to rebuild.
         """
         if not self.is_estimating_kv_cache:
             raise RuntimeError("expand_from_estimation requires an estimation-phase manager")
@@ -5517,7 +5523,7 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
         # Resize GPU tier (collective status sync when world_size > 1 so ranks
-        # fail together rather than diverging on a partial-rank resize error).
+        # decide together whether to continue in place or fall back to rebuild).
         previous_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
         local_gpu_resized = bool(self.impl.resize(GPU_LEVEL, gpu_quota))
         gpu_resized = local_gpu_resized
@@ -5527,15 +5533,11 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         if not gpu_resized:
             self.impl.resize(GPU_LEVEL, previous_gpu_quota)
-            if not local_gpu_resized:
-                raise RuntimeError(
-                    "KVCacheManagerV2: failed to resize GPU KV cache tier on this rank to "
-                    f"{gpu_quota / (1 << 30):.2f}GiB"
-                )
-            raise RuntimeError(
-                "KVCacheManagerV2: resizing GPU KV cache tier to "
-                f"{gpu_quota / (1 << 30):.2f}GiB failed on another rank; see the other ranks' logs."
+            logger.warning(
+                "KVCacheManagerV2: in-place GPU tier resize to "
+                f"{gpu_quota / (1 << 30):.2f}GiB was rejected; falling back to rebuild."
             )
+            return False
 
         final_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
         logger.info(
@@ -5602,16 +5604,13 @@ class KVCacheManagerV2(BaseResourceManager):
                 if not host_resized:
                     if needs_host_resize:
                         self.impl.resize(CACHE_LEVEL1, current_host_quota)
-                    if not local_host_resized:
-                        raise RuntimeError(
-                            "KVCacheManagerV2: failed to resize host KV cache tier on this rank "
-                            f"to {target_host_quota / (1 << 30):.2f}GiB"
-                        )
-                    raise RuntimeError(
-                        "KVCacheManagerV2: resizing host KV cache tier to "
-                        f"{target_host_quota / (1 << 30):.2f}GiB failed on another rank; "
-                        "see the other ranks' logs."
+                    self.impl.resize(GPU_LEVEL, previous_gpu_quota)
+                    logger.warning(
+                        "KVCacheManagerV2: in-place host tier resize to "
+                        f"{target_host_quota / (1 << 30):.2f}GiB was rejected; "
+                        "falling back to rebuild."
                     )
+                    return False
                 if needs_host_resize:
                     logger.info(
                         "KV cache manager v2 host cache quota set to "
@@ -5648,6 +5647,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self.restore_guard_page_after_sleep()
 
         self.is_estimating_kv_cache = False
+        return True
 
     def _get_external_cache_bytes(self, cache: KVCacheManagerPy) -> int:
         """Return GPU storage owned outside the native pools for this capacity."""
