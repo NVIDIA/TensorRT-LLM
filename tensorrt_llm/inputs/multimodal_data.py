@@ -422,15 +422,15 @@ class MultimodalHasher:
         cls,
         input_processor: BaseMultimodalInputProcessor,
         inputs: dict[str, Any],
-        processed: dict[str, Any],
         refs: Sequence[tuple[str, int]],
         settings: _ProcessorSettings | None = None,
     ) -> dict[tuple[str, int], bytes]:
         """Return the processing-settings digest for each (modality, index) in refs.
 
         input_processor supplies the fixed and per-item settings through its cache
-        hooks, and inputs the request kwargs. processed holds the processed media.
-        settings records the media decoded during this call.
+        hooks, and inputs the request kwargs. Every value comes from the request's
+        inputs, none from the processed media. settings records the media decoded
+        during this call.
         """
         kwargs = inputs.get("mm_processor_kwargs") or {}
         settings_digest = cls._settings_digest(input_processor, kwargs)
@@ -443,10 +443,7 @@ class MultimodalHasher:
             items = items if isinstance(items, list) else [items]
             if not items:
                 continue
-            data = processed.get(modality)
-            item_settings = input_processor.get_cache_item_settings(
-                modality, items, data if isinstance(data, dict) else {}, kwargs
-            )
+            hash_inputs = input_processor.get_mm_item_hash_inputs(modality, items, inputs)
             scope = settings_digest
             records = None
             if modality == "video" and kwargs:
@@ -488,7 +485,7 @@ class MultimodalHasher:
                         conventions[fmt[0], leading_dim in (1, 3)] = None
                 options: list[object] = [
                     formats[0] if len(set(formats)) == 1 else formats,
-                    item_settings[i],
+                    hash_inputs[i],
                 ]
                 if records is not None:
                     record = records[i]
