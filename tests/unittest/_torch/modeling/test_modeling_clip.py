@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -79,8 +80,35 @@ class TestCLIPVisionModel(unittest.TestCase):
         clip.setup_attn_metadata(max_num_tokens=16)
         clip.load_weights(HFCLIPVisionModel(vision_config).state_dict())
         pixels = torch.randn(2, 3, 32, 32, dtype=torch.float16, device="cuda")
-        states = clip(pixels, attn_metadata=clip.prepare_attn_metadata(2))
+        attn_metadata = clip.prepare_attn_metadata(2)
+        states = clip(pixels, attn_metadata=attn_metadata)
         self.assertEqual(len(states), vision_config.num_hidden_layers + 1)
+
+        layers = list(clip.vision_model.encoder.layers)
+        executed = []
+        with ExitStack() as hooks:
+            for layer in layers:
+                hooks.enter_context(
+                    layer.register_forward_hook(
+                        lambda module, *_: executed.append(module)))
+            for index, count in ((0, 0), (1, 1), (-1, len(layers))):
+                with self.subTest(hidden_state_index=index):
+                    executed.clear()
+                    state, = clip(pixels,
+                                  attn_metadata=attn_metadata,
+                                  hidden_state_index=index)
+                    torch.testing.assert_close(state,
+                                               states[index],
+                                               rtol=0,
+                                               atol=0)
+                    self.assertEqual(executed, layers[:count])
+        for index in (3, -4):
+            with self.subTest(
+                    hidden_state_index=index), self.assertRaises(IndexError):
+                clip(pixels,
+                     attn_metadata=attn_metadata,
+                     hidden_state_index=index)
+
         params = MultimodalParams(
             multimodal_data={
                 "image": {
@@ -89,7 +117,7 @@ class TestCLIPVisionModel(unittest.TestCase):
                 }
             })
         selected = []
-        last_layer = clip.vision_model.encoder.layers[-1]
+        last_layer = layers[-1]
         with last_layer.register_forward_hook(
                 lambda *_: self.fail("LLaVA-NeXT executed the last CLIP layer")
         ), tower.mm_projector.register_forward_pre_hook(
