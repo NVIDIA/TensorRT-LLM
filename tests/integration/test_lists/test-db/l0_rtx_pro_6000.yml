@@ -39,7 +39,15 @@ l0_rtx_pro_6000:
   - unittest/_torch/visual_gen/test_attention_cudnn.py
   # FLUX 3 NVFP4 CuTe DSL kernels (SM120) and the blocks that dispatch to them.
   - unittest/_torch/visual_gen/test_flux3_sm120_nvfp4_kernel.py
+  # VisualGen Modeling V2 catalog and FLUX.3 family ops (sm_120).
+  - unittest/_torch/visual_gen/modeling_v2/catalog/attention
+  - unittest/_torch/visual_gen/modeling_v2/catalog/gemm
+  - unittest/_torch/visual_gen/modeling_v2/models/flux3/ops
+  - visual_gen/test_flux3_modeling_v2.py::test_flux3_modeling_v2_lpips_against_v1
   - unittest/_torch/visual_gen/test_flux3_quantization.py -k "sm120"
+  # FLUX 3 VAE modes: exact / fp8 ops and VAEs against the FP32 Diffusers VAE.
+  - unittest/_torch/visual_gen/test_flux3_fast_vae.py -m "not cpu_only"
+  - examples/visual_gen/test_visual_gen_flux.py::test_flux3_vae_mode_example[fp8]
   # - unittest/_torch/modeling -k "modeling_qwen3" # https://nvbugs/5234573
   - unittest/_torch/attention/test_attention_mla.py
   - unittest/_torch/attention/test_pixtral_head104_attention.py

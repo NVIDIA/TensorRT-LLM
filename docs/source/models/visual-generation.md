@@ -197,6 +197,36 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
 - `TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1` autotunes the fused `fp8r` GEMMs during warmup and caches the
   tactics in `TRTLLM_FLUX3_PRIMS_TS_CACHE_DIR` (default `~/.cache/tensorrt_llm/flux3_prims_ts`),
   which every rank must be able to read.
+- `pipeline_config.vae_mode` selects how the VAE runs (reference-image encode and final decode):
+  - `fp32` (default): the Diffusers VAE in FP32, eager.
+  - `exact`: the same FP32 math compiled whole with `torch.compile` per resolution on
+    channels_last weights, with each upsample as one stride-2 transposed convolution and a fused
+    output tail. Output matches `fp32` within FP32 rounding. Runs on any CUDA GPU. Convolutions
+    follow PyTorch's TF32 setting, as `fp32` does (TF32 is on by default for cuDNN).
+  - `fp8`: the `exact` encoder plus a decoder with a BF16 trunk, E4M3 ResnetBlock convolutions
+    (cuDNN frontend), split E4M3 mid-block attention and the fused tail. SM120 GPUs only (for
+    example RTX PRO 6000 Blackwell); needs `nvidia-cudnn-frontend`. It decodes one image whose
+    mid-block token count (height / 8 * width / 8) the split attention takes, including
+    512x512, 1024x1024 and 2048x2048; other sizes and batches fall back to the `exact` decoder
+    with a warning. The 2048x2048 decode needs a 17 GB scratch buffer for the attention scores.
+
+  On RTX PRO 6000 Blackwell (klein, 2048x2048), decode takes 0.80 s with `fp32`, 0.51 s with
+  `exact` and 0.12 s with `fp8`, and encode takes 0.51 s with `fp32` and 0.36 s with `exact` or
+  `fp8`. Against `fp32`, `exact` decodes at 85 dB PSNR (130 dB with TF32 off), and `fp8` decodes
+  at 49-53 dB PSNR with LPIPS below 5e-4.
+
+  `exact` and `fp8` compile for each warmup resolution and each reference size warmup encodes,
+  which adds about a minute per resolution to startup. A size that was not warmed runs the eager
+  `fp32` VAE rather than compiling during a request, so list every size you serve in
+  `compilation_config.resolutions`. If compilation fails, `exact` logs it and runs `fp32`.
+
+  ```yaml
+  pipeline_config:
+    variant: nvfp4
+    vae_mode: fp8
+  compilation_config:
+    resolutions: [[1024, 1024], [2048, 2048]]
+  ```
 - SOL-Attn is recommended with `tau: 1.0` and `disabled_until_timestep: 0.96`. It requires
   `parallel_config.ulysses_size: 1`.
 - For VC-Attention, set `algorithm: vc_attention` with `repair_budget: 0.005` to run faster

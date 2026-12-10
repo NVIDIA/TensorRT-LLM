@@ -38,6 +38,7 @@ add_subdirectory(csa2SparseContext)
 add_subdirectory(csa2SparseDecode)
 add_subdirectory(csa2Indexer)
 add_subdirectory(fusedSampling)
+add_subdirectory(visualGen)
 
 file(GLOB_RECURSE SRC_CPP *.cpp)
 file(GLOB_RECURSE SRC_CU *.cu)
@@ -93,6 +94,11 @@ list(FILTER SRC_CPP EXCLUDE REGEX "csa2Indexer/.*")
 list(FILTER SRC_CU EXCLUDE REGEX "csa2Indexer/.*")
 list(FILTER SRC_CPP EXCLUDE REGEX "fusedSampling/.*")
 list(FILTER SRC_CU EXCLUDE REGEX "fusedSampling/.*")
+# VisualGen Modeling V2 kernels build their own sm_120-family OBJECT library
+# (visualGen/CMakeLists.txt); the catalog FP8 attention launcher is built with
+# the generated context FMHA kernels (contextFusedMultiHeadAttention/).
+list(FILTER SRC_CPP EXCLUDE REGEX "/kernels/visualGen/.*")
+list(FILTER SRC_CU EXCLUDE REGEX "/kernels/visualGen/.*")
 # Marlin is built as its own architecture-scoped OBJECT library below.
 list(FILTER SRC_CPP EXCLUDE REGEX "marlin/.*")
 list(FILTER SRC_CU EXCLUDE REGEX "marlin/.*")
@@ -178,9 +184,13 @@ set_property(TARGET minimax_m3_sm107_src PROPERTY CUDA_ARCHITECTURES
 
 add_library(
   kernels_src STATIC
-  ${SRC_CPP} ${SRC_CU} ${MOE_KERNELS_SRC}
+  ${SRC_CPP}
+  ${SRC_CU}
+  ${MOE_KERNELS_SRC}
   $<$<TARGET_EXISTS:marlin_src>:$<TARGET_OBJECTS:marlin_src>>
-  $<TARGET_OBJECTS:minimax_m3_attn_src> $<TARGET_OBJECTS:minimax_m3_sm107_src>)
+  $<TARGET_OBJECTS:minimax_m3_attn_src>
+  $<TARGET_OBJECTS:minimax_m3_sm107_src>
+  $<TARGET_OBJECTS:visual_gen_kernels_src>)
 set_property(TARGET kernels_src PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_property(TARGET kernels_src PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
 target_include_directories(

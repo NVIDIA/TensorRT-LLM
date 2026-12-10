@@ -12,7 +12,9 @@ from typing import (
     Any,
     Callable,
     Dict,
+    FrozenSet,
     Hashable,
+    Iterable,
     List,
     Optional,
     Protocol,
@@ -82,6 +84,13 @@ class ExtraKeyFn(Protocol):
     def __call__(self, *args: Any, **kwargs: Any) -> Optional[Hashable]: ...
 
 
+def _version_of(tensor: torch.Tensor) -> Optional[int]:
+    """The tensor's in-place write counter, or None for an inference tensor (which has none)."""
+    if tensor.is_inference():
+        return None
+    return tensor._version
+
+
 @dataclass
 class CUDAGraphRunnerConfig:
     """Configuration for the CUDAGraphRunner."""
@@ -149,6 +158,31 @@ class CUDAGraphRunner:
         self._graph_output_refs: Dict[KeyType, Any] = {}
         self.static_inputs: Dict[KeyType, Tuple[List[Any], Dict[str, Any]]] = {}
         self.memory_pool = config.cuda_graph_mem_pool
+        # Copy skip for step-invariant tensor kwargs (see register_reusable_inputs). Each
+        # (graph key, kwarg) slot remembers the source last copied into its static buffer by a
+        # WEAK reference and that tensor's version counter: a freed source can never match (a
+        # new tensor at a recycled id is a different object), the runner keeps no request's
+        # inputs alive, and an in-place write to the source since its copy forces a recopy.
+        # An empty allowlist (the default) copies every kwarg on every replay.
+        self._reusable_inputs: FrozenSet[str] = frozenset()
+        self._last_src: Dict[Tuple[KeyType, str], Tuple[weakref.ref, Optional[int]]] = {}
+
+    def register_reusable_inputs(self, names: Iterable[str]) -> None:
+        """Let replay skip ``copy_`` for the tensor kwargs named in ``names``.
+
+        For such a kwarg, replay copies only when the source tensor differs from the one last
+        copied into that graph's static buffer, or was written in place since. Inference-mode
+        tensors carry no version counter, so for them the caller guarantees that a source is
+        never written in place after it is first passed (a fresh tensor per request). The
+        captured graph must never write that static input. Without a call (or with no names),
+        every input is copied on every replay.
+        """
+        if self.graphs:
+            raise RuntimeError(
+                "CUDA graph reusable inputs must be registered before graph capture."
+            )
+        self._reusable_inputs = frozenset(names)
+        self._last_src.clear()
 
     def register_extra_key_fn(
         self, name: str, fn: ExtraKeyFn, *, max_graphs: Optional[int] = None
@@ -225,6 +259,7 @@ class CUDAGraphRunner:
         self, key: KeyType, fn: Callable, args: Tuple[Any, ...], kwargs: Dict[str, Any]
     ) -> None:
         logger.info(f"Capturing graph for key: {key}")
+        self._last_src.clear()
 
         # One time clone of inputs
         static_args = [arg.clone() if isinstance(arg, torch.Tensor) else arg for arg in args]
@@ -287,9 +322,19 @@ class CUDAGraphRunner:
             else:
                 static_args[i] = arg
 
+        reusable = self._reusable_inputs
         for k, v in kwargs.items():
             if isinstance(v, torch.Tensor):
-                static_kwargs[k].copy_(v)
+                if k in reusable:
+                    slot = (key, k)
+                    last = self._last_src.get(slot)
+                    version = _version_of(v)
+                    if last is not None and last[0]() is v and last[1] == version:
+                        continue
+                    static_kwargs[k].copy_(v)
+                    self._last_src[slot] = (weakref.ref(v), version)
+                else:
+                    static_kwargs[k].copy_(v)
             else:
                 static_kwargs[k] = v
 
@@ -324,6 +369,7 @@ class CUDAGraphRunner:
 
     def clear(self):
         """Releases all captured graphs and the associated memory pool."""
+        self._last_src.clear()
         if not self.graphs:
             return
         for graph in self.graphs.values():

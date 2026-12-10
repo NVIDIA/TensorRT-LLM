@@ -20,6 +20,7 @@ cross-cutting sub-configs it composes. All fields carry
 subject to breaking changes.
 """
 
+import os
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple, Union
 
@@ -49,6 +50,14 @@ CacheBackendName = Literal["teacache", "cache_dit", "seacache"]
 
 
 DenoiseStep = Annotated[int, Field(ge=0, strict=True)]
+
+# The FLUX.3 Modeling V2 opt-in (tensorrt_llm/_torch/visual_gen/modeling_v2/models/flux3/routing.py).
+FLUX3_MODELING_V2_ENV_VAR = "TLLM_VISUALGEN_MODELING2_FLUX3"
+
+
+def _flux3_modeling_v2_opted_in() -> bool:
+    value = os.environ.get(FLUX3_MODELING_V2_ENV_VAR, "").strip().lower()
+    return value not in ("", "0", "off")
 
 
 class LinearQuantConfig(QuantConfig):
@@ -598,12 +607,21 @@ class AttentionConfig(StrictBaseModel):
                     f"unquantized attention."
                 )
         elif self.backend == "FLASHINFER":
-            if recipe not in FLASHINFER_RECIPES:
+            # Per-tensor FP8 Q/K/V runs only on the FLUX.3 Modeling V2 target (SM120), so it is
+            # offered only while its opt-in is set on an SM120 device. Whether the target claims
+            # the deployment is the router's decision, made after this validation: it rejects a
+            # deployment the target declines with this recipe instead of building a V1 pipeline
+            # that cannot run it.
+            recipes = FLASHINFER_RECIPES
+            if _flux3_modeling_v2_opted_in() and get_sm_version() == 120:
+                recipes = recipes | {("fp8", "fp8", "per_tensor")}
+            if recipe not in recipes:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
                     f"for backend='FLASHINFER'. Supported recipes "
                     f"(qk_dtype, v_dtype, v_scale_granularity): "
-                    f"{sorted(FLASHINFER_RECIPES)}."
+                    f"{sorted(recipes)}. ('fp8', 'fp8', 'per_tensor') is the FLUX.3 Modeling V2 "
+                    f"target's (SM120); set {FLUX3_MODELING_V2_ENV_VAR}=1 to use it."
                 )
         else:
             raise ValueError(
