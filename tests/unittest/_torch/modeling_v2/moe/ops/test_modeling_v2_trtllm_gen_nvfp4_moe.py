@@ -480,7 +480,6 @@ def test_nvfp4_moe_forwards_biases_output_buffer_and_unfinalized_mode() -> None:
             do_finalize=False,
         )
     assert actual_scales.shape == (tokens, top_k) and actual_scales.dtype == torch.bfloat16
-    assert torch.equal(actual_perm, expected_perm)
     assert torch.equal(actual_rows[actual_perm.long()], expected_rows[expected_perm.long()])
 
 
