@@ -21,14 +21,15 @@ import time
 import weakref
 from collections import UserDict
 from collections.abc import Iterator
-from pathlib import Path
 from queue import Empty
 from threading import Thread
-from typing import Literal
+from types import SimpleNamespace
+from typing import Any, Literal
 
 import pytest
 import zmq
 
+from tensorrt_llm.executor import ipc as ipc_module
 from tensorrt_llm.executor.ipc import SERVE_ENGINE_FRAME_MAGIC, RawServeEngineFrame, ZeroMqQueue
 
 pytestmark = pytest.mark.cpu_only
@@ -1187,14 +1188,11 @@ class TestIpcInvalidFrameHandling:
             client.close()
             server.close()
 
-    def test_strict_serve_engine_wire_drops_unauthenticated_frames(self, tmp_path: Path) -> None:
+    def test_strict_serve_engine_wire_drops_unauthenticated_frames(self) -> None:
         """Strict serve_engine mode drops unauthenticated frames before strict/format errors."""
-        from tensorrt_llm.executor.ipc import HmacVerificationError
         from tensorrt_llm.executor.zmq_wire.transport import FrameAuthError, StrictProtoWireError
 
-        endpoint = f"ipc://{tmp_path / 'strict_pull.sock'}"
         server = ZeroMqQueue(
-            address=(endpoint, None),
             socket_type=zmq.PULL,
             is_server=True,
             name="strict_pull_server",
@@ -1206,7 +1204,7 @@ class TestIpcInvalidFrameHandling:
         raw_push.setsockopt(zmq.LINGER, 0)
         try:
             server.setup_lazily()
-            raw_push.connect(endpoint)
+            raw_push.connect(server.address_endpoint)
 
             # Unauthenticated non-0x53 frame, unauthenticated 0x53 frame, and truncated 0x53 frame.
             forged_pickle = pickle.dumps({"forged": True}) + b"\x00" * 32
@@ -1233,12 +1231,63 @@ class TestIpcInvalidFrameHandling:
                 server._parse_data(truncated_wire)
 
             # Direct _parse_data verifies HMAC before strict-mode checks on unauthenticated pickle.
+            from tensorrt_llm.executor.ipc import HmacVerificationError
+
             with pytest.raises(HmacVerificationError, match="HMAC verification failed"):
                 server._parse_data(forged_pickle)
         finally:
             raw_push.close()
             raw_ctx.term()
             server.socket.setsockopt(zmq.LINGER, 0)
+            server.close()
+
+    def test_connected_socket_raises_on_unauthenticated_frame(self) -> None:
+        """Connected client sockets preserve per-part receive and HMAC errors."""
+        server = ZeroMqQueue(socket_type=zmq.PAIR, is_server=True, name="pair_server_ctrl")
+        valid_client = ZeroMqQueue(
+            address=server.address,
+            socket_type=zmq.PAIR,
+            is_server=False,
+            name="pair_client_valid",
+        )
+        try:
+            server.setup_lazily()
+            valid_client.setup_lazily()
+            server.socket.send_multipart(
+                [
+                    server._prepare_data({"part": 1}),
+                    server._prepare_data({"part": 2}),
+                ]
+            )
+            assert valid_client.get(timeout=2.0) == {"part": 1}
+            assert valid_client.get(timeout=2.0) == {"part": 2}
+        finally:
+            valid_client.socket.setsockopt(zmq.LINGER, 0)
+            server.socket.setsockopt(zmq.LINGER, 0)
+            valid_client.close()
+            server.close()
+
+        server = ZeroMqQueue(socket_type=zmq.PAIR, is_server=True, name="pair_server_mismatch")
+        wrong_key = b"\x01" * 32
+        if wrong_key == server.hmac_key:
+            wrong_key = b"\x02" * 32
+        client = ZeroMqQueue(
+            address=(server.address_endpoint, wrong_key),
+            socket_type=zmq.PAIR,
+            is_server=False,
+            name="pair_client_mismatch",
+        )
+        try:
+            server.setup_lazily()
+            client.setup_lazily()
+            server.put({"from": "server"})
+            assert client.poll(2.0) is True
+            with pytest.raises(RuntimeError, match="HMAC verification failed"):
+                client.get(timeout=2.0)
+        finally:
+            client.socket.setsockopt(zmq.LINGER, 0)
+            server.socket.setsockopt(zmq.LINGER, 0)
+            client.close()
             server.close()
 
     def test_router_drops_invalid_frames_without_clobbering_last_identity(self) -> None:
@@ -1350,7 +1399,9 @@ class TestIpcInvalidFrameHandling:
                 raw_ctx.term()
 
     @pytest.mark.asyncio
-    async def test_async_pull_drops_invalid_and_multipart_frames(self) -> None:
+    async def test_async_pull_drops_invalid_and_multipart_frames(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Async PULL drops unauthenticated and multipart frames across get_async and noblock."""
         server, raw_push = self._make_preloaded_pull("async_pull_preloaded", is_async=True)
         try:
@@ -1393,6 +1444,36 @@ class TestIpcInvalidFrameHandling:
             assert await server.get_async_noblock(timeout=2.0) == {"pull_step": 2}
             assert events == ["drop", "sibling", "drop", "accept"]
             await asyncio.gather(*scheduled_tasks)
+
+            # Sub-millisecond positive remainder rounds up to 1 ms instead of timing out early.
+            poll_timeouts: list[int | None] = []
+            orig_poller_poll = zmq.asyncio.Poller.poll
+            clock_now = 100.0
+            fake_clock_loop = SimpleNamespace(time=lambda: clock_now)
+
+            class _ClockAsyncioProxy:
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(asyncio, name)
+
+                def get_event_loop(self) -> Any:
+                    return fake_clock_loop
+
+            async def tracked_poll(
+                poller_self: zmq.asyncio.Poller, timeout: int | None = None
+            ) -> list[tuple[object, int]]:
+                nonlocal clock_now
+                poll_timeouts.append(timeout)
+                result = await orig_poller_poll(poller_self, timeout=timeout)
+                clock_now += max(timeout or 0, 1) / 1000.0
+                return result
+
+            with monkeypatch.context() as mp:
+                mp.setattr(ipc_module, "asyncio", _ClockAsyncioProxy())
+                mp.setattr(zmq.asyncio.Poller, "poll", tracked_poll)
+                with pytest.raises(asyncio.TimeoutError):
+                    await server.get_async_noblock(timeout=0.0005)
+                assert poll_timeouts == [1]
+                assert clock_now >= 100.0005
         finally:
             raw_push.close()
             server.socket.setsockopt(zmq.LINGER, 0)

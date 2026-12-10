@@ -78,6 +78,7 @@ class ZeroMqQueue:
     _staged_message: Optional[tuple[bytes, Optional[bytes]]] = None
     parse_gate: Optional[Callable[[], None]] = None
     is_async: bool = False
+    is_server: bool = False
     name: Optional[str] = None
 
     def __init__(self,
@@ -249,13 +250,17 @@ class ZeroMqQueue:
         """
         self._zmq_thread_id = None
 
+    def _drop_invalid_frames(self) -> bool:
+        """Drop invalid inbound frames on bound listener sockets; raise on connected peers."""
+        return self.should_bind_socket()
+
     def poll(self, timeout: float) -> bool:
         """Wait up to ``timeout`` seconds for a readable message.
 
-        On synchronous HMAC queues without ``parse_gate``, invalid frames are
-        discarded and the first authenticated frame is staged for the next
-        ``get()`` / ``drain()``. On async or gated queues this remains a raw
-        socket readiness probe.
+        On bound synchronous HMAC queues without ``parse_gate``, invalid frames
+        are discarded and the first authenticated frame is staged for the next
+        ``get()`` / ``drain()``. On async, gated, or connected client queues
+        this remains a raw socket readiness probe.
 
         Parameters:
             timeout (float): Timeout in seconds
@@ -267,7 +272,8 @@ class ZeroMqQueue:
             return True
 
         if (self.is_async or not self.use_hmac_encryption
-                or self.parse_gate is not None):
+                or self.parse_gate is not None
+                or not self._drop_invalid_frames()):
             events = dict(self.poller.poll(timeout=timeout * 1000))
             return bool(events.get(self.socket, 0) & zmq.POLLIN)
 
@@ -518,10 +524,10 @@ class ZeroMqQueue:
                     exc.__traceback__ = None
             # Keep the wait outside the exception handler so its traceback
             # cannot remain active while this coroutine receives another item.
-            remaining_ms = int(
-                (deadline - asyncio.get_event_loop().time()) * 1000)
-            if remaining_ms <= 0:
+            remaining_s = deadline - asyncio.get_event_loop().time()
+            if remaining_s <= 0:
                 raise asyncio.TimeoutError()
+            remaining_ms = max(1, math.ceil(remaining_s * 1000))
             if dropped and (self.socket.get(zmq.EVENTS) & zmq.POLLIN):
                 await asyncio.sleep(0)
                 continue
@@ -817,7 +823,7 @@ class ZeroMqQueue:
             return True, data, identity
 
         data = self._socket_recv_sync(flags=flags)
-        if self.socket.getsockopt(zmq.RCVMORE):
+        if self._drop_invalid_frames() and self.socket.getsockopt(zmq.RCVMORE):
             extra = self._drain_extra_frames()
             logger.warning(
                 f"Dropping malformed multipart IPC message ({1 + extra} frames) "
@@ -836,7 +842,8 @@ class ZeroMqQueue:
     ) -> tuple[bool, Any]:
         if wait_parse_gate:
             self._wait_for_parse_gate()
-        if self.use_hmac_encryption and not hmac_verified:
+        if (self.use_hmac_encryption and not hmac_verified
+                and self._drop_invalid_frames()):
             if not self._is_hmac_valid(data):
                 logger.warning(
                     f"Dropping unauthenticated IPC frame ({len(data)} bytes) "
