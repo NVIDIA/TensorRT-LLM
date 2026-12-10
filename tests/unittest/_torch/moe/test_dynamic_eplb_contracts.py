@@ -2123,6 +2123,8 @@ def _autotune_helpers(torch):
         "_sm107_kimi_k3_problem_key",
         "_sm107_decode_tactic",
         "_sm107_genphase_shape_tactic",
+        "_sm107_genphase_sf_plain_transport",
+        "megamoe_activation_sf_bytes_per_row",
         "default_megamoe_tactic",
     }
     constants = {
@@ -2164,6 +2166,10 @@ def _autotune_helpers(torch):
         "_SM107_GENPHASE_SHAPE_TACTICS",
         "_SM107_GENPHASE_TACTICS",
         "_SM107_GENPHASE_MAX_TOKENS_PER_RANK",
+        "_SM107_GENPHASE_SF_PLAIN_ENV_VAR",
+        "_SM107_GENPHASE_SF_PLAIN_WORLD_SIZES",
+        "_SM107_GENPHASE_SF_PLAIN_MIN_BYTES",
+        "_SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES",
         "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_EXPERT",
         "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_RANK",
     }
@@ -2185,6 +2191,8 @@ def _autotune_helpers(torch):
         "Optional": Optional,
         "Any": Any,
         "logger": SimpleNamespace(debug=lambda *args: None),
+        "ceil_div": lambda a, b: (a + b - 1) // b,
+        "pad_up": lambda a, b: (a + b - 1) // b * b,
     }
     exec(
         compile(
