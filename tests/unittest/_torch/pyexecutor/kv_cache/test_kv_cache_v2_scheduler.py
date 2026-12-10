@@ -23,6 +23,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, call, patch
 
 import pytest
+import torch
+from test_common.interface_checks import verify_instance
+from test_common.llm_request_stubs import make_llm_request_mock
 
 from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay, encoder_replay_tokens
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -30,11 +33,13 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
     MAX_WAIT_PASSES,
     MIN_GAIN_BLOCKS,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import BudgetTracker, ScheduleAction
+from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
     ContextChunkingPolicy,
@@ -45,7 +50,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
 pytestmark = pytest.mark.cpu_only
 
 
-def _manager_for_release(request_id: int, is_draft: bool = False):
+def _manager_for_release(request_id: int, is_draft: bool = False) -> tuple[KVCacheManagerV2, Mock]:
     """A manager whose `free_resources` runs for real on one mock KvCache."""
     manager = object.__new__(KVCacheManagerV2)
     cache = Mock(beam_width=1)
@@ -56,12 +61,19 @@ def _manager_for_release(request_id: int, is_draft: bool = False):
     manager.sparse_metadata_batch = None
     manager.is_draft = is_draft
     manager.kv_connector_manager = None
+    manager.is_estimating_kv_cache = False
+    verify_instance(
+        manager,
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2",
+        members=("is_estimating_kv_cache", "kv_connector_manager"),
+    )
     manager.conversation_manager = None
     manager._early_freed_index_requests = set()
     manager._deferred_closes = deque()
     manager._pending_preemption = {}
     manager._allocated_draft_lens = {}
     manager._inflight_draft_lens = {}
+    manager._retained_generation_allocations = {}
     manager._request_stats_enabled_ids = set()
     manager._fresh_pages_filled = {}
     manager._disagg_receive_ready = {}
@@ -224,10 +236,14 @@ DISAGG_CTX_COMPLETE = LlmRequestState.DISAGG_CONTEXT_COMPLETE.value  # 22
 # ---------------------------------------------------------------------------
 # Mock factories
 # ---------------------------------------------------------------------------
+def _scheduler_request() -> Mock:
+    return make_llm_request_mock()
+
+
 def make_gen_request(
     request_id, beam_width=1, num_draft_tokens=0, lora_task_id=None, is_first_context_chunk=False
 ):
-    req = Mock()
+    req = _scheduler_request()
     req.py_csa2_remote_tail_mode = None
     req.request_id = request_id
     req.py_request_id = request_id
@@ -256,7 +272,7 @@ def make_ctx_request(
     lora_task_id: int | None = None,
     encoder_output_len: int | None = None,
 ) -> Mock:
-    req = Mock()
+    req = _scheduler_request()
     req.py_csa2_remote_tail_mode = None
     req.request_id = request_id
     req.py_request_id = request_id
@@ -284,7 +300,7 @@ def make_ctx_request(
 
 
 def make_encoder_request(request_id, encoder_output_len, lora_task_id=None):
-    req = Mock()
+    req = _scheduler_request()
     req.py_ctx_sched_since_iter = None
     req.py_csa2_remote_tail_mode = None
     req.request_id = request_id
@@ -305,7 +321,7 @@ def make_disagg_request(
     num_draft_tokens=0,
     prompt_len=None,
 ):
-    req = Mock()
+    req = _scheduler_request()
     req.py_csa2_remote_tail_mode = None
     req.request_id = request_id
     req.py_request_id = request_id
@@ -323,7 +339,7 @@ def make_disagg_request(
 
 
 def make_filtered_request(request_id, state_value=0):
-    req = Mock()
+    req = _scheduler_request()
     req.py_csa2_remote_tail_mode = None
     req.request_id = request_id
     req.py_request_id = request_id
@@ -502,6 +518,7 @@ def make_kv_cache_manager(
     first_new_block_fn=None,
     is_vswa=False,
     has_cache_tier_below_gpu=True,
+    gpu_evictable=True,
 ):
     mgr = Mock()
     mgr.kv_connector_manager = None
@@ -565,6 +582,8 @@ def make_kv_cache_manager(
     mgr.is_request_active.side_effect = lambda req_id: mgr.kv_cache_map[req_id].is_active
     # The default here has a cache tier below GPU, which leaves preemption off.
     mgr.has_cache_tier_below_gpu = has_cache_tier_below_gpu
+    # Whether a suspended request still has pages on GPU to give back.
+    mgr.has_evictable_gpu_pages.return_value = gpu_evictable
 
     def preempt_request(req):
         """Release the pages now, as the real one does with no connector.
@@ -855,6 +874,7 @@ class TestInflightPrefixWait:
         req.get_tokens_view.return_value = tokens
         req.cache_salt = None
         req.multimodal_hashes = None
+        req.py_prompt_embeds = None
         req.is_dummy_request = False
         req.is_dummy = False
         return req
@@ -937,8 +957,8 @@ class TestInflightPrefixWait:
         reqs = [owner, self.make_request(1)]
         for _ in range(2):
             sched.schedule_request(reqs, {owner.request_id})
-        with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-            sched.schedule_request(reqs, {owner.request_id})
+        out = sched.schedule_request(reqs, {owner.request_id})
+        assert ids(out.failed_requests) == [1]
 
     def test_pipeline_ranks_agree_on_each_wait_through_its_expiry(self):
         """Under attention DP with pipeline parallelism, the first PP rank of
@@ -1251,6 +1271,120 @@ class TestKVCacheFailuresGen:
         mgr.free_resources.assert_called_once_with(victim)
         mgr.try_allocate_generation.assert_called_once_with(current)
 
+    def test_recompute_pause_takes_suspended_victim_without_host_tier(self):
+        """Without a tier below GPU a suspended request keeps its pages there,
+        so tearing it down frees GPU memory even though nothing counts as
+        evictable."""
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import _RecomputePauseState
+
+        current = make_gen_request(0)
+        suspended_tail = make_gen_request(1)
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: True,
+            can_evict=False,
+            has_cache_tier_below_gpu=False,
+            gpu_evictable=False,
+        )
+        mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        recompute_paused = []
+
+        req_it_end, success = sched._try_recompute_pause_for_gen(
+            current,
+            [current, suspended_tail],
+            req_it=0,
+            req_it_end=2,
+            recompute_pause_state=_RecomputePauseState(frontier=2),
+            evicted=[],
+            recompute_paused=recompute_paused,
+            inflight_request_ids=set(),
+        )
+
+        assert success
+        assert recompute_paused == [suspended_tail]
+        mgr.free_resources.assert_called_once_with(suspended_tail)
+
+    def test_recompute_pause_skips_suspended_victims_once_gpu_has_nothing_evictable(self):
+        """Once every suspended page sits below GPU, tearing a suspended
+        request down frees nothing there, so neither the frontier scan nor the
+        evicted fallback picks one."""
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import _RecomputePauseState
+
+        evicted_victim = make_gen_request(0)
+        current = make_gen_request(1)
+        suspended_tail = make_gen_request(2)
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: True,
+            can_evict=True,
+            gpu_evictable=False,
+        )
+        mgr.kv_cache_map[evicted_victim.py_request_id].is_active = False
+        mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        evicted = [evicted_victim]
+        recompute_paused = []
+        recompute_pause_state = _RecomputePauseState(frontier=3)
+
+        req_it_end, success = sched._try_recompute_pause_for_gen(
+            current,
+            [evicted_victim, current, suspended_tail],
+            req_it=1,
+            req_it_end=3,
+            recompute_pause_state=recompute_pause_state,
+            evicted=evicted,
+            recompute_paused=recompute_paused,
+            inflight_request_ids=set(),
+        )
+
+        assert not success
+        assert req_it_end == 3
+        assert evicted == [evicted_victim]
+        assert recompute_paused == []
+        assert recompute_pause_state.victim_indices == set()
+        mgr.free_resources.assert_not_called()
+
+    def test_recompute_pause_asks_the_draft_pool_when_it_refused(self):
+        """When the draft pool refuses, a suspended request whose target pages
+        sit below GPU still holds draft pages on GPU, so it is torn down."""
+        current = make_gen_request(0)
+        suspended_tail = make_gen_request(1)
+        mgr = make_kv_cache_manager(enable_joint_kv_cache_reuse=True, gpu_evictable=False)
+        mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
+        draft_calls = []
+
+        def draft_alloc(req):
+            draft_calls.append(req.py_request_id)
+            return len(draft_calls) > 1
+
+        draft_mgr = make_kv_cache_manager(try_allocate_generation_fn=draft_alloc)
+        sched = make_scheduler(mgr, max_num_tokens=100, draft_kv_cache_manager=draft_mgr)
+
+        out = sched.schedule_request([current, suspended_tail], set())
+
+        assert ids(out.generation_requests) == [0]
+        assert ids(out.recompute_paused_requests) == [1]
+        draft_mgr.free_resources.assert_called_once_with(suspended_tail)
+
+    def test_recompute_pause_skips_suspended_victims_when_the_target_refused(self):
+        """When the target refuses with nothing evictable on GPU, evictable
+        draft pages do not justify a teardown."""
+        current = make_gen_request(0)
+        suspended_tail = make_gen_request(1)
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: False,
+            enable_joint_kv_cache_reuse=True,
+            gpu_evictable=False,
+        )
+        mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
+        draft_mgr = make_kv_cache_manager(gpu_evictable=True)
+        sched = make_scheduler(mgr, max_num_tokens=100, draft_kv_cache_manager=draft_mgr)
+
+        out = sched.schedule_request([current, suspended_tail], set())
+
+        assert ids(out.recompute_paused_requests) == []
+        mgr.free_resources.assert_not_called()
+        draft_mgr.free_resources.assert_not_called()
+
     def test_recompute_pause_does_not_shrink_scheduling_range(self):
         """Only the recompute victim is skipped; later work stays eligible."""
         freed_request_ids = set()
@@ -1558,7 +1692,6 @@ class TestKVPagesLostToAFailedRemoteLevel:
 
     def test_the_executor_fails_lost_requests_under_the_multimodal_scheduler(self):
         """MultimodalScheduler forwards the wrapped scheduler's lost requests to PyExecutor._schedule."""
-        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
         from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import MultimodalScheduler
 
         class StopAfterLost(RuntimeError):
@@ -1571,6 +1704,13 @@ class TestKVPagesLostToAFailedRemoteLevel:
         for request in requests:
             request.py_mm_encoder_state = None
         executor = object.__new__(PyExecutor)
+        executor.model_engine = None
+        executor.dense_dwdp_manager = None
+        verify_instance(
+            executor,
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor",
+            members=("model_engine", "dense_dwdp_manager"),
+        )
         executor.active_requests = requests
         executor.inflight_req_ids = set()
         executor.kv_cache_manager = mgr
@@ -1960,6 +2100,33 @@ class TestKVCacheFailuresCtx:
         assert ids(out.context_requests) == [0]
         assert draft_mgr.prepare_context_cache.call_args_list == [call(req, expected)]
         mgr.prepare_context_cache.assert_called_once_with(req, expected)
+        if tail == -1:
+            draft_mgr.probe_context_reuse.assert_not_called()
+            mgr.probe_context_reuse.assert_not_called()
+            mgr.note_context_fork.assert_not_called()
+
+    def test_paired_prompt_logprobs_short_circuits_probes_and_fork_hint(self) -> None:
+        """A prompt-logprobs request caps reuse to 0 before probing either pool,
+        avoiding redundant radix probes and branch-snapshot fork hints."""
+        mgr = make_kv_cache_manager(tokens_per_block=64, enable_joint_kv_cache_reuse=True)
+        draft_mgr = make_kv_cache_manager(tokens_per_block=64)
+        draft_mgr.prepare_context_cache.side_effect = [0]
+        mgr.prepare_context_cache.side_effect = [0]
+        req = make_ctx_request(0, context_remaining_length=600, prompt_len=600)
+        req.context_chunk_size = 600
+        req.is_dummy = False
+        req.py_return_context_logits = True
+        req.py_prompt_logprobs = 0
+
+        sched = make_scheduler(mgr, max_num_tokens=2000, draft_kv_cache_manager=draft_mgr)
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.context_requests) == [0]
+        draft_mgr.probe_context_reuse.assert_not_called()
+        mgr.probe_context_reuse.assert_not_called()
+        mgr.note_context_fork.assert_not_called()
+        assert draft_mgr.prepare_context_cache.call_args_list == [call(req, 0)]
+        mgr.prepare_context_cache.assert_called_once_with(req, 0)
 
     def test_paired_reuse_falls_back_to_zero_when_pools_disagree(self):
         mgr = make_kv_cache_manager(
@@ -2580,6 +2747,60 @@ class TestContextPreemption:
         for attribute, request_ids in expected.items():
             assert ids(getattr(out, attribute)) == request_ids
 
+    def test_helix_context_fallback_asks_the_draft_pool_when_it_refused(self):
+        """Under Helix, a context chunk the draft pool refuses may take a
+        suspended request whose target pages sit below GPU: its draft pages
+        are still on GPU."""
+        mgr = make_kv_cache_manager(enable_joint_kv_cache_reuse=True, gpu_evictable=False)
+        mgr._has_cp_helix = True
+        draft_mgr = make_kv_cache_manager(gpu_evictable=True)
+        draft_mgr.try_allocate_draft_context.side_effect = lambda req, n: False
+        sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
+        blocked = make_ctx_request(0, 100, is_first_context_chunk=False)
+        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
+        mgr.kv_cache_map[victim.py_request_id].is_active = False
+
+        out = sched.schedule_request([blocked, victim], set())
+
+        assert ids(out.recompute_paused_requests) == [99]
+
+    def test_helix_context_fallback_takes_a_suspended_request_without_a_host_tier(self):
+        """Under Helix without a tier below GPU, a suspended chunk behind the
+        blocked one still holds its pages on GPU, so it is the victim."""
+        mgr = make_kv_cache_manager(
+            enable_joint_kv_cache_reuse=True,
+            resize_context_fn=lambda req, n: False,
+            has_cache_tier_below_gpu=False,
+        )
+        mgr._has_cp_helix = True
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        blocked = make_ctx_request(0, 100, is_first_context_chunk=False)
+        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
+        mgr.kv_cache_map[victim.py_request_id].is_active = False
+
+        out = sched.schedule_request([blocked, victim], set())
+
+        assert ids(out.recompute_paused_requests) == [99]
+
+    def test_helix_context_fallback_skips_a_decode_suspended_earlier_in_the_pass(self):
+        """Under Helix with a host tier, a decode that could not grow suspends
+        itself; the context request behind it in this pass must not take it again."""
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: False,
+            resize_context_fn=lambda req, n: False,
+            can_evict=True,
+            gpu_evictable=True,
+        )
+        mgr._has_cp_helix = True
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        blocked = make_ctx_request(0, 100, is_first_context_chunk=False)
+        decode = make_gen_request(1)
+
+        out = sched.schedule_request([blocked, decode], set())
+
+        assert ids(out.paused_requests) == [1]
+        assert ids(out.recompute_paused_requests) == []
+
     def test_freed_pages_are_reserved_for_the_request_that_preempted(self):
         """No later context request may spend them first."""
         mgr = make_kv_cache_manager(
@@ -2818,7 +3039,7 @@ class TestDeadlockDetection:
     burns a job's whole wall clock.
     """
 
-    def test_raises_after_repeated_stalls_with_context_candidates(self):
+    def test_fails_requests_after_repeated_stalls_with_context_candidates(self):
         """A prefill-only worker has no generation requests to count."""
         mgr = make_kv_cache_manager(
             resize_context_fn=lambda req, n: False,
@@ -2830,10 +3051,10 @@ class TestDeadlockDetection:
 
         for _ in range(2):
             sched.schedule_request(reqs, set())
-        with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-            sched.schedule_request(reqs, set())
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.failed_requests) == [req.py_request_id for req in reqs]
 
-    def test_raises_after_repeated_stalls_with_generation_candidates(self):
+    def test_fails_requests_after_repeated_stalls_with_generation_candidates(self):
         mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda req: False, can_evict=True)
         sched = make_scheduler(mgr, max_num_tokens=100)
         sched._DEADLOCK_STALL_ITERS = 3
@@ -2843,8 +3064,51 @@ class TestDeadlockDetection:
 
         for _ in range(3):
             sched.schedule_request(reqs, set())
-        with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-            sched.schedule_request(reqs, set())
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.failed_requests) == [req.py_request_id for req in reqs]
+
+    def test_two_context_init_failures_do_not_poison_the_next_request(self):
+        mgr = make_kv_cache_manager(
+            resize_context_fn=lambda req, n: req.py_request_id == 2,
+            has_cache_tier_below_gpu=False,
+        )
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        sched._DEADLOCK_STALL_ITERS = 2
+        blocked = [make_ctx_request(0, 100), make_ctx_request(1, 100)]
+        assert sched.schedule_request(blocked, set()).failed_requests == []
+        assert ids(sched.schedule_request(blocked, set()).failed_requests) == [1]
+        # One victim per window; the older context retains its opportunity.
+        assert sched.schedule_request(blocked[:1], set()).failed_requests == []
+        assert ids(sched.schedule_request(blocked[:1], set()).failed_requests) == [0]
+        healthy = make_ctx_request(2, 100)
+        out = sched.schedule_request([healthy], set())
+        assert ids(out.context_requests) == [2]
+        assert out.failed_requests == []
+
+    def test_starved_contexts_remain_candidates_and_only_newest_holder_fails(self):
+        mgr = make_kv_cache_manager(
+            resize_context_fn=lambda req, n: False, has_cache_tier_below_gpu=False
+        )
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1000,
+            ctx_chunk_config=(None, 16),
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_starvation_iterations=1,
+            enable_recompute_pause=False,
+        )
+        sched._DEADLOCK_STALL_ITERS = 4
+        older = make_ctx_request(0, 100, prompt_len=116, is_first_context_chunk=False)
+        newest = make_ctx_request(1, 100, prompt_len=116, is_first_context_chunk=False)
+        # These are partial prefills with KV already owned. A fresh arrival
+        # must not be sacrificed while these page holders remain stranded.
+        older.context_current_position = newest.context_current_position = 16
+        fresh = make_ctx_request(2, 100)
+        reqs = [older, newest, fresh]
+        for _ in range(3):
+            assert sched.schedule_request(reqs, set()).failed_requests == []
+        assert older.py_ctx_sched_since_iter is not None
+        assert ids(sched.schedule_request(reqs, set()).failed_requests) == [1]
 
     def test_transient_stall_does_not_raise(self):
         """One bad iteration is normal; the counter has to reset."""
@@ -2926,8 +3190,8 @@ class TestDeadlockDetection:
         # full, so the stall is now the scheduler's to report.
         for _ in range(sched._DEADLOCK_STALL_ITERS - 1):
             sched.schedule_request([blocked], set())
-        with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-            sched.schedule_request([blocked], set())
+        out = sched.schedule_request([blocked], set())
+        assert ids(out.failed_requests) == [blocked.py_request_id]
 
     def test_inflight_send_that_left_active_list_is_not_a_deadlock(self):
         """A sender off the active list but still in flight is not a deadlock.
@@ -2997,8 +3261,24 @@ class TestDeadlockDetection:
 
         for _ in range(sched._DEADLOCK_STALL_ITERS - 1):
             sched.schedule_request([blocked], set())
-        with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-            sched.schedule_request([blocked], set())
+        out = sched.schedule_request([blocked], set())
+        assert ids(out.failed_requests) == [blocked.py_request_id]
+
+    def test_filtered_held_receive_prevents_false_capacity_failures(self):
+        mgr = make_kv_cache_manager(
+            resize_context_fn=lambda req, n: False, has_cache_tier_below_gpu=False
+        )
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        sched._DEADLOCK_STALL_ITERS = 3
+        held = {7}
+        sched.set_retiring_gen_receives_probe(lambda: bool(held))
+        blocked = make_ctx_request(0, 100, is_first_context_chunk=False)
+        for _ in range(6):
+            assert sched.schedule_request([blocked], set()).failed_requests == []
+        held.clear()
+        for _ in range(2):
+            assert sched.schedule_request([blocked], set()).failed_requests == []
+        assert ids(sched.schedule_request([blocked], set()).failed_requests) == [0]
 
     @pytest.mark.parametrize("pages_available_after_retirement", [False, True])
     def test_cancelled_receive_holds_pages_only_until_retirement(
@@ -3036,8 +3316,8 @@ class TestDeadlockDetection:
             with patch(
                 "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.logger.warning"
             ) as warning:
-                with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-                    sched.schedule_request([blocked], set())
+                out = sched.schedule_request([blocked], set())
+                assert ids(out.failed_requests) == [blocked.py_request_id]
             warning.assert_called_once()
             assert "local_retiring_gen_receives=False" in warning.call_args.args[0]
 
@@ -3054,11 +3334,16 @@ class TestPEFT:
         self, retained_adapter, pending_termination
     ):
         """Do not reuse hidden adapter capacity before normal cancellation cleanup."""
-        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
         mgr = make_kv_cache_manager()
         peft = make_peft_cache_manager(max_device_pages=1, pages_per_task=1)
         engine = object.__new__(PyExecutor)
+        engine.model_engine = None
+        engine.dense_dwdp_manager = None
+        verify_instance(
+            engine,
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor",
+            members=("model_engine", "dense_dwdp_manager"),
+        )
         engine.scheduler = make_scheduler(mgr, peft_cache_manager=peft)
         engine.kv_cache_manager = mgr
         engine._maybe_record_hang_diagnostic_phase = Mock()
@@ -3077,8 +3362,9 @@ class TestPEFT:
         )
         engine.active_requests = active.copy()
         engine._pending_response_terminations = [held] if pending_termination else []
-        engine.previous_batch = SimpleNamespace(
-            scheduled_requests=SimpleNamespace(context_requests=[held])
+        engine.previous_batch = BatchState(
+            scheduled_requests=SimpleNamespace(context_requests=[held]),
+            sample_state=None,
         )
         engine._cancelled_disagg_model_request_ids = lambda: set() if pending_termination else {0}
 
@@ -3100,6 +3386,26 @@ class TestPEFT:
             engine.active_requests.remove(held)
         batch, _, _ = engine._schedule()
         assert ids(batch.context_requests) == [2, 1]
+
+    @pytest.mark.parametrize("resident", [False, True])
+    @pytest.mark.parametrize("transfer_held", [False, True])
+    def test_inflight_transfer_only_claims_device_resident_adapter(self, resident, transfer_held):
+        peft = make_peft_cache_manager(max_device_pages=1, pages_per_task=1)
+        peft.is_task_cached_device = lambda task_id: resident and task_id == 10
+        sched = make_scheduler(make_kv_cache_manager(), peft_cache_manager=peft)
+        held = (
+            make_ctx_request(0, 100, is_first_context_chunk=False, lora_task_id=10)
+            if resident
+            else make_disagg_request(0, lora_task_id=10)
+        )
+        other = make_ctx_request(1, 100, lora_task_id=20)
+        if transfer_held:
+            sched.set_transfer_held_requests([held])
+            out = sched.schedule_request([other], set())
+        else:
+            out = sched.schedule_request([held, other], {held.request_id})
+        assert ids(out.context_requests) == ([] if resident else [1])
+        assert out.fitting_disagg_gen_init_requests == []
 
     def test_no_peft_manager(self):
         mgr = make_kv_cache_manager()
@@ -5514,6 +5820,61 @@ class TestPrefixAwareSkip:
         assert 1 not in ids(out.paused_requests)
         assert ids(out.context_requests) in ([1], [])
 
+    def test_zero_claim_limit_request_is_neither_deferred_nor_a_prefix_contributor(self):
+        """A request whose reuse claim is capped to 0 (e.g. prompt logprobs) cannot
+        benefit from waiting for a duplicate prefix, and recomputes from token 0
+        so its first uncached block may sit chunks ahead under warm caches. It is
+        therefore excluded from both prefix-skip deferral and contributor tracking."""
+        mgr = self._keyed_manager({0: b"blockA", 1: b"blockA", 2: b"blockA"})
+        sched = make_scheduler(mgr, max_num_tokens=10000)
+
+        # Case 1: normal req0 contributes blockA; prompt-logprobs req1 is not deferred
+        # and is not probed (only req0 and normal req2 would probe).
+        req0 = make_ctx_request(0, 500)
+        req1 = make_ctx_request(1, 500)
+        req1.py_return_context_logits = True
+        req1.py_prompt_logprobs = 0
+        req2 = make_ctx_request(2, 500)
+        out = sched.schedule_request([req0, req1, req2], set())
+        assert ids(out.context_requests) == [0, 1]
+        assert all(c.args[0] is not req1 for c in mgr.probe_first_new_block_key.call_args_list)
+
+        # Case 2: prompt-logprobs req1 ahead of a lone normal req2 does not register
+        # blockA or defer req2, and issues no probes.
+        mgr2 = self._keyed_manager({1: b"blockA", 2: b"blockA"})
+        sched2 = make_scheduler(mgr2, max_num_tokens=10000)
+        req1b = make_ctx_request(1, 500)
+        req1b.py_return_context_logits = True
+        req1b.py_prompt_logprobs = 0
+        req2b = make_ctx_request(2, 500)
+        out2 = sched2.schedule_request([req1b, req2b], set())
+        assert ids(out2.context_requests) == [1, 2]
+        mgr2.probe_first_new_block_key.assert_not_called()
+
+        # Case 3: an in-flight chunk continuation with claim limit 0 also does not
+        # register a block or defer a normal duplicate.
+        mgr3 = self._keyed_manager({5: b"blockA", 2: b"blockA"})
+        sched3 = make_scheduler(mgr3, max_num_tokens=10000)
+        inflight_cl = make_ctx_request(5, 100, is_first_context_chunk=False)
+        inflight_cl.py_return_context_logits = True
+        inflight_cl.py_prompt_logprobs = 0
+        req2c = make_ctx_request(2, 500)
+        out3 = sched3.schedule_request([req2c, inflight_cl], {5})
+        assert ids(out3.context_requests) == [2]
+        mgr3.probe_first_new_block_key.assert_not_called()
+
+        # Case 4: only prompt-logprobs requests -> none can be deferred, no probes issued.
+        mgr4 = self._keyed_manager({0: b"blockA", 1: b"blockA"})
+        sched4 = make_scheduler(mgr4, max_num_tokens=10000)
+        cl0, cl1 = make_ctx_request(0, 500), make_ctx_request(1, 500)
+        cl0.py_return_context_logits = True
+        cl0.py_prompt_logprobs = 0
+        cl1.py_return_context_logits = True
+        cl1.py_prompt_logprobs = 0
+        out4 = sched4.schedule_request([cl0, cl1], set())
+        assert ids(out4.context_requests) == [0, 1]
+        mgr4.probe_first_new_block_key.assert_not_called()
+
 
 @pytest.mark.parametrize("chunked", [False, True])
 def test_connector_credit_admits_another_request(chunked: bool) -> None:
@@ -5527,6 +5888,7 @@ def test_connector_credit_admits_another_request(chunked: bool) -> None:
         mgr.is_draft = False
         connector = Mock(prefix_reservations_enabled=True, capacity_only=False)
         connector.should_add_sequence.return_value = True
+        connector.get_prefix_reservation.return_value = None
         connector.reserve_prefix.side_effect = lambda req, local_end: (
             SimpleNamespace(start=local_end, end=local_end + offered_tokens)
             if offered_tokens
@@ -5540,6 +5902,7 @@ def test_connector_credit_admits_another_request(chunked: bool) -> None:
             "_connector_reservations_enabled",
             "_connector_may_serve",
             "_prepare_connector_prefix_reservation",
+            "_connector_safe_prefix_end",
         ):
             setattr(mgr, name, getattr(KVCacheManagerV2, name).__get__(mgr))
         mgr.prepare_context.side_effect = KVCacheManagerV2.prepare_context.__get__(mgr)
@@ -5588,6 +5951,21 @@ def test_pending_connector_load_is_not_a_recompute_or_eviction_victim() -> None:
     scheduler = make_scheduler(manager)
     assert not scheduler._is_evictable(request, set())
     assert not scheduler._is_recompute_pause_candidate(request, set())
+
+
+@pytest.mark.parametrize("copy", ["full", "peer_ranks", "identity_only"])
+def test_recompute_needs_prompt_embeds_rows(copy: str) -> None:
+    # A disaggregated generation request holds only the identity of its rows and
+    # cannot recompute its context; TP peers get the rows from rank 0 per chunk.
+    _, prompt_embeds = build_prompt_embeds([1, 2], torch.ones(2, 4))
+    request = make_gen_request(1)
+    request.py_prompt_embeds = {
+        "full": prompt_embeds,
+        "peer_ranks": prompt_embeds.for_peer_ranks(),
+        "identity_only": prompt_embeds.identity_only(),
+    }[copy]
+    scheduler = make_scheduler(make_kv_cache_manager(can_evict=True))
+    assert scheduler._is_recompute_pause_candidate(request, set()) == (copy != "identity_only")
 
 
 def test_pending_connector_load_does_not_self_evict_or_report_deadlock() -> None:
@@ -5886,6 +6264,29 @@ class TestLongContextDemotionExact:
         # One probe per request: the second iteration reuses the refined estimates.
         sched.schedule_request([long_req], set())
         assert mgr.probe_context_reuse.call_count == 2
+
+    def test_probe_respects_context_reuse_claim_limit(self):
+        """A prompt-logprobs request over a cached prefix cannot claim reuse, so
+        exact demotion keeps its uncached estimate at the full prompt length
+        and classifies it as long before preparation, without walking the
+        radix tree for a prefix it cannot claim."""
+        sched, mgr = self._make(reused={0: 0, 1: 9_800}, prepared_remaining={1: 10_000})
+        normal_short = self._req(0, 200, 200)
+        cl_over_cached = self._req(1, 10_000, 10_000)
+        cl_over_cached.py_return_context_logits = True
+        cl_over_cached.py_prompt_logprobs = 0
+        # Verify exact demotion classifies cl_over_cached as long on the probe
+        # itself (before prepare_context / held-cache deferral could repair it).
+        assert sched._is_long_context(cl_over_cached) is True
+        assert cl_over_cached.py_uncached_prefill_tokens == 10_000
+        mgr.probe_context_reuse.assert_not_called()
+        out = sched.schedule_request([cl_over_cached, normal_short], set())
+        assert ids(out.context_requests) == [0, 1]
+        assert cl_over_cached.py_uncached_prefill_tokens == 10_000
+        # Because it was already demoted at probe time, it was prepared once
+        # without an extra speculative prepare + free_resources deferral cycle.
+        assert mgr.prepare_context.call_count == 2
+        mgr.free_resources.assert_not_called()
 
     def test_held_cache_is_judged_by_its_exact_remainder(self):
         """A continuing turn whose prefix was evicted: the router estimates 256,
@@ -6256,6 +6657,19 @@ def test_shortest_first_counts_the_spec_recompute_tail_as_uncached() -> None:
     mgr._spec_recompute_tail = 7000
     sched._reuse_probes.clear()
     assert sched._order_ctx_shortest_first([uncached, cached]) == [uncached, cached]
+
+
+def test_shortest_first_counts_a_prompt_logprobs_prompt_whole_without_a_probe() -> None:
+    """A prompt-logprobs request claims no reuse: it sorts by its whole prompt, and its
+    cached prefix is not probed."""
+    mgr = make_kv_cache_manager(tokens_per_block=64)
+    mgr.probe_context_reuse.side_effect = lambda req: {0: 0, 1: 9000}[req.py_request_id]
+    sched = _make_srpt_scheduler(mgr=mgr)
+    uncached, cached = _ctx_batch(0, [6000, 10000])
+    cached.is_dummy = False
+    cached.py_prompt_logprobs = 0
+    assert sched._order_ctx_shortest_first([uncached, cached]) == [uncached, cached]
+    assert [c.args[0] for c in mgr.probe_context_reuse.call_args_list] == [uncached]
 
 
 class TestShortestFirstStarvation:

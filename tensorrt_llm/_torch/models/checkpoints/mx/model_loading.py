@@ -24,10 +24,12 @@ from typing import TYPE_CHECKING, Any, Optional
 import torch
 
 from tensorrt_llm._torch.models.checkpoints import model_hooks
+from tensorrt_llm._torch.models.checkpoints.mx.checkpoint_loader import MXCheckpointLoader
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.moe.fused_moe.weight_owner import is_moe_weight_owner
 from tensorrt_llm._torch.weight_sharing import (
     DEEPSEEK_V3_MLA_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1,
+    GLM5_DSA_FP8_BLOCK_SM90_POST_TRANSFORM_LAYOUT_ABI_V1,
     LLAMA_POST_TRANSFORM_LAYOUT_ABI_V1,
     MISTRAL_DENSE_POST_TRANSFORM_LAYOUT_ABI_V1,
     PHI3_DENSE_POST_TRANSFORM_LAYOUT_ABI_V1,
@@ -159,21 +161,23 @@ def _with_fp8_block_scale_weights(
     constraints: PostTransformRuntimeConstraints,
     sm_versions: frozenset[int] | set[int],
 ) -> PostTransformRuntimeConstraints:
-    """Admit FP8 block-scale (128x128) weights to an unquantized dense row.
+    """Admit FP8 block-scale (128x128) weights to an unquantized row.
 
     FP8BlockScalesLinearMethod realizes a different weight and scale layout
     per GPU architecture: SM90 keeps checkpoint-layout E4M3 weights and FP32
     block scales, while other architectures can resmooth the weights and
-    repack the scales in transform_weights(). Each FP8 row therefore pins the
-    SM versions whose layout its transform-layout ABI describes. It also
-    requires the checkpoint to declare 128x128 weight blocks in its Hugging
-    Face quantization config, so a source that declares no block size or
-    another one falls back. The KV cache, activation dtype, and every other
-    dimension keep the base row's constraints, so `force_dynamic_quantization`
-    stays excluded.
+    repack the scales in transform_weights(). The routed experts of a MoE row
+    likewise get the FP8 block-scale implementation that the pinned MoE
+    backend selects on each SM. Each FP8 row therefore pins the SM versions
+    whose layout its transform-layout ABI describes. It also requires the
+    checkpoint to declare 128x128 weight blocks in its Hugging Face
+    quantization config, so a source that declares no block size or another
+    one falls back. The KV cache, activation dtype, and every other dimension
+    keep the base row's constraints, so `force_dynamic_quantization` stays
+    excluded.
 
     Args:
-        constraints: An unquantized dense row's runtime constraints.
+        constraints: An unquantized row's runtime constraints.
         sm_versions: SM versions that realize the row's FP8 layout.
 
     Returns:
@@ -190,6 +194,22 @@ def _with_fp8_block_scale_weights(
 
 _MX_QWEN3_FP8_BLOCK_SM90_DENSE_RUNTIME_CONSTRAINTS = _with_fp8_block_scale_weights(
     _MX_QWEN3_BF16_DENSE_RUNTIME_CONSTRAINTS, {90}
+)
+# GLM-5 runs the DeepSeek-V3 MLA and MoE layers with FP8 block-scale weights and
+# DSA sparse attention. On SM90 its FP8 Linears keep the checkpoint layout, and
+# the CUTLASS pin with FP8 block scales selects the DeepGEMM Hopper routed-expert
+# leaf (`deepgemm.cuda.hopper_grouped_gemm.fp8_block_scales`). The layout ABI has
+# three dense layers and MoE in every later layer, a DSA indexer in every layer,
+# and fp32 indexer `wk` and `weights_proj` projections. The checkpoint
+# config must therefore declare `first_k_dense_replace=3` and
+# `moe_layer_freq=1`, no layer may reuse another layer's top-k, and
+# `TRTLLM_DSA_INDEXER_BF16` must not switch the projections to BF16.
+_MX_GLM5_FP8_BLOCK_SM90_CUTLASS_RUNTIME_CONSTRAINTS = replace(
+    _with_fp8_block_scale_weights(_MX_DEEPSEEK_V3_BF16_CUTLASS_RUNTIME_CONSTRAINTS, {90}),
+    sparse_attention_enabled=frozenset({True}),
+    first_k_dense_replaces=frozenset({3}),
+    dsa_indexer_sharing=frozenset({False}),
+    dsa_indexer_projection_dtypes=frozenset({"float32"}),
 )
 
 # Root classes are named rather than held, so this table costs no model-zoo
@@ -343,6 +363,19 @@ MX_POST_TRANSFORM_PROFILE_REGISTRY = PostTransformProfileRegistry(
             transfer_scope=PostTransformTransferScope.COMPLETE_MODEL,
             runtime_constraints=_MX_QWEN3_5_MOE_VL_BF16_CUTLASS_RUNTIME_CONSTRAINTS,
         ),
+        PostTransformProfile(
+            profile_id="glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1",
+            root_model_class=LazyRootModelIdentity(
+                "tensorrt_llm._torch.models.modeling_deepseekv3", "GlmMoeDsaForCausalLM"
+            ),
+            architecture="GlmMoeDsaForCausalLM",
+            model_type="glm_moe_dsa",
+            speculative_mode=None,
+            protocol_version=MX_STAGED_RECEIVER_TRANSFORM_PROTOCOL_VERSION,
+            transform_abi_id=GLM5_DSA_FP8_BLOCK_SM90_POST_TRANSFORM_LAYOUT_ABI_V1,
+            transfer_scope=PostTransformTransferScope.TARGET_MODEL,
+            runtime_constraints=_MX_GLM5_FP8_BLOCK_SM90_CUTLASS_RUNTIME_CONSTRAINTS,
+        ),
     )
 )
 
@@ -466,6 +499,14 @@ def get_mx_load_weights_kwargs(
     return mx_kwargs
 
 
+def is_mx_weights_preloaded(checkpoint_loader: "BaseCheckpointLoader") -> bool:
+    """Whether the last read was an MX P2P load that wrote the weights into the model."""
+    return (
+        isinstance(checkpoint_loader, MXCheckpointLoader)
+        and checkpoint_loader.is_weights_preloaded()
+    )
+
+
 def get_mx_draft_load_weights_kwargs(checkpoint_loader: "BaseCheckpointLoader") -> dict[str, Any]:
     """Return the extra `load_weights` kwargs for the separate draft checkpoint."""
     if checkpoint_loader.checkpoint_format != CheckpointFormat.MX:
@@ -495,11 +536,11 @@ def _should_run_mx_staged_receiver_path(
         RuntimeError: the loader got post-transform weights but the load does
             not match a qualified profile.
     """
-    if checkpoint_loader.checkpoint_format != CheckpointFormat.MX or not weights_preloaded:
-        return False
-
-    method = getattr(type(checkpoint_loader), "is_post_transform_weights_preloaded", None)
-    if method is None or not checkpoint_loader.is_post_transform_weights_preloaded():
+    if not (
+        isinstance(checkpoint_loader, MXCheckpointLoader)
+        and weights_preloaded
+        and checkpoint_loader.is_post_transform_weights_preloaded()
+    ):
         return False
 
     profile = qualification.profile
@@ -556,52 +597,45 @@ def run_post_load_walks(
         model_hooks.walk_full_post_load(model)
 
 
-def post_load_publish(
+def publish_mx_weights(
     checkpoint_loader: "BaseCheckpointLoader",
     model: "DecoderModelForCausalLM",
     *,
-    checkpoint_dir: str,
     weights_preloaded: bool,
     qualification: PostTransformQualificationDecision,
     source_identity: Optional[SourceIdentity],
 ) -> None:
-    """Run the checkpoint loader's publish step after post-load processing.
+    """Publish the final weights through MX after post-load processing.
 
-    Any checkpoint loader may publish. For MX, only qualified profiles
-    publish, and the publish carries this rank's source identity.
+    Only an `MXCheckpointLoader` load with a qualified profile publishes, and
+    the publish carries this rank's source identity. Other loads do nothing.
     """
-    kwargs = {
-        "checkpoint_dir": checkpoint_dir,
-        "weights_preloaded": weights_preloaded,
-    }
-    if checkpoint_loader.checkpoint_format == CheckpointFormat.MX:
-        if not _is_mx_publish_allowed(
-            model, weights_preloaded=weights_preloaded, qualification=qualification
-        ):
-            return
-        kwargs["source_identity"] = source_identity
-    checkpoint_loader.post_load_publish(model, **kwargs)
+    if not isinstance(checkpoint_loader, MXCheckpointLoader):
+        return
+    if not _is_mx_publish_allowed(
+        model, weights_preloaded=weights_preloaded, qualification=qualification
+    ):
+        return
+    checkpoint_loader.publish_as_source(model, source_identity=source_identity)
 
 
 def run_post_load_walks_and_publish(
     checkpoint_loader: "BaseCheckpointLoader",
     model: "DecoderModelForCausalLM",
     *,
-    checkpoint_dir: str,
     weights_preloaded: bool,
     qualification: PostTransformQualificationDecision,
     source_identity: Optional[SourceIdentity],
 ) -> None:
-    """Run the per-module post-load hooks, then the checkpoint loader's publish step.
+    """Run the per-module post-load hooks, then publish the weights through MX.
 
-    `run_post_load_walks` followed by `post_load_publish`, for loads with
+    `run_post_load_walks` followed by `publish_mx_weights`, for loads with
     nothing to do in between. The GMS writer calls the two separately,
     because it moves stray parameters into its pool before publishing.
 
     Args:
         checkpoint_loader: checkpoint loader of this load
         model: model whose weights are in place
-        checkpoint_dir: checkpoint directory of the target model
         weights_preloaded: whether the checkpoint loader filled the model directly
         qualification: post-transform profile decision for this load
         source_identity: identity of this rank's model for MX, or None
@@ -612,10 +646,9 @@ def run_post_load_walks_and_publish(
         weights_preloaded=weights_preloaded,
         qualification=qualification,
     )
-    post_load_publish(
+    publish_mx_weights(
         checkpoint_loader,
         model,
-        checkpoint_dir=checkpoint_dir,
         weights_preloaded=weights_preloaded,
         qualification=qualification,
         source_identity=source_identity,

@@ -32,7 +32,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
-from tensorrt_llm.llmapi.llm_args import EagleDecodingConfig
+from tensorrt_llm.llmapi.llm_args import EagleDecodingConfig, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
@@ -396,6 +396,11 @@ def route(
     Each target is imported where it is returned, so declining costs no import
     of modeling code.
     """
+    sparse = llm_args.sparse_attention_config or getattr(
+        model_config, "sparse_attention_config", None
+    )
+    if sparse is not None and sparse.get_kv_cache_offload_config() is not None:
+        raise NoTarget("MiniMax-M3 sparse KV offload requires the built-in MSA implementation")
     pretrained_config = model_config.pretrained_config
     mapping = model_config.mapping
     spec_config = model_config.spec_config
@@ -469,6 +474,14 @@ def route(
                 f"{', '.join(stale)}: removed; the MiniMax-M3 sm107 tp2 target serves every batch size (its "
                 "wide-decode cells are part of it), so unset these variables"
             )
+        # Its sparse layers run under a breakable prefill CUDA graph only with the five-way projection.
+        if llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE and not getattr(
+            sparse, "fuse_qkv_index_projection", False
+        ):
+            raise NoTarget(
+                "MiniMax-M3 sm107 tp2 supports prefill_cuda_graph_backend='breakable' only with "
+                "fuse_qkv_index_projection"
+            )
         from .minimax_m3_nvfp4__sm_107__tp2.modeling import ModelingV2MiniMaxM3Nvfp4Sm107Tp2
 
         return ModelingV2MiniMaxM3Nvfp4Sm107Tp2
@@ -513,6 +526,15 @@ def route(
             llm_args, compute_capability, m31_topology, kv_cache_quant_algo, spec_config
         )
         if not m31_refused and m31_topology == "tp2":
+            # Its sparse layers run under a breakable prefill CUDA graph only with the five-way projection.
+            if (
+                llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE
+                and not getattr(sparse, "fuse_qkv_index_projection", False)
+            ):
+                raise NoTarget(
+                    "MiniMax-M3.1-Flash sm107 tp2 supports prefill_cuda_graph_backend='breakable' only "
+                    "with fuse_qkv_index_projection"
+                )
             from .minimax_m3_1_flash_nvfp4__sm_107__tp2.modeling import (
                 ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2,
             )

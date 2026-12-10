@@ -38,6 +38,7 @@ from tensorrt_llm._torch.models.checkpoints.weight_load_plan import (
 from tensorrt_llm._torch.models.modeling_dspark import DSv4DSparkForCausalLM
 from tensorrt_llm._torch.pyexecutor import model_loader as model_loader_module
 from tensorrt_llm._torch.pyexecutor.model_loader import (
+    ModelLoader,
     _checkpoint_startup_metadata,
     _load_checkpoint_into_model,
     _resolve_checkpoint_io_policy,
@@ -155,7 +156,7 @@ def test_hf_subclass_disk_loads_report_final_native_policy(
     )
     weight_loader = checkpoint_loader.weight_loader
     native_load = MagicMock(return_value={})
-    assert checkpoint_io_policy_metadata(checkpoint_loader) is None
+    assert checkpoint_io_policy_metadata(checkpoint_loader, weights_preloaded=False) is None
     monkeypatch.setattr(weight_loader, "_load_weights_native", native_load)
     _record_weight_copies(monkeypatch, [])
     fallback_reason = weight_loader.last_checkpoint_io_status.fallback_reason
@@ -186,21 +187,21 @@ def test_hf_subclass_disk_loads_report_final_native_policy(
 
 
 @pytest.mark.parametrize("loader_kind", ["unfinalized", "custom", "mx", "preloaded"])
-def test_unobserved_checkpoint_policy_is_not_reported_as_native(
-    monkeypatch: pytest.MonkeyPatch,
-    loader_kind: str,
-) -> None:
+def test_unobserved_checkpoint_policy_is_not_reported_as_native(loader_kind: str) -> None:
     if loader_kind == "custom":
         checkpoint_loader = HfCheckpointLoader(weight_loader=MagicMock())
     elif loader_kind == "mx":
         checkpoint_loader = MXCheckpointLoader()
     else:
         checkpoint_loader = HfCheckpointLoader()
-    if loader_kind in ("mx", "preloaded"):
+    weights_preloaded = loader_kind in ("mx", "preloaded")
+    if weights_preloaded:
         checkpoint_loader.weight_loader._last_checkpoint_io_status.effective = "native"
-        monkeypatch.setattr(checkpoint_loader, "is_weights_preloaded", lambda: True)
 
-    assert checkpoint_io_policy_metadata(checkpoint_loader) is None
+    assert (
+        checkpoint_io_policy_metadata(checkpoint_loader, weights_preloaded=weights_preloaded)
+        is None
+    )
 
 
 @pytest.mark.parametrize("loader_cls", [MistralCheckpointLoader, MXCheckpointLoader])
@@ -600,13 +601,11 @@ class _RecordingCheckpointLoader(HfCheckpointLoader):
         events: list[str],
         weights: dict[str, object] | None = None,
         *,
-        weights_preloaded: bool = False,
         target_weight_mapper: object | None = None,
     ) -> None:
         super().__init__()
         self.events = events
         self.weights = {"model.weight": object()} if weights is None else weights
-        self.weights_preloaded = weights_preloaded
         self.target_weight_mapper = (
             object() if target_weight_mapper is None else target_weight_mapper
         )
@@ -617,9 +616,6 @@ class _RecordingCheckpointLoader(HfCheckpointLoader):
         self.read_kwargs[checkpoint_dir] = dict(kwargs, mapping=mapping)
         self.events.append(f"read:{checkpoint_dir}")
         return self.weights
-
-    def is_weights_preloaded(self) -> bool:
-        return self.weights_preloaded
 
     def get_initialized_weight_mapper(self, model: object, config: object) -> object:
         del model, config
@@ -690,16 +686,13 @@ def test_sessionless_loader_times_its_read_as_preparation(
     }
 
 
-@pytest.mark.parametrize("weights_preloaded", [False, True])
+@pytest.mark.parametrize("weights", [{"model.weight": object()}, {}], ids=["nonempty", "empty"])
 def test_target_mapper_is_initialized_before_checkpoint_read(
-    monkeypatch: pytest.MonkeyPatch, weights_preloaded: bool
+    monkeypatch: pytest.MonkeyPatch,
+    weights: dict[str, object],
 ) -> None:
     events = []
-    # A preloading loader (MX P2P) writes the weights into the model itself
-    # and returns none to copy.
-    checkpoint_loader = _RecordingCheckpointLoader(
-        events, weights={} if weights_preloaded else None, weights_preloaded=weights_preloaded
-    )
+    checkpoint_loader = _RecordingCheckpointLoader(events, weights=weights)
     _record_weight_copies(monkeypatch, events)
     model = SimpleNamespace(load_weights=object())
     mapping, source_identity = object(), object()
@@ -720,11 +713,9 @@ def test_target_mapper_is_initialized_before_checkpoint_read(
     )
 
     assert weight_mapper is checkpoint_loader.target_weight_mapper
-    assert loaded_weights_preloaded is weights_preloaded
-    expected_events = ["mapper_init", "read:/checkpoint"]
-    if not weights_preloaded:
-        expected_events.append("materialize")
-    assert events == expected_events
+    # This loader reads the checkpoint and leaves the copy to the model.
+    assert loaded_weights_preloaded is False
+    assert events == ["mapper_init", "read:/checkpoint", "materialize"]
     # The target read gets the model, so a context-only worker reads lazily.
     assert checkpoint_loader.read_kwargs == {
         "/checkpoint": {
@@ -736,7 +727,7 @@ def test_target_mapper_is_initialized_before_checkpoint_read(
     # The read is timed as preparation, with nothing to finalize.
     assert "checkpoint_preparation_seconds" in metrics
     assert metrics["checkpoint_finalization_seconds"] == 0.0
-    assert ("weight_population_seconds" in metrics) is not weights_preloaded
+    assert "weight_population_seconds" in metrics
 
 
 def test_read_ahead_copies_inside_weight_session_and_reports_its_timings(
@@ -790,6 +781,85 @@ def test_read_ahead_copies_inside_weight_session_and_reports_its_timings(
     # The model loader reports the timings the session recorded.
     assert metrics["checkpoint_preparation_seconds"] == 2.0
     assert metrics["checkpoint_finalization_seconds"] == 3.0
+
+
+def test_model_loader_lets_a_model_read_its_own_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(model_loader_module.torch.cuda, "is_available", lambda: False)
+    events = []
+
+    class _Model:
+        def load_checkpoint(self, checkpoint_dir):
+            events.append(("load_checkpoint", checkpoint_dir))
+
+    checkpoint_loader = MagicMock(checkpoint_format=CheckpointFormat.MISTRAL)
+    metrics = {}
+    startup_metadata = {"checkpoint_io_policy": "stale"}
+    weight_mapper, weights_preloaded = load_model_from_auto_load_format(
+        checkpoint_loader,
+        "/checkpoint",
+        model_config=object(),
+        model=_Model(),
+        mapping=Mapping(),
+        llm_args=None,
+        spec_config=None,
+        source_identity=None,
+        qualification=None,
+        metrics=metrics,
+        startup_metadata=startup_metadata,
+    )
+
+    assert weight_mapper is None and not weights_preloaded
+    assert events == [("load_checkpoint", "/checkpoint")]
+    checkpoint_loader.get_initialized_weight_mapper.assert_not_called()
+    checkpoint_loader.load_weights.assert_not_called()
+    # No checkpoint loader read the files, so no checkpoint IO policy applied.
+    assert startup_metadata["checkpoint_io_policy"] is None
+    assert "weight_population_seconds" in metrics
+    assert "checkpoint_preparation_seconds" not in metrics
+
+
+@pytest.mark.parametrize("reads_own_checkpoint", [False, True])
+def test_dummy_loading_builds_a_weight_mapper_unless_the_model_reads_its_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, reads_own_checkpoint: bool
+) -> None:
+    filled = []
+    monkeypatch.setattr(
+        model_loader_module, "initialize_dummy_weights", lambda model: filled.append(model)
+    )
+
+    class _Model:
+        pass
+
+    if reads_own_checkpoint:
+        _Model.load_checkpoint = lambda self, checkpoint_dir: None
+    model = _Model()
+    checkpoint_loader = MagicMock()
+    loader = ModelLoader.__new__(ModelLoader)
+    loader.weight_mapper = None
+
+    loader._initialize_dummy_weights(checkpoint_loader, model, object(), False)
+
+    assert filled == [model]
+    if reads_own_checkpoint:
+        checkpoint_loader.get_initialized_weight_mapper.assert_not_called()
+        assert loader.weight_mapper is None
+    else:
+        assert loader.weight_mapper is checkpoint_loader.get_initialized_weight_mapper.return_value
+
+
+def test_dummy_loading_copies_the_draft_weights_from_the_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(model_loader_module, "initialize_dummy_weights", lambda model: None)
+    model = MagicMock()
+    loader = ModelLoader.__new__(ModelLoader)
+    loader.weight_mapper = None
+
+    loader._initialize_dummy_weights(MagicMock(), model, object(), True)
+
+    model.draft_model.load_weights_from_target_model.assert_called_once_with(model)
 
 
 def test_shadow_plan_disabled_does_not_call_inspection_hooks(
@@ -986,11 +1056,9 @@ def test_mtp_draft_reuses_target_mapper(
     # to copy. The draft read is still copied, even when it reads nothing, so
     # the model's draft load can reject an empty draft checkpoint.
     checkpoint_loader = _RecordingCheckpointLoader(
-        events,
-        weights={} if target_preloaded else None,
-        weights_preloaded=target_preloaded,
-        target_weight_mapper=target_mapper,
+        events, weights={} if target_preloaded else None, target_weight_mapper=target_mapper
     )
+    monkeypatch.setattr(checkpoint_loader, "is_weights_preloaded", lambda: target_preloaded)
     checkpoint_loader.build_checkpoint_catalog = MagicMock(
         side_effect=lambda checkpoint_dir, **_kwargs: (
             events.append(f"catalog:{checkpoint_dir}") or catalog

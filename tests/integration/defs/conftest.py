@@ -18,6 +18,7 @@ import datetime
 import gc
 import importlib
 import importlib.util
+import json
 import logging
 import os
 import platform
@@ -46,18 +47,22 @@ from _pytest.mark import ParameterSet
 # entries are usable). The wrappers below forward to the plugin; hooks are
 # idempotent, so a repo-root run that also dispatches from tests/conftest.py
 # is harmless.
+from test_common import disagg_timeout as _disagg_timeout
 from test_common import session_prefetcher_hooks as _prefetch_hooks
 
 from .perf.gpu_clock_lock import GPUClockLock
 from .perf.session_data_writer import SessionDataWriter
 from .test_list_parser import (TestCorrectionMode, apply_waives,
                                get_test_name_corrections_v2, handle_corrections,
-                               modify_by_test_list, preprocess_test_list_lines)
+                               modify_by_test_list,
+                               parse_and_validate_test_list,
+                               preprocess_test_list_lines)
 from .trt_test_alternative import (check_output, exists, is_windows, is_wsl,
                                    makedirs, print_info, print_warning,
                                    wsl_to_win_path)
 from .utils.periodic_junit import (PeriodicJUnitXML,
-                                   register_pytest_timeout_evidence)
+                                   register_pytest_timeout_evidence,
+                                   report_test_timeout)
 
 # Logger
 logger = logging.getLogger(__name__)
@@ -424,7 +429,8 @@ def _auto_install_media_deps(llm_venv):
             "You may need to install opencv-python-headless manually, or set "
             "TRTLLM_AUTO_INSTALL_MEDIA_DEPS=1 to auto-install.")
         return
-    llm_venv.run_cmd(["-m", "pip", "install", "opencv-python-headless"])
+    llm_venv.run_cmd(["-m", "pip", "install", "opencv-python-headless"],
+                     timeout=240)
 
 
 def remove_file(fn):
@@ -619,7 +625,7 @@ def skip_by_device_count(request):
 
 def get_mpi_world_size() -> int:
     """Lazy wrapper so conftest import does not load MPI bindings."""
-    from tensorrt_llm.llmapi.mpi_session import \
+    from tensorrt_llm.executor.mpi_session import \
         get_mpi_world_size as _get_mpi_world_size
     return _get_mpi_world_size()
 
@@ -851,6 +857,19 @@ def pytest_addoption(parser):
         action="store",
         default=None,
         help="Path to the file containing the list of tests to run",
+    )
+    parser.addoption(
+        "--cbts-test-list",
+        action="store",
+        default=None,
+        help=
+        "Intersect the original shard with this CBTS test list after splitting",
+    )
+    parser.addoption(
+        "--cbts-shard-result",
+        action="store",
+        default=None,
+        help="Write CBTS collection counts for the CI runner",
     )
     parser.addoption(
         "--workspace",
@@ -1098,7 +1117,34 @@ def pytest_collection_modifyitems(session, config, items):
     for item in items:
         if test_prefix and item._nodeid.startswith(f"{test_prefix}/"):
             item._nodeid = item._nodeid[len(f"{test_prefix}/"):]
+    # Resolve against the full collection before splitting; unselected shards
+    # must not affect matching or trigger test-list correction suggestions.
+    cbts_list = config.getoption("--cbts-test-list")
+    cbts_names = None
+    if cbts_list:
+        parsed = parse_and_validate_test_list(cbts_list,
+                                              config,
+                                              items,
+                                              check_for_corrections=False)
+        cbts_names = {
+            name[len(test_prefix) + 1:]
+            if test_prefix and name.startswith(f"{test_prefix}/") else name
+            for name in parsed[1]
+        }
     yield
+    if cbts_names is not None:
+        deselected = [item for item in items if item.nodeid not in cbts_names]
+        items[:] = [item for item in items if item.nodeid in cbts_names]
+        config.hook.pytest_deselected(items=deselected)
+        config._cbts_empty_shard = bool(deselected) and not items
+        config._cbts_shard_result = {
+            "original_count": len(items) + len(deselected),
+            "selected_count": len(items),
+            "removed_count": len(deselected),
+            "intentional_empty": config._cbts_empty_shard,
+        }
+        print(f"CBTS: kept {len(items)} cases in the original shard; "
+              f"removed {len(deselected)}")
     for item in items:
         if test_prefix:
             item._nodeid = f"{test_prefix}/{item._nodeid}"
@@ -1118,6 +1164,7 @@ def pytest_configure(config):
     periodic = config.getoption("--periodic-junit", default=False)
     if periodic:
         register_pytest_timeout_evidence(config)
+    _disagg_timeout.register(config, report_timeout=report_test_timeout)
 
     # xdist worker processes must not register PeriodicJUnitXML: all worker
     # reports are forwarded to the controller via xdist and processed there,
@@ -1131,6 +1178,8 @@ def pytest_configure(config):
     periodic_junit_xmlpath = config.getoption("--periodic-junit-xmlpath",
                                               default=None)
     if periodic and output_dir:
+        from .utils.phase_timeline_plugin import PhaseTimelinePlugin
+
         periodic_interval = config.getoption("--periodic-interval")
         periodic_batch_size = config.getoption("--periodic-batch-size")
         periodic_save_unfinished_test = config.getoption(
@@ -1162,6 +1211,11 @@ def pytest_configure(config):
 
         # Registration replays the historic pytest_configure hook.
         config.pluginmanager.register(reporter, 'periodic_junit')
+        config.pluginmanager.register(
+            PhaseTimelinePlugin(os.path.join(output_dir,
+                                             "phase_timeline.jsonl")),
+            'phase_timeline',
+        )
 
         print_info("PeriodicJUnitXML reporter registered")
         print_info(
@@ -1584,4 +1638,13 @@ def pytest_runtest_setup(item):
 
 
 def pytest_sessionfinish(session, exitstatus):
+    if (exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED
+            and getattr(session.config, "_cbts_empty_shard", False)
+            and not session.testsfailed):
+        session.exitstatus = pytest.ExitCode.OK
+    result_path = session.config.getoption("--cbts-shard-result")
+    result = getattr(session.config, "_cbts_shard_result", None)
+    if (result_path and result and not session.testsfailed
+            and session.exitstatus == pytest.ExitCode.OK):
+        Path(result_path).write_text(json.dumps(result), encoding="utf-8")
     _prefetch_hooks.pytest_sessionfinish(session, exitstatus)

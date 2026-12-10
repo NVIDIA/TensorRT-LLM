@@ -33,7 +33,9 @@ from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader
 from tensorrt_llm._utils import get_sm_version, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
 from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
+    MultimodalParams)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.convert_utils import split_matrix_tp
 
@@ -1151,6 +1153,7 @@ class LlamaModel(DecoderModel):
 
 @register_auto_model("LlamaForCausalLM")
 class LlamaForCausalLM(SpecDecOneEngineForCausalLM[LlamaModel, LlamaConfig]):
+    supports_prompt_embeds = True
 
     @classmethod
     def get_preferred_kv_cache_manager_version(
@@ -1471,9 +1474,17 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         # positions via ``torch.isin(input_ids, mm_token_ids)`` without the
         # legacy ``vocab_size + 1`` remap.
         # Concatenate all multimodal embeddings
-        multimodal_data = {}
-        multimodal_data["multimodal_embedding"] = torch.cat(mm_embeddings,
-                                                            dim=0)
+        multimodal_data = {
+            "multimodal_embedding":
+            torch.cat(mm_embeddings, dim=0),
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY:
+            MultimodalItemMetadata(
+                [("image", i) for i in range(len(mm_embeddings))],
+                output_embedding_lengths=[
+                    len(embedding) for embedding in mm_embeddings
+                ],
+            ),
+        }
         return token_ids.tolist(), {"multimodal_data": multimodal_data}
 
     @torch.inference_mode()
@@ -1486,9 +1497,9 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
 
         if mm_data and mm_data.get("image"):
             images = mm_data["image"]
-            img_type = type(mm_data["image"][0])
-            do_rescale = (img_type == Image)
-            assert all(isinstance(img, img_type) for img in mm_data["image"])
+            do_rescale = isinstance(images[0], Image)
+            img_type = Image if do_rescale else type(images[0])
+            assert all(isinstance(img, img_type) for img in images)
 
         truncate_kwargs = {}
         if sampling_params.truncate_prompt_tokens is not None:
@@ -1530,6 +1541,7 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
     ))
 class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
                                                                  Llama4Config]):
+    supports_prompt_embeds = True
 
     # The vision encoder uses the Hugging Face implementation.
     supported_encoder_attention_backends = {"vision": frozenset()}
@@ -1604,14 +1616,29 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
                     for multimodal_param in multimodal_params
                 ]
 
-        input_ids, inputs_embeds = fuse_input_embeds(
-            self.model.embed_tokens,
-            input_ids,
-            mm_embeds,
-            mm_token_ids=self.mm_token_ids,
-            mm_token_indices=kwargs.get("mm_token_indices"),
-            text_token_indices=kwargs.get("text_token_indices"),
-        )
+        if inputs_embeds is None:
+            input_ids, inputs_embeds = fuse_input_embeds(
+                self.model.embed_tokens,
+                input_ids,
+                mm_embeds,
+                mm_token_ids=self.mm_token_ids,
+                mm_token_indices=kwargs.get("mm_token_indices"),
+                text_token_indices=kwargs.get("text_token_indices"),
+            )
+        elif mm_embeds:
+            # Supplied embeddings (prompt_embeds) already cover text rows.
+            mm_token_indices = kwargs.get("mm_token_indices")
+            if mm_token_indices is None:
+                raise ValueError(
+                    "Image features with inputs_embeds need mm_token_indices.")
+            mm_embed = torch.cat(mm_embeds)
+            if mm_token_indices.shape[0] != mm_embed.shape[0]:
+                raise ValueError(
+                    f"Multimodal token count mismatch: found {len(mm_token_indices)} image "
+                    f"tokens in input_ids but received {mm_embed.shape[0]} image embeddings."
+                )
+            inputs_embeds = inputs_embeds.index_copy(
+                0, mm_token_indices, mm_embed.to(inputs_embeds.dtype))
         return super().forward(attn_metadata,
                                input_ids,
                                position_ids,

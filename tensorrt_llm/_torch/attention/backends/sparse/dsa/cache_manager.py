@@ -15,6 +15,7 @@ import torch
 import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
+from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import (
@@ -674,10 +675,13 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                 )
         primary_converters = [
             self.impl.get_page_index_converter(local_layer_idx, Role.KEY)
+            if self.has_buffer(local_layer_idx, Role.KEY)
+            else None
             for local_layer_idx in range(self.num_local_layers)
         ]
         self._primary_pool_page_index_params = [
-            (int(converter.scale), int(converter.layer_offset)) for converter in primary_converters
+            (int(converter.scale), int(converter.layer_offset)) if converter is not None else None
+            for converter in primary_converters
         ]
         local_indexer_mask = self.indexer_k_cache_local_layer_mask
         full_indexer_local_layers = [
@@ -719,8 +723,11 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         # The base wrapper may remove empty layers while building the cache.
         return [self._indexer_k_cache_layer_mask[layer_idx] for layer_idx in self.pp_layers]
 
-    def get_primary_pool_page_index_params(self, local_layer_idx: int) -> Tuple[int, int]:
-        """Return the formal V2 page scale and layer offset for sparse MLA."""
+    def get_primary_pool_page_index_params(self, local_layer_idx: int) -> Optional[Tuple[int, int]]:
+        """Return the formal V2 page scale and layer offset for sparse MLA.
+
+        None for a layer that owns no latent KEY buffer.
+        """
         return self._primary_pool_page_index_params[local_layer_idx]
 
     def _get_buffer_roles_for_layer(self, local_layer_idx: int) -> List[DataRole]:
@@ -734,6 +741,11 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         if self.mla_kv_cache_layout == NVFP4_MLA_RECORD_LAYOUT:
             return None
         return super()._get_block_scale_role(role_a, layer_id)
+
+    def page_table_spec(self) -> PageTableSpec:
+        """Pages carrying their own scales are quantized as ``"fp8_ds_mla"``."""
+        spec = super().page_table_spec()
+        return replace(spec, quant_mode="fp8_ds_mla" if self.use_fp8_ds_mla else spec.quant_mode)
 
     def _extra_buffers_per_layer(self, *, tokens_per_block: int) -> dict[int, List[BufferConfig]]:
         return {
@@ -1181,5 +1193,10 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
 
 
 def is_dsa_cache_manager(cache_manager: object) -> bool:
-    """Return whether a manager uses native DSA indexer page mapping."""
-    return isinstance(cache_manager, (DSACacheManager, DSACacheManagerV2))
+    """Return whether a manager uses native DSA indexer page mapping; a hybrid V2 manager
+    opts in with ``provides_dsa_indexer_k_cache = True``."""
+    return isinstance(cache_manager, (DSACacheManager, DSACacheManagerV2)) or (
+        isinstance(cache_manager, KVCacheManagerV2)
+        and hasattr(cache_manager, "provides_dsa_indexer_k_cache")
+        and cache_manager.provides_dsa_indexer_k_cache is True
+    )

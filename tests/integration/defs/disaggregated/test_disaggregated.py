@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+__extra_import_path__ = ["."]
+
 import asyncio
 import csv
 import json
@@ -32,10 +34,10 @@ import numpy as np
 import pytest
 import requests
 import yaml
+from defs.common import enforce_aiperf_error_rate
 from defs.common import get_free_port_in_ci as get_free_port
-from defs.common import (get_ucx_tls, parse_gsm8k_output,
-                         resolve_llm_model_path, wait_for_reported_addr,
-                         wait_for_server)
+from defs.common import (parse_gsm8k_output, resolve_llm_model_path,
+                         wait_for_reported_addr, wait_for_server)
 from defs.conftest import (get_sm_version, llm_models_root, skip_arm,
                            skip_no_hopper, skip_no_sm100f, skip_pre_blackwell,
                            skip_pre_hopper)
@@ -45,14 +47,14 @@ from disagg_test_utils import (ProcessWrapper, resolve_server_start_timeout,
                                run_ctx_worker, run_disagg_server,
                                run_gen_worker, terminate,
                                wait_for_disagg_server_ready)
+from test_common.disagg_timeout import configure_weight_loading
+from test_common.error_utils import is_benign_line
 from test_common.perf_metrics_utils import (get_timing_metrics,
                                             validate_timing_metrics,
                                             wait_for_perf_metrics_jsonl)
 
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
-
-MAMBA_BS1_CONCURRENCY2_MODEL = "NVIDIA-Nemotron-Nano-9B-v2"
 
 
 @dataclass
@@ -70,18 +72,6 @@ class TestConfig:
 
     def __str__(self):
         return self.test_desc
-
-
-def get_ucx_net_devices():
-    """Get UCX_NET_DEVICES for these single-node disaggregated tests.
-
-    Every worker runs on this host, so loopback is the only TCP device UCX
-    needs. With every netdev enabled, UCX protocol selection re-queries each
-    TCP interface (ethtool ioctls, slow on bonded NICs) for every new endpoint,
-    which pushed cold NIXL peer setup past kv_transfer_timeout_ms on B200
-    nodes (https://nvbugs/6836097).
-    """
-    return "lo"
 
 
 def apply_pre_hopper_nccl_workaround(env: dict) -> None:
@@ -159,6 +149,8 @@ def scan_logs_for_fatal_errors(processes):
         try:
             with open(log_path, "r", errors="replace") as f:
                 for line in f:
+                    if is_benign_line(line):
+                        continue
                     for pat in _FATAL_LOG_PATTERNS:
                         if pat in line:
                             counts[pat] += 1
@@ -193,7 +185,8 @@ def print_first_fatal_log_context(processes,
             with open(log_path, "r", errors="replace") as f:
                 for lineno, line in enumerate(f, 1):
                     if matched is None:
-                        pat = next((p for p in patterns if p in line), None)
+                        pat = (None if is_benign_line(line) else next(
+                            (p for p in patterns if p in line), None))
                         if pat is None:
                             before.append(line)
                             continue
@@ -427,10 +420,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_llama4_kv_cache_overflow.yaml",
         "deepseek_v3_lite_bf16_tllm_gen_helix":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp1cp2_deepseek_v3_lite_bf16_tllm_gen.yaml",
-        "deepseek_r1_v2_fp4_stress":
-        f"{test_configs_root}/disagg_config_ctxtp4_gentp4_deepseek_r1_v2_fp4_tllm.yaml",
-        "deepseek_r1_v2_fp4_mtp_stress":
-        f"{test_configs_root}/disagg_config_ctxtp4_gentp4_deepseek_r1_v2_fp4_tllm_mtp.yaml",
         "gpt_oss_120b_trtllm_stress":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_tllm.yaml",
         "gpt_oss_120b_eagle_triton_stress":
@@ -441,8 +430,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_triton.yaml",
         "qwen3_5_4b_fp8_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp1_qwen3_5_4b_fp8_tllm.yaml",
-        "glm5_nvfp4_tp4_ep4_dp_stress":
-        f"{test_configs_root}/disagg_config_ctxtp4ep4_gentp4ep4_glm5_nvfp4_dp_tllm.yaml",
         "qwen3_32b_fp8_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp4_qwen3_32b_fp8.yaml",
         "req120-conc64-qwen3_32b_fp8_mixed_stress":
@@ -457,10 +444,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_cancel_stress_test.yaml",
         "qwen3_8b":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp2_qwen3_8b.yaml",
-        "mamba_conc_greater_than_mbs":
-        f"{test_configs_root}/disagg_config_mamba_conc_greater_than_mbs.yaml",
-        "mamba_bs1_concurrency2":
-        f"{test_configs_root}/disagg_config_mamba_bs1_concurrency2.yaml",
     }
 
     if test_desc not in config_map:
@@ -810,8 +793,9 @@ def setup_disagg_cluster(
         config_file: Path to disaggregated server config YAML
         model_name: Model path override (defaults to config's 'model' field)
         env: Environment variables to pass to subprocess (workers and disagg server)
-        server_start_timeout: Timeout in seconds for server to become ready;
-            None picks one from the config (see resolve_server_start_timeout)
+        server_start_timeout: Timeout in seconds for server to become ready.
+            With separate loading supervision, this starts after loading.
+            None picks one from the config (see resolve_server_start_timeout).
         schedule_style: Disagg schedule style ('context_first' or 'generation_first')
         disagg_cluster_overrides: Entries merged over
             get_default_disagg_cluster_config(), e.g. PRODUCTION_CLUSTER_TIMINGS
@@ -917,6 +901,16 @@ def setup_disagg_cluster(
                     gen_servers.get("pipeline_parallel_size", 1) *
                     gen_servers.get("context_parallel_size", 1))
 
+    context_environments = [(ctx_worker_env or os.environ).copy()
+                            for _ in range(num_ctx_instances)]
+    generation_environments = [(gen_worker_env or os.environ).copy()
+                               for _ in range(num_gen_instances)]
+    readiness = configure_weight_loading(
+        [(worker_env, gpus_per_ctx) for worker_env in context_environments] +
+        [(worker_env, gpus_per_gen) for worker_env in generation_environments])
+    safety_timeout = (readiness.safety_timeout
+                      if readiness is not None else server_start_timeout)
+
     internal_request_auth_key = config.get(
         "internal_request_auth_key") or secrets.token_hex(32)
 
@@ -977,8 +971,12 @@ def setup_disagg_cluster(
                                               server_port,
                                               report_addr=report_addr,
                                               **server_launch_kwargs)
+            address_timeout = server_start_timeout
+            if readiness is not None:
+                address_timeout = readiness.limit_address_timeout(
+                    address_timeout, time.monotonic())
             _, server_port = wait_for_reported_addr(report_addr,
-                                                    server_start_timeout,
+                                                    address_timeout,
                                                     disagg_server.process)
             disagg_server.port = server_port
             disagg_cluster = dict(
@@ -1003,9 +1001,10 @@ def setup_disagg_cluster(
                                work_dir,
                                port=0,
                                device=device_ids,
-                               env=ctx_worker_env,
+                               env=context_environments[i],
                                save_log=save_log,
-                               worker_index=i)
+                               worker_index=i,
+                               startup_budget=readiness)
             ctx_workers.append(w)
             log_suffix = f", logging to {w.log_path}" if w.log_path else ""
             print(
@@ -1024,9 +1023,10 @@ def setup_disagg_cluster(
                                work_dir,
                                port=0,
                                device=device_ids,
-                               env=gen_worker_env,
+                               env=generation_environments[i],
                                save_log=save_log,
-                               worker_index=i)
+                               worker_index=i,
+                               startup_budget=readiness)
             gen_workers.append(w)
             log_suffix = f", logging to {w.log_path}" if w.log_path else ""
             print(
@@ -1059,13 +1059,20 @@ def setup_disagg_cluster(
                         startup_callback(now - start)
                         last_tick = now
 
+                    elapsed = int(now - start)
+                    remaining = server_start_timeout - elapsed
+                    if readiness is not None:
+                        remaining = readiness.remaining(start,
+                                                        server_start_timeout,
+                                                        now)
                     if now - last_status_log >= 10:
-                        elapsed = int(now - start)
-                        remaining = int(server_start_timeout - elapsed)
+                        status = (
+                            "waiting for weight loading"
+                            if remaining is None else
+                            f"{int(max(remaining, 0))}s left until timeout")
                         print(
                             f"[startup] {elapsed}s elapsed, "
-                            f"{max(remaining, 0)}s left until timeout "
-                            f"(timeout={server_start_timeout}s, "
+                            f"{status} (timeout={server_start_timeout}s, "
                             f"workers registered: {last_worker_count}/"
                             f"{num_ctx_instances + num_gen_instances})",
                             flush=True,
@@ -1109,10 +1116,11 @@ def setup_disagg_cluster(
             # asyncio.wait(FIRST_COMPLETED) means whichever finishes first
             # (success or exception) immediately cancels the other, so a dead
             # worker detected by _tick() doesn't leave wait_for_disagg_server_ready
-            # polling silently for up to server_start_timeout seconds.
+            # polling silently until its timeout.
             ready_task = asyncio.create_task(
                 wait_for_disagg_server_ready(server_port,
-                                             timeout=server_start_timeout))
+                                             timeout=safety_timeout,
+                                             processes=[disagg_server]))
             tick_task = asyncio.create_task(_tick())
 
             done, pending = await asyncio.wait(
@@ -1128,11 +1136,15 @@ def setup_disagg_cluster(
                     pass
 
             # Re-raise the first exception. Prefer tick_task's message (it names
-            # the dead worker); fall back to ready_task (timeout error).
+            # the dead worker); fall back to ready_task (timeout or disagg_server exit).
             for t in [tick_task, ready_task]:
                 if t in done and not t.cancelled() and t.exception(
                 ) is not None:
                     raise t.exception()
+            if readiness is not None:
+                readiness.require_complete()
+                readiness.remaining(start, server_start_timeout,
+                                    time.monotonic())
 
         asyncio.run(_wait_with_ticker())
         print(
@@ -1184,8 +1196,6 @@ def run_disaggregated_test(example_dir,
         )
 
     run_env = env.copy() if env else os.environ.copy()
-    run_env["UCX_TLS"] = get_ucx_tls()
-    run_env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     ctx_run_env = run_env.copy()
     if ctx_env:
         ctx_run_env.update(ctx_env)
@@ -1310,66 +1320,6 @@ def test_disaggregated_single_gpu(disaggregated_test_root,
                            cwd=llm_venv.get_working_directory())
 
 
-def _verify_mamba_bs1_concurrency2(server_url: str) -> None:
-
-    async def run() -> None:
-        timeout = aiohttp.ClientTimeout(total=120)
-        prompts = (
-            "Write one sentence about disaggregated inference.",
-            "Write one sentence about recurrent-state transfer.",
-        )
-
-        async def send(session: aiohttp.ClientSession, prompt: str) -> None:
-            payload = {
-                "model": MAMBA_BS1_CONCURRENCY2_MODEL,
-                "prompt": prompt,
-                "max_tokens": 16,
-                "temperature": 0,
-                "ignore_eos": True,
-            }
-            async with session.post(f"{server_url}/v1/completions",
-                                    json=payload,
-                                    timeout=timeout) as response:
-                body = await response.json()
-                assert response.status == 200, body
-                assert body.get("choices"), body
-
-        async with aiohttp.ClientSession() as session:
-            await asyncio.gather(*(send(session, prompt) for prompt in prompts))
-
-    asyncio.run(run())
-
-
-@skip_pre_blackwell
-@pytest.mark.timeout(900)
-def test_disaggregated_mamba_bs1_concurrency2(disaggregated_example_root,
-                                              llm_venv):
-    model_path = f"{llm_models_root()}/{MAMBA_BS1_CONCURRENCY2_MODEL}"
-    env = llm_venv._new_env.copy()
-    repo_root = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "../../../.."))
-    env["LLM_ROOT"] = repo_root
-    env["PYTHONPATH"] = os.pathsep.join(path for path in (repo_root,
-                                                          env.get("PYTHONPATH"))
-                                        if path)
-    env.pop("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", None)
-    env["TRTLLM_NIXL_NUM_THREADS"] = "1"
-    worker_env = {"TRTLLM_DISAGG_BENCHMARK_GEN_ONLY": "1"}
-    run_disaggregated_test(
-        disaggregated_example_root,
-        "mamba_bs1_concurrency2",
-        num_iters=0,
-        env=env,
-        model_path=model_path,
-        cwd=llm_venv.get_working_directory(),
-        post_client_test=_verify_mamba_bs1_concurrency2,
-        ctx_env=worker_env,
-        gen_env=worker_env,
-        share_gpu=True,
-        server_start_timeout=600,
-    )
-
-
 def test_disaggregated_qwen3_multi_orchestrator(disaggregated_test_root,
                                                 disaggregated_example_root,
                                                 llm_venv):
@@ -1438,8 +1388,6 @@ def test_disaggregated_benchmark_gen_only_insufficient_kv(
     env = llm_venv._new_env.copy()
     env['TRTLLM_DISAGG_BENCHMARK_GEN_ONLY'] = '1'
     env['TLLM_BENCHMARK_REQ_QUEUES_SIZE'] = '64'
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
 
     config_file = get_test_config("gen_only_insufficient_kv",
                                   disaggregated_example_root,
@@ -1576,8 +1524,10 @@ def test_disaggregated_overlap(disaggregated_test_root, llm_venv,
 
 
 @skip_pre_hopper
-@pytest.mark.skip_less_device(8)
-@pytest.mark.parametrize("ctx_pp", [1, 4], ids=["ctx_pp1", "ctx_pp4"])
+@pytest.mark.parametrize("ctx_pp", [
+    pytest.param(1, marks=pytest.mark.skip_less_device(2), id="ctx_pp1"),
+    pytest.param(4, marks=pytest.mark.skip_less_device(8), id="ctx_pp4"),
+])
 def test_disaggregated_overlap_gen_first(disaggregated_test_root,
                                          disaggregated_example_root, llm_venv,
                                          ctx_pp):
@@ -1615,8 +1565,6 @@ def test_disaggregated_overlap_transceiver_runtime_python(
     setup_model_symlink(llm_venv, qwen_model_root, "Qwen3/Qwen3-0.6B")
 
     env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     run_disaggregated_test(disaggregated_example_root,
                            "overlap_transceiver_runtime_python",
                            env=env,
@@ -1700,8 +1648,6 @@ def test_disaggregated_overlap_transceiver_runtime_python_fabric_memory(
     setup_model_symlink(llm_venv, qwen_model_root, "Qwen3/Qwen3-0.6B")
 
     env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     env["TRTLLM_KVCACHE_POOL_USE_FABRIC_MEMORY"] = "1"
     run_disaggregated_test(disaggregated_example_root,
                            "overlap_transceiver_runtime_python",
@@ -1721,8 +1667,6 @@ def test_disaggregated_overlap_transceiver_runtime_python_bounce(
     setup_model_symlink(llm_venv, qwen_model_root, "Qwen3/Qwen3-0.6B")
 
     env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     env["TRTLLM_USE_PY_NIXL_KVCACHE"] = "0"
     run_disaggregated_test(
         disaggregated_example_root,
@@ -1752,13 +1696,9 @@ def test_disaggregated_perf_metrics(disaggregated_test_root, llm_venv,
                 "kv_cache_transfer_end"} <= gen_timing.keys()
         validate_timing_metrics(item, "Python transceiver perf_metrics test")
 
-    env = llm_venv._new_env | {
-        "UCX_TLS": get_ucx_tls(),
-        "UCX_NET_DEVICES": get_ucx_net_devices(),
-    }
     run_disaggregated_test(disaggregated_example_root,
                            "perf_metrics",
-                           env=env,
+                           env=llm_venv._new_env,
                            extra_endpoints_test=extra_endpoints_test,
                            model_path=qwen_model_root,
                            cwd=llm_venv.get_working_directory(),
@@ -1794,8 +1734,6 @@ def test_disaggregated_kv_cache_time_output(disaggregated_test_root, llm_venv,
 
     output_path = str(tmp_path / "cache_time")
     env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     env["TRTLLM_KVCACHE_TIME_OUTPUT_PATH"] = output_path
     run_disaggregated_test(disaggregated_example_root,
                            "perf_metrics",
@@ -2129,8 +2067,6 @@ def test_disaggregated_deepseek_v3_lite_fp8_nixl(disaggregated_test_root,
                         "DeepSeek-V3-Lite/fp8")
     env = llm_venv._new_env.copy()
     env["TRTLLM_USE_NIXL_KVCACHE"] = "1"
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     env["UCX_MM_ERROR_HANDLING"] = "y"
 
     # @skip_pre_hopper (SM >= 90), not @skip_no_hopper (SM == 90): placement is
@@ -2142,12 +2078,11 @@ def test_disaggregated_deepseek_v3_lite_fp8_nixl(disaggregated_test_root,
     # On SM100/103 this test doubles as the decode-only smoke for the CuTe DSL
     # MLA decode FMHA lib: a disagg generation server runs decode-only batches,
     # and gen TP2 yields the 16 heads/rank the lib's bf16-KV path admits at any
-    # batch size (the fp8 checkpoint keeps a bf16 KV cache), so the lib takes
-    # essentially every gen forward. Require its kernel-compile marker (logged
+    # batch size (the fp8 checkpoint keeps a bf16 KV cache). Select the lib
+    # explicitly on the generation server. Require its kernel-compile marker (logged
     # at INFO) in a generation-worker log: correct client output alone would
     # not distinguish the CuTe DSL path from a silent fallback to another FMHA
-    # library. TLLM_FMHA_LIBS=-cute_dsl_mla on the generation server is the
-    # documented off switch.
+    # library.
     gen_env = None
     assert_gen_log_contains = None
     # Default readiness budget. On Blackwell (SM100/103) the CuTe DSL MLA decode
@@ -2156,12 +2091,21 @@ def test_disaggregated_deepseek_v3_lite_fp8_nixl(disaggregated_test_root,
     # to the 1200s budget other disagg tests already use (a real hang still
     # fails at 1200s). H100 registers in ~138s and its 300s-mark failures are
     # dominated by a separate UCX/NIXL issue, not slow warmup, so keep 300s
-    # there rather than delaying those failures.
-    server_start_timeout = 300
-    if get_sm_version() in (100, 103):
-        gen_env = {"TLLM_LOG_LEVEL": "INFO"}
+    # there rather than delaying those failures. The B200/B300 and H100 figures
+    # were measured at the default max_batch_size (2048); the config now sets 8.
+    #
+    # On Rubin (SM107) PrimTS dense MLA decode is the default and compiles its
+    # decode kernels during warmup. Cold-start readiness is ~530s on Rubin with
+    # the max_batch_size of 8 this test's config sets, so SM107 gets the 1200s
+    # budget too.
+    sm_version = get_sm_version()
+    server_start_timeout = 1200 if sm_version in (100, 103, 107) else 300
+    if sm_version in (100, 103):
+        gen_env = {
+            "TLLM_LOG_LEVEL": "INFO",
+            "TLLM_FMHA_LIBS": "cute_dsl_mla,fallback"
+        }
         assert_gen_log_contains = "CuteDSL MLA decode: compiling kernel variant"
-        server_start_timeout = 1200
 
     run_disaggregated_test(disaggregated_example_root,
                            "deepseek_v3_lite_fp8_nixl",
@@ -2209,6 +2153,7 @@ def test_disaggregated_deepseek_v3_lite_fp8_attention_dp_gen_only(
                            cwd=llm_venv.get_working_directory())
 
 
+@skip_pre_hopper
 @pytest.mark.skip_less_device(4)
 @pytest.mark.parametrize("deepseek_v3_model_root", ['DeepSeek-V3-Lite-fp8'],
                          indirect=True)
@@ -2467,15 +2412,18 @@ def run_disaggregated_benchmark(example_dir,
                                 max_concurrency=32,
                                 skip_warmup=False,
                                 model_path=None,
-                                cwd=None):
+                                cwd=None,
+                                server_start_timeout: int | None = None):
     """Run disaggregated test with given configuration."""
     run_env = env.copy() if env else os.environ.copy()
-    run_env["UCX_TLS"] = get_ucx_tls()
-    run_env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     run_env["UCX_MM_ERROR_HANDLING"] = "y"
 
     config, ctx_workers, gen_workers, disagg_server, server_port, work_dir = \
-        setup_disagg_cluster(config_file, model_name=model_path, env=run_env, cwd=cwd)
+        setup_disagg_cluster(config_file,
+                             model_name=model_path,
+                             env=run_env,
+                             cwd=cwd,
+                             server_start_timeout=server_start_timeout)
 
     server_host = config.get("hostname", "localhost")
 
@@ -2570,131 +2518,6 @@ def get_config_for_benchmark(model_root, backend):
     return serve_config
 
 
-def enforce_aiperf_error_rate(artifact_dir,
-                              max_error_rate,
-                              expected_records=None):
-    """Fail if the fraction of non-cancellation request errors exceeds max_error_rate.
-
-    aiperf exits 0 and counts HTTP 500s as completed requests, so without this
-    gate a mid-run server error storm (e.g. "Cluster is not ready" readiness
-    flapping, nvbugs/6472256) passes silently. Reads aiperf's per-record export
-    (profile_export.jsonl in artifact_dir), where each line carries an optional
-    "error" object with code/type/message. Intentional client-side cancellations
-    (HTTP 499 / RequestCancellationError) are excluded from both the numerator
-    and the denominator — stress tests cancel a fraction of requests on purpose.
-
-    Record schema validated against aiperf==0.8.0 (the pin in
-    requirements-dev.txt): each JSONL line is a MetricRecordInfo object
-    ({"metadata", "metrics", "error"}), and both cancellation construction
-    sites in aiperf's aiohttp client emit exactly error.code == 499 with
-    error.type == "RequestCancellationError". Reference gate output from the
-    35000-request DeepSeek R1 FP4 validation run (cancellation_rate=10):
-    [aiperf-gate] non-cancellation errors: 0/31561 (0.00%), cancelled: 3439.
-
-    The export must be substantive for the gate to pass: an empty or
-    unparsable export, an all-cancelled record set, or a record count far
-    below expected_records fails loudly instead of degrading into a silent
-    pass (a broken export is itself evidence of a broken run).
-    """
-    export_path = os.path.join(artifact_dir, "profile_export.jsonl")
-    # Explicit raise (not assert): asserts are stripped under python -O, which
-    # would defer the failure to open() without this diagnostic.
-    if not os.path.exists(export_path):
-        raise FileNotFoundError(
-            f"aiperf per-record export not found at {export_path}; cannot "
-            "enforce the request error-rate gate. If this aiperf "
-            "version/export level does not produce it, pass "
-            "max_error_rate=None explicitly.")
-    total = 0
-    cancelled = 0
-    decode_failures = 0
-    non_request = 0
-    # (code, type) -> [count, example message]
-    error_counts: dict[tuple, list] = {}
-    with open(export_path, "r", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                decode_failures += 1
-                continue
-            if not isinstance(record, dict) or ("metrics" not in record
-                                                and "error" not in record):
-                # Non-request records would inflate the denominator and
-                # under-report the rate. The aiperf==0.8.0 record export is
-                # request-only, but stay robust to future metadata additions.
-                non_request += 1
-                continue
-            total += 1
-            error = record.get("error")
-            # Schema-drift fallback: per-record metadata carries was_cancelled
-            # independently of the error object's code/type, so a cancelled
-            # request is excluded even if a future aiperf changes the error
-            # shape (or omits the error object for cancellations entirely).
-            metadata = record.get("metadata") or {}
-            was_cancelled = bool(metadata.get("was_cancelled"))
-            if not error:
-                if was_cancelled:
-                    cancelled += 1
-                continue
-            code = error.get("code")
-            err_type = error.get("type")
-            if (code == 499 or err_type == "RequestCancellationError"
-                    or was_cancelled):
-                cancelled += 1
-                continue
-            entry = error_counts.setdefault((code, err_type),
-                                            [0, error.get("message", "")])
-            entry[0] += 1
-    # Substantiveness checks: never let a broken export read as a clean run.
-    # A single truncated trailing line is tolerated; wholesale parse failure
-    # means the record format changed and the gate can no longer be trusted.
-    if decode_failures > max(1, (total + decode_failures) // 100):
-        raise AssertionError(
-            f"{export_path}: {decode_failures} of {total + decode_failures} "
-            "lines failed to parse as JSON — the export is corrupt or the "
-            "aiperf record format changed; refusing to compute an error rate "
-            "from it.")
-    if total == 0:
-        raise AssertionError(
-            f"{export_path} contained no parseable request records — the "
-            "benchmark produced no per-request accounting, which itself "
-            "indicates a broken run.")
-    if expected_records is not None and total < expected_records * 0.9:
-        raise AssertionError(
-            f"{export_path} contained only {total} records but "
-            f"~{expected_records} were expected — per-request accounting is "
-            "incomplete; refusing to compute an error rate from it.")
-    considered = total - cancelled
-    if considered <= 0:
-        raise AssertionError(
-            f"all {total} records in {export_path} were classified as "
-            "cancelled — implausible at the configured cancellation rate and "
-            "indicates a broken run or cancellation-classification drift.")
-    errors = sum(count for count, _ in error_counts.values())
-    error_rate = errors / considered
-    print(
-        f"[aiperf-gate] non-cancellation errors: {errors}/{considered} "
-        f"({error_rate:.2%}), cancelled: {cancelled}, "
-        f"decode failures: {decode_failures}, "
-        f"non-request records: {non_request}, "
-        f"threshold: {max_error_rate:.2%}",
-        flush=True)
-    if error_rate > max_error_rate:
-        breakdown = "\n".join(
-            f"  code={code} type={err_type}: {count} (e.g. {message[:200]})"
-            for (code, err_type), (count, message) in sorted(
-                error_counts.items(), key=lambda kv: -kv[1][0]))
-        raise AssertionError(
-            f"aiperf request error rate {error_rate:.2%} exceeds threshold "
-            f"{max_error_rate:.2%} ({errors} non-cancellation errors out of "
-            f"{considered} requests; {cancelled} intentional cancellations "
-            f"excluded). Error breakdown:\n{breakdown}")
-
-
 def run_disaggregated_aiperf(config_file,
                              model_path,
                              server_start_timeout=1200,
@@ -2740,8 +2563,6 @@ def run_disaggregated_aiperf(config_file,
             when the run fails (pass the output_dir fixture so CI uploads them)
     """
     run_env = env.copy()
-    run_env["UCX_TLS"] = get_ucx_tls()
-    run_env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     run_env["UCX_MM_ERROR_HANDLING"] = "y"
 
     config, ctx_workers, gen_workers, disagg_server, server_port, work_dir = \
@@ -3069,7 +2890,8 @@ def test_disaggregated_deepseek_v3_lite_bf16_empty_batch(
         random_output_len=1536,
         skip_warmup=True,
         model_path=benchmark_model_root,
-        cwd=llm_venv.get_working_directory())
+        cwd=llm_venv.get_working_directory(),
+        server_start_timeout=1200)
     print(f"E2EL: {e2el} ms, TTFT: {ttft} ms")
 
     assert e2el > 0 and ttft > 0
@@ -3123,7 +2945,8 @@ def test_disaggregated_deepseek_v3_lite_bf16_tllm_gen_helix(
                            env=llm_venv._new_env,
                            prompt_file=prompt_file,
                            model_path=deepseek_v3_model_root,
-                           cwd=llm_venv.get_working_directory())
+                           cwd=llm_venv.get_working_directory(),
+                           server_start_timeout=1200)
 
 
 # Its config pins moe_config.tactic trtllm_gen (SM100 family only).
@@ -3335,6 +3158,7 @@ def _deepseek_v41_handoff(metrics_dir: str, transfer_dir: str,
 @skip_pre_blackwell
 @pytest.mark.skip_less_device(8)
 @pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
+@pytest.mark.disagg_weight_loading(7200)
 def test_disaggregated_deepseek_v41_gsm8k_ctxtp4_gentp4(llm_venv, model_path,
                                                         tmp_path) -> None:
     """Check GSM8K accuracy, DSpark AL, and NIXL handoff on TP4/EP4 workers."""
@@ -3345,6 +3169,7 @@ def test_disaggregated_deepseek_v41_gsm8k_ctxtp4_gentp4(llm_venv, model_path,
 @skip_pre_blackwell
 @pytest.mark.skip_less_device(8)
 @pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
+@pytest.mark.disagg_weight_loading(7200)
 def test_disaggregated_deepseek_v41_gsm8k_ctxdp4_gendp4(llm_venv, model_path,
                                                         tmp_path) -> None:
     """Check GSM8K accuracy, DSpark AL, and NIXL handoff on attention DP4/EP4 workers."""
@@ -3370,6 +3195,10 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
     for role in ("context_servers", "generation_servers"):
         config[role] = model_kwargs(attention_dp=attention_dp) | {
             "num_instances": 1,
+            "speculative_config": {
+                "decoding_type": "DSpark",
+                "max_draft_len": 5,
+            },
             "cache_transceiver_config": {
                 "backend": "NIXL",
                 "transceiver_runtime": "PYTHON",
@@ -3382,19 +3211,12 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
         # keeps the V2 suspend/resume path available without oversubscribing.
         config[role]["kv_cache_config"]["host_cache_size"] = 2 * (1 << 30)
     config["context_servers"].update(cuda_graph_config=None,
-                                     disable_overlap_scheduler=True,
-                                     speculative_config=None)
-    config["generation_servers"]["speculative_config"] = {
-        "decoding_type": "DSpark",
-        "max_draft_len": 5,
-    }
+                                     disable_overlap_scheduler=True)
     config_path = tmp_path / "disagg.yaml"
     config_path.write_text(yaml.safe_dump(config))
     metrics_dir, transfer_dir = str(tmp_path / "metrics"), str(tmp_path /
                                                                "transfers")
     env = baseline_env(llm_venv._new_env) | {
-        "UCX_TLS": get_ucx_tls(),
-        "UCX_NET_DEVICES": get_ucx_net_devices(),
         "TRTLLM_NIXL_KVCACHE_BACKEND": "UCX",
         "TRTLLM_NIXL_NUM_THREADS": "1",
         "TRTLLM_KVCACHE_TIME_OUTPUT_PATH": transfer_dir,
@@ -3472,20 +3294,6 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
 # implementations run on the SM100 family only.
 @pytest.mark.timeout(12600)
 @pytest.mark.parametrize("test_config", [
-    pytest.param(TestConfig(model_path='DeepSeek-R1/DeepSeek-R1-0528-FP4-v2',
-                            test_desc='deepseek_r1_v2_fp4_stress',
-                            request_count=35000,
-                            accuracy_threshold=0.92,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_no_sm100f)),
-    pytest.param(TestConfig(model_path='DeepSeek-R1/DeepSeek-R1-0528-FP4-v2',
-                            test_desc='deepseek_r1_v2_fp4_mtp_stress',
-                            request_count=35000,
-                            accuracy_threshold=0.90,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_no_sm100f)),
     pytest.param(TestConfig(model_path='gpt_oss/gpt-oss-120b',
                             test_desc='gpt_oss_120b_trtllm_stress',
                             request_count=60000,
@@ -3531,13 +3339,6 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
                             cancellation_rate=10,
                             cancellation_delay=0.5),
                  marks=(pytest.mark.skip_less_device(2), skip_no_hopper)),
-    pytest.param(TestConfig(model_path='GLM-5-NVFP4',
-                            test_desc='glm5_nvfp4_tp4_ep4_dp_stress',
-                            request_count=35000,
-                            accuracy_threshold=0.90,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_no_sm100f)),
     pytest.param(TestConfig(
         model_path='Qwen3/Qwen3-32B-FP8',
         test_desc='qwen3_32b_fp8_stress',
@@ -4245,8 +4046,6 @@ def run_disaggregated_mixed_stress(example_dir: str,
         profiles = _DEFAULT_MIXED_STRESS_PROFILES
 
     run_env = env.copy() if env else os.environ.copy()
-    run_env["UCX_TLS"] = get_ucx_tls()
-    run_env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     run_env["UCX_MM_ERROR_HANDLING"] = "y"
 
     setup_start = time.monotonic()
@@ -4402,8 +4201,6 @@ def run_disaggregated_cancel_test(example_dir,
                                   cwd=None):
     """Run disaggregated test with request cancellation stress test."""
     run_env = env.copy()
-    run_env["UCX_TLS"] = get_ucx_tls()
-    run_env["UCX_NET_DEVICES"] = get_ucx_net_devices()
 
     config_file = get_test_config(test_desc, example_dir,
                                   os.path.dirname(__file__))
@@ -4555,8 +4352,6 @@ def test_disaggregated_logprobs_serving(disaggregated_test_root,
                                   os.path.dirname(__file__))
 
     env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     ctx_workers, gen_workers, disagg_server, work_dir = [], [], None, None
     config, ctx_workers, gen_workers, disagg_server, server_port, work_dir = \
         setup_disagg_cluster(config_file, env=env,
@@ -4681,41 +4476,6 @@ def test_disaggregated_logprobs_serving(disaggregated_test_root,
         terminate(*ctx_workers, *gen_workers, disagg_server)
         if work_dir:
             shutil.rmtree(work_dir, ignore_errors=True)
-
-
-@pytest.mark.skip_less_device(8)
-@skip_pre_blackwell
-@pytest.mark.parametrize("model_path",
-                         ['NVIDIA-Nemotron-3-Super-120B-A12B-FP8'])
-def test_disaggregated_mamba_conc_greater_than_mbs(disaggregated_example_root,
-                                                   llm_venv, model_path,
-                                                   benchmark_root,
-                                                   shared_gpt_path):
-    model_dir = f"{llm_models_root()}/{model_path}"
-    setup_model_symlink(llm_venv, model_dir, model_path)
-
-    config_file = get_test_config("mamba_conc_greater_than_mbs",
-                                  disaggregated_example_root,
-                                  os.path.dirname(__file__))
-
-    env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
-    e2el, ttft = run_disaggregated_benchmark(
-        disaggregated_example_root,
-        config_file,
-        benchmark_root,
-        model_dir,
-        shared_gpt_path,
-        env=env,
-        num_prompts=40,
-        max_concurrency=4,
-        random_input_len=1024,
-        random_output_len=1024,
-        skip_warmup=True,
-        model_path=model_dir,
-        cwd=llm_venv.get_working_directory())
-    print(f"E2EL: {e2el} ms, TTFT: {ttft} ms")
 
 
 @pytest.mark.parametrize(

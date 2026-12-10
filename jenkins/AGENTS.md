@@ -19,6 +19,24 @@ limitations under the License.
 Scope: this directory and its descendants. Supplements the repository-root
 `AGENTS.md`.
 
+## CPU-only pytest thread budget
+
+Keep `TESTER_CPU_ONLY_CORES` as the single CPU-only worker budget: it controls
+both the test container's CPU requests/limits and the pytest process's
+`OMP_NUM_THREADS` / `MKL_NUM_THREADS`, inherited by unittest subprocesses.
+Keep this setting a positive whole-number CPU count, not a millicore value such
+as `1500m`: it is also passed directly to the native thread-count variables.
+Apply these startup limits only to `CPU-` test stages. GPU-stage thread policy
+is outside this setting's scope; a shared pod CPU limit is not a per-rank budget.
+
+## Coverage reports
+
+- Keep `cbts_pystart_report.tar.gz` and its `cbts_touchmap.sqlite` and
+  `cbts_report/index.html` members: the selector, web publisher, and history reader consume them.
+- Generate only the summary by default; use `pystart-report --out-dir=<dir> --full-html`
+  when per-file pages are needed. Keep AI analysis parallel with artifact tasks by running
+  its HTTP request on the agent through `sh`, with bounded connection and request times.
+
 ## Stage maintenance
 
 - Edit `jenkins/config/maintenance_stages.txt`. Blank lines and `#` comments
@@ -74,6 +92,14 @@ Scope: this directory and its descendants. Supplements the repository-root
   The collection child disables mpi4py auto-initialization and TensorRT-LLM
   library initialization. Keep these environment overrides local to that child;
   normal test execution must retain its original runtime configuration.
+- Phase-2 execution in `scripts/run_tests.py` and `scripts/ci_test_runner/`
+  narrows positional targets to the unique test files referenced by the
+  rendered shard list (mapping `unittest/*` entries to `test_unittests.py` and
+  falling back to full discovery when any entry cannot be resolved). Each
+  Phase-2 pytest invocation also bounds collection with the same 1800-second
+  deadline: on timeout it sends `SIGTERM` (allowing `periodic_junit` to dump
+  stacks), escalates to `SIGKILL`, and raises `SetupError` (exit code `2`) so
+  Jenkins retries the stage as an infra setup failure.
 
 - For new or modified long pytest options that take a single file or directory
   path, use `--option=value` when supported. Keep the option and value in one

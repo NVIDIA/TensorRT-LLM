@@ -404,7 +404,10 @@ def _kv_update_fake(kv_interval: int):
     fake.resource_manager.resource_managers.get.return_value = kv_cache_manager
     fake._kv_iter_stats_interval = kv_interval
     fake._last_kv_iter_stats_fetch_iter = None
+    from tensorrt_llm._torch.pyexecutor.py_executor import _GpuMemUsageSampler
+
     fake._is_stats_dummy_request = PyExecutor._is_stats_dummy_request
+    fake._gpu_mem_usage_sampler = _GpuMemUsageSampler()
     return fake, kv_cache_manager
 
 
@@ -514,6 +517,7 @@ def test_zero_duration_row_does_not_repeat_the_latest_kv_iteration_stats():
     fake = types.SimpleNamespace(
         enable_attention_dp=False,
         enable_iter_perf_stats=True,
+        _fmha_step_stats_enabled=False,
         disable_overlap_scheduler=True,
         dist=types.SimpleNamespace(pp_size=1, tp_size=1),
         max_stats_len=1000,

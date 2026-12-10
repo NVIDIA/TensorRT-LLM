@@ -28,8 +28,8 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import Breakable
 from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner,
+    GraphVariant,
     KeyType,
-    PackedSplitResolver,
     sampling_variant,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -85,6 +85,32 @@ def _skip_warmup_pass_requested() -> bool:
     return os.environ.get("TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS", "0") == "1"
 
 
+def _skip_capture_warmup_requested() -> bool:
+    """Whether TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 asks the capture pass to capture each
+    shape without an eager forward of it first.
+
+    Raises:
+        ValueError: TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 is set as well. The two switches are
+            alternatives, so at most one of them may be set.
+    """
+    requested = os.environ.get("TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD", "0") == "1"
+    if requested and _skip_warmup_pass_requested():
+        raise ValueError(
+            "TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 and TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 "
+            "cannot be set together: the first keeps the warmup-only pass and skips the eager "
+            "forward before each decode CUDA graph capture, the second skips the warmup-only pass. "
+            "Unset one of them."
+        )
+    return requested
+
+
+def _qsa_plan_drops() -> int:
+    """How many times the QSA PrimTS sparse core has dropped its prepared plans (``plan_drops``)."""
+    from tensorrt_llm._torch.attention.backends.sparse.qsa.prims_ts_core import plan_drops
+
+    return plan_drops()
+
+
 def _make_single_token_context_graph_batch(
     scheduled_requests: ScheduledRequests,
     is_multimodal_decode_compatible: Callable[[LlmRequest], bool] | None = None,
@@ -112,6 +138,11 @@ def _make_single_token_context_graph_batch(
             or request.is_generation_only_request
             or request.py_disaggregated_params is not None
             or request.py_mm_encoder_event is not None
+            # A decode row embeds the placeholder id, not the supplied row.
+            or (
+                request.py_prompt_embeds is not None
+                and request.py_prompt_embeds.covers(request.context_current_position)
+            )
             or (
                 request.py_multimodal_data is not None
                 and (
@@ -139,26 +170,32 @@ def _make_single_token_context_graph_batch(
     return graph_batch, promoted_context_request_ids
 
 
-def _kv_regime_length_passes(
-    max_seq_len_list: list[int], kv_regime_ceilings: tuple[int, ...]
-) -> list[tuple[int, int]]:
-    """(warm-up length, KV regime) of every generation graph family a step can key, largest first.
+def _variant_capture_passes(
+    max_seq_len_list: list[int],
+    graph_variants: tuple[GraphVariant, ...],
+    batch_size: int,
+    draft_len: int,
+) -> list[tuple[int, tuple[int, ...]]]:
+    """(warm-up length, value of every graph variant) passes of one graph shape.
 
-    For each warm-up length (the engine's maximum, plus the sparse short length when the
-    sparse attention keeps short and long graph families apart) a step can land in every
-    regime whose ceiling lies below that length and in the regime covering the length
-    itself. The warm-up request's longest row fills the regime, so the dispatcher decision
-    a graph captures is the one of its regime.
+    Every value of every variant is captured at every warm-up length, except
+    for a variant that ties its values to the lengths (``capture_passes``),
+    which has to be the first one.
     """
-    from tensorrt_llm._torch.attention.backends.fp4_mla import fp4_mla_dispatch
-
-    passes: set[tuple[int, int]] = set()
-    for max_seq_len in max_seq_len_list:
-        passes.update((ceiling, ceiling) for ceiling in kv_regime_ceilings if ceiling < max_seq_len)
-        passes.add(
-            (max_seq_len, fp4_mla_dispatch.kv_regime_for_step(max_seq_len, kv_regime_ceilings))
-        )
-    return sorted(passes, reverse=True)
+    passes: list[tuple[int, tuple[int, ...]]] = [(length, ()) for length in max_seq_len_list]
+    for index, variant in enumerate(graph_variants):
+        values = variant.values(batch_size, draft_len)
+        if variant.capture_passes is not None:
+            assert index == 0, f"graph variant {variant.name} ties values to warm-up lengths"
+            passes = [
+                (length, (value,))
+                for length, value in variant.capture_passes(max_seq_len_list, values)
+            ]
+        else:
+            passes = [
+                (length, settled + (value,)) for length, settled in passes for value in values
+            ]
+    return passes
 
 
 def compute_dynamic_draft_len_mapping(config: DecoderRunnerConfig) -> dict[int, int] | None:
@@ -235,6 +272,9 @@ class DecoderCudaGraphs:
     _inforward_split_warmed: bool = False
     # Whether TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 may capture these graphs in one pass.
     supports_single_pass_capture: ClassVar[bool] = True
+    # Whether TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 asks both executors' capture passes
+    # to skip their eager forwards; read once at construction.
+    skip_capture_warmup_requested: bool = False
 
     def __init__(
         self,
@@ -272,6 +312,12 @@ class DecoderCudaGraphs:
         self.get_runtime_tokens_per_gen_step = get_runtime_tokens_per_gen_step
         self._dynamic_draft_len_mapping = dynamic_draft_len_mapping
         self._lora = lora
+        # How many of this rank's tuned tactics the ranks' agreement after the warmup-only
+        # pass changed.
+        self._retuned_tactics = 0
+        # Whether the warmup-only pass agrees on the tactics it tunes after each shape, for a
+        # capture pass that may run without eager forwards.
+        self._agree_tactics_per_shape = False
         self._forward_warmup = forward_warmup
         self._warmup_inputs = warmup_inputs
         self._torch_compile_bypass = torch_compile_bypass
@@ -282,6 +328,9 @@ class DecoderCudaGraphs:
         # The one-engine sampling variants captured when cuda_graph_config.sampling_variants lists them.
         self._sampling_variants: frozenset[str] | None = None
         self._capturing_in_one_pass = False
+        self._lora_cache_handoff: Callable[[], None] | None = None
+        # Raises when TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 is set too, before any warmup runs.
+        self.skip_capture_warmup_requested = _skip_capture_warmup_requested()
 
     def forward_discarded_warmup(
         self,
@@ -301,6 +350,8 @@ class DecoderCudaGraphs:
                 enable_spec_decode=enable_spec_decode,
                 runtime_draft_len=runtime_draft_len,
             )
+            if self._lora_cache_handoff is not None:
+                self._lora_cache_handoff()
 
     @property
     def force_lora_graph_for_capture(self) -> bool | None:
@@ -397,30 +448,99 @@ class DecoderCudaGraphs:
         self.cuda_graph_runner.preallocate_padding_dummies(resource_manager)
 
     def warmup_and_capture(
-        self, resource_manager: ResourceManager, *, allow_single_pass: bool = False
+        self,
+        resource_manager: ResourceManager,
+        *,
+        allow_single_pass: bool = False,
+        warm_up_before_capture: bool = True,
     ) -> None:
         """Warm up every graph shape, then capture them all.
 
         Attention kernels can switch implementations at smaller batch sizes and
         require a larger workspace, so the first pass grows the workspace to
-        its maximum size. The second pass runs the final per-shape warmup and
-        captures without resizing the workspace. ``allow_single_pass`` lets
-        ``TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1`` try one pass first.
+        its maximum size. The second pass captures each shape without resizing
+        the workspace. It runs one more eager forward of the shape first when
+        ``warm_up_before_capture`` asks for it on any rank of the forward group,
+        or when the first pass did not run every kernel the capture does. Without
+        it, the first pass runs a shape again when the ranks' agreement on the
+        tactics the shape tuned changed them, so it has run the tactics the capture
+        will. ``allow_single_pass`` lets ``TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1`` try
+        one pass first.
         """
         with self.cuda_graph_runner.allow_capture():
             if not (allow_single_pass and self._capture_in_one_pass(resource_manager)):
                 self.cuda_graph_runner.is_warmup_only = True
+                self._retuned_tactics = 0
+                # The capture pass may run without the eager forwards only when no rank of the
+                # forward group asks for them or needs them: in the AutoTuner's tuning mode
+                # (LoRA CUDA graphs), the warmup-only pass selects some kernels only tuning
+                # selects (CuTe DSL MLA decode below its batch floor). The ranks decide before
+                # the warmup-only pass because its per-shape tactic agreement is collective, and
+                # a skip needs every rank to take part in it or none.
+                may_skip = self._agree_skip_capture_warmup(
+                    not (warm_up_before_capture or self._autotunes_lora()), with_mxfp8_tuning=True
+                )
+                self._agree_tactics_per_shape = may_skip
+                qsa_plan_drops = _qsa_plan_drops()
                 try:
                     self.run_cuda_graph_warmup(resource_manager)
                 finally:
                     self.cuda_graph_runner.is_warmup_only = False
+                    self._agree_tactics_per_shape = False
                 self.reset_padding_dummies()
-                # Captured graphs keep the MoE communication timeouts that were
-                # current at capture, and serving replays them, so capture with the
-                # serving timeouts. The warmup-only pass above keeps the warmup ones.
-                with moe_comm_serving_timeouts():
-                    self.run_cuda_graph_warmup(resource_manager)
+                # A rank whose tuned tactics the ranks' agreement at the end of the warmup-only
+                # pass still changed has not run them, so every rank keeps the eager forwards.
+                # So does a rank whose QSA PrimTS core dropped plans that pass prepared (a shape
+                # needed a larger workspace): a capture cannot prepare its shape again.
+                self.cuda_graph_runner.skip_capture_warmup = may_skip and (
+                    self._agree_skip_capture_warmup(
+                        not self._retuned_tactics and _qsa_plan_drops() == qsa_plan_drops
+                    )
+                )
+                try:
+                    # Captured graphs keep the MoE communication timeouts that were
+                    # current at capture, and serving replays them, so capture with the
+                    # serving timeouts. The warmup-only pass above keeps the warmup ones.
+                    with moe_comm_serving_timeouts():
+                        self.run_cuda_graph_warmup(resource_manager)
+                finally:
+                    self.cuda_graph_runner.skip_capture_warmup = False
         self._warm_inforward_split(resource_manager)
+
+    def _agree_skip_capture_warmup(
+        self, requested: bool, *, with_mxfp8_tuning: bool = False
+    ) -> bool:
+        """Whether every rank of the forward group captures without the eager forward.
+
+        The forward is collective, so a rank that keeps it keeps it on every rank, as does a
+        forward group whose communicator cannot establish unanimity (such as DWDP).
+        ``with_mxfp8_tuning`` adds to each rank's vote whether its warmup-only pass tunes
+        FlashInfer MXFP8 decode GEMMs, and so agrees on their tactics after each shape when the
+        capture may skip. That agreement is collective, and a rank without the optional
+        FlashInfer op tunes none, so ranks that differ in it keep the eager forward on every rank.
+        """
+        if not self.cuda_graph_runner.enabled:
+            return False
+        if not self._agreement.is_distributed_forward():
+            return requested
+        allgather = self._agreement.allgather()
+        if allgather is None:
+            votes = None
+        else:
+            tunes_mxfp8 = with_mxfp8_tuning and bool(self._flashinfer_mxfp8_autotune_methods())
+            votes = allgather([int(requested), int(tunes_mxfp8)])
+        agreed = (
+            votes is not None
+            and all(rank_requested for rank_requested, _ in votes)
+            and len({rank_tunes_mxfp8 for _, rank_tunes_mxfp8 in votes}) == 1
+        )
+        if requested and not agreed:
+            logger.info(
+                "Running an eager forward before each decode CUDA graph capture: not every rank "
+                "of the forward group skips it, or the ranks differ in whether they tune "
+                "FlashInfer MXFP8 decode GEMMs."
+            )
+        return agreed
 
     def _plans_inforward_splits(self, resource_manager: ResourceManager) -> bool:
         """Whether the KV cache manager plans in-forward Mamba snapshot splits of context chunks."""
@@ -560,6 +680,19 @@ class DecoderCudaGraphs:
             and quant_method.needs_flashinfer_autotune
         ]
 
+    def _agree_tuned_tactics(self, flashinfer_methods: list["MXFP8LinearMethod"]) -> int:
+        """Make the ranks hold the same tactics for the ones tuned so far, the way the end of the
+        warmup-only pass does. Collective; returns how many of this rank's tactics changed."""
+        changed = 0
+        if runtime_hooks_of(self.model).merge_tuned_tactics_across_ranks:
+            changed += AutoTuner.get().post_tune_merge_tactics()
+        if any(method.tune_mxfp8_backends for method in flashinfer_methods):
+            from tensorrt_llm._torch.custom_ops.mxfp8_gemm import agree_mxfp8_tactics
+            from tensorrt_llm._torch.custom_ops.torch_custom_ops import _MXFP8_GEMM_AUTOTUNED_OP
+
+            changed += agree_mxfp8_tactics(_MXFP8_GEMM_AUTOTUNED_OP)
+        return changed
+
     def _prepare_capture_batch(
         self,
         batch: ScheduledRequests,
@@ -582,24 +715,40 @@ class DecoderCudaGraphs:
         finally:
             self.cuda_graph_runner.enabled = _run_cuda_graphs
 
+    def _autotunes_lora(self) -> bool:
+        """Whether the warmup-only pass runs in the AutoTuner's tuning mode to tune the LoRA kernels."""
+        return self._config.enable_autotuner and self._lora.cuda_graph_manager is not None
+
     @contextmanager
     def maybe_autotune_lora(self) -> Iterator[None]:
-        """Enable autotuning while warming up CUDA-graph LoRA kernels."""
-        if not (self._config.enable_autotuner and self._lora.cuda_graph_manager is not None):
+        """Enable LoRA tuning and hand its PP cache off after each warmup forward."""
+        if not self._autotunes_lora():
             yield
             return
 
         cache_path = os.environ.get("TLLM_AUTOTUNER_CACHE_PATH", None)
         with autotune(cache_path=cache_path):
-            try:
-                yield
-            finally:
-                # Complete the PP cache hand-off even on ranks without a
-                # CUDA-graph-only tunable op.
-                autotuner = AutoTuner.get()
+            autotuner = AutoTuner.get()
+            ran_forward = False
+
+            def handoff_cache() -> None:
+                nonlocal ran_forward
+                ran_forward = True
                 autotuner.cache_pp_recv()
                 autotuner.cache_pp_send()
                 autotuner.clean_pp_flag()
+
+            self._lora_cache_handoff = handoff_cache
+            try:
+                yield
+            finally:
+                self._lora_cache_handoff = None
+                try:
+                    if not ran_forward:
+                        autotuner.cache_pp_recv()
+                        autotuner.cache_pp_send()
+                finally:
+                    autotuner.clean_pp_flag()
 
     def use_lora_cuda_graph(self, scheduled_requests: ScheduledRequests) -> bool:
         """
@@ -727,6 +876,7 @@ class DecoderCudaGraphs:
         position_id_offsets: torch.Tensor | None,
         is_dummy: bool = False,
         static_inputs_staged: int = 0,
+        pre_replay_staged: bool = False,
     ) -> Any:
         """Run the model by replaying the graph for ``key``, capturing it first if needed.
 
@@ -751,6 +901,7 @@ class DecoderCudaGraphs:
                 position_id_offsets=position_id_offsets,
                 is_dummy=is_dummy,
                 static_inputs_staged=static_inputs_staged,
+                pre_replay_staged=pre_replay_staged,
             )
 
     def _run(
@@ -768,6 +919,7 @@ class DecoderCudaGraphs:
         position_id_offsets: torch.Tensor | None,
         is_dummy: bool = False,
         static_inputs_staged: int = 0,
+        pre_replay_staged: bool = False,
     ) -> Any:
         breakable_runner = self.breakable_cuda_graph_runner
         if key is None:
@@ -821,6 +973,8 @@ class DecoderCudaGraphs:
                         inputs,
                         position_id_offsets=position_id_offsets,
                         static_inputs_staged=static_inputs_staged,
+                        # Capture can update the inputs the Engram hook reads.
+                        pre_replay_staged=False,
                     )
                 finally:
                     restore_attn_metadata_after_draft_replay(attn_metadata, saved_draft)
@@ -835,6 +989,7 @@ class DecoderCudaGraphs:
                             inputs,
                             position_id_offsets=position_id_offsets,
                             static_inputs_staged=static_inputs_staged,
+                            pre_replay_staged=pre_replay_staged,
                         )
                 finally:
                     restore_attn_metadata_after_draft_replay(attn_metadata, saved_draft)
@@ -949,10 +1104,9 @@ class DecoderCudaGraphs:
                     # Tune every generation graph shape during the warmup-only pass.
                     # Keep piecewise context/prefill capture on the native backend.
                     flashinfer_methods = self._flashinfer_mxfp8_autotune_methods()
+                    tunes_mxfp8 = is_warmup_only and bool(flashinfer_methods)
                     flashinfer_autotune_context = (
-                        flashinfer_mxfp8_autotune()
-                        if is_warmup_only and flashinfer_methods
-                        else contextlib.nullcontext()
+                        flashinfer_mxfp8_autotune() if tunes_mxfp8 else contextlib.nullcontext()
                     )
                     with (
                         flashinfer_autotune_context,
@@ -961,14 +1115,21 @@ class DecoderCudaGraphs:
                             tune=is_warmup_only, world_size=self.mapping.world_size
                         ),
                     ):
-                        self._capture_generation_cuda_graphs(resource_manager)
+                        self._capture_generation_cuda_graphs(
+                            resource_manager,
+                            agree_tuned_tactics=(
+                                functools.partial(self._agree_tuned_tactics, flashinfer_methods)
+                                if tunes_mxfp8 and self._agree_tactics_per_shape
+                                else None
+                            ),
+                        )
                     if (
                         is_warmup_only
                         and runtime_hooks_of(self.model).merge_tuned_tactics_across_ranks
                     ):
                         # Tactics tuned while warming the decode graphs agree across
                         # ranks before the capture pass reads them.
-                        AutoTuner.get().post_tune_merge_tactics()
+                        self._retuned_tactics += AutoTuner.get().post_tune_merge_tactics()
                     self._capture_additional_cuda_graphs(resource_manager)
                     if is_warmup_only and any(
                         method.tune_mxfp8_backends for method in flashinfer_methods
@@ -978,8 +1139,9 @@ class DecoderCudaGraphs:
                             _MXFP8_GEMM_AUTOTUNED_OP,
                         )
 
-                        # Every rank captures the GEMM kernels most ranks tuned.
-                        agree_mxfp8_tactics(_MXFP8_GEMM_AUTOTUNED_OP)
+                        # Every rank captures the same tactics: the vote settles the quantizer
+                        # and the GEMM profiles only some ranks tuned (see agree_mxfp8_tactics).
+                        self._retuned_tactics += agree_mxfp8_tactics(_MXFP8_GEMM_AUTOTUNED_OP)
                         cache_path = os.environ.get("TLLM_AUTOTUNER_CACHE_PATH")
                         if cache_path:
                             AutoTuner.get().profiling_cache.save_cache(
@@ -987,6 +1149,9 @@ class DecoderCudaGraphs:
                             )
         # Piecewise graphs skip the attention workspace, so only a capture pass captures them.
         if not is_warmup_only and capture_prefill:
+            # The warmup-only pass does not run this phase, so a CUDA graph that its forwards
+            # capture runs its eager forwards first.
+            self.cuda_graph_runner.skip_capture_warmup = False
             self._capture_prefill_cuda_graphs(resource_manager)
 
     @staticmethod
@@ -996,163 +1161,33 @@ class DecoderCudaGraphs:
             torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
         )
 
-    @staticmethod
-    def _fp4_mla_4x_unavailable() -> str | None:
-        """Why the device the decode graphs replay on cannot host the FP4 MLA 4x kernel; None when it can."""
-        from tensorrt_llm._torch.attention.backends.fp4_mla.fp4_mla_cutedsl_4x_host import (
-            device_unsupported_reason,
-        )
+    def _decode_graph_variants(self, resource_manager: ResourceManager) -> list[GraphVariant]:
+        """Graph variants the decode graphs are keyed by, besides their shape; none for most decodes.
 
-        return device_unsupported_reason(torch.device("cuda", torch.cuda.current_device()))
-
-    def _fp4_mla_decode_heads(self) -> int | None:
-        """Attention heads this rank's MLA layers decode with; None without MLA layers or with unequal ones."""
-        from tensorrt_llm._torch.attention.mla import MLA
-
-        heads = {
-            int(module.num_heads_tp) for module in self.model.modules() if isinstance(module, MLA)
-        }
-        return heads.pop() if len(heads) == 1 else None
-
-    def _kv_regime_resolver(
-        self, resource_manager: ResourceManager
-    ) -> Callable[[int, int], tuple[int, ...]] | None:
-        """KV regimes the decode graphs are keyed by, per graph shape; None for every backend but FP4 MLA 4x.
-
-        The FP4 MLA decode dispatcher (``fp4_mla_dispatch``) then decides on the
-        regime ceiling, the step's longest live KV rounded up, instead of the
-        page-table capacity. Resolved at capture, once the KV cache exists; the
-        regimes of a shape are those its 2x | 4x | two-stream decision can tell
-        apart (``kv_regimes_for_batch``), one for most shapes. None as well
-        where every step decodes on the 2x kernel whatever its KV: with Helix,
-        and on a device that cannot host the 4x kernel. The graph runner
-        resolves every decode step, so each shape is computed once: replay keeps
-        the ceilings its graphs were captured for.
+        The attention backend declares them (``AttentionBackend.decode_graph_variants``),
+        asked at capture, once the KV cache exists.
         """
-        # Only an FP4 MLA KV cache gets regimes (the predicate under which the
-        # attention metadata carries an fp4_mla_state); every other model returns
-        # here, before any FP4 MLA module is imported or probed.
-        kv_cache_manager = resource_manager.get_resource_manager(
-            ResourceManagerType.KV_CACHE_MANAGER
-        )
-        if not callable(getattr(kv_cache_manager, "get_fp4_mla_page_table_spec", None)):
-            return None
-        from tensorrt_llm._torch.attention.backends.fp4_mla import fp4_mla_dispatch
-        from tensorrt_llm._torch.attention.backends.fp4_mla.config import (
-            FP4_MLA_TOKENS_PER_BLOCK,
-            _fp4_mla_cutedsl_4x_enabled,
-            _fp4_mla_packed_q_enabled,
-            _fp4_mla_packed_rows_per_seq,
+        return self._config.attention_backend.decode_graph_variants(
+            kv_cache_manager=resource_manager.get_resource_manager(
+                ResourceManagerType.KV_CACHE_MANAGER
+            ),
+            model=self.model,
+            mapping=self.mapping,
+            sm_count_fn=self._decode_sm_count,
         )
 
-        # Environment gates next: the default (4x off) resolves nothing. The
-        # dispatcher runs only for the packed-Q cutedsl decode and keeps Helix on
-        # the 2x kernel, so regimes would only multiply those graphs.
-        if not (_fp4_mla_cutedsl_4x_enabled() and _fp4_mla_packed_q_enabled()):
-            return None
-        if self.mapping.has_cp_helix():
-            return None
-        num_heads = self._fp4_mla_decode_heads()
-        if num_heads is None:
-            return None
-        # A device that cannot host the 4x kernel decodes every step on 2x, as
-        # Helix does: no regimes (the host logs the reason once per device).
-        if self._fp4_mla_4x_unavailable() is not None:
-            return None
-        from tensorrt_llm._torch.attention.backends.fp4_mla.fp4_mla_cutedsl_4x_host import (
-            envelope_reason_static,
-        )
+    def _capture_generation_cuda_graphs(
+        self,
+        resource_manager: ResourceManager,
+        *,
+        agree_tuned_tactics: Callable[[], int] | None = None,
+    ) -> None:
+        """Warm up or capture pure-generation CUDA graph shapes.
 
-        capacity = int(kv_cache_manager.max_blocks_per_seq) * FP4_MLA_TOKENS_PER_BLOCK
-        sm_count = self._decode_sm_count()
-
-        @functools.cache
-        def resolver(batch_size: int, draft_len: int) -> tuple[int, ...]:
-            query_len = int(draft_len) + 1
-            return fp4_mla_dispatch.kv_regimes_for_batch(
-                num_requests=int(batch_size),
-                query_len=query_len,
-                num_heads=num_heads,
-                rows_per_seq=_fp4_mla_packed_rows_per_seq(num_heads, query_len),
-                kv_capacity=capacity,
-                sm_count=sm_count,
-                envelope_reason=envelope_reason_static,
-            )
-
-        return resolver
-
-    def _packed_split_resolver(
-        self, resource_manager: ResourceManager
-    ) -> PackedSplitResolver | None:
-        """Packed split decisions the decode graphs are keyed by; None for every decode but the FP4 MLA packed one.
-
-        The FP4 MLA packed decode launches its KV split budget only for steps
-        whose balanced plan splits a request (``TRTLLM_FP4_MLA_SPLIT_ON_DEMAND``,
-        default on). A shape that fills two thirds of a 2-CTA wave captures an
-        unsplit and a split graph, a smaller one the split graph alone
-        (``packed_plan.packed_split_variants``); each step replays the graph of
-        its decision (``packed_plan.packed_split_needed``), agreed across
-        attention-DP ranks by the graph runner.
+        ``agree_tuned_tactics`` (collective; returns how many of this rank's tactics it changed)
+        runs after each shape's forward, and the shape runs again while it changes the tactics of
+        any rank of the forward group.
         """
-        kv_cache_manager = resource_manager.get_resource_manager(
-            ResourceManagerType.KV_CACHE_MANAGER
-        )
-        if not callable(getattr(kv_cache_manager, "get_fp4_mla_page_table_spec", None)):
-            return None
-        from tensorrt_llm._torch.attention.backends.fp4_mla import packed_plan
-        from tensorrt_llm._torch.attention.backends.fp4_mla.config import (
-            _FP4_MLA_SPLIT_KV_ENV,
-            FP4_MLA_SCALE_ROW_GROUP,
-            _fp4_mla_packed_q_enabled,
-            _fp4_mla_packed_rows_per_seq,
-            _fp4_mla_split_on_demand_enabled,
-        )
-
-        # The decision only exists for the packed decode outside Helix (which
-        # keeps its split budget) and without a fixed split override. The
-        # environment and topology come first, then the model; the packed-Q
-        # check, which probes the device, last.
-        if not _fp4_mla_split_on_demand_enabled():
-            return None
-        if os.getenv(_FP4_MLA_SPLIT_KV_ENV, "auto") != "auto":
-            return None
-        if self.mapping.has_cp_helix():
-            return None
-        num_heads = self._fp4_mla_decode_heads()
-        if num_heads is None:
-            return None
-        if not _fp4_mla_packed_q_enabled():
-            return None
-        sm_count = self._decode_sm_count()
-
-        @functools.cache
-        def m_tiles(draft_len: int) -> int:
-            rows = _fp4_mla_packed_rows_per_seq(num_heads, int(draft_len) + 1)
-            return rows // FP4_MLA_SCALE_ROW_GROUP
-
-        @functools.cache
-        def variants(batch_size: int, draft_len: int) -> tuple[bool, ...]:
-            tiles = m_tiles(draft_len)
-            if tiles <= 0:
-                # No packed decode for this query width: one family.
-                return (True,)
-            return packed_plan.packed_split_variants(
-                int(batch_size), m_tiles=tiles, sm_count=sm_count
-            )
-
-        def decide(batch_size: int, draft_len: int, kv_lens: list[int]) -> bool:
-            del batch_size  # the step's rows are kv_lens
-            tiles = m_tiles(draft_len)
-            if tiles <= 0:
-                return True
-            return packed_plan.packed_split_needed(
-                kv_lens, query_len=int(draft_len) + 1, m_tiles=tiles, sm_count=sm_count
-            )
-
-        return PackedSplitResolver(variants=variants, decide=decide)
-
-    def _capture_generation_cuda_graphs(self, resource_manager: ResourceManager) -> None:
-        """Warm up or capture pure-generation CUDA graph shapes."""
         if not self.cuda_graph_runner.enabled:
             return
 
@@ -1193,18 +1228,11 @@ class DecoderCudaGraphs:
         else:
             max_seq_len_list = [effective_max_seq_len]
 
-        # Without a resolver (every decode but the FP4 MLA 4x one) the capture
-        # leaves the graph runner's KV-regime state alone.
-        kv_regime_resolver = self._kv_regime_resolver(resource_manager)
-
-        def _length_passes(bs: int, draft_len: int) -> list[tuple[int, int | None]]:
-            """(warm-up length, KV regime) passes of one graph shape."""
-            if kv_regime_resolver is None:
-                return [(max_seq_len, None) for max_seq_len in max_seq_len_list]
-            return _kv_regime_length_passes(max_seq_len_list, kv_regime_resolver(bs, draft_len))
-
-        if kv_regime_resolver is not None:
-            self.cuda_graph_runner.set_kv_regime_resolver(kv_regime_resolver)
+        # Without variants (every decode but some FP4 MLA ones) the capture
+        # leaves the graph runner's variant state alone.
+        graph_variants = tuple(self._decode_graph_variants(resource_manager))
+        if graph_variants:
+            self.cuda_graph_runner.set_graph_variants(graph_variants)
             shapes = sorted(
                 {
                     entry[:2]
@@ -1212,46 +1240,16 @@ class DecoderCudaGraphs:
                     if entry[0] <= self._config.max_batch_size
                 }
             )
-            families = sum(len(kv_regime_resolver(bs, draft_len)) for bs, draft_len in shapes)
-            logger.info(
-                f"FP4 MLA decode graphs keyed by KV regime: {families} (shape, regime) families over "
-                f"{len(shapes)} generation graph shapes, {len(max_seq_len_list)} warm-up length(s) each."
-            )
+            for variant in graph_variants:
+                families = sum(len(variant.values(bs, draft_len)) for bs, draft_len in shapes)
+                logger.info(
+                    f"Decode graphs keyed by {variant.name}: {families} (shape, value) families "
+                    f"over {len(shapes)} generation graph shapes."
+                )
 
-        # Without a resolver (every decode but the FP4 MLA packed one with the
-        # on-demand split budget) the capture leaves the split state alone.
-        packed_split_resolver = self._packed_split_resolver(resource_manager)
-        if packed_split_resolver is not None:
-            self.cuda_graph_runner.set_packed_split_resolver(packed_split_resolver)
-            split_shapes = sorted(
-                {
-                    entry[:2]
-                    for entry in graphs_to_capture
-                    if entry[0] <= self._config.max_batch_size
-                }
-            )
-            unsplit_shapes = sum(
-                1
-                for bs, draft_len in split_shapes
-                if False in packed_split_resolver.variants(bs, draft_len)
-            )
-            logger.info(
-                f"FP4 MLA decode graphs keyed by the packed split decision: {unsplit_shapes} of "
-                f"{len(split_shapes)} generation graph shapes add an unsplit graph."
-            )
-
-        def _capture_passes(bs: int, draft_len: int) -> list[tuple[int, int | None, bool | None]]:
-            """(warm-up length, KV regime, packed split decision) passes of one graph shape."""
-            decisions = (
-                (None,)
-                if packed_split_resolver is None
-                else packed_split_resolver.variants(bs, draft_len)
-            )
-            return [
-                (max_seq_len, kv_regime, decision)
-                for max_seq_len, kv_regime in _length_passes(bs, draft_len)
-                for decision in decisions
-            ]
+        def _capture_passes(bs: int, draft_len: int) -> list[tuple[int, tuple[int, ...]]]:
+            """(warm-up length, value of every graph variant) passes of one graph shape."""
+            return _variant_capture_passes(max_seq_len_list, graph_variants, bs, draft_len)
 
         def _run_capture_pass(
             force_non_greedy: bool,
@@ -1276,11 +1274,9 @@ class DecoderCudaGraphs:
                     if bs > self._config.max_batch_size:
                         continue
 
-                    for max_seq_len, kv_regime, packed_split in _capture_passes(bs, draft_len):
-                        if kv_regime_resolver is not None:
-                            self.cuda_graph_runner.set_capture_kv_regime(kv_regime)
-                        if packed_split_resolver is not None:
-                            self.cuda_graph_runner.set_capture_packed_split(packed_split)
+                    for max_seq_len, variant_values in _capture_passes(bs, draft_len):
+                        for variant, value in zip(graph_variants, variant_values):
+                            self.cuda_graph_runner.set_capture_variant(variant.name, value)
                         warmup_request = self._dummy_requests.create_cuda_graph_warmup_request(
                             resource_manager,
                             bs,
@@ -1300,11 +1296,9 @@ class DecoderCudaGraphs:
                                 f"Run generation-only CUDA graph {operation} ({label}) "
                                 f"for batch size={bs}, draft_len={draft_len}, "
                                 f"max_seq_len={max_seq_len}"
-                                + (f", kv_regime={kv_regime}" if kv_regime is not None else "")
-                                + (
-                                    f", packed_split={packed_split}"
-                                    if packed_split is not None
-                                    else ""
+                                + "".join(
+                                    f", {variant.name}={value}"
+                                    for variant, value in zip(graph_variants, variant_values)
                                 )
                             )
                             enable_spec_decode = draft_len > 0 or (
@@ -1329,13 +1323,24 @@ class DecoderCudaGraphs:
                                 runtime_draft_len=draft_len,
                             )
                             torch.cuda.synchronize()
+                            # The capture runs the agreed tactics, so the shape runs on them
+                            # until the agreement changes none (a rerun can tune new ones).
+                            while (
+                                agree_tuned_tactics is not None
+                                and not self._agreement.agree_flag(agree_tuned_tactics() == 0)
+                            ):
+                                forward(
+                                    batch,
+                                    resource_manager,
+                                    enable_spec_decode=enable_spec_decode,
+                                    runtime_draft_len=draft_len,
+                                )
+                                torch.cuda.synchronize()
             finally:
                 self._force_lora_graph_for_capture = None
                 self.cuda_graph_runner.set_capture_sample_type(None)
-                if kv_regime_resolver is not None:
-                    self.cuda_graph_runner.set_capture_kv_regime(None)
-                if packed_split_resolver is not None:
-                    self.cuda_graph_runner.set_capture_packed_split(None)
+                for variant in graph_variants:
+                    self.cuda_graph_runner.set_capture_variant(variant.name, None)
                 if self._inputs is not None and self._inputs._dspark_confidence_enabled:
                     self.cuda_graph_runner.agreed_ragged_bucket = None
 
@@ -1444,12 +1449,8 @@ class DecoderCudaGraphs:
         listed = getattr(self._config.cuda_graph_config, "sampling_variants", None)
         if listed is not None:
             # Judged from the config: the speculative metadata may not exist before the first pass.
-            # Batches never select temperature_only with rejection sampling or penalties, which
-            # the vocabulary-shard sampler (DSpark) excludes too.
-            spec_config = self._config.spec_config
             temperature_only_graphs = self._config.samples_from_vocab_shards or (
                 supports_temperature_only_graphs(self._config, self.mapping)
-                and not (spec_config.use_rejection_sampling or spec_config.enable_penalty)
             )
         supported = {"greedy"}
         if supports_advanced_draft_sampling(self._config.spec_config):
@@ -1586,10 +1587,14 @@ class DecoderCudaGraphs:
                                     runtime_draft_len=runtime_draft_len,
                                 ),
                                 self._warmup_inputs,
-                                can_capture=lambda: getattr(
-                                    self._metadata.attn_metadata, "decoder_replay_plan", None
-                                )
-                                is None,
+                                # All ranks keep the same buckets, so the prefill graph
+                                # vote picks one bucket for all of them.
+                                can_capture=lambda: self._agreement.agree_flag(
+                                    getattr(
+                                        self._metadata.attn_metadata, "decoder_replay_plan", None
+                                    )
+                                    is None
+                                ),
                             )
                             if not captured:
                                 logger.info(
@@ -1622,11 +1627,14 @@ class DecoderCudaGraphs:
                             )
                             torch.cuda.synchronize()
                 # Break graphs remove host time, which dominates only the
-                # shorter prefill iterations.
+                # shorter prefill iterations. Their capture runs forwards, so
+                # all ranks run it or none.
                 if (
                     self.breakable_cuda_graph_runner is not None
                     and num_tokens <= self._config.max_num_tokens // 4
-                    and self.breakable_cuda_graph_runner.has_graphable_breaks(num_tokens)
+                    and self._agreement.agree_flag(
+                        self.breakable_cuda_graph_runner.has_graphable_breaks(num_tokens)
+                    )
                 ):
                     free_bytes = torch.cuda.mem_get_info()[0]
                     with timing_metric("ctx_cuda_graph_capture_seconds", self._metrics):

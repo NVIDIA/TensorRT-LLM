@@ -31,8 +31,10 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/executor/executor.h"
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <variant>
@@ -53,10 +55,17 @@ class StorageManager;
 //   - nullptr             → no page (block not allocated for this lifecycle/beam)
 //   - SharedPageLock      → locked (ACTIVE inference)
 //   - shared_ptr<PageHolder> → held (suspended, waiting for activation)
+//   - UnmaterializedPage   → discarded storage, retaining its place in the request
 // ---------------------------------------------------------------------------
+struct UnmaterializedPage
+{
+    CacheLevel level;
+};
+
 using BlockPage = std::variant<std::monostate, // nullptr
     SharedPageLock,                            // locked
-    SharedPtr<PageHolder>                      // held
+    SharedPtr<PageHolder>,                     // held
+    UnmaterializedPage                         // storage released
     >;
 
 inline bool blockPageIsNull(BlockPage const& bp) noexcept
@@ -236,16 +245,15 @@ private:
     std::optional<std::vector<WeakPtr<CommittedPage>>> mPageRefs;
 };
 
-// Availability at the claimed prefix, indexed by LayerGroupId. OPTIONAL
-// candidates are held until the first successful resume or close.
-// Describes the initial prefix claim, not subsequent request progress.
+// Availability at a prefix claim or checkpoint, indexed by LayerGroupId.
+// Describes the initial selection, not subsequent request progress.
 struct ReuseGroupStatus
 {
     // Lifecycle group returned by getLayerGroupId(layerId), not a physical pool index.
     LayerGroupId groupId;
     // REQUIRED constrains the prefix match; OPTIONAL is selected at resume; PRIVATE is never reused.
     ReusePolicy policy;
-    // Exclusive token endpoint of the prefix claimed by REQUIRED groups, shared by all groups.
+    // Exclusive endpoint: latest available match, or the selected OPTIONAL match after resume.
     int endpoint;
     // All state needed by this group at endpoint is available; does not imply GPU residency or selection.
     // False for an empty prefix, PRIVATE groups, or missing/discarded OPTIONAL candidates.
@@ -253,6 +261,8 @@ struct ReuseGroupStatus
     // Retained token ranges [begin, end), including block-rounded SWA windows and sinks.
     // SSM uses (endpoint, endpoint) for its exact state; empty when complete is false.
     std::vector<std::pair<int, int>> coverage;
+    // Half-open ranges of selectable endpoints; REQUIRED has only [endpoint, endpoint + 1).
+    std::vector<HalfOpenRange<int>> endpointRanges;
 };
 
 // ---------------------------------------------------------------------------
@@ -266,7 +276,8 @@ public:
     {
         ACTIVE,
         SUSPENDED,
-        CLOSED
+        CLOSED,
+        UNMATERIALIZED
     };
     enum class CommitState
     {
@@ -282,7 +293,7 @@ public:
         std::optional<BlockRadixTree::ReuseMatch> reuseMatch, std::optional<RequestIdType> id, PriorityCb priorityCb,
         std::optional<int> expectedPromptLength = std::nullopt, std::optional<bool> textOnly = std::nullopt,
         bool enableRequestStats = false, std::optional<executor::KvCacheRetentionConfig> retentionConfig = std::nullopt,
-        bool isPrefetch = false);
+        bool isPrefetch = false, int optionalReuseMaxBacktrack = 0);
 
     ~KvCache();
 
@@ -298,16 +309,15 @@ public:
     // Refused while the cache belongs to a Batch: locking pages writes through the bound
     // Span, which is the Batch's staged row, so a member is resumed before it joins.
     bool resume(std::optional<CUstream> stream = std::nullopt,
-        std::optional<std::vector<LifeCycleId>> optionalReuseGroups = std::nullopt);
+        std::optional<std::vector<LifeCycleId>> optionalReuseGroups = std::nullopt,
+        std::optional<std::map<LifeCycleId, int>> optionalReuseEndpoints = std::nullopt);
 
     // Suspend: detach from CUDA stream, unlock pages → PageHolder.
     //
     // Refused while the cache belongs to a Batch, for the reason resume() is.
     //
-    // Returns the sparse cache arena lease, which **discards whatever the GPU cache held**.
-    // A lease comes back with every entry free, so a unit whose only copy was in a cell can
-    // no longer be addressed: call Batch::flushSparseUnits() first for anything worth
-    // keeping.
+    // Sparse arena leases belong to Batch rows. Flush history before removing the cache
+    // from its Batch; suspend itself neither owns nor returns an arena lease.
     void suspend();
 
     // Close: release all blocks back to KvCacheManager.
@@ -330,9 +340,12 @@ public:
 
     // ---- Capacity / history ------------------------------------------------
 
-    // Resize capacity and/or history_length.
-    // Returns true on success, false when the resize ran out of pages and was rolled back.
-    bool resize(std::optional<int> capacity, std::optional<int> historyLength = std::nullopt);
+    //! Resize capacity and/or history length, preserving OPTIONAL recovery by default.
+    //! Set completeOptionalRecovery only after submitting all recovery KV accesses on the cache stream.
+    //! This reclaims stale recovery pages even at unchanged history length. Returns false on page
+    //! exhaustion, rolling back capacity, history, and recovery state together.
+    bool resize(std::optional<int> capacity, std::optional<int> historyLength = std::nullopt,
+        bool completeOptionalRecovery = false);
 
     // ---- Sparse history cache ----------------------------------------------
 
@@ -347,8 +360,9 @@ public:
     //! describes nothing. The smallest bound across sparse life cycles when several differ.
     [[nodiscard]] std::optional<int> maxInputLength() const;
 
-    // Convenience: set only capacity or history length.
+    // Convenience: set only capacity.
     void setCapacity(int capacity);
+    //! Convenience: set only history length. Pending OPTIONAL recovery requires an explicit resize().
     void setHistoryLength(int historyLength);
 
     // ---- Committing tokens -------------------------------------------------
@@ -511,6 +525,12 @@ public:
     int numReusableTokensBeforePruning() const noexcept
     {
         return mNumReusableTokensBeforePruning;
+    }
+
+    // Internal diagnostic (see BlockRadixTree::ReuseMatch::numReusableTokensBeforeAlignment).
+    int numReusableTokensBeforeAlignment() const noexcept
+    {
+        return mNumReusableTokensBeforeAlignment;
     }
 
     std::vector<TokenIdExt> const& committedTokens() const noexcept
@@ -695,10 +715,17 @@ public:
     std::optional<RequestIdType> id; // opaque identifier (mirrors Python's id field)
 
 private:
+    friend class KvCacheManager;
     friend class KvCacheIntrospection;
     friend class Batch;
     friend std::vector<SharedPageLock> batchedLockPages(
         KvCache& kvCache, std::vector<BatchedLockTarget> const& targets);
+
+    //! Discard uncommitted storage while retaining the suspended cache's logical state and page layout.
+    void releaseMemory();
+
+    //! Allocate replacement pages for released caches atomically, leaving them suspended.
+    static void materializeMemory(std::vector<KvCache*> const& caches);
 
     // Activate: lock active pages at their required levels. mCudaStream must already be set.
     // Internal — called by resume(). Not public (mirrors Python where activate() doesn't exist).
@@ -749,7 +776,7 @@ private:
     };
 
     // Unlock stale SWA blocks. Returns backup holders for rollback.
-    std::vector<StaleBackup> _unlockStaleBlocks(int historyLength);
+    std::vector<StaleBackup> _unlockStaleBlocks(int historyLength, bool advanceGroupHistory = false);
 
     // Re-lock previously unlocked stale blocks (rollback on OOM).
     void _lockHeldBlocks(std::vector<StaleBackup> const& backup);
@@ -886,6 +913,8 @@ private:
     std::vector<executor::RetentionPriorityAndDuration> mPromptRetentions;
     std::optional<CUstream> mCudaStream;
     Status mStatus;
+    // Set with mStatus = CLOSED and never cleared, so the destructor can read it without the API lock.
+    std::atomic<bool> mClosed{false};
     CommitState mCommitState;
     BeamIndex mBeamWidth;
     int mCapacity;
@@ -909,6 +938,7 @@ private:
 
     TypedVec<BlockOrdinal, SeqBlock> mBlocks;
     std::vector<FuncGuard<std::function<void()>>> mPartialCopyRetentionHolds;
+    std::map<LifeCycleId, FuncGuard<std::function<void()>>> mOptionalPartialCopyRetentionHolds;
 
     std::vector<TokenIdExt> mCommittedTokens;
     // Initial current-residency provenance, observed before reused pages are held or promoted.
@@ -918,6 +948,7 @@ private:
     bool mTextOnly = false;
     int mNumReusableTokensBeforeHybridPruning;
     int mNumReusableTokensBeforePruning;
+    int mNumReusableTokensBeforeAlignment;
     bool mEnableRequestStats = false;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
@@ -940,19 +971,21 @@ private:
     std::vector<ReuseGroupStatus> mReuseStatus;
     TypedVec<LifeCycleId, std::vector<std::pair<BlockOrdinal, SharedPtr<PageHolder>>>> mOptionalCandidates;
     std::vector<LifeCycleId> mSelectedOptionalGroups;
-    void _collectReuseCandidates();
-    void _selectOptionalGroups(std::vector<LifeCycleId> const& groups);
+    // Initial histories of selected OPTIONAL groups behind the REQUIRED prefix; -1 for other groups.
+    // Consumed by the ordinary post-forward history update, independently of the creation-time status.
+    TypedVec<LifeCycleId, int> mGroupHistoryLengths;
+    bool _recoversGroup(LifeCycleId lc) const;
+    void _collectReuseCandidates(
+        TypedVec<LifeCycleId, std::vector<HalfOpenRange<int>>> const& endpointRanges, int maxBacktrack);
+    void _selectOptionalGroups(std::map<LifeCycleId, int> const& endpoints);
     // PRIVATE and unselected OPTIONAL attention groups need fresh pages for the claimed prefix.
     bool _needsFreshPrefixPages(LifeCycleId lc) const;
 
     // SWA scratch slot support.
     bool mEnableSwaScratchReuse = false;
     TypedVec<LifeCycleId, ScratchSlots> mScratchSlots;
-
-    // This request's slot in the sparse cache arenas, which addresses its cells and the
-    // device-resident residency, recency and write-back scratch describing them in every
-    // life cycle at once. Taken when the cache joins a Batch, returned on removal,
-    // suspend() and close(). Empty unless some life cycle has its fetch path configured.
+    // Previously active caches resume after sleep without new-request utilization gating.
+    bool mResumeAfterSleep = false;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
