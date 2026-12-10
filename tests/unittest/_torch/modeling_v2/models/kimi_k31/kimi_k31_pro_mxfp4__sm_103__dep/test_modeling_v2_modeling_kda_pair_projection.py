@@ -87,7 +87,8 @@ def _rank_projection(case: tuple) -> dict:
     generation, rows = case
     mapping = Mapping(world_size=2, rank=rank, gpus_per_node=4, tp_size=2, enable_attention_dp=True)
     group = modeling._k31_kda_pair_group(mapping)
-    pair = modeling._K31KdaPair.of(group, layer_idx=0)
+    pair = modeling._K31KdaPair(group)
+    pair.first_layer = 0
     plan = modeling.k31_low_m_plan(16, True)
     w = _weights(11)
     x = _rows(rows[rank], 100 + rank)

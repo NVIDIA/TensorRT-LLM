@@ -53,6 +53,7 @@ add_th_common_family(
   th_common_attention
   mlaPreprocessOp.cpp
   attentionOp.cpp
+  phasedFmha.cpp
   fmhaPackMaskOp.cpp
   deepseekV4BlockTableOp.cpp
   inverseRopeFp8QuantOp.cpp
@@ -71,7 +72,8 @@ add_th_common_family(
   pagedFp8ContextFmhaOp.cpp
   trtllmGenQKVProcessOp.cpp
   csa2SparseContextOp.cpp
-  csa2SparseDecodeOp.cpp)
+  csa2SparseDecodeOp.cpp
+  csa2IndexerOp.cpp)
 target_include_directories(th_common_attention
                            PRIVATE ${TRTLLM_FMHA_PARAMS_GENERATED_INCLUDE_DIR})
 # pagedFp8ContextFmhaOp.cpp includes the trtllm-gen FMHA runner headers (see
@@ -166,7 +168,8 @@ add_th_common_family(
   rotateRowsOp.cpp
   scatterKvSlotsOp.cpp
   denseFp8FmhaOp.cpp
-  fusedDiTQKNormRopeFp8Op.cpp)
+  fusedDiTQKNormRopeFp8Op.cpp
+  fusedResidualNormQuantOp.cpp)
 # denseFp8FmhaOp.cpp includes the trtllm-gen FMHA runner headers; the interface
 # target carries the compile definitions those headers need to match the
 # library's struct layouts.

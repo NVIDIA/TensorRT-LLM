@@ -36,6 +36,8 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager,
     KVCacheManager,
+    SpeculativeAcceptance,
+    SpeculativeAcceptancePhase,
     get_pp_layers,
 )
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, prefer_pinned
@@ -186,7 +188,8 @@ def _get_num_cuda_graph_padding_dummy_slots(
     reachable at every batch size, including the zero-length acceptance-rate
     fallback. ``compute_dynamic_draft_len_mapping`` is created
     later and covers only configured CUDA-graph batch sizes, so it cannot size
-    this persistent ID set.
+    this persistent ID set. DSpark confidence scheduling doubles the count: a
+    ragged graph is padded with a second dummy per draft length.
     """
     if spec_config is None:
         return 1
@@ -224,7 +227,9 @@ def _get_num_cuda_graph_padding_dummy_slots(
         getattr(spec_config, "acceptance_rate_threshold", 0) or 0
     ) > 0:
         runtime_draft_lengths.add(0)
-    return len(runtime_draft_lengths)
+    # The second dummy of a ragged graph verifies a window one token longer.
+    variants = 2 if getattr(spec_config, "enable_confidence_scheduling", False) else 1
+    return variants * len(runtime_draft_lengths)
 
 
 class MambaRole:
@@ -259,6 +264,7 @@ def use_py_mamba_cache_manager() -> bool:
 class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
     """Common recurrent views and snapshot planning, independent of algorithms."""
 
+    keeps_recurrent_state = True
     _supports_additional_snapshot_offsets = False
 
     @property
@@ -303,6 +309,34 @@ class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
                     if point > 0:
                         snapshot_points.add(point)
             request.expect_snapshot_points = sorted(snapshot_points)
+
+    @override
+    def on_speculative_acceptance(
+        self, acceptance: SpeculativeAcceptance, phase: SpeculativeAcceptancePhase
+    ) -> None:
+        if phase is SpeculativeAcceptancePhase.BASE_STATE:
+            attn_metadata = acceptance.attn_metadata
+            state_indices = attn_metadata.mamba_metadata.state_indices
+            if acceptance.leaf_positions is None:
+                # Overrides of update_mamba_states that take no leaf positions
+                # still serve linear acceptance.
+                self.update_mamba_states(
+                    attn_metadata=attn_metadata,
+                    num_accepted_tokens=acceptance.num_accepted_tokens,
+                    state_indices=state_indices,
+                )
+            else:
+                self.update_mamba_states(
+                    attn_metadata=attn_metadata,
+                    num_accepted_tokens=acceptance.num_accepted_tokens,
+                    state_indices=state_indices,
+                    accepted_leaf_positions=acceptance.leaf_positions(),
+                )
+        else:
+            self._commit_auxiliary_speculative_state(acceptance)
+
+    def _commit_auxiliary_speculative_state(self, acceptance: SpeculativeAcceptance) -> None:
+        """Commit state this manager keeps beside the declared recurrent state."""
 
     @override
     def is_speculative(self) -> bool:
@@ -513,6 +547,7 @@ def _get_local_mamba_cache_layout(
         model_config.pretrained_config,
         spec_config=spec_config,
         quant_config=model_config.quant_config,
+        ssm_state_pool_geometry=getattr(model_config, "ssm_state_pool_geometry", None),
     )
     mamba_layer_mask, full_attention_layer_mask = params.get_layer_masks(
         is_draft=is_draft,

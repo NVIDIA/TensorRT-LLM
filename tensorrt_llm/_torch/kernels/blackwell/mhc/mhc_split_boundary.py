@@ -24,6 +24,8 @@ of the BF16 values, ``bf16(li * rsqrt * w)``).
 
 from __future__ import annotations
 
+from typing import Literal
+
 import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64, const_expr
@@ -55,6 +57,7 @@ from .mhc_boundary import (
 
 VEC = 8  # BF16 elements per thread (one 16-byte vector)
 HC = 4  # hyper-connection multiplicity
+FoldMode = Literal["shared_add", "bf16", "bf16_two"]
 
 
 @dsl_user_op
@@ -115,6 +118,28 @@ def _add(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
     )
 
 
+@dsl_user_op
+def _selp_f32(pred: Int32, a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """Branchless ``a if pred != 0 else b`` (preserves ``-0.0`` without control-flow overhead)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Int32(pred).ir_value(loc=loc, ip=ip),
+                Float32(a).ir_value(loc=loc, ip=ip),
+                Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $1, 0;\n\tselp.f32 $0, $2, $3, p;\n\t}",
+            "=f,r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 def _asm(res, operands, text: str, constraints: str, *, loc=None, ip=None):
     return llvm.inline_asm(
         res,
@@ -126,6 +151,97 @@ def _asm(res, operands, text: str, constraints: str, *, loc=None, ip=None):
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
+    )
+
+
+@dsl_user_op
+def _ldg_v4_u32_ordered(addr: Int64, *, loc=None, ip=None) -> tuple[Int32, ...]:
+    """Coherent ordered 16-byte global load kept after a preceding PDL dependency wait."""
+    words = _asm(
+        ir.Type.parse("!llvm.struct<(i32,i32,i32,i32)>"),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Int32(llvm.extractvalue(T.i32(), words, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _ldg_v4_u32_pred(addr: Int64, pred: Int32, *, loc=None, ip=None) -> tuple[Int32, ...]:
+    """Predicated coherent ordered 16-byte global load returning zeros when ``pred == 0``."""
+    words = _asm(
+        ir.Type.parse("!llvm.struct<(i32,i32,i32,i32)>"),
+        [Int64(addr).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $5, 0;\n\t"
+        "mov.b32 $0, 0; mov.b32 $1, 0; mov.b32 $2, 0; mov.b32 $3, 0;\n\t"
+        "@p ld.global.v4.b32 {$0, $1, $2, $3}, [$4];\n\t}",
+        "=&r,=&r,=&r,=&r,l,r",
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Int32(llvm.extractvalue(T.i32(), words, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _ldg_u32_ordered(addr: Int64, *, loc=None, ip=None) -> Int32:
+    """Ordered 32-bit global load kept after a preceding PDL dependency wait."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.b32 $0, [$1];",
+            "=r,l",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ldg_f32_ordered(addr: Int64, *, loc=None, ip=None) -> Float32:
+    """Ordered FP32 global load."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.f32 $0, [$1];",
+            "=f,l",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ldg_f32_pred(addr: Int64, pred: Int32, *, loc=None, ip=None) -> Float32:
+    """Predicated ordered FP32 global load returning 0.0 when ``pred == 0``."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\tmov.f32 $0, 0f00000000;\n\t"
+            "@p ld.global.f32 $0, [$1];\n\t}",
+            "=&f,l,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ldg_s64_ordered(addr: Int64, *, loc=None, ip=None) -> Int64:
+    """Ordered 64-bit signed integer global load."""
+    return Int64(
+        _asm(
+            T.i64(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.s64 $0, [$1];",
+            "=l,l",
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
@@ -495,6 +611,25 @@ class MhcPostCollapseNormKernel:
     ``residual_after_wait``: read the residual after the dependency wait even with a post update.
     ``moe_rows``: ``x`` (the shared expert's output) plus the expert rows ``[M, moe_rows, H]`` at
     ``rows_addr``, summed in FP32 from +0 in row order and rounded to BF16 once.
+    ``fold_mode``: folds either a second BF16 tensor (``"shared_add"``, 16B-aligned ``[M, H]`` at
+    ``rows_addr``) or an unreduced top-k BF16 MoE combine plane (``"bf16"`` / ``"bf16_two"``)
+    into ``x``. ``"bf16"`` adds ``x`` in FP32 before rounding to BF16 once; ``"bf16_two"`` rounds
+    the routed sum to BF16 first before adding ``x``.
+    ``fold_topk`` (1..32): top-k count of the combine plane.
+    ``fold_scores``: multiply each expert term by contiguous FP32 ``[M, fold_topk]`` weights at
+    ``scores_addr`` (4B aligned, fixed row stride ``fold_topk``).
+    ``fold_num_experts`` (> 0): mask out slots whose expert index in ``idx_addr`` (stride
+    ``idx_row_elems`` elements, 4B/8B aligned according to ``fold_idx_i32``) lies outside
+    ``[0, fold_num_experts)``.
+    ``fold_idx_i32``: ``True`` for int32 indices at ``idx_addr``, ``False`` for int64.
+
+    Launch fold operands:
+      rows_addr        bf16 base address of combine plane (16B aligned) or shared_add routed
+                       tensor (16B aligned); row/k strides ``plane_row_bytes`` /
+                       ``plane_k_bytes`` in bytes (16B multiples).
+      scores_addr      contiguous fp32 ``[M, fold_topk]`` routing scores (4B aligned).
+      idx_addr         int32/int64 expert indices (4B/8B aligned); row stride ``idx_row_elems``
+                       in elements.
     """
 
     def __init__(
@@ -510,6 +645,12 @@ class MhcPostCollapseNormKernel:
         vectors: int = 1,
         residual_after_wait: bool = False,
         moe_rows: int = 0,
+        fold_mode: FoldMode | None = None,
+        fold_topk: int = 0,
+        fold_scores: bool = False,
+        fold_num_experts: int = 0,
+        fold_idx_i32: bool = False,
+        fold_shared_live_rows: bool = False,
     ):
         if not (post_update or collapse):
             raise ValueError("the kernel needs a post update or a collapse")
@@ -517,6 +658,14 @@ class MhcPostCollapseNormKernel:
             raise ValueError(f"unsupported hidden size {hidden}")
         if quant not in (None, "mxfp8", "nvfp4"):
             raise ValueError(f"unsupported output quantization {quant}")
+        if fold_mode not in (None, "shared_add", "bf16", "bf16_two"):
+            raise ValueError(f"unsupported fold_mode {fold_mode}")
+        effective_fold_mode = fold_mode if post_update else None
+        is_combine_fold = effective_fold_mode in ("bf16", "bf16_two")
+        if is_combine_fold and not (0 < fold_topk <= 32):
+            raise ValueError(f"unsupported fold_topk {fold_topk}; expected 1..32")
+        if effective_fold_mode is not None and moe_rows > 0:
+            raise ValueError("fold_mode and moe_rows are mutually exclusive")
         self.hidden = hidden
         # Also write ``out`` quantized for its consumer, byte for byte what the native quantizer
         # returns for the M rows:
@@ -538,6 +687,12 @@ class MhcPostCollapseNormKernel:
         self.collapse = collapse
         self.residual_after_wait = residual_after_wait
         self.moe_rows = moe_rows
+        self.fold_mode = effective_fold_mode
+        self.fold_topk = int(fold_topk) if is_combine_fold else 0
+        self.fold_scores = bool(fold_scores) and self.fold_topk > 0
+        self.fold_num_experts = int(fold_num_experts) if self.fold_topk > 0 else 0
+        self.fold_idx_i32 = bool(fold_idx_i32)
+        self.fold_shared_live_rows = bool(fold_shared_live_rows) and is_combine_fold
         # Cluster boundaries exchange the RMSNorm partials with st.async on an mbarrier per CTA.
         self.mbar_exchange = False
 
@@ -556,6 +711,13 @@ class MhcPostCollapseNormKernel:
         sf_addr: Int64,
         scale_addr: Int64,
         rows_addr: Int64,
+        scores_addr: Int64,
+        idx_addr: Int64,
+        plane_row_bytes: Int64,
+        plane_k_bytes: Int64,
+        idx_row_elems: Int64,
+        shared_live_word_addr: Int64,
+        shared_live_rows: Int32,
         stream,
     ) -> None:
         m = cute.size(gRes, mode=[0])
@@ -587,6 +749,13 @@ class MhcPostCollapseNormKernel:
             sf_addr,
             scale_addr,
             rows_addr,
+            scores_addr,
+            idx_addr,
+            plane_row_bytes,
+            plane_k_bytes,
+            idx_row_elems,
+            shared_live_word_addr,
+            shared_live_rows,
             copy_bf16,
             copy_f32,
             store_bf16,
@@ -613,6 +782,13 @@ class MhcPostCollapseNormKernel:
         sf_addr: Int64,
         scale_addr: Int64,
         rows_addr: Int64,
+        scores_addr: Int64,
+        idx_addr: Int64,
+        plane_row_bytes: Int64,
+        plane_k_bytes: Int64,
+        idx_row_elems: Int64,
+        shared_live_word_addr: Int64,
+        shared_live_rows: Int32,
         copy_bf16: cute.CopyAtom,
         copy_f32: cute.CopyAtom,
         store_bf16: cute.CopyAtom,
@@ -635,6 +811,13 @@ class MhcPostCollapseNormKernel:
                 sf_addr,
                 scale_addr,
                 rows_addr,
+                scores_addr,
+                idx_addr,
+                plane_row_bytes,
+                plane_k_bytes,
+                idx_row_elems,
+                shared_live_word_addr,
+                shared_live_rows,
             )
         else:
             self._kernel_single(
@@ -652,6 +835,13 @@ class MhcPostCollapseNormKernel:
                 sf_addr,
                 scale_addr,
                 rows_addr,
+                scores_addr,
+                idx_addr,
+                plane_row_bytes,
+                plane_k_bytes,
+                idx_row_elems,
+                shared_live_word_addr,
+                shared_live_rows,
                 copy_bf16,
                 copy_f32,
                 store_bf16,
@@ -674,6 +864,13 @@ class MhcPostCollapseNormKernel:
         sf_addr: Int64,
         scale_addr: Int64,
         rows_addr: Int64,
+        scores_addr: Int64,
+        idx_addr: Int64,
+        plane_row_bytes: Int64,
+        plane_k_bytes: Int64,
+        idx_row_elems: Int64,
+        shared_live_word_addr: Int64,
+        shared_live_rows: Int32,
         copy_bf16: cute.CopyAtom,
         copy_f32: cute.CopyAtom,
         store_bf16: cute.CopyAtom,
@@ -723,7 +920,24 @@ class MhcPostCollapseNormKernel:
                 cute.copy(copy_bf16, gRes_v[tok, (None, j * vecs + tidx)], r_bf[j, None])
 
         x_bf = cute.make_rmem_tensor(cute.make_layout((VEC,)), BFloat16)
-        if const_expr(self.post_update and self.moe_rows > 0):
+        if const_expr(self.post_update and self.fold_mode is not None):
+            valid_mask = self._load_fold_valid_mask(tok, tidx % 32, idx_addr, idx_row_elems)
+            shared_live = self._load_shared_live(tok, shared_live_word_addr, shared_live_rows)
+            x_words = cute.recast_tensor(x_bf, Int32)
+            words = self._fold_x_words(
+                tok,
+                tidx,
+                gX,
+                rows_addr,
+                scores_addr,
+                plane_row_bytes,
+                plane_k_bytes,
+                valid_mask,
+                shared_live,
+            )
+            for i in cutlass.range_constexpr(VEC // 2):
+                x_words[i] = Int32(words[i])
+        elif const_expr(self.post_update and self.moe_rows > 0):
             x_words = cute.recast_tensor(x_bf, Int32)
             words = self._moe_x_words(tok, tidx, gX, rows_addr)
             for i in cutlass.range_constexpr(VEC // 2):
@@ -768,6 +982,13 @@ class MhcPostCollapseNormKernel:
         sf_addr: Int64,
         scale_addr: Int64,
         rows_addr: Int64,
+        scores_addr: Int64,
+        idx_addr: Int64,
+        plane_row_bytes: Int64,
+        plane_k_bytes: Int64,
+        idx_row_elems: Int64,
+        shared_live_word_addr: Int64,
+        shared_live_rows: Int32,
     ) -> None:
         """``kernel`` with ``vectors`` 8-wide vectors per thread, ``tidx + i * threads``.
 
@@ -808,7 +1029,24 @@ class MhcPostCollapseNormKernel:
         if const_expr(not res_early):
             r = [load_residual(i) for i in range(V)]
         x = []
-        if const_expr(self.post_update and self.moe_rows > 0):
+        if const_expr(self.post_update and self.fold_mode is not None):
+            valid_mask = self._load_fold_valid_mask(tok, lane, idx_addr, idx_row_elems)
+            shared_live = self._load_shared_live(tok, shared_live_word_addr, shared_live_rows)
+            x = [
+                self._fold_x_words(
+                    tok,
+                    tidx + i * T,
+                    gX,
+                    rows_addr,
+                    scores_addr,
+                    plane_row_bytes,
+                    plane_k_bytes,
+                    valid_mask,
+                    shared_live,
+                )
+                for i in range(V)
+            ]
+        elif const_expr(self.post_update and self.moe_rows > 0):
             x = [self._moe_x_words(tok, tidx + i * T, gX, rows_addr) for i in range(V)]
         elif const_expr(self.post_update):
             x = [
@@ -902,6 +1140,127 @@ class MhcPostCollapseNormKernel:
                     self._store_mxfp8(tok, vi, out_bf, q_addr, sf_addr)
                 elif const_expr(self.quant == "nvfp4"):
                     self._store_nvfp4(tok, vi, out_bf, q_addr, sf_addr, gscale)
+
+    @cute.jit
+    def _load_fold_valid_mask(self, tok, lane, idx_addr: Int64, idx_row_elems: Int64) -> Int32:
+        """Load the per-token top-k validity bitmask once per warp via ``vote_ballot_sync``."""
+        if const_expr(self.fold_num_experts <= 0 or self.fold_topk <= 0):
+            return Int32(-1)
+        lane_valid = cutlass.Boolean(False)
+        if lane < Int32(self.fold_topk):
+            if const_expr(self.fold_idx_i32):
+                ex = _ldg_u32_ordered(idx_addr + (Int64(tok) * idx_row_elems + Int64(lane)) * 4)
+                lane_valid = (ex >= Int32(0)) & (ex < Int32(self.fold_num_experts))
+            else:
+                ex = _ldg_s64_ordered(idx_addr + (Int64(tok) * idx_row_elems + Int64(lane)) * 8)
+                lane_valid = (ex >= Int64(0)) & (ex < Int64(self.fold_num_experts))
+        return Int32(cute.arch.vote_ballot_sync(lane_valid))
+
+    @cute.jit
+    def _load_shared_live(
+        self, tok, shared_live_word_addr: Int64, shared_live_rows: Int32
+    ) -> Int32:
+        """Return 1 when ``tok`` is below the live-row bound at ``shared_live_word_addr``, else 0."""
+        if const_expr(not self.fold_shared_live_rows):
+            return Int32(1)
+        word = _ldg_u32_ordered(shared_live_word_addr)
+        real = word & Int32(0xFFFF)
+        requests = (word >> Int32(16)) & Int32(0xFFFF)
+        live = shared_live_rows
+        if requests == Int32(0):
+            live = Int32(0)
+        elif real < requests:
+            if shared_live_rows % requests == Int32(0):
+                live = shared_live_rows // requests * real
+        return Int32(1) if Int32(tok) < live else Int32(0)
+
+    @cute.jit
+    def _fold_x_words(
+        self,
+        tok,
+        vi,
+        gX: cute.Tensor,
+        rows_addr: Int64,
+        scores_addr: Int64,
+        plane_row_bytes: Int64,
+        plane_k_bytes: Int64,
+        valid_mask: Int32 = Int32(-1),
+        shared_live: Int32 = Int32(1),
+    ) -> list[cutlass.Uint32]:
+        """Reduce ``shared`` plus folded BF16 MoE input into 4 packed BF16x2 words for vector ``vi``."""
+        H = self.hidden
+        shared_addr = gX.iterator.toint() + (Int64(tok) * H + Int64(vi) * VEC) * 2
+        if const_expr(self.fold_mode == "shared_add"):
+            shared = _ldg_v4_u32_ordered(shared_addr)
+            x2 = _ldg_v4_u32_ordered(rows_addr + (Int64(tok) * H + Int64(vi) * VEC) * 2)
+            words = []
+            for p in cutlass.range_constexpr(VEC // 2):
+                lo = _add(bf16x2_lo(shared[p]), bf16x2_lo(x2[p]))
+                hi = _add(bf16x2_hi(shared[p]), bf16x2_hi(x2[p]))
+                words.append(pack_bf16x2(lo, hi))
+            return words
+
+        topk: cutlass.Constexpr = self.fold_topk
+        acc = cute.make_rmem_tensor(cute.make_layout((VEC,)), Float32)
+        for i in cutlass.range_constexpr(VEC):
+            acc[i] = Float32(0.0)
+
+        base = rows_addr + Int64(tok) * plane_row_bytes + Int64(vi) * (VEC * 2)
+        for k in cutlass.range_constexpr(topk):
+            if const_expr(self.fold_num_experts > 0):
+                pred = (valid_mask >> Int32(k)) & Int32(1)
+                loaded = _ldg_v4_u32_pred(base + Int64(k) * plane_k_bytes, pred)
+                sc = (
+                    _ldg_f32_pred(scores_addr + (Int64(tok) * Int64(topk) + Int64(k)) * 4, pred)
+                    if const_expr(self.fold_scores)
+                    else Float32(0.0)
+                )
+            else:
+                loaded = _ldg_v4_u32_ordered(base + Int64(k) * plane_k_bytes)
+                sc = (
+                    _ldg_f32_ordered(scores_addr + (Int64(tok) * Int64(topk) + Int64(k)) * 4)
+                    if const_expr(self.fold_scores)
+                    else Float32(0.0)
+                )
+            for p in cutlass.range_constexpr(VEC // 2):
+                v_lo = bf16x2_lo(loaded[p])
+                v_hi = bf16x2_hi(loaded[p])
+                if const_expr(self.fold_scores):
+                    acc[2 * p] = _fma(v_lo, sc, acc[2 * p])
+                    acc[2 * p + 1] = _fma(v_hi, sc, acc[2 * p + 1])
+                else:
+                    acc[2 * p] = _add(acc[2 * p], v_lo)
+                    acc[2 * p + 1] = _add(acc[2 * p + 1], v_hi)
+
+        if const_expr(self.fold_shared_live_rows):
+            shared = _ldg_v4_u32_pred(shared_addr, shared_live)
+        else:
+            shared = _ldg_v4_u32_ordered(shared_addr)
+        words = []
+        if const_expr(self.fold_mode == "bf16_two"):
+            for p in cutlass.range_constexpr(VEC // 2):
+                rw = pack_bf16x2(acc[2 * p], acc[2 * p + 1])
+                rw_lo = bf16x2_lo(rw)
+                rw_hi = bf16x2_hi(rw)
+                if const_expr(self.fold_shared_live_rows):
+                    lo = _selp_f32(shared_live, _add(bf16x2_lo(shared[p]), rw_lo), rw_lo)
+                    hi = _selp_f32(shared_live, _add(bf16x2_hi(shared[p]), rw_hi), rw_hi)
+                else:
+                    lo = _add(bf16x2_lo(shared[p]), rw_lo)
+                    hi = _add(bf16x2_hi(shared[p]), rw_hi)
+                words.append(pack_bf16x2(lo, hi))
+        else:
+            for p in cutlass.range_constexpr(VEC // 2):
+                if const_expr(self.fold_shared_live_rows):
+                    lo = _selp_f32(shared_live, _add(acc[2 * p], bf16x2_lo(shared[p])), acc[2 * p])
+                    hi = _selp_f32(
+                        shared_live, _add(acc[2 * p + 1], bf16x2_hi(shared[p])), acc[2 * p + 1]
+                    )
+                else:
+                    lo = _add(acc[2 * p], bf16x2_lo(shared[p]))
+                    hi = _add(acc[2 * p + 1], bf16x2_hi(shared[p]))
+                words.append(pack_bf16x2(lo, hi))
+        return words
 
     @cute.jit
     def _moe_x_words(self, tok, vi, gX: cute.Tensor, rows_addr: Int64):
@@ -1152,6 +1511,13 @@ class MhcPostCollapseNormKernel:
         _st_s32(q_addr + Int64(tok) * Int64(self.hidden // 2) + Int64(vi) * Int64(VEC // 2), word)
         if vi % 2 == 0:
             stg_u8(sf_addr + Int64(tok) * Int64(self.hidden // 16) + Int64(vi // 2), sf)
+
+
+MhcPostCollapseNormKernel.kernel.set_name_prefix(
+    MhcPostCollapseNormKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):

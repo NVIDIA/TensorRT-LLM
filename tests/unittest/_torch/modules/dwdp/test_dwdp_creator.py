@@ -221,7 +221,8 @@ def _create(
 
     def kv_cache_creator(**_kwargs: object) -> SimpleNamespace:
         return SimpleNamespace(
-            try_prepare_estimation=lambda: kv_cache == "estimated",
+            try_prepare_estimation=lambda encoder_profile_scope=None: kv_cache == "estimated",
+            release_encoder_profile_output=lambda: None,
             build_managers=lambda _resources, estimating: log.append(
                 ("build_managers", estimating)
             ),
@@ -282,7 +283,7 @@ def _create(
         dwdp_global_rank=lambda: 0,
         get_calibrator=_DummyCalibrator,
         is_mla=lambda _: True,
-        is_hybrid_linear=lambda _: False,
+        declares_recurrent_state=lambda _: False,
         get_sm_version=lambda: 100,
     )
     for name, fake in fakes.items():
