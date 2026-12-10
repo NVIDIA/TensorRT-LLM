@@ -22,7 +22,7 @@ One set per test: **which configured Python functions it entered**.
 No line numbers, no call counts, no call graph.
 
 The default runtime config collects Python under the checkout and the installed `tensorrt_llm`
-wheel. Source roots bound physical paths; include patterns match repository-relative paths. Wheel paths map
+wheel, excluding the collector implementation and injectors themselves. Source roots bound physical paths; include patterns match repository-relative paths. Wheel paths map
 to `tensorrt_llm/...` and merge with checkout paths. Collection does not imply that every file can
 be safely used for selection: shared pytest state and incomplete attribution still need safeguards.
 Expanding the scope can change the per-test footprint heuristic and must be evaluated alongside

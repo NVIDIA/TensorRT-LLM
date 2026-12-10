@@ -34,6 +34,18 @@ _MON = getattr(sys, "monitoring", None)
 _DEFAULT_TOOL_ID = int(os.environ.get("CBTS_PYSTART_TOOL_ID", "4"))
 REPOSITORY_ROOT = str(Path(__file__).resolve().parents[6])
 
+# The collector itself executes under every test context and is not test evidence.
+_COLLECTOR_PATHS = (
+    "jenkins/scripts/cbts/cbts/coverage/collection/",
+    "jenkins/scripts/cbts/cbts_injectors/",
+)
+
+
+def is_collector_path(path: str) -> bool:
+    """Identify repository-relative collector implementation paths."""
+    return path.startswith(_COLLECTOR_PATHS)
+
+
 # (process_uid, context, kind, reason) nobody can vouch for.
 Taint = tuple[str, str, str, str]
 
@@ -141,6 +153,8 @@ class PyStartTracker:
         if not absolute.startswith(self.source_roots):
             return ""
         relative = canonicalize_path(absolute, self.repository_root)
+        if is_collector_path(relative):
+            return ""
         if self.include and not any(fnmatchcase(relative, pattern) for pattern in self.include):
             return ""
         return relative
