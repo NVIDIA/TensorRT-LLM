@@ -6412,7 +6412,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Args:
             request_id: Request identifier in ``kv_cache_map``.
-            layer_group_id: Index into ``self.impl.buffer_grouping`` identifying the
+            layer_group_id: Index into ``self._layer_ids_by_group`` identifying the
                 V2 life-cycle layer group.
 
         Returns:
@@ -6424,7 +6424,7 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(request_id)
         if kv_cache is None or not kv_cache.is_active:
             return None
-        if not 0 <= target_group < len(self.impl.buffer_grouping):
+        if not 0 <= target_group < len(self._layer_ids_by_group):
             return None
         slot = kv_cache.get_ssm_block_base_index(target_group)
         return int(slot) if slot >= 0 else None

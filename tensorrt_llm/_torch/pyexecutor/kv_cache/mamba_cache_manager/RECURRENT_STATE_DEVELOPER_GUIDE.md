@@ -423,12 +423,13 @@ runtime layout rather than checking for `MambaHybridCacheManagerV2`:
   `../PAGE_TABLE_SPEC_GUIDE.md`. After filtering ignored roles, peer validation and pool matching
   reject transferable `CacheKind.STATE` roles declared on only one side of a shared global layer,
   while preserving pipeline splits, one-sided draft layers and context-only caches.
-- **Replay and side buffers.** Generation-only buffers on the recurrent slot — whether a
-  `replay_state` region or buffers from `shared_buffers()` — must be listed in
-  `get_disagg_ignored_roles()`. The extractor drops them before peer validation, which is why a
-  context worker without replay buffers pairs with a generation worker that has them (receiving
-  workers either seed them in `on_state_transfer_complete()` or reset them on admission); see
-  `../REGIONS_DEVELOPER_GUIDE.md`.
+- **Replay and side buffers.** Generation-only replay and side buffers — both `replay_state`
+  regions (whose own slots can move independently while the recurrent-state slot stays fixed, so
+  they are never addressed through recurrent slots) and buffers returned by `shared_buffers()`
+  (which share the recurrent-state slot) — must be listed in `get_disagg_ignored_roles()`. The
+  extractor drops them before peer validation, which is why a context worker without replay buffers
+  pairs with a generation worker that has them (receiving workers either seed them in
+  `on_state_transfer_complete()` or reset them on admission); see `../REGIONS_DEVELOPER_GUIDE.md`.
 
 ## Adding a recurrent family
 
