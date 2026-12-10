@@ -33,9 +33,11 @@ _PROTO_NAMES = (
     "openengine",
     "server",
 )
-_TRANSFER_PROTO = Path("trtllm/openengine/v1/encoder_transfer.proto")
-_PROTO_FILES = (*(_PROTO_PACKAGE / f"{name}.proto" for name in _PROTO_NAMES), _TRANSFER_PROTO)
-_GRPC_PROTO_FILES = (_PROTO_PACKAGE / "openengine.proto", _TRANSFER_PROTO)
+_PRIVATE_PROTOS = tuple(
+    Path("trtllm/openengine/v1") / name for name in ("encoder_transfer.proto", "standby.proto")
+)
+_PROTO_FILES = (*(_PROTO_PACKAGE / f"{name}.proto" for name in _PROTO_NAMES), *_PRIVATE_PROTOS)
+_GRPC_PROTO_FILES = (_PROTO_PACKAGE / "openengine.proto", *_PRIVATE_PROTOS)
 _COPYRIGHT_HEADER = (
     "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. "
     "All rights reserved.\n"

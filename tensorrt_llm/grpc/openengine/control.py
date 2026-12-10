@@ -40,6 +40,7 @@ from .coordinator import CoordinationError, FrontendClient, InvalidRequestIdErro
 from .errors import AbortFailedError
 from .kv_events import data_parallel_size, events_config
 from .request_mapping import conversation_affinity_enabled, token_ids_input_supported
+from .standby import CAPABILITY_KEY, PROTOCOL_VERSION, StandbyServicer
 
 __all__ = ["OpenEngineControlServicer"]
 
@@ -103,7 +104,9 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         kv_transfer_backend: str = "",
         frontend: FrontendClient | None = None,
         instance_id: str | None = None,
+        standby: StandbyServicer | None = None,
     ) -> None:
+        self.standby = standby
         self._frontend = frontend
         self._instance_id = (
             instance_id if instance_id is not None else str(getattr(llm, "llm_id", "") or "")
@@ -162,6 +165,19 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         executor = getattr(self._llm, "_executor", None)
         return executor is not None and not executor.is_shutdown()
 
+    def standby_ready(self) -> bool:
+        """Read the managed admission and transfer state without probing inference."""
+        if self.standby is None:
+            return True
+        try:
+            status = self.standby.status()
+        except (RuntimeError, ValueError, OSError) as error:
+            logger.warning(f"OpenEngine could not read standby readiness: {error}")
+            return False
+        return bool(
+            status["admission_open"] and status["transport_ready"] and not status["parked_tags"]
+        )
+
     # -- Runtime metadata ---------------------------------------------------
 
     async def GetServerInfo(
@@ -200,6 +216,8 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             if size is not None:
                 setattr(parallelism, field, size)
         info.parallelism.CopyFrom(parallelism)
+        if self.standby is not None:
+            info.extra.update({CAPABILITY_KEY: PROTOCOL_VERSION})
 
         if self._kv_transfer_backend:
             info.kv_connector.CopyFrom(
@@ -434,6 +452,8 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         ]
 
         model_ready = self._engine_is_healthy()
+        if model_ready and self.standby is not None:
+            model_ready = await asyncio.to_thread(self.standby_ready)
         if self._frontend is not None:
             try:
                 status = await self._frontend.request("status")
@@ -461,7 +481,9 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
                 )
             )
 
-        if request.include_inference_probe and (self._frontend is None or model_ready):
+        if request.include_inference_probe and (
+            model_ready or (self._frontend is None and self.standby is None)
+        ):
             try:
                 checks.append(await self._inference_probe(request.model or self._model))
             except CoordinationError as error:

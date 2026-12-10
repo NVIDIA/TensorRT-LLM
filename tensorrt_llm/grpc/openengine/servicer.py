@@ -16,6 +16,7 @@ from typing import Any
 import grpc
 
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
+from tensorrt_llm.executor.standby import ADMISSION_CLOSED, StandbyAdmissionError
 from tensorrt_llm.inputs.media_io import BaseMediaIO
 from tensorrt_llm.llmapi.llm import LLM
 from tensorrt_llm.logger import logger
@@ -690,6 +691,9 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 cache_salt=cache_salt,
                 priority=DEFAULT_REQUEST_PRIORITY,
             )
+        except StandbyAdmissionError as error:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+            return
         except ValueError as error:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
             return
@@ -707,6 +711,9 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         # cannot enumerate here; any such failure must become a clean INTERNAL
         # status for the client rather than an unhandled servicer crash.
         except Exception as error:
+            if str(error) == ADMISSION_CLOSED:
+                await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+                return
             if request_metrics is not None:
                 request_metrics.engine_failed()
             logger.error(f"Failed to submit OpenEngine request {request_id}: {error}")

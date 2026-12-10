@@ -1604,6 +1604,39 @@ def test_oversized_prompt_logprobs_are_refused_not_built(error_on_final_result: 
     assert outcomes == [("aggregated", "engine_error")]
 
 
+@pytest.mark.parametrize("async_rejection", [False, True])
+def test_standby_admission_rejection_is_retryable(async_rejection: bool) -> None:
+    from tensorrt_llm.executor.standby import ADMISSION_CLOSED
+    from tensorrt_llm.executor.utils import RequestError
+    from tensorrt_llm.grpc.openengine.bindings import error_pb2
+
+    result = SimpleNamespace(
+        error=ADMISSION_CLOSED, outputs=[], prompt_token_ids=[], cached_tokens=0
+    )
+    llm = _FakeLlm([result])
+    if not async_rejection:
+
+        def reject(**kwargs):
+            raise RequestError(ADMISSION_CLOSED)
+
+        llm.generate_async = reject
+
+    servicer = OpenEngineInferenceServicer(llm, "test-model")
+    request = generation_pb2.GenerateRequest(request_id="gated", model="test-model", prompt="hello")
+
+    async def collect():
+        return [reply async for reply in servicer.Generate(request, FakeServicerContext())]
+
+    if async_rejection:
+        (reply,) = asyncio.run(collect())
+        assert reply.error.code == error_pb2.ERROR_CODE_OVERLOADED
+        assert reply.error.retryable
+    else:
+        with pytest.raises(AbortError) as error:
+            asyncio.run(collect())
+        assert error.value.code == grpc.StatusCode.UNAVAILABLE
+
+
 def test_generate_reserve_failure_is_unavailable() -> None:
     """A coordination failure before submission is not an engine failure."""
     from tensorrt_llm.grpc.openengine.coordinator import CoordinationError

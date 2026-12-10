@@ -4,7 +4,7 @@
 """gRPC Health service with independent Watch clients."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 import grpc
 from grpc_health.v1 import health_pb2, health_pb2_grpc
@@ -13,7 +13,8 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 class OpenEngineHealthServicer(health_pb2_grpc.HealthServicer):
     """Publish named health statuses to Check and all active Watch clients."""
 
-    def __init__(self) -> None:
+    def __init__(self, refresh: Callable[[], Awaitable[None]] | None = None) -> None:
+        self._refresh = refresh
         self._statuses = {
             service: health_pb2.HealthCheckResponse.NOT_SERVING
             for service in ("", "inference", "liveness")
@@ -24,6 +25,12 @@ class OpenEngineHealthServicer(health_pb2_grpc.HealthServicer):
     async def Check(
         self, request: health_pb2.HealthCheckRequest, context: grpc.aio.ServicerContext
     ) -> health_pb2.HealthCheckResponse:
+        if (
+            self._refresh is not None
+            and request.service in ("", "inference")
+            and not self._shutting_down
+        ):
+            await self._refresh()
         status = self._statuses.get(request.service)
         if status is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, "unknown service")
@@ -32,6 +39,12 @@ class OpenEngineHealthServicer(health_pb2_grpc.HealthServicer):
     async def Watch(
         self, request: health_pb2.HealthCheckRequest, context: grpc.aio.ServicerContext
     ) -> AsyncIterator[health_pb2.HealthCheckResponse]:
+        if (
+            self._refresh is not None
+            and request.service in ("", "inference")
+            and not self._shutting_down
+        ):
+            await self._refresh()
         last_status = None
         while True:
             async with self._changed:

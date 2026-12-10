@@ -6,6 +6,7 @@
 from collections.abc import Sequence
 from typing import Any
 
+from tensorrt_llm.executor.standby import ADMISSION_CLOSED
 from tensorrt_llm.sampling_params import SamplingParams
 
 from .bindings import error_pb2, generation_pb2
@@ -252,6 +253,9 @@ def _engine_error_response(
     code: int = error_pb2.ERROR_CODE_INTERNAL,
     retryable: bool = False,
 ) -> generation_pb2.GenerateResponse:
+    # Executor proxies deliver per-request admission errors as a message.
+    if code == error_pb2.ERROR_CODE_INTERNAL and message == ADMISSION_CLOSED:
+        code, retryable = error_pb2.ERROR_CODE_OVERLOADED, True
     return generation_pb2.GenerateResponse(
         request_id=request_id,
         error=error_pb2.EngineError(code=code, message=message, retryable=retryable),

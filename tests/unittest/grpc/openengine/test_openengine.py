@@ -37,6 +37,8 @@ from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
     kv_pb2,
     openengine_pb2_grpc,
     server_pb2,
+    standby_pb2,
+    standby_pb2_grpc,
 )
 from tensorrt_llm.grpc.openengine.server import OpenEngineServer  # noqa: E402
 from tensorrt_llm.inputs.media_io import _get_aiohttp_session  # noqa: E402
@@ -154,14 +156,8 @@ def test_stop_drains_both_media_pools_even_if_shutdown_fails(
     asyncio.run(exercise_stop())
 
 
-def test_openengine_server_serves_the_control_contract() -> None:
-    """The server binds, attaches Control, answers, and shuts down cleanly.
-
-    Exercises TRT-LLM's lifecycle around the servicer -- port-zero resolution,
-    startup, reachability, graceful stop -- and that Control is wired in and
-    answering rather than falling through to the generated base.
-    """
-    llm = SimpleNamespace(
+def _control_llm() -> SimpleNamespace:
+    return SimpleNamespace(
         args=SimpleNamespace(
             max_seq_len=2048,
             max_batch_size=8,
@@ -178,6 +174,16 @@ def test_openengine_server_serves_the_control_contract() -> None:
         _check_health=lambda: True,
     )
 
+
+def test_openengine_server_serves_the_control_contract() -> None:
+    """The server binds, attaches Control, answers, and shuts down cleanly.
+
+    Exercises TRT-LLM's lifecycle around the servicer -- port-zero resolution,
+    startup, reachability, graceful stop -- and that Control is wired in and
+    answering rather than falling through to the generated base.
+    """
+    llm = _control_llm()
+
     async def exercise_server() -> None:
         server = OpenEngineServer(host="127.0.0.1", port=0, llm=llm, model="test-model")
         # port=0 must be replaced by the kernel-assigned port, or nothing
@@ -192,6 +198,7 @@ def test_openengine_server_serves_the_control_contract() -> None:
             control = openengine_pb2_grpc.ControlStub(channel)
             info = await control.GetServerInfo(server_pb2.GetServerInfoRequest(), timeout=5)
             assert info.engine_name == "tensorrt_llm"
+            assert "trtllm_standby_control_version" not in info.extra
             sources = await control.GetKvEventSources(kv_pb2.GetKvEventSourcesRequest(), timeout=5)
             assert list(sources.sources) == []
             with pytest.raises(grpc.aio.AioRpcError) as error:
@@ -227,6 +234,123 @@ def test_openengine_server_serves_the_control_contract() -> None:
             await server.stop(grace=0)
 
     asyncio.run(exercise_server())
+
+
+def test_managed_standby_control_and_health(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.executor.standby import StandbyInstance
+    from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
+
+    key = "test-management-key"
+    monkeypatch.setenv("TRTLLM_STANDBY_ROLE", "standby")
+    monkeypatch.setenv("TRTLLM_RUNTIME_CONTROL_API_KEY", key)
+    monkeypatch.delenv("TRTLLM_STANDBY_PROBE", raising=False)
+    queue = SimpleNamespace(
+        enqueue_lock=threading.Lock(),
+        active=True,
+        admission_state=SimpleNamespace(value="running"),
+        _parked_tags=set(),
+        _checkpoint_session=None,
+    )
+    instance = StandbyInstance(queue, "standby")
+    worker = SimpleNamespace(engine=SimpleNamespace(execution_error=None))
+    allow_status = threading.Event()
+    allow_status.set()
+
+    def dispatch(action, payload):
+        if action == "status":
+            assert allow_status.wait(5)
+        return instance.execute(worker, action, payload)
+
+    llm = _control_llm()
+    llm.standby_control = dispatch
+
+    def sign(method, message):
+        headers = build_runtime_control_auth_headers(
+            key,
+            "POST",
+            f"/trtllm.openengine.v1.Standby/{method}",
+            message.SerializeToString(deterministic=True),
+        )
+        return list(headers.items())
+
+    async def exercise() -> None:
+        server = OpenEngineServer("127.0.0.1", 0, llm, "test-model")
+        try:
+            await server.start()
+            async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
+                ctrl = openengine_pb2_grpc.ControlStub(channel)
+                info = await ctrl.GetServerInfo(server_pb2.GetServerInfoRequest(), timeout=5)
+                assert info.extra["trtllm_standby_control_version"] == 1
+                stub = standby_pb2_grpc.StandbyStub(channel)
+                status = standby_pb2.StandbyStatusRequest()
+                with pytest.raises(grpc.aio.AioRpcError) as denied:
+                    await stub.Status(status, timeout=5)
+                assert denied.value.code() == grpc.StatusCode.UNAUTHENTICATED
+                snapshot = await stub.Status(status, metadata=sign("Status", status), timeout=5)
+                assert snapshot.instance_id == instance.instance_id
+                assert snapshot.phase == "RUNTIME_READY" and not snapshot.admission_open
+                assert not snapshot.HasField("remaining_count")
+                health = health_pb2_grpc.HealthStub(channel)
+                request = health_pb2.HealthCheckRequest(service="inference")
+                watch = health.Watch(request, timeout=10)
+                assert (await watch.read()).status == health_pb2.HealthCheckResponse.NOT_SERVING
+                live = await health.Check(
+                    health_pb2.HealthCheckRequest(service="liveness"), timeout=5
+                )
+                assert live.status == health_pb2.HealthCheckResponse.SERVING
+
+                bind = standby_pb2.StandbyCommand(
+                    action=standby_pb2.STANDBY_ACTION_BIND,
+                    expected_instance_id=instance.instance_id,
+                    group_revision=1,
+                    operation_id="switch",
+                    command_id="bind",
+                )
+                activate = standby_pb2.StandbyCommand()
+                activate.CopyFrom(bind)
+                activate.action = standby_pb2.STANDBY_ACTION_ACTIVATE
+                activate.command_id = "activate"
+
+                signature = sign("Execute", bind)
+                with pytest.raises(grpc.aio.AioRpcError) as forged:
+                    await stub.Execute(activate, metadata=signature, timeout=5)
+                assert forged.value.code() == grpc.StatusCode.UNAUTHENTICATED
+                bound = await stub.Execute(bind, metadata=signature, timeout=5)
+                with pytest.raises(grpc.aio.AioRpcError) as replay:
+                    await stub.Execute(bind, metadata=signature, timeout=5)
+                assert replay.value.code() == grpc.StatusCode.UNAUTHENTICATED
+                assert await stub.Execute(bind, metadata=sign("Execute", bind), timeout=5) == bound
+                bind.expected_instance_id = "previous-worker"
+                with pytest.raises(grpc.aio.AioRpcError) as stale:
+                    await stub.Execute(bind, metadata=sign("Execute", bind), timeout=5)
+                assert stale.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+                serving = await stub.Execute(
+                    activate, metadata=sign("Execute", activate), timeout=5
+                )
+                assert serving.admission_open and serving.phase == "SERVING"
+                assert (await watch.read()).status == health_pb2.HealthCheckResponse.SERVING
+                watch.cancel()
+                reconnected = health.Watch(request, timeout=5)
+                assert (await reconnected.read()).status == health_pb2.HealthCheckResponse.SERVING
+                reconnected.cancel()
+
+                # A blocked status RPC closes readiness while the worker remains alive.
+                monkeypatch.setattr(
+                    "tensorrt_llm.grpc.openengine.server._HEALTH_CHECK_TIMEOUT_SECONDS", 0.05
+                )
+                allow_status.clear()
+                assert (
+                    await health.Check(request, timeout=5)
+                ).status == health_pb2.HealthCheckResponse.NOT_SERVING
+                live = await health.Check(
+                    health_pb2.HealthCheckRequest(service="liveness"), timeout=5
+                )
+                assert live.status == health_pb2.HealthCheckResponse.SERVING
+        finally:
+            allow_status.set()
+            await server.stop(grace=0)
+
+    asyncio.run(exercise())
 
 
 def test_health_and_control_are_reachable_on_pod_address() -> None:

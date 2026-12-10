@@ -509,3 +509,102 @@ def test_runtime_control_rejects_multiple_frontends(generator_cls):
             enable_runtime_control_endpoints=True,
             runtime_control_api_key="secret",
         )
+
+
+@pytest.mark.asyncio
+async def test_standby_commands_share_fences_and_health_across_transports(monkeypatch):
+    grpc = pytest.importorskip("grpc")
+    pytest.importorskip("grpc_health")
+    from grpc_health.v1 import health_pb2, health_pb2_grpc
+
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+    from tensorrt_llm.executor.standby import StandbyInstance
+    from tensorrt_llm.grpc.openengine.bindings import standby_pb2, standby_pb2_grpc
+    from tensorrt_llm.grpc.openengine.server import OpenEngineServer
+
+    monkeypatch.setenv("TRTLLM_STANDBY_ROLE", "active")
+    monkeypatch.setenv("TRTLLM_RUNTIME_CONTROL_API_KEY", "secret")
+    monkeypatch.setenv("TRTLLM_STANDBY_LAUNCH_ID", "test-launch")
+    monkeypatch.delenv("TRTLLM_STANDBY_PROBE", raising=False)
+    queue = ExecutorRequestQueue(None, 1, False, 0.0)
+    queue.standby = StandbyInstance(queue, "active")
+
+    def complete_drain(instance, timeout):
+        with queue.enqueue_lock:
+            instance.remaining = 0
+
+    engine = SimpleNamespace(wait_standby_drain=MagicMock(side_effect=complete_drain))
+    worker = SimpleNamespace(engine=engine)
+    http = _make_server()
+
+    def dispatch(action, payload):
+        return queue.standby.execute(worker, action, payload)
+
+    http.generator.standby_control = dispatch
+    http.generator.args.guided_decoding_backend = None
+    llm = SimpleNamespace(
+        args=http.generator.args,
+        llm_id="test",
+        tokenizer=None,
+        _check_health=lambda: True,
+        standby_control=dispatch,
+    )
+    server = OpenEngineServer("127.0.0.1", 0, llm, "test-model")
+    await server.start()
+    try:
+        with TestClient(http.app) as client:
+            assert client.get("/standby/status").status_code == 401
+            status = client.get(
+                "/standby/status", headers=_signed_headers("GET", "/standby/status", b"")
+            )
+            assert status.status_code == 200
+            instance_id = status.json()["instance_id"]
+            fields = dict(expected_instance_id=instance_id, group_revision=1, operation_id="switch")
+            bound = _post(client, "/standby/bind", {**fields, "command_id": "bind"})
+            assert bound.status_code == 200 and bound.json()["bound"]
+            drain = {**fields, "command_id": "drain", "timeout_seconds": 5}
+            drained = _post(client, "/standby/drain", drain)
+            assert drained.status_code == 200 and drained.json()["phase"] == "DRAINED"
+            assert not drained.json()["admission_open"]
+            address = f"127.0.0.1:{server.port}"
+            async with grpc.aio.insecure_channel(address) as channel:
+                stub = standby_pb2_grpc.StandbyStub(channel)
+
+                def execute(params, key="secret"):
+                    command = standby_pb2.StandbyCommand(
+                        action=standby_pb2.STANDBY_ACTION_DRAIN, **params
+                    )
+                    signature = build_runtime_control_auth_headers(
+                        key,
+                        "POST",
+                        "/trtllm.openengine.v1.Standby/Execute",
+                        command.SerializeToString(deterministic=True),
+                    )
+                    return stub.Execute(command, metadata=list(signature.items()), timeout=5)
+
+                retried = await execute(drain)
+                for field, value in drained.json().items():
+                    if value is None:
+                        assert not retried.HasField(field)
+                    else:
+                        assert getattr(retried, field) == value
+                assert retried.launch_id == "test-launch" and retried.remaining_count == 0
+                engine.wait_standby_drain.assert_called_once()
+                with pytest.raises(grpc.aio.AioRpcError) as denied:
+                    await execute(drain, key="wrong")
+                assert denied.value.code() == grpc.StatusCode.UNAUTHENTICATED
+                stale = {**drain, "group_revision": 2}
+                with pytest.raises(grpc.aio.AioRpcError) as rejected:
+                    await execute(stale)
+                assert rejected.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+                assert _post(client, "/standby/drain", stale).status_code == 409
+                health = health_pb2_grpc.HealthStub(channel)
+                for service, expectation in (("liveness", "SERVING"), ("inference", "NOT_SERVING")):
+                    readiness = await health.Check(
+                        health_pb2.HealthCheckRequest(service=service), timeout=5
+                    )
+                    assert readiness.status == health_pb2.HealthCheckResponse.ServingStatus.Value(
+                        expectation
+                    )
+    finally:
+        await server.stop(grace=0)

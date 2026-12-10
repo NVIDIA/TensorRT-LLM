@@ -178,6 +178,10 @@ def verify_openengine_distribution() -> None:
         "tensorrt_llm/grpc/openengine/_generated/encoder_transfer_pb2.py",
         "tensorrt_llm/grpc/openengine/_generated/encoder_transfer_pb2.pyi",
         "tensorrt_llm/grpc/openengine/_generated/encoder_transfer_pb2_grpc.py",
+        "tensorrt_llm/grpc/openengine/_generated/standby_pb2.py",
+        "tensorrt_llm/grpc/openengine/_generated/standby_pb2.pyi",
+        "tensorrt_llm/grpc/openengine/_generated/standby_pb2_grpc.py",
+        "tensorrt_llm/grpc/openengine/proto/trtllm/openengine/v1/standby.proto",
         "tensorrt_llm/grpc/openengine/proto/manifest.json",
         "tensorrt_llm/grpc/openengine/proto/trtllm/openengine/v1/encoder_transfer.proto",
         *(f"tensorrt_llm/grpc/openengine/proto/openengine/v1/{name}.proto"

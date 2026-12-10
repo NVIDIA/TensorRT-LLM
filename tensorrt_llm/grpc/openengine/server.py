@@ -39,7 +39,7 @@ from tensorrt_llm.serve._frontend_processes import (
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 
 from ._health import OpenEngineHealthServicer
-from .bindings import encoder_transfer_pb2_grpc, openengine_pb2_grpc
+from .bindings import encoder_transfer_pb2_grpc, openengine_pb2_grpc, standby_pb2_grpc
 from .control import OpenEngineControlServicer
 from .coordinator import CoordinationError, Coordinator, FrontendClient
 from .encoder_nixl import NixlEncoderCache
@@ -48,6 +48,7 @@ from .encoding import OpenEngineEncoderServicer
 from .kv_events import KvEventsUnavailableError, _format_host_port, events_config
 from .metrics import MetricsDirectory, OpenEngineMetrics
 from .servicer import OpenEngineInferenceServicer
+from .standby import StandbyServicer
 
 __all__ = ["OpenEngineServer", "launch_server"]
 
@@ -132,6 +133,16 @@ class OpenEngineServer:
             )
         if type(max_media_preparations) is not int or max_media_preparations < 1:
             raise ValueError("max_media_preparations must be a positive integer")
+        standby = None
+        if os.environ.get("TRTLLM_STANDBY_ROLE") in ("active", "standby"):
+            key = os.environ.get("TRTLLM_RUNTIME_CONTROL_API_KEY")
+            if not key:
+                raise ValueError("Managed standby requires TRTLLM_RUNTIME_CONTROL_API_KEY")
+            if frontend is not None:
+                raise ValueError(
+                    "Managed standby requires one frontend for runtime-control authentication"
+                )
+            standby = StandbyServicer(llm.standby_control, key, self._refresh_inference_health)
         self.host = host
         self.port = port
         self._llm = llm
@@ -139,7 +150,7 @@ class OpenEngineServer:
         self._frontend = frontend
         self._stopping = False
         self._health_task: asyncio.Task | None = None
-        self._engine_health_task: asyncio.Task[bool] | None = None
+        self._health_polls: dict[Callable[[], bool], asyncio.Task[bool]] = {}
         self._health_refresh_lock = asyncio.Lock()
         self._inference_serving = False
         self._engine_healthy = False
@@ -153,7 +164,7 @@ class OpenEngineServer:
         self._media_executor = ThreadPoolExecutor(
             max_workers=8, thread_name_prefix="openengine_media"
         )
-        self._health = OpenEngineHealthServicer()
+        self._health = OpenEngineHealthServicer(self._refresh_inference_health if standby else None)
         health_pb2_grpc.add_HealthServicer_to_server(self._health, self._server)
         kv_transfer_backend = _kv_transfer_backend(llm)
         inference = OpenEngineInferenceServicer(
@@ -182,8 +193,11 @@ class OpenEngineServer:
             kv_transfer_backend=kv_transfer_backend,
             frontend=frontend,
             instance_id=instance_id,
+            standby=standby,
         )
         openengine_pb2_grpc.add_ControlServicer_to_server(self._control, self._server)
+        if standby is not None:
+            standby_pb2_grpc.add_StandbyServicer_to_server(standby, self._server)
         encoder_transfer_pb2_grpc.add_EncoderTransferServicer_to_server(
             EncoderTransferServicer(inference), self._server
         )
@@ -232,14 +246,16 @@ class OpenEngineServer:
             ready = False
             if not self._stopping:
                 try:
-                    ready = await self._check_engine_health()
-                    self._engine_healthy = ready
+                    self._engine_healthy = await self._poll_health(self._control._engine_is_healthy)
+                    ready = self._engine_healthy
+                    if ready and self._control.standby is not None:
+                        ready = await self._poll_health(self._control.standby_ready)
                     if ready and self._frontend is not None:
                         status = await self._frontend.request("status")
                         ready = bool(status["ready"] and not status["stopping"])
                 except (RuntimeError, ValueError, OSError, CoordinationError) as error:
                     logger.warning(f"OpenEngine inference health check failed: {error}")
-                    self._engine_healthy = False
+                    self._engine_healthy = ready = False
                 executor = getattr(self._llm, "_executor", None)
                 if executor is not None and (
                     getattr(executor, "_fatal_error", None) is not None
@@ -257,26 +273,31 @@ class OpenEngineServer:
                     if ready
                     else health_pb2.HealthCheckResponse.NOT_SERVING,
                 )
-            if self._fatal_engine_failure:
-                await self._health.set("liveness", health_pb2.HealthCheckResponse.NOT_SERVING)
+            if self._fatal_engine_failure or self._control.standby is not None:
+                await self._health.set(
+                    "liveness",
+                    health_pb2.HealthCheckResponse.SERVING
+                    if self._engine_healthy and not self._fatal_engine_failure
+                    else health_pb2.HealthCheckResponse.NOT_SERVING,
+                )
 
-    async def _check_engine_health(self) -> bool:
-        task = self._engine_health_task
+    async def _poll_health(self, check: Callable[[], bool]) -> bool:
+        task = self._health_polls.get(check)
         if task is not None:
             if not task.done():
                 return False
-            self._engine_health_task = None
+            del self._health_polls[check]
             # The timed-out result is stale; start a fresh check instead.
             task.exception()
 
-        task = asyncio.create_task(asyncio.to_thread(self._control._engine_is_healthy))
-        self._engine_health_task = task
+        task = asyncio.create_task(asyncio.to_thread(check))
+        self._health_polls[check] = task
         task.add_done_callback(self._consume_engine_health_result)
         done, _ = await asyncio.wait((task,), timeout=_HEALTH_CHECK_TIMEOUT_SECONDS)
         if not done:
             logger.warning("OpenEngine inference health check timed out")
             return False
-        self._engine_health_task = None
+        del self._health_polls[check]
         return task.result()
 
     def _needs_encoder_ipc_collection(self) -> bool:

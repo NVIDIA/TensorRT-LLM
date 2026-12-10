@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package trtllm.openengine.v1;
+
+// Management RPCs for a prewarmed worker. Each command is fenced by instance,
+// group revision and operation. Retries retain their original command_id.
+service Standby {
+  rpc Status(StandbyStatusRequest) returns (StandbySnapshot);
+  rpc Execute(StandbyCommand) returns (StandbySnapshot);
+}
+
+message StandbyStatusRequest {}
+
+enum StandbyAction {
+  STANDBY_ACTION_UNSPECIFIED = 0;
+  STANDBY_ACTION_BIND = 1;
+  STANDBY_ACTION_DRAIN = 2;
+  STANDBY_ACTION_SLEEP = 3;
+  STANDBY_ACTION_WAKE = 4;
+  STANDBY_ACTION_PROBE = 5;
+  STANDBY_ACTION_ACTIVATE = 6;
+  STANDBY_ACTION_CANCEL_DRAIN = 7;
+  STANDBY_ACTION_FINISH = 8;
+}
+
+message StandbyCommand {
+  StandbyAction action = 1;
+  string expected_instance_id = 2;
+  uint64 group_revision = 3;
+  string operation_id = 4;
+  string command_id = 5;
+  message Tags { repeated string values = 1; }
+  // Omission requests the worker's default tag set.
+  Tags tags = 6;
+  optional double timeout_seconds = 7;
+}
+
+message StandbySnapshot {
+  string instance_id = 1;
+  uint64 group_revision = 2;
+  optional string operation_id = 3;
+  string phase = 4;
+  repeated string parked_tags = 5;
+  string memory_state = 6;
+  bool admission_open = 7;
+  bool transport_ready = 8;
+  bool probe_passed = 9;
+  optional uint64 remaining_count = 10;
+  optional string last_error = 11;
+  bool bound = 12;
+  bool mutation_started = 13;
+  bool can_cancel = 14;
+  bool probe_required = 15;
+  optional string active_command_id = 16;
+  optional uint64 host_backup_bytes = 17;
+  optional uint64 disk_backup_bytes = 18;
+  optional string launch_id = 19;
+}
