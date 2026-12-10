@@ -3738,7 +3738,8 @@ class _FakeNiql:
     unless ``one_fabric``. TCP: a domain opens on any address but those in
     ``tcp_refused`` (mapped to the error), a follower in ``tcp_unreached``
     is never connected, and ``pins`` gives a rank's TCP channels their pin
-    outcome (``tcp_pin`` and its reason; by default as asked). A dialing TCP
+    outcome (``tcp_pin`` and its reason; by default as asked). A receiving TCP channel reports
+    listener ports from its rank, none for a rank in ``no_ports``. A dialing TCP
     channel whose pin outcome is -1 took the plain path (``plain_dials``),
     unless it is strict: its connect then fails, as NIQL's does.
     """
@@ -3758,10 +3759,12 @@ class _FakeNiql:
         tcp_refused=None,
         tcp_unreached=(),
         pins=None,
+        no_ports=(),
     ) -> None:
         self.tcp_refused = tcp_refused or {}
         self.tcp_unreached = tcp_unreached
         self.pins = pins or {}
+        self.no_ports = no_ports
         self.plain_dials: list[int] = []
         self.unavailable_rank = unavailable_rank
         self.reasons = reasons or {}
@@ -3934,7 +3937,13 @@ class _FakeChannel:
     def info(self) -> dict:
         if self.tcp:
             pin, why = self._pin()
+            # A receiving end's listeners: the plain one, and the pinned one where it asked for the
+            # pin (NIQL's tcp_port and tcp_pin_port), at ports this fake derives from the rank.
+            asked = bool(self.bind_device) or self.pinned
+            listening = self.receive_end and self.domain.rank not in self.fabric.no_ports
             return {
+                "tcp_port": 40000 + self.domain.rank if listening else 0,
+                "tcp_pin_port": 50000 + self.domain.rank if listening and asked else 0,
                 "transport": "tcp",
                 "device": "",
                 "park_cpu": -1,
@@ -5387,14 +5396,18 @@ def test_the_leader_connects_to_each_tcp_follower_from_its_own_card_on_its_rail(
     leader = [domain.address for domain in fabric.tcp_domains if domain.rank == 0]
     if vrf:
         assert leader == ["10.40.1.1", "10.40.3.1"]
-        assert [call.args for call in egress.call_args_list] == [
-            ("127.0.0.1", "10.40.1.1", False),
-            ("127.0.0.1", "10.40.3.1", False),
-        ]
+        sources = ["10.40.1.1", "10.40.3.1"]
     else:
         # One domain for both: the main table's source.
         assert leader == [None]
-        assert [call.args for call in egress.call_args_list] == [("127.0.0.1", None, False)] * 2
+        sources = [None, None]
+    # Each follower's route is screened before its listener exists, then with the port it took.
+    assert [(call.args, call.kwargs) for call in egress.call_args_list] == [
+        (("127.0.0.1", source, False), {}) for source in sources
+    ] + [
+        (("127.0.0.1", source, False), {"port": 40000 + rank})
+        for rank, source in zip((1, 2), sources)
+    ]
 
 
 def test_a_leader_without_a_card_on_a_followers_rail_never_dials_it(monkeypatch) -> None:
@@ -5971,8 +5984,12 @@ def test_one_rdma_follower_and_one_tcp_follower_share_a_group(monkeypatch) -> No
     results = _run_ranks(3, run)
     assert [transport for transport, _ in results] == ["rdma+tcp", "rdma", "tcp"]
     assert [result for _, result in results] == [(["request"], 1), ([], 1), ([], 1)]
-    # The leader checked its connection to follower 2's address before it dialed.
-    egress.assert_called_once_with("127.0.0.1", None, False)
+    # The leader checked its connection to follower 2's address, then the port its listener took,
+    # before it dialed.
+    assert [(call.args, call.kwargs) for call in egress.call_args_list] == [
+        (("127.0.0.1", None, False), {}),
+        (("127.0.0.1", None, False), {"port": 40002}),
+    ]
     assert all(channel.closed for channel in fabric.channels)
 
 
@@ -7089,6 +7106,7 @@ def _run_pin_pair(
     rails=None,
     pins=None,
     egress=None,
+    no_ports=(),
 ):
     """A leader and remote followers on TCP channels (the fake NIQL); by default one follower, both
     on ``mlx5_0``.
@@ -7100,6 +7118,7 @@ def _run_pin_pair(
     (``choice``: a PairChoice, or a function of the two endpoints) are stubbed and recorded.
     ``pins``: each rank's pin outcome as NIQL reports it (``_FakeNiql``'s). ``egress`` stands in
     for the leader's route screen (``remote_wake.refused_egress``; by default it refuses nothing).
+    ``no_ports``: ranks whose listeners report no port.
     Returns a namespace with the transports, the first notice's result (``None`` where the group
     keeps the existing wait), every TCP channel's ``(rank, bind device, domain address)`` in the
     order they opened, its ``(rank, pinned)`` (NIQL's pin flag) and ``(rank, strict)``, the ranks
@@ -7112,7 +7131,7 @@ def _run_pin_pair(
     from tensorrt_llm.executor import ipc
 
     monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(side_effect=AssertionError("ZeroMqQueue used")))
-    fabric = _FakeNiql(pins=pins)
+    fabric = _FakeNiql(pins=pins, no_ports=no_ports)
     _use_fake_niql(monkeypatch, fabric)
     followers = followers or {1: ("mlx5_0", "ib_p1r1")}
     rails = rails or [("mlx5_0", "ib_p1r1", "127.0.0.1")]
@@ -7309,9 +7328,11 @@ def test_a_pinned_pair_whose_plain_route_is_refused_is_served_only_pinned(
     # Only the dialing end is strict, and no end ever dials the plain listener.
     assert run.strict == [(1, False), (0, True)]
     assert run.plain_dials == []
+    # The early screens, then the pinned listener's own port through the pin's device.
     assert [(call.args, call.kwargs) for call in screen.call_args_list] == [
         (("127.0.0.1", None, False), {}),
         (("127.0.0.1", None, False), {"oif": "ib_p1r1"}),
+        (("127.0.0.1", None, False), {"oif": "ib_p1r1", "port": 50001}),
     ]
     # Both ends asked for the pin, the leader with its card's address.
     assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, "ib_p1r1", "127.0.0.1")]
@@ -7335,6 +7356,63 @@ def test_a_pinned_pair_whose_plain_route_is_refused_is_served_only_pinned(
             "(default-route on front0)); keeping existing wait"
         )
         assert run.inactive == [("info", line)] * 2
+
+
+_UNPINNED = dict(pin=0, why="off", end="the source", note="unpinned")
+
+
+@pytest.mark.parametrize(
+    "choice, screen, no_ports, why",
+    [
+        (
+            _UNPINNED,
+            lambda peer, local=None, allow_frontend=False, *, port=0, oif=None: (
+                "storage on ib_p1r1" if port == 40001 else None
+            ),
+            (),
+            "by the port it listens on (storage on ib_p1r1)",
+        ),
+        (
+            _PINNED,
+            lambda peer, local=None, allow_frontend=False, *, port=0, oif=None: (
+                "default-route on front0"
+                if oif is None
+                else ("storage on ib_p1r1" if port == 50001 else None)
+            ),
+            (),
+            "by the port it listens on (storage on ib_p1r1)",
+        ),
+        (
+            _UNPINNED,
+            lambda peer, local=None, allow_frontend=False, *, port=0, oif=None: None,
+            (1,),
+            "(its listener's port is unknown)",
+        ),
+    ],
+    ids=["plain", "strict", "no_port"],
+)
+def test_the_leader_screens_its_dial_by_the_port_the_listener_took(
+    monkeypatch, choice, screen, no_ports, why
+) -> None:
+    """The early screen runs before the follower's socket has a port, so its route lookup carries
+    none, and a policy rule that routes by destination port could still send the connection out
+    a never device. So the leader screens the listener it would dial again with the port that
+    listener took, before it dials: the plain one, or for a pair that may use only its pinned
+    path, the pinned one through the pin's device. A listener whose port is unknown is refused.
+    Each case refuses the pair before any dial. Fail-before: the portless screen passed (for the
+    strict case, the pinned route's portless screen) and the leader dialed the follower."""
+    run = _run_pin_pair(
+        monkeypatch, _pin_choice(**choice), egress=Mock(side_effect=screen), no_ports=no_ports
+    )
+    assert run.results == [(None, None), (None, None)]
+    # The follower opened its listening channel; the leader opened no channel and dialed nothing.
+    assert [bind[0] for bind in run.binds] == [1]
+    assert run.plain_dials == []
+    line = (
+        "MPI idle notification inactive (auto): remote follower 1 has neither RDMA nor a socket "
+        f"(tcp: the leader's path to it is a never path {why}); keeping existing wait"
+    )
+    assert run.inactive == [("info", line)] * 2
 
 
 @pytest.mark.parametrize(

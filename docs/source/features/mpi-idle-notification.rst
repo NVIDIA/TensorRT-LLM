@@ -187,8 +187,10 @@ participating MPI rank through the launcher's normal environment mechanism:
     from, which is the leader's own card's address when it binds inside that
     card's VRF, else the source address the kernel's route lookup gives for
     a TCP connection to the follower (policy routing included, a rule that
-    selects by protocol too). The lookup carries no destination port: the
-    leader checks before the follower's socket has one. A kernel before Linux
+    selects by protocol too). That first lookup carries no destination port,
+    since the follower's socket has none yet; before it dials, the leader
+    looks up the route again with the port the follower's listener took, so a
+    rule that selects by port applies too. A kernel before Linux
     4.17 cannot look up a route by protocol and port; NIQL then answers as
     for a UDP socket connected to the follower, and the first such answer is
     logged. A plain connection after a pinned one fails at setup binds no
