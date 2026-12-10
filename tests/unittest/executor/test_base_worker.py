@@ -1521,6 +1521,21 @@ def _worker_enqueueing_to_engine(monkeypatch):
     return worker, outstanding, request.set_id(7)
 
 
+@pytest.mark.cpu_only
+def test_submit_without_fault_tolerance_does_not_track_the_enqueue(monkeypatch):
+    """Check that a submit with fault tolerance off does not track its enqueue as in progress."""
+    worker, _ = _ipc_worker(monkeypatch, fault_tolerance=False)
+    _set_up_engine(monkeypatch, worker, None)
+    del worker._enqueue_request
+    worker.engine.is_generation_model = True
+    worker.engine.enqueue_request = Mock(return_value=100)
+    worker._enqueue_in_progress = Mock(wraps=worker._enqueue_in_progress)
+    worker.submit(
+        GenerationRequest([10, 11], SamplingParams(max_tokens=1)).set_id(7))
+    worker._enqueue_in_progress.assert_not_called()
+    assert worker._client_id_to_request_id == {7: 100}
+
+
 def _start(function, *args):
     """Call ``function(*args)`` on a thread; return the thread and a list that gets the result.
 

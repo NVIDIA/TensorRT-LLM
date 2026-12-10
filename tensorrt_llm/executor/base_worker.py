@@ -693,8 +693,10 @@ class BaseWorker(GenerationExecutor):
                 ),
             )
 
-            if until_id_stored is not None:
-                # The executor can take the request from here on.
+            if (until_id_stored is not None
+                    and self._rank_failure_requests is not None):
+                # The executor can take the request from here on. Only the
+                # rank failure recovery reads the enqueues in progress.
                 until_id_stored.enter_context(self._enqueue_in_progress())
             if result_wait_queue is not None:
                 req_id = self.engine.enqueue_request(
