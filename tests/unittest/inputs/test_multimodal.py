@@ -714,6 +714,27 @@ def test_media_without_identity_runs_processor_once():
     assert processor.multimodal_hashing_supported is None
 
 
+def test_unplaced_hashes_after_a_hashed_request_run_without_identity() -> None:
+    class Processor(_KwargsHashFakeProcessor):
+        multimodal_hashing_supported = None
+
+        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
+            # A per-request resize changes the processed layout, while
+            # get_num_tokens_per_image counts two tokens from defaults.
+            tokens = [101] if inputs.get("mm_processor_kwargs") else [101, 102]
+            return [10, *tokens, 20], {"multimodal_data": {"image": {}}}
+
+    processor = Processor()
+    wrapped = create_input_processor_with_hash(processor)
+    default = {"prompt": "x", "multi_modal_data": {"image": [np.array([1], dtype=np.uint8)]}}
+    resized = {**default, "mm_processor_kwargs": {"size": {"longest_edge": 1}}}
+    # The resized request is served the same before and after another hashed.
+    for inputs, hashed in ((resized, False), (default, True), (resized, False)):
+        _, extra = wrapped(inputs, None)
+        assert ("multimodal_input" in extra) is hashed
+    assert processor.multimodal_hashing_supported is True
+
+
 def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
     class Processor(_KwargsHashFakeProcessor):
         multimodal_hashing_supported = None

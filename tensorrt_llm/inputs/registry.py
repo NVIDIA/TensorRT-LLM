@@ -1873,8 +1873,10 @@ def create_input_processor_with_hash(
             extra_processed_inputs = multimodal_hashing_process(
                 inputs, hashed, prompt_token_ids, extra_processed_inputs)
         except Exception as error:
-            if supported:
-                raise
+            # The hashes could not be placed on this request's processed
+            # prompt, such as a token count taken from processor defaults
+            # for a resized image. Requests that hashed before do not turn
+            # that into an error.
             keep_without_identity(error)
         else:
             if supported is None:
