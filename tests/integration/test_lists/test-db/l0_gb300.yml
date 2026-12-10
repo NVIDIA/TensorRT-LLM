@@ -18,6 +18,8 @@ l0_gb300:
       stage: pre_merge
       backend: pytorch
   tests:
+  # Exercise the sparse index and quantized weights on the target GPU.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/activation
@@ -68,11 +70,12 @@ l0_gb300:
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_megamoe_cutedsl_ple_offload
   - accuracy/test_disaggregated_serving.py::TestQwen3_8_Flash_Next::test_fp8_nixl_python[prefix_cache]
   - unittest/kv_cache_manager_v2_tests/test_kv_cache_manager_v2.py::TestSparseResolve::test_colliding_selections_preserve_slots_and_eviction
-  # kernels/parallel (the indexer Top-K kernel tests included) and moe/kernels/parallel run on
-  # B300 (l0_b300), the same SM103 kernels; the full Top-K grids run post-merge on GB300
-  # (l0_gb300_multi_gpus). Two cases stay here: GB300's larger SM count makes the low-M GEMM
-  # serve two more prequantized shapes, which B300 skips, and the allocator race needs at least
-  # two GPUs, which the single-GPU B300 list does not have.
+  # kernels/parallel (the indexer Top-K kernel tests included) runs on B200 (l0_b200) before merge
+  # and on B300 (l0_b300) after merge; moe/kernels/parallel runs on B300 before merge, the same
+  # SM103 kernels. The full Top-K grids also run post-merge on GB300 (l0_gb300_multi_gpus). Two
+  # cases stay here: GB300's larger SM count makes the low-M GEMM serve two more prequantized
+  # shapes, which B300 skips, and the allocator race needs at least two GPUs, which the single-GPU
+  # B300 list does not have.
   - unittest/_torch/kernels/parallel/test_fp8_block_scale_low_m_gemm.py::test_prequantized_matches_bf16_kernel
   - unittest/_torch/kernels/parallel/test_locality_domain_utils.py::TestLocalityDomainInitialization::test_initialize_allocators_concurrent_across_devices
   - unittest/_torch/misc/test_autotuner.py::test_nvmmh_tactics_compute_the_product
@@ -93,8 +96,8 @@ l0_gb300:
   - unittest/_torch/modules/test_q35_mtp_glue.py
   - unittest/_torch/pyexecutor/test_steady_spec_prepare.py
   # KV cache manager v2 remote cache level: only the fabric transport cases (Grace host memory), which no other
-  # stage can run. The NIXL cases run with the whole unittest/kv_cache_manager_v2_tests directory in l0_a10 and
-  # l0_b200 (pre-merge) and l0_h100 (post-merge); the host-only (cpu_only) cases run in l0_cpu.
+  # stage can run. The NIXL cases run with the whole unittest/kv_cache_manager_v2_tests directory in l0_a10
+  # (pre-merge) and l0_b200 and l0_h100 (post-merge); the host-only (cpu_only) cases run in l0_cpu.
   - unittest/kv_cache_manager_v2_tests/test_remote_fabric_available.py
   - unittest/kv_cache_manager_v2_tests/test_remote_level.py -k "fabric"
   - unittest/kv_cache_manager_v2_tests/test_remote_capacity.py -k "fabric"

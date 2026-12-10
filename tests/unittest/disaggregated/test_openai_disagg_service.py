@@ -27,6 +27,7 @@ import pytest
 import torch
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from fastapi import HTTPException
 from openai.types.responses import ResponseErrorEvent, ResponseFailedEvent, ResponseStatus
 from starlette.requests import Request
 
@@ -102,6 +103,18 @@ def _make_service(schedule_style: str) -> OpenAIDisaggregatedService:
     service._ctx_router = ctx_router
     service._gen_router = gen_router
     return service
+
+
+@pytest.mark.asyncio
+async def test_completion_with_prompt_embeds_is_client_error() -> None:
+    service = _make_service("context_first")
+    service.is_ready = AsyncMock(return_value=True)
+    request = CompletionRequest(model="model", prompt_embeds="AAAA")
+    with pytest.raises(HTTPException) as exc:
+        await service.openai_completion(request)
+    assert exc.value.status_code == 400
+    assert "prompt_embeds" in exc.value.detail
+    service._ctx_router.get_next_server.assert_not_called()
 
 
 @pytest.mark.asyncio

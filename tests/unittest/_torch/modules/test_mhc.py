@@ -3516,6 +3516,85 @@ def test_split_boundary_side_stream_in_cuda_graph() -> None:
 
 
 @skip_pre_blackwell
+@pytest.mark.parametrize("m", [1, 24, 48, 96, 130, 200])
+@torch.inference_mode()
+def test_mhc_in_kernel_scale_padding_and_tma_pad_bitwise(
+    monkeypatch: pytest.MonkeyPatch, m: int
+) -> None:
+    """In-kernel padding-row scale zeroing on the CuTe DSL path matches mxfp8_quantize bit for bit
+    across all 128-row padded scale tiles (even from dirty allocator memory), keeps detached and
+    derived-view scale aliases independent across subsequent calls, replays in CUDA graphs, and
+    backs M=24/48 with SM103 TMA-aligned storage on both default and CuTe DSL paths."""
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+    from tensorrt_llm._torch.modules.mxfp8_swapab import tma_padded_row_target
+    from tensorrt_llm.math_utils import pad_up
+
+    torch.manual_seed(m)
+    x, res, post, comb, pre, weight = _split_inputs(m)
+    args = (x, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
+    target = tma_padded_row_target(m)
+
+    # Default dispatch path (uses SM103 C++ Cluster kernel for m <= 48 when built) still backs
+    # M=24/48 with TMA-aligned storage and matches mxfp8_quantize on all live rows.
+    _, def_li, (def_q, def_sf) = mhc_post_collapse_norm(*args, mxfp8=True)
+    def_ref_q, def_ref_sf = torch.ops.trtllm.mxfp8_quantize(def_li, True)
+    live_idx = _mxfp8_scale_index(m, V41_REAL_HIDDEN_SIZE)
+    assert def_q.shape == (m, V41_REAL_HIDDEN_SIZE)
+    assert def_q.untyped_storage().nbytes() >= target * V41_REAL_HIDDEN_SIZE
+    assert torch.equal(def_q.view(torch.uint8), def_ref_q.view(torch.uint8).view(def_q.shape))
+    assert torch.equal(def_sf[live_idx], def_ref_sf.view(torch.uint8).reshape(-1)[live_idx])
+
+    # Exercise the CuTe DSL path across all sizes (including m <= 48 on SM103) to verify full
+    # in-kernel zeroing of padding scale rows [m, pad_up(m, 128)).
+    monkeypatch.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
+    _, ref_li = mhc_post_collapse_norm(*args)
+    ref_q, ref_sf = torch.ops.trtllm.mxfp8_quantize(ref_li, True)
+    ref_sf_flat = ref_sf.view(torch.uint8).reshape(-1)
+
+    # Pre-dirty the CUDA allocator with 0xFF of the exact scale buffer size so any unwritten
+    # padding scale byte in [m, pad_up(m, 128)) would surface as non-zero.
+    nbytes = pad_up(m, 128) * V41_REAL_HIDDEN_SIZE // 32
+    dirty = torch.full((nbytes,), 0xFF, dtype=torch.uint8, device=x.device)
+    del dirty
+
+    _, li0, (q0, sf0) = mhc_post_collapse_norm(*args, mxfp8=True)
+    # Retain only detached and derived view/slice aliases and drop sf0; subsequent calls must
+    # allocate independent storage and never overwrite retained views.
+    sf0_alias = sf0.detach()
+    sf0_view = sf0.view(torch.uint8)[:64]
+    del sf0
+    _, li1, (q1, sf1) = mhc_post_collapse_norm(*args, mxfp8=True)
+    scaled_weight = (weight.float() * 256.0).to(torch.bfloat16)
+    scaled_args = (x, res, post, comb, pre, scaled_weight, V41_RMS_NORM_EPS)
+    _, scaled_ref_li = mhc_post_collapse_norm(*scaled_args)
+    scaled_ref_q, scaled_ref_sf = torch.ops.trtllm.mxfp8_quantize(scaled_ref_li, True)
+    _, li2, (q2, sf2) = mhc_post_collapse_norm(*scaled_args, mxfp8=True)
+
+    # Bitwise match on ALL scale bytes including zeroed padding rows [m, pad_up(m, 128)).
+    assert torch.equal(q0.view(torch.uint8), ref_q.view(torch.uint8).view(q0.shape))
+    assert torch.equal(sf0_alias, ref_sf_flat)
+    assert torch.equal(sf0_view, ref_sf_flat[:64])
+    assert torch.equal(sf1, ref_sf_flat)
+    assert torch.equal(q2.view(torch.uint8), scaled_ref_q.view(torch.uint8).view(q2.shape))
+    assert torch.equal(sf2, scaled_ref_sf.view(torch.uint8).reshape(-1))
+    assert torch.equal(li0, ref_li) and torch.equal(li1, ref_li) and torch.equal(li2, scaled_ref_li)
+
+    # SM103 TMA row-alignment backing storage check.
+    assert q0.shape == (m, V41_REAL_HIDDEN_SIZE)
+    assert q0.untyped_storage().nbytes() >= target * V41_REAL_HIDDEN_SIZE
+
+    # CUDA graph capture and replay preserve exact bitwise scale parity.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _, _, (cap_q, cap_sf) = mhc_post_collapse_norm(*args, mxfp8=True)
+    cap_sf.fill_(0xFF)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(cap_q.view(torch.uint8), ref_q.view(torch.uint8).view(cap_q.shape))
+    assert torch.equal(cap_sf, ref_sf_flat)
+
+
+@skip_pre_blackwell
 @requires_cuda
 @pytest.mark.parametrize(
     "num_tokens,num_k_splits",

@@ -88,11 +88,19 @@ def test_a_block_with_scale_byte_0_quantizes_to_zero(amax, zeros):
 
 def test_the_smallest_nonzero_scale_byte_still_quantizes_the_block():
     """amax 2.7e-36 > 448 * 2^-127 takes scale byte 1, so its block keeps codes: those of the same block at 2^100,
-    with the scale byte 100 higher."""
+    with the scale byte 100 higher.
+
+    On SM103 the scale amax / 448 is an fp32 denormal that the quantize path rounds to byte 0, so there the block
+    follows the byte-0 rule and quantizes to signed zero."""
     x = _rows(2.7e-36, zeros=True)
     q, sf = _quantize(x)
-    q_up, sf_up = _quantize(x * 2.0**100)
     assert _no_nan_codes(q)
+    if get_sm_version() == 103:
+        assert bool((_scales(sf, ROWS, K)[:, BLOCK] == 0).all())
+        signed_zero = torch.where(torch.signbit(_block(x)), 0x80, 0x00).to(torch.uint8)
+        assert torch.equal(_block(q), signed_zero)
+        return
+    q_up, sf_up = _quantize(x * 2.0**100)
     assert bool((_scales(sf, ROWS, K)[:, BLOCK] == 1).all())
     assert bool((_block(q) != 0).any())
     assert torch.equal(_block(q), _block(q_up))

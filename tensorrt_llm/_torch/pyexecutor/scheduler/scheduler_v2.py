@@ -551,7 +551,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             max_num_tokens // 4 if self._ctx_starvation_iterations is not None else 0
         )
         self._sched_iter = 0
-        # Reuse probe results of this scheduling pass, by request id (_uncached_tokens).
+        # Claimable reuse (probe results capped like the claim) of this scheduling
+        # pass, by request id (_uncached_tokens).
         self._reuse_probes: dict[int, Optional[int]] = {}
         # Opt-in (TLLM_CTX_SRPT_STORE_AWARE=1): shortest-uncached-first also counts the prefix a
         # KV connector can load, so a request its store holds is not ranked as a cold prompt.
@@ -1501,14 +1502,19 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # are allocated inline, so a skip decided after prepare_context
                 # would pay a create/suspend cycle. Chunk continuations are probed
                 # too -- they cannot be deferred, but they do contribute a block, so
-                # they register once scheduled.
+                # they register once scheduled. Requests whose reuse claim is capped
+                # to 0 (e.g. prompt logprobs) recompute from token 0, so
+                # probe_first_new_block_key's uncached block may sit chunks ahead
+                # and must not be probed or registered as a contributor.
                 first_new_block = None
-                if contributed_blocks is not None and (
-                    req.state_value == self._context_init_state_value
+                if (
+                    contributed_blocks is not None
+                    and req.state_value == self._context_init_state_value
+                    and self.kv_cache_manager.context_reuse_claim_limit(req) != 0
                 ):
                     first_new_block = self.kv_cache_manager.probe_first_new_block_key(req)
                     if (
-                        req.is_first_context_chunk
+                        self._is_prefix_skip_candidate(req)
                         and first_new_block is not None
                         and first_new_block in contributed_blocks
                         and self._deferral_paid(first_new_block, context_init_ids)
@@ -1670,7 +1676,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 return req.context_remaining_length > threshold
             if estimate > threshold and not req.py_uncached_prefill_probed:
                 req.py_uncached_prefill_probed = True
-                reused = self.kv_cache_manager.probe_context_reuse(req)
+                reused = self._probe_claimable_reuse(req)
                 if reused is not None:
                     estimate = max(req.prompt_len - reused, 0)
                     req.py_uncached_prefill_tokens = estimate
@@ -1763,7 +1769,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if not req.is_first_context_chunk:
             return remaining
         if req.py_request_id not in self._reuse_probes:
-            self._reuse_probes[req.py_request_id] = self.kv_cache_manager.probe_context_reuse(req)
+            self._reuse_probes[req.py_request_id] = self._probe_claimable_reuse(req)
         reusable = self._reuse_probes[req.py_request_id]
         if self._ctx_store_aware and not local_only:
             store_end = self._store_prefix_end(req, reusable)
@@ -1771,9 +1777,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                 reusable = store_end
         if reusable is None:
             return remaining
-        limit = self.kv_cache_manager.context_reuse_claim_limit(req)
-        if limit is not None:
-            reusable = min(reusable, limit)
         return remaining - min(max(reusable - req.context_current_position, 0), remaining)
 
     def _store_prefix_end(self, req: LlmRequest, local_reusable: Optional[int]) -> Optional[int]:
@@ -1968,6 +1971,21 @@ class KVCacheV2Scheduler(RequestScheduler):
             if r.state_value == self._context_init_state_value and not r.is_first_context_chunk
         }
 
+    def _probe_claimable_reuse(self, req: LlmRequest) -> int | None:
+        """Reusable prefix depth *req* could claim, capped like its claim
+        (``context_reuse_claim_limit``); None when there is nothing to probe.
+
+        A request whose claim is capped to 0 (one computing prompt logprobs)
+        reuses nothing, so it skips ``probe_context_reuse``'s radix-tree walk.
+        """
+        limit = self.kv_cache_manager.context_reuse_claim_limit(req)
+        if limit == 0:
+            return 0
+        reused = self.kv_cache_manager.probe_context_reuse(req)
+        if reused is None or limit is None:
+            return reused
+        return min(reused, limit)
+
     def _order_ctx_shortest_first(self, pending_ctx: RequestList) -> RequestList:
         """Order context requests by uncached prompt tokens, fewest first.
 
@@ -2076,11 +2094,18 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _is_prefix_skip_candidate(self, req: LlmRequest) -> bool:
         """Whether *req* may be deferred in favour of a duplicate prefix.
 
-        Only first-chunk context requests: a request already mid-prefill cannot
-        be skipped, and an encoder request contributes to the cross pool, which
-        the skip deliberately leaves alone.
+        Only first-chunk context requests whose reuse claim is not capped to 0:
+        a request already mid-prefill cannot be skipped, a request that cannot
+        claim any prefix reuse (such as one computing prompt logprobs or a full
+        re-prefill tail) cannot benefit from waiting for another request to
+        commit a block, and an encoder request contributes to the cross pool,
+        which the skip deliberately leaves alone.
         """
-        return req.state_value == self._context_init_state_value and req.is_first_context_chunk
+        return (
+            req.state_value == self._context_init_state_value
+            and req.is_first_context_chunk
+            and self.kv_cache_manager.context_reuse_claim_limit(req) != 0
+        )
 
     def _skip_pays_off_under_reuse_policy(self) -> bool:
         """Whether a one-iteration deferral can actually be repaid by a reuse hit.
@@ -2159,12 +2184,15 @@ class KVCacheV2Scheduler(RequestScheduler):
             if req.state_value == self._context_init_state_value
             and not req.is_first_context_chunk
             and req.request_id in inflight_request_ids
+            and self.kv_cache_manager.context_reuse_claim_limit(req) != 0
         ]
         if not in_flight and num_candidates < 2:
-            # A lone candidate with nothing running can never be deferred: only
-            # requests examined before it can register, and there are none.
+            # A lone candidate with nothing running can still be deferred behind
+            # a pending chunk continuation that cannot itself be skipped.
             has_pending_continuation = any(
-                req.state_value == self._context_init_state_value and not req.is_first_context_chunk
+                req.state_value == self._context_init_state_value
+                and not req.is_first_context_chunk
+                and self.kv_cache_manager.context_reuse_claim_limit(req) != 0
                 for req in pending_ctx
             )
             if not has_pending_continuation:
@@ -2721,6 +2749,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         if draft_manager is None:
             return None
         tail_limit = self.kv_cache_manager.context_reuse_claim_limit(req)
+        if tail_limit == 0:
+            return 0
         draft_match = draft_manager.probe_context_reuse(req)
         target_match = self.kv_cache_manager.probe_context_reuse(req)
         if draft_match is None or target_match is None:
