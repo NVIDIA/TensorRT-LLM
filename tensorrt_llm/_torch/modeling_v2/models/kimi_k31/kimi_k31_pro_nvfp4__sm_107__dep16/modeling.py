@@ -4776,6 +4776,12 @@ class KimiK31ProNvfp4Sm107Dep16Core(DecoderModel):
         # disable_mm_encoder, the table holds the vision tower (Dims.vision).
         self.vision_config = vision_config
         self.dims = _weights.dims(self)
+        if self.dims.expert_placement:
+            logger.info_once(
+                "Kimi K3.1 dep16 expert placement: on (moe_config.load_balancer; "
+                f"{len(self.dims.expert_placement)} of {len(self.dims.moe_layers)} MoE layers placed)",
+                key="k31_dep16_expert_placement",
+            )
         if self.dims.vision:
             _check_vision(vision_config)
         # The checkpoint processor's image limits, which the shell's load_weights reads.
