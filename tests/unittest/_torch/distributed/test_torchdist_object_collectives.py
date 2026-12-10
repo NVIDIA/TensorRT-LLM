@@ -404,3 +404,70 @@ def test_pinned_staging_grows_and_is_reused(td, world):
     assert td._cuda_obj_staging[pg]["size_in"] is size_in
     assert td._cuda_obj_staging[pg]["size_out"] is size_out
     assert size_out.numel() == pg.size()
+
+
+def test_staging_allocated_in_inference_mode_is_written_outside_it(td, world):
+    """The first object collective can come from a forward, inside inference mode, and the
+    staging it allocates outlives the call: the size exchange, a pinned CPU-tensor buffer grown
+    for a new width, and a header-wide broadcast size word. Later calls write them in place
+    outside inference mode, which an inference tensor refuses."""
+    rank, world_size, _ = world
+    tp_pg, world_pg = td._cuda_obj_pg("tp"), td._cuda_obj_pg("world")
+    torch.cuda.synchronize()  # no copy of an earlier call still reads the dropped buffers
+    with td._cuda_obj_guard():
+        for pg in (tp_pg, world_pg):
+            td._cuda_obj_staging.pop(pg, None)  # allocate afresh below
+    width = 37  # grows the int32 pinned buffer from nothing
+    header = [11, -1] if rank == 0 else [0, -1]
+
+    def calls():
+        assert td.tp_allgather({"vote": rank}) == [{"vote": r} for r in range(world_size)]
+        rows = td.tp_allgather(torch.arange(width, dtype=torch.int32) + rank)
+        assert [row.tolist() for row in rows] == [
+            (torch.arange(width, dtype=torch.int32) + r).tolist() for r in range(world_size)
+        ]
+        assert td.broadcast_or_none_with_header(None, header, root=0) == ([11, -1], None)
+
+    with torch.inference_mode():
+        calls()
+    tp_staging, world_staging = td._cuda_obj_staging[tp_pg], td._cuda_obj_staging[world_pg]
+    buffers = [
+        tp_staging["size_in"],
+        tp_staging["size_out"],
+        tp_staging["pinned_size"],
+        tp_staging["pinned"][torch.int32],
+        *world_staging[("bcast_header", 3)],
+    ]
+    assert not [t for t in buffers if t.is_inference()]
+    calls()  # the same buffers, written in place outside inference mode
+    assert tp_staging["pinned"][torch.int32] is buffers[3]
+    assert list(world_staging[("bcast_header", 3)]) == buffers[4:]
+
+
+def test_the_sm_free_transport_activates_through_torchdist(world):
+    """``use_sm_free_object_collectives()`` end to end on this node's GPUs: the symmetric buffers'
+    connect, the saturator-backed self-test and the install decision, then object collectives on
+    the transport. A TorchDist of its own: the module's ``td`` keeps the NCCL path the other tests
+    pin. Gated on the transport's local prerequisites, agreed on by every rank (the switch is
+    collective, so no rank may skip alone)."""
+    from tensorrt_llm._torch.distributed import sm_free_votes
+
+    rank, world_size, local_rank = world
+    problem = sm_free_votes.SmFreeVoteStaging.local_problem(torch.device("cuda", local_rank))
+    problems = [None] * world_size
+    dist.all_gather_object(problems, problem)
+    if any(problems):
+        pytest.skip(f"the SM-free transport cannot run on this node: {problems}")
+    td_sm_free = _build_torchdist(world)
+    assert td_sm_free.use_sm_free_object_collectives() is True
+    status = td_sm_free.sm_free_object_collectives_status
+    assert status.startswith("on:"), status
+    tp_staging = td_sm_free._cuda_obj_sm_free[td_sm_free._cuda_obj_pg("tp")]
+    world_staging = td_sm_free._cuda_obj_sm_free[td_sm_free._cuda_obj_pg("world")]
+    tp_seq, world_seq = tp_staging._seq, world_staging._seq
+    assert td_sm_free.tp_allgather({"vote": rank}) == [{"vote": r} for r in range(world_size)]
+    assert tp_staging._seq > tp_seq, "the all-gather did not run on the SM-free transport"
+    world_seq = world_staging._seq if world_staging is tp_staging else world_seq
+    obj = {"root": 0, "blob": bytes(range(256)) * 4}
+    assert td_sm_free.broadcast(obj if rank == 0 else None, root=0) == obj
+    assert world_staging._seq > world_seq, "the broadcast did not run on the SM-free transport"

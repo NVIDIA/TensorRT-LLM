@@ -15,6 +15,7 @@
 import gc
 import importlib
 import os
+import threading
 import traceback
 from functools import wraps
 from pathlib import Path
@@ -29,7 +30,8 @@ from tensorrt_llm._torch.virtual_memory import (MemoryReleaseAbortedError,
                                                 materialize_with_tag,
                                                 release_with_tag)
 from tensorrt_llm.executor.ray.utils import (_configure_deep_gemm_cache,
-                                             control_action_decorator)
+                                             control_action_decorator,
+                                             watch_sm_free_votes)
 
 from ... import TorchLlmArgs
 from ...llmapi.engine_client.result import GenerationResult
@@ -120,7 +122,8 @@ class RayWorkerWrapper:
         self.store = self._create_tcp_store()
         return self.store.port
 
-    def setup_distributed_env_and_worker(self, port: int):
+    def setup_distributed_env_and_worker(self, port: int) -> bool:
+        """Initialize the rank and return whether the driver should watch the CPU store."""
         # Imported here so that importing the Ray executor in the driver
         # does not load the torch.distributed communication modules.
         from tensorrt_llm._torch.distributed.initialization import \
@@ -142,6 +145,23 @@ class RayWorkerWrapper:
         self.worker = self.worker_cls(device_id=self.local_gpu,
                                       **self.worker_kwargs)
         self._has_setup_distributed_env_and_worker = True
+
+        args = self.worker_kwargs.get("llm_args")
+        if (self.world_size > 1 and getattr(args, "backend", None) == "pytorch"
+                and not args.disable_overlap_scheduler
+                and os.environ.get("TLLM_CUDA_OBJECT_COLLECTIVES") != "0"):
+            from tensorrt_llm._torch.pyexecutor.py_executor_creator import \
+                _megamoe_selection
+
+            if _megamoe_selection(args) is not None:
+                self._vote_watch_stop = threading.Event()
+                threading.Thread(target=watch_sm_free_votes,
+                                 args=(self._vote_watch_stop, self.store,
+                                       self.rank),
+                                 name="sm_free_vote_watchdog",
+                                 daemon=True).start()
+                return True
+        return False
 
     @property
     def has_setup_distributed_env_and_worker(self) -> bool:
@@ -198,6 +218,8 @@ class RayWorkerWrapper:
     def shutdown(self):
         if hasattr(self, 'worker'):
             self.worker.shutdown()
+        if hasattr(self, '_vote_watch_stop'):
+            self._vote_watch_stop.set()
 
     def __repr__(self) -> str:
         """Customizes the actor's prefix in the Ray logs.

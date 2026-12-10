@@ -27,7 +27,8 @@ from tensorrt_llm._torch.modules.dwdp.dense.manager import (
 from tensorrt_llm._torch.modules.dwdp.dense.types import DenseMode
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager, ResourceManagerType)
-from tensorrt_llm._utils import get_sm_version, normalize_disagg_role
+from tensorrt_llm._utils import (get_sm_version, mpi_disabled,
+                                 normalize_disagg_role)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
                                           CapacitySchedulerPolicy,
@@ -627,6 +628,97 @@ def _rank_dspark_on_host_without_overlap(
         spec_config.enable_fused_confidence_scheduler = False
 
 
+CUDA_OBJECT_COLLECTIVES_ENV_VAR = "TLLM_CUDA_OBJECT_COLLECTIVES"
+
+
+def _megamoe_selection(llm_args) -> Optional[str]:
+    """The MoE setting that can run MegaMoE, as ``field=value``, or None.
+
+    A backend literal names its family. A tactic names implementations and
+    the checkpoint's formats pick among them only when the model loads
+    (``mega_moe`` is MegaMoE CuteDSL on NVFP4 and MegaMoE DeepGEMM on MXFP4),
+    so a tactic matching any MegaMoE implementation counts: missing one
+    deadlocks, while counting one that resolves elsewhere only moves the votes
+    off the NCCL kernels. A draft model or embedded MTP layers select their
+    own MoE through ``speculative_config``.
+    """
+    from tensorrt_llm._torch.moe.fused_moe.moe_resolution import (
+        backend_family_of, moe_impl_request)
+
+    spec = getattr(llm_args, "speculative_config", None)
+    if spec is not None:
+        mode = spec.spec_dec_mode
+        if not (mode.need_load_draft_weights() or mode.is_mtp_one_model()):
+            spec = None
+    selections = (
+        ("moe_config.backend", getattr(llm_args.moe_config, "backend",
+                                       None), "moe_config.tactic",
+         getattr(llm_args.moe_config, "tactic", None)),
+        ("speculative_config.moe_backend", getattr(spec, "moe_backend", None),
+         "speculative_config.moe_tactic", getattr(spec, "moe_tactic", None)),
+    )
+    for backend_field, backend, tactic_field, tactic in selections:
+        if backend is not None and str(backend).upper().startswith("MEGAMOE"):
+            return f"{backend_field}={str(backend).upper()}"
+        if tactic is not None and any(
+            (backend_family_of(impl) or "").startswith("MEGAMOE")
+                for impl in moe_impl_request(tactic=tactic).impls):
+            return f"{tactic_field}={tactic!r}"
+    return None
+
+
+def _keep_votes_off_sms_for_megamoe_overlap(llm_args, dist) -> None:
+    """Keep the executor's host votes from needing the SMs MegaMoE holds.
+
+    Under the Ray orchestrator the communicator is TorchDist, which runs the
+    executor's per-step host collectives (votes) as NCCL collectives on a side
+    stream that does not wait for the compute stream. With the overlap
+    scheduler they run beside the next step's forward, and the MegaMoE kernels
+    are persistent: their grid fills every SM and spins until the peer ranks
+    arrive. A rank whose vote kernel cannot get an SM and a peer waiting in
+    that vote for it wait on each other forever (seen at engine startup, in
+    KV-cache estimation). For that combination the votes move to TorchDist's
+    SM-free transport (``TorchDist.use_sm_free_object_collectives``); where the
+    stack cannot run it, they take the CPU backend, and an explicit
+    TLLM_CUDA_OBJECT_COLLECTIVES=1 is refused. Every rank holds the same
+    arguments and TorchDist decides by world consensus, so every rank takes the
+    same path.
+    """
+    if not mpi_disabled() or llm_args.disable_overlap_scheduler:
+        return
+    megamoe = _megamoe_selection(llm_args)
+    if megamoe is None:
+        return
+    if not dist.cuda_object_collectives_enabled:
+        return  # CPU backend already (TLLM_CUDA_OBJECT_COLLECTIVES=0)
+    if dist.use_sm_free_object_collectives():
+        logger.info(
+            f"{megamoe} with the overlap scheduler under "
+            "the Ray orchestrator: the executor's host votes run on the SM-free "
+            "transport, beside MegaMoE's persistent kernel.")
+        return
+    # A world consensus, like TorchDist's own kill switch: ranks that disagree
+    # here would part ways (one raising, the others building the model).
+    requested_nccl = os.environ.get(CUDA_OBJECT_COLLECTIVES_ENV_VAR) == "1"
+    if any(dist.allgather(requested_nccl)):
+        raise ValueError(
+            f"{megamoe} with the overlap scheduler under "
+            f"the Ray orchestrator deadlocks with "
+            f"{CUDA_OBJECT_COLLECTIVES_ENV_VAR}=1 unless the votes run on the "
+            "SM-free transport, which this stack cannot "
+            f"({dist.sm_free_object_collectives_status}): the votes' NCCL "
+            "kernels run beside MegaMoE's persistent kernel, which holds every "
+            "SM while it waits for its peers. Unset the variable (the votes "
+            "then use the CPU backend) or pass disable_overlap_scheduler=True.")
+    logger.warning(
+        f"{megamoe} with the overlap scheduler under the "
+        "Ray orchestrator: the executor's host votes use the CPU backend; this "
+        f"stack cannot run the SM-free transport "
+        f"({dist.sm_free_object_collectives_status}), and on NCCL kernels they "
+        "can deadlock against MegaMoE's persistent kernel.")
+    dist.disable_cuda_object_collectives()
+
+
 def _branch_snapshot_ctx_chunk_config(
     ctx_chunk_config: Optional[tuple],
     kv_cache_manager: Optional[BaseResourceManager],
@@ -1151,6 +1243,7 @@ def _create_py_executor(
         })
 
     dist = Distributed.get(mapping)
+    _keep_votes_off_sms_for_megamoe_overlap(llm_args, dist)
 
     vm_pools = {}
     sleep_config = llm_args.sleep_config
