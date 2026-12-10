@@ -28,6 +28,10 @@ class UlyssesCeExchange(OpWrapper):
             why="Two-rank BF16 exchange with two attention head groups",
             spec=dict(rows=3, local_heads=2, dim=16, groups=(1, 1)),
         ),
+        Cell(
+            why="Two-rank BF16 exchange with uneven attention head groups",
+            spec=dict(rows=3, local_heads=3, dim=16, groups=(1, 2)),
+        ),
     )
 
     def __call__(
