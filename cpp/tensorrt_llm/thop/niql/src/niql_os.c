@@ -248,6 +248,15 @@ niql_test_set_drain_eintr(int times) {
     g_drain_eintr = times;
 }
 
+/* rc8.26.3: a signal that lands as a wait's deadline passes: this thread's next `times` polls
+ * with a finite deadline wait it out, then fail with EINTR. */
+static _Thread_local int g_poll_eintr;
+
+NIQL_API void
+niql_test_set_poll_eintr(int times) {
+    g_poll_eintr = times;
+}
+
 static ssize_t
 mirror_read(int fd, uint64_t *v) {
     if (g_drain_eintr > 0) {
@@ -277,6 +286,16 @@ niql__mirror_drain(int rfd) {
 int
 niql__poll(struct pollfd *fds, unsigned n, uint64_t deadline_ns) {
     struct timespec ts, *bound = NULL;
+#if NIQL_TEST_HOOKS
+    if (g_poll_eintr > 0 && deadline_ns != NIQL_FOREVER) {
+        g_poll_eintr--;
+        for (uint64_t now; (now = niql__monotonic_ns()) < deadline_ns;) {
+            to_timespec(deadline_ns - now, &ts);
+            nanosleep(&ts, NULL);
+        }
+        return -EINTR;
+    }
+#endif
     if (deadline_ns != NIQL_FOREVER) {
         uint64_t now = niql__monotonic_ns();
         to_timespec(deadline_ns > now ? deadline_ns - now : 0, &ts);
@@ -594,6 +613,11 @@ niql_test_set_poll_cap_ms(int ms) {
 /* The pipe backend's drain keeps its loop: it has no EINTR hook. */
 NIQL_API void
 niql_test_set_drain_eintr(int times) {
+    (void)times;
+}
+
+NIQL_API void
+niql_test_set_poll_eintr(int times) {
     (void)times;
 }
 #endif

@@ -14,6 +14,8 @@ snapshots of it, whole or as a profile (a subset). `NIQL_VERSION` pins this copy
 ABI, the snapshot's sha256s, and the sha256 of every file here, so a check against it finds a changed, missing or
 extra file. NIQL's vendoring tool runs that check; an engine's own hooks may skip this directory. Do not edit these
 files: changes go into NIQL and arrive with a new tag.
+An engine may vendor the C files reformatted to its own clang-format style:
+`NIQL_VERSION` then names the formatter and keeps each such file's snapshot sha256.
 
 This copy holds these files:
 
@@ -29,7 +31,7 @@ listed here is not compiled in this copy.
 Every construct follows one rule:
 
 | Side | Steps |
-|---|---|
+| --- | --- |
 | Sleeper | check every source; announce (seq_cst RMW or store); snapshot the futex word (seq_cst load); re-check every source; park with the kernel comparing the word, so work that lands in between returns at once |
 | Waker | publish; bump the word (seq_cst RMW); load the announcement (seq_cst); make a wake syscall only if a sleeper is announced |
 
@@ -40,7 +42,7 @@ Handshake words are seq_cst on both sides. On Arm that means `LDAR`/`STLR`/`LDAD
 An engine links these sources into its own native module. Without make, they compile with:
 
 ```bash
-cc -O2 -std=c11 -fPIC -fvisibility=hidden -pthread -Iinclude -c src/*.c
+cc -O2 -std=c11 -fPIC -fvisibility=hidden -pthread -I include -c src/*.c
 ```
 
 - `-DNIQL_REMOTE_HAVE_VERBS=1` builds `niql_remote`'s VERBS backend where `infiniband/verbs.h` exists. Without it,
@@ -76,7 +78,7 @@ shorter than that saves none. A timer within the residency therefore costs no po
 The event still wakes the waiter at once, and the waiting thread does not poll.
 
 | Form | For | How |
-|---|---|---|
+| --- | --- | --- |
 | A, deadline slice | waits that take a deadline: every NIQL wait, Python waits with a timeout | Each park's deadline is min(caller's deadline, now + slice, start + slice_for). A slice that expires with no event parks again; after slice_for, one plain park runs to the caller's deadline. No syscall is added. |
 | B, timer | blocking calls without a deadline, such as a CUDA event synchronize or a blocking receive | Per-thread one-shot `CLOCK_MONOTONIC` timerfds, armed right before the call and disarmed right after it on every path. A timer that fires interrupts the CPU and wakes no thread. At most `NIQL_TIMER_MAX` (8) per thread. |
 
@@ -149,6 +151,7 @@ call returns 1 to say so. IPv4 only. With a sys_root (tests), the host's address
 `NIQL_REMOTE_RULE_STORAGE` is a second card rule, chosen per call (`rule` in the topology,
 domain and path options). The default stays the evidence rule above. The storage rule judges each card by the storage use found on it, the same way for InfiniBand and
 RoCE, instead of by positive evidence. Storage use excludes a card whatever a list says:
+
 - the never rules above;
 - an NFS mount over RDMA through it;
 - an NVMe over Fabrics controller on RDMA (its source address, else the route to its target);
@@ -255,6 +258,7 @@ One place decides how a source thread wakes or messages a destination thread:
 
 The selector recommends; it never changes a thread's affinity or opens a connection. Tiers are guaranteed by
 placement:
+
 - T1: the same process: the same PID, start time and PID namespace, each known.
 - T2: both allowed masks inside one physical core.
 - T3: inside one package.
@@ -275,16 +279,17 @@ destination names. On a host with two ports in one subnet, the card's traffic ca
 TCP pin also binds the socket to the card's netdev (`SO_BINDTODEVICE`).
 
 That bind filters what the socket receives too, so both ends of a pair pin or neither does:
+
 - **The decision:** `niql_pair_select` decides from both descriptors, the same way at both ends.
 - **The facts:** each descriptor carries its card's socket facts (`niql_endpoint_desc.pin`).
 - **The choice:** `niql_remote_topo_opts.pin`, read when an end describes itself. The pin is on by default
   (`NIQL_REMOTE_PIN_AUTO`); `NIQL_REMOTE_PIN_OFF` opts that end out, and the pair keeps plain sockets.
 - **The gates:** a pair pins only when both ends ask and, at both ends:
-  - the bind is allowed;
-  - the address is on its netdev alone;
-  - the two addresses share a subnet;
-  - the reverse-path filter keeps what arrives on the card's port;
-  - no other local port in the subnet can answer ARP for the card's address: each is on another L2 (for
+    - the bind is allowed;
+    - the address is on its netdev alone;
+    - the two addresses share a subnet;
+    - the reverse-path filter keeps what arrives on the card's port;
+    - no other local port in the subnet can answer ARP for the card's address: each is on another L2 (for
     InfiniBand, another subnet prefix) or answers only for its own addresses (`arp_ignore` 1 or more). Where a
     port's L2 cannot be read (Ethernet, RoCE) and it may answer, the gate is unknown, and the pair does not pin.
 - **Opening:** the engine opens both ends with `niql_remote_open_ep`, the choice's `bind_device` and

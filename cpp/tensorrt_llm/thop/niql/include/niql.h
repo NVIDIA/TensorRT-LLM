@@ -63,8 +63,8 @@ extern "C" {
 /* The ABI version. Within a major the header is append-only: a minor adds calls, and fields at the
  * end of size-versioned structs, and never removes; removing anything takes a new major. */
 #define NIQL_ABI_MAJOR 2
-#define NIQL_ABI_MINOR 1
-#define NIQL_VERSION "1.0.0-rc8.25"
+#define NIQL_ABI_MINOR 2
+#define NIQL_VERSION "1.0.0-rc8.26.3"
 
 #define NIQL_NO_WAIT ((uint64_t)0)
 #define NIQL_FOREVER UINT64_MAX
@@ -75,9 +75,10 @@ extern "C" {
 #define NIQL_API
 #endif
 
-/* Positive outcome codes of waits. */
-#define NIQL_WOKEN 0 /* a parked waiter was woken, or the source was ready */
-#define NIQL_CHANGED 1 /* the word moved from the snapshot: no sleep happened */
+/* Positive outcome codes of waits. NIQL_WOKEN: a parked waiter was woken, or the source was ready.
+ * NIQL_CHANGED: the word moved from the snapshot, so no sleep happened. */
+#define NIQL_WOKEN 0
+#define NIQL_CHANGED 1
 
 /* ------------------------------------------------------------------ library */
 NIQL_API uint32_t
@@ -549,8 +550,9 @@ niql_slice_policy_from(uint32_t residency_us, uint32_t exit_us, niql_slice_polic
 /* The deepest idle state that every CPU in cpus (a bitmap of `words` 64-bit words) has enabled:
  * its target residency (the smallest of theirs) and exit latency (the largest), from
  * /sys/devices/system/cpu/cpuN/cpuidle/stateK/{residency,latency,disable} under sys_root (NULL:
- * ""; tests: a fake tree). 0; -ENOENT when a CPU of the set has no idle-state table, no state is
- * enabled on all of them, or the set is empty; -EINVAL. */
+ * ""; tests: a fake tree). A state is enabled when its disable reads 0, or it has none; one whose
+ * disable can't be read is not counted (rc8.26.3). 0; -ENOENT when a CPU of the set has no
+ * idle-state table, no state is enabled on all of them, or the set is empty; -EINVAL. */
 NIQL_API int32_t
 niql_idle_deepest(const char *sys_root,
                   const uint64_t *cpus,

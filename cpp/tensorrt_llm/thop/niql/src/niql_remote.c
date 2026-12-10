@@ -135,7 +135,9 @@ _Static_assert(offsetof(niql_remote_info, fabric_why) == 160, "niql_remote_info 
 _Static_assert(offsetof(niql_remote_info, tcp_pin) == 164, "niql_remote_info layout");
 _Static_assert(offsetof(niql_remote_info, tcp_pin_why) == 168, "niql_remote_info layout");
 _Static_assert(offsetof(niql_remote_info, tcp_dev) == 172, "niql_remote_info layout");
-_Static_assert(sizeof(niql_remote_info) == 204, "niql_remote_info layout");
+_Static_assert(offsetof(niql_remote_info, tcp_port) == 204, "niql_remote_info layout");
+_Static_assert(offsetof(niql_remote_info, tcp_pin_port) == 208, "niql_remote_info layout");
+_Static_assert(sizeof(niql_remote_info) == 212, "niql_remote_info layout");
 /* The topology (niql_remote_topology) */
 _Static_assert(offsetof(niql_remote_gid, gid) == 8, "niql_remote_gid layout");
 _Static_assert(offsetof(niql_remote_gid, netdev) == 24, "niql_remote_gid layout");
@@ -1046,12 +1048,18 @@ niql_remote_open_ep(niql_remote_domain *d,
                     uint32_t role,
                     const niql_remote_ep_opts *opts,
                     niql_remote **out) {
-    if (opts && (opts->size < sizeof *opts || (opts->flags & ~NIQL_REMOTE_EP_PIN))) {
+    const uint32_t known = NIQL_REMOTE_EP_PIN | NIQL_REMOTE_EP_PIN_STRICT;
+    if (opts && (opts->size < sizeof *opts || (opts->flags & ~known))) {
         return -EINVAL;
     }
     const char *bind = opts && opts->bind_device && *opts->bind_device ? opts->bind_device : NULL;
     if (bind && strlen(bind) >= IFNAMSIZ) {
         return -ENAMETOOLONG;
+    }
+    /* rc8.26.3: strict needs a pin to hold to: a bind_device, or NIQL_REMOTE_EP_PIN (a VRF end) */
+    if (opts && (opts->flags & NIQL_REMOTE_EP_PIN_STRICT) && !bind &&
+        !(opts->flags & NIQL_REMOTE_EP_PIN)) {
+        return -EINVAL;
     }
     return open_ep(d, role, bind, opts ? opts->flags : 0, out);
 }
@@ -1075,6 +1083,7 @@ open_ep(niql_remote_domain *d, uint32_t role, const char *bind, uint32_t flags, 
         snprintf(ep->bind_dev, sizeof ep->bind_dev, "%s", bind);
     }
     ep->pin_vrf = (flags & NIQL_REMOTE_EP_PIN) && !bind;
+    ep->pin_strict = (flags & NIQL_REMOTE_EP_PIN_STRICT) != 0;
     ep->max_msg = d->o.max_msg;
     ep->st.size = sizeof ep->st;
     int r = niqlr_random(&ep->id, sizeof ep->id);
@@ -2040,7 +2049,10 @@ tcp_dial_port(niql_remote *ep,
 
 /* With a pin, the peer's pinned listener first, within NIQLR_PIN_DIAL_NS (at most half
  * of what is left of the deadline); then, whatever made it fail, the plain listener with the rest,
- * so a failed pin never fails the pair: tcp_pin -1 and its reason. A plain dial of an end that
+ * so a failed pin never fails the pair: tcp_pin -1 and its reason. A strict end
+ * (NIQL_REMOTE_EP_PIN_STRICT) never dials the plain listener: it returns the pinned dial's error,
+ * or -ECONNREFUSED when the peer offers no pinned listener, so nothing of it (its admission token
+ * first) goes out by a route its caller refused. A plain dial of an end that
  * asked for the pin binds no source address: it takes the main table's route, the one an engine
  * screens for the pair, not one a policy rule could pick by the card's address. A VRF end that
  * asked for the pin (NIQL_REMOTE_EP_PIN, no bind_device) dials the pinned listener with its
@@ -2050,9 +2062,9 @@ tcp_dial(niql_remote *ep, const niqlr_blob *peer, uint64_t deadline) {
     char bound[sizeof ep->tcp_dev];
     int stage, r;
 #if NIQL_TEST_HOOKS
-    const int fallback = g_pin_fallback;
+    const int fallback = g_pin_fallback && !ep->pin_strict;
 #else
-    const int fallback = 1;
+    const int fallback = !ep->pin_strict;
 #endif
     const int asked = ep->bind_dev[0] || ep->pin_vrf;
     const char *dev = ep->bind_dev[0] ? ep->bind_dev : "its VRF";
@@ -2089,10 +2101,21 @@ tcp_dial(niql_remote *ep, const niqlr_blob *peer, uint64_t deadline) {
                   dev,
                   stage == 0 ? "bind" : "connect",
                   niqlr_errno_name(r),
-                  fallback ? "the pair takes the unpinned path" : "no fallback");
+                  fallback           ? "the pair takes the unpinned path" :
+                      ep->pin_strict ? "strict: no unpinned dial" :
+                                       "no fallback");
         if (!fallback) {
             return r;
         }
+    } else if (asked && ep->pin_strict) {
+        ep->tcp_pin = -1;
+        ep->tcp_pin_why = NIQL_PAIR_PIN_PEER;
+        niql__log(NIQL_LOG_INFO,
+                  "niql_remote: tcp: %s on %s: the peer offers no pinned listener; strict: no "
+                  "unpinned dial",
+                  ep->d->o.local_ip ? ep->d->o.local_ip : "?",
+                  dev);
+        return -ECONNREFUSED;
     } else if (asked) {
         ep->tcp_pin = -1;
         ep->tcp_pin_why = NIQL_PAIR_PIN_PEER;
@@ -2131,6 +2154,16 @@ tcp_connect_or_accept(niql_remote *ep,
     if (!rbuf) {
         return -ENOMEM;
     }
+    /* rc8.26.3: a sender's room for the rest of a torn frame (a whole frame: 4 + send_max), taken
+     * here too, so no send allocates (a wake group sends under its lock). */
+    uint8_t *wtail = NULL;
+    if ((mine->role & NIQL_REMOTE_ROLE_SEND) && !ep->wtail) {
+        wtail = niql__malloc(4 + (size_t)ep->send_max);
+        if (!wtail) {
+            free(rbuf);
+            return -ENOMEM;
+        }
+    }
     if (i_listen) {
         r = tcp_accept(ep, deadline);
     } else {
@@ -2146,11 +2179,15 @@ tcp_connect_or_accept(niql_remote *ep,
     }
     if (r < 0) {
         free(rbuf);
+        free(wtail);
         return r;
     }
     ep->rcap = rcap;
     ep->rbuf = rbuf;
     ep->rhead = ep->rtail = 0;
+    if (wtail) {
+        ep->wtail = wtail;
+    }
     return 0;
 }
 
@@ -2175,6 +2212,10 @@ tcp_finish_tail(niql_remote *ep, uint64_t deadline_ns) {
         }
         struct pollfd pf = {.fd = ep->fd, .events = POLLOUT};
         int r = niql__poll(&pf, 1, deadline_ns);
+        /* rc8.26.3: a signal at or past a finite deadline is the deadline (as tcp_send) */
+        if (r == -EINTR && deadline_ns != NIQL_FOREVER && niql__monotonic_ns() >= deadline_ns) {
+            r = 0;
+        }
         if (r == -EINTR) {
             continue;
         }
@@ -2193,16 +2234,13 @@ tcp_finish_tail(niql_remote *ep, uint64_t deadline_ns) {
     return 0;
 }
 
-/* Keep the rest of a frame of which the kernel took k bytes (0 < k < 4 + len): it goes before any
- * other frame on this endpoint. 0, or -ENOMEM: the stream holds a part frame, and the caller fails
- * the endpoint. */
+/* Keep the rest of a frame of which the kernel took k bytes (0 < k < 4 + len), in the room connect
+ * took for it (no allocation here): it goes before any other frame on this endpoint. 0, or -ENOMEM
+ * (no room: an endpoint that never connected as a sender), and the caller fails the endpoint. */
 static int
 tcp_hold_rest(niql_remote *ep, const uint8_t *hdr, const void *buf, uint32_t len, size_t k) {
-    if (!ep->wtail) {
-        ep->wtail = malloc(4 + (size_t)NIQLR_MAX_MSG_LIMIT);
-        if (!ep->wtail) {
-            return -ENOMEM;
-        }
+    if (!ep->wtail || len > ep->send_max) {
+        return -ENOMEM;
     }
     const size_t total = 4 + (size_t)len;
     size_t at = k, n = 0;
@@ -2299,6 +2337,11 @@ tcp_send(niql_remote *ep, const void *buf, uint32_t len, uint64_t deadline) {
             }
             struct pollfd pf = {.fd = ep->fd, .events = POLLOUT};
             int r = niql__poll(&pf, 1, deadline);
+            /* rc8.26.3: a signal at or past a finite deadline is the deadline, not one more send
+             * past it (the first, NIQL_NO_WAIT's one try, still goes) */
+            if (r == -EINTR && deadline != NIQL_FOREVER && niql__monotonic_ns() >= deadline) {
+                r = 0;
+            }
             if (r < 0 && r != -EINTR) {
                 return r;
             }
@@ -2945,7 +2988,7 @@ send_one(niql_remote *ep, const void *buf, uint32_t len, int defer, uint64_t dea
     if (!ep->connected) {
         return -ENOTCONN;
     }
-    if (!(ep->role & NIQL_REMOTE_ROLE_SEND)) {
+    if (!niqlr_sends(ep)) {
         return -EOPNOTSUPP; /* as niql_remote_send_nowait: the endpoint untouched */
     }
     if (len > ep->send_max) {
@@ -3035,7 +3078,7 @@ niql_remote_send_nowait(niql_remote *ep, const void *buf, uint32_t len) {
         return -ENOTCONN;
     }
     /* What a wake group refuses at create, refused here without failing the endpoint. */
-    if (!(ep->role & NIQL_REMOTE_ROLE_SEND) ||
+    if (!niqlr_sends(ep) ||
         (ep->transport != NIQL_REMOTE_VERBS && ep->transport != NIQL_REMOTE_TCP)) {
         return -EOPNOTSUPP;
     }
@@ -3128,6 +3171,10 @@ niql_remote_info_get(const niql_remote *ep, niql_remote_info *out) {
     i.tcp_pin = ep->tcp_pin;
     i.tcp_pin_why = ep->tcp_pin_why;
     snprintf(i.tcp_dev, sizeof i.tcp_dev, "%s", ep->tcp_dev);
+    if (ep->lfd >= 0) { /* the listener ports its blob offers (local_info's rule) */
+        i.tcp_port = ep->lport;
+        i.tcp_pin_port = ep->plfd >= 0 ? ep->plport : ep->pin_on_plain ? ep->lport : 0;
+    }
 #if NIQL_REMOTE_HAVE_VERBS
     if (ep->ve) {
         niqlr_verbs_info(ep, &i);

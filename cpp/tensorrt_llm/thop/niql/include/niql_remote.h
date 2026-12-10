@@ -218,6 +218,13 @@ typedef struct niql_remote_info {
                         unpinned path (tcp_pin_why) */
     int32_t tcp_pin_why; /* NIQL_PAIR_PIN_* */
     char tcp_dev[32];
+    /* rc8.26.3: a receiving TCP end's own listener ports (host order), as its blob offers them
+     * (niql_remote_local_info): the plain listener, and the pinned one (a bind_device's own
+     * listener, or a VRF end's plain one). 0 none: a sending end, no TCP, and once connected (the
+     * listeners are closed then). For an engine that screens each route by its real port before
+     * its peer dials. */
+    uint32_t tcp_port;
+    uint32_t tcp_pin_port;
 } niql_remote_info;
 
 typedef struct niql_remote_stats {
@@ -281,6 +288,12 @@ niql_remote_open(niql_remote_domain *d, uint32_t role, niql_remote **out);
 
 /* niql_remote_ep_opts.flags */
 #define NIQL_REMOTE_EP_PIN 0x1u /* the pair's tcp_pin is 1 */
+/* rc8.26.3: this end, when it dials, never takes the plain listener: a pinned dial that fails, or
+ * a peer that offers no pinned listener, fails the connect (the pinned dial's error, or
+ * -ECONNREFUSED), so nothing goes out by a route the caller refused. For a pair whose plain route
+ * a screen refused. Needs a pin to hold to: a bind_device, or NIQL_REMOTE_EP_PIN (-EINVAL else).
+ * The ABI minor stays: a library without the flag refuses it (-EINVAL), as any flag. */
+#define NIQL_REMOTE_EP_PIN_STRICT 0x2u
 
 /* One endpoint's own options (niql_remote_open_ep). Versioned by size. */
 typedef struct niql_remote_ep_opts {
@@ -302,9 +315,9 @@ typedef struct niql_remote_ep_opts {
      * each with its bind.
      *   A pin that fails at setup (EPERM, a peer without a pinned listener, a pinned connect that
      * does not complete) leaves the pair connected on the unpinned path: niql_remote_info.tcp_pin
-     * -1 and its reason. A VRF end's sockets are in its VRF either way, so where the other end's
-     * pin fails, only the VRF end is pinned; each end's niql_remote_info.tcp_pin says how it
-     * connected. */
+     * -1 and its reason; with NIQL_REMOTE_EP_PIN_STRICT the dialing end's connect fails instead. A
+     * VRF end's sockets are in its VRF either way, so where the other end's pin fails, only the VRF
+     * end is pinned; each end's niql_remote_info.tcp_pin says how it connected. */
     const char *bind_device;
 } niql_remote_ep_opts;
 
@@ -400,7 +413,7 @@ niql_remote_set_liveness(niql_remote *ep, uint64_t idle_ns);
  * one; a caller that must not wait uses niql_remote_send_nowait, and one that must have control
  * back by a time, niql_remote_send_by. -EMSGSIZE;
  * -ECONNRESET: the connection failed; -EOPNOTSUPP, the endpoint untouched: no
- * SEND role. */
+ * SEND role, or a peer that posts no receives (a SEND-only peer: rc8.26.3). */
 NIQL_API int32_t
 niql_remote_send(niql_remote *ep, const void *buf, uint32_t len);
 /* niql_remote_send by a deadline: a TCP endpoint waits for room in its socket buffer only until
@@ -494,15 +507,17 @@ niql_remote_reason_name(int32_t reason);
  * Ethernet: a RoCE v2 GID on a netdev). It is never chosen when one of its netdevs carries a
  * default route, reaches a mounted network file system's server (the main table's route to each
  * Lustre NID and each NFS or CIFS addr=), or is one LNet's networks name: those are front-end,
- * management and storage paths, whatever any list says. A card is a fabric card when it also has
- * fabric evidence: InfiniBand; a netdev enslaved to an L3 master (a VRF: a rail's plane); the job's
- * own list names it (NCCL_IB_HCA, NCCL's syntax with ^ and =; else UCX_NET_DEVICES when it names an
- * RDMA device); or it is some GPU's nearest card behind a shared PCIe switch (PIX or PXB). A job
- * list, when set, also narrows: a card it does not name is not chosen. For the caller: tier 1 is
- * its GPU's card behind a shared switch; tier 2 every other fabric card on its NUMA node. The
- * choice is the first of tier 1, else of tier 2, by name and port. Nothing is chosen by host name
- * or by a device or netdev name pattern. opts.devices, an operator's ordered list, replaces the
- * evidence and the tiers, but not the never rules.
+ * management and storage paths, whatever any list says. A scan that can't hold every server (more
+ * than 256 of them, or a mount table past 8 MiB) leaves each card it didn't mark unchecked
+ * (NIQL_REMOTE_CF_UNCHECKED, NIQL_REMOTE_X_STORAGE_UNCHECKED), never clean. A card is a fabric card
+ * when it also has fabric evidence: InfiniBand; a netdev enslaved to an L3 master (a VRF: a rail's
+ * plane); the job's own list names it (NCCL_IB_HCA, NCCL's syntax with ^ and =; else
+ * UCX_NET_DEVICES when it names an RDMA device); or it is some GPU's nearest card behind a shared
+ * PCIe switch (PIX or PXB). A job list, when set, also narrows: a card it does not name is not
+ * chosen. For the caller: tier 1 is its GPU's card behind a shared switch; tier 2 every other
+ * fabric card on its NUMA node. The choice is the first of tier 1, else of tier 2, by name and
+ * port. Nothing is chosen by host name or by a device or netdev name pattern. opts.devices, an
+ * operator's ordered list, replaces the evidence and the tiers, but not the never rules.
  *
  * A second rule, NIQL_REMOTE_RULE_STORAGE, chosen per call (opts.rule), replaces the
  * evidence by the storage use found on each card, so that a plain RoCE port with no storage use
@@ -580,7 +595,8 @@ enum {
 /* niql_remote_card.flags: the signals the rule read for a card. */
 #define NIQL_REMOTE_CF_IB 0x01u /* evidence: InfiniBand */
 #define NIQL_REMOTE_CF_L3MASTER 0x02u /* evidence: a netdev in an L3 master (a VRF) */
-#define NIQL_REMOTE_CF_JOB_LISTED 0x04u /* evidence: the job's list names it */
+/* evidence: the job's list names it */
+#define NIQL_REMOTE_CF_JOB_LISTED 0x04u
 #define NIQL_REMOTE_CF_PAIRED 0x08u /* evidence: a GPU's nearest card behind a shared switch */
 #define NIQL_REMOTE_CF_DEFAULT_ROUTE 0x10u /* never: a default route */
 #define NIQL_REMOTE_CF_STORAGE 0x20u /* never: a route to a file system's server */
@@ -702,7 +718,9 @@ typedef struct niql_remote_topo {
     int32_t res; /* ... the kernel's RDMA resource table: 1 read, else -errno (unreadable) */
     int32_t unclassified; /* ... cards with an unclassified RDMA owner */
     int32_t reserved;
-    char inconclusive[160]; /* ... why every card keeps TCP, "" none */
+    /* why every card keeps TCP, "" none: under the storage rule a check that could not run;
+     * under either rule, a storage scan that could not hold every file-system server */
+    char inconclusive[160];
     char why_text[192]; /* ... choice -1: the reason in words, "" none */
 } niql_remote_topo;
 
@@ -733,7 +751,9 @@ niql_remote_why_name(int32_t why);
  * only: callers treat an IPv6 address as unscreened, so refused. With a sys_root (tests: a fake
  * tree), the addresses this host holds come from <sys_root>/niql-ifaddrs ("name a.b.c.d" lines)
  * when that file exists, and otherwise from its interfaces. netdev (cap >= 16 bytes) gets the
- * device's name, *flags the rules it meets (0: none). sys_root as niql_remote_topo_opts (NULL:
+ * device's name, *flags the rules it meets (0: none; NIQL_REMOTE_CF_UNCHECKED when the storage
+ * scan could not hold every server and the path isn't among those it found). sys_root as
+ * niql_remote_topo_opts (NULL:
  * ""). 0; -ENODEV when no device holds or routes the address; -EAFNOSUPPORT (IPv6); -EINVAL;
  * -ENOSPC when cap is too small; -ENOTSUP off Linux. It applies the library's default
  * rule (NIQL_REMOTE_RULE_DEFAULT): with the storage rule, *flags also holds the storage checks of
@@ -748,7 +768,9 @@ niql_remote_path_rules(const char *sys_root,
 /* niql_remote_path_rules with a rule and its reason in words. With
  * NIQL_REMOTE_RULE_STORAGE the path's netdev also takes every storage check of the cards it belongs
  * to (as niql_remote_topology reads them), the storage signals that name the netdev itself, and the
- * storage-network guard, so a socket never leaves through a device the card rule excludes. */
+ * storage-network guard, so a socket never leaves through a device the card rule excludes. A check
+ * that could not run for the whole host (the topology's inconclusive) leaves every path unchecked,
+ * on a card or off one. */
 typedef struct niql_remote_path_opts {
     uint32_t size; /* sizeof(niql_remote_path_opts) */
     uint32_t rule; /* NIQL_REMOTE_RULE_* (0: the library's default) */
@@ -1074,7 +1096,7 @@ typedef struct niql_wake_group niql_wake_group;
  * state: each niql_wake_group_send sends to every member. 0; -EINVAL (bad opts, an array NULL with
  * its count > 0, an endpoint listed twice, a word without exactly one of STORE and ADD, or with a
  * bit it does not know); -ENOTCONN (an endpoint not connected); -EOPNOTSUPP (an endpoint without
- * SEND); -ENOMEM. */
+ * SEND, or whose peer posts no receives); -ENOMEM. */
 NIQL_API int32_t
 niql_wake_group_create(const niql_wake_group_opts *opts, niql_wake_group **out);
 /* One endpoint's send that never waits, the send a wake group call
@@ -1086,8 +1108,8 @@ niql_wake_group_create(const niql_wake_group_opts *opts, niql_wake_group **out);
  * buffer full, or a torn frame still pending): send it with niql_remote_send, which may wait (or
  * niql_remote_send_by, until a deadline); or
  * niql_remote_send's errors (the endpoint failed: its failure; -ENOTCONN, -EMSGSIZE, -EINVAL).
- * -EOPNOTSUPP, the endpoint untouched: no SEND role. On Darwin a TCP endpoint's blocking
- * socket can still block it on a full buffer (see the wake group above). */
+ * -EOPNOTSUPP, the endpoint untouched: no SEND role, or a SEND-only peer. On Darwin a TCP
+ * endpoint's blocking socket can still block it on a full buffer (see the wake group above). */
 NIQL_API int64_t
 niql_remote_send_nowait(niql_remote *ep, const void *buf, uint32_t len);
 /* A wake with a payload, to every member, in this order:

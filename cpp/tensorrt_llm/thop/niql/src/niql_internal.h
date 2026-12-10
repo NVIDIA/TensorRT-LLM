@@ -70,9 +70,9 @@ typedef struct niql__acounters {
 #undef NIQL__ACOUNTER
 } niql__acounters;
 #if NIQL_STATS
-#define NIQL_ACOUNT(c, field) atomic_fetch_add_explicit(&(c)->field, 1, memory_order_relaxed)
+#define NIQL_ACOUNTER_INC(c, field) atomic_fetch_add_explicit(&(c)->field, 1, memory_order_relaxed)
 #else
-#define NIQL_ACOUNT(c, field) ((void)0)
+#define NIQL_ACOUNTER_INC(c, field) ((void)0)
 #endif
 NIQL_HIDDEN void
 niql__acounters_copy(const niql__acounters *c, niql_stats *out);
@@ -229,6 +229,10 @@ niql_test_set_waitv_disabled(int disabled);
  * elsewhere). */
 NIQL_API void
 niql_test_set_drain_eintr(int times);
+/* rc8.26.3: this thread's next `times` polls with a finite deadline wait it out, then fail with
+ * EINTR (Linux; a no-op elsewhere). */
+NIQL_API void
+niql_test_set_poll_eintr(int times);
 NIQL_API void
 niql_test_set_memlock_floor_kib(uint32_t kib);
 /* The TCP tier's binds (attempt 0 plain, 1 inside a VRF; a negative return fails that bind)
