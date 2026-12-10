@@ -205,10 +205,15 @@ _SPARSE_MOE_MS = [
     pytest.param(_sparse_group_sizes(256, 8, 4, seed=1), id="256g-8x4"),
     pytest.param(_sparse_group_sizes(256, 32, 4, seed=2), id="256g-32x4"),
     pytest.param([0, 8, 0, 0, 4, 12, 0, 0, 0, 0, 0, 0, 16], id="13g-mixed"),
-    # Expected M >= 32 takes the non-swapAB scheduler.
+    # Expected M >= 32 takes the non-swapAB scheduler on H100/H200.
     pytest.param([64, 0, 128, 0, 0, 96, 0, 32, 0, 0, 160, 0, 0, 0, 64, 0],
                  id="16g-normal-path"),
     pytest.param([128] * 16 + [0] * 48, id="64g-normal-path-empty-tail"),
+    # Expected M = 72 also takes the non-swapAB scheduler on H20 (78 SMs),
+    # where the threshold is 64.
+    pytest.param([0, 256, 0, 0, 192, 0, 320, 0] + [0] * 8 +
+                 [128, 0, 256, 0, 160, 224, 0, 0, 0, 288, 0, 0, 480, 0, 0, 0],
+                 id="32g-normal-path-h20"),
 ]
 
 
