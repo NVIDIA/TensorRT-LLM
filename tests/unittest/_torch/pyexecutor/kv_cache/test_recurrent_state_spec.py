@@ -15,6 +15,7 @@ from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.cache_manager impor
 )
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.models.modeling_lara_mini import get_lara_mini_cache_params
 from tensorrt_llm._torch.models.modeling_utils import (
     MODEL_CLASS_MAPPING,
     declares_recurrent_state,
@@ -84,6 +85,7 @@ _TEXT_MODELS = {
         NemotronShortcutTextConfig.causal_lm_architecture,
         NemotronShortcutTextConfig.model_type,
     ),
+    "lara": ("LaraMiniForCausalLM", "lara_mini"),
 }
 
 # Family -> function of its cache manager module that reads the geometry from a text config.
@@ -94,6 +96,7 @@ _FAMILY_CACHE_PARAMS = {
     "kimi": get_kimi_cache_params,
     "glm": get_glm5_next_cache_params,
     "shortcut": get_nemotron_shortcut_cache_params,
+    "lara": get_lara_mini_cache_params,
 }
 
 # Family -> V2 cache manager class that holds its recurrent state.
@@ -104,6 +107,7 @@ _FAMILY_MANAGERS = {
     "kimi": KimiK3HybridCacheManager,
     "glm": Glm5NextCacheManager,
     "shortcut": NemotronShortcutCacheManager,
+    "lara": Qwen35HybridCacheManager,
 }
 
 # Every architecture name registered or declared for a text model of a recurrent family.
@@ -118,6 +122,7 @@ _TEXT_ARCHITECTURES = [
     ("kimi", "KimiLinearForCausalLM"),
     ("glm", "Glm5NextForCausalLM"),
     ("shortcut", NemotronShortcutTextConfig.causal_lm_architecture),
+    ("lara", "LaraMiniForCausalLM"),
 ]
 
 # Wrapper architecture -> (family, architecture of the language model, field that holds its
@@ -224,6 +229,11 @@ _MANAGER_LAYOUT = {
             2: ((88, 3), (8, 8, 8, 16, 16, 16, 16), (2, 4, 8)),
         },
     ),
+    "lara": (
+        torch.bfloat16,
+        torch.bfloat16,
+        {1: ((48, 3), (8, 8, 32), (4, 8, 8)), 2: ((24, 3), (4, 4, 16), (2, 8, 8))},
+    ),
 }
 
 
@@ -247,9 +257,16 @@ def _text_config(
         config.hybrid_override_pattern = "M*M*" if recurrent else "****"
         config.ssm_state_size, config.conv_kernel = 16, 4
         config.mamba_num_heads, config.n_groups, config.mamba_head_dim = 4, 1, 8
-    elif family in ("gdn", "qwen4"):
+    elif family in ("gdn", "qwen4", "lara"):
+        first, second = (
+            ("sliding_attention", "full_attention")
+            if family == "lara"
+            else ("full_attention", "full_attention")
+        )
         config.layer_types = (
-            ["linear_attention", "full_attention"] * 2 if recurrent else ["full_attention"] * 4
+            ["linear_attention", first, "linear_attention", second]
+            if recurrent
+            else [first, second] * 2
         )
         config.linear_key_head_dim, config.linear_conv_kernel_dim = 8, 4
         config.linear_num_value_heads, config.linear_num_key_heads = 4, 1
