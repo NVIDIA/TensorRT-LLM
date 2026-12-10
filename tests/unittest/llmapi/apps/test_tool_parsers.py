@@ -1683,6 +1683,14 @@ class TestKExaoneToolParser(BaseToolParserTestClass):
         assert json.loads(result.calls[0].parameters) == {"location": "Seoul"}
         assert json.loads(result.calls[1].parameters) == {"query": "AI"}
 
+    def test_bare_non_object_list_does_not_hide_tagged_call(self, sample_tools):
+        text = ('[null]<tool_call>{"name": "search_web", "arguments": '
+                '{"query": "AI"}}</tool_call>')
+        result = KExaoneToolParser().detect_and_parse(text, sample_tools)
+
+        assert [call.name for call in result.calls] == ["search_web"]
+        assert json.loads(result.calls[0].parameters) == {"query": "AI"}
+
     def test_bare_call_with_opening_tag_in_string_argument(self, sample_tools):
         text = ('{"name": "search_web", "arguments": '
                 '{"query": "what does <tool_call> mean"}}')

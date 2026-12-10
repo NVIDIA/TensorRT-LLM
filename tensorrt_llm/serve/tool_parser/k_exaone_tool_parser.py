@@ -52,7 +52,10 @@ class KExaoneToolParser(Qwen3ToolParser):
             except json.JSONDecodeError:
                 bare = None
             if isinstance(bare, (dict, list)):
-                bare_calls = self.parse_base_json(bare, tools)
+                bare_items = bare if isinstance(bare, list) else [bare]
+                bare_calls = self.parse_base_json(
+                    [item for item in bare_items if isinstance(item, dict)], tools
+                )
                 if bare_calls:
                     return StreamingParseResult(normal_text="", calls=bare_calls)
 
