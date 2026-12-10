@@ -388,7 +388,6 @@ class BreakableCUDAGraphCapture:
             # Finalizing a dead CUDAGraph during capture invalidates it; enter before
             # _begin_new_segment() so __exit__ restores GC only after _end_current_segment().
             stack.enter_context(defer_capture_gc())
-            stack.enter_context(with_capture_pool(self._pool))
             if self._stream is not None:
                 stack.enter_context(torch.cuda.stream(self._stream))
             capture_token = _current_capture.set(self)

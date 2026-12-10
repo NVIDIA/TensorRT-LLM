@@ -30,7 +30,6 @@ import tensorrt_llm
 from tensorrt_llm import logger
 from tensorrt_llm.mapping import Mapping
 
-from ..memory_buffer_utils import clear_memory_buffers_for_pool
 from ..nccl_window_graph import release_nccl_window_graph_owner
 from .multi_stream.auto_multi_stream import multi_stream_schedule
 from .nccl_window import (insert_nccl_window_tensor_scopes,
@@ -135,8 +134,6 @@ class Backend:
         old_pools = {runner.graph_pool_handle for runner in runners}
         for runner in runners:
             runner.clear_cuda_graphs()
-        for graph_pool in old_pools:
-            clear_memory_buffers_for_pool(graph_pool)
         if release_nccl_window_owners:
             for graph_pool in old_pools:
                 release_nccl_window_graph_owner(graph_pool)

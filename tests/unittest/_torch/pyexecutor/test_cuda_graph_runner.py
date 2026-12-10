@@ -882,6 +882,9 @@ def test_replay_defers_copies_only_to_its_captured_pack(monkeypatch, same_pack, 
 def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch) -> None:
     import weakref
 
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+    from tensorrt_llm._torch import nccl_window_graph
+
     runner = _empty_runner()
     runner.memory_pool = (77, 1)
     runner.graphs = {}
@@ -895,10 +898,12 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
     private_meta = torch.empty(16)
     pool_owned = torch.empty(16)
     other_pool_owned = torch.empty(16)
+    untagged = torch.empty(16)
     scratch_ref = weakref.ref(scratch)
     private_meta_ref = weakref.ref(private_meta)
     pool_owned_ref = weakref.ref(pool_owned)
     other_pool_ref = weakref.ref(other_pool_owned)
+    untagged_ref = weakref.ref(untagged)
 
     runner.forward_scratch_buffers.buffers["scratch"] = [
         BufferBlock(buffer=scratch, is_reserved=True)
@@ -910,23 +915,89 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
     global_buffers.buffers["__test_graph_pool_lifecycle__"] = [
         BufferBlock(buffer=pool_owned, is_reserved=True, pool_id=(77, 1)),
         BufferBlock(buffer=other_pool_owned, is_reserved=True, pool_id=(77, 2)),
+        BufferBlock(buffer=untagged, is_reserved=True, pool_id=None),
     ]
     runner.graph_metadata = {
         0: {"attn_metadata": SimpleNamespace(forward_scratch={"scratch": scratch})}
     }
     runner.reset_padding_dummies = lambda: None
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    del scratch, private_meta, pool_owned, other_pool_owned
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "release_nccl_window_graph_owner", lambda _: None
+    )
+    del scratch, private_meta, pool_owned, other_pool_owned, untagged
 
     try:
+        # 1. Finalizer path (release_nccl_window_owners=False) clears only private Buffers,
+        #    leaving process-wide Buffers untouched.
         runner.clear(release_nccl_window_owners=False)
         assert scratch_ref() is None
         assert private_meta_ref() is None
-        assert pool_owned_ref() is None
+        assert pool_owned_ref() is not None
         assert other_pool_ref() is not None
+        assert untagged_ref() is not None
         assert not runner.forward_scratch_buffers.buffers
         assert not runner.cuda_graph_meta_buffers.buffers
-        assert len(global_buffers.buffers["__test_graph_pool_lifecycle__"]) == 1
+
+        # 2. Coordinated clear() with shared cuda_graph_meta_buffers releases only blocks
+        #    owned by runner.memory_pool and keeps untagged and other-pool blocks intact.
+        runner.memory_pool = (77, 1)
+        runner.cuda_graph_meta_buffers = global_buffers
+        runner.clear()
+        assert pool_owned_ref() is None
+        assert other_pool_ref() is not None
+        assert untagged_ref() is not None
+        assert len(global_buffers.buffers["__test_graph_pool_lifecycle__"]) == 2
+
+        # 3. Capture-pool isolation in get_buffer: skips other-pool blocks and tags new
+        #    allocations with the active capture pool.
+        orig_empty = torch.empty
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        monkeypatch.setattr(
+            torch,
+            "empty",
+            lambda shape, *, device=None, dtype=torch.uint8: orig_empty(shape, dtype=dtype),
+        )
+        local_bufs = Buffers()
+        local_bufs.buffers["iso"] = [
+            BufferBlock(
+                buffer=orig_empty((8,), dtype=torch.uint8), is_reserved=True, pool_id=(1, 1)
+            ),
+            BufferBlock(
+                buffer=orig_empty((64,), dtype=torch.uint8), is_reserved=True, pool_id=(1, 2)
+            ),
+        ]
+        with mbu.with_capture_pool((1, 2)):
+            reused = local_bufs.get_buffer([4], torch.uint8, "iso", True)
+            assert reused.untyped_storage().data_ptr() == (
+                local_bufs.buffers["iso"][1].buffer.untyped_storage().data_ptr()
+            )
+            fresh = local_bufs.get_buffer([128], torch.uint8, "iso", True)
+            assert fresh.numel() == 128
+            assert local_bufs.buffers["iso"][-1].pool_id == (1, 2)
+
+        # 4. Re-entrant clear_for_pool (e.g. from a GC finalizer during get_buffer)
+        #    defers release until get_buffer exits instead of mutating live blocks.
+        reentrant_backing = orig_empty((16,), dtype=torch.uint8)
+        reentrant_triggered = {"done": False}
+
+        class _TriggerBuf:
+            def numel(self) -> int:
+                if not reentrant_triggered["done"]:
+                    reentrant_triggered["done"] = True
+                    local_bufs.clear_for_pool((2, 1))
+                return reentrant_backing.numel()
+
+            def __getitem__(self, item: slice) -> torch.Tensor:
+                return reentrant_backing[item]
+
+        local_bufs.buffers["reentrant"] = [
+            BufferBlock(buffer=_TriggerBuf(), is_reserved=True, pool_id=(2, 1))
+        ]
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        reentrant_view = local_bufs.get_buffer([4], torch.uint8, "reentrant", False)
+        assert reentrant_view.shape == (4,)
+        assert "reentrant" not in local_bufs.buffers
     finally:
         global_buffers.buffers.pop("__test_graph_pool_lifecycle__", None)
 
@@ -936,6 +1007,8 @@ def test_encoder_runner_clear_releases_private_and_pool_owned_buffers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import weakref
+
+    from tensorrt_llm._torch import nccl_window_graph
 
     runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
     runner.memory_pool = (88, 1)
@@ -956,10 +1029,13 @@ def test_encoder_runner_clear_releases_private_and_pool_owned_buffers(
         BufferBlock(buffer=pool_owned, is_reserved=True, pool_id=(88, 1))
     ]
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "release_nccl_window_graph_owner", lambda _: None
+    )
     del private_meta, pool_owned
 
     try:
-        runner.clear(release_nccl_window_owners=False)
+        runner.clear()
         assert private_meta_ref() is None
         assert pool_owned_ref() is None
         assert not runner.cuda_graph_meta_buffers.buffers

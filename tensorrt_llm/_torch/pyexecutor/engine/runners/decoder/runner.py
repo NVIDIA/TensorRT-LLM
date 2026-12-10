@@ -558,10 +558,18 @@ class DecoderRunner(ScheduledModelRunner):
     def warmup(self, resource_manager: ResourceManager) -> None:
         self._eager_workspace_reclaimer = None
         self._eager_workspace_reclaimer = self._warmup.run(resource_manager)
+        if self._h2d_cache is not None:
+            # Drop warmup shadows (including any from a discarded single-pass retry)
+            # so they do not pin cleared private metadata buffers.
+            self._h2d_cache.clear()
 
     def release_graphs(self, *, release_nccl_window_owners: bool = True) -> None:
         if self._host_uploader is not None:
             self._host_uploader.synchronize()
+        if self._h2d_cache is not None:
+            # Its shadows keep destinations' storages alive; clear before the
+            # graphs' private metadata buffers are released below.
+            self._h2d_cache.clear()
         self._graphs.release(release_nccl_window_owners=release_nccl_window_owners)
 
     def wait_for_input_copy(self) -> None:

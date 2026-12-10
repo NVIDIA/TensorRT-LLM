@@ -8491,19 +8491,20 @@ if IS_CUTLASS_DSL_AVAILABLE:
             compiled_kernel = cls.kernel_cache[key]
             reserve = torch.cuda.is_current_stream_capturing()
 
-            # Allocate row_states once with num_sms rows — large enough for
-            # any ctas_per_group config because group_id < num_groups
-            # <= num_sms // ctas_per_group <= num_sms.  The kernel resets
-            # the slots it used at end-of-kernel, so the buffer stays clean
-            # across calls without re-zeroing (FlashInfer pattern).
-            # extra buffer: 148 * 770 * 4 bytes = 452960 bytes = 440 KB
+            # Size row_states for num_sms rows — large enough for any
+            # ctas_per_group config because group_id < num_groups
+            # <= num_sms // ctas_per_group <= num_sms (148 * 770 * 4 bytes
+            # ~= 440 KB). The kernel resets the slots it used at end-of-kernel,
+            # so each underlying storage only needs zeroing before its first
+            # launch. A zero recorded during CUDA graph capture executes only
+            # on replay, so only an eager zero marks the storage initialized.
             buf_name = cls._row_states_buffer_name
             row_states = cls.buffers.get_buffer([num_sms, cls._state_size],
                                                 torch.int32,
                                                 buffer_name=buf_name,
                                                 reserve_buffer=reserve)
             row_states_storage = row_states.untyped_storage()
-            if reserve or row_states_storage not in cls._initialized_row_states_storages:
+            if row_states_storage not in cls._initialized_row_states_storages:
                 row_states.zero_()
                 if not reserve:
                     cls._initialized_row_states_storages.add(row_states_storage)
