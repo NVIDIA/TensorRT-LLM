@@ -234,9 +234,13 @@ class CSA2Metadata(Metadata):
         self.csa2_replay_query_rows = plan.rows
         for layer, indices in saved_indices.items():
             self.csa2_indices[layer] = indices.index_select(0, plan.rows)
+        waited_sources: set[int] = set()
         for name, published in saved_candidates.items():
             target = getattr(self, name)
             for layer, value in published.items():
+                if layer not in waited_sources:
+                    self.wait_candidates(layer)
+                    waited_sources.add(layer)
                 target[layer] = value.index_select(0, plan.rows)
         self._csa2_last_layer = saved_last_layer
         # Only the sliding window of the context rows is truncated. Generation
@@ -251,8 +255,9 @@ class CSA2Metadata(Metadata):
     def exit_decoder_replay(self, plan: "DecoderReplayPlan") -> None:
         """Restore the rows of the step ``begin_decoder_replay`` described again.
 
-        Only the host description is restored. The device buffers keep the
-        replay values: the next step prepares them again.
+        Restores the host description and, when a replay prepare ran, puts the
+        step's own query lengths back on the device so post-decoder consumers
+        (such as logits gathering) read the original rows.
         """
         if plan.saved_all_rank_num_tokens is not None:
             self.all_rank_num_tokens = plan.saved_all_rank_num_tokens
@@ -263,6 +268,8 @@ class CSA2Metadata(Metadata):
         num_cached[: len(plan.saved_num_cached)] = plan.saved_num_cached
         self.prompt_lens = plan.saved_prompt_lens
         core._set_rows(plan.saved_seq_lens, core.num_contexts)
+        if plan.num_replay_tokens > 0:
+            core.restore_seq_lens(plan.saved_seq_lens)
         core.inputs = self._csa2_step_before_replay
         self._csa2_step_before_replay = None
         self.csa2_replay_query_rows = None

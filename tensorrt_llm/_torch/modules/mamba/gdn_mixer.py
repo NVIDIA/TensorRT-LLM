@@ -38,6 +38,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ...attention.backends import AttentionMetadata
+from ...attention.metadata.core import TrtllmCoreMetadata
 from ...autotuner import AutoTuner
 from ...cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from ...distributed import AllReduceParams
@@ -403,7 +404,7 @@ def _extract_gdn_extra_attrs(layer_idx: str):
     metadata_ref = extra_attrs.get("attention_metadata", None)
     assert metadata_ref is not None, "Attention metadata is not set"
     metadata = metadata_ref()
-    assert isinstance(metadata, AttentionMetadata)
+    assert isinstance(metadata, (AttentionMetadata, TrtllmCoreMetadata))
 
     gdn_layers = extra_attrs.get("gdn_layers", None)
     assert gdn_layers is not None, "GDN layer is not registered"

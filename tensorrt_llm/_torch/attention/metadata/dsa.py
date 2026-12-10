@@ -268,7 +268,6 @@ class DSAMetadata(Metadata):
         self.block_table_expanded = self.get_buffer(
             (max_sequences * rows_per_sequence, max_blocks), torch.int32, "block_table_expanded"
         )
-        self.host_block_table_expanded = self._host_like(self.block_table_expanded)
         # Causal KV window of each context query token.
         self.cu_seqlen_ks = self.get_buffer((max_tokens,), torch.int32, "cu_seqlen_ks")
         self.cu_seqlen_ke = self.get_buffer((max_tokens,), torch.int32, "cu_seqlen_ke")
@@ -398,6 +397,7 @@ class DSAMetadata(Metadata):
             _select_indexer_compress_ratio(self.compress_ratios)
         )
         self.num_ctx_kv_tokens = indexer_params.new_kv_tokens[:num_contexts].sum().item()
+        self.prepare_for_skip_indexer(indexer_params.kv_lens)
         Indexer.prepare_for_update_k_cache(core, indexer_params)
         if num_contexts > 0:
             host_cu_seqlen_ks, host_cu_seqlen_ke = compute_cu_seqlen_kv_bounds_with_cache(
@@ -474,20 +474,6 @@ class DSAMetadata(Metadata):
             self.kv_lens_expanded_cuda[:num_rows].copy_(
                 self.kv_lens_expanded_host[:num_rows], non_blocking=True
             )
-            self._refresh_expanded_block_table(expand_factor)
-
-    def _refresh_expanded_block_table(self, repeat_factor: int) -> None:
-        """Repeat each generation request's indexer page-table row per atom."""
-        core = self._core
-        num_rows = core.num_generations * repeat_factor
-        gen_blocks = self.host_indexer_k_cache_block_offsets[core.num_contexts : core.num_seqs]
-        self.host_block_table_expanded[:num_rows].copy_(
-            gen_blocks.repeat_interleave(repeat_factor, dim=0)
-        )
-        self.block_table_expanded[:num_rows].copy_(
-            self.host_block_table_expanded[:num_rows], non_blocking=True
-        )
-        self.block_table_expanded.clamp_(min=0)
 
     # Device derivation.
 
@@ -537,19 +523,23 @@ class DSAMetadata(Metadata):
                 global_positions = start_positions[req_indices] + token_offsets
                 if self.use_fp8_ds_mla:
                     self.token_positions_cuda[:num_tokens] = global_positions.to(torch.int32)
-                index_head_dim = manager.index_head_dim
-                use_fp4 = getattr(manager, "use_fp4", False)
-                fp8_indices, scale_indices = _compute_slot_mappings(
-                    global_positions,
-                    self.indexer_k_cache_block_offsets,
-                    req_indices,
-                    index_head_dim,
-                    self._tokens_per_block,
-                    self.indexer_quant_block_size,
-                    data_bytes_per_token=index_head_dim // 2 if use_fp4 else index_head_dim,
-                )
-                self.slot_mapping_fp8[:num_tokens] = fp8_indices
-                self.slot_mapping_scale[:num_tokens] = scale_indices
+                # Compressed indexer layers (ratio > 1) write compressed slot
+                # mappings in prepare_indexer_host() and do not index one cache
+                # row per uncompressed token.
+                if self._indexer_compress_ratio <= 1:
+                    index_head_dim = manager.index_head_dim
+                    use_fp4 = getattr(manager, "use_fp4", False)
+                    fp8_indices, scale_indices = _compute_slot_mappings(
+                        global_positions,
+                        self.indexer_k_cache_block_offsets,
+                        req_indices,
+                        index_head_dim,
+                        self._tokens_per_block,
+                        self.indexer_quant_block_size,
+                        data_bytes_per_token=index_head_dim // 2 if use_fp4 else index_head_dim,
+                    )
+                    self.slot_mapping_fp8[:num_tokens] = fp8_indices
+                    self.slot_mapping_scale[:num_tokens] = scale_indices
             if num_generations > 0:
                 gen_kv_lens = core.kv_lens_cuda[num_contexts:num_seqs]
                 torch.cumsum(
@@ -638,6 +628,11 @@ class DSAMetadata(Metadata):
             self.kv_lens_expanded_cuda[:num_rows].copy_(
                 gen_indexer_kv_lens.repeat_interleave(self.dsl_expand_factor)
             )
+            self.block_table_expanded[:num_rows].copy_(
+                self.indexer_k_cache_block_offsets[
+                    core.num_contexts : core.num_seqs
+                ].repeat_interleave(self.dsl_expand_factor, dim=0)
+            )
             self._schedule_expanded_rows(num_rows)
 
     def _schedule_expanded_rows(self, num_rows: int) -> None:
@@ -678,6 +673,24 @@ class DSAMetadata(Metadata):
         range_row = torch.arange(self.num_sparse_topk, device=device)
         mask = range_row <= position_ids.unsqueeze(1)
         return torch.where(mask, range_row, -1)
+
+    def prepare_for_skip_indexer(self, kv_lens: torch.Tensor) -> None:
+        """Decide per phase whether all requests fit inside ``num_sparse_topk``."""
+        core = self._core
+        if not self.enable_indexer_skip or self._indexer_compress_ratio > 1:
+            self.skip_indexer_for_ctx_reqs = False
+            self.skip_indexer_for_gen_reqs = False
+            return
+        num_extra = core.kv_cache_params.num_extra_kv_tokens
+        limit = self.num_sparse_topk - num_extra
+        num_contexts = core.num_contexts
+        num_seqs = core.num_seqs
+        self.skip_indexer_for_ctx_reqs = (
+            num_contexts > 0 and kv_lens[:num_contexts].max().item() <= limit
+        )
+        self.skip_indexer_for_gen_reqs = (
+            core.num_generations > 0 and kv_lens[num_contexts:num_seqs].max().item() <= limit
+        )
 
     def prepare_dense_topk_indices(self, kv_lens: torch.Tensor, device: bool = False) -> None:
         """Dense top-k of the requests short enough to skip the indexer."""

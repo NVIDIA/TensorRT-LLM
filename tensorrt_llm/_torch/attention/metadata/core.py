@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional
 import torch
 
 from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
+from tensorrt_llm.math_utils import ceil_div
 
 from .base import Metadata, _Registry, build_metadata
 
@@ -298,6 +299,26 @@ class TrtllmCoreMetadata(Metadata):
         self._mla_ctx_cu_seqlens_valid = False
         self._cute_dsl_mla_split_plan_key = None
 
+    def _generation_block_offsets_need_capacity(self) -> bool:
+        """Whether generation block-offset rows need their configured capacity."""
+        return (
+            self.draft_kv_cache_manager is not None
+            or self.config.max_draft_tokens > 0
+            or bool(getattr(self, "is_spec_decoding_enabled", False))
+            or (self.kv_cache_params is not None and bool(self.kv_cache_params.num_extra_kv_tokens))
+            or (
+                self.runtime_features is not None
+                and self.runtime_features.has_speculative_draft_tokens
+            )
+        )
+
+    def restore_seq_lens(self, seq_lens: torch.Tensor) -> None:
+        """Put the step's own query lengths back on the device after a re-described forward."""
+        num_seqs = seq_lens.shape[0]
+        self.base_seq_lens_cuda[:num_seqs].copy_(maybe_pin_memory(seq_lens), non_blocking=True)
+        self._seq_lens_cuda[:num_seqs].copy_(self.base_seq_lens_cuda[:num_seqs])
+        self.invalidate_step_caches()
+
     def _stage_host(self, inputs: "BatchInputs") -> None:
         """Copy the step's host values into the device buffers."""
         self.request_ids = inputs.request_ids
@@ -338,10 +359,21 @@ class TrtllmCoreMetadata(Metadata):
             f"exceeds the KV cache manager's maximum supported length "
             f"({manager.max_seq_len})."
         )
-        # The full block-table width: device-side length updates (overlap
-        # scheduler, draft steps) read columns past the host lengths.
+        # On the non-speculative path the host kv_lens snapshot bounds every
+        # block-table access, so the staged/H2D width can be capped at the
+        # batch's maximum instead of max_seq_len's worth of columns.
+        # Speculative decoding stages the full width because device-side
+        # length updates and draft steps may read past the host lengths.
+        max_blocks = None
+        if not self._generation_block_offsets_need_capacity() and manager.tokens_per_block:
+            max_blocks = ceil_div(max_kv_len, manager.tokens_per_block)
         manager.copy_batch_block_offsets(
-            self.kv_cache_block_offsets, self.request_ids, self.beam_width, num_contexts, num_seqs
+            self.kv_cache_block_offsets,
+            self.request_ids,
+            self.beam_width,
+            num_contexts,
+            num_seqs,
+            max_blocks=max_blocks,
         )
         # The host KV lengths the FMHA kernels read exclude the extra draft tokens.
         self.kv_lens_runtime = kv_lens[:num_seqs]
@@ -478,3 +510,6 @@ class TrtllmCoreMetadata(Metadata):
     @contextlib.contextmanager
     def mixed_precision_kv_staging(self, layer_idx: int) -> Iterator[None]:
         yield
+
+    def get_mixed_precision_kv_view(self, layer_idx: int) -> None:
+        return None

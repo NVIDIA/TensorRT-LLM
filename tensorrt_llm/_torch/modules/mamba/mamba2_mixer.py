@@ -30,6 +30,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ...attention.backends import AttentionMetadata
+from ...attention.metadata.core import TrtllmCoreMetadata
 from ...model_config import ModelConfig
 from ...peft.lora.layer import LoraLayer, LoraModuleType
 from ...pyexecutor.breakable_cuda_graph import (eager_on_graph,
@@ -58,7 +59,7 @@ def _extract_mamba2_extra_attrs(layer_idx: str):
     metadata_ref = extra_attrs.get("attention_metadata", None)
     assert metadata_ref is not None, "Attention metadata is not set"
     metadata = metadata_ref()
-    assert isinstance(metadata, AttentionMetadata)
+    assert isinstance(metadata, (AttentionMetadata, TrtllmCoreMetadata))
 
     mamba2_layers = extra_attrs.get("mamba2_layers", None)
     assert mamba2_layers is not None, "Mamba2 layer is not registered"

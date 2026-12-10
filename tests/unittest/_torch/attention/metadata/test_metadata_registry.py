@@ -1,0 +1,366 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only unit tests for the feature-split attention metadata framework."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.attention.backends import interface as interface_module
+from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
+from tensorrt_llm._torch.attention.metadata import chunked_prefill as chunked_prefill_module
+from tensorrt_llm._torch.attention.metadata import core as core_module
+from tensorrt_llm._torch.attention.metadata import mla_context as mla_context_module
+from tensorrt_llm._torch.attention.metadata.base import (
+    ATTENTION_METADATA_ENV,
+    Metadata,
+    _Registry,
+    attention_metadata_mode,
+    build_metadata,
+)
+from tensorrt_llm._torch.attention.metadata.batch_inputs import BatchInputs
+from tensorrt_llm._torch.attention.metadata.chunked_prefill import (
+    MERGE_OP_COPY,
+    MERGE_OP_MERGE,
+    MERGE_OP_SKIP,
+    ChunkedPrefillMetadata,
+)
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+from tensorrt_llm._torch.attention.metadata.draft.dense_linear import DenseLinearDraftMetadata
+from tensorrt_llm._torch.attention.metadata.draft.linear import LinearDraftMetadata
+from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_dense_linear import (
+    SharedKVCacheDenseLinearDraftMetadata,
+)
+from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_linear import (
+    SharedKVCacheLinearDraftMetadata,
+)
+from tensorrt_llm._torch.attention.metadata.mla_context import MlaContextMetadata
+from tensorrt_llm._torch.attention.metadata.sparse import SparseMetadata
+from tensorrt_llm._torch.attention.metadata.spec_decoding import SpecDecodingMetadata
+from tensorrt_llm._torch.metadata import KVCacheParams
+
+pytestmark = pytest.mark.cpu_only
+
+
+def _dummy_inputs(**overrides) -> BatchInputs:
+    base = dict(
+        seq_lens=torch.zeros((0,), dtype=torch.int),
+        num_contexts=0,
+        request_ids=[],
+        prompt_lens=[],
+        kv_cache_params=KVCacheParams(use_cache=True),
+    )
+    base.update(overrides)
+    return BatchInputs(**base)
+
+
+@pytest.mark.parametrize(
+    ("env_val", "expected"),
+    [
+        (None, "old"),
+        ("", "old"),
+        ("   ", "old"),
+        ("old", "old"),
+        ("OLD", "old"),
+        ("new", "new"),
+        (" New ", "new"),
+    ],
+)
+def test_attention_metadata_mode(
+    monkeypatch: pytest.MonkeyPatch, env_val: str | None, expected: str
+) -> None:
+    if env_val is None:
+        monkeypatch.delenv(ATTENTION_METADATA_ENV, raising=False)
+    else:
+        monkeypatch.setenv(ATTENTION_METADATA_ENV, env_val)
+    assert attention_metadata_mode() == expected
+
+
+def test_attention_metadata_mode_rejects_invalid(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(ATTENTION_METADATA_ENV, "legacy")
+    with pytest.raises(ValueError, match=ATTENTION_METADATA_ENV):
+        attention_metadata_mode()
+
+
+def test_registry_duplicate_public_field_raises_type_error() -> None:
+    class FeatureA(Metadata):
+        def __init__(self, registry: _Registry, inputs: BatchInputs) -> None:
+            super().__init__(registry, inputs)
+            self.shared_name = 1
+
+    class FeatureB(Metadata):
+        def __init__(self, registry: _Registry, inputs: BatchInputs) -> None:
+            super().__init__(registry, inputs)
+            self.shared_name = 2
+
+    with pytest.raises(TypeError, match="shared_name"):
+        build_metadata([FeatureA, FeatureB], _dummy_inputs())
+
+
+def test_registry_subclass_stand_in_and_prepare_order() -> None:
+    order: list[str] = []
+
+    class BaseFeature(Metadata):
+        def __init__(self, registry: _Registry, inputs: BatchInputs) -> None:
+            super().__init__(registry, inputs)
+            self.base_val = "base"
+
+        def prepare(self, inputs: BatchInputs) -> None:
+            order.append(type(self).__name__)
+
+    class DerivedFeature(BaseFeature):
+        def __init__(self, registry: _Registry, inputs: BatchInputs) -> None:
+            super().__init__(registry, inputs)
+            self.derived_val = "derived"
+
+    class ConsumerFeature(Metadata):
+        requires = (BaseFeature,)
+
+        def __init__(self, registry: _Registry, inputs: BatchInputs) -> None:
+            super().__init__(registry, inputs)
+            self.consumer_val = 0
+
+        def prepare(self, inputs: BatchInputs) -> None:
+            order.append(type(self).__name__)
+
+    root = build_metadata([ConsumerFeature, DerivedFeature], _dummy_inputs())
+    assert isinstance(root, ConsumerFeature)
+    assert isinstance(root.get_metadata(BaseFeature), DerivedFeature)
+    assert root.get_metadata(DerivedFeature) is root.get_metadata(BaseFeature)
+    assert root.attached_types() == [DerivedFeature, ConsumerFeature]
+    root.prepare_all(_dummy_inputs())
+    assert order == ["DerivedFeature", "ConsumerFeature"]
+
+
+def test_registry_attribute_routing_and_unknown_name() -> None:
+    class Owner(Metadata):
+        def __init__(self, registry: _Registry, inputs: BatchInputs) -> None:
+            super().__init__(registry, inputs)
+            self.public_x = 10
+            self._private_y = 20
+
+    class Peer(Metadata):
+        requires = (Owner,)
+
+        def __init__(self, registry: _Registry, inputs: BatchInputs) -> None:
+            super().__init__(registry, inputs)
+            self.peer_z = 30
+
+    owner = build_metadata([Owner, Peer], _dummy_inputs())
+    peer = owner.get_metadata(Peer)
+    assert peer is not None
+    assert peer.public_x == 10
+    assert peer._private_y == 20
+    assert owner.peer_z == 30
+
+    # Non-owner __setattr__ writes through to the owner.
+    peer.public_x = 99
+    assert owner.public_x == 99
+    assert "public_x" not in vars(peer)
+
+    with pytest.raises(AttributeError):
+        _ = owner.nonexistent_field
+    with pytest.raises(AttributeError):
+        _ = getattr(owner, "__nonexistent_dunder__")
+
+
+def test_chunked_prefill_prepare_partitions_and_merge_ops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chunked_prefill_module, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(torch.Tensor, "cuda", lambda self, **kwargs: self.clone())
+
+    class StubCore(TrtllmCoreMetadata):
+        def __init__(self, registry: _Registry, inputs: BatchInputs) -> None:
+            Metadata.__init__(self, registry, inputs)
+            self._num_contexts = 0
+            self._num_seqs = 0
+
+        @property
+        def num_contexts(self) -> int:
+            return self._num_contexts
+
+        @property
+        def num_seqs(self) -> int:
+            return self._num_seqs
+
+    class StubMlaContext(MlaContextMetadata):
+        requires = (TrtllmCoreMetadata,)
+
+        def __init__(self, registry: _Registry, inputs: BatchInputs) -> None:
+            Metadata.__init__(self, registry, inputs)
+            self.num_ctx_cached_tokens = 0
+
+    def run_case(cached_tokens: list[int], total_chunk_size: int) -> ChunkedPrefillMetadata:
+        cfg = _dummy_inputs(
+            runtime_features=AttentionRuntimeFeatures(
+                chunked_prefill=True,
+                chunk_size=total_chunk_size,
+                chunked_prefill_buffer_batch_size=1,
+            )
+        )
+        root = build_metadata([StubCore, StubMlaContext, ChunkedPrefillMetadata], cfg)
+        core = root.get_metadata(StubCore)
+        mla = root.get_metadata(StubMlaContext)
+        chunked = root.get_metadata(ChunkedPrefillMetadata)
+        assert core is not None and mla is not None and chunked is not None
+        core._num_contexts = len(cached_tokens)
+        core._num_seqs = len(cached_tokens)
+        mla.num_ctx_cached_tokens = sum(cached_tokens)
+        step = _dummy_inputs(
+            seq_lens=torch.ones((len(cached_tokens),), dtype=torch.int),
+            num_contexts=len(cached_tokens),
+            kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=cached_tokens),
+        )
+        chunked.prepare(step)
+        return chunked
+
+    # Case 1: [0, 5, 12] with total_chunk_size=8 -> 3 loops (5+3, 8, 1).
+    c1 = run_case([0, 5, 12], 8)
+    assert c1.chunked_loop_num == 3
+    assert c1.max_chunk_len_per_loop == [5, 8, 1]
+    assert c1.host_chunked_seq_len.tolist() == [[0, 5, 3], [0, 0, 8], [0, 0, 1]]
+    assert c1.host_chunked_global_offset.tolist() == [[0, 0, 0], [0, 5, 3], [0, 0, 11], [0, 0, 12]]
+    assert c1.host_merge_op_tensor.tolist() == [
+        [MERGE_OP_SKIP, MERGE_OP_COPY, MERGE_OP_COPY],
+        [MERGE_OP_SKIP, MERGE_OP_SKIP, MERGE_OP_MERGE],
+        [MERGE_OP_SKIP, MERGE_OP_SKIP, MERGE_OP_MERGE],
+        [MERGE_OP_COPY, MERGE_OP_MERGE, MERGE_OP_MERGE],
+    ]
+
+    # Case 2: Exact multiple of total_chunk_size with an uncached request in the middle.
+    c2 = run_case([8, 0, 16], 8)
+    assert c2.chunked_loop_num == 3
+    assert c2.max_chunk_len_per_loop == [8, 8, 8]
+    assert c2.host_chunked_seq_len.tolist() == [[8, 0, 0], [0, 0, 8], [0, 0, 8]]
+    assert c2.host_merge_op_tensor.tolist() == [
+        [MERGE_OP_COPY, MERGE_OP_SKIP, MERGE_OP_SKIP],
+        [MERGE_OP_SKIP, MERGE_OP_SKIP, MERGE_OP_COPY],
+        [MERGE_OP_SKIP, MERGE_OP_SKIP, MERGE_OP_MERGE],
+        [MERGE_OP_MERGE, MERGE_OP_COPY, MERGE_OP_MERGE],
+    ]
+
+
+def _patch_cpu_core_allocations(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        interface_module.AttentionMetadata,
+        "get_empty",
+        staticmethod(
+            lambda buffers, tensor_shape, dtype, cache_name, capture_graph=False: torch.zeros(
+                tensor_shape, dtype=dtype
+            )
+        ),
+    )
+    orig_empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        if kwargs.get("device") == "cuda":
+            kwargs = {**kwargs, "device": "cpu"}
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(core_module, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(mla_context_module, "prefer_pinned", lambda: False)
+
+
+def _fake_kv_manager():
+    return SimpleNamespace(
+        num_pools=1,
+        max_blocks_per_seq=4,
+        max_seq_len=64,
+        tokens_per_block=16,
+        host_kv_cache_block_offsets=torch.zeros((1, 4, 2, 4), dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize(
+    ("draft_cls", "draft_mode", "expect_ok"),
+    [
+        (DenseLinearDraftMetadata, "none", False),
+        (DenseLinearDraftMetadata, "same", False),
+        (DenseLinearDraftMetadata, "separate", True),
+        (LinearDraftMetadata, "none", False),
+        (LinearDraftMetadata, "same", False),
+        (LinearDraftMetadata, "separate", True),
+        (SharedKVCacheDenseLinearDraftMetadata, "none", True),
+        (SharedKVCacheDenseLinearDraftMetadata, "same", True),
+        (SharedKVCacheDenseLinearDraftMetadata, "separate", False),
+        (SharedKVCacheLinearDraftMetadata, "none", True),
+        (SharedKVCacheLinearDraftMetadata, "same", True),
+        (SharedKVCacheLinearDraftMetadata, "separate", False),
+    ],
+)
+def test_draft_cache_manager_compatibility_guards(
+    monkeypatch: pytest.MonkeyPatch,
+    draft_cls: type[Metadata],
+    draft_mode: str,
+    expect_ok: bool,
+) -> None:
+    _patch_cpu_core_allocations(monkeypatch)
+    target_mgr = _fake_kv_manager()
+    draft_mgr = (
+        None
+        if draft_mode == "none"
+        else (target_mgr if draft_mode == "same" else _fake_kv_manager())
+    )
+    cfg = _dummy_inputs(
+        max_num_requests=2,
+        max_num_tokens=8,
+        max_num_sequences=2,
+        kv_cache_manager=target_mgr,
+        draft_kv_cache_manager=draft_mgr,
+    )
+    types = [TrtllmCoreMetadata, SpecDecodingMetadata, SparseMetadata, draft_cls]
+    if not expect_ok:
+        with pytest.raises(ValueError, match="draft KV cache"):
+            build_metadata(types, cfg)
+    else:
+        core = build_metadata(types, cfg)
+        draft = core.get_metadata(draft_cls)
+        assert draft is not None
+        expected_mgr = draft_mgr if draft_mode == "separate" else target_mgr
+        assert draft.draft_set.kv_cache_manager is expected_mgr
+
+
+@pytest.mark.parametrize(
+    ("draft_cls", "separate"),
+    [
+        (DenseLinearDraftMetadata, True),
+        (SharedKVCacheDenseLinearDraftMetadata, False),
+    ],
+)
+@pytest.mark.parametrize("chunked_prefill", [False, True])
+def test_eagle3_mla_drafter_attaches_mla_context_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    draft_cls: type[Metadata],
+    separate: bool,
+    chunked_prefill: bool,
+) -> None:
+    _patch_cpu_core_allocations(monkeypatch)
+    target_mgr = _fake_kv_manager()
+    draft_mgr = _fake_kv_manager() if separate else None
+    cfg = _dummy_inputs(
+        max_num_requests=2,
+        max_num_tokens=8,
+        max_num_sequences=2,
+        kv_cache_manager=target_mgr,
+        draft_kv_cache_manager=draft_mgr,
+        runtime_features=AttentionRuntimeFeatures(
+            cache_reuse=True,
+            chunked_prefill=chunked_prefill,
+            chunk_size=16,
+            chunked_prefill_buffer_batch_size=1,
+        ),
+        draft_is_mla=True,
+    )
+    core = build_metadata(
+        [TrtllmCoreMetadata, SpecDecodingMetadata, SparseMetadata, draft_cls], cfg
+    )
+    draft = core.get_metadata(draft_cls)
+    assert draft is not None
+    assert draft.draft_set.get_metadata(MlaContextMetadata) is not None
+    assert draft.draft_set.enable_context_mla_with_cached_kv is True
+    assert (draft.draft_set.get_metadata(ChunkedPrefillMetadata) is not None) is chunked_prefill
