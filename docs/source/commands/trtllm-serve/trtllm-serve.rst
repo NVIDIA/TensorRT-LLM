@@ -645,7 +645,7 @@ Start a profile window. All fields in the JSON body are optional.
    * - ``output_dir``
      - string
      - Directory where chrome traces are written. Defaults to ``$TLLM_TORCH_PROFILER_DIR`` if set, otherwise a temporary directory. One trace file per rank is written as ``trtllm-trace-<profile_id>-rank-<N>.json``; ``<profile_id>`` is a timestamp + short uuid so successive cycles don't collide.
-       Without runtime-control request signing, an explicit path requires a nonempty ``TLLM_TORCH_PROFILER_DIR`` and is validated on the HTTP frontend to resolve within it (relative paths resolve from ``TLLM_TORCH_PROFILER_DIR``; multi-node workers should share consistent mount/symlink paths). Signed requests may specify any server-side path (signed relative paths resolve from the worker's current working directory).
+       Without runtime-control request signing, an explicit path requires a nonempty ``TLLM_TORCH_PROFILER_DIR``, must be written under ``TLLM_TORCH_PROFILER_DIR`` or its real path, and must resolve within it (relative paths resolve from ``TLLM_TORCH_PROFILER_DIR``; the server forwards the configured-root spelling so each rank resolves ``TLLM_TORCH_PROFILER_DIR`` through its own mounts). Signed requests may specify any server-side path (signed relative paths resolve from the worker's current working directory).
    * - ``num_steps``
      - int
      - Number of engine iterations to capture. When set, the engine stops the window automatically and you do not need to call ``/stop_profile``. When omitted, profiling runs until ``/stop_profile`` is called.

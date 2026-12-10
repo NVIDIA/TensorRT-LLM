@@ -571,19 +571,76 @@ def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
     return begin_prefix, guided
 
 
+_MAX_PROFILE_OUTPUT_DIR_LEN = 4096
+_MAX_PROFILE_PATH_COMPONENT_BYTES = 255
+_PROFILE_OUTSIDE_ROOT_ERROR = (
+    "output_dir must stay within TLLM_TORCH_PROFILER_DIR "
+    "when request signing is disabled")
+
+
+def _realpath_reject_loops(path: str) -> str:
+    """Resolve ``path`` strictly, tolerating missing leaf directories while rejecting symlink loops."""
+    tail: list[str] = []
+    cur = path
+    while True:
+        try:
+            base = os.path.realpath(cur, strict=True)
+            os.stat(cur)
+            if not os.path.isdir(base):
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+            break
+        except FileNotFoundError:
+            stripped = cur.rstrip(os.sep)
+            if stripped and os.path.islink(stripped):
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from None
+            parent, name = os.path.split(cur)
+            if parent == cur:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from None
+            if name and name != ".":
+                if (name == ".." or len(os.fsencode(name))
+                        > _MAX_PROFILE_PATH_COMPONENT_BYTES):
+                    raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from None
+                tail.append(name)
+            cur = parent or "."
+        except OSError as exc:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from exc
+    if not tail:
+        return base
+    return os.path.join(base, *reversed(tail))
+
+
 def _resolve_unsigned_profile_output_dir(output_dir: str) -> str:
     root_env = os.environ.get("TLLM_TORCH_PROFILER_DIR")
     if not root_env:
         raise ValueError("output_dir needs runtime-control request signing "
                          "or TLLM_TORCH_PROFILER_DIR")
+    if len(output_dir) > _MAX_PROFILE_OUTPUT_DIR_LEN:
+        raise ValueError(
+            f"output_dir must be at most {_MAX_PROFILE_OUTPUT_DIR_LEN} characters"
+        )
 
-    resolved_root = os.path.realpath(root_env)
-    resolved_target = os.path.realpath(os.path.join(resolved_root, output_dir))
-    if os.path.commonpath([resolved_root, resolved_target]) == resolved_root:
-        return resolved_target
+    root_abs = os.path.commonpath([os.path.abspath(root_env)])
+    resolved_root = _realpath_reject_loops(root_env)
+    if os.path.isabs(output_dir):
+        abs_target = os.path.abspath(output_dir)
+        in_configured = os.path.commonpath([root_abs, abs_target]) == root_abs
+        in_resolved = (os.path.commonpath([resolved_root,
+                                           abs_target]) == resolved_root)
+        if not in_configured and not in_resolved:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+        candidate = output_dir
+    else:
+        candidate = os.path.join(resolved_root, output_dir)
 
-    raise ValueError("output_dir must stay within TLLM_TORCH_PROFILER_DIR "
-                     "when request signing is disabled")
+    resolved = _realpath_reject_loops(candidate)
+    if os.path.commonpath([resolved_root, resolved]) != resolved_root:
+        raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+    rel = os.path.relpath(resolved, resolved_root)
+    forwarded = root_env if rel == "." else os.path.join(root_env, rel)
+    if (len(os.fsencode(resolved)) >= _MAX_PROFILE_OUTPUT_DIR_LEN
+            or len(os.fsencode(forwarded)) >= _MAX_PROFILE_OUTPUT_DIR_LEN):
+        raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+    return forwarded
 
 
 def _new_media_dir(root: Path) -> Path:

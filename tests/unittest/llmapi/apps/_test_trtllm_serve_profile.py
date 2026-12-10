@@ -144,7 +144,7 @@ def test_unsigned_start_profile_accepts_canonical_path_under_symlinked_root(
 
     assert response.status_code == 200
     server.generator.start_profile.assert_called_once()
-    assert server.generator.start_profile.call_args.kwargs["output_dir"] == canonical_target
+    assert server.generator.start_profile.call_args.kwargs["output_dir"] == str(link_root / "run")
 
 
 def test_unsigned_start_profile_resolves_symlink_before_parent_traversal(
@@ -161,12 +161,10 @@ def test_unsigned_start_profile_resolves_symlink_before_parent_traversal(
 
     assert response.status_code == 200
     server.generator.start_profile.assert_called_once()
-    assert server.generator.start_profile.call_args.kwargs["output_dir"] == str(
-        (root / "a" / "run").resolve()
-    )
+    assert server.generator.start_profile.call_args.kwargs["output_dir"] == str(root / "a" / "run")
 
 
-@pytest.mark.parametrize("path_kind", ["absolute", "parent", "symlink"])
+@pytest.mark.parametrize("path_kind", ["absolute", "parent", "symlink", "loop"])
 def test_unsigned_start_profile_rejects_paths_outside_root(
     server_with_mock_generator, tmp_path, monkeypatch, path_kind
 ):
@@ -179,6 +177,11 @@ def test_unsigned_start_profile_rejects_paths_outside_root(
         outside.mkdir()
         (root / "link").symlink_to(outside, target_is_directory=True)
         output_dir = "link/capture"
+    elif path_kind == "loop":
+        outside.mkdir()
+        (root / "out_link").symlink_to(outside, target_is_directory=True)
+        (root / "lp").symlink_to("lp/../out_link")
+        output_dir = "lp/x"
     elif path_kind == "parent":
         output_dir = "../traces-other"
     else:
@@ -193,6 +196,14 @@ def test_unsigned_start_profile_rejects_paths_outside_root(
         ),
     }
     server.generator.start_profile.assert_not_called()
+
+
+def test_resolve_unsigned_profile_output_dir_rejects_overlong_path(tmp_path, monkeypatch):
+    from tensorrt_llm.serve.openai_server import _resolve_unsigned_profile_output_dir
+
+    monkeypatch.setenv("TLLM_TORCH_PROFILER_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="at most 4096 characters"):
+        _resolve_unsigned_profile_output_dir("a" * 4097)
 
 
 @pytest.mark.parametrize("root", [None, ""], ids=["unset", "empty"])
@@ -266,12 +277,18 @@ def profile_client(tmp_path):
         {"start_step": True},
         {"with_stack": "yes"},
         {"output_dir": ""},
+        {"output_dir": "a/" * 2049},
     ],
 )
-def test_invalid_profile_options_rejected_by_http_schema(profile_client, payload):
+def test_invalid_profile_options_rejected_by_http_schema(
+    profile_client, payload, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TLLM_TORCH_PROFILER_DIR", str(tmp_path))
     client, server = profile_client
     response = client.post("/start_profile", json=payload)
     assert response.status_code == 400
+    if payload == {"output_dir": "a/" * 2049}:
+        assert "string_too_long" in str(response.json())
     server.generator.start_profile.assert_not_called()
 
 

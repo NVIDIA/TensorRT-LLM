@@ -215,7 +215,7 @@ To get more detailed metrics besides the key metrics above, there is an [experim
 
 > **Beta.** Applies to the PyTorch executor (`PyExecutor`).
 
-`trtllm-serve` exposes two HTTP endpoints that control iteration-scoped profiling of the backend engine at runtime — no restart and no env vars required:
+`trtllm-serve` exposes two HTTP endpoints that control iteration-scoped profiling of the backend engine at runtime without restarting the server (set `TLLM_TORCH_PROFILER_DIR`, or enable runtime-control request signing, when passing an explicit `output_dir`):
 
 * `POST /start_profile` — start a window, optionally bounded by `num_steps`.
 * `POST /stop_profile` — flush the window. Only needed if `/start_profile` was called without `num_steps`.
@@ -290,7 +290,7 @@ curl -s -X POST http://127.0.0.1:8000/start_profile \
 
 ### Troubleshooting
 
-> `output_dir` is a server-side filesystem path created and written by every rank. For multi-node jobs, use a shared directory with consistent mount/symlink paths across all ranks. Without runtime-control request signing, an explicit `output_dir` requires a nonempty `TLLM_TORCH_PROFILER_DIR` and is validated on the HTTP frontend to resolve within it (relative paths resolve from `TLLM_TORCH_PROFILER_DIR`). If you omit `output_dir`, the server uses `TLLM_TORCH_PROFILER_DIR` when configured. Otherwise rank 0 creates a temporary directory, and peers use a local temporary directory if the rank 0 path is inaccessible. When `TRTLLM_RUNTIME_CONTROL_API_KEY` (or the server's `runtime_control_api_key`) is configured, both profiling endpoints require signed requests, and `/start_profile` may specify any server-side path (signed relative paths resolve from the worker's current working directory).
+> `output_dir` is a server-side filesystem path created and written by every rank. For multi-node jobs, use a shared directory visible to all ranks. Without runtime-control request signing, an explicit `output_dir` requires a nonempty `TLLM_TORCH_PROFILER_DIR`, must be written under `TLLM_TORCH_PROFILER_DIR` or its real path, and must resolve within it (relative paths resolve from `TLLM_TORCH_PROFILER_DIR`; the server forwards the configured-root spelling so each rank resolves `TLLM_TORCH_PROFILER_DIR` through its own mounts). If you omit `output_dir`, the server uses `TLLM_TORCH_PROFILER_DIR` when configured. Otherwise rank 0 creates a temporary directory, and peers use a local temporary directory if the rank 0 path is inaccessible. When `TRTLLM_RUNTIME_CONTROL_API_KEY` (or the server's `runtime_control_api_key`) is configured, both profiling endpoints require signed requests, and `/start_profile` may specify any server-side path (signed relative paths resolve from the worker's current working directory).
 
 | Symptom | Cause / fix |
 | --- | --- |

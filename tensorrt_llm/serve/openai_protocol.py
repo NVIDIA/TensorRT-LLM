@@ -2865,12 +2865,13 @@ class StartProfileRequest(OpenAIBaseModel):
     output_dir: Optional[str] = Field(
         default=None,
         min_length=1,
+        max_length=4096,
         description="Directory where chrome traces are written. Defaults "
         "to the TLLM_TORCH_PROFILER_DIR environment variable, "
         "then one temporary directory for all ranks. Without runtime-control "
-        "request signing, an explicit path requires TLLM_TORCH_PROFILER_DIR "
-        "and must resolve within it. Relative paths are resolved from that directory."
-    )
+        "request signing, an explicit path requires TLLM_TORCH_PROFILER_DIR, "
+        "must be written under it or its real path, and must resolve within it. "
+        "Relative paths are resolved from that directory.")
     num_steps: Optional[PositiveInt] = Field(
         default=None,
         strict=True,
