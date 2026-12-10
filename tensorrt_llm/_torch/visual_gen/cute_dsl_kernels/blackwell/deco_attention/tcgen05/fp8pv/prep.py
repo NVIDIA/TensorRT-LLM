@@ -79,10 +79,10 @@ def _launch_chain(
     v_grid, qgrid, egrid, v_counted = grids
     rank, separate, eig, two_row_sets, rows_mode, pdl, grams = config
     # the shape of the call, and the sizes of its launches that follow from it
-    B, S, H = (Int32(n) for n in q.shape[:3])
+    B, SQ, H = (Int32(n) for n in q.shape[:3])
     SK = Int32(k.shape[1])
     BH = B * H
-    NB = (S + (KEY_TILE - 1)) // KEY_TILE
+    NB = (SQ + (KEY_TILE - 1)) // KEY_TILE
     NBK = (SK + (KEY_TILE - 1)) // KEY_TILE
     v_units = B * ((SK + (V_BLOCK - 1)) // V_BLOCK)
     ntiles = BH * (NB + NBK)
@@ -98,7 +98,7 @@ def _launch_chain(
             rows_k,
             hadamard,
             ut_q,
-            S,
+            SQ,
             SK,
             H,
             QP,
@@ -147,7 +147,7 @@ def _launch_chain(
         op, _gemm_view(k), a_layout, (128, 128, 128), tiled_mma
     )
     qk_args = (tiled_mma, tma_q, tma_k, hadamard, ut_q, ut_k, q4, k4, q_sfv, k_sfv, gmax)
-    qkp = qk_kernel(*qk_args, S, SK, H, NB, NBK, ntiles, lens, rank, with_lens, separate)
+    qkp = qk_kernel(*qk_args, SQ, SK, H, NB, NBK, ntiles, lens, rank, with_lens, separate)
     qkp.launch(grid=(qgrid, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
     encode_kernel(
         q_sfv, k_sfv, q_sf, k_sf, gmax, score_scale, BH * NB, BH * NBK, v8_scale, min_prod, rank
@@ -245,10 +245,10 @@ def _ffi_tensor(t: torch.Tensor) -> cute.Tensor:
 _HOST_OPERANDS = ("q4", "k4", "q_sf", "k_sf", "score_scale", "v8", "v_mean", "v8_scale")
 
 
-def scratch(B: int, S: int, SK: int, H: int, rank: tuple[int, int], bases: str) -> Layout:
+def scratch(B: int, SQ: int, SK: int, H: int, rank: tuple[int, int], bases: str) -> Layout:
     """Return the scratch of the chain at this shape, rank and bases, name -> (dtype, shape); every call rewrites it
     first, except uT under a caller's basis."""
-    NB, NBK = key_tiles(S), key_tiles(SK)
+    NB, NBK = key_tiles(SQ), key_tiles(SK)
     atoms = qk_scale_atoms(qk_channels(rank))
     directions = eig_directions(rank)
     return {
@@ -293,9 +293,9 @@ def run(
     * comp: the compensation of the call (inputs.Compensation). The eigensolver reads supplied grams or samples
       rows. With a caller's basis or rank (0, 0) it is not launched.
     """
-    B, S, H, _ = q.shape
+    B, SQ, H, _ = q.shape
     SK = k.shape[1]
-    NB, NBK = key_tiles(S), key_tiles(SK)
+    NB, NBK = key_tiles(SQ), key_tiles(SK)
     dev = q.device
     nsm = num_sms(dev)
     BH = B * H

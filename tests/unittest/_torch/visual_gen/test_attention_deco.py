@@ -121,16 +121,16 @@ def _random_qkv(
     device: torch.device,
     seed: int = 0,
     q_scale: float = 1.0,
-    kv_seq_len: int | None = None,
+    seq_len_kv: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Normal Q and K, V with a per-channel offset, as [B, S, H, D] bfloat16.
 
     The scores have standard deviation ``q_scale``: 1 gives nearly uniform attention weights,
-    4 gives rows that a few keys dominate. ``kv_seq_len`` gives K and V a length of their own.
+    4 gives rows that a few keys dominate. ``seq_len_kv`` gives K and V a length of their own.
     """
     gen = torch.Generator(device=device).manual_seed(seed)
     shape = (batch_size, seq_len, num_heads, HEAD_DIM)
-    kv_shape = (batch_size, kv_seq_len or seq_len, num_heads, HEAD_DIM)
+    kv_shape = (batch_size, seq_len_kv or seq_len, num_heads, HEAD_DIM)
     q = torch.randn(shape, generator=gen, device=device) * q_scale
     k = torch.randn(kv_shape, generator=gen, device=device)
     v = torch.randn(kv_shape, generator=gen, device=device)
@@ -164,7 +164,7 @@ def _kernels(
         v_dtype,
         kwargs.get("rank"),
         bases=kwargs.get("bases", "shared"),
-        kv_seq_len=k.shape[1],
+        seq_len_kv=k.shape[1],
     )
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
     operands = deco_attention.prepare(q, k, v, workspace, v_dtype, **kwargs)
@@ -628,7 +628,7 @@ def test_deco_gram_priority_is_ready_across_streams(require_deco_kernels) -> Non
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
 @pytest.mark.parametrize(
-    "batch_size, seq_len, num_heads, kv_seq_len",
+    "batch_size, seq_len, num_heads, seq_len_kv",
     [(1, 1024, 4, None), (2, 333, 3, None), (1, 1, 1, None), (2, 333, 3, 777), (1, 1024, 4, 200)],
     ids=["tiles", "partial_tile", "one_token", "longer_keys", "shorter_keys"],
 )
@@ -640,16 +640,16 @@ def test_deco_forward_matches_sdpa(
     batch_size: int,
     seq_len: int,
     num_heads: int,
-    kv_seq_len: int | None,
+    seq_len_kv: int | None,
 ) -> None:
     """The output follows the scores: its error against FP32 SDPA stays below half the error of
     an attention that ignores Q and K (uniform weights) on rows that a few keys dominate. The
     last two cases are cross-attention, with keys and values of another length."""
     device = require_deco_kernels(v_dtype)
-    if min(seq_len, kv_seq_len or seq_len) < deco_attention.min_seq_len(v_dtype):
+    if min(seq_len, seq_len_kv or seq_len) < deco_attention.min_seq_len(v_dtype):
         pytest.skip(f"The {v_dtype} PV kernel of this GPU takes at least one key tile.")
     q, k, v = _random_qkv(
-        batch_size, seq_len, num_heads, device, q_scale=4.0, kv_seq_len=kv_seq_len
+        batch_size, seq_len, num_heads, device, q_scale=4.0, seq_len_kv=seq_len_kv
     )
     attn = _backend(num_heads, deco_recipe(v_dtype))
 
@@ -910,7 +910,7 @@ def test_deco_basis_spans_the_leading_eigenspace(
     # Q-residual term on the Gram matrix of K, the K-residual term on that of Q.
     terms = [(0.0, (r_q,)), (1.0, (r_k,))] if bases == "separate" else [(0.5, (r_q, r_k))]
     num_bytes = deco_attention.workspace_size(
-        1, seq_len, num_heads, device, "fp8", rank, bases=bases, kv_seq_len=2 * seq_len
+        1, seq_len, num_heads, device, "fp8", rank, bases=bases, seq_len_kv=2 * seq_len
     )
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     rounds = torch.arange(3 * HEAD_DIM, dtype=torch.int32, device=device)
@@ -1315,7 +1315,7 @@ def test_deco_delegates_short_calls(
     attn.forward(*_random_qkv(1, MIN_SEQ_LEN, num_heads, device))
     assert kernel_calls == [(1, MIN_SEQ_LEN, num_heads, 128)]
     # Cross-attention counts the shorter of its two sequences.
-    attn.forward(*_random_qkv(1, MIN_SEQ_LEN, num_heads, device, kv_seq_len=MIN_SEQ_LEN - 1))
+    attn.forward(*_random_qkv(1, MIN_SEQ_LEN, num_heads, device, seq_len_kv=MIN_SEQ_LEN - 1))
     assert len(kernel_calls) == 1
 
 

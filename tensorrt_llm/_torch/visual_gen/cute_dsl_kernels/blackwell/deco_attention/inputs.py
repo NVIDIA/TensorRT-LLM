@@ -52,7 +52,7 @@ class Compensation(NamedTuple):
     rows_q, rows_k    int32 [m] or [B, m]: the tokens that the Gram matrices of Q and of K are taken over, the same
                   tensor when one set serves both; None with caller-supplied grams or basis, or zero channels
     map_rows      with valid lengths: the rows are the default draw over the padded sequence, which the eigensolver
-                  maps into each valid prefix (row r stands for token floor(r n / S) of n valid tokens); otherwise
+                  maps into each valid prefix (row r stands for token floor(r n / SQ) of n valid tokens); otherwise
                   they are taken as given (a row at or past a length stands for the last valid token)
     basis         None, or the caller's basis, which the kernels read in place: no eigensolver runs and the rows are
                   not read
@@ -510,17 +510,17 @@ def basis_inputs(
     pair of draws otherwise. Both results are None without compensation channels.
 
     * rank is the rank (r_q, r_k) that rank_pair returns.
-    * tokens is the caller's mask [B, S], or None. The sampler keeps its last draws by mask identity and version.
+    * tokens is the caller's mask [B, SQ], or None. The sampler keeps its last draws by mask identity and version.
     * valid_seq_lens is the int32 [B] count of leading tokens per sample on the q device, or None without a mask.
     * q_rate, k_rate and min_rows give the sample budgets of Q and K as in sample_count. min_rows is capped at the
       length of each. Cross-attention draws the rows of K over its own length and takes no tokens or token_tags.
     """
     if rank == (0, 0):
         return None, None
-    seq_len, kv_seq_len = q.shape[1], k.shape[1]
+    seq_len, seq_len_kv = q.shape[1], k.shape[1]
     q_budget, k_budget = (
         min(n, sample_count(n, rank, rate, min(min_rows, n)))
-        for n, rate in ((seq_len, q_rate), (kv_seq_len, k_rate))
+        for n, rate in ((seq_len, q_rate), (seq_len_kv, k_rate))
     )
     if token_tags is not None:
         if valid_seq_lens is not None:
@@ -533,11 +533,11 @@ def basis_inputs(
     rows = sample_rows(
         seq_len, q.device, rank, tokens, rate=q_rate, min_rows=min(min_rows, seq_len)
     )
-    if (kv_seq_len, k_budget) == (seq_len, q_budget):
+    if (seq_len_kv, k_budget) == (seq_len, q_budget):
         return rows, None
     return (
         rows,
         sample_rows(
-            kv_seq_len, q.device, rank, tokens, rate=k_rate, min_rows=min(min_rows, kv_seq_len)
+            seq_len_kv, q.device, rank, tokens, rate=k_rate, min_rows=min(min_rows, seq_len_kv)
         ),
     ), None

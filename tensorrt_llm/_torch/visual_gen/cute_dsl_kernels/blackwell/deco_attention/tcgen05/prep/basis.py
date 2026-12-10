@@ -180,7 +180,7 @@ def _gram(
     rows_q: cute.Tensor,
     rows_k,
     bh: Int32,
-    S: Int32,
+    SQ: Int32,
     SK: Int32,
     H: Int32,
     QP: Int32,
@@ -197,12 +197,12 @@ def _gram(
       the sum of the parts (_close_part).
 
     * QP, KP: the bytes between consecutive tokens of q and of k (256 H for a contiguous tensor).
-    * rows_q (NQ rows) gives the tokens of Gq among the S of q; rows_k (the global address of NK rows) those of Gk
+    * rows_q (NQ rows) gives the tokens of Gq among the SQ of q; rows_k (the global address of NK rows) those of Gk
       among the SK of k, or None: the tokens of rows_q, kept below SK.
     * All 288 threads participate (eight warps stage, four read TMEM rows); the step's last barrier publishes VH.
     * lens: None, or (the global address of the valid prefix lengths, rows per sample, mapped rows). With rows per
       sample a row argument is [B, rows] and the batch element uses its own row; a row r of a batch element of n valid
-      tokens stands for token floor(r n / S) with mapped rows and for token min(r, n - 1) otherwise (token 0 when n
+      tokens stands for token floor(r n / SQ) with mapped rows and for token min(r, n - 1) otherwise (token 0 when n
       is 0).
     """
     sRed = st.sRed
@@ -241,7 +241,7 @@ def _gram(
                 sample = ch * 256 + st.tidx
                 cute.arch.store(
                     sptr(Uint32, st.rbb + st.tidx * 4),
-                    _sampled_token(Int64(rows_q.iterator.toint()), NQ, sample, batch, S, lens),
+                    _sampled_token(Int64(rows_q.iterator.toint()), NQ, sample, batch, SQ, lens),
                 )
                 if cutlass.const_expr(rows_k is not None):
                     cute.arch.store(
@@ -253,14 +253,14 @@ def _gram(
                 # a batch element without valid tokens copies zeros: its rows stand for no token
                 alive = Int32(1)
                 if cutlass.const_expr(lens is not None):
-                    alive = Int32(valid_len(lens[0], batch, S) > 0)
+                    alive = Int32(valid_len(lens[0], batch, SQ) > 0)
                 for j in cutlass.range_constexpr(16):
                     it = st.tidx + 256 * j
                     tt = it >> 4
                     cc = it & 15
                     tok = Int32(cute.arch.load(sptr(Uint32, st.rbb + tt * 4), Uint32))
                     nb = Int32(16) * Int32((ch * 256 + tt) < NQ) * alive
-                    row = Int64(batch) * Int64(S) + Int64(tok)
+                    row = Int64(batch) * Int64(SQ) + Int64(tok)
                     off = Int64(head * 256 + cc * 16)
                     dst = (
                         (tt >> 3) * 2048
@@ -1517,7 +1517,7 @@ def _eig_body(
     rows_k,
     hadamard,
     uT,
-    S,
+    SQ,
     SK,
     H,
     QP,
@@ -1557,7 +1557,7 @@ def _eig_body(
     # dm and zb hold the aligned Gram operand images until the MMAs complete. The normalized matrix is then staged in
     # VH, whose first reflector is written only after all paired-row math threads have loaded their register tiles.
     if cutlass.const_expr(grams is None):
-        _gram(st, qtens, ktens, rows_q, rows_k, bh, S, SK, H, QP, KP, NQ, NK, gram_weight, lens)
+        _gram(st, qtens, ktens, rows_q, rows_k, bh, SQ, SK, H, QP, KP, NQ, NK, gram_weight, lens)
     else:
         _load_grams(st, grams, bh, gram_weight)
 
@@ -1620,7 +1620,7 @@ def eig_kernel(
     rows_k: Int64,
     hadamard: cute.Tensor,
     uT: cute.Tensor,
-    S: Int32,
+    SQ: Int32,
     SK: Int32,
     H: Int32,
     QP: Int32,
@@ -1653,7 +1653,7 @@ def eig_kernel(
         rows_k if TWO_ROW_SETS else None,
         hadamard,
         uT,
-        S,
+        SQ,
         SK,
         H,
         QP,

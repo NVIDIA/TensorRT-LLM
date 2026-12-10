@@ -124,7 +124,7 @@ class QkK96:
 
     # -------------------------------------------------------------------------------- host side
     def global_tensors(self, qk_ptrs, s, sk, h, b):
-        """Q' [B, S, H, 256 E2M1] -> (s, d, ((h_r, h), b)), K' [B, Sk, H, 256 E2M1] -> (sk, d, ((h_r, h), b)) and
+        """Q' [B, SQ, H, 256 E2M1] -> (s, d, ((h_r, h), b)), K' [B, SK, H, 256 E2M1] -> (sk, d, ((h_r, h), b)) and
         their scale factors in the sm103 atom layout."""
         q_ptr, k_ptr, q_sf_ptr, k_sf_ptr = qk_ptrs
         d = self.channels

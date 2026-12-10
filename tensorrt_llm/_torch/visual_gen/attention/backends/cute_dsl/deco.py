@@ -14,7 +14,7 @@
 # limitations under the License.
 """DeCo-Attention for VisualGen diffusion attention.
 
-The CuTe DSL kernels take BF16 Q in [B, S, H, 128] layout and K/V in [B, Sk, H, 128]
+The CuTe DSL kernels take BF16 Q in [B, SQ, H, 128] layout and K/V in [B, SK, H, 128]
 layout. Cross-attention runs on them without a key padding mask or token tags.
 Self-attention interprets a key padding mask as one valid prefix per sample. A layer with
 grouped K/V heads runs on the kernels with each K/V head repeated for its Q heads.
@@ -259,7 +259,7 @@ class DeCoAttention(AttentionBackend):
                 q.device,
                 config.v_dtype,
                 self._rank,
-                kv_seq_len=k.shape[1],
+                seq_len_kv=k.shape[1],
             )
             workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
             operands = kernels.prepare(

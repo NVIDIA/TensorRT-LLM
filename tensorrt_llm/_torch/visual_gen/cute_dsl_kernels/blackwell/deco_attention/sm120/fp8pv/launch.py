@@ -62,7 +62,7 @@ def attn_launch(
     part_ptr: cute.Pointer,
     flags_ptr: cute.Pointer,
     lens_ptr,
-    S: Int32,
+    SQ: Int32,
     SK: Int32,
     H: Int32,
     B: Int32,
@@ -138,7 +138,7 @@ def attn_launch(
         tma_s,
         tma_atom_m,
         tma_m,
-        S,
+        SQ,
         SK,
         H,
         n_full,
@@ -159,21 +159,21 @@ def merge_launch(
     o_ptr: cute.Pointer,
     vs_ptr: cute.Pointer,
     lens_ptr,
-    S: Int32,
+    SQ: Int32,
     H: Int32,
     n_full: Int32,
     n_tail: Int32,
     parts: Int32,
     stream: cuda.CUstream,
 ):
-    merge_partial_kernel(part_ptr, o_ptr, vs_ptr, S, H, parts, n_full, lens_ptr).launch(
+    merge_partial_kernel(part_ptr, o_ptr, vs_ptr, SQ, H, parts, n_full, lens_ptr).launch(
         grid=[n_tail, 1, 1], block=[NTHR, 1, 1], smem=QT * EP, stream=stream
     )
 
 
-def scratch(B: int, S: int, SK: int, H: int, nsm: int) -> Layout:
+def scratch(B: int, SQ: int, SK: int, H: int, nsm: int) -> Layout:
     """Return the scratch of the attention, name -> (dtype, shape), which every call writes before it reads it."""
-    _, n_tail, parts = split_plan((S + QT - 1) // QT * H * B, (SK + KT - 1) // KT, nsm)
+    _, n_tail, parts = split_plan((SQ + QT - 1) // QT * H * B, (SK + KT - 1) // KT, nsm)
     return {"partial": (torch.float32, (max(1, n_tail * parts * PART_N * NTHR),))}
 
 
@@ -186,12 +186,12 @@ def run(
     lens: torch.Tensor | None,
     rescale_threshold: float,
 ) -> None:
-    """Write BF16 o [B, S, H, 128] = (P V' + S M) * v8_scale / l from the buffers of the call, on the current stream.
+    """Write BF16 o [B, SQ, H, 128] = (P V' + S M) * v8_scale / l from the buffers of the call, on the current stream.
     Nothing here reads a device value or allocates. lens: None, or the int32 valid prefix lengths [B] of the
     preparation, read in place by the kernel variants with lengths; the launch plan follows the padded sequence.
     rescale_threshold: one of constants.RESCALE_THRESHOLDS["fp8"]."""
     q4 = buffers["q4"]
-    B, S, H, _ = q4.shape
+    B, SQ, H, _ = q4.shape
     SK = buffers["k4"].shape[1]
     dev = q4.device
     stream = current_stream(dev)
@@ -217,9 +217,9 @@ def run(
 
         compiled(_compiled, key, make)(*ptrs, lens_ptr, *sizes, stream)
 
-    plan = split_plan((S + QT - 1) // QT * H * B, (SK + KT - 1) // KT, num_sms(dev))
+    plan = split_plan((SQ + QT - 1) // QT * H * B, (SK + KT - 1) // KT, num_sms(dev))
     partial = gmem_ptr(cutlass.Float32, buffers["partial"], 16)
     flags = gmem_ptr(cutlass.Int32, buffers["v_flags"], 16)
-    launch(attn_launch, [*ptrs, partial, flags], (S, SK, H, B, *plan), rescale_threshold)
+    launch(attn_launch, [*ptrs, partial, flags], (SQ, SK, H, B, *plan), rescale_threshold)
     if plan[1]:
-        launch(merge_launch, [partial, ptrs[8], ptrs[6]], (S, H, *plan))
+        launch(merge_launch, [partial, ptrs[8], ptrs[6]], (SQ, H, *plan))

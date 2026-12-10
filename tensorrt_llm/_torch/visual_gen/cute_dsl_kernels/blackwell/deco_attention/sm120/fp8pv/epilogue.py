@@ -66,14 +66,14 @@ def store_rows(
     ob,
     bb,
     hh,
-    S,
+    SQ,
     H,
     nv=None,
 ):
     """Store the 16 output rows of the warp, o = O f v8_scale as BF16, staged in shared memory at ep (EP bytes apart).
 
     * f = inv_row_sums: O is normalized first, as v8_scale / l may underflow where (O / l) v8_scale does not.
-    * 16-byte global stores of the rows below S (query QT qt + 16 warp + row), as zeros from nv on (with lengths).
+    * 16-byte global stores of the rows below SQ (query QT qt + 16 warp + row), as zeros from nv on (with lengths).
     """
     for ct in cutlass.range_constexpr(8):
         for h in cutlass.range_constexpr(2):
@@ -96,17 +96,17 @@ def store_rows(
         oq = qt * QT + warp * 16 + row
         if cutlass.const_expr(nv is not None):
             w = [Int32(cutlass.select_(oq < nv, x, Int32(0))) for x in w]
-        if oq < S:
-            store_vector(gptr(Int32, ob + Int64((bb * S + oq) * H + hh) * 256 + c16 * 16, 16), w)
+        if oq < SQ:
+            store_vector(gptr(Int32, ob + Int64((bb * SQ + oq) * H + hh) * 256 + c16 * 16, 16), w)
 
 
 @cute.jit
-def store_zero_rows(lane, warp, qt, ob, bb, hh, S, H):
+def store_zero_rows(lane, warp, qt, ob, bb, hh, SQ, H):
     """Store zeros as the 16 output rows of the warp of a unit without a valid query row (the stores of store_rows)."""
     for it in cutlass.range_constexpr(8):
         oq = qt * QT + warp * 16 + 2 * it + (lane >> 4)
-        if oq < S:
-            dst = ob + Int64((bb * S + oq) * H + hh) * 256 + (lane & 15) * 16
+        if oq < SQ:
+            dst = ob + Int64((bb * SQ + oq) * H + hh) * 256 + (lane & 15) * 16
             store_vector(gptr(Int32, dst, 16), [Int32(0)] * 4)
 
 
@@ -122,7 +122,7 @@ def store_partials(part_ptr, bid, tidx, O, anc0, anc1, l0, l1):
 
 
 @cute.jit
-def _merge_rows(part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, S, H, nv):
+def _merge_rows(part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, SQ, H, nv):
     """Merge the `split` pieces of one unit (merge_partial_kernel) and store its rows, those from nv on as zeros."""
     pb0 = part_ptr.toint() + Int64(bid * split * PART_N) * (NTHR * 4) + tidx * 4
     m0 = load_invariant(Float32, pb0 + 64 * (NTHR * 4))
@@ -158,7 +158,7 @@ def _merge_rows(part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, s
     f = inv_row_sums(l0, l1, q)
     vsc = load_invariant(Float32, vs_ptr.toint())
     smem = Int32(cute.arch.get_dyn_smem(cutlass.Uint8, alignment=16).toint())
-    store_rows(O, f, vsc, smem + warp * (16 * EP), g, q, lane, warp, qt, ob, bb, hh, S, H, nv)
+    store_rows(O, f, vsc, smem + warp * (16 * EP), g, q, lane, warp, qt, ob, bb, hh, SQ, H, nv)
 
 
 @cute.kernel
@@ -166,7 +166,7 @@ def merge_partial_kernel(
     part_ptr: cute.Pointer,
     o_ptr: cute.Pointer,
     vs_ptr: cute.Pointer,
-    S: Int32,
+    SQ: Int32,
     H: Int32,
     split: Int32,
     unit0: Int32,
@@ -181,7 +181,7 @@ def merge_partial_kernel(
     tidx_, _, _ = cute.arch.thread_idx()
     bid = Int32(bid_)
     tidx = Int32(tidx_)
-    nT = (S + KT - 1) // KT
+    nT = (SQ + KT - 1) // KT
     unit = unit0 + bid
     qt = unit % nT
     hh = (unit // nT) % H
@@ -193,14 +193,14 @@ def merge_partial_kernel(
     ob = o_ptr.toint()
     if cutlass.const_expr(lens_ptr is None):
         _merge_rows(
-            part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, S, H, None
+            part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, SQ, H, None
         )
     else:
-        nv = valid_len(lens_ptr.toint(), bb, S)
+        nv = valid_len(lens_ptr.toint(), bb, SQ)
         if qt * QT >= nv:
             # the unit has no valid query row: its pieces wrote no partials, its rows are zeros
-            store_zero_rows(lane, warp, qt, ob, bb, hh, S, H)
+            store_zero_rows(lane, warp, qt, ob, bb, hh, SQ, H)
         else:
             _merge_rows(
-                part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, S, H, nv
+                part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, SQ, H, nv
             )

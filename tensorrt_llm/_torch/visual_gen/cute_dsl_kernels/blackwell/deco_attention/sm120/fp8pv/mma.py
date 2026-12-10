@@ -280,7 +280,7 @@ def load_q(
     q,
     bb,
     hh,
-    S,
+    SQ,
     H,
     nT,
 ):
@@ -288,12 +288,12 @@ def load_q(
     r0 = wp * 16 + g
     qi0 = qt * QT + r0
     qi1 = qi0 + 8
-    if qi0 > S - 1:
-        qi0 = S - 1
-    if qi1 > S - 1:
-        qi1 = S - 1
-    qrow0 = qb + Int64((bb * S + qi0) * H + hh) * 128 + q * 4
-    qrow1 = qb + Int64((bb * S + qi1) * H + hh) * 128 + q * 4
+    if qi0 > SQ - 1:
+        qi0 = SQ - 1
+    if qi1 > SQ - 1:
+        qi1 = SQ - 1
+    qrow0 = qb + Int64((bb * SQ + qi0) * H + hh) * 128 + q * 4
+    qrow1 = qb + Int64((bb * SQ + qi1) * H + hh) * 128 + q * 4
     qa = []
     for a in cutlass.range_constexpr(K_STEPS):
         qa.append(

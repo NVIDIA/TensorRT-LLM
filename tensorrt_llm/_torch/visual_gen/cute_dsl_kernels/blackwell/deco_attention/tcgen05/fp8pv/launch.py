@@ -152,7 +152,7 @@ def run(
     lens: torch.Tensor | None,
     rescale_threshold: float,
 ) -> None:
-    """Run the NVFP4 Q'K' + FP8 PV attention on the operands of the preparation into BF16 o [B, S, H, 128].
+    """Run the NVFP4 Q'K' + FP8 PV attention on the operands of the preparation into BF16 o [B, SQ, H, 128].
 
     * qk_channels: the channels of the QK build of the operands (constants.qk_channels). rescale_threshold: one of
       constants.RESCALE_THRESHOLDS["fp8"].

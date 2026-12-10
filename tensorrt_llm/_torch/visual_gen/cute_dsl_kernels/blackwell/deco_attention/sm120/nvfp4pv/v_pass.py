@@ -147,7 +147,7 @@ def _vscan_gs(
     v_p: Int64,
     vmax_p: Int64,
     B: Int32,
-    S: Int32,
+    SK: Int32,
     H: Int32,
     VP: Int32,
     cta: Int32,
@@ -158,7 +158,7 @@ def _vscan_gs(
 ):
     """max|v - vbar| over all of V, grid-stride: item = (batch, 16-key group, head, 8-channel chunk). Writes slot
     cta. lens_p: as in _vscan."""
-    NG = (S + 15) >> 4
+    NG = (SK + 15) >> 4
     nitems = B * NG * H * 16
     mx = Float32(0.0)
     for it in cutlass.range(cta * EIG_THREADS + tid, nitems, ncta * EIG_THREADS, unroll=1):
@@ -169,9 +169,9 @@ def _vscan_gs(
         gg = rest % NG
         bb = rest // NG
         k0 = gg * 16
-        nk = valid_len(lens_p, bb, S)
+        nk = valid_len(lens_p, bb, SK)
         cnt = cutlass.min(nk - k0, 16)
-        base = tok_addr(v_p, bb, k0, hh, S, VP) + Int64(cc * 16)
+        base = tok_addr(v_p, bb, k0, hh, SK, VP) + Int64(cc * 16)
         # with lengths: a 16-key group without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or k0 < nk
         if live:
@@ -208,7 +208,7 @@ def _vpass(
     img_p: Int64,
     v4s_p: Int64,
     done_p: Int64,
-    S: Int32,
+    SK: Int32,
     H: Int32,
     VP: Int32,
     T: Int32,
@@ -230,7 +230,7 @@ def _vpass(
     vpass_tiles(
         v_p,
         done_p,
-        S,
+        SK,
         H,
         VP,
         T,
@@ -257,7 +257,7 @@ def basis_kernel(
     img_p: Int64,
     v4s_p: Int64,
     B: Int32,
-    S: Int32,
+    SQ: Int32,
     SK: Int32,
     H: Int32,
     QP: Int32,
@@ -289,7 +289,7 @@ def basis_kernel(
         k_p,
         had_p,
         done_p,
-        S,
+        SQ,
         SK,
         H,
         QP,
@@ -333,7 +333,7 @@ def v_kernel(
     vmax_p: Int64,
     img_p: Int64,
     v4s_p: Int64,
-    S: Int32,
+    SK: Int32,
     H: Int32,
     VP: Int32,
     T: Int32,
@@ -369,9 +369,9 @@ def v_kernel(
         bb = bh // H
         hh = bh - bb * H
         k0 = tile * 128 + 16 * grp
-        nk = valid_len(lens_p, bb, S)
+        nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk)
-        base = tok_addr(v_p, bb, cutlass.min(k0, S - 1), hh, S, VP) + Int64(cc * 16)
+        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hh, SK, VP) + Int64(cc * 16)
         img = img_p + Int64(item) * STAGE
         live = cutlass.const_expr(lens_p is None) or tile * 128 < nk
         if live:
