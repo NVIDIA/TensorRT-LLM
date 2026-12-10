@@ -137,6 +137,32 @@ def build_attention_metadata(
     )
 
 
+def _validate_feature_swa_scratch_reuse(
+    kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None,
+    draft_kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None,
+    *,
+    is_csa2: bool,
+) -> None:
+    """Validate SWA scratch reuse SM support for non-CSA2 feature metadata."""
+    if is_csa2:
+        return
+    from tensorrt_llm._torch.attention.backends.trtllm import trtllm_supports_swa_scratch_reuse
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    if (
+        any(
+            isinstance(manager, KVCacheManagerV2) and manager.enable_swa_scratch_reuse
+            for manager in (kv_cache_manager, draft_kv_cache_manager)
+        )
+        and not trtllm_supports_swa_scratch_reuse()
+    ):
+        raise ValueError(
+            "TRTLLM attention supports SWA scratch reuse only on SM90 and "
+            "SM100-family GPUs. Set "
+            "kv_cache_config.enable_swa_scratch_reuse=False."
+        )
+
+
 def build_feature_attention_metadata(
     model_config: ModelConfig,
     *,
@@ -150,6 +176,8 @@ def build_feature_attention_metadata(
     draft_kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None,
     spec_config: DecodingBaseConfig | None,
     mamba_metadata_cls: type | None = None,
+    is_disagg: bool = False,
+    draft_is_mla: bool = False,
 ) -> TrtllmCoreMetadata:
     """Construct the feature-split attention metadata (TRTLLM_ATTENTION_METADATA=new).
 
@@ -220,6 +248,7 @@ def build_feature_attention_metadata(
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
         BaseMambaCacheManager,
     )
+    from tensorrt_llm._utils import get_sm_version, is_sm_100f
 
     is_deepseek_v4 = issubclass(attention_backend, DeepseekV4TrtllmAttention)
     is_csa2 = issubclass(attention_backend, CSA2TrtllmAttention)
@@ -231,12 +260,15 @@ def build_feature_attention_metadata(
         and not is_csa2
         and not is_minimax_m3_triton
         and not is_minimax_m3_msa
-        and attention_backend.Metadata is not TrtllmAttentionMetadata
+        and getattr(attention_backend, "Metadata", None) is not TrtllmAttentionMetadata
     ):
         raise UnsupportedMetadataConfiguration(
             f"the attention backend {attention_backend.__name__} (only TrtllmAttention, "
             "DeepSeek-V4, CSA2 and MiniMax-M3 are covered)"
         )
+    modeling_v2_target = getattr(model_config, "modeling_v2_target", None)
+    if modeling_v2_target is not None and not is_minimax_m3_triton and not is_minimax_m3_msa:
+        raise UnsupportedMetadataConfiguration(f"modeling_v2 target {modeling_v2_target.__name__}")
     if model_config.is_generation is False or getattr(
         model_config.pretrained_config, "is_encoder_decoder", False
     ):
@@ -256,6 +288,16 @@ def build_feature_attention_metadata(
         for manager in (kv_cache_manager, draft_kv_cache_manager)
     ):
         raise UnsupportedMetadataConfiguration("mixed-precision KV cache")
+    _validate_feature_swa_scratch_reuse(kv_cache_manager, draft_kv_cache_manager, is_csa2=is_csa2)
+    if is_csa2 and is_disagg and getattr(kv_cache_manager, "bounded_replay_on_generation", False):
+        raise UnsupportedMetadataConfiguration(
+            "CSA2 remote-tail replay (bounded_replay_on_generation)"
+        )
+    if is_minimax_m3_msa and any(
+        getattr(manager, "_enable_kv_cache_offload", False)
+        for manager in (kv_cache_manager, draft_kv_cache_manager)
+    ):
+        raise UnsupportedMetadataConfiguration("MiniMax-M3 MSA KV cache offload")
     if locality_domain_forkjoin_enabled(kv_cache_manager):
         raise UnsupportedMetadataConfiguration("fork-join attention over locality domains")
 
@@ -288,10 +330,12 @@ def build_feature_attention_metadata(
         spec_dec_mode = spec_config.spec_dec_mode
         if getattr(spec_config, "enable_confidence_scheduling", False):
             raise UnsupportedMetadataConfiguration("ragged verification")
+        if not spec_config.is_linear_tree or getattr(spec_config, "use_dynamic_tree", False):
+            raise UnsupportedMetadataConfiguration("tree speculative decoding")
         has_separate_draft_cache = (
             draft_kv_cache_manager is not None and draft_kv_cache_manager is not kv_cache_manager
         )
-        if spec_dec_mode.is_mtp_eagle_one_model() and spec_config.is_linear_tree:
+        if spec_dec_mode.is_mtp_eagle_one_model():
             if is_csa2:
                 raise UnsupportedMetadataConfiguration("CSA2 with MTP-Eagle")
             metadata_types.append(
@@ -303,7 +347,7 @@ def build_feature_attention_metadata(
             metadata_types.append(LinearDraftLengthsMetadata)
             if is_deepseek_v4:
                 metadata_types.append(DeepseekV4DraftMetadata)
-        elif spec_dec_mode.is_eagle3_one_model() and spec_config.is_linear_tree:
+        elif spec_dec_mode.is_eagle3_one_model():
             # The Eagle3 drafter is a dense model of its own.
             metadata_types.append(
                 DenseLinearDraftMetadata
@@ -311,7 +355,9 @@ def build_feature_attention_metadata(
                 else SharedKVCacheDenseLinearDraftMetadata
             )
             metadata_types.append(LinearDraftLengthsMetadata)
-        elif spec_dec_mode.is_dspark() and spec_config.draft_is_embedded_in_target:
+        elif spec_dec_mode.is_dspark() and getattr(
+            spec_config, "draft_is_embedded_in_target", False
+        ):
             metadata_types.append(EmbeddedDSparkDraftMetadata)
         elif spec_dec_mode.is_dspark():
             metadata_types.append(
@@ -331,6 +377,12 @@ def build_feature_attention_metadata(
             raise UnsupportedMetadataConfiguration(
                 f"the speculative decoding mode {spec_dec_mode.name} (linear MTP-Eagle and "
                 "Eagle3 one-model, DFlash, DSpark and the suffix automaton are covered)"
+            )
+        if spec_dec_mode.attention_need_spec_dec_mode(attention_backend) and not is_sm_100f(
+            get_sm_version()
+        ):
+            raise UnsupportedMetadataConfiguration(
+                f"the multi-query spec-dec attention kernels of SM{get_sm_version()}"
             )
         max_draft_tokens = spec_config.max_draft_len
 
@@ -360,5 +412,6 @@ def build_feature_attention_metadata(
         mamba_metadata_cls=mamba_metadata_cls if is_hybrid else None,
         mamba_chunk_size=getattr(model_config.pretrained_config, "chunk_size", 128),
         max_draft_tokens=max_draft_tokens,
+        draft_is_mla=draft_is_mla,
     )
     return build_metadata(metadata_types, engine_inputs)

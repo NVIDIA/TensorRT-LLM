@@ -19,6 +19,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.metadata.base import Metadata
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.hostfunc import drain_captured_hostfuncs
@@ -1195,7 +1196,7 @@ class DecoderRunner(ScheduledModelRunner):
             reclaimer.forward(metadata)
             if reclaimer is not None
             and not is_dummy
-            and isinstance(metadata, TrtllmAttentionMetadata)
+            and isinstance(metadata, (TrtllmAttentionMetadata, TrtllmCoreMetadata))
             else contextlib.nullcontext()
         )
         moe_reclaimer = self._moe_workspace_reclaimer

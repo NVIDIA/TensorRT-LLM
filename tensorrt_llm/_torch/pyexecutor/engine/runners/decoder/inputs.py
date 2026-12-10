@@ -3277,16 +3277,14 @@ class DecoderInputPreparer:
         self, attn_metadata: TrtllmCoreMetadata, scheduled_requests: ScheduledRequests
     ) -> Any:
         """The step inputs that only the attention backend of this metadata reads, or None."""
-        from tensorrt_llm._torch.attention.metadata.base import UnsupportedMetadataConfiguration
         from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata, CSA2StepInputs
 
         if attn_metadata.get_metadata(CSA2Metadata) is None:
             return None
-        if any(
+        assert not any(
             getattr(request, "py_csa2_remote_tail_mode", None) is not None
             for request in scheduled_requests.context_requests
-        ):
-            raise UnsupportedMetadataConfiguration("CSA2 remote-tail replay")
+        ), "CSA2 remote-tail replay is not supported with TRTLLM_ATTENTION_METADATA=new"
         return CSA2StepInputs(
             context_requests=tuple(scheduled_requests.context_requests),
             allow_final_window=self.replays_final_windows_only(),
@@ -3354,6 +3352,13 @@ class DecoderInputPreparer:
         )
         attn_metadata.padded_num_tokens = None
         attn_metadata.prepare_all(inputs)
+        # Refresh FMHA per-step plans on the target core (never the draft set).
+        from tensorrt_llm._torch.attention.backends.fmha.registry import (
+            step_planning_fmha_lib_classes,
+        )
+
+        for fmha_cls in step_planning_fmha_lib_classes():
+            fmha_cls.plan_step(attn_metadata)
         # The draft layers of a linear chain read a second set of metadata.
         draft_set = getattr(attn_metadata.get_metadata(DraftMetadata), "draft_set", None)
         if draft_set is not None and spec is not None and spec.runtime_draft_len > 0:

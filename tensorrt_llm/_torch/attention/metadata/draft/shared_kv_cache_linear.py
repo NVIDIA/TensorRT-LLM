@@ -52,10 +52,12 @@ class SharedKVCacheLinearDraftMetadata(DraftMetadata):
             dataclasses.replace(config, draft_kv_cache_manager=None, buffer_name_prefix="draft_"),
         )
         # The target and the draft layers never run at the same time, so the
-        # draft set runs its attention kernels in the target's workspace.
+        # draft set runs its attention kernels in the target's workspace and
+        # shares the target's FMHA plan caches (including PrimTS workspaces).
         core = self.get_metadata(TrtllmCoreMetadata)
         self.draft_set.workspace = core.workspace
         self.draft_set.cuda_graph_workspace = core.cuda_graph_workspace
+        self.draft_set.fmha_plan_caches = core.fmha_plan_caches
 
     def init_cuda_graph_metadata(self, graph_metadata: "SharedKVCacheLinearDraftMetadata") -> None:
         graph_metadata.draft_set.workspace = self.draft_set.workspace

@@ -18,6 +18,8 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.prims_ts_mla_warmup import PrimsTSDenseMlaWarmup
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+from tensorrt_llm._torch.attention.metadata.draft.base import DraftMetadata
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.distributed.ops import warmup_named_allreduce_topologies
@@ -737,8 +739,12 @@ class DecoderWarmup:
                 "CP, sparse, compiled, or breakable-graph models"
             )
             return None
+        reclaimable_metadata = type(metadata) is TrtllmAttentionMetadata or (
+            isinstance(metadata, TrtllmCoreMetadata)
+            and metadata.get_metadata(DraftMetadata) is None
+        )
         if (
-            type(metadata) is not TrtllmAttentionMetadata
+            not reclaimable_metadata
             or not metadata.workspace_reclaimable
             or metadata.workspace is None
             or metadata.workspace.untyped_storage().nbytes() == 0

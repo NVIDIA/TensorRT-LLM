@@ -20,7 +20,9 @@ import dataclasses
 from typing import TYPE_CHECKING
 
 from ..base import _Registry, build_metadata
+from ..chunked_prefill import ChunkedPrefillMetadata
 from ..core import TrtllmCoreMetadata
+from ..mla_context import MlaContextMetadata
 from ..sparse import SparseMetadata
 from ..spec_decoding import SpecDecodingMetadata
 from .base import DraftMetadata
@@ -44,14 +46,25 @@ class DenseLinearDraftMetadata(DraftMetadata):
         draft_manager = config.draft_kv_cache_manager
         if draft_manager is None or draft_manager is config.kv_cache_manager:
             raise ValueError("DenseLinearDraftMetadata requires a separate draft KV cache")
+        draft_types = [TrtllmCoreMetadata, SpecDecodingMetadata, SparseMetadata]
+        features = config.runtime_features
+        enable_context_mla_with_cached_kv = False
+        if config.draft_is_mla:
+            draft_types.append(MlaContextMetadata)
+            if features is not None and features.chunked_prefill:
+                draft_types.append(ChunkedPrefillMetadata)
+            enable_context_mla_with_cached_kv = bool(
+                features is not None and (features.cache_reuse or features.chunked_prefill)
+            )
         # The core of the metadata the draft layers receive as attn_metadata.
         self.draft_set = build_metadata(
-            [TrtllmCoreMetadata, SpecDecodingMetadata, SparseMetadata],
+            draft_types,
             dataclasses.replace(
                 config,
                 kv_cache_manager=draft_manager,
                 draft_kv_cache_manager=None,
                 sparse_metadata_params=None,
+                enable_context_mla_with_cached_kv=enable_context_mla_with_cached_kv,
                 buffer_name_prefix="draft_",
             ),
         )

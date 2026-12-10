@@ -194,7 +194,8 @@ class DeepseekV4Metadata(Metadata):
     def prepare(self, inputs: "BatchInputs") -> None:
         if inputs.stage_host:
             self._stage_host(inputs)
-        self.derive()
+        else:
+            self.derive()
 
     def _stage_host(self, inputs: "BatchInputs") -> None:
         """Copy this batch's page tables and host lengths to the device."""

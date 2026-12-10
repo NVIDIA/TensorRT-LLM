@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, List, Literal, Optional
 import torch
 
 if TYPE_CHECKING:
-    from tensorrt_llm.llmapi.llm_args import SpeculativeDecodingMode
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
     from tensorrt_llm.mapping import Mapping
 
     from ...metadata import KVCacheParams
@@ -112,6 +112,8 @@ class BatchInputs:
     mamba_chunk_size: int = 128
     # Draft tokens verified per generation request, at most.
     max_draft_tokens: int = 0
+    # Whether the Eagle3 drafter uses MLA attention layers.
+    draft_is_mla: bool = False
     kv_layout: Literal["NHD", "HND"] = "HND"
     # A CUDA graph captures the addresses of the metadata buffers, which
     # then come from ``cuda_graph_buffers`` and are never reallocated.

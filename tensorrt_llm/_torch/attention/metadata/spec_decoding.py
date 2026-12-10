@@ -26,7 +26,7 @@ from .base import Metadata, UnsupportedMetadataConfiguration, _Registry
 from .core import TrtllmCoreMetadata
 
 if TYPE_CHECKING:
-    from tensorrt_llm.llmapi.llm_args import SpeculativeDecodingMode
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 
     from .batch_inputs import BatchInputs
 
@@ -51,7 +51,7 @@ class SpecDecodingMetadata(Metadata):
         self.is_spec_dec_tree = False
         self.is_spec_dec_dynamic_tree = False
         self.force_prepare_spec_dec_tree_mask = False
-        self.max_total_draft_tokens: Optional[int] = None
+        self.max_total_draft_tokens: Optional[int] = config.max_draft_tokens or None
         # Query tokens of each generation request in this step.
         self.tokens_per_gen_step = 1
         self.runtime_draft_len = 0

@@ -183,6 +183,7 @@ def planners(
         "tensorrt_llm._torch.attention.backends",
         "tensorrt_llm._torch.attention.backends.fmha",
         "tensorrt_llm._torch.attention.backends.prims_ts",
+        "tensorrt_llm._torch.attention.metadata",
     ):
         module = ModuleType(name)
         module.__path__ = []
@@ -232,6 +233,12 @@ def planners(
             chunked_prefill=True, chunk_size=2048, chunked_prefill_buffer_batch_size=4
         )
 
+    class CoreMetadata:
+        enable_context_mla_with_cached_kv = True
+        runtime_features = SimpleNamespace(
+            chunked_prefill=True, chunk_size=2048, chunked_prefill_buffer_batch_size=4
+        )
+
     class PrimsTSFmha:
         pass
 
@@ -242,6 +249,9 @@ def planners(
     trtllm = ModuleType("tensorrt_llm._torch.attention.backends.trtllm")
     trtllm.TrtllmAttention, trtllm.TrtllmAttentionMetadata = TrtllmAttention, Metadata
     monkeypatch.setitem(sys.modules, trtllm.__name__, trtllm)
+    core_meta = ModuleType("tensorrt_llm._torch.attention.metadata.core")
+    core_meta.TrtllmCoreMetadata = CoreMetadata
+    monkeypatch.setitem(sys.modules, core_meta.__name__, core_meta)
     mla = ModuleType("tensorrt_llm._torch.attention.mla")
     mla.MLA = MLA
     monkeypatch.setitem(sys.modules, mla.__name__, mla)
@@ -257,6 +267,7 @@ def planners(
         MLA=MLA,
         backend=TrtllmAttention,
         metadata=Metadata(),
+        core_metadata=CoreMetadata(),
         provider=PrimsTSFmha,
     )
 
@@ -451,3 +462,15 @@ def test_selected_provider_and_capture_gates(
         torch.cuda, "is_current_stream_capturing", Mock(side_effect=AssertionError("CUDA touched"))
     )
     assert _run(warmer, planners, cpu_model) == (0, 0)
+
+
+def test_core_metadata_is_admitted_for_startup_planning(planners: SimpleNamespace) -> None:
+    warmer = _warmup.PrimsTSDenseMlaWarmup()
+    model, _, _ = _model(planners, contexts=(_geometry(),), decodes=(_decode_profile(),))
+    assert warmer.run(
+        model,
+        planners.core_metadata,
+        max_batch_size=4,
+        max_num_tokens=2048,
+        max_seq_len=4608,
+    ) == (38, 4)

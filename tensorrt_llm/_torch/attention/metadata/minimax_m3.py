@@ -35,6 +35,8 @@ from .sparse import SparseMetadata
 from .spec_decoding import SpecDecodingMetadata
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy
+
     from .batch_inputs import BatchInputs
 
 
@@ -218,6 +220,7 @@ class MiniMaxM3MsaMetadata(Metadata):
     """
 
     requires = (TrtllmCoreMetadata, SparseMetadata, SpecDecodingMetadata)
+    msa_policy: MsaRuntimePolicy
 
     def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
         super().__init__(registry, config)

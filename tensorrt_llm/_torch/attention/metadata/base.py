@@ -42,7 +42,7 @@ TMetadata = TypeVar("TMetadata", bound="Metadata")
 
 def attention_metadata_mode() -> Literal["old", "new"]:
     """The attention metadata path selected by ``TRTLLM_ATTENTION_METADATA``."""
-    mode = os.environ.get(ATTENTION_METADATA_ENV, "old").strip().lower()
+    mode = os.environ.get(ATTENTION_METADATA_ENV, "").strip().lower() or "old"
     if mode not in ("old", "new"):
         raise ValueError(f"{ATTENTION_METADATA_ENV} must be 'old' or 'new', got {mode!r}")
     return mode
@@ -154,8 +154,10 @@ class Metadata:
     def __getattr__(self, name: str):
         # Reached only when this metadata does not hold ``name`` itself.
         registry = self.__dict__.get("_registry")
-        if registry is not None and not name.startswith("__"):
-            holder = registry.holder_of(name)
+        if registry is not None:
+            holder = registry.field_owners.get(name)
+            if holder is None and name.startswith("_") and not name.startswith("__"):
+                holder = registry.holder_of(name)
             if holder is not None and holder is not self:
                 return getattr(holder, name)
         raise AttributeError(

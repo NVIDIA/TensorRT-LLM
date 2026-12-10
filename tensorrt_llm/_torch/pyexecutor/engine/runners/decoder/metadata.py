@@ -13,6 +13,7 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 from tensorrt_llm._torch.attention.metadata.base import attention_metadata_mode
 from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
+from tensorrt_llm._torch.pyexecutor.config_utils import is_mla
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import BaseMambaCacheManager
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
@@ -32,6 +33,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ...metadata import build_attention_metadata, build_feature_attention_metadata
+from ..common import get_speculative_model
 from .config import DecoderRunnerConfig
 
 if TYPE_CHECKING:
@@ -111,6 +113,11 @@ class DecoderMetadata:
             return self.attn_metadata
 
         if attention_metadata_mode() == "new":
+            spec_config = self._config.spec_config
+            draft_is_mla = False
+            if spec_config is not None and spec_config.spec_dec_mode.is_eagle3_one_model():
+                draft_config = getattr(get_speculative_model(self.model), "draft_config", None)
+                draft_is_mla = draft_config is not None and is_mla(draft_config.pretrained_config)
             self.attn_metadata = build_feature_attention_metadata(
                 self.model.model_config,
                 max_batch_size=self._config.max_batch_size,
@@ -121,8 +128,10 @@ class DecoderMetadata:
                 mapping=self.mapping,
                 kv_cache_manager=kv_cache_manager,
                 draft_kv_cache_manager=draft_kv_cache_manager,
-                spec_config=self._config.spec_config,
+                spec_config=spec_config,
                 mamba_metadata_cls=resolve_mamba_metadata_cls(self.model, kv_cache_manager),
+                is_disagg=self._config.is_disagg,
+                draft_is_mla=draft_is_mla,
             )
             logger.info(
                 "Attention metadata: feature-split ("
@@ -180,15 +189,22 @@ class DecoderMetadata:
         from tensorrt_llm._torch.attention.metadata.minimax_m3 import MiniMaxM3MsaMetadata
 
         if isinstance(self.attn_metadata, TrtllmCoreMetadata):
-            has_msa_metadata = self.attn_metadata.get_metadata(MiniMaxM3MsaMetadata) is not None
+            msa_metadata = self.attn_metadata.get_metadata(MiniMaxM3MsaMetadata)
+            if msa_metadata is None or not isinstance(kv_cache_manager, MiniMaxM3KVCacheManagerV2):
+                raise ValueError(
+                    "RuntimeHooks.msa requires the MiniMax-M3 MSA sparse attention backend and KV cache, "
+                    f"got {type(self.attn_metadata).__name__} and {type(kv_cache_manager).__name__}"
+                )
+            msa_metadata.msa_policy = msa
         else:
-            has_msa_metadata = isinstance(self.attn_metadata, MiniMaxM3MsaSparseAttentionMetadata)
-        if not has_msa_metadata or not isinstance(kv_cache_manager, MiniMaxM3KVCacheManagerV2):
-            raise ValueError(
-                "RuntimeHooks.msa requires the MiniMax-M3 MSA sparse attention backend and KV cache, "
-                f"got {type(self.attn_metadata).__name__} and {type(kv_cache_manager).__name__}"
-            )
-        self.attn_metadata.msa_policy = msa
+            if not isinstance(
+                self.attn_metadata, MiniMaxM3MsaSparseAttentionMetadata
+            ) or not isinstance(kv_cache_manager, MiniMaxM3KVCacheManagerV2):
+                raise ValueError(
+                    "RuntimeHooks.msa requires the MiniMax-M3 MSA sparse attention backend and KV cache, "
+                    f"got {type(self.attn_metadata).__name__} and {type(kv_cache_manager).__name__}"
+                )
+            self.attn_metadata.msa_policy = msa
         kv_cache_manager.configure_decode_shortcuts(
             skip_unchanged_block_offsets=msa.skip_unchanged_block_offsets,
             reuse_pool_views=msa.reuse_pool_views,
