@@ -246,6 +246,35 @@ FlashInfer op is missing on the others), or when the ranks cannot agree on skipp
   would capture stale state without that forward, so compare a model's outputs with and without the
   switch before relying on it.
 
+### Kernel Builds Beside the Checkpoint Load
+
+For a model whose dummy weights give it the modules and tensors a checkpoint load gives it
+(`rehearses_on_dummy_weights`: MiniMax-M3 on Modeling V1 and its sm_103 Modeling V2 targets), the
+engine is first built on dummy weights and runs a rehearsal: the autotuner warmup's forwards (a
+context batch at the maximum token count and one generation request, or a batch of generation
+requests where the warmup runs only those) and, where the warmup runs both kinds, one mixed batch
+of context rows and a generation request, on a temporary KV cache of their own. In the rehearsal
+an op queues the kernel builds its calls need instead of compiling them, and an autotuned op
+queues the builds of every shape, runner and tactic its tuning times. The checkpoint then loads
+while the builds run on each rank's worker processes, which start a build only while the GPU has
+room for it, and, for an op whose builds are thread-safe, on build threads of the rank's process.
+The workers and threads stop, and the GPU memory they held is freed, before the KV cache is sized;
+the warmup then finds the kernels built. The startup log shows these as the `rehearsal`,
+`checkpoint` and `gpu_builds` phases.
+
+The checkpoint loads first, without a rehearsal, with load formats other than AUTO, MX
+checkpoints, host-resident weights, a failed meta-device init, sleep mode, the MoE load balancer,
+MegaMoE-CuteDSL MoE (it cannot reload its weights), DWDP, the multimodal encoders' CUDA graphs,
+Modeling V2 targets whose own class does not declare `rehearses_on_dummy_weights`, encoder-only,
+pooling, multimodal-encoder and encoder-decoder models, and context parallelism.
+
+| Environment variable | Default | Effect |
+|----------------------|---------|--------|
+| `TLLM_KERNEL_BUILDER_REHEARSAL` | `1` | `0` loads the checkpoint first, without a rehearsal. |
+| `TLLM_KERNEL_BUILDER` | `1` | `0` turns the worker processes off, and the rehearsal with them. |
+| `TLLM_KERNEL_BUILDER_WORKERS` | this rank's share of the CPUs, up to 8 | Worker processes per rank. |
+| `TLLM_KERNEL_BUILDER_BUILD_TIMEOUT_S` | `900` | Seconds a worker may take to reply to a build before it is stopped and the kernel builds where it is first used; `0` waits without a limit. |
+
 ## Unified Cache for Compiled Artifacts
 
 Set `TRTLLM_CACHE_DIR` before importing TensorRT-LLM to place its compiled

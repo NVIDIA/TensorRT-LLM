@@ -21,6 +21,7 @@ module-scope import here would close a cycle.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 from types import ModuleType
 from typing import TYPE_CHECKING, Optional
@@ -148,7 +149,10 @@ def _aligned_nvfp4_dequant_scales(
     if cache.device != kv_scale_quant_orig.device:
         raise ValueError("MiniMax-M3 NVFP4 scale reload must preserve the scale buffer device")
     if refresh or getattr(attn, "_msa_nvfp4_dequant_scale_source_ptr", None) != source_ptr:
-        cache[:, 0].copy_(kv_scale_quant_orig[1:3])
+        # A buffer a forward created is an inference tensor, which only inference mode
+        # may update in place.
+        with torch.inference_mode() if cache.is_inference() else contextlib.nullcontext():
+            cache[:, 0].copy_(kv_scale_quant_orig[1:3])
         attn._msa_nvfp4_dequant_scale_source_ptr = source_ptr
 
     k_global_scale = cache[0, :1]
@@ -256,24 +260,99 @@ def run_msa_nvfp4_sparse_gqa(
         and cached[0] is identity
         and cached[1] == csr_key
     ):
-        k2q_row_ptr, k2q_q_indices, schedule = cached[2]
+        csr = cached[2]
     else:
-        q2k = kv_block_indexes.permute(1, 0, 2).contiguous()
-        k2q_row_ptr, k2q_q_indices, schedule = sparse.build_k2q_csr(
-            q2k,
+        csr = _nvfp4_k2q_csr(
+            sparse,
+            kv_block_indexes,
             cu_q,
             cu_kv,
             page_size,
             total_k=total_k,
-            max_seqlen_k=max_kv_len,
-            max_seqlen_q=max_q_len,
-            total_rows=total_k_rows,
+            max_kv_len=max_kv_len,
+            max_q_len=max_q_len,
+            total_k_rows=total_k_rows,
             qhead_per_kv=int(q.shape[1]) // int(k_paged.shape[1]),
-            return_schedule=True,
         )
         if identity is not None:
-            metadata._msa_identity_csr = (identity, csr_key, (k2q_row_ptr, k2q_q_indices, schedule))
-    result = sparse.sparse_atten_nvfp4_kv_func(
+            metadata._msa_identity_csr = (identity, csr_key, csr)
+    result = _nvfp4_sparse_attention(
+        sparse,
+        q,
+        k_paged,
+        v_paged,
+        scale_buffers,
+        k_global_scale,
+        v_global_scale,
+        csr,
+        topk,
+        cu_q=cu_q,
+        cu_kv=cu_kv,
+        max_q_len=max_q_len,
+        max_kv_len=max_kv_len,
+        page_size=page_size,
+        sm_scale=sm_scale,
+        page_table=metadata.msa_block_table[:batch],
+        seqused_k=metadata.msa_seq_lens_cuda[:batch],
+    )
+    out.copy_(result)
+
+
+def _nvfp4_k2q_csr(
+    sparse: ModuleType,
+    kv_block_indexes: torch.Tensor,
+    cu_q: torch.Tensor,
+    cu_kv: torch.Tensor,
+    page_size: int,
+    *,
+    total_k: int,
+    max_kv_len: int,
+    max_q_len: int,
+    total_k_rows: int,
+    qhead_per_kv: int,
+) -> tuple:
+    """The k2q CSR worklist and schedule of ``run_msa_nvfp4_sparse_gqa`` for the per-query
+    top-k table ``kv_block_indexes`` ([tokens, KV heads, top-k])."""
+    q2k = kv_block_indexes.permute(1, 0, 2).contiguous()
+    return sparse.build_k2q_csr(
+        q2k,
+        cu_q,
+        cu_kv,
+        page_size,
+        total_k=total_k,
+        max_seqlen_k=max_kv_len,
+        max_seqlen_q=max_q_len,
+        total_rows=total_k_rows,
+        qhead_per_kv=qhead_per_kv,
+        return_schedule=True,
+    )
+
+
+def _nvfp4_sparse_attention(
+    sparse: ModuleType,
+    q: torch.Tensor,
+    k_paged: torch.Tensor,
+    v_paged: torch.Tensor,
+    scale_buffers: torch.Tensor,
+    k_global_scale: torch.Tensor,
+    v_global_scale: torch.Tensor,
+    csr: tuple,
+    topk: int,
+    *,
+    cu_q: torch.Tensor,
+    cu_kv: torch.Tensor,
+    max_q_len: int,
+    max_kv_len: int,
+    page_size: int,
+    sm_scale: float,
+    page_table: torch.Tensor,
+    seqused_k: torch.Tensor,
+) -> torch.Tensor:
+    """The sparse attention of ``run_msa_nvfp4_sparse_gqa`` over the worklist ``csr``
+    (``_nvfp4_k2q_csr``). The arguments that pick fmha_sm100's CuTe DSL kernels are all here, so
+    ``compile_msa_nvfp4_sparse_kernels`` compiles the kernels these calls run."""
+    k2q_row_ptr, k2q_q_indices, schedule = csr
+    return sparse.sparse_atten_nvfp4_kv_func(
         q,
         k_paged.view(torch.uint8),
         v_paged.view(torch.uint8),
@@ -293,11 +372,78 @@ def run_msa_nvfp4_sparse_gqa(
         softmax_scale=sm_scale,
         partial_dtype=torch.bfloat16,
         return_softmax_lse=False,
-        page_table=metadata.msa_block_table[:batch],
-        seqused_k=metadata.msa_seq_lens_cuda[:batch],
+        page_table=page_table,
+        seqused_k=seqused_k,
         schedule=schedule,
     )
-    out.copy_(result)
+
+
+def compile_msa_nvfp4_sparse_kernels(
+    q_dtype: torch.dtype,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    packed_dim: int,
+    sm_scale: float,
+) -> None:
+    """Run ``run_msa_nvfp4_sparse_gqa``'s attention once, for one query over one page of a cache
+    laid out as the MiniMax-M3 NVFP4 cache, on the current device: its CuTe DSL kernels, which
+    depend on the dtype, the head counts, the head and page sizes and the call's options alone,
+    compile into fmha_sm100's caches, with the k2q CSR extension. KernelBuilder's workers run it
+    (``msa_kernel_builds.build_sparse_nvfp4_prefill``)."""
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
+        MSA_REQUIRED_TOPK,
+    )
+
+    sparse = _msa_sparse_api()
+    device = torch.device("cuda", torch.cuda.current_device())
+    ints = dict(dtype=torch.int32, device=device)
+    q = torch.zeros(1, num_heads, head_dim, dtype=q_dtype, device=device)
+    # One page's K and V side by side, and their block scales, as the cache holds them
+    # (msa_paged_kv, get_block_scale_buffers).
+    kv = torch.zeros(1, 2, num_kv_heads, page_size, packed_dim, dtype=torch.uint8, device=device)
+    scale_buffers = torch.zeros(
+        1, 2, num_kv_heads, page_size, head_dim // 16, dtype=torch.uint8, device=device
+    )
+    # Each global scale one 16-byte aligned FP32 value (_aligned_nvfp4_dequant_scales).
+    global_scales = torch.ones(2, 4, dtype=torch.float32, device=device)
+    # The query selects the page's one block.
+    kv_block_indexes = torch.full((1, num_kv_heads, MSA_REQUIRED_TOPK), -1, **ints)
+    kv_block_indexes[..., 0] = 0
+    cu = torch.tensor([0, 1], **ints)
+    csr = _nvfp4_k2q_csr(
+        sparse,
+        kv_block_indexes,
+        cu,
+        cu,
+        page_size,
+        total_k=1,
+        max_kv_len=1,
+        max_q_len=1,
+        total_k_rows=1,
+        qhead_per_kv=num_heads // num_kv_heads,
+    )
+    _nvfp4_sparse_attention(
+        sparse,
+        q,
+        kv[:, 0],
+        kv[:, 1],
+        scale_buffers,
+        global_scales[0, :1],
+        global_scales[1, :1],
+        csr,
+        MSA_REQUIRED_TOPK,
+        cu_q=cu,
+        cu_kv=cu,
+        max_q_len=1,
+        max_kv_len=1,
+        page_size=page_size,
+        sm_scale=sm_scale,
+        page_table=torch.zeros(1, 1, **ints),
+        seqused_k=torch.ones(1, **ints),
+    )
+    torch.cuda.synchronize()
 
 
 def run_msa_prefill_gqa(
@@ -341,6 +487,19 @@ def run_msa_prefill_gqa(
             )
         if row_first != 0:
             raise ValueError("NVFP4 sparse prefill must cover the context prefix")
+        from tensorrt_llm._torch.kernel_builder import KernelBuilder
+
+        if KernelBuilder.get().rehearsing():
+            # A rehearsal runs none of it: the k2q CSR extension it loads and the CuTe DSL kernels
+            # it compiles build on the rank's worker processes (msa_kernel_builds). The output
+            # holds zeros.
+            from ..sparse.minimax_m3.kernels.msa_kernel_builds import (
+                queue_sparse_nvfp4_prefill_build,
+            )
+
+            queue_sparse_nvfp4_prefill_build(q_view, k_paged, sm_scale)
+            out_view.zero_()
+            return
         k_scale, v_scale = _aligned_nvfp4_dequant_scales(attn, kv_scale_quant_orig)
         run_msa_nvfp4_sparse_gqa(
             q_view,

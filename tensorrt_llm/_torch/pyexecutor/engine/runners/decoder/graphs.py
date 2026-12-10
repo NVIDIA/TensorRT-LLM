@@ -1101,7 +1101,9 @@ class DecoderCudaGraphs:
                     )
 
                     # The automatic MiniMax-M3 MXFP8 selection is decode-graph-only.
-                    # Tune every generation graph shape during the warmup-only pass.
+                    # Tune every generation graph shape during the warmup-only pass: its
+                    # outputs are discarded, so the PARALLEL ops' profiles of every shape are
+                    # timed together at its end (AutoTuner.tuning_pass).
                     # Keep piecewise context/prefill capture on the native backend.
                     flashinfer_methods = self._flashinfer_mxfp8_autotune_methods()
                     tunes_mxfp8 = is_warmup_only and bool(flashinfer_methods)
@@ -1114,6 +1116,9 @@ class DecoderCudaGraphs:
                         cuda_graph_gemm_tuning(
                             tune=is_warmup_only, world_size=self.mapping.world_size
                         ),
+                        AutoTuner.get().tuning_pass("decode-graph warmup")
+                        if is_warmup_only
+                        else contextlib.nullcontext(),
                     ):
                         self._capture_generation_cuda_graphs(
                             resource_manager,

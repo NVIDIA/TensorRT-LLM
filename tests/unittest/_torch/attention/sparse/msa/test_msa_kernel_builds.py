@@ -18,7 +18,7 @@ import torch.utils.cpp_extension as cpp_extension
 
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels import msa_kernel_builds
 from tensorrt_llm._torch.build_pool import BuildPool
-from tensorrt_llm._torch.kernel_builder import BuildStrategy, KernelBuilder
+from tensorrt_llm._torch.kernel_builder import BuildStrategy, BuildTask, KernelBuilder
 
 _OP = msa_kernel_builds._OP
 # The stand-in's variants: a 64-row query tile up to 64 rows, a 128-row one above.
@@ -153,6 +153,27 @@ def test_a_replay_that_raises_leaves_the_kernels_to_their_first_use(package, bui
     assert package.events == [("lookup", (128, False))]
 
 
+def test_a_run_in_a_rehearsal_queues_its_builds_and_launches_nothing(package, monkeypatch):
+    built = []
+    monkeypatch.setattr(package.builder, "rehearse", True)
+    monkeypatch.setattr(package.builder, "build", lambda op, builds: built.extend(builds))
+    lens = torch.tensor([3, 100], dtype=torch.int32)
+    q = torch.zeros(103, 2, 8)
+    k = v = torch.zeros(16, 2, 8)
+    out = torch.full_like(q, float("nan"))
+    max_score = torch.zeros(103, 2)
+    with package.builder.rehearsal():
+        plan = package.module.fmha_sm100_plan(lens, lens.clone())
+        package.module.fmha_sm100(q, k, v, plan, out=out, max_score=max_score)
+    assert _variants(built) == {_SHORT, _LONG}
+    # Neither the replays nor the run itself looked a variant up: nothing compiled or ran,
+    # and the outputs hold what a run over no keys gives.
+    assert package.events == []
+    assert msa_kernel_builds._replay.found is None
+    assert torch.equal(out, torch.zeros_like(out))
+    assert torch.equal(max_score, torch.full_like(max_score, float("-inf")))
+
+
 def test_in_inference_mode_a_run_builds_nothing(package, monkeypatch):
     built = []
     monkeypatch.setattr(package.builder, "build", lambda op, builds: built.extend(builds))
@@ -243,3 +264,66 @@ def test_the_packaged_fmha_sm100_has_what_the_builds_ahead_use() -> None:
     assert spec is not None
     assert f'"{msa_kernel_builds._K2Q_CSR_EXTENSION}"' in Path(spec.origin).read_text()
     assert os.path.isdir(msa_kernel_builds._k2q_csr_directory())
+
+
+def test_a_rehearsal_queues_the_sparse_nvfp4_prefill_kernels_of_its_call(monkeypatch, tmp_path):
+    builder = KernelBuilder(enabled=True, rehearse=True)
+    monkeypatch.setattr(KernelBuilder, "_instance", builder)
+    monkeypatch.setattr(BuildPool, "_instance", BuildPool(enabled=False))
+    cache = types.SimpleNamespace(_AOT_DISABLE=False, _AOT_CACHE_DIR=str(tmp_path))
+    monkeypatch.setattr(msa_kernel_builds, "_aot_cache", lambda: cache)
+    built = []
+    monkeypatch.setattr(builder, "build", lambda op, builds: built.append((op, builds)))
+    q = torch.zeros(5, 16, 128, dtype=torch.bfloat16)
+    k_paged = torch.zeros(3, 1, 128, 64, dtype=torch.uint8)
+    msa_kernel_builds.queue_sparse_nvfp4_prefill_build(q, k_paged, 0.1)
+    assert built == []
+    with builder.rehearsal():
+        msa_kernel_builds.queue_sparse_nvfp4_prefill_build(q, k_paged, 0.1)
+        # With the package's cache off, a worker's build would stay in the worker.
+        cache._AOT_DISABLE = True
+        msa_kernel_builds.queue_sparse_nvfp4_prefill_build(q, k_paged, 0.1)
+    params = ("bfloat16", 16, 1, 128, 128, 64, 0.1)
+    [(op, [(key, task, config)])] = built
+    assert (op, key) == (_OP, ("sparse_nvfp4_prefill",) + params)
+    assert task == BuildTask(f"{msa_kernel_builds.__name__}:build_sparse_nvfp4_prefill", params)
+    # On a worker process, in a rehearsal only; the ranks that share the cache split the builds.
+    assert config.use_build_pool_in_rehearsal and not config.use_build_pool_in_warmup
+    assert not config.thread_safe
+    assert config.strategy is BuildStrategy.SHARED
+
+
+@pytest.mark.parametrize("q_dtype", ["float8_e4m3fn", "bfloat16"])
+def test_a_worker_compiles_the_sparse_nvfp4_prefill_kernels_into_the_packages_cache(
+    monkeypatch, tmp_path, q_dtype
+):
+    """The worker's call compiles the sparse forward and its combine for calls of these
+    properties into fmha_sm100's cache; a later worker, of this launch or another, finds them.
+    The query's dtype picks the combine (an FP8 query's output needs no V scale)."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100 (Blackwell) required")
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
+        msa_package_available,
+    )
+
+    if not msa_package_available():
+        pytest.skip("fmha_sm100 (MSA) not importable")
+    aot_cache = msa_kernel_builds._aot_cache()
+    from fmha_sm100.cute import interface
+    from fmha_sm100.cute.src.sm100.fwd import combine
+
+    monkeypatch.setattr(aot_cache, "_AOT_DISABLE", False)
+    monkeypatch.setattr(aot_cache, "_AOT_CACHE_DIR", str(tmp_path))
+
+    def build_in_a_worker():
+        # Each worker process starts without kernels in memory.
+        monkeypatch.setattr(interface, "_compile_cache", {})
+        monkeypatch.setattr(combine, "_combine_compile_cache", {})
+        # MiniMax-M3's head dim, page size and query heads per KV head.
+        return msa_kernel_builds.build_sparse_nvfp4_prefill(q_dtype, 16, 1, 128, 128, 64, 128**-0.5)
+
+    assert build_in_a_worker() is True
+    kernels = {name.rsplit("_", 1)[0] for name in os.listdir(tmp_path) if name.endswith(".o")}
+    assert "sparse_forward_sm100_csr_varlen_nvfp4_kv" in kernels
+    assert any(name.startswith("combine") for name in kernels), kernels
+    assert build_in_a_worker() is False
