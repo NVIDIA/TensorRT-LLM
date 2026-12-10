@@ -25,10 +25,10 @@ import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    NATIVE_FORMAT,
     AttentionLayerConfig,
     AttnLifeCycle,
     BufferConfig,
-    CachePrecision,
     GpuCacheTierConfig,
     HostCacheTierConfig,
     KVCacheManager,
@@ -42,15 +42,14 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 
 TOKENS_PER_BLOCK = 4
 PAGE_BYTES = 1 << 20
-HIGH, LOW = CachePrecision.HIGH, CachePrecision.LOW
+HIGH, LOW = NATIVE_FORMAT, 1
 LETTER = {TransitionKind.PRESSURE: "P", TransitionKind.ALGORITHM: "A", TransitionKind.BOTH: "B"}
 LETTER.update({TransitionKind.RETURN: "R", TransitionKind.PAGE_PRESSURE: "T"})
 OP = {
     LevelConversion.RAW_COPY: "copy",
-    LevelConversion.ENCODE_HIGH: "pack",
-    LevelConversion.ENCODE_LOW: "enc",
+    LevelConversion.ENCODE: "enc",
 }
-OP.update({LevelConversion.DECODE_HIGH: "unpack", LevelConversion.DECODE_LOW: "dec"})
+OP.update({LevelConversion.DECODE: "dec"})
 #: Main's mixed precision first N / last N: the method's one cell, gpu.hi -> gpu.lo by the algorithm.
 FIRST_LAST_N = [(0, 1, TransitionKind.ALGORITHM)]
 #: Main's cold page: memory pressure quantizes, the return decodes.
@@ -84,7 +83,7 @@ def _four():
 
 def _config(tiers, precisions=None, cells=None, **kwargs) -> KVCacheManagerConfig:
     if precisions is not None:
-        kwargs["level_precisions"] = precisions
+        kwargs["level_formats"] = precisions
     if cells is not None:
         kwargs["transition_cells"] = cells
     return KVCacheManagerConfig(
@@ -140,7 +139,7 @@ def _matrix(tiers, precisions=None, cells=None, codec=None) -> list:
 
 def test_config_fields_default_to_off_and_survive_replace() -> None:
     config = _config(_gpu_host())
-    assert list(config.level_precisions) == []
+    assert list(config.level_formats) == []
     assert list(config.transition_cells) == []
     assert list(config.level_skipped_layer_groups) == []
     # dataclasses.replace() rebuilds the config from the advertised fields: all three must be among them, or every
@@ -148,7 +147,7 @@ def test_config_fields_default_to_off_and_survive_replace() -> None:
     config = _config(_gpu_host(), [HIGH, HIGH], [(0, 1, TransitionKind.BOTH)])
     config.level_skipped_layer_groups = [[], []]
     replaced = dataclasses.replace(config, layers=config.layers)
-    assert list(replaced.level_precisions) == [HIGH, HIGH]
+    assert list(replaced.level_formats) == [HIGH, HIGH]
     assert list(replaced.transition_cells) == [(0, 1, TransitionKind.BOTH)]
     assert [list(groups) for groups in replaced.level_skipped_layer_groups] == [[], []]
 
@@ -160,7 +159,7 @@ def test_invalid_level_lists_and_cells_are_value_errors() -> None:
         _config(_gpu_host(), [LOW, LOW])
     with pytest.raises(ValueError):  # a hardware group holds one HIGH level, then one LOW level
         _config(_gpu_host() + [HostCacheTierConfig(quota=8 << 20)], [HIGH, LOW, HIGH])
-    with pytest.raises(ValueError, match="needs level_precisions"):
+    with pytest.raises(ValueError, match="needs level_formats"):
         _config(_gpu_host(), None, [(0, 1, TransitionKind.PRESSURE)])
     with pytest.raises(ValueError, match="deeper level"):  # memory pressure moves a page down
         _config(_gpu_host(), [HIGH, HIGH], [(1, 0, TransitionKind.PRESSURE)])
@@ -188,12 +187,15 @@ def test_without_a_level_list_the_manager_is_mains() -> None:
     manager = _manager(_gpu_host())
     try:
         assert manager.has_virtual_levels is False
-        assert _render(manager) == [". P:pack", "R:unpack ."]
-        assert manager.transition(0, 1) == (TransitionKind.PRESSURE, LevelConversion.ENCODE_HIGH)
+        assert _render(manager) == [". P:enc", "R:dec ."]
+        assert manager.transition(0, 1) == (TransitionKind.PRESSURE, LevelConversion.ENCODE)
         assert manager.transition(0, 0) == (TransitionKind.FORBIDDEN, LevelConversion.RAW_COPY)
         assert manager.eviction_successor(0) == 1 and manager.eviction_successor(1) is None
         assert manager.return_level(1, 0) == 0
-        assert manager.read_in_place_level is None and not manager.is_read_in_place_layer_group(0)
+        assert (
+            manager.first_read_in_place_level is None
+            and not manager.is_read_in_place_layer_group(0)
+        )
         assert manager.device_level_moves() == (0, 0)
         assert manager.get_level_counters() == {"moved": [], "dropped": []}
         assert isinstance(manager.get_life_cycle(0), AttnLifeCycle)
@@ -213,13 +215,13 @@ def test_without_a_level_list_the_manager_is_mains() -> None:
 
 def test_the_matrix_is_the_base_default_and_the_cells_of_the_method() -> None:
     # Only HIGH levels: the base default is main's.
-    assert _matrix(_gpu_host(), [HIGH, HIGH]) == [". P:pack", "R:unpack ."]
+    assert _matrix(_gpu_host(), [HIGH, HIGH]) == [". P:enc", "R:dec ."]
     four = [HIGH, LOW, HIGH, LOW]
     # First N / last N: the one cell; pressure and return stay within one precision below the GPU.
     assert _matrix(_four(), four, FIRST_LAST_N) == [
-        ". A:enc P:pack -",
+        ". A:enc P:enc -",
         "- . - P:copy",
-        "R:unpack - . -",
+        "R:dec - . -",
         "- R:copy - .",
     ]
     two = [GpuCacheTierConfig(quota=8 << 20), GpuCacheTierConfig(quota=8 << 20)]
@@ -237,13 +239,13 @@ def test_the_matrix_is_the_base_default_and_the_cells_of_the_method() -> None:
     ]
     # A method's cell replaces the kind of one pair; the conversion is fixed by the two levels.
     cells = FIRST_LAST_N + [(0, 3, TransitionKind.FORBIDDEN), (0, 2, TransitionKind.BOTH)]
-    assert _matrix(_four(), four, cells)[0] == ". A:enc B:pack -"
+    assert _matrix(_four(), four, cells)[0] == ". A:enc B:enc -"
     # A pressure entry only a page that names it takes: the row keeps its one successor.
     page_pressure = _manager(_four(), four, [(0, 1, TransitionKind.PAGE_PRESSURE)])
     try:
         assert page_pressure.transition(0, 1) == (
             TransitionKind.PAGE_PRESSURE,
-            LevelConversion.ENCODE_LOW,
+            LevelConversion.ENCODE,
         )
         assert page_pressure.eviction_successor(0) == 2
     finally:
@@ -254,30 +256,28 @@ def test_accessors_of_a_level_table() -> None:
     manager = _manager(_four(), [HIGH, LOW, HIGH, LOW], FIRST_LAST_N)
     try:
         assert manager.has_virtual_levels is True
-        assert [manager.cache_precision(level) for level in range(4)] == [HIGH, LOW, HIGH, LOW]
+        assert [manager.cache_format(level) for level in range(4)] == [HIGH, LOW, HIGH, LOW]
         with pytest.raises(IndexError):
-            manager.cache_precision(4)
-        assert manager.migration_op(1, 0) == LevelConversion.ENCODE_LOW
-        assert manager.migration_op(2, 0) == LevelConversion.ENCODE_HIGH
-        assert manager.migration_op(3, 1) == LevelConversion.RAW_COPY
-        assert manager.migration_op(0, 1) == LevelConversion.DECODE_LOW
-        assert manager.can_convert(3, 1) and not manager.can_convert(
-            3, 2
-        )  # HIGH and LOW below level 0
+            manager.cache_format(4)
+        assert manager.migration_op(0, 1) == LevelConversion.ENCODE
+        assert manager.migration_op(0, 2) == LevelConversion.ENCODE
+        assert manager.migration_op(1, 3) == LevelConversion.RAW_COPY
+        assert manager.migration_op(1, 0) == LevelConversion.DECODE
+        assert manager.can_convert(1, 3) and not manager.can_convert(
+            2, 3
+        )  # cross-format between two non-level-0 levels
         assert [manager.eviction_successor(level) for level in range(4)] == [2, 3, None, None]
         # The LOW level of the GPU group is read in place by the full-attention layer group, which takes its pages
         # back where they are.
-        assert manager.read_in_place_level == 1 and manager.is_read_in_place_layer_group(0)
+        assert manager.first_read_in_place_level == 1 and manager.is_read_in_place_layer_group(0)
         assert manager.return_level(1, 0) == 1 and manager.return_level(3, 0) == 1
         assert manager.get_in_place_page_bytes(0) == 2 * PAGE_BYTES
         assert manager.get_in_place_pool_base_address(0) != 0
         assert all(manager.holds_layer_group(level, 0) for level in range(4))
         assert set(manager.conversion_pages()) == {
             "RAW_COPY",
-            "ENCODE_HIGH",
-            "ENCODE_LOW",
-            "DECODE_HIGH",
-            "DECODE_LOW",
+            "ENCODE",
+            "DECODE",
         }
         assert sum(manager.conversion_pages().values()) == 0
     finally:
@@ -307,7 +307,7 @@ def test_a_list_of_high_levels_behaves_as_no_list(with_list) -> None:
         caches.append(second)
         assert second.resume(stream.cuda_stream) and second.resize(8 * TOKENS_PER_BLOCK)
         counted = 3 if with_list else 0
-        assert manager.conversion_pages()["ENCODE_HIGH"] == counted
+        assert manager.conversion_pages()["ENCODE"] == counted
         second.close()
         third = manager.create_kv_cache(None, prompt)
         caches.append(third)
@@ -315,11 +315,9 @@ def test_a_list_of_high_levels_behaves_as_no_list(with_list) -> None:
         assert third.resume(stream.cuda_stream)
         pages = manager.conversion_pages()
         assert (
-            pages["ENCODE_HIGH"],
-            pages["DECODE_HIGH"],
-            pages["ENCODE_LOW"],
-            pages["DECODE_LOW"],
-        ) == (counted, counted, 0, 0)
+            pages["ENCODE"],
+            pages["DECODE"],
+        ) == (counted, counted)
         assert manager.conversion_pages(0) == pages
         moved = sorted(manager.get_level_counters()["moved"])
         assert moved == ([(0, 1, 0, "PRESSURE", 3), (1, 0, 0, "RETURN", 3)] if with_list else [])

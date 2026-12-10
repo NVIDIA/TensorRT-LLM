@@ -339,10 +339,10 @@ public:
 
     //! The general move of an algorithm (transition kinds kAlgorithm / kBoth; the caller has checked the pairs).
     //! Items are served in the order given; an item whose pages do not all fit at `dstLevel` stays. With
-    //! `evictDestination` the destination makes room as it does under pressure (its own unused pages fall along its
+    //! `allowDestinationEviction` lets the destination make room under pressure (its unused pages fall along its
     //! chain, or are dropped where it ends); if that cannot be done, or without it, only free slots are taken. A
     //! page named by several items moves once. Returns the number of pages moved.
-    size_t transferPages(CacheLevel dstLevel, std::vector<TransferItem>& items, bool evictDestination,
+    size_t transferPages(CacheLevel dstLevel, std::vector<TransferItem>& items, bool allowDestinationEviction,
         MigrationRecorder const& migrationRecorder = {}, DropRecorder const& dropRecorder = {});
 
     // Best-effort migration of grouped pages to a destination cache level. Returns how many pages
@@ -397,7 +397,7 @@ public:
     }
 
     //! The first GPU read-in-place cache level, if any.
-    [[nodiscard]] std::optional<CacheLevel> readInPlaceLevel() const noexcept
+    [[nodiscard]] std::optional<CacheLevel> firstReadInPlaceLevel() const noexcept
     {
         return mReadInPlaceLevelList.empty() ? std::nullopt : std::optional<CacheLevel>{mReadInPlaceLevelList.front()};
     }
@@ -444,8 +444,8 @@ public:
         return mTransitions.at(srcLevel, dstLevel);
     }
 
-    //! Whether main's prefetch may move a page from `srcLevel` to `dstLevel` (kReturn, kAlgorithm or kBoth).
-    [[nodiscard]] bool prefetchAllowed(CacheLevel dstLevel, CacheLevel srcLevel) const
+    //! Whether prefetch may move a page from `srcLevel` to `dstLevel` (kReturn, kAlgorithm, or kBoth).
+    [[nodiscard]] bool prefetchAllowed(CacheLevel srcLevel, CacheLevel dstLevel) const
     {
         return mTransitions.prefetchMay(srcLevel, dstLevel);
     }
@@ -462,13 +462,10 @@ public:
     //! itself when the page is read there. lockLevel() without a page.
     [[nodiscard]] CacheLevel returnLevel(CacheLevel level, LifeCycleId lifeCycle) const;
 
-    //! Whether a request can take `page` back once memory pressure has put it at `level`: `level` is where the
-    //! page is locked from there, or the matrix has a kReturn entry from `level` to that level. A page whose
-    //! content is final (a committed full block) and a page that arrived from a peer are locked at returnLevel();
-    //! a page a request can still write (an uncommitted page, a committed partial block) at level 0. Memory
-    //! pressure puts a page only where this holds: a held page stays where it is (isEvictable), a page nobody
-    //! holds is dropped instead. With the entries every matrix had before a method could leave out the way from
-    //! a LOW level back to level 0 (LevelTransitionMatrix, V8) this is always true.
+    //! Returns whether a request can recover `page` if memory pressure evicts it to `level`.
+    //!
+    //! Final committed or incoming pages lock at returnLevel(); writable pages lock at level 0. Eviction only moves
+    //! pages where recovery is guaranteed; otherwise held pages stay and unreferenced pages are dropped.
     [[nodiscard]] bool comesBackFrom(Page const& page, CacheLevel level) const;
 
     //! Whether an algorithm's transfer may bring `page` to `dstLevel`: the matrix has a kAlgorithm / kBoth entry
@@ -600,20 +597,19 @@ public:
         return level == kHotLevel || (mHasVirtualLevels && levelMemory(level) == LevelMemory::GPU);
     }
 
-    //! What moving a page from `srcLevel` to `dstLevel` does to its bytes (conversionBetween).
-    [[nodiscard]] LevelConversion conversion(CacheLevel dstLevel, CacheLevel srcLevel) const
+    //! Byte transformation applied when moving a page from `srcLevel` to `dstLevel` (conversionBetween).
+    [[nodiscard]] LevelConversion conversion(CacheLevel srcLevel, CacheLevel dstLevel) const
     {
         return mTransitions.at(srcLevel, dstLevel).op; // the conversion of the matrix entry
     }
 
-    //! False only between a HIGH and a LOW level below level 0. Every migration entry point refuses such a pair
-    //! (LogicError) before it takes a slot.
-    [[nodiscard]] bool canConvert(CacheLevel dstLevel, CacheLevel srcLevel) const
+    //! False only for cross-format moves between two non-level-0 levels; every migration entry point refuses those.
+    [[nodiscard]] bool canConvert(CacheLevel srcLevel, CacheLevel dstLevel) const
     {
-        return conversion(dstLevel, srcLevel) != LevelConversion::kUnsupported;
+        return conversion(srcLevel, dstLevel) != LevelConversion::kUnsupported;
     }
 
-    //! The level the pages evicted from `level` fall into, or nullopt when they are dropped: the kPressure / kBoth
+    //! Default eviction successor of `level`, or nullopt when there is no default successor (kPressure / kBoth
     //! entry of its row of the transition matrix.
     [[nodiscard]] std::optional<CacheLevel> evictionSuccessor(CacheLevel level) const
     {
@@ -1193,9 +1189,8 @@ private:
     // Whether SWA scratch reuse is enabled.
     std::optional<SwaScratchReuseConfig> mSwaScratchReuse;
 
-    // One cold layout per precision class that has a level; each owns its codec (HIGH: the lossless default one,
-    // LOW: the configured one) and outlives the storage and staging resources declared below. With the level
-    // table off exactly one exists, built from the codec the manager was given, or the default one.
+    // One cold layout per storage format (format 0 = lossless default codec; format f > 0 = configured codec f - 1).
+    // Outlives the storage and staging resources declared below. Without levelFormats, exactly one layout exists.
     std::vector<std::optional<ColdLayout>> mColdLayouts;
 
     // Host-drop hand-off; inert unless a connector installs a hook or sets up the ring.

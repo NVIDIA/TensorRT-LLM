@@ -55,7 +55,7 @@ inline constexpr size_t kNumLevelConversions = 3; // kUnsupported never runs, so
 //! The one conversion rule. "Level 0" is the first cache level (always kNativeFormat, holding the hot multi-pool
 //! pages); the format argument of a level-0 side is ignored.
 [[nodiscard]] constexpr LevelConversion conversionBetween(
-    bool dstIsLevel0, CacheFormat dstFormat, bool srcIsLevel0, CacheFormat srcFormat) noexcept
+    bool srcIsLevel0, CacheFormat srcFormat, bool dstIsLevel0, CacheFormat dstFormat) noexcept
 {
     if (srcIsLevel0 && dstIsLevel0)
     {
@@ -111,7 +111,7 @@ struct LevelTransitionCell
     bool operator==(LevelTransitionCell const&) const = default;
 };
 
-//! Per cache level: the level its evicted pages fall into, or nullopt when they are dropped.
+//! Per cache level: default eviction successor level, or nullopt when there is no default successor.
 using LevelSuccessors = TypedVec<CacheLevel, std::optional<CacheLevel>>;
 
 //! The base default. Every level, level 0 included: the next deeper level of its own format (level 0 is kNativeFormat).
@@ -221,57 +221,46 @@ inline void validateLevelFormats(std::vector<CacheTier> const& tiers, std::vecto
 //! entry), a request that needs a page back only kReturn entries, an algorithm's transfer only kAlgorithm /
 //! kBoth entries.
 //!
-//! THE RULE: a cell can be taken exactly when a behavior defines it. The matrix is the BASE DEFAULT of the level
-//! list (B1 to B4), then the cells of the configured method (LevelTransitionCell, in order). The constructor validates
-//! the result (V1 to V8) and throws std::invalid_argument with one sentence that names the pair or the level.
-//! Nothing falls back at run time.
+//! Construction builds the base defaults (B1-B4 with explicit formats, M1-M2 without explicit formats), applies
+//! method-defined overrides (LevelTransitionCell) in order, and validates invariants V1-V7 (throwing
+//! std::invalid_argument on any violation).
 //!
-//!   op(S, D) = conversionBetween (fixed by the two levels; a cell cannot choose it).
+//!   op(src, dst) = conversionBetween(src, dst) (fixed by the two levels; overrides only change TransitionKind).
 //!
-//!   With a format list (the base default = today's engine for the levels that are built; no cell of it
-//!   changes a format):
-//!   B1  pressure: S -> the next deeper level of S's own format (level 0 is kNativeFormat): kPressure. Without such a
-//!       level S ends its chain: a page nobody holds is dropped there, a held page stays.
-//!   B2  return: a native-format level below level 0 -> level 0 (kReturn, lossless unpack); a level -> a read-in-place
-//!       level it reaches by a plain copy (kReturn).
-//!   B3  prefetch: a level below the GPU -> a shallower level below the GPU of the same format (kAlgorithm).
-//!   B4  every other cell is not defined (kForbidden). Level 0 -> a compressed level (the codec encodes) and a
-//!       compressed level -> level 0 (the codec decodes) exist only as cells of a method. So a level list with a
-//!       compressed level is not valid with the base default alone (V4, V7).
-//!   The read-in-place levels are every non-hot GPU level with format != kNativeFormat (readInPlaceLevelsOf).
+//!   Defaults with explicit level formats (no base-default edge changes format):
+//!   B1  pressure: src -> next deeper level of the same format (kPressure); otherwise src has no default successor.
+//!   B2  return: native-format level below level 0 -> level 0 (kReturn); any level -> a read-in-place GPU level
+//!       of the same format via raw copy (kReturn).
+//!   B3  prefetch: non-GPU level -> shallower non-GPU level of the same format (kAlgorithm).
+//!   B4  all other edges are kForbidden; cross-format encode/decode edges must be declared by overrides.
 //!
-//!   Without a format list (main's tier lists; nothing configured, or main's cold-page codec) the matrix says
-//!   what main's manager does, has no read-in-place level and takes no cells:
-//!   M1  pressure: S -> the next level (kPressure; kBoth when the move encodes into a compressed format); any other
-//!       deeper pair that has a conversion is kAlgorithm.
-//!   M2  return: every level -> level 0 (kReturn); any other shallower pair is kAlgorithm (prefetch).
+//!   Defaults without explicit level formats (legacy tier list, no overrides accepted):
+//!   M1  pressure: src -> src + 1 (kBoth when encoding into a compressed format, else kPressure); other deeper
+//!       convertible pairs are kAlgorithm.
+//!   M2  return: every deeper level -> level 0 (kReturn); other shallower pairs are kAlgorithm (prefetch).
 //!
-//!   The kReturn destinations of a row are ordered: plain-copy read-in-place destinations first, level 0 last.
+//!   Return targets per row are ordered with raw-copy read-in-place destinations first and level 0 last.
 //!
-//!   V1  with a format list the level list is valid (validateLevelFormats).
-//!   V2  an entry that is not kForbidden has a conversion: cross-format conversion between two levels below level 0 is
-//!       not implemented, and a method that declares such a cell fails with "... does not exist yet".
-//!   V3  a row has at most one kPressure / kBoth entry (its successor), and its destination is deeper. A row may
-//!       also hold kPagePressure entries, each to a deeper level: they need the row to have its successor, which
-//!       is where every page that names no pressure target goes.
-//!   V4  a kReturn entry ends at level 0, or at a read-in-place level by a plain copy; every level below level 0
-//!       that is not read in place has at least one kReturn entry.
-//!   V6  validateLifeCycles(): no chain ends in a level where a life cycle that can fall into it has no slots.
-//!   V7  every compressed GPU level has at least one kPressure / kAlgorithm / kBoth entry into it: a compressed GPU
-//!       level that no behavior fills is a configuration error.
-//!   V8  when memory pressure sends the pages of level 0 into a compressed level (the kPressure / kBoth entry of row
+//!   Validation invariants:
+//!   V1  explicit format lists pass validateLevelFormats().
+//!   V2  every non-kForbidden edge has a supported conversion (no cross-format conversion between two non-0 levels).
+//!   V3  each row has at most one default pressure successor (kPressure / kBoth), to a deeper level; kPagePressure
+//!       entries also go deeper and require the row to have a default successor.
+//!   V4  every kReturn edge targets level 0 or a raw-copy read-in-place level; every non-read-in-place level below
+//!       level 0 has at least one kReturn edge.
+//!   V5  validateLifeCycles(): no eviction chain ends at a level where an incoming life cycle has no slots.
+//!   V6  every compressed GPU level has at least one incoming kPressure / kAlgorithm / kBoth edge.
+//!   V7  when memory pressure sends the pages of level 0 into a compressed level (the kPressure / kBoth entry of row
 //!       0) that is NOT read in place, that level and every level on its chain has a kReturn entry to level 0:
 //!       a page a request still writes, and a page that is not read in place, fall along that chain and must
 //!       come back. (A kPagePressure entry is taken only by the pages a method marked, which are its own to
-//!       choose.) When that LOW level IS read in place, the matrix needs no entry back to level 0: memory
-//!       pressure then takes along that chain only a page a request can take back from where it lands
-//!       (StorageManager::comesBackFrom): a page whose content is final is read where it lands or where a plain
-//!       copy brings it; a page a request can still write stays at level 0 while a request holds it and is
-//!       dropped when nobody does. Nothing is decoded.
-//!   Between two levels of the GPU group (gpu.hi, gpu.lo) the base default defines no cell (B1 to B3 never
-//!   produce one) and nothing implicit moves a page there: a page moves between them only through a cell of a
-//!   method, of any kind the method declares (kPressure, kPagePressure, kBoth, kReturn, kAlgorithm). A method may
-//!   define any cell that has a conversion, also one that decodes a LOW page (LOW -> level 0).
+//!       choose.) When that compressed level IS read in place, the matrix needs no entry back to level 0: memory
+//!       pressure moves only pages that can return from their destination (StorageManager::comesBackFrom); final
+//!       committed pages are read in place or via raw copy, while writable pages stay at level 0 while held and are
+//!       dropped when unreferenced. Nothing is decoded.
+//!   Between GPU levels of different formats, the base default defines no transitions (B1-B3 never emit one).
+//!   Pages move between them only along explicit method-defined transitions (kPressure, kPagePressure, kBoth,
+//!   kReturn, or kAlgorithm), including decoding a compressed GPU level back to level 0 if desired.
 class LevelTransitionMatrix
 {
 public:
@@ -372,7 +361,7 @@ public:
                     entry = Transition{TransitionKind::kForbidden, LevelConversion::kRawCopy};
                     continue;
                 }
-                entry.op = conversionBetween(dst == kHotLevel, mFormats[dst], src == kHotLevel, mFormats[src]);
+                entry.op = conversionBetween(src == kHotLevel, mFormats[src], dst == kHotLevel, mFormats[dst]);
                 if (auto const& kind = overridden[index(src, dst)]; kind.has_value())
                 {
                     entry.kind = *kind;
@@ -499,7 +488,7 @@ public:
         return chain;
     }
 
-    //! V6. `holds[level][life cycle index]`: whether the life cycle has slots at the level. For every level a life
+    //! V5. `holds[level][life cycle index]`: whether the life cycle has slots at the level. For every level a life
     //! cycle holds: the level ends its chain (a page nobody holds is dropped there, a held page stays), or some level
     //! later on its chain holds the life cycle, or a kPagePressure destination of its row does (the life cycle's
     //! own pressure target when the successor holds none of its pages). Otherwise a held page evicted from it would
@@ -546,7 +535,7 @@ private:
         return kind == TransitionKind::kPressure || kind == TransitionKind::kBoth;
     }
 
-    //! B1 to B4: the kind of a pair that has a conversion, in the base default of a precision list.
+    //! B1 to B4: base-default transition kind for a convertible level pair when a format list is configured.
     [[nodiscard]] TransitionKind baseDefaultKind(std::vector<CacheTier> const& tiers, CacheLevel src, CacheLevel dst,
         LevelConversion op, std::optional<CacheLevel> successor) const
     {
@@ -702,7 +691,7 @@ private:
                 level = next;
             }
         }
-        // V7: a compressed GPU level that no behavior fills.
+        // V6: a compressed GPU level that no behavior fills.
         for (CacheLevel dst{1}; dst < mNumLevels; ++dst)
         {
             if (!mCompressedGpuLevels[dst])

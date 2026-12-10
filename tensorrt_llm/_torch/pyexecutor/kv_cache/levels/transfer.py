@@ -50,7 +50,7 @@ def incoming_in_place_blocks(
     named = [[] for _ in native.get_life_cycle_pool_group_indices(CacheLevel(0))]
     full_blocks = int(history_len) // int(manager.tokens_per_block)
     for group, runs in decode_level_list(blob).get(rank_key(manager.mapping), {}).items():
-        if native.read_in_place_level is not None and 0 <= group < len(named):
+        if native.first_read_in_place_level is not None and 0 <= group < len(named):
             if native.is_read_in_place_layer_group(group):
                 named[group] = [
                     block

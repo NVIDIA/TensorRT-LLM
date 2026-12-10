@@ -998,7 +998,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             in_low = {low.layer_group_id for low in self._low_pools}
             low_groups = [
                 self._positional_window(
-                    np.asarray(kv_cache.get_in_place_page_indices(idx), dtype=np.int64),
+                    np.asarray(kv_cache.get_first_read_in_place_page_indices(idx), dtype=np.int64),
                     prompt_blocks,
                     cached_per_lg[idx] // tpb,
                 )

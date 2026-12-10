@@ -3564,7 +3564,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self.vocab_size = vocab_size
 
         build_tiers = cache_tiers
-        level_precisions, level_cells = [], []
+        level_formats, level_cells = [], []
         if self._cache_levels_gpu_quota is not None:
             # Cache levels: main's tiers split into the planned levels (gpu.hi, gpu.lo, host.hi, host.lo, ...).
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
@@ -3575,7 +3575,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self._level_plan = plan_levels(
                 self, self._cache_levels_choice, cache_tiers, self._level_method
             )
-            build_tiers, level_precisions, level_cells = level_plan_tiers(
+            build_tiers, level_formats, level_cells = level_plan_tiers(
                 cache_tiers, self._level_plan
             )
         config = self._build_manager_config(
@@ -3583,10 +3583,8 @@ class KVCacheManagerV2(BaseResourceManager):
             tokens_per_block=tokens_per_block,
             cache_tiers=build_tiers,
         )
-        if level_precisions:
-            config = replace(
-                config, level_precisions=level_precisions, transition_cells=level_cells
-            )
+        if level_formats:
+            config = replace(config, level_formats=level_formats, transition_cells=level_cells)
         if host_tier_numa_node is not None:
             config = replace(
                 config,
@@ -8191,7 +8189,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if in_place_blocks is not None and any(in_place_blocks):
             # The native call beside resize: the named blocks get an unwritten page in the low-precision
             # GPU level, locked by the request; no room there or in level 0 answers False, as resize does.
-            success = kv_cache.resize_with_incoming_levels(capacity, history_len, in_place_blocks)
+            success = kv_cache.resize_with_incoming_blocks(capacity, history_len, in_place_blocks)
         else:
             success = kv_cache.resize(capacity, history_len)
         if not success:
@@ -9321,10 +9319,10 @@ class KVCacheManagerV2(BaseResourceManager):
         count = len(native.cache_tier_list)
         if not getattr(native, "has_virtual_levels", False):
             return ["high"] * count
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import CachePrecision
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import NATIVE_FORMAT
 
         return [
-            "low" if native.cache_precision(CacheLevel(level)) == CachePrecision.LOW else "high"
+            "low" if native.cache_format(CacheLevel(level)) != NATIVE_FORMAT else "high"
             for level in range(count)
         ]
 
@@ -12374,7 +12372,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 "sleep/wake lifecycle, which is not supported. Exclude KV_CACHE "
                 "while a lender is attached."
             )
-        if self.impl.read_in_place_level is not None:
+        if self.impl.first_read_in_place_level is not None:
             raise ValueError(
                 "KV_CACHE sleep with a low-precision GPU cache level is not supported: sleep "
                 "moves the held pages of every GPU cache level to the host or disk by layer "

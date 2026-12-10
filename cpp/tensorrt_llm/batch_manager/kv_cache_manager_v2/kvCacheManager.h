@@ -135,26 +135,24 @@ class Batch;
 // KvCacheManager — top-level KV cache manager.
 // Mirrors Python's KVCacheManager.
 // ---------------------------------------------------------------------------
-//! The layer groups and the level chains of a configuration's virtual levels (cache levels with a precision), as a
-//! manager built from the configuration has them, worked out without building one: nothing is allocated, and the
-//! manager runs the same rules. What the plan of the levels needs before its one build.
+//! Dry-run summary of a configuration's virtual levels computed without allocating any storage.
 struct VirtualLevelLayout
 {
-    //! Per layer group (LifeCycleId): read in place at the read-in-place level (false when the list has none).
+    //! Per layer group: whether pages are read in place at any compressed GPU level.
     std::vector<bool> readInPlace;
-    //! Per layer group: attention without a sliding window (not recurrent state).
+    //! Per layer group: whether the group is full-history attention (not sliding-window or recurrent state).
     std::vector<bool> fullHistory;
-    //! Per layer group: the bytes of one of its pages at level 0 (every pool of its pool group).
+    //! Per layer group: page size in bytes at level 0 (sum across all pools in its pool group).
     std::vector<size_t> nativePageBytes;
-    //! Per layer group: its pool group at a native-format level below level 0 (the layout of the lossless codec).
+    //! Per layer group: pool group index used at native-format levels below level 0.
     std::vector<int> nativePoolGroups;
-    //! Per level: the level its evicted pages fall into, or nullopt when they are dropped.
+    //! Per level: default eviction successor level, or nullopt when there is no default successor.
     std::vector<std::optional<int>> evictionSuccessors;
-    //! Per ordered pair of levels [src][dst]: the kind of the transition matrix.
-    std::vector<std::vector<TransitionKind>> kinds;
+    //! Single N x N transition matrix for the manager, indexed as transitionMatrix[srcLevel][dstLevel].
+    std::vector<std::vector<TransitionKind>> transitionMatrix;
 };
 
-//! The VirtualLevelLayout of `config` (validated first).
+//! Computes the VirtualLevelLayout for `config` after validating it (does not allocate cache pools).
 [[nodiscard]] VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config);
 
 class KvCacheManager : public std::enable_shared_from_this<KvCacheManager>
@@ -248,10 +246,10 @@ public:
     // Move reuse-matched pages without claiming or extending their request retention policy.
     bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
 
-    //! KvCache::markBlockPressureLevel for the pages of the reuse tree along the match of a prompt; returns the
-    //! pages changed.
-    int markReusePressureLevel(ReuseScope reuseScope, TokenSpan inputTokens, std::optional<CacheLevel> level,
-        std::vector<LayerGroupId> const& layerGroups = {}, bool knownNoDigest = false);
+    //! Overrides the eviction target for matched prefix-reuse pages (like KvCache::setBlockEvictionTarget).
+    int setMatchedReuseEvictionTarget(ReuseScope reuseScope, TokenSpan inputTokens,
+        std::optional<CacheLevel> targetLevel, std::vector<LayerGroupId> const& layerGroups = {},
+        bool knownNoDigest = false);
 
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     // Defaults false (safe: the scanning path is taken).

@@ -82,13 +82,13 @@ SparseCacheConfig = _cpp.SparseCacheConfig
 BufferId = _cpp.BufferId
 CoalescedBuffer = _cpp.CoalescedBuffer
 CacheTier = _cpp.CacheTier
-# Level table: precision per cache level, the conversion between two levels, and where evicted pages fall.
-CachePrecision = _cpp.CachePrecision
+# Level table: storage format ID per cache level (0 = NATIVE_FORMAT, 1..K = compressed formats).
+NATIVE_FORMAT = _cpp.NATIVE_FORMAT
 LevelConversion = _cpp.LevelConversion
 # Transition matrix (who may take each ordered pair of levels) and the general transfer of an algorithm.
 TransitionKind = _cpp.TransitionKind
 VirtualLevelLayout = _cpp.VirtualLevelLayout
-TransferResult = _cpp.TransferResult
+BlockTransferStatus = _cpp.BlockTransferStatus
 CorruptedError = _cpp.CorruptedError
 CuError = _cpp.CuError
 CuOOMError = _cpp.CuOOMError
@@ -154,7 +154,7 @@ class _KVCacheManagerConfigFieldSpec:
     reuse_match_alignment: int = 1
     # Level table. Listed here so that dataclasses.replace() keeps them: a field missing from this class is
     # silently dropped by every replace(config, ...), which would turn the level table off without an error.
-    level_precisions: object = None
+    level_formats: object = None
     transition_cells: object = None
     level_skipped_layer_groups: object = None
 
@@ -260,7 +260,7 @@ __all__ = [
     "CoalescedBuffer",
     "CacheGroupId",
     "CacheLevel",
-    "CachePrecision",
+    "NATIVE_FORMAT",
     "CacheTier",
     "CacheTierConfig",
     "CudaStream",
@@ -285,7 +285,7 @@ __all__ = [
     "KVCacheManagerConfig",
     "LevelConversion",
     "TransitionKind",
-    "TransferResult",
+    "BlockTransferStatus",
     "VirtualLevelLayout",
     "KVCacheRemovedData",
     "KVCacheStoredBlockData",

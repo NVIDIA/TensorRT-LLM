@@ -200,7 +200,7 @@ VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config)
     {
         layout.evictionSuccessors.push_back(
             successors[src].has_value() ? std::optional<int>{successors[src]->value()} : std::nullopt);
-        auto& row = layout.kinds.emplace_back();
+        auto& row = layout.transitionMatrix.emplace_back();
         for (CacheLevel dst{0}; dst < CacheLevel{static_cast<int>(tiers.size())}; ++dst)
         {
             row.push_back(matrix.at(src, dst).kind);
@@ -1131,16 +1131,16 @@ void checkLevelAndLayerGroups(
 }
 } // namespace
 
-int KvCacheManager::markReusePressureLevel(ReuseScope reuseScope, TokenSpan inputTokens,
-    std::optional<CacheLevel> level, std::vector<LayerGroupId> const& layerGroups, bool knownNoDigest)
+int KvCacheManager::setMatchedReuseEvictionTarget(ReuseScope reuseScope, TokenSpan inputTokens,
+    std::optional<CacheLevel> targetLevel, std::vector<LayerGroupId> const& layerGroups, bool knownNoDigest)
 {
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
     TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for a pressure target");
-    checkLevelAndLayerGroups(*mStorage, kHotLevel, layerGroups, "markReusePressureLevel");
-    if (level.has_value())
+    checkLevelAndLayerGroups(*mStorage, kHotLevel, layerGroups, "setMatchedReuseEvictionTarget");
+    if (targetLevel.has_value())
     {
-        mStorage->checkPressureTarget(*level, "markReusePressureLevel");
+        mStorage->checkPressureTarget(*targetLevel, "setMatchedReuseEvictionTarget");
     }
     _unlinkPagesOfFailedRemoteLevels();
     auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
@@ -1161,7 +1161,7 @@ int KvCacheManager::markReusePressureLevel(ReuseScope reuseScope, TokenSpan inpu
             CommittedPage* const page = block->getPage(layerGroup);
             if (page != nullptr)
             {
-                changed += mStorage->setPressureTarget(*page, level) ? 1 : 0;
+                changed += mStorage->setPressureTarget(*page, targetLevel) ? 1 : 0;
             }
         }
     }

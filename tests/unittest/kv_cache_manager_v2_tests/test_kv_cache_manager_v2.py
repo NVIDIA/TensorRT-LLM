@@ -47,7 +47,7 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         BufferConfig,
         BufferId,
         CacheLevel,
-        CachePrecision,
+        NATIVE_FORMAT,
         CacheTier,
         CorruptedError,
         CudaStream,
@@ -79,7 +79,7 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         SwaScratchReuseConfig,
         TokenId,
         TokenIdExt,
-        TransferResult,
+        BlockTransferStatus,
         TransitionKind,
         _introspection,
         _KVCache,
@@ -115,7 +115,7 @@ else:
         BufferConfig,
         BufferId,
         CacheLevel,
-        CachePrecision,
+        NATIVE_FORMAT,
         CacheTier,
         CorruptedError,
         CudaStream,
@@ -147,7 +147,7 @@ else:
         SwaScratchReuseConfig,
         TokenId,
         TokenIdExt,
-        TransferResult,
+        BlockTransferStatus,
         TransitionKind,
         _introspection,
         _KVCache,
@@ -7476,7 +7476,7 @@ class TestNoBatching(TestKVCacheManagerV2):
             max_util_for_resume=1.0,
         )
         if explicit_high:
-            config.level_precisions = [CachePrecision.HIGH, CachePrecision.HIGH]
+            config.level_formats = [NATIVE_FORMAT, NATIVE_FORMAT]
         self.manager = KVCacheManager(config)
         self.assertEqual(self.manager.has_virtual_levels, explicit_high)
         prompt = list(range(12))
@@ -7491,7 +7491,7 @@ class TestNoBatching(TestKVCacheManagerV2):
                 self.assertEqual(reader.get_page_info(0)["level"].tolist()[:3], [1, 1, 1])
                 self.assertTrue(reader.resume(handle))
                 self.assertEqual(reader.get_page_info(0)["level"].tolist()[:3], [0, 0, 0])
-        self.assertEqual(self.manager.conversion_pages()["DECODE_HIGH"], 3 if explicit_high else 0)
+        self.assertEqual(self.manager.conversion_pages()["DECODE"], 3 if explicit_high else 0)
         self.assertEqual(self.manager.conversion_pages(0), self.manager.conversion_pages())
         self.assertEqual(bool(self.manager.get_level_counters()["moved"]), explicit_high)
         with self.assertRaises(IndexError):
@@ -7511,7 +7511,7 @@ class TestNoBatching(TestKVCacheManagerV2):
                 GpuCacheTierConfig(quota=4 * page_bytes),
                 HostCacheTierConfig(quota=16 * page_bytes),
             ],
-            level_precisions=[CachePrecision.HIGH, CachePrecision.LOW, CachePrecision.LOW],
+            level_formats=[NATIVE_FORMAT, 1, 1],
             transition_cells=[(0, 1, TransitionKind.BOTH), (0, 2, TransitionKind.ALGORITHM)],
             max_util_for_resume=1.0,
         )
@@ -7527,7 +7527,7 @@ class TestNoBatching(TestKVCacheManagerV2):
             first.commit(prompt)
             first.suspend()
             self.assertEqual(
-                self.manager.transfer_blocks([first], [[0, 1, 2]], 2), [[TransferResult.MOVED] * 3]
+                self.manager.transfer_blocks([first], [[0, 1, 2]], 2), [[BlockTransferStatus.MOVED] * 3]
             )
             # The prefix pins both low slots. Publish the recomputed suffix from its existing hot slot.
             with closing(self.manager.create_kv_cache(ReuseScope(), prompt[:8])) as reader:
@@ -7539,7 +7539,7 @@ class TestNoBatching(TestKVCacheManagerV2):
                     self.assertEqual(probe.get_page_info(0)["slot"][2], hot_slot)
                     self.assertEqual(probe.get_page_info(0)["level"].tolist()[:3], [1, 1, 0])
                 self.assertEqual(first.get_page_info(0)["level"][2], 2)
-                self.assertEqual(self.manager.conversion_pages()["DECODE_LOW"], 0)
+                self.assertEqual(self.manager.conversion_pages()["DECODE"], 0)
 
     def test_cold_codec_merges_lifecycles_from_different_hot_pool_groups(self) -> None:
         """Padding merges full attention with one of two differently-sized SWA LCs."""

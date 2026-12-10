@@ -41,7 +41,7 @@ class LowPool:
 def describe_low_pools(manager) -> Optional[List[LowPool]]:
     """The gpu.lo pools of a ``KVCacheManagerV2`` with a low-precision GPU level; None for any other manager."""
     low_format = manager.low_level_format if isinstance(manager, KVCacheManagerV2) else None
-    if low_format is None or manager.impl.read_in_place_level is None:
+    if low_format is None or manager.impl.first_read_in_place_level is None:
         return None
     mapping = manager.mapping
     if mapping.pp_size > 1 or mapping.cp_size > 1:
@@ -51,7 +51,7 @@ def describe_low_pools(manager) -> Optional[List[LowPool]]:
             f"context parallelism (pp_size={mapping.pp_size}, cp_size={mapping.cp_size})."
         )
     native = manager.impl
-    level = CacheLevel(int(native.read_in_place_level))
+    level = CacheLevel(int(native.first_read_in_place_level))
     pool_group_of = native.get_life_cycle_pool_group_indices(level)
     statistics = native.get_storage_statistics(level)
     pools = [

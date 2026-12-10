@@ -229,7 +229,7 @@ def attach_cache_levels_staging_reader(
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
     native = manager.impl
-    level = getattr(native, "read_in_place_level", None)
+    level = getattr(native, "first_read_in_place_level", None)
     if level is None:
         return None
     level = int(level)

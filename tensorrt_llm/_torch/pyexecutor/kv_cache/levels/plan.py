@@ -683,7 +683,7 @@ def _marked_level_skips(layout: object, plan: LevelPlan) -> Optional[list]:
     marked_only = set()
     for src in range(count):
         for dst in range(count):
-            if src != dst and layout.kinds[src][dst] == TransitionKind.PAGE_PRESSURE:
+            if src != dst and layout.transition_matrix[src][dst] == TransitionKind.PAGE_PRESSURE:
                 marked_only.update(
                     level
                     for level in (dst, *_chain(layout.eviction_successors, dst))
@@ -735,7 +735,7 @@ def _unread_returns(layout: object, plan: LevelPlan) -> Tuple[Tuple[str, str, st
         if index
         and spec.precision is Precision.LO
         and spec.hardware is not Hardware.GPU
-        and layout.kinds[index][0] == TransitionKind.FORBIDDEN
+        and layout.transition_matrix[index][0] == TransitionKind.FORBIDDEN
     )
 
 

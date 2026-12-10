@@ -111,7 +111,7 @@ class TransitionKind(enum.Enum):
     # from the source takes the row's PRESSURE / BOTH entry. Never generated: a cell of transition_cells
     PAGE_PRESSURE = 5
 
-class TransferResult(enum.Enum):
+class BlockTransferStatus(enum.Enum):
     """What a general transfer did with one block.
 
     The first that applies, in the order NO_PAGE, NOT_ALLOWED, ALREADY_THERE, BUSY, NO_SPACE, MOVED.
@@ -680,13 +680,13 @@ class KVCacheManagerConfig:
     # HIGH; a hardware group (GPU, host, disk; in this order) holds at most one HIGH level followed by one LOW
     # level; HIGH levels below the first store pages losslessly; LOW levels store what the cold-page codec
     # produces (a LOW level needs a codec, and a codec needs a LOW level: ValueError otherwise). The LOW level of
-    # the GPU group is read in place (``_KVCache.get_in_place_page_indices``).
+    # the GPU group is read in place (``_KVCache.get_first_read_in_place_page_indices``).
     level_formats: list[int] = ...
     # The cells of the transition matrix a method defines, (src_level, dst_level, kind), applied in order on top
     # of the base default (needs level_precisions). Empty = the base default alone, which is valid only for a
     # list without a LOW level. PRESSURE / BOTH makes dst the level the pages of src fall into (the cell that was
     # the successor is no longer defined); taking it away from that level leaves src without one. PAGE_PRESSURE
-    # adds a pressure destination that only a page that names it takes (mark_block_pressure_level).
+    # adds a pressure destination that only a page that names it takes (set_block_eviction_target).
     transition_cells: list[tuple[int, int, TransitionKind]] = ...
     # Per cache tier, the layer groups that hold no pages at that level: their pool group there gets no slots
     # (the level's bytes go to its other groups) and their pages evicted from a level above pass on to the next
@@ -870,7 +870,7 @@ class VirtualLevelLayout:
     @property
     def eviction_successors(self) -> list[int | None]: ...
     @property
-    def kinds(self) -> list[list[TransitionKind]]: ...
+    def transition_matrix(self) -> list[list[TransitionKind]]: ...
 
 def plan_virtual_levels(config: KVCacheManagerConfig) -> VirtualLevelLayout: ...
 
@@ -978,7 +978,7 @@ class _KVCache:
         beam_id: BeamIndex = DEFAULT_BEAM_INDEX,
         valid_only: bool = False,
     ) -> Iterator[int]: ...
-    def get_in_place_page_indices(
+    def get_first_read_in_place_page_indices(
         self, layer_group_id: LayerGroupId, beam_id: BeamIndex = DEFAULT_BEAM_INDEX
     ) -> list[int]:
         """Slot indices, at the read-in-place cache level, of the blocks this request reads there.
@@ -987,7 +987,7 @@ class _KVCache:
         """
         ...
 
-    def mark_block_pressure_level(
+    def set_block_eviction_target(
         self,
         blocks: list[int],
         level: CacheLevel | None,
@@ -1005,11 +1005,11 @@ class _KVCache:
         """
         ...
 
-    def resize_with_incoming_levels(
+    def resize_with_incoming_blocks(
         self,
         capacity: int | None,
         history_length: int | None,
-        in_place_blocks: Sequence[Sequence[int]],
+        incoming_blocks: Sequence[Sequence[int]],
     ) -> bool:
         """``resize(capacity, history_length)`` for a request whose blocks arrive from a peer.
 
@@ -1017,7 +1017,7 @@ class _KVCache:
         ordinals, strictly ascending, whose page of that layer group arrives in the format of the read-in-place
         level (the list may be shorter than the number of layer groups; with nothing named this is ``resize``). A
         named page is reserved at the read-in-place level: uncommitted, locked by this request, no bytes yet, never
-        a slot at level 0 (its base page index is -1, ``get_in_place_page_indices`` has its slot, ``get_page_info``
+        a slot at level 0 (its base page index is -1, ``get_first_read_in_place_page_indices`` has its slot, ``get_page_info``
         shows ``level`` = the read-in-place level and ``committed`` False). It stays through suspend / resume,
         ``commit`` makes it an ordinary committed page at the same level, ``close`` releases it. Each level is asked
         for its own pages only and makes room with its own eviction. A named block is a full block inside
@@ -2097,7 +2097,7 @@ class KVCacheManager:
 
     def get_page_stride(self, layer_id: LayerId, data_role: DataRole) -> int: ...
     @property
-    def read_in_place_level(self) -> int | None:
+    def first_read_in_place_level(self) -> int | None:
         """The GPU cache level whose committed attention pages requests read where they are, or None."""
         ...
 
@@ -2131,11 +2131,11 @@ class KVCacheManager:
         """Storage format ID of a cache level (0 = NATIVE_FORMAT, 1..K = compressed formats)."""
         ...
 
-    def migration_op(self, dst_level: CacheLevel, src_level: CacheLevel) -> LevelConversion:
+    def migration_op(self, src_level: CacheLevel, dst_level: CacheLevel) -> LevelConversion:
         """What moving a page from src_level to dst_level does to its bytes."""
         ...
 
-    def can_convert(self, dst_level: CacheLevel, src_level: CacheLevel) -> bool:
+    def can_convert(self, src_level: CacheLevel, dst_level: CacheLevel) -> bool:
         """False only between two different formats below level 0."""
         ...
 
@@ -2192,24 +2192,24 @@ class KVCacheManager:
         blocks: list[list[int]],
         dst_level: CacheLevel,
         layer_group_ids: list[LayerGroupId] | None = None,
-        evict_destination: bool = True,
-    ) -> list[list[TransferResult]]:
+        allow_destination_eviction: bool = True,
+    ) -> list[list[BlockTransferStatus]]:
         """The general page transfer of an algorithm.
 
         Move the named blocks (per request, ascending) of active (between two steps) or suspended requests to
         ``dst_level``, along ALGORITHM / BOTH entries of the transition matrix only. A block is atomic; blocks are
-        served in order and what does not fit stays. One TransferResult per named block.
+        served in order and what does not fit stays. One BlockTransferStatus per named block.
         """
         ...
 
-    def mark_reuse_pressure_level(
+    def set_matched_reuse_eviction_target(
         self,
         reuse_scope: ReuseScope,
         input_tokens: Any,
         level: CacheLevel | None,
         layer_group_ids: list[LayerGroupId] | None = None,
     ) -> int:
-        """``_KVCache.mark_block_pressure_level`` for the pages of the reuse tree along the match of a prompt."""
+        """``_KVCache.set_block_eviction_target`` for the pages of the reuse tree along the match of a prompt."""
         ...
 
     def get_level_counters(self) -> dict[str, Any]:

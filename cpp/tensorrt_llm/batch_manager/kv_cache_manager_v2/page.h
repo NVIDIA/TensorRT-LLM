@@ -55,15 +55,15 @@ enum class MoveCause : uint8_t
     kPressure = 0,    //!< evicted along a pressure entry of its level (kPressure / kBoth, or kPagePressure)
     kAlgorithm = 1,   //!< an algorithm's transfer along a kAlgorithm / kBoth entry
     kReturn = 2,      //!< a request took it back along a kReturn entry (resume, reuse)
-    kPrefetch = 3,    //!< main's prefetch
+    kPrefetch = 3,    //!< explicit prefetch
     kFallThrough = 4, //!< evicted past a level of its chain that did not take it (full, or no slots of its layer
                       //!< group): one move into the first level of the chain that did, converted once
 };
 inline constexpr size_t kNumMoveCauses = 5;
 
-//! What a general transfer did with one block (KvCache::transferBlocks). The first that applies, in this order:
+//! Per-block outcome returned by KvCache::transferBlocks(). Status precedence:
 //! kNoPage, kNotAllowed, kAlreadyThere, kBusy, kNoSpace, kMoved.
-enum class TransferResult : uint8_t
+enum class BlockTransferStatus : uint8_t
 {
     kMoved = 0,        //!< every selected page that was elsewhere is at the destination now
     kAlreadyThere = 1, //!< every selected page was at the destination
@@ -111,6 +111,7 @@ public:
     std::optional<NodeRef> nodeRef; // present → scheduled for eviction
     //! Dedupes the pages of one batched call: the StorageManager::nextVisitStamp() of the last call that took it.
     uint64_t visitStamp = 0;
+    bool hostDropHandled{false}; //!< Set once eviction has handed this page off, so its destruction does not again.
 
     Page(StorageManager* mgr, LifeCycleId lc, CacheLevel level, Priority prio);
 

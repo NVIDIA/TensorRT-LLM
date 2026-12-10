@@ -116,7 +116,7 @@ class CacheLevelsCapacity:
 
 def gpu_capacity(manager: "KVCacheManagerV2") -> Optional[CacheLevelsCapacity]:
     native = manager.impl
-    level1 = getattr(native, "read_in_place_level", None)
+    level1 = getattr(native, "first_read_in_place_level", None)
     if level1 is None or level1 == 0:
         return None
     return CacheLevelsCapacity(level1=int(level1))
@@ -188,12 +188,12 @@ class CacheLevelsRuntime:
             )
         self.reader_layer_groups = groups
         self.method = manager._level_method
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, TransferResult
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, BlockTransferStatus
 
         self._level_by_name: Dict[str, Tuple[int, object]] = {
             name: (idx, CacheLevel(idx)) for idx, name in enumerate(self.level_names)
         }
-        self._transfer_result = TransferResult
+        self._transfer_result = BlockTransferStatus
         window = self.plan.choice.window if self.plan.choice.feature == MIXED_DTYPE else None
         self.window = window
         if window is not None:
@@ -362,7 +362,7 @@ class CacheLevelsRuntime:
             return 0
         target = None if level is None else self._level_by_name[level][0]
         return int(
-            kv_cache.mark_block_pressure_level([int(b) for b in blocks], target, list(layer_groups))
+            kv_cache.set_block_eviction_target([int(b) for b in blocks], target, list(layer_groups))
         )
 
     def set_tail_pressure_target(self, request: object, level: Optional[str], layer_groups) -> int:
@@ -381,11 +381,11 @@ class CacheLevelsRuntime:
                 lora_id=request.lora_task_id, salt=manager._derive_reuse_salt(request.cache_salt)
             )
             target = None if level is None else self._level_by_name[level][0]
-            changed += int(manager.impl.mark_reuse_pressure_level(scope, tokens, target, groups))
+            changed += int(manager.impl.set_matched_reuse_eviction_target(scope, tokens, target, groups))
         full_blocks = committed // self.tokens_per_block
         if full_blocks:
             changed += int(
-                kv_cache.mark_block_pressure_level(list(range(full_blocks)), None, groups)
+                kv_cache.set_block_eviction_target(list(range(full_blocks)), None, groups)
             )
         return changed
 

@@ -500,7 +500,7 @@ void SharedPageLock::acquirePageIndex()
     if (pg.cacheLevel != kHotLevel)
     {
         // A page read in place has no hot slot. Its entry in the base page indices stays bad;
-        // KvCache::getInPlacePageIndices() reports its slot at the read-in-place level.
+        // KvCache::getFirstReadInPlacePageIndices() reports its slot at the read-in-place level.
         return;
     }
     int old = kvc->updateBasePageIndex(

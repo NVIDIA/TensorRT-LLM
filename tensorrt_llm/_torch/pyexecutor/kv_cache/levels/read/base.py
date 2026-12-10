@@ -102,7 +102,7 @@ def build_read_layout(
     """Combine the codec's page layout with where the native manager put the read-in-place pool."""
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
-    level = native_manager.read_in_place_level
+    level = native_manager.first_read_in_place_level
     if level is None:
         raise ValueError("Cache levels read: the KV cache manager has no read-in-place cache level")
     level = int(level)
@@ -180,7 +180,7 @@ def fill_page_tables(
             level0[row, :count] = np.frombuffer(
                 kv_cache.get_base_page_indices(layer_group_id), dtype=np.int32, count=count
             )
-        level1[row, :count] = kv_cache.get_in_place_page_indices(layer_group_id)[:count]
+        level1[row, :count] = kv_cache.get_first_read_in_place_page_indices(layer_group_id)[:count]
 
 
 class CacheLevelsReader:
@@ -370,7 +370,7 @@ def attach_cache_levels_read(manager: object, codec_provider: object) -> Optiona
     from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode
 
     native = manager.impl
-    if getattr(native, "read_in_place_level", None) is None:
+    if getattr(native, "first_read_in_place_level", None) is None:
         return None
     # The provider keeps one state per codec it created; the manager's layout is one whose page has the size of the
     # manager's gpu.lo page, and the newest whose level-0 buffers are the manager's when there is one.
@@ -407,7 +407,7 @@ def get_cache_levels_reader(manager: object) -> Optional[CacheLevelsReader]:
     if isinstance(reader, CacheLevelsReader):
         return reader
     # A mock manager's attributes are mocks: only a real level number counts.
-    level = getattr(getattr(manager, "impl", None), "read_in_place_level", None)
+    level = getattr(getattr(manager, "impl", None), "first_read_in_place_level", None)
     if type(level) is int:
         raise RuntimeError(
             f"Cache levels read: {type(manager).__name__} has a read-in-place level (cache level {level}) but no "
