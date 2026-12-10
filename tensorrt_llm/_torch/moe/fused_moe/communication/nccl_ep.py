@@ -21,7 +21,10 @@ returns rank-major LL outputs:
   * ``recv_x``            : 3D ``[ep_size, max_tokens_per_rank, hidden]`` bf16,
                             reshaped to 2D for the downstream MoE pipeline.
   * ``recv_topk_idx``     : 2D ``[..., top_k]`` int32 with real expert IDs (-1 for invalid rows)
-  * ``recv_topk_weights`` : 2D ``[..., top_k]`` float32 (the original router weights)
+  * ``recv_topk_weights`` : 2D ``[..., top_k]`` original router weights. They travel
+                            in the dtype the MoE backend declares (BF16 for
+                            TRTLLM-Gen with libnccl_ep >= 0.3.1, or FP32);
+                            otherwise as FP32 and are cast back to the input dtype.
 
 This matches NVLinkOneSided's contract directly, so NO
 ``_modify_output_to_adapt_fused_moe`` adapter is needed. The MoE backend's
@@ -73,7 +76,18 @@ class NcclEP(Communication):
         top_k: int = 8,
         quant_config: Optional[QuantConfig] = None,
         use_low_precision_combine: bool = False,
+        routing_scales_dtype: Optional[torch.dtype] = None,
     ):
+        """Create the strategy.
+
+        ``routing_scales_dtype`` is the router-weight dtype the MoE backend
+        declares (``MoEInputRequirement.routing_scales_dtype``); the scheduler
+        casts ``token_final_scales`` to it before dispatch. When NCCL-EP can
+        transport that dtype, dispatch sends and returns the weights unchanged.
+        Otherwise dispatch keeps the FP32 round trip: silently for ``None``,
+        with an info log for BF16 on an NCCL-EP library older than 0.3.1, and
+        with a warning for any other dtype.
+        """
         super().__init__(mapping)
 
         from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import is_nccl_ep_installed
@@ -97,6 +111,9 @@ class NcclEP(Communication):
 
         self._ctx = None
         self.set_quant_config(quant_config)
+        self._native_topk_weights_dtype = self._resolve_native_topk_weights_dtype(
+            routing_scales_dtype
+        )
 
         self.max_tokens_per_rank = (
             max_num_tokens
@@ -143,6 +160,33 @@ class NcclEP(Communication):
                 "with quantization after dispatch."
             )
         self._transport_mode = mode
+
+    @staticmethod
+    def _resolve_native_topk_weights_dtype(
+        routing_scales_dtype: Optional[torch.dtype],
+    ) -> Optional[torch.dtype]:
+        """Return the dtype weights travel in unchanged, or None for the FP32 round trip."""
+        if routing_scales_dtype == torch.float32:
+            return torch.float32
+        if routing_scales_dtype == torch.bfloat16:
+            from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import (
+                nccl_ep_supports_bf16_topk_weights,
+            )
+
+            if nccl_ep_supports_bf16_topk_weights():
+                return torch.bfloat16
+        elif routing_scales_dtype is not None:
+            logger.warning_once(
+                f"NcclEP does not transport {routing_scales_dtype} routing weights; "
+                "falling back to the FP32 round trip.",
+                key=f"nccl_ep_unsupported_routing_dtype_{routing_scales_dtype}",
+            )
+        return None
+
+    @property
+    def topk_weights_dtype(self) -> torch.dtype:
+        """Dtype of the top-k weights on the wire and in the receive buffer."""
+        return self._native_topk_weights_dtype or torch.float32
 
     @property
     def use_external_fp8(self) -> bool:
@@ -200,6 +244,7 @@ class NcclEP(Communication):
                 Layout.RANK_MAJOR,
                 external_fp8=self.use_external_fp8,
                 external_nvfp4=self.use_external_nvfp4,
+                topk_weights_dtype=self.topk_weights_dtype,
             )
         return self._ctx
 
@@ -243,6 +288,10 @@ class NcclEP(Communication):
         where N = ep_size * max_tokens_per_rank. Rows beyond
         ``recv_rank_counter[r]`` for source rank r have recv_slots = -1
         (sentinel), naturally skipped by the MoE backend.
+
+        With a native top-k weight dtype, ``recv_scales`` is a view of the
+        persistent receive buffer, and ``token_final_scales`` must already have
+        that dtype (the scheduler casts it to the backend's declared dtype).
         """
         from nccl.ep import DispatchInputs, DispatchOutputs, Tensor
 
@@ -269,15 +318,27 @@ class NcclEP(Communication):
 
         stream = ctx.get_stream()
 
-        # NCCL-EP takes FP32 top-k weights. Router outputs are commonly
-        # BF16/FP16, so convert them at the binding boundary.
         if not hidden_states.is_contiguous() or not token_final_scales.is_contiguous():
             raise ValueError("NCCL-EP dispatch requires contiguous token and routing tensors.")
+        native_weights_dtype = self._native_topk_weights_dtype
+        if native_weights_dtype is None:
+            # Compatibility path: transport FP32 and restore the input dtype
+            # after dispatch.
+            topk_weights_c = token_final_scales.float()
+        elif token_final_scales.dtype == native_weights_dtype:
+            topk_weights_c = token_final_scales
+        else:
+            # The input weights must match the dtype of the persistent receive
+            # buffer, which is fixed when the context is created.
+            raise ValueError(
+                f"NcclEP was created for {native_weights_dtype} routing weights, but "
+                f"dispatch received {token_final_scales.dtype}; the scheduler must cast "
+                "token_final_scales to the backend's routing_scales_dtype."
+            )
         hidden_states_c = hidden_states
-        weights_f32_c = token_final_scales.float()
 
         input_tokens_nd = Tensor(hidden_states_c)
-        input_topk_weights_nd = Tensor(weights_f32_c)
+        input_topk_weights_nd = Tensor(topk_weights_c)
         input_scales_nd = None
         if self.use_external_fp8:
             if hidden_states.dtype != torch.float8_e4m3fn:
@@ -406,8 +467,11 @@ class NcclEP(Communication):
 
         # Output buffers are 3D [ep_size, max_tokens_per_rank, ...] per the
         # LL rank-major contract; downstream MoE pipeline expects 2D --
-        # flatten via view. Restore routing weights to their input dtype for
-        # downstream MoE backends; NCCL-EP transports them as FP32.
+        # flatten via view. On the compatibility path, restore the routing
+        # weights from their FP32 transport to the input dtype.
+        recv_topk_weights = ctx.recv_topk_weights_buf.view(self.max_recv_tokens, self.max_top_k)
+        if native_weights_dtype is None:
+            recv_topk_weights = recv_topk_weights.to(token_final_scales.dtype)
         output_tokens = window_tokens if window_tokens is not None else ctx.output_tokens_buf
         if self.use_external_fp8:
             output_tokens = output_tokens.view(torch.float8_e4m3fn)
@@ -429,9 +493,7 @@ class NcclEP(Communication):
                 else None
             ),
             recv_slots_global,
-            ctx.recv_topk_weights_buf.view(self.max_recv_tokens, self.max_top_k).to(
-                token_final_scales.dtype
-            ),
+            recv_topk_weights,
         )
 
     # ------------------------------------------------------------------
