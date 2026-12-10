@@ -9740,26 +9740,24 @@ def per_request_reuse_manager() -> KVCacheManagerV2:
         manager.shutdown()
 
 
-def _claimed_context_run(manager: KVCacheManagerV2, request: LlmRequest, *, claim: bool):
-    """Run `request` with its cache claimed ahead on the host helper (driven on this thread) or
-    created by prepare_context; return its reused tokens and the page indices of those blocks."""
+def _prefetched_context_run(manager: KVCacheManagerV2, request: LlmRequest, *, prefetch: bool):
+    """Run `request` with its reusable prefix prefetched onto GPU on the host helper (driven on
+    this thread) or restored inline by prepare_context; return its reused tokens and the page
+    indices of those blocks."""
     helper = manager.enable_host_helper(
         torch.cuda.current_device(),
-        claim_ahead=1 if claim else 0,
-        prefetch_blocks=8,
+        prefetch_blocks=8 if prefetch else 0,
         start_thread=False,
     )
     try:
-        if claim:
-            assert manager.claim_context_ahead([request]) == 1
-        assert manager.offer_context_prefetch([request]) == 1
-        helper.begin_forward(may_capture=False)
-        while helper.run_one():
-            pass
-        helper.end_forward()
+        if prefetch:
+            assert manager.offer_context_prefetch([request]) == 1
+            helper.begin_forward(may_capture=False)
+            while helper.run_one():
+                pass
+            helper.end_forward()
         batch = _prepare_context_resources(manager, request)
         assert manager.prepare_context(request)
-        assert manager._claims == {}
         reused = request.context_current_position
         assert manager.resize_context(request, num_tokens=request.context_remaining_length)
         request.context_current_position = request.prompt_len
@@ -9773,17 +9771,21 @@ def _claimed_context_run(manager: KVCacheManagerV2, request: LlmRequest, *, clai
         manager.stop_host_helper()
 
 
-def test_a_claimed_cache_reuses_and_maps_like_an_inline_one(per_request_reuse_manager) -> None:
-    """The host helper's claim and prefetch on the real manager: the adopted cache matches the
-    prefix and fills the page-index row exactly as a cache prepare_context creates."""
+def test_a_prefetched_cache_reuses_and_maps_like_an_inline_one(per_request_reuse_manager) -> None:
+    """The host helper's GPU-tier prefetch on the real manager: a prefetched request matches the
+    prefix and fills the page-index row identically to an inline prepare_context."""
     manager = per_request_reuse_manager
     prompt = list(range(1, 14))
     first = _make_context_request(1, prompt, "c1")
     _run_context(manager, first)
     manager.free_resources(first)
 
-    inline = _claimed_context_run(manager, _make_context_request(2, prompt, "c2"), claim=False)
-    claimed = _claimed_context_run(manager, _make_context_request(3, prompt, "c3"), claim=True)
+    inline = _prefetched_context_run(
+        manager, _make_context_request(2, prompt, "c2"), prefetch=False
+    )
+    prefetched = _prefetched_context_run(
+        manager, _make_context_request(3, prompt, "c3"), prefetch=True
+    )
 
     assert inline[0] > 0
-    assert claimed == inline
+    assert prefetched == inline

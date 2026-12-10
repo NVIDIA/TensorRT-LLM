@@ -2546,7 +2546,6 @@ def test_KvCacheConfig_defer_generation_only_release():
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("field,on", [
     ("defer_context_only_release", True),
-    ("context_claim_ahead", 6),
     ("context_prefetch_blocks", 24000),
 ])
 def test_KvCacheConfig_host_helper_fields_need_v2(field, on):
@@ -2569,8 +2568,7 @@ def test_KvCacheConfig_deferred_release_thread_needs_a_deferral():
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("field",
-                         ["context_claim_ahead", "context_prefetch_blocks"])
+@pytest.mark.parametrize("field", ["context_prefetch_blocks"])
 def test_KvCacheConfig_context_helpers_need_block_reuse(field):
     with pytest.raises(ValidationError, match="requires enable_block_reuse"):
         KvCacheConfig(**{field: 8, "enable_block_reuse": False})
@@ -3431,7 +3429,7 @@ def test_KvCacheConfig_copy_stream_busy_skip():
                                           ("page_staging_mib", 128),
                                           ("page_staging_depth", 2),
                                           ("page_staging_depth", 1),
-                                          ("context_claim_ahead", 6)])
+                                          ("context_prefetch_blocks", 24000)])
 @pytest.mark.parametrize("use_v2", [True, "auto"])
 def test_copy_path_options_need_the_resolved_v2_manager(field, value, use_v2,
                                                         tmp_path):
@@ -4111,9 +4109,6 @@ def test_gen_preemption_rejects_pp_and_attention_dp(parallel) -> None:
     },
     {
         "defer_context_only_release": True
-    },
-    {
-        "context_claim_ahead": 6
     },
     {
         "context_prefetch_blocks": 24000

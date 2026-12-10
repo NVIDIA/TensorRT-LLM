@@ -18,7 +18,6 @@ import hashlib
 import math
 import os
 import sys
-import threading
 import weakref
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
@@ -167,7 +166,7 @@ from ..resource_manager import (
     scan_kv_buffer_for_invalid_values,
 )
 from ..scheduler import ScheduledRequests
-from .host_helper import CLAIM, PREFETCH, RELEASE, KvHostHelper
+from .host_helper import PREFETCH, RELEASE, KvHostHelper
 from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs, kv_dtype_name
 from .regions import RegionLayout, RegionProvider, lay_out_regions
 from .sparse_offload_memory import (
@@ -240,38 +239,6 @@ _GUARD_PAGE_REQUEST_ID = CUDA_GRAPH_DUMMY_REQUEST_ID - _CUDA_GRAPH_DUMMY_RESERVE
 # Caches the manager holds for itself rather than for a request. Anything that
 # reasons about "no request is active" has to exclude these.
 _RESERVED_REQUEST_IDS = frozenset({_GUARD_PAGE_REQUEST_ID})
-
-# _ContextClaim.state
-_CLAIM_PENDING, _CLAIM_RUNNING, _CLAIM_DONE, _CLAIM_FAILED = range(4)
-
-# The context-cache path a claim ahead stands in for: a claim calls impl.create_kv_cache and
-# resume() itself, and _create_kv_cache adopts the result. A subclass that overrides one of these
-# creates or resumes differently (CSA2 passes a replay backtrack and selects reuse endpoints), so
-# its claim would not be the cache the scheduling pass makes. A subclass names the overrides that
-# only wrap the base path in its own `_context_claim_safe_overrides`.
-_CONTEXT_CLAIM_PATH = (
-    "prepare_context_cache",
-    "_create_kv_cache",
-    "_resume_context_cache",
-    "_resume_and_restore",
-    "_set_page_index_bufs",
-    "_restore_page_index_bufs",
-)
-
-
-@dataclass(eq=False)
-class _ContextClaim:
-    """A first context chunk's cache, created and resumed ahead of its scheduling pass on the
-    host helper (enable_host_helper). The executor thread adopts it in _create_kv_cache."""
-
-    request_id: int
-    num_tokens: int
-    state: int = _CLAIM_PENDING
-    kv_cache: object = None
-    passes: int = 0
-    # The helper item that runs it, withdrawn from the helper's queue when the claim is dropped
-    # before it starts.
-    item: object = None
 
 
 @dataclass(eq=False)
@@ -2653,22 +2620,10 @@ class KVCacheManagerV2(BaseResourceManager):
     # after an allocation of the executor failed (only grows), and how many a flush has reported.
     _num_late_helper_closes: int = 0
     _late_helper_closes_reported: int = 0
-    # Context claims ahead: request id -> claim, at most _claim_ahead_limit of them.
-    _claim_ahead_limit: int = 0
-    _claims: "dict[int, _ContextClaim]" = {}
-    # Requests whose claim aged out or was released for pages; they are not claimed again.
-    _claims_expired: "set[int]" = set()
-    # Forwards left in which no claim is made, after release_claims_ahead gave pages back.
-    _claims_paused: int = 0
-    _claims_cond: threading.Condition | None = None
-    _claim_stream: torch.cuda.Stream | None = None
     # Context prefetch: prefetched blocks not yet claimed stay within _prefetch_block_limit.
     _prefetch_block_limit: int = 0
     _prefetches: "dict[int, _ContextPrefetch]" = {}
     _prefetch_blocks: int = 0
-    # Overrides of _CONTEXT_CLAIM_PATH methods that this class defines and that keep context claims
-    # ahead valid; read from each defining class's own namespace, not inherited.
-    _context_claim_safe_overrides: tuple[str, ...] = ()
     # Local layer id -> storage of the draft-owned layers a subclass appends
     # after the layers it describes itself (KimiK3HybridCacheManager).
     # Empty when ``layer_specs`` describes every layer.
@@ -10612,70 +10567,44 @@ class KVCacheManagerV2(BaseResourceManager):
         device: int | None,
         *,
         releases: bool = False,
-        claim_ahead: int = 0,
         prefetch_blocks: int = 0,
         start_thread: bool = True,
     ) -> KvHostHelper | None:
-        """Start the background thread that runs deferred closes (``releases``), context claims
-        ahead (up to ``claim_ahead`` parked caches) and context prefetches (up to
-        ``prefetch_blocks`` prefetched, unclaimed blocks) beside the executor thread, in the
-        windows the executor opens on the returned helper. Returns None when nothing applies.
+        """Start the background thread that runs deferred closes (``releases``) and GPU-tier
+        context prefetches (up to ``prefetch_blocks`` prefetched, unclaimed blocks) beside the
+        executor thread, in the windows the executor opens on the returned helper. Returns None
+        when nothing applies.
         """
         reasons = []
         if self.is_draft:
             reasons.append("a draft pool")
-        if (claim_ahead or prefetch_blocks) and not self.enable_block_reuse:
+        if prefetch_blocks and not self.enable_block_reuse:
             reasons.append("block reuse is off")
-            claim_ahead = prefetch_blocks = 0
-        if claim_ahead and (
-            self.mixed_precision_reuse != "strict"
-            or self.num_locality_domains > 1
-            or self._has_cp_helix
-            or self.kv_connector_manager is not None
-        ):
-            reasons.append(
-                "context claims ahead need strict reuse, one locality domain, no helix and no "
-                "KV connector"
-            )
-            claim_ahead = 0
-        if claim_ahead and (overrides := self._context_claim_path_overrides()):
-            reasons.append(
-                "context claims ahead stand in for the base context-cache path, which "
-                f"{', '.join(overrides)} change"
-            )
-            claim_ahead = 0
+            prefetch_blocks = 0
         if releases and self._sharing is not None:
             reasons.append("deferred closes notify a cache lender on the executor thread")
             releases = False
         if reasons:
             logger.warning(f"KV cache host helper: {'; '.join(reasons)}")
-        if self.is_draft or not (releases or claim_ahead or prefetch_blocks):
+        if self.is_draft or not (releases or prefetch_blocks):
             return None
         self.stop_host_helper()
         self._host_helper = KvHostHelper(device, start_thread=start_thread)
         self._helper_releases = releases
-        self._claim_ahead_limit = claim_ahead
-        self._claims = {}
-        self._claims_expired = set()
-        self._claims_paused = 0
-        self._claims_cond = threading.Condition()
         self._prefetch_block_limit = prefetch_blocks
         self._prefetches = {}
         self._prefetch_blocks = 0
-        logger.info(
-            f"KV cache host helper: releases={releases}, claim_ahead={claim_ahead}, "
-            f"prefetch_blocks={prefetch_blocks}"
-        )
+        logger.info(f"KV cache host helper: releases={releases}, prefetch_blocks={prefetch_blocks}")
         return self._host_helper
 
     def stop_host_helper(self) -> None:
-        """Run the deferred closes, stop the helper thread and close the parked claims.
+        """Run the deferred closes and stop the helper thread.
 
         Every step runs even when an earlier one raises (a close that fails, say); the first
         error is raised once all of them have run. A call after a failed one finishes what that
-        one left: the remaining deferred closes and parked claims."""
+        one left: the remaining deferred closes."""
         helper = self._host_helper
-        if helper is None and not self._claims and not self._deferred_closes:
+        if helper is None and not self._deferred_closes and not self._prefetches:
             return
         errors: list[BaseException] = []
         if helper is not None:
@@ -10700,15 +10629,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._close_deferred(*self._deferred_closes.popleft())
             except Exception as error:  # noqa: BLE001
                 errors.append(error)
-        # _pop_claim forgets a claim before its cache is closed, so the loop always ends.
-        while self._claims:
-            try:
-                self._drop_claim(next(iter(self._claims)))
-            except Exception as error:  # noqa: BLE001
-                errors.append(error)
-        self._claim_ahead_limit = 0
-        self._claims_expired = set()
-        self._claims_paused = 0
         for prefetch in self._prefetches.values():
             prefetch.cancelled = True
         self._prefetches = {}
@@ -10716,195 +10636,6 @@ class KVCacheManagerV2(BaseResourceManager):
         self._prefetch_block_limit = 0
         if errors:
             raise errors[0]
-
-    # ---- context claims ahead (host helper) --------------------------------------------------
-
-    def _context_claim_path_overrides(self) -> list[str]:
-        """The `_CONTEXT_CLAIM_PATH` methods a subclass overrides without listing them as safe."""
-        overrides = []
-        for name in _CONTEXT_CLAIM_PATH:
-            owner = next(cls for cls in type(self).__mro__ if name in vars(cls))
-            if owner is not KVCacheManagerV2 and name not in vars(owner).get(
-                "_context_claim_safe_overrides", ()
-            ):
-                overrides.append(f"{owner.__name__}.{name}")
-        return overrides
-
-    def _context_create_args(self, req: LlmRequest) -> tuple[ReuseScope, dict]:
-        """The scope and keywords `_create_kv_cache` passes `impl.create_kv_cache` for a context
-        request of this manager (`prepare_context_cache`'s arguments)."""
-        return self._impl_create_args(
-            req.lora_task_id,
-            cache_salt=req.cache_salt,
-            is_dummy=False,
-            enable_request_stats=req.return_perf_metrics,
-            expected_prompt_length=self._expected_prompt_length(req),
-            kv_cache_retention_config=self._retention_config_for_request(req),
-            custom_priority_callback=self._context_priority_callback(req),
-        )
-
-    def claim_context_ahead(self, requests: Sequence[LlmRequest], *, submit: bool = True) -> int:
-        """Queue claims for waiting first context chunks on the host helper, in order, while
-        fewer than the claim limit are parked. Each claim creates and resumes the request's cache
-        (its reused prefix included) on the helper's stream; `_create_kv_cache` adopts it when the
-        scheduler prepares the request. A claim not adopted within four passes (a demoted long
-        prefill, say) is closed, and its request is not claimed again. Returns the number queued."""
-        if not self._claim_ahead_limit:
-            return 0
-        for claim in list(self._claims.values()):
-            claim.passes += 1
-            if claim.passes <= 4:
-                continue
-            # A running claim is left to finish: dropping it here would make this forward wait.
-            # The check and the cancel of a pending one are one step under the condition, so the
-            # helper cannot start it in between.
-            with self._claims_cond:
-                if claim.state == _CLAIM_RUNNING:
-                    continue
-                cancelled = claim.state == _CLAIM_PENDING
-                if cancelled:
-                    claim.state = _CLAIM_FAILED
-            # A cancelled claim's item leaves the helper's queue too: queued, it would take a later
-            # forward window only to find the claim cancelled.
-            self._drop_claim(claim.request_id, cancelled)
-            self._claims_expired.add(claim.request_id)
-        if not submit:
-            return 0
-        if self._claims_paused:
-            self._claims_paused -= 1
-            return 0
-        queued = 0
-        for req in requests:
-            if len(self._claims) >= self._claim_ahead_limit:
-                break
-            request_id = req.py_request_id
-            if (
-                request_id in self._claims
-                or request_id in self._claims_expired
-                or request_id in self.kv_cache_map
-                or not req.is_first_context_chunk
-                or req.is_dummy
-                or req.is_disagg_generation_init_state
-                or request_id in _RESERVED_REQUEST_IDS
-            ):
-                continue
-            if self._claim_stream is None:
-                self._claim_stream = torch.cuda.Stream()
-            tokens = self._context_reuse_tokens(req, self.context_reuse_claim_limit(req))
-            scope, kwargs = self._context_create_args(req)
-            claim = _ContextClaim(request_id, len(tokens))
-            claim.item = functools.partial(
-                self._run_claim, claim, scope, tokens, kwargs, self._claim_stream
-            )
-            self._claims[request_id] = claim
-            self._host_helper.submit(CLAIM, claim.item)
-            queued += 1
-        return queued
-
-    def _run_claim(self, claim: _ContextClaim, scope, tokens, kwargs, stream) -> None:
-        """The host helper's claim item."""
-        with self._claims_cond:
-            if claim.state != _CLAIM_PENDING:
-                return
-            claim.state = _CLAIM_RUNNING
-        kv_cache = None
-        resumed = False
-        try:
-            try:
-                kv_cache = self.impl.create_kv_cache(scope, tokens, id=claim.request_id, **kwargs)
-                kv_cache.cuda_stream = stream.cuda_stream
-                resumed = bool(kv_cache.resume(stream.cuda_stream))
-            except Exception as error:  # noqa: BLE001 - the scheduler claims inline instead
-                logger.warning(
-                    f"context claim ahead of request {claim.request_id} failed: {error!r}"
-                )
-            if not resumed and kv_cache is not None:
-                # Forgotten before the close, which may raise: the claim then still fails.
-                failed, kv_cache = kv_cache, None
-                self.impl.mark_stats_excluded(claim.request_id)
-                try:
-                    failed.discard_pending_stats()
-                    failed.close()
-                finally:
-                    self.impl.clear_stats_excluded(claim.request_id)
-        finally:
-            # Only a cache whose resume succeeded is handed over; every other path fails the
-            # claim, so the scheduling pass creates the cache itself.
-            adopt = kv_cache if resumed else None
-            with self._claims_cond:
-                claim.kv_cache = adopt
-                claim.state = _CLAIM_DONE if adopt is not None else _CLAIM_FAILED
-                self._claims_cond.notify_all()
-
-    def _pop_claim(self, request_id: int, cancelled: bool = False):
-        """Forget the claim of this request: ``(claim, its resumed cache or None)``, or
-        ``(None, None)`` without one. A queued claim is withdrawn and a running one waited for.
-        ``cancelled``: the caller already cancelled the queued claim (`_CLAIM_FAILED`) under the
-        claim condition; its item is withdrawn all the same."""
-        claim = self._claims.pop(request_id, None)
-        if claim is None:
-            return None, None
-        withdraw = cancelled
-        with self._claims_cond:
-            while claim.state == _CLAIM_RUNNING:
-                self._claims_cond.wait()
-            if claim.state == _CLAIM_PENDING:
-                claim.state = _CLAIM_FAILED
-                withdraw = True
-            kv_cache, claim.kv_cache = claim.kv_cache, None
-        if withdraw and self._host_helper is not None and claim.item is not None:
-            # Not left in the queue: it would run as a no-op only in a later forward window.
-            self._host_helper.withdraw(CLAIM, claim.item)
-        claim.item = None
-        return claim, kv_cache
-
-    def _close_claimed(self, request_id: int, kv_cache: _KVCache) -> None:
-        self.impl.mark_stats_excluded(request_id)
-        try:
-            kv_cache.discard_pending_stats()
-            kv_cache.close()
-        finally:
-            self.impl.clear_stats_excluded(request_id)
-
-    def _take_claim(self, request_id: int, num_tokens: int):
-        """The resumed cache a claim ahead made for this request and this lookup, else None.
-
-        A queued claim is withdrawn, a running one is waited for, and a claim for another lookup
-        is closed: the caller then creates the cache itself."""
-        claim, kv_cache = self._pop_claim(request_id)
-        if kv_cache is not None and claim.num_tokens != num_tokens:
-            self._close_claimed(request_id, kv_cache)
-            return None
-        return kv_cache
-
-    def _drop_claim(self, request_id: int, cancelled: bool = False) -> bool:
-        """Close the claim of this request, if it has one; returns whether it held a cache.
-        ``cancelled`` as for `_pop_claim`."""
-        _, kv_cache = self._pop_claim(request_id, cancelled)
-        if kv_cache is None:
-            return False
-        self._close_claimed(request_id, kv_cache)
-        return True
-
-    @property
-    def context_claim_limit(self) -> int:
-        """Claims ahead the host helper may park (kv_cache_config.context_claim_ahead); 0: off."""
-        return self._claim_ahead_limit
-
-    def context_claim_room(self) -> int:
-        """Claims the next `claim_context_ahead` call may queue: the limit less the parked
-        claims; 0 while claims are off or paused after `release_claims_ahead`."""
-        if not self._claim_ahead_limit or self._claims_paused:
-            return 0
-        return max(self._claim_ahead_limit - len(self._claims), 0)
-
-    def has_context_claim(self, request_id: int) -> bool:
-        """Whether a claim ahead is parked (queued, running or done) for this request."""
-        return request_id in self._claims
-
-    def context_claim_given_up(self, request_id: int) -> bool:
-        """Whether this request's claim aged out or was released: it is not claimed again."""
-        return request_id in self._claims_expired
 
     def committed_prompt_depth(self, prompt_len: int) -> int:
         """Prompt tokens a finished prefill of ``prompt_len`` tokens leaves reusable for a
@@ -10914,22 +10645,26 @@ class KVCacheManagerV2(BaseResourceManager):
             return 0
         return prompt_len // self.tokens_per_block * self.tokens_per_block
 
-    def release_claims_ahead(self) -> bool:
-        """Close every parked claim, so that its pages go back to the pool. Their requests are
-        not claimed again, and no claim is made in the next four forwards: claims made meanwhile
-        would take the pages back before the request that needs them is scheduled. Returns
-        whether a claim held pages. The scheduler calls it before it suspends a running request
-        for pages."""
-        if not self._claim_ahead_limit:
-            return False
-        self._claims_paused = 4
-        released = False
-        for request_id in list(self._claims):
-            released |= self._drop_claim(request_id)
-            self._claims_expired.add(request_id)
-        return released
-
     # ---- context prefetch (host helper) ------------------------------------------------------
+
+    @property
+    def context_prefetch_block_limit(self) -> int:
+        """Blocks the host helper may prefetch ahead (kv_cache_config.context_prefetch_blocks);
+        0 when off or without a cache tier below GPU."""
+        return self._prefetch_block_limit if self.can_evict else 0
+
+    def context_prefetch_block_room(self) -> int:
+        """Remaining block budget for `offer_context_prefetch`; 0 when off or without a lower tier."""
+        if not self._prefetch_block_limit or not self.can_evict:
+            return 0
+        for prefetch in [p for p in self._prefetches.values() if p.failed]:
+            self._prefetch_blocks -= prefetch.num_blocks
+            prefetch.num_blocks = 0
+        return max(self._prefetch_block_limit - self._prefetch_blocks, 0)
+
+    def has_context_prefetch(self, request_id: int) -> bool:
+        """Whether a prefetch has already been queued/run for this request."""
+        return request_id in self._prefetches
 
     def offer_context_prefetch(self, requests: Sequence[LlmRequest]) -> int:
         """Queue a GPU-tier prefetch of each new first context chunk's reusable prefix on the host
@@ -11045,9 +10780,6 @@ class KVCacheManagerV2(BaseResourceManager):
         self._disagg_receive_ready.pop(request.py_request_id, None)
         self._on_allocation_stream.discard(request.py_request_id)
         self._allocation_ready.pop(request.py_request_id, None)
-        if self._claim_ahead_limit:
-            self._drop_claim(request.py_request_id)
-            self._claims_expired.discard(request.py_request_id)
         if self._prefetches:
             self._end_prefetch(request.py_request_id)
         # Dummies reuse request ids, so their closes stay immediate.
@@ -12296,28 +12028,23 @@ class KVCacheManagerV2(BaseResourceManager):
             if expected_prompt_length is None and input_tokens is not None:
                 expected_prompt_length = len(input_tokens)
             input_tokens = None
-        kv_cache = None
-        if self._claims and input_tokens is not None:
-            # Created and resumed ahead on the host helper (claim_context_ahead).
-            kv_cache = self._take_claim(request_id, len(input_tokens))
-        if kv_cache is None:
-            scope, create_kwargs = self._impl_create_args(
-                lora_task_id,
-                cache_salt=cache_salt,
-                is_dummy=is_dummy,
-                enable_request_stats=enable_request_stats,
-                expected_prompt_length=expected_prompt_length,
-                kv_cache_retention_config=kv_cache_retention_config,
-                custom_priority_callback=custom_priority_callback,
-            )
-            kv_cache = self.impl.create_kv_cache(
-                scope,
-                input_tokens,
-                id=request_id,
-                locality_domain_id=locality_domain_id,
-                optional_reuse_max_backtrack=optional_reuse_max_backtrack,
-                **create_kwargs,
-            )
+        scope, create_kwargs = self._impl_create_args(
+            lora_task_id,
+            cache_salt=cache_salt,
+            is_dummy=is_dummy,
+            enable_request_stats=enable_request_stats,
+            expected_prompt_length=expected_prompt_length,
+            kv_cache_retention_config=kv_cache_retention_config,
+            custom_priority_callback=custom_priority_callback,
+        )
+        kv_cache = self.impl.create_kv_cache(
+            scope,
+            input_tokens,
+            id=request_id,
+            locality_domain_id=locality_domain_id,
+            optional_reuse_max_backtrack=optional_reuse_max_backtrack,
+            **create_kwargs,
+        )
         if self._prefetches:
             self._end_prefetch(request_id)
         enable_request_stats = enable_request_stats and not is_dummy and not self.is_draft
@@ -12549,12 +12276,10 @@ class KVCacheManagerV2(BaseResourceManager):
                 key=("kv_sleep_host_shortfall", weakref.ref(self), gpu_quota, host_quota),
             )
 
-    def _drain_deferred_and_claims(self) -> None:
-        """Flush helper-deferred closes, drop parked claims ahead, and withdraw queued prefetches
-        before native bulk state transitions (reuse clear, sleep preflight, memory release)."""
+    def _drain_host_helper_work(self) -> None:
+        """Flush helper-deferred closes and withdraw queued prefetches before native bulk state
+        transitions (reuse clear, sleep preflight, memory release)."""
         self.flush_deferred_closes()
-        for request_id in list(self._claims):
-            self._drop_claim(request_id)
         for request_id in list(self._prefetches):
             self._end_prefetch(request_id)
 
@@ -12573,7 +12298,7 @@ class KVCacheManagerV2(BaseResourceManager):
             RuntimeError: Native ownership or transition state is invalid.
         """
         self.validate_sleep_config(mode)
-        self._drain_deferred_and_claims()
+        self._drain_host_helper_work()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         retiring = []
         if not discard and retiring_padding_ids is not None:
@@ -12611,7 +12336,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise ValueError("KV cache is already asleep with a different restore mode")
             return
         self.validate_sleep_config(mode)
-        self._drain_deferred_and_claims()
+        self._drain_host_helper_work()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         if discard and any(
             not self.impl.is_stats_excluded(req_id) or cache.num_committed_tokens != 0
@@ -12713,7 +12438,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # A deferred close commits its pages for reuse, which must not outlive the clear, and a
         # parked claim ahead holds an open cache, which the native clear refuses. Its request is
         # not given up and may be claimed again.
-        self._drain_deferred_and_claims()
+        self._drain_host_helper_work()
         try:
             self.impl.clear_reusable_blocks()
             self._clear_reuse_metadata(on_cleared)

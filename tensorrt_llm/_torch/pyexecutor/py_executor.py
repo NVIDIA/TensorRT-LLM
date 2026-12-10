@@ -890,11 +890,10 @@ class _ExecutorExecutionConfig:
     transfer_budget_is_explicit: bool = False
     # kv_cache_config.defer_generation_only_release.
     defer_generation_only_release: bool = False
-    # kv_cache_config.defer_context_only_release, deferred_release_thread,
-    # context_claim_ahead and context_prefetch_blocks.
+    # kv_cache_config.defer_context_only_release, deferred_release_thread
+    # and context_prefetch_blocks.
     defer_context_only_release: bool = False
     deferred_release_thread: bool = False
-    context_claim_ahead: int = 0
     context_prefetch_blocks: int = 0
 
 
@@ -938,7 +937,7 @@ class PyExecutor:
     # (kv_cache_config.defer_generation_only_release / defer_context_only_release).
     _defer_generation_only_release = False
     # The KV cache manager's host helper (kv_cache_config.deferred_release_thread,
-    # context_claim_ahead, context_prefetch_blocks), started by the overlap loop.
+    # context_prefetch_blocks), started by the overlap loop.
     _kv_host_helper = None
     # KVCacheV2Scheduler.note_generation_release when
     # scheduler_config.gen_init_pause_after_release is on.
@@ -1038,7 +1037,6 @@ class PyExecutor:
         defer_generation_only_release: bool = False,
         defer_context_only_release: bool = False,
         deferred_release_thread: bool = False,
-        context_claim_ahead: int = 0,
         context_prefetch_blocks: int = 0,
     ) -> None:
         if kv_pool_rebalance_check_interval <= 0:
@@ -1134,7 +1132,6 @@ class PyExecutor:
             defer_generation_only_release=defer_generation_only_release,
             defer_context_only_release=defer_context_only_release,
             deferred_release_thread=deferred_release_thread,
-            context_claim_ahead=context_claim_ahead,
             context_prefetch_blocks=context_prefetch_blocks,
         )
         self._resources_released = False
@@ -11553,8 +11550,6 @@ class PyExecutor:
         ]
 
         self.active_requests.extend(validated_requests)
-        if self._kv_host_helper is not None:
-            self.kv_cache_manager.offer_context_prefetch(validated_requests)
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
             with disagg_diagnostics.suppress_diagnostic_errors():
                 for request in validated_requests:
@@ -13562,25 +13557,25 @@ class PyExecutor:
                        or self.is_warmup or self._uses_torch_compile)
         try:
             helper.begin_forward(may_capture)
-            self.kv_cache_manager.claim_context_ahead(
-                () if may_capture else
-                self._context_claim_candidates(scheduled_requests),
-                submit=not may_capture)
+            if not may_capture:
+                self.kv_cache_manager.offer_context_prefetch(
+                    self._context_prefetch_candidates(scheduled_requests))
             return self._forward_step_impl(scheduled_requests,
                                            new_tensors_device,
                                            microbatch_id=microbatch_id)
         finally:
             helper.end_forward()
 
-    def _context_claim_candidates(self, scheduled_requests: ScheduledRequests):
+    def _context_prefetch_candidates(self,
+                                     scheduled_requests: ScheduledRequests):
         """Waiting first context chunks outside this batch: the ones the scheduler picked
-        (scheduler_config.context_claim_hold), else all of them in arrival order."""
+        (scheduler_config.context_prefetch_hold), else all of them in arrival order."""
         scheduled = {
             req.py_request_id
             for req in scheduled_requests.context_requests
         }
         context_init = LlmRequestState.CONTEXT_INIT
-        picked = getattr(self.scheduler, "context_claim_candidates", None)
+        picked = getattr(self.scheduler, "context_prefetch_candidates", None)
         requests = picked if isinstance(picked, list) else self.active_requests
         return (req for req in requests
                 if req.state == context_init and req.is_first_context_chunk and
@@ -13596,38 +13591,26 @@ class PyExecutor:
             return None
         releases = (config.deferred_release_thread
                     and self._defer_generation_only_release)
-        claim_ahead = config.context_claim_ahead
-        if not (releases or claim_ahead or config.context_prefetch_blocks):
+        prefetch_blocks = config.context_prefetch_blocks
+        if not (releases or prefetch_blocks):
             self._kv_host_helper = None
             return None
         mapping = self.dist.mapping
-        if (releases or claim_ahead or config.context_prefetch_blocks) and (
+        if (releases or prefetch_blocks) and (
                 mapping.has_cp() or
             (mapping.has_tp() and mapping.tp_group_shares_requests)):
             # Ranks that schedule the same requests in lock step need the same
             # free pages and reuse matches at every pass. The helper's timing
             # differs between ranks, so their schedules could diverge.
             logger.warning(
-                "kv_cache_config.deferred_release_thread, context_claim_ahead "
-                "and context_prefetch_blocks are ignored on ranks that "
-                "schedule in lock step (tensor parallelism without attention "
-                "DP, context parallelism)")
+                "kv_cache_config.deferred_release_thread and "
+                "context_prefetch_blocks are ignored on ranks that schedule "
+                "in lock step (tensor parallelism without attention DP, "
+                "context parallelism)")
             self._kv_host_helper = None
             return None
-        if claim_ahead and (getattr(self.scheduler, "_joint_draft_manager",
-                                    None) is not None
-                            or config.enable_kv_pool_rebalance):
-            # A paired draft pool claims at a depth both pools probe in the
-            # pass; a rebalance moves pages that a parked claim holds.
-            logger.warning(
-                "kv_cache_config.context_claim_ahead is ignored with a paired "
-                "draft KV cache pool or enable_kv_pool_rebalance")
-            claim_ahead = 0
         helper = self.kv_cache_manager.enable_host_helper(
-            self.device_id,
-            releases=releases,
-            claim_ahead=claim_ahead,
-            prefetch_blocks=config.context_prefetch_blocks)
+            self.device_id, releases=releases, prefetch_blocks=prefetch_blocks)
         self._kv_host_helper = helper
         return helper
 

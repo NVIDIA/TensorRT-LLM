@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The executor side of the KV cache host helper: which forwards open a window, which requests are
-claimed ahead, and the release note of gen_init_pause_after_release. No GPU required."""
+prefetched ahead, and the release note of gen_init_pause_after_release. No GPU required."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -50,7 +50,7 @@ def _executor(active_requests=()):
     ex._kv_host_helper = Mock()
     ex.kv_cache_manager = Mock()
     ex.active_requests = list(active_requests)
-    ex.scheduler = SimpleNamespace(context_claim_candidates=None)
+    ex.scheduler = SimpleNamespace(context_prefetch_candidates=None)
     ex._is_warmup = False
     ex._forward_step_impl = Mock(return_value={"logits": None})
     return ex
@@ -60,7 +60,7 @@ def _batch(context=(), generation=()):
     return SimpleNamespace(context_requests=list(context), generation_requests=list(generation))
 
 
-def test_a_context_only_forward_opens_the_window_and_claims_ahead() -> None:
+def test_a_context_only_forward_opens_the_window_and_prefetches_ahead() -> None:
     scheduled = _request(1)
     waiting = [_request(2), _request(3, first_chunk=False), _request(4, dummy=True), _request(5)]
     started = _request(6, state=LlmRequestState.GENERATION_IN_PROGRESS)
@@ -71,22 +71,22 @@ def test_a_context_only_forward_opens_the_window_and_claims_ahead() -> None:
 
     ex._kv_host_helper.begin_forward.assert_called_once_with(False)
     ex._kv_host_helper.end_forward.assert_called_once_with()
-    (candidates,), _ = ex.kv_cache_manager.claim_context_ahead.call_args
+    (candidates,), _ = ex.kv_cache_manager.offer_context_prefetch.call_args
     assert [req.py_request_id for req in candidates] == [2, 5]
     ex._forward_step_impl.assert_called_once_with(batch, None, microbatch_id=None)
 
 
 def test_the_scheduler_s_picks_replace_the_arrival_order() -> None:
-    """scheduler_config.context_claim_hold: the scheduler's candidates, in its order, minus what
+    """scheduler_config.context_prefetch_hold: the scheduler's candidates, in its order, minus what
     the batch runs or no longer waits for its first chunk."""
     scheduled, held, older, started = _request(1), _request(2), _request(3), _request(4)
     started.is_first_context_chunk = False
     ex = _executor([scheduled, older, held, started])
-    ex.scheduler.context_claim_candidates = [held, scheduled, started]
+    ex.scheduler.context_prefetch_candidates = [held, scheduled, started]
 
     ex._forward_step(_batch(context=[scheduled]))
 
-    (candidates,), _ = ex.kv_cache_manager.claim_context_ahead.call_args
+    (candidates,), _ = ex.kv_cache_manager.offer_context_prefetch.call_args
     assert [req.py_request_id for req in candidates] == [2]
 
 
@@ -104,7 +104,7 @@ def test_a_forward_that_may_capture_keeps_the_window_shut(reason) -> None:
     ex._forward_step(batch)
 
     ex._kv_host_helper.begin_forward.assert_called_once_with(True)
-    ex.kv_cache_manager.claim_context_ahead.assert_called_once_with((), submit=False)
+    ex.kv_cache_manager.offer_context_prefetch.assert_not_called()
     ex._kv_host_helper.end_forward.assert_called_once_with()
 
 
@@ -135,7 +135,7 @@ def test_without_a_helper_the_forward_is_unchanged() -> None:
 
     ex._forward_step(_batch(context=[_request(1)]))
 
-    ex.kv_cache_manager.claim_context_ahead.assert_not_called()
+    ex.kv_cache_manager.offer_context_prefetch.assert_not_called()
     ex._forward_step_impl.assert_called_once()
 
 
@@ -154,10 +154,8 @@ def _helper_executor(mapping=None, **config):
     ex._defer_generation_only_release = config.pop("defer", True)
     ex.device_id = 0
     ex.kv_cache_manager = Mock()
-    ex.scheduler = SimpleNamespace(_joint_draft_manager=config.pop("joint_draft", None))
     ex._execution_config = SimpleNamespace(
         deferred_release_thread=config.pop("thread", True),
-        context_claim_ahead=config.pop("claim_ahead", 6),
         context_prefetch_blocks=config.pop("prefetch_blocks", 24000),
         enable_kv_pool_rebalance=config.pop("rebalance", False),
     )
@@ -171,27 +169,25 @@ def test_the_loop_starts_the_helper_with_the_configured_work() -> None:
     assert ex._start_kv_host_helper() is ex.kv_cache_manager.enable_host_helper.return_value
 
     ex.kv_cache_manager.enable_host_helper.assert_called_once_with(
-        0, releases=True, claim_ahead=6, prefetch_blocks=24000
+        0, releases=True, prefetch_blocks=24000
     )
     assert ex._kv_host_helper is ex.kv_cache_manager.enable_host_helper.return_value
 
 
 @pytest.mark.parametrize(
-    ("config", "releases", "claim_ahead"),
+    ("config", "releases"),
     [
-        ({"defer": False}, False, 6),
-        ({"thread": False}, False, 6),
-        ({"joint_draft": object()}, True, 0),
-        ({"rebalance": True}, True, 0),
+        ({"defer": False}, False),
+        ({"thread": False}, False),
     ],
 )
-def test_the_helper_drops_what_the_executor_cannot_support(config, releases, claim_ahead) -> None:
+def test_the_helper_drops_what_the_executor_cannot_support(config, releases) -> None:
     ex = _helper_executor(**config)
 
     ex._start_kv_host_helper()
 
     ex.kv_cache_manager.enable_host_helper.assert_called_once_with(
-        0, releases=releases, claim_ahead=claim_ahead, prefetch_blocks=24000
+        0, releases=releases, prefetch_blocks=24000
     )
 
 

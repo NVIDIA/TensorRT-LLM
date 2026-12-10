@@ -745,11 +745,6 @@
     {
       "capture_policy": "int",
       "kind": "value",
-      "path": "kv_cache_config.context_claim_ahead"
-    },
-    {
-      "capture_policy": "int",
-      "kind": "value",
       "path": "kv_cache_config.context_prefetch_blocks"
     },
     {
@@ -1803,17 +1798,17 @@
     {
       "capture_policy": "bool",
       "kind": "value",
-      "path": "scheduler_config.context_claim_hold"
-    },
-    {
-      "capture_policy": "bool",
-      "kind": "value",
       "path": "scheduler_config.context_demote_no_walk"
     },
     {
       "capture_policy": "bool",
       "kind": "value",
       "path": "scheduler_config.context_demote_probe"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "scheduler_config.context_prefetch_hold"
     },
     {
       "allowed_values": [

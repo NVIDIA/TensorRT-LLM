@@ -17,7 +17,7 @@
 The executor thread opens two kinds of windows in which the helper may start an item:
 
 * ``forward``: the executor is inside the forward call of a batch that captures no CUDA graph
-  (a context-only batch outside warmup). Releases start at any time in it; claims and prefetches
+  (a context-only batch outside warmup). Releases start at any time in it; prefetches start
   only during the first ``forward_start_fraction`` of the forward's running average length, so
   they do not contend with the scheduling pass that follows for the manager's lock.
 * ``wait``: the executor waits for the previous step's sampler event. Releases only.
@@ -43,9 +43,8 @@ from tensorrt_llm.logger import logger
 
 # Item kinds, in the order the helper takes them.
 RELEASE = 0
-CLAIM = 1
-PREFETCH = 2
-_KIND_NAMES = ("release", "claim", "prefetch")
+PREFETCH = 1
+_KIND_NAMES = ("release", "prefetch")
 
 
 class KvHostHelper:
@@ -65,14 +64,14 @@ class KvHostHelper:
         self._cond = threading.Condition()
         # Held while one item runs; begin_forward and drain take it to wait for that item.
         self._item_lock = threading.Lock()
-        self._queues: tuple[deque, deque, deque] = (deque(), deque(), deque())
+        self._queues: tuple[deque, deque] = (deque(), deque())
         self._in_forward = False
         self._in_wait = False
         self._forward_started = 0.0
         self._forward_ema: Optional[float] = None
         self._stopped = False
         self._error: Optional[BaseException] = None
-        self.num_run = [0, 0, 0]
+        self.num_run = [0, 0]
         self.num_forward_waits = 0
         self._thread: Optional[threading.Thread] = None
         self._startup_error: Optional[BaseException] = None

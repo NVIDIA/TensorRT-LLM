@@ -5926,20 +5926,21 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             "one pass at most; outputs are unchanged."),
         status="prototype")
 
-    context_claim_hold: bool = Field(
+    context_prefetch_hold: bool = Field(
         default=False,
         description=
-        ("With kv_cache_config.context_claim_ahead > 0, long-prefill "
+        ("With kv_cache_config.context_prefetch_blocks > 0, long-prefill "
          "demotion (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0, chunked prefill) "
          "and the FCFS context order (KV cache manager V2): a first context "
          "chunk goes behind the demoted long prefills of the scheduling pass "
          "that first sees it, once, so that when the token budget is taken "
-         "it waits one pass and the host helper claims its cache under the "
-         "next forward instead of the executor thread claiming it inline. "
-         "The scheduler also picks what the helper claims: the waiting first "
-         "chunks the next pass is expected to admit, not every waiting one "
-         "in arrival order. Set it on context servers. Changes the context "
-         "order by at most one pass; outputs are unchanged."),
+         "it waits one pass and the host helper prefetches its reusable "
+         "prefix to GPU (as droppable pages) under the next forward instead "
+         "of restoring it inline on the executor thread. The scheduler also "
+         "picks what the helper prefetches: the waiting first chunks the "
+         "next pass is expected to admit, not every waiting one in arrival "
+         "order. Set it on context servers. Changes the context order by at "
+         "most one pass; outputs are unchanged."),
         status="prototype")
 
     context_demote_no_walk: bool = Field(
@@ -6814,7 +6815,6 @@ _KV_CACHE_HOST_HELPER_FIELDS = (
     "defer_generation_only_release",
     "defer_context_only_release",
     "deferred_release_thread",
-    "context_claim_ahead",
     "context_prefetch_blocks",
 )
 
@@ -7211,28 +7211,17 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "pages. Requires one of the two options.")
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
-    context_claim_ahead: NonNegativeInt = Field(
-        default=0,
-        status="prototype",
-        description=
-        "Create and resume the KV cache (reuse match and page restore) of up to "
-        "this many waiting first context chunks on a background thread, inside the forward "
-        "call of a context-only batch; the next scheduling pass adopts the cache instead of "
-        "creating it. A claim not adopted within four passes, or whose pages the scheduler "
-        "needs, is released. 0 disables it. Requires KV cache manager v2 with block reuse, "
-        "and the overlap scheduler without pipeline parallelism.")
-
-    # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     context_prefetch_blocks: NonNegativeInt = Field(
         default=0,
         status="prototype",
         description=
-        "Bring the reusable prefix of each new first context chunk to the GPU "
+        "Bring the reusable prefix of waiting first context chunks to the GPU "
         "tier on a background thread, inside the forward call of a context-only batch, while "
-        "at most this many prefetched blocks wait for their request's KV cache. A request "
-        "whose prefix sits in a lower tier then resumes without waiting for those copies. 0 "
-        "disables it. Requires KV cache manager v2 with block reuse, and the overlap "
-        "scheduler without pipeline parallelism.")
+        "at most this many prefetched blocks wait for their request's KV cache. Prefetched "
+        "pages stay droppable at the tail of the GPU eviction queue, so running requests can "
+        "always reclaim them without blocking. 0 disables it. Requires KV cache manager v2 "
+        "with block reuse, and the overlap scheduler without pipeline parallelism."
+    )
 
     enable_kv_pool_rebalance: bool = Field(
         default=False,
@@ -7613,10 +7602,9 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.deferred_release_thread needs "
                 "defer_generation_only_release or defer_context_only_release.")
-        for name in ("context_claim_ahead", "context_prefetch_blocks"):
-            if getattr(self, name) and not self.enable_block_reuse:
-                raise ValueError(
-                    f"kv_cache_config.{name} requires enable_block_reuse=True.")
+        if self.context_prefetch_blocks and not self.enable_block_reuse:
+            raise ValueError("kv_cache_config.context_prefetch_blocks requires "
+                             "enable_block_reuse=True.")
         return self
 
     @model_validator(mode='after')

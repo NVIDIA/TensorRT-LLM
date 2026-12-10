@@ -152,7 +152,6 @@ def _idle_executor(monkeypatch, calls: list) -> PyExecutor:
         defer_generation_only_release=False,
         defer_context_only_release=False,
         deferred_release_thread=False,
-        context_claim_ahead=0,
         context_prefetch_blocks=0,
         enable_kv_pool_rebalance=False,
     )

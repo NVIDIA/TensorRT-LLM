@@ -157,7 +157,6 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.block_reuse_config.policy` | `literal` | `categorical` | `all_reusable`, `per_request`, `per_conversation` |
 | `kv_cache_config.block_reuse_config.swa_endpoint_rewind_tokens` | `int` | `value` |  |
 | `kv_cache_config.cold_tier_offload_min_priority` | `int\|none` | `value` |  |
-| `kv_cache_config.context_claim_ahead` | `int` | `value` |  |
 | `kv_cache_config.context_prefetch_blocks` | `int` | `value` |  |
 | `kv_cache_config.copy_on_partial_reuse` | `bool` | `value` |  |
 | `kv_cache_config.copy_stream_busy_skip` | `int` | `value` |  |
@@ -314,9 +313,9 @@ unset or when the safety sanitizer rejects the runtime value.
 | `sampler_force_async_worker` | `bool` | `value` |  |
 | `scheduler_config.capacity_scheduler_policy` | `enum[CapacitySchedulerPolicy]` | `categorical` | `MAX_UTILIZATION`, `GUARANTEED_NO_EVICT`, `STATIC_BATCH` |
 | `scheduler_config.context_chunking_policy` | `enum[ContextChunkingPolicy]\|none` | `categorical` | `FIRST_COME_FIRST_SERVED`, `EQUAL_PROGRESS`, `FORCE_CHUNK` |
-| `scheduler_config.context_claim_hold` | `bool` | `value` |  |
 | `scheduler_config.context_demote_no_walk` | `bool` | `value` |  |
 | `scheduler_config.context_demote_probe` | `bool` | `value` |  |
+| `scheduler_config.context_prefetch_hold` | `bool` | `value` |  |
 | `scheduler_config.context_scheduling_policy` | `enum[ContextSchedulingPolicy]` | `categorical` | `fcfs`, `shortest_uncached_first` |
 | `scheduler_config.context_starvation_iterations` | `int\|none` | `value` |  |
 | `scheduler_config.dynamic_batch_config.dynamic_batch_moving_average_window` | `int` | `value` |  |

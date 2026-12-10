@@ -80,10 +80,10 @@ measures such a request with its own prefix-reuse probe, once while it waits,
 and demotes it when more than the threshold is uncached.
 `scheduler_config.context_demote_no_walk: true` skips that probe for a request
 whose conversation's earlier prompt, as the scheduler recorded it, already
-proves it short. On a context server with `kv_cache_config.context_claim_ahead`,
-`scheduler_config.context_claim_hold: true` lets a newly arrived request wait
-one iteration behind the demoted prefills, so that its prefix is matched and
-resumed off the executor thread before it runs.
+proves it short. On a context server with `kv_cache_config.context_prefetch_blocks`,
+`scheduler_config.context_prefetch_hold: true` lets a newly arrived request wait
+one iteration behind the demoted prefills, so that its reusable prefix is
+prefetched onto the GPU off the executor thread before it runs.
 
 Use `/v1/chat/completions` for both instance and ADP-rank affinity. The
 `/v1/completions` endpoint supports instance affinity only.

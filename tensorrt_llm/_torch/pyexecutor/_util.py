@@ -5903,16 +5903,16 @@ def create_py_executor_resources(
             "needs a disaggregated server and the KV cache manager V2 scheduler"
         )
         gen_init_pause_after_release = False
-    context_claim_hold = (scheduler_config is not None
-                          and scheduler_config.context_claim_hold)
-    if context_claim_hold and not (
+    context_prefetch_hold = (scheduler_config is not None
+                             and scheduler_config.context_prefetch_hold)
+    if context_prefetch_hold and not (
             isinstance(kv_cache_manager, KVCacheManagerV2)
-            and llm_args.kv_cache_config.context_claim_ahead > 0):
+            and llm_args.kv_cache_config.context_prefetch_blocks > 0):
         logger.warning(
-            "scheduler_config.context_claim_hold is ignored: it needs "
-            "kv_cache_config.context_claim_ahead > 0 and the KV cache manager V2 "
-            "scheduler")
-        context_claim_hold = False
+            "scheduler_config.context_prefetch_hold is ignored: it needs "
+            "kv_cache_config.context_prefetch_blocks > 0 and the KV cache "
+            "manager V2 scheduler")
+        context_prefetch_hold = False
     context_demote_no_walk = (scheduler_config is not None
                               and scheduler_config.context_demote_no_walk)
     if context_demote_no_walk and not isinstance(kv_cache_manager,
@@ -5972,12 +5972,7 @@ def create_py_executor_resources(
                                   if scheduler_config is not None else False),
             gen_handoff_seat=gen_handoff_seat,
             gen_init_pause_after_release=gen_init_pause_after_release,
-            reclaim_context_claims=getattr(
-                getattr(llm_args, "kv_cache_config", None),
-                "context_claim_ahead",
-                0,
-            ) > 0,
-            context_claim_hold=context_claim_hold,
+            context_prefetch_hold=context_prefetch_hold,
             context_demote_no_walk=context_demote_no_walk,
         )
     elif (scheduler_config is not None
@@ -6216,7 +6211,6 @@ def create_py_executor_instance(
         defer_context_only_release,
         deferred_release_thread=llm_args.kv_cache_config.
         deferred_release_thread,
-        context_claim_ahead=llm_args.kv_cache_config.context_claim_ahead,
         context_prefetch_blocks=llm_args.kv_cache_config.
         context_prefetch_blocks,
         enable_adp_dummy_fixes=should_enable_adp_dummy_fixes(mapping),

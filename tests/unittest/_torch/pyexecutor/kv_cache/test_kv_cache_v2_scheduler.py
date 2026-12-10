@@ -599,8 +599,6 @@ def make_kv_cache_manager(
     mgr.has_pending_preemption.return_value = False
     # No deferred close is pending unless a test queues one.
     mgr.flush_deferred_closes.return_value = False
-    # No parked context claim is pending unless a test queues one.
-    mgr.release_claims_ahead.return_value = False
     return mgr
 
 
@@ -7066,7 +7064,6 @@ class TestGenInitPauseAfterRelease:
         does admit it."""
         mgr = make_kv_cache_manager(resize_context_fn=_out_of_pages_for(0))
         mgr.flush_deferred_closes.return_value = False
-        mgr.release_claims_ahead.return_value = False
         sched = make_scheduler(mgr, gen_init_pause_after_release=True)
         source = make_ctx_request(0, 100)
         source.py_csa2_remote_tail_mode = "source"
@@ -7097,14 +7094,13 @@ class TestGenInitPauseAfterRelease:
         assert ids(out.fitting_disagg_gen_init_requests) == [2]
 
 
-def _context_out_of_pages(closes_deferred: bool, claims_parked: bool = False, **scheduler_kwargs):
+def _context_out_of_pages(closes_deferred: bool, **scheduler_kwargs):
     """Request 0 runs out of pages beside started request 99, the preemption candidate."""
     mgr = make_kv_cache_manager(
         resize_context_fn=_out_of_pages_for(0),
         has_cache_tier_below_gpu=False,
     )
     mgr.flush_deferred_closes.return_value = closes_deferred
-    mgr.release_claims_ahead.return_value = claims_parked
     sched = make_scheduler(mgr, max_num_tokens=1000, **scheduler_kwargs)
     victim = make_ctx_request(99, 100, is_first_context_chunk=False)
     return mgr, victim, sched.schedule_request([make_ctx_request(0, 100), victim], set())
@@ -7120,16 +7116,14 @@ class TestDeferredClosesBeforeContextPreemption:
         mgr.preempt_request.assert_not_called()
         assert out.recompute_paused_requests == []
 
-    @pytest.mark.parametrize("source", ["deferred closes", "claims"])
-    def test_pages_given_back_count_as_progress(self, source):
+    def test_pages_given_back_count_as_progress(self):
         """A pass that only took pages back is not a stall for the deadlock detector: the
         request that needed them retries next pass."""
         mgr = make_kv_cache_manager(
             resize_context_fn=_out_of_pages_for(0), has_cache_tier_below_gpu=False
         )
-        mgr.flush_deferred_closes.return_value = source == "deferred closes"
-        mgr.release_claims_ahead.return_value = source == "claims"
-        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
+        mgr.flush_deferred_closes.return_value = True
+        sched = make_scheduler(mgr, max_num_tokens=1000)
         sched._stalled_schedules = 5
         victim = make_ctx_request(99, 100, is_first_context_chunk=False)
 
@@ -7144,220 +7138,8 @@ class TestDeferredClosesBeforeContextPreemption:
         assert ids(out.recompute_paused_requests) == [99]
 
 
-class TestContextClaimsReclaimedBeforePreemption:
-    """kv_cache_config.context_claim_ahead: a context request out of pages takes back the pages
-    of caches claimed ahead before it gives up a started request."""
-
-    def test_parked_claims_go_first(self):
-        mgr, _, out = _context_out_of_pages(
-            closes_deferred=False, claims_parked=True, reclaim_context_claims=True
-        )
-        mgr.release_claims_ahead.assert_called_once_with()
-        mgr.preempt_request.assert_not_called()
-        assert out.recompute_paused_requests == []
-
-    def test_without_parked_claims_a_started_request_pays_as_before(self):
-        mgr, victim, out = _context_out_of_pages(
-            closes_deferred=False, claims_parked=False, reclaim_context_claims=True
-        )
-        mgr.preempt_request.assert_called_once_with(victim)
-        assert ids(out.recompute_paused_requests) == [99]
-
-    def test_off_without_claims_ahead(self):
-        mgr, victim, _ = _context_out_of_pages(closes_deferred=False, claims_parked=True)
-        mgr.release_claims_ahead.assert_not_called()
-        mgr.preempt_request.assert_called_once_with(victim)
-
-
-class TestContextClaimsReclaimedBeforeDecodeSuspension:
-    """kv_cache_config.context_claim_ahead: a decoding request out of pages releases parked
-    context claims and retries before suspending or evicting any running request."""
-
-    @pytest.mark.parametrize(
-        "has_cache_tier_below_gpu", [True, False], ids=["host_tier", "gpu_only"]
-    )
-    def test_decode_allocation_failure_releases_parked_claims_before_self_suspension(
-        self, has_cache_tier_below_gpu
-    ):
-        """Aggregated server: A is decoding and needs another page while waiting first-chunk B's
-        parked claim pins the remaining GPU pages. Releasing B's claim lets A grow without
-        self-suspending and stopping Phase 1 before B is collected."""
-        claims_parked = [True]
-
-        def release_claims():
-            had, claims_parked[0] = claims_parked[0], False
-            return had
-
-        def alloc_fn(req):
-            return req.py_request_id != 0 or not claims_parked[0]
-
-        mgr = make_kv_cache_manager(
-            try_allocate_generation_fn=alloc_fn,
-            can_evict=True,
-            has_cache_tier_below_gpu=has_cache_tier_below_gpu,
-        )
-        mgr.release_claims_ahead.side_effect = release_claims
-        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
-        decoding = make_gen_request(0)
-        waiting_ctx = make_ctx_request(1, 100)
-
-        out = sched.schedule_request([decoding, waiting_ctx], set())
-
-        mgr.release_claims_ahead.assert_called_once_with()
-        mgr.suspend_request.assert_not_called()
-        assert ids(out.generation_requests) == [0]
-        assert ids(out.context_requests) == [1]
-        assert out.paused_requests == []
-        assert out.recompute_paused_requests == []
-        assert sched._claim_hold_off_until == sched._sched_iter + 9
-
-    def test_decode_allocation_failure_releases_parked_claims_before_evicting_other_decode(self):
-        claims_parked = [True]
-
-        def release_claims():
-            had, claims_parked[0] = claims_parked[0], False
-            return had
-
-        def alloc_fn(req):
-            return req.py_request_id != 0 or not claims_parked[0]
-
-        mgr = make_kv_cache_manager(try_allocate_generation_fn=alloc_fn, can_evict=True)
-        mgr.release_claims_ahead.side_effect = release_claims
-        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
-        reqs = [make_gen_request(0), make_gen_request(1), make_ctx_request(2, 100)]
-
-        out = sched.schedule_request(reqs, set())
-
-        mgr.release_claims_ahead.assert_called_once_with()
-        mgr.suspend_request.assert_not_called()
-        assert ids(out.generation_requests) == [0, 1]
-        assert out.paused_requests == []
-        assert out.recompute_paused_requests == []
-
-    def test_deferred_closes_go_before_parked_claims_on_decode_failure(self):
-        closes_pending = [True]
-        claims_parked = [True]
-
-        def flush():
-            had, closes_pending[0] = closes_pending[0], False
-            return had
-
-        def release_claims():
-            had, claims_parked[0] = claims_parked[0], False
-            return had
-
-        # When flushing deferred closes frees enough pages, parked claims stay intact.
-        mgr = make_kv_cache_manager(
-            try_allocate_generation_fn=lambda req: not closes_pending[0], can_evict=True
-        )
-        mgr.flush_deferred_closes.side_effect = flush
-        mgr.release_claims_ahead.side_effect = release_claims
-        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
-
-        out = sched.schedule_request([make_gen_request(0), make_ctx_request(1, 100)], set())
-
-        assert ids(out.generation_requests) == [0]
-        mgr.flush_deferred_closes.assert_called_once_with()
-        mgr.release_claims_ahead.assert_not_called()
-        assert claims_parked[0] is True
-
-        # When deferred closes alone are insufficient, parked claims are released next.
-        closes_pending[0] = True
-        mgr2 = make_kv_cache_manager(
-            try_allocate_generation_fn=lambda req: not closes_pending[0] and not claims_parked[0],
-            can_evict=True,
-        )
-        mgr2.flush_deferred_closes.side_effect = flush
-        mgr2.release_claims_ahead.side_effect = release_claims
-        sched2 = make_scheduler(mgr2, max_num_tokens=1000, reclaim_context_claims=True)
-
-        out2 = sched2.schedule_request([make_gen_request(0), make_ctx_request(1, 100)], set())
-
-        assert ids(out2.generation_requests) == [0]
-        mgr2.flush_deferred_closes.assert_called_once_with()
-        mgr2.release_claims_ahead.assert_called_once_with()
-        assert out2.paused_requests == []
-
-    def test_decode_allocation_failure_falls_back_when_claims_do_not_suffice(self):
-        claims_parked = [True]
-
-        def release_claims():
-            had, claims_parked[0] = claims_parked[0], False
-            return had
-
-        mgr = make_kv_cache_manager(
-            try_allocate_generation_fn=lambda req: False,
-            can_evict=True,
-        )
-        mgr.release_claims_ahead.side_effect = release_claims
-        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
-        decoding = make_gen_request(0)
-
-        out = sched.schedule_request([decoding, make_ctx_request(1, 100)], set())
-
-        mgr.release_claims_ahead.assert_called_once_with()
-        assert out.generation_requests == []
-        assert ids(out.paused_requests) == [0]
-
-    def test_decode_allocation_failure_ignores_claims_when_disabled(self):
-        mgr = make_kv_cache_manager(
-            try_allocate_generation_fn=lambda req: False,
-            can_evict=True,
-        )
-        mgr.release_claims_ahead.return_value = True
-        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=False)
-
-        out = sched.schedule_request([make_gen_request(0), make_ctx_request(1, 100)], set())
-
-        mgr.release_claims_ahead.assert_not_called()
-        assert ids(out.paused_requests) == [0]
-
-    def test_decode_retry_after_claim_release_handles_remote_mem_error(self):
-        claims_parked = [True]
-
-        def release_claims():
-            had, claims_parked[0] = claims_parked[0], False
-            return had
-
-        def alloc_fn(req):
-            if req.py_request_id != 0:
-                return True
-            if claims_parked[0]:
-                return False
-            raise _remote_level_failed()
-
-        mgr = make_kv_cache_manager(try_allocate_generation_fn=alloc_fn, can_evict=True)
-        mgr.release_claims_ahead.side_effect = release_claims
-        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
-
-        out = sched.schedule_request([make_gen_request(0), make_gen_request(1)], set())
-
-        mgr.release_claims_ahead.assert_called_once_with()
-        assert ids(out.recompute_paused_requests) == [0]
-        assert ids(out.generation_requests) == [1]
-        assert out.paused_requests == []
-
-    def test_unpaired_draft_shortage_does_not_release_target_parked_claims(self):
-        mgr = make_kv_cache_manager(can_evict=True)
-        mgr.release_claims_ahead.return_value = True
-        draft_mgr = make_kv_cache_manager(can_evict=True)
-        draft_mgr.admit_mirror.side_effect = lambda req: False
-        sched = make_scheduler(
-            mgr,
-            max_num_tokens=1000,
-            draft_kv_cache_manager=draft_mgr,
-            reclaim_context_claims=True,
-        )
-
-        out = sched.schedule_request([make_gen_request(0), make_ctx_request(1, 100)], set())
-
-        mgr.release_claims_ahead.assert_not_called()
-        assert ids(out.paused_requests) == [0]
-
-
 class TestContextPrepareReclaimsNonDestructively:
-    """When prepare_context fails on the target pool (for example, resume() refuses under GPU
-    utilization or page pressure), deferred closes and parked context claims are reclaimed
+    """When prepare_context fails on the target pool, deferred closes are flushed
     non-destructively and preparation is retried before giving up or stalling."""
 
     @pytest.mark.parametrize(
@@ -7365,131 +7147,77 @@ class TestContextPrepareReclaimsNonDestructively:
         [None, (ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64)],
         ids=["full", "chunked"],
     )
-    def test_prepare_failure_reclaims_parked_claims_and_retries(self, ctx_chunk_config):
-        claims_parked = [True]
-
-        def release_claims():
-            had, claims_parked[0] = claims_parked[0], False
-            return had
-
-        mgr = make_kv_cache_manager(
-            prepare_context_fn=lambda req, reuse_limit=None: not claims_parked[0],
-            has_cache_tier_below_gpu=False,
-        )
-        mgr.release_claims_ahead.side_effect = release_claims
-        sched = make_scheduler(
-            mgr,
-            max_num_tokens=1000,
-            ctx_chunk_config=ctx_chunk_config,
-            reclaim_context_claims=True,
-        )
-        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
-
-        out = sched.schedule_request([make_ctx_request(0, 100), victim], set())
-
-        mgr.release_claims_ahead.assert_called_once_with()
-        mgr.preempt_request.assert_not_called()
-        assert ids(out.context_requests) == [0, 99]
-        assert out.recompute_paused_requests == []
-        assert sched._claim_hold_off_until == sched._sched_iter + 9
-
-    def test_prepare_failure_flushes_deferred_closes_before_parked_claims(self):
+    def test_prepare_failure_flushes_deferred_closes_and_retries(self, ctx_chunk_config):
         closes_pending = [True]
-        claims_parked = [True]
 
         def flush():
             had, closes_pending[0] = closes_pending[0], False
             return had
 
-        def release_claims():
-            had, claims_parked[0] = claims_parked[0], False
-            return had
-
         mgr = make_kv_cache_manager(
             prepare_context_fn=lambda req, reuse_limit=None: not closes_pending[0],
+            has_cache_tier_below_gpu=False,
         )
         mgr.flush_deferred_closes.side_effect = flush
-        mgr.release_claims_ahead.side_effect = release_claims
-        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
+        sched = make_scheduler(mgr, max_num_tokens=1000, ctx_chunk_config=ctx_chunk_config)
+        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
 
-        out = sched.schedule_request([make_ctx_request(0, 100)], set())
+        out = sched.schedule_request([make_ctx_request(0, 100), victim], set())
 
-        assert ids(out.context_requests) == [0]
         mgr.flush_deferred_closes.assert_called_once_with()
-        mgr.release_claims_ahead.assert_not_called()
-        assert claims_parked[0] is True
+        mgr.preempt_request.assert_not_called()
+        assert ids(out.context_requests) == [0, 99]
+        assert out.recompute_paused_requests == []
 
-        closes_pending[0] = True
-        mgr2 = make_kv_cache_manager(
-            prepare_context_fn=lambda req, reuse_limit=None: (
-                not closes_pending[0] and not claims_parked[0]
-            ),
-        )
-        mgr2.flush_deferred_closes.side_effect = flush
-        mgr2.release_claims_ahead.side_effect = release_claims
-        sched2 = make_scheduler(mgr2, max_num_tokens=1000, reclaim_context_claims=True)
-
-        out2 = sched2.schedule_request([make_ctx_request(0, 100)], set())
-
-        assert ids(out2.context_requests) == [0]
-        mgr2.flush_deferred_closes.assert_called_once_with()
-        mgr2.release_claims_ahead.assert_called_once_with()
-
-    def test_prepare_failure_unpaired_draft_shortage_does_not_release_target_claims(self):
+    def test_prepare_failure_unpaired_draft_shortage_does_not_flush_target_closes(self):
         mgr = make_kv_cache_manager()
-        mgr.release_claims_ahead.return_value = True
+        mgr.flush_deferred_closes.return_value = True
         draft_mgr = make_kv_cache_manager()
         draft_mgr.admit_mirror.side_effect = lambda req: False
-        sched = make_scheduler(
-            mgr,
-            max_num_tokens=1000,
-            draft_kv_cache_manager=draft_mgr,
-            reclaim_context_claims=True,
-        )
+        sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
 
         out = sched.schedule_request([make_ctx_request(0, 100)], set())
 
         assert out.context_requests == []
-        mgr.release_claims_ahead.assert_not_called()
+        mgr.flush_deferred_closes.assert_not_called()
 
     def test_prepare_failure_reclaim_counts_as_progress_even_when_retry_fails(self):
-        claims_parked = [True]
+        closes_pending = [True]
 
-        def release_claims():
-            had, claims_parked[0] = claims_parked[0], False
+        def flush():
+            had, closes_pending[0] = closes_pending[0], False
             return had
 
         mgr = make_kv_cache_manager(prepare_context_fn=lambda req, reuse_limit=None: False)
-        mgr.release_claims_ahead.side_effect = release_claims
-        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
+        mgr.flush_deferred_closes.side_effect = flush
+        sched = make_scheduler(mgr, max_num_tokens=1000)
         sched._stalled_schedules = 5
 
         out = sched.schedule_request([make_ctx_request(0, 100)], set())
 
         assert out.context_requests == []
-        mgr.release_claims_ahead.assert_called_once_with()
+        mgr.flush_deferred_closes.assert_called_once_with()
         assert sched._stalled_schedules == 0
 
 
-class TestContextClaimHold:
-    """scheduler_config.context_claim_hold: a first context chunk goes behind the demoted long
+class TestContextPrefetchHold:
+    """scheduler_config.context_prefetch_hold: a first context chunk goes behind the demoted long
     prefills of the pass that first sees it, once, and the scheduler picks what the host helper
-    claims ahead."""
+    prefetches onto the GPU."""
 
-    def _make(self, hold=True, room=8, claimed=(), given_up=(), **demote):
+    def _make(self, hold=True, room=32, prefetched=(), **demote):
         mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
-        mgr.context_claim_limit = 8
+        mgr.context_prefetch_block_limit = 32
         self.room = [room]
-        mgr.context_claim_room.side_effect = lambda: self.room[0]
-        mgr.has_context_claim.side_effect = lambda rid: rid in claimed
-        mgr.context_claim_given_up.side_effect = lambda rid: rid in given_up
+        mgr.context_prefetch_block_room.side_effect = lambda: self.room[0]
+        mgr.has_context_prefetch.side_effect = lambda rid: rid in prefetched
         demote.setdefault("context_demote_uncached_tokens", 1024)
         demote.setdefault("context_demote_max_iters", 0)
         sched = make_scheduler(
             mgr,
             max_num_tokens=1024,
             ctx_chunk_config=(None, 64),
-            context_claim_hold=hold,
+            context_prefetch_hold=hold,
             **demote,
         )
         return sched, mgr
@@ -7502,37 +7230,37 @@ class TestContextClaimHold:
         return req
 
     def _arm(self, sched, long_req):
-        """The first pass with claims on only records what it sees."""
+        """The first pass with prefetches on only records what it sees."""
         assert ids(sched.schedule_request([long_req], set()).context_requests) == [
             long_req.request_id
         ]
-        assert sched._claim_hold_counters["held"] == 0
+        assert sched._prefetch_hold_counters["held"] == 0
 
     def test_off_by_default_and_without_demotion(self):
         sched, _ = self._make(hold=False)
-        assert not sched._claim_hold and sched.context_claim_candidates is None
+        assert not sched._prefetch_hold and sched.context_prefetch_candidates is None
         sched, _ = self._make(context_demote_uncached_tokens=0)
-        assert not sched._claim_hold
+        assert not sched._prefetch_hold
 
     def test_ignored_under_shortest_uncached_first(self):
         sched, _ = self._make(
             context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST
         )
-        assert not sched._claim_hold
+        assert not sched._prefetch_hold
 
     def test_a_new_request_waits_one_pass_behind_a_demoted_prefill(self):
         sched, _ = self._make()
         long_req, new = self._req(0, 10_000), self._req(1, 200)
         self._arm(sched, long_req)
         out = sched.schedule_request([long_req, new], set())
-        # The demoted prefill takes the whole budget; the new request is picked for a claim.
+        # The demoted prefill takes the whole budget; the new request is picked for prefetch.
         assert ids(out.context_requests) == [0]
-        assert ids(sched.context_claim_candidates) == [1]
-        assert sched._claim_hold_counters["held"] == 1
+        assert ids(sched.context_prefetch_candidates) == [1]
+        assert sched._prefetch_hold_counters["held"] == 1
         # Seen once: from the next pass on it keeps its arrival order.
         out = sched.schedule_request([long_req, new], set())
         assert ids(out.context_requests) == [1, 0]
-        assert sched._claim_hold_counters["held"] == 1
+        assert sched._prefetch_hold_counters["held"] == 1
 
     def test_without_the_hold_the_new_request_goes_first(self):
         sched, _ = self._make(hold=False)
@@ -7547,7 +7275,7 @@ class TestContextClaimHold:
         self._arm(sched, long_req)
         out = sched.schedule_request([long_req, new], set())
         assert ids(out.context_requests) == [0, 1]
-        assert sched.context_claim_candidates == []
+        assert sched.context_prefetch_candidates == []
 
     def test_a_pass_without_a_demoted_request_is_unchanged(self):
         sched, _ = self._make()
@@ -7555,17 +7283,18 @@ class TestContextClaimHold:
         self._arm(sched, short)
         out = sched.schedule_request([short, new], set())
         assert ids(out.context_requests) == [0, 1]
-        assert sched._claim_hold_counters["held"] == 0
+        assert sched._prefetch_hold_counters["held"] == 0
 
-    def test_at_most_the_helper_room_is_held_newest_first(self):
-        sched, _ = self._make(room=1)
+    def test_at_most_the_helper_block_room_is_held_newest_first(self):
+        # Each 200-token request uses 200 // 64 = 3 blocks; room=4 fits only the newest one.
+        sched, _ = self._make(room=4)
         long_req = self._req(0, 10_000)
         self._arm(sched, long_req)
         older, newer = self._req(1, 200), self._req(2, 200)
         out = sched.schedule_request([long_req, older, newer], set())
         assert ids(out.context_requests) == [1, 0]
-        assert sched._claim_hold_counters["not_held_room"] == 1
-        assert ids(sched.context_claim_candidates) == [2]
+        assert sched._prefetch_hold_counters["not_held_room"] == 1
+        assert ids(sched.context_prefetch_candidates) == [2]
 
     def test_no_hold_without_room(self):
         sched, _ = self._make()
@@ -7574,40 +7303,8 @@ class TestContextClaimHold:
         self.room[0] = 0
         out = sched.schedule_request([long_req, new], set())
         assert ids(out.context_requests) == [1, 0]
-        assert sched._claim_hold_counters["off_room"] == 1
-        assert sched.context_claim_candidates == []
-
-    def test_no_hold_while_claims_were_released_for_pages(self):
-        sched, _ = self._make()
-        long_req = self._req(0, 10_000)
-        self._arm(sched, long_req)
-        sched._claim_hold_off_until = sched._sched_iter + 2
-        out = sched.schedule_request([long_req, self._req(1, 200)], set())
-        assert ids(out.context_requests) == [1, 0]
-        assert sched._claim_hold_counters["off_pages"] == 1
-
-    def test_releasing_claims_for_pages_turns_the_hold_off(self):
-        mgr = make_kv_cache_manager(
-            resize_context_fn=_out_of_pages_for(0), has_cache_tier_below_gpu=False
-        )
-        mgr.release_claims_ahead.return_value = True
-        mgr.context_claim_limit = 8
-        mgr.context_claim_room.return_value = 8
-        mgr.context_claim_given_up.return_value = False
-        sched = make_scheduler(
-            mgr,
-            max_num_tokens=1000,
-            ctx_chunk_config=(None, 64),
-            reclaim_context_claims=True,
-            context_claim_hold=True,
-            context_demote_uncached_tokens=1024,
-        )
-        victim = self._req(99, 100)
-        victim.is_first_context_chunk = False
-        sched.schedule_request([self._req(0, 100), victim], set())
-        mgr.release_claims_ahead.assert_called_once_with()
-        mgr.preempt_request.assert_not_called()
-        assert sched._claim_hold_off_until == sched._sched_iter + 9
+        assert sched._prefetch_hold_counters["off_room"] == 1
+        assert sched.context_prefetch_candidates == []
 
     def test_no_hold_in_a_demoted_request_s_last_demoted_pass(self):
         sched, _ = self._make(context_demote_max_iters=3)
@@ -7616,48 +7313,34 @@ class TestContextClaimHold:
         sched._ctx_demote_skips = {0: 2}
         out = sched.schedule_request([long_req, self._req(1, 200)], set())
         assert ids(out.context_requests) == [1, 0]
-        assert sched._claim_hold_counters["off_aging"] == 1
+        assert sched._prefetch_hold_counters["off_aging"] == 1
 
     def test_candidates_are_what_the_next_pass_admits(self):
-        """Demoted, given-up and prefix-waiting requests are not picked; one already claimed
-        takes budget but no room; picking stops once the next pass's budget is spent."""
-        sched, _ = self._make(claimed={2}, given_up={3})
-        long_req, a, claimed, gone, waiter, b, c = (
-            self._req(i, 10_000 if i == 0 else 600) for i in range(7)
+        """Demoted and prefix-waiting requests are not picked; one already prefetched takes
+        token budget but no new block room; picking stops once the next pass's budget is spent."""
+        sched, _ = self._make(prefetched={2})
+        long_req, a, already, waiter, b, c = (
+            self._req(i, 10_000 if i == 0 else 600) for i in range(6)
         )
-        sched._ctx_demote_probes = {1: 600, 2: 300, 3: 100, 5: 600, 6: 600}
-        sched._pick_claim_candidates(
-            [long_req, a, claimed, gone, waiter, b, c], [], [], {0}, {4: None}
+        sched._ctx_demote_probes = {1: 600, 2: 300, 4: 600, 5: 600}
+        sched._pick_prefetch_candidates(
+            [long_req, a, already, waiter, b, c], [], [], {0}, {3: None}
         )
-        assert ids(sched.context_claim_candidates) == [1, 5]
+        assert ids(sched.context_prefetch_candidates) == [1, 4]
         # A started request ahead takes its remainder first.
-        started = self._req(7, 900)
+        started = self._req(6, 900)
         started.is_first_context_chunk = False
-        sched._pick_claim_candidates([started, a, b], [], [], set(), {})
-        assert ids(sched.context_claim_candidates) == [1]
+        sched._pick_prefetch_candidates([started, a, b], [], [], set(), {})
+        assert ids(sched.context_prefetch_candidates) == [1]
 
-    def test_a_given_up_request_still_takes_the_next_pass_budget(self):
-        """A request whose claim was given up is not claimed again, but the next pass admits
-        it: its tokens leave no budget for a claim behind it."""
-        sched, _ = self._make(given_up={1})
-        started = self._req(0, 1024)
-        started.is_first_context_chunk = False
-        gone, small = self._req(1, 1024), self._req(2, 200)
-        self._arm(sched, started)
-
-        out = sched.schedule_request([started, gone, small], set())
-
-        assert ids(out.context_requests) == [0]  # the started request takes this pass
-        assert sched.context_claim_candidates == []
-
-    def test_without_claims_ahead_on_the_manager_the_executor_order_stays(self):
+    def test_without_prefetch_on_the_manager_the_executor_order_stays(self):
         sched, mgr = self._make()
-        mgr.context_claim_limit = 0
+        mgr.context_prefetch_block_limit = 0
         long_req, new = self._req(0, 10_000), self._req(1, 200)
         sched.schedule_request([long_req], set())
         out = sched.schedule_request([long_req, new], set())
         assert ids(out.context_requests) == [1, 0]
-        assert sched.context_claim_candidates is None
+        assert sched.context_prefetch_candidates is None
 
 
 class TestDemoteNoWalk:

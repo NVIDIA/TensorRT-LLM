@@ -3887,28 +3887,6 @@
         {
           "if": {
             "properties": {
-              "context_claim_ahead": {
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "context_claim_ahead"
-            ]
-          },
-          "then": {
-            "properties": {
-              "use_kv_cache_manager_v2": {
-                "not": {
-                  "const": false
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
               "context_prefetch_blocks": {
                 "minimum": 1,
                 "type": "integer"
@@ -3962,28 +3940,6 @@
                 ]
               }
             ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "context_claim_ahead": {
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "context_claim_ahead"
-            ]
-          },
-          "then": {
-            "properties": {
-              "enable_block_reuse": {
-                "not": {
-                  "const": false
-                }
-              }
-            }
           }
         },
         {
@@ -4116,17 +4072,9 @@
           "description": "Minimum priority for offloading unreferenced blocks from the hot tier to cold tiers. Blocks with priority at or above this value can be offloaded. Defaults to 30 when unset.",
           "title": "Cold Tier Offload Min Priority"
         },
-        "context_claim_ahead": {
-          "default": 0,
-          "description": "Create and resume the KV cache (reuse match and page restore) of up to this many waiting first context chunks on a background thread, inside the forward call of a context-only batch; the next scheduling pass adopts the cache instead of creating it. A claim not adopted within four passes, or whose pages the scheduler needs, is released. 0 disables it. Requires KV cache manager v2 with block reuse, and the overlap scheduler without pipeline parallelism.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Context Claim Ahead",
-          "type": "integer"
-        },
         "context_prefetch_blocks": {
           "default": 0,
-          "description": "Bring the reusable prefix of each new first context chunk to the GPU tier on a background thread, inside the forward call of a context-only batch, while at most this many prefetched blocks wait for their request's KV cache. A request whose prefix sits in a lower tier then resumes without waiting for those copies. 0 disables it. Requires KV cache manager v2 with block reuse, and the overlap scheduler without pipeline parallelism.",
+          "description": "Bring the reusable prefix of waiting first context chunks to the GPU tier on a background thread, inside the forward call of a context-only batch, while at most this many prefetched blocks wait for their request's KV cache. Prefetched pages stay droppable at the tail of the GPU eviction queue, so running requests can always reclaim them without blocking. 0 disables it. Requires KV cache manager v2 with block reuse, and the overlap scheduler without pipeline parallelism.",
           "minimum": 0,
           "status": "prototype",
           "title": "Context Prefetch Blocks",
@@ -8453,13 +8401,6 @@
           "default": null,
           "description": "The context chunking policy to use"
         },
-        "context_claim_hold": {
-          "default": false,
-          "description": "With kv_cache_config.context_claim_ahead > 0, long-prefill demotion (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0, chunked prefill) and the FCFS context order (KV cache manager V2): a first context chunk goes behind the demoted long prefills of the scheduling pass that first sees it, once, so that when the token budget is taken it waits one pass and the host helper claims its cache under the next forward instead of the executor thread claiming it inline. The scheduler also picks what the helper claims: the waiting first chunks the next pass is expected to admit, not every waiting one in arrival order. Set it on context servers. Changes the context order by at most one pass; outputs are unchanged.",
-          "status": "prototype",
-          "title": "Context Claim Hold",
-          "type": "boolean"
-        },
         "context_demote_no_walk": {
           "default": false,
           "description": "With context_demote_probe on: a waiting request whose conversation's earlier prompt (kept by the scheduler for requests it scheduled, up to the depth their prefill left reusable) proves it short is classified without the probe's radix walk over its whole prompt. A record that leaves the request long, or no record, falls back to the probe; when the recorded blocks are no longer cached the request is not demoted. Needs the FCFS context order. Changes the context order only.",
@@ -8472,6 +8413,13 @@
           "description": "With long-prefill demotion on (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0, chunked prefill, KV cache manager V2): a context request that has no router estimate of its uncached prefill, as on a worker without the attention-DP conversation router, is measured by the scheduler's reuse probe, once while it waits, and demoted when more than the threshold is uncached. Off: such a request is never demoted. Changes the context order only.",
           "status": "prototype",
           "title": "Context Demote Probe",
+          "type": "boolean"
+        },
+        "context_prefetch_hold": {
+          "default": false,
+          "description": "With kv_cache_config.context_prefetch_blocks > 0, long-prefill demotion (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0, chunked prefill) and the FCFS context order (KV cache manager V2): a first context chunk goes behind the demoted long prefills of the scheduling pass that first sees it, once, so that when the token budget is taken it waits one pass and the host helper prefetches its reusable prefix to GPU (as droppable pages) under the next forward instead of restoring it inline on the executor thread. The scheduler also picks what the helper prefetches: the waiting first chunks the next pass is expected to admit, not every waiting one in arrival order. Set it on context servers. Changes the context order by at most one pass; outputs are unchanged.",
+          "status": "prototype",
+          "title": "Context Prefetch Hold",
           "type": "boolean"
         },
         "context_scheduling_policy": {
@@ -9493,39 +9441,6 @@
             },
             "required": [
               "deferred_release_thread"
-            ],
-            "type": "object"
-          }
-        },
-        "required": [
-          "kv_cache_config"
-        ]
-      },
-      "then": {
-        "properties": {
-          "disable_overlap_scheduler": {
-            "not": {
-              "const": true
-            }
-          },
-          "pipeline_parallel_size": {
-            "maximum": 1
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "kv_cache_config": {
-            "properties": {
-              "context_claim_ahead": {
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "context_claim_ahead"
             ],
             "type": "object"
           }

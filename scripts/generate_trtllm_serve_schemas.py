@@ -205,7 +205,6 @@ _HOST_HELPER_FIELDS_ON = {
     "defer_generation_only_release": {"const": True},
     "defer_context_only_release": {"const": True},
     "deferred_release_thread": {"const": True},
-    "context_claim_ahead": {"type": "integer", "minimum": 1},
     "context_prefetch_blocks": {"type": "integer", "minimum": 1},
 }
 
@@ -310,12 +309,11 @@ def _cross_field_rules(definitions: dict) -> None:
                     ]
                 },
             ),
-            *(
-                when(
-                    _is_set_to(name, _HOST_HELPER_FIELDS_ON[name]),
-                    {"properties": {"enable_block_reuse": {"not": {"const": False}}}},
-                )
-                for name in ("context_claim_ahead", "context_prefetch_blocks")
+            when(
+                _is_set_to(
+                    "context_prefetch_blocks", _HOST_HELPER_FIELDS_ON["context_prefetch_blocks"]
+                ),
+                {"properties": {"enable_block_reuse": {"not": {"const": False}}}},
             ),
             # validate_disk_cache_config(): a page_staging_depth above 1 needs a disk tier on KVCacheManagerV2 and
             # refuses busy-stream skipping. A depth of 1 needs neither.
