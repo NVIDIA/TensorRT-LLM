@@ -1130,8 +1130,14 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
 
     class Processor(_KwargsHashFakeProcessor):
         grid = (1, 32, 64)
+        steps = []
+
+        def get_mm_item_hash_inputs(self, *args):
+            self.steps.append("identify")
+            return super().get_mm_item_hash_inputs(*args)
 
         def __call__(self, inputs, sampling_params):
+            self.steps.append("process")
             ids, extra = super().__call__(inputs, sampling_params)
             ((modality, items),) = inputs["multi_modal_data"].items()
             count = len(items)
@@ -1166,7 +1172,9 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
     assert settings == identity({"images_kwargs": {"device": "cpu", "dtype": "torch.bfloat16"}})
     assert settings != identity({"images_kwargs": {"device": "cpu", "dtype": torch.float32}})
     first = identity({})
-    # The identity holds request inputs only: the processed output cannot change it.
+    # The identity holds request inputs only: it is computed before the
+    # processor runs, and the processed output cannot change it.
+    assert processor.steps[-2:] == ["identify", "process"]
     processor.grid = (1, 64, 32)
     assert identity({}) == first
     request["multi_modal_data"]["image"][0] = request["multi_modal_data"]["image"][0].numpy()
@@ -1246,10 +1254,10 @@ def test_clip_decoded_by_the_processor_is_keyed_by_its_source_bytes() -> None:
 
     class Processor(_KwargsHashFakeProcessor):
         # Decodes encoded clips with its own sampling, as Kimi K2.5 does.
-        def __call__(self, inputs, sampling_params):
+        def decode_videos(self, inputs):
             if inputs["multi_modal_data"]["video"] == [b"encoded"]:
                 inputs = {**inputs, "multi_modal_data": {"video": [clip]}}
-            return super().__call__(inputs, sampling_params)
+            return inputs
 
     process = create_input_processor_with_hash(Processor())
 
@@ -1270,10 +1278,12 @@ def test_clip_decoded_by_the_processor_has_no_encoded_size_limit(tmp_path, monke
     monkeypatch.setattr("tensorrt_llm.inputs.media_io._MAX_RESPONSE_BYTES", 4)
 
     class Processor(_KwargsHashFakeProcessor):
-        def __call__(self, inputs, sampling_params):
-            self.sources = list(inputs["multi_modal_data"]["video"])
-            inputs = {**inputs, "multi_modal_data": {"video": [clip]}}
-            return super().__call__(inputs, sampling_params)
+        def decode_videos(self, inputs):
+            videos = inputs["multi_modal_data"]["video"]
+            if videos[0] is clip:
+                return inputs
+            self.sources = list(videos)
+            return {**inputs, "multi_modal_data": {"video": [clip]}}
 
     def opened(*args, **kwargs):
         raise AssertionError("File was read into memory")
@@ -1335,12 +1345,12 @@ def test_local_clip_of_a_decoding_processor_is_rejected(case, tmp_path) -> None:
     class Processor(_KwargsHashFakeProcessor):
         decodes_video_bytes = True
 
-        def __call__(self, inputs, sampling_params):
+        def decode_videos(self, inputs):
             if case == "changed":
                 path.write_bytes(b"another clip")
             if case != "undecoded":
                 inputs = {**inputs, "multi_modal_data": {"video": [clip]}}
-            return super().__call__(inputs, sampling_params)
+            return inputs
 
     request = {"prompt": "unused", "multi_modal_data": {"video": [path]}}
     message = "not a regular file" if case == "fifo" else "changed during the request or was not"

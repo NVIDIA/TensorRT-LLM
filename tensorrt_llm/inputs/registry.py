@@ -244,10 +244,10 @@ class BaseMultimodalInputProcessor(ABC):
     # (num_serve_frontends > 1) start with no visible GPU.
     runs_without_gpu: ClassVar[bool] = False
 
-    # Whether `__call__` decodes encoded video bytes and local video files
-    # with the processor's own decoder. The encoded size limit of the standard
-    # decoder then does not apply to the caller's own bytes, files and data
-    # URIs, and a local file reaches `__call__` as its resolved path.
+    # Whether `decode_videos` decodes encoded video bytes and local video
+    # files with the processor's own decoder. The encoded size limit of the
+    # standard decoder then does not apply to the caller's own bytes, files
+    # and data URIs, and a local file reaches it as its resolved path.
     decodes_video_bytes: ClassVar[bool] = False
 
     # Set by `_init_tokenization_cache`; None (no cache) for a processor that
@@ -912,6 +912,30 @@ class BaseMultimodalInputProcessor(ABC):
         """The dtype for this model."""
         ...
 
+    def decode_videos(self, inputs: TextPrompt) -> TextPrompt:
+        """Return the request with its encoded videos decoded.
+
+        The hashing wrapper calls it before it identifies the items, and
+        `__call__` for a caller that passes encoded videos to the processor
+        itself. The default decodes video bytes with the standard decoder. A
+        processor that sets `decodes_video_bytes` overrides it.
+        """
+        media = inputs.get("multi_modal_data") or {}
+        videos = media.get("video")
+        video_items = videos if isinstance(videos, list) else [videos]
+        if not any(isinstance(video, bytes) for video in video_items):
+            return inputs
+        loader = VideoMediaIO(
+            **(self.get_preferred_media_io_kwargs().get("video") or {}))
+        decoded = [
+            loader.load_bytes(video) if isinstance(video, bytes) else video
+            for video in video_items
+        ]
+        if len(decoded) > 1:
+            # Decoded clips follow the rule the wrapper checks for supplied ones.
+            _validate_media_representations("video", decoded)
+        return {**inputs, "multi_modal_data": {**media, "video": decoded}}
+
     def __call__(
         self, inputs: TextPrompt, sampling_params: SamplingParams
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
@@ -924,22 +948,7 @@ class BaseMultimodalInputProcessor(ABC):
         - Else (text prompt with/without MM data, or tokenize-only requests):
           delegate to `call_with_text_prompt`.
         """
-        media = inputs.get("multi_modal_data") or {}
-        videos = media.get("video")
-        video_items = videos if isinstance(videos, list) else [videos]
-        if any(isinstance(video, bytes) for video in video_items):
-            loader = VideoMediaIO(
-                **(self.get_preferred_media_io_kwargs().get("video") or {}))
-            decoded = [
-                loader.load_bytes(video) if isinstance(video, bytes) else video
-                for video in video_items
-            ]
-            if len(decoded) > 1:
-                # Decoded clips follow the rule the wrapper checks for supplied ones.
-                _validate_media_representations("video", decoded)
-            media = {**media, "video": decoded}
-            inputs = {**inputs, "multi_modal_data": media}
-        MultimodalHasher.record_decoded_media(media)
+        inputs = self.decode_videos(inputs)
         if (inputs.get("prompt_token_ids") is not None
                 and inputs.get("multi_modal_data") is not None
                 and inputs.get("prompt") is None):
@@ -2006,9 +2015,69 @@ def create_input_processor_with_hash(
                     "Multimodal item references do not match the provided media"
                 )
             refs = ordered_refs
-        decoded_media = inputs.get("multi_modal_data") or {}
-        with MultimodalHasher.capture_settings(decoded_media) as settings:
-            prompt_ids, extra = input_processor(inputs, sampling_params)
+        # Requests with other modalities skip item identity. A processor whose
+        # first hashing attempt failed skips it for every later request.
+        identify = bool(
+            media and refs and hashing_supported is not False
+            and all(m in MEDIA_MODALITIES
+                    for m, items in inputs["multi_modal_data"].items()
+                    if items is not None))
+        # Decode the clips that the processor decodes itself, so that every
+        # item is identified from the request's inputs before the processor
+        # runs.
+        inputs = input_processor.decode_videos(inputs)
+        digests = uuids = hashing_error = None
+        if identify:
+            videos = inputs["multi_modal_data"].get("video")
+            keyed = dict(media)
+            if encoded_videos:
+                keyed["video"] = list(media["video"])
+            for index, source in encoded_videos.items():
+                video = videos[index] if isinstance(videos, list) else videos
+                if isinstance(video, VideoData):
+                    keyed["video"][index] = video
+                if not isinstance(source, tuple):
+                    continue
+                # The digest of a file hashed in place must key the frames the
+                # processor decoded, so the file must be unchanged and still
+                # there. A racing writer is missed if it rewrites within a
+                # timestamp tick or swaps a link back; a FIFO swapped in later
+                # can block the decoder.
+                path, _, identity = source
+                if (not isinstance(video, VideoData)
+                        or identity != local_file_identity(path, path)):
+                    raise ValueError(
+                        f"video file {path!r} changed during the request or "
+                        f"was not decoded by {type(input_processor).__name__}")
+            try:
+                item_scopes = MultimodalHasher.item_scopes(
+                    input_processor, inputs, refs)
+                for index, source in encoded_videos.items():
+                    video = keyed["video"][index]
+                    if (isinstance(video, VideoData)
+                            and video.raw_bytes_hash is None):
+                        # The processor decoded the clip itself. The source and
+                        # the sampling metadata identify its frames.
+                        if not isinstance(source, tuple):
+                            source = (None,
+                                      MultimodalHasher.source_digest(source))
+                        keyed["video"][index] = replace(
+                            video, raw_bytes_hash=source[1].hex())
+                hashes, uuids = MultimodalHasher.apply_mm_hashes(
+                    keyed,
+                    inputs.get("multi_modal_uuids"),
+                    hash_lib,
+                    settings_digest=item_scopes)
+                digests = {
+                    (m, i): MultimodalHasher.hexdigest_to_int32(digest)
+                    for m, values in hashes.items()
+                    for i, digest in enumerate(values)
+                }
+            except Exception as error:
+                # Reported once the processor accepted the request and its
+                # items were placed, so a rejected request leaves the latch.
+                hashing_error = error
+        prompt_ids, extra = input_processor(inputs, sampling_params)
         # Read the processor's own output, before the wrapper adds to it.
         processed = extra.get("multimodal_data") if extra else None
         used = isinstance(processed, dict) and bool(processed)
@@ -2041,12 +2110,7 @@ def create_input_processor_with_hash(
             metadata.validate()
             processed[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = metadata
         item_run_cu_offsets = extra.pop("multimodal_item_run_cu_offsets", None)
-        # Requests with other modalities skip item identity. A processor whose
-        # first hashing attempt failed skips it for every later request.
-        if (not media or not refs or hashing_supported is False
-                or any(m not in MEDIA_MODALITIES
-                       for m, items in inputs["multi_modal_data"].items()
-                       if items is not None)):
+        if not identify:
             return prompt_ids, extra
         spans = None
         if metadata is None or set(metadata.item_refs) == set(refs):
@@ -2062,55 +2126,15 @@ def create_input_processor_with_hash(
                 f"{type(input_processor).__name__} cannot place the media "
                 f"items {list(refs)} in the prompt")
         refs, layout = spans
-        for index, source in encoded_videos.items():
-            if not isinstance(source, tuple):
-                continue
-            # The digest of a file hashed in place must key the frames the
-            # processor decoded, so the file must be unchanged and still
-            # there. A racing writer is missed if it rewrites within a
-            # timestamp tick or swaps a link back; a FIFO swapped in later
-            # can block the decoder.
-            path, _, identity = source
-            videos = settings.media["video"]
-            video = videos[index] if isinstance(videos, list) else videos
-            was_decoded = isinstance(video, VideoData)
-            if not was_decoded or identity != local_file_identity(path, path):
-                raise ValueError(
-                    f"video file {path!r} changed during the request or "
-                    f"was not decoded by {type(input_processor).__name__}")
-        try:
-            item_scopes = MultimodalHasher.item_scopes(input_processor, inputs,
-                                                       refs, settings)
-            for index, source in encoded_videos.items():
-                videos = settings.media["video"]
-                video = videos[index] if isinstance(videos, list) else videos
-                if isinstance(video, VideoData):
-                    if video.raw_bytes_hash is None:
-                        # The processor decoded the clip itself. The source and
-                        # the sampling metadata identify its frames.
-                        if not isinstance(source, tuple):
-                            source = (None,
-                                      MultimodalHasher.source_digest(source))
-                        video = replace(video, raw_bytes_hash=source[1].hex())
-                    media["video"][index] = video
-            hashes, uuids = MultimodalHasher.apply_mm_hashes(
-                media,
-                inputs.get("multi_modal_uuids"),
-                hash_lib,
-                settings_digest=item_scopes)
-            digests = [
-                MultimodalHasher.hexdigest_to_int32(hashes[m][i])
-                for m, i in refs
-            ]
-        except Exception as error:
+        if hashing_error is not None:
             if hashing_supported:
-                logger.warning(f"Multimodal hashing failed: {error}.")
-                raise
+                logger.warning(f"Multimodal hashing failed: {hashing_error}.")
+                raise hashing_error
             # The first failure turns hashing off for this processor unless a
             # concurrent first request succeeded.
             logger.warning_once(
                 "Multimodal hashing is off for "
-                f"{type(input_processor).__name__}: {error}",
+                f"{type(input_processor).__name__}: {hashing_error}",
                 key=f"mm_hashing_off_{type(input_processor).__qualname__}")
             with _HASHING_PROBE_LOCK:
                 if input_processor.multimodal_hashing_supported is None:
@@ -2127,7 +2151,8 @@ def create_input_processor_with_hash(
         if layout.special_token_offsets:
             processed["special_token_offsets"] = layout.special_token_offsets
         extra["multimodal_input"] = MultimodalInput.from_components(
-            digests, layout.multimodal_positions, layout.multimodal_lengths,
+            [digests[ref] for ref in refs], layout.multimodal_positions,
+            layout.multimodal_lengths,
             [uuids[m][i] for m, i in refs] if uuids is not None else None,
             layout.multimodal_item_run_cu_offsets,
             layout.multimodal_run_positions, layout.multimodal_run_lengths)
