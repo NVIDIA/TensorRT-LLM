@@ -166,8 +166,16 @@ def live_control() -> Iterator[tuple[_Worker, str, bytes, ZmqControlClient]]:
 def test_control_round_trip(
     live_control: tuple[_Worker, str, bytes, ZmqControlClient],
 ) -> None:
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        get_global_wire_stats,
+        reset_global_wire_stats,
+    )
+
+    reset_global_wire_stats()
     worker, _, _, client = live_control
     info = client.call(ControlMethod.GET_INFO, control_pb2.GetInfoRequest())
+    stats_after = get_global_wire_stats()
+    assert stats_after["control_frames_sent"] >= 2 and stats_after["control_frames_recv"] >= 2
     assert (info.server.version.major, info.server.version.minor) == (1, 2)
     assert info.server.host_build == info.capabilities.model.engine_build
     assert info.server.host_build

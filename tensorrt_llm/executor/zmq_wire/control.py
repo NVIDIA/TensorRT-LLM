@@ -42,6 +42,7 @@ from .transport import (
     pack_raw_frame,
     unpack_raw_frame,
 )
+from .worker_bridge import _bump_stat
 
 if TYPE_CHECKING:
     from ..base_worker import BaseWorker
@@ -225,6 +226,7 @@ class ZmqControlClient:
         )
         self._poll(socket, zmq.POLLOUT, method, deadline)
         socket.send(raw, flags=zmq.DONTWAIT)
+        _bump_stat("control_frames_sent")
 
         while True:
             self._poll(socket, zmq.POLLIN, method, deadline)
@@ -235,6 +237,7 @@ class ZmqControlClient:
                 reply_method, reply_id, reply = _unpack_control(parts[0], self._hmac_key)
             except (FrameAuthError, FrameFormatError):
                 continue
+            _bump_stat("control_frames_recv")
             if reply_method != method or reply_id != call_id:
                 continue
             status, body = reply[:1], reply[1:]
@@ -414,6 +417,7 @@ class ZmqControlServer:
                 method, call_id, payload = _unpack_control(raw, self._hmac_key)
             except (FrameAuthError, FrameFormatError):
                 continue
+            _bump_stat("control_frames_recv")
             if method == ControlMethod.ADMIN:
                 self._admin_requests.put((identity, call_id, payload))
             else:
@@ -429,6 +433,7 @@ class ZmqControlServer:
     def _send(socket: zmq.Socket, identity: bytes, reply: bytes) -> None:
         try:
             socket.send_multipart([identity, reply], flags=zmq.DONTWAIT)
+            _bump_stat("control_frames_sent")
         except zmq.Again:
             logger.debug("Control reply dropped because the client queue is full")
 
