@@ -20,6 +20,7 @@ import contextlib
 import csv
 import dataclasses
 import json
+import sys
 import types
 from pathlib import Path
 
@@ -126,17 +127,17 @@ class _Attention:
         self.calls = calls
 
     def _index_topk(self, ctx, x, qr, pos, w=None):
-        self.calls.append(("index_topk", qr, dict(ctx.cache), ctx.swa))
+        self.calls.append(("index_topk", qr, dict(ctx.cache), ctx.swa, w))
         ctx.topk = f"picks{len(self.calls)}"
 
-    def forward(self, x, ctx):
+    def forward(self, x, ctx, x_mxfp8=None):
         ctx.cache["owners"], ctx.swa = "owner-plan", "swa-plan"
-        self._index_topk(ctx, x, "packed-q", "pos", None)
-        self.calls.append(("forward", ctx.topk))
+        self._index_topk(ctx, x, "packed-q", "pos", "side-w")
+        self.calls.append(("forward", ctx.topk, x_mxfp8))
         return ("out", ctx.topk)
 
 
-def _fake_handle(torch, calls, multi_stream):
+def _fake_handle(torch, calls, multi_stream, **tensors):
     class Core:
         @staticmethod
         def _uniform_rows(holder, n, L, dev, capturing, graph):
@@ -168,7 +169,9 @@ def _fake_handle(torch, calls, multi_stream):
         introspection={},
     )
     md = types.SimpleNamespace(request_ids=list(range(4)))
-    inputs = InputPack(tensors={"x": torch.zeros(4, 8)}, metadata={"attn_metadata": md}, seed=0)
+    inputs = InputPack(
+        tensors={"x": torch.zeros(4, 8), **tensors}, metadata={"attn_metadata": md}, seed=0
+    )
     return handle, inputs
 
 
@@ -184,12 +187,21 @@ def test_chain_runs_the_production_forward_on_the_core_step_ctx():
         ("step_ctx", 4, [], True),
     ]
     assert [c[0] for c in calls[3:]] == ["index_topk", "forward"]
+    assert calls[-1][2] is None
+
+
+def test_chain_passes_the_boundary_mxfp8_copy_to_forward():
+    torch = pytest.importorskip("torch")
+    calls = []
+    handle, inputs = _fake_handle(torch, calls, multi_stream=True, x_mxfp8="x-mx")
+    recipe.chain(handle, inputs)()
+    assert calls[-1] == ("forward", "picks4", "x-mx")
 
 
 def test_stages_call_the_production_submethods_on_staged_intermediates():
     torch = pytest.importorskip("torch")
     calls = []
-    handle, inputs = _fake_handle(torch, calls, multi_stream=False)
+    handle, inputs = _fake_handle(torch, calls, multi_stream=False, x_mxfp8="x-mx")
     stages = recipe.stages(handle, inputs)
     assert tuple(s.name for s in stages) == recipe.RECIPE.stages
     assert "_index_topk" not in vars(handle.module)
@@ -197,10 +209,97 @@ def test_stages_call_the_production_submethods_on_staged_intermediates():
 
     calls.clear()
     picks = stages[0].call()
-    assert calls[-1] == ("index_topk", "packed-q", {"owners": "owner-plan"}, "swa-plan")
+    assert calls[-1] == ("index_topk", "packed-q", {"owners": "owner-plan"}, "swa-plan", "side-w")
     assert picks == "picks2"
 
     calls.clear()
     assert stages[1].call() == ("out", staged_topk)
     assert [c[0] for c in calls] == ["multi_stream", "uniform_rows", "step_ctx", "forward"]
+    assert calls[-1][2] == "x-mx"
     assert "_index_topk" not in vars(handle.module)
+
+
+class _Metadata:
+    def __init__(self, calls, graph=False, **_):
+        self.calls, self.is_cuda_graph = calls, graph
+
+    def create_cuda_graph_metadata(self, batch, sub_cross, draft, buffers, **kw):
+        self.calls.append(("create_cuda_graph_metadata", batch, sub_cross, draft))
+        assert buffers is not None and kw["forward_scratch_buffers"] is not None
+        return _Metadata(self.calls, graph=True)
+
+    def prepare(self):
+        self.calls.append(("prepare", self.is_cuda_graph, self.request_ids))
+
+
+def _fake_trtllm(monkeypatch, torch, calls):
+    class Manager:
+        max_num_tokens = 8192
+        _layer_roles = ()
+
+        def __init__(self, **kw):
+            calls.append(("manager", kw["max_batch_size"], kw["max_seq_len"]))
+
+        def add_dummy_requests(self, ids, token_nums, is_gen):
+            assert is_gen
+            return [
+                types.SimpleNamespace(py_request_id=i, py_prompt_len=n)
+                for i, n in zip(ids, token_nums)
+            ]
+
+    def mod(name, **attrs):
+        monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(**attrs))
+
+    any_ns = types.SimpleNamespace
+    mod(
+        "tensorrt_llm",
+        bindings=any_ns(DataType=any_ns(FP8="fp8"), internal=any_ns(
+            batch_manager=any_ns(CacheType=any_ns(SELFKONLY="selfk")))),
+    )  # fmt: skip
+    csa2 = "tensorrt_llm._torch.attention.backends.sparse.csa2"
+    mod(f"{csa2}.cache_manager", CSA2CacheManager=Manager, CSA2CacheRole=None)
+    mod(f"{csa2}.metadata", CSA2TrtllmMetadata=lambda **kw: _Metadata(calls, **kw))
+    mod("tensorrt_llm._torch.memory_buffer_utils", Buffers=object)
+    mod("tensorrt_llm._torch.metadata", KVCacheParams=any_ns)
+    mod("tensorrt_llm.llmapi.llm_args", KvCacheConfig=any_ns)
+
+    def quantize(x, swizzled):
+        calls.append(("mxfp8_quantize", tuple(x.shape), swizzled))
+        return ("data", "scales")
+
+    monkeypatch.setattr(torch.ops, "trtllm", any_ns(mxfp8_quantize=quantize), raising=False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_: None)
+
+
+@pytest.mark.parametrize(
+    "batch, cuda_graph, expect_mx",
+    [("32", "true", True), ("16", "true", False), ("32", "false", True)],
+)
+def test_make_inputs_prestages_mxfp8_and_graph_metadata(monkeypatch, batch, cuda_graph, expect_mx):
+    torch = pytest.importorskip("torch")
+    calls = []
+    _fake_trtllm(monkeypatch, torch, calls)
+    case = AttentionModuleAdapter().validate_row(_row(batch_size=batch, cuda_graph=cuda_graph))
+    run = types.SimpleNamespace(case=case, candidate_id="test")
+    handle = ModuleHandle(
+        module=None,
+        state={
+            "cfg": types.SimpleNamespace(num_hidden_layers=40, head_dim=512, vocab_size=8, hidden_size=8),
+            "device": torch.device("cpu"),
+            "mapping": None,
+            "multi_stream": cuda_graph == "true",
+            "prod": types.SimpleNamespace(attention=types.SimpleNamespace(SMALL_M_ROWS=16)),
+        },
+        introspection={},
+    )  # fmt: skip
+    ctx = types.SimpleNamespace(device="cpu", random_seed=0, rank=0)
+    inputs = recipe.make_inputs(run, handle, ctx)
+    n = int(batch)
+    assert ("x_mxfp8" in inputs.tensors) is expect_mx
+    if expect_mx:
+        assert inputs.tensors["x_mxfp8"] == ("data", "scales")
+        assert ("mxfp8_quantize", (n, 8), True) in calls
+    graph = cuda_graph == "true"
+    assert (("create_cuda_graph_metadata", n, False, 0) in calls) is graph
+    assert [c for c in calls if c[0] == "prepare"] == [("prepare", graph, list(range(n)))]
+    assert inputs.metadata["attn_metadata"].is_cuda_graph is graph

@@ -33,11 +33,16 @@ minimal holder (``cfg``, ``rope`` and the rows caches the methods read).  The ro
 built with the production ``csa2_rope_table`` / ``csa2_stock_rope_table`` arguments of
 ``ModelingV2Core.post_load``.  The side streams are set as ``_Layer`` sets them and fork under
 ``with_multi_stream`` only for ``cuda_graph=true`` rows, the engine's multi-stream scope of a
-CUDA-graph decode.
+CUDA-graph decode.  ``cuda_graph=true`` rows also prepare the engine's CUDA-graph metadata
+(``create_cuda_graph_metadata`` on private ``Buffers``, as the graph runner's warm-up and capture
+do), so the CSA2 descriptors use their fixed-capacity graph buffers.  Past ``SMALL_M_ROWS`` the
+layer's input comes with its MXFP8 copy (``mxfp8_quantize(x, True)``, what the mHC boundary
+writes for ``_Layer``), so the q_a | kv GEMM does not quantize ``x`` in the timed region.
 
 Stages call the production sub-methods on intermediates staged by one production forward:
-``indexer`` is ``_Attention._index_topk`` (step descriptors, index weights, decode top-k) on the
-staged index query; ``attention`` is ``_Attention.forward`` with ``_index_topk`` returning the
+``indexer`` is ``_Attention._index_topk`` (step descriptors, decode top-k) on the staged index
+query and the staged index weights (which the forward computes on its weights stream);
+``attention`` is ``_Attention.forward`` with ``_index_topk`` returning the
 staged selection, i.e. the whole layer minus the indexer.  The per-step plans (owner plan, SWA
 slot plan) a 40-layer step shares are charged to this one layer, in ``chain`` and ``attention``.
 """
@@ -352,6 +357,7 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     import tensorrt_llm
     from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.memory_buffer_utils import Buffers
     from tensorrt_llm._torch.metadata import KVCacheParams
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 
@@ -394,6 +400,10 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     metadata = CSA2TrtllmMetadata(
         max_num_requests=batch, max_num_tokens=manager.max_num_tokens, kv_cache_manager=manager
     )
+    if s["multi_stream"]:
+        metadata = metadata.create_cuda_graph_metadata(
+            batch, False, 0, Buffers(), forward_scratch_buffers=Buffers()
+        )
     metadata.request_ids = [r.py_request_id for r in requests]
     metadata.num_contexts = 0
     metadata.seq_lens = torch.ones(batch, dtype=torch.int32)
@@ -406,9 +416,12 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     _fill_pools(torch, manager, generator)
     metadata.prepare()
     x = torch.randn(batch, cfg.hidden_size, generator=generator, device=device).bfloat16()
+    tensors = {"x": x}
+    if batch > s["prod"].attention.SMALL_M_ROWS:
+        tensors["x_mxfp8"] = torch.ops.trtllm.mxfp8_quantize(x, True)
     torch.cuda.synchronize(device)
     return InputPack(
-        tensors={"x": x},
+        tensors=tensors,
         metadata={"attn_metadata": metadata, "batch": batch, "kv_len": kv_len},
         seed=seed,
     )
@@ -443,7 +456,9 @@ def step_ctx(handle: Any, inputs: Any) -> Any:
 def _forward(handle: Any, inputs: Any) -> Any:
     s = handle.state
     with s["prod"].streams.with_multi_stream(s["multi_stream"]):
-        return handle.module.forward(inputs.tensors["x"], step_ctx(handle, inputs))
+        return handle.module.forward(
+            inputs.tensors["x"], step_ctx(handle, inputs), inputs.tensors.get("x_mxfp8")
+        )
 
 
 def chain(handle: Any, inputs: Any) -> Any:
@@ -451,7 +466,7 @@ def chain(handle: Any, inputs: Any) -> Any:
 
 
 def stage_inputs(handle: Any, inputs: Any) -> dict[str, Any]:
-    """One production forward that keeps its step context, index query and selection."""
+    """One production forward that keeps its step context, index query and weights, selection."""
     import torch
 
     attn, staged = handle.module, {}
@@ -461,7 +476,7 @@ def stage_inputs(handle: Any, inputs: Any) -> dict[str, Any]:
         staged["plans"] = {"owners": ctx.cache["owners"]}
         staged["swa"] = ctx.swa
         method(attn, ctx, x, qr, pos, w)
-        staged.update(ctx=ctx, qr=qr, pos=pos, topk=ctx.topk)
+        staged.update(ctx=ctx, qr=qr, pos=pos, w=w, topk=ctx.topk)
 
     attn._index_topk = capture
     try:
@@ -486,7 +501,7 @@ def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
             staged["ctx"], cache=dict(staged["plans"]), swa=staged["swa"], topk=None
         )
         with s["prod"].streams.with_multi_stream(s["multi_stream"]):
-            method(attn, ctx, x, staged["qr"], staged["pos"], None)
+            method(attn, ctx, x, staged["qr"], staged["pos"], staged["w"])
         return ctx.topk
 
     def staged_topk(ctx: Any, *_: Any) -> None:
