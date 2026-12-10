@@ -3852,7 +3852,10 @@ def test_failed_aux_receive_bounds_its_wait_for_a_silent_aux_writer(
         session.process_kv_agent_result(peer, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     session.process_aux_agent_result(3, AgentResult.FAILED)
 
+    # The idle pace polls at once, which starts the wait, and then wakes when it ends.
+    assert gen.next_progress_deadline() == 500.0
     assert gen.check_gen_transfer_status(0) == ([], [], [])  # the wait starts here
+    assert gen.next_progress_deadline() == 500.0 + 2 * timeout_s
     clock["t"] += 2 * timeout_s
     assert session.cancel()
     assert gen.check_gen_transfer_status(None) == ([], [], [])

@@ -6308,20 +6308,45 @@ class RxSession(RxSessionBase):
             now: The caller's ``time.monotonic()``.
 
         Returns:
-            None if it does not hold the receive or holds it with no timeout;
-            ``now`` if the next poll starts the wait.
+            None if it does not hold the receive or no clock ends the hold
+            (``_writer_hold``); ``now`` if the next poll starts the wait.
         """
-        if self._enforce_physical_ownership or not self._logical_outcomes.failed:
-            return None
-        if self._writer_wait_expired:
-            return None
-        if not any(task.reports_outstanding for task in self._kv_tasks):
-            return None
-        if self._timeout_s is None or self._timeout_s <= 0:
+        if not self._writer_hold()[1]:
             return None
         if self._writer_wait_start is None:
             return now
         return self._writer_wait_start + self._timeout_s * self._WRITER_WAIT_TIMEOUT_MULTIPLIER
+
+    def _writer_hold(self) -> tuple[bool, bool]:
+        """Whether this failed receive is held for its writers, and whether a clock ends the hold.
+
+        A bounce writer's drain holds the receive with no clock: a deadline cannot
+        prove that its scatter stopped. So does a hold without a transfer timeout.
+        Otherwise the hold lasts while some writer has yet to report (an AUX
+        writer, or a KV writer, a legacy one by its quiesce) and ends
+        ``_WRITER_WAIT_TIMEOUT_MULTIPLIER`` transfer timeouts after it started.
+        """
+        if self._bounce_writers_pending():
+            return self.has_failed(), False
+        if self._enforce_physical_ownership or not self._logical_outcomes.failed:
+            return False, False
+        aux_outstanding = self._terminal_aux_awaits_writers()
+        # A bounce AUX writer reports only after its scatter drained.
+        if aux_outstanding and self._uses_legacy_bounce:
+            return True, False
+        if self._writer_wait_expired:
+            return False, False
+        if not aux_outstanding and not any(
+            self._legacy_outstanding_writers(task)
+            if (self._legacy_quiesced_writers or task._unsubmitted_writers)
+            and task._kv_result_report_tokens
+            else task.reports_outstanding
+            for task in self._kv_tasks
+        ):
+            return False, False
+        if self._timeout_s is None or self._timeout_s <= 0:
+            return True, False
+        return True, True
 
     def failed_receive_awaits_writers(self) -> bool:
         """Whether this failed receive must stay open for writers that have not stopped.
@@ -6338,35 +6363,17 @@ class RxSession(RxSessionBase):
         refuses while ``has_transferring_tasks``). A receive cancelled before it failed is
         not held. Polled from the executor thread.
         """
-        # A deadline cannot prove that a failed bounce writer stopped scattering.
-        if self._bounce_writers_pending():
-            return self.has_failed()
-        if self._enforce_physical_ownership or not self._logical_outcomes.failed:
-            return False
-        aux_outstanding = self._terminal_aux_awaits_writers()
-        # A bounce AUX writer reports only after its scatter drained.
-        if aux_outstanding and self._uses_legacy_bounce:
-            return True
-        if self._writer_wait_expired:
-            return False
-        if not aux_outstanding and not any(
-            self._legacy_outstanding_writers(task)
-            if (self._legacy_quiesced_writers or task._unsubmitted_writers)
-            and task._kv_result_report_tokens
-            else task.reports_outstanding
-            for task in self._kv_tasks
-        ):
-            return False
-        if self._timeout_s is None or self._timeout_s <= 0:
-            return True
+        held, timed = self._writer_hold()
+        if not timed:
+            return held
         now = time.monotonic()
         if self._writer_wait_start is None:
             self._writer_wait_start = now
         waited_s = now - self._writer_wait_start
         if waited_s <= self._timeout_s * self._WRITER_WAIT_TIMEOUT_MULTIPLIER:
             return True
+        self._aux_slot_quarantined = self._terminal_aux_awaits_writers()
         self._writer_wait_expired = True
-        self._aux_slot_quarantined = aux_outstanding
         logger.warning(
             f"RxSession {self.disagg_request_id}: a writer has not reported {waited_s:.0f}s "
             "after the receive failed; retiring it without that writer's result"
