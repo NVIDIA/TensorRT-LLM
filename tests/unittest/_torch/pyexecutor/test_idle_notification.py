@@ -2161,6 +2161,29 @@ def test_leader_offers_its_node_group_and_unlinks_after_attach() -> None:
     fake_group.attach.assert_not_called()
 
 
+def test_a_leader_whose_node_group_has_no_space_gives_every_follower_the_remote_tier() -> None:
+    """A full /dev/shm fails rank 0's create with ENOSPC (it backs the segment's page before the
+    first write), and every rank still takes the same fallback."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    node = _FakeNodeComm([0, 1, 2, 3])
+    comm, mpi = _tier_world(node, [False, False, False, False, False, False])
+    full = OSError(errno.ENOSPC, "No space left on device")
+    fake_group = SimpleNamespace(create=Mock(side_effect=full), attach=Mock())
+    with (
+        mpi,
+        patch.object(runtime, "NodeWakeGroup", fake_group),
+        patch.object(runtime, "node_wake_supported", return_value=True),
+    ):
+        tiers, group = runtime._select_wake_tiers(comm, 0, eligible=True)
+
+    fake_group.create.assert_called_once_with()
+    comm.allgather.assert_called_once_with(False)
+    assert tiers == [runtime.WakeTier.REMOTE] * 6 and group is None
+    assert node.operations[-2:] == ["barrier", "free"]
+    fake_group.attach.assert_not_called()
+
+
 @pytest.mark.parametrize("attach_error", [None, PermissionError("mode"), ValueError("nonce")])
 def test_same_node_follower_attaches_or_falls_back_to_its_socket(attach_error) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
