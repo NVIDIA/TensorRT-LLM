@@ -13,6 +13,7 @@ regressions.
 """
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -712,12 +713,14 @@ assert tokenizer.encode("hello") == [1]
 
 
 def _run_in_clean_process(tmp_path: Path, script: str, *args: str) -> None:
+    env = {**os.environ, "HF_MODULES_CACHE": str(tmp_path / "hf_modules")}
     result = subprocess.run(
         [sys.executable, "-c", script, *args],
         # Do not put the source checkout first on sys.path: CPU L0 runs this
         # test against the built wheel, while the checkout has no compiled
         # tensorrt_llm.bindings extension for a fresh interpreter to import.
         cwd=tmp_path,
+        env=env,
         capture_output=True,
         text=True,
         timeout=120,
@@ -904,10 +907,26 @@ assert args.tokenizer.encode(expected_text, add_special_tokens=False) == expecte
 ct = CompressedTokenizer(plain_dir)
 assert ct.tokenizer.encode(expected_text, add_special_tokens=False) == expected_ids
 
+import transformers
 from tensorrt_llm._torch.deepseekv4_config import auto_tokenizer_from_pretrained
 
-tok_none_cfg = auto_tokenizer_from_pretrained(plain_dir, config=None)
-assert tok_none_cfg.encode(expected_text, add_special_tokens=False) == expected_ids
+for policy in (False, True):
+    with mock.patch.object(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        wraps=transformers.AutoTokenizer.from_pretrained,
+    ) as retry_spy:
+        tok_none_cfg = auto_tokenizer_from_pretrained(
+            plain_dir, config=None, trust_remote_code=policy
+        )
+    assert tok_none_cfg.encode(expected_text, add_special_tokens=False) == expected_ids
+    if not had_native:
+        assert retry_spy.call_count == 2, f"Expected 2 HF calls, got {{retry_spy.call_count}}"
+        assert retry_spy.call_args_list[0].kwargs.get("config") is None
+        assert type(retry_spy.call_args_list[1].kwargs.get("config")).__name__ == "DeepseekV4Config"
+        assert all(
+            call.kwargs.get("trust_remote_code") is policy for call in retry_spy.call_args_list
+        )
 
 assert "tensorrt_llm._torch.configs" not in sys.modules
 if not had_native:
@@ -931,7 +950,6 @@ assert "BertTokenizer" in type(trusted_ct.tokenizer).__name__, type(trusted_ct.t
 assert trusted_ct.tokenizer.encode("Hello", add_special_tokens=False) == [5]
 
 # Trusted tokenizer AttributeError on its own bare PretrainedConfig must not retry or mask the original error.
-import transformers
 
 with mock.patch.object(
     transformers.AutoTokenizer,
@@ -973,10 +991,32 @@ assert type(gemma_ml_cfg).__name__ == "Gemma4AssistantConfig", type(gemma_ml_cfg
 
 
 def test_deepseek_v4_pre_registered_provider_wins_in_clean_process(tmp_path: Path) -> None:
-    from test_common.mistral_tekken import HF_TOKENIZER_IDS, HF_TOKENIZER_TEXT
-
-    plain_dir = _write_deepseek_v4_plain_fixture(tmp_path)
-    script = f"""
+    # Omit tokenizer_class and tokenizer.json so only ProviderConfig's BertTokenizer
+    # selection resolves vocab.txt ("Hello" -> [5]); fallback DeepseekV4Config cannot.
+    plain_dir = Path(
+        _write_config(
+            tmp_path,
+            "deepseek_v4_provider",
+            {
+                "architectures": ["DeepseekV4ForCausalLM"],
+                "model_type": "deepseek_v4",
+                "max_position_embeddings": 1048576,
+                "rope_theta": 10000,
+                "rope_scaling": {
+                    "beta_fast": 32,
+                    "beta_slow": 1,
+                    "factor": 16,
+                    "original_max_position_embeddings": 65536,
+                    "type": "yarn",
+                },
+            },
+        )
+    )
+    (plain_dir / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nhello\n")
+    (plain_dir / "tokenizer_config.json").write_text(
+        json.dumps({"do_lower_case": True, "unk_token": "[UNK]"})
+    )
+    script = """
 import sys
 from unittest import mock
 from transformers import PretrainedConfig
@@ -1001,6 +1041,7 @@ class ProviderConfig(PretrainedConfig):
         self.rope_theta = rope_theta
         self.rope_scaling = rope_scaling
         super().__init__(**kwargs)
+        self.tokenizer_class = "BertTokenizer"
 
 
 CONFIG_MAPPING.register("deepseek_v4", ProviderConfig, exist_ok=True)
@@ -1015,13 +1056,15 @@ with mock.patch.object(worker_mod, "LLM", return_value=mock.MagicMock()) as llm_
 assert llm_mock.called
 assert ProviderConfig.init_count > before_worker
 assert CONFIG_MAPPING["deepseek_v4"] is ProviderConfig
-assert worker.tokenizer.encode({HF_TOKENIZER_TEXT!r}, add_special_tokens=False) == {HF_TOKENIZER_IDS!r}
+assert "BertTokenizer" in type(worker.tokenizer).__name__, type(worker.tokenizer)
+assert worker.tokenizer.encode("Hello", add_special_tokens=False) == [5]
 
 before_ct = ProviderConfig.init_count
 ct = CompressedTokenizer(sys.argv[1])
 assert ProviderConfig.init_count > before_ct
 assert CONFIG_MAPPING["deepseek_v4"] is ProviderConfig
-assert ct.tokenizer.encode({HF_TOKENIZER_TEXT!r}, add_special_tokens=False) == {HF_TOKENIZER_IDS!r}
+assert "BertTokenizer" in type(ct.tokenizer).__name__, type(ct.tokenizer)
+assert ct.tokenizer.encode("Hello", add_special_tokens=False) == [5]
 assert "tensorrt_llm._torch.configs" not in sys.modules
 
 before_cfg = ProviderConfig.init_count
@@ -1174,6 +1217,39 @@ for policy in (False, True):
     assert tok_mock.call_count == 1
     assert tok_mock.call_args.args[0] == model_dir
     assert tok_mock.call_args.kwargs.get("trust_remote_code") is policy
+
+# Standalone Engram(vocab_sizes_flat=None) also forwards both trust policies to NgramHashMapping.
+import tensorrt_llm._torch.modules.engram.engram as engram_mod
+
+
+class _StopAfterMapping(Exception):
+    pass
+
+
+for policy in (False, True):
+    seen_policies = []
+
+    def _record_mapping(*args, **kwargs):
+        seen_policies.append(kwargs.get("trust_remote_code"))
+        raise _StopAfterMapping()
+
+    with mock.patch.object(engram_mod, "NgramHashMapping", side_effect=_record_mapping):
+        try:
+            engram_mod.Engram(
+                layer_id=0,
+                config=engram_mod.EngramConfig(
+                    tokenizer_name_or_path=model_dir,
+                    layer_ids=[0],
+                    trust_remote_code=policy,
+                ),
+                vocab_sizes_flat=None,
+                stream=None,
+            )
+        except _StopAfterMapping:
+            pass
+        else:
+            raise AssertionError("Expected standalone Engram to invoke NgramHashMapping")
+    assert seen_policies == [policy], f"Expected {{[policy]}}, got {{seen_policies}}"
 assert not marker_path.exists(), "Untrusted checkpoint provider must not execute"
 """
     _run_in_clean_process(
