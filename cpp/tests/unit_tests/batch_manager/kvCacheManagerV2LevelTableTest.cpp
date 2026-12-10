@@ -219,7 +219,7 @@ Cells everyCell(std::vector<Lv> const& levels, bool demoteFirst = false)
             {
                 continue;
             }
-            auto const op = conversionBetween(dst == 0, precision(dst), src == 0, precision(src));
+            auto const op = conversionBetween(src == 0, precision(src), dst == 0, precision(dst));
             if (op == LevelConversion::kUnsupported)
             {
                 continue;
@@ -860,7 +860,7 @@ TEST(KvCacheManagerV2LevelTableTest, EachMigrationRunsItsConversion)
         auto* p = f.page(sequence, block);
         ASSERT_NE(p, nullptr);
         CacheLevel const srcLevel = p->cacheLevel;
-        ASSERT_EQ(storage.conversion(f.at(destination), srcLevel), expected);
+        ASSERT_EQ(storage.conversion(srcLevel, f.at(destination)), expected);
         auto const before = f.ops();
         size_t const encodedBefore = f.codec->encodedPages;
         size_t const decodedBefore = f.codec->decodedPages;
@@ -934,7 +934,7 @@ TEST(KvCacheManagerV2LevelTableTest, HighPagesResumeAtLevel0AndLowPagesAtTheLowG
         lowered.emplace_back(block);
     }
     EXPECT_EQ(KvCache::transferBlocks({writer.get()}, {lowered}, f.at(Lv::kGpuLo)).front(),
-        std::vector<TransferResult>(kBlocks - kKeptBlocks, TransferResult::kMoved));
+        std::vector<BlockTransferStatus>(kBlocks - kKeptBlocks, BlockTransferStatus::kMoved));
     writer->close();
     EXPECT_EQ(f.levelsOf(sequence), (std::vector<int>{0, 0, gpuLo, gpuLo, gpuLo, gpuLo}));
 
@@ -953,7 +953,7 @@ TEST(KvCacheManagerV2LevelTableTest, HighPagesResumeAtLevel0AndLowPagesAtTheLowG
     EXPECT_EQ(f.opsSince(before), (Ops{4, 0, 2})) << "unpack the high pages, copy the low pages";
     EXPECT_EQ(f.codec->encodedPages, 4U);
     EXPECT_EQ(f.codec->decodedPages, 0U);
-    auto const inPlace = reader->getInPlacePageIndices(lifeCycle);
+    auto const inPlace = reader->getFirstReadInPlacePageIndices(lifeCycle);
     for (int block = 0; block < kBlocks; ++block)
     {
         SCOPED_TRACE(block);
@@ -1392,7 +1392,7 @@ TEST(KvCacheManagerV2TransitionTest, RulesMethodCellsAndTheirRefusals)
     EXPECT_THROW(matrix.validateLifeCycles(holds), std::invalid_argument);
 }
 
-std::vector<std::vector<TransferResult>> transfer(std::vector<KvCache*> const& caches,
+std::vector<std::vector<BlockTransferStatus>> transfer(std::vector<KvCache*> const& caches,
     std::vector<std::vector<int>> const& blocks, CacheLevel dstLevel, bool evictDestination = true)
 {
     std::vector<std::vector<BlockOrdinal>> ordinals(blocks.size());
@@ -1406,7 +1406,7 @@ std::vector<std::vector<TransferResult>> transfer(std::vector<KvCache*> const& c
     return KvCache::transferBlocks(caches, ordinals, dstLevel, {}, evictDestination);
 }
 
-using Tr = TransferResult;
+using Tr = BlockTransferStatus;
 using Results = std::vector<std::vector<Tr>>;
 
 void makeGpuLoSmall(KVCacheManagerConfig& config)
@@ -1669,8 +1669,8 @@ TEST(KvCacheManagerV2LevelTableTest, MultiFormatThreeGpuLevelsReadInPlaceSimulta
     std::vector<KvCache*> const oneCache{cache.get()};
     auto const res1 = KvCache::transferBlocks(oneCache, {{BlockOrdinal{1}}}, CacheLevel{1});
     auto const res2 = KvCache::transferBlocks(oneCache, {{BlockOrdinal{2}}}, CacheLevel{2});
-    ASSERT_EQ(res1[0][0], TransferResult::kMoved);
-    ASSERT_EQ(res2[0][0], TransferResult::kMoved);
+    ASSERT_EQ(res1[0][0], BlockTransferStatus::kMoved);
+    ASSERT_EQ(res2[0][0], BlockTransferStatus::kMoved);
     EXPECT_EQ(codec1Ptr->encodedPages, 1U);
     EXPECT_EQ(codec2Ptr->encodedPages, 1U);
     EXPECT_EQ(codec1Ptr->decodedPages, 0U);

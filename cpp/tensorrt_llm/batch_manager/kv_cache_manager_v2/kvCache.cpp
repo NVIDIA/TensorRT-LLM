@@ -1114,7 +1114,7 @@ bool KvCache::prefetch(CacheLevel target)
         // Skip pages whose transition to `target` is disallowed by the transition matrix (kReturn, kAlgorithm, kBoth)
         // or whose layer group skips `target`.
         if (page->cacheLevel < target
-            || (page->cacheLevel != target && !storageMgr.prefetchAllowed(target, page->cacheLevel))
+            || (page->cacheLevel != target && !storageMgr.prefetchAllowed(page->cacheLevel, target))
             || !storageMgr.holdsLayerGroup(target, page->lifeCycle) || !seen.insert(page.get()).second)
         {
             continue;
@@ -4172,9 +4172,9 @@ std::vector<int> KvCache::getLevelPageIndices(CacheLevel level, LayerGroupId lgI
     return result;
 }
 
-std::vector<int> KvCache::getInPlacePageIndices(LayerGroupId lgId, BeamIndex beamIdx) const
+std::vector<int> KvCache::getFirstReadInPlacePageIndices(LayerGroupId lgId, BeamIndex beamIdx) const
 {
-    if (auto const inPlaceLevel = mManager->storage().readInPlaceLevel(); inPlaceLevel.has_value())
+    if (auto const inPlaceLevel = mManager->storage().firstReadInPlaceLevel(); inPlaceLevel.has_value())
     {
         return getLevelPageIndices(*inPlaceLevel, lgId, beamIdx);
     }
@@ -4183,9 +4183,9 @@ std::vector<int> KvCache::getInPlacePageIndices(LayerGroupId lgId, BeamIndex bea
     return indices;
 }
 
-std::vector<std::vector<TransferResult>> KvCache::transferBlocks(std::vector<KvCache*> const& caches,
+std::vector<std::vector<BlockTransferStatus>> KvCache::transferBlocks(std::vector<KvCache*> const& caches,
     std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
-    std::vector<LayerGroupId> const& layerGroups, bool evictDestination)
+    std::vector<LayerGroupId> const& layerGroups, bool allowDestinationEviction)
 {
     KVCM2_API_GUARD();
     if (caches.size() != blocks.size())
@@ -4253,12 +4253,12 @@ std::vector<std::vector<TransferResult>> KvCache::transferBlocks(std::vector<KvC
             throw LogicError("transferBlocks requires an ACTIVE or SUSPENDED KvCache");
         }
     }
-    return _transferBlocks(caches, blocks, dstLevel, uniqueLayerGroups, evictDestination);
+    return _transferBlocks(caches, blocks, dstLevel, uniqueLayerGroups, allowDestinationEviction);
 }
 
-std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<KvCache*> const& caches,
+std::vector<std::vector<BlockTransferStatus>> KvCache::_transferBlocks(std::vector<KvCache*> const& caches,
     std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
-    std::vector<LayerGroupId> const& layerGroups, bool evictDestination)
+    std::vector<LayerGroupId> const& layerGroups, bool allowDestinationEviction)
 {
     KvCacheManager& manager = *caches.front()->mManager;
     auto& storage = manager.storage();
@@ -4275,7 +4275,7 @@ std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<Kv
         bool candidate = false;
     };
 
-    std::vector<std::vector<TransferResult>> results(caches.size());
+    std::vector<std::vector<BlockTransferStatus>> results(caches.size());
     std::vector<Entry> entries;
     std::vector<SharedPtr<Page>> residentAtDst;
 
@@ -4283,7 +4283,7 @@ std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<Kv
     for (size_t request = 0; request < caches.size(); ++request)
     {
         KvCache& cache = *caches[request];
-        results[request].assign(blocks[request].size(), TransferResult::kNoPage);
+        results[request].assign(blocks[request].size(), BlockTransferStatus::kNoPage);
         for (size_t index = 0; index < blocks[request].size(); ++index)
         {
             BlockOrdinal const ordinal = blocks[request][index];
@@ -4326,11 +4326,11 @@ std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<Kv
             }
             if (!allowed)
             {
-                results[request][index] = TransferResult::kNotAllowed;
+                results[request][index] = BlockTransferStatus::kNotAllowed;
             }
             else if (entry.pending.empty())
             {
-                results[request][index] = TransferResult::kAlreadyThere;
+                results[request][index] = BlockTransferStatus::kAlreadyThere;
             }
             else
             {
@@ -4408,7 +4408,7 @@ std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<Kv
                     [](auto const& target) { return target.page->status() == PageStatus::LOCKED; }))
             {
                 entry.candidate = false;
-                results[entry.request][entry.index] = TransferResult::kBusy;
+                results[entry.request][entry.index] = BlockTransferStatus::kBusy;
                 continue;
             }
             StorageManager::TransferItem item;
@@ -4428,7 +4428,7 @@ std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<Kv
                 residentLock.lock(page);
             }
             auto [migrationRecorder, dropRecorder] = caches.front()->_migrationRecorders();
-            storage.transferPages(dstLevel, items, evictDestination, migrationRecorder, dropRecorder);
+            storage.transferPages(dstLevel, items, allowDestinationEviction, migrationRecorder, dropRecorder);
             residentLock.unlock();
         }
     }
@@ -4442,12 +4442,13 @@ std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<Kv
     for (size_t i = 0; i < items.size(); ++i)
     {
         auto const& entry = entries[itemEntry[i]];
-        results[entry.request][entry.index] = items[i].moved ? TransferResult::kMoved : TransferResult::kNoSpace;
+        results[entry.request][entry.index]
+            = items[i].moved ? BlockTransferStatus::kMoved : BlockTransferStatus::kNoSpace;
     }
     return results;
 }
 
-int KvCache::markBlockPressureLevel(std::vector<BlockOrdinal> const& blocks, std::optional<CacheLevel> level,
+int KvCache::setBlockEvictionTarget(std::vector<BlockOrdinal> const& blocks, std::optional<CacheLevel> level,
     std::vector<LayerGroupId> const& layerGroups)
 {
     KVCM2_API_GUARD();
@@ -4455,18 +4456,18 @@ int KvCache::markBlockPressureLevel(std::vector<BlockOrdinal> const& blocks, std
     auto& storage = mManager->storage();
     if (level.has_value())
     {
-        storage.checkPressureTarget(*level, "markBlockPressureLevel");
+        storage.checkPressureTarget(*level, "setBlockEvictionTarget");
     }
     for (LayerGroupId const layerGroup : layerGroups)
     {
         if (layerGroup < LayerGroupId{0} || layerGroup >= storage.numLifeCycles())
         {
-            throw std::out_of_range("markBlockPressureLevel: no layer group " + std::to_string(layerGroup.value()));
+            throw std::out_of_range("setBlockEvictionTarget: no layer group " + std::to_string(layerGroup.value()));
         }
     }
     if (mStatus == Status::CLOSED || mStatus == Status::UNMATERIALIZED)
     {
-        throw LogicError("markBlockPressureLevel requires an ACTIVE or SUSPENDED KvCache");
+        throw LogicError("setBlockEvictionTarget requires an ACTIVE or SUSPENDED KvCache");
     }
     int changed = 0;
     uint64_t const visit = storage.nextVisitStamp();
@@ -4526,14 +4527,14 @@ std::vector<PageInfo> KvCache::pageInfo(LayerGroupId layerGroup, BeamIndex beamI
 }
 
 // ---------------------------------------------------------------------------
-// resizeWithIncomingLevels: resize() for a request that receives its blocks from a peer, with the pages that arrive in
+// resizeWithIncomingBlocks: resize() for a request that receives its blocks from a peer, with the pages that arrive in
 // the format of the read-in-place level reserved at that level. resize() itself is not touched: with nothing named it
 // is called; with something named the growth below follows its append branch (stale ranges, statistics, page-index
-// buffers, one page per block and layer group), with the level of each new page taken from `inPlaceBlocks`.
+// buffers, one page per block and layer group), with the level of each new page taken from `incomingBlocks`.
 // ---------------------------------------------------------------------------
 
-bool KvCache::resizeWithIncomingLevels(std::optional<int> capacity, std::optional<int> historyLength,
-    std::vector<std::vector<BlockOrdinal>> const& inPlaceBlocks, std::optional<CacheLevel> dstLevel)
+bool KvCache::resizeWithIncomingBlocks(std::optional<int> capacity, std::optional<int> historyLength,
+    std::vector<std::vector<BlockOrdinal>> const& incomingBlocks, std::optional<CacheLevel> dstLevel)
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
@@ -4541,7 +4542,7 @@ bool KvCache::resizeWithIncomingLevels(std::optional<int> capacity, std::optiona
     {
         throw LogicError("Cannot resize while cache memory is released");
     }
-    if (std::all_of(inPlaceBlocks.begin(), inPlaceBlocks.end(), [](auto const& blocks) { return blocks.empty(); }))
+    if (std::all_of(incomingBlocks.begin(), incomingBlocks.end(), [](auto const& blocks) { return blocks.empty(); }))
     {
         return resize(capacity, historyLength); // nothing arrives at a read-in-place level
     }
@@ -4549,18 +4550,18 @@ bool KvCache::resizeWithIncomingLevels(std::optional<int> capacity, std::optiona
     auto& storage = mManager->storage();
     auto const& lcs = mManager->lifeCycles();
     LifeCycleId const numLc = storage.numLifeCycles();
-    if (inPlaceBlocks.size() > toSizeT(numLc))
+    if (incomingBlocks.size() > toSizeT(numLc))
     {
-        throw std::out_of_range("resizeWithIncomingLevels: no layer group " + std::to_string(numLc.value()));
+        throw std::out_of_range("resizeWithIncomingBlocks: no layer group " + std::to_string(numLc.value()));
     }
-    auto const inPlaceLevel = dstLevel.has_value() ? dstLevel : storage.readInPlaceLevel();
+    auto const inPlaceLevel = dstLevel.has_value() ? dstLevel : storage.firstReadInPlaceLevel();
     if (!inPlaceLevel.has_value() || !storage.isReadInPlaceLevel(*inPlaceLevel))
     {
-        throw LogicError("resizeWithIncomingLevels: target level is not a read-in-place GPU level");
+        throw LogicError("resizeWithIncomingBlocks: target level is not a read-in-place GPU level");
     }
     if (mStatus != Status::ACTIVE)
     {
-        throw LogicError("resizeWithIncomingLevels requires an ACTIVE KvCache");
+        throw LogicError("resizeWithIncomingBlocks requires an ACTIVE KvCache");
     }
     if (mBatch != nullptr)
     {
@@ -4568,12 +4569,12 @@ bool KvCache::resizeWithIncomingLevels(std::optional<int> capacity, std::optiona
     }
     if (mBeamWidth != BeamIndex{1})
     {
-        throw LogicError("resizeWithIncomingLevels: a request with more than one beam cannot reserve incoming pages");
+        throw LogicError("resizeWithIncomingBlocks: a request with more than one beam cannot reserve incoming pages");
     }
     if (mEnableSwaScratchReuse || hasScratchSlots())
     {
         throw LogicError(
-            "resizeWithIncomingLevels: a request with SWA scratch reuse cannot reserve incoming pages; switch it "
+            "resizeWithIncomingBlocks: a request with SWA scratch reuse cannot reserve incoming pages; switch it "
             "off first (a request that receives its prompt computes no prefill chunk)");
     }
 
@@ -4589,7 +4590,7 @@ bool KvCache::resizeWithIncomingLevels(std::optional<int> capacity, std::optiona
     }
     if (newCap < mCapacity)
     {
-        throw std::invalid_argument("resizeWithIncomingLevels cannot decrease the capacity");
+        throw std::invalid_argument("resizeWithIncomingBlocks cannot decrease the capacity");
     }
     if (newCap != newHist)
     {
@@ -4612,11 +4613,11 @@ bool KvCache::resizeWithIncomingLevels(std::optional<int> capacity, std::optiona
     }
     auto const isNamed = [&](LifeCycleId lc, BlockOrdinal ordinal)
     {
-        if (toSizeT(lc) >= inPlaceBlocks.size())
+        if (toSizeT(lc) >= incomingBlocks.size())
         {
             return false;
         }
-        auto const& blocks = inPlaceBlocks[toSizeT(lc)];
+        auto const& blocks = incomingBlocks[toSizeT(lc)];
         return std::binary_search(blocks.begin(), blocks.end(), ordinal);
     };
 
@@ -4630,28 +4631,28 @@ bool KvCache::resizeWithIncomingLevels(std::optional<int> capacity, std::optiona
 
     std::vector<Exchange> exchanges;
     TypedVec<LifeCycleId, SlotCount> inPlaceCounts(numLc, 0);
-    for (size_t index = 0; index < inPlaceBlocks.size(); ++index)
+    for (size_t index = 0; index < incomingBlocks.size(); ++index)
     {
         LifeCycleId const lc{static_cast<int>(index)};
-        auto const& blocks = inPlaceBlocks[index];
+        auto const& blocks = incomingBlocks[index];
         if (blocks.empty())
         {
             continue;
         }
         if (lcs.isSsm(lc) || !storage.isReadInPlaceLifeCycle(lc))
         {
-            throw std::invalid_argument("resizeWithIncomingLevels: layer group " + std::to_string(lc.value())
+            throw std::invalid_argument("resizeWithIncomingBlocks: layer group " + std::to_string(lc.value())
                 + " is not read at the read-in-place level, so no page of it can arrive there");
         }
         for (size_t i = 0; i < blocks.size(); ++i)
         {
             BlockOrdinal const ordinal = blocks[i];
-            std::string const what = "resizeWithIncomingLevels: block " + std::to_string(ordinal.value())
+            std::string const what = "resizeWithIncomingBlocks: block " + std::to_string(ordinal.value())
                 + " of layer group " + std::to_string(lc.value());
             if (i > 0 && ordinal <= blocks[i - 1])
             {
                 throw std::invalid_argument(
-                    "resizeWithIncomingLevels: the blocks of a layer group must be strictly ascending");
+                    "resizeWithIncomingBlocks: the blocks of a layer group must be strictly ascending");
             }
             if (ordinal < BlockOrdinal{0})
             {

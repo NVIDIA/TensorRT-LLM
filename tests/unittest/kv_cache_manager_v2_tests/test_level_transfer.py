@@ -28,6 +28,7 @@ from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     NATIVE_FORMAT,
     AttentionLayerConfig,
+    BlockTransferStatus,
     BufferConfig,
     GpuCacheTierConfig,
     HostCacheTierConfig,
@@ -35,7 +36,6 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheManagerConfig,
     LevelConversion,
     ReuseScope,
-    TransferResult,
     TransitionKind,
     _introspection,
 )
@@ -47,10 +47,10 @@ PAGE_BYTES = 1 << 20
 LOW_PAGE_BYTES = 2 * PAGE_BYTES  # the native test codec pads a low page to twice the level-0 page
 HIGH, LOW = NATIVE_FORMAT, 1
 MOVED, ALREADY, NOT_ALLOWED, NO_PAGE = (
-    TransferResult.MOVED,
-    TransferResult.ALREADY_THERE,
-    TransferResult.NOT_ALLOWED,
-    TransferResult.NO_PAGE,
+    BlockTransferStatus.MOVED,
+    BlockTransferStatus.ALREADY_THERE,
+    BlockTransferStatus.NOT_ALLOWED,
+    BlockTransferStatus.NO_PAGE,
 )
 LOCKED, HELD = 0, 1
 
@@ -147,7 +147,7 @@ def test_transfer_results_page_info_and_counters() -> None:
             and info["full"].all()
         )
         assert info["bytes"].tolist() == [LOW_PAGE_BYTES, LOW_PAGE_BYTES, PAGE_BYTES, PAGE_BYTES]
-        assert info["slot"][0] == cache.get_in_place_page_indices(0)[0]
+        assert info["slot"][0] == cache.get_first_read_in_place_page_indices(0)[0]
         assert list(cache.get_base_page_indices(0))[:2] == [-1, -1]  # a block is in one GPU level
         # gpu.hi -> host.hi belongs to memory pressure; a running request could not read a page at host.lo.
         assert manager.transfer_blocks([cache], [[2]], 2) == [[NOT_ALLOWED]]
@@ -330,13 +330,13 @@ def test_marked_pages_go_to_their_pressure_target() -> None:
         assert manager.eviction_successor(0) == host_lo
         prompt = list(range(4 * TOKENS_PER_BLOCK))
         first = _committed(manager, stream, prompt)
-        assert first.mark_block_pressure_level([0, 3, 9], host_hi) == 2  # block 9 does not exist
-        assert first.mark_block_pressure_level([0, 3], host_hi) == 0
+        assert first.set_block_eviction_target([0, 3, 9], host_hi) == 2  # block 9 does not exist
+        assert first.set_block_eviction_target([0, 3], host_hi) == 0
         assert first.get_page_info(0)["pressure_target"].tolist() == [host_hi, -1, -1, host_hi]
         with pytest.raises(IndexError):
-            first.mark_block_pressure_level([0], 9)
+            first.set_block_eviction_target([0], 9)
         with pytest.raises(ValueError, match="no pressure entry into cache level 0"):
-            first.mark_block_pressure_level([0], 0)
+            first.set_block_eviction_target([0], 0)
         first.suspend()
         second = manager.create_kv_cache(None, [])
         assert second.resume(stream.cuda_stream) and second.resize(8 * TOKENS_PER_BLOCK)
@@ -355,13 +355,13 @@ def test_marked_pages_go_to_their_pressure_target() -> None:
         first.close()
         first = None
         # Pages nobody runs with, through the prompt.
-        assert manager.mark_reuse_pressure_level(ReuseScope(), prompt, None) == 2
+        assert manager.set_matched_reuse_eviction_target(ReuseScope(), prompt, None) == 2
         assert _tree(manager, prompt)[1]["pressure_target"].tolist() == [-1] * 4
     finally:
         _close(manager, first, second)
 
 
-def test_incoming_pages_are_reserved_at_the_read_in_place_level() -> None:
+def test_incoming_pages_are_reserved_at_the_first_read_in_place_level() -> None:
     """The generation side of disaggregated serving: blocks 1 to 3 arrive in the low format.
 
     Their pages are reserved in gpu.lo (uncommitted, locked, no slot at level 0), keep their slot and bytes through
@@ -374,12 +374,12 @@ def test_incoming_pages_are_reserved_at_the_read_in_place_level() -> None:
     try:
         prompt = list(range(100, 100 + 5 * TOKENS_PER_BLOCK))
         assert cache.resume(stream.cuda_stream)
-        assert cache.resize_with_incoming_levels(len(prompt), len(prompt), [[1, 2, 3]]) is True
+        assert cache.resize_with_incoming_blocks(len(prompt), len(prompt), [[1, 2, 3]]) is True
         levels = [0, 1, 1, 1, 0]
         info = cache.get_page_info(0)
         assert info["level"].tolist() == levels and info["status"].tolist() == [LOCKED] * 5
         assert not info["committed"].any()
-        in_place = list(cache.get_in_place_page_indices(0))
+        in_place = list(cache.get_first_read_in_place_page_indices(0))
         assert [slot >= 0 for slot in cache.get_base_page_indices(0)] == [
             level == 0 for level in levels
         ]
@@ -401,7 +401,7 @@ def test_incoming_pages_are_reserved_at_the_read_in_place_level() -> None:
         cache.commit(prompt)
         info = cache.get_page_info(0)
         assert info["level"].tolist() == levels and info["committed"].all()
-        assert list(cache.get_in_place_page_indices(0)) == in_place
+        assert list(cache.get_first_read_in_place_page_indices(0)) == in_place
         assert all(torch.equal(page, expected) for page, expected in contents.values())
         assert manager.get_level_counters()["moved"] == []
     finally:

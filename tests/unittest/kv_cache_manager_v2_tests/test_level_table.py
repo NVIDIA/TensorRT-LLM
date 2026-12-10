@@ -192,7 +192,10 @@ def test_without_a_level_list_the_manager_is_mains() -> None:
         assert manager.transition(0, 0) == (TransitionKind.FORBIDDEN, LevelConversion.RAW_COPY)
         assert manager.eviction_successor(0) == 1 and manager.eviction_successor(1) is None
         assert manager.return_level(1, 0) == 0
-        assert manager.read_in_place_level is None and not manager.is_read_in_place_layer_group(0)
+        assert (
+            manager.first_read_in_place_level is None
+            and not manager.is_read_in_place_layer_group(0)
+        )
         assert manager.device_level_moves() == (0, 0)
         assert manager.get_level_counters() == {"moved": [], "dropped": []}
         assert isinstance(manager.get_life_cycle(0), AttnLifeCycle)
@@ -256,17 +259,17 @@ def test_accessors_of_a_level_table() -> None:
         assert [manager.cache_format(level) for level in range(4)] == [HIGH, LOW, HIGH, LOW]
         with pytest.raises(IndexError):
             manager.cache_format(4)
-        assert manager.migration_op(1, 0) == LevelConversion.ENCODE
-        assert manager.migration_op(2, 0) == LevelConversion.ENCODE
-        assert manager.migration_op(3, 1) == LevelConversion.RAW_COPY
-        assert manager.migration_op(0, 1) == LevelConversion.DECODE
-        assert manager.can_convert(3, 1) and not manager.can_convert(
-            3, 2
-        )  # HIGH and LOW below level 0
+        assert manager.migration_op(0, 1) == LevelConversion.ENCODE
+        assert manager.migration_op(0, 2) == LevelConversion.ENCODE
+        assert manager.migration_op(1, 3) == LevelConversion.RAW_COPY
+        assert manager.migration_op(1, 0) == LevelConversion.DECODE
+        assert manager.can_convert(1, 3) and not manager.can_convert(
+            2, 3
+        )  # cross-format between two non-level-0 levels
         assert [manager.eviction_successor(level) for level in range(4)] == [2, 3, None, None]
         # The LOW level of the GPU group is read in place by the full-attention layer group, which takes its pages
         # back where they are.
-        assert manager.read_in_place_level == 1 and manager.is_read_in_place_layer_group(0)
+        assert manager.first_read_in_place_level == 1 and manager.is_read_in_place_layer_group(0)
         assert manager.return_level(1, 0) == 1 and manager.return_level(3, 0) == 1
         assert manager.get_in_place_page_bytes(0) == 2 * PAGE_BYTES
         assert manager.get_in_place_pool_base_address(0) != 0

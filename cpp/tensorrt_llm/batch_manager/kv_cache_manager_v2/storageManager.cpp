@@ -623,10 +623,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     mHostSparsePoolQuota = config.hostSparsePoolQuota.has_value() ? *config.hostSparsePoolQuota
                                                                   : defaultHostSparsePoolQuota(config.cacheTiers);
     auto const hotSecondBudget = _secondaryBudget(sparsePools, hostMemSizeGranularity(), mHostSparsePoolQuota);
-    // A GPU level read in place shares the GPU budget with level 0. The pool groups never read there keep at level 0
-    // at least the slots level 0 would give them with the whole budget, as floors, and the configured low-precision
-    // share splits only the remaining compressible GPU budget between gpu.hi and gpu.lo so the total stays as
-    // configured.
+    // Compressed GPU levels share the GPU budget with level 0. Layer groups not read in place keep their full-budget
+    // level-0 floors, and compressed levels split only the remaining compressible GPU budget.
     TypedVec<CacheLevel, std::optional<size_t>> readInPlaceQuotas(config.cacheTiers.size(), std::nullopt);
     std::vector<CacheLevel> gpuReadLevels;
     for (CacheLevel const lv : mReadInPlaceLevelList)
@@ -801,8 +799,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         }
     }
 
-    // One pass per step over the cold layouts (HIGH first). With a single layout the codec is configured, queried
-    // and checked in the order it always was.
+    // One pass per step over the cold layouts (native format 0 first). With a single layout the codec is configured,
+    // queried, and checked in the original order.
     auto const gpuDescs = poolGroupDescs();
     auto const forEachColdLayout = [this](auto&& fn)
     {
@@ -1336,7 +1334,7 @@ void StorageManager::groupColdLayout(ColdLayout& layout)
 
 void StorageManager::checkMigrationSupported(CacheLevel dstLevel, CacheLevel srcLevel) const
 {
-    if (!canConvert(dstLevel, srcLevel))
+    if (!canConvert(srcLevel, dstLevel))
     {
         throw LogicError("Cannot move a page from cache level " + std::to_string(srcLevel.value()) + " to "
             + std::to_string(dstLevel.value()) + ": they hold different precisions and neither is level 0");
@@ -1346,7 +1344,7 @@ void StorageManager::checkMigrationSupported(CacheLevel dstLevel, CacheLevel src
 void StorageManager::checkPrefetchAllowed(CacheLevel dstLevel, CacheLevel srcLevel) const
 {
     checkMigrationSupported(dstLevel, srcLevel);
-    if (!prefetchAllowed(dstLevel, srcLevel))
+    if (!prefetchAllowed(srcLevel, dstLevel))
     {
         throw LogicError("Cannot prefetch a page from cache level " + std::to_string(srcLevel.value()) + " to "
             + std::to_string(dstLevel.value()) + ": the transition matrix leaves that pair to memory pressure, or "
@@ -2573,7 +2571,7 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
     TLLM_CHECK_DEBUG(pageIndices != nullptr && numPages > 0);
     // The one conversion rule (virtualLevels.h). The branches below follow from it: a raw copy when both sides hold
     // the same representation, otherwise the codec of the level that is not level 0.
-    LevelConversion const op = conversion(dstLevel, srcLevel);
+    LevelConversion const op = conversion(srcLevel, dstLevel);
     // _batchedMigrate() and copySlotData() refuse the pair before they take a slot; reaching here is a bug.
     TLLM_CHECK_WITH_INFO(op != LevelConversion::kUnsupported, "Unsupported cache level conversion %d -> %d",
         srcLevel.value(), dstLevel.value());
@@ -2626,7 +2624,7 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
     // poolMedium() agree.
     CacheTier const coldTier = cacheTier(coldLevel);
     size_t const coldPageBytes = slotSize(coldLevel, coldPgIdx).at(PoolIndex{0});
-    // HIGH level: the lossless default codec. LOW level: the configured codec.
+    // Native format (0) uses the lossless default codec; compressed formats (f > 0) use configured codec f - 1.
     ColdLayout& layout = coldLayout(coldLevel);
     auto encodeBatch = [this, &layout, batchingLayerGroupId](
                            void* dstBasePtr, PageIndexPair const* indices, size_t count, CUstream batchStream)
@@ -2981,7 +2979,7 @@ void StorageManager::copySlotData(LifeCycleId lifeCycle, CacheLevel dstLevel, Ca
     if (mHasVirtualLevels)
     {
         checkMigrationSupported(dstLevel, srcLevel);
-        mConversionPages[static_cast<size_t>(conversion(dstLevel, srcLevel))][toSizeT(lifeCycle)].fetch_add(
+        mConversionPages[static_cast<size_t>(conversion(srcLevel, dstLevel))][toSizeT(lifeCycle)].fetch_add(
             1, std::memory_order_relaxed);
     }
     LayerGroupId const batchingLayerGroupId = getMigrationBatchingLayerGroupId(dstLevel, srcLevel, lifeCycle);
@@ -4645,7 +4643,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             {
                 if (mHasVirtualLevels)
                 {
-                    auto const& opPages = mConversionPages[static_cast<size_t>(conversion(dstLevel, srcLevel))];
+                    auto const& opPages = mConversionPages[static_cast<size_t>(conversion(srcLevel, dstLevel))];
                     for (std::size_t i = 0; i < srcPages.size(); ++i)
                     {
                         if (!reusedCopy.at(i))
@@ -4805,8 +4803,8 @@ void StorageManager::batchedMigrate(CacheLevel dstLevel, std::vector<SharedPtr<P
     }
 }
 
-size_t StorageManager::transferPages(CacheLevel dstLevel, std::vector<TransferItem>& items, bool evictDestination,
-    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder)
+size_t StorageManager::transferPages(CacheLevel dstLevel, std::vector<TransferItem>& items,
+    bool allowDestinationEviction, MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder)
 {
     TLLM_CHECK(dstLevel >= CacheLevel{0} && dstLevel < numCacheLevels());
     std::vector<SharedPtr<Page>> planned;
@@ -4931,7 +4929,7 @@ size_t StorageManager::transferPages(CacheLevel dstLevel, std::vector<TransferIt
         reschedule.run();
         return moved;
     };
-    if (evictDestination)
+    if (allowDestinationEviction)
     {
         try
         {

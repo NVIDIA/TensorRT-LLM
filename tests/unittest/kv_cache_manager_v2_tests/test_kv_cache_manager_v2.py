@@ -45,6 +45,7 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         AttentionLayerConfig,
         Batch,
         BatchDesc,
+        BlockTransferStatus,
         BufferConfig,
         BufferId,
         CacheLevel,
@@ -79,7 +80,6 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         SwaScratchReuseConfig,
         TokenId,
         TokenIdExt,
-        TransferResult,
         TransitionKind,
         _introspection,
         _KVCache,
@@ -113,6 +113,7 @@ else:
         AttentionLayerConfig,
         Batch,
         BatchDesc,
+        BlockTransferStatus,
         BufferConfig,
         BufferId,
         CacheLevel,
@@ -147,7 +148,6 @@ else:
         SwaScratchReuseConfig,
         TokenId,
         TokenIdExt,
-        TransferResult,
         TransitionKind,
         _introspection,
         _KVCache,
@@ -7527,7 +7527,8 @@ class TestNoBatching(TestKVCacheManagerV2):
             first.commit(prompt)
             first.suspend()
             self.assertEqual(
-                self.manager.transfer_blocks([first], [[0, 1, 2]], 2), [[TransferResult.MOVED] * 3]
+                self.manager.transfer_blocks([first], [[0, 1, 2]], 2),
+                [[BlockTransferStatus.MOVED] * 3],
             )
             # The prefix pins both low slots. Publish the recomputed suffix from its existing hot slot.
             with closing(self.manager.create_kv_cache(ReuseScope(), prompt[:8])) as reader:

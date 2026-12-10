@@ -88,7 +88,7 @@ LevelConversion = _cpp.LevelConversion
 # Transition matrix (who may take each ordered pair of levels) and the general transfer of an algorithm.
 TransitionKind = _cpp.TransitionKind
 VirtualLevelLayout = _cpp.VirtualLevelLayout
-TransferResult = _cpp.TransferResult
+BlockTransferStatus = _cpp.BlockTransferStatus
 CorruptedError = _cpp.CorruptedError
 CuError = _cpp.CuError
 CuOOMError = _cpp.CuOOMError
@@ -285,7 +285,7 @@ __all__ = [
     "KVCacheManagerConfig",
     "LevelConversion",
     "TransitionKind",
-    "TransferResult",
+    "BlockTransferStatus",
     "VirtualLevelLayout",
     "KVCacheRemovedData",
     "KVCacheStoredBlockData",
