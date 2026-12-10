@@ -4298,6 +4298,33 @@ async def test_a_request_that_reads_no_file_is_parsed_inline(tmp_path, monkeypat
     assert started == [threading.current_thread().name]
 
 
+@pytest.mark.asyncio
+async def test_async_video_preflight_validation_runs_off_the_event_loop(tmp_path, monkeypatch):
+    """The async route's extra-param preflight (spec validators may demux camera videos) runs
+    in a worker thread, not on the event loop thread."""
+    from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema
+
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    loop_thread = threading.get_ident()
+    calls = []
+
+    def record_thread(value):
+        # The route's preflight is the call made before the job reaches the generator.
+        calls.append((threading.get_ident(), generator.last_params is None))
+
+    generator = MockVisualGen(
+        video_output=_make_dummy_video_tensor(),
+        extra_param_specs={"probe": ExtraParamSchema(type="dict", validator=record_thread)},
+    )
+    body = {"prompt": "a road", "extra_params": {"probe": {"x": 1}}}
+    async with _create_async_client(generator) as client:
+        resp = await client.post("/v1/videos", json=body)
+    assert resp.status_code == 202, resp.text
+    preflight = [thread for thread, before_submit in calls if before_submit]
+    assert len(preflight) == 1
+    assert preflight[0] != loop_thread
+
+
 def test_server_shutdown_stops_the_media_load_pool(tmp_path, monkeypatch):
     from tensorrt_llm.inputs.media_io import BaseMediaIO
     from tensorrt_llm.llmapi.disagg_utils import ServerRole
