@@ -1939,18 +1939,141 @@ def test_h3_forward_prepares_unquantized_static_context_for_ignore_steps() -> No
         frame_rate=24.0,
         num_inference_steps=3,
     )
-    # Static context was prepared once quantized (False) and once unquantized (True), and the
-    # absent key was restored after preparation.
+    # Static context was prepared once quantized (False) and once unquantized (True), and each
+    # step received the context prepared for its exact attention_quant_ignored flag.
     assert pipeline.transformer.static_context_calls == 2
     assert pipeline.transformer.static_context_ignored_flags == [False, True]
-    assert len(pipeline.transformer.seen_static_contexts) >= 2
+    assert len(pipeline.transformer.seen_static_contexts) == 2
     assert (
         pipeline.transformer.seen_static_contexts[0]
-        is not pipeline.transformer.seen_static_contexts[1]
+        is pipeline.transformer.prepared_static_contexts[True]
+    )
+    assert (
+        pipeline.transformer.seen_static_contexts[1]
+        is pipeline.transformer.prepared_static_contexts[False]
+    )
+    assert (
+        pipeline.transformer.prepared_static_contexts[True]
+        is not pipeline.transformer.prepared_static_contexts[False]
     )
     assert observed_active[0] is unquant_child
     assert observed_active[1] is quant_child
     assert state["attention_quant_ignored"] is False
+
+
+def test_h3_forward_combined_linear_and_attention_ignore_steps_and_releases_before_decode() -> None:
+    """Overlapping Linear + attention ignore_steps prepares, attaches, routes, and releases contexts."""
+    import gc
+    import weakref
+
+    from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
+    from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
+        TransformerQuantDispatcher,
+        TransformerQuantSchedule,
+    )
+
+    class _TrackableContext:
+        def __init__(self, variant: str, ignored: bool) -> None:
+            self.variant = variant
+            self.ignored = ignored
+            self.layout_attached = False
+
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    quantized = pipeline.transformer
+    bf16 = _FakeMiniMaxH3Transformer()
+    quant_state = create_attention_metadata_state()
+    bf16_state = create_attention_metadata_state()
+    quantized.model_config = SimpleNamespace(attention_metadata_state=quant_state)
+    bf16.model_config = SimpleNamespace(attention_metadata_state=bf16_state)
+
+    # Overlap schedule across 3 denoising updates (num_inference_steps=4):
+    # step 0 -> quantized + attention ignored (True)
+    # step 1 -> bf16      + attention ignored (True)
+    # step 2 -> bf16      + attention quantized (False)
+    schedule = TransformerQuantSchedule(linear=frozenset({1, 2}), attention=frozenset({0, 1}))
+    dispatcher = TransformerQuantDispatcher(schedule)
+    dispatcher.add(False, quantized)
+    dispatcher.add(True, bf16)
+    pipeline._transformer_quant_dispatchers = torch.nn.ModuleDict({"transformer": dispatcher})
+    pipeline._transformer_quant_schedules = {"transformer": schedule}
+
+    prepared_refs: list[weakref.ref[_TrackableContext]] = []
+    step_records: list[tuple[str, bool, bool, bool]] = []
+
+    def _attach_layout_info(ctx: _TrackableContext, **_kwargs: object) -> None:
+        ctx.layout_attached = True
+
+    for name, model, state in (("quantized", quantized, quant_state), ("bf16", bf16, bf16_state)):
+        model.attach_layout_info = _attach_layout_info
+
+        def _make_prepare(_name: str, _model: _FakeMiniMaxH3Transformer, _state: dict):
+            def _prepare(
+                encoder_hidden_states: torch.Tensor, position_ids: torch.Tensor
+            ) -> _TrackableContext:
+                del encoder_hidden_states, position_ids
+                ignored = bool(_state.get("attention_quant_ignored", False))
+                ctx = _TrackableContext(_name, ignored)
+                prepared_refs.append(weakref.ref(ctx))
+                _model.static_context_calls += 1
+                _model.static_context_ignored_flags.append(ignored)
+                return ctx
+
+            return _prepare
+
+        def _make_forward(_name: str, _state: dict):
+            def _forward(
+                *,
+                hidden_states: torch.Tensor,
+                audio_hidden_states: torch.Tensor,
+                static_context: _TrackableContext,
+                **_kwargs: object,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                active_ignored = bool(_state.get("attention_quant_ignored", False))
+                step_records.append(
+                    (
+                        _name,
+                        active_ignored,
+                        static_context.variant == _name
+                        and static_context.ignored == active_ignored,
+                        static_context.layout_attached,
+                    )
+                )
+                return torch.ones_like(hidden_states), torch.ones_like(audio_hidden_states)
+
+            return _forward
+
+        model.prepare_static_context = _make_prepare(name, model, state)
+        model.forward = _make_forward(name, state)
+
+    decode_alive_counts: list[int] = []
+    orig_decode_latents = pipeline.decode_latents
+
+    def _checking_decode_latents(*args: object, **kwargs: object):
+        gc.collect()
+        decode_alive_counts.append(sum(ref() is not None for ref in prepared_refs))
+        return orig_decode_latents(*args, **kwargs)
+
+    pipeline.decode_latents = _checking_decode_latents  # type: ignore[method-assign]
+
+    pipeline.forward(
+        prompt="a sunny park",
+        seed=0,
+        height=32,
+        width=32,
+        num_frames=124,
+        frame_rate=24.0,
+        num_inference_steps=4,
+    )
+
+    assert quantized.static_context_ignored_flags == [False, True]
+    assert bf16.static_context_ignored_flags == [False, True]
+    assert len(prepared_refs) == 4
+    assert step_records == [
+        ("quantized", True, True, True),
+        ("bf16", True, True, True),
+        ("bf16", False, True, True),
+    ]
+    assert decode_alive_counts == [0]
 
 
 @pytest.mark.parametrize("size", [0, 9])

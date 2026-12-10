@@ -39,6 +39,7 @@ class _FakeMiniMaxH3Transformer(torch.nn.Module):
         self.static_context: tuple[torch.Tensor, torch.Tensor] | None = None
         self.static_context_calls = 0
         self.static_context_ignored_flags: list[bool] = []
+        self.prepared_static_contexts: dict[bool, object] = {}
         self.seen_static_contexts: list[object] = []
         self.forward_calls = 0
         self.inference_modes: list[bool] = []
@@ -51,10 +52,10 @@ class _FakeMiniMaxH3Transformer(torch.nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.static_context_calls += 1
         state = getattr(getattr(self, "model_config", None), "attention_metadata_state", None)
-        self.static_context_ignored_flags.append(
-            bool(state.get("attention_quant_ignored", False)) if state is not None else False
-        )
+        ignored = bool(state.get("attention_quant_ignored", False)) if state is not None else False
+        self.static_context_ignored_flags.append(ignored)
         self.static_context = (encoder_hidden_states, position_ids)
+        self.prepared_static_contexts[ignored] = self.static_context
         return self.static_context
 
     def forward(

@@ -1021,18 +1021,20 @@ class H3PipelineBase(BasePipeline):
             else:
                 attach_layout_info(bundle, **layout_attach_kwargs)
 
+        static_context = None
+        static_contexts: dict[bool, object] | None = None
         with self.offloader.context_if_requested("transformer"):
             if self._has_attention_ignore_steps():
-                static_contexts = {
-                    ignored: self._prepare_static_context_for_attention_ignore(
+                static_contexts = {}
+                for ignored in (False, True):
+                    bundle = self._prepare_static_context_for_attention_ignore(
                         ignored,
                         encoder_hidden_states=prompt_embeds,
                         position_ids=position_ids,
                     )
-                    for ignored in (False, True)
-                }
-                for bundle in static_contexts.values():
                     _attach_layout_to_bundle(bundle)
+                    static_contexts[ignored] = bundle
+                bundle = None
             else:
                 static_context = self.prepare_transformer_inputs(
                     "prepare_static_context",
@@ -1169,6 +1171,7 @@ class H3PipelineBase(BasePipeline):
         finally:
             adaln_plan = None
             static_context = None
+            static_contexts = None
         if step_check_tensors:
             check_results = torch.stack([flags for _, flags in step_check_tensors]).tolist()
             for (step_idx, _), (v_fin, v_nz, a_fin, a_nz) in zip(
