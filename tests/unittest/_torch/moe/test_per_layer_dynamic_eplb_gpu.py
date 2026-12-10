@@ -417,7 +417,9 @@ def _run_live_planes_rank(
     helper_slot_mode: str,
 ) -> tuple[int, list[str], bool]:
     """Run HALO-Q with bind_live_weight_planes + wait_for_helper_weights on one rank."""
-    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import bind_live_weight_planes
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.live_planes import (
+        bind_live_weight_planes,
+    )
 
     rank = mpi_rank()
     torch.cuda.set_device(rank)
@@ -457,6 +459,8 @@ def _run_live_planes_rank(
             super().__init__()
             self.layer_load_balancer = layer_load_balancer
             self.expert_size_per_partition = experts_per_rank
+            self.max_tokens_per_rank_capacity = num_tokens
+            self.ep_process_group = None
             self.mapping = mapping
             self.layer_idx = 0
             self.w_plane = torch.nn.Parameter(
@@ -467,10 +471,8 @@ def _run_live_planes_rank(
             )
             self.register_buffer("a_plane", full_a[lo:hi].cuda().contiguous())
 
-    with (
-        nccl_window_tensor_scope(),
-        maybe_create_moe_load_balancer(model_config, mapping) as balancer,
-    ):
+    main = torch.cuda.Stream()
+    with maybe_create_moe_load_balancer(model_config, mapping) as balancer:
         assert balancer is not None
         layer = balancer.add_layer(
             expert_count=num_experts,
@@ -484,6 +486,7 @@ def _run_live_planes_rank(
             hidden=512,
             intermediate=256,
         )
+        layer.bind_backend(module)
         for step, hot_rank in enumerate((0, 1)):
             n_tok = 0 if (step == 1 and rank == world_size - 1) else num_tokens
             hot_lo = hot_rank * experts_per_rank
@@ -492,15 +495,17 @@ def _run_live_planes_rank(
                 base = torch.arange(n_tok, dtype=torch.int32, device="cuda").unsqueeze(1)
                 cols = torch.arange(top_k, dtype=torch.int32, device="cuda").unsqueeze(0)
                 sel = hot_lo + ((base + cols) % min(experts_per_rank, max(top_k, 4)))
-            with MoeLoadBalancerIterContext(balancer):
-                plan = layer.plan(sel)
+            with MoeLoadBalancerIterContext(balancer), torch.cuda.stream(main):
+                remapped = layer.route(sel)
+                plan = layer.require_replica_plan()
                 plan.wait_for_routes()
+                remapped = remapped.clone()
                 plan.wait_for_helper_weights()
                 w_snap = module.w_plane.clone()
                 s_snap = module.s_plane.clone()
                 a_snap = module.a_plane.clone()
-                remapped = plan.routes.clone()
-            torch.cuda.synchronize()
+                layer.finish_replica_plan(plan)
+            main.synchronize()
             slot_stride = experts_per_rank + helper_slots
             if n_tok > 0:
                 flat_orig = sel.cpu().reshape(-1).tolist()

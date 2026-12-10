@@ -322,8 +322,8 @@ class TestMoeConfigPerLayerDynamicEplb:
             config.load_balancer) == backend
         assert config.backend == backend
 
-    @pytest.mark.parametrize(
-        "backend", [None, "AUTO", "MEGAMOE_CUTEDSL", "CUTEDSL"])
+    @pytest.mark.parametrize("backend",
+                             [None, "AUTO", "MEGAMOE_CUTEDSL", "CUTEDSL"])
     def test_resolves_auto_and_accepts_compatible_backend(
             self, backend: str | None) -> None:
         kwargs = {} if backend is None else {"backend": backend}

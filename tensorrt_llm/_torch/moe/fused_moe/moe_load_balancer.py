@@ -1166,7 +1166,8 @@ moe_model_arch_list = [
 ]
 
 #: Architectures enabled only for per-layer dynamic EPLB (not standard/warmup EPLB).
-_PER_LAYER_DYNAMIC_ONLY_ARCH_LIST = frozenset({"KimiK31ForConditionalGeneration"})
+_PER_LAYER_DYNAMIC_ONLY_ARCH_LIST = frozenset(
+    {"KimiK31ForConditionalGeneration"})
 
 #: The EPLB modes ``moe_load_balancer_mode`` reports.
 MOE_LOAD_BALANCER_MODES = frozenset({"static", "online", "per_layer_dynamic"})
