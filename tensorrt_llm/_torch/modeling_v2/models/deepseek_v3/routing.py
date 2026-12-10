@@ -11,6 +11,7 @@ error.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Tuple
 
 from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
@@ -106,6 +107,8 @@ _EPLB_LAYOUTS = frozenset(
 # From this EP size on, over multi-node NVLink, the default target's routed experts
 # exchange tokens with an alltoall rather than gather every rank's tokens.
 ALLTOALL_MIN_EP = 16
+# The TRTLLM_FORCE_COMM_METHOD values the routed experts' exchange takes from ALLTOALL_MIN_EP on.
+_EXCHANGES = ("NVLINK_ONE_SIDED", "ALLGATHER")
 
 
 def _multi_node_nvlink() -> bool:
@@ -118,6 +121,15 @@ def _multi_node_nvlink() -> bool:
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 
     return "aarch64" in platform.machine().lower() and MnnvlMemory.supports_mnnvl()
+
+
+def _oss_cutlass_moe() -> bool:
+    """Whether the build runs `fused_moe` on the open-source CUTLASS MoE kernels, the only
+    ones that take an alltoall's rows, which the MTP layer's experts run over from
+    `ALLTOALL_MIN_EP` on."""
+    from tensorrt_llm._torch.moe.fused_moe.impl_environment import collect_moe_environment
+
+    return collect_moe_environment().oss_cutlass_moe
 
 
 if TYPE_CHECKING:
@@ -230,15 +242,39 @@ def route(
                 "rank holds an equal share of the slots"
             )
 
-    # Wide expert parallelism, and EPLB from dep16 on, were measured only with the routed
-    # experts' alltoall, which runs over multi-node NVLink.
-    wide = layout in _WIDE_EP_LAYOUTS or (eplb is not None and ep >= ALLTOALL_MIN_EP)
+    # Wide expert parallelism, and EPLB and MTP from dep16 on, were measured only with the
+    # routed experts' alltoall, which runs over multi-node NVLink.
+    wide = layout in _WIDE_EP_LAYOUTS or (
+        ep >= ALLTOALL_MIN_EP and (eplb is not None or spec_config is not None)
+    )
     if wide and not _multi_node_nvlink():
         raise NoTarget(
             f"parallel layout {split}{f' with {eplb} EPLB' if eplb else ''} and no "
             "multi-node NVLink; the default target runs it only over the routed experts' "
             "alltoall, which needs it"
         )
+    # From dep16 on the routed experts exchange tokens over the alltoall (NVLINK_ONE_SIDED)
+    # where every rank reaches the others over multi-node NVLink, or gather them where the
+    # layout allows it, and combine the results in bf16.
+    if ep >= ALLTOALL_MIN_EP:
+        forced = os.environ.get("TRTLLM_FORCE_COMM_METHOD")
+        method = forced.upper() if forced else None
+        if method is not None and (
+            method not in _EXCHANGES
+            or (method == "ALLGATHER" and wide)
+            or (method == "NVLINK_ONE_SIDED" and not _multi_node_nvlink())
+        ):
+            raise NoTarget(
+                f"TRTLLM_FORCE_COMM_METHOD={forced} at parallel layout {split}"
+                f"{f' with {eplb} EPLB' if eplb else ''}; the default target exchanges the "
+                "routed experts' tokens over NVLINK_ONE_SIDED on multi-node NVLink, or "
+                "ALLGATHER at dep16 without EPLB or MTP"
+            )
+        if getattr(model_config, "use_low_precision_moe_combine", False):
+            raise NoTarget(
+                f"moe_config.use_low_precision_moe_combine at parallel layout {split}; the "
+                "default target combines the routed experts' results in bf16"
+            )
     # Warmup placement re-places the experts of the layers registered with its controller;
     # the target registers its layers with the balancer only, so the placement would never move.
     if eplb is not None and getattr(model_config.moe_load_balancer, "warmup_placement", None):
@@ -273,7 +309,13 @@ def route(
             raise NoTarget(
                 f"speculative decoding {spec} at parallel layout {split}; MTP is gated "
                 "on dep4, tp4, tp4+ep4, dep4 with moe tp4, tp8 with moe tp2 x ep4, "
-                "and dep8"
+                "dep8, dep16, dep32, and dep36 under EPLB"
+            )
+        if ep >= ALLTOALL_MIN_EP and not _oss_cutlass_moe():
+            raise NoTarget(
+                f"speculative decoding {spec} at parallel layout {split} on a build without "
+                "the open-source CUTLASS MoE kernels; the MTP layer's experts run over the "
+                "alltoall, which needs USING_OSS_CUTLASS_MOE_GEMM=ON"
             )
 
     from .r1_0528_nvfp4__sm_10x__default.modeling import ModelingV2DeepseekR10528Nvfp4Sm10xDefault

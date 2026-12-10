@@ -52,7 +52,9 @@ def alltoall_rounds(
     Round `r` sends a rank's rows `[r * max_tokens_per_rank, (r + 1) * max_tokens_per_rank)`.
     Every rank takes part in every round, a rank whose rows ran out with none, because the
     dispatch and the combine are collective: a rank that skipped a round would leave every
-    other rank waiting on it. There is at least one round, also when no rank holds a row.
+    other rank waiting on it. There is at least one round, also when no rank holds a row;
+    the exchange refuses a round that no rank holds a row of, so its caller skips that round
+    on every rank.
 
     Args:
         all_rank_num_tokens: Every EP rank's row count this forward, in rank order. Every rank
@@ -156,10 +158,6 @@ class MoeAlltoallDispatch(OpWrapper):
         Cell(
             why="BF16 rows of the MTP layer",
             spec=dict(payload="BF16", rows=(16, 0, 5, 16), slots=256, top_k=8),
-        ),
-        Cell(
-            why="a round with no rows on any rank, which every rank still runs",
-            spec=dict(payload="NVFP4", rows=(0, 0, 0, 0), slots=256, top_k=8),
         ),
     )
 
@@ -271,28 +269,7 @@ class MoeAlltoallCombine(OpWrapper):
     """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
-    CELLS: tuple[Cell, ...] = (
-        Cell(
-            why="decode: one NVFP4 row a rank, every rank sending",
-            spec=dict(payload="NVFP4", rows=(1, 1, 1, 1), slots=256, top_k=8),
-        ),
-        Cell(
-            why="uneven rounds: ranks send different counts, one sends none",
-            spec=dict(payload="NVFP4", rows=(64, 3, 0, 17), slots=256, top_k=8),
-        ),
-        Cell(
-            why="288 slots: replicas of an expert on several ranks",
-            spec=dict(payload="NVFP4", rows=(32, 32, 32, 32), slots=288, top_k=8),
-        ),
-        Cell(
-            why="BF16 rows of the MTP layer",
-            spec=dict(payload="BF16", rows=(16, 0, 5, 16), slots=256, top_k=8),
-        ),
-        Cell(
-            why="a round with no rows on any rank, which every rank still runs",
-            spec=dict(payload="NVFP4", rows=(0, 0, 0, 0), slots=256, top_k=8),
-        ),
-    )
+    CELLS: tuple[Cell, ...] = MoeAlltoallDispatch.CELLS
 
     note = """
     Its cells are the dispatch's: a combine sums the rows of the dispatch before it, whose

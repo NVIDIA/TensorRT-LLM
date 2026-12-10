@@ -53,6 +53,7 @@ is the residual the second slot returns.
 
 import functools
 import math
+import os
 from typing import Callable, NamedTuple, cast
 
 import torch
@@ -275,13 +276,17 @@ def _moe_alltoall(mapping) -> bool:
     first: the alltoall only if every rank reaches the others over multi-node NVLink, the
     gather on every rank otherwise. Routing already requires the fabric on every rank where
     a layout needs the alltoall (wide layouts, and EPLB from `ALLTOALL_MIN_EP` on); this
-    keeps the layouts that can also gather, as dep16 without EPLB, on one exchange. A
-    collective: every rank of the layout calls it."""
+    keeps the layouts that can also gather, as dep16 without EPLB, on one exchange, and
+    gathers on every rank where `TRTLLM_FORCE_COMM_METHOD=ALLGATHER` asks for it (routing
+    declines the variable where the layout needs the alltoall). A collective: every rank of
+    the layout calls it."""
     if not (
         bool(mapping.enable_attention_dp)
         and mapping.moe_tp_size == 1
         and mapping.moe_ep_size == mapping.world_size >= ALLTOALL_MIN_EP
     ):
+        return False
+    if os.environ.get("TRTLLM_FORCE_COMM_METHOD", "").upper() == "ALLGATHER":
         return False
     local = _multi_node_nvlink()
     every = _every_rank(local)
@@ -973,6 +978,11 @@ def _experts_alltoall(
             xsf = chunk.new_empty((0, chunk.shape[1] // _SF_VEC), dtype=torch.uint8)
         last = r == len(rounds) - 1
         with eplb_call(L.eplb, topk_ids, last=last, offset_by_ep_rank=True) as (slot_ids, _):
+            if not max(sizes):
+                # No rank holds a row, which the exchange refuses: every rank skips it alike,
+                # and an online layer completes an empty statistic on release.
+                outs.append(chunk)
+                continue
             statistic = L.eplb.local_statistic() if L.eplb is not None else None
             rq, rsf, rids, rw = moe_alltoall_dispatch(
                 a2a, xq, xsf, slot_ids, topk_w, sizes, statistic
@@ -1190,6 +1200,9 @@ def _mtp_experts_alltoall(
             topk_w, topk_ids = _no_routes(chunk, cfg.num_experts_per_tok, torch.float32)
         last = r == len(rounds) - 1
         with eplb_call(M.eplb, topk_ids, last=last, offset_by_ep_rank=True) as (slot_ids, _):
+            if not max(sizes):
+                outs.append(chunk)
+                continue
             statistic = M.eplb.local_statistic() if M.eplb is not None else None
             rx, _, rids, rw = moe_alltoall_dispatch(
                 a2a, chunk, None, slot_ids, topk_w, sizes, statistic

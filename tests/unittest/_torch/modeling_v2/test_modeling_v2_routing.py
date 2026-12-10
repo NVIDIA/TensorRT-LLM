@@ -60,6 +60,7 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
     registered_routes,
     resolved_mode,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v3 import routing as r1_routing
 from tensorrt_llm._torch.models.modeling_auto import AutoModelForCausalLM
 from tensorrt_llm._torch.moe.fused_moe import moe_load_balancer
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import MOE_LOAD_BALANCER_MODES
@@ -134,6 +135,7 @@ def _on_sm10x(request, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: request.param)
     _set_mnnvl(monkeypatch, True)
+    monkeypatch.setattr(r1_routing, "_oss_cutlass_moe", lambda: True)
     return request.param
 
 
@@ -2347,6 +2349,7 @@ def test_r1_eplb_slots_that_do_not_split_over_the_ranks_are_refused(mapping_kwar
         pytest.param(_layout(32, True, 1, 32), None, id="dep32"),
         pytest.param(_layout(36, True, 1, 36), "static", id="dep36-static"),
         pytest.param(_layout(16, True, 1, 16), "online", id="dep16-online"),
+        pytest.param(_layout(16, True, 1, 16), "mtp3", id="dep16-mtp3"),
     ],
 )
 def test_r1_wide_ep_without_multi_node_nvlink_keeps_the_builtin_model(
@@ -2355,11 +2358,77 @@ def test_r1_wide_ep_without_multi_node_nvlink_keeps_the_builtin_model(
     """Wide expert parallelism, and EPLB from dep16 on, were measured only over the routed
     experts' alltoall, which needs multi-node NVLink."""
     _set_mnnvl(monkeypatch, False)
-    config = _model_config(_r1_config(), **mapping_kwargs)
-    if eplb_mode is not None:
+    spec_config = _MTP3 if eplb_mode == "mtp3" else None
+    config = _model_config(_r1_config(), spec_config=spec_config, **mapping_kwargs)
+    if eplb_mode not in (None, "mtp3"):
         config = _balanced(config, eplb_mode)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
     with pytest.raises(ValueError, match="no multi-node NVLink"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "method, mapping_kwargs, eplb_mode, admitted",
+    [
+        pytest.param("ALLGATHER", _layout(16, True, 1, 16), None, True, id="allgather-dep16"),
+        pytest.param("allgather", _layout(32, True, 1, 32), None, False, id="allgather-dep32"),
+        pytest.param(
+            "ALLGATHER", _layout(16, True, 1, 16), "online", False, id="allgather-dep16-online"
+        ),
+        pytest.param(
+            "NVLINK_ONE_SIDED", _layout(32, True, 1, 32), None, True, id="one_sided-dep32"
+        ),
+        pytest.param("DEEPEP", _layout(16, True, 1, 16), None, False, id="deepep-dep16"),
+        pytest.param("DEEPEP", _layout(8, True, 1, 8), None, True, id="deepep-dep8"),
+    ],
+)
+def test_r1_forced_comm_method_from_dep16_on(
+    monkeypatch, method, mapping_kwargs, eplb_mode, admitted
+):
+    """From dep16 on the target exchanges over NVLINK_ONE_SIDED, or gathers at dep16 without
+    EPLB or MTP; a forced method it cannot run there keeps the built-in model."""
+    monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", method)
+    config = _model_config(_r1_config(), **mapping_kwargs)
+    if eplb_mode is not None:
+        config = _balanced(config, eplb_mode)
+    if admitted:
+        assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
+        return
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="TRTLLM_FORCE_COMM_METHOD"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs, admitted",
+    [
+        pytest.param(_layout(16, True, 1, 16), False, id="dep16"),
+        pytest.param(_layout(32, True, 1, 32), False, id="dep32"),
+        pytest.param(_layout(8, True, 1, 8), True, id="dep8"),
+    ],
+)
+def test_r1_low_precision_combine_from_dep16_on_keeps_the_builtin_model(mapping_kwargs, admitted):
+    """The target combines the routed experts in bf16; from dep16 on, where it exchanges
+    tokens instead of reducing them, a requested low-precision combine keeps the built-in
+    model."""
+    config = replace(
+        _model_config(_r1_config(), **mapping_kwargs), use_low_precision_moe_combine=True
+    )
+    if admitted:
+        assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
+        return
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="use_low_precision_moe_combine"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+def test_r1_mtp_over_the_alltoall_needs_the_oss_cutlass_kernels(monkeypatch):
+    """From dep16 on the MTP layer's experts run `fused_moe` over the alltoall, which a build
+    without the open-source CUTLASS MoE kernels refuses."""
+    monkeypatch.setattr(r1_routing, "_oss_cutlass_moe", lambda: False)
+    config = _model_config(_r1_config(), spec_config=_MTP3, **_layout(16, True, 1, 16))
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="USING_OSS_CUTLASS_MOE_GEMM=ON"):
         modeling_v2_resolve(config, _llm_args("require"))
 
 

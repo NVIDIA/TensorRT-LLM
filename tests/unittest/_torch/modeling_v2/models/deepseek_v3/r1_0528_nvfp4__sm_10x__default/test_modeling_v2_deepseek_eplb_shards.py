@@ -516,6 +516,38 @@ def test_the_alltoall_trunk_hands_its_histogram_to_the_last_rounds_dispatch(rank
     ]
 
 
+def test_a_forward_no_rank_holds_a_row_of_skips_the_exchange(monkeypatch):
+    """The exchange refuses a round no rank holds a row of, so every rank skips it alike;
+    under online EPLB the layer completes an empty statistic on release, as on every rank."""
+    experts, top_k, hidden = 8, 2, 32
+    dispatched: list = []
+
+    def no_call(*args):
+        dispatched.append(args)
+
+    monkeypatch.setattr(eplb_module, "eplb_route", lambda ids, layer, offset: ids)
+    monkeypatch.setattr(M, "moe_alltoall_dispatch", no_call)
+    monkeypatch.setattr(M, "moe_alltoall_combine", no_call)
+    handle = _AlltoallHandle(torch.zeros(experts, dtype=torch.int32))
+    layer = EplbLayer(
+        handle, EplbSlots.without_eplb(experts, 2, 0), top_k=top_k, view=TokenView.ALLTOALL
+    )
+    pretrained = SimpleNamespace(
+        n_group=1, topk_group=1, num_experts_per_tok=top_k, routed_scaling_factor=1.0
+    )
+    core = SimpleNamespace(
+        model_config=SimpleNamespace(pretrained_config=pretrained),
+        alltoall=SimpleNamespace(trunk=SimpleNamespace(max_num_tokens_per_rank=4)),
+        rank=0,
+    )
+    weights = SimpleNamespace(eplb=layer, router=None, router_bias=None, moe_gscale=None)
+    out = M._experts_alltoall(core, weights, torch.zeros(0, hidden), (0, 0))
+
+    assert out.shape == (0, hidden) and dispatched == []
+    assert handle.calls[-1] == "set"
+    assert handle.calls[-2][0] == "gathered" and not any(map(any, handle.calls[-2][1]))
+
+
 @pytest.mark.parametrize(
     "ep, mine, others, want",
     [
@@ -546,3 +578,15 @@ def test_the_ranks_agree_on_the_alltoall(ep, mine, others, want, monkeypatch):
     )
     assert M._moe_alltoall(mapping) is want
     assert gathered == ([] if others is None else [mine])
+
+
+def test_a_forced_allgather_gathers_on_every_rank(monkeypatch):
+    """TRTLLM_FORCE_COMM_METHOD=ALLGATHER gathers at dep16 on every rank, without probing."""
+    monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", "allgather")
+    monkeypatch.setattr(M, "_multi_node_nvlink", lambda: True)
+    monkeypatch.setattr(M, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(M, "mpi_allgather", lambda ok: pytest.fail("no agreement needed"))
+    mapping = SimpleNamespace(
+        enable_attention_dp=True, moe_tp_size=1, moe_ep_size=16, world_size=16
+    )
+    assert M._moe_alltoall(mapping) is False
