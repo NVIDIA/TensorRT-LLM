@@ -73,6 +73,10 @@ public:
             = sizes.has_value() ? std::accumulate(sizes.value().begin(), sizes.value().end(), 0, std::plus<>{}) : 0;
         std::vector<torch::Tensor> output_list;
         output_list.reserve(input_list.size());
+        if (input_list.empty())
+        {
+            return {};
+        }
         auto const streamForComm = at::cuda::getCurrentCUDAStream(input_list[0].get_device());
         auto const comm = common::nccl_util::getExecutionComm(mNcclComm, mGroup, streamForComm);
         ncclGroupStart();
