@@ -282,6 +282,51 @@ def test_sm90_rejects_weights_that_exceed_hbm(quant, world):
         _route(quant, world, 1, capability=(9, 0))
 
 
+def test_sm90_nvfp4_rejects_unaligned_fp8_projection() -> None:
+    """SM90 FP8 projections must be rejected in routing/planning before allocating parameters."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.weights import (
+        Projection,
+    )
+
+    def _set_shared_fp8(model: ModelConfig) -> None:
+        for key in list(model.quant_config_dict):
+            if "shared_experts" in key:
+                model.quant_config_dict[key] = QuantConfig(quant_algo="FP8")
+
+    # TP8 with moe_shared_expert_intermediate_size=520 yields local width 65 (not % 16).
+    with pytest.raises(NoTarget, match="divisible by 16"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            8,
+            2,
+            capability=(9, 0),
+            settings={"moe_shared_expert_intermediate_size": 520},
+            mutate=_set_shared_fp8,
+        )
+
+    # Aligned local width 64 (512 / 8) is accepted on SM90.
+    cls = _route(
+        QuantAlgo.MIXED_PRECISION,
+        8,
+        2,
+        capability=(9, 0),
+        settings={"moe_shared_expert_intermediate_size": 512},
+        mutate=_set_shared_fp8,
+    )
+    assert cls.__module__.split(".")[-2] == "nvfp4__sm_90__default"
+
+    # declare() must fail before allocating any parameter for unaligned rows or cols.
+    for bad_shape in ((65, 128), (128, 65)):
+        weights: dict[str, torch.nn.Parameter] = {}
+        proj = Projection("shared_up", "shared_experts.up_proj.weight", "FP8", bad_shape, [])
+        with pytest.raises(ValueError, match="divisible by 16"):
+            proj.declare(
+                weights,
+                lambda *s, dtype=torch.bfloat16: torch.nn.Parameter(torch.empty(s, dtype=dtype)),
+            )
+        assert weights == {}
+
+
 def test_sm90_bf16_accepts_16gpu_pp2_tp8():
     text = NemotronShortcutTextConfig(
         architectures=[NemotronShortcutTextConfig.causal_lm_architecture],

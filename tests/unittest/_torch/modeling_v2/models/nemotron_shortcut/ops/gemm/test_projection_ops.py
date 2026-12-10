@@ -229,7 +229,9 @@ def _expert_routing(
             for t in range(tokens)
         ]
     ).cuda()
-    scores = torch.full((tokens, topk), 0.5, dtype=torch.float32, device="cuda")
+    scores = torch.linspace(0.15, 0.85, tokens * topk, dtype=torch.float32, device="cuda").reshape(
+        tokens, topk
+    )
     return expert_ids, scores
 
 
@@ -285,3 +287,44 @@ def test_mxfp8_w8a16_experts_cells(cell: Cell, certifying: Callable[..., None]) 
     with true_fp32_matmul():
         actual, expected = mxfp8_w8a16_experts(*args), mxfp8_w8a16_experts.reference(*args)
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+
+
+def test_nvfp4_w4a16_experts_cross_chunk_accumulation() -> None:
+    """Exercise slots.add_(chunk_slots) and the partial trailing chunk (num_local=65 > 64)."""
+    num_local, inter, latent = 65, 128, 128
+    x = _input(2, latent)
+    expert_ids = torch.tensor([[0, 64], [64, 1]], dtype=torch.int32, device="cuda")
+    scores = torch.tensor([[0.35, 0.75], [0.65, 0.25]], dtype=torch.float32, device="cuda")
+    up_w, up_sf, up_s2 = _nvfp4_linear((num_local, inter, latent), seed=701)
+    dn_w, dn_sf, dn_s2 = _nvfp4_linear((num_local, latent, inter), seed=702)
+    args = (x, expert_ids, scores, up_w, up_sf, up_s2, dn_w, dn_sf, dn_s2, 0, 10.0)
+    # Chunk-1-only control (route chunk-0 slots to remote sentinel 65) catches dropped chunk 0.
+    chunk1_only_ids = torch.tensor([[65, 64], [64, 65]], dtype=torch.int32, device="cuda")
+    with true_fp32_matmul():
+        actual = nvfp4_w4a16_experts(*args)
+        expected = nvfp4_w4a16_experts.reference(*args)
+        chunk1_only = nvfp4_w4a16_experts.reference(
+            x, chunk1_only_ids, scores, up_w, up_sf, up_s2, dn_w, dn_sf, dn_s2, 0, 10.0
+        )
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+    assert float((actual - chunk1_only).abs().max()) > 1e-2
+
+
+def test_mxfp8_w8a16_experts_cross_chunk_accumulation() -> None:
+    """Exercise slots.add_(chunk_slots) and the partial trailing chunk (num_local=65 > 64)."""
+    num_local, inter, latent = 65, 128, 128
+    x = _input(2, latent)
+    expert_ids = torch.tensor([[0, 64], [64, 1]], dtype=torch.int32, device="cuda")
+    scores = torch.tensor([[0.35, 0.75], [0.65, 0.25]], dtype=torch.float32, device="cuda")
+    up_w, up_sf = _mxfp8_linear((num_local, inter, latent), seed=703)
+    dn_w, dn_sf = _mxfp8_linear((num_local, latent, inter), seed=704)
+    args = (x, expert_ids, scores, up_w, up_sf, dn_w, dn_sf, 0, 10.0)
+    chunk1_only_ids = torch.tensor([[65, 64], [64, 65]], dtype=torch.int32, device="cuda")
+    with true_fp32_matmul():
+        actual = mxfp8_w8a16_experts(*args)
+        expected = mxfp8_w8a16_experts.reference(*args)
+        chunk1_only = mxfp8_w8a16_experts.reference(
+            x, chunk1_only_ids, scores, up_w, up_sf, dn_w, dn_sf, 0, 10.0
+        )
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+    assert float((actual - chunk1_only).abs().max()) > 1e-2
