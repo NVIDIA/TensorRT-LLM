@@ -754,9 +754,9 @@ def test_buffers_hardening_shared_pool_device_and_oom_eviction(
     # 1. None or tuple graph-pool handles must not enter torch.cuda.memory.use_mem_pool.
     bufs = Buffers()
     with mbu.with_shared_pool(None):
-        assert bufs.get_buffer([4], torch.int32, "a", reserve_buffer=False).shape == (4,)
+        assert bufs.get_buffer([4], torch.int32, "a_none", reserve_buffer=False).shape == (4,)
     with mbu.with_shared_pool((0, 1)):
-        view = bufs.get_buffer([4], torch.int32, "a", reserve_buffer=False)
+        view = bufs.get_buffer([4], torch.int32, "a_tuple", reserve_buffer=False)
     assert view.shape == (4,)
     assert use_pool_calls == []
 
