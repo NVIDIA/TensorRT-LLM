@@ -358,6 +358,7 @@ class ZmqControlServer:
             tp_size if adp_enabled and tp_size > 1 and gather_all_ranks else 1
         )
         self._stats: deque[stats_pb2.IterationStats] = deque(maxlen=maxlen)
+        self._last_peeked_stats: list[stats_pb2.IterationStats] = []
         # Native retention is per rank. A pull can contain more rows than the
         # history window, and a partial consume must retain the unread tail.
         self._partial_consume_tail: deque[stats_pb2.IterationStats] = deque()
@@ -671,28 +672,20 @@ class ZmqControlServer:
         for _ in range(max(0, overflow)):
             self._unread_stats.popleft()
 
-    def _merge_stats_history(self, batch: list[stats_pb2.IterationStats]) -> None:
-        if not batch:
+    def _promote_evicted_peeked_stats(self, current: list[stats_pb2.IterationStats]) -> None:
+        """Move rows evicted from the front of the native buffer into _stats."""
+        prev = self._last_peeked_stats
+        if not prev:
             return
-        if not self._stats:
-            self._stats.extend(batch)
+        if not current:
+            self._stats.extend(prev)
             return
-        # Deduplicate overlap between previously peeked history and a subsequent
-        # peek or drain while refreshing matched tail rows in place.
-        existing = list(self._stats)
-        existing_keys = [(row.iter, row.rank) for row in existing]
-        batch_keys = [(row.iter, row.rank) for row in batch]
-        max_overlap = min(len(existing_keys), len(batch_keys))
-        overlap = 0
-        for size in range(max_overlap, 0, -1):
-            if existing_keys[-size:] == batch_keys[:size]:
-                overlap = size
-                break
-        if overlap:
-            for offset in range(overlap):
-                existing[-overlap + offset] = batch[offset]
-            self._stats = deque(existing, maxlen=self._stats.maxlen)
-        self._stats.extend(batch[overlap:])
+        first_key = (current[0].iter, current[0].rank)
+        for idx, row in enumerate(prev):
+            if (row.iter, row.rank) == first_key:
+                self._stats.extend(prev[:idx])
+                return
+        self._stats.extend(prev)
 
     def _get_iteration_stats(
         self, request: control_pb2.GetIterationStatsRequest
@@ -711,8 +704,12 @@ class ZmqControlServer:
                     iteration_stats_from_native(_as_dict(row, worker._stats_serializer))
                     for row in peeked
                 ]
-                self._merge_stats_history(pending)
-                selected = [row for row in self._stats if _eligible(row)]
+                self._promote_evicted_peeked_stats(pending)
+                self._last_peeked_stats = pending
+                history: deque[stats_pb2.IterationStats] = deque(
+                    (*self._stats, *pending), maxlen=self._stats.maxlen
+                )
+                selected = [row for row in history if _eligible(row)]
                 return control_pb2.GetIterationStatsResponse(
                     stats=selected[: request.max_count or None]
                 )
@@ -742,7 +739,9 @@ class ZmqControlServer:
             stats = [
                 iteration_stats_from_native(_as_dict(row, worker._stats_serializer)) for row in rows
             ]
-            self._merge_stats_history(stats)
+            self._promote_evicted_peeked_stats(stats)
+            self._last_peeked_stats = []
+            self._stats.extend(stats)
             self._unread_stats.extend(stats)
             self._trim_unread_stats(stats)
         if not request.consume:

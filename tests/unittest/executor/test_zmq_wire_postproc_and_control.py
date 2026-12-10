@@ -565,6 +565,70 @@ def test_control_unread_stats_preserve_attention_dp_siblings(
     h9_after = server9._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
     assert [row.iter for row in h9_after.stats] == [1, 2, 3]
 
+    # Replacing a trailing idle heartbeat keeps earlier measured rows deduplicated
+    # in history while consume=True returns the exact native FIFO.
+    hb_engine = SimpleNamespace(
+        _num_embeddings=256,
+        enable_iter_perf_stats=True,
+        max_stats_len=4,
+        stats=[{"iter": 8}, {"iter": 9}],
+        stats_lock=threading.Lock(),
+    )
+    hb_engine.peek_latest_iteration_stats = lambda: list(hb_engine.stats)
+    worker10 = _Worker()
+    worker10.engine = hb_engine
+
+    def _drain10() -> list[dict]:
+        rows, hb_engine.stats = hb_engine.stats, []
+        return rows
+
+    worker10.fetch_stats = _drain10
+    server10 = ZmqControlServer(worker10, get_unique_ipc_addr(), os.urandom(32))
+    hb_h1 = server10._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [row.iter for row in hb_h1.stats] == [8, 9]
+    # Native replaces heartbeat 9 with heartbeat 10 while keeping measured iter 8.
+    hb_engine.stats[-1] = {"iter": 10}
+    hb_h2 = server10._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [row.iter for row in hb_h2.stats] == [8, 10]
+    hb_c = server10._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [row.iter for row in hb_c.stats] == [8, 10]
+    hb_h3 = server10._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [row.iter for row in hb_h3.stats] == [8, 10]
+
+    # Attention-DP idle heartbeat replacement after multi-rank measured rows.
+    adp_hb_engine = SimpleNamespace(
+        _num_embeddings=256,
+        enable_iter_perf_stats=True,
+        max_stats_len=4,
+        stats=[
+            {"iter": 8, "attentionDpRank": 0},
+            {"iter": 8, "attentionDpRank": 1},
+            {"iter": 9, "attentionDpRank": 0},
+            {"iter": 9, "attentionDpRank": 1},
+        ],
+        stats_lock=threading.Lock(),
+    )
+    adp_hb_engine.peek_latest_iteration_stats = lambda: list(adp_hb_engine.stats)
+    worker11 = _Worker()
+    worker11.engine = adp_hb_engine
+
+    def _drain11() -> list[dict]:
+        rows, adp_hb_engine.stats = adp_hb_engine.stats, []
+        return rows
+
+    worker11.fetch_stats = _drain11
+    server11 = ZmqControlServer(worker11, get_unique_ipc_addr(), os.urandom(32))
+    adp_h1 = server11._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [(r.iter, r.rank) for r in adp_h1.stats] == [(8, 0), (8, 1), (9, 0), (9, 1)]
+    adp_hb_engine.stats[-2:] = [
+        {"iter": 10, "attentionDpRank": 0},
+        {"iter": 10, "attentionDpRank": 1},
+    ]
+    adp_h2 = server11._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [(r.iter, r.rank) for r in adp_h2.stats] == [(8, 0), (8, 1), (10, 0), (10, 1)]
+    adp_c = server11._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [(r.iter, r.rank) for r in adp_c.stats] == [(8, 0), (8, 1), (10, 0), (10, 1)]
+
 
 @pytest.mark.parametrize("max_count", [0, 1])
 def test_control_preserves_large_native_kv_event_batch(max_count: int) -> None:
