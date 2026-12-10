@@ -446,7 +446,7 @@ class _VmmChunks:
 
     def resident_on_host(self) -> bool:
         host = cuda_driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
-        return all(
+        return bool(self._handles) and all(
             _cu(cuda_driver.cuMemGetAllocationPropertiesFromHandle(h)).location.type == host
             for h in self._handles.values()
         )
@@ -472,21 +472,34 @@ class _PrivatePinnedMmap:
 
     def __init__(self, nbytes: int, device: torch.device) -> None:
         self._nbytes = max(nbytes, 4096)
-        self._mm = mmap.mmap(-1, self._nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        self._device_index = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        self._mm: Optional[mmap.mmap] = None
+        self._host_buf = None
+        self._registered = False
+        self.host_ptr = 0
+        self.dev_ptr = 0
         try:
-            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            self._mm = mmap.mmap(-1, self._nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+            try:
+                self._mm.madvise(getattr(mmap, "MADV_HUGEPAGE", _MADV_HUGEPAGE))
+            except (AttributeError, OSError) as err:
+                logger.warning(
+                    f"hy4_flash engram host table: MADV_HUGEPAGE refused ({err}); "
+                    "falling back to base pages"
+                )
             self._host_buf = (ctypes.c_uint8 * self._nbytes).from_buffer(self._mm)
             self.host_ptr = ctypes.addressof(self._host_buf)
-            libc.madvise(ctypes.c_void_p(self.host_ptr), ctypes.c_size_t(self._nbytes), _MADV_HUGEPAGE)
-        except OSError:
-            self._host_buf = (ctypes.c_uint8 * self._nbytes).from_buffer(self._mm)
-            self.host_ptr = ctypes.addressof(self._host_buf)
-        flags = cudart.cudaHostRegisterPortable | cudart.cudaHostRegisterMapped
-        CUASSERT(cudart.cudaHostRegister(self.host_ptr, self._nbytes, flags))
-        (dev_ptr,) = CUASSERT(cudart.cudaHostGetDevicePointer(self.host_ptr, 0))
-        self.dev_ptr = int(dev_ptr)
-        self._device_index = device.index if device.index is not None else torch.cuda.current_device()
-        self._registered = True
+            flags = cudart.cudaHostRegisterPortable | cudart.cudaHostRegisterMapped
+            with torch.cuda.device(self._device_index):
+                CUASSERT(cudart.cudaHostRegister(self.host_ptr, self._nbytes, flags))
+                self._registered = True
+                (dev_ptr,) = CUASSERT(cudart.cudaHostGetDevicePointer(self.host_ptr, 0))
+            self.dev_ptr = int(dev_ptr)
+        except BaseException:
+            self.close()
+            raise
 
     def device_view(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         nbytes = math.prod(shape) * torch.empty(0, dtype=dtype).element_size()
@@ -595,7 +608,8 @@ class EngramHostTable:
         self._scale_priv: Optional[_PrivatePinnedMmap] = None
         self._node = _NodeShareState()
         self._attached = 0
-        weakref.finalize(self, self.close).atexit = False
+        # Finalize on `_node.close` (no reference to `self`) so `EngramHostTable` is collectible.
+        weakref.finalize(self, self._node.close).atexit = False
 
     def _quantize_range_into(
         self,
@@ -622,19 +636,30 @@ class EngramHostTable:
             host_scales[start:end].copy_(scales_f32.cpu(), non_blocking=False)
 
     def _alloc_private(self) -> tuple[torch.Tensor, torch.Tensor]:
+        self._close_private()
         table_bytes = self.rows * self.head_dim
         scale_bytes = self.rows * 4
         if self.device.type != "cuda":
             self.table = torch.empty((self.rows, self.head_dim), dtype=torch.float8_e4m3fn)
             self.row_scales = torch.empty((self.rows,), dtype=torch.float32)
             return self.table, self.row_scales
-        self._table_priv = _PrivatePinnedMmap(table_bytes, self.device)
-        self._scale_priv = _PrivatePinnedMmap(scale_bytes, self.device)
-        self.table = self._table_priv.device_view((self.rows, self.head_dim), torch.float8_e4m3fn)
-        self.row_scales = self._scale_priv.device_view((self.rows,), torch.float32)
+        table_priv = _PrivatePinnedMmap(table_bytes, self.device)
+        try:
+            scale_priv = _PrivatePinnedMmap(scale_bytes, self.device)
+        except BaseException:
+            table_priv.close()
+            raise
+        table_view = table_priv.device_view((self.rows, self.head_dim), torch.float8_e4m3fn)
+        scale_view = scale_priv.device_view((self.rows,), torch.float32)
+        weakref.finalize(table_view.untyped_storage(), table_priv.close).atexit = False
+        weakref.finalize(scale_view.untyped_storage(), scale_priv.close).atexit = False
+        self._table_priv = table_priv
+        self._scale_priv = scale_priv
+        self.table = table_view
+        self.row_scales = scale_view
         return (
-            self._table_priv.host_view((self.rows, self.head_dim), torch.float8_e4m3fn),
-            self._scale_priv.host_view((self.rows,), torch.float32),
+            table_priv.host_view((self.rows, self.head_dim), torch.float8_e4m3fn),
+            scale_priv.host_view((self.rows,), torch.float32),
         )
 
     def fill_zeros(self) -> None:
@@ -666,73 +691,75 @@ class EngramHostTable:
 
     def _try_fill_node(self, read_bf16: ReadBf16) -> tuple[bool, Optional[str]]:
         try:
-            node = device_numa_node(self.device)
-            numa_id = 0 if node is None else node
-            gran = max(DEFAULT_ALIGN, _vmm_granularity(numa_id))
-            per_chunk = aligned_chunk_rows(self.rows, self.head_dim, gran)
-            table_chunk_bytes = per_chunk * self.head_dim
-            scale_chunk_bytes = per_chunk * 4
             dev_idx = (
                 self.device.index if self.device.index is not None else torch.cuda.current_device()
             )
-            ident = table_identity(read_bf16, self.rows, self.head_dim, self.layer_idx, per_chunk)
+            with torch.cuda.device(dev_idx):
+                torch.empty(0, device=self.device)
+                node = device_numa_node(self.device)
+                numa_id = 0 if node is None else node
+                gran = max(DEFAULT_ALIGN, _vmm_granularity(numa_id))
+                per_chunk = aligned_chunk_rows(self.rows, self.head_dim, gran)
+                table_chunk_bytes = per_chunk * self.head_dim
+                scale_chunk_bytes = per_chunk * 4
+                ident = table_identity(read_bf16, self.rows, self.head_dim, self.layer_idx, per_chunk)
 
-            t_vmm = _VmmChunks(dev_idx, table_chunk_bytes, CHUNKS, numa_id, gran)
-            s_vmm = _VmmChunks(dev_idx, scale_chunk_bytes, CHUNKS, numa_id, gran)
-            self._node.table_vmm = t_vmm
-            self._node.scale_vmm = s_vmm
+                t_vmm = _VmmChunks(dev_idx, table_chunk_bytes, CHUNKS, numa_id, gran)
+                s_vmm = _VmmChunks(dev_idx, scale_chunk_bytes, CHUNKS, numa_id, gran)
+                self._node.table_vmm = t_vmm
+                self._node.scale_vmm = s_vmm
 
-            # Claim this local rank's chunks first so all co-located ranks load in parallel.
-            if CHUNKS % self.local_world == 0:
-                for k in owned_chunks(self.local_rank, self.local_world):
-                    seg = _try_own(f"{ident}-c{k}")
-                    if seg is not None:
-                        self._node.segments[k] = seg
+                # Claim this local rank's chunks first so all co-located ranks load in parallel.
+                if CHUNKS % self.local_world == 0:
+                    for k in owned_chunks(self.local_rank, self.local_world):
+                        seg = _try_own(f"{ident}-c{k}")
+                        if seg is not None:
+                            self._node.segments[k] = seg
+                            t_vmm.create(k)
+                            s_vmm.create(k)
+
+                table_view = t_vmm.view((self.rows, self.head_dim), torch.float8_e4m3fn, self.device)
+                scale_view = s_vmm.view((self.rows,), torch.float32, self.device)
+                weakref.finalize(table_view.untyped_storage(), t_vmm.close).atexit = False
+                weakref.finalize(scale_view.untyped_storage(), s_vmm.close).atexit = False
+                self._node.owned_by_storage = True
+                self.table = table_view
+                self.row_scales = scale_view
+
+                host_t = t_vmm.host_view((self.rows, self.head_dim), torch.float8_e4m3fn)
+                host_s = s_vmm.host_view((self.rows,), torch.float32)
+
+                for k in list(self._node.segments):
+                    self._fill_and_publish(k, per_chunk, read_bf16, host_t, host_s)
+
+                for k in range(CHUNKS):
+                    if k in self._node.segments:
+                        continue
+                    got = _acquire(f"{ident}-c{k}", 2, _ATTACH_TIMEOUT_S)
+                    if got[0] == _OWNER:
+                        self._node.segments[k] = got[1]
                         t_vmm.create(k)
                         s_vmm.create(k)
+                        self._fill_and_publish(k, per_chunk, read_bf16, host_t, host_s)
+                        continue
+                    _, fds, meta = got
+                    try:
+                        if (
+                            meta.get("table_chunk_bytes") != table_chunk_bytes
+                            or meta.get("scale_chunk_bytes") != scale_chunk_bytes
+                        ):
+                            raise RuntimeError(f"chunk {k} size metadata mismatch: {meta}")
+                        t_vmm.attach(k, fds[0])
+                        s_vmm.attach(k, fds[1])
+                    finally:
+                        for fd in fds:
+                            os.close(fd)
+                    self._attached += 1
+                    self._verify_chunk(k, per_chunk, read_bf16)
 
-            table_view = t_vmm.view((self.rows, self.head_dim), torch.float8_e4m3fn, self.device)
-            scale_view = s_vmm.view((self.rows,), torch.float32, self.device)
-            weakref.finalize(table_view.untyped_storage(), t_vmm.close).atexit = False
-            weakref.finalize(scale_view.untyped_storage(), s_vmm.close).atexit = False
-            self._node.owned_by_storage = True
-            self.table = table_view
-            self.row_scales = scale_view
-
-            host_t = t_vmm.host_view((self.rows, self.head_dim), torch.float8_e4m3fn)
-            host_s = s_vmm.host_view((self.rows,), torch.float32)
-
-            for k in list(self._node.segments):
-                self._fill_and_publish(k, per_chunk, read_bf16, host_t, host_s)
-
-            for k in range(CHUNKS):
-                if k in self._node.segments:
-                    continue
-                got = _acquire(f"{ident}-c{k}", 2, _ATTACH_TIMEOUT_S)
-                if got[0] == _OWNER:
-                    self._node.segments[k] = got[1]
-                    t_vmm.create(k)
-                    s_vmm.create(k)
-                    self._fill_and_publish(k, per_chunk, read_bf16, host_t, host_s)
-                    continue
-                _, fds, meta = got
-                try:
-                    if (
-                        meta.get("table_chunk_bytes") != table_chunk_bytes
-                        or meta.get("scale_chunk_bytes") != scale_chunk_bytes
-                    ):
-                        raise RuntimeError(f"chunk {k} size metadata mismatch: {meta}")
-                    t_vmm.attach(k, fds[0])
-                    s_vmm.attach(k, fds[1])
-                finally:
-                    for fd in fds:
-                        os.close(fd)
-                self._attached += 1
-                self._verify_chunk(k, per_chunk, read_bf16)
-
-            if not (t_vmm.complete() and s_vmm.complete()):
-                return False, "incomplete VMM chunk mapping"
-            return True, None
+                if not (t_vmm.complete() and s_vmm.complete()):
+                    return False, "incomplete VMM chunk mapping"
+                return True, None
         except (RuntimeError, OSError, TimeoutError, PermissionError) as error:
             self._abort_node()
             return False, str(error)
@@ -749,8 +776,9 @@ class EngramHostTable:
         if hi > lo:
             self._quantize_range_into(read_bf16, host_t, host_s, lo, hi)
         t_fd = self._node.table_vmm.export(k)
+        self._node.fds.append(t_fd)
         s_fd = self._node.scale_vmm.export(k)
-        self._node.fds.extend([t_fd, s_fd])
+        self._node.fds.append(s_fd)
         self._node.segments[k].publish(
             [t_fd, s_fd],
             {
@@ -769,9 +797,14 @@ class EngramHostTable:
         rows_dev = rows_cpu.to(self.device)
         got_q = self.table.view(torch.uint8).index_select(0, rows_dev).cpu()
         got_s = self.row_scales.index_select(0, rows_dev).cpu()
-        bf16_ref = torch.cat([read_bf16(a, b).to(torch.bfloat16).cpu() for a, b in blocks], dim=0)
+        bf16_ref = torch.cat([read_bf16(a, b).to(torch.bfloat16) for a, b in blocks], dim=0)
+        if self.device.type == "cuda" and not bf16_ref.is_cuda:
+            bf16_ref = bf16_ref.to(self.device, non_blocking=False)
         want_q, want_s = quantize_engram_rows_fp8(bf16_ref)
-        if not (torch.equal(got_q, want_q.view(torch.uint8)) and torch.equal(got_s, want_s)):
+        if not (
+            torch.equal(got_q, want_q.view(torch.uint8).cpu())
+            and torch.equal(got_s, want_s.cpu())
+        ):
             raise RuntimeError(
                 f"hy4_flash engram layer {self.layer_idx} chunk {k} failed phase-1 verification"
             )
@@ -780,6 +813,14 @@ class EngramHostTable:
         self._node.close()
         self.table = None
         self.row_scales = None
+
+    def _close_private(self) -> None:
+        if self._table_priv is not None:
+            self._table_priv.close()
+            self._table_priv = None
+        if self._scale_priv is not None:
+            self._scale_priv.close()
+            self._scale_priv = None
 
     def resident_on_host(self) -> bool:
         """Return True iff both ``table`` and ``row_scales`` live in host memory (0 GB HBM)."""
@@ -797,9 +838,4 @@ class EngramHostTable:
 
     def close(self) -> None:
         self._abort_node()
-        if self._table_priv is not None:
-            self._table_priv.close()
-            self._table_priv = None
-        if self._scale_priv is not None:
-            self._scale_priv.close()
-            self._scale_priv = None
+        self._close_private()
