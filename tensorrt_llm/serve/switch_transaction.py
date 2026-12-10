@@ -115,6 +115,7 @@ class SwitchPlan(_Model):
 
 class _Deployment(_Model):
     groups: dict[str, ResourceGroup] = Field(min_length=1)
+    policy: dict = Field(default_factory=dict)
 
 
 class _Store(Protocol):
@@ -243,8 +244,10 @@ class SwitchTransactionCoordinator:
         namespace: str,
         command: Callable[[str, str, dict], Awaitable[dict]],
         publish: Callable[[str, dict, bool], Awaitable[None]],
+        policy_config: dict | None = None,
     ) -> None:
         self.groups = groups
+        self.policy_config = policy_config or {}
         self._store = store
         self._prefix = f"/trtllm-disagg/{namespace}/switch/"
         self._command = command
@@ -300,6 +303,7 @@ class SwitchTransactionCoordinator:
             namespace,
             InstanceClient(api_key, endpoints),
             publish,
+            deployment.policy,
         )
 
     async def _read(self, group: str) -> tuple[dict, int]:
@@ -1057,3 +1061,8 @@ def mount_switch_routes(
     @app.post("/switch/launch_exited", dependencies=deps)
     async def exited(result: _Exited) -> dict:
         return await execute(transactions.abandon_launch(**result.model_dump()))
+
+    if transactions.policy_config:
+        from .topology_autoscaler import mount_policy_routes
+
+        mount_policy_routes(app, transactions, authenticate)

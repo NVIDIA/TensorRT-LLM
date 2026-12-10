@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Disaggregated Serving
 
 - [Motivation](#motivation)
@@ -357,7 +360,7 @@ The three resulting topologies:
 | any | set | **No** coordinator starts here; a fleet of `num_workers` delegating servers points at the external `disagg_coordinator_url`. |
 
 ```{note}
-The fleet delegates `load_balancing`, `kv_cache_aware`, and `conversation` routing to the coordinator, so their placement and in-flight load state are globally consistent across workers. `round_robin` remains local to each worker and does not make a coordinator round-trip.
+The fleet delegates `load_balancing`, `kv_cache_aware`, and `conversation` routing to the coordinator, so their placement and in-flight load state are globally consistent across workers. `round_robin` runs locally by default. Deployments with `TRTLLM_SWITCH_TOPOLOGY` delegate round-robin placement to the coordinator so that a draining group stops receiving new requests.
 ```
 
 #### Generation admission by predicted output length
@@ -432,6 +435,10 @@ generation_servers:
 ```{note}
 A fleet worker fails fast if its coordinator is unreachable: on startup it probes the coordinator's `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request.
 ```
+
+### Switching warm worker topologies
+
+An etcd-backed coordinator can switch a GPU group between prewarmed generation jobs. The supervisor verifies per-device memory capacity before launch and wake. An optional monitoring process evaluates sustained demand, queueing, streaming latency, KV occupancy and the remaining base capacity. See the [warm standby deployment example](../../../examples/disaggregated/standby/README.md) for configuration, launch order, and policy controls.
 
 ### DeepSeek-V4.1 DSpark context KV
 
