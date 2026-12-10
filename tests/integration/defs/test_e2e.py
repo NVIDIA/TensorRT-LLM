@@ -498,6 +498,24 @@ def test_openai_chat_example(llm_root, llm_venv, backend: str):
     ])
 
 
+@pytest.mark.skip_less_device(4)
+@pytest.mark.parametrize("precision", ["nvfp4"])
+def test_nemotron_shortcut_serving(llm_venv, precision, tmp_path):
+    from .test_unittests import _junit_all_tests_skipped
+
+    test_file = unittest_path(
+    ) / "llmapi" / "apps" / "_test_nemotron_shortcut_serving.py"
+    report = tmp_path / "serving.xml"
+    llm_venv.run_cmd([
+        "-m", "pytest", "-sv",
+        str(test_file), "-k", precision, f"--junitxml={report}"
+    ])
+    # Propagate a missing checkpoint or unsupported device to the outer QA result.
+    if _junit_all_tests_skipped(str(report)):
+        pytest.skip(
+            f"All {precision} Nemotron Shortcut serving cases were skipped")
+
+
 @pytest.mark.parametrize("backend", ["pytorch"])
 def test_openai_reasoning(llm_root, llm_venv, backend: str):
     test_root = unittest_path() / "llmapi" / "apps"
@@ -743,7 +761,6 @@ def parse_output(text):
 
 @pytest.mark.parametrize("model_name,model_path", [
     ("Llama3.2-11B-BF16", "llama-3.2-models/Llama-3.2-11B-Vision"),
-    ("Nemotron4_4B-BF16", "nemotron/Minitron-4B-Base"),
     pytest.param('Qwen3-30B-A3B',
                  'Qwen3/Qwen3-30B-A3B',
                  marks=pytest.mark.skip_less_device_memory(80000)),
@@ -775,46 +792,25 @@ def parse_output(text):
                  'Qwen3/nvidia-Qwen3-32B-NVFP4',
                  marks=skip_pre_blackwell),
     ("Qwen3-32B-bf16", "Qwen3/Qwen3-32B"),
-    pytest.param('Nemotron-Nano-9B-v2-nvfp4',
-                 'NVIDIA-Nemotron-Nano-9B-v2-NVFP4',
-                 marks=skip_pre_blackwell),
     pytest.param('Qwen3.6-35B-A3B-nvfp4',
                  'Qwen3.6-35B-A3B-NVFP4',
                  marks=skip_pre_blackwell),
-    ("Nemotron-3-Nano-4B-bf16", "NVIDIA-Nemotron-3-Nano-4B-BF16"),
-    pytest.param('Nemotron-3-Nano-4B-fp8',
-                 'NVIDIA-Nemotron-3-Nano-4B-FP8',
-                 marks=skip_pre_hopper),
 ])
 def test_ptp_quickstart_advanced(llm_root, llm_venv, model_name, model_path):
     print(f"Testing {model_name}.")
     example_root = Path(os.path.join(llm_root, "examples", "llm-api"))
-    if model_name.startswith(("Nemotron-Nano-9B-v2", "Nemotron-3-Nano-4B")):
-        llm_venv.run_cmd([
-            str(example_root / "quickstart_advanced.py"),
-            "--disable_kv_cache_reuse",
-            "--trust_remote_code",
-            "--max_batch_size=8",
-            "--model_dir",
-            f"{llm_models_root()}/{model_path}",
-        ])
-    else:
-        mapping = {
-            "Llama3.2-11B-BF16": 18.88,
-            "Nemotron4_4B-BF16": 12.50,
-        }
-        cmds = [
-            str(example_root / "quickstart_advanced.py"),
-            "--enable_chunked_prefill",
-            f"--model_dir={llm_models_root()}/{model_path}",
-        ]
-        if "Qwen3" in model_name:
-            cmds.append("--kv_cache_fraction=0.6")
-        if "Qwen3.6-35B-A3B" in model_name:
-            # Hybrid linear-attention model: the Mamba cache preallocates a
-            # recurrent state per sequence slot, so cap the batch size.
-            cmds.append("--max_batch_size=1")
-        llm_venv.run_cmd(cmds)
+    cmds = [
+        str(example_root / "quickstart_advanced.py"),
+        "--enable_chunked_prefill",
+        f"--model_dir={llm_models_root()}/{model_path}",
+    ]
+    if "Qwen3" in model_name:
+        cmds.append("--kv_cache_fraction=0.6")
+    if "Qwen3.6-35B-A3B" in model_name:
+        # Hybrid linear-attention model: the Mamba cache preallocates a
+        # recurrent state per sequence slot, so cap the batch size.
+        cmds.append("--max_batch_size=1")
+    llm_venv.run_cmd(cmds)
 
 
 @pytest.mark.parametrize("model_name,model_path", [

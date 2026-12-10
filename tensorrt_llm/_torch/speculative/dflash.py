@@ -739,6 +739,8 @@ class DFlashSpecMetadata(SpecMetadata):
                     position = int(self.host_position_ids[row_starts[row]])
                     worker._seed_generation_slot(slot, position, updates, bases)
             worker._write_ctx_len(updates, bases)
+            if self.is_cuda_graph and self.is_warmup and worker._ctx_unified_cache:
+                worker._reseed_warmup_generation_slots(self)
 
             # Route unknown request IDs (cuda graph padding or warmup dummies)
             # to dummy slot to avoid corrupting real request's context. A
@@ -1464,6 +1466,9 @@ class DFlashWorker(SpecWorkerBase):
         self, draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager=None
     ):
         self._validate_draft_attention_backend(draft_model)
+        # Read before any fallback below drops the manager: the scheduler pairs
+        # the two pools on this flag whatever the drafter ends up reading.
+        joins_reuse = bool(getattr(draft_kv_cache_manager, "enable_joint_kv_cache_reuse", False))
         self._ctx_unified_cache = self._reads_shared_manager_offsets(
             draft_kv_cache_manager, attn_metadata
         )
@@ -1518,6 +1523,7 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_block_tables_read = None
         self._ctx_block_counts = None
         self._paged_latent_prepare = False
+        self._ctx_reuse_addressable = False
 
         # ctx_len is 1:1 with the target's positions, so max_seq_len bounds it.
         # max_position_embeddings does not: K3's drafter advertises 1048576,
@@ -1737,22 +1743,11 @@ class DFlashWorker(SpecWorkerBase):
             self._ctx_v_buf = (
                 torch.zeros(kv_shape, dtype=dtype, device="cuda") if kv_factor == 2 else None
             )
+        # Marked inited only once the check passes, so a forward that survives
+        # the error repeats it rather than serving unreadable prefixes.
+        self._check_ctx_reuse_addressable(joins_reuse)
         self._ctx_buf_inited = True
-
-        joint_fallback = not self._ctx_reuse_addressable and getattr(
-            draft_kv_cache_manager, "enable_joint_kv_cache_reuse", False
-        )
-        if joint_fallback:
-            # Every fallback above (shape mismatch, stride mismatch, pool layer
-            # count) logs its own reason and then costs only memory -- except
-            # this one, where the scheduler goes on matching prefixes the
-            # drafter can no longer read. Silent, and it looks exactly like the
-            # unpaired build in every metric but acceptance length.
-            logger.warning(
-                "DFlash: the draft KV cache manager joins block reuse but the drafter "
-                "fell back to a private ctx arena, so a reused prefix's drafter K/V "
-                "stays unreachable and acceptance length drops as if unpaired."
-            )
+        joint_fallback = not self._ctx_reuse_addressable and joins_reuse
         self._report_prefix_reuse(cache_manager, joint_fallback)
 
         logger.info(
@@ -1818,6 +1813,37 @@ class DFlashWorker(SpecWorkerBase):
             f"{name}: KV-cache block reuse is on and {why}: {loss}",
             key="dflash_prefix_reuse_report",
         )
+
+    def _check_ctx_reuse_addressable(self, joins_reuse: bool) -> None:
+        """Flag a drafter that cannot read a reused prefix's K/V from its paired pool.
+
+        Every fallback in _lazy_init_ctx_buffers (no draft block offsets, shape
+        or stride mismatch, pool layer count) logs its own reason and then costs
+        only memory -- except under a paired draft pool, where the scheduler
+        goes on matching prefixes the drafter can no longer read. That shows in
+        no metric but acceptance length, so helix context parallelism raises
+        rather than serve at a silently lower acceptance rate.
+        """
+        if self._ctx_reuse_addressable or not joins_reuse:
+            return
+        message = (
+            f"{type(self).__name__}: the draft KV cache manager joins block reuse but "
+            "the drafter fell back to a private ctx arena, so a reused prefix's "
+            "drafter K/V stays unreachable and acceptance length drops as if unpaired."
+        )
+        # The worker gets the mapping repurpose_helix_cp_to_tp() returns, which
+        # drops cp_size to 1 and keeps the Helix CP size in helix_repurposed_cp_size.
+        if self.mapping is not None and (
+            self.mapping.has_cp_helix() or self.mapping.helix_repurposed_cp_size > 1
+        ):
+            raise ValueError(
+                f"{message} Helix context parallelism with block reuse needs the drafter "
+                "to read the draft KV cache manager's pool, but it fell back to a private "
+                f"context arena (attention backend {self._dflash_attention_backend}; any "
+                "fallback reason is logged above). Set kv_cache_config.enable_block_reuse=False "
+                "to run without reuse."
+            )
+        logger.warning(message)
 
     def _ctx_paged_index_args(self):
         """(kv_indices, kv_indptr) for the append op, and what ``rows`` means.
@@ -2075,12 +2101,13 @@ class DFlashWorker(SpecWorkerBase):
             attn_metadata.kv_lens_cuda[nc:bs].clamp_(min=0)
 
     def _reseed_warmup_generation_slots(self, spec_metadata: "DFlashSpecMetadata") -> None:
-        """Seed every generation row's slot from this batch's positions; warmup only.
+        """Seed every generation row's slot from this batch's positions; CUDA-graph warmup only.
 
-        Only CUDA-graph warmup runs a graph batch eagerly. Its dummy requests reuse
-        ids across batches, so a slot keeps the previous batch's length -- which the
-        replay after each capture advances for good -- while this batch may give the
-        same id far fewer pages. A unified cache's allocation check then traps.
+        The warmup's dummy requests reuse ids across graph batches, so a slot keeps
+        the previous batch's length -- which the replay after each capture advances
+        for good -- while this batch may give the same id far fewer pages. A unified
+        cache's allocation check then traps. Run by prepare(), so the seeds are in
+        place for the batch's eager forwards, its capture and the replay after it.
         """
         request_ids = spec_metadata.request_ids or []
         num_contexts = max(0, len(request_ids) - spec_metadata.num_generations)
@@ -2413,12 +2440,6 @@ class DFlashWorker(SpecWorkerBase):
         ):
             # New buffers clear request slots; seed them before generation.
             spec_metadata.prepare()
-        if (
-            self._ctx_unified_cache
-            and spec_metadata.is_cuda_graph
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            self._reseed_warmup_generation_slots(spec_metadata)
         # Before any store: prefill and decode both address pages through it.
         # Returning False here means an empty batch -- the missing-offsets case
         # raises inside, with the metadata type in the message.
