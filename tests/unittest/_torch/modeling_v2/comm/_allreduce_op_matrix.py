@@ -60,6 +60,8 @@ HOST_GROUP: Any = None
 # Decode graph batch sizes a served default engine captures, sampled: the
 # smallest, a power of two, a size that is not one, and the cap.
 GRAPH_BATCH_SIZES = (1, 8, 13, 128)
+NONE_HIDDEN_GRAPH_BATCH_SIZES = (1, 6, 64, 384)
+NONE_ENGRAM_GRAPH_BATCH_SIZES = (1, 64)
 
 
 def _compare(out, ref) -> None:
@@ -78,6 +80,16 @@ def _compare(out, ref) -> None:
       that rounds to bf16 at each rank's addition.
 
     The deepseek cells (hidden 7168) run under the same band.
+
+    Measured on GB300 (SM_103) for `op=NONE` (hidden 3072 and 15360, bf16,
+    5 seeds, 1 to 8192 rows):
+
+    - world 2 (all rows 1..8192) and world 4 on IPC one-shot / two-shot paths
+      (hidden 3072 up to 512 rows, hidden 15360 up to 512 rows): 0.000 ulp
+      per element and 0.000 ulp RMS (bit-exact against fp32-sum reference).
+    - world 4 on NCCL fallback (hidden 3072 at 2048..8192 rows, hidden 15360
+      at 8192 rows): at most 2.60 ulp per element and 0.76 ulp RMS
+      (`rel_l2 <= 2.97e-3`, `cos >= 0.9999955`), well inside the band.
 
     `norm_out` measures closer to a norm of the fp32 sum than to a norm of
     the bf16-rounded `residual_out`, so the reference's norm reads the fp32
@@ -159,11 +171,23 @@ def check_certified_cells() -> None:
     assert cells, f"no cell is certified at world size {WORLD}"
     for i, cell in enumerate(cells):
         spec = cell.spec
+        assert spec["strategy"] == GROUP_ARGS["strategy"], (
+            spec["strategy"],
+            GROUP_ARGS["strategy"],
+        )
         seed = 4000 + 17 * i
         x = _payload(RANK, spec["rows"], spec["hidden"], seed)
-        residual, weight = _residual_and_weight(spec["rows"], spec["hidden"], seed)
+        is_none = spec["op"] == entry.NONE
+        if is_none:
+            residual, weight = None, None
+        else:
+            residual, weight = _residual_and_weight(spec["rows"], spec["hidden"], seed)
         with validating(entry.allreduce):
             out = _call(x, residual, weight, spec["eps"], spec["op"])
+        if is_none:
+            assert isinstance(out, torch.Tensor), (cell.why, type(out))
+        else:
+            assert isinstance(out, tuple) and len(out) == 2, (cell.why, type(out))
         ref = _reference(
             spec["rows"], spec["hidden"], seed, residual, weight, spec["eps"], spec["op"]
         )
@@ -175,9 +199,8 @@ def check_certified_cells() -> None:
 
 
 def check_inputs_are_untouched() -> None:
-    """The fused form returns fresh tensors and writes neither argument --
-    the opposite contract from flashinfer_fused_add_rmsnorm, which a target
-    swaps this entry in for."""
+    """Both fused and plain-sum forms return fresh tensors and write none of
+    their inputs -- the opposite contract from flashinfer_fused_add_rmsnorm."""
     spec = _cells()[0].spec
     x = _payload(RANK, 32, spec["hidden"], 61)
     residual, weight = _residual_and_weight(32, spec["hidden"], 61)
@@ -190,17 +213,29 @@ def check_inputs_are_untouched() -> None:
         assert out.data_ptr() not in (x.data_ptr(), residual.data_ptr()), "output aliases an input"
     dist.barrier()
 
+    for hidden in (3072, 15360):
+        x = _payload(RANK, 32, hidden, 62 + hidden)
+        x0 = x.clone()
+        sum_out = _call(x, None, None, 1e-5, entry.NONE)
+        torch.cuda.synchronize()
+        assert isinstance(sum_out, torch.Tensor), type(sum_out)
+        assert torch.equal(x, x0), f"op=NONE input was written at hidden={hidden}"
+        assert sum_out.data_ptr() != x.data_ptr(), f"op=NONE output aliases input at hidden={hidden}"
+        dist.barrier()
 
-def check_cuda_graph_replay_at_engine_batch_sizes() -> None:
-    """One graph per decode batch size, sharing a pool, replayed after the
-    input buffers are refilled: the engine's decode path."""
-    spec = _cells()[0].spec
-    hidden, eps, op = spec["hidden"], spec["eps"], spec["op"]
+
+def _check_cuda_graph_replay(hidden: int, eps: float, op: int, batch_sizes: tuple[int, ...]) -> None:
+    """Capture one graph per batch size sharing a pool, then replay after
+    refilling input buffers."""
+    is_none = op == entry.NONE
     pool = None
     graphs = {}
-    for rows in GRAPH_BATCH_SIZES:
+    for rows in batch_sizes:
         x = _payload(RANK, rows, hidden, 700 + rows)
-        residual, weight = _residual_and_weight(rows, hidden, 700 + rows)
+        if is_none:
+            residual, weight = None, None
+        else:
+            residual, weight = _residual_and_weight(rows, hidden, 700 + rows)
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
@@ -213,26 +248,37 @@ def check_cuda_graph_replay_at_engine_batch_sizes() -> None:
         ctx = torch.cuda.graph(graph) if pool is None else torch.cuda.graph(graph, pool=pool)
         with ctx:
             outs = _call(x, residual, weight, eps, op)
-        persistent = tuple(o.clone() for o in outs)
+        persistent = outs.clone() if is_none else tuple(o.clone() for o in outs)
         if pool is None:
             pool = graph.pool()
         graphs[rows] = (graph, x, residual, weight, outs, persistent)
         dist.barrier()
 
-    for step, rows in enumerate(reversed(GRAPH_BATCH_SIZES)):
+    for step, rows in enumerate(reversed(batch_sizes)):
         graph, x, residual, weight, outs, _ = graphs[rows]
         seed = 900 + step
         x.copy_(_payload(RANK, rows, hidden, seed))
-        new_residual, _ = _residual_and_weight(rows, hidden, seed)
-        residual.copy_(new_residual)
+        if not is_none:
+            new_residual, _ = _residual_and_weight(rows, hidden, seed)
+            residual.copy_(new_residual)
         graph.replay()
         torch.cuda.synchronize()
         ref = _reference(rows, hidden, seed, residual, weight, eps, op)
+        cloned = outs.clone() if is_none else tuple(o.clone() for o in outs)
         try:
-            _compare(tuple(o.clone() for o in outs), ref)
+            _compare(cloned, ref)
         except AssertionError as exc:
-            raise AssertionError(f"replay rows={rows}: {exc}") from exc
+            raise AssertionError(f"replay op={op} hidden={hidden} rows={rows}: {exc}") from exc
         dist.barrier()
+
+
+def check_cuda_graph_replay_at_engine_batch_sizes() -> None:
+    """One graph per decode batch size, sharing a pool, replayed after the
+    input buffers are refilled: the engine's decode path."""
+    spec = _cells()[0].spec
+    _check_cuda_graph_replay(spec["hidden"], spec["eps"], spec["op"], GRAPH_BATCH_SIZES)
+    _check_cuda_graph_replay(3072, 1e-5, entry.NONE, NONE_HIDDEN_GRAPH_BATCH_SIZES)
+    _check_cuda_graph_replay(15360, 1e-5, entry.NONE, NONE_ENGRAM_GRAPH_BATCH_SIZES)
 
 
 def check_the_gate_discriminates_a_wrong_reduction() -> None:
@@ -253,9 +299,23 @@ def check_the_gate_discriminates_a_wrong_reduction() -> None:
         raise AssertionError("the band accepted a sum that is missing one rank")
     dist.barrier()
 
+    x_none = _payload(RANK, 64, 3072, 82)
+    out_none = _call(x_none, None, None, 1e-5, entry.NONE)
+    short_none = [_payload(r, 64, 3072, 82) for r in range(WORLD - 1)]
+    wrong_none = entry.allreduce.reference(short_none, None, None, 1e-5, entry.NONE)
+    try:
+        _compare(out_none, wrong_none)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("the band accepted an op=NONE sum that is missing one rank")
+    dist.barrier()
+
 
 def check_wrapper_guards() -> None:
-    """The guard refuses a strided input and a missing workspace.
+    """The guard refuses a strided input and a missing workspace for both
+    RESIDUAL_RMS_NORM and NONE, refuses missing residual/norm_weight for
+    RESIDUAL_RMS_NORM, and admits op=NONE with residual=None, norm_weight=None.
 
     `is_valid` is called directly rather than through a guarded op call: a
     guard that wrongly admitted the missing workspace would hand the kernel a
@@ -269,6 +329,8 @@ def check_wrapper_guards() -> None:
     for bad, match in (
         (dict(input=strided), "contiguous"),
         (dict(workspace=None), "workspace"),
+        (dict(residual=None), "RESIDUAL_RMS_NORM"),
+        (dict(norm_weight=None), "RESIDUAL_RMS_NORM"),
     ):
         kwargs = dict(GROUP_ARGS)
         kwargs.update(
@@ -288,6 +350,35 @@ def check_wrapper_guards() -> None:
             assert match in str(exc), (match, str(exc))
         else:
             raise AssertionError(f"is_valid accepted {sorted(bad)}")
+
+    for none_hidden in (3072, 15360):
+        good_kwargs = dict(GROUP_ARGS)
+        good_kwargs.update(
+            input=_payload(RANK, 8, none_hidden, 92),
+            residual=None,
+            norm_weight=None,
+            scale=None,
+            bias=None,
+            op=entry.NONE,
+            eps=1e-5,
+            trigger_completion_at_end=False,
+        )
+        entry.allreduce.is_valid(**good_kwargs)
+        wide_none = _payload(RANK, 8, 2 * none_hidden, 93)
+        strided_none = wide_none[:, :none_hidden]
+        for bad, match in (
+            (dict(input=strided_none), "contiguous"),
+            (dict(workspace=None), "workspace"),
+        ):
+            bad_kwargs = dict(good_kwargs, **bad)
+            try:
+                entry.allreduce.is_valid(**bad_kwargs)
+            except AssertionError as exc:
+                assert match in str(exc), (match, str(exc))
+            else:
+                raise AssertionError(
+                    f"is_valid accepted {sorted(bad)} for op=NONE hidden={none_hidden}"
+                )
     dist.barrier()
 
 

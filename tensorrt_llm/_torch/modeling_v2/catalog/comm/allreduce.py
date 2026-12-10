@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Sum across ranks, then add the residual and RMS-normalize, via the trtllm allreduce op."""
+"""Sum across ranks, optionally adding residual and RMS-normalizing, via the trtllm allreduce op."""
 
 from __future__ import annotations
 
@@ -13,7 +13,10 @@ from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 
 from .._op import Arch, Cell, OpWrapper
 
-#: The fusion this entry certifies: `residual_out = sum(input) + residual`,
+#: Plain sum across ranks with no fused residual add or RMSNorm.
+NONE = int(AllReduceFusionOp.NONE)
+
+#: Fused residual add and RMSNorm: `residual_out = sum(input) + residual`,
 #: `norm_out = rmsnorm(residual_out) * norm_weight`.
 RESIDUAL_RMS_NORM = int(AllReduceFusionOp.RESIDUAL_RMS_NORM)
 
@@ -95,6 +98,14 @@ class Allreduce(OpWrapper):
     _DEEPSEEK = dict(
         hidden=7168, dtype=torch.bfloat16, eps=1e-6, op=RESIDUAL_RMS_NORM, strategy=AUTO
     )
+    # Hy4-Flash plain-sum (op=NONE) calls after o_proj, dense/MoE FFN, DFly2
+    # projections (hidden=3072) and head-sharded Engram fused KV (hidden=15360).
+    _HY4_FLASH_HIDDEN = dict(
+        hidden=3072, dtype=torch.bfloat16, eps=1e-5, op=NONE, strategy=AUTO
+    )
+    _HY4_FLASH_ENGRAM_KV = dict(
+        hidden=15360, dtype=torch.bfloat16, eps=1e-5, op=NONE, strategy=AUTO
+    )
 
     CELLS: tuple[Cell, ...] = (
         Cell(why="decode, one token, tp4", spec=dict(world=4, rows=1, **_GPT_OSS)),
@@ -124,6 +135,66 @@ class Allreduce(OpWrapper):
             why="deepseek, a full 8192-token prefill chunk, tp2",
             spec=dict(world=2, rows=8192, **_DEEPSEEK),
         ),
+        Cell(
+            why="hy4-flash plain sum, decode one token, tp4",
+            spec=dict(world=4, rows=1, **_HY4_FLASH_HIDDEN),
+        ),
+        Cell(
+            why="hy4-flash plain sum, dflash single-request block width 6, tp4",
+            spec=dict(world=4, rows=6, **_HY4_FLASH_HIDDEN),
+        ),
+        Cell(
+            why="hy4-flash plain sum, decode batch 64, tp4",
+            spec=dict(world=4, rows=64, **_HY4_FLASH_HIDDEN),
+        ),
+        Cell(
+            why="hy4-flash plain sum, dflash max-batch verify 384, tp4",
+            spec=dict(world=4, rows=384, **_HY4_FLASH_HIDDEN),
+        ),
+        Cell(
+            why="hy4-flash plain sum, prefill chunk 512 on one-shot IPC path, tp4",
+            spec=dict(world=4, rows=512, **_HY4_FLASH_HIDDEN),
+        ),
+        Cell(
+            why="hy4-flash plain sum, full 8192-token prefill chunk on NCCL path, tp4",
+            spec=dict(world=4, rows=8192, **_HY4_FLASH_HIDDEN),
+        ),
+        Cell(
+            why="hy4-flash engram fused KV plain sum, decode one token, tp4",
+            spec=dict(world=4, rows=1, **_HY4_FLASH_ENGRAM_KV),
+        ),
+        Cell(
+            why="hy4-flash engram fused KV plain sum, decode batch 64, tp4",
+            spec=dict(world=4, rows=64, **_HY4_FLASH_ENGRAM_KV),
+        ),
+        Cell(
+            why="hy4-flash engram fused KV plain sum, prefill chunk 512 on two-shot IPC path, tp4",
+            spec=dict(world=4, rows=512, **_HY4_FLASH_ENGRAM_KV),
+        ),
+        Cell(
+            why="hy4-flash engram fused KV plain sum, full 8192-token prefill (>64 MiB NCCL path), tp4",
+            spec=dict(world=4, rows=8192, **_HY4_FLASH_ENGRAM_KV),
+        ),
+        Cell(
+            why="hy4-flash plain sum, decode one token, tp2",
+            spec=dict(world=2, rows=1, **_HY4_FLASH_HIDDEN),
+        ),
+        Cell(
+            why="hy4-flash plain sum, prefill chunk 5120 on one-shot IPC path, tp2",
+            spec=dict(world=2, rows=5120, **_HY4_FLASH_HIDDEN),
+        ),
+        Cell(
+            why="hy4-flash plain sum, full 8192-token prefill chunk on NCCL path, tp2",
+            spec=dict(world=2, rows=8192, **_HY4_FLASH_HIDDEN),
+        ),
+        Cell(
+            why="hy4-flash engram fused KV plain sum, decode one token, tp2",
+            spec=dict(world=2, rows=1, **_HY4_FLASH_ENGRAM_KV),
+        ),
+        Cell(
+            why="hy4-flash engram fused KV plain sum, full 8192-token prefill (>64 MiB NCCL path), tp2",
+            spec=dict(world=2, rows=8192, **_HY4_FLASH_ENGRAM_KV),
+        ),
         # Eight ranks in one node is a B200/B300 layout only: a GB200/GB300
         # tp8 spans two trays and takes `comm/mnnvl_allreduce` instead.
         Cell(why="decode, one token, tp8 in one node", spec=dict(world=8, rows=1, **_GPT_OSS)),
@@ -152,12 +223,48 @@ class Allreduce(OpWrapper):
             why="deepseek, a full 8192-token prefill chunk, tp8 in one node",
             spec=dict(world=8, rows=8192, **_DEEPSEEK),
         ),
+        Cell(
+            why="hy4-flash plain sum, decode one token, tp8 in one node",
+            spec=dict(world=8, rows=1, **_HY4_FLASH_HIDDEN),
+        ),
+        Cell(
+            why="hy4-flash plain sum, decode batch 64, tp8 in one node",
+            spec=dict(world=8, rows=64, **_HY4_FLASH_HIDDEN),
+        ),
+        Cell(
+            why="hy4-flash plain sum, full 8192-token prefill chunk, tp8 in one node",
+            spec=dict(world=8, rows=8192, **_HY4_FLASH_HIDDEN),
+        ),
+        Cell(
+            why="hy4-flash engram fused KV plain sum, decode one token, tp8 in one node",
+            spec=dict(world=8, rows=1, **_HY4_FLASH_ENGRAM_KV),
+        ),
+        Cell(
+            why="hy4-flash engram fused KV plain sum, full 8192-token prefill, tp8 in one node",
+            spec=dict(world=8, rows=8192, **_HY4_FLASH_ENGRAM_KV),
+        ),
     )
 
     note = """
-    Only `RESIDUAL_RMS_NORM` is certified: it is the one fusion the targets
-    call. `reference` also computes `NONE`; the quantizing fusions (FP8, NVFP4
-    outputs) are not modelled.
+    Compiled-in C++/CUDA custom ops (`torch.ops.trtllm.allreduce` and
+    `torch.ops.trtllm.allreduce_pg`, registered in
+    `cpp/tensorrt_llm/thop/allreduceOp.cpp`), dispatching via `AllreduceOp` to
+    intra-node Lamport one-shot / sync two-shot IPC kernels
+    (`allReduceFusionKernels.cu`, FP32 accumulation by default) or NCCL
+    fallback when `message_size_bytes > 64 MiB` (default IPC workspace) or the
+    SM100+ strategy lookup table selects `NCCL`.
+
+    Both `RESIDUAL_RMS_NORM` and `NONE` (plain sum, returning one tensor with
+    `residual=None, norm_weight=None`) are certified at `strategy=AUTO` in
+    `bfloat16`. The quantizing fusions (FP8, NVFP4 outputs) and `RMS_NORM` are
+    not modelled or certified.
+
+    Measured on SM_103 (GB300 4-GPU tray) for `op=NONE`, `strategy=AUTO` at
+    `hidden in {3072, 15360}`, `rows in 1..8192`, `world in {2, 4}`: bit-exact
+    (`0.000` ULP) across all IPC `ONESHOT` / `TWOSHOT` paths and all `world=2`
+    cells, and `<= 2.60` ULP per-element / `<= 0.76` ULP relative RMS
+    (`rel_l2 <= 2.97e-3`, `cos >= 0.9999955`) on `world=4` `NCCL` fallback
+    (`rows >= 2048` at `hidden=3072`, `rows=8192` at `hidden=15360`).
 
     The cells run the `_pg` symbol, because the certification matrix starts its
     ranks without MPI. A served engine under `mpirun` or
@@ -166,6 +273,16 @@ class Allreduce(OpWrapper):
 
     `trigger_completion_at_end` only changes when the next kernel may launch
     under PDL. It is not a cell axis.
+
+    Limits and uncertified scope:
+    - C++ `AllreduceOp` stores `int size = input.numel()` (`< 2^31` elements:
+      `<= 699,050` rows at `hidden=3072`, `<= 139,810` rows at `hidden=15360`).
+    - `world=8` `op=NONE` cells are declared for single-node 8-GPU topology
+      (B200/B300) and are uncertified on a 4-GPU GB300 tray; across trays this
+      op falls back to NCCL.
+    - Explicit non-`AUTO` strategies, dtypes other than `bfloat16`, 0-row
+      inputs, and fusions other than `RESIDUAL_RMS_NORM` and `NONE` are
+      uncertified.
     """
 
     def __call__(
@@ -242,7 +359,7 @@ class Allreduce(OpWrapper):
         for x in inputs_in_rank_order:
             acc += x.float()
         dtype = inputs_in_rank_order[0].dtype
-        if op == int(AllReduceFusionOp.NONE):
+        if op == NONE:
             return acc.to(dtype)
         assert op == RESIDUAL_RMS_NORM, f"reference covers NONE and RESIDUAL_RMS_NORM, not {op}"
         h = acc + residual.float()
