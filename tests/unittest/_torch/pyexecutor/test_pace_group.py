@@ -60,37 +60,55 @@ def _node_ranks():
     return lead, follow, leader, follower
 
 
+def _helper_or_skip(load, needs: str):
+    """``load()`` from NIQL's helper, skipping only where there is no helper to load.
+
+    The helper is ``TLLM_REMOTE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``. One that is
+    there but cannot be loaded or lacks an export fails the test, as in the idle-notification
+    tests: a skip would hide the broken helper that these tests drive.
+    """
+    if not os.environ.get(remote_wake._LIBRARY_ENV) and not os.path.exists(
+        remote_wake._TH_COMMON_LIBRARY
+    ):
+        pytest.skip(f"needs {needs} (libth_common.so or TLLM_REMOTE_WAKE_LIBRARY)")
+    return load()
+
+
 def _needs_niql():
-    try:
-        remote_wake.remote_library()
-    except OSError as error:
-        pytest.skip(f"needs NIQL's helper (TLLM_REMOTE_WAKE_LIBRARY): {error}")
+    _helper_or_skip(remote_wake.remote_library, "NIQL's helper")
 
 
 def _wake_pair():
-    """A connected wake-only NIQL TCP pair on loopback: (writer, reader)."""
+    """A connected wake-only NIQL TCP pair on loopback: (writer, reader). A setup that fails
+    closes what it opened, once its admit thread has ended."""
     _needs_niql()
     reader = remote_wake.Channel(remote_wake.TcpDomain("127.0.0.1"), receive=True, wake=True)
-    writer = remote_wake.Channel(remote_wake.TcpDomain("127.0.0.1"), receive=False, wake=True)
-    deadline = time.monotonic() + 5
-    admitted = []
-    admit = threading.Thread(
-        target=lambda: admitted.append(reader.connect(writer.blob(), deadline))
-    )
-    admit.start()
-    writer.connect(reader.blob(), deadline)
-    admit.join(5)
-    assert admitted == [None]
+    writer = admit = None
+    try:
+        writer = remote_wake.Channel(remote_wake.TcpDomain("127.0.0.1"), receive=False, wake=True)
+        deadline = time.monotonic() + 5
+        admitted = []
+        admit = threading.Thread(
+            target=lambda: admitted.append(reader.connect(writer.blob(), deadline))
+        )
+        admit.start()
+        writer.connect(reader.blob(), deadline)
+        admit.join(5)
+        assert admitted == [None]
+    except BaseException:
+        if admit is not None and admit.ident is not None:
+            admit.join(10)
+        for channel in (writer, reader):
+            if channel is not None:
+                channel.close()
+        raise
     return writer, reader
 
 
 def _group_library():
     """NIQL's wake group, from the helper that opens the channels."""
     _needs_niql()
-    try:
-        return remote_wake.group_library()
-    except OSError as error:
-        pytest.skip(f"needs NIQL's wake group (TLLM_REMOTE_WAKE_LIBRARY): {error}")
+    return _helper_or_skip(remote_wake.group_library, "NIQL's wake group")
 
 
 def _remote_ranks():
@@ -208,12 +226,36 @@ def test_the_leader_ends_every_pace_within_its_bound(ranks):
     assert ended
 
 
+def _waits_again(follower: PaceGroup) -> threading.Event:
+    """Set when the follower starts its second wait for go in a pace: it has read the first go
+    (its word's value, or its go channel's record) and waits on."""
+    started = threading.Event()
+    calls = []
+    if follower._word is not None:
+        owner, name = follower._word, "wait"
+    else:
+        owner, name = follower._go[0][1], "receive"
+    real = getattr(owner, name)
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 2:
+            started.set()
+        return real(*args, **kwargs)
+
+    setattr(owner, name, counted)
+    return started
+
+
 def test_a_stale_go_costs_a_wake_not_a_pace(ranks):
-    """A go for an earlier pace (one the follower left at its bound) does not end a later one."""
+    """A go for an earlier pace (one the follower left at its bound) does not end a later one. The
+    later pace's go comes only once the follower has read the stale one and waits again.
+    Fail-before (a fixed sleep): a follower that started late and took any go passed."""
     lead, follow, leader, follower = ranks
     leader.pace(1, lead.rings(), 0.0)  # go(1); the follower was not pacing
+    waits_again = _waits_again(follower)
     thread, ended = _pacing(follower, follow, 2)
-    time.sleep(0.1)
+    assert waits_again.wait(5), "the follower did not read the stale go and wait again"
     assert not ended, "a stale go ended the pace"
     leader.pace(2, lead.rings(), 0.0)
     thread.join(5)
@@ -599,9 +641,39 @@ def test_a_gone_follower_does_not_hold_up_the_others_go():
         assert events == _go_posts(go, 9) + [("word", pace_group._word_value(9))]
 
 
+def _parked_on_word(thread: threading.Thread, address: int) -> None:
+    """Return once ``thread`` sleeps in its futex wait on ``address`` (up to 5 s).
+
+    A sleeping state alone does not tell (the thread may wait for the GIL), so its system call is
+    read; where it cannot be for a live thread, the test is skipped. A thread that has exited
+    never parked: that fails the test.
+    """
+    from tensorrt_llm._torch.pyexecutor import cpu_wake
+
+    path = f"/proc/{os.getpid()}/task/{thread.native_id}/syscall"
+    expected = [str(cpu_wake._SYS_FUTEX[os.uname().machine]), hex(address)]
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            with open(path) as syscall_file:
+                fields = syscall_file.read().split()
+        except OSError:
+            if not thread.is_alive():
+                pytest.fail("The waiter exited before it parked")
+            pytest.skip("cannot see the waiter park: its system call is unreadable")
+        if fields[:2] == expected:
+            return
+        time.sleep(0.001)
+    pytest.fail("The waiter did not park on its word")
+
+
 def test_go_reaches_every_remote_follower_and_the_node_in_one_call():
     """NIQL for real: one pace's go on two TCP go pairs and on the pace's word, which wakes the
-    same-node follower."""
+    same-node follower. The go comes once that follower is seen parked on its word, and its own
+    bound is far past the second the test gives it, so only the wake ends its wait in time. On
+    any failure the leader's close wakes it, and its mapping closes only after it leaves.
+    Fail-before: a fanout that stored the value without the futex wake passed, and a failure
+    could unmap the word under a parked waiter."""
     library = _group_library()
     if not node_wake_supported():
         pytest.skip("needs the node wake tier")
@@ -612,18 +684,24 @@ def test_go_reaches_every_remote_follower_and_the_node_in_one_call():
     go = [(rank, writer, remote_wake.new_key()) for rank, (writer, _) in enumerate(pairs, start=1)]
     fanout = remote_wake.NoticeFanout(library, go, word.wake_word())
     leader = PaceGroup(lead, leader=True, word=word, go=go, fanout=fanout)
+    waiter = None
     try:
         seen = []
-        waiter = threading.Thread(target=lambda: seen.append(peer.wait(0, 5.0)))
+        waiter = threading.Thread(target=lambda: seen.append(peer.wait(0, 30.0)))
         waiter.start()
+        _parked_on_word(waiter, peer._address)
         leader.pace(3, lead.rings(), 0.0)
-        waiter.join(5)
+        waiter.join(1)
+        assert not waiter.is_alive(), "the go did not wake the parked waiter"
         assert seen == [pace_group._word_value(3)]
         for (_, reader), (_, _, key) in zip(pairs, go):
             assert remote_wake.open_pace(key, reader.receive(time.monotonic() + 5), go=True) == 3
     finally:
-        leader.close()
-        peer.close()
+        leader.close()  # its word's close wakes a waiter still parked
+        if waiter is not None and waiter.ident is not None:
+            waiter.join(35)
+        if waiter is None or not waiter.is_alive():
+            peer.close()
         for _, reader in pairs:
             reader.close()
         os.close(lead.fileno())

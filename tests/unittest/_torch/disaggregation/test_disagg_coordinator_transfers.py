@@ -1488,6 +1488,49 @@ def test_native_send_keeps_idle_and_shutdown_polling_until_sampler_release(
     )
 
 
+@pytest.mark.parametrize("paces", [False, True], ids=["fixed_sleep", "paces_on_progress"])
+def test_the_fetch_registers_the_waiting_queues_next_reordering(monkeypatch, paces) -> None:
+    """The production fetch, once its new requests are in, registers the waiting queue's next
+    reordering as a deadline of the pacing's wait, where the pacing may wait; with the fixed
+    sleep there is nothing to register. Fail-before: a registration under a branch that never
+    ran passed the source check alone."""
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    registered = []
+    monkeypatch.setattr(
+        py_executor, "_wake_on_clock_due", lambda executor, delay: registered.append(delay)
+    )
+    executor = object.__new__(PyExecutor)
+    executor.active_requests = []
+    executor.dist = SimpleNamespace(rank=0, tp_size=1, world_size=1)
+    executor.waiting_queue = Mock()
+    executor.waiting_queue.__len__ = Mock(return_value=0)
+    executor.waiting_queue.seconds_until_reorder.return_value = 4.0
+    executor.kv_connector_manager = None
+    executor.enable_attention_dp = False
+    executor.is_shutdown = False
+    executor.control_requests = []
+    executor._disable_mpi = False
+    executor.enable_iter_perf_stats = False
+    executor.request_accumulated = []
+    executor.canceled_req_ids = []
+    executor.hang_detector = SimpleNamespace(pause=nullcontext)
+    executor.request_broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
+    executor.executor_request_queue = Mock()
+    executor.executor_request_queue.get_from_request_queue.return_value = []
+    executor._paces_on_transfer_progress = paces
+    harness = _Harness()
+    executor.kv_cache_transceiver = harness.transceiver
+    harness.transceiver.kv_transfer_poll_interval_ms = 25
+    executor._disagg_coordinator = harness.coordinator
+    executor.async_transfer_manager = harness.transfers
+
+    executor._fetch_and_enqueue_requests(executor.waiting_queue, total_num_live_requests=0)
+
+    executor.waiting_queue.add_requests.assert_called_once_with([])
+    assert registered == ([4.0] if paces else [])
+
+
 @pytest.mark.parametrize("queued", [False, True], ids=["queue_empty", "request_queued"])
 def test_pace_idle_does_not_delay_a_queued_request(monkeypatch, queued) -> None:
     """A request already in the request queue is work the next iteration
