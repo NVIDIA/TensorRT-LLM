@@ -202,6 +202,10 @@ class Buffers:
                                          dtype)
 
                 for block in list(candidate_blocks):
+                    if (active_capture_pool is not None
+                            and block.pool_id is not None
+                            and block.pool_id != active_capture_pool):
+                        continue
                     if not block.is_reserved:
                         # Need to call del BufferBlock.buffer, otherwise memory isn't
                         # released and OOM may happen.
@@ -215,9 +219,9 @@ class Buffers:
                 # The new buffer is created with uint8 to represent raw bytes.
                 new_buffer_tensor = None
                 allocated_pool_id = active_capture_pool
-                try:
-                    shared_pool = get_shared_pool()
-                    if isinstance(shared_pool, torch.cuda.MemPool):
+                shared_pool = get_shared_pool()
+                if isinstance(shared_pool, torch.cuda.MemPool):
+                    try:
                         with torch.cuda.memory.use_mem_pool(shared_pool):
                             new_buffer_tensor = torch.empty(
                                 (required_memory_size, ),
@@ -225,18 +229,14 @@ class Buffers:
                                 dtype=torch.uint8)
                         if allocated_pool_id is None:
                             allocated_pool_id = _normalize_pool_id(shared_pool)
-                    else:
-                        new_buffer_tensor = torch.empty(
-                            (required_memory_size, ),
-                            device='cuda',
-                            dtype=torch.uint8)
-                except Exception as ex:
-                    # Need to check if this is an OOM exception
-                    logger.debug(
-                        f"Exception happened to create tensor from given memory pool: {str(ex)}"
-                    )
-                    # if exception happens during allocating memory from shared pool, retry
-                    # to allocate from default pool
+                    except Exception as ex:
+                        # Need to check if this is an OOM exception
+                        logger.debug(
+                            f"Exception happened to create tensor from given memory pool: {str(ex)}"
+                        )
+                if new_buffer_tensor is None:
+                    # Allocate from the default pool when no MemPool is active
+                    # or when allocating from the shared MemPool failed.
                     new_buffer_tensor = torch.empty((required_memory_size, ),
                                                     device='cuda',
                                                     dtype=torch.uint8)

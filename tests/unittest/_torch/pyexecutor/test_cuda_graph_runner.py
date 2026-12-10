@@ -959,10 +959,9 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
             lambda shape, *, device=None, dtype=torch.uint8: orig_empty(shape, dtype=dtype),
         )
         local_bufs = Buffers()
+        pool_a_unreserved = orig_empty((8,), dtype=torch.uint8)
         local_bufs.buffers["iso"] = [
-            BufferBlock(
-                buffer=orig_empty((8,), dtype=torch.uint8), is_reserved=True, pool_id=(1, 1)
-            ),
+            BufferBlock(buffer=pool_a_unreserved, is_reserved=False, pool_id=(1, 1)),
             BufferBlock(
                 buffer=orig_empty((64,), dtype=torch.uint8), is_reserved=True, pool_id=(1, 2)
             ),
@@ -975,8 +974,32 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
             fresh = local_bufs.get_buffer([128], torch.uint8, "iso", True)
             assert fresh.numel() == 128
             assert local_bufs.buffers["iso"][-1].pool_id == (1, 2)
+        # Pool (1, 2)'s miss must not evict pool (1, 1)'s unreserved block.
+        with mbu.with_capture_pool((1, 1)):
+            reused_a = local_bufs.get_buffer([4], torch.uint8, "iso", False)
+            assert reused_a.untyped_storage().data_ptr() == (
+                pool_a_unreserved.untyped_storage().data_ptr()
+            )
 
-        # 4. Re-entrant clear_for_pool (e.g. from a GC finalizer during get_buffer)
+        # 4. Default-pool allocation failure propagates without retrying torch.empty.
+        fail_attempts = {"count": 0}
+
+        def _failing_empty(*args: object, **kwargs: object) -> torch.Tensor:
+            fail_attempts["count"] += 1
+            raise RuntimeError("simulated default alloc failure")
+
+        monkeypatch.setattr(torch, "empty", _failing_empty)
+        with mbu.with_shared_pool(None):
+            with pytest.raises(RuntimeError, match="simulated default alloc failure"):
+                local_bufs.get_buffer([4], torch.uint8, "fail_once", False)
+        assert fail_attempts["count"] == 1
+        monkeypatch.setattr(
+            torch,
+            "empty",
+            lambda shape, *, device=None, dtype=torch.uint8: orig_empty(shape, dtype=dtype),
+        )
+
+        # 5. Re-entrant clear_for_pool (e.g. from a GC finalizer during get_buffer)
         #    defers release until get_buffer exits instead of mutating live blocks.
         reentrant_backing = orig_empty((16,), dtype=torch.uint8)
         reentrant_triggered = {"done": False}
