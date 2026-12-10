@@ -268,6 +268,16 @@
       "path": "cuda_graph_config.enable_padding"
     },
     {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "cuda_graph_config.expected_isl"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "cuda_graph_config.expected_osl"
+    },
+    {
       "allowed_values": [
         "num_tokens",
         "batch_size"
@@ -319,6 +329,11 @@
       "capture_policy": "list[int]|none",
       "kind": "value",
       "path": "cuda_graph_config.seq_lens"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "cuda_graph_config.shared_prefix_tokens"
     },
     {
       "capture_policy": "bool",

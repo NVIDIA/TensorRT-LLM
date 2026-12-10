@@ -49,6 +49,7 @@ from tensorrt_llm.llmapi.llm_args import MiniMaxM3SparseAttentionConfig
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType, Mapping
 
+from .admit_limit import apply_admit_limit
 from .metadata import resolve_mamba_metadata_cls
 
 if TYPE_CHECKING:
@@ -635,6 +636,13 @@ class DecoderWarmup:
         with self._warmup_timer.phase("fp8_low_m_gemms"):
             self._prewarm_fp8_low_m_gemms()
         with self._warmup_timer.phase("cuda_graph_capture"):
+            apply_admit_limit(
+                self._config,
+                self._graphs.cuda_graph_runner,
+                resource_manager,
+                self.dist,
+                self.mapping,
+            )
             # KV-cache estimation always uses both passes, so the KV-cache size ignores the
             # single-pass switch. TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 drops the eager
             # forward each shape runs right before its capture, in this executor and the other.

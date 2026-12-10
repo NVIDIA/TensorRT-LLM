@@ -617,6 +617,8 @@ class ModelEngine:
             watermark_config=self.llm_args.watermark_config,
             is_disagg=is_disagg_enabled(self.llm_args.cache_transceiver_config),
             steady_decode_prepare=runtime_hooks_of(self.model).steady_decode_prepare,
+            free_gpu_memory_fraction=self.llm_args.kv_cache_config.free_gpu_memory_fraction,
+            capacity_scheduler_policy=self.llm_args.scheduler_config.capacity_scheduler_policy,
             **extra_fields,
         )
 

@@ -246,12 +246,17 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
     graphs._agreement = SimpleNamespace(is_distributed_forward=lambda: False)
     warmup = object.__new__(DecoderWarmup)
     warmup.model = model
+    warmup.dist = None
     warmup.mapping = SimpleNamespace(cp_size=1, has_cp_helix=lambda: False)
     warmup.sparse_attention_config = None
     warmup._inputs = SimpleNamespace(guided_decoder=None)
     warmup._metrics = {}
     warmup._config = SimpleNamespace(
-        max_beam_width=1, max_batch_size=8, max_num_tokens=64, max_seq_len=128
+        cuda_graph_config=None,
+        max_beam_width=1,
+        max_batch_size=8,
+        max_num_tokens=64,
+        max_seq_len=128,
     )
     warmup._warmup_timer = _WarmupTimer(rank=0)
     warmup._agreement = SimpleNamespace(agree_flag=lambda value: value, agree_shapes=lambda s: s)
