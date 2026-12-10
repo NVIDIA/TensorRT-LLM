@@ -774,7 +774,12 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
                 transfer_mod.AgentResult.FAILED,
                 kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
             ),
-            transfer_mod._make_aux_result_msg(7, 401, transfer_mod.AgentResult.FAILED),
+            transfer_mod._make_aux_result_msg(
+                7,
+                401,
+                transfer_mod.AgentResult.FAILED,
+                kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+            ),
         ]
         assert session.status is SessionStatus.ERROR
         assert "prompt_embeds mismatch for disagg_request_id=401" in str(session.exception)

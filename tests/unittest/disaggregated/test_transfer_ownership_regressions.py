@@ -2265,6 +2265,7 @@ def _bounce_aux_write_meta(aux_task, rid):
         agent_generation=0,
         expected_transfers=1,
         meta_type=transfer_mod.WriteMetaType.AUX,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
 
 
@@ -2488,7 +2489,9 @@ def test_aux_worker_reports_failure_when_routed_cancel_wins_admission(monkeypatc
     sender._deliver_aux_to_agent(_bounce_aux_write_meta(aux_task, rid))
 
     dealer.send.assert_called_once_with(
-        transfer_mod._make_aux_result_msg(0, rid, AgentResult.FAILED)
+        transfer_mod._make_aux_result_msg(
+            0, rid, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        )
     )
     queued = [
         item[1] for item in list(sender._send_task_queues[0].queue) if isinstance(item, tuple)
@@ -2754,7 +2757,9 @@ def test_sender_failed_result_routes_messages_directly_in_order(monkeypatch) -> 
     make_kv_result.assert_called_once_with(
         5, rid, 0, True, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
     )
-    make_aux_result.assert_called_once_with(5, rid, AgentResult.FAILED)
+    make_aux_result.assert_called_once_with(
+        5, rid, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+    )
     sender._get_or_connect_dealer.assert_called_once_with("receiver")
     assert [send.args[0] for send in dealer.send.call_args_list] == [kv_message, aux_message]
 
@@ -3485,7 +3490,10 @@ def test_recovery_failure_retains_aux_slot_after_kv_settles(monkeypatch) -> None
             ),
         )
     receiver._process_aux_agent_result(
-        b"ctx", transfer_mod._make_aux_result_msg(3, rid, AgentResult.SUCCESS)
+        b"ctx",
+        transfer_mod._make_aux_result_msg(
+            3, rid, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        ),
     )
     receiver._handle_cancel_session([MessageType.CANCEL_SESSION, b"120", b"FAILED"])
     executor._handle_canceled_requests()
@@ -3496,7 +3504,10 @@ def test_recovery_failure_retains_aux_slot_after_kv_settles(monkeypatch) -> None
         aux.alloc_slot()
 
     receiver._process_aux_agent_result(
-        b"ctx", transfer_mod._make_aux_result_msg(4, rid, AgentResult.FAILED)
+        b"ctx",
+        transfer_mod._make_aux_result_msg(
+            4, rid, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        ),
     )
     executor._handle_canceled_requests()
     executor.disagg.reap_gen_receives(0)
@@ -3565,7 +3576,10 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
                 ),
             )
         receiver._process_aux_agent_result(
-            b"ctx", transfer_mod._make_aux_result_msg(3, rid, AgentResult.SUCCESS)
+            b"ctx",
+            transfer_mod._make_aux_result_msg(
+                3, rid, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+            ),
         )
         if failure_marker_first:
             receiver._handle_cancel_session(
@@ -3583,7 +3597,10 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
         aux.alloc_slot()
 
     receiver._process_aux_agent_result(
-        b"ctx", transfer_mod._make_aux_result_msg(4, rid, AgentResult.FAILED)
+        b"ctx",
+        transfer_mod._make_aux_result_msg(
+            4, rid, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        ),
     )
     executor.disagg.poll_gen_transfers()
     executor.disagg.poll_gen_transfers()
@@ -4155,6 +4172,7 @@ def test_aux_build_failure_reports_safe_pre_submission_failure(monkeypatch) -> N
         dst_ptrs=np.array([0x2000], dtype=np.int64),
         sizes=np.array([0x100], dtype=np.int64),
         meta_type=transfer_mod.WriteMetaType.AUX,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
     monkeypatch.setattr(
         transfer_mod.Sender,
@@ -4174,6 +4192,7 @@ def test_aux_build_failure_reports_safe_pre_submission_failure(monkeypatch) -> N
             b"5",
             b"98",
             AgentResult.FAILED.value.encode("ascii"),
+            _KV_RESULT_REPORT_TOKEN,
         ]
     )
 
@@ -4413,7 +4432,7 @@ def test_ambiguous_sender_result_retains_source_and_reports_in_doubt(
         assert [call.args[0] for call in emit_event.call_args_list] == expected_events
     else:
         sender._deliver_aux_to_agent(write_meta)
-        assert dealer.send.call_args.args[0][-1] == AgentResult.IN_DOUBT.value.encode("ascii")
+        assert dealer.send.call_args.args[0][3] == AgentResult.IN_DOUBT.value.encode("ascii")
         session.set_exception.assert_called_once_with(
             f"aux transfer agent request failed: {detail}"
         )

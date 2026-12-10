@@ -640,12 +640,20 @@ def _make_kv_result_msg(
     ]
 
 
-def _make_aux_result_msg(instance_rank: int, unique_rid: int, result: AgentResult) -> list[bytes]:
+def _make_aux_result_msg(
+    instance_rank: int, unique_rid: int, result: AgentResult, *, kv_result_report_token: bytes
+) -> list[bytes]:
+    """Build an AUX_AGENT_RESULT message.
+
+    The writer echoes the KV report token the receiver handed it, so a forged
+    auxiliary result is dropped like a forged KV result.
+    """
     return [
         MessageType.AUX_AGENT_RESULT,
         str(instance_rank).encode("ascii"),
         str(unique_rid).encode("ascii"),
         result.value.encode("ascii"),
+        bytes(kv_result_report_token),
     ]
 
 
@@ -1154,7 +1162,12 @@ class Sender(SenderBase):
 
     def _send_aux_failed(self, write_meta: WriteMeta) -> None:
         self._get_result_dealer(write_meta.peer_endpoint).send(
-            _make_aux_result_msg(self._instance_rank, write_meta.unique_rid, AgentResult.FAILED)
+            _make_aux_result_msg(
+                self._instance_rank,
+                write_meta.unique_rid,
+                AgentResult.FAILED,
+                kv_result_report_token=write_meta.kv_result_report_token,
+            )
         )
 
     def _send_kv_no_submission(self, write_meta: WriteMeta) -> None:
@@ -2114,6 +2127,7 @@ class Sender(SenderBase):
                         AgentResult.FAILED
                         if pending.bounce_status is not None
                         else AgentResult.FAILED_QUIESCED,
+                        kv_result_report_token=meta.kv_result_report_token,
                     )
                 else:
                     message = _make_kv_result_msg(
@@ -2518,6 +2532,7 @@ class Sender(SenderBase):
                             self._instance_rank,
                             write_meta.unique_rid,
                             AgentResult.FAILED,
+                            kv_result_report_token=write_meta.kv_result_report_token,
                         )
                     )
                 return
@@ -2573,7 +2588,12 @@ class Sender(SenderBase):
             if agent_result == AgentResult.IN_DOUBT:
                 self._retain_in_doubt_transfer(
                     write_meta,
-                    _make_aux_result_msg(self._instance_rank, write_meta.unique_rid, agent_result),
+                    _make_aux_result_msg(
+                        self._instance_rank,
+                        write_meta.unique_rid,
+                        agent_result,
+                        kv_result_report_token=write_meta.kv_result_report_token,
+                    ),
                 )
                 return
             if pending_bounce_status is not None:
@@ -2588,6 +2608,7 @@ class Sender(SenderBase):
                     self._instance_rank,
                     write_meta.unique_rid,
                     agent_result,
+                    kv_result_report_token=write_meta.kv_result_report_token,
                 )
             )
             if not owned:
@@ -2898,6 +2919,7 @@ class Sender(SenderBase):
             peer_endpoint=peer_ri.self_endpoint,
             unique_rid=task._unique_rid,
             meta_type=WriteMetaType.AUX,
+            kv_result_report_token=req_info.kv_result_report_token,
         )
 
     def dispatch_task(
@@ -3395,6 +3417,7 @@ class Sender(SenderBase):
                         self._instance_rank,
                         info.unique_rid,
                         AgentResult.FAILED,
+                        kv_result_report_token=info.kv_result_report_token,
                     )
                 )
             self._route_result_messages_to_receiver(
@@ -3421,6 +3444,7 @@ class Sender(SenderBase):
                 self._instance_rank,
                 info.unique_rid,
                 result,
+                kv_result_report_token=info.kv_result_report_token,
             )
             self._route_result_messages_to_receiver(
                 info,
@@ -3473,6 +3497,7 @@ class Sender(SenderBase):
                     self._instance_rank,
                     info.unique_rid,
                     AgentResult.FAILED,
+                    kv_result_report_token=info.kv_result_report_token,
                 )
             self._route_result_messages_to_receiver(
                 info,
@@ -5247,13 +5272,31 @@ class Receiver(ReceiverBase):
         )
 
     def _process_aux_agent_result(self, _send_id: bytes, message: list[bytes]):
-        _msg_type, peer_rank, unique_rid, status = decode_message(message)
+        if len(message) != 5:
+            logger.error("_process_aux_agent_result: malformed auxiliary result, dropping")
+            return
+        _msg_type, peer_rank, unique_rid, status = decode_message(message[:4])
         peer_rank = int(peer_rank)
         unique_rid = int(unique_rid)
         session = self._get_session(unique_rid)
         if session is None:
             logger.warning(
                 f"_process_aux_agent_result: session {unique_rid} not found (already closed?), dropping status"
+            )
+            return
+        # Trust the result only if it echoes a report token this receiver gave
+        # that writer for this request; anything else is dropped unseen.
+        with session.lock:
+            expected_tokens = [
+                task._kv_result_report_tokens.get(peer_rank) for task in session._kv_tasks
+            ]
+        if not any(
+            token is not None and secrets.compare_digest(token, message[4])
+            for token in expected_tokens
+        ):
+            logger.warning(
+                f"_process_aux_agent_result: result for request {unique_rid} from writer "
+                f"{peer_rank} does not match its report token, dropping"
             )
             return
         session.process_aux_agent_result(peer_rank, AgentResult(status))

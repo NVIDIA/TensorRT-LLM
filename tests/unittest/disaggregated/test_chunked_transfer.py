@@ -31,11 +31,13 @@ from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
     KVSendTask,
+    Receiver,
     RecvReqInfo,
     RxSession,
     Sender,
     TaskStatus,
     TxSession,
+    _make_aux_result_msg,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState, LlmRequestType
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
@@ -482,6 +484,49 @@ def test_rx_session_publishes_its_prompt_embeds_digest():
     session.receive(piece)
     assert receiver.dispatch_task.call_args.args[0]._prompt_embeds_digest == b"d" * 32
     assert session.prepare_receive(piece)._prompt_embeds_digest == b"d" * 32
+
+
+@pytest.mark.parametrize("forged_status", [AgentResult.SUCCESS, AgentResult.FAILED])
+@pytest.mark.parametrize("forged_token", [b"forged-token-123", None])
+def test_receiver_drops_aux_result_without_its_report_token(
+    forged_status: AgentResult, forged_token: bytes | None
+) -> None:
+    """Only an auxiliary result echoing the writer's report token reaches the session."""
+    token = b"report-token-123"
+    session = RxSession(
+        request_id=42,
+        params=DisaggregatedParams(
+            disagg_request_id=42, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+        ),
+        receiver=_stub_receiver(),
+        prompt_len=8,
+        prompt_embeds_digest=None,
+    )
+    session.receive(
+        Chunk(
+            block_ids_per_layer_groups=[[0]],
+            kind_per_layer_group=[CacheKind.PAGED],
+            token_range=TokenRange(start=0, end=8),
+            is_last=True,
+        )
+    )
+    session._kv_tasks[0].expected_transfers = 1
+    session._kv_tasks[0]._kv_result_report_tokens = {0: token}
+    receiver = SimpleNamespace(_get_session=lambda _rid: session)
+    forged = _make_aux_result_msg(0, 42, forged_status, kv_result_report_token=token)[:4]
+    if forged_token is not None:
+        forged.append(forged_token)
+
+    Receiver._process_aux_agent_result(receiver, b"", forged)
+    assert session._aux_status not in (TaskStatus.TRANSFERRED, TaskStatus.ERROR)
+    assert session.exception is None
+
+    Receiver._process_aux_agent_result(
+        receiver,
+        b"",
+        _make_aux_result_msg(0, 42, AgentResult.SUCCESS, kv_result_report_token=token),
+    )
+    assert session._aux_status == TaskStatus.TRANSFERRED
 
 
 def test_rx_session_wait_complete_reports_task_outcome():

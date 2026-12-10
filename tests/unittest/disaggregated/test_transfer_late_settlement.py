@@ -297,7 +297,7 @@ def test_sender_late_done_reports_physical_failure_only(
     assert dealer.send.call_count == 2
     messages = [call.args[0] for call in dealer.send.call_args_list]
     if auxiliary:
-        assert [message[-1].decode() for message in messages] == ["IN_DOUBT", "FAILED_QUIESCED"]
+        assert [message[3].decode() for message in messages] == ["IN_DOUBT", "FAILED_QUIESCED"]
         assert task._transfer_count == 1
         session._claim_aux_terminal_result.assert_called_once_with(7)
     else:
