@@ -905,6 +905,7 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
         logger.error(self._worker_failure)
         self.shutdown_event.set()
         self.response_event.set()
+        self._close_memory_report_gatherer(reason=worker_failure)
         try:
             # Nothing queued behind the failure will be sent; release the
             # shared-memory payloads parked there (an unsent open, a generate).
