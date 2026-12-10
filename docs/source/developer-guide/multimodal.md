@@ -135,8 +135,8 @@ prompt or prompt token IDs, `mm_processor_kwargs` and the decoded media. The
 hook reads the request inputs only, not the processed output. It is not
 called for audio. The default adds nothing. Qwen-VL adds the
 resolved `do_rescale`, Qwen3-VL the frames that its sampler selects from a
-clip, and Cosmos3-Edge the resize bounds that `per_image_kwargs` gives an
-image slot.
+clip, Cosmos3-Edge the resize bounds that `per_image_kwargs` gives an image
+slot, and Nemotron-H the size that its token budget leaves a dynamic image.
 Device normalization is not part of the digest: the device applies the
 processor's own normalization, so the encoder input is the same. Item digests
 read processor settings only through these two hooks and
