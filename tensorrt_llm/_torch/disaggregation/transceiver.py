@@ -546,6 +546,28 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             f"KvCacheTransceiverV2 setup: rank={rank} creating TransferWorker "
             "(native NIXL agent init + KV memory registration)"
         )
+        from tensorrt_llm._torch.disaggregation.nixl.agent import (
+            NixlTransferAgent as _SelectedAgent,
+        )
+
+        if _SelectedAgent is not None and _SelectedAgent.__name__ != "BindingsNixlTransferAgent":
+            explicit_fields = getattr(cache_transceiver_config, "model_fields_set", ())
+            explicit_nixl_tuning = sorted(
+                field
+                for field in (
+                    "nixl_progress_thread_delay_us",
+                    "nixl_num_workers",
+                    "enable_nixl_numa_affinity",
+                )
+                if field in explicit_fields
+            )
+            if explicit_nixl_tuning and mapping.rank == 0:
+                logger.warning(
+                    f"Pure-Python NIXL agent ignores C++ transfer-agent tuning options "
+                    f"({', '.join(explicit_nixl_tuning)}); use the C++ NIXL bindings agent "
+                    "(TRTLLM_USE_PY_NIXL_KVCACHE=0) to apply them."
+                )
+
         self._transfer_worker = TransferWorker(
             TransferWorkerConfig(
                 kv_cache_manager=kv_cache_manager,
@@ -567,6 +589,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # arena shared by send and receive); 0 disables it.
                 agent_buffer_size_mb=cache_transceiver_config.kv_cache_bounce_size_mb,
                 agent_bounce_params=cache_transceiver_config.agent_bounce_params,
+                agent_progress_thread_delay_us=(
+                    cache_transceiver_config.nixl_progress_thread_delay_us
+                ),
+                agent_num_workers=cache_transceiver_config.nixl_num_workers,
+                agent_enable_numa_affinity=cache_transceiver_config.enable_nixl_numa_affinity,
                 cache_identity=cache_identity,
                 transfer_handoff_aux=self._transfer_handoff_aux,
                 rank_info_auth_key=cache_transceiver_config._rank_info_auth_key,

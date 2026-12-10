@@ -527,14 +527,38 @@ cuda_graph_config:
 ### DSpark attention projection precision
 
 `TRTLLM_DSPARK_LINEAR_BACKEND=bf16|fp8` selects the attention projection
-precision of the embedded DeepSeek-V4 DSpark drafter. When unset, projections
-use FP8 on Rubin SM107 with TP=1 or attention DP, and BF16 otherwise. Set
-bf16 to use dequantized BF16 draft weights. An explicit fp8 selection
-requires TP=1 or attention DP; unsupported tensor-parallel mappings are
-rejected during initialization. Non-Rubin FP8 is opt-in and requires workload
-accuracy and acceptance-length validation. The variable applies only to
-DeepSeek-V4 drafters: DeepSeek-V4.1 DSpark always uses BF16 projections and
-rejects fp8.
+weight binder of the embedded DeepSeek-V4 DSpark drafter. When unset, projections
+use FP8 on SM107 with TP=1 or attention DP, and BF16 otherwise. Set `bf16` to use
+dequantized BF16 weights. An explicit `fp8` selection requires TP=1 or attention
+DP. Validate accuracy and acceptance length on your workload before opting into
+FP8 on other GPUs.
+
+DeepSeek-V4.1 uses BF16 fallback weights and rejects an explicit `fp8` selection.
+With the variable unset, eligible batched attention-DP steps on SM100 and SM103
+use the checkpoint's MXFP8 attention and capture projections. Set `bf16` to
+disable these attention-DP MXFP8 projections. The sharded attention-TP fast
+path uses the attention modules' native FP8 weights separately.
+
+### DSpark stage-0 token table
+
+Set `TRTLLM_DSPARK_STAGE0_TABLE=1` to enable the optional DeepSeek-V4.1 stage-0
+token table. The default `0` computes the projections live. The table
+requires SM100 or SM103, attention TP, batch-one CUDA graphs, split mHC
+boundaries, and a fused all-reduce workspace at every draft stage. It supports
+the Vanilla Markov head and the mode without a Markov head. Use a quoted
+`"1"` or `"0"` when setting it through `env_overrides`.
+
+For the 512-dimensional head with 64 RoPE dimensions and four residual
+streams, the table uses `(vocab_size + 1) * (1152 * local_heads + 1248)`
+bytes per GPU. For DeepSeek-V4.1 this is about 1.26 GiB at TP8, 2.37 GiB at TP4,
+and 4.59 GiB at TP2. The allocation reduces memory available for the KV cache.
+Look for the `stage-0 token table` log line to confirm that validation accepted
+the table.
+
+The first RL weight refit disables the enabled table and retires the
+one-generation speculative CUDA graphs that might read it. Those captures
+run eagerly for the rest of the process. Leave the table disabled to retain
+batch-one graph replay across refits.
 
 ### Packed FP4 MLA wave planning
 

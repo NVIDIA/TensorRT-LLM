@@ -779,6 +779,66 @@ def test_warmup_reseeds_generation_slots_from_the_batch_positions() -> None:
 
 
 @pytest.mark.parametrize(
+    ("is_cuda_graph", "is_warmup", "unified", "reseeded"),
+    [
+        (True, True, True, True),
+        (True, False, True, False),
+        (False, True, True, False),
+        (True, True, False, False),
+    ],
+)
+def test_prepare_reseeds_the_slots_of_a_cuda_graph_warmup_batch(
+    is_cuda_graph: bool, is_warmup: bool, unified: bool, reseeded: bool
+) -> None:
+    """prepare() reseeds a unified cache's generation slots for a CUDA-graph
+    warmup batch, before any forward: a capture that runs no eager forward
+    first, and the replay after it, then read this batch's lengths. A serving
+    step keeps the lengths its replays advanced."""
+    from collections import deque
+
+    import torch
+
+    from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata, DFlashWorker
+
+    class _Buffer:
+        values = None
+
+        def update(self, values: torch.Tensor) -> None:
+            self.values = values.tolist()
+
+    worker = object.__new__(DFlashWorker)
+    worker._ctx_buf_inited = True
+    worker._ctx_unified_cache = unified
+    worker._max_ctx = 1000
+    worker._req_to_slot = {7: 0, 8: 1}
+    worker._req_ctx_pos = {}
+    worker._free_slots = deque([2])
+    worker._graph_dummy_id_floor = 1 << 62
+    worker._dummy_slot = 3
+    worker._batch_to_slot_buffer = _Buffer()
+    worker._ctx_len = torch.tensor([900, 900, 0, 0])
+    worker._ctx_len_host = [900, 900, 0, 0]
+    worker._ctx_base_pages = torch.zeros(4, dtype=torch.long)
+    worker._ctx_base_host = [0] * 4
+
+    metadata = object.__new__(DFlashSpecMetadata)
+    metadata._batch_indices_buffer = _Buffer()
+    metadata._dflash_worker = worker
+    metadata.request_ids = [7, 8]
+    metadata.num_generations = 2
+    metadata.seq_lens = [2, 2]
+    metadata.host_position_ids = torch.tensor([40, 41, 60, 61])
+    metadata.is_cuda_graph = is_cuda_graph
+    metadata.is_warmup = is_warmup
+    metadata.prepare()
+
+    expected = [40, 60, 0, 0] if reseeded else [900, 900, 0, 0]
+    assert worker._ctx_len.tolist() == expected
+    assert worker._ctx_len_host == expected
+    assert worker._batch_to_slot_buffer.values == [0, 1]
+
+
+@pytest.mark.parametrize(
     ("addressable", "joins_reuse", "helix", "raises", "warns"),
     [
         (True, True, True, False, False),

@@ -860,6 +860,8 @@ class DFlashSpecMetadata(SpecMetadata):
                         worker._private_tail_requests.add(rid)
                     offset += int(seq_len)
             worker._write_ctx_len(updates, bases)
+            if self.is_cuda_graph and self.is_warmup and worker._ctx_unified_cache:
+                worker._reseed_warmup_generation_slots(self)
 
             # Route unknown request IDs (cuda graph padding or warmup dummies)
             # to dummy slot to avoid corrupting real request's context. A
@@ -2469,12 +2471,13 @@ class DFlashWorker(SpecWorkerBase):
             attn_metadata.kv_lens_cuda[nc:bs].clamp_(min=0)
 
     def _reseed_warmup_generation_slots(self, spec_metadata: "DFlashSpecMetadata") -> None:
-        """Seed every generation row's slot from this batch's positions; warmup only.
+        """Seed every generation row's slot from this batch's positions; CUDA-graph warmup only.
 
-        Only CUDA-graph warmup runs a graph batch eagerly. Its dummy requests reuse
-        ids across batches, so a slot keeps the previous batch's length -- which the
-        replay after each capture advances for good -- while this batch may give the
-        same id far fewer pages. A unified cache's allocation check then traps.
+        The warmup's dummy requests reuse ids across graph batches, so a slot keeps
+        the previous batch's length -- which the replay after each capture advances
+        for good -- while this batch may give the same id far fewer pages. A unified
+        cache's allocation check then traps. Run by prepare(), so the seeds are in
+        place for the batch's eager forwards, its capture and the replay after it.
         """
         request_ids = spec_metadata.request_ids or []
         num_contexts = max(0, len(request_ids) - spec_metadata.num_generations)
@@ -2842,12 +2845,6 @@ class DFlashWorker(SpecWorkerBase):
         ):
             # New buffers clear request slots; seed them before generation.
             spec_metadata.prepare()
-        if (
-            self._ctx_unified_cache
-            and spec_metadata.is_cuda_graph
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            self._reseed_warmup_generation_slots(spec_metadata)
         # Before any store: prefill and decode both address pages through it.
         # Returning False here means an empty batch -- the missing-offsets case
         # raises inside, with the metadata type in the message.

@@ -178,6 +178,15 @@ def sampling_variant(spec_metadata: Optional[SpecMetadata]) -> str:
     return "advanced"
 
 
+def _capture_warmup_steps(runner: "CUDAGraphRunner") -> int:
+    """The eager forwards ``CUDAGraphRunner.capture`` runs of a shape: before capturing it, or
+    instead of capturing it in a warmup-only pass. A capture pass that skips them
+    (``skip_capture_warmup``) runs none."""
+    if runner.skip_capture_warmup and not runner.is_warmup_only:
+        return 0
+    return runner.WARMUP_STEPS
+
+
 def _decoder_graph_workflow_metadata(
         runner: "CUDAGraphRunner", key: KeyType, inputs: dict[str, Any],
         operation: str) -> dict[str, MetadataValue]:
@@ -198,7 +207,7 @@ def _decoder_graph_workflow_metadata(
         "workflow.graph.padding_enabled":
         runner.padding_enabled,
         "workflow.graph.warmup_steps":
-        runner.WARMUP_STEPS if operation != "replay" else 0,
+        _capture_warmup_steps(runner) if operation != "replay" else 0,
         "workflow.graph.batch_capacity":
         key.batch_size,
         "workflow.graph.token_capacity":
@@ -390,6 +399,9 @@ class CUDAGraphRunner:
     _adp_graph_batch_hint: Optional[List[Tuple[bool, int, int]]] = None
     # Whether _agree_graph_shape can agree on a replay key (config.skip_adp_count_gather).
     _agreement_carries_replay_key = True
+    # Set for a capture pass whose shapes were all warmed by the warmup-only
+    # pass: capture() then starts without an eager forward.
+    skip_capture_warmup: bool = False
 
     def __init__(self, config: CUDAGraphRunnerConfig):
         self.config = config
@@ -1433,6 +1445,9 @@ class CUDAGraphRunner:
             # https://pytorch.org/docs/stable/notes/cuda.html#cuda-graph-semantics
             # This also lets us initialize states in the attn_metadata and
             # resize the shared attention workspace before any graph is captured.
+            # With skip_capture_warmup, the warmup-only pass has already run
+            # this shape's forward and its state is kept, so capture starts
+            # without one.
             def run_warmup():
                 result = forward_fn(capture_inputs)
                 if postprocess_fn is not None:
@@ -1441,7 +1456,7 @@ class CUDAGraphRunner:
                                                    saved_kv_lens_cuda)
                 return result
 
-            for _ in range(self.WARMUP_STEPS):
+            for _ in range(_capture_warmup_steps(self)):
                 if self.is_warmup_only:
                     output = run_warmup()
                 else:
@@ -2329,6 +2344,21 @@ class CUDAGraphRunner:
             if padding_size > 0:
                 scheduled_requests.generation_requests = scheduled_requests.generation_requests[:
                                                                                                 -padding_size]
+
+    def retire_graphs(self, matches: Callable[[KeyType], bool]) -> None:
+        """Retire selected captures after their last replay has completed."""
+        for key in tuple(self.graphs):
+            if not matches(key):
+                continue
+            self.graphs[key].reset()
+            del self.graphs[key]
+            self.graph_outputs.pop(key, None)
+            self.graph_metadata.pop(key, None)
+            self._step_input_prologue_keys.pop(key, None)
+            self._prologue_copiers.pop(key, None)
+            self._hostfunc_graph_keys.discard(key)
+            if self._adp_replay_key == key:
+                self._adp_replay_key = None
 
     def clear(self, *, release_nccl_window_owners: bool = True):
         """Releases all captured graphs and the associated memory pool."""

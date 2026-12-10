@@ -750,6 +750,9 @@ class SpecMetadata:
     num_generations: int = 0
     # Whether CUDA graph is enabled.
     is_cuda_graph: bool = field(default=False, repr=False)
+    # Whether this step is a warmup forward. Its dummy requests reuse request ids across
+    # batches, so an id does not identify one request's state. Set before prepare().
+    is_warmup: bool = field(default=False, repr=False)
     # The mode of speculative decoding.
     spec_dec_mode: SpeculativeDecodingMode = SpeculativeDecodingMode.NONE
     # Draft tokens.

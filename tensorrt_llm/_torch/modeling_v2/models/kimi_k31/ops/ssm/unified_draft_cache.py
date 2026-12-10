@@ -948,11 +948,11 @@ class UnifiedDraftCacheMixin:
                     if histories is not None
                     else self.get_draft_history(request_ids[row])
                 )
-                history_start = (
-                    history.position - history.valid_length
-                    if history is not None
-                    else max(0, cache.history_length - self.draft_window_size)
-                )
+                # The pool keeps the window behind the committed tokens; a published history can
+                # trail them (its readback still pending) and start in an already released page.
+                history_start = max(0, cache.history_length - self.draft_window_size)
+                if history is not None:
+                    history_start = max(history_start, history.position - history.valid_length)
                 # One table entry per ledger block (tokens_per_block x the helix CP size).
                 first_required_block = history_start // self._ledger_tokens_per_block
             if any(index == BAD_PAGE_INDEX for index in indices[first_required_block:]):

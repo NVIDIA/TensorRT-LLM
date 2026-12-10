@@ -36,6 +36,8 @@ def _metadata(worker, request_ids, num_generations):
         request_ids=list(request_ids),
         num_generations=num_generations,
         batch_indices_cuda=torch.full((8,), -1, dtype=torch.int),
+        is_cuda_graph=False,
+        is_warmup=False,
         _dflash_worker=worker,
     )
     metadata._batch_indices_buffer = DeviceCopyBuffer(metadata.batch_indices_cuda)
