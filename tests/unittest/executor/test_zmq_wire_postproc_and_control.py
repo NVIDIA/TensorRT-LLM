@@ -320,7 +320,9 @@ def test_control_stats_retention(configured_limit: int | None) -> None:
         server.close()
 
 
-def test_control_unread_stats_preserve_attention_dp_siblings() -> None:
+def test_control_unread_stats_preserve_attention_dp_siblings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     worker = _Worker()
     worker.engine.max_stats_len = 1
     worker.stats = [{"iter": 7, "attentionDpRank": rank} for rank in range(2)]
@@ -405,18 +407,38 @@ def test_control_unread_stats_preserve_attention_dp_siblings() -> None:
     )
     assert [row.iter for row in cursor_res.stats] == [9]
 
-    # Configured attention-DP tp_size=2 preserves shared budget even before rank 1 reports.
+    # With TLLM_METRICS_ALL_RANKS=0 (default), ADP TP=2 still uses single-rank
+    # native capacity max_stats_len + 1 = 3 (evicting iter 1 across 4 successive rows).
+    monkeypatch.setenv("TLLM_METRICS_ALL_RANKS", "0")
+    worker5_off = _Worker()
+    worker5_off.engine.max_stats_len = 2
+    worker5_off.engine.enable_attention_dp = True
+    worker5_off.mapping = SimpleNamespace(enable_attention_dp=True, tp_size=2)
+    server5_off = ZmqControlServer(worker5_off, get_unique_ipc_addr(), os.urandom(32))
+    for it in (1, 2, 3, 4):
+        worker5_off.stats = [{"iter": it, "attentionDpRank": 0}]
+        server5_off._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    worker5_off.stats = []
+    default_adp = server5_off._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True)
+    )
+    assert [row.iter for row in default_adp.stats] == [2, 3, 4]
+
+    # With TLLM_METRICS_ALL_RANKS=1, configured ADP tp_size=2 uses shared capacity
+    # max_stats_len * tp_size = 4 even before rank 1 reports.
+    monkeypatch.setenv("TLLM_METRICS_ALL_RANKS", "1")
     worker5 = _Worker()
     worker5.engine.max_stats_len = 2
     worker5.engine.enable_attention_dp = True
     worker5.mapping = SimpleNamespace(enable_attention_dp=True, tp_size=2)
     server5 = ZmqControlServer(worker5, get_unique_ipc_addr(), os.urandom(32))
-    for it in (1, 2, 3):
+    for it in (1, 2, 3, 4):
         worker5.stats = [{"iter": it, "attentionDpRank": 0}]
         server5._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
     worker5.stats = []
     early_adp = server5._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
-    assert [row.iter for row in early_adp.stats] == [1, 2, 3]
+    assert [row.iter for row in early_adp.stats] == [1, 2, 3, 4]
+    monkeypatch.delenv("TLLM_METRICS_ALL_RANKS")
 
     # Single-rank PyExecutor with max_stats_len=1 retains 2 rows (checks len > 1 before append):
     # a history poll after row 1 followed by a consume after row 2 must return both rows.
@@ -1259,6 +1281,9 @@ def test_frontend_snapshots_streaming_formatter_containers(
 
     ChunkRow = namedtuple("ChunkRow", ["ids"])
 
+    class TokenHistory(list):
+        pass
+
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
     proxy = _proxy("strict", os.urandom(32))
     proxy._configure_frontend_postproc(PostprocWorkerConfig(1))
@@ -1289,6 +1314,7 @@ def test_frontend_snapshots_streaming_formatter_containers(
                 "nested": defaultdict(list, ids=record.outputs[0].token_ids),
                 "proxy": MappingProxyType({"ids": record.outputs[0].token_ids}),
                 "row": ChunkRow(ids=record.outputs[0].token_ids),
+                "history": TokenHistory([record.outputs[0].token_ids]),
             },
             postproc_args=PostprocArgs(num_prompt_tokens=1),
         ),
@@ -1337,6 +1363,8 @@ def test_frontend_snapshots_streaming_formatter_containers(
         ] == [97, 98]
         assert type(first_wrap["row"]) is ChunkRow and first_wrap["row"].ids == [97]
         assert type(second_wrap["row"]) is ChunkRow and second_wrap["row"].ids == [97, 98]
+        assert type(first_wrap["history"]) is TokenHistory and first_wrap["history"] == [[97]]
+        assert type(second_wrap["history"]) is TokenHistory and second_wrap["history"] == [[97, 98]]
         first_nt = nt_result.queue.get(timeout=2).res
         second_nt = nt_result.queue.get(timeout=2).res
         assert type(first_nt) is ChunkRow and first_nt.ids == [97]

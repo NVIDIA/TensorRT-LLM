@@ -32,7 +32,7 @@ _CompletionState = tuple[list[int], int, object, int, int]
 def _snapshot_formatter_output(value: object) -> object:
     # Copy the formatter's containers while preserving opaque values that
     # the formatter may have embedded in them.
-    if not isinstance(value, (Mapping, list, tuple, set, bytearray)):
+    if not isinstance(value, (Mapping, list, tuple, set, frozenset, bytearray)):
         return value
     memo: dict[int, object] = {}
     seen: set[int] = set()
@@ -48,9 +48,9 @@ def _snapshot_formatter_output(value: object) -> object:
                 proxies.append(item)
             pending.extend(item.keys())
             pending.extend(item.values())
-        elif isinstance(item, tuple) or type(item) in (list, set):
+        elif isinstance(item, (list, tuple, set, frozenset)):
             pending.extend(item)
-        elif type(item) is not bytearray:
+        elif not isinstance(item, bytearray):
             memo[id(item)] = item
     for proxy in reversed(proxies):
         backing: dict[object, object] = {}

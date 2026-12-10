@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import struct
 import time
 import uuid
@@ -335,7 +336,8 @@ class ZmqControlServer:
             or getattr(getattr(worker.engine, "dist", None), "tp_size", None)
             or 1
         )
-        self._stats_min_ranks = tp_size if adp_enabled and tp_size > 1 else 1
+        gather_all_ranks = os.environ.get("TLLM_METRICS_ALL_RANKS", "0") == "1"
+        self._stats_min_ranks = tp_size if adp_enabled and tp_size > 1 and gather_all_ranks else 1
         self._stats_ranks: set[int] = set()
         self._stats: deque[stats_pb2.IterationStats] = deque(maxlen=maxlen)
         # Native retention is per rank. A pull can contain more rows than the
