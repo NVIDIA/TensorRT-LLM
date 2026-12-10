@@ -191,6 +191,36 @@ def test_closed_csv_loading_accepts_smoke_files():
         assert row.row["case_id"].endswith("_time")
 
 
+_PAIRED = re.compile(r"paired v2_subgraph case_id: (\w+)")
+#: Columns a module row and its paired subgraph row do not have to share.
+_UNPAIRED_COLUMNS = {"case_id", "impl", "recipe", "notes", "owner", "e2e_case_id", "priority_group"}
+
+
+@pytest.mark.parametrize("module_csv", ["smoke_moe_module.csv", "smoke_attention_module.csv"])
+def test_module_rows_name_their_paired_subgraph_row_and_every_difference(module_csv):
+    root = Path(__file__).resolve().parents[1] / "cases"
+    subgraph = {}
+    for name in ("smoke_moe.csv", "smoke_moe_subgraph.csv", "smoke_attention_subgraph.csv"):
+        with (root / name).open(newline="") as f:
+            subgraph.update(
+                {r["case_id"]: r for r in csv.DictReader(f) if r["impl"] == "v2_subgraph"}
+            )
+    with (root / module_csv).open(newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert rows
+    for row in rows:
+        match = _PAIRED.search(row["notes"])
+        assert match, f"{row['case_id']}: notes must name the paired v2_subgraph case_id"
+        paired = subgraph.get(match.group(1))
+        assert paired is not None, f"{row['case_id']}: no v2_subgraph row {match.group(1)}"
+        assert paired["model"] == row["model"] and paired["module"] == row["module"]
+        for column, value in row.items():
+            if column not in _UNPAIRED_COLUMNS and value != paired[column]:
+                assert f"{column} {value} vs {paired[column]}" in row["notes"], (
+                    f"{row['case_id']}: notes must record that {column} differs from the pair"
+                )
+
+
 def test_closed_csv_loading_rejects_extra_column(tmp_path):
     columns = list(MOE_CSV_COLUMNS) + ["unregistered"]
     row = _moe_row()

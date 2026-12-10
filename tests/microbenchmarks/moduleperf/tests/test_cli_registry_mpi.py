@@ -33,9 +33,11 @@ pytestmark = pytest.mark.cpu_only
 
 def test_registry_imports_all_adapter_stubs_cleanly():
     assert adapter_names() == (
+        "attention_module",
         "attention_op",
         "attention_subgraph",
         "attention_v1",
+        "moe_module",
         "moe_op",
         "moe_subgraph",
         "moe_v1",
