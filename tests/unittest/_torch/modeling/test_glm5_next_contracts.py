@@ -1899,18 +1899,41 @@ def test_sparse_attention_breakable_graph_replays_live_rows_of_padded_batches(mo
 
 @pytest.mark.cpu_only
 def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
-    """Unquantized BF16 load_weights and allow_partial_loading=True across CausalLM and VLM."""
+    """Unquantized BF16 strict/partial load_weights, split fusions, and in-place post-load caches."""
     from tensorrt_llm._torch.models.checkpoints import model_hooks
     from tensorrt_llm._torch.models.checkpoints.hf.glm5_next_weight_mapper import (
         Glm5NextHfWeightMapper,
     )
-    from tensorrt_llm._torch.models.modeling_glm5_next import Glm5NextLinearAttention
+    from tensorrt_llm._torch.models.modeling_glm5_next import (
+        Glm5NextLinearAttention,
+        Glm5NextSparseAttention,
+    )
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextVisionModel
+    from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
+    from tensorrt_llm._torch.modules.linear import Linear, WeightMode, WeightsLoadingConfig
 
     class _FakeKDA(Glm5NextLinearAttention):
         def __init__(self) -> None:
             torch.nn.Module.__init__(self)
             self.finalized = 0
-            self.dt_bias = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+            self.q_proj = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+            self.q_conv1d = torch.nn.Conv1d(4, 4, 2, groups=4, bias=False, dtype=torch.bfloat16)
+            self.k_conv1d = torch.nn.Conv1d(4, 4, 2, groups=4, bias=False, dtype=torch.bfloat16)
+            self.v_conv1d = torch.nn.Conv1d(4, 4, 2, groups=4, bias=False, dtype=torch.bfloat16)
+            self.A_log = torch.nn.Parameter(torch.ones(2, dtype=torch.float32))
+            self.dt_bias = torch.nn.Parameter(torch.zeros(4, dtype=torch.float32))
+            self.o_norm = SimpleNamespace(
+                weight=torch.nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+            )
+            self._qkvg_proj_weight = torch.zeros(12, 4, dtype=torch.bfloat16)
+            self._w_q_t = torch.zeros(2, 4, dtype=torch.bfloat16)
+            self._w_k_t = torch.zeros(2, 4, dtype=torch.bfloat16)
+            self._w_v_t = torch.zeros(2, 4, dtype=torch.bfloat16)
+            self._A_log_f32 = torch.zeros(2, dtype=torch.float32)
+            self._dt_bias_f32 = torch.zeros(4, dtype=torch.float32)
+            self._onorm_w_f32 = torch.zeros(4, dtype=torch.float32)
+            self._packed_conv_weight = torch.zeros(12, 2, dtype=torch.bfloat16)
+            self._mtp_conv_weights = tuple(torch.zeros(4, 2, dtype=torch.float32) for _ in range(3))
 
         def shard_checkpoint_tensor(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
             return tensor
@@ -1918,12 +1941,52 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
         def finalize_weights(self) -> None:
             self.finalized += 1
 
+    class _CpuLinear(Linear):
+        def __init__(
+            self,
+            out_features: int,
+            in_features: int,
+            weight_mode: WeightMode = WeightMode.VANILLA,
+        ) -> None:
+            torch.nn.Module.__init__(self)
+            self.quant_config = None
+            self.weights_loading_config = WeightsLoadingConfig(weight_mode=weight_mode)
+            self.weight = torch.nn.Parameter(
+                torch.zeros(out_features, in_features, dtype=torch.bfloat16)
+            )
+            self.calls: list[tuple[list[dict[str, torch.Tensor]], bool]] = []
+
+        def load_weights(
+            self,
+            weights: list[dict[str, torch.Tensor]],
+            allow_partial_loading: bool = False,
+        ) -> None:
+            self.calls.append((weights, allow_partial_loading))
+            if self.weights_loading_config.weight_mode == WeightMode.FUSED_GATE_UP_LINEAR:
+                half = self.weight.shape[0] // 2
+                for idx, part in enumerate(weights):
+                    if "weight" in part:
+                        self.weight.data[idx * half : (idx + 1) * half].copy_(part["weight"])
+            elif weights and "weight" in weights[0]:
+                self.weight.data.copy_(weights[0]["weight"])
+
+    class _FakeFusedHolder(torch.nn.Module):
+        FUSED_LINEARS = (("fused_ab", ("a_proj", "b_proj")),)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.fused_ab = _CpuLinear(4, 4)
+
     class _FakeLayer(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.norm = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
             self.untouched = torch.nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
             self.self_attn = _FakeKDA()
+            self.fused = _FakeFusedHolder()
+            self.dense_mlp = GatedMLP.__new__(GatedMLP)
+            torch.nn.Module.__init__(self.dense_mlp)
+            self.dense_mlp.gate_up_proj = _CpuLinear(4, 4, WeightMode.FUSED_GATE_UP_LINEAR)
             self.mlp = SimpleNamespace(
                 experts=SimpleNamespace(
                     initial_local_expert_ids=[0, 1],
@@ -1938,6 +2001,9 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     model = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
     torch.nn.Module.__init__(model)
     model.quantized = False
+    model.draft_model = None
+    model.spec_worker = None
+    model.spec_config = None
     model.schedule = SimpleNamespace(num_layers=2)
     model.mtp_layers = []
     model.model = SimpleNamespace(
@@ -1946,57 +2012,148 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
         norm=torch.nn.Module(),
     )
     model.lm_head = torch.nn.Module()
+    monkeypatch.setattr(model, "_load_device", lambda: torch.device("cpu"))
 
     mapper = Glm5NextHfWeightMapper()
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    cpu_device = torch.device("cpu")
-    monkeypatch.setattr(torch, "device", lambda *args, **kwargs: cpu_device)
 
-    def _reload(dest: str, key: str, tensor: torch.Tensor) -> None:
+    def _reload(
+        dest_to_key: dict[str, str],
+        weights: dict[str, torch.Tensor],
+        *,
+        partial: bool = True,
+    ) -> None:
         monkeypatch.setattr(
             mapper,
             "audit",
-            lambda keys: SimpleNamespace(destinations={dest: key}, unresolved=set()),
+            lambda keys: SimpleNamespace(destinations=dest_to_key, unresolved=set()),
         )
         model_hooks.call_load_weights(
-            model.load_weights, {key: tensor}, mapper, allow_partial_loading=True
+            model.load_weights, weights, mapper, allow_partial_loading=partial
         )
 
-    # 1. Unquantized BF16 partial norm update skips absent owners/experts and leaves KDA unfinalized.
+    # 1. Strict unquantized BF16 load (allow_partial_loading=False) runs completeness checks.
+    strict_model = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
+    torch.nn.Module.__init__(strict_model)
+    strict_model.quantized = False
+    strict_model.schedule = SimpleNamespace(num_layers=1)
+    strict_model.mtp_layers = []
+    strict_layer = torch.nn.Module()
+    strict_layer.norm = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    strict_model.model = SimpleNamespace(
+        layers=[strict_layer],
+        embed_tokens=torch.nn.Module(),
+        norm=torch.nn.Module(),
+    )
+    strict_model.lm_head = torch.nn.Module()
+    monkeypatch.setattr(strict_model, "_load_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(
+        mapper,
+        "audit",
+        lambda keys: SimpleNamespace(
+            destinations={"model.layers.0.norm": "model.language_model.layers.0.norm"},
+            unresolved=set(),
+        ),
+    )
+    strict_model.load_weights(
+        {"model.language_model.layers.0.norm": torch.full((4,), 7.0, dtype=torch.bfloat16)},
+        weight_mapper=mapper,
+    )
+    assert torch.equal(strict_layer.norm.data, torch.full((4,), 7.0, dtype=torch.bfloat16))
+    monkeypatch.setattr(
+        mapper, "audit", lambda keys: SimpleNamespace(destinations={}, unresolved=set())
+    )
+    with pytest.raises(ValueError, match="no checkpoint tensor reached"):
+        strict_model.load_weights({}, weight_mapper=mapper)
+
+    # 2. Partial norm + expert reload skips absent owners and defers post-load hooks.
     _reload(
-        "model.layers.0.norm",
-        "model.language_model.layers.0.norm",
-        torch.full((4,), 3.0, dtype=torch.bfloat16),
+        {"model.layers.0.norm": "model.language_model.layers.0.norm"},
+        {"model.language_model.layers.0.norm": torch.full((4,), 3.0, dtype=torch.bfloat16)},
     )
     assert torch.equal(layer0.norm.data, torch.full((4,), 3.0, dtype=torch.bfloat16))
     assert torch.equal(layer0.untouched.data, torch.ones(4, dtype=torch.bfloat16))
     assert torch.equal(layer1.norm.data, torch.zeros(4, dtype=torch.bfloat16))
     layer0.mlp.experts.load_weights.assert_not_called()
-    assert (layer0.self_attn.finalized, layer1.self_attn.finalized) == (0, 0)
 
-    # 2. Updating a KDA self_attn weight finalizes only that layer's KDA mixer.
-    _reload(
-        "model.layers.0.self_attn.dt_bias",
-        "model.language_model.layers.0.self_attn.dt_bias",
-        torch.full((4,), 2.0, dtype=torch.bfloat16),
-    )
-    assert torch.equal(layer0.self_attn.dt_bias.data, torch.full((4,), 2.0, dtype=torch.bfloat16))
-    assert (layer0.self_attn.finalized, layer1.self_attn.finalized) == (1, 0)
-
-    # 3. Partial expert subset forwards allow_partial_loading=True and defers post_load_weights().
     expert_tensor = torch.ones((2, 2), dtype=torch.bfloat16)
     _reload(
-        "model.layers.0.mlp.experts.0.gate_proj.weight",
-        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
-        expert_tensor,
+        {
+            "model.layers.0.mlp.experts.0.gate_proj.weight": (
+                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
+            )
+        },
+        {"model.language_model.layers.0.mlp.experts.0.gate_proj.weight": expert_tensor},
     )
     layer0.mlp.experts.load_weights.assert_called_once_with(
         [{"0.w1.weight": expert_tensor}], allow_partial_loading=True
     )
     layer0.mlp.experts.post_load_weights.assert_not_called()
-    assert layer0.self_attn.finalized == 1
 
-    # 4. Glm5NextVLM skips mm_encoder on text-only reloads and forwards partial flag on visual reloads.
+    # 3. KDA post_load_weights refreshes derived constants in place (preserving data_ptr for CUDA graphs).
+    kda = layer0.self_attn
+    ptrs_before = (
+        kda._qkvg_proj_weight.data_ptr(),
+        kda._w_q_t.data_ptr(),
+        kda._dt_bias_f32.data_ptr(),
+        kda._packed_conv_weight.data_ptr(),
+        kda._mtp_conv_weights[0].data_ptr(),
+    )
+    _reload(
+        {"model.layers.0.self_attn.dt_bias": "model.language_model.layers.0.self_attn.dt_bias"},
+        {"model.language_model.layers.0.self_attn.dt_bias": torch.full((4,), 2.5)},
+    )
+    assert kda.finalized == 0
+    kda.post_load_weights()
+    assert (
+        kda._qkvg_proj_weight.data_ptr(),
+        kda._w_q_t.data_ptr(),
+        kda._dt_bias_f32.data_ptr(),
+        kda._packed_conv_weight.data_ptr(),
+        kda._mtp_conv_weights[0].data_ptr(),
+    ) == ptrs_before
+    assert torch.equal(kda._dt_bias_f32, torch.full((4,), 2.5))
+
+    # 4. Sparse attention post_load_weights refreshes absorbed_kv_b in place after .data.copy_.
+    sparse = Glm5NextSparseAttention.__new__(Glm5NextSparseAttention)
+    torch.nn.Module.__init__(sparse)
+    sparse.num_heads, sparse.qk_nope_head_dim, sparse.v_head_dim, sparse.kv_lora_rank = 2, 2, 2, 4
+    sparse.kv_b_proj = SimpleNamespace(
+        weight=torch.nn.Parameter(torch.ones(8, 4, dtype=torch.bfloat16))
+    )
+    w_k0, w_v_t0 = sparse.absorbed_kv_b()
+    wk_ptr, wv_ptr = w_k0.data_ptr(), w_v_t0.data_ptr()
+    sparse.kv_b_proj.weight.data.copy_(torch.full((8, 4), 4.0, dtype=torch.bfloat16))
+    sparse.post_load_weights()
+    w_k1, w_v_t1 = sparse.absorbed_kv_b()
+    assert (w_k1.data_ptr(), w_v_t1.data_ptr()) == (wk_ptr, wv_ptr)
+    assert torch.equal(w_k1, torch.full((2, 2, 4), 4.0, dtype=torch.bfloat16))
+    assert torch.equal(w_v_t1, torch.full((2, 4, 2), 4.0, dtype=torch.bfloat16))
+
+    # 5. Split fused projections: gate_up_proj loads per-shard; replicated fusions stage across buckets.
+    gate_w = torch.full((2, 4), 5.0, dtype=torch.bfloat16)
+    up_w = torch.full((2, 4), 6.0, dtype=torch.bfloat16)
+    _reload(
+        {"model.layers.0.dense_mlp.gate_proj.weight": "k_gate"},
+        {"k_gate": gate_w},
+    )
+    _reload(
+        {"model.layers.0.dense_mlp.up_proj.weight": "k_up"},
+        {"k_up": up_w},
+    )
+    assert torch.equal(layer0.dense_mlp.gate_up_proj.weight.data, torch.cat([gate_w, up_w], dim=0))
+
+    model.pre_reload_weights()
+    part_a = torch.full((2, 4), 8.0, dtype=torch.bfloat16)
+    part_b = torch.full((2, 4), 9.0, dtype=torch.bfloat16)
+    _reload({"model.layers.0.fused.a_proj.weight": "k_a"}, {"k_a": part_a})
+    _reload({"model.layers.0.fused.b_proj.weight": "k_b"}, {"k_b": part_b})
+    assert torch.equal(layer0.fused.fused_ab.weight.data, torch.cat([part_a, part_b], dim=0))
+    # Incomplete staged group raises at post_load_weights().
+    _reload({"model.layers.0.fused.a_proj.weight": "k_a"}, {"k_a": part_a})
+    with pytest.raises(ValueError, match="incomplete fused projections"):
+        model.post_load_weights()
+
+    # 6. Glm5NextVLM forwarding + vision downsample GEMM cache refreshes in place.
     vlm = Glm5NextVLM.__new__(Glm5NextVLM)
     torch.nn.Module.__init__(vlm)
     vlm.mm_encoder = SimpleNamespace(load_weights=Mock())
@@ -2014,3 +2171,16 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     )
     vlm.mm_encoder.load_weights.assert_called_once_with(visual_weights, allow_partial_loading=True)
     vlm.llm.load_weights.assert_called_once_with(visual_weights, allow_partial_loading=True)
+
+    vit = Glm5NextVisionModel.__new__(Glm5NextVisionModel)
+    torch.nn.Module.__init__(vit)
+    vit.downsample = torch.nn.Conv2d(2, 4, kernel_size=2, stride=2, dtype=torch.bfloat16)
+    vit.downsample.weight.data.fill_(1.0)
+    vit._downsample_gemm_weight = (
+        vit.downsample.weight.permute(0, 2, 3, 1).reshape(4, -1).contiguous()
+    )
+    ds_ptr = vit._downsample_gemm_weight.data_ptr()
+    vit.downsample.weight.data.fill_(3.0)
+    vit.post_load_weights()
+    assert vit._downsample_gemm_weight.data_ptr() == ds_ptr
+    assert torch.equal(vit._downsample_gemm_weight, torch.full((4, 8), 3.0, dtype=torch.bfloat16))

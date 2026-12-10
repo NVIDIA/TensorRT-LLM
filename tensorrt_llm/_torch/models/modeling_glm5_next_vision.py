@@ -595,6 +595,28 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
         hidden_states = nn.functional.linear(rows, cached, self.downsample.bias)
         return self.merger(hidden_states)
 
+    @torch.no_grad()
+    def _refresh_downsample_weight(self) -> None:
+        cached = self._downsample_gemm_weight
+        if cached is None:
+            return
+        weight = self.downsample.weight
+        if weight.is_meta:
+            self._downsample_gemm_weight = None
+            return
+        updated = weight.permute(0, 2, 3, 1).reshape(weight.shape[0], -1)
+        if (
+            cached.shape == updated.shape
+            and cached.device == updated.device
+            and cached.dtype == updated.dtype
+        ):
+            cached.copy_(updated)
+        else:
+            self._downsample_gemm_weight = None
+
+    def post_load_weights(self) -> None:
+        self._refresh_downsample_weight()
+
 
 class _Glm5NextVisionGraphMetadataProvider(EncoderMetadataProvider[AttentionMetadata]):
     """Graph-owned TRTLLM metadata for the block-stack runner.
@@ -698,6 +720,7 @@ class Glm5NextVisionModelBase(nn.Module):
             params_map={r"(.*?)attn\.proj\.(.*)": r"\1attn.o_proj.\2"},
             allow_partial_loading=allow_partial_loading,
         )
+        self.visual._refresh_downsample_weight()
 
     def enable_blocks_cuda_graph(self, *, device: Optional[torch.device] = None) -> None:
         """Capture the configured encoder CUDA graphs (no-op when not configured)."""

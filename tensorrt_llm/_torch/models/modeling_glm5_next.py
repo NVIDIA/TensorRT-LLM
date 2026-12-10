@@ -640,6 +640,25 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
 
     # -- whole-model materialization --------------------------------------
 
+    def _load_device(self) -> torch.device:
+        return torch.device("cuda", torch.cuda.current_device())
+
+    def pre_reload_weights(self) -> None:
+        staging = self.__dict__.get("_partial_fused_staging")
+        if staging:
+            staging.clear()
+
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        staging = self.__dict__.get("_partial_fused_staging")
+        if staging:
+            incomplete = sorted(f"{owner}:{path}" for owner, path in staging)
+            staging.clear()
+            raise ValueError(
+                "glm5_next partial weight update finished with incomplete fused "
+                f"projections: {incomplete}"
+            )
+
     def load_weights(
         self,
         weights: Any,
@@ -656,8 +675,10 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         Args:
             weights: Mapping of checkpoint keys to tensors or lazy safetensors slices.
             weight_mapper: Initialized Glm5NextHfWeightMapper, or None to create one.
-            allow_partial_loading: Allow reloading a subset of owners or non-expert
-                tensors without requiring every model parameter to be present.
+            allow_partial_loading: Allow reloading a subset of owners or tensors
+                across buckets without requiring every model parameter to be present;
+                post-load hooks refresh derived KDA/sparse caches in place once
+                finalized.
         """
         if weight_mapper is None:
             weight_mapper = Glm5NextHfWeightMapper()
@@ -700,9 +721,8 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         if audit.unresolved:
             raise ValueError(f"glm5_next cannot place {sorted(audit.unresolved)[:5]}")
 
-        device = torch.device("cuda", torch.cuda.current_device())
+        device = self._load_device()
         loaded_owners: set[Any] = set()
-        loaded_kda_owners: set[int] = set()
         for owner, (module, prefix) in targets.items():
             if owner in remote:
                 continue
@@ -719,20 +739,17 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                 allow_partial_loading=allow_partial_loading,
             )
             loaded_owners.add(owner)
-            if isinstance(owner, int) and any(
-                dest.startswith(f"{prefix}self_attn.") for _, dest in entries
-            ):
-                loaded_kda_owners.add(owner)
-        # The shared KDA mixer's post-load kernel constants (built from the
-        # just-loaded local shards; the same step the Kimi K3 loader runs).
-        for idx, layer in enumerate(self.model.layers):
-            if allow_partial_loading and idx not in loaded_kda_owners:
-                continue
-            attn = getattr(layer, "self_attn", None)
-            if isinstance(attn, Glm5NextLinearAttention) and not getattr(
-                layer, "_weights_removed", False
-            ):
-                attn.finalize_weights()
+        # On full loads, build KDA fused projections and kernel constants now so
+        # standalone callers of load_weights() get a ready model. Under partial
+        # loading, finalize_weight_update() refreshes derived caches in place via
+        # post_load_weights() once all buckets have arrived.
+        if not allow_partial_loading:
+            for layer in self.model.layers:
+                attn = getattr(layer, "self_attn", None)
+                if isinstance(attn, Glm5NextLinearAttention) and not getattr(
+                    layer, "_weights_removed", False
+                ):
+                    attn.cache_derived_state()
         logger.info(f"glm5_next loaded {len(loaded_owners)} owners")
 
     def _fill_module(
@@ -901,18 +918,23 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
             load_linear(mod_path, [group], group)
         for fused_path, parts in fused_groups.items():
             expected_parts = fused_expected_parts.get(fused_path)
-            if expected_parts is not None and len(parts) != expected_parts:
-                raise ValueError(
-                    f"glm5_next owner {owner!r}: fused projection {fused_path!r} "
-                    f"received {len(parts)} of {expected_parts} source parts"
-                )
             dest_mod = named_modules[fused_path]
-            groups = [parts[i] for i in sorted(parts)]
             if isinstance(
                 dest_mod, Linear
             ) and dest_mod.weights_loading_config.weight_mode.name == ("FUSED_GATE_UP_LINEAR"):
                 # GatedMLP: the Linear shards each half over this rank's
                 # intermediate range and stacks them [gate; up] itself.
+                if (
+                    not allow_partial_loading
+                    and expected_parts is not None
+                    and len(parts) != expected_parts
+                ):
+                    raise ValueError(
+                        f"glm5_next owner {owner!r}: fused projection {fused_path!r} "
+                        f"received {len(parts)} of {expected_parts} source parts"
+                    )
+                num_parts = expected_parts if expected_parts is not None else len(parts)
+                groups = [parts.get(i, {}) for i in range(num_parts)]
                 load_linear(fused_path, groups)
             else:
                 # Replicated fusions: one row-concatenated tensor (and block
@@ -926,6 +948,34 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                         f"{fused_path!r}: each source has its own per-tensor scales "
                         "(weight_scale_2, input_scale); exclude the sources from quantization"
                     )
+                if allow_partial_loading and expected_parts is not None:
+                    # Stage parts split across byte-based refit buckets off the
+                    # caller's IPC buffers, loading each label once every source
+                    # part has arrived.
+                    staging = self.__dict__.setdefault("_partial_fused_staging", {})
+                    key = (owner, fused_path)
+                    group_state = staging.setdefault(key, {})
+                    for pos, part_dict in parts.items():
+                        slot = group_state.setdefault(pos, {})
+                        for label, tensor in part_dict.items():
+                            slot[label] = tensor.detach().cpu().clone()
+                    for label in ("weight", "weight_scale_inv"):
+                        if all(label in group_state.get(i, {}) for i in range(expected_parts)):
+                            merged_tensor = torch.cat(
+                                [group_state[i].pop(label) for i in range(expected_parts)], dim=0
+                            )
+                            load_linear(fused_path, [{label: merged_tensor}])
+                    for pos in [p for p, slot in group_state.items() if not slot]:
+                        del group_state[pos]
+                    if not group_state:
+                        staging.pop(key, None)
+                    continue
+                if expected_parts is not None and len(parts) != expected_parts:
+                    raise ValueError(
+                        f"glm5_next owner {owner!r}: fused projection {fused_path!r} "
+                        f"received {len(parts)} of {expected_parts} source parts"
+                    )
+                groups = [parts[i] for i in sorted(parts)]
                 merged = {"weight": torch.cat([g["weight"] for g in groups], dim=0)}
                 if all("weight_scale_inv" in g for g in groups):
                     merged["weight_scale_inv"] = torch.cat(
@@ -1084,6 +1134,33 @@ class Glm5NextLinearAttention(KimiKDALinearAttention):
         so nothing is duplicated)."""
         self.finalize_decode_weights()
         self._build_mtp_conv_weights()
+
+    @torch.no_grad()
+    def cache_derived_state(self) -> None:
+        """Build KDA fused projections on first load, or refresh derived kernel
+        constants in place so captured decode CUDA graphs keep their addresses."""
+        if self.q_proj.weight.device.type == "meta":
+            return
+        if self._qkvg_proj_weight is None:
+            self.finalize_weights()
+            return
+        convs = [
+            c.weight.detach().squeeze(1) for c in (self.q_conv1d, self.k_conv1d, self.v_conv1d)
+        ]
+        if self._w_q_t is not None:
+            for dst, w in zip((self._w_q_t, self._w_k_t, self._w_v_t), convs):
+                dst.copy_(w.transpose(0, 1))
+            self._A_log_f32.copy_(self.A_log)
+            self._dt_bias_f32.copy_(self.dt_bias)
+            self._onorm_w_f32.copy_(self.o_norm.weight)
+        if self._packed_conv_weight is not None:
+            self._packed_conv_weight.copy_(torch.cat(convs, dim=0))
+        if self._mtp_conv_weights is not None:
+            for dst, w in zip(self._mtp_conv_weights, convs):
+                dst.copy_(w)
+
+    def post_load_weights(self) -> None:
+        self.cache_derived_state()
 
 
 def _glm5_linear_kwargs(
@@ -1382,6 +1459,25 @@ class Glm5NextSparseAttention(nn.Module):
         w_v_t = per_head[:, self.qk_nope_head_dim :, :].transpose(1, 2).contiguous()
         self._absorbed_kv_b_cache = (key, w_k, w_v_t)
         return w_k, w_v_t
+
+    @torch.no_grad()
+    def post_load_weights(self) -> None:
+        """Build absorbed ``kv_b_proj`` views on first load or refresh them in
+        place after a refit so captured decode CUDA graphs keep their addresses."""
+        weight = self.kv_b_proj.weight
+        if weight.device.type == "meta" or weight.dtype != torch.bfloat16:
+            return
+        cached = self.__dict__.get("_absorbed_kv_b_cache")
+        if cached is None:
+            self.absorbed_kv_b()
+            return
+        per_head = weight.view(
+            self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
+        )
+        _, w_k, w_v_t = cached
+        w_k.copy_(per_head[:, : self.qk_nope_head_dim, :])
+        w_v_t.copy_(per_head[:, self.qk_nope_head_dim :, :].transpose(1, 2))
+        self._absorbed_kv_b_cache = ((weight.data_ptr(), weight._version), w_k, w_v_t)
 
     def absorb_query(self, query: torch.Tensor) -> torch.Tensor:
         """``[T, H, qk_nope] -> [T, H, kv_lora]`` (fully NoPE: q is all nope)."""
