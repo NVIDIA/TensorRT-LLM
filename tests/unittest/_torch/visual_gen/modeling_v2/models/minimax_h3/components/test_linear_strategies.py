@@ -153,7 +153,7 @@ def test_nvfp4_row_parallel_forward_uses_default_backends_and_all_reduce(
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             reduce_calls.append(x)
-            return x
+            return x * 2
 
     monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
     monkeypatch.setenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "1")
@@ -194,6 +194,7 @@ def test_nvfp4_row_parallel_forward_uses_default_backends_and_all_reduce(
 
     out = nvfp4_row(torch.ones(4, 128, dtype=torch.bfloat16))
     assert out.shape == (4, 128)
+    assert torch.equal(out, torch.full((4, 128), 2.0, dtype=torch.bfloat16))
     assert gemm_backends == [",".join(DEFAULT_NVFP4_BACKENDS)]
     assert len(reduce_calls) == 1
 
