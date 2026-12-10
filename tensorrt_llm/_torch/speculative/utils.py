@@ -810,10 +810,7 @@ def resolve_spec_worker_cls(
     # windows or V4.1 CSA2 draft pages. Standalone DSpark extends DFlashWorker
     # with the Markov bias, shift_label slot convention, and confidence state.
     if spec_dec_mode.is_dspark():
-        from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
-
-        if (isinstance(spec_config, DSparkDecodingConfig)
-                and spec_config.draft_is_embedded_in_target):
+        if getattr(spec_config, "draft_is_embedded_in_target", False):
             if getattr(getattr(model_config, "sparse_attention_config", None),
                        "algorithm", None) == "csa2":
                 from .dspark_v41 import DSv41DSparkWorker

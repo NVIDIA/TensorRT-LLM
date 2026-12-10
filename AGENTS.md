@@ -47,6 +47,10 @@ Python and C++ codebase with a PyTorch execution path.
   description, not in code comments. Code comments should explain the code as it stands for a future reader,
   not narrate how it got there.
 - Set `LLM_MODELS_ROOT` env var when running tests that need model weights
+- **Minimize the runtime and hardware of every new test**: smallest model, inputs, and parameter
+  matrix; fewest and cheapest GPUs (none if possible); pre-merge CI only if it must block merges.
+  Report its measured runtime and GPUs in the PR. Details in
+  [test guidance](tests/AGENTS.md#minimize-runtime-and-hardware-use).
 
 ## Common Commands
 
@@ -118,7 +122,7 @@ Encoder and LLM forward Params are execution views.
 | `tensorrt_llm/llmapi/llm_args.py` | Complete configuration schema (Pydantic) |
 | `tensorrt_llm/llmapi/llm_utils.py` | Model loading, model-specific default overrides |
 | `tensorrt_llm/models/modeling_utils.py` | Base classes for all models (`PretrainedConfig`, `PretrainedModel`) |
-| `tensorrt_llm/executor/executor.py` | Execution abstraction (`GenerationExecutor`) |
+| `tensorrt_llm/llmapi/engine_client/executor.py` | Execution abstraction (`GenerationExecutor`) |
 | `tensorrt_llm/models/automodel.py` | Auto-discovery and model registry |
 | `tensorrt_llm/_torch/models/` | PyTorch backend model implementations (distinct from the top-level `models/` package) |
 | `tensorrt_llm/_torch/attention/ATTENTION_DEVELOPER_GUIDE.md` | Attention, MLA, backend families, sparse backends, metadata contracts, and KV-cache behavior - **read before modifying anything under `tensorrt_llm/_torch/attention/`** |
@@ -126,6 +130,7 @@ Encoder and LLM forward Params are execution views.
 | `tensorrt_llm/_torch/pyexecutor/kv_cache/PAGE_TABLE_SPEC_GUIDE.md` | The page table spec each KV cache manager states for disaggregated transfer and KV cache sharing — **read before changing a KV cache manager's roles, layer naming or page table spec** |
 | `tensorrt_llm/_torch/pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md` | KV cache regions: persistent state declared with a life cycle of its own and laid out as native regions — **read before adding model- or backend-specific state to the KV cache managers** |
 | `tensorrt_llm/_torch/pyexecutor/kv_cache/mamba_cache_manager/RECURRENT_STATE_DEVELOPER_GUIDE.md` | Recurrent state (Mamba2, GDN, KDA): the state a model declares, how shared runtime code finds the declaration, and what a family provides to its cache manager — **read before adding a recurrent family or a check on a recurrent model or cache manager** |
+| `tensorrt_llm/_torch/modeling_v2/CODE_RULES.md` | What Modeling V2 code has to satisfy when it merges: rules, suggestions and allowed exceptions per layer — **read when a Modeling V2 pull request is cleaned up for merging or reviewed, not while the code is being explored**; the `modeling-v2-code-rules` skill says when they apply and what has to be true at the end |
 | `CODING_GUIDELINES.md` | C++ and Python coding standards (referenced throughout, must read before contributing) |
 
 ## Design Patterns

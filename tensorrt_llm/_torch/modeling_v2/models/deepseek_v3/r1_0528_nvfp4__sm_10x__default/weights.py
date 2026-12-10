@@ -23,7 +23,10 @@ is computed once, in `dims`, from the engine's `Mapping`:
   slot and a rank's slots are the contiguous window of experts
   `[slot_offset, slot_offset + local_slots)`; under EPLB
   (`moe_config.load_balancer`) the placement is the load balancer's, and a
-  hot expert can sit in several slots, on one rank or on several.
+  hot expert can sit in several slots, on one rank or on several. Everything a
+  slot holds of its expert -- the NVFP4 operands, their block scales and the
+  three output scales the runner takes per slot -- is a slot weight, read from
+  that expert's checkpoint tensors (`_ExpertWindow`).
 
 * **The expert intermediate** is split over the MoE TP group, along the FC1
   output rows and the FC2 input columns. At this geometry (I=2048, one e4m3
@@ -66,19 +69,25 @@ layout: `[E, 2I, H]` with the **up** rows first, `[E, H, I]` for FC2. Its
 `embed_tokens` and `shared_head.head` are bitwise copies of the trunk's
 embedding and `lm_head`, which the draft model reads instead.
 
+**Under online EPLB** the load balancer moves experts between slots while the
+engine serves, copying them from host memory. `load` therefore also reads this
+rank's share of every MoE layer's experts (`EplbLayer.host_experts`) through the
+same cuts and transforms as a slot, and hands them to the balancer
+(`EplbLayer.share_experts`), one layer at a time.
+
 Loading contract: `load(model, weights)` consumes the engine-provided
 checkpoint dict, fills every declared parameter exactly once, and asserts
 bidirectional coverage -- every target parameter written, and every checkpoint
 key either consumed (a key read through a cut is consumed) or in the two
-predicted non-load sets (the experts none of this rank's slots holds, and
-what the MTP layer leaves: all of it without MTP, its two aliased keys with
-it).
+predicted non-load sets (the experts none of this rank's slots holds or, under
+online EPLB, keeps a host copy of, and what the MTP layer leaves: all of it
+without MTP, its two aliased keys with it).
 """
 
 from collections import Counter
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Iterator
 
 import torch
 import torch.nn as nn
@@ -293,6 +302,33 @@ def _mtp_fc1(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
     return torch.cat(t, dim=0).contiguous()
 
 
+# The runner's three per-slot output scales. The checkpoint stores reciprocals
+# (`input_scale` = 1/g_act, `weight_scale_2` = 1/g_w), so each is a product of
+# them. FC1's activation scale is the shared expert's `input_scale` -- one
+# quantization of the hidden states feeds every expert on every rank, so it has
+# to be a single value, and the shared expert's is the max over every routed
+# one -- and FC2's is the slot's expert's own.
+
+
+def _out1_gate_scale(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
+    """FC1's dequantization: (shared expert FC1 `input_scale`, expert gate `weight_scale_2`)."""
+    isc1, ws2_1 = t
+    return isc1 * ws2_1
+
+
+def _out1_scale(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
+    """FC1's dequantization and FC2's requantization: (shared expert FC1 `input_scale`,
+    expert gate `weight_scale_2`, expert FC2 `input_scale`)."""
+    isc1, ws2_1, isc2 = t
+    return isc1 * ws2_1 / isc2
+
+
+def _out2_scale(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
+    """FC2's dequantization: (expert FC2 `input_scale`, expert down `weight_scale_2`)."""
+    isc2, ws2_2 = t
+    return isc2 * ws2_2
+
+
 # --- the shares, as (rank, span) in checkpoint rows or columns ---
 
 
@@ -390,25 +426,58 @@ def _pair(a, b):
     return lambda d, i, x=a, y=b: [((x.format(i=i), y.format(i=i)), None)]
 
 
-def _expert_window(suffix, *, pair_with=None):
-    """This rank's slots of the routed experts, one source per slot.
+@dataclass(frozen=True)
+class _ExpertWindow:
+    """The source of a slot weight: one source per slot of this rank, each the checkpoint
+    tensor(s) of the expert the slot holds.
 
     Slot `local` of layer `i` holds expert `d.slots[i].slot_experts[local]`. The
     checkpoint key depends on the rank and, under EPLB, on the layer, which is
-    why the source is computed rather than templated.
+    why the source is computed rather than templated. `keys(i, expert)` is the
+    key, or key tuple, of any expert, which is also how `load` reads the host
+    copies online EPLB keeps of the experts in `EplbLayer.host_experts`.
     """
 
-    def build(d, i):
-        out = []
-        for local, expert in enumerate(d.slots[i].slot_experts):
-            q = f"model.layers.{i}.mlp.experts.{expert}"
-            if pair_with is None:
-                out.append((f"{q}.{suffix}", (local,)))
-            else:
-                out.append(((f"{q}.{pair_with}", f"{q}.{suffix}"), (local,)))
-        return out
+    keys: Callable[[int, int], str | tuple[str, ...]]
 
-    return build
+    def __call__(
+        self, d: SimpleNamespace, i: int
+    ) -> list[tuple[str | tuple[str, ...], tuple[int]]]:
+        return [
+            (self.keys(i, expert), (local,)) for local, expert in enumerate(d.slots[i].slot_experts)
+        ]
+
+
+def _expert_key(i: int, expert: int, suffix: str) -> str:
+    """Routed expert `expert`'s `suffix` tensor of layer `i` in the checkpoint."""
+    return f"model.layers.{i}.mlp.experts.{expert}.{suffix}"
+
+
+def _expert_window(*suffixes) -> _ExpertWindow:
+    """An expert's tensor, or with several suffixes its tensors in that order, handed to
+    the transform together."""
+
+    def keys(i, expert):
+        if len(suffixes) == 1:
+            return _expert_key(i, expert, suffixes[0])
+        return tuple(_expert_key(i, expert, x) for x in suffixes)
+
+    return _ExpertWindow(keys)
+
+
+def _expert_scale(*suffixes) -> _ExpertWindow:
+    """Per-tensor scalars combined into one per-slot scale: `shared_experts.<x>` names the
+    layer's shared expert's scalar, `<x>` alone the slot's expert's."""
+
+    def keys(i, expert):
+        return tuple(
+            f"model.layers.{i}.mlp.{x}"
+            if x.startswith("shared_experts.")
+            else _expert_key(i, expert, x)
+            for x in suffixes
+        )
+
+    return _ExpertWindow(keys)
 
 
 def _expert_scalars(suffix):
@@ -417,9 +486,7 @@ def _expert_scalars(suffix):
     The routed FC1 activation scale is the shared expert's `input_scale`, which
     is the max over every routed expert, so all of them are present on every rank.
     """
-    return lambda d, i: [
-        (f"model.layers.{i}.mlp.experts.{e}.{suffix}", (e,)) for e in range(d.num_experts)
-    ]
+    return lambda d, i: [(_expert_key(i, e, suffix), (e,)) for e in range(d.num_experts)]
 
 
 #: The six per-tensor NVFP4 scalars every MLP and every routed expert carries, as
@@ -606,7 +673,7 @@ class DeepseekV3DefaultWeights:
             "fc1_w",
             shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden // 2),
             dtype=torch.uint8,
-            src=_expert_window("gate_proj.weight", pair_with="up_proj.weight"),
+            src=_expert_window("up_proj.weight", "gate_proj.weight"),
             cut=_rows(_expert_rows),
             transform=_expert_fc1_w,
             layers=_moe_layers,
@@ -615,7 +682,7 @@ class DeepseekV3DefaultWeights:
             "fc1_s",
             shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden // SF_BLOCK),
             dtype=torch.uint8,
-            src=_expert_window("gate_proj.weight_scale", pair_with="up_proj.weight_scale"),
+            src=_expert_window("up_proj.weight_scale", "gate_proj.weight_scale"),
             cut=_rows(_expert_rows),
             transform=_expert_fc1_s,
             layers=_moe_layers,
@@ -638,7 +705,38 @@ class DeepseekV3DefaultWeights:
             transform=_expert_fc2_s,
             layers=_moe_layers,
         ),
-        # --- the routed experts' per-tensor scalars, over the whole routing space ---
+        # --- the runner's per-slot output scales, from the slot's expert's scalars ---
+        W(
+            "out1_scale",
+            shape=lambda d: (d.local_slots,),
+            dtype=torch.float32,
+            src=_expert_scale(
+                "shared_experts.gate_proj.input_scale",
+                "gate_proj.weight_scale_2",
+                "down_proj.input_scale",
+            ),
+            transform=_out1_scale,
+            layers=_moe_layers,
+        ),
+        W(
+            "out1_gate_scale",
+            shape=lambda d: (d.local_slots,),
+            dtype=torch.float32,
+            src=_expert_scale("shared_experts.gate_proj.input_scale", "gate_proj.weight_scale_2"),
+            transform=_out1_gate_scale,
+            layers=_moe_layers,
+        ),
+        W(
+            "out2_scale",
+            shape=lambda d: (d.local_slots,),
+            dtype=torch.float32,
+            src=_expert_scale("down_proj.input_scale", "down_proj.weight_scale_2"),
+            transform=_out2_scale,
+            layers=_moe_layers,
+        ),
+        # --- every routed expert's per-tensor scalars, on every rank. The forward does not
+        # read them; they are read whole so that every expert's scalars are consumed and
+        # `load`'s leftover keys are exactly the unheld experts' tensors ---
         *(
             W(
                 f"e_{n}",
@@ -699,7 +797,7 @@ class DeepseekV3DefaultWeights:
         W(
             "fc1",
             shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden),
-            src=_expert_window("gate_proj.weight", pair_with="up_proj.weight"),
+            src=_expert_window("up_proj.weight", "gate_proj.weight"),
             cut=_rows(_expert_rows),
             transform=_mtp_fc1,
             layers=_mtp_only,
@@ -791,8 +889,16 @@ class DeepseekV3DefaultWeights:
         at the start, every other key after its last read. The engine can back many
         tensors with one read-ahead buffer, which is freed only when all of its keys
         are gone; held to the end of the load, every rank would keep the checkpoint
-        files it touches in host memory."""
+        files it touches in host memory, beside the host copies online EPLB keeps of
+        the experts."""
         core = model.model
+        moved = [i for i, eplb in core.eplb_layers.items() if eplb.online and eplb.bound]
+        if moved:
+            raise NotImplementedError(
+                "reloading the weights under online EPLB: the load balancer may have moved "
+                f"experts between the slots of layers {moved} since they were loaded, and "
+                "`load` would fill each slot with the expert it held at load time"
+            )
         manifest = self.manifest(core)
         consumed: set = set()
         checkpoint_keys = set(weights.keys())
@@ -803,12 +909,13 @@ class DeepseekV3DefaultWeights:
             for ckpt_key, _, _, _ in sources
             for key in (ckpt_key if isinstance(ckpt_key, tuple) else (ckpt_key,))
         )
+        reads.update(self._host_copy_keys(core))
         reads["lm_head.weight"] += 1
         mark_consumed = getattr(weights, "mark_consumed_keys", None)
         if mark_consumed is not None:
             mark_consumed(sorted(expected))
 
-        def done(keys) -> None:
+        def done(keys: Iterable[str]) -> None:
             """Count one read of each of `keys`; release the ones read for the last time."""
             consumed.update(keys)
             last = []
@@ -840,6 +947,8 @@ class DeepseekV3DefaultWeights:
             if param_key.endswith(self.RELEASE_AFTER):
                 torch.cuda.empty_cache()
 
+        self._share_experts(core, weights, done)
+
         # The shell builds lm_head vocab-parallel under TP and whole under
         # attention DP; read the rows it built and nothing else.
         mapping = core.model_config.mapping
@@ -858,6 +967,47 @@ class DeepseekV3DefaultWeights:
             f"unheld experts plus what the MTP layer leaves; unexpected "
             f"{sorted(leftover - expected)[:8]}, missed {sorted(expected - leftover)[:8]}"
         )
+
+    def slot_weights(self, core, i: int) -> dict[str, nn.Parameter]:
+        """MoE layer `i`'s slot weights by name: every weight with one source per slot."""
+        d = core.dims
+        return {
+            entry.name: core.w[f"l{i}_{entry.name}"]
+            for entry in self.WEIGHTS
+            if isinstance(entry.src, _ExpertWindow) and i in entry.layer_indices(d)
+        }
+
+    def _host_copy_keys(self, core) -> Iterator[str]:
+        """The checkpoint keys `_share_experts` reads, one per read."""
+        d = core.dims
+        for i, eplb in core.eplb_layers.items():
+            if not eplb.online:
+                continue
+            for entry in self.WEIGHTS:
+                if isinstance(entry.src, _ExpertWindow) and i in entry.layer_indices(d):
+                    for expert in eplb.host_experts:
+                        key = entry.src.keys(i, expert)
+                        yield from key if isinstance(key, tuple) else (key,)
+
+    def _share_experts(self, core, weights, done: Callable[[Iterable[str]], None]) -> None:
+        """Under online EPLB, hand each MoE layer's load-balancer handle this rank's host
+        copies of its share of the experts (`EplbLayer.share_experts`): every slot weight
+        of each, read through the same cut and transform as a slot's, on the slots'
+        device. A no-op otherwise."""
+        d = core.dims
+        by_name = {entry.name: entry for entry in self.WEIGHTS}
+        for i, eplb in core.eplb_layers.items():
+            slot_weights = self.slot_weights(core, i)
+
+            def expert_weight(name, expert, i=i, device=next(iter(slot_weights.values())).device):
+                entry = by_name[name]
+                key = entry.src.keys(i, expert)
+                cut = entry.cut(d) if entry.cut is not None else None
+                t = self.read(weights, key, cut, entry.transform, core, device)
+                done(key if isinstance(key, tuple) else (key,))
+                return t
+
+            eplb.share_experts(slot_weights, expert_weight)
 
     def dims(self, core) -> SimpleNamespace:
         """Every per-rank width, from the config and the engine's Mapping."""
@@ -957,25 +1107,28 @@ def lm_head_share(rows: int, vocab: int, tp_rank: int) -> tuple[Cut, Callable]:
 
 def _unheld_expert_keys(core) -> set:
     """The first predicted non-load: the weight/scale tensors of every routed
-    expert that none of this rank's slots holds. Their per-tensor scalars are
-    consumed on every rank, so nothing else of theirs is left over.
+    expert that none of this rank's slots holds and, under online EPLB, that
+    this rank keeps no host copy of. Their per-tensor scalars are consumed on
+    every rank, so nothing else of theirs is left over.
 
     The trunk's MoE layers store six such tensors per expert (NVFP4 data plus
     block scales); the MTP layer's are bf16, so when it is live its unheld
     experts leave three each and no `weight_scale`."""
     d = core.dims
+    eplb_layers = core.eplb_layers
     keys = set()
     for i in _router_layers(d):
         quantized = i < d.num_layers
         held = set(d.slots[i].slot_experts)
+        if i in eplb_layers:
+            held.update(eplb_layers[i].host_experts)
         for e in range(d.num_experts):
             if e in held:
                 continue
-            q = f"model.layers.{i}.mlp.experts.{e}"
             for proj in ("gate_proj", "up_proj", "down_proj"):
-                keys.add(f"{q}.{proj}.weight")
+                keys.add(_expert_key(i, e, f"{proj}.weight"))
                 if quantized:
-                    keys.add(f"{q}.{proj}.weight_scale")
+                    keys.add(_expert_key(i, e, f"{proj}.weight_scale"))
     return keys
 
 

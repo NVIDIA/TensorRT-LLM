@@ -1293,15 +1293,87 @@ _QWEN4_EXP_VL_PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
 )
 
 
+def _processor_process_images(self: Any, images: Any, **kwargs: Any):
+    """Fallback for transformers 5.8 ``ProcessorMixin._process_images``."""
+    from transformers.image_utils import make_flat_list_of_images
+
+    processed = self.image_processor(images, **kwargs)
+    replacements = (
+        [
+            self.replace_image_token(processed, image_idx=idx, **kwargs)
+            for idx in range(len(make_flat_list_of_images(images)))
+        ]
+        if getattr(self, "image_token", None) is not None
+        else []
+    )
+    return processed, replacements
+
+
+def _processor_process_videos(self: Any, videos: Any, **kwargs: Any):
+    """Fallback for transformers 5.8 ``ProcessorMixin._process_videos``."""
+    from transformers.video_utils import make_batched_videos
+
+    processed = self.video_processor(videos, **kwargs)
+    replacements = (
+        [
+            self.replace_video_token(processed, video_idx=idx, **kwargs)
+            for idx in range(len(make_batched_videos(videos)))
+        ]
+        if getattr(self, "video_token", None) is not None
+        else []
+    )
+    return processed, replacements
+
+
+# ``ProcessorMixin`` members added in transformers 5.8 that remote checkpoint processors
+# (e.g. Qwen4-35B-A3B) call on older releases (repo currently pins transformers==5.5.4).
+# Safe to remove once transformers>=5.8 is required.
+_PROCESSOR_MIXIN_FALLBACKS: Dict[str, Any] = {
+    "skip_tensor_conversion": ["video_metadata", "text_replacement_offsets"],
+    "unused_input_names": property(lambda self: []),
+    "_process_images": _processor_process_images,
+    "_process_videos": _processor_process_videos,
+}
+
+
+def _add_processor_mixin_helpers(processor_cls: type) -> None:
+    """Backfill missing transformers 5.8 ``ProcessorMixin`` helpers on a remote processor class.
+
+    Only classes loaded from checkpoint remote code (``transformers_modules.*``) are modified,
+    and existing attributes are never overwritten.
+    """
+    if not processor_cls.__module__.startswith("transformers_modules."):
+        return
+    for name, member in _PROCESSOR_MIXIN_FALLBACKS.items():
+        if not hasattr(processor_cls, name):
+            setattr(processor_cls, name, list(member) if isinstance(member, list) else member)
+
+
+class Qwen4ExpInputProcessor(Qwen3VLInputProcessorBase):
+    """Qwen3-VL input processor with compatibility shims for remote Qwen4 checkpoint processors."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _add_processor_mixin_helpers(type(self.processor))
+
+
 @register_vision_encoder(Qwen3VisionModelBase, vlm_base_model=Qwen3VisionModel)
 @register_auto_model("Qwen4ExpForConditionalGeneration")
 @register_input_processor(
-    Qwen3VLInputProcessorBase,
+    Qwen4ExpInputProcessor,
     model_type="qwen4_exp",
+    placeholder_metadata=_QWEN4_EXP_VL_PLACEHOLDER_METADATA,
+)
+@register_input_processor(
+    Qwen4ExpInputProcessor,
+    model_type="qwen4_moe",
     placeholder_metadata=_QWEN4_EXP_VL_PLACEHOLDER_METADATA,
 )
 class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
     """Composite model using the production Qwen3-VL vision stack."""
+
+    # Its text model's per-layer embeddings read token ids that embedding rows lack.
+    supports_prompt_embeds = False
 
     supported_encoder_attention_backends = Qwen3VLModelBase.supported_encoder_attention_backends
 

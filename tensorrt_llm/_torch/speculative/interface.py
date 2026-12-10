@@ -740,6 +740,9 @@ class SpecMetadata:
     num_generations: int = 0
     # Whether CUDA graph is enabled.
     is_cuda_graph: bool = field(default=False, repr=False)
+    # Whether this step is a warmup forward. Its dummy requests reuse request ids across
+    # batches, so an id does not identify one request's state. Set before prepare().
+    is_warmup: bool = field(default=False, repr=False)
     # The mode of speculative decoding.
     spec_dec_mode: SpeculativeDecodingMode = SpeculativeDecodingMode.NONE
     # Draft tokens.
@@ -2173,6 +2176,37 @@ class SpecWorkerBase(nn.Module, ABC):
         """Whether greedy and temperature-only target rows are sampled from vocabulary shards;
         temperature-only steps are a CUDA graph variant (``SpecMetadata.is_all_temperature_only``)."""
         return False
+
+    @property
+    def samples_fused_target_temperature(self) -> bool:
+        """Whether replicated temperature-only decode steps take a fused Gumbel-Max target head
+        and should capture the ``temperature_only`` CUDA graph variant."""
+        return False
+
+    def takes_fused_target_head(self, lm_head: nn.Module, attn_metadata,
+                                spec_metadata) -> bool:
+        """Whether this replicated verify step computes target tokens inside a fused LM-head
+        epilogue without materializing full logits."""
+        return False
+
+    def fused_target_head(self, lm_head: nn.Module, spec_metadata):
+        """The callable passed to ``logits_processor.forward`` when
+        :meth:`takes_fused_target_head` holds."""
+        return lm_head
+
+    def prewarm_fused_heads(
+        self,
+        lm_head: nn.Module,
+        max_rows: int,
+        max_requests: Optional[int] = None,
+    ) -> int:
+        """JIT-compile reachable fused target/draft head kernels up to ``max_rows`` tokens
+        (and ``max_requests`` requests for per-request draft heads).
+
+        Called at startup through :meth:`SpecDecOneEngineForCausalLM.prewarm_decode_kernels`
+        so eager serving steps never compile inline while peer ranks wait in collectives.
+        """
+        return 0
 
     def register_auxiliary_state_handler(
             self, handler: AuxiliarySpeculativeStateHandler) -> None:

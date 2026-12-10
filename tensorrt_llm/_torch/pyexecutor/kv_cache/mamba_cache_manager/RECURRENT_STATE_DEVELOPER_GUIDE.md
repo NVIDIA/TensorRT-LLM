@@ -209,7 +209,7 @@ selects `Qwen4ExpHybridCacheManager` for a model that is not Qwen4Exp, so its `_
 the config before enabling QSA or reading `inforward_snapshot_min_main`.
 
 The branch raises `ValueError` when the model declares no recurrent layer, and when the manager
-class and the declaration disagree on whether there is recurrent state.
+class does not declare that it keeps recurrent state (`keeps_recurrent_state`, below).
 
 A V1 hybrid manager (`CppMambaHybridCacheManager`, `MixedMambaHybridCacheManager`) takes the same
 shared arguments; its family arguments come from `legacy_recurrent_manager_arguments` in
@@ -217,6 +217,18 @@ shared arguments; its family arguments come from `legacy_recurrent_manager_argum
 
 `tools/layer_wise_benchmarks/runner.py` constructs cache managers in branches of its own, chosen
 by family predicates.
+
+A model can also replace the resolved class with a `MambaHybridCacheManagerV2` subclass through
+`RuntimeHooks.kv_cache_manager_cls` while its model class declares no recurrent state.
+`_create_kv_cache_manager` then builds the subclass in its MLA or attention-only branch, as
+`cls(kv_cache_config, kv_cache_type, num_layers=..., ...)`, so the subclass overrides `__init__`
+and derives its recurrent layout and masks itself. It gets the keyword arguments of every V2
+manager, `is_disagg` among them. The checks that shared code keys on the declaration or on the
+family predicates do not see it: the beam-search rejection of the recurrent branch of
+`_create_kv_cache_manager`, the beam-width check of `_validate_or_fallback_kv_cache_manager_v2`,
+`_validate_v2_mamba_block_reuse_without_rebalance` and `_validate_and_adjust_mamba_snapshot_config`
+(`model_loader.py`). The model refuses what its manager cannot serve itself, for example in its
+route.
 
 ## After construction
 
@@ -248,27 +260,67 @@ The manager itself answers the rest:
 
 ### What shared runtime code asks
 
-The executor, the decoder runner and the KV connector setup ask the owner of a fact. For the
-facts below they do not check for a recurrent manager class:
+The executor, the decoder runner, the KV connector setup and the KV cache creator ask the owner of
+a fact. For the facts below they do not check for a recurrent manager class:
 
 | Hook | When | Use |
 |---|---|---|
 | `has_state_layers(manager)` in `pyexecutor/connectors/kv_cache_layout.py` | `PyExecutor`, when a KV connector is configured on a V2 cache | Whether the layout has an `SsmLayerConfig` layer. A connector has nothing to transfer for such a layer, so the setup is rejected |
 | `prepare_expect_snapshot_points(requests)` | `PyExecutor`, before it schedules the active requests | Fill `LlmRequest.expect_snapshot_points`. The hybrid managers set the snapshot points; `MambaHybridCacheManagerV2` also aligns them to the attention layout and, with block reuse, adds branch-snapshot and waiter points |
+| `keeps_recurrent_state` | Step metadata, decoder warmup, the TRTLLM backend's MLA latent-cache append when a caller skips generation RoPE (`skip_mla_rope_generation`, set only by the attention unit tests), the cache managers' constructors, the KV cache creator and the executor's resource factory | Class attribute on `BaseResourceManager` (`False`), overridden to `True` on the `MambaHybridCacheManager` mixin (and so on every hybrid manager) and on the V1 `MambaCacheManager`: the cache is that of a recurrent model. The manager answers for the model and not for its rank, so the manager of a rank that holds no recurrent layer still answers `True`. The next two sections say what step metadata and warmup decide with it. A cache manager's constructor turns a positive speculative recompute tail into a full re-prefill for such a cache (in V1 a partial rewind would apply reused tokens to the conv/SSM state twice; in V2 the hybrid snapshot/commit protocol is unvalidated with a partial tail); the TRTLLM backend's `skip_mla_rope_generation` branch appends the MLA latent cache on the graph-safe path for it. `create_py_executor_resources` passes such a cache to `create_kv_cache_transceiver` a second time, as `mamba_cache_manager`: the creation rejects the hybrid managers it cannot serve by that argument, and the C++ transceiver takes the recurrent layers of the rank from it |
 | `is_context_only_cache` | Decoder warmup, dummy requests and the executor | `True` when the cache omits generation-only state, so its worker runs context requests only: the KDA draft-verification buffers, or the FP4 MLA V scales and packed V. The KDA and FP4 MLA managers report their own flags. A CSA2 cache pruned for a context worker reports `context_swa_layer_limit` instead |
 | `resets_recurrent_state_in_context` on the causal LM | The CUDA-graph runner, before it promotes a one-token context request into a decode graph | A class flag, `True` when only the context forward resets the state of a fresh slot. The runner also reads `has_ple` from the decoder, which is how Qwen4-exp reports active PLE |
+| `describes_own_target_layers`, `appended_draft_layers_use_target_kv_factor` | The KV cache creator, when it places the layers of a DFlash or standalone DSpark drafter in the target's cache | Class attributes of the V2 manager, `False` on `KVCacheManagerV2` and `True` on `MambaHybridCacheManagerV2` (`CSA2CacheManager` also sets `describes_own_target_layers = True`). A manager that describes its own target layers is given the drafter's layer specs alone, and the token estimate does not take its group count from the combined layout. Where appended draft layers take the target's `kv_factor`, a target and a drafter of which only one stores K alone keep separate caches |
 
 `prepare_expect_snapshot_points` and `on_state_transfer_complete` are steps of
-`BaseResourceManager`, which does nothing in either, and `is_context_only_cache` is `False` there.
+`BaseResourceManager`, which does nothing in either, and `is_context_only_cache` and
+`keeps_recurrent_state` are `False` there.
 Such a default goes there and not on a KV cache manager base: `MambaHybridCacheManagerV2` derives
 from `KVCacheManagerV2` before the `MambaHybridCacheManager` mixin, so a default on the KV base
 would shadow the mixin's implementation. The executor calls both steps on the primary KV cache
-manager only.
+manager only. The creator reads its two declarations from the manager class, before a manager
+exists, so they are class attributes on `KVCacheManagerV2` beside `hosts_unified_draft_layers`.
 
-Decoder warmup and per-step metadata still check the manager class. So does `PyExecutor` in two
-places, both on V1 caches: the connector setup, which has no layout to ask, and `_schedule`, which
-filters context requests by capacity for `MixedMambaHybridCacheManager` when a transceiver is
-present.
+`PyExecutor` still checks the manager class on V1 caches: the connector setup (which has no layout
+to ask), `_schedule` (which filters context requests by capacity for `MixedMambaHybridCacheManager`
+when a transceiver is present), and `validate_sleep_tags` (which rejects mixed V1/V2 sleep).
+
+### Per-step metadata
+
+The step metadata of the recurrent layers is a `Mamba2Metadata` or a subclass of it, kept on
+`AttentionMetadata.mamba_metadata`.
+
+| Step | Where | What happens |
+|---|---|---|
+| Declare the class | `mamba_metadata_cls`, on the model or on the cache manager | The V1 managers serve several families and declare none, so every recurrent model declares its class, as a class attribute or a property. A VLM wrapper forwards the declaration of its language model |
+| Resolve it | `resolve_mamba_metadata_cls(model, kv_cache_manager)` in `pyexecutor/engine/runners/decoder/metadata.py` | The model's class, else the manager's, else `Mamba2Metadata`. Warmup resolves through the same function |
+| Hand it to attention | `DecoderMetadata.setup_attention` | Writes the resolved class to `AttentionMetadata.mamba_metadata_cls` for every model. For a cache that keeps recurrent state it also copies `chunk_size` from the configuration to `mamba_chunk_size` |
+| Build and prepare | `AttentionMetadata._prepare_mamba_metadata`, from `prepare()` | With a cache that keeps recurrent state, the first call builds the object and every call runs its `prepare()`. With any other manager, or none, `mamba_metadata` is `False` |
+
+Both read `keeps_recurrent_state`, which the manager class declares, and not the layout of the
+rank. Under pipeline parallelism a rank can hold none of the recurrent layers; its hybrid manager
+then has no state layer, and the metadata is still read there. The speculative worker runs on the
+last pipeline rank whatever layers that rank holds and reads `mamba_metadata.state_indices` before
+calling `update_mamba_states`, and GLM5Next's kpool attention keeps its block tables on the
+metadata object.
+
+### Warmup and CUDA graphs
+
+Decoder warmup and the CUDA-graph runner read these declarations:
+
+| Declared on | Name | Read by | Use |
+|---|---|---|---|
+| The metadata class | `prefill_chunk_alignment` | `_run_mamba_hybrid_warmup`, on the class that `resolve_mamba_metadata_cls` returns | Set by a class whose prefill kernel compiles one variant for context lengths that are all multiples of this value and another for the rest; warmup then covers both. `None` on `Mamba2Metadata`, 16 on `KimiK3MambaMetadata` |
+| `Mamba2Metadata` | `force_initial_states_for_warmup()` | `_run_mamba_hybrid_warmup` | A context manager that switches on the warmup-only branches of `prepare()`: the kernel variants with initial states for Mamba2, the state-reset kernel for GDN. The readers read the flag on `Mamba2Metadata`, so it is called on that class and not on a subclass |
+| A module of the model | `prewarm_decode_kernels(max_num_tokens, verify_batches)` | `_prewarm_model_decode_kernels` | Optional. Compiles the kernels that no warmup forward reaches with every variant, and returns how many it compiled |
+| The V2 manager | `inforward_snapshot_rows` | The CUDA-graph runner, the V2 scheduler and `PyExecutor` | Staging rows per batch for snapshots taken inside the forward; 0 on `KVCacheManagerV2`. When it is positive, the runner warms the kernels of the split |
+| The causal LM and its decoder | `resets_recurrent_state_in_context`, `has_ple` | The CUDA-graph runner | See [What shared runtime code asks](#what-shared-runtime-code-asks) |
+
+Warmup reads `keeps_recurrent_state` in three places. Two are in `_warmup_scheduled`: a cache
+that keeps recurrent state skips the general warmup, the context and mixed shapes of the attention
+warmup, and the pre-population of the memory pool. The third is in `_run_mamba_hybrid_warmup`,
+which runs for such a cache only and compiles the multi-sequence and initial-state kernel variants.
+The source does not record why such a cache skips the general warmup.
 
 ## Speculative acceptance
 
