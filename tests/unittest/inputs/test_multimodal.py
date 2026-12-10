@@ -788,6 +788,10 @@ def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> 
         _, extra = wrapped(inputs, None)
         assert processor.multimodal_hashing_supported is True
         assert extra["multimodal_input"].multimodal_hashes
+    # An empty payload of another modality does not turn item identity off.
+    media = {**inputs["multi_modal_data"], "image_embeds": []}
+    _, extra = wrapped({**inputs, "multi_modal_data": media}, None)
+    assert extra["multimodal_input"].multimodal_hashes
     # A hashing error rejects the request after a successful probe and turns
     # hashing off when the probe itself fails.
     processor.hash_error = True

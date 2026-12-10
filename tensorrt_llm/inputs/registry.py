@@ -2041,13 +2041,15 @@ def create_input_processor_with_hash(
                     "Multimodal item references do not match the provided media"
                 )
             refs = ordered_refs
-        # Requests with other modalities skip item identity. A processor whose
-        # first hashing attempt failed skips it for every later request.
+        # Requests with other modalities skip item identity, unless their
+        # payload is None or empty. A processor whose first hashing attempt
+        # failed skips it for every later request.
         identify = bool(
             media and refs and hashing_supported is not False
             and all(m in MEDIA_MODALITIES
                     for m, items in inputs["multi_modal_data"].items()
-                    if items is not None))
+                    if items is not None
+                    and not (isinstance(items, (list, tuple)) and not items)))
         # Decode the clips that the processor decodes itself, so that every
         # item is identified from the request's inputs before the processor
         # runs.
