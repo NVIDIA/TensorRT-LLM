@@ -12,16 +12,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for auto-enabled CSA2 4-slot PeerOffload V2 (scenario gate, planner, emulated GPU)."""
+"""Unit tests for CSA2 4-slot PeerOffload V2 (CPU + 1-GPU emulated)."""
 
 from __future__ import annotations
 
 import time
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
 
+import tensorrt_llm._torch.distributed.peer_offload_v2 as po_mod
 from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import (
     enter_decoder_replay,
     enter_remote_tail_decoder,
@@ -29,205 +31,332 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import (
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
     _PEER_OFFLOAD_FIELDS,
+    CSA2IndexerGroup,
+    CSA2OffloadPart,
+    CSA2PeerOffload,
     CSA2TrtllmMetadata,
     plan_peer_offload,
 )
-from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from tensorrt_llm._torch.distributed import peer_offload_v2 as po
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Mode
+from tensorrt_llm._torch.distributed.peer_offload_v2 import (
+    FLAG_FIRST_PART,
+    FLAG_LAST_PART,
+    FLAG_SINGLE_PART,
+    PEER_OFFLOAD_V2_ENV,
+    PEER_OFFLOAD_V2_MIN_GAP_ENV,
+    PEER_OFFLOAD_V2_PAY_MB_ENV,
+    PEER_OFFLOAD_V2_RES_MB_ENV,
+    PeerOffloadTimeoutError,
+    PeerOffloadV2Channel,
+    PeerOffloadV2Session,
+    csa2_layout_has_peer_offload_layers,
+    peer_offload_v2_enabled,
+    peer_offload_v2_reserved_bytes,
+    peer_offload_v2_scenario_eligible,
+)
 
 
-def _blk(flag: int, pieces: list[tuple[int, int, int, int]]) -> list[int]:
-    b = [0] * _PEER_OFFLOAD_FIELDS
-    b[0], b[1] = flag, len(pieces)
-    for i, p in enumerate(pieces):
-        b[2 + 4 * i : 6 + 4 * i] = list(p)
-    return b
+def _blk(flag: int, pcs: list[tuple[int, int, int, int]]) -> list[int]:
+    out = [0] * _PEER_OFFLOAD_FIELDS
+    out[0], out[1] = flag, len(pcs)
+    for i, piece in enumerate(pcs):
+        out[2 + 4 * i : 6 + 4 * i] = list(piece)
+    return out
+
+
+def _fake_layout(*, has_ratio2_full: bool = True):
+    layer = SimpleNamespace(
+        mode=CSA2Mode.FULL if has_ratio2_full else CSA2Mode.SWA,
+        candidate_source=None,
+        kv_source=0,
+    )
+    return SimpleNamespace(
+        candidate_source_layer_id=None,
+        index_source_layer_ids=(0,),
+        compress_ratios={0: 2},
+        layer=lambda _i: layer,
+    )
+
+
+def _emulated_pair(slot_bytes: int, name: str, *, timeout_ms: int = 2000):
+    dev = torch.device("cuda", torch.cuda.current_device())
+    nb = PeerOffloadV2Channel.buffer_bytes(slot_bytes)
+    b0 = torch.zeros(nb, dtype=torch.uint8, device=dev)
+    b1 = torch.zeros(nb, dtype=torch.uint8, device=dev)
+    c0 = PeerOffloadV2Channel(
+        b0.data_ptr(), b1.data_ptr(), 0, slot_bytes, name, device=dev, timeout_ms=timeout_ms
+    )
+    c1 = PeerOffloadV2Channel(
+        b1.data_ptr(), b0.data_ptr(), 1, slot_bytes, name, device=dev, timeout_ms=timeout_ms
+    )
+    return b0, b1, c0, c1
 
 
 @pytest.mark.cpu_only
-def test_auto_enable_scenario_gating_kill_switch_and_reserved_bytes(monkeypatch):
-    monkeypatch.delenv(po.PEER_OFFLOAD_V2_ENV, raising=False)
-    monkeypatch.delenv(po.PEER_OFFLOAD_V2_MIN_GAP_ENV, raising=False)
-    monkeypatch.setenv(po.PEER_OFFLOAD_V2_PAY_MB_ENV, "16")
-    monkeypatch.setenv(po.PEER_OFFLOAD_V2_RES_MB_ENV, "8")
-    monkeypatch.setenv(po.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV, "0")
-    m = Mapping(world_size=2, tp_size=2, rank=0, enable_attention_dp=True)
-    csa2_ctx = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: None)
-    csa2_dec = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: object())
-    other_sparse = SimpleNamespace(algorithm="dsa", get_kv_cache_offload_config=lambda: None)
+def test_auto_enable_scenario_gating_and_reserve(monkeypatch):
+    # Control hardware capability probes so CPU-only CI passes without CUTLASS or SM100+.
+    monkeypatch.setattr(po_mod, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(po_mod, "_sm_supported", lambda _dev=None: True)
+    for env in (
+        PEER_OFFLOAD_V2_ENV,
+        PEER_OFFLOAD_V2_MIN_GAP_ENV,
+        PEER_OFFLOAD_V2_PAY_MB_ENV,
+        PEER_OFFLOAD_V2_RES_MB_ENV,
+    ):
+        monkeypatch.delenv(env, raising=False)
+    m_ok = SimpleNamespace(tp_size=2, enable_attention_dp=True, pp_size=1, cp_size=1, tp_rank=0)
+    cfg_ctx = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: None)
+    cfg_dec = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: object())
+    cfg_other = SimpleNamespace(algorithm="dsa", get_kv_cache_offload_config=lambda: None)
+    layout_ok = _fake_layout(has_ratio2_full=True)
+    layout_swa = _fake_layout(has_ratio2_full=False)
 
-    # Auto-enabled by default on eligible SM100+ TP=2 ADP CSA2 context workers (max_num_tokens>=4096).
-    assert po.peer_offload_v2_enabled() and po.peer_offload_v2_min_gap_us() == 500
-    assert po.peer_offload_v2_timeout_ms() >= 1
-    assert po.peer_offload_v2_scenario_eligible(
-        m, sparse_attention_config=csa2_ctx, max_num_tokens=4096
+    assert peer_offload_v2_enabled()
+    assert peer_offload_v2_scenario_eligible(
+        m_ok, sparse_attention_config=cfg_ctx, max_num_tokens=4096, layout=layout_ok
     )
-    # 2 MiB IPC-aligned: (64 MiB + 256 B -> 66 MiB) + (32 MiB + 256 B -> 34 MiB) = 100 MiB.
-    assert (
-        po.peer_offload_v2_reserved_bytes(m, sparse_attention_config=csa2_ctx, max_num_tokens=4096)
-        == (66 + 34) << 20
+    assert not peer_offload_v2_scenario_eligible(
+        m_ok, sparse_attention_config=cfg_ctx, max_num_tokens=4096, layout=layout_swa
     )
-
-    # Scenario exclusions: decode-only, non-CSA2, small max_num_tokens, non-TP2, non-ADP, PP>1, CP>1.
-    assert (
-        po.peer_offload_v2_reserved_bytes(m, sparse_attention_config=csa2_dec, max_num_tokens=8192)
-        == 0
+    assert not csa2_layout_has_peer_offload_layers(layout_swa)
+    assert not peer_offload_v2_scenario_eligible(
+        m_ok, sparse_attention_config=cfg_dec, max_num_tokens=8192, layout=layout_ok
     )
+    assert not peer_offload_v2_scenario_eligible(
+        m_ok, sparse_attention_config=cfg_other, max_num_tokens=8192, layout=layout_ok
+    )
+    assert not peer_offload_v2_scenario_eligible(
+        m_ok, sparse_attention_config=cfg_ctx, max_num_tokens=2048, layout=layout_ok
+    )
+    assert not peer_offload_v2_scenario_eligible(
+        SimpleNamespace(tp_size=4, enable_attention_dp=True, pp_size=1, cp_size=1),
+        sparse_attention_config=cfg_ctx,
+        max_num_tokens=8192,
+    )
+    assert not peer_offload_v2_scenario_eligible(
+        SimpleNamespace(tp_size=2, enable_attention_dp=False, pp_size=1, cp_size=1),
+        sparse_attention_config=cfg_ctx,
+        max_num_tokens=8192,
+    )
+    assert not peer_offload_v2_scenario_eligible(
+        SimpleNamespace(tp_size=2, enable_attention_dp=True, pp_size=2, cp_size=1),
+        sparse_attention_config=cfg_ctx,
+        max_num_tokens=8192,
+    )
+    assert not peer_offload_v2_scenario_eligible(
+        SimpleNamespace(tp_size=2, enable_attention_dp=True, pp_size=1, cp_size=2),
+        sparse_attention_config=cfg_ctx,
+        max_num_tokens=8192,
+    )
+    # 2 MiB IPC-aligned: ceil(4*160 MiB + 256 B, 2 MiB)=642 MiB + ceil(4*64 MiB + 256 B, 2 MiB)=258 MiB.
+    assert peer_offload_v2_reserved_bytes(
+        m_ok, sparse_attention_config=cfg_ctx, max_num_tokens=4096, layout=layout_ok
+    ) == (900 << 20)
     assert (
-        po.peer_offload_v2_reserved_bytes(
-            m, sparse_attention_config=other_sparse, max_num_tokens=8192
+        peer_offload_v2_reserved_bytes(
+            m_ok, sparse_attention_config=cfg_dec, max_num_tokens=8192, layout=layout_ok
         )
         == 0
     )
     assert (
-        po.peer_offload_v2_reserved_bytes(m, sparse_attention_config=csa2_ctx, max_num_tokens=2048)
+        peer_offload_v2_reserved_bytes(
+            m_ok, sparse_attention_config=cfg_ctx, max_num_tokens=4096, layout=layout_swa
+        )
         == 0
     )
-    tp4 = Mapping(world_size=4, tp_size=4, rank=0, enable_attention_dp=True)
-    pp2 = Mapping(world_size=4, tp_size=2, pp_size=2, rank=0, enable_attention_dp=True)
-    cp2 = Mapping(world_size=4, tp_size=2, cp_size=2, rank=0, enable_attention_dp=True)
-    assert po.peer_offload_v2_reserved_bytes(tp4, max_num_tokens=8192) == 0
-    assert po.peer_offload_v2_reserved_bytes(pp2, max_num_tokens=8192) == 0
-    assert po.peer_offload_v2_reserved_bytes(cp2, max_num_tokens=8192) == 0
+    monkeypatch.setenv(PEER_OFFLOAD_V2_ENV, "0")
+    assert not peer_offload_v2_enabled()
     assert (
-        po.peer_offload_v2_reserved_bytes(
-            Mapping(world_size=2, tp_size=2, rank=0), max_num_tokens=8192
+        peer_offload_v2_reserved_bytes(
+            m_ok, sparse_attention_config=cfg_ctx, max_num_tokens=8192, layout=layout_ok
+        )
+        == 0
+    )
+    monkeypatch.delenv(PEER_OFFLOAD_V2_ENV)
+    monkeypatch.setenv(PEER_OFFLOAD_V2_MIN_GAP_ENV, "0")
+    assert not peer_offload_v2_enabled()
+    assert (
+        peer_offload_v2_reserved_bytes(
+            m_ok, sparse_attention_config=cfg_ctx, max_num_tokens=8192, layout=layout_ok
         )
         == 0
     )
 
-    # Unallocated channels keep get_adp_token_counts at its exact 3-int contract (zero overhead/breakage).
-    po.close_peer_offload_v2_channels()
-    assert not po.peer_offload_v2_is_allocated(m)
-    meta = CSA2TrtllmMetadata.__new__(CSA2TrtllmMetadata)
-    meta.decoder_replay_plan, meta.padded_num_tokens, meta.mapping = None, 128, m
-    assert meta.get_adp_token_counts() == [128, 128, 0]
-
-    # Once allocated, is_allocated stays True across sticky faults so ADP collective widths match.
-    pay, res = po.peer_offload_v2_slot_bytes()
-    stub_pay = SimpleNamespace(_closed=False, faulted=True)
-    stub_res = SimpleNamespace(_closed=False, faulted=False)
-    po._CHAN_CACHE[po._ckey(m, "pay", pay)] = stub_pay  # type: ignore[assignment]
-    po._CHAN_CACHE[po._ckey(m, "res", res)] = stub_res  # type: ignore[assignment]
-    assert po.peer_offload_v2_is_allocated(m)
-    assert not po.peer_offload_v2_is_ready(m) and not po.peer_offload_v2_available(m)
-    po._CHAN_CACHE.clear()
-
-    # Failed prealloc caches None and must stop reserving memory.
-    po._CHAN_CACHE[po._ckey(m, "pay", pay)] = None
-    po._CHAN_CACHE[po._ckey(m, "res", res)] = None
-    assert not po.peer_offload_v2_is_allocated(m)
-    assert not po.peer_offload_v2_available(m) and po.peer_offload_v2_reserved_bytes(m) == 0
-    po.close_peer_offload_v2_channels()
-
-    # Explicit kill-switch (=0) or MIN_GAP_US=0 disables offload and reservation completely.
-    monkeypatch.setenv(po.PEER_OFFLOAD_V2_ENV, "0")
-    assert not po.peer_offload_v2_enabled() and po.peer_offload_v2_min_gap_us() == 0
-    assert (
-        po.peer_offload_v2_reserved_bytes(m, sparse_attention_config=csa2_ctx, max_num_tokens=8192)
-        == 0
-    )
-    monkeypatch.delenv(po.PEER_OFFLOAD_V2_ENV, raising=False)
-    monkeypatch.setenv(po.PEER_OFFLOAD_V2_MIN_GAP_ENV, "0")
-    assert not po.peer_offload_v2_enabled() and po.peer_offload_v2_reserved_bytes(m) == 0
-
 
 @pytest.mark.cpu_only
-def test_plan_peer_offload_and_decoder_replay_clear():
-    heavy = _blk(2, [(0, 8192, 65536, 65536), (1, 8192, 131072, 131072)])
+def test_planner_split_width_slot_fit_and_replay_clear():
+    heavy = _blk(2, [(0, 4096, 131072, 65536)])
     light = _blk(2, [(0, 64, 0, 128)])
-    assert plan_peer_offload([heavy, heavy], 500, 2, 132) is None
-    plan = plan_peer_offload([heavy, light], 500, 2, 132)
-    assert plan is not None and (plan.sender, plan.receiver) == (0, 1) and plan.use_v2
-    fb = plan_peer_offload([heavy, _blk(1, [(0, 64, 0, 128)])], 500, 2, 132)
-    assert fb is not None and not fb.use_v2
-    assert plan_peer_offload([_blk(0, []), light], 500, 2, 132) is None
+    empty_dummy = _blk(2, [])
 
-    # enter_decoder_replay and enter_remote_tail_decoder must clear stale offload plans.
-    meta = SimpleNamespace(
-        csa2_indexer_offload=plan, _csa2_offload_pieces=[(0, 64, 0, 128)], all_rank_num_tokens=None
+    p_v2 = plan_peer_offload(
+        [heavy, light],
+        500,
+        2,
+        132,
+        heads=16,
+        topk=512,
+        pay_slot_bytes=160 << 20,
+        res_slot_bytes=64 << 20,
+    )
+    assert p_v2 is not None and p_v2.use_v2 and p_v2.sender == 0 and p_v2.receiver == 1
+    assert p_v2.signature != 0
+
+    # Faulted / non-V2 rank unanimously falls back to local scoring (no unbudgeted NCCL).
+    assert plan_peer_offload([heavy, _blk(0, [])], 500, 2, 132) is None
+    assert plan_peer_offload([heavy, _blk(1, [(0, 64, 0, 128)])], 500, 2, 132) is None
+
+    # Oversized payload or result slot rejects unanimously.
+    assert (
+        plan_peer_offload(
+            [heavy, empty_dummy],
+            500,
+            2,
+            132,
+            heads=16,
+            topk=512,
+            pay_slot_bytes=1 << 20,
+            res_slot_bytes=64 << 20,
+        )
+        is None
+    )
+    assert (
+        plan_peer_offload(
+            [heavy, empty_dummy],
+            500,
+            2,
+            132,
+            heads=16,
+            topk=512,
+            pay_slot_bytes=160 << 20,
+            res_slot_bytes=1024,
+        )
+        is None
+    )
+
+    # Multi-request group with wide prefix (65535) followed by narrow prefix (8184) must NOT split
+    # into a narrower suffix (which would switch Top-K from GVR to radix and alter cutoff ties).
+    mixed_wide_then_narrow = _blk(2, [(0, 2048, 131070, 65535), (0, 2048, 16368, 8184)])
+    p_mix = plan_peer_offload([mixed_wide_then_narrow, empty_dummy], 500, 2, 132)
+    assert p_mix is None or all(part.width == 65535 for part in p_mix.parts)
+
+    # Empty dummy receiver (flag=2, 0 pieces) still produces a valid V2 plan.
+    p_dummy = plan_peer_offload([heavy, empty_dummy], 500, 2, 132)
+    assert p_dummy is not None and p_dummy.use_v2 and p_dummy.sender == 0 and p_dummy.receiver == 1
+    assert plan_peer_offload([heavy, heavy], 500, 2, 132) is None
+    assert plan_peer_offload([heavy, light], 0, 2, 132) is None
+
+    # Metadata gating: Breakable CUDA graph disables offload; unallocated session keeps 3-int ADP.
+    fake_session = SimpleNamespace(
+        is_allocated=True,
+        is_ready=True,
+        min_gap_us=500,
+        num_sms=132,
+        pay_slot_bytes=160 << 20,
+        res_slot_bytes=64 << 20,
+    )
+    meta = CSA2TrtllmMetadata.__new__(CSA2TrtllmMetadata)
+    meta.mapping = SimpleNamespace(tp_size=2, enable_attention_dp=True, tp_rank=0)
+    meta.is_cuda_graph = False
+    meta._num_tokens = 128
+    meta.padded_num_tokens = 128
+    meta.decoder_replay_plan = None
+    meta._csa2_offload_pieces = [(0, 4096, 0, 65536)]
+    meta._csa2_offload_decoded = False
+    meta._peer_offload_session = None
+    assert len(meta.get_adp_token_counts()) == 3
+    meta._peer_offload_session = fake_session
+    assert meta._peer_offload_block()[0] == 2
+    with mock.patch(
+        "tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.is_in_breakable_cuda_graph",
+        return_value=True,
+    ):
+        assert meta._peer_offload_block()[0] == 0
+
+    # Faulted session still keeps 3 + 98 collective width parity while advertising flag=0.
+    fake_session.is_ready = False
+    counts_faulted = meta.get_adp_token_counts()
+    assert len(counts_faulted) == 3 + _PEER_OFFLOAD_FIELDS
+    assert counts_faulted[3] == 0
+
+    # Both enter_decoder_replay and enter_remote_tail_decoder clear stale offload plans.
+    plan_meta = SimpleNamespace(
+        csa2_indexer_offload=p_dummy,
+        _csa2_offload_pieces=[(0, 128, 0, 2048)],
+        all_rank_num_tokens=None,
     )
     replay_plan = SimpleNamespace(replay_all_rank_num_tokens=[64, 64], updates_local_metadata=False)
-    enter_decoder_replay(meta, replay_plan)  # type: ignore[arg-type]
-    assert meta.csa2_indexer_offload is None and meta._csa2_offload_pieces is None
-
-    rt_meta = SimpleNamespace(
-        csa2_indexer_offload=plan,
-        _csa2_offload_pieces=[(0, 64, 0, 128)],
+    enter_decoder_replay(plan_meta, replay_plan)  # type: ignore[arg-type]
+    assert plan_meta.csa2_indexer_offload is None and plan_meta._csa2_offload_pieces is None
+    tail_meta = SimpleNamespace(
+        csa2_indexer_offload=p_dummy,
+        _csa2_offload_pieces=[(0, 128, 0, 2048)],
         num_contexts=0,
         num_generations=1,
         _copy_csa2_tensor=lambda _name, t: t,
         _get_csa2_buffer=lambda _name, shape, dtype: torch.zeros(shape, dtype=dtype),
         csa2_replay_start_positions=torch.zeros(1, dtype=torch.int64),
     )
-    enter_remote_tail_decoder(rt_meta, [])  # type: ignore[arg-type]
-    assert rt_meta.csa2_indexer_offload is None and rt_meta._csa2_offload_pieces is None
-
-    # Empty dummy receiver (0 pieces, flag=2) must still produce a valid offload plan.
-    dummy_plan = plan_peer_offload([heavy, _blk(2, [])], 500, 2, 132)
-    assert dummy_plan is not None and (dummy_plan.sender, dummy_plan.receiver) == (0, 1)
-    assert dummy_plan.use_v2
+    enter_remote_tail_decoder(tail_meta, [])  # type: ignore[arg-type]
+    assert tail_meta.csa2_indexer_offload is None and tail_meta._csa2_offload_pieces is None
 
 
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and IS_CUTLASS_DSL_AVAILABLE), reason="needs CUDA + CuTe DSL"
-)
 def test_short_seq_receiver_does_not_skip_peer_offload():
-    # Regression guard for DEP2 asymmetric dummy/short receiver deadlock:
-    # dummy context (num_contexts=1, short_bound=0), dummy generation (num_contexts=0,
-    # short_bound=0), and short real context (short_bound<=topk) receivers must ALL execute
-    # _run_groups_with_peer_offload(groups=()) AND retain the short-seq fast path (never calling
-    # prepare_indexer / _paged_decode on 0-key dummy generation requests).
-    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Mode
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout, CSA2Params
+    from tensorrt_llm.mapping import Mapping
 
-    dev = torch.device("cuda", 0)
-    heavy = _blk(2, [(0, 8192, 65536, 65536), (1, 8192, 131072, 131072)])
-    plan = plan_peer_offload([heavy, _blk(2, [])], 500, 2, 132)
-    assert plan is not None and plan.receiver == 1
-
-    for case, num_ctx, count, vis_len, expected_sel in (
-        ("dummy_ctx", 1, 1, 0, -1),
-        ("dummy_gen", 0, 1, 0, -1),
-        ("short_ctx", 1, 8, 4, 0),
+    dev = torch.device("cuda")
+    layout = CSA2Layout(
+        compress_ratios=(2,),
+        kv_source_layer_ids=(0,),
+        index_source_layer_ids=(0,),
+        index_topk=512,
+        index_heads=32,
+        index_head_dim=128,
+    )
+    opts = CSA2Params(layout=layout, skip_indexer_for_short_seqs=True, enable_heuristic_topk=False)
+    idx = CSA2Indexer(layout, layer_idx=0, heads=32, head_dim=128, options=opts)
+    plan = CSA2PeerOffload(
+        sender=0,
+        receiver=1,
+        parts=(CSA2OffloadPart(0, 0, 64, 0, 256, 256, False, False),),
+        gap_us=1200.0,
+        shipped_us=600.0,
+        use_v2=True,
+    )
+    fake_session = SimpleNamespace(is_allocated=True, is_ready=True)
+    for case, num_ctx, count, start_pos, vis_len in (
+        ("dummy_ctx", 1, 1, 0, 0),
+        ("dummy_gen", 0, 1, 0, 0),
+        ("short_ctx", 1, 4, 16, 8),
     ):
-        called = {"offload": False, "groups": None}
-        idx = CSA2Indexer.__new__(CSA2Indexer)
-        idx.layer_idx, idx.index_topk = 2, 512
-        idx.top_k = SimpleNamespace(needs_gvr_prior=False)
-        idx.options = SimpleNamespace(skip_indexer_for_short_seqs=True)
-        idx.layout = SimpleNamespace(
-            layer=lambda _: SimpleNamespace(
-                mode=CSA2Mode.FULL,
-                kv_source=2,
-                candidate_source=None,
-                consumes_candidates=False,
-                compress_ratio=2,
-            ),
-            compress_ratios={2: 2},
-        )
-        idx._join_index_ready = lambda: None
-        idx._native_decode = lambda _m, _c: (0 if num_ctx == 0 else _c, num_ctx == 0)
+        called: dict[str, object] = {"offload": False, "groups": None}
 
-        def _rec_offload(_m, _kv, groups, *_a, _c=called, **_kw):
+        def _fake_offload(_m, _src, groups, _plan, *_rest, _c=called):
             _c["offload"] = True
-            _c["groups"] = groups
+            _c["groups"] = tuple(groups)
 
-        idx._run_groups_with_peer_offload = _rec_offload
+        def _fail_prepare_indexer(*_args, _case=case, **_kwargs):
+            raise AssertionError(f"{_case}: short/dummy receiver must not invoke prepare_indexer")
 
-        def _fail_prepare_indexer(*_a, **_kw):
-            raise AssertionError(f"prepare_indexer must not run on {case} short/dummy receiver")
-
+        idx._run_groups_with_peer_offload = _fake_offload  # type: ignore[method-assign]
         meta = SimpleNamespace(
             is_cuda_graph=False,
             csa2_indices={},
-            csa2_visible_lengths={2: torch.full((count,), vis_len, dtype=torch.int32, device=dev)},
-            csa2_global_max_positions={2: 131072},
-            csa2_request_start_positions=[0],
+            csa2_visible_lengths={0: torch.full((count,), vis_len, dtype=torch.int32, device=dev)},
+            csa2_global_max_positions={0: vis_len},
+            csa2_request_start_positions=[start_pos],
             csa2_request_query_ranges=[(0, count)],
             csa2_num_context_requests=num_ctx,
             csa2_indexer_offload=plan,
-            csa2_indexer_groups={2: []},
+            _peer_offload_session=fake_session,
+            csa2_indexer_groups={
+                0: [CSA2IndexerGroup(True, 0, count, 0, count, None, vis_len, vis_len, None)]
+            }
+            if num_ctx
+            else {},
             csa2_indexer_decode_planned=False,
             mapping=Mapping(world_size=2, tp_size=2, rank=1, enable_attention_dp=True),
             prepare_indexer=_fail_prepare_indexer,
@@ -244,120 +373,205 @@ def test_short_seq_receiver_does_not_skip_peer_offload():
         )
         assert called["offload"] is True and called["groups"] == (), case
         if vis_len == 0:
-            assert torch.all(out == expected_sel), case
+            assert (out == -1).all(), case
         else:
-            ref = torch.arange(vis_len, dtype=torch.int32, device=dev).expand(count, -1)
-            assert torch.equal(out[:, :vis_len], ref) and torch.all(out[:, vis_len:] == -1), case
-
-
-def _pair(dev: torch.device, slot: int, name: str, ms: int):
-    n = po.PeerOffloadV2Channel.buffer_bytes(slot)
-    bufs = [torch.zeros(n, dtype=torch.uint8, device=dev) for _ in range(2)]
-    return bufs, [
-        po.PeerOffloadV2Channel(
-            bufs[r].data_ptr(), bufs[1 - r].data_ptr(), r, slot, name, device=dev, timeout_ms=ms
-        )
-        for r in range(2)
-    ]
-
-
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and IS_CUTLASS_DSL_AVAILABLE), reason="needs CUDA + CuTe DSL"
-)
-def test_emulated_4slot_roundtrip_multipart_unaligned_and_ring_wrap():
-    dev = torch.device("cuda", 0)
-    _pb, ch_pay = _pair(dev, 1 << 20, "pay", 2000)
-    _rb, ch_res = _pair(dev, 1 << 18, "res", 2000)
-    # Odd keys=37 + unaligned key_offset=3 exercises 32B v8, 16B v4, 4B b32, and 1B tail paths.
-    heads, rows, keys, topk, split, koff = 32, 13, 37, 29, 3, 3
-    segs = CSA2Indexer._offload_segments(rows, keys, heads)
-    pb = -(-(segs[-1][0] + segs[-1][1]) // 256) * 256
-    # 3-part push (flags=1, 0, 2) across 4-slot pipelined batches + bidirectional flips.
-    for batch in range(4):
-        sr, rr, items = batch & 1, 1 - (batch & 1), []
-        for s in range(4):
-            q_sl = (
-                torch.randint(-128, 127, (rows, heads, 64), dtype=torch.int8, device=dev),
-                torch.randint(-1000, 1000, (rows, heads), dtype=torch.int32, device=dev),
-                torch.randn((rows, heads), dtype=torch.float32, device=dev),
+            assert torch.equal(
+                out[:, :vis_len],
+                torch.arange(vis_len, dtype=torch.int32, device=dev).expand(count, vis_len),
             )
-            k_full = torch.randint(-128, 127, (keys + koff, 64), dtype=torch.int8, device=dev)
-            ks_full = torch.randint(-1000, 1000, (keys + koff,), dtype=torch.int32, device=dev)
-            kv_full = torch.randint(0, 2, (keys + koff,), dtype=torch.bool, device=dev)
-            k_sl = (k_full[koff:], ks_full[koff:], kv_full[koff:])
-            bnd = torch.arange(5 * (rows + split), dtype=torch.int32, device=dev).view(5, -1) + s
-            sel = torch.randint(0, 10000, (3 * rows, topk), dtype=torch.int32, device=dev)
-            ch_pay[sr].pack_push_part(segs, 0, 1, q_sl, k_sl, bnd, split, rows, koff)
-            ch_pay[sr].pack_push_part(segs, pb, 0, q_sl, k_sl, bnd, split, rows, koff)
-            ch_pay[sr].pack_push_part(segs, 2 * pb, 2, q_sl, k_sl, bnd, split, rows, koff)
-            items.append((q_sl, k_sl, bnd, sel))
-        for q_sl, k_sl, bnd, sel in items:
-            got_p = ch_pay[rr].wait_payload(3 * pb, dev).clone()
-            ch_res[rr].push_results_and_ack(sel, ack_channel=ch_pay[rr])
-            got_s = ch_res[sr].wait_results(3 * rows, topk, dev).clone()
-            ch_res[sr].ack_results()
+            assert (out[:, vis_len:] == -1).all()
+
+
+def test_emulated_4slot_validation_wraparound_rollover_and_stream_handoff():
+    if not torch.cuda.is_available() or not po_mod.IS_CUTLASS_DSL_AVAILABLE:
+        pytest.skip("CUDA + CUTLASS CuTe DSL required")
+    dev = torch.device("cuda")
+    h, topk = 4, 8
+    _, _, pay_s, pay_r = _emulated_pair(1 << 20, "pay")
+    _, _, res_s, res_r = _emulated_pair(1 << 20, "res")
+
+    # 1. Raw-pointer API bounds / flag / device validation (P1 #4).
+    small_segs = CSA2Indexer._offload_segments(4, 8, h)
+    qd0 = torch.zeros((4, h, 64), dtype=torch.int8, device=dev)
+    qs0 = torch.zeros((4, h), dtype=torch.int32, device=dev)
+    wt0 = torch.zeros((4, h), dtype=torch.float32, device=dev)
+    kd0 = torch.zeros((8, 64), dtype=torch.int8, device=dev)
+    ks0 = torch.zeros(8, dtype=torch.int32, device=dev)
+    kv0 = torch.ones(8, dtype=torch.bool, device=dev)
+    bn0 = torch.zeros((5, 4), dtype=torch.int32, device=dev)
+    with pytest.raises(ValueError):
+        pay_s.pack_push_part(
+            small_segs,
+            pay_s.slot_bytes,
+            FLAG_SINGLE_PART,
+            (qd0, qs0, wt0),
+            (kd0, ks0, kv0),
+            bn0,
+            0,
+            4,
+            0,
+        )
+    with pytest.raises(ValueError):
+        pay_s.pack_push_part(
+            small_segs, 0, FLAG_LAST_PART, (qd0, qs0, wt0), (kd0, ks0, kv0), bn0, 0, 4, 0
+        )
+    with pytest.raises(ValueError):
+        pay_r.wait_payload(pay_r.slot_bytes + 1, dev)
+    with pytest.raises(ValueError):
+        res_s.push_results_and_ack(torch.zeros((1, 1), dtype=torch.int32))  # CPU tensor rejected
+
+    # 2. Multi-part 3-part unaligned ko=3, odd keys=37 + changing data across >4 slots + stream handoff.
+    stream_alt = torch.cuda.Stream(device=dev)
+    for rnd in range(10):
+        part_specs = [(6, 17, 1), (4, 37, 3), (5, 29, 2)]
+        pbytes, refs, off = [], [], 0
+        for p_idx, (r, k, ko) in enumerate(part_specs):
+            segs = CSA2Indexer._offload_segments(r, k, h)
+            sz = -(-(segs[-1][0] + segs[-1][1]) // 256) * 256
+            pbytes.append((segs, sz, r, k, ko))
+            qd = torch.randint(-120, 120, (r, h, 64), dtype=torch.int8, device=dev)
+            qs = torch.randint(0, 1000, (r, h), dtype=torch.int32, device=dev)
+            wt = torch.randn((r, h), dtype=torch.float32, device=dev)
+            kd = torch.randint(-120, 120, (k + ko, 64), dtype=torch.int8, device=dev)
+            ks = torch.randint(0, 1000, (k + ko,), dtype=torch.int32, device=dev)
+            kv = torch.randint(0, 2, (k + ko,), dtype=torch.bool, device=dev)
+            bn = torch.arange(5 * (r + 2), dtype=torch.int32, device=dev).view(5, r + 2) + 10 + rnd
+            fl = (FLAG_FIRST_PART if p_idx == 0 else 0) | (
+                FLAG_LAST_PART if p_idx == len(part_specs) - 1 else 0
+            )
+            # Exercise cross-stream handoff on alternating parts.
+            ctx = (
+                torch.cuda.stream(stream_alt)
+                if (rnd + p_idx) % 2 == 1
+                else torch.cuda.stream(torch.cuda.default_stream(dev))
+            )
+            with ctx:
+                pay_s.pack_push_part(
+                    segs,
+                    off,
+                    fl,
+                    (qd, qs, wt),
+                    (kd[ko : ko + k], ks[ko : ko + k], kv[ko : ko + k]),
+                    bn,
+                    2,
+                    r,
+                    ko,
+                )
+            exp_bn = bn[:, 2 : 2 + r].clone()
+            exp_bn[:2] -= ko
+            refs.append((qd, qs, wt, exp_bn, kd[ko : ko + k], ks[ko : ko + k], kv[ko : ko + k]))
+            off += sz
+        recv = pay_r.wait_payload(off, dev)
+        torch.cuda.synchronize()
+        poff = 0
+        for (segs, sz, r, k, _), ref in zip(pbytes, refs):
+            c = recv[poff : poff + sz]
+            got = [c[o : o + s] for o, s in segs]
+            assert torch.equal(got[0].view(torch.int8).view(r, h, 64), ref[0])
+            assert torch.equal(got[1].view(torch.int32).view(r, h), ref[1])
+            assert torch.equal(got[2].view(torch.float32).view(r, h), ref[2])
+            assert torch.equal(got[3].view(torch.int32).view(5, r), ref[3])
+            assert torch.equal(got[4].view(torch.int8).view(k, 64), ref[4])
+            assert torch.equal(got[5].view(torch.int32).view(k), ref[5])
+            assert torch.equal(got[6].view(torch.bool), ref[6])
+            poff += sz
+        sels = torch.randint(0, 64, (15, topk), dtype=torch.int32, device=dev) + rnd
+        res_r.push_results_and_ack(sels, ack_channel=pay_r)
+        got_sel = res_s.wait_results(15, topk, dev)
+        torch.cuda.synchronize()
+        assert torch.equal(got_sel, sels)
+        res_s.ack_results()
+        torch.cuda.synchronize()
+
+    # 3. 32-bit epoch rollover near 0xFFFFFFFE (signed wraparound safety) + 530-push ring wrap.
+    _, _, roll_s, roll_r = _emulated_pair(4096, "roll")
+    near_max = -2  # 0xFFFFFFFE in int32; +1 -> -1, +2 -> 0, +3 -> 1
+    roll_s.send_state[0] = near_max
+    roll_r.recv_state[0] = near_max
+    roll_s.host_send_ep = 0xFFFFFFFE
+    roll_r.host_recv_ep = 0xFFFFFFFE
+    # Seed consistent post-0xFFFFFFFE footer state: ready[0..3] = [-4, -3, -2, -5], ack = -2.
+    roll_r_ready_view = po_mod._cuda_view(
+        roll_r.local_ptr + 4 * roll_r.slot_bytes, (4,), torch.int32, dev
+    )
+    roll_r_ready_view.copy_(torch.tensor([-4, -3, -2, -5], dtype=torch.int32, device=dev))
+    roll_s_ack_view = po_mod._cuda_view(
+        roll_s.local_ptr + 4 * roll_s.slot_bytes + po_mod._ACK_OFF_BYTES, (1,), torch.int32, dev
+    )
+    roll_s_ack_view.fill_(near_max)
+    torch.cuda.synchronize()
+    for step in range(8):
+        sels = torch.full((4, topk), step + 100, dtype=torch.int32, device=dev)
+        roll_s.push_results_and_ack(sels)
+        got = roll_r.wait_results(4, topk, dev)
+        torch.cuda.synchronize()
+        assert torch.equal(got, sels)
+        roll_r.ack_results()
+        torch.cuda.synchronize()
+
+    for i in range(530):
+        sels = torch.full((4, topk), i, dtype=torch.int32, device=dev)
+        res_r.push_results_and_ack(sels)
+        got = res_s.wait_results(4, topk, dev)
+        res_s.ack_results()
+        if i in (255, 256, 511, 512, 529):
             torch.cuda.synchronize()
-            assert torch.equal(got_s, sel)
-            eb = bnd[:, split:].clone()
-            eb[:2] -= koff
-            for pi in range(3):
-                c = got_p[pi * pb : (pi + 1) * pb]
-                for (o, sl), ref in zip(segs, (*q_sl, eb, *k_sl)):
-                    assert torch.equal(c[o : o + sl], ref.contiguous().view(torch.uint8).view(-1))
-        ch_pay[sr].check_fault(sync=True)
-        ch_res[rr].check_fault(sync=True)
-
-    # Exercise > _DESC_RING (512) pushes to verify half-ring event fencing without descriptor clobber.
-    _b2, rch = _pair(dev, 4096, "ring_wrap", 2000)
-    small = torch.arange(16, dtype=torch.int32, device=dev).view(4, 4)
-    for step in range(530):
-        val = small + step
-        rch[0].push_results_and_ack(val)
-        got = rch[1].wait_results(4, 4, dev).clone()
-        rch[1].ack_results()
-        if step in (0, 255, 256, 511, 512, 529):
-            torch.cuda.synchronize()
-            assert torch.equal(got, val)
-    rch[0].check_fault(sync=True)
-    rch[1].check_fault(sync=True)
+            assert torch.equal(got, sels)
 
 
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and IS_CUTLASS_DSL_AVAILABLE), reason="needs CUDA + CuTe DSL"
-)
-def test_emulated_bounded_wait_backpressure_and_receiver_fault_suppression():
-    dev = torch.device("cuda", 0)
-    # 1. Consumer missing-producer bounded wait timeout.
-    _b0, chs = _pair(dev, 4096, "tw", 25)
+def test_bounded_timeout_slot_sanitization_and_fault_suppression():
+    if not torch.cuda.is_available() or not po_mod.IS_CUTLASS_DSL_AVAILABLE:
+        pytest.skip("CUDA + CUTLASS CuTe DSL required")
+    dev = torch.device("cuda")
+    # Warm up kernels BEFORE measuring wall-clock timeout (P3 #2).
+    _, _, warm_s, warm_r = _emulated_pair(4096, "warm", timeout_ms=2000)
+    warm_s.push_results_and_ack(torch.ones((4, 4), dtype=torch.int32, device=dev))
+    warm_r.wait_results(4, 4, dev)
+    warm_r.ack_results()
+    torch.cuda.synchronize()
+
+    # 1. Consumer timeout sanitizes payload slot to 0 (no OOB bounds) & result slot to -1.
+    pb0, pb1, _, pay_r = _emulated_pair(4096, "tpay", timeout_ms=40)
+    rb0, rb1, _, res_r = _emulated_pair(4096, "tres", timeout_ms=40)
+    # Fill data slots (preserving zero footer ready[0..3] so wait actually times out).
+    pb1[: 4 * pay_r.slot_bytes].fill_(0x5A)
+    rb1[: 4 * res_r.slot_bytes].fill_(0x5A)
     t0 = time.monotonic()
-    chs[0].wait_payload(256, dev)
-    with pytest.raises(po.PeerOffloadTimeoutError):
-        chs[0].check_fault(sync=True)
-    assert time.monotonic() - t0 < 5.0 and chs[0].faulted and int(chs[0].recv_state[0].item()) == 0
-    with pytest.raises(po.PeerOffloadTimeoutError):
-        chs[0].wait_payload(256, dev)
-    chs[0].close()
+    pay_view = pay_r.wait_payload(256, dev)
+    res_view = res_r.wait_results(4, 8, dev)
+    torch.cuda.synchronize()
+    assert time.monotonic() - t0 < 5.0
+    assert torch.all(pay_view == 0), "Payload wait timeout must zero slot to prevent OOB bounds"
+    assert torch.all(res_view == -1), "Result wait timeout must fill slot with -1"
+    with pytest.raises(PeerOffloadTimeoutError):
+        pay_r.check_fault(sync=True)
+    with pytest.raises(PeerOffloadTimeoutError):
+        res_r.check_fault(sync=True)
 
-    # 2. Producer 1-CTA CL1 ack backpressure bounded timeout on 5th un-acked push.
-    _b1, pchs = _pair(dev, 4096, "ta", 25)
-    data = torch.ones((4, 8), dtype=torch.int32, device=dev)
-    for _ in range(4):
-        pchs[0].push_results_and_ack(data)
-    pchs[0].check_fault(sync=True)
-    pchs[0].push_results_and_ack(data)
-    with pytest.raises(po.PeerOffloadTimeoutError):
-        pchs[0].check_fault(sync=True)
-    assert pchs[0].faulted and int(pchs[0].send_state[0].item()) == 4
-    pchs[0].close()
+    # 2. Producer CL1 backpressure timeout on 5th push without consumer ack.
+    _, _, p2, _ = _emulated_pair(4096, "tb", timeout_ms=40)
+    for _ in range(5):
+        p2.push_results_and_ack(torch.zeros((4, 4), dtype=torch.int32, device=dev))
+    torch.cuda.synchronize()
+    with pytest.raises(PeerOffloadTimeoutError):
+        p2.check_fault(sync=True)
 
-    # 3. Faulted pay ack_channel must suppress publishing corrupted results to sender.
-    _bp, pay_chs = _pair(dev, 4096, "pf", 25)
-    res_bufs, res_chs = _pair(dev, 4096, "rf", 25)
-    pay_chs[1].recv_state[1] = 1
-    res_chs[1].push_results_and_ack(data, ack_channel=pay_chs[1])
-    with pytest.raises(po.PeerOffloadTimeoutError):
-        res_chs[1].check_fault(sync=True)
-    ready_slot1 = int(res_bufs[0][4 * 4096 + 4 : 4 * 4096 + 8].view(torch.int32).item())
-    assert ready_slot1 == 0 and int(res_chs[1].send_state[0].item()) == 0
-    pay_chs[1].close()
-    res_chs[1].close()
+    # 3. Receiver fault suppression: push_results_and_ack must suppress copy+publish if ack_channel faulted.
+    _, _, _, pay_rx_bad = _emulated_pair(4096, "bad_pay", timeout_ms=20)
+    _, _, res_tx, res_rx = _emulated_pair(4096, "bad_res", timeout_ms=40)
+    pay_rx_bad.wait_payload(64, dev)
+    torch.cuda.synchronize()
+    assert pay_rx_bad.faulted
+    res_tx.push_results_and_ack(
+        torch.full((4, 4), 42, dtype=torch.int32, device=dev), ack_channel=pay_rx_bad
+    )
+    torch.cuda.synchronize()
+    assert res_tx.faulted
+    res_rx.wait_results(4, 4, dev)
+    torch.cuda.synchronize()
+    with pytest.raises(PeerOffloadTimeoutError):
+        res_rx.check_fault(sync=True)
+    # Session check_fault propagates PeerOffloadTimeoutError cleanly.
+    sess = PeerOffloadV2Session(None, pay_rx_bad, res_rx, min_gap_us=500, num_sms=132)
+    with pytest.raises(PeerOffloadTimeoutError):
+        sess.check_fault()

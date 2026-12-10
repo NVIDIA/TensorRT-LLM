@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""2-GPU PeerOffload V2 tests over real PeerBuffers (round-trip, wraparound, timeout, prealloc)."""
+"""2-GPU PeerOffload V2 tests over real PeerBuffers + real CSA2Metadata / CSA2Indexer."""
 
 from __future__ import annotations
 
@@ -27,16 +27,15 @@ import pytest
 import torch
 from mpi4py import MPI
 
-import tensorrt_llm
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
-    _PEER_OFFLOAD_FIELDS,
     CSA2IndexerGroup,
-    plan_peer_offload,
+    CSA2TrtllmMetadata,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout, CSA2Params
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.distributed import peer_offload_v2 as po
+from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -44,24 +43,60 @@ MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCO
 pytestmark = pytest.mark.threadleak(enabled=False)
 
 
-def _make_blk(flag: int, pieces: list[tuple[int, int, int, int]]) -> list[int]:
-    blk = [0] * _PEER_OFFLOAD_FIELDS
-    blk[0], blk[1] = flag, len(pieces)
-    for i, piece in enumerate(pieces):
-        blk[2 + 4 * i : 6 + 4 * i] = list(piece)
-    return blk
+def _exchange_adp_counts(dist: Distributed, meta: CSA2TrtllmMetadata) -> None:
+    """Run real CSA2TrtllmMetadata get_adp_token_counts -> tp_allgather -> set_adp_token_counts."""
+    local_counts = meta.get_adp_token_counts()
+    gathered = dist.tp_allgather(local_counts)
+    assert len({len(g) for g in gathered}) == 1
+    transposed = [[g[i] for g in gathered] for i in range(len(local_counts))]
+    meta.set_adp_token_counts(transposed)
 
 
-def _verify_asymmetric_dep2_dummy_indexer(m: Mapping, rank: int, dev: torch.device) -> None:
-    """End-to-end 2-GPU CSA2Indexer.sparse_attn_indexer check for DEP2 real + dummy/short rank."""
-    layout = CSA2Layout(
-        compress_ratios=(2,),
-        kv_source_layer_ids=(0,),
-        index_source_layer_ids=(0,),
-        index_topk=512,
-        index_heads=32,
-        index_head_dim=128,
-    )
+def _make_real_metadata(
+    m: Mapping,
+    session: po.PeerOffloadV2Session,
+    layout: CSA2Layout,
+    *,
+    num_tokens: int,
+    num_ctx: int,
+    vis_lens: torch.Tensor,
+    max_pos: int,
+    start_pos: int,
+    group: CSA2IndexerGroup | None,
+    pieces: list[tuple[int, int, int, int]],
+) -> CSA2TrtllmMetadata:
+    meta = CSA2TrtllmMetadata.__new__(CSA2TrtllmMetadata)
+    meta.mapping = m
+    meta.is_cuda_graph = False
+    meta._num_tokens = num_tokens
+    meta.padded_num_tokens = num_tokens
+    meta.decoder_replay_plan = None
+    meta.kv_cache_manager = SimpleNamespace(layout=layout)
+    meta._peer_offload_session = session
+    meta._csa2_offload_pieces = pieces
+    meta._csa2_offload_decoded = False
+    meta.csa2_indexer_offload = None
+    meta.csa2_indices = {}
+    meta.csa2_visible_lengths = {0: vis_lens}
+    meta.csa2_global_max_positions = {0: max_pos}
+    meta.csa2_request_start_positions = [start_pos]
+    meta.csa2_request_query_ranges = [(0, num_tokens)]
+    meta.csa2_num_context_requests = num_ctx
+    meta.csa2_indexer_groups = {0: [group]} if group is not None else {}
+    meta.csa2_indexer_decode_planned = False
+    meta.global_slot_tile = lambda _l, _s, _c, pos: pos.clone()  # type: ignore[method-assign]
+    return meta
+
+
+def _verify_asymmetric_dep2_dummy_indexer(
+    dist: Distributed,
+    m: Mapping,
+    session: po.PeerOffloadV2Session,
+    layout: CSA2Layout,
+    rank: int,
+    dev: torch.device,
+) -> None:
+    """End-to-end 2-GPU real CSA2TrtllmMetadata + CSA2Indexer check across 5 DEP2 scenarios."""
     opts = CSA2Params(layout=layout, skip_indexer_for_short_seqs=True, enable_heuristic_topk=False)
     indexer = CSA2Indexer(layout, layer_idx=0, heads=32, head_dim=128, options=opts)
     rows, keys, heads, pos0 = 4096, 65536, 32, 131072
@@ -72,6 +107,9 @@ def _verify_asymmetric_dep2_dummy_indexer(m: Mapping, rank: int, dev: torch.devi
     h_heavy = torch.zeros((rows, 16), dtype=torch.bfloat16, device=dev)
     k_data = torch.randint(-64, 64, (keys, 64), dtype=torch.int8, device=dev, generator=g)
     k_scale = torch.full((keys,), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+    # Create repeated identical key blocks to test Top-K cutoff ties bitwise equality (P0 #7).
+    k_data[1024:2048].copy_(k_data[0:1024])
+    k_scale[1024:2048].copy_(k_scale[0:1024])
     k_valid = torch.ones((keys,), dtype=torch.bool, device=dev)
     rs = torch.zeros(rows, dtype=torch.int32, device=dev)
     re = torch.full((rows,), keys, dtype=torch.int32, device=dev)
@@ -83,129 +121,146 @@ def _verify_asymmetric_dep2_dummy_indexer(m: Mapping, rank: int, dev: torch.devi
     indexer._gather_prefix = lambda *_a, **_kw: (k_data, k_scale, k_valid, bnd)
     indexer._packed_group_schedule = lambda *_a, **_kw: None
 
-    # Compute local single-rank reference (plan=None) on every rank for bitwise comparison.
-    ref_meta = SimpleNamespace(
-        is_cuda_graph=False,
-        csa2_indices={},
-        csa2_visible_lengths={0: vis_heavy},
-        csa2_global_max_positions={0: keys},
-        csa2_request_start_positions=[pos0],
-        csa2_request_query_ranges=[(0, rows)],
-        csa2_num_context_requests=1,
-        csa2_indexer_offload=None,
-        csa2_indexer_groups={0: [grp_heavy]},
-        csa2_indexer_decode_planned=False,
-        mapping=m,
+    # Compute local single-rank reference (plan=None) for 100% bitwise comparison.
+    ref_meta = _make_real_metadata(
+        m,
+        session,
+        layout,
+        num_tokens=rows,
+        num_ctx=1,
+        vis_lens=vis_heavy,
+        max_pos=keys,
+        start_pos=pos0,
+        group=grp_heavy,
+        pieces=[],
     )
     ref_out = indexer.sparse_attn_indexer(
         ref_meta, h_heavy, q_heavy, None, None, w_heavy, q_scale=qs_heavy
     ).clone()
 
-    heavy_blk = _make_blk(2, [(0, rows, pos0, keys)])
-    empty_blk = _make_blk(2, [])
-    short_blk = _make_blk(2, [(0, 16, 0, 8)])
-
-    # Exercise all 4 DEP2 asymmetric scenarios across 6 layers each (>4-slot ring wraparound):
-    # (1) Rank 0 real + Rank 1 dummy context; (2) Role flip: Rank 0 dummy context + Rank 1 real;
-    # (3) Rank 0 real + Rank 1 dummy generation (must NOT invoke prepare_indexer);
-    # (4) Rank 0 real + Rank 1 short real context (must select all 8 visible keys).
+    # Exercise 5 DEP2 asymmetric scenarios x 6 layers each (30 layers > 4-slot wraparound):
     scenarios = (
-        ("r0_real_r1_dummy_ctx", 0, 1, 1, 0, [heavy_blk, empty_blk]),
-        ("r0_dummy_ctx_r1_real", 1, 1, 1, 0, [empty_blk, heavy_blk]),
-        ("r0_real_r1_dummy_gen", 0, 0, 1, 0, [heavy_blk, empty_blk]),
-        ("r0_real_r1_short_ctx", 0, 1, 16, 8, [heavy_blk, short_blk]),
+        ("r0_real_r1_dummy_ctx", 0, "dummy_ctx"),
+        ("r0_dummy_ctx_r1_real", 1, "dummy_ctx"),
+        ("r0_real_r1_dummy_gen", 0, "dummy_gen"),
+        ("r0_real_r1_steady_gen", 0, "steady_gen"),
+        ("r0_real_r1_short_ctx", 0, "short_ctx"),
     )
-    for name, sender, recv_num_ctx, recv_cnt, recv_vis, blks in scenarios:
-        plan = plan_peer_offload(blks, 500, 2, 132)
-        assert plan is not None and plan.sender == sender and plan.use_v2, name
-        for _layer in range(6):
+    for name, sender, light_kind in scenarios:
+        for layer_i in range(6):
+            prep_calls: list[str] = []
             if rank == sender:
-                meta = SimpleNamespace(
-                    is_cuda_graph=False,
-                    csa2_indices={},
-                    csa2_visible_lengths={0: vis_heavy},
-                    csa2_global_max_positions={0: keys},
-                    csa2_request_start_positions=[pos0],
-                    csa2_request_query_ranges=[(0, rows)],
-                    csa2_num_context_requests=1,
-                    csa2_indexer_offload=plan,
-                    csa2_indexer_groups={0: [grp_heavy]},
-                    csa2_indexer_decode_planned=False,
-                    mapping=m,
+                meta = _make_real_metadata(
+                    m,
+                    session,
+                    layout,
+                    num_tokens=rows,
+                    num_ctx=1,
+                    vis_lens=vis_heavy,
+                    max_pos=keys,
+                    start_pos=pos0,
+                    group=grp_heavy,
+                    pieces=[(0, rows, pos0, keys)],
                 )
-                out = indexer.sparse_attn_indexer(
-                    meta, h_heavy, q_heavy, None, None, w_heavy, q_scale=qs_heavy
-                )
-                assert torch.equal(out, ref_out), f"{name} sender output mismatch"
+                h_in, q_in, w_in, qs_in = h_heavy, q_heavy, w_heavy, qs_heavy
             else:
-
-                def _fail_prepare_indexer(*_a, _n=name, **_kw):
-                    raise AssertionError(f"prepare_indexer must not run on {_n} receiver")
-
-                meta = SimpleNamespace(
-                    is_cuda_graph=False,
-                    csa2_indices={},
-                    csa2_visible_lengths={
-                        0: torch.full((recv_cnt,), recv_vis, dtype=torch.int32, device=dev)
-                    },
-                    csa2_global_max_positions={0: keys},
-                    csa2_request_start_positions=[0],
-                    csa2_request_query_ranges=[(0, recv_cnt)],
-                    csa2_num_context_requests=recv_num_ctx,
-                    csa2_indexer_offload=plan,
-                    csa2_indexer_groups={0: []},
-                    csa2_indexer_decode_planned=False,
-                    mapping=m,
-                    prepare_indexer=_fail_prepare_indexer,
-                    global_slot_tile=lambda _l, _s, _c, pos: pos.clone(),
-                )
-                out = indexer.sparse_attn_indexer(
-                    meta,
-                    torch.zeros((recv_cnt, 16), dtype=torch.bfloat16, device=dev),
-                    torch.zeros((recv_cnt, heads, 64), dtype=torch.int8, device=dev),
-                    None,
-                    None,
-                    torch.zeros((recv_cnt, heads), dtype=torch.float32, device=dev),
-                    q_scale=torch.zeros((recv_cnt, heads), dtype=torch.int32, device=dev),
-                )
-                if recv_vis == 0:
-                    assert torch.all(out == -1), f"{name} dummy receiver output must be -1"
+                if light_kind in ("dummy_gen", "steady_gen"):
+                    n_ctx, n_rows, vis_len, grp = 0, 1, 0, None
+                elif light_kind == "dummy_ctx":
+                    n_ctx, n_rows, vis_len = 1, 1, 0
+                    grp = CSA2IndexerGroup(True, 0, 1, 0, 1, None, 0, 0, None)
                 else:
-                    exp = torch.arange(recv_vis, dtype=torch.int32, device=dev).expand(recv_cnt, -1)
-                    assert torch.equal(out[:, :recv_vis], exp) and torch.all(
-                        out[:, recv_vis:] == -1
-                    ), name
+                    n_ctx, n_rows, vis_len = 1, 16, 8
+                    grp = CSA2IndexerGroup(True, 0, 16, 0, 16, None, 8, 8, None)
+                meta = _make_real_metadata(
+                    m,
+                    session,
+                    layout,
+                    num_tokens=n_rows,
+                    num_ctx=n_ctx,
+                    vis_lens=torch.full((n_rows,), vis_len, dtype=torch.int32, device=dev),
+                    max_pos=vis_len,
+                    start_pos=0,
+                    group=grp,
+                    pieces=[],
+                )
+                meta.prepare_indexer = lambda *_a, _c=prep_calls, **_kw: _c.append(name)  # type: ignore[method-assign]
+                h_in = torch.zeros((n_rows, 16), dtype=torch.bfloat16, device=dev)
+                q_in = torch.zeros((n_rows, heads, 64), dtype=torch.int8, device=dev)
+                w_in = torch.zeros((n_rows, heads), dtype=torch.float32, device=dev)
+                qs_in = torch.zeros((n_rows, heads), dtype=torch.int32, device=dev)
+
+            _exchange_adp_counts(dist, meta)
+            plan = meta.csa2_indexer_offload
+            assert plan is not None and plan.use_v2 and plan.sender == sender, name
+            sigs = dist.tp_allgather(plan.signature)
+            assert sigs[0] == sigs[1], f"{name}: plan signature diverged across ranks"
+
+            out = indexer.sparse_attn_indexer(meta, h_in, q_in, None, None, w_in, q_scale=qs_in)
+            torch.cuda.synchronize()
+            if rank == sender:
+                assert torch.equal(out, ref_out), f"{name} layer={layer_i}: bitwise mismatch"
+            else:
+                assert not prep_calls, f"{name}: short/dummy receiver invoked prepare_indexer"
+                if light_kind in ("dummy_ctx", "dummy_gen", "steady_gen"):
+                    assert (out == -1).all(), f"{name}: dummy receiver output must be -1"
+                else:
+                    assert torch.equal(
+                        out[:, :8],
+                        torch.arange(8, dtype=torch.int32, device=dev).expand(16, 8),
+                    )
+                    assert (out[:, 8:] == -1).all()
+        dist.tp_barrier()
 
 
-@torch.inference_mode()
-def _run_2gpu_roundtrip_and_timeout(_worker_idx: int) -> bool:
-    rank = tensorrt_llm.mpi_rank()
+def _run_2gpu_roundtrip_and_timeout(rank: int) -> bool:
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
-    n_gpu = torch.cuda.device_count()
-    m = Mapping(world_size=2, tp_size=2, rank=rank, gpus_per_node=n_gpu, enable_attention_dp=True)
+    m = Mapping(world_size=2, tp_size=2, rank=rank, gpus_per_node=2, enable_attention_dp=True)
+    dist = Distributed.get(m)
+    layout = CSA2Layout(
+        compress_ratios=(2,),
+        kv_source_layer_ids=(0,),
+        index_source_layer_ids=(0,),
+        index_topk=512,
+        index_heads=32,
+        index_head_dim=128,
+    )
+    cfg_ctx = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: None)
     env_keys = (
         po.PEER_OFFLOAD_V2_ENV,
+        po.PEER_OFFLOAD_V2_MIN_GAP_ENV,
         po.PEER_OFFLOAD_V2_PAY_MB_ENV,
         po.PEER_OFFLOAD_V2_RES_MB_ENV,
         po.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV,
     )
     saved_env = {k: os.environ.get(k) for k in env_keys}
-    os.environ.pop(po.PEER_OFFLOAD_V2_ENV, None)
-    os.environ[po.PEER_OFFLOAD_V2_PAY_MB_ENV] = "16"
-    os.environ[po.PEER_OFFLOAD_V2_RES_MB_ENV] = "8"
-    os.environ[po.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV] = "5000"
-    t_ch = None
+    session: po.PeerOffloadV2Session | None = None
+    t_sess: po.PeerOffloadV2Session | None = None
     try:
-        po.close_peer_offload_v2_channels(m)
-        assert po.peer_offload_v2_enabled() and not po.peer_offload_v2_is_allocated(m)
-        assert po.peer_offload_v2_prealloc(m) and po.peer_offload_v2_is_ready(m)
-        assert po.peer_offload_v2_is_allocated(m) and po.peer_offload_v2_available(m)
-        # 2 MiB IPC-aligned: (64 MiB + 256 B -> 66 MiB) + (32 MiB + 256 B -> 34 MiB) = 100 MiB.
-        assert po.peer_offload_v2_reserved_bytes(m) == (66 + 34) << 20
-        chs = po.peer_offload_v2_channels(m)
-        assert chs is not None
-        ch_pay, ch_res = chs
+        # 1. Collective startup mismatch vote must cleanly return None on BOTH ranks without hang.
+        os.environ[po.PEER_OFFLOAD_V2_ENV] = "0" if rank == 1 else "1"
+        mismatch = po.PeerOffloadV2Session.create_collective(
+            m, sparse_attention_config=cfg_ctx, max_num_tokens=4096, layout=layout
+        )
+        assert mismatch is None
+
+        # 2. Zero-config auto-enable collective startup (no V2 env needed).
+        os.environ.pop(po.PEER_OFFLOAD_V2_ENV, None)
+        os.environ[po.PEER_OFFLOAD_V2_PAY_MB_ENV] = "16"
+        os.environ[po.PEER_OFFLOAD_V2_RES_MB_ENV] = "8"
+        os.environ[po.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV] = "5000"
+        assert po.peer_offload_v2_enabled()
+        assert po.peer_offload_v2_reserved_bytes(
+            m, sparse_attention_config=cfg_ctx, max_num_tokens=4096, layout=layout
+        ) == ((66 + 34) << 20)
+        session = po.PeerOffloadV2Session.create_collective(
+            m, sparse_attention_config=cfg_ctx, max_num_tokens=4096, layout=layout
+        )
+        assert session is not None and session.is_ready and session.is_allocated
+        ch_pay, ch_res = session.pay, session.res
+
+        # 3. 24-round changing-data bidirectional IPC wraparound.
         heads, rows, keys, topk, split, koff = 32, 32, 128, 64, 8, 16
         segs = CSA2Indexer._offload_segments(rows, keys, heads)
         pb = -(-(segs[-1][0] + segs[-1][1]) // 256) * 256
@@ -226,7 +281,9 @@ def _run_2gpu_roundtrip_and_timeout(_worker_idx: int) -> bool:
             bnd = torch.arange(5 * (rows + split), dtype=torch.int32, device=dev).view(5, -1) + step
             sel = torch.arange(rows * topk, dtype=torch.int32, device=dev).view(rows, topk) + step
             if rank == (step & 1):
-                ch_pay.pack_push_part(segs, 0, 3, q_sl, k_sl, bnd, split, rows, koff)
+                ch_pay.pack_push_part(
+                    segs, 0, po.FLAG_SINGLE_PART, q_sl, k_sl, bnd, split, rows, koff
+                )
                 got_s = ch_res.wait_results(rows, topk, dev).clone()
                 ch_res.ack_results()
                 assert torch.equal(got_s, sel)
@@ -239,31 +296,47 @@ def _run_2gpu_roundtrip_and_timeout(_worker_idx: int) -> bool:
                         got_p[o : o + s], ref.contiguous().view(torch.uint8).view(-1)
                     )
                 ch_res.push_results_and_ack(sel, ack_channel=ch_pay)
-        ch_pay.check_fault(sync=True)
-        ch_res.check_fault(sync=True)
-        tensorrt_llm.mpi_barrier()
-        _verify_asymmetric_dep2_dummy_indexer(m, rank, dev)
-        ch_pay.check_fault(sync=True)
-        ch_res.check_fault(sync=True)
-        tensorrt_llm.mpi_barrier()
+        session.check_fault(sync=True)
+        dist.tp_barrier()
+
+        # 4. Real CSA2TrtllmMetadata + CSA2Indexer end-to-end 5-scenario DEP2 test + cutoff ties.
+        _verify_asymmetric_dep2_dummy_indexer(dist, m, session, layout, rank, dev)
+        session.check_fault(sync=True)
+        dist.tp_barrier()
+
+        # 5. Two-phase collective IPC teardown (close peer imports -> barrier -> free exports).
+        session.close_collective(collective_safe=True)
+        assert not session.is_allocated and not session.is_ready
+        session = None
+
+        # 6. Bounded 30 ms timeout + slot sanitization (-1 / 0) + collective teardown.
         os.environ[po.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV] = "30"
-        t_ch = po.PeerOffloadV2Channel.create(m, "timeout_2gpu", 4096)
-        assert t_ch is not None
+        t_pay = po.PeerOffloadV2Channel.create(m, "tmo_pay", 4096)
+        t_res = po.PeerOffloadV2Channel.create(m, "tmo_res", 4096)
+        assert t_pay is not None and t_res is not None
+        t_sess = po.PeerOffloadV2Session(m, t_pay, t_res, min_gap_us=500, num_sms=132)
         if rank == 0:
-            t_ch.wait_payload(256, dev)
+            p_view = t_pay.wait_payload(256, dev)
+            r_view = t_res.wait_results(4, 4, dev)
+            torch.cuda.synchronize()
+            assert torch.all(p_view == 0)
+            assert torch.all(r_view == -1)
             with pytest.raises(po.PeerOffloadTimeoutError):
-                t_ch.check_fault(sync=True)
-            assert t_ch.faulted
-        tensorrt_llm.mpi_barrier()
+                t_sess.check_fault(sync=True)
+            assert t_pay.faulted and t_res.faulted
+        dist.tp_barrier()
+        t_sess.close_collective(collective_safe=True)
+        t_sess = None
+        dist.tp_barrier()
         return True
     except Exception:
         traceback.print_exc()
         raise
     finally:
-        if t_ch is not None:
-            t_ch.close()
-        po.close_peer_offload_v2_channels(m)
-        assert not po.peer_offload_v2_is_ready(m) and not po.peer_offload_v2_is_allocated(m)
+        if t_sess is not None:
+            t_sess.close_collective(collective_safe=False)
+        if session is not None:
+            session.close_collective(collective_safe=False)
         for k, v in saved_env.items():
             if v is None:
                 os.environ.pop(k, None)
