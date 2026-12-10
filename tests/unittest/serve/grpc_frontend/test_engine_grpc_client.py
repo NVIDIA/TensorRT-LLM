@@ -4477,7 +4477,7 @@ def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches(
             sess._apply_submit_ack(ack2)
             assert s2_live.accepted is False
             with pytest.raises(EngineRequestError, match="batch 2 live rejected"):
-                await s2_live.wait_accepted(timeout=1.0)
+                await asyncio.wait_for(s2_live.wait_accepted(), timeout=1.0)
             assert 20 not in sess._inflight
             assert s3.accepted is False
             assert list(sess._pending_batches) == [(3, [3])]
