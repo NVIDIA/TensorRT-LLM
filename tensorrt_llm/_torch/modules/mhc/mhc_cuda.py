@@ -17,7 +17,6 @@ all available backends (FMA, DeepGEMM split-K, DeepGEMM no-split) at warmup.
 Falls back to FMA when DeepGEMM is unavailable or autotuner cache misses.
 """
 
-import os
 from functools import lru_cache, partial
 from typing import Any, List
 
@@ -299,10 +298,9 @@ _PRE_MAPPING_DETERMINISTIC_BIGFUSE_BS = 256
 
 
 def _force_mhc_deterministic() -> bool:
-    return (
-        os.getenv("FORCE_DETERMINISTIC", "0") == "1"
-        or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
-    )
+    from .mhc_lowm import force_mhc_deterministic
+
+    return force_mhc_deterministic()
 
 
 def _pre_mapping_deterministic_tactic(n_out: int) -> tuple[str, int, int, int]:
