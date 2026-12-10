@@ -35,7 +35,7 @@ import time
 import weakref
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Iterator, Literal, Mapping, Sequence
 
 import torch
 import torch.nn as nn
@@ -603,9 +603,9 @@ class OffloadPipeline:
     the relevant call site with ``with self.offloader.context("stage")`` so staging
     happens before the model invocation and outside any later CUDA graph capture.
 
-    ``pinned_storage_discard_generation`` advances when a replacement retires
-    pinned stage storage. Callers can release its cache after dropping their own
-    module references, including on failed preparation before any view was bound.
+    Call ``release_discarded_pinned_cache`` after dropping retired module references.
+    It trims each new discard once, including failed preparation before binding,
+    then waits for CPU recovery before releasing any still-bound replacement views.
     """
 
     def __init__(
@@ -624,7 +624,7 @@ class OffloadPipeline:
         self.components = dict(components)
         self.device = torch.device(device)
         self.pin_memory = pin_memory
-        self.pinned_storage_discard_generation = 0
+        self._pinned_storage_discard_state: Literal["fresh", "trimmed"] | None = None
         self.manager = ModuleOffloadManager(
             stages=self._build_stage_modules(),
             device=self.device,
@@ -715,7 +715,7 @@ class OffloadPipeline:
                     self.cleanup()
                 finally:
                     if any(layout.has_pinned_storage for layout in replacements.values()):
-                        self.pinned_storage_discard_generation += 1
+                        self._pinned_storage_discard_state = "fresh"
                     self.components[name] = previous_component
                     manager.layouts.update(previous_layouts)
                     manager.stages.update(previous_modules)
@@ -730,7 +730,7 @@ class OffloadPipeline:
                 raise
             else:
                 if any(layout.has_pinned_storage for layout in previous_layouts.values()):
-                    self.pinned_storage_discard_generation += 1
+                    self._pinned_storage_discard_state = "fresh"
         except BaseException as error:
             _release_call_traceback(error)
             raise
@@ -752,6 +752,19 @@ class OffloadPipeline:
         if self.manager.active_stage_name is not None:
             self.manager._rebind_to_cpu(self.manager.active_stage_name)
             self.manager.active_stage_name = None
+
+    def release_discarded_pinned_cache(self) -> None:
+        """Trim new discards once, then finish after their CPU bindings recover."""
+        if self._pinned_storage_discard_state is None or self.device.type != "cuda":
+            return
+        awaiting_detachment = (
+            self.manager.gpu_arena is None and self.manager.active_stage_name is not None
+        )
+        if self._pinned_storage_discard_state == "trimmed" and awaiting_detachment:
+            return
+        torch.cuda.synchronize(self.device)
+        torch.accelerator.memory.empty_host_cache()
+        self._pinned_storage_discard_state = "trimmed" if awaiting_detachment else None
 
 
 class PipelineOffloader:
@@ -890,6 +903,7 @@ class PipelineOffloader:
         """Tear down the offload pipeline and reset state."""
         if self._offload_pipeline is not None:
             self._offload_pipeline.cleanup()
+            self._offload_pipeline.release_discarded_pinned_cache()
             self._offload_pipeline = None
             self._stage_name_by_component = {}
 

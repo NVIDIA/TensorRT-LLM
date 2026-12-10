@@ -208,9 +208,10 @@ def test_component_replacement_failure_restores_existing_stage(
     if failure == "retry":
         allocations_available = False
     binding_failed = False
+    cpu_binding_rejected = False
 
     def reject_candidate_cleanup(module: nn.Module, name: str, parameter: nn.Parameter) -> None:
-        nonlocal binding_failed
+        nonlocal binding_failed, cpu_binding_rejected
         if failure in {"entry_cleanup", "other_cleanup"}:
             if name == "bias" and parameter.untyped_storage().data_ptr() != arena_pointer:
                 raise RuntimeError(
@@ -219,9 +220,10 @@ def test_component_replacement_failure_restores_existing_stage(
             return
         if module is not replacement:
             return
-        if failure == "persistent_binding" and binding_failed:
-            raise RuntimeError("candidate binding failed")
         on_arena = parameter.untyped_storage().data_ptr() == arena_pointer
+        if failure == "persistent_binding" and binding_failed:
+            cpu_binding_rejected |= not on_arena
+            raise RuntimeError("candidate binding failed")
         if (
             replacement_cleanup
             and not on_arena
@@ -336,6 +338,8 @@ def test_component_replacement_failure_restores_existing_stage(
         allocations_available = True
         if failure == "commit_interrupt":
             assert interrupted
+        if failure == "persistent_binding":
+            assert cpu_binding_rejected, "CPU rollback binding was not rejected"
         if failure in {"unwind_restaging", "unwind_restaging_budget"}:
             assert binding_failed
             assert restaged_previous

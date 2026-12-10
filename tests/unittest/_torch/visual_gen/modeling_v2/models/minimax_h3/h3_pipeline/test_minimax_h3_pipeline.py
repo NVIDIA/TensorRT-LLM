@@ -84,7 +84,11 @@ pytestmark = pytest.mark.cpu_only
 
 @contextmanager
 def _pinned_encoder_handoff(
-    monkeypatch: pytest.MonkeyPatch, pipeline: MiniMaxH3Pipeline, *, release: bool
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: MiniMaxH3Pipeline,
+    *,
+    release: bool,
+    recovery: bool = False,
 ) -> Iterator[None]:
     original_storage = StorageWeakRef(pipeline.text_encoder.weight.untyped_storage())
     replacement_storage: list[StorageWeakRef] = []
@@ -92,6 +96,8 @@ def _pinned_encoder_handoff(
         [original_storage] if "text_encoder" in pipeline.offloader.requested_components() else []
     )
     encode = h3_pipeline.encode_text_tokens
+    tensor_factory = torch.tensor
+    tensor_to = torch.Tensor.to
     synchronizations = 0
     releases = 0
 
@@ -108,6 +114,16 @@ def _pinned_encoder_handoff(
         kwargs["device"] = torch.device("cpu")
         return encode(*args, **kwargs)
 
+    def tensor_on_cpu(*args: object, **kwargs: object) -> torch.Tensor:
+        if kwargs.get("device") == torch.device("cuda"):
+            kwargs["device"] = torch.device("cpu")
+        return tensor_factory(*args, **kwargs)
+
+    def to_on_cpu(tensor: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+        if kwargs.get("device") == torch.device("cuda"):
+            kwargs["device"] = torch.device("cpu")
+        return tensor_to(tensor, *args, **kwargs)
+
     def synchronize(device: torch.device) -> None:
         nonlocal synchronizations
         assert device == torch.device("cuda")
@@ -115,18 +131,24 @@ def _pinned_encoder_handoff(
 
     def empty_host_cache() -> None:
         nonlocal releases
-        assert synchronizations == 1
+        assert synchronizations == (2 if recovery and releases else 1)
         retired = replacement_storage if pipeline.text_encoder.fused else [original_storage]
-        assert retired and all(storage.expired() for storage in retired)
+        if recovery and releases == 0:
+            assert retired and any(not storage.expired() for storage in retired)
+        else:
+            assert retired and all(storage.expired() for storage in retired)
         releases += 1
 
     with monkeypatch.context() as cuda:
         runtime = pipeline.offloader.offload_pipeline
         if runtime is not None:
             cuda.setattr(runtime, "pin_memory", True)
+            cuda.setattr(runtime, "device", torch.device("cuda"))
             cuda.setattr(runtime.manager, "pin_memory", True)
         cuda.setattr(pipeline, "_device", torch.device("cuda"))
         cuda.setattr(h3_pipeline, "encode_text_tokens", encode_on_cpu)
+        cuda.setattr(torch, "tensor", tensor_on_cpu)
+        cuda.setattr(torch.Tensor, "to", to_on_cpu)
         cuda.setattr(offloading, "maybe_pin_memory", pin)
         cuda.setattr(
             torch.Tensor,
@@ -137,8 +159,8 @@ def _pinned_encoder_handoff(
         cuda.setattr(torch.cuda, "synchronize", synchronize)
         cuda.setattr(torch.accelerator.memory, "empty_host_cache", empty_host_cache)
         yield
-    assert synchronizations == int(release)
-    assert releases == int(release)
+    assert synchronizations == (2 if recovery else int(release))
+    assert releases == (2 if recovery else int(release))
 
 
 @pytest.fixture
@@ -314,6 +336,56 @@ def test_fused_text_encoder_failure_restores_offload_pipeline(
             assert pipeline.offloader.offload_pipeline.components["text_encoder"] is original
             pipeline.offloader.offload_pipeline.cleanup()
             assert pipeline.transformer.weight.data_ptr() == transformer_pointer
+        if failure == "encode" and enabled:
+            rejected_cpu_rebind = False
+            block_cpu_rebind = True
+
+            def reject_original_cpu_rebind(
+                module: torch.nn.Module, name: str, parameter: torch.nn.Parameter
+            ) -> None:
+                nonlocal rejected_cpu_rebind
+                if (
+                    module is pipeline.transformer
+                    and parameter.data_ptr() == transformer_pointer
+                    and block_cpu_rebind
+                ):
+                    rejected_cpu_rebind = True
+                    raise RuntimeError("original CPU rebind rejected")
+
+            hook = torch.nn.modules.module.register_module_parameter_registration_hook(
+                reject_original_cpu_rebind
+            )
+            try:
+                for completion in ("text", "cleanup"):
+                    rejected_cpu_rebind = False
+                    block_cpu_rebind = True
+                    with _pinned_encoder_handoff(
+                        monkeypatch, pipeline, release=True, recovery=True
+                    ):
+                        with pytest.raises(RuntimeError, match="original CPU rebind rejected"):
+                            pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
+                        assert rejected_cpu_rebind
+                        assert pipeline.transformer.weight.data_ptr() != transformer_pointer
+                        if completion == "text":
+                            with pytest.raises(RuntimeError, match="original CPU rebind rejected"):
+                                pipeline._encode_text_tokens([1, 2], {})
+                        block_cpu_rebind = False
+                        if completion == "text":
+                            for _request in range(2):
+                                torch.testing.assert_close(
+                                    pipeline._encode_text_tokens([1, 2], {}),
+                                    expected,
+                                    rtol=0,
+                                    atol=0,
+                                )
+                            pipeline.offloader.offload_pipeline.cleanup()
+                            assert pipeline.transformer.weight.data_ptr() == transformer_pointer
+                        else:
+                            pipeline.cleanup()
+                            assert pipeline.offloader.offload_pipeline is None
+                            pipeline.cleanup()
+            finally:
+                hook.remove()
 
 
 def test_fused_text_encoder_setup_interruption_restores_next_request(

@@ -268,86 +268,87 @@ class MiniMaxH3Pipeline(H3PipelineBase):
         self, token_ids: list[int], vision_inputs: dict[str, torch.Tensor]
     ) -> torch.Tensor:
         runtime = self.offloader.offload_pipeline
-        if runtime is not None:
-            self.text_encoder = runtime.components["text_encoder"]
-        if self._uses_tensor_parallel_text_encoder:
-            input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
-            if vision_inputs:
-                raise NotImplementedError(
-                    "MiniMax-H3 tensor-parallel text encoder currently supports "
-                    "text-only prompts; set text_encoder_tp_size=1 for requests "
-                    "with Qwen3-VL vision inputs."
-                )
-            with self.offloader.context_if_requested("text_encoder"):
-                return self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)
-        if getattr(self.text_encoder, "_text_encoder_is_fused", False):
-            if vision_inputs:
-                checkpoint_dir = getattr(self, "_text_encoder_checkpoint_dir", None)
-                if checkpoint_dir is None:
-                    raise RuntimeError(
-                        "MiniMax-H3 fused text encoder cannot fall back to vision inputs "
-                        "without a checkpoint directory."
+        try:
+            if runtime is not None:
+                self.text_encoder = runtime.components["text_encoder"]
+            if self._uses_tensor_parallel_text_encoder:
+                input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
+                if vision_inputs:
+                    raise NotImplementedError(
+                        "MiniMax-H3 tensor-parallel text encoder currently supports "
+                        "text-only prompts; set text_encoder_tp_size=1 for requests "
+                        "with Qwen3-VL vision inputs."
                     )
-                logger.info(
-                    "MiniMax-H3 swapping fused 50-layer text encoder to HF Qwen3-VL "
-                    "for vision-conditioned request."
-                )
-                old_encoder = self.text_encoder
-                candidate = None
-                pinned_discard_before = runtime.pinned_storage_discard_generation if runtime else 0
-                try:
-                    if runtime is not None:
-                        runtime.cleanup()
-                    old_encoder.to("cpu")
-                    if self.device.type == "cuda":
-                        torch.cuda.empty_cache()
-                    candidate = super()._load_text_encoder(
-                        checkpoint_dir,
-                        self.device,
-                        self.offloader.requested_components(),
+                with self.offloader.context_if_requested("text_encoder"):
+                    return self.text_encoder.encode(input_ids).to(
+                        device=self.device, dtype=self.dtype
                     )
-                    with self.offloader.replacing_component("text_encoder", candidate):
-                        embeds = encode_text_tokens(
-                            candidate,
-                            self.processor,
-                            token_ids,
-                            vision_inputs,
-                            device=self.device,
-                            dtype=self.dtype,
-                            offloader=self.offloader,
+            if getattr(self.text_encoder, "_text_encoder_is_fused", False):
+                if vision_inputs:
+                    checkpoint_dir = getattr(self, "_text_encoder_checkpoint_dir", None)
+                    if checkpoint_dir is None:
+                        raise RuntimeError(
+                            "MiniMax-H3 fused text encoder cannot fall back to vision inputs "
+                            "without a checkpoint directory."
                         )
-                        if runtime is None:
-                            self.text_encoder = candidate
-                except BaseException as error:
-                    selected = runtime.components["text_encoder"] if runtime else self.text_encoder
+                    logger.info(
+                        "MiniMax-H3 swapping fused 50-layer text encoder to HF Qwen3-VL "
+                        "for vision-conditioned request."
+                    )
+                    old_encoder = self.text_encoder
                     candidate = None
-                    _release_call_traceback(error)
-                    gc.collect()
-                    if self.device.type == "cuda":
-                        torch.cuda.empty_cache()
-                    if (
-                        "text_encoder" not in self.offloader.requested_components()
-                        and selected is old_encoder
-                    ):
-                        old_encoder.to(self.device)
-                    raise
-                finally:
-                    if runtime is not None:
-                        self.text_encoder = runtime.components["text_encoder"]
-                    old_encoder = None
-                    candidate = None
-                    if (
-                        runtime is not None
-                        and runtime.pinned_storage_discard_generation != pinned_discard_before
-                        and self.device.type == "cuda"
-                    ):
-                        torch.cuda.synchronize(self.device)
-                        torch.accelerator.memory.empty_host_cache()
-                return embeds
-            input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
-            with self.offloader.context_if_requested("text_encoder"):
-                return self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)
-        return super()._encode_text_tokens(token_ids, vision_inputs)
+                    try:
+                        if runtime is not None:
+                            runtime.cleanup()
+                        old_encoder.to("cpu")
+                        if self.device.type == "cuda":
+                            torch.cuda.empty_cache()
+                        candidate = super()._load_text_encoder(
+                            checkpoint_dir,
+                            self.device,
+                            self.offloader.requested_components(),
+                        )
+                        with self.offloader.replacing_component("text_encoder", candidate):
+                            embeds = encode_text_tokens(
+                                candidate,
+                                self.processor,
+                                token_ids,
+                                vision_inputs,
+                                device=self.device,
+                                dtype=self.dtype,
+                                offloader=self.offloader,
+                            )
+                            if runtime is None:
+                                self.text_encoder = candidate
+                    except BaseException as error:
+                        selected = (
+                            runtime.components["text_encoder"] if runtime else self.text_encoder
+                        )
+                        candidate = None
+                        _release_call_traceback(error)
+                        gc.collect()
+                        if self.device.type == "cuda":
+                            torch.cuda.empty_cache()
+                        if (
+                            "text_encoder" not in self.offloader.requested_components()
+                            and selected is old_encoder
+                        ):
+                            old_encoder.to(self.device)
+                        raise
+                    return embeds
+                input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
+                with self.offloader.context_if_requested("text_encoder"):
+                    return self.text_encoder.encode(input_ids).to(
+                        device=self.device, dtype=self.dtype
+                    )
+            return super()._encode_text_tokens(token_ids, vision_inputs)
+        finally:
+            old_encoder = None
+            candidate = None
+            if runtime is not None:
+                if self.text_encoder is not runtime.components["text_encoder"]:
+                    self.text_encoder = runtime.components["text_encoder"]
+                runtime.release_discarded_pinned_cache()
 
     def _encode_reference_text_tokens(
         self,
