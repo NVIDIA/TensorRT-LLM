@@ -42,14 +42,16 @@ Stages call production sub-methods over prestaged intermediates:
 
 * ``router``: ``_Moe._route_quant(x, pre)`` (gate GEMM + routing, + NVFP4 quantization
   below ``FFN_QUANT_MIN_ROWS``);
-* ``routed``: ``_Moe.forward(x, all_rank_num_tokens, pre=pre)`` without the shared expert:
-  routing, EP dispatch, experts and combine (it contains ``router``; ``routed - router``
-  is the all-to-all plus the experts);
+* ``routed``: ``_Moe.forward(x, all_rank_num_tokens, pre=pre)`` without the shared expert,
+  with ``_route_quant`` returning ``router``'s prestaged ``(ids, weights, x_fp4, x_sf)``:
+  EP dispatch, experts and combine only, so the router is not counted twice;
 * ``shared``: ``SharedExpertFp8.forward(x)``, or ``forward_fp8(a, a_sf)`` on the prestaged
   ``nvfp4_fp8_quantize`` output from ``FFN_QUANT_MIN_ROWS`` rows.
 
 From ``FFN_QUANT_MIN_ROWS`` rows the boundary's ``nvfp4_fp8_quantize`` is prestaged for the
-stages and timed only inside ``chain``.
+stages and timed only inside ``chain``.  The staged ``_route_quant`` accepts only the case's
+own rows: the all-gather fallback (more rows per rank than the workspace) pads them and fails
+loudly instead of reusing a mismatched routing.
 
 The module-perf P0 MoE row contract rejects ``enable_attention_dp=true``, so the row says
 ``false``; the production ``Mapping`` built here is the dep2 attention-DP layout, and every
@@ -141,7 +143,8 @@ def chain_provenance(path: str) -> dict[str, Any]:
         "stages": list(RECIPE.stages),
         "chain": f"{_MODELING_MODULE}._Layer._ffn",
         "router": f"{_MODELING_MODULE}._Moe._route_quant",
-        "routed": f"{_MODELING_MODULE}._Moe.forward (no shared: route + a2a dispatch/experts/combine)",
+        "routed": f"{_MODELING_MODULE}._Moe.forward (no shared; staged _route_quant: "
+        "a2a dispatch/experts/combine)",
         "shared": f"{_SHARED_MODULE}.SharedExpertFp8."
         + ("forward_fp8" if path == "fused" else "forward"),
         "experts_path": path,
@@ -379,7 +382,7 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
 
 
 def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    """Production sub-methods over the boundary's prestaged quantization (see the module doc)."""
+    """Production sub-methods over the boundary's prestaged quantization and routing (module doc)."""
     state = handle.state
     modeling, moe, shared = state["modeling"], state["moe"], state["shared"]
     x = inputs.tensors["x"]
@@ -397,9 +400,26 @@ def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
         def shared_call() -> Any:
             return shared.forward(x)
 
+    routed_rows = moe._route_quant(x, pre)
+
+    def staged_route_quant(rows: Any, rows_pre: Any = None) -> Any:
+        if rows is not x or rows_pre is not pre:
+            raise RuntimeError(
+                f"{RECIPE_NAME}: _Moe.forward routed rows other than the staged ones (the "
+                "all-gather fallback); the routed stage cannot reuse the staged routing"
+            )
+        return routed_rows
+
+    def routed() -> Any:
+        moe._route_quant = staged_route_quant
+        try:
+            return moe(x, counts, pre=pre)
+        finally:
+            del moe._route_quant
+
     return (
         ChainStage("router", lambda: moe._route_quant(x, pre)),
-        ChainStage("routed", lambda: moe(x, counts, pre=pre)),
+        ChainStage("routed", routed),
         ChainStage("shared", shared_call),
     )
 

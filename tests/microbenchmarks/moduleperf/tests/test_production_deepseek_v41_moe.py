@@ -120,6 +120,7 @@ def _install_fake_production(monkeypatch, geometry, events: list) -> None:
             self, x, all_rank_num_tokens, addend=None, shared=None, pre=None, unrouted=None
         ):
             events.append(("moe_forward", x, list(all_rank_num_tokens), shared, pre))
+            self._route_quant(x, pre)
             out = torch.zeros_like(x)
             return out if shared is None else out + shared(x)
 
@@ -308,7 +309,7 @@ def test_chain_calls_the_production_ffn_boundary(monkeypatch):
     _, events, adapter, handle, inputs = _build(monkeypatch, "8")
     events.clear()
     out = adapter.run(handle, inputs)()
-    assert [e[0] for e in events] == ["ffn", "moe_forward", "shared_forward"]
+    assert [e[0] for e in events] == ["ffn", "moe_forward", "route_quant", "shared_forward"]
     ffn = events[0]
     assert ffn[1] is handle.module and ffn[2] is inputs.tensors["x"] and ffn[3] == [8, 8]
     assert torch.equal(out, torch.ones_like(inputs.tensors["x"]))
@@ -319,12 +320,15 @@ def test_fallback_stages_call_production_submethods(monkeypatch):
     events.clear()
     stages = adapter.stage_callables(handle, inputs)
     assert [s.name for s in stages] == ["router", "routed", "shared"]
-    assert events == []
     x = inputs.tensors["x"]
+    assert events == [("route_quant", x, None)], "stages() prestages the routing once"
+    events.clear()
     stages[0].call()
-    assert events[-1] == ("route_quant", x, None)
+    assert events == [("route_quant", x, None)]
+    events.clear()
     stages[1].call()
-    assert events[-1] == ("moe_forward", x, [8, 8], None, None)
+    assert events == [("moe_forward", x, [8, 8], None, None)], "routed must not route again"
+    assert "_route_quant" not in vars(handle.state["moe"])
     stages[2].call()
     assert events[-1][0] == "shared_forward" and events[-1][1] is x
 
@@ -334,10 +338,25 @@ def test_fused_stages_prestage_the_boundary_quantization(monkeypatch):
     assert handle.introspection["actual_config"]["experts_path"] == "fused"
     events.clear()
     stages = adapter.stage_callables(handle, inputs)
-    assert [e[0] for e in events] == ["nvfp4_fp8_quantize"]
+    assert [e[0] for e in events] == ["nvfp4_fp8_quantize", "route_quant"]
+    assert events[-1][2] == ("fp4", "sf")
+    events.clear()
     stages[0].call()
     assert events[-1][0] == "route_quant" and events[-1][2] == ("fp4", "sf")
+    events.clear()
     stages[1].call()
-    assert events[-1][0] == "moe_forward" and events[-1][4] == ("fp4", "sf")
+    assert [e[0] for e in events] == ["moe_forward"] and events[0][4] == ("fp4", "sf")
     stages[2].call()
     assert events[-1][0] == "shared_forward_fp8" and events[-1][2] == "a_sf"
+
+
+def test_routed_stage_refuses_rows_other_than_the_staged_ones(monkeypatch):
+    _, events, adapter, handle, inputs = _build(monkeypatch, "8")
+    moe = handle.state["moe"]
+    routed = adapter.stage_callables(handle, inputs)[1]
+    monkeypatch.setattr(
+        type(moe), "__call__", lambda self, x, counts, pre=None: self._route_quant(x.clone(), pre)
+    )
+    with pytest.raises(RuntimeError, match="all-gather fallback"):
+        routed.call()
+    assert "_route_quant" not in vars(moe)
