@@ -29,7 +29,12 @@ from tensorrt_llm._torch.modules.layer_norm import LayerNorm
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.modules.mlp import MLP
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, gelu_tanh
-from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
+from tensorrt_llm._torch.visual_gen.attention.attention import (
+    FP8_CROSS_ATTENTION_Q_MAX_AMAX,
+    FP8_CROSS_ATTENTION_Q_MIN_AMAX,
+    Attention,
+    QKVMode,
+)
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.models.wan.utils_wan import (
@@ -561,14 +566,7 @@ class WanBlock(nn.Module):
         """
         attn1, attn2, ffn = self.attn1, self.attn2, self.ffn
         # Start from the unfused state, so a rejected or failed plan leaves no fusion enabled.
-        self._fp8_block = False
-        ffn._use_fp8_gelu_fusion = False
-        attn1._fp8_output = False
-        attn1.defer_fp8_rescale(False)
-        attn2.disable_fp8_cross_attention()
-        for linear in (getattr(attn1, "qkv_proj", None), getattr(attn2, "to_q", None)):
-            if linear is not None:
-                linear._fp8_fuse_bias = False
+        self._disable_fp8_fusions()
         linears = {
             "attn1.qkv_proj": getattr(attn1, "qkv_proj", None),
             "attn1.to_out": attn1.to_out[0],
@@ -599,20 +597,26 @@ class WanBlock(nn.Module):
             reasons.append("video sparse attention gates")
         if not isinstance(self.norm2, LayerNorm) or self.norm2.weight is None:
             reasons.append("norm2 without affine weights")
-        if not reasons and not ffn.enable_fp8_gelu_fusion():
-            reasons.append("FFN GELU epilogue unsupported")
-        self.fp8_fusion_blockers = reasons
-        if reasons:
-            if log:
-                logger.info(f"Wan FP8 block fusions off: {'; '.join(reasons)}.")
-            return False
-        linears["attn1.qkv_proj"].enable_fp8_bias_epilogue()
-        linears["attn2.to_q"].enable_fp8_bias_epilogue()
-        fp8_attention_out = attn1.enable_fp8_output()
-        deferred_rescale = lossy_attention and attn1.defer_fp8_rescale(True)
-        fp8_cross_attention = lossy_attention and attn2.enable_fp8_cross_attention(
-            cross_attention_q_amax
-        )
+        try:
+            if not reasons and not ffn.enable_fp8_gelu_fusion():
+                reasons.append("FFN GELU epilogue unsupported")
+            self.fp8_fusion_blockers = reasons
+            if reasons:
+                self._disable_fp8_fusions()
+                if log:
+                    logger.info(f"Wan FP8 block fusions off: {'; '.join(reasons)}.")
+                return False
+            linears["attn1.qkv_proj"].enable_fp8_bias_epilogue()
+            linears["attn2.to_q"].enable_fp8_bias_epilogue()
+            fp8_attention_out = attn1.enable_fp8_output()
+            deferred_rescale = lossy_attention and attn1.defer_fp8_rescale(True)
+            # Raises for a rejected calibrated maximum.
+            fp8_cross_attention = lossy_attention and attn2.enable_fp8_cross_attention(
+                cross_attention_q_amax
+            )
+        except Exception:
+            self._disable_fp8_fusions()
+            raise
         self._fp8_block = True
         if log:
             logger.info(
@@ -621,6 +625,18 @@ class WanBlock(nn.Module):
                 f"static-FP8 cross-attention: {fp8_cross_attention}."
             )
         return True
+
+    def _disable_fp8_fusions(self) -> None:
+        """Back to the unfused block: no GEMM epilogue, FP8 output or cross-attention fusion."""
+        attn1, attn2 = self.attn1, self.attn2
+        self._fp8_block = False
+        self.ffn._use_fp8_gelu_fusion = False
+        attn1._fp8_output = False
+        attn1.defer_fp8_rescale(False)
+        attn2.disable_fp8_cross_attention()
+        for linear in (getattr(attn1, "qkv_proj", None), getattr(attn2, "to_q", None)):
+            if linear is not None:
+                linear._fp8_fuse_bias = False
 
     def takes_fp8_block_path(self, temb: torch.Tensor, batch_size: int) -> bool:
         """Whether forward() runs the static-FP8 fusions for this temb: per-batch modulation with
@@ -994,11 +1010,21 @@ def load_cross_attention_q_amax(path: str) -> Dict[str, float]:
     margin = table.get("margin", 1.0)
     if not _is_finite_number(margin) or margin < 1.0:
         raise ValueError(f"{path}: margin must be a number of at least 1, got {margin!r}")
+    # The maximum with its margin must keep the e4m3 scale and its reciprocal finite.
     invalid = sorted(
-        name for name, amax in table["amax"].items() if not _is_finite_number(amax) or amax <= 0
+        name
+        for name, amax in table["amax"].items()
+        if not _is_finite_number(amax)
+        or not FP8_CROSS_ATTENTION_Q_MIN_AMAX
+        <= float(amax) * margin
+        <= FP8_CROSS_ATTENTION_Q_MAX_AMAX
     )
     if invalid:
-        raise ValueError(f"{path}: maxima must be positive numbers; invalid entries: {invalid}")
+        raise ValueError(
+            f"{path}: maxima times the margin must be numbers between "
+            f"{FP8_CROSS_ATTENTION_Q_MIN_AMAX} and {FP8_CROSS_ATTENTION_Q_MAX_AMAX}; "
+            f"invalid entries: {invalid}"
+        )
     return {name: float(amax) * margin for name, amax in table["amax"].items()}
 
 
@@ -1475,11 +1501,15 @@ class WanTransformer3DModel(BaseDiffusionModel):
                 "fp8_cross_attention_q_amax is set but enable_fp8_lossy_attention is off; "
                 "the calibrated maxima are unused."
             )
-        self._plan_fp8_block_fusions(
-            load_cross_attention_q_amax(q_amax_path) if lossy_attention else {},
-            q_amax_path,
-            lossy_attention,
-        )
+        # Read the calibration only when a block can use it: a bad file stays an error there, and
+        # a checkpoint without fusable blocks just ignores the key.
+        q_amax = {}
+        if lossy_attention and any(
+            isinstance(block, WanBlock) and block.plan_fp8_fusions(log=False)
+            for block in self.blocks
+        ):
+            q_amax = load_cross_attention_q_amax(q_amax_path)
+        self._plan_fp8_block_fusions(q_amax, q_amax_path, lossy_attention)
 
     def _plan_fp8_block_fusions(
         self, q_amax: Dict[str, float], q_amax_path: str, lossy_attention: bool

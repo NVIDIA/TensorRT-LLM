@@ -26,6 +26,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cublasLt.h>
 #include <cuda.h>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -422,9 +423,16 @@ void cublaslt_fp8_epilogue_gemm(Tensor& out, Tensor const& a, Tensor const& b, T
     if (!hasAlgo)
     {
         static std::mutex algoMutex;
-        // The first valid heuristic per problem; absent when none fits the workspace.
-        static std::map<EpilogueAlgoKey, std::optional<cublasLtMatmulAlgo_t>> algos;
-        // M varies with the token count, so bound the cache and clear it when full.
+        // The first valid heuristic per problem (absent when none fits the workspace), with an LRU order.
+        struct AlgoEntry
+        {
+            std::optional<cublasLtMatmulAlgo_t> algo;
+            std::list<EpilogueAlgoKey>::iterator pos;
+        };
+
+        static std::map<EpilogueAlgoKey, AlgoEntry> algos;
+        static std::list<EpilogueAlgoKey> recent; // most recently used first
+        // M varies with the token count, so bound the cache and evict the least recently used entry when full.
         constexpr size_t kMaxEpilogueAlgos = 1024;
         std::lock_guard<std::mutex> lock(algoMutex);
         EpilogueAlgoKey const key{a.get_device(), m, n, k, lda, ldb, ldd, static_cast<int>(epi),
@@ -449,14 +457,20 @@ void cublaslt_fp8_epilogue_gemm(Tensor& out, Tensor const& a, Tensor const& b, T
             }
             if (algos.size() >= kMaxEpilogueAlgos)
             {
-                algos.clear();
+                algos.erase(recent.back());
+                recent.pop_back();
             }
-            it = algos.emplace(key, best).first;
+            recent.push_front(key);
+            it = algos.emplace(key, AlgoEntry{best, recent.begin()}).first;
         }
-        hasAlgo = it->second.has_value();
+        else
+        {
+            recent.splice(recent.begin(), recent, it->second.pos);
+        }
+        hasAlgo = it->second.algo.has_value();
         if (hasAlgo)
         {
-            algo = *it->second;
+            algo = *it->second.algo;
         }
     }
     cublasWrapper->Gemm(CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, /*A=*/b.data_ptr(), lda, /*B=*/a.data_ptr(), ldb,

@@ -286,3 +286,46 @@ def test_cudnn_fp8_attention_static_fp8_io():
     assert same > 0.95, f"only {same:.4f} of FP8 bytes match"
     cosine = F.cosine_similarity(out_fp8.float().flatten(), expected.float().flatten(), dim=0)
     assert cosine > 0.9999
+
+
+@pytest.mark.parametrize(
+    "quant_dtype, case, error, match",
+    [
+        ("fp8", "bf16_q_with_descale", ValueError, "e4m3 q"),
+        ("fp8", "descale_two_elements", ValueError, "single-element"),
+        ("fp8", "out_scale_on_cpu", ValueError, "single-element"),
+        ("fp8", "out_scale_with_lse", ValueError, "LSE"),
+        ("fp8", "static_scale_with_kv_cache", NotImplementedError, "K/V cache"),
+        (None, "unquantized", ValueError, "FP8 attention"),
+        ("mxfp8", "mxfp8", ValueError, "FP8 attention"),
+    ],
+)
+def test_cudnn_static_fp8_io_rejections(quant_dtype, case, error, match):
+    """Static Q / output scales are rejected before any graph is built, in every unsupported setup."""
+    _require_cudnn(quant_dtype)
+    device = torch.device("cuda")
+    q, k, v = _make_qkv(1, 8, 8, 256, 256, 128, device)
+    attention = CuDNNAttention(
+        num_heads=8,
+        head_dim=128,
+        dtype=torch.bfloat16,
+        quant_attention_config=QUANT_CONFIGS[quant_dtype] if quant_dtype else None,
+    )
+    scale = torch.ones(1, device=device)
+    q8 = q.to(torch.float8_e4m3fn)
+    kwargs = dict(q=q8, q_descale=scale)
+    if case == "bf16_q_with_descale":
+        kwargs = dict(q=q, q_descale=scale)
+    elif case == "descale_two_elements":
+        kwargs = dict(q=q8, q_descale=torch.ones(2, device=device))
+    elif case == "out_scale_on_cpu":
+        kwargs = dict(q=q, out_inv_scale=torch.ones(1))
+    elif case == "out_scale_with_lse":
+        kwargs = dict(q=q, out_inv_scale=scale)
+    elif case == "static_scale_with_kv_cache":
+        kwargs["kv"] = object()
+    with pytest.raises(error, match=match):
+        if case == "out_scale_with_lse":
+            attention._run(kwargs.pop("q"), k, v, is_causal=False, with_lse=True, **kwargs)
+        else:
+            attention.forward(kwargs.pop("q"), k, v, **kwargs)

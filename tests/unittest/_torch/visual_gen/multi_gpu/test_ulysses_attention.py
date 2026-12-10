@@ -1179,11 +1179,25 @@ def _logic_wan_block_ffn_residual_handoff(rank, world_size, *, layout):
         0.1 * torch.randn(batch, 6, FP8_HEADS * FP8_HEAD_DIM, device="cuda", generator=g)
     ).bfloat16()
     x, cos, sin = hidden[:, rows].contiguous(), cos[:, rows], sin[:, rows]
+    # Record what each cross-attention backend receives on this rank: both runs would match
+    # bit for bit on the ordinary path too, so equality alone does not show the static FP8 path.
+    seen = []
+    for block in (first, second):
+        backend = block.attn2.attn
+        original = backend.forward
+
+        def spy(*args, _original=original, **kwargs):
+            seen.append((kwargs["q"].dtype, kwargs.get("q_descale") is not None))
+            return _original(*args, **kwargs)
+
+        backend.forward = spy
     with torch.no_grad():
         reference = second(first(x, text, temb, cos, sin), text, temb, cos, sin)
         x_pre, residual = first(x, text, temb, cos, sin, defer_ffn_residual=True)
         handed_off = second(x_pre, text, temb, cos, sin, ffn_residual=residual)
     assert torch.equal(handed_off, reference), f"rank {rank}: handoff differs"
+    assert len(seen) == 4 and all(seen), f"rank {rank}: {seen}"
+    assert {dtype for dtype, _ in seen} == {torch.float8_e4m3fn}, f"rank {rank}: {seen}"
 
 
 @pytest.mark.parametrize("world_size,batch", [(2, 1), (4, 2)])

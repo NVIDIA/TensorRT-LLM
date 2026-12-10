@@ -684,6 +684,7 @@ void launchAdaModulate(AdaModulateParams const& p, cudaStream_t stream)
     TLLM_CHECK_WITH_INFO(
         p.hidden > 0 && p.hidden % kVec == 0, "ada modulate: hidden %d must be a multiple of 8", p.hidden);
     TLLM_CHECK_WITH_INFO(p.rowsPerBatch > 0, "ada modulate: rows_per_batch must be positive");
+    TLLM_CHECK_WITH_INFO(p.rows >= 0, "ada modulate: rows must not be negative");
     if (p.rows == 0)
     {
         return;
@@ -707,6 +708,7 @@ void launchResidualNormQuant(ResidualNormQuantParams const& p, cudaStream_t stre
     TLLM_CHECK_WITH_INFO(
         residualNormQuantSupportsHidden(p.hidden), "residual norm quant: unsupported hidden %d", p.hidden);
     TLLM_CHECK_WITH_INFO(p.rowsPerBatch > 0, "residual norm quant: rows_per_batch must be positive");
+    TLLM_CHECK_WITH_INFO(p.rows >= 0, "residual norm quant: rows must not be negative");
     TLLM_CHECK_WITH_INFO(p.rows <= std::numeric_limits<int>::max() && p.rowsPerBatch <= std::numeric_limits<int>::max(),
         "residual norm quant: rows %lld and rows_per_batch %lld must fit in int", static_cast<long long>(p.rows),
         static_cast<long long>(p.rowsPerBatch));

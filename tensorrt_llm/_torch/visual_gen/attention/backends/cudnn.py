@@ -801,6 +801,12 @@ class CuDNNAttention(AttentionBackend):
             raise ValueError(f"q_descale needs an e4m3 q; got {q.dtype}.")
         if out_inv_scale is not None and with_lse:
             raise ValueError("out_inv_scale does not support returning the LSE.")
+        for name, scale in (("q_descale", q_descale), ("out_inv_scale", out_inv_scale)):
+            if scale is not None and (scale.device != device or scale.numel() != 1):
+                raise ValueError(
+                    f"{name} must be a single-element tensor on {device}; got {scale.numel()} "
+                    f"elements on {scale.device}."
+                )
         if q_descale is None:
             q = q.to(out_dtype)
         k, v = k.to(out_dtype), v.to(out_dtype)

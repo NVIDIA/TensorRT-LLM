@@ -453,8 +453,12 @@ def test_residual_norm_quant_rms_norm_static_scale_bound_never_saturates(hidden)
     x.diagonal().copy_(torch.randn(hidden, device="cuda", generator=g).abs() + 0.5)
     x[1::2] *= -1
     _, normed = _rnq_run(x[None], None, None, None, 3, weight.float(), None, inv_scale, hidden)
+    # The bf16-rounded RMSNorm reference, scaled but not yet converted: the conversion saturates,
+    # so the bound is checked here, on values that cannot have been clipped.
+    xf = x.float()
+    n = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + EPS)).bfloat16()
+    scaled = (weight * n).float() * inv_scale
+    assert scaled.abs().max().item() <= E4M3_MAX
     peak = normed.float().abs().amax(-1).squeeze(0)
-    expected = (hidden**0.5 * weight.float().abs() * inv_scale).clamp(max=E4M3_MAX)
-    # Each row's one-hot value lands at its unsaturated code; the largest stays within e4m3.
-    assert peak.max().item() <= E4M3_MAX
-    torch.testing.assert_close(peak, expected, rtol=0.07, atol=0)
+    # Each row's one-hot value lands at its unsaturated code.
+    torch.testing.assert_close(peak, scaled.abs().amax(-1), rtol=0.07, atol=0)

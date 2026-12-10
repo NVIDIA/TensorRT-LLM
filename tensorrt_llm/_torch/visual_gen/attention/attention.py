@@ -53,6 +53,10 @@ def _needs_cudnn_fp8_fallback(attention_config: Optional["AttentionConfig"]) -> 
 # The fused RMSNorm kernel rounds to bf16 twice (the normalized value, then the weighted one);
 # each rounding grows a value by at most 2^-8 relative.
 _RMS_NORM_BF16_ROUNDING_MARGIN = (1.0 + 2.0**-8) ** 2
+# Range of a static Q maximum: the e4m3 scale is its reciprocal, so a smaller maximum, or a zero
+# RMSNorm weight, would give an infinite inverse scale (and NaN from 0 * inf in the row kernel).
+FP8_CROSS_ATTENTION_Q_MIN_AMAX = 1e-30
+FP8_CROSS_ATTENTION_Q_MAX_AMAX = float(torch.finfo(torch.float32).max)
 
 
 class QKVMode(str, Enum):
@@ -791,9 +795,18 @@ class Attention(nn.Module):
         weight = norm_q.weight.detach().float().contiguous()
         bound = math.sqrt(width) * weight.abs().max() * _RMS_NORM_BF16_ROUNDING_MARGIN
         if q_amax is not None:
-            if not q_amax > 0:
-                raise ValueError(f"{self.module_name}: calibrated Q amax must be positive")
+            if not (
+                math.isfinite(q_amax)
+                and FP8_CROSS_ATTENTION_Q_MIN_AMAX <= q_amax <= FP8_CROSS_ATTENTION_Q_MAX_AMAX
+            ):
+                raise ValueError(
+                    f"{self.module_name}: calibrated Q amax must be a finite number between "
+                    f"{FP8_CROSS_ATTENTION_Q_MIN_AMAX} and {FP8_CROSS_ATTENTION_Q_MAX_AMAX}, "
+                    f"got {q_amax}"
+                )
             bound = torch.clamp(bound, max=float(q_amax))
+        # An all-zero norm_q weight has a zero bound; its Q is zero for any scale.
+        bound = torch.clamp(bound, min=FP8_CROSS_ATTENTION_Q_MIN_AMAX)
         self._fp8_q_norm_weight = weight
         self._fp8_q_descale = (bound / FP8_E4M3_MAX).reshape(1)
         self._fp8_q_inv_scale = self._fp8_q_descale.reciprocal()

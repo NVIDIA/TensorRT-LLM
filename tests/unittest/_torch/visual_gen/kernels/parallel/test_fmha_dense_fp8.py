@@ -239,7 +239,11 @@ def test_deferred_rescale(out_dtype):
     """skip_correction_threshold = 1 defers the output rescale: the kernels apply it (the
     result changes) and the attention stays as close to SDPA as with a rescale per row-max step."""
     num_heads = 40
-    _require(num_heads, out_dtype, fp16_softmax=True)
+    if get_sm_version() == 107:
+        # SM107 ships the baseline kernel: a missing one is a broken build, not a skip.
+        assert _supported(num_heads, out_dtype, fp16_softmax=True)
+    else:
+        _require(num_heads, out_dtype, fp16_softmax=True)
     supported = torch.ops.trtllm.fmha_dense_fp8_is_supported(
         HEAD_DIM, num_heads, out_dtype, True, 1.0
     )
