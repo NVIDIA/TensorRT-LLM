@@ -290,17 +290,23 @@ class FrontendPostprocPool:
                     # Each IPC handoff owns a snapshot of the mutable record.
                     value = output.res
                     if isinstance(value, CompletionOutput):
-                        value = _handoff_completion(
-                            shard.completion_state,
-                            client_id,
-                            0,
-                            value,
-                            is_final=output.is_final,
+                        value = (
+                            _snapshot_completion(value)
+                            if result.postproc_params is not None
+                            else _handoff_completion(
+                                shard.completion_state,
+                                client_id,
+                                0,
+                                value,
+                                is_final=output.is_final,
+                            )
                         )
                     elif isinstance(value, PostprocWorker.SequenceOutputs):
                         value = PostprocWorker.SequenceOutputs(
                             tuple(
-                                _handoff_completion(
+                                _snapshot_completion(chunk)
+                                if result.postproc_params is not None
+                                else _handoff_completion(
                                     shard.completion_state,
                                     client_id,
                                     seq_idx,

@@ -128,7 +128,10 @@ class ZmqControlClient:
 
     def _run_completions(self) -> None:
         while (callback := self._completion_queue.get()) is not None:
-            callback()
+            try:
+                callback()
+            except BaseException as exc:  # noqa: BLE001 - isolate caller callbacks
+                logger.error(f"Control completion callback failed: {exc}")
 
     def _ensure_completion_thread_locked(self) -> None:
         if self._completion_thread is None:
@@ -553,17 +556,31 @@ class ZmqControlServer:
         self, request: control_pb2.GetIterationStatsRequest
     ) -> control_pb2.GetIterationStatsResponse:
         worker = self._worker
-        rows = worker.fetch_stats()
-        stats = [
-            iteration_stats_from_native(_as_dict(row, worker._stats_serializer)) for row in rows
-        ]
-        self._stats.extend(stats)
-        self._unread_stats.extend(stats)
+        buffered = len(self._partial_consume_tail) + len(self._unread_stats)
+        should_fetch = not request.consume or not request.max_count or buffered < request.max_count
+        stats: list[stats_pb2.IterationStats] = []
+        if should_fetch:
+            rows = worker.fetch_stats()
+            stats = [
+                iteration_stats_from_native(_as_dict(row, worker._stats_serializer)) for row in rows
+            ]
+            self._stats.extend(stats)
+            self._unread_stats.extend(stats)
         if not request.consume:
             if stats and self._stats_maxlen is not None:
-                unread_limit = max(self._stats_maxlen, len(stats))
-                while len(self._unread_stats) > unread_limit:
-                    self._unread_stats.popleft()
+                batch_by_rank: dict[int, int] = {}
+                for row in stats:
+                    batch_by_rank[row.rank] = batch_by_rank.get(row.rank, 0) + 1
+                counts_by_rank: dict[int, int] = {}
+                kept_rev: list[stats_pb2.IterationStats] = []
+                for row in reversed(self._unread_stats):
+                    limit = max(self._stats_maxlen, batch_by_rank.get(row.rank, 0))
+                    seen = counts_by_rank.get(row.rank, 0)
+                    if seen < limit:
+                        counts_by_rank[row.rank] = seen + 1
+                        kept_rev.append(row)
+                kept_rev.reverse()
+                self._unread_stats = deque(kept_rev)
             selected = [
                 row
                 for row in self._stats
