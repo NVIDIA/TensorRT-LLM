@@ -574,14 +574,20 @@ class CSA2Indexer(Indexer):
     def _peer_offload(
         self, metadata: CSA2TrtllmMetadata, layer, publish, graph_mode: bool
     ) -> CSA2PeerOffload | None:
+        from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+
         plan = getattr(metadata, "csa2_indexer_offload", None)
+        session = getattr(metadata, "_peer_offload_session", None)
         m = getattr(metadata, "mapping", None)
         if (
             plan is None
+            or session is None
+            or not session.is_allocated
             or m is None
             or int(m.tp_size) != 2
             or graph_mode
             or torch.cuda.is_current_stream_capturing()
+            or is_in_breakable_cuda_graph()
             or publish is not None
             or layer.mode != CSA2Mode.FULL
             or layer.candidate_source is not None
@@ -643,21 +649,16 @@ class CSA2Indexer(Indexer):
         if weights.dtype != torch.float32:
             raise ValueError("CSA2 peer offload ships FP32 index weights")
         from tensorrt_llm._torch.distributed.peer_offload_v2 import (
-            peer_offload_v2_channels,
+            FLAG_FIRST_PART,
+            FLAG_LAST_PART,
             peer_offload_v2_own_first,
         )
 
         m, heads, dev = metadata.mapping, q_data.shape[1], q_data.device
+        session = metadata._peer_offload_session
+        ch_pay, ch_res = session.pay, session.res
         pbytes = [self._offload_part_bytes(p, heads) for p in plan.parts]
         total_pay, res_b = sum(pbytes), plan.rows * int(output.shape[1]) * 4
-        # Keep the step-level transport agreement unanimous: allow_faulted=True ensures a mid-step
-        # fault stays off NCCL allgather on this step instead of causing a cross-rank deadlock.
-        chs = (
-            peer_offload_v2_channels(m, allow_faulted=True)
-            if plan.use_v2 and plan.parts and total_pay > 0 and res_b > 0
-            else None
-        )
-        use_v2 = chs is not None and total_pay <= chs[0].slot_bytes and res_b <= chs[1].slot_bytes
 
         def _own(skip: set[int]) -> None:
             for idx, grp in enumerate(groups):
@@ -665,8 +666,22 @@ class CSA2Indexer(Indexer):
                     args = (metadata, kv_source, grp, q_data, weights, q_scale, visible, output)
                     self._run_packed_group(*args, None, (), None, None, 0)
 
+        # Unanimous zero-extra-memory local scoring when oversized (never allocates unbudgeted NCCL).
+        if (
+            not plan.use_v2
+            or not plan.parts
+            or total_pay <= 0
+            or res_b <= 0
+            or total_pay > ch_pay.slot_bytes
+            or res_b > ch_res.slot_bytes
+        ):
+            _own(set())
+            return
+
+        q_scale_wire = q_scale.contiguous().view(torch.int32).reshape(q_data.shape[0], heads)
+
         if plan.role(m.tp_rank) == "send":
-            gathered, payloads, off, np_ = {}, [], 0, len(plan.parts)
+            gathered, off, np_ = {}, 0, len(plan.parts)
             for i, (part, sz) in enumerate(zip(plan.parts, pbytes)):
                 g = groups[part.group]
                 gathered[part.group] = self._gather_prefix(
@@ -675,30 +690,18 @@ class CSA2Indexer(Indexer):
                 kg, ksg, kvg, bg = gathered[part.group]
                 f, ko, ek = g.lo + part.split, part.key_offset, part.key_offset + part.keys
                 segs = self._offload_segments(part.rows, part.keys, heads)
-                q_sl = (q_data[f : g.hi], q_scale[f : g.hi], weights[f : g.hi])
+                q_sl = (q_data[f : g.hi], q_scale_wire[f : g.hi], weights[f : g.hi])
                 k_sl = (kg[ko:ek], ksg[ko:ek], kvg[ko:ek])
-                if use_v2 and chs is not None:
-                    pf = (1 if i == 0 else 0) | (2 if i == np_ - 1 else 0)
-                    chs[0].pack_push_part(segs, off, pf, q_sl, k_sl, bg, part.split, part.rows, ko)
-                    off += sz
-                else:
-                    sb = bg[:, part.split :].clone()
-                    sb[:2] -= ko
-                    buf = torch.zeros(sz, dtype=torch.uint8, device=dev)
-                    for (o, sl), t in zip(segs, (*q_sl, sb, *k_sl)):
-                        buf[o : o + sl].copy_(t.contiguous().view(torch.uint8).view(-1))
-                    payloads.append(buf)
-            if not use_v2:
-                szs = [0] * m.tp_size
-                szs[plan.sender] = total_pay
-                allgather(torch.cat(payloads), m, dim=0, sizes=szs)
+                pf = (FLAG_FIRST_PART if i == 0 else 0) | (FLAG_LAST_PART if i == np_ - 1 else 0)
+                ch_pay.pack_push_part(segs, off, pf, q_sl, k_sl, bg, part.split, part.rows, ko)
+                off += sz
             for part in plan.parts:
                 if part.split > 0:
                     g, (kg, ksg, kvg, bg) = groups[part.group], gathered[part.group]
                     f = g.lo + part.split
                     self._score_prefill_rows(
                         q_data[g.lo : f],
-                        q_scale[g.lo : f],
+                        q_scale_wire[g.lo : f],
                         weights[g.lo : f],
                         kg,
                         ksg,
@@ -709,47 +712,22 @@ class CSA2Indexer(Indexer):
                         part.kept_schedule_logits,
                     )
             _own({p.group for p in plan.parts})
-            if use_v2 and chs is not None:
-                sel = chs[1].wait_results(plan.rows, int(output.shape[1]), dev)
-            else:
-                rs = [0] * m.tp_size
-                rs[plan.receiver] = plan.rows
-                sel = allgather(
-                    torch.empty((0, output.shape[1]), dtype=torch.int32, device=dev),
-                    m,
-                    dim=0,
-                    sizes=rs,
-                )
+            sel = ch_res.wait_results(plan.rows, int(output.shape[1]), dev)
             row = 0
             for part in plan.parts:
                 g = groups[part.group]
                 output[g.lo + part.split : g.hi].copy_(sel[row : row + part.rows])
                 row += part.rows
-            if use_v2 and chs is not None:
-                chs[1].ack_results()
+            ch_res.ack_results()
             return
 
-        if use_v2 and chs is not None:
-            own_first = peer_offload_v2_own_first()
-            if own_first:
-                _own(set())
-            sels = self._score_offload_parts(
-                chs[0].wait_payload(total_pay, dev), plan, pbytes, heads
-            )
-            if not own_first:
-                _own(set())
-            chs[1].push_results_and_ack(sels, ack_channel=chs[0])
-            return
-        szs, rs = [0] * m.tp_size, [0] * m.tp_size
-        szs[plan.sender], rs[plan.receiver] = total_pay, plan.rows
-        sels = self._score_offload_parts(
-            allgather(torch.empty(0, dtype=torch.uint8, device=dev), m, dim=0, sizes=szs),
-            plan,
-            pbytes,
-            heads,
-        )
-        _own(set())
-        allgather(sels, m, dim=0, sizes=rs)
+        own_first = peer_offload_v2_own_first()
+        if own_first:
+            _own(set())
+        sels = self._score_offload_parts(ch_pay.wait_payload(total_pay, dev), plan, pbytes, heads)
+        if not own_first:
+            _own(set())
+        ch_res.push_results_and_ack(sels, ack_channel=ch_pay)
 
     def _publish_block_candidates(
         self,

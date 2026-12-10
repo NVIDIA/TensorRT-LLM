@@ -2336,6 +2336,7 @@ class DeepseekV41Model(DeepseekV4Model):
         Direct ADP callers use this before the normal input count exchange too;
         full-state requirements must not change after counts are exchanged.
         """
+        attn_metadata._peer_offload_session = getattr(self, "_peer_offload_session", None)
         attn_metadata.decoder_replay_plan = self._make_bounded_replay_plan(
             attn_metadata, all_token_states_required, requests
         )
@@ -3843,19 +3844,29 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         """Enable steady staging on SM100/SM103 and share tuned tactics across ranks."""
         base_hooks = super().runtime_hooks
         safety_margin = base_hooks.torch_mem_safety_margin
+        from ..attention.backends.sparse.csa2.params import CSA2Layout
         from ..distributed.peer_offload_v2 import (
-            peer_offload_v2_is_allocated,
             peer_offload_v2_reserved_bytes,
             peer_offload_v2_safety_headroom_bytes,
         )
 
         mc = getattr(self, "model_config", None)
         mapping = getattr(mc, "mapping", None)
-        if not peer_offload_v2_is_allocated(mapping):
+        session = getattr(self, "_peer_offload_session", None) or getattr(
+            mc, "_peer_offload_session", None
+        )
+        if session is None or not session.is_allocated:
+            pretrained = getattr(mc, "pretrained_config", None)
+            layout = (
+                CSA2Layout.from_hf_config(pretrained)
+                if getattr(pretrained, "layer_descriptors", None) is not None
+                else None
+            )
             extra = peer_offload_v2_reserved_bytes(
                 mapping,
                 sparse_attention_config=getattr(mc, "sparse_attention_config", None),
                 max_num_tokens=getattr(mc, "max_num_tokens", None),
+                layout=layout,
             )
             if extra > 0:
                 base_margin = safety_margin if safety_margin is not None else 1024**3
