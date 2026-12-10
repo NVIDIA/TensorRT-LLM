@@ -354,10 +354,12 @@ def _bind_context_hashes(
 
     An earlier context worker sends its item hashes with, at most, the item
     positions and lengths. They key the spans and runs decode found when both
-    workers count the same items at the same spans, and the handoff's spans
-    when decode found none. When the context sent no spans to compare, or
-    another number of hashes, a random digest keeps the media out of shared
-    KV reuse. Spans that differ are rejected, as for a layout.
+    workers count the same items at the same spans. Otherwise a random digest
+    keeps the media out of shared KV reuse: on decode's spans when the context
+    sent none to compare or another number of hashes, and on the handoff's
+    spans when decode found none, since a span without its runs can cover
+    text between them. Without spans on either side nothing is keyed. Spans
+    that differ are rejected, as for a layout.
     """
     spans = handoff if local is None else local
     if not spans.multimodal_positions:
@@ -368,7 +370,8 @@ def _bind_context_hashes(
             "Multimodal handoff differs from the processed prompt or item runs")
     hashes = handoff.multimodal_hashes
     num_items = len(spans.multimodal_positions)
-    if handoff.multimodal_positions is None or len(hashes) != num_items:
+    if (local is None or handoff.multimodal_positions is None
+            or len(hashes) != num_items):
         hashes = unshared_multimodal_hashes(num_items)
     return MultimodalInput(multimodal_hashes=copy.deepcopy(hashes),
                            **{
