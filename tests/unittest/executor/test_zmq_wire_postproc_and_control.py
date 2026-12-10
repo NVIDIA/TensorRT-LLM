@@ -429,6 +429,18 @@ def test_control_unread_stats_preserve_attention_dp_siblings() -> None:
     both = server6._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
     assert [row.iter for row in both.stats] == [1, 2]
 
+    # Unread FIFO uses worker.engine.max_stats_len independently of iter_stats_max_iterations.
+    worker7 = _Worker()
+    worker7.engine.max_stats_len = 4
+    worker7.llm_args.iter_stats_max_iterations = 1
+    server7 = ZmqControlServer(worker7, get_unique_ipc_addr(), os.urandom(32))
+    worker7.stats = [{"iter": 1}]
+    hist1 = server7._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [row.iter for row in hist1.stats] == [1]
+    worker7.stats = [{"iter": 2}, {"iter": 3}]
+    all_three = server7._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [row.iter for row in all_three.stats] == [1, 2, 3]
+
 
 @pytest.mark.parametrize("max_count", [0, 1])
 def test_control_preserves_large_native_kv_event_batch(max_count: int) -> None:

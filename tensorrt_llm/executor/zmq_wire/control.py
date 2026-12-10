@@ -318,7 +318,10 @@ class ZmqControlServer:
         if stats_max is None:
             stats_max = 1000
         maxlen = None if stats_max < 0 else stats_max
-        self._stats_maxlen = maxlen
+        engine_stats_max = getattr(worker.engine, "max_stats_len", None)
+        if engine_stats_max is None:
+            engine_stats_max = stats_max
+        self._unread_stats_maxlen = None if engine_stats_max < 0 else engine_stats_max
         mapping = getattr(worker, "mapping", None)
         parallel = getattr(worker.llm_args, "parallel_config", None)
         adp_enabled = bool(
@@ -629,13 +632,18 @@ class ZmqControlServer:
         return response
 
     def _trim_unread_stats(self, latest_batch: list[stats_pb2.IterationStats]) -> None:
-        if not latest_batch or self._stats_maxlen is None:
+        if not latest_batch or self._unread_stats_maxlen is None:
             return
-        # Mirror native PyExecutor FIFO capacity: single-rank checks len > max_stats_len
+        # Mirror native PyExecutor FIFO capacity (from worker.engine.max_stats_len,
+        # independent of the history window): single-rank checks len > max_stats_len
         # before appending (retaining max_stats_len + 1 rows), while multi-rank
         # attention-DP caps the shared buffer at max_stats_len * dp_ranks.
         rank_count = max(self._stats_min_ranks, len(self._stats_ranks))
-        native_cap = self._stats_maxlen + 1 if rank_count == 1 else self._stats_maxlen * rank_count
+        native_cap = (
+            self._unread_stats_maxlen + 1
+            if rank_count == 1
+            else self._unread_stats_maxlen * rank_count
+        )
         cap = max(native_cap, len(latest_batch))
         overflow = len(self._unread_stats) - cap
         for _ in range(max(0, overflow)):
