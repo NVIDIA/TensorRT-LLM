@@ -736,6 +736,29 @@ def test_selfsampling_topk_varlen_det_cluster_partial_score_bin():
         assert torch.equal(actual, expected.expand_as(actual))
 
 
+@pytest.mark.skipif(getSMVersion() != 100, reason="four-vector FP32 main tuning runs on SM100")
+def test_selfsampling_topk_varlen_fp32_four_vector_tail(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    rows, n, k = 64, 32783, 2048
+    width = (n + 63) // 64 * 64
+    logits = torch.full((rows, width), float("inf"), dtype=torch.float32, device=_DEV)
+    logits[:, :n] = torch.arange(n, device=_DEV) * 257 % 65521
+    logits[:, n // 4 * 4 - 1] = 1e6  # Last full float4.
+    logits[:, n - 1] = 2e6  # Scalar tail.
+    lens = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    device = ss_host._device()
+    compile_main = Mock(wraps=device.get_compiled)
+    monkeypatch.setattr(device, "get_compiled", compile_main)
+    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", {})
+    ss_host.run_varlen(logits, lens, out, max_seq_len=n)
+    compile_main.assert_called_once()
+    tpl = compile_main.call_args.args[0]
+    assert (tpl[0], tpl[1], tpl[5], tpl[-1]) == (1024, 4, False, 1)
+    _check_exact(logits, out, n, logits[:, :n].topk(k).values)
+
+
 def test_selfsampling_topk_varlen_fp16_cluster_prefix_probe():
     """A matching capacity probe must still verify the prefix before discarding any scores."""
     rows, n, k = 64, 131072, 512
@@ -743,6 +766,10 @@ def test_selfsampling_topk_varlen_fp16_cluster_prefix_probe():
     logits[:, -1500:] = 1.0
     # All rows match at the probe. Odd rows also have K higher scores inside the proposed prefix.
     logits[1::2, n // 2 : n // 2 + k] = 2.0
+    # At this shape the sampler reads 16 scores every 768 columns. Only groups 32..63 differ.
+    groups = torch.arange(32, 64, device=_DEV)[:, None] * 768 + torch.arange(16, device=_DEV)
+    logits[2::4] = 0
+    logits[2::4, groups.flatten()] = 1
     limits = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
     out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
     ss_host.run_varlen(logits, limits, out, max_seq_len=n)

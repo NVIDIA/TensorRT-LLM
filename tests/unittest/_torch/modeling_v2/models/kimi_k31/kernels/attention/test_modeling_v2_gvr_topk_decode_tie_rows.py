@@ -8,6 +8,8 @@ the reference (ties at the K-th score to the smaller index), and a second launch
 output, order included.
 """
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -29,6 +31,31 @@ def _order_keys(values: torch.Tensor) -> torch.Tensor:
     return torch.where(bits >= 0x80000000, 0xFFFFFFFF - bits, bits | 0x80000000)
 
 
+@pytest.fixture
+def compilers(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Mock]:
+    """Record the specialization passed to each real compiler on a fresh launcher lookup."""
+    device = gvr._device()
+    main = Mock(wraps=device.get_compiled)
+    cluster = Mock(wraps=device.get_compiled__clus)
+    monkeypatch.setattr(gvr, "_VARLEN_CACHE", {})
+    monkeypatch.setattr(device, "get_compiled", main)
+    monkeypatch.setattr(device, "get_compiled__clus", cluster)
+    return main, cluster
+
+
+def _assert_route(compilers: tuple[Mock, Mock], cluster_size: int, split: bool = False) -> None:
+    main, cluster = compilers
+    (launcher,) = gvr._VARLEN_CACHE.values()
+    assert launcher[0] == ("clus" if cluster_size else "main")
+    if cluster_size:
+        cluster.assert_called_once()
+        assert cluster.call_args.args[0][4] == cluster_size
+    else:
+        main.assert_called_once()
+        tpl = main.call_args.args[0]
+        assert tpl[5] == split and (tpl[-1] > 1) == split
+
+
 def _fill(row: torch.Tensor, n: int, pattern: str, k: int, gen: torch.Generator) -> None:
     row[:n] = 0.0
     if pattern == "zero_prefix":  # generated tokens only at the end of the row
@@ -47,16 +74,25 @@ def _fill(row: torch.Tensor, n: int, pattern: str, k: int, gen: torch.Generator)
 
 @pytest.mark.parametrize("pattern", ["equal", "zero_prefix", "few_above", "scattered_high"])
 @pytest.mark.parametrize(
-    "kv,next_n,cr,k,single_cta",
+    "kv,next_n,cr,k,cluster_size,split",
     [
-        ([180000] * 10, 5, 1, 2048, True),  # one CTA per row
-        ([180000], 5, 1, 2048, False),  # SPLIT: the last CTA runs the whole-row path
-        ([1048512] * 16, 2, 4, 512, None),  # four-CTA cooperative tie path
-        ([1048512] * 32, 2, 4, 1024, None),  # 2-CTA clusters
+        ([180000] * 10, 5, 1, 2048, 0, False),
+        ([180000], 5, 1, 2048, 0, True),
+        ([1048512] * 16, 2, 4, 512, 4, False),
+        ([1048512] * 32, 2, 4, 1024, 2, False),
     ],
     ids=["k2048_rows50", "k2048_split", "k512_clus4", "k1024_clus2"],
 )
-def test_tie_heavy_rows(kv, next_n, cr, k, single_cta, pattern):
+def test_tie_heavy_rows(
+    kv: list[int],
+    next_n: int,
+    cr: int,
+    k: int,
+    cluster_size: int,
+    split: bool,
+    pattern: str,
+    compilers: tuple[Mock, Mock],
+) -> None:
     rows = len(kv) * next_n
     n_r = [(kv[r // next_n] - next_n + r % next_n + 1) // cr for r in range(rows)]
     max_seq_len = max(kv)
@@ -72,13 +108,7 @@ def test_tie_heavy_rows(kv, next_n, cr, k, single_cta, pattern):
         gvr.run_varlen(logits, kv_lens, indices, max_seq_len, next_n=next_n, compress_ratio=cr)
         out.append(indices)
     torch.cuda.synchronize()
-    if single_cta is not None:
-        profile = gvr._device_profile_key(logits.get_device())
-        key = (rows, npad, k, max_seq_len // cr, next_n, cr, profile)
-        launcher = gvr._VARLEN_CACHE[key]
-        assert launcher[0] == "main"
-        ctas_per_row = launcher[2][5]  # R in the main kernel's launch arguments.
-        assert (ctas_per_row == 1) == single_cta
+    _assert_route(compilers, cluster_size, split)
     assert torch.equal(out[0], out[1]), "the second launch changed the output"
     for r in range(rows):
         n = n_r[r]
@@ -89,11 +119,13 @@ def test_tie_heavy_rows(kv, next_n, cr, k, single_cta, pattern):
 
 # MV2-EXCEPTION(unit-test): partial top bins can leave deterministic output slots unwritten.
 @pytest.mark.parametrize(
-    "rows,n,k",
-    [(64, 131072, 512), (32, 262144, 512), (50, 180000, 2048)],
+    "rows,n,k,cluster_size",
+    [(64, 131072, 512, 2), (32, 262144, 512, 4), (50, 180000, 2048, 0)],
     ids=["cluster2", "cluster4", "main"],
 )
-def test_partial_score_bin(rows: int, n: int, k: int) -> None:
+def test_partial_score_bin(
+    rows: int, n: int, k: int, cluster_size: int, compilers: tuple[Mock, Mock]
+) -> None:
     """Refine a partial FP32_MAX bin and select the smallest indices in the boundary tie."""
     if k == 2048:
         row = torch.linspace(-3, -2, n, device="cuda")
@@ -121,6 +153,7 @@ def test_partial_score_bin(rows: int, n: int, k: int) -> None:
     lens = torch.full((rows,), n, dtype=torch.int32, device="cuda")
     out = torch.full((rows, k), -7, dtype=torch.int32, device="cuda")
     gvr.run_varlen(logits, lens, out, n)
+    _assert_route(compilers, cluster_size)
     for offset in range(patterns):
         expected = logits[offset].argsort(descending=True, stable=True)[:k].sort().values
         actual = out[offset::patterns].sort(dim=1).values
@@ -139,6 +172,21 @@ def test_tie_probe_above_kth():
     gvr.run_varlen(logits, lengths, out, envelope, compress_ratio=1)
     expected = logits[0, :n].argsort(descending=True, stable=True)[:k].sort().values
     assert torch.equal(out.sort(dim=1).values, expected.expand_as(out))
+
+
+@pytest.mark.skipif(torch.cuda.get_device_capability() != (10, 0), reason="fixed width on SM100")
+def test_split_bitmap_width_two_last_word(compilers: tuple[Mock, Mock]) -> None:
+    rows, n, k = 16, 131072, 2048
+    row = (torch.arange(n, device="cuda") * 257 % 262147).float()
+    row[-1] = 1e6
+    logits = row.repeat(rows, 1)
+    lens = torch.full((rows,), n, dtype=torch.int32, device="cuda")
+    out = torch.full((rows, k), -7, dtype=torch.int32, device="cuda")
+    gvr.run_varlen(logits, lens, out, n)
+    _assert_route(compilers, cluster_size=0, split=True)
+    assert compilers[0].call_args.kwargs["bitmap_log_width"] == 2
+    expected = row.argsort(descending=True, stable=True)[:k].sort().values
+    assert torch.equal(out, expected.expand_as(out))
 
 
 def test_split_bitmap_compile_width():

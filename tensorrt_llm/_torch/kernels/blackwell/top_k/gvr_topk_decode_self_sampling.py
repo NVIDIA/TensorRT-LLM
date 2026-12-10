@@ -3481,6 +3481,20 @@ def _tie_probe(x_addr, n, s_wmn, s_wmx, tidx, lane, blk: cutlass.Constexpr):
 
 
 @cute.jit
+def _fp16_prefix_sample_diff(sample, smp, stride, limit, first_bits, lower, upper):
+    """Compare an already loaded eight-score sample wholly inside the required prefix."""
+    end = sample * stride * Int32(16) + Int32(8)
+    if sample >= smp:
+        end = (sample - smp) * stride * Int32(16) + Int32(16)
+    diff = Uint32(0)
+    if end <= limit:
+        for i in cutlass.range_constexpr(4):
+            diff |= u32_of_f32(lower[i]) ^ first_bits
+            diff |= u32_of_f32(upper[i]) ^ first_bits
+    return diff
+
+
+@cute.jit
 def _tie_prefix_length(
     x_addr,
     n,
@@ -18852,6 +18866,9 @@ class GvrClusKernel:
             if lane == cutlass.Int32(0):
                 s_wmn[tidx >> cutlass.Int32(5)] = a0
                 s_wmx[tidx >> cutlass.Int32(5)] = c0m
+            if cutlass.const_expr(self.fp16_tie_prefix and self.cs == 2):
+                if tidx == Int32(0) and shas != Int32(0):
+                    s_kmm[0] = u32_of_f32(fsa[0])
             cute.arch.barrier()  # ---- barrier (sample redux publish) ----
 
             # PRIME-LATE: every rank's sample has landed; prime NOW.
@@ -18923,13 +18940,23 @@ class GvrClusKernel:
             if SMP > cutlass.Int32(0):
                 if SMAX > SMIN:
                     sok = cutlass.Int32(1)
+            if cutlass.const_expr(self.fp16_tie_prefix and self.cs == 2):
+                endpoint_diff = s_kmm[1]
+                sample_diff = endpoint_diff
             if sok != Int32(0):
                 w = (SMAX - SMIN) * cutlass.Float32(1.0 / 256.0)
                 # CUDA --use_fast_math lowers `1.0f / w` to a bare MUFU.RCP;
                 # a plain `/` would emit the IEEE div.rn rcp+Newton+CALL
                 # chain. w > 0 by the sok guard; bucketing is SC-invariant.
                 sc_s = cute.arch.rcp_approx(w)
+                if cutlass.const_expr(self.fp16_tie_prefix and self.cs == 2):
+                    first_bits = s_kmm[0]
                 if shas != cutlass.Int32(0):
+                    if cutlass.const_expr(self.fp16_tie_prefix and self.cs == 2):
+                        if endpoint_diff == Uint32(0):
+                            sample_diff = _fp16_prefix_sample_diff(
+                                tidx, SMP, SS2, required_prefix, first_bits, fsa, fsb
+                            )
                     for t in cutlass.range_constexpr(4):
                         bq = C.f2s_rz((fsa[t] - SMIN) * sc_s)
                         if bq > cutlass.Int32(NBS - 1):
@@ -18953,6 +18980,11 @@ class GvrClusKernel:
                         if j >= SMP:
                             p8 = (j - SMP) * SS2 * cutlass.Int32(2) + cutlass.Int32(1)
                         ld_g_16x8_pair(self.dtype, atom128, x_addr, p8, fma_, fmb_)
+                    if cutlass.const_expr(self.fp16_tie_prefix and self.cs == 2):
+                        if endpoint_diff == Uint32(0):
+                            sample_diff |= _fp16_prefix_sample_diff(
+                                j, SMP, SS2, required_prefix, first_bits, fma_, fmb_
+                            )
                     for t in cutlass.range_constexpr(4):
                         bq = C.f2s_rz((fma_[t] - SMIN) * sc_s)
                         if bq > cutlass.Int32(NBS - 1):
@@ -18964,7 +18996,18 @@ class GvrClusKernel:
                             bq = cutlass.Int32(NBS - 1)
                         C.atomic_add_cta(s_hist.iterator + bq, cutlass.Int32(1))
                     j = j + cutlass.Int32(BLK)
-            cute.arch.barrier()  # ---- barrier (sample histogram) ----
+            if cutlass.const_expr(self.fp16_tie_prefix and self.cs == 2):
+                # The histogram barrier also broadcasts prefix rejection to the whole CTA.
+                prefix_mismatch = cutlass.Boolean(
+                    nvvm.barrier_cta_red(
+                        (sample_diff != Uint32(0)).ir_value(),
+                        Int32(0).ir_value(),
+                        nvvm.BarrierReduxKind.OR,
+                        aligned=True,
+                    )
+                )
+            else:
+                cute.arch.barrier()  # ---- barrier (sample histogram) ----
             # triple-target ZERO scan: TGT / TGT2 / 2*TGT
             C.scan_cross0(
                 s_hist,
@@ -19065,9 +19108,9 @@ class GvrClusKernel:
                 # Each CTA sees the same row. Skip streaming only after the prefix has
                 # been checked exactly and the K representatives plus the suffix fit.
                 prefix16 = Int32(0)
-                if s_wmn[0] == s_wmx[0] and s_kmm[1] == Uint32(0):
-                    # The prefix reduction reuses the sample minima after every warp reads the guard.
-                    cute.arch.barrier()
+                if not prefix_mismatch:
+                    if cutlass.const_expr(not self.hint_free):
+                        cute.arch.barrier()  # Finish reading hint extrema before reusing s_wmn.
                     prefix = _tie_prefix_length(
                         x_addr, n, s_wmn, s_ws, tidx, lane, Int32(0), BLK, 1, True
                     )
