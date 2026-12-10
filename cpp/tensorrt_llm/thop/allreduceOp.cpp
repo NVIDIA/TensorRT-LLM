@@ -431,7 +431,8 @@ private:
                            int size = input.numel();
                            reduce_output = torch::empty_like(input);
                            NCCLCHECK_THROW(ncclAllReduce(input.data_ptr(), reduce_output.mutable_data_ptr(), size,
-                               (*getDtypeMap())[mType], ncclSum, *rawComm, stream));
+                               (*getDtypeMap())[mType], ncclSum,
+                               *common::nccl_util::getExecutionComm(rawComm, mGroup, stream), stream));
                        },
                        [&](c10::intrusive_ptr<c10d::ProcessGroup>& torchPg)
                        {
@@ -476,7 +477,8 @@ private:
         }
 
         // From here on, we have a raw NCCL comm - can proceed with window registration
-        auto rawComm = std::get<0>(mNcclComm);
+        auto rawComm = common::nccl_util::getExecutionComm(
+            std::get<0>(mNcclComm), mGroup, at::cuda::getCurrentCUDAStream(input.get_device()));
         ncclComm_t comm = *rawComm;
         TLLM_CHECK_WITH_INFO(comm != nullptr, "NCCL communicator is null");
         TLLM_LOG_DEBUG("[runNCCLAllReduceSymmetric] Using raw NCCL comm path (not ProcessGroup)");
@@ -1549,7 +1551,8 @@ bool preallocateNCCLWindowBufferBytes(torch::Tensor const& input, torch::List<in
         groupSet.insert(static_cast<int>(rank));
     }
 
-    auto const commPtr = getComm(groupSet);
+    auto const commPtr = common::nccl_util::getExecutionComm(
+        getComm(groupSet), groupSet, at::cuda::getCurrentCUDAStream(input.get_device()));
     if (!commPtr || *commPtr == nullptr)
     {
         TLLM_LOG_DEBUG("[preallocateNCCLWindowBuffers] NCCL comm is null; skipping preallocation");
@@ -1619,7 +1622,8 @@ bool isNCCLWindowBuffer(torch::Tensor const& input, torch::List<int64_t> const& 
     std::shared_ptr<ncclComm_t> commPtr;
     try
     {
-        commPtr = getComm(groupSet);
+        commPtr = common::nccl_util::getExecutionComm(
+            getComm(groupSet), groupSet, at::cuda::getCurrentCUDAStream(input.get_device()));
     }
     catch (std::exception const& e)
     {

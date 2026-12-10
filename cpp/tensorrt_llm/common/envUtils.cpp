@@ -82,6 +82,26 @@ bool getBoolEnv(char const* name)
     return env && env[0] == '1' && env[1] == '\0';
 }
 
+NcclGraphPolicy getEnvNcclGraphPolicy()
+{
+    static auto const policy = []()
+    {
+        auto const value = getStrEnv("TRTLLM_NCCL_GRAPH_POLICY").value_or("split");
+        TLLM_CHECK_WITH_INFO(value == "sync" || value == "auto" || value == "split",
+            "TRTLLM_NCCL_GRAPH_POLICY must be 'sync', 'auto' or 'split', got '%s'", value.c_str());
+        auto const result = value == "auto" ? NcclGraphPolicy::kAuto
+            : value == "split"              ? NcclGraphPolicy::kSplit
+                                            : NcclGraphPolicy::kSync;
+        auto const mixing = getStrEnv("NCCL_GRAPH_MIXING_SUPPORT");
+        TLLM_CHECK_WITH_INFO(!mixing || (result == NcclGraphPolicy::kAuto && *mixing == "1"),
+            "Unset NCCL_GRAPH_MIXING_SUPPORT when using TRTLLM_NCCL_GRAPH_POLICY; "
+            "only 'auto' with NCCL_GRAPH_MIXING_SUPPORT=1 is compatible");
+        TLLM_LOG_INFO("TRTLLM_NCCL_GRAPH_POLICY=%s (startup-only)", value.c_str());
+        return result;
+    }();
+    return policy;
+}
+
 static std::string trim(std::string const& str)
 {
     size_t start = str.find_first_not_of(" \t\n\r");

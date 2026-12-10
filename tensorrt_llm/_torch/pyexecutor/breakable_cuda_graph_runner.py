@@ -15,6 +15,7 @@ from tensorrt_llm.logger import logger
 
 from ..attention.backends.interface import AttentionMetadata
 from ..models.modeling_utils import timing_metric
+from ..nccl_utils import NcclGraphCommunicators
 from ..nccl_window_graph import (
     abandon_nccl_window_graph_owner,
     promote_synchronized_nccl_window_releases,
@@ -193,6 +194,7 @@ class BreakableCUDAGraphRunner:
         self._buffer_inputs: dict[int, dict[int, tuple[int, tuple[int, ...]]]] = {}
         self._input_signature = inspect.signature(layer_model.forward) if prepare_inputs else None
         self._inputs: dict[int, dict[str, Any]] = {}
+        self._nccl_graph_comms = NcclGraphCommunicators()
         self._graphs: dict[int, BreakableCUDAGraph] = {}
         self._captured_num_tokens: list[int] = []
         self._outputs: dict[int, torch.Tensor] = {}
@@ -318,6 +320,17 @@ class BreakableCUDAGraphRunner:
         scope_inputs: Any = None,
         can_capture: Callable[[], bool] | None = None,
     ) -> bool:
+        """Prepare isolated communicators for segmented capture."""
+        with self._nccl_graph_comms.prepare():
+            return self._capture(num_tokens, engine_forward, scope_inputs, can_capture)
+
+    def _capture(
+        self,
+        num_tokens: int,
+        engine_forward: Callable[[], Any],
+        scope_inputs: Any = None,
+        can_capture: Callable[[], bool] | None = None,
+    ) -> bool:
         """Warm up eagerly, then capture one prefill token bucket.
 
         Record each phase in metrics, replacing the previous bucket's timings.
@@ -369,7 +382,7 @@ class BreakableCUDAGraphRunner:
                     graph = BreakableCUDAGraph()
                     self._active_graph = graph
                     self._active_num_tokens = num_tokens
-                    with enable_breakable_cuda_graph():
+                    with self._nccl_graph_comms.capturing(), enable_breakable_cuda_graph():
                         output = engine_forward()
                     torch.cuda.synchronize()
 
@@ -380,13 +393,14 @@ class BreakableCUDAGraphRunner:
                     f"Breakable prefill capture requires a tensor body output, got {type(output)}"
                 )
             assert graph is not None
+            self._nccl_graph_comms.retain(graph)
             self._graphs[num_tokens] = graph
             bisect.insort(self._captured_num_tokens, num_tokens)
             self._outputs[num_tokens] = make_weak_ref(output)
             return True
         except Exception:
             if graph is not None:
-                graph.reset()
+                self._nccl_graph_comms.reset(graph)
             self._inputs.pop(num_tokens, None)
             self._buffer_inputs.pop(num_tokens, None)
             if created_memory_pool and not self._graphs:
@@ -567,8 +581,9 @@ class BreakableCUDAGraphRunner:
     def clear(self, *, release_nccl_window_owners: bool = True) -> None:
         if self._state != BreakableCUDAGraphRunnerState.IDLE:
             raise RuntimeError(f"Cannot clear BCG while runner is {self._state.value}")
+        self._nccl_graph_comms.synchronize()
         for graph in self._graphs.values():
-            graph.reset()
+            self._nccl_graph_comms.reset(graph)
         if release_nccl_window_owners and self._memory_pool is not None:
             release_nccl_window_graph_owner(self._memory_pool)
         self._graphs.clear()
@@ -579,5 +594,7 @@ class BreakableCUDAGraphRunner:
         self._shared_output = None
         self._memory_pool = None
         self._break_graph_pool = None
+        if release_nccl_window_owners:
+            self._nccl_graph_comms.release()
         if self._capture_on_current_stream:
             self._capture_stream = None
