@@ -1,0 +1,928 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Map aggregated LLM / serving request inputs to trtllm.engine.v1.Request."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import math
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TypeGuard
+
+from google.protobuf.message import Message as ProtoMessage
+
+from tensorrt_llm.contracts.engine.v1 import bindings as pb
+
+from .capabilities import CapabilityCache, param_domain_accepts
+
+__all__ = [
+    "MappedRequest",
+    "RequestMapper",
+    "apply_prompt_truncation",
+    "tokenize_stop_sequences",
+]
+
+_UINT32_MAX = 0xFFFFFFFF
+_UINT64_MAX = 0xFFFFFFFFFFFFFFFF
+_INT32_MIN = -0x80000000
+_INT32_MAX = 0x7FFFFFFF
+
+_LOGPROBS_MODE_TO_PROTO: dict[str, int] = {
+    "raw": pb.request_pb2.LOGPROBS_MODE_RAW,
+    "processed": pb.request_pb2.LOGPROBS_MODE_PROCESSED,
+}
+
+
+@dataclasses.dataclass
+class MappedRequest:
+    """Mapped trtllm.engine.v1.Request together with frontend-side stop metadata."""
+
+    request: ProtoMessage  # request_pb2.Request
+    # Index-aligned metadata for Frame.stop_index -> stop_reason resolution:
+    # each entry is (stop_reason_value: int | str, token_ids: tuple[int, ...])
+    stop_sequence_entries: list[tuple[int | str, tuple[int, ...]]] = dataclasses.field(
+        default_factory=list
+    )
+
+
+def apply_prompt_truncation(
+    prompt_ids: Sequence[int],
+    sampling_params: object | None = None,
+) -> list[int]:
+    """Apply optional SamplingParams.truncate_prompt_tokens left truncation."""
+    ids = [int(t) for t in prompt_ids]
+    trunc = (
+        getattr(sampling_params, "truncate_prompt_tokens", None)
+        if sampling_params is not None
+        else None
+    )
+    if trunc is not None:
+        if isinstance(trunc, bool) or not isinstance(trunc, int):
+            raise ValueError(f"truncate_prompt_tokens must be an int, got {trunc!r}")
+        if trunc > 0 and len(ids) > trunc:
+            return ids[-int(trunc) :]
+    return ids
+
+
+def _encode_text_no_special(tokenizer: object, text: str) -> list[int]:
+    """Encode a stop/bad string without special tokens using HF/TRT-LLM tokenizer."""
+    if tokenizer is None:
+        raise ValueError(f"Tokenizer is required to encode string {text!r}")
+
+    inner_tok = getattr(tokenizer, "tokenizer", None)
+    candidates: list[object] = [tokenizer]
+    if inner_tok is not None and inner_tok is not tokenizer:
+        candidates.append(inner_tok)
+
+    saw_encode = False
+    for cand in candidates:
+        encode_fn = getattr(cand, "encode", None)
+        if not callable(encode_fn):
+            continue
+        saw_encode = True
+        try:
+            ids = encode_fn(text, add_special_tokens=False)
+        except TypeError:
+            try:
+                ids = encode_fn(text, bos=False, eos=False)
+            except TypeError:
+                ids = encode_fn(text)
+        if not isinstance(ids, Iterable):
+            raise TypeError(f"Tokenizer encode() returned non-iterable {type(ids).__name__}")
+        return [int(t) for t in ids]
+
+    if not saw_encode:
+        raise TypeError(f"Tokenizer {type(tokenizer).__name__} does not implement encode()")
+    raise TypeError(f"Tokenizer {type(tokenizer).__name__} failed to encode {text!r}")
+
+
+def tokenize_stop_sequences(
+    tokenizer: object,
+    *,
+    stop_token_ids: Sequence[int] | None = None,
+    stop_strings: str | Sequence[str] | None = None,
+    extra_eos_ids: Sequence[int] | None = None,
+) -> list[tuple[int | str, tuple[int, ...]]]:
+    """Assemble stop sequences in native REQ-45 order."""
+    entries: list[tuple[int | str, tuple[int, ...]]] = []
+    seen_seqs: set[tuple[int, ...]] = set()
+
+    for tid in stop_token_ids or ():
+        tid_i = int(tid)
+        if tid_i < 0:
+            raise ValueError(f"stop_token_ids entry must be non-negative, got {tid_i}")
+        seq = (tid_i,)
+        if seq not in seen_seqs:
+            seen_seqs.add(seq)
+            entries.append((tid_i, seq))
+
+    if stop_strings is not None:
+        strs = [stop_strings] if isinstance(stop_strings, str) else list(stop_strings)
+        for s in strs:
+            if not isinstance(s, str) or not s:
+                raise ValueError(f"stop strings must be non-empty strings, got {s!r}")
+            ids = tuple(_encode_text_no_special(tokenizer, s))
+            if ids and ids not in seen_seqs:
+                seen_seqs.add(ids)
+                entries.append((s, ids))
+
+    for tid in extra_eos_ids or ():
+        tid_i = int(tid)
+        seq = (tid_i,)
+        if seq not in seen_seqs:
+            seen_seqs.add(seq)
+            entries.append((tid_i, seq))
+
+    return entries
+
+
+def _parse_logit_bias_pair(raw_key: object, raw_val: object, *, source: str) -> tuple[int, float]:
+    if isinstance(raw_key, bool) or not isinstance(raw_key, (int, str)):
+        raise ValueError(f"Invalid {source} token id key: {raw_key!r}")
+    try:
+        tid = int(raw_key)
+    except ValueError:
+        raise ValueError(f"Invalid {source} token id key: {raw_key!r}") from None
+    if tid < 0:
+        raise ValueError(f"{source} token id must be >= 0, got {tid}")
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+        raise ValueError(f"{source}[{tid}] must be a number, got {raw_val!r}")
+    fval = float(raw_val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{source}[{tid}] must be finite, got {fval!r}")
+    return tid, fval
+
+
+def _is_sparse_bias_pair(item: object) -> TypeGuard[Sequence[object]]:
+    return isinstance(item, Sequence) and not isinstance(item, (str, bytes, bytearray))
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _materialize_logit_bias(
+    logit_bias: Mapping[object, object] | None,
+    embedding_bias: object | None,
+) -> list[ProtoMessage]:
+    """Convert sparse/dense embedding_bias and/or HTTP logit_bias to repeated LogitBias."""
+    merged: dict[int, float] = {}
+    if embedding_bias is not None:
+        raw_emb = embedding_bias
+        tolist_fn = getattr(raw_emb, "tolist", None)
+        if callable(tolist_fn) and not isinstance(raw_emb, (Mapping, Sequence)):
+            raw_emb = tolist_fn()
+        if isinstance(raw_emb, Mapping):
+            for raw_key, raw_val in raw_emb.items():
+                tid, fval = _parse_logit_bias_pair(raw_key, raw_val, source="embedding_bias")
+                if not (-100.0 <= fval <= 100.0):
+                    raise ValueError(
+                        f"embedding_bias[{tid}] must be finite in [-100, 100], got {fval!r}"
+                    )
+                merged[tid] = fval
+        elif isinstance(raw_emb, Sequence) and not isinstance(raw_emb, (str, bytes, bytearray)):
+            items = list(raw_emb)
+            if items and _is_sparse_bias_pair(items[0]):
+                for idx, entry in enumerate(items):
+                    if not _is_sparse_bias_pair(entry) or len(entry) != 2:
+                        raise ValueError(
+                            f"Sparse embedding_bias[{idx}] must be a (token_id, bias) pair, "
+                            f"got {entry!r}"
+                        )
+                    tid, fval = _parse_logit_bias_pair(
+                        entry[0],
+                        entry[1],
+                        source="embedding_bias",
+                    )
+                    if not (-100.0 <= fval <= 100.0):
+                        raise ValueError(
+                            f"embedding_bias[{tid}] must be finite in [-100, 100], got {fval!r}"
+                        )
+                    merged[tid] = fval
+            else:
+                for idx, val in enumerate(items):
+                    if isinstance(val, bool) or not isinstance(val, (int, float)):
+                        raise ValueError(
+                            f"embedding_bias[{idx}] must be a finite number, got {val!r}"
+                        )
+                    fval = float(val)
+                    if fval != 0.0:
+                        if not math.isfinite(fval) or not (-100.0 <= fval <= 100.0):
+                            raise ValueError(
+                                f"embedding_bias[{idx}] must be finite in [-100, 100], got {fval!r}"
+                            )
+                        merged[idx] = fval
+        else:
+            raise ValueError(f"Unsupported embedding_bias type: {type(embedding_bias).__name__}")
+
+    if logit_bias is not None:
+        if not isinstance(logit_bias, Mapping):
+            raise ValueError(
+                f"logit_bias must be a mapping of token_id to bias, got {type(logit_bias).__name__}"
+            )
+        for raw_key, raw_val in logit_bias.items():
+            tid, fval = _parse_logit_bias_pair(raw_key, raw_val, source="logit_bias")
+            if not (-100.0 <= fval <= 100.0):
+                raise ValueError(f"logit_bias[{tid}] must be finite in [-100, 100], got {fval!r}")
+            merged[tid] = fval
+
+    return [
+        pb.request_pb2.LogitBias(token_id=tid, bias=bias) for tid, bias in sorted(merged.items())
+    ]
+
+
+class RequestMapper:
+    """Maps aggregated LLM / serving parameters to trtllm.engine.v1.Request."""
+
+    def __init__(
+        self,
+        capabilities: CapabilityCache,
+        *,
+        tokenizer: object = None,
+        default_end_id: int | None = None,
+        default_pad_id: int | None = None,
+        extra_eos_token_ids: Sequence[int] = (),
+        return_perf_metrics_default: bool = False,
+    ) -> None:
+        self._caps = capabilities
+        self._tokenizer = tokenizer
+        self._default_end_id = default_end_id
+        self._default_pad_id = default_pad_id
+        self._extra_eos_token_ids = tuple(int(x) for x in extra_eos_token_ids)
+        self._return_perf_metrics_default = bool(return_perf_metrics_default)
+
+    def _resolve_end_and_pad_id(
+        self, sampling_params: object | None, tokenizer: object | None = None
+    ) -> tuple[int, int]:
+        tok = tokenizer if tokenizer is not None else self._tokenizer
+        end_id = getattr(sampling_params, "end_id", None)
+        if end_id is None:
+            end_id = self._default_end_id
+        if end_id is None and tok is not None:
+            for cand in (tok, getattr(tok, "tokenizer", None)):
+                if cand is None:
+                    continue
+                tok_eos = getattr(cand, "eos_token_id", None)
+                if isinstance(tok_eos, (list, tuple)) and tok_eos:
+                    end_id = int(tok_eos[0])
+                    break
+                if isinstance(tok_eos, int) and not isinstance(tok_eos, bool):
+                    end_id = int(tok_eos)
+                    break
+        if end_id is None and self._caps.capabilities.HasField("model"):
+            if self._caps.capabilities.model.eos_token_ids:
+                end_id = int(self._caps.capabilities.model.eos_token_ids[0])
+        if end_id is None:
+            raise ValueError(
+                "Cannot materialize required stop.end_id: no end_id or tokenizer eos_token_id available"
+            )
+
+        pad_id = getattr(sampling_params, "pad_id", None)
+        if pad_id is None:
+            pad_id = self._default_pad_id
+        if pad_id is None and tok is not None:
+            for cand in (tok, getattr(tok, "tokenizer", None)):
+                if cand is None:
+                    continue
+                tok_pad = getattr(cand, "pad_token_id", None)
+                if isinstance(tok_pad, int) and not isinstance(tok_pad, bool):
+                    pad_id = int(tok_pad)
+                    break
+        if pad_id is None and self._caps.capabilities.HasField("model"):
+            if self._caps.capabilities.model.HasField("pad_token_id"):
+                pad_id = int(self._caps.capabilities.model.pad_token_id)
+        if pad_id is None:
+            pad_id = end_id
+        return int(end_id), int(pad_id)
+
+    def prepare_request(
+        self,
+        *,
+        handle: int = 0,
+        request_id: str = "",
+        prompt_token_ids: Sequence[int],
+        encoder_input_tokens: Sequence[int] | None = None,
+        sampling_params: object | None = None,
+        streaming: bool = False,
+        lora_request: object | None = None,
+        disaggregated_params: object | None = None,
+        multimodal_input: Mapping[str, object] | None = None,
+        cache_salt: str | None = None,
+        kv_cache_retention_config: object | None = None,
+        kv_hints: object | None = None,
+        conversation_params: object | None = None,
+        scheduling_params: object | None = None,
+        priority: float | None = None,
+        queue_age_us: int | None = None,
+        arrival_time_ns: int | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        logit_bias: Mapping[object, object] | None = None,
+        logits_processor_names: Sequence[str] | None = None,
+        tokenizer: object | None = None,
+        prompt_adapter_request: object | None = None,
+        return_time_breakdown: bool = False,
+        return_decoding_stats: bool = False,
+        validate: bool = True,
+        max_request_bytes: int = 0,
+    ) -> MappedRequest:
+        """Synchronously build and validate an aggregated trtllm.engine.v1.Request."""
+        if prompt_adapter_request is not None:
+            raise ValueError("prompt_adapter_request is deprecated and not supported")
+        if disaggregated_params is not None:
+            raise ValueError(
+                "disaggregated_params is not supported on the aggregated engine gRPC client"
+            )
+        if lora_request is not None:
+            raise ValueError("lora_request is not supported on this engine gRPC client")
+        if multimodal_input:
+            raise ValueError("multimodal_input is not supported on this engine gRPC client")
+        if kv_cache_retention_config is not None:
+            raise ValueError(
+                "kv_cache_retention_config is not supported on this engine gRPC client"
+            )
+        if kv_hints is not None:
+            raise ValueError("kv_hints is not supported on this engine gRPC client")
+
+        tok = tokenizer if tokenizer is not None else self._tokenizer
+        sp = sampling_params
+
+        if sp is not None:
+            if getattr(sp, "thinking_token_budget", None) is not None:
+                raise ValueError(
+                    "thinking_token_budget is not supported on this engine gRPC client"
+                )
+            if getattr(sp, "watermarking", None) is not None:
+                raise ValueError("watermarking is not supported over trtllm.engine.v1")
+            if getattr(sp, "apply_batched_logits_processor", False):
+                raise ValueError(
+                    "apply_batched_logits_processor is not supported over trtllm.engine.v1"
+                )
+            if getattr(sp, "exclude_input_from_output", True) is False:
+                raise ValueError(
+                    "exclude_input_from_output=False is not supported over trtllm.engine.v1"
+                )
+            if getattr(sp, "_decoder_output_token_prefix", None):
+                raise ValueError(
+                    "_decoder_output_token_prefix is not supported over trtllm.engine.v1"
+                )
+            raw_lp = getattr(sp, "logits_processor", None)
+            if raw_lp is not None and not (isinstance(raw_lp, (list, tuple)) and not raw_lp):
+                raise ValueError(
+                    "Arbitrary Python callable logits_processor is not supported over trtllm.engine.v1"
+                )
+
+        if not prompt_token_ids:
+            raise ValueError("prompt_token_ids must be non-empty")
+        prompt_ids = apply_prompt_truncation(prompt_token_ids, sp)
+
+        req = pb.request_pb2.Request(
+            handle=int(handle),
+            request_id=_truncate_utf8(str(request_id), 128),
+            prompt_tokens=prompt_ids,
+            phase=pb.common_pb2.PHASE_AGGREGATED,
+            streaming=bool(streaming),
+        )
+        if encoder_input_tokens:
+            req.encoder_input_tokens.extend(int(t) for t in encoder_input_tokens)
+        if queue_age_us is not None:
+            if (
+                isinstance(queue_age_us, bool)
+                or not isinstance(queue_age_us, int)
+                or queue_age_us < 0
+                or queue_age_us > _UINT64_MAX
+            ):
+                raise ValueError(
+                    f"queue_age_us must be an int in [0, {_UINT64_MAX}], got {queue_age_us!r}"
+                )
+            req.queue_age_us = int(queue_age_us)
+        if arrival_time_ns is not None:
+            if (
+                isinstance(arrival_time_ns, bool)
+                or not isinstance(arrival_time_ns, int)
+                or arrival_time_ns < 0
+                or arrival_time_ns > _UINT64_MAX
+            ):
+                raise ValueError(
+                    f"arrival_time_ns must be an int in [0, {_UINT64_MAX}], got {arrival_time_ns!r}"
+                )
+            req.arrival_time_ns = int(arrival_time_ns)
+
+        self._fill_sampling(req, sp, logit_bias=logit_bias)
+        stop_entries = self._fill_stop(req, sp, tok)
+        self._fill_output(
+            req,
+            sp,
+            return_time_breakdown=return_time_breakdown,
+            return_decoding_stats=return_decoding_stats,
+        )
+        if logits_processor_names:
+            req.logits_processors.extend(str(name) for name in logits_processor_names)
+        self._fill_guided(req, sp)
+        self._fill_scheduling(
+            req,
+            priority=priority,
+            scheduling_params=scheduling_params,
+            conversation_params=conversation_params,
+        )
+        if cache_salt is not None:
+            s = str(cache_salt)
+            if len(s.encode("utf-8")) > 256:
+                raise ValueError("cache_salt must be <= 256 UTF-8 bytes")
+            req.kv.cache_salt = s
+        if trace_headers:
+            tp = trace_headers.get("traceparent", "")
+            ts = trace_headers.get("tracestate", "")
+            if isinstance(tp, str) and tp and tp.isascii() and tp.isprintable():
+                req.trace.traceparent = tp
+                if isinstance(ts, str) and ts and ts.isascii() and ts.isprintable():
+                    req.trace.tracestate = ts
+
+        if validate:
+            self._caps.validate_request(req, max_request_bytes=max_request_bytes)
+        return MappedRequest(request=req, stop_sequence_entries=stop_entries)
+
+    def _fill_sampling(
+        self,
+        req: ProtoMessage,
+        sp: object | None,
+        *,
+        logit_bias: Mapping[object, object] | None,
+    ) -> None:
+        """Populate ``req.sampling`` from ``SamplingParams`` and capability domains.
+
+        Defaulting policy when ``_request_provided_fields`` is recorded (HTTP routes):
+        - Parameters explicitly provided by the caller are always forwarded and strictly
+          validated against the engine capability domain.
+        - HTTP-materialized defaults for omitted ``temperature`` / ``top_p`` are forwarded
+          only when the engine declares a supported capability domain accepting that value;
+          if the capability field is absent, ``PARAM_DOMAIN_KIND_UNSUPPORTED``, or excludes
+          the default value, the wire field is left unset so the engine uses its own default.
+        - Other omitted parameters are left unset on the wire.
+        """
+        proto = req.sampling
+        if sp is None:
+            proto.num_sequences = 1
+            proto.beam_width = 1
+            if logit_bias is not None:
+                proto.logit_bias.extend(_materialize_logit_bias(logit_bias, None))
+            return
+
+        use_beam = bool(getattr(sp, "use_beam_search", False))
+        bwa_raw = getattr(sp, "beam_width_array", None)
+        if use_beam or bwa_raw:
+            raise ValueError("beam search is not supported on this engine gRPC client")
+
+        provided = getattr(sp, "_request_provided_fields", None)
+        for beam_attr in ("length_penalty", "early_stopping", "beam_search_diversity_rate"):
+            beam_val = getattr(sp, beam_attr, None)
+            if beam_val is not None and (provided is None or beam_attr in provided):
+                raise ValueError(
+                    f"sampling.{beam_attr} is a beam-search parameter and is not supported on this engine gRPC client"
+                )
+
+        n_raw = getattr(sp, "n", 1)
+        if n_raw is None:
+            n = 1
+        else:
+            if isinstance(n_raw, bool) or not isinstance(n_raw, int) or n_raw < 1:
+                raise ValueError(f"n must be an integer >= 1, got {n_raw!r}")
+            n = int(n_raw)
+        best_of_raw = getattr(sp, "best_of", None)
+        if best_of_raw is None:
+            best_of = n
+        else:
+            if isinstance(best_of_raw, bool) or not isinstance(best_of_raw, int) or best_of_raw < 1:
+                raise ValueError(f"best_of must be an integer >= 1, got {best_of_raw!r}")
+            best_of = int(best_of_raw)
+        if best_of < n:
+            raise ValueError(f"best_of ({best_of}) must be >= n ({n})")
+        proto.num_sequences = best_of
+        proto.beam_width = 1
+
+        sc = (
+            self._caps.capabilities.sampling
+            if self._caps.capabilities.HasField("sampling")
+            else None
+        )
+
+        def _should_send(name: str) -> bool:
+            val = getattr(sp, name, None)
+            if val is None:
+                return False
+            if provided is not None:
+                if name in provided:
+                    return True
+                # OpenAI/Responses defaults materialize temperature=1.0/top_p=1.0 on SamplingParams
+                # even when omitted in the request body; forward them only when the engine declares
+                # a supported domain that actually accepts the default value (otherwise leave unset
+                # so constrained engines use their own default).
+                if name in ("temperature", "top_p") and sc is not None and sc.HasField(name):
+                    if isinstance(val, bool) or not isinstance(val, (int, float)):
+                        return False
+                    dom = getattr(sc, name)
+                    if int(dom.kind) == pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED:
+                        return False
+                    return param_domain_accepts(f"sampling.{name}", float(val), dom, is_float=True)
+                return False
+            return True
+
+        for attr in (
+            "temperature",
+            "top_p",
+            "top_p_decay",
+            "top_p_min",
+            "min_p",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+        ):
+            if _should_send(attr):
+                val = getattr(sp, attr)
+                if isinstance(val, bool) or not math.isfinite(float(val)):
+                    raise ValueError(f"sampling.{attr} must be a finite float, got {val!r}")
+                setattr(proto, attr, float(val))
+
+        for attr in (
+            "top_k",
+            "top_p_reset_ids",
+            "seed",
+            "prompt_ignore_length",
+            "no_repeat_ngram_size",
+        ):
+            if _should_send(attr):
+                val = getattr(sp, attr)
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ValueError(f"sampling.{attr} must be an int, got {val!r}")
+                if attr == "prompt_ignore_length":
+                    if val <= 0:
+                        continue
+                    if val > _UINT32_MAX:
+                        raise ValueError(
+                            f"sampling.prompt_ignore_length must be <= {_UINT32_MAX}, got {val!r}"
+                        )
+                elif attr == "seed":
+                    if val < 0 or val > _UINT64_MAX:
+                        raise ValueError(
+                            f"sampling.seed must be in [0, {_UINT64_MAX}], got {val!r}"
+                        )
+                elif attr in ("top_k", "no_repeat_ngram_size"):
+                    if val < 0 or val > _UINT32_MAX:
+                        raise ValueError(
+                            f"sampling.{attr} must be in [0, {_UINT32_MAX}], got {val!r}"
+                        )
+                elif attr == "top_p_reset_ids":
+                    if val < _INT32_MIN or val > _INT32_MAX:
+                        raise ValueError(
+                            f"sampling.top_p_reset_ids must be in [{_INT32_MIN}, {_INT32_MAX}], "
+                            f"got {val!r}"
+                        )
+                setattr(proto, attr, int(val))
+
+        emb_bias = getattr(sp, "embedding_bias", None)
+        biases = _materialize_logit_bias(logit_bias, emb_bias)
+        if biases:
+            proto.logit_bias.extend(biases)
+
+        lp_requested = (
+            getattr(sp, "logprobs", None) is not None
+            or getattr(sp, "prompt_logprobs", None) is not None
+        )
+        lp_mode = getattr(sp, "logprobs_mode", None)
+        if lp_requested and lp_mode is not None:
+            mode_str = str(getattr(lp_mode, "value", lp_mode)).strip().lower()
+            if mode_str:
+                if mode_str not in _LOGPROBS_MODE_TO_PROTO:
+                    raise ValueError(
+                        f"sampling.logprobs_mode={lp_mode!r} is unrecognized "
+                        f"(expected one of {sorted(_LOGPROBS_MODE_TO_PROTO)})"
+                    )
+                proto_mode = _LOGPROBS_MODE_TO_PROTO[mode_str]
+                cap_modes = (
+                    list(self._caps.capabilities.logprobs.modes)
+                    if self._caps.capabilities.HasField("logprobs")
+                    else []
+                )
+                explicit_lp_mode = (
+                    ("logprobs_mode" in provided)
+                    if provided is not None
+                    else (proto_mode != pb.request_pb2.LOGPROBS_MODE_RAW)
+                )
+                if proto_mode in cap_modes or explicit_lp_mode:
+                    proto.logprobs_mode = proto_mode
+
+    def _fill_stop(
+        self,
+        req: ProtoMessage,
+        sp: object | None,
+        tokenizer: object,
+    ) -> list[tuple[int | str, tuple[int, ...]]]:
+        end_id, pad_id = self._resolve_end_and_pad_id(sp, tokenizer)
+        stop_proto = req.stop
+        stop_proto.end_id = end_id
+        stop_proto.pad_id = pad_id
+
+        if sp is not None:
+            max_tokens = getattr(sp, "max_tokens", None)
+            if max_tokens is not None:
+                if (
+                    isinstance(max_tokens, bool)
+                    or not isinstance(max_tokens, int)
+                    or max_tokens < 1
+                    or max_tokens > _UINT32_MAX
+                ):
+                    raise ValueError(
+                        f"max_tokens must be in [1, {_UINT32_MAX}], got {max_tokens!r}"
+                    )
+                stop_proto.max_tokens = int(max_tokens)
+
+            min_tokens = getattr(sp, "min_tokens", None)
+            if min_tokens is not None:
+                if (
+                    isinstance(min_tokens, bool)
+                    or not isinstance(min_tokens, int)
+                    or min_tokens < 0
+                    or min_tokens > _UINT32_MAX
+                ):
+                    raise ValueError(
+                        f"min_tokens must be in [0, {_UINT32_MAX}], got {min_tokens!r}"
+                    )
+                if max_tokens is not None and min_tokens > int(max_tokens):
+                    raise ValueError(
+                        f"min_tokens ({min_tokens}) cannot exceed max_tokens ({int(max_tokens)})"
+                    )
+                if min_tokens > 0:
+                    stop_proto.min_tokens = int(min_tokens)
+
+        ignore_eos = bool(getattr(sp, "ignore_eos", False)) if sp is not None else False
+        stop_proto.ignore_eos = ignore_eos
+
+        stop_entries: list[tuple[int | str, tuple[int, ...]]] = []
+        if not ignore_eos:
+            user_entries = (
+                tokenize_stop_sequences(
+                    tokenizer,
+                    stop_token_ids=getattr(sp, "stop_token_ids", None),
+                    stop_strings=getattr(sp, "stop", None),
+                )
+                if sp is not None
+                else []
+            )
+            extra_eos = [x for x in self._extra_eos_token_ids if x != end_id]
+            seen_seqs = {seq for _label, seq in user_entries}
+            dedup_extra: list[int] = []
+            for tid in extra_eos:
+                seq = (int(tid),)
+                if seq not in seen_seqs:
+                    seen_seqs.add(seq)
+                    dedup_extra.append(int(tid))
+
+            if dedup_extra:
+                if not self._caps.capabilities.HasField("stop"):
+                    dedup_extra = []
+                else:
+                    max_seq = int(self._caps.capabilities.stop.max_sequences)
+                    if max_seq <= 0:
+                        dedup_extra = []
+                    elif len(user_entries) + len(dedup_extra) > max_seq:
+                        raise ValueError(
+                            f"stop.sequences has {len(user_entries)} user entries plus "
+                            f"{len(dedup_extra)} extra model EOS tokens, exceeding engine "
+                            f"max_sequences={max_seq}"
+                        )
+
+            stop_entries = list(user_entries)
+            for tid in dedup_extra:
+                stop_entries.append((int(tid), (int(tid),)))
+            for _label, seq in stop_entries:
+                stop_proto.sequences.append(pb.common_pb2.TokenSeq(tokens=list(seq)))
+
+        if sp is not None:
+            bad_token_ids = getattr(sp, "bad_token_ids", None)
+            bad_strs = getattr(sp, "bad", None)
+            if bad_token_ids or bad_strs:
+                bad_entries = tokenize_stop_sequences(
+                    tokenizer,
+                    stop_token_ids=bad_token_ids,
+                    stop_strings=bad_strs,
+                )
+                for _label, seq in bad_entries:
+                    stop_proto.bad_sequences.append(pb.common_pb2.TokenSeq(tokens=list(seq)))
+
+        return stop_entries
+
+    def _fill_output(
+        self,
+        req: ProtoMessage,
+        sp: object | None,
+        *,
+        return_time_breakdown: bool,
+        return_decoding_stats: bool,
+    ) -> None:
+        caps_metrics = (
+            self._caps.capabilities.metrics if self._caps.capabilities.HasField("metrics") else None
+        )
+        perf_supported = bool(caps_metrics is not None and caps_metrics.perf)
+        forced_perf = bool(caps_metrics is not None and caps_metrics.forced_perf)
+        explicit_perf = bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else False
+        if forced_perf and not perf_supported:
+            emit_perf = False
+        else:
+            emit_perf = explicit_perf or (self._return_perf_metrics_default and perf_supported)
+        want_tb = bool(return_time_breakdown)
+        if sp is None and not (emit_perf or want_tb or return_decoding_stats):
+            return
+
+        out = pb.request_pb2.OutputOptions()
+        any_set = False
+        if sp is not None:
+            caps_lp = (
+                self._caps.capabilities.logprobs
+                if self._caps.capabilities.HasField("logprobs")
+                else None
+            )
+            rank_supported = bool(caps_lp is not None and caps_lp.rank)
+            lp = getattr(sp, "logprobs", None)
+            plp = getattr(sp, "prompt_logprobs", None)
+            lp_simple = bool(getattr(sp, "logprobs_simple_format", False))
+            plp_simple = bool(getattr(sp, "prompt_logprobs_simple_format", False))
+            explicit_lp_rank = getattr(sp, "logprob_rank", None)
+            explicit_plp_rank = getattr(sp, "prompt_logprob_rank", None)
+
+            effective_lp_rank: bool | None = None
+            if lp is not None:
+                if isinstance(lp, bool) or not isinstance(lp, int) or lp < 0:
+                    raise ValueError(f"logprobs must be an integer >= 0, got {lp!r}")
+                out.logprobs = int(lp)
+                if explicit_lp_rank is not None:
+                    effective_lp_rank = bool(explicit_lp_rank)
+                    out.logprob_rank = effective_lp_rank
+                elif not rank_supported or (int(lp) == 0 and lp_simple):
+                    effective_lp_rank = False
+                    out.logprob_rank = False
+                else:
+                    effective_lp_rank = True
+                any_set = True
+
+            if plp is not None:
+                if isinstance(plp, bool) or not isinstance(plp, int) or plp < 0:
+                    raise ValueError(f"prompt_logprobs must be an integer >= 0, got {plp!r}")
+                out.prompt_logprobs = int(plp)
+                if explicit_plp_rank is not None:
+                    want_plp_rank = bool(explicit_plp_rank)
+                elif not rank_supported or (int(plp) == 0 and plp_simple):
+                    want_plp_rank = False
+                else:
+                    want_plp_rank = True
+                inherited_rank = True if effective_lp_rank is None else effective_lp_rank
+                if explicit_plp_rank is not None or want_plp_rank != inherited_rank:
+                    out.prompt_logprob_rank = want_plp_rank
+                any_set = True
+
+            if (
+                bool(getattr(sp, "return_context_logits", False))
+                or bool(getattr(sp, "return_generation_logits", False))
+                or bool(getattr(sp, "return_encoder_output", False))
+                or bool(getattr(sp, "return_routed_experts", False))
+                or bool(getattr(sp, "additional_model_outputs", None))
+            ):
+                raise ValueError("output tensor delivery is not supported on this engine client")
+
+        if emit_perf or want_tb or return_decoding_stats:
+            out.metrics.perf = emit_perf
+            out.metrics.time_breakdown = want_tb
+            out.metrics.decoding_stats = bool(return_decoding_stats)
+            any_set = True
+
+        if any_set:
+            req.output.CopyFrom(out)
+
+    def _fill_guided(self, req: ProtoMessage, sp: object | None) -> None:
+        if sp is None:
+            return
+        gp = getattr(sp, "guided_decoding", None)
+        if gp is None:
+            return
+        chosen: list[tuple[str, object]] = []
+        for attr in (
+            "json",
+            "json_schema",
+            "json_object",
+            "regex",
+            "grammar",
+            "ebnf_grammar",
+            "structural_tag",
+            "choice",
+        ):
+            val = getattr(gp, attr, None)
+            if val is not None and val is not False:
+                chosen.append((attr, val))
+        if not chosen:
+            return
+        if len(chosen) > 1:
+            raise ValueError(
+                f"Only one guided_decoding kind may be set, got {[c[0] for c in chosen]}"
+            )
+        kind_name, val = chosen[0]
+        if kind_name in ("json", "json_schema"):
+            if not isinstance(val, str):
+                schema_fn = getattr(val, "model_json_schema", None)
+                schema = schema_fn() if callable(schema_fn) else val
+                val = json.dumps(schema, sort_keys=True, separators=(",", ":"))
+            req.guided.json_schema = val
+        elif kind_name == "json_object":
+            req.guided.json_object = True
+        elif kind_name == "regex":
+            req.guided.regex = str(val)
+        elif kind_name in ("grammar", "ebnf_grammar"):
+            req.guided.ebnf_grammar = str(val)
+        elif kind_name == "structural_tag":
+            req.guided.structural_tag = str(val)
+        elif kind_name == "choice":
+            if not isinstance(val, Iterable) or isinstance(val, (str, bytes, bytearray)):
+                raise ValueError(
+                    f"guided_decoding.choice must be a sequence of strings, got {val!r}"
+                )
+            req.guided.choice.choices.extend(str(c) for c in val)
+
+    def _engine_lacks_attention_dp(self) -> bool:
+        """Return True when the engine reports a topology without attention DP.
+
+        Engines that accept DP targeting, or that do not report their parallel
+        topology, return False.
+        """
+        caps = self._caps.capabilities
+        if caps.HasField("sched") and caps.sched.dp_targeting:
+            return False
+        if not caps.HasField("parallel"):
+            return False
+        parallel = caps.parallel
+        return not parallel.attention_dp_enabled or parallel.attention_dp_size == 1
+
+    def _fill_scheduling(
+        self,
+        req: ProtoMessage,
+        *,
+        priority: float | None,
+        scheduling_params: object | None,
+        conversation_params: object | None,
+    ) -> None:
+        sched = pb.request_pb2.SchedulingParams()
+        any_set = False
+        if priority is not None:
+            if isinstance(priority, bool) or not isinstance(priority, (int, float)):
+                raise ValueError(f"priority must be a float in [0, 1], got {priority!r}")
+            fprio = float(priority)
+            if not math.isfinite(fprio) or not (0.0 <= fprio <= 1.0):
+                raise ValueError(f"priority must be finite in [0, 1], got {priority!r}")
+            sched.priority = fprio
+            any_set = True
+        if scheduling_params is not None:
+            dp_rank = getattr(scheduling_params, "attention_dp_rank", None)
+            if dp_rank is not None:
+                if (
+                    isinstance(dp_rank, bool)
+                    or not isinstance(dp_rank, int)
+                    or dp_rank < 0
+                    or dp_rank > _UINT32_MAX
+                ):
+                    raise ValueError(
+                        f"attention_dp_rank must be an int in [0, {_UINT32_MAX}], got {dp_rank!r}"
+                    )
+            dp_relax = getattr(scheduling_params, "attention_dp_relax", None)
+            # Without attention DP, rank 0 and the relax flag have no effect (the
+            # native executor ignores them too), so they are left off the wire
+            # rather than tripping the engine's dp_targeting capability check.
+            omit_dp_fields = (dp_rank is None or dp_rank == 0) and self._engine_lacks_attention_dp()
+            if not omit_dp_fields:
+                if dp_rank is not None:
+                    sched.attention_dp_rank = int(dp_rank)
+                    any_set = True
+                if dp_relax is False or (dp_relax is not None and dp_rank is not None):
+                    sched.attention_dp_relax = bool(dp_relax)
+                    any_set = True
+            hierarchy = getattr(scheduling_params, "agent_hierarchy", None)
+            if hierarchy:
+                for agent_type, node_id in hierarchy:
+                    sched.agent_hierarchy.append(
+                        pb.request_pb2.AgentHierarchyNode(
+                            agent_type=str(agent_type), node_id=int(node_id)
+                        )
+                    )
+                any_set = True
+            affinity = getattr(scheduling_params, "subagent_affinity_id", None)
+            if affinity is not None:
+                sched.subagent_affinity_id = str(affinity)
+                any_set = True
+        if conversation_params is not None:
+            cid = getattr(conversation_params, "conversation_id", None)
+            if isinstance(conversation_params, str):
+                cid = conversation_params
+            if cid:
+                sched.conversation_id = str(cid)
+                any_set = True
+        if any_set:
+            req.sched.CopyFrom(sched)

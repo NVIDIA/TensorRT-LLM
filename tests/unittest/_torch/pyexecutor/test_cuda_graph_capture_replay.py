@@ -355,7 +355,11 @@ class TestCaptureReplayStaticTensors:
             }
 
         def model_call(
-            *, input_ids: torch.Tensor, position_ids: torch.Tensor, attn_metadata: object
+            *,
+            input_ids: torch.Tensor,
+            position_ids: torch.Tensor,
+            attn_metadata: object,
+            moe_graph_padding: torch.Tensor | None,
         ) -> torch.Tensor:
             return input_ids.clone() + position_ids.clone()
 
@@ -363,6 +367,7 @@ class TestCaptureReplayStaticTensors:
         decoder._model_caller = model_call
         decoder._eager_workspace_reclaimer = None
         decoder._moe_workspace_reclaimer = None
+        decoder._inputs = SimpleNamespace(moe_graph_padding=None)
 
         def forward_fn(inputs: dict) -> torch.Tensor:
             if kind == "decoder":
@@ -387,6 +392,41 @@ class TestCaptureReplayStaticTensors:
         assert names.count("trtllm::cuda_graph_replay") == 2
         if kind == "decoder":
             assert names.count("trtllm::model_forward") == runner.WARMUP_STEPS + 1
+
+    def test_capture_after_the_warmup_only_pass_skips_its_warmup_forwards(self) -> None:
+        """With skip_capture_warmup, a capture after the warmup-only pass ran its shape runs no
+        eager forward before the stream capture, and the graph replays like the eager forward."""
+        batch_size = 1
+        runner = create_mock_cuda_graph_runner(batch_size, use_mrope=False)
+        key = KeyType(batch_size=batch_size, draft_len=0)
+        num_tokens = runner._get_num_tokens_for_key(key)
+        attn_metadata = _MetadataStub(1)
+        capturing: list[bool] = []
+
+        def forward_fn(inputs: dict) -> torch.Tensor:
+            capturing.append(torch.cuda.is_current_stream_capturing())
+            return inputs["input_ids"].clone() + inputs["position_ids"][...,].clone()
+
+        # The warmup-only pass runs its forwards whatever the flag says.
+        runner.skip_capture_warmup = True
+        runner.is_warmup_only = True
+        runner.capture(
+            key, forward_fn, self._make_inputs(attn_metadata, num_tokens, batch_size, value=5)
+        )
+        runner.is_warmup_only = False
+        assert capturing == [False] * runner.WARMUP_STEPS
+        capturing.clear()
+
+        runner.capture(
+            key, forward_fn, self._make_inputs(attn_metadata, num_tokens, batch_size, value=5)
+        )
+        assert capturing == [True]
+
+        logits_cuda_graph = runner.replay(
+            key, self._make_inputs(attn_metadata, num_tokens, batch_size, value=2)
+        )
+        logits_eager = forward_fn(self._make_inputs(attn_metadata, num_tokens, batch_size, value=2))
+        torch.testing.assert_close(logits_cuda_graph, logits_eager)
 
 
 class TestEngineBuffersAsStaticInputs:

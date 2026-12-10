@@ -25,10 +25,16 @@ from scipy.stats import power_divergence
 from utils.util import UutProvider, assert_no_cuda_sync, force_ampere, run_test_with_warmup
 
 import tensorrt_llm._torch.pyexecutor.sampler.sampler as sampler_module
+import tensorrt_llm.bindings.executor as tllme
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     LlmRequestState,
     get_draft_token_length,
+)
+from tensorrt_llm._torch.pyexecutor.request_utils import (
+    merge_helix_requests,
+    merge_requests_to_llm_requests,
 )
 from tensorrt_llm._torch.pyexecutor.sampler import (
     SampleStateTensorsHostTorch,
@@ -3021,6 +3027,163 @@ class TestRequestSeed:
 
         torch.testing.assert_close(first[:, 0], last[:, 2])
 
+    PROMPT_LEN = 5
+    RESUME_AFTER = 3
+
+    @staticmethod
+    def _generation_request(
+        request_id: int, seq_slot: int, num_prompt_tokens: int, params: SamplingParams
+    ) -> LlmRequest:
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=TestRequestSeed.NUM_STEPS,
+            input_tokens=list(range(num_prompt_tokens)),
+            sampling_config=SamplingConfig(params._get_sampling_config()),
+            seq_slot=seq_slot,
+            is_streaming=False,
+        )
+
+    def _run_steps(
+        self,
+        requests: list[LlmRequest],
+        step_logits: list[torch.Tensor],
+        *,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> torch.Tensor:
+        """Sample one step per ``[num_requests, vocab]`` entry of ``step_logits``.
+
+        Returns tokens indexed by [step, request].
+        """
+        harness = TestBatchedSampling()
+        scheduled_requests = ScheduledRequests()
+        scheduled_requests.context_requests_chunking = []
+        scheduled_requests.context_requests_last_chunk = []
+        scheduled_requests.generation_requests = requests
+        sampler = TorchSampler(
+            TorchSampler.Args(
+                max_seq_len=321,
+                max_draft_len=42,
+                max_beam_width=1,
+                max_num_sequences=len(requests),
+                max_total_draft_tokens=0,
+                disable_overlap_scheduler=False,
+            )
+        )
+        slots = [request.py_seq_slot for request in requests]
+        return torch.stack(
+            [
+                harness._sample(
+                    sampler, scheduled_requests, {"logits": logits}, monkeypatch=monkeypatch
+                )[0, slots, 0]
+                for logits in step_logits
+            ]
+        )
+
+    @pytest.mark.parametrize(
+        "sampling_kwargs",
+        [
+            pytest.param(dict(temperature=1.0), id="temperature"),
+            pytest.param(dict(temperature=1.0, top_k=16), id="top_k"),
+            pytest.param(dict(temperature=0.9, top_p=0.8), id="top_p"),
+            pytest.param(dict(temperature=0.8, top_k=32, top_p=0.9), id="top_k_top_p"),
+        ],
+    )
+    def test_resuming_from_a_prefix_continues_the_stream(
+        self, sampling_kwargs: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ):
+        """Resuming = replaying the generated tokens as prompt, as request
+        migration and partial rollouts do. With the same seed, the resumed
+        request must draw the tokens the uninterrupted one drew."""
+        params = SamplingParams(seed=1234, **sampling_kwargs)
+        step_logits = torch.testing.make_tensor(
+            (self.NUM_STEPS, 1, self.VOCAB_SIZE), dtype=torch.float32, device="cuda"
+        )
+        k = self.RESUME_AFTER
+
+        uninterrupted = self._run_steps(
+            [self._generation_request(0, 0, self.PROMPT_LEN, params)],
+            list(step_logits),
+            monkeypatch=monkeypatch,
+        )
+        resumed = self._run_steps(
+            [self._generation_request(0, 0, self.PROMPT_LEN + k, params)],
+            list(step_logits[k:]),
+            monkeypatch=monkeypatch,
+        )
+
+        torch.testing.assert_close(resumed, uninterrupted[k:])
+
+    def test_resumed_stream_is_independent_of_batch_neighbours(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A resumed request beside a fresh seeded and an unseeded request:
+        all three draw what each draws alone."""
+        k = self.RESUME_AFTER
+        resumed_params = self._sampling_params(1234)
+        unseeded_params = self._sampling_params(None)
+        fresh_params = self._sampling_params(999)
+        step_logits = torch.testing.make_tensor(
+            (self.NUM_STEPS, 3, self.VOCAB_SIZE), dtype=torch.float32, device="cuda"
+        )
+
+        def alone(params: SamplingParams, row: int) -> torch.Tensor:
+            request = self._generation_request(0, 0, self.PROMPT_LEN, params)
+            steps = [step_logits[step, row : row + 1] for step in range(self.NUM_STEPS)]
+            return self._run_steps([request], steps, monkeypatch=monkeypatch)[:, 0]
+
+        batched = self._run_steps(
+            [
+                self._generation_request(0, 0, self.PROMPT_LEN + k, resumed_params),
+                self._generation_request(1, 1, self.PROMPT_LEN, unseeded_params),
+                self._generation_request(2, 2, self.PROMPT_LEN, fresh_params),
+            ],
+            [
+                torch.stack([step_logits[step + k, 0], step_logits[step, 1], step_logits[step, 2]])
+                for step in range(self.NUM_STEPS - k)
+            ],
+            monkeypatch=monkeypatch,
+        )
+
+        torch.testing.assert_close(batched[:, 0], alone(resumed_params, 0)[k:])
+        torch.testing.assert_close(batched[:, 1], alone(unseeded_params, 1)[: self.NUM_STEPS - k])
+        torch.testing.assert_close(batched[:, 2], alone(fresh_params, 2)[: self.NUM_STEPS - k])
+
+    def test_seeded_offset_starts_at_the_sequence_position(self):
+        manager = _SeedManager(max_num_sequences=2, global_seed=42)
+        device = torch.device("cpu")
+
+        def request(request_id: int, seq_slot: int, seed: Optional[int], num_tokens: int):
+            return cast(
+                LlmRequest,
+                SimpleNamespace(
+                    py_seq_slot=seq_slot,
+                    py_request_id=request_id,
+                    sampling_config=SamplingConfig(
+                        SamplingParams(seed=seed)._get_sampling_config()
+                    ),
+                    get_num_tokens=lambda beam: num_tokens,
+                ),
+            )
+
+        seeded, unseeded = request(1, 0, 1234, 7), request(2, 1, None, 7)
+        manager.observe([seeded, unseeded])
+        first = manager.take_row_seeds([0, 1], device=device)
+        manager.observe([seeded, unseeded])
+        second = manager.take_row_seeds([0, 1], device=device)
+        # Unseeded rows keep the shared counter whatever their position.
+        assert first.offset.tolist() == [7, UNSEEDED_OFFSET_BASE]
+        assert second.offset.tolist() == [8, UNSEEDED_OFFSET_BASE + 1]
+
+        # Re-admitted on another slot after replaying its 9 tokens as prompt
+        # (recompute pause): the stream continues at position 9.
+        manager.observe([request(1, 1, 1234, 9)])
+        assert manager.take_row_seeds([1], device=device).offset.tolist() == [9]
+
+        # A new request on slot 0 starts at its own position, not at the
+        # previous occupant's counter.
+        manager.observe([request(3, 0, 1234, 2)])
+        assert manager.take_row_seeds([0], device=device).offset.tolist() == [2]
+
     def test_unseeded_requests_do_not_replay_on_a_reused_slot(self):
         manager = _SeedManager(max_num_sequences=1, global_seed=42)
         device = torch.device("cpu")
@@ -3107,6 +3270,77 @@ class TestRequestSeed:
             assert seeds.seed.tolist() == [42, 42]
             seeded_offset, unseeded_offset = seeds.offset.tolist()
             assert seeded_offset < UNSEEDED_OFFSET_BASE <= unseeded_offset
+
+    @pytest.mark.parametrize("cp_size", [4, 8], ids=["cp4", "cp8_with_an_empty_rank"])
+    def test_helix_cp_ranks_draw_at_the_unsliced_position(self, cp_size: int):
+        """A disaggregated Helix generation worker gives each CP rank only its
+        slice of the prompt. Each sequence of an n = 2 request, which C++
+        seeds (registerChildRequest) even without a user seed, must draw with
+        the (seed, offset) the unsliced request draws with on every rank, or
+        the ranks sample different tokens."""
+        prompt = list(range(1, 14))  # 7 blocks of 2 tokens
+        generated = [21, 22, 23]
+        params = SamplingParams(temperature=1.0, top_k=64, n=2)
+        item = RequestQueueItem(
+            id=1,
+            request=tllme.Request(
+                input_token_ids=prompt,
+                max_tokens=8,
+                sampling_config=params._get_sampling_config(),
+            ),
+            child_req_ids=[2],
+        )
+
+        def first_row_seeds(requests: list[LlmRequest]) -> list[tuple[int, int]]:
+            manager = _SeedManager(max_num_sequences=len(requests), global_seed=42)
+            for seq_slot, request in enumerate(requests):
+                request.py_seq_slot = seq_slot
+                for token in generated:
+                    request.add_new_token(token, 0)
+            manager.observe(requests)
+            seeds = manager.take_row_seeds(list(range(len(requests))), device=torch.device("cpu"))
+            return list(zip(seeds.seed.tolist(), seeds.offset.tolist()))
+
+        unsliced = first_row_seeds(
+            merge_requests_to_llm_requests([item], exclude_last_generation_logits=False)
+        )
+        position = len(prompt) + len(generated)
+        # registerChildRequest seeds the parent with 0; the child adds its index.
+        assert unsliced == [(0, position), (1, position)]
+
+        local_prompt_lens = set()
+        for cp_rank in range(cp_size):
+            sliced = merge_helix_requests(
+                [item],
+                cp_rank=cp_rank,
+                cp_size=cp_size,
+                tokens_per_block=2,
+                exclude_last_generation_logits=False,
+            )
+            local_prompt_lens.update(request.prompt_len for request in sliced)
+            assert first_row_seeds(sliced) == unsliced, f"CP rank {cp_rank}"
+        assert len(local_prompt_lens) > 1
+
+    def test_paused_request_continues_its_stream(self):
+        """A non-recompute pause turns the generated tokens into prompt, which
+        moves prompt_len but not total_input_len_cp. Back on another slot, the
+        request must continue at its position, not restart at its prompt
+        length."""
+        request = self._generation_request(1, 0, self.PROMPT_LEN, self._sampling_params(1234))
+        for token in range(self.RESUME_AFTER):
+            request.add_new_token(token, 0)
+        manager = _SeedManager(max_num_sequences=2, global_seed=42)
+        device = torch.device("cpu")
+        position = self.PROMPT_LEN + self.RESUME_AFTER
+        manager.observe([request])
+        assert manager.take_row_seeds([0], device=device).offset.tolist() == [position]
+        request.add_new_token(0, 0)
+
+        request.pause(1024)
+        request.py_seq_slot = 1
+        assert request.prompt_len == position + 1
+        manager.observe([request])
+        assert manager.take_row_seeds([1], device=device).offset.tolist() == [position + 1]
 
 
 class TestTopPDecay:
