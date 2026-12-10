@@ -64,7 +64,10 @@ from .spec_tail_kernels import (
     dflash_ctx_positions,
     dflash_paged_latent_prepare,
     fused_select_accept,
+    kv_prepare_one_launch_enabled,
+    kv_store_one_launch_enabled,
     store_context_latents,
+    store_kv_planes,
     tail_v2_enabled,
     vocab_shard_embedding,
 )
@@ -858,6 +861,11 @@ class DFlashWorker(SpecWorkerBase):
     Reference: https://arxiv.org/pdf/2602.06036
     """
 
+    # Whether _prepare_paged_latent_gen_inputs serves a drafter with separate K
+    # and V pages; decided with the pool binding (a class default, so a worker
+    # built without __init__ takes the eager path).
+    _paged_kv_prepare = False
+
     def __init__(
         self,
         spec_config: "DFlashDecodingConfig",
@@ -910,11 +918,13 @@ class DFlashWorker(SpecWorkerBase):
         # [L, pages, K/V, nkv, page, hd] when privately allocated, or the draft
         # KV cache manager's per-layer pool views when bound to it.
         self._ctx_kv_buf = None
-        # [L] int64 base addresses of the manager's per-layer pool views.
+        # [L] int64 base addresses of the per-layer pools (the manager's views or
+        # the private arena's layers).
         self._ctx_kv_ptrs = None
         # Whether a generation step's drafter inputs can be prepared by
         # _prepare_paged_latent_gen_inputs; decided with the pool binding.
         self._paged_latent_prepare = False
+        self._paged_kv_prepare = False
         # The manager _ctx_kv_buf is borrowed from, so a swap can be detected.
         self._ctx_kv_manager = None
         # Static per-slot page table for the private arena. When bound to the
@@ -1686,6 +1696,7 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_block_counts_host = None
         self._ctx_block_partial = None
         self._paged_latent_prepare = False
+        self._paged_kv_prepare = False
         max_batch = spec_metadata.max_num_requests
 
         # ctx_len is 1:1 with the target's positions, so max_seq_len bounds it.
@@ -1855,6 +1866,11 @@ class DFlashWorker(SpecWorkerBase):
                     dtype=dtype,
                     device="cuda",
                 )
+                self._ctx_kv_ptrs = torch.tensor(
+                    [self._ctx_kv_buf[layer].data_ptr() for layer in range(L)],
+                    dtype=torch.int64,
+                    device="cuda",
+                )
                 self._ctx_page_table = torch.arange(
                     total_pages, dtype=torch.int32, device="cuda"
                 ).view(num_slots, self._ctx_pages_per_slot)
@@ -1884,6 +1900,23 @@ class DFlashWorker(SpecWorkerBase):
                     and not draft_model._uses_lilicorr
                     and pool[0].dtype in (dtype, torch.float8_e4m3fn)
                 )
+                # The same preparation for a drafter with separate K and V
+                # pages (TLLM_DFLASH_KV_PREPARE_ONE_LAUNCH=1), where the eager
+                # path already stores by direct page writes: an FP8 pool read
+                # by the TRTLLM block decode, not helix-sharded.
+                self._paged_kv_prepare = (
+                    kv_factor == 2
+                    and kv_prepare_one_launch_enabled()
+                    and not draft_model._uses_lilicorr
+                    and pool[0].dtype == torch.float8_e4m3fn
+                    and self._dflash_attention_backend == "TRTLLM"
+                    and getattr(draft_model, "_helix_mapping", None) is None
+                )
+                if self._paged_kv_prepare:
+                    logger.info(
+                        "DFlash: generation steps prepare the drafter's separate K and V "
+                        "pages in one launch."
+                    )
                 max_blocks = (
                     draft_kv_cache_manager.draft_max_blocks_per_seq
                     if unified
@@ -2017,6 +2050,28 @@ class DFlashWorker(SpecWorkerBase):
             page_size = self._ctx_page_size
             pages = table[rows.long(), positions.long() // page_size].long()
             offsets = positions.long() % page_size
+            if (
+                v is not None
+                and kv_store_one_launch_enabled()
+                and self._ctx_kv_ptrs is not None
+                and (fp8_cache or self._ctx_kv_buf[0].dtype == k.dtype)
+            ):
+                # Every layer's K and V rows in one launch: the same writes as the
+                # per-layer, per-plane loop below (an FP8 pool saturates).
+                logger.info_once(
+                    "DFlash: context K and V rows of every layer stored in one launch.",
+                    key="dflash_ctx_kv_store_one_launch",
+                )
+                store_kv_planes(
+                    k,
+                    v,
+                    [self._ctx_kv_buf[layer_idx] for layer_idx in range(k.size(1))],
+                    pages,
+                    offsets,
+                    pool_ptrs=self._ctx_kv_ptrs,
+                    keep=owned,
+                )
+                return
             keep = None if owned is None else owned.view(-1, *([1] * (k.dim() - 2)))
             for layer_idx in range(k.size(1)):
                 pool = self._ctx_kv_buf[layer_idx]
@@ -2194,6 +2249,10 @@ class DFlashWorker(SpecWorkerBase):
         if getattr(draft_model, "context_kv_only", False) or not self._fused_gen_prepare_applies(
             spec_metadata
         ):
+            return None
+        if not self._paged_latent_prepare:
+            # The side stream carries one latent per layer; a drafter with separate
+            # K and V pages (``_paged_kv_prepare``) projects on the main stream.
             return None
         shard_of = getattr(draft_model, "sharded_context_projection", None)
         shard = None if shard_of is None else shard_of()
@@ -3404,10 +3463,11 @@ class DFlashWorker(SpecWorkerBase):
 
     def _fused_gen_prepare_applies(self, spec_metadata) -> bool:
         """Whether :meth:`_prepare_paged_latent_gen_inputs` covers this step: a
-        drafter it supports (``_paged_latent_prepare``), captured target
-        features, drafting from all ``K + 1`` target tokens."""
+        drafter it supports (``_paged_latent_prepare`` or
+        ``_paged_kv_prepare``), captured target features, drafting from all
+        ``K + 1`` target tokens."""
         return (
-            self._paged_latent_prepare
+            (self._paged_latent_prepare or self._paged_kv_prepare)
             and spec_metadata.runtime_draft_len + 1 == self._draft_tokens_per_req
             and spec_metadata.captured_hidden_states is not None
         )
@@ -3425,12 +3485,14 @@ class DFlashWorker(SpecWorkerBase):
     ) -> dict:
         """:meth:`prepare_1st_drafter_inputs` for the generation requests of a
         step (context requests may precede them) whose drafter context is a
-        paged single-latent cache.
+        paged single-latent cache, or separate K and V pages
+        (``_paged_kv_prepare``).
 
-        Same inputs and side effects (context latents stored, ``_ctx_len``
-        advanced, ``seq_lens`` set) with the per-request bookkeeping in one
-        kernel and the latent store of every layer in another; also places the
-        block's own positions in the pages for the drafter's block decode.
+        Same inputs and side effects (context latents or K/V stored,
+        ``_ctx_len`` advanced, ``seq_lens`` set) with the per-request
+        bookkeeping in one kernel and the store of every layer in another; also
+        places the block's own positions in the pages for the drafter's block
+        decode.
         """
         num_contexts = attn_metadata.num_contexts
         num_gens = attn_metadata.num_seqs - num_contexts
@@ -3469,6 +3531,7 @@ class DFlashWorker(SpecWorkerBase):
             block_size,
             trained_mask_embedding,
         )
+        value = None
         if side is not None:
             # Computed on the side stream from the same captured hidden states and the
             # same positions (ctx_len[slot] + j).
@@ -3483,9 +3546,22 @@ class DFlashWorker(SpecWorkerBase):
             if latent_dtype == torch.float8_e4m3fn:
                 # Project in the drafter's weight dtype; the store quantizes.
                 latent_dtype = projected.dtype
-            latent, _ = draft_model.precompute_context_kv(
+            latent, value = draft_model.precompute_context_kv(
                 projected.to(latent_dtype), prep.ctx_positions
             )
+        if self._paged_kv_prepare:
+            # K and V of every layer in one launch; an unaccepted token's row is
+            # stored zeroed, as the eager fixed-size write does.
+            store_kv_planes(
+                latent,
+                value,
+                [self._ctx_kv_buf[layer_idx] for layer_idx in range(latent.size(1))],
+                prep.store_pages,
+                prep.store_offsets,
+                pool_ptrs=self._ctx_kv_ptrs,
+                mask=prep.store_mask,
+            )
+            return self._paged_gen_inputs(prep, noise_embedding, num_contexts, num_gens, shard)
         store_args = (
             latent[:, :, 0],
             self._ctx_kv_buf,
@@ -3505,6 +3581,10 @@ class DFlashWorker(SpecWorkerBase):
             )
         else:
             store_context_latents(*store_args)
+        return self._paged_gen_inputs(prep, noise_embedding, num_contexts, num_gens, shard)
+
+    def _paged_gen_inputs(self, prep, noise_embedding, num_contexts, num_gens, shard) -> dict:
+        """The drafter inputs of :meth:`_prepare_paged_latent_gen_inputs`."""
         return {
             "lilicorr_anchor": None,
             "noise_embedding": noise_embedding,

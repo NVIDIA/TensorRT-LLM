@@ -30,8 +30,9 @@ accumulation order (split-K partial sums), i.e. draft-token rounding only; the
 target's verification keeps the output distribution unchanged.
 
 ``TLLM_DSPARK_DRAFT_FP8=1`` runs the drafter's large projections on FP8 copies
-of their weights instead: the fused [q_a | kv_a], gate_up, down, o_proj, the
-context latents and the draft block's LM head shard. A copy holds E4M3 codes
+of their weights instead: the fused [q_a | kv_a] (a GQA drafter's [q | k | v]),
+gate_up, down, o_proj, the context latents and the draft block's LM head shard.
+A copy holds E4M3 codes
 and one power-of-two scale per 128x128 block (``Fp8PackedRows``), half the
 bytes its GEMM streams, and is made on the weight's first use; the BF16 weight
 stays for every other reader. Draft-token rounding only, as above.
@@ -104,8 +105,9 @@ def _sm103(device_index: int) -> bool:
 
 # The roles ``TLLM_DSPARK_DRAFT_FP8=1`` reads as FP8: each streams 15 MB or more per GEMM as BF16. q_b keeps its
 # BF16 kernel: a TP rank's shard (2.4 MB) stays in L2 between steps, and on a Helix decode rank, which projects
-# all heads (38 MB), an FP8 copy shortened the GEMM but not the decode step.
-_FP8_ROLES = frozenset({"q_kv_a", "gate_up", "down", "o_proj", "ctx_latent", "lm_head"})
+# all heads (38 MB), an FP8 copy shortened the GEMM but not the decode step. "qkv" is a GQA drafter's
+# [q | k | v] projection (the MLA drafter's counterpart is "q_kv_a").
+_FP8_ROLES = frozenset({"q_kv_a", "qkv", "gate_up", "down", "o_proj", "ctx_latent", "lm_head"})
 # BF16 weight (storage address, rows, columns) -> (the weight, its FP8 copy). An entry keeps its weight alive, so
 # the address stays that weight's.
 _FP8_COPIES: dict = {}

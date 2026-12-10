@@ -705,6 +705,93 @@ def test_block_decode_rejects_a_backbone_it_cannot_express(layers, expected):
         drafter._validate_gqa_shape()
 
 
+def _tp_reducing_backbone(gemma_norm: Optional[str] = None):
+    """A stand-in backbone whose o_proj and down projection reduce over the TP group; ``gemma_norm`` names the
+    one norm that is a Gemma norm."""
+
+    def norm(name):
+        return SimpleNamespace(use_gemma=name == gemma_norm)
+
+    reducing = SimpleNamespace(all_reduce=object())
+    layers = [
+        SimpleNamespace(
+            self_attn=SimpleNamespace(o_proj=reducing),
+            mlp=SimpleNamespace(down_proj=reducing),
+            input_layernorm=norm(f"input_layernorm_{idx}"),
+            post_attention_layernorm=norm(f"post_attention_layernorm_{idx}"),
+        )
+        for idx in range(2)
+    ]
+    return SimpleNamespace(layers=layers, norm=norm("norm"))
+
+
+@pytest.mark.parametrize(
+    "tp_split,block_conv,gemma_norm,expected",
+    [
+        (True, False, None, True),
+        (False, False, None, False),
+        (True, True, None, False),
+        (True, False, "input_layernorm_1", False),
+        (True, False, "post_attention_layernorm_0", False),
+        (True, False, "norm", False),
+    ],
+    ids=[
+        "fused",
+        "no_tp_split",
+        "block_conv",
+        "gemma_input_norm",
+        "gemma_post_attention_norm",
+        "gemma_final_norm",
+    ],
+)
+def test_block_decode_fuses_its_all_reduces_only_over_plain_norms(
+    tp_split, block_conv, gemma_norm, expected
+):
+    """The fused all-reduce applies the norm's ``weight``. A Gemma norm applies ``1 + weight``, so a drafter on
+    such a backbone keeps the separate steps. The decision is taken once per drafter."""
+    drafter = DFlashForCausalLM.__new__(DFlashForCausalLM)
+    drafter._tp_split = tp_split
+    drafter.attention_convs = object() if block_conv else None
+    drafter.model = _tp_reducing_backbone(gemma_norm)
+
+    assert drafter._block_fuses_reduces() is expected
+    drafter.model = None  # Decided once: the backbone is not read again.
+    assert drafter._block_fuses_reduces() is expected
+
+
+@pytest.mark.parametrize("fused", [False, True], ids=["separate_steps", "fused"])
+def test_gqa_dspark_block_qkv_takes_the_drafter_gemm_only_with_the_fused_block_decode(
+    monkeypatch, fused
+):
+    """Without the fused block decode the [q | k | v] projection is the module's own, whatever the drafter GEMM
+    switches say: TLLM_DSPARK_DRAFT_FP8=1 alone leaves this drafter's block decode as it was."""
+
+    class _Projection:
+        bias = None
+        has_any_quant = False
+        weight = torch.zeros(1, 1, dtype=torch.bfloat16)
+
+        def __call__(self, hidden):
+            return hidden - 1
+
+    roles = []
+
+    def draft_gemm(hidden, weight, role):
+        roles.append(role)
+        return hidden + 1
+
+    monkeypatch.setattr("tensorrt_llm._torch.models.modeling_dspark.draft_gemm", draft_gemm)
+    drafter = GQADSparkForCausalLM.__new__(GQADSparkForCausalLM)
+    drafter._fuses_reduces = fused
+
+    out = drafter._block_qkv(
+        SimpleNamespace(qkv_proj=_Projection()), torch.zeros(1, 1, dtype=torch.bfloat16)
+    )
+
+    assert roles == (["qkv"] if fused else [])
+    assert out.item() == (1.0 if fused else -1.0)
+
+
 @needs_gpu
 def test_plain_dflash_drafter_keeps_old_gates():
     """No-regression: a config WITHOUT dspark fields resolves to the exact
@@ -910,6 +997,127 @@ def test_speculators_causal_window_block_decode_matches_reference():
         assert other_diff > 4 * max(diff, 1e-4), (
             f"negative control failed: the {name} reference is too close ({other_diff} vs {diff})"
         )
+
+
+class _RecordingGenOps:
+    """Stands in for the TRTLLM-Gen attention ops of the paged block decode: keeps the operands
+    of every call and returns an output that follows the query."""
+
+    def __init__(self):
+        self.calls = []
+
+    def get_workspace_size(self, **kwargs):
+        return 64
+
+    def get_multi_ctas_kv_counter_size(self, *args):
+        return 64
+
+    def batch_decode_with_kv_cache(self, *, query, kv_cache, block_tables, seq_lens, out, **kwargs):
+        self.calls.append(
+            dict(
+                query=query.view(torch.uint8).clone(),
+                keys=kv_cache[0].contiguous().view(torch.uint8).clone(),
+                values=kv_cache[1].contiguous().view(torch.uint8).clone(),
+                block_tables=block_tables.clone(),
+                seq_lens=seq_lens.clone(),
+                window_left=kwargs["window_left"],
+                q_len_per_req=kwargs["q_len_per_req"],
+            )
+        )
+        out.copy_(query.to(out.dtype) * 0.25)
+
+
+@needs_gpu
+@pytest.mark.parametrize("one_launch_store", [False, True], ids=["eager_store", "one_launch_store"])
+def test_fp8_paged_block_decode_takes_the_block_placement(monkeypatch, one_launch_store):
+    """Over an FP8 paged cache, a block decode handed the worker's block placement writes the same pages and
+    gives the attention the same operands as one that places the block itself."""
+    from transformers import Qwen3Config
+
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.speculative.spec_tail_kernels import DraftBlockPlacement
+    from tensorrt_llm.llmapi.llm_args import translate_speculators_dspark_config
+
+    if one_launch_store:
+        monkeypatch.setenv("TLLM_DFLASH_KV_STORE_ONE_LAUNCH", "1")
+    pretrained_config = Qwen3Config.from_dict(
+        translate_speculators_dspark_config(_tiny_speculators_config())
+    )
+    drafter = GQADSparkForCausalLM(
+        ModelConfig(pretrained_config=pretrained_config, attn_backend="TRTLLM"),
+        dflash_attention_backend="VANILLA",
+    ).to("cuda")
+    drafter.load_weights(dict(_tiny_weights(published_head_keys=True)))
+    drafter._build_fused_kv_buffers()  # the cache geometry read below
+    ops = _RecordingGenOps()
+    drafter.dflash_attention_backend = "TRTLLM"
+    drafter._dflash_trtllm_gen_ops = ops
+
+    block, hidden = TINY["block_size"], TINY["hidden_size"]
+    kv_heads, head_dim, layers = drafter._num_kv_heads, drafter._head_dim, drafter._num_attn_layers
+    page, pages_per_row, table_rows, batch = 16, 4, 5, 3
+    g = torch.Generator(device="cuda").manual_seed(45)
+    # The second request's block crosses a page boundary.
+    num_ctx = torch.tensor([5, 30, 16], device="cuda")
+    rows = torch.tensor([1, 2, 3], device="cuda")
+    table = torch.randperm(table_rows * pages_per_row, device="cuda", generator=g).to(torch.int32)
+    table = table.view(table_rows, pages_per_row)
+    noise = (torch.randn(batch, block, hidden, device="cuda", generator=g) * 0.5).to(torch.bfloat16)
+    query_positions = num_ctx.view(-1, 1) + torch.arange(block, device="cuda")
+    storage = (
+        torch.rand(
+            (layers, table_rows * pages_per_row, 2, kv_heads, page, head_dim),
+            device="cuda",
+            generator=g,
+        )
+        + 0.5
+    ).to(torch.float8_e4m3fn)
+
+    positions = query_positions.reshape(-1)
+    block_rows = rows.repeat_interleave(block)
+    seq_lens = (num_ctx + block).to(torch.int32)
+    placement = DraftBlockPlacement(
+        pages=table[block_rows, positions // page].long().view(batch, block),
+        offsets=(positions % page).view(batch, block),
+        seq_lens=seq_lens,
+        kv_bounds=seq_lens.repeat_interleave(block),
+    )
+
+    def decode(block_placement):
+        pools = list(storage.clone())
+        ops.calls.clear()
+        out = drafter.dflash_forward(
+            noise_embedding=noise,
+            query_positions=query_positions,
+            num_ctx_per_req=num_ctx,
+            ctx_k_cache=None,
+            ctx_v_cache=None,
+            ctx_cache_batch_idx=rows,
+            ctx_kv_cache=pools,
+            ctx_page_table=table,
+            block_placement=block_placement,
+        )
+        return out.clone(), pools, list(ops.calls)
+
+    ref_out, ref_pools, ref_calls = decode(None)
+    out, pools, calls = decode(placement)
+
+    assert len(calls) == len(ref_calls) == layers
+    for call, ref in zip(calls, ref_calls):
+        assert call["window_left"] == ref["window_left"] == SWA_WINDOW - 1
+        assert call["q_len_per_req"] == ref["q_len_per_req"] == block
+        for key in ("query", "keys", "values", "block_tables", "seq_lens"):
+            assert call[key].dtype == ref[key].dtype and torch.equal(call[key], ref[key]), key
+    assert torch.equal(out, ref_out)
+    for pool, ref_pool, init in zip(pools, ref_pools, storage):
+        assert torch.equal(pool.view(torch.uint8), ref_pool.view(torch.uint8))
+        # The block's K and V went to its own positions, and only there.
+        changed = (
+            (pool.view(torch.uint8) != init.view(torch.uint8)).any(dim=-1).any(dim=2).any(dim=1)
+        )
+        expected = torch.zeros_like(changed)
+        expected[placement.pages.reshape(-1), placement.offsets.reshape(-1)] = True
+        assert torch.equal(changed, expected)
 
 
 @needs_gpu

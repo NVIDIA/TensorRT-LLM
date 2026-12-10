@@ -15,9 +15,11 @@ _FP8_GPU = pytest.mark.skipif(
     reason="the FP8 block-scale GEMMs need SM100 or SM103",
 )
 
-# The K3.1 drafter's weights on a Helix decode rank: role -> (rows, columns).
+# The K3.1 drafters' weights on a Helix decode rank: role -> (rows, columns). "qkv" is the GQA drafter's
+# [q | k | v] projection (96 query heads and 2 x 16 key / value heads of 64, over 8 ranks).
 _SHAPES = {
     "q_kv_a": (2112, 7168),
+    "qkv": (1024, 7168),
     "gate_up": (3584, 7168),
     "down": (7168, 1792),
     "o_proj": (7168, 1024),

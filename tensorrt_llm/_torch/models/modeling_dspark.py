@@ -100,7 +100,7 @@ from ..._utils import get_sm_version, is_sm_100f
 from ...models.modeling_utils import QuantConfig
 from ..attention.attention import _helix_post_process
 from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from ..distributed import AllReduce, AllReduceFusionOp, AllReduceParams
+from ..distributed import AllReduceParams
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding
@@ -2645,19 +2645,8 @@ def cute_dsl_mla_decode_unavailability_reason() -> Optional[str]:
     return None
 
 
-def _all_reduce_add_norm(
-    all_reduce: AllReduce, partial: torch.Tensor, residual: torch.Tensor, norm: RMSNorm
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """``norm(all_reduce(partial) + residual)`` and the new residual, fused."""
-    return all_reduce(
-        partial,
-        all_reduce_params=AllReduceParams(
-            fusion_op=AllReduceFusionOp.RESIDUAL_RMS_NORM,
-            residual=residual,
-            norm_weight=norm.weight,
-            eps=norm.variance_epsilon,
-        ),
-    )
+# ``norm(all_reduce(partial) + residual)`` and the new residual, fused: (all_reduce, partial, residual, norm).
+_all_reduce_add_norm = DFlashForCausalLM._all_reduce_add_norm
 
 
 def _block_upper_triangle(block_size: int, device) -> torch.Tensor:
@@ -2951,6 +2940,10 @@ class _DSparkHeadMixin:
         return weights, dspark_weights
 
 
+# ``=1`` runs the GQA DSpark drafter with its TP fusions (see ``GQADSparkForCausalLM._tp_fusions``).
+GQA_TP_FUSIONS_ENV_VAR = "TLLM_DSPARK_GQA_TP_FUSIONS"
+
+
 class GQADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
     """DSpark drafter on a GQA-shaped backbone, from a standalone checkpoint.
 
@@ -2973,6 +2966,33 @@ class GQADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
     # eval_extra_llm_options_dspark{,_nvfp4}.yaml) and pages the context KV;
     # _paged_ctx_cache is False here, so VANILLA is the only route to the arena.
     _default_attention_backend = "TRTLLM"
+
+    # See DFlashForCausalLM._tp_fusions; TLLM_DSPARK_GQA_TP_FUSIONS=1 selects them. Two things change under TP:
+    # - fc reads (captured layers x hidden) input features per row, and every TP rank reads the whole weight on
+    #   each step (35840 features for the Kimi K3.1 Pro drafter: 514 MB as BF16). Split over the TP group, each
+    #   rank reads 1 / tp of it and one all-reduce sums the partials with hidden_norm fused in.
+    # - the inherited block decode leaves o_proj and the MLP's down projection un-reduced, and each all-reduce
+    #   also adds the residual and applies the RMSNorm after it (two kernels fewer per sublayer); the un-reduced
+    #   projections can then run on the drafter's own GEMMs (the overrides below).
+    # Draft-token rounding only: the partial sums and the fused norms round differently from the separate steps,
+    # and the target's verification keeps the output distribution unchanged.
+    _tp_fusions = os.environ.get(GQA_TP_FUSIONS_ENV_VAR, "0") == "1"
+
+    def _block_qkv(self, attn_mod, hidden: torch.Tensor) -> torch.Tensor:
+        # With the fused block decode only: without it this drafter's block decode is the inherited one,
+        # whatever the drafter GEMM switches say.
+        qkv = attn_mod.qkv_proj
+        fused = self._block_fuses_reduces()
+        out = draft_gemm(hidden, qkv.weight, "qkv") if fused and _plain(qkv) else None
+        return out if out is not None else super()._block_qkv(attn_mod, hidden)
+
+    def _block_o_proj_partial(self, attn_mod, attn_output: torch.Tensor) -> torch.Tensor:
+        o_proj = attn_mod.o_proj
+        out = draft_gemm(attn_output, o_proj.weight, "o_proj") if _plain(o_proj) else None
+        return out if out is not None else super()._block_o_proj_partial(attn_mod, attn_output)
+
+    def _block_mlp_partial(self, mlp, hidden: torch.Tensor) -> torch.Tensor:
+        return _draft_mlp(mlp, hidden, AllReduceParams(enable_allreduce=False))
 
     def __init__(
         self,
