@@ -435,6 +435,52 @@ def test_deferred_mlp_preserves_shards_for_excluded_projections(
     torch.testing.assert_close(down.weight, weight[:, 96:], rtol=0, atol=0)
 
 
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and get_sm_version() in (100, 103)),
+    reason="FP8 block-scale packed SM100 FFN path requires SM100 or SM103",
+)
+def test_fp8_block_scales_forward_with_excluded_ff_down_proj() -> None:
+    torch.manual_seed(0)
+    config = _make_model_config(
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.FP8_BLOCK_SCALES,
+            exclude_modules=["*ff.down_proj"],
+        ),
+        dynamic_weight_quant=True,
+        num_layers=1,
+        num_refiner_layers=0,
+        hidden_size=128,
+        ffn_dim=256,
+        text_dim=128,
+        time_embed_dim=128,
+        num_attention_heads=1,
+        attention_head_dim=128,
+    )
+    model = h3.MiniMaxH3Transformer3DModel(config).to("cuda").eval()
+    block_ff = model.transformer_blocks[0].ff
+    assert block_ff.gate_up_proj.has_fp8_block_scales
+    assert not block_ff.down_proj.has_fp8_block_scales
+    assert block_ff.down_proj.packed_sm100
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("weight_scale") or ("norm" in name and name.endswith("weight")):
+                param.fill_(1.0)
+            elif param.dtype == torch.float8_e4m3fn:
+                param.fill_(0.0625)
+            else:
+                param.fill_(0.01)
+    model.post_load_weights()
+    inputs = _model_inputs("cuda") | {
+        "encoder_hidden_states": torch.randn(1, 1, 128, device="cuda"),
+    }
+    with torch.inference_mode():
+        out = model(**inputs)
+    assert out.sample.shape == (1, 2, 2)
+    assert out.audio_sample.shape == (1, 1, 3)
+    assert torch.isfinite(out.sample).all()
+    assert torch.isfinite(out.audio_sample).all()
+
+
 def test_post_load_quantizes_nvfp4_projections_like_fp8() -> None:
     """NVFP4 gets the same FP32-projection treatment as FP8: they are quantized."""
     model = h3.MiniMaxH3Transformer3DModel(_make_dynamic_nvfp4_model_config())
@@ -1571,10 +1617,12 @@ def test_ref2va_norm_initialization_supports_deferred_weight_loading() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="uses the CUDA op")
-def test_provider_failure_propagates_without_permanent_latch(monkeypatch):
-    calls = []
+def test_provider_failure_propagates_without_permanent_latch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
 
-    def fail(*args, **kwargs):
+    def fail(*args: object, **kwargs: object) -> torch.Tensor:
         calls.append(1)
         raise RuntimeError("test JIT failure")
 

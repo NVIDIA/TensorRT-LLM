@@ -542,6 +542,17 @@ class MiniMaxH3TransformerBlock(nn.Module):
         )
         self._fused_adaln = h3_adaln_supported(hidden_size, model_config.torch_dtype)
 
+    def _can_use_fused_adaln(self, hidden_states: torch.Tensor) -> bool:
+        """Return True when this block's fused AdaLN sequence can run on ``hidden_states``."""
+        return h3_norm_mod.can_use(
+            enabled=self._fused_adaln,
+            hidden_states=hidden_states,
+            norm_weight=getattr(self.norm1, "weight", None),
+        ) and h3_gate_res_norm_mod.can_use(
+            enabled=self._fused_adaln,
+            hidden_states=hidden_states,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -558,7 +569,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         prev_gate_mlp: Optional[torch.Tensor] = None,
         defer_mlp_residual: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if h3_gate_res_norm_mod.can_use(enabled=self._fused_adaln, hidden_states=hidden_states):
+        if self._can_use_fused_adaln(hidden_states):
             return self._forward_fused_adaln(
                 hidden_states,
                 temb,

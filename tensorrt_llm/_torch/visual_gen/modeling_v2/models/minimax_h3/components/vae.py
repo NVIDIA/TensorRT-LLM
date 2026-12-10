@@ -417,8 +417,6 @@ class MiniMaxH3QuackSwiGLU(torch.nn.Module):
     pre-activation HBM round-trip.
     """
 
-    backend = "quack"
-
     def __init__(self, proj: torch.nn.Linear, *, tuned: bool = False) -> None:
         super().__init__()
         self.tuned = bool(tuned)
@@ -442,8 +440,6 @@ class MiniMaxH3QuackSwiGLU(torch.nn.Module):
 
 class MiniMaxH3TritonSwiGLU(torch.nn.Module):
     """FP16 ``nn.Linear`` followed by custom Triton ``vae_swiglu_fp16`` for Video VAE blocks."""
-
-    backend = "triton"
 
     def __init__(self, proj: torch.nn.Linear) -> None:
         super().__init__()

@@ -109,7 +109,7 @@ class H3NormMod(OpWrapper):
         enabled: bool,
         hidden_states: torch.Tensor,
         norm_weight: torch.Tensor | None,
-        mod_out: torch.Tensor,
+        mod_out: torch.Tensor | None = None,
     ) -> bool:
         return (
             enabled
@@ -118,7 +118,7 @@ class H3NormMod(OpWrapper):
             and hidden_states.is_cuda
             and norm_weight is not None
             and norm_weight.dtype == torch.bfloat16
-            and mod_out.dtype == torch.bfloat16
+            and (mod_out is None or mod_out.dtype == torch.bfloat16)
         )
 
     def __call__(self, x, w, mod, idx, eps, scale_col, shift_col):

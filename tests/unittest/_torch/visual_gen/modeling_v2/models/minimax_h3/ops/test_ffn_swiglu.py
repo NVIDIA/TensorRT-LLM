@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -44,7 +45,9 @@ def test_h3_gate_up_swiglu_guards_reject_ineligible_projection_or_cpu(overrides)
 
 
 @pytest.mark.cpu_only
-def test_h3_ffn_swiglu_cute_compile_failure_propagates_and_recovers(monkeypatch):
+def test_h3_ffn_swiglu_cute_compile_failure_propagates_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cuda_dev = torch.device("cuda:0")
     x = SimpleNamespace(
         ndim=2,
@@ -78,7 +81,7 @@ def test_h3_ffn_swiglu_cute_compile_failure_propagates_and_recovers(monkeypatch)
         lambda shape, *, dtype, device: torch.zeros(shape, dtype=dtype),
     )
 
-    def _boom(_device):
+    def _boom(_device: torch.device) -> Callable[..., None]:
         raise RuntimeError("transient compile error")
 
     monkeypatch.setattr(ffn_swiglu_cute_module, "_get_compiled", _boom)
@@ -89,11 +92,11 @@ def test_h3_ffn_swiglu_cute_compile_failure_propagates_and_recovers(monkeypatch)
     compile_calls = 0
     run_calls: list[tuple[int, int]] = []
 
-    def _fake_kernel(_x, _w, out):
+    def _fake_kernel(_x: object, _w: object, out: torch.Tensor) -> None:
         out.fill_(3.0)
         run_calls.append(tuple(out.shape))
 
-    def _fake_get_compiled(_dev):
+    def _fake_get_compiled(_dev: torch.device) -> Callable[..., None]:
         nonlocal compile_calls
         compile_calls += 1
         return _fake_kernel

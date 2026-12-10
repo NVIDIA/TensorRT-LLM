@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Callable
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -48,7 +50,7 @@ def test_prepare_audio_vae_decoder_folds_weight_norm_bit_exact():
 
 
 @pytest.mark.cpu_only
-def test_create_fused_vae_swiglu_returns_distinct_backend_modules():
+def test_create_fused_vae_swiglu_returns_distinct_backend_modules() -> None:
     proj = torch.nn.Linear(16, 32, bias=True, dtype=torch.float16)
     quack = create_fused_vae_swiglu(proj, backend="quack", tuned=False)
     triton = create_fused_vae_swiglu(proj, backend="triton")
@@ -61,6 +63,98 @@ def test_create_fused_vae_swiglu_returns_distinct_backend_modules():
     assert not hasattr(triton, "weight")
     with pytest.raises(ValueError, match="Unsupported fused SwiGLU backend"):
         create_fused_vae_swiglu(proj, backend="unknown")
+
+
+@pytest.mark.cpu_only
+def test_h3_vae_qkv_qk_rope_cute_compile_failure_propagates_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cuda_dev = torch.device("cuda:0")
+    batch, seq_len = 1, 2
+
+    def _fake_tensor(shape: tuple[int, ...], dtype: torch.dtype) -> SimpleNamespace:
+        ns = SimpleNamespace(
+            shape=shape,
+            ndim=len(shape),
+            dtype=dtype,
+            device=cuda_dev,
+            is_cuda=True,
+        )
+        ns.view = lambda *new_shape: SimpleNamespace(
+            shape=(batch * seq_len, new_shape[-1]),
+            ndim=2,
+            dtype=dtype,
+            device=cuda_dev,
+            is_cuda=True,
+        )
+        return ns
+
+    x = _fake_tensor((batch, seq_len, VAE_QKV_HIDDEN_DIM), torch.float16)
+    weight = _fake_tensor((VAE_QKV_QKV_DIM, VAE_QKV_HIDDEN_DIM), torch.float16)
+    bias = _fake_tensor((VAE_QKV_QKV_DIM,), torch.float16)
+    cos = _fake_tensor((batch, seq_len, VAE_QKV_ROTARY_DIM), torch.float32)
+    sin = _fake_tensor((batch, seq_len, VAE_QKV_ROTARY_DIM), torch.float32)
+
+    monkeypatch.setattr(vae_qkv_cute_module, "_CUTE_AVAILABLE", True)
+    monkeypatch.setattr(vae_qkv_cute_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        vae_qkv_cute_module.torch.cuda, "get_device_capability", lambda _dev=None: (10, 0)
+    )
+    monkeypatch.setattr(vae_qkv_cute_module.torch.cuda, "device", lambda _dev: nullcontext())
+    monkeypatch.setattr(vae_qkv_cute_module, "_ensure_aligned_32", lambda t: t)
+    monkeypatch.setattr(
+        vae_qkv_cute_module.torch,
+        "empty",
+        lambda shape, *, dtype, device: torch.zeros(shape, dtype=dtype),
+    )
+    monkeypatch.setattr(
+        vae_qkv_cute_module,
+        "_fallback_vae_qkv_qk_rope",
+        lambda *_a, **_kw: pytest.fail("compile failure must not silently fall back"),
+    )
+
+    def _boom(_tensors: tuple[object, ...]) -> Callable[..., None]:
+        raise RuntimeError("transient vae qkv compile error")
+
+    monkeypatch.setattr(vae_qkv_cute_module, "_get_compiled_vae_qkv_qk_rope_cute", _boom)
+    with pytest.raises(RuntimeError, match="transient vae qkv compile error"):
+        vae_qkv_cute_module._vae_qkv_qk_rope_cute_op._init_fn(x, weight, bias, cos, sin)
+    assert vae_qkv_cute_module.vae_qkv_qk_rope_cute_available(cuda_dev) is True
+
+    compile_calls = 0
+
+    def _fake_kernel(
+        _x: object,
+        _w: object,
+        _b: object,
+        _cos: object,
+        _sin: object,
+        q_out: torch.Tensor,
+        k_out: torch.Tensor,
+        v_out: torch.Tensor,
+    ) -> None:
+        q_out.fill_(1.0)
+        k_out.fill_(2.0)
+        v_out.fill_(3.0)
+
+    def _fake_get_compiled(_tensors: tuple[object, ...]) -> Callable[..., None]:
+        nonlocal compile_calls
+        compile_calls += 1
+        return _fake_kernel
+
+    monkeypatch.setattr(
+        vae_qkv_cute_module, "_get_compiled_vae_qkv_qk_rope_cute", _fake_get_compiled
+    )
+    q_out, k_out, v_out = vae_qkv_cute_module._vae_qkv_qk_rope_cute_op._init_fn(
+        x, weight, bias, cos, sin
+    )
+    assert compile_calls == 1
+    expected_shape = (batch, seq_len, VAE_QKV_NUM_HEADS, VAE_QKV_HEAD_DIM)
+    assert q_out.shape == expected_shape and k_out.shape == expected_shape
+    assert v_out.shape == expected_shape
+    assert float(q_out[0, 0, 0, 0]) == 1.0
+    assert float(k_out[0, 0, 0, 0]) == 2.0
+    assert float(v_out[0, 0, 0, 0]) == 3.0
 
 
 @pytest.mark.cpu_only

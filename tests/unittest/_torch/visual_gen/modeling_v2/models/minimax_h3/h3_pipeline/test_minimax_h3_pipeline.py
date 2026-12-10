@@ -430,6 +430,7 @@ def test_pipeline_keeps_torch_compile_enabled(
 
     def _config(torch_compile: TorchCompileConfig) -> SimpleNamespace:
         return SimpleNamespace(
+            device="cuda",
             extra_attrs={},
             mapping=SimpleNamespace(world_size=1, tp_size=1),
             visual_gen_mapping=None,
@@ -513,6 +514,7 @@ def test_trtllm_attention_rejects_unvalidated_gpu(
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: capability)
     config = SimpleNamespace(
+        device="cuda",
         extra_attrs={},
         mapping=SimpleNamespace(world_size=1, tp_size=1),
         visual_gen_mapping=None,
@@ -535,6 +537,7 @@ def test_trtllm_attention_accepts_supported_gpu(
         lambda self, config: torch.nn.Module.__init__(self),
     )
     config = SimpleNamespace(
+        device="cuda",
         extra_attrs={},
         mapping=SimpleNamespace(world_size=1, tp_size=1),
         visual_gen_mapping=None,
@@ -634,7 +637,7 @@ def test_trtllm_attention_validates_configured_device(monkeypatch: pytest.Monkey
         MiniMaxH3Pipeline(_cfg("cuda:1"))
     assert queried == ["cuda:1"]
 
-    def _forbid_query(*_args, **_kwargs):
+    def _forbid_query(*_args: object, **_kwargs: object) -> None:
         pytest.fail("get_device_capability must not be called for CPU or unavailable CUDA")
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", _forbid_query)

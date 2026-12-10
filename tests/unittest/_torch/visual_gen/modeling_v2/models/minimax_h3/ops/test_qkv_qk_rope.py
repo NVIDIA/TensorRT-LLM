@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -60,7 +61,9 @@ def test_h3_qkv_qk_norm_rope_guards_reject_ineligible_module_or_cpu(monkeypatch)
 
 
 @pytest.mark.cpu_only
-def test_h3_qkv_qk_rope_cute_compile_failure_propagates_and_recovers(monkeypatch):
+def test_h3_qkv_qk_rope_cute_compile_failure_propagates_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cuda_dev = torch.device("cuda:0")
     seq_len = 4
     x = SimpleNamespace(
@@ -99,7 +102,7 @@ def test_h3_qkv_qk_rope_cute_compile_failure_propagates_and_recovers(monkeypatch
         lambda shape, *, dtype, device: torch.zeros(shape, dtype=dtype),
     )
 
-    def _boom(_device):
+    def _boom(_device: torch.device) -> Callable[..., None]:
         raise RuntimeError("transient qkv compile error")
 
     monkeypatch.setattr(qkv_qk_rope_cute_module, "_get_compiled", _boom)
@@ -110,13 +113,23 @@ def test_h3_qkv_qk_rope_cute_compile_failure_propagates_and_recovers(monkeypatch
     compile_calls = 0
     run_calls: list[int] = []
 
-    def _fake_kernel(_x, _w, _wq, _wk, _cos, _sin, q_out, k_out, v_out):
+    def _fake_kernel(
+        _x: object,
+        _w: object,
+        _wq: object,
+        _wk: object,
+        _cos: object,
+        _sin: object,
+        q_out: torch.Tensor,
+        k_out: torch.Tensor,
+        v_out: torch.Tensor,
+    ) -> None:
         q_out.fill_(1.0)
         k_out.fill_(2.0)
         v_out.fill_(3.0)
         run_calls.append(q_out.shape[0])
 
-    def _fake_get_compiled(_dev):
+    def _fake_get_compiled(_dev: torch.device) -> Callable[..., None]:
         nonlocal compile_calls
         compile_calls += 1
         return _fake_kernel
