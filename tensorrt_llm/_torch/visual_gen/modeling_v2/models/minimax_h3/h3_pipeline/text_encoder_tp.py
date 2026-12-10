@@ -195,6 +195,8 @@ class _TextBlock(nn.Module):
 class MiniMaxH3TensorParallelTextEncoder(nn.Module):
     """Encode one prompt through the first target_layer Qwen3-VL text blocks."""
 
+    _text_encoder_is_fused = True
+
     def __init__(
         self,
         text_config: Any,

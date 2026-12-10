@@ -6,8 +6,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.vae import (
     _prepare_audio_vae_decoder,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline import (
+    pipeline as h3_pipeline,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
+    MiniMaxH3Pipeline,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
     vae_qkv_qk_rope_cute as vae_qkv_cute_module,
@@ -30,6 +37,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.vae import
     h3_vae_swiglu,
 )
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.visual_gen.args import AttentionConfig, CpuOffloadConfig
 
 
 @pytest.mark.cpu_only
@@ -42,6 +50,43 @@ def test_prepare_audio_vae_decoder_folds_weight_norm_bit_exact():
     assert not hasattr(conv, "weight_g") and not hasattr(conv, "weight_v")
     actual = conv(x).detach()
     torch.testing.assert_close(actual, expected, rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("modern", [False, True], ids=["legacy", "parametrizations"])
+def test_post_load_audio_offload_preserves_cuda_weight_norm(
+    monkeypatch: pytest.MonkeyPatch, modern: bool
+) -> None:
+    torch.manual_seed(67)
+    normalize = (
+        torch.nn.utils.parametrizations.weight_norm if modern else torch.nn.utils.weight_norm
+    )
+    audio = normalize(torch.nn.Conv1d(17, 64, kernel_size=7, bias=False))
+    reference = normalize(torch.nn.Conv1d(17, 64, kernel_size=7, bias=False).cuda())
+    reference.load_state_dict(audio.state_dict())
+    inputs = torch.randn(1, 17, 16, device="cuda")
+    with torch.no_grad():
+        expected = reference(inputs)
+        expected_weight = reference.weight.detach().clone()
+    monkeypatch.setattr(
+        h3_pipeline,
+        "MiniMaxH3Transformer3DModel",
+        lambda *args, **kwargs: torch.nn.Linear(2, 2, bias=False),
+    )
+    config = DiffusionPipelineConfig(
+        model_configs={"transformer": DiffusionModelConfig(pretrained_config=SimpleNamespace())},
+        device="cuda",
+        attention=AttentionConfig(backend="VANILLA"),
+        cpu_offload_config=CpuOffloadConfig(enable=True, stages=["audio_vae"]),
+    )
+    pipeline = MiniMaxH3Pipeline(config)
+    pipeline.audio_vae = audio
+    pipeline.post_load_weights()
+    assert audio.weight.device.type == "cpu"
+    audio.cuda()
+    torch.testing.assert_close(audio.weight, expected_weight, rtol=0, atol=0)
+    with torch.no_grad():
+        torch.testing.assert_close(audio(inputs), expected, rtol=0, atol=0)
 
 
 @pytest.mark.cpu_only

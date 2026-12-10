@@ -29,9 +29,10 @@ arena and the original module parameters/buffers are rebound to views of that
 storage.
 """
 
+import sys
 import time
 import weakref
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterator, Mapping, Sequence
 
@@ -39,10 +40,35 @@ import torch
 import torch.nn as nn
 from torch._prims_common import is_non_overlapping_and_dense_or_false
 
+from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
+
+
+def _release_call_traceback(error: BaseException) -> None:
+    """Release this invocation's failed frames without touching older traceback frames."""
+    owner = sys._getframe(1)
+    pending: list[BaseException | None] = [error]
+    visited: set[int] = set()
+    while pending:
+        failure = pending.pop()
+        if failure is None or id(failure) in visited:
+            continue
+        visited.add(id(failure))
+        traceback = failure.__traceback__
+        while traceback is not None:
+            ancestor = traceback.tb_frame
+            while ancestor is not None and ancestor is not owner:
+                ancestor = ancestor.f_back
+            if ancestor is None:
+                break
+            traceback = traceback.tb_next
+        if traceback is failure.__traceback__:
+            continue
+        failure.__traceback__ = traceback
+        pending.extend((failure.__cause__, failure.__context__))
 
 
 def _align_offset(offset: int, alignment: int = 256) -> int:
@@ -367,23 +393,59 @@ class ModuleOffloadManager:
         views: tuple[nn.Parameter | torch.Tensor, ...],
     ) -> None:
         for spec, view in zip(layout.specs, views, strict=True):
-            if spec.is_parameter:
-                if not isinstance(view, nn.Parameter):
-                    raise TypeError(
-                        f"Expected offload view '{spec.name}' to be an nn.Parameter, "
-                        f"got {type(view).__name__}"
-                    )
-                spec.owner.register_parameter(spec.name, view)
-                metadata = getattr(spec.owner, "rebuild_tensor_metadata", {})
-                if spec.name in metadata:
-                    metadata[spec.name]["param"] = view
-            else:
-                if not isinstance(view, torch.Tensor):
-                    raise TypeError(
-                        f"Expected offload view '{spec.name}' to be a torch.Tensor, "
-                        f"got {type(view).__name__}"
-                    )
-                spec.owner.register_buffer(spec.name, view, persistent=spec.persistent)
+            self._bind_view(spec, view)
+
+    @staticmethod
+    def _bind_view(spec: _FlatTensorSpec, view: nn.Parameter | torch.Tensor) -> None:
+        if spec.is_parameter:
+            if not isinstance(view, nn.Parameter):
+                raise TypeError(
+                    f"Expected offload view '{spec.name}' to be an nn.Parameter, "
+                    f"got {type(view).__name__}"
+                )
+            spec.owner.register_parameter(spec.name, view)
+            metadata = getattr(spec.owner, "rebuild_tensor_metadata", {})
+            if spec.name in metadata:
+                metadata[spec.name]["param"] = view
+        else:
+            if not isinstance(view, torch.Tensor):
+                raise TypeError(
+                    f"Expected offload view '{spec.name}' to be a torch.Tensor, "
+                    f"got {type(view).__name__}"
+                )
+            spec.owner.register_buffer(spec.name, view, persistent=spec.persistent)
+
+    def _component_cpu_views(self, layout: _StageLayout) -> tuple[nn.Parameter | torch.Tensor, ...]:
+        views: list[nn.Parameter | torch.Tensor] = []
+        aliases: dict[tuple[int, int, torch.dtype], torch.Tensor] = {}
+        for spec in layout.specs:
+            key = (spec.offset, spec.nbytes, spec.dtype)
+            if key not in aliases:
+                tensor = getattr(spec.owner, spec.name).detach().cpu()
+                if tensor.untyped_storage().nbytes() > spec.nbytes:
+                    tensor = tensor.clone()
+                if self.pin_memory:
+                    tensor = maybe_pin_memory(tensor)
+                aliases[key] = tensor
+            tensor = aliases[key].as_strided(spec.shape, spec.stride)
+            view = (
+                nn.Parameter(tensor, requires_grad=spec.requires_grad)
+                if spec.is_parameter
+                else tensor
+            )
+            self._bind_view(spec, view)
+            views.append(view)
+        return tuple(views)
+
+    def _resize_gpu_arena(self, num_bytes: int) -> None:
+        if self.gpu_arena is not None and self.gpu_arena.numel() == num_bytes:
+            return
+        self.gpu_arena = None
+        for layout in self.layouts.values():
+            layout.gpu_views = ()
+        self.gpu_arena = self._allocate_gpu_arena(num_bytes)
+        for layout in self.layouts.values():
+            layout.gpu_views = self._make_views(layout, self.gpu_arena)
 
     def initialize(self) -> None:
         """Allocate packed storage, copy current tensors, and bind CPU views."""
@@ -436,17 +498,21 @@ class ModuleOffloadManager:
         layout = self._get_layout(name)
         if self.active_stage_name == name:
             return
-        if layout.cpu_storage is None or self.gpu_arena is None:
+        if not layout.cpu_views or self.gpu_arena is None:
             raise RuntimeError("ModuleOffloadManager must be initialized before staging")
 
         if self.active_stage_name is not None:
             self._rebind_to_cpu(self.active_stage_name)
             self.active_stage_name = None
 
-        src = layout.cpu_storage.narrow(0, 0, layout.nbytes)
-        dst = self.gpu_arena.narrow(0, 0, layout.nbytes)
         try:
-            dst.copy_(src, non_blocking=layout.cpu_storage.is_pinned())
+            if layout.cpu_storage is not None:
+                src = layout.cpu_storage.narrow(0, 0, layout.nbytes)
+                dst = self.gpu_arena.narrow(0, 0, layout.nbytes)
+                dst.copy_(src, non_blocking=layout.cpu_storage.is_pinned())
+            else:
+                for cpu_view, gpu_view in zip(layout.cpu_views, layout.gpu_views, strict=True):
+                    gpu_view.detach().copy_(cpu_view.detach(), non_blocking=cpu_view.is_pinned())
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
         except RuntimeError as e:
@@ -500,9 +566,11 @@ class OffloadPipeline:
             pin_memory=self.pin_memory,
         )
 
-    def _build_stage_modules(self) -> dict[str, nn.Module]:
+    def _build_stage_modules(
+        self, stages: Sequence[OffloadPipelineStage] | None = None
+    ) -> dict[str, nn.Module]:
         stage_modules: dict[str, nn.Module] = {}
-        for stage in self.stages:
+        for stage in self.stages if stages is None else stages:
             stage_name = self._stage_name(stage)
             if not stage:
                 raise ValueError("Offload pipeline stages must have at least one component")
@@ -528,6 +596,54 @@ class OffloadPipeline:
     def initialize(self) -> None:
         """Allocate and populate backing storage for all configured stages."""
         self.manager.initialize()
+
+    @contextmanager
+    def replacing_component(self, name: str, component: nn.Module) -> Iterator[None]:
+        """Recover one non-nested component swap, preserving unrelated stage storage."""
+        previous_component = self.components[name]
+        manager = self.manager
+        if manager.gpu_arena is None:
+            raise RuntimeError("OffloadPipeline must be initialized before replacement")
+        stages = tuple(stage for stage in self.stages if name in stage)
+        previous_layouts = {
+            self._stage_name(stage): manager.layouts[self._stage_name(stage)] for stage in stages
+        }
+        previous_modules = {name: manager.stages[name] for name in previous_layouts}
+        previous_capacity = manager.gpu_arena.numel()
+        replacements: dict[str, _StageLayout] = {}
+        setup_complete = False
+        try:
+            self.cleanup()
+            self.components[name] = component
+            modules = self._build_stage_modules(stages)
+            for stage_name, module in modules.items():
+                layout = manager._collect_stage_layout(stage_name, module)
+                layout.cpu_views = manager._component_cpu_views(layout)
+                replacements[stage_name] = layout
+            required_capacity = max(
+                [previous_capacity, *(layout.nbytes for layout in replacements.values())]
+            )
+            manager._resize_gpu_arena(required_capacity)
+            for stage_name, layout in replacements.items():
+                layout.gpu_views = manager._make_views(layout, manager.gpu_arena)
+                manager.layouts[stage_name] = layout
+                manager.stages[stage_name] = modules[stage_name]
+            setup_complete = True
+            yield
+        except BaseException as error:
+            self.cleanup()
+            self.components[name] = previous_component
+            for layout in replacements.values():
+                manager._bind_views(layout, layout.cpu_views)
+                layout.gpu_views = ()
+            manager.layouts.update(previous_layouts)
+            manager.stages.update(previous_modules)
+            if not setup_complete:
+                _release_call_traceback(error)
+            manager._resize_gpu_arena(previous_capacity)
+            for stage_name in previous_layouts:
+                manager._rebind_to_cpu(stage_name)
+            raise
 
     @staticmethod
     def _stage_name(stage: Sequence[str] | str) -> str:
@@ -705,3 +821,9 @@ class PipelineOffloader:
     def context_if_requested(self, component_name: str) -> AbstractContextManager:
         """Return an offload context for ``component_name``, active only if configured."""
         return self.context(component_name, enable=component_name in self.requested_components())
+
+    def replacing_component(self, name: str, component: nn.Module) -> AbstractContextManager:
+        """Keep component ownership synchronized across a recoverable replacement."""
+        if self._offload_pipeline is None:
+            return nullcontext()
+        return self._offload_pipeline.replacing_component(name, component)

@@ -26,6 +26,7 @@ from PIL import Image
 
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.offloading import _release_call_traceback
 from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm._utils import mpi_disabled
@@ -33,6 +34,7 @@ from tensorrt_llm.logger import logger
 
 from ..components.dense_attention import PADDED_ATTENTION
 from ..components.linear import TensorParallelSubgroup
+from ..components.text_encoder import encode_text_tokens
 from ..components.transformer import (
     MiniMaxH3Transformer3DModel,
     takes_key_padding_mask,
@@ -84,7 +86,6 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     "configurations do not support the required packed-row padding mask."
                 )
         self._setup_text_encoder_group(world_size)
-        self._text_encoder_is_fused = False
         self._text_encoder_checkpoint_dir: str | None = None
 
         self.workflow = pipeline_config.extra_attrs.get("workflow", "fl2va")
@@ -268,25 +269,36 @@ class MiniMaxH3Pipeline(H3PipelineBase):
         checkpoint_dir: str,
         token_ids: list[int],
         vision_inputs: dict[str, torch.Tensor],
-    ) -> tuple[object, torch.Tensor]:
+    ) -> torch.Tensor:
         candidate = super()._load_text_encoder(
             checkpoint_dir,
             self.device,
             self.offloader.requested_components(),
         )
-        prev = self.text_encoder
-        self.text_encoder = candidate
-        try:
-            embeds = super()._encode_text_tokens(token_ids, vision_inputs)
-            return candidate, embeds
-        except Exception:
-            self.text_encoder = prev
-            del candidate
-            raise
+        with self.offloader.replacing_component("text_encoder", candidate):
+            try:
+                embeds = encode_text_tokens(
+                    candidate,
+                    self.processor,
+                    token_ids,
+                    vision_inputs,
+                    device=self.device,
+                    dtype=self.dtype,
+                    offloader=self.offloader,
+                )
+                if self.offloader.offload_pipeline is None:
+                    self.text_encoder = candidate
+            except BaseException as error:
+                _release_call_traceback(error)
+                raise
+        return embeds
 
     def _encode_text_tokens(
         self, token_ids: list[int], vision_inputs: dict[str, torch.Tensor]
     ) -> torch.Tensor:
+        runtime = self.offloader.offload_pipeline
+        if runtime is not None:
+            self.text_encoder = runtime.components["text_encoder"]
         if self._uses_tensor_parallel_text_encoder:
             input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
             if vision_inputs:
@@ -297,7 +309,7 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                 )
             with self.offloader.context_if_requested("text_encoder"):
                 return self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)
-        if getattr(self, "_text_encoder_is_fused", False):
+        if getattr(self.text_encoder, "_text_encoder_is_fused", False):
             if vision_inputs:
                 checkpoint_dir = getattr(self, "_text_encoder_checkpoint_dir", None)
                 if checkpoint_dir is None:
@@ -310,30 +322,32 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     "for vision-conditioned request."
                 )
                 old_encoder = self.text_encoder
-                err: Exception | None = None
                 try:
+                    if runtime is not None:
+                        runtime.cleanup()
                     if old_encoder is not None:
                         old_encoder.to("cpu")
                     if self.device.type == "cuda":
                         torch.cuda.empty_cache()
-                    candidate, embeds = self._try_load_and_encode_hf_text_encoder(
+                    embeds = self._try_load_and_encode_hf_text_encoder(
                         checkpoint_dir, token_ids, vision_inputs
                     )
-                except Exception as exc:
-                    err = exc
-                if err is not None:
-                    # Break traceback references so any partially loaded candidate is freed before rollback.
-                    err.__traceback__ = None
+                except BaseException as error:
+                    _release_call_traceback(error)
                     gc.collect()
                     if self.device.type == "cuda":
                         torch.cuda.empty_cache()
-                    if old_encoder is not None:
+                    selected = runtime.components["text_encoder"] if runtime else self.text_encoder
+                    if (
+                        "text_encoder" not in self.offloader.requested_components()
+                        and selected is old_encoder
+                    ):
                         old_encoder.to(self.device)
-                        self.text_encoder = old_encoder
-                    raise err
-                self.text_encoder = candidate
+                    raise
+                finally:
+                    if runtime is not None:
+                        self.text_encoder = runtime.components["text_encoder"]
                 del old_encoder
-                self._text_encoder_is_fused = False
                 return embeds
             input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
             with self.offloader.context_if_requested("text_encoder"):
@@ -363,32 +377,27 @@ class MiniMaxH3Pipeline(H3PipelineBase):
 
     def _load_text_encoder(self, checkpoint_dir, device, offloaded):
         self._text_encoder_checkpoint_dir = checkpoint_dir
-        self._text_encoder_is_fused = False
         if not self._loads_text_encoder_on_this_rank:
             logger.info("MiniMax-H3 rank %d receives prompt embeddings from rank 0", self.rank)
             return None
         if self._uses_tensor_parallel_text_encoder:
-            self._text_encoder_is_fused = True
             return self._load_tensor_parallel_text_encoder(checkpoint_dir, device)
         sleep_active = (
             getattr(self, "_sleep_loading", False)
             or getattr(self, "_sleep_manager", None) is not None
         )
-        cpu_offload_cfg = getattr(self.pipeline_config, "cpu_offload_config", None)
-        offload_active = bool(offloaded) or bool(getattr(cpu_offload_cfg, "enable", False))
         if (
             device.type == "cuda"
             and self.workflow != "ref2va"
             and not sleep_active
-            and not offload_active
             and text_causal_attention_available()
         ):
             logger.info(
                 "MiniMax-H3 loading fused 50-layer text-only encoder at tp_size=1 "
                 "(replaces 64-layer HF Qwen3-VL for text-only prompts, saving ~15 GiB VRAM)"
             )
-            self._text_encoder_is_fused = True
-            return self._load_tensor_parallel_text_encoder(checkpoint_dir, device)
+            load_device = torch.device("cpu") if "text_encoder" in offloaded else device
+            return self._load_tensor_parallel_text_encoder(checkpoint_dir, load_device)
         return super()._load_text_encoder(checkpoint_dir, device, offloaded)
 
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:

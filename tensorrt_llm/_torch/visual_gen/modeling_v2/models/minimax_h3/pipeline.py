@@ -381,7 +381,7 @@ class H3PipelineBase(BasePipeline):
             )
             _prepare_vae_decoder(self.vae, cache_rope=not managed_vae)
         if self.audio_vae is not None:
-            removed = _prepare_audio_vae_decoder(self.audio_vae)
+            removed = _prepare_audio_vae_decoder(self.audio_vae, device=self.device)
             if removed:
                 logger.info(
                     f"MiniMax-H3 audio VAE: folded {removed} weight_norm modules into static weights"
