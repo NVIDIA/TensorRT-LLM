@@ -4063,6 +4063,9 @@ class _CleanupStub:
 
     _executor_loop_cleanup = PyExecutor._executor_loop_cleanup
     _flush_staged_responses = PyExecutor._flush_staged_responses
+    _wake_on_resource_governor_queue = PyExecutor._wake_on_resource_governor_queue
+    _resource_governor_woken = None
+    _resource_governor_watched_fd = None
 
 
 class TestExecutorLoopCleanup:
@@ -4088,6 +4091,30 @@ class TestExecutorLoopCleanup:
 
         assert stub.is_shutdown is True
         assert "notify_all" in stub._events
+
+    @pytest.mark.parametrize("kind", ["in_process", "zeromq"])
+    def test_the_resource_governor_wake_leaves_with_the_loop(self, monkeypatch, kind):
+        """The loop's exit takes the governor's wake off the doorbell: the
+        in-process queue's ring, or the watch on the multi-process queue's
+        socket, whose number a later file may reuse."""
+        from tensorrt_llm._torch.pyexecutor import py_executor
+
+        doorbell = Mock()
+        monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+        queue = Mock(spec=["set_ring"] if kind == "in_process" else ["fileno"])
+        if kind == "zeromq":
+            queue.fileno.return_value = 42
+        stub = _CleanupStub()
+        stub._wake_on_resource_governor_queue(queue)  # a loop head's drain
+
+        stub._executor_loop_cleanup()
+
+        if kind == "in_process":
+            rings = [ring.args for ring in queue.set_ring.call_args_list]
+            assert rings == [(doorbell.ring,), (None,)]
+        else:
+            doorbell.watch.assert_called_once_with(42)
+            doorbell.unwatch.assert_called_once_with(42)
 
 
 _STATE_GENERATION_IN_PROGRESS = LlmRequestState.GENERATION_IN_PROGRESS

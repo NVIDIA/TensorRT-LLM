@@ -5550,6 +5550,12 @@ class PyExecutor:
         if keepalive is not None:
             keepalive.close()
 
+        # The resource governor's wake leaves with the loop that drained its
+        # queue: a descriptor the doorbell still watched would read the events
+        # of a later file that reuses its number as rings.
+        if getattr(self, "_resource_governor_woken", None) is not None:
+            self._wake_on_resource_governor_queue(None)
+
         for i in range(self.num_micro_batches):
             try:
                 self.wait_on_pp_send_handles(self.send_handles, i)
