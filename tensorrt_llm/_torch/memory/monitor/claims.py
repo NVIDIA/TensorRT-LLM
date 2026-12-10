@@ -114,6 +114,16 @@ def _attention_workspace_tensors(metadata: Any) -> Iterable[torch.Tensor]:
     return tensors
 
 
+def _attention_cross_buffer_tensors(metadata: Any) -> Iterable[torch.Tensor]:
+    cross = getattr(metadata, "cross", None)
+    if cross is None:
+        return ()
+    pool = getattr(cross, "cuda_graph_buffers", None)
+    if pool is None:
+        return ()
+    return _buffer_pool_tensors(pool)
+
+
 def _claim_owner(
     owner: Any, extractor: Callable[[Any], Iterable[torch.Tensor]], label: str
 ) -> bool:
@@ -138,8 +148,15 @@ def claim_buffer_pool(pool: Any, label: str = MEMORY_BUFFERS) -> bool:
 
 
 def claim_attention_metadata(metadata: Any, label: str = ATTENTION_WORKSPACE) -> bool:
-    """Attribute attention-backend workspace tensors on ``metadata`` to ``label``."""
-    return _claim_owner(metadata, _attention_workspace_tensors, label)
+    """Attribute attention-backend workspace tensors on ``metadata`` to ``label``.
+
+    Also registers a generic ``MEMORY_BUFFERS`` walk for any ``cross.cuda_graph_buffers``
+    pool attached later on encoder-decoder graph metadata.
+    """
+    claimed = _claim_owner(metadata, _attention_workspace_tensors, label)
+    if claimed:
+        _claim_owner(metadata, _attention_cross_buffer_tensors, MEMORY_BUFFERS)
+    return claimed
 
 
 def claim_module_memory(module: torch.nn.Module, label: str) -> bool:
