@@ -231,6 +231,9 @@ def main():
     )
     args = parser.parse_args()
 
+    # TODO: The run without --cluster writes the legacy shared duration file. File a
+    # follow-up PR to stop generating it once the per-cluster files are in use and
+    # verified stable.
     # Resolve output path. clusterKey mirrors the sanitization L0_Test.groovy
     # applies to SlurmPartition.clusterName when it names the per-cluster file
     # (non-alphanumeric chars -> "_").

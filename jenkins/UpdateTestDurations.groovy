@@ -21,7 +21,12 @@ LLM_ROOT = "llm"
 
 UBUNTU_24_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
 TEST_DURATIONS_DIR = "tests/integration/defs/test_durations"
-DURATION_FILE_PATH = "${TEST_DURATIONS_DIR}/.general"
+// Fallback duration file read when a cluster has no file of its own.
+GENERAL_DURATION_FILE_PATH = "${TEST_DURATIONS_DIR}/.general"
+// TODO: Legacy duration file, still generated alongside the per-cluster files and
+// .general. File a follow-up PR to stop generating it (and delete it) once the new
+// duration files are in use and verified stable.
+DURATION_FILE_PATH = "tests/integration/defs/.test_durations"
 // Target repository the updated duration file is committed straight back into.
 TARGET_REPO = "NVIDIA/TensorRT-LLM"
 
@@ -291,12 +296,13 @@ pipeline {
                                         "${LLM_ROOT}/${DURATION_FILE_PATH}",
                                         "${LLM_ROOT}/new_test_durations.json")) {
                                     sh "mkdir -p \$(dirname ${LLM_ROOT}/${DURATION_FILE_PATH}) && cp ${LLM_ROOT}/new_test_durations.json ${LLM_ROOT}/${DURATION_FILE_PATH}"
+                                    sh "mkdir -p \$(dirname ${LLM_ROOT}/${GENERAL_DURATION_FILE_PATH}) && cp ${LLM_ROOT}/new_test_durations.json ${LLM_ROOT}/${GENERAL_DURATION_FILE_PATH}"
                                 }
 
                                 // Same reset-then-overlay treatment for each per-cluster file that
                                 // was generated (clusters with no OpenSearch records were skipped
                                 // upstream, so there's nothing to copy for those).
-                                def trackedPaths = [DURATION_FILE_PATH]
+                                def trackedPaths = [DURATION_FILE_PATH, GENERAL_DURATION_FILE_PATH]
                                 for (clusterName in SlurmConfig.activeClusterNames()) {
                                     def clusterKey = clusterName.replaceAll('[^a-zA-Z0-9]', '_')
                                     def newFile = "new_test_durations_${clusterKey}.json"
