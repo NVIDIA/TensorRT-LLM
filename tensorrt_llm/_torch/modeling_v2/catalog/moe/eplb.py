@@ -657,9 +657,16 @@ class EplbLayer:
                 own tokens can set it to spread them over an expert's replicas.
 
         Raises:
+            ValueError: If `offset_by_ep_rank` is set on a layer registered with
+                `TokenView.GATHERED`: ranks would pick different slots for the same token.
             RuntimeError: Under online EPLB, if this forward has released the layer:
                 the balancer may be rewriting its slots.
         """
+        if offset_by_ep_rank and not self.alltoall:
+            raise ValueError(
+                "offset_by_ep_rank on a layer registered with TokenView.GATHERED: every rank "
+                "routes the same gathered tokens and has to pick the same slots"
+            )
         if self.online:
             if self._released:
                 raise RuntimeError(
