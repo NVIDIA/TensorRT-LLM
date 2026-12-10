@@ -6,6 +6,7 @@ import functools
 import itertools
 import math
 import os
+import weakref
 from dataclasses import replace
 from typing import ClassVar, Dict, List, Optional, Sequence, Tuple, Type
 
@@ -8284,7 +8285,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         """
         kernel_cache = dict()
         buffers = get_memory_buffers()
-        _row_states_initialized = False
+        _initialized_row_states_storages: weakref.WeakSet = weakref.WeakSet()
         _row_states_buffer_name = "sp_mcta_row_states"
         _buf_prefix = "sp_mcta_"
         _kernel_class = SinglePassMultiCTARadixTopKKernel
@@ -8501,9 +8502,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                                 torch.int32,
                                                 buffer_name=buf_name,
                                                 reserve_buffer=reserve)
-            if not cls._row_states_initialized:
+            row_states_storage = row_states.untyped_storage()
+            if row_states_storage not in cls._initialized_row_states_storages:
                 row_states.zero_()
-                cls._row_states_initialized = True
+                cls._initialized_row_states_storages.add(row_states_storage)
 
             # Allocate outputs
             if output_indices is not None:
@@ -8547,7 +8549,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         """
         kernel_cache = dict()
         buffers = get_memory_buffers()
-        _row_states_initialized = False
+        _initialized_row_states_storages: weakref.WeakSet = weakref.WeakSet()
         _row_states_buffer_name = "sp_mcta_cluster_row_states"
         _buf_prefix = "sp_mcta_cluster_"
         _kernel_class = SinglePassMultiCTARadixTopKClusterKernel

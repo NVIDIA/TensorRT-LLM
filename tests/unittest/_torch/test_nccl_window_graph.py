@@ -275,6 +275,20 @@ def test_graph_capture_tracks_capture_pool_and_clears_on_release(monkeypatch):
     finally:
         bufs.buffers.pop("__test_nccl_graph_pool__", None)
 
+    # Default BreakableCUDAGraphCapture allocates distinct nonzero graph pool handles.
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+    )
+
+    handles = iter([(101, 1), (101, 2)])
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: next(handles))
+    c1 = BreakableCUDAGraphCapture(BreakableCUDAGraph())
+    c2 = BreakableCUDAGraphCapture(BreakableCUDAGraph())
+    assert c1._pool == (101, 1)
+    assert c2._pool == (101, 2)
+    assert c1._pool != c2._pool
+
 
 def test_graph_owner_sets_and_restores_owner(monkeypatch):
     pool = (51234, 6789)

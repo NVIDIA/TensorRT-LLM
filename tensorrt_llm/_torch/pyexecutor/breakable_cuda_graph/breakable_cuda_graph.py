@@ -373,7 +373,7 @@ class BreakableCUDAGraphCapture:
         if not isinstance(cuda_graph, BreakableCUDAGraph):
             raise TypeError("cuda_graph must be a BreakableCUDAGraph")
         self.cuda_graph = cuda_graph
-        self._pool = (0, 0) if pool is None else pool
+        self._pool = torch.cuda.graph_pool_handle() if pool is None else pool
         self._stream = stream
         self._capture_error_mode = capture_error_mode
         self._exit_stack: Optional[ExitStack] = None
