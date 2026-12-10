@@ -1,3 +1,7 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Modified by TensorRT-LLM from FlashInfer (Apache-2.0; see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+# SPDX-License-Identifier: Apache-2.0
+
 """VC-Attention operand preparation kernels (CuTe DSL).
 
 ``prepare`` turns bf16 or fp16 ``[B, S, H, D]`` K and V, and Q under
