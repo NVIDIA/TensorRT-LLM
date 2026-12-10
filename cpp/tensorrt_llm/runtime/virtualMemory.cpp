@@ -224,6 +224,8 @@ void OffloadConfigurator::teardown(CUmemGenericAllocationHandle, bool destructin
 
     if (mReadOnly && mBackupValid && mBackedStorage != nullptr)
     {
+        // A failed materialize can roll this allocation back while its restore copy is still queued.
+        TLLM_CU_CHECK(cuStreamSynchronize(mStream));
         return;
     }
 
