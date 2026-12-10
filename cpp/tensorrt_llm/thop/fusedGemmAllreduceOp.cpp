@@ -181,7 +181,7 @@ public:
     std::pair<PersistentWorkspaceInterface*, tensorrt_llm::runtime::IpcNvlsHandle*> getWorkspace(
         GemmAllReduceImplInterface* runner, GemmAllReduceImplInterface::ProblemArgs const& problem,
         AllocationKey const& key, at::ScalarType outputDtype,
-        tensorrt_llm::runtime::IpcNvlsRendezvousPtr const& rendezvous)
+        tensorrt_llm::runtime::IpcNvlsRendezvousPtr const& rendezvous, cudaStream_t stream)
     {
         int M = std::get<0>(problem.problem_size);
         int N = std::get<1>(problem.problem_size);
@@ -199,6 +199,10 @@ public:
         auto handle = mHandles[key];
         if (handle == nullptr)
         {
+            cudaStreamCaptureStatus captureStatus;
+            TLLM_CUDA_CHECK(cudaStreamIsCapturing(stream, &captureStatus));
+            TLLM_CHECK_WITH_INFO(captureStatus == cudaStreamCaptureStatusNone,
+                "GEMM+allreduce workspace must be warmed up on the capture stream before CUDA graph capture");
             TLLM_LOG_DEBUG("Creating allreduce workspace for %s", key.toString().c_str());
             // Every NVLS allocation below (the output buffer and the workspace's barriers) is recorded, at its
             // rounded size, under this label until it is freed.
@@ -244,7 +248,7 @@ at::Tensor runGemmImpl(GemmAllReduceImplInterface* runner, GemmAllReduceImplInte
     AllocationKey key{stream.device_index(), stream.id(), std::get<1>(problem.problem_size), problem.ranks,
         rendezvous->identity(), inputDtype, outputDtype, runnerKind};
     auto [workspace, handle]
-        = getGemmAllreduceNvlsMemoryManager()->getWorkspace(runner, problem, key, outputDtype, rendezvous);
+        = getGemmAllreduceNvlsMemoryManager()->getWorkspace(runner, problem, key, outputDtype, rendezvous, stream);
     problem.argD((void*) handle->uc_ptr, (void*) handle->mc_ptr, (void**) handle->ipc_uc_ptrs.data());
     problem.argWorkspace(workspace);
     runner->run(problem, stream);

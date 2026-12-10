@@ -1225,15 +1225,11 @@ class CUDAGraphRunner:
         """
         return self.memory_pool
 
-    def _priority_capture_stream(self) -> Optional[torch.cuda.Stream]:
-        """The stream decode graphs are captured on: a high-priority one for a small engine whose
-        model opted in, else PyTorch's capture stream (None)."""
-        if not self.config.prioritize_decode_graphs:
-            return None
-        priority = decode_stream_priority(self.config.max_num_tokens)
-        if priority == 0:
-            return None
+    def _get_capture_stream(self) -> torch.cuda.Stream:
+        """Use the same cached stream for eager warmup and graph capture."""
         if self._capture_stream is None:
+            priority = (decode_stream_priority(self.config.max_num_tokens)
+                        if self.config.prioritize_decode_graphs else 0)
             self._capture_stream = torch.cuda.Stream(priority=priority)
         return self._capture_stream
 
@@ -1332,12 +1328,23 @@ class CUDAGraphRunner:
                                                    saved_kv_lens_cuda)
                 return result
 
-            for _ in range(self.WARMUP_STEPS):
-                if self.is_warmup_only:
-                    output = run_warmup()
-                else:
-                    with discard_nccl_window_tensor_outputs(capture_inputs):
-                        run_warmup()
+            caller_stream = torch.cuda.current_stream()
+            capture_stream = (caller_stream if self.is_warmup_only else
+                              self._get_capture_stream())
+            capture_stream.wait_stream(caller_stream)
+            try:
+                # Stream-keyed resources (including NVLS workspaces) must be
+                # allocated on the stream that will execute the captured call.
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(self.WARMUP_STEPS):
+                        if self.is_warmup_only:
+                            output = run_warmup()
+                        else:
+                            with discard_nccl_window_tensor_outputs(
+                                    capture_inputs):
+                                run_warmup()
+            finally:
+                caller_stream.wait_stream(capture_stream)
 
             if self.is_warmup_only:
                 return output
@@ -1357,8 +1364,7 @@ class CUDAGraphRunner:
                 qsa_scope = prims_ts_core.capture_prims_ts_graph_resources(
                     qsa_resources)
             with capture_scope(), nccl_window_graph_capture(
-                    graph, graph_pool,
-                    stream=self._priority_capture_stream()), qsa_scope:
+                    graph, graph_pool, stream=capture_stream), qsa_scope:
                 # A pre-replay hook reads the static inputs before the replay, so their copies must land before it.
                 prologue_pack = (None if self._pre_replay_hooks else
                                  step_inputs.capture_prologue())

@@ -98,6 +98,22 @@ def _run_raw_runner(rank: int, world_size: int) -> None:
         _assert_close(outputs[0], expected)
         _assert_close(outputs[1], -expected)
 
+        capture_stream = torch.cuda.Stream(priority=-1)
+        capture_stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with pytest.raises(RuntimeError, match="warmed up on the capture stream"):
+            with torch.cuda.graph(graph, stream=capture_stream):
+                runner.run_gemm(input, weight, -1)
+        with torch.cuda.stream(capture_stream):
+            runner.run_gemm(input, weight, -1)
+        torch.cuda.current_stream().wait_stream(capture_stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture_stream):
+            captured_output = runner.run_gemm(input, weight, -1)
+        for _ in range(2):
+            graph.replay()
+            _assert_close(captured_output, expected)
+
     torch.manual_seed(2468 + rank)
     input_fp8 = torch.randn(16, 128, device="cuda").to(torch.float8_e4m3fn)
     weight_fp8 = torch.randn(64, 128, device="cuda").to(torch.float8_e4m3fn)
@@ -239,6 +255,19 @@ def _run_linear_fallbacks(rank: int, world_size: int) -> None:
         128, 64, dtype=torch.float16, mapping=Mapping(), enable_gemm_allreduce_fusion=False
     )
     assert not plain.use_fused_gemm_allreduce
+    plain_mapping = Mapping(world_size=world_size, rank=rank, tp_size=world_size)
+    with pytest.raises(NotImplementedError, match="tp_group_pg"):
+        _ = plain_mapping.tp_group_pg
+    plain_tp = Linear(
+        128 * world_size,
+        64,
+        dtype=torch.float16,
+        mapping=plain_mapping,
+        tensor_parallel_mode=TensorParallelMode.ROW,
+        allreduce_strategy=AllReduceStrategy.NCCL,
+        enable_gemm_allreduce_fusion=True,
+    )
+    assert not plain_tp.use_fused_gemm_allreduce
     mapping = VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size)
     linear = Linear(
         in_features=128 * world_size + 1,
