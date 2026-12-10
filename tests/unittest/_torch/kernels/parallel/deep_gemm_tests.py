@@ -121,13 +121,14 @@ def construct_grouped(
                                   dtype=torch.float))
 
     for i in range(num_groups):
-        xi = x[m_acc[i]:m_acc[i + 1]]
         yi = y[i]
-        x_fp8_i, x_scale_i = torch.ops.trtllm.fp8_quantize_1x128(xi)
-        x_fp8[m_acc[i]:m_acc[i + 1]] = x_fp8_i.view(
-            x_fp8[m_acc[i]:m_acc[i + 1]].shape)
-        x_scale[m_acc[i]:m_acc[i + 1]] = x_scale_i.view(
-            x_scale[m_acc[i]:m_acc[i + 1]].shape[::-1]).t().contiguous()
+        if ms[i] > 0:
+            xi = x[m_acc[i]:m_acc[i + 1]]
+            x_fp8_i, x_scale_i = torch.ops.trtllm.fp8_quantize_1x128(xi)
+            x_fp8[m_acc[i]:m_acc[i + 1]] = x_fp8_i.view(
+                x_fp8[m_acc[i]:m_acc[i + 1]].shape)
+            x_scale[m_acc[i]:m_acc[i + 1]] = x_scale_i.view(
+                x_scale[m_acc[i]:m_acc[i + 1]].shape[::-1]).t().contiguous()
 
         y_fp8_i, y_scale_i = per_block_cast_to_fp8(yi)
         y_fp8[i] = y_fp8_i.view(y_fp8[i].shape)
@@ -174,6 +175,50 @@ def construct_batched(
     "ms", [[256, 256], [128, 64, 64], [16, 24, 48], [4, 8, 16, 32]])
 @pytest.mark.parametrize("k, n", [(7168, 4096), (2048, 7168)])
 def test_fp8_block_scaling_moe_gemm(ms, k, n):
+    offset_cpu = [0] + list(itertools.accumulate(ms))
+    offset = torch.tensor(offset_cpu, device='cuda', dtype=torch.int64)
+    x_fp8, x_scale, y_fp8, y_scale, ref_out = construct_grouped(ms, k, n)
+    x_fp8, x_scale = change_to_offset_layout(ms, x_fp8, x_scale)
+    out = torch.ops.trtllm.fp8_block_scaling_moe_gemm(x_fp8, y_fp8, x_scale,
+                                                      y_scale, offset)
+    diff = calc_diff(out, ref_out)
+    assert diff < 1e-3
+    torch.testing.assert_close(out, ref_out, atol=1e-3, rtol=1e-3)
+
+
+def _sparse_group_sizes(num_groups: int, num_active: int, rows: int,
+                        seed: int) -> List[int]:
+    active = torch.randperm(num_groups,
+                            generator=torch.Generator().manual_seed(seed))
+    ms = [0] * num_groups
+    for i in active[:num_active].tolist():
+        ms[i] = rows
+    return ms
+
+
+# Many empty groups, as in MoE decode with many experts: the group scheduler
+# must skip empty groups, including at the first and last group and across a
+# group count that is not a multiple of its look-ahead width.
+_SPARSE_MOE_MS = [
+    pytest.param([0] * 255 + [4], id="256g-last-only"),
+    pytest.param([4] + [0] * 255, id="256g-first-only"),
+    pytest.param(_sparse_group_sizes(256, 8, 4, seed=1), id="256g-8x4"),
+    pytest.param(_sparse_group_sizes(256, 32, 4, seed=2), id="256g-32x4"),
+    pytest.param([0, 8, 0, 0, 4, 12, 0, 0, 0, 0, 0, 0, 16], id="13g-mixed"),
+    # Expected M >= 32 takes the non-swapAB scheduler.
+    pytest.param([64, 0, 128, 0, 0, 96, 0, 32, 0, 0, 160, 0, 0, 0, 64, 0],
+                 id="16g-normal-path"),
+    pytest.param([128] * 16 + [0] * 48, id="64g-normal-path-empty-tail"),
+]
+
+
+@pytest.mark.skipif(
+    getSMVersion() != 90,
+    reason="Op only supported on Hopper, current SM is %d." % getSMVersion(),
+)
+@pytest.mark.parametrize("ms", _SPARSE_MOE_MS)
+@pytest.mark.parametrize("k, n", [(2048, 1024)])
+def test_fp8_block_scaling_moe_gemm_sparse_groups(ms, k, n):
     offset_cpu = [0] + list(itertools.accumulate(ms))
     offset = torch.tensor(offset_cpu, device='cuda', dtype=torch.int64)
     x_fp8, x_scale, y_fp8, y_scale, ref_out = construct_grouped(ms, k, n)
