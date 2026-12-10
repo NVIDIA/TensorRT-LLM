@@ -1041,7 +1041,7 @@ class TestResponsesInputTokens:
     async def test_router_matches_worker_for_kimi_k3_responses_without_chat_hook(
         self,
     ) -> None:
-        """The router must skip Kimi-K3's chat hook on Responses requests, matching the worker."""
+        """The router runs Kimi-K3's Responses hook (not its chat hook) on Responses requests, matching the worker."""
         from tensorrt_llm.serve import serving_extensions
         from tensorrt_llm.serve.openai_protocol import ResponsesRequest
         from tensorrt_llm.serve.responses_utils import request_preprocess
@@ -1082,7 +1082,7 @@ class TestResponsesInputTokens:
                 processor=None,
             )
 
-            assert tokenizer.decode(worker_ids) == "unset|high|<user>hello world"
+            assert tokenizer.decode(worker_ids) == "high|high|<user>hello world"
             assert router_ids == worker_ids
         finally:
             built._test_patcher.stop()
