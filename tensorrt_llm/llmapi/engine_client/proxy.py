@@ -385,6 +385,7 @@ class GenerationExecutorProxy(GenerationExecutor):
     # Deferred shutdown sentinel send error recorded in pre_shutdown() and
     # raised at the end of shutdown() after full resource teardown completes.
     _shutdown_sentinel_error: Optional[BaseException] = None
+    doing_shutdown: bool = False
     _frontend_postproc_pool: Optional["FrontendPostprocPool"] = None
     _proto_control_client: Optional["ZmqControlClient"] = None
     _proto_admin_client: Optional["ZmqControlClient"] = None
@@ -683,13 +684,20 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def _retire_postprocessed_result(self, client_id: int,
                                      result: GenerationResult) -> None:
-        with self._thinking_lock:
-            thinking = self._thinking_requests.pop(client_id, None)
-            active_id = thinking.active_id if thinking is not None else client_id
-            if self._results.get(active_id) is result:
-                self._results.pop(active_id, None)
-                if self._wire_decode_logged_handles is not None:
-                    self._wire_decode_logged_handles.discard(active_id)
+        lock = getattr(self, "_thinking_lock", None)
+        if lock is not None:
+            with lock:
+                thinking = self._thinking_requests.pop(client_id, None)
+                active_id = (thinking.active_id
+                             if thinking is not None else client_id)
+                if self._results.get(active_id) is result:
+                    self._results.pop(active_id, None)
+                    if self._wire_decode_logged_handles is not None:
+                        self._wire_decode_logged_handles.discard(active_id)
+        elif self._results.get(client_id) is result:
+            self._results.pop(client_id, None)
+            if self._wire_decode_logged_handles is not None:
+                self._wire_decode_logged_handles.discard(client_id)
 
     def _check_mpi_futures(self) -> bool:
         """Check if any MPI worker future has completed (crashed/exited).
@@ -2006,16 +2014,17 @@ class GenerationExecutorProxy(GenerationExecutor):
         logprob_params = self._get_logprob_params(request)
         wire_request = request
         thinking = None
-        processor = request.sampling_params.logits_processor
-        if self._serve_engine_wire_mode == "strict" and isinstance(
-                processor, ThinkingBudgetLogitsProcessor):
+        sp = getattr(request, "sampling_params", None)
+        processor = getattr(sp, "logits_processor", None)
+        if getattr(self, "_serve_engine_wire_mode",
+                   "off") == "strict" and isinstance(
+                       processor, ThinkingBudgetLogitsProcessor):
             if processor.thinking_token_budget < 0:
                 wire_request = copy(request)
                 wire_request.sampling_params = copy(request.sampling_params)
                 wire_request.sampling_params.logits_processor = None
             else:
                 from .zmq_wire import ProxyThinkingBudget
-                sp = request.sampling_params
                 effective_max_tokens = sp.max_tokens
                 if effective_max_tokens is not None:
                     effective_max_tokens -= len(sp._decoder_output_token_prefix)
@@ -2036,7 +2045,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                                                effective_max_tokens)
                 wire_request = thinking.request
 
-        prev_wire_generated_only = request._wire_generated_only
+        prev_wire_generated_only = getattr(request, "_wire_generated_only",
+                                           False)
         if wire_request is not request:
             request._wire_generated_only = True
 
@@ -2049,13 +2059,20 @@ class GenerationExecutorProxy(GenerationExecutor):
                 executor=self,
                 disaggregated_params=request.disaggregated_params,
                 logprob_params=logprob_params)
-            with self._thinking_lock:
+            lock = getattr(self, "_thinking_lock", None)
+            if lock is not None:
+                with lock:
+                    if self.doing_shutdown:
+                        raise EngineDeadError(
+                            RuntimeError("Frontend is shutting down"))
+                    self._results[request.id] = result
+                    if thinking is not None:
+                        self._thinking_requests[request.id] = thinking
+            else:
                 if self.doing_shutdown:
                     raise EngineDeadError(
                         RuntimeError("Frontend is shutting down"))
                 self._results[request.id] = result
-                if thinking is not None:
-                    self._thinking_requests[request.id] = thinking
 
             # Close the submit-vs-death race: _mark_engine_dead() runs on the
             # error-monitor thread and its one-shot sweep snapshots _results, so a
@@ -2066,8 +2083,9 @@ class GenerationExecutorProxy(GenerationExecutor):
                 raise EngineDeadError(self._fatal_error)
 
             # Requests that read their full prompt keep it (see prompt_tail.py).
-            if self._prompt_tail is not None:
-                tail = self._prompt_tail(request)
+            prompt_tail = getattr(self, "_prompt_tail", None)
+            if prompt_tail is not None:
+                tail = prompt_tail(request)
                 if tail:
                     wire_request._prompt_tail_tokens = tail
 
@@ -2078,7 +2096,8 @@ class GenerationExecutorProxy(GenerationExecutor):
             if not sent:
                 if result is not None:
                     self._retire_postprocessed_result(request.id, result)
-                request._wire_generated_only = prev_wire_generated_only
+                if hasattr(request, "_wire_generated_only"):
+                    request._wire_generated_only = prev_wire_generated_only
 
         self._handle_background_error()
 
