@@ -1048,14 +1048,20 @@ class TestDestructorFinalization:
         assert closed == [True]
 
     def test_zeromq_queue_del_with_cleared_globals(self, monkeypatch):
-        """ZeroMqQueue.__del__/close() must not raise when zmq/CLOSE_LINGER_MS are None."""
+        """ZeroMqQueue.__del__/close() still bounds linger when zmq/CLOSE_LINGER_MS are None."""
         import types
 
         from tensorrt_llm.executor import ipc
 
+        expected_linger_opt = zmq.LINGER
+        expected_close_linger = ipc.CLOSE_LINGER_MS
         events = []
         queue = ipc.ZeroMqQueue.__new__(ipc.ZeroMqQueue)
-        queue.socket = types.SimpleNamespace(close=lambda: events.append("socket_close"))
+        queue.socket = types.SimpleNamespace(
+            getsockopt=lambda opt: -1,
+            setsockopt=lambda opt, val: events.append(("setsockopt", opt, val)),
+            close=lambda: events.append("socket_close"),
+        )
         queue.context = types.SimpleNamespace(term=lambda: events.append("context_term"))
 
         monkeypatch.setattr(ipc, "zmq", None)
@@ -1063,28 +1069,54 @@ class TestDestructorFinalization:
         monkeypatch.setattr(ipc, "sys", None)
 
         queue.__del__()
-        assert events == ["socket_close", "context_term"]
+        assert events == [
+            ("setsockopt", expected_linger_opt, expected_close_linger),
+            "socket_close",
+            "context_term",
+        ]
         assert queue.socket is None
         assert queue.context is None
 
-    def test_ipc_del_suppresses_errors_only_during_finalization(self, monkeypatch):
-        """__del__ suppresses teardown exceptions during finalization, but propagates normally."""
+    def test_orphaned_sender_close_stays_bounded_with_cleared_globals(self, monkeypatch):
+        """An orphaned sender still closes within timeout when ipc globals are cleared."""
         from tensorrt_llm.executor import ipc
 
-        queue = ipc.FusedIpcQueue.__new__(ipc.FusedIpcQueue)
+        sender = TestIpcBasics._orphaned_sender()
+        monkeypatch.setattr(ipc, "zmq", None)
+        monkeypatch.setattr(ipc, "CLOSE_LINGER_MS", None)
+        TestIpcBasics._close_within(sender, timeout=10)
+
+    @pytest.mark.parametrize("queue_cls_name", ["ZeroMqQueue", "FusedIpcQueue"])
+    def test_ipc_del_suppresses_errors_only_during_finalization(
+        self, monkeypatch, queue_cls_name
+    ):
+        """__del__ suppresses teardown exceptions during finalization, but propagates normally."""
+        import types
+
+        from tensorrt_llm.executor import ipc
+
+        queue_cls = getattr(ipc, queue_cls_name)
+        queue = queue_cls.__new__(queue_cls)
         monkeypatch.setattr(
             queue, "close", lambda: (_ for _ in ()).throw(RuntimeError("boom"))
         )
 
-        monkeypatch.setattr(ipc, "sys", None)
-        queue.__del__()
-
-        monkeypatch.undo()
-        monkeypatch.setattr(
-            queue, "close", lambda: (_ for _ in ()).throw(RuntimeError("normal"))
-        )
         try:
-            with pytest.raises(RuntimeError, match="normal"):
+            # Finalization with module global sys cleared to None.
+            monkeypatch.setattr(ipc, "sys", None)
+            queue.__del__()
+
+            # Finalization while sys is still available and is_finalizing() is True.
+            monkeypatch.setattr(
+                ipc, "sys", types.SimpleNamespace(is_finalizing=lambda: True)
+            )
+            queue.__del__()
+
+            # Normal runtime: unexpected teardown exceptions still propagate.
+            monkeypatch.setattr(
+                ipc, "sys", types.SimpleNamespace(is_finalizing=lambda: False)
+            )
+            with pytest.raises(RuntimeError, match="boom"):
                 queue.__del__()
         finally:
             queue._skip_del_close = True

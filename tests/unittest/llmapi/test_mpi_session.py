@@ -1430,8 +1430,10 @@ def test_mpi_session_destructors_survive_cleared_globals(monkeypatch) -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("session_cls_name",
+                         ["MpiPoolSession", "MpiCommSession"])
 def test_mpi_session_del_suppresses_errors_only_during_finalization(
-        monkeypatch) -> None:
+        monkeypatch, session_cls_name) -> None:
     """__del__ suppresses teardown errors during finalization, but propagates them normally."""
     import types
 
@@ -1440,20 +1442,30 @@ def test_mpi_session_del_suppresses_errors_only_during_finalization(
     def _boom(wait=True):
         raise RuntimeError("boom")
 
-    session = mpi_session.MpiPoolSession.__new__(mpi_session.MpiPoolSession)
-    session.n_workers = 1
+    session_cls = getattr(mpi_session, session_cls_name)
+    session = session_cls.__new__(session_cls)
+    session.n_workers = 2
     session._wait_shutdown = False
+    session.owns_mpi_pool = True
+    session._rank0_dispatcher = None
     session.mpi_pool = types.SimpleNamespace(shutdown=_boom)
 
-    # During finalization (sys cleared to None), teardown exceptions are suppressed.
-    monkeypatch.setattr(mpi_session, "sys", None)
-    session.__del__()
-
-    # During normal runtime, unexpected teardown exceptions still propagate.
-    monkeypatch.undo()
-    monkeypatch.setattr(session, "shutdown_abort",
-                        lambda: (_ for _ in ()).throw(RuntimeError("normal")))
     try:
+        # Finalization with module global sys cleared to None.
+        monkeypatch.setattr(mpi_session, "sys", None)
+        session.__del__()
+
+        # Finalization while sys is still available and is_finalizing() is True.
+        monkeypatch.setattr(mpi_session, "sys",
+                            types.SimpleNamespace(is_finalizing=lambda: True))
+        session.__del__()
+
+        # Normal runtime: unexpected teardown exceptions still propagate.
+        monkeypatch.setattr(mpi_session, "sys",
+                            types.SimpleNamespace(is_finalizing=lambda: False))
+        monkeypatch.setattr(
+            session, "shutdown_abort",
+            lambda: (_ for _ in ()).throw(RuntimeError("normal")))
         with pytest.raises(RuntimeError, match="normal"):
             session.__del__()
     finally:

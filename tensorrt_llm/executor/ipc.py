@@ -446,7 +446,9 @@ class ZeroMqQueue:
             if not events:
                 raise asyncio.TimeoutError()
 
-    def close(self):
+    def close(self,
+              _linger_opt: int = zmq.LINGER,
+              _close_linger_ms: int = CLOSE_LINGER_MS):
         """Close the socket and terminate the queue's context.
 
         ``context.term()`` blocks until every message queued on the socket has
@@ -456,9 +458,8 @@ class ZeroMqQueue:
         teardown forever. A linger set explicitly by the caller is kept.
         """
         if getattr(self, "socket", None):
-            if zmq is not None and CLOSE_LINGER_MS is not None:
-                if self.socket.getsockopt(zmq.LINGER) < 0:
-                    self.socket.setsockopt(zmq.LINGER, CLOSE_LINGER_MS)
+            if self.socket.getsockopt(_linger_opt) < 0:
+                self.socket.setsockopt(_linger_opt, _close_linger_ms)
             self.socket.close()
             self.socket = None
         if getattr(self, "context", None):
