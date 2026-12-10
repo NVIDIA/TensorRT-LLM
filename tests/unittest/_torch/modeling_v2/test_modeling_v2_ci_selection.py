@@ -274,7 +274,8 @@ _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
     "kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix16_moetp16ep1": (
         "a disaggregated Helix CP16 MoE TP16 generation server behind 12 DWDP context servers "
         "(28 Rubin GPUs on seven trays); no CI stage or QA functional launcher starts this "
-        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+        "deployment (multi-node perf and natural-acceptance GSM8K accuracy coverage run via "
+        "qa/llm_perf_multinode.yml)"
     ),
 }
 

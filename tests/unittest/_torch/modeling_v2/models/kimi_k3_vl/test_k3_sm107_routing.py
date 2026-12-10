@@ -46,6 +46,10 @@ _ULL_RECIPE = (
     "vr200_kimi-k3-nvfp4-dspark_8k1k_con4_ctx12_dwdp12_"
     "gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL"
 )
+_ULL_GSM8K_RECIPE = (
+    "vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_ctx12_dwdp12_"
+    "gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL"
+)
 
 # Recipe file stem -> (context target, generation target).
 _RECIPE_TARGETS = {
@@ -62,6 +66,10 @@ _RECIPE_TARGETS = {
         "kimi_k3_nvfp4__sm_107__helix8_moeep8",
     ),
     _ULL_RECIPE: (
+        "kimi_k3_nvfp4__sm_107__tp1",
+        "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1",
+    ),
+    _ULL_GSM8K_RECIPE: (
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1",
     ),
@@ -849,3 +857,12 @@ def test_route_returns_the_ull_target(monkeypatch):
     assert cls.__name__ == _TARGET_CLASSES["kimi_k3_nvfp4__sm_107__helix16_moetp16ep1"]
     assert cls.__module__ == f"{_FAMILY}.kimi_k3_nvfp4__sm_107__helix16_moetp16ep1.modeling"
     assert model_config.extra_attrs["kimi_k3_ull_pin_executor"] is False
+
+
+def test_ull_gsm8k_recipe_runs_natural_acceptance_accuracy_only():
+    cfg = yaml.safe_load((_RECIPES / f"{_ULL_GSM8K_RECIPE}.yaml").read_text())
+    assert cfg["benchmark"]["only_run_accuracy"] is True
+    assert cfg["accuracy"]["enable_accuracy_test"] is True
+    env = cfg["environment"]
+    for key in ("worker_env_var", "ctx_worker_env_var", "gen_worker_env_var"):
+        assert "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" not in str(env.get(key, ""))
