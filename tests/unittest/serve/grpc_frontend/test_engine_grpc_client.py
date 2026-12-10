@@ -4084,6 +4084,47 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         redact_addresses("peer fe80::1%25eth0 refused", "ipv6:[fe80::1%eth0]:50051")
         == "peer <engine> refused"
     )
+    # IPv4-mapped IPv6 bare host:port, dns:/// with scheme-suffix bare target, and portless %5B...%5D.
+    assert (
+        redact_addresses("peer ::ffff:10.0.0.1:50051 refused", "[::ffff:10.0.0.1]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer ::ffff:10.0.0.1:50051 refused", "ipv6:[::ffff:10.0.0.1]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses(
+            "peer 0:0:0:0:0:ffff:10.0.0.1:50051 refused", "[0:0:0:0:0:ffff:10.0.0.1]:50051"
+        )
+        == "peer <engine> refused"
+    )
+    assert redact_addresses("peer:10.0.0.1:50051 refused") == "peer:<engine> refused"
+    assert redact_addresses("peer::10.0.0.1:50051 refused") == "peer::<engine> refused"
+    assert (
+        redact_addresses("dial dns:///gpu-node-ipv6:50051 failed", "gpu-node-ipv6:50051")
+        == "dial <engine> failed"
+    )
+    assert (
+        redact_addresses("dial dns:gpu-node-ipv6:50051 failed", "gpu-node-ipv6:50051")
+        == "dial <engine> failed"
+    )
+    assert (
+        redact_addresses("peer:gpu-node-ipv6:50051:404 refused", "gpu-node-ipv6:50051")
+        == "peer:<engine>:404 refused"
+    )
+    assert (
+        redact_addresses("peer %5Bfd00::1%5D refused", "ipv6:%5Bfd00::1%5D:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer %5bfd00::1%5d refused", "ipv6:[fd00::1]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer %5Bfe80::1%25eth0%5D refused", "ipv6:[fe80::1%eth0]:50051")
+        == "peer <engine> refused"
+    )
 
     # JSON and parenthesis delimiters are preserved instead of consumed by greedy matching.
     assert (
@@ -4152,6 +4193,16 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         )
         assert logical_err.field == "sampling.top_k"
         assert "<engine>" in str(logical_err)
+
+    fqdn_err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            message="bad target",
+            field="internal.corp.example",
+        ),
+        target="dns:///internal.corp.example:50051",
+    )
+    assert fqdn_err.field == "<engine>"
 
 
 def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> None:

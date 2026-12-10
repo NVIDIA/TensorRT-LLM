@@ -68,6 +68,7 @@ _GRPC_ADDRESS_RE = re.compile(
     rf"|\b{_HOST_SUFFIX_GUARD}dns:(?:{_SCHEME_CHAR_CLASS}|\[{_IPV6_LITERAL_PAT}\])+"
     rf"|\b{_HOST_SUFFIX_GUARD}(?:unix|unix-abstract|vsock):{_SCHEME_CHAR_CLASS}+"
     rf"|(?<!\w)(?:\[\s*{_IPV6_LITERAL_PAT}\s*\]|%5[Bb]{_IPV6_LITERAL_PAT}%5[Dd]):\d+\b"
+    rf"|(?<![0-9A-Za-z_:])(?:(?:::[fF]{{4}}:|(?:[0-9A-Fa-f]{{1,4}}:){{6}})|(?:[0-9A-Fa-f]{{1,4}}:){{0,5}}[0-9A-Fa-f]{{0,4}}::(?:[0-9A-Fa-f]{{1,4}}:){{0,4}})(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+\b"
     rf"|\b(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+\b)"
 )
 _IPV4_LIST_TAIL_RE = rf"(?:,{_IPV4_LIST_MEMBER_PAT})*"
@@ -161,6 +162,7 @@ def _append_ipv6_variants(
     if ":" not in stripped_host:
         return
     exact_variants.append(f"[{stripped_host}]")
+    exact_variants.append(f"%5B{stripped_host}%5D")
     base_v6, sep_pct, zone = stripped_host.partition("%")
     if sep_pct and base_v6:
         # The configured endpoint specifies an explicit zone: keep the zone-stripped bare host
@@ -169,14 +171,17 @@ def _append_ipv6_variants(
         ipv6_strict_variants.append(stripped_host)
         ipv6_strict_variants.append(base_v6)
         exact_variants.append(f"[{base_v6}]")
+        exact_variants.append(f"%5B{base_v6}%5D")
         if zone.startswith("25") and len(zone) > 2:
             raw_zone_host = f"{base_v6}%{zone[2:]}"
             ipv6_strict_variants.append(raw_zone_host)
             exact_variants.append(f"[{raw_zone_host}]")
+            exact_variants.append(f"%5B{raw_zone_host}%5D")
         elif zone:
             enc_zone_host = f"{base_v6}%25{zone}"
             ipv6_strict_variants.append(enc_zone_host)
             exact_variants.append(f"[{enc_zone_host}]")
+            exact_variants.append(f"%5B{enc_zone_host}%5D")
     else:
         ipv6_variants.append(stripped_host)
 
@@ -560,7 +565,7 @@ def redact_addresses(text: str, target: str = "") -> str:
             ):
                 text = _sub_outside_placeholders(
                     re.compile(
-                        rf"(?<![A-Za-z0-9_.-]){re.escape(candidate_hp)}(?![0-9A-Za-z_.-])",
+                        rf"(?<![A-Za-z0-9_./-])(?<!dns:){re.escape(candidate_hp)}(?![0-9A-Za-z_.-])",
                         flags=re.IGNORECASE,
                     ),
                     "<engine>",
@@ -770,12 +775,15 @@ def error_info_to_exception(
     )
     if raw_field_name is None:
         field_name = None
-    elif _LOGICAL_FIELD_RE.fullmatch(raw_field_name):
-        # Preserve standard dotted protobuf field paths (e.g. "sampling.top_k") even if the
-        # configured engine hostname happens to match a field segment (e.g. "dns:///sampling").
-        field_name = raw_field_name
     else:
-        field_name = redact_addresses(raw_field_name, target)
+        redacted_field = redact_addresses(raw_field_name, target)
+        if _LOGICAL_FIELD_RE.fullmatch(raw_field_name) and redacted_field != "<engine>":
+            # Preserve standard dotted protobuf field paths (e.g. "sampling.top_k") when the
+            # configured hostname only collides with a partial segment (e.g. "dns:///sampling"),
+            # while still redacting exact FQDN/host matches (where the whole field becomes "<engine>").
+            field_name = raw_field_name
+        else:
+            field_name = redacted_field
     msg = redact_addresses(str(getattr(error_info, "message", "")), target)
     return EngineRequestError(
         code=code,
