@@ -215,7 +215,7 @@ def test_pipelines_are_registered_and_listed():
         assert entry.pipeline_cls is pipeline_cls
         assert entry.hf_ids == [hf_id]
         assert hf_id in VisualGen.supported_models()
-        assert VisualGen.pipeline_config(hf_id) == {"variant": None}
+        assert VisualGen.pipeline_config(hf_id) == {"variant": None, "vae_mode": "fp32"}
 
 
 @pytest.mark.cpu_only
