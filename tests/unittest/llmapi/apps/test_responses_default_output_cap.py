@@ -151,6 +151,10 @@ def _preprocess(monkeypatch, request, use_harmony=False):
     async def fake_create_input_tokens(**kwargs):
         return [1, 2, 3]
 
+    async def fake_render_input_tokens(**kwargs):
+        return [1, 2, 3], None
+
+    monkeypatch.setattr(responses_utils, "_render_input_tokens", fake_render_input_tokens)
     monkeypatch.setattr(responses_utils, "_create_input_tokens", fake_create_input_tokens)
     monkeypatch.setattr(responses_utils, "_create_input_tokens_harmony", fake_create_input_tokens)
     monkeypatch.setattr(
