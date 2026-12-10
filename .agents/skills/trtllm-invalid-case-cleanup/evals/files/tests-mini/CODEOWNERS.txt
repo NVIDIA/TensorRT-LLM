@@ -1,6 +1,6 @@
 # Excerpt of .github/CODEOWNERS (last matching pattern wins).
 * @NVIDIA/trt-llm-devs
-/tests/integration/test_lists/test-db @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-infra-devs
+/test_lists/test-db @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-infra-devs
 /tests/unittest @NVIDIA/trt-llm-devs
 /tests/unittest/_torch/moe @NVIDIA/trt-llm-moe-devs
 /tensorrt_llm/_torch/modules/fused_moe @NVIDIA/trt-llm-moe-devs
