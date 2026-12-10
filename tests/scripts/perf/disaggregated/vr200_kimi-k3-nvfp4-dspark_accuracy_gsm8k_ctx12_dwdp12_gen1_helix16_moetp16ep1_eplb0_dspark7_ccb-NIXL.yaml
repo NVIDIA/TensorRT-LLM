@@ -7,8 +7,10 @@
 # same 28-GPU servers (12 DWDP TP1 context + 1 Helix CP16 MoE TP16 generation,
 # DSpark 7), but without TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS so DSpark
 # drafts are verified at their natural acceptance rate, and only lm_eval runs
-# (only_run_accuracy). The expected score matches the DEP16 GSM8K QA recipe and
-# tests/integration/defs/accuracy/references/gsm8k.yaml.
+# (only_run_accuracy). The QA expected_value of 93 matches the sibling DEP16
+# GSM8K QA recipe's hypothesis-test floor (distinct from the 95.4 reference in
+# tests/integration/defs/accuracy/references/gsm8k.yaml; measured 96.29% +/-
+# 0.52% on all 1,319 samples across 28 Rubin GPUs).
 metadata:
   model_name: kimi_k3_nvfp4
   precision: fp4

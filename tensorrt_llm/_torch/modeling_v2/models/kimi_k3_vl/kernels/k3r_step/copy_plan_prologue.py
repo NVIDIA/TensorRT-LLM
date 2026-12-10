@@ -60,9 +60,11 @@ def _copy_plan_prologue_kernel(
     warp = tidx >> cutlass.Int32(5)
     lane = tidx & cutlass.Int32(31)
 
-    num_h2d = _i64_at(window_addr, cutlass.Int64(0))[0]
-    num_d2d = _i64_at(window_addr, cutlass.Int64(1))[0]
+    raw_h2d = _i64_at(window_addr, cutlass.Int64(0))[0]
+    raw_d2d = _i64_at(window_addr, cutlass.Int64(1))[0]
     max_d = cutlass.Int64(max_desc)
+    num_h2d = raw_h2d
+    num_d2d = raw_d2d
     if num_h2d > max_d:
         num_h2d = max_d
     if num_d2d > max_d:
@@ -96,9 +98,10 @@ def _copy_plan_prologue_kernel(
     cute.arch.barrier()
 
     # Phase 2: all staged device copies (src is a device pointer; sees Phase 1 writes).
+    # Use raw_h2d as the D2D descriptor base so clamping Phase 1 does not alias into H2D descriptors.
     idx = cutlass.Int64(warp)
     while idx < num_d2d:
-        d = cutlass.Int64(2) + cutlass.Int64(3) * (num_h2d + idx)
+        d = cutlass.Int64(2) + cutlass.Int64(3) * (raw_h2d + idx)
         dst = _i64_at(window_addr, d)[0]
         src = _i64_at(window_addr, d + cutlass.Int64(1))[0]
         nbytes = _i64_at(window_addr, d + cutlass.Int64(2))[0]

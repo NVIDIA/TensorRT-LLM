@@ -1298,7 +1298,7 @@ def test_merges_now_and_ull_copy_sites():
         CopySite.SPEC_BATCH_SLOT_IDS,
     )
     assert all(site.direction is Direction.H2D for site in ull_h2d_sites)
-    assert len({site.key for site in CopySite}) == len(CopySite)
+    assert len({site.key for site in CopySite.__members__.values()}) == len(CopySite.__members__)
 
     assert not device_copy.merges_now(_Site.H2D)
     with device_copy.active(_new_copier()):

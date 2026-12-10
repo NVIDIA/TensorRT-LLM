@@ -784,7 +784,10 @@ class DeviceCopier:
         return self._pack is not None and self._pack.open
 
     def merges_now(self, site: CopySiteEnum) -> bool:
-        """Whether a copy through ``site`` would be staged into the open pack now."""
+        """Eligibility hint: whether ``site`` is in the open pack and not capturing.
+
+        ``copy()`` can still fall back to an eager copy if size, contiguity, or alias checks decline staging.
+        """
         return (
             self._pack is not None
             and self._pack.open
@@ -1027,7 +1030,10 @@ def is_open() -> bool:
 
 
 def merges_now(site: CopySiteEnum) -> bool:
-    """Whether a copy through ``site`` would be staged into the active open pack now."""
+    """Eligibility hint: whether ``site`` is in the active open pack and not capturing.
+
+    See :meth:`DeviceCopier.merges_now`.
+    """
     copier = _active.get()
     return copier is not None and copier.merges_now(site)
 
