@@ -253,13 +253,22 @@ def test_a_queue_without_a_doorbell_is_a_plain_queue(executor_queue):
         executor_queue.set_ring(lambda: None)
 
 
-def test_a_ring_that_fails_leaves_the_put_done(mock_dist):
+class _ErrorWithoutRepr(RuntimeError):
+
+    def __repr__(self):
+        raise RuntimeError("this error cannot be formatted")
+
+
+@pytest.mark.parametrize("error", [RuntimeError, _ErrorWithoutRepr],
+                         ids=["error", "error_whose_repr_raises"])
+def test_a_ring_that_fails_leaves_the_put_done(mock_dist, error):
     """The item is queued before its ring, so a ring that raises must not fail
     the submission: both items stay queued, and the shutdown request still
-    marks the queue inactive."""
+    marks the queue inactive. The warning names the error's type, so an error
+    that cannot be formatted fails nothing either."""
 
     def ring():
-        raise RuntimeError("the doorbell failed")
+        raise error("the doorbell failed")
 
     executor_queue = ExecutorRequestQueue(dist=mock_dist,
                                           max_batch_size=8,

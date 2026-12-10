@@ -261,11 +261,11 @@ class ZeroMqQueue:
         Raises:
             RuntimeError: The queue is closed.
         """
-        self.setup_lazily()
-        self._check_thread_safety()
         socket = self.socket
         if socket is None:
             raise RuntimeError(f"ZeroMqQueue [{self.name}] is closed")
+        self.setup_lazily()
+        self._check_thread_safety()
         return socket.getsockopt(zmq.FD)
 
     def put(self, obj: Any, routing_id: Optional[bytes] = None):
