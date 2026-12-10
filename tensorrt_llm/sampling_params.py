@@ -58,6 +58,65 @@ _RECORDED_REQUEST_FIELDS = _GENERATION_CONFIG_SAMPLING_FIELDS | frozenset(
     }
 )
 
+SAMPLING_PROVENANCE_SCHEMA_VERSION = 1
+
+
+class SamplingProvenanceOrigin(StrEnum):
+    """Where the effective value of a sampling control came from."""
+
+    REQUEST = "request"
+    CHECKPOINT = "checkpoint"
+    DEFAULT = "default"
+    UNSET = "unset"
+
+
+class SamplingDecodingMode(StrEnum):
+    """Decoding mode the sampling controls resolve to."""
+
+    GREEDY = "greedy"
+    SAMPLING = "sampling"
+    BEAM = "beam"
+
+
+# JSON Schema of SamplingParams.sampling_provenance().
+SAMPLING_PROVENANCE_JSON_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "TensorRT-LLM sampling provenance",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["schema_version", "decoding", "fields"],
+    "properties": {
+        "schema_version": {"const": SAMPLING_PROVENANCE_SCHEMA_VERSION},
+        "decoding": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["mode", "n", "best_of"],
+            "properties": {
+                "mode": {"enum": [mode.value for mode in SamplingDecodingMode]},
+                "n": {"type": "integer", "minimum": 1},
+                "best_of": {"type": "integer", "minimum": 1},
+            },
+        },
+        "fields": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": sorted(_RECORDED_REQUEST_FIELDS),
+            "properties": {
+                name: {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["value", "origin"],
+                    "properties": {
+                        "value": {"type": ["boolean", "integer", "number", "string", "null"]},
+                        "origin": {"enum": [origin.value for origin in SamplingProvenanceOrigin]},
+                    },
+                }
+                for name in sorted(_RECORDED_REQUEST_FIELDS)
+            },
+        },
+    },
+}
+
 
 def validate_thinking_token_budget(value: Optional[Union[int, float, bool]]) -> Optional[int]:
     """Validate ``thinking_token_budget``; return ``None`` if unset."""
@@ -401,6 +460,10 @@ class SamplingParams:
     # request-provided. Serving adapters set this to preserve which fields were
     # explicitly present before they materialize their protocol defaults.
     _request_provided_fields: Optional[frozenset[str]] = field(default=None, init=False, repr=False)
+    # Values taken from the checkpoint's generation config, by field name.
+    _checkpoint_default_values: Mapping[str, Any] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self):
         if self.pad_id is None:
@@ -514,6 +577,7 @@ class SamplingParams:
 
     def _apply_generation_config_defaults(self, generation_config: Mapping[str, Any]) -> None:
         """Apply compatible model defaults without overriding request values."""
+        applied = {}
         for field_name in _GENERATION_CONFIG_SAMPLING_FIELDS:
             if field_name not in generation_config:
                 continue
@@ -542,8 +606,66 @@ class SamplingParams:
                 )
                 continue
             setattr(self, field_name, value)
+            applied[field_name] = value
 
+        if applied:
+            # Replace, not update, so shallow copies don't share it.
+            self._checkpoint_default_values = {**self._checkpoint_default_values, **applied}
         self._validate()
+
+    def _sampling_control_origin(self, field_name: str, default: Any) -> SamplingProvenanceOrigin:
+        value = getattr(self, field_name)
+        checkpoint_values = self._checkpoint_default_values
+        if field_name in checkpoint_values and checkpoint_values[field_name] == value:
+            return SamplingProvenanceOrigin.CHECKPOINT
+        if self._request_provided_fields is None:
+            request_provided = value != default
+        else:
+            request_provided = field_name in self._request_provided_fields
+        if request_provided:
+            return SamplingProvenanceOrigin.REQUEST
+        if value is None:
+            return SamplingProvenanceOrigin.UNSET
+        return SamplingProvenanceOrigin.DEFAULT
+
+    def sampling_provenance(self) -> dict:
+        """Return the effective sampling controls and where each came from.
+
+        Read-only. Call it after ``LLM.generate`` has prepared these params.
+        The output follows ``SAMPLING_PROVENANCE_JSON_SCHEMA``.
+
+        Returns:
+            dict: A JSON-serializable snapshot with ``schema_version``, the
+            resolved ``decoding`` mode with ``n`` and ``best_of``, and for each
+            tracked sampling control its effective ``value`` and its ``origin``
+            (``request``, ``checkpoint``, ``default`` or ``unset``).
+        """
+        if self.use_beam_search:
+            mode = SamplingDecodingMode.BEAM
+        elif self._greedy_decoding:
+            mode = SamplingDecodingMode.GREEDY
+        else:
+            mode = SamplingDecodingMode.SAMPLING
+
+        provenance_fields = {}
+        for field_name in sorted(_RECORDED_REQUEST_FIELDS):
+            value = getattr(self, field_name)
+            origin = self._sampling_control_origin(
+                field_name, _SAMPLING_PARAMS_DEFAULTS[field_name]
+            )
+            if isinstance(value, StrEnum):
+                value = value.value
+            provenance_fields[field_name] = {"value": value, "origin": origin.value}
+
+        return {
+            "schema_version": SAMPLING_PROVENANCE_SCHEMA_VERSION,
+            "decoding": {
+                "mode": mode.value,
+                "n": self.n,
+                "best_of": self.best_of,
+            },
+            "fields": provenance_fields,
+        }
 
     # NB: The predicates below are static because downstream code (e.g.
     #     sampling_resolution.resolve_row_params) only holds instances of
@@ -841,6 +963,7 @@ class SamplingParams:
 
 
 _SAMPLING_PARAMS_FIELDS = tuple(f.name for f in fields(SamplingParams))
+_SAMPLING_PARAMS_DEFAULTS = {f.name: f.default for f in fields(SamplingParams)}
 _get_sampling_params_state = operator.attrgetter(*_SAMPLING_PARAMS_FIELDS)
 # Only its generated ``__init__`` is used: one store per field, no ``__post_init__``.
 _set_sampling_params_state = make_dataclass(

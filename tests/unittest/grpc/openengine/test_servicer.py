@@ -468,6 +468,18 @@ def test_sampling_params_records_only_provided_fields() -> None:
     assert "top_k" not in provided
 
 
+def test_sampling_params_provenance_separates_request_checkpoint_and_default() -> None:
+    request = generation_pb2.GenerateRequest(sampling=generation_pb2.SamplingParams(top_p=0.8))
+    params = sampling_params_from_request(request)
+    params._apply_generation_config_defaults({"top_p": 0.5, "top_k": 20})
+
+    fields = params.sampling_provenance()["fields"]
+
+    assert fields["top_p"] == {"value": 0.8, "origin": "request"}
+    assert fields["top_k"] == {"value": 20, "origin": "checkpoint"}
+    assert fields["temperature"]["origin"] in ("default", "unset")
+
+
 def test_generate_streams_incremental_events_and_final_usage() -> None:
     """Generate emits non-cumulative deltas and one terminal event with usage."""
     prompt_logprobs = [
