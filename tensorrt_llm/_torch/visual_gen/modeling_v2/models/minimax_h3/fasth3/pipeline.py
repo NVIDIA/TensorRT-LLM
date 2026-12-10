@@ -48,16 +48,14 @@ def configure_checkpoint(config: DiffusionPipelineConfig, manifest: dict) -> Non
         sparse = VideoSparseAttentionConfig(vsa_sparsity=manifest.get("vsa_sparsity", 0.8))
     elif sparse.algorithm != "vsa":
         raise ValueError("FastH3 requires the vsa sparse attention algorithm.")
-    candidate = AttentionConfig.model_construct(
-        **{**attention.model_dump(), "backend": backend, "sparse_attention_config": sparse}
+    resolved_attention = AttentionConfig.model_validate(
+        {**attention.model_dump(), "backend": backend, "sparse_attention_config": sparse}
     )
-    adapter_cls = resolve_h3_attention_cls(candidate)
+    adapter_cls = resolve_h3_attention_cls(resolved_attention)
     if adapter_cls is None or "routes" not in adapter_cls.accepted_inputs:
         raise ValueError("FastH3 requires VSA with the TRTLLM or CUTEDSL attention backend.")
     adapter_cls.check_device_support(config.device)
-    config.attention = AttentionConfig.model_validate(
-        {**attention.model_dump(), "backend": backend, "sparse_attention_config": sparse}
-    )
+    config.attention = resolved_attention
     # Resolve defaults before constructing the transformer and loading its trained gate.
     if adapter_cls.needs_metadata_state and config.attention_metadata_state is None:
         config.attention_metadata_state = create_attention_metadata_state()

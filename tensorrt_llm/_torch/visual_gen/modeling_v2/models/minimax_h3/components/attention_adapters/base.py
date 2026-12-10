@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from enum import Enum
 from typing import Any, ClassVar, Protocol
 
@@ -60,13 +61,8 @@ class H3AttentionAdapter(Protocol):
 
     def support_fused_qkv(self) -> bool: ...
 
-    def forward(
-        self,
-        q: torch.Tensor,
-        k: Any = None,
-        v: Any = None,
-        **kwargs: Any,
-    ) -> torch.Tensor: ...
+    # Concrete adapters declare only the explicit keyword parameters in accepted_inputs.
+    forward: Callable[..., torch.Tensor]
 
 
 class H3AdapterBase:

@@ -1,10 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import itertools
+
+import pydantic
 import pytest
 import torch
 from torch.nn import functional as F
 
+import tensorrt_llm.visual_gen.args as vg_args
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
@@ -268,6 +272,71 @@ def test_h3_attention_claims_are_disjoint_and_consistent(
 
 
 @pytest.mark.cpu_only
+def test_h3_attention_claims_cover_validated_config_product(monkeypatch):
+    """Every SM100 AttentionConfig accepted by model_validate has a unique H3 claimant."""
+    monkeypatch.setattr(vg_args, "get_sm_version", lambda: 100)
+    backends = ("VANILLA", "FA4", "FLASHINFER", "CUDNN", "CUTEDSL", "TRTLLM")
+    recipes = (
+        None,
+        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
+        QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
+        QuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8"),
+        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", v_scale_granularity="per_channel"),
+        DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8"),
+        SageQuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16),
+        SageQuantAttentionConfig(
+            qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16, smooth_k=True
+        ),
+        SageQuantAttentionConfig(
+            qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16, smooth_v=True
+        ),
+        SageQuantAttentionConfig(
+            qk_dtype="int8", v_dtype="fp8", q_block_size=1, k_block_size=16, smooth_k=True
+        ),
+        VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
+    )
+    sparses = (
+        None,
+        SkipSoftmaxAttentionConfig(threshold_scale_factor=8.0),
+        SolAttentionConfig(tau=0.5, thresh_type="exact"),
+        VideoSparseAttentionConfig(vsa_sparsity=0.8),
+    )
+
+    validated_count = 0
+    seen_classes: set[type] = set()
+    for backend, recipe, sparse in itertools.product(backends, recipes, sparses):
+        try:
+            config = AttentionConfig.model_validate(
+                {
+                    "backend": backend,
+                    "quant_attention_config": recipe,
+                    "sparse_attention_config": sparse,
+                }
+            )
+        except pydantic.ValidationError:
+            continue
+        validated_count += 1
+        claimants = [cls for cls in h3_attention_classes() if cls.claims(config)]
+        assert len(claimants) == 1, (
+            f"Expected unique claimant for ({backend}, {recipe!r}, {sparse!r}), got {claimants}"
+        )
+        cls = claimants[0]
+        seen_classes.add(cls)
+        assert takes_token_tags(config) is (cls is H3DeCoAttention)
+        kp = key_padding(config)
+        delivery = padding_delivery(config)
+        if kp is KeyPadding.NONE:
+            assert delivery is H3PaddingDelivery.NONE
+        elif backend == "TRTLLM":
+            assert delivery is H3PaddingDelivery.HOST_PREFIX
+        else:
+            assert delivery is H3PaddingDelivery.MASK
+
+    assert validated_count >= 36
+    assert seen_classes == set(h3_attention_classes())
+
+
+@pytest.mark.cpu_only
 def test_padded_attention_summary_is_derived_from_registered_classes():
     assert PADDED_ATTENTION == padded_attention_summary()
     described = {cls for cls in h3_attention_classes() if cls.padded_config_description is not None}
@@ -422,6 +491,54 @@ def test_create_h3_attention_builds_skip_softmax_and_scheduled_sparse_wrappers(m
             fp8_sol.forward(q, k, v, batch_size=1, seq_len=8, timestep=0.9), routed_out.flatten(2)
         )
     assert calls == [("dense", fp8), ("routed", sentinel_routes)]
+
+    # TRTLLM Sage (both smooth_k and smooth_v) + SOL with cutoff composes through H3ScheduledSparseAttention.
+    for sage_kwargs, expected_dense_cls in (
+        ({"smooth_k": True}, H3TrtllmContextAttention),
+        ({"smooth_v": True}, H3PrimsRoutedAttention),
+    ):
+        sage = SageQuantAttentionConfig(
+            qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16, **sage_kwargs
+        )
+        sage_sol = create_h3_attention(
+            _cpu_model_config(
+                AttentionConfig.model_construct(
+                    backend="TRTLLM", quant_attention_config=sage, sparse_attention_config=sol
+                )
+            ),
+            num_heads=2,
+            head_dim=128,
+            layer_idx=0,
+            module_name="attn",
+        )
+        assert isinstance(sage_sol, H3ScheduledSparseAttention)
+        assert isinstance(sage_sol.dense, expected_dense_cls)
+        assert isinstance(sage_sol.sparse, H3PrimsRoutedAttention)
+        assert sage_sol.dense.recipe == sage
+        assert sage_sol.sparse.recipe == sage
+        assert sage_sol.sparse.sol_params is not None
+
+        sage_calls: list[str] = []
+        monkeypatch.setattr(
+            sage_sol.dense,
+            "forward",
+            lambda *a, **kw: (sage_calls.append("dense"), dense_out)[1],
+        )
+        monkeypatch.setattr(
+            sage_sol.sparse, "_predict_sol_routes", lambda q_in, k_in, v_in: sentinel_routes
+        )
+        monkeypatch.setattr(
+            sage_sol.sparse,
+            "_run_routed",
+            lambda *a, **kw: (sage_calls.append("sparse"), routed_out)[1],
+        )
+        assert torch.equal(
+            sage_sol.forward(q, k, v, batch_size=1, seq_len=8, timestep=0.6), dense_out
+        )
+        assert torch.equal(
+            sage_sol.forward(q, k, v, batch_size=1, seq_len=8, timestep=0.5), routed_out.flatten(2)
+        )
+        assert sage_calls == ["dense", "sparse"]
 
 
 @pytest.mark.cpu_only
