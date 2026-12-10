@@ -77,6 +77,10 @@ def _worker(rank, port, case, results):
 
         with (
             mock.patch.object(communicator.TorchDist, "setup_local_comm", fake_setup_local_comm),
+            # With init_pg stubbed, TorchDist has no CUDA object process
+            # groups, so allgather takes the dist.all_gather_object branch.
+            # The _cuda_allgather_object branch (CUDA tensors through pickle)
+            # needs GPUs and is not covered here.
             mock.patch.object(communicator, "init_pg", lambda *args, **kwargs: None),
         ):
             td = communicator.TorchDist(mapping)

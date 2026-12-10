@@ -1551,10 +1551,15 @@ class TorchDist(Distributed):
 
     @log_op
     def allgather(self, obj):
-        # Like MPIDist.allgather, every object (tensors included) takes the
-        # object collective: the transport must not depend on what this rank
-        # passes, or ranks with different kinds or shapes of payload enter
-        # different collectives.
+        """Gather one object per rank over the world group.
+
+        Like MPIDist.allgather, every object, tensors included, goes through
+        the object collective (pickle, a size exchange and a byte gather), so
+        ranks may pass different kinds or shapes of payload. That costs more
+        than NCCL ``all_gather`` for a tensor; a hot path that gathers tensors
+        of one shape on every rank should call ``torch.distributed.all_gather``
+        on its process group instead.
+        """
         vote_pg = self._cuda_obj_pg("world")
         if vote_pg is not None:
             return self._cuda_allgather_object(obj, vote_pg)
