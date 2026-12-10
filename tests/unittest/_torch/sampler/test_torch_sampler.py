@@ -89,22 +89,26 @@ def host_wait_event_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any
 @pytest.mark.usefixtures("host_completion_mode")
 class TestSamplerHostWaitEvents:
     def test_main_event_waits_for_device_result(
-        self, host_wait_event_calls: list[dict[str, Any]]
+        self, host_wait_event_calls: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
     ) -> None:
         worker = AsyncWorkerMixin()
         worker._async_worker_init(False)
-        # Allocate before the delay: allocation itself may synchronize CUDA.
+        # torch.cuda.Event is the fixture's factory here; the events it makes are this class.
+        record = torch.cuda.streams.Event.record
+        recorded: list[tuple[torch.cuda.streams.Event, Any]] = []
+
+        def record_event(event: torch.cuda.streams.Event, stream: Any = None) -> None:
+            recorded.append((event, stream))
+            record(event, stream)
+
+        monkeypatch.setattr(torch.cuda.streams.Event, "record", record_event)
         values = torch.arange(16, dtype=torch.float32, device="cuda")
-        # Launch both kernels once first: under lazy module loading, a kernel's first launch can
-        # wait for the device to go idle, which would end the busy period before the check.
-        torch.cuda._sleep(1)
-        values.mul_(1)
-        torch.cuda.synchronize()
-        torch.cuda._sleep(200_000_000)  # keep the stream busy through the first check
         values.mul_(2)
         event = worker._record_sampler_event()
-        # An event that was never recorded reports completion at once.
-        assert not event.cuda_event.query(), "the sampler event completed while its stream was busy"
+        # Recorded once, on the current stream, behind the work it marks; an event that was
+        # never recorded reports completion at once.
+        assert len(recorded) == 1
+        assert recorded[0][0] is event.cuda_event and recorded[0][1] is None
         event.synchronize()
         assert event.cuda_event.query()
         torch.testing.assert_close(values.cpu(), torch.arange(16).float() * 2)
