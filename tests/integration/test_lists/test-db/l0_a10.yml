@@ -132,6 +132,7 @@ l0_a10:
   - test_e2e.py::test_openai_tool_call
   - test_e2e.py::test_openai_post_processor
   - test_e2e.py::test_openai_responses_entrypoint
+  - test_e2e.py::test_openai_multi_frontend
   - test_e2e.py::test_openai_completions_example[pytorch]
   - test_e2e.py::test_openai_chat_example[pytorch] TIMEOUT (90)
   - test_e2e.py::test_trtllm_bench_invalid_token_pytorch
