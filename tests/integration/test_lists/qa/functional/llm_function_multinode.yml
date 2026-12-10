@@ -8,6 +8,11 @@ defaults:
     world_size: 16
 
 tests:
+  - case: stress_test/disaggregated/test_multinode.py::test_glm_53_flash_1p1d_dep4
+    launch:
+      mode: per_node
+      tasks_per_node: 1
+      gpus_per_node: 4
   # Sustained cross-node KV transfer, followed by V4.1 GSM8K and DSpark acceptance checks.
   - case: stress_test/disaggregated/test_multinode.py::test_deepseek_v41_flash_1p1d_dep4
     launch:
@@ -131,6 +136,22 @@ tests:
       mode: mpi
       world_size: 8
   - case: accuracy/test_disaggregated_multinode.py::TestDeepSeekV4ProDSparkMultinode::test_gsm8k_1p1d_dep4
+    launch:
+      mode: per_node
+      tasks_per_node: 1
+      gpus_per_node: 4
+  # Prefill and decode need separate four-rank groups for a real state transfer.
+  - case: accuracy/test_disaggregated_multinode.py::test_nemotron_shortcut_tp4_handoff[nvfp4]
+    launch:
+      mode: per_node
+      tasks_per_node: 1
+      gpus_per_node: 4
+  - case: accuracy/test_disaggregated_multinode.py::test_nemotron_shortcut_tp4_prefix_mtp_handoff[bf16]
+    launch:
+      mode: per_node
+      tasks_per_node: 1
+      gpus_per_node: 4
+  - case: accuracy/test_disaggregated_multinode.py::test_nemotron_shortcut_tp4_prefix_mtp_handoff[nvfp4]
     launch:
       mode: per_node
       tasks_per_node: 1
