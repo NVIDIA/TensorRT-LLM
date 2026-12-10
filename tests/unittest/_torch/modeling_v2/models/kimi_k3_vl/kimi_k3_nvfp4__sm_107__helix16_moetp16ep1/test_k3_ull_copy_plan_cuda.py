@@ -8,16 +8,6 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3r_step.copy_plan_prologue import (
-    copy_plan_prologue,
-)
-from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3r_step.step_upload_kernels import (
-    copy_batch_block_offsets_from_host,
-)
-from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.common.k3_ull_runtime import (
-    KimiK3UllCopySite,
-    make_copy_plan,
-)
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, DeviceCopier, InGraph
 
@@ -33,7 +23,12 @@ def _dev() -> torch.device:
 
 @pytest.mark.parametrize("check_mode", [False, True])
 def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch, check_mode: bool) -> None:
-    """Replay all K3 ULL H2D/D2D/RNG sites, unaligned byte tails, and empty replay after populated."""
+    """Replay all K3 ULL H2D/D2D/RNG sites, cross-warp H2D->D2D barrier, unaligned tail, and empty replay."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.common.k3_ull_runtime import (
+        KimiK3UllCopySite,
+        make_copy_plan,
+    )
+
     monkeypatch.setattr(device_copy, "CHECK_MODE", check_mode)
     dev = _dev()
     plan = make_copy_plan()
@@ -41,9 +36,9 @@ def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch, check_
 
     h_ids = torch.zeros(32, dtype=torch.int32).pin_memory()
     d_ids = torch.zeros(32, dtype=torch.int32, device=dev)
-    d_graph_ids = torch.zeros(32, dtype=torch.int32, device=dev)
     h_draft = torch.zeros(28, dtype=torch.int32).pin_memory()
     d_draft = torch.zeros(28, dtype=torch.int32, device=dev)
+    d_graph_draft = torch.zeros(28, dtype=torch.int32, device=dev)
     h_pos = torch.zeros(4, dtype=torch.int32).pin_memory()
     d_pos = torch.zeros(4, dtype=torch.int32, device=dev)
     h_inact = torch.zeros(4, dtype=torch.int32).pin_memory()
@@ -62,7 +57,7 @@ def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch, check_
     h_unaligned = h_unaligned_buf[1:12]
     d_unaligned = d_unaligned_buf[1:12]
 
-    out_i32 = torch.zeros(32 + 32 + 28 + 16, dtype=torch.int32, device=dev)
+    out_i32 = torch.zeros(32 + 28 + 28 + 16, dtype=torch.int32, device=dev)
     out_i64 = torch.zeros(8, dtype=torch.int64, device=dev)
     out_u8 = torch.zeros(11, dtype=torch.uint8, device=dev)
 
@@ -71,11 +66,12 @@ def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch, check_
         torch.cuda.synchronize()
         with torch.cuda.graph(g):
             assert device_copy.capture_prologue() is copier
-            out_i32.copy_(torch.cat([d_ids, d_graph_ids, d_draft, d_pos, d_inact, d_kv, d_slot]))
+            out_i32.copy_(torch.cat([d_ids, d_draft, d_graph_draft, d_pos, d_inact, d_kv, d_slot]))
             out_i64.copy_(torch.cat([d_rng_seed, d_rng_off]))
             out_u8.copy_(d_unaligned)
 
     for step in range(3):
+        prev_ids = d_ids.cpu().clone()
         h_ids.copy_(torch.arange(100 * (step + 1), 100 * (step + 1) + 32, dtype=torch.int32))
         h_draft.copy_(torch.arange(500 * (step + 1), 500 * (step + 1) + 28, dtype=torch.int32))
         h_pos.copy_(torch.arange(10 * (step + 1), 10 * (step + 1) + 4, dtype=torch.int32))
@@ -90,8 +86,8 @@ def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch, check_
 
         with device_copy.active(copier):
             device_copy.begin()
-            device_copy.copy(CopySite.INPUT_IDS, d_ids, h_ids)
-            device_copy.copy(CopySite.INPUT_DRAFT_TOKENS, d_draft, h_draft)
+            device_copy.copy(CopySite.INPUT_IDS, d_ids, h_ids)  # H2D desc 0 (warp 0)
+            device_copy.copy(CopySite.INPUT_DRAFT_TOKENS, d_draft, h_draft)  # H2D desc 1 (warp 1)
             device_copy.copy(CopySite.ATTN_HELIX_POSITION_OFFSETS, d_pos, h_pos)
             device_copy.copy(CopySite.ATTN_HELIX_IS_INACTIVE_RANK, d_inact, h_inact)
             device_copy.copy(CopySite.ATTN_HELIX_GLOBAL_KV_LENS, d_kv, h_kv)
@@ -99,14 +95,18 @@ def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch, check_
             device_copy.copy(CopySite.SPEC_RNG_REQUEST_SEEDS, d_rng_seed, h_rng_seed)
             device_copy.copy(CopySite.SPEC_RNG_REQUEST_OFFSETS, d_rng_off, h_rng_off)
             device_copy.copy(KimiK3UllCopySite.MAMBA_STATE_INDICES, d_unaligned, h_unaligned)
-            # Dependent D2D read of Phase 1's H2D write (verifies Phase 1 -> Phase 2 CTA barrier).
-            device_copy.copy(CopySite.GRAPH_INPUT_IDS, d_graph_ids, d_ids)
+            # D2D desc 0 (warp 0) reads H2D desc 1 (warp 1): exercises the cross-warp CTA barrier.
+            device_copy.copy(CopySite.GRAPH_INPUT_IDS, d_graph_draft, d_draft)
             device_copy.flush(in_graph=True)
+
+        # In-graph flush writes only to the staging window, not the destinations, until g.replay().
+        torch.cuda.synchronize()
+        assert torch.equal(d_ids.cpu(), prev_ids), "destination changed before graph replay"
 
         g.replay()
         copier.on_graph_replay()
         torch.cuda.synchronize()
-        expect_i32 = torch.cat([h_ids, h_ids, h_draft, h_pos, h_inact, h_kv, h_slot])
+        expect_i32 = torch.cat([h_ids, h_draft, h_draft, h_pos, h_inact, h_kv, h_slot])
         assert torch.equal(out_i32.cpu(), expect_i32), f"step {step} i32 mismatch"
         assert torch.equal(out_i64.cpu(), torch.cat([h_rng_seed, h_rng_off])), f"step {step} rng"
         assert torch.equal(out_u8.cpu(), h_unaligned), f"step {step} unaligned tail mismatch"
@@ -121,6 +121,10 @@ def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch, check_
 
 def test_copy_plan_prologue_epoch_and_clamped_h2d_d2d_base(monkeypatch) -> None:
     """Verify optional epoch bump and raw_h2d descriptor base when H2D exceeds max_desc."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3r_step.copy_plan_prologue import (
+        copy_plan_prologue,
+    )
+
     monkeypatch.setattr(device_copy, "CHECK_MODE", False)
     dev = _dev()
     plan = CopyPlan(
@@ -129,7 +133,7 @@ def test_copy_plan_prologue_epoch_and_clamped_h2d_d2d_base(monkeypatch) -> None:
         final_flush=InGraph(early_copy=True, prologue_op=copy_plan_prologue, step_epoch=True),
     )
     copier = DeviceCopier(plan, dev)
-    assert copier.epoch() is not None
+    assert copier.epoch is not None
     h = torch.tensor([11, 22, 33, 44], dtype=torch.int32).pin_memory()
     d = torch.zeros(4, dtype=torch.int32, device=dev)
     d2 = torch.zeros(4, dtype=torch.int32, device=dev)
@@ -140,6 +144,7 @@ def test_copy_plan_prologue_epoch_and_clamped_h2d_d2d_base(monkeypatch) -> None:
         with torch.cuda.graph(g):
             device_copy.capture_prologue()
 
+    base_epoch = int(copier.epoch.item())
     for step in range(1, 4):
         h.add_(1)
         with device_copy.active(copier):
@@ -151,7 +156,7 @@ def test_copy_plan_prologue_epoch_and_clamped_h2d_d2d_base(monkeypatch) -> None:
         copier.on_graph_replay()
         torch.cuda.synchronize()
         assert torch.equal(d2.cpu(), h)
-        assert int(copier.epoch().item()) == step
+        assert int(copier.epoch.item()) == base_epoch + step
 
     # Direct ABI edge: 3 H2D + 1 D2D with max_desc=2 must still read D2D at index raw_h2d=3.
     window = torch.zeros(1024, dtype=torch.uint8, device=dev)
@@ -186,6 +191,10 @@ def test_copy_plan_prologue_epoch_and_clamped_h2d_d2d_base(monkeypatch) -> None:
 
 def test_triton_block_offsets_copy_matches_reference_on_pinned_host() -> None:
     """Verify Triton mapped-host block-offset copy on real CUDA + pinned tensors."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3r_step.step_upload_kernels import (
+        copy_batch_block_offsets_from_host,
+    )
+
     dev = _dev()
     pools, src_rows, dst_rows, width = 3, 6, 4, 1031
     src = (
