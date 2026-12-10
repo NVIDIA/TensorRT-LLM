@@ -163,6 +163,13 @@ CommittedPage::CommittedPage(
 
 CommittedPage::~CommittedPage()
 {
+    // A committed host page leaving outside last-level eviction is handed off while its block link and slot still
+    // hold the data. Like every Block access here, it is skipped once KVCM2 is poisoned.
+    if (cacheLevel != kHotLevel && block != nullptr && hasValidSlot() && !hostDropHandled
+        && (manager->hostDropAsync() || manager->hasHostDropHook()))
+    {
+        KVCM2_POISON_ON_EXCEPT([this]() { manager->handOffDestroyedPage(*this); });
+    }
     if (block != nullptr)
     {
         // unlinkPage nulls storage[lc]->block (i.e. our member), so capture
@@ -358,8 +365,8 @@ UniqPageLock::UniqPageLock(SharedPtr<PageHolder> h)
     // Without a read-in-place level lockLevel() is the hot level.
     if (holder->page->cacheLevel != holder->page->manager->lockLevel(*holder->page))
     {
-        throw LogicError(holder->page->manager->readInPlaceLevel().has_value()
-                ? "Pages can only be locked at the hot level or, when read in place, at the read-in-place level"
+        throw LogicError(holder->page->manager->hasReadInPlaceLevels()
+                ? "Pages can only be locked at the hot level or, when read in place, at a read-in-place GPU level"
                 : "Pages can only be locked at the hot level");
     }
 }
@@ -573,20 +580,17 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
                 if (!page->scheduledForEviction() && storeMgr->isEvictable(*page))
                     storeMgr->scheduleForEviction(*page);
         });
-    // With virtual levels a request takes a page back only along a kReturn entry of the transition matrix (without
-    // them every level returns to the hot level).
-    if (storeMgr->hasVirtualLevels())
+    // A request takes a page back only along a kReturn entry of the transition matrix (with plain tiers every
+    // deeper level returns to level 0, so the same check covers both modes).
+    for (auto const& page : pages)
     {
-        for (auto const& page : pages)
+        CacheLevel const target = storeMgr->lockLevel(*page);
+        if (page->cacheLevel != target
+            && storeMgr->transition(page->cacheLevel, target).kind != TransitionKind::kReturn)
         {
-            CacheLevel const target = storeMgr->lockLevel(*page);
-            if (page->cacheLevel != target
-                && storeMgr->transition(page->cacheLevel, target).kind != TransitionKind::kReturn)
-            {
-                throw LogicError("A page at cache level " + std::to_string(page->cacheLevel.value())
-                    + " cannot be taken back at level " + std::to_string(target.value())
-                    + ": the transition matrix has no return entry for that pair");
-            }
+            throw LogicError("A page at cache level " + std::to_string(page->cacheLevel.value())
+                + " cannot be taken back at level " + std::to_string(target.value())
+                + ": the transition matrix has no return entry for that pair");
         }
     }
     for (auto const& page : pages)
@@ -596,53 +600,37 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     auto [migrationRecorder, dropRecorder] = kvCache._migrationRecorders();
     if (!pages.empty())
     {
-        // Pages go to the level they are locked at: the hot level, or the read-in-place level for the pages
-        // that are read there. Without such a level every page goes to the hot level, and `pages` is used
-        // as it is.
-        std::vector<SharedPtr<Page>> hotPagesOfSplit;
-        std::vector<SharedPtr<Page>> inPlacePages;
-        if (storeMgr->readInPlaceLevel().has_value())
+        bool const hasInPlace = storeMgr->hasReadInPlaceLevels();
+        TypedVec<CacheLevel, std::vector<SharedPtr<Page>>> byLevel(
+            hasInPlace ? storeMgr->numCacheLevels() : CacheLevel{0});
+        if (hasInPlace)
         {
-            hotPagesOfSplit.reserve(pages.size());
             for (auto const& page : pages)
-                (storeMgr->lockLevel(*page) == kHotLevel ? hotPagesOfSplit : inPlacePages).push_back(page);
+                byLevel[storeMgr->lockLevel(*page)].push_back(page);
         }
-        auto const& hotPages = storeMgr->readInPlaceLevel().has_value() ? hotPagesOfSplit : pages;
-
-        TypedVec<PoolGroupIndex, SlotCount> requirements(storeMgr->numPoolGroups(kHotLevel), 0);
+        auto const& hotPages = hasInPlace ? byLevel[kHotLevel] : pages;
+        TypedVec<PoolGroupIndex, SlotCount> hotReqs(storeMgr->numPoolGroups(kHotLevel), 0);
         for (auto const& page : hotPages)
             if (page->cacheLevel != kHotLevel)
-                ++requirements[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
-        storeMgr->prepareFreeSlots(
-            kHotLevel, requirements, migrationRecorder, dropRecorder, kvCache.localityDomainId());
+                ++hotReqs[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
+        storeMgr->prepareFreeSlots(kHotLevel, hotReqs, migrationRecorder, dropRecorder, kvCache.localityDomainId());
         storeMgr->batchedMigrate(kHotLevel, hotPages, migrationRecorder, kvCache.localityDomainId());
 
-        if (!inPlacePages.empty())
+        for (CacheLevel const inPlaceLevel : storeMgr->readInPlaceLevels())
         {
-            CacheLevel const inPlaceLevel = *storeMgr->readInPlaceLevel();
-            // Bring the pages that are not at the read-in-place level yet.
-            auto const moveToInPlaceLevel = [&]()
+            TypedVec<PoolGroupIndex, SlotCount> reqs(storeMgr->numPoolGroups(inPlaceLevel), 0);
+            std::vector<SharedPtr<Page>> batch;
+            for (auto const& page : byLevel[inPlaceLevel])
             {
-                TypedVec<PoolGroupIndex, SlotCount> requirements(storeMgr->numPoolGroups(inPlaceLevel), 0);
-                std::vector<SharedPtr<Page>> batch;
-                batch.reserve(inPlacePages.size());
-                for (auto const& page : inPlacePages)
-                {
-                    if (page->cacheLevel == inPlaceLevel)
-                        continue;
-                    ++requirements[storeMgr->getPoolGroupIndex(inPlaceLevel, page->lifeCycle)];
-                    batch.push_back(page);
-                }
-                if (batch.empty())
-                    return;
-                storeMgr->prepareFreeSlots(inPlaceLevel, requirements, migrationRecorder, dropRecorder);
-                storeMgr->batchedMigrate(inPlaceLevel, batch, migrationRecorder);
-            };
-            // The read-in-place level makes room the way any level does (its own unused pages fall along its
-            // chain, prepareFreeSlots). If that is not enough, OutOfPagesError leaves this function and the lock
-            // fails exactly as a level-0 shortage does: nothing is decoded into the hot level to make room, the
-            // two GPU levels are managed independently.
-            moveToInPlaceLevel();
+                if (page->cacheLevel == inPlaceLevel)
+                    continue;
+                ++reqs[storeMgr->getPoolGroupIndex(inPlaceLevel, page->lifeCycle)];
+                batch.push_back(page);
+            }
+            if (batch.empty())
+                continue;
+            storeMgr->prepareFreeSlots(inPlaceLevel, reqs, migrationRecorder, dropRecorder);
+            storeMgr->batchedMigrate(inPlaceLevel, batch, migrationRecorder);
         }
     }
 

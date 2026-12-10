@@ -594,9 +594,9 @@ def plan_levels(
 
 
 def level_plan_tiers(cache_tiers: Sequence[object], plan: LevelPlan) -> Tuple[list, list, list]:
-    """Main's tier list split into the plan's levels: (tiers, precisions, native transition cells)."""
+    """Main's tier list split into the plan's levels: (tiers, format IDs, native transition cells)."""
     from tensorrt_llm.runtime.kv_cache_manager_v2 import (
-        CachePrecision,
+        NATIVE_FORMAT,
         CacheTier,
         GpuCacheTierConfig,
         HostCacheTierConfig,
@@ -608,7 +608,7 @@ def level_plan_tiers(cache_tiers: Sequence[object], plan: LevelPlan) -> Tuple[li
         CacheTier.DISK: Hardware.DISK,
     }
     base = {hardware_of[tier.tier]: tier for tier in cache_tiers}
-    tiers, precisions = [], []
+    tiers, formats = [], []
     for spec in plan.levels:
         if spec.hardware is Hardware.GPU and spec.precision is Precision.LO:
             tiers.append(GpuCacheTierConfig(quota=int(spec.quota)))
@@ -618,13 +618,11 @@ def level_plan_tiers(cache_tiers: Sequence[object], plan: LevelPlan) -> Tuple[li
                 # Split the growing host tier's cap in the same proportion as its initial quota.
                 tier.max_quota = max(spec.quota, tier.max_quota * spec.quota // max(1, tier.quota))
             if spec.name == GPU_HI and plan.hot_window_blocks is not None:
-                tier.hot_window_slots = int(plan.hot_window_blocks)
+                tier.max_history_slots = int(plan.hot_window_blocks)
             tier.quota = spec.quota
             tiers.append(tier)
-        precisions.append(
-            CachePrecision.HIGH if spec.precision is Precision.HI else CachePrecision.LOW
-        )
-    return tiers, precisions, _native_cells(plan)
+        formats.append(NATIVE_FORMAT if spec.precision is Precision.HI else 1)
+    return tiers, formats, _native_cells(plan)
 
 
 def _native_cells(plan: LevelPlan) -> list:
@@ -692,7 +690,7 @@ def _marked_level_skips(layout: object, plan: LevelPlan) -> Optional[list]:
                     if level not in ordinary
                 )
     full = [group for group, is_full in enumerate(layout.full_history) if is_full]
-    pools = [int(pool) for pool in layout.high_pool_groups]
+    pools = [int(pool) for pool in layout.native_pool_groups]
     kept = {pools[group] for group in full}
     skipped: list = [[] for _ in plan.levels]
     for level in sorted(marked_only):
@@ -711,7 +709,7 @@ def _unread_host_share(manager: object, layout: object, unread: Sequence[int]) -
     blocks = max(1, -(-typical // max(1, int(manager.tokens_per_block))))
     weights = [
         (blocks if is_full else 1) * int(page_bytes)
-        for is_full, page_bytes in zip(layout.full_history, layout.hot_page_bytes)
+        for is_full, page_bytes in zip(layout.full_history, layout.native_page_bytes)
     ]
     high = sum(weights[group] for group in unread)
     low = LOW_PAGE_PER_HIGH_PAGE * sum(w for group, w in enumerate(weights) if group not in unread)
@@ -779,7 +777,7 @@ def plan_layer_group_skips(manager: object, config: object, main_tiers: Sequence
             shares.append((name, low, source))
         plan = replace(plan, levels=tuple(levels), shares=tuple(shares))
         plan = replace(plan, cells=_cells(plan.choice, plan.names, method))
-        config.cache_tiers, config.level_precisions, config.transition_cells = level_plan_tiers(
+        config.cache_tiers, config.level_formats, config.transition_cells = level_plan_tiers(
             main_tiers, plan
         )
         if plan.has(HOST_HI):

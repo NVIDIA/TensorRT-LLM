@@ -24,6 +24,7 @@
 #include "kv_cache_manager_v2/evictionController.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/page.h"
+#include "kv_cache_manager_v2/stagingBuffer.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
 #include "kv_cache_manager_v2/virtualLevels.h"
@@ -31,15 +32,19 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -47,11 +52,79 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 
 // Forward declarations.
 class Page;
+class StaticHostMem;
+class BatchedPageCopier;
 class KvCache;
 class CopyEngine;
 class StagingBuffer;
 class StagingBufferManager;
 struct BackgroundDiskWrites; // utils/copyUtils.h
+
+using MigrationRecorder
+    = std::function<void(std::vector<SharedPtr<Page>> const&, std::vector<Slot> const&, CacheLevel, CacheLevel)>;
+using DropRecorder = std::function<void(std::vector<SharedPtr<Page>> const&, CacheLevel)>;
+
+//! A committed page that the last host-memory cache level drops, described while its slot still holds the data.
+//! `address` points at the page's cold-page form in host memory and is valid only during the hook call.
+struct HostDropRecord
+{
+    std::string key;   //!< Radix block key.
+    int32_t lifeCycle; //!< Life cycle of the page.
+    int32_t numTokens; //!< Tokens the page holds.
+    uint64_t address;  //!< Host address of the page's cold-page form; valid only during the hook call.
+    uint64_t bytes;    //!< Size of that form.
+};
+
+//! Called from inside eviction with the committed pages the last host level drops, before their slots are freed.
+using HostDropHook = std::function<void(std::vector<HostDropRecord> const&)>;
+
+//! A dropped host page copied into slot `slot` of the host-drop ring (see StorageManager::setUpHostDropRing).
+struct HostDropRingRecord
+{
+    std::string key;   //!< Radix block key.
+    int32_t lifeCycle; //!< Life cycle of the page.
+    int32_t numTokens; //!< Tokens the page holds.
+    int32_t slot;      //!< Ring slot holding the copy; release it once with StorageManager::releaseHostDropSlots().
+    uint64_t bytes;    //!< Bytes of the slot the copy fills.
+};
+
+struct HostDropRingInfo
+{
+    uint64_t address;   //!< Base address of the pinned ring.
+    uint64_t slotBytes; //!< Stride between slots.
+    int64_t numSlots;   //!< Number of slots.
+    bool kernelCopy;    //!< True: the batched page-copy kernel; false: a host-callback memcpy on the ring's stream.
+};
+
+//! Lossless ring hand-off (see StorageManager::setUpHostDropRing): when the ring has no free slot, the evicting call
+//! waits for slots instead of dropping the page without a hand-off.
+struct HostDropLosslessConfig
+{
+    bool enabled = false; //!< Wait for released slots instead of dropping pages when the ring is full.
+    //! Waiting budget, in seconds, in (0, kHostDropMaxWaitS]. Within any interval of 2 x maxWaitS, all waits total at
+    //! most maxWaitS; while it is spent, pages are dropped and counted in ringFull. A wait holds the exclusive API
+    //! lock, so keep it short. Only capacity eviction waits; forced eviction and destroyed pages never do.
+    double maxWaitS = 2.0;
+    //! A wait ends once this many slots (or every page still to stage) are free; capped at half the ring.
+    size_t minChunk = 64;
+};
+
+//! Upper bound of HostDropLosslessConfig::maxWaitS.
+inline constexpr double kHostDropMaxWaitS = 60.0;
+//! Longest teardown wait, in seconds, for ring slots a consumer still holds.
+inline constexpr double kHostDropTeardownMaxWaitS = 5.0;
+
+//! Cumulative host-drop hand-off counters, in pages.
+struct HostDropStats
+{
+    std::atomic<int64_t> handed{0};   //!< Pages passed to the hook or staged in the ring.
+    std::atomic<int64_t> ringFull{0}; //!< Pages dropped without a hand-off: no ring slot was free, or the ring
+                                      //!< closed before the consumer drained them.
+    std::atomic<int64_t> errors{0};   //!< Failed hand-off calls.
+    std::atomic<int64_t> waits{0};    //!< Lossless ring only: waits of an evicting thread for released ring slots.
+    std::atomic<int64_t> waitNs{0};   //!< Lossless ring only: their total duration.
+    std::atomic<int64_t> timeouts{0}; //!< Lossless ring only: waits that spent the budget without enough slots.
+};
 
 // Immutable bidirectional mapping between lifecycles and pool groups.
 class LifeCyclePoolGroupMapping
@@ -142,6 +215,15 @@ public:
     // Takes ownership of coldPageCodec immediately; nullptr selects the default lossless codec.
     StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfig const& config, int tokensPerBlock,
         std::unique_ptr<IKvCacheColdPageCodec> coldPageCodec = nullptr,
+        std::optional<SwaScratchReuseConfig> swaScratchReuse = std::nullopt,
+        std::optional<BatchDesc> const& typicalBatch = std::nullopt, std::vector<BatchDesc> const& constraints = {},
+        std::optional<std::vector<float>> const& initialPoolRatio = std::nullopt,
+        std::shared_ptr<EventSink> eventSink = nullptr, float maxUtilForResume = 1.0f,
+        Priority coldTierOffloadMinPriority = kDefaultColdTierOffloadMinPriority,
+        std::optional<BatchDesc> const& coldTypicalBatch = std::nullopt, bool enableStats = false);
+    // Multi-format overload: coldPageCodecs[f - 1] provides the codec for CacheFormat f >= 1.
+    StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfig const& config, int tokensPerBlock,
+        std::vector<std::unique_ptr<IKvCacheColdPageCodec>> coldPageCodecs,
         std::optional<SwaScratchReuseConfig> swaScratchReuse = std::nullopt,
         std::optional<BatchDesc> const& typicalBatch = std::nullopt, std::vector<BatchDesc> const& constraints = {},
         std::optional<std::vector<float>> const& initialPoolRatio = std::nullopt,
@@ -297,35 +379,48 @@ public:
         return mNumLocalityDomains;
     }
 
-    //! The GPU cache level whose committed attention pages a request reads where they are: the LOW level of the
-    //! GPU group of the precision list (readInPlaceLevelOf), if there is one. Such pages are locked at this level,
-    //! in the cold-page format, and are never restored to the hot level for reading.
+    //! All GPU cache levels whose committed attention pages are read in place (every non-hot GPU level with a
+    //! compressed format != kNativeFormat).
+    [[nodiscard]] std::vector<CacheLevel> const& readInPlaceLevels() const noexcept
+    {
+        return mReadInPlaceLevelList;
+    }
+
+    [[nodiscard]] bool hasReadInPlaceLevels() const noexcept
+    {
+        return !mReadInPlaceLevelList.empty();
+    }
+
+    [[nodiscard]] bool isReadInPlaceLevel(CacheLevel level) const noexcept
+    {
+        return level >= CacheLevel{0} && level < mReadInPlaceLevels.size() && mReadInPlaceLevels[level];
+    }
+
+    //! The first GPU read-in-place cache level, if any.
     [[nodiscard]] std::optional<CacheLevel> readInPlaceLevel() const noexcept
     {
-        return mReadInPlaceLevel;
+        return mReadInPlaceLevelList.empty() ? std::nullopt : std::optional<CacheLevel>{mReadInPlaceLevelList.front()};
     }
 
-    //! The level `page` is locked at, which is also where it goes when its request resumes: the read-in-place
-    //! level for a committed attention page that is at that level, or at a deeper level of the same precision
-    //! (a plain copy brings it up); the hot level for every other page, in particular for a page of a HIGH
-    //! level below the hot one. Without a read-in-place level this is the hot level and costs one branch.
-    //! When the read-in-place level cannot make room for a page that is not there yet, the lock fails as a
-    //! level-0 shortage does (batchedLockPages()); nothing is decoded into the hot level instead.
+    //! The level `page` is locked at, which is also where it goes when its request resumes: a read-in-place GPU
+    //! level for a committed attention page that is at that level or at a deeper level of the same format (a plain
+    //! copy brings it up); the hot level for every other page. Without any read-in-place level this is kHotLevel.
     [[nodiscard]] CacheLevel lockLevel(Page const& page) const
     {
-        return mReadInPlaceLevel.has_value() ? _inPlaceLockLevel(page) : kHotLevel;
+        return hasReadInPlaceLevels() ? _inPlaceLockLevel(page) : kHotLevel;
     }
 
-    //! Whether committed full pages of this life cycle are read at the read-in-place level: there is such a
-    //! level, the life cycle is of a kind that is read there (isReadInPlaceKind) and it holds pages at that
-    //! level. The page-independent part of lockLevel().
+    //! Whether committed full pages of `lifeCycle` are read in place at `level`.
+    [[nodiscard]] bool isReadInPlaceLifeCycle(CacheLevel level, LifeCycleId lifeCycle) const;
+
+    //! Whether committed full pages of `lifeCycle` are read in place at any read-in-place GPU level.
     [[nodiscard]] bool isReadInPlaceLifeCycle(LifeCycleId lifeCycle) const;
 
     //! The kind part of isReadInPlaceLifeCycle(): every full-attention life cycle (no sliding window, not
     //! recurrent state) without a sparse pool. Pool groups below level 0 never mix the two kinds.
     [[nodiscard]] bool isReadInPlaceKind(LifeCycleId lifeCycle) const
     {
-        return mReadInPlaceLevel.has_value() && mReadInPlaceKind.at(lifeCycle);
+        return hasReadInPlaceLevels() && mReadInPlaceKind.at(lifeCycle);
     }
 
     //! The kinds of isReadInPlaceKind() from a configuration alone (the manager and planVirtualLevels() use it):
@@ -388,7 +483,7 @@ public:
     //! Whether a running request can have a committed full page of this life cycle locked at `level`.
     [[nodiscard]] bool canLockAt(CacheLevel level, LifeCycleId lifeCycle) const
     {
-        return level == kHotLevel || (mReadInPlaceLevel == level && isReadInPlaceLifeCycle(lifeCycle));
+        return level == kHotLevel || isReadInPlaceLifeCycle(level, lifeCycle);
     }
 
     // ---- Counters of what changed level, and why -------------------------------------------------
@@ -467,17 +562,23 @@ public:
 
     // ---- Level table (virtualLevels.h) ----------------------------------------
 
-    //! Whether KVCacheManagerConfig::levelPrecisions was given.
+    //! Whether KVCacheManagerConfig::levelFormats was given.
     [[nodiscard]] bool hasVirtualLevels() const noexcept
     {
         return mHasVirtualLevels;
     }
 
-    //! Precision class of a level. Level 0 is HIGH. With the level table off this is a label only: every level
-    //! below the first reports LOW if a cold-page codec was given to the manager and HIGH if not.
-    [[nodiscard]] CachePrecision cachePrecision(CacheLevel level) const
+    //! Storage format ID of a level. Level 0 is kNativeFormat (0). With the level table off, levels below the first
+    //! report format 1 if a cold-page codec was given to the manager and format 0 otherwise.
+    [[nodiscard]] CacheFormat cacheFormat(CacheLevel level) const
     {
-        return mLevelPrecision.at(level);
+        return mLevelFormat.at(level);
+    }
+
+    //! Number of distinct format slots allocated (0..numFormats()-1).
+    [[nodiscard]] size_t numFormats() const noexcept
+    {
+        return mColdLayouts.size();
     }
 
     [[nodiscard]] LevelMemory levelMemory(CacheLevel level) const
@@ -485,10 +586,10 @@ public:
         return levelMemoryOf(cacheTier(level));
     }
 
-    //! The memory and the precision of `level`.
+    //! The memory and storage format of `level`.
     [[nodiscard]] VirtualLevel virtualLevel(CacheLevel level) const
     {
-        return VirtualLevel{levelMemory(level), cachePrecision(level)};
+        return VirtualLevel{levelMemory(level), cacheFormat(level)};
     }
 
     //! Whether pages at `level` count as being on the GPU: level 0, or with the level table on any level of the
@@ -530,19 +631,44 @@ public:
     [[nodiscard]] uint64_t conversionPages(LevelConversion op) const;
     [[nodiscard]] uint64_t conversionPages(LevelConversion op, LayerGroupId batchingLayerGroupId) const;
 
-    //! Pages moved between two device levels since construction. Always zero with the level table off.
+    //! Pages moved between two device levels since construction (derived from movedPages). Always zero without virtual
+    //! levels.
     struct DeviceLevelMoves
     {
-        uint64_t demotedPages{0};  //!< to a deeper device level (GPU high -> GPU low)
-        uint64_t promotedPages{0}; //!< to a shallower device level (GPU low -> GPU high)
+        uint64_t demotedPages{0};  //!< to a deeper device level (e.g., native -> compressed GPU level)
+        uint64_t promotedPages{0}; //!< to a shallower device level (e.g., compressed -> native GPU level)
     };
 
-    [[nodiscard]] DeviceLevelMoves deviceLevelMoves() const noexcept
+    [[nodiscard]] DeviceLevelMoves deviceLevelMoves() const
     {
-        return DeviceLevelMoves{
-            .demotedPages = mDeviceDemotedPages.load(std::memory_order_relaxed),
-            .promotedPages = mDevicePromotedPages.load(std::memory_order_relaxed),
-        };
+        DeviceLevelMoves result{};
+        if (!mHasVirtualLevels)
+        {
+            return result;
+        }
+        for (CacheLevel src{0}; src < numCacheLevels(); ++src)
+        {
+            if (!isDeviceLevel(src))
+            {
+                continue;
+            }
+            for (CacheLevel dst{0}; dst < numCacheLevels(); ++dst)
+            {
+                if (src == dst || !isDeviceLevel(dst))
+                {
+                    continue;
+                }
+                uint64_t& bucket = src < dst ? result.demotedPages : result.promotedPages;
+                for (LifeCycleId lc{0}; lc < numLifeCycles(); ++lc)
+                {
+                    for (size_t c = 0; c < kNumMoveCauses; ++c)
+                    {
+                        bucket += mMoveCounters[moveCounterIndex(src, dst, lc, static_cast<MoveCause>(c))];
+                    }
+                }
+            }
+        }
+        return result;
     }
 
     //! Whether `level` holds pages of this pool group / layer group. False for the groups named in
@@ -648,6 +774,56 @@ public:
     //! The medium backing sparse buffers, or nullopt when no life cycle is sparse.
     //! The hot level's second medium: host pages the GPU reads through a device mapping.
     [[nodiscard]] std::optional<CacheTier> sparseBackingMedium() const;
+
+    //! Installs (or, with an empty hook, removes) the host-drop hook and returns the previous one, so the caller can
+    //! destroy it outside the manager's API lock. Inert until set; KvCacheManager::shutdown() removes it. The hook
+    //! runs on the evicting thread under the exclusive API lock: it must not call back into the manager.
+    [[nodiscard]] HostDropHook setHostDropHook(HostDropHook hook)
+    {
+        std::swap(mHostDropHook, hook);
+        return hook;
+    }
+
+    [[nodiscard]] bool hasHostDropHook() const noexcept
+    {
+        return static_cast<bool>(mHostDropHook);
+    }
+
+    //! Switches the last host level to the asynchronous hand-off: each dropped committed page is copied into a pinned
+    //! ring on a dedicated stream and queued for drainHostDrops(); no hook runs on the evicting thread. The ring is
+    //! allocated on the first call (at most `ringBytes`, at least 16 slots), and a repeated call must pass the same
+    //! arguments. `preferKernel=false` forces the host-callback copy. With `lossless.enabled`, a full ring makes the
+    //! evicting call wait for releaseHostDropSlots(), within HostDropLosslessConfig::maxWaitS, instead of dropping.
+    //!
+    //! Teardown closes the ring: nothing more is drained, undrained records move from handed to ringFull, and late
+    //! releases are ignored. It waits up to kHostDropTeardownMaxWaitS for drained slots, and leaks the ring if the
+    //! consumer still holds some.
+    HostDropRingInfo setUpHostDropRing(
+        size_t ringBytes, bool preferKernel, HostDropLosslessConfig const& lossless = HostDropLosslessConfig{});
+    //! Ring records whose copies have completed, oldest first; a batch is never split. Empty once the ring is closed or
+    //! KVCM2 is poisoned.
+    std::vector<HostDropRingRecord> drainHostDrops(size_t maxRecords);
+    //! Takes back drained records that never reached the consumer (e.g. a failed conversion), freeing their slots and
+    //! counting their pages in ringFull instead of handed.
+    void returnUndeliveredHostDrops(std::vector<HostDropRingRecord> const& records);
+    //! Returns drained ring slots to the free list, each once; otherwise nothing is released and this throws. A
+    //! consumer must not take the manager's lock between drainHostDrops() and this call, since a lossless wait holds
+    //! it.
+    void releaseHostDropSlots(std::vector<int32_t> const& slots);
+
+    [[nodiscard]] bool hostDropAsync() const noexcept
+    {
+        return mHostDropAsync.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] HostDropStats& hostDropStats() noexcept
+    {
+        return mHostDropStats;
+    }
+
+    //! Hands off a committed host page destroyed outside last-level eviction. Called from ~CommittedPage while the
+    //! page's block link and slot are still valid.
+    void handOffDestroyedPage(Page& page);
 
     // NOTE: Python's get_statistics(level) returns a list over all pool groups.
     // C++ takes a single pgIdx for flexibility; the nanobind wrapper loops over
@@ -958,12 +1134,12 @@ private:
     //! The layout of a level below the first.
     [[nodiscard]] ColdLayout& coldLayout(CacheLevel level)
     {
-        return *mColdLayouts[static_cast<size_t>(mLevelPrecision[level])];
+        return *mColdLayouts.at(static_cast<size_t>(mLevelFormat[level]));
     }
 
     [[nodiscard]] ColdLayout const& coldLayout(CacheLevel level) const
     {
-        return *mColdLayouts[static_cast<size_t>(mLevelPrecision[level])];
+        return *mColdLayouts.at(static_cast<size_t>(mLevelFormat[level]));
     }
 
     //! Constructor steps, one cold layout at a time.
@@ -1003,10 +1179,9 @@ private:
     std::shared_ptr<EventSink> mEventSink;
     Priority mColdTierOffloadMinPriority;
     LifeCyclePoolGroupMapping mHotPoolGroupMapping;
-    // Level table: whether a precision list was given, and the precision class of every level (a label for the
-    // levels below the first when it was not).
+    // Level table: whether a format list was given, and the storage format ID of every level.
     bool mHasVirtualLevels{false};
-    TypedVec<CacheLevel, CachePrecision> mLevelPrecision;
+    TypedVec<CacheLevel, CacheFormat> mLevelFormat;
     std::unordered_map<LayerId, std::vector<LifeCycleId>> mLayerToLifeCycleIds;
 
     // slot-to-page-index scale factors: [lcId][poolIdx]
@@ -1021,7 +1196,79 @@ private:
     // One cold layout per precision class that has a level; each owns its codec (HIGH: the lossless default one,
     // LOW: the configured one) and outlives the storage and staging resources declared below. With the level
     // table off exactly one exists, built from the codec the manager was given, or the default one.
-    std::array<std::optional<ColdLayout>, kNumCachePrecisions> mColdLayouts;
+    std::vector<std::optional<ColdLayout>> mColdLayouts;
+
+    // Host-drop hand-off; inert unless a connector installs a hook or sets up the ring.
+    HostDropHook mHostDropHook;
+    HostDropStats mHostDropStats;
+    void _handOffDroppedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level);
+    //! Hands off the committed host pages that eviction is about to drop from `level`, waiting for ring slots when the
+    //! ring is lossless and `mayWait`, and marks every page handled so its destruction does not hand it off again. The
+    //! pages must be droppable and still hold their slots.
+    void _handOffEvictedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level, bool mayWait);
+    //! _handOffEvictedPages() for `pages` alone, without the pages their destruction prunes.
+    void _handOffPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level, bool mayWait);
+    //! Droppable committed host pages that destroying `pages` frees with them: destroying a page whose life cycle
+    //! requires prefix coverage removes its block's subtree, and the other pages of those blocks are freed unlinked,
+    //! where no hand-off can see them. Excludes pages already handed off.
+    [[nodiscard]] std::vector<SharedPtr<Page>> _pagesPrunedWith(std::vector<SharedPtr<Page>> const& pages) const;
+    //! `mayWait` allows the lossless hand-off to wait for released slots; a page destroyed outside eviction passes
+    //! false, since its destructor may run anywhere.
+    void _queueHostDrops(std::vector<Page*> const& pages, CacheLevel level, bool mayWait);
+    //! Waits for `want` free ring slots within the lossless waiting budget. Returns with `lock` held.
+    void _waitForHostDropSlots(std::unique_lock<std::mutex>& lock, size_t want);
+    //! Lossless waiting budget left at `atNs`: maxWait less the waiting inside [atNs - 2 x maxWait, atNs]. Prunes
+    //! older waits. The caller holds mHostDropMutex.
+    [[nodiscard]] int64_t _hostDropWaitBudgetNs(int64_t atNs);
+    void _releaseHostDropResources();
+    //! Leaks the ring and what may still access it (stream, page-index buffer, copier), for a teardown that cannot
+    //! prove a consumer or a queued copy is done with them.
+    void _leakHostDropResources() noexcept;
+
+    struct HostDropBatch
+    {
+        //! Recorded for the consumer alone: the pages' ready events are shared with migration, which may hold their
+        //! raw handles, and a query here could retire them.
+        CachedCudaEvent consumerDone;
+        std::vector<HostDropRingRecord> records; //!< The batch's records, one per staged page.
+    };
+
+    //! Owner of a ring slot. Only a drained slot may be released.
+    enum class HostDropSlotState : uint8_t
+    {
+        kFree,    //!< In mHostDropFree.
+        kStaged,  //!< Taken by a hand-off: being copied, or queued for the consumer.
+        kDrained, //!< Returned by drainHostDrops() and not yet released.
+    };
+
+    //! Arguments of the setUpHostDropRing() call that allocated the ring; a repeated call must match them.
+    struct HostDropRingRequest
+    {
+        size_t ringBytes = 0;          //!< Requested ring size.
+        bool preferKernel = false;     //!< Requested copy path.
+        HostDropLosslessConfig config; //!< Requested lossless configuration.
+    };
+
+    std::mutex mHostDropMutex; //!< Guards the ring state below; never held while waiting for the API lock.
+    std::unique_ptr<StaticHostMem> mHostDropRing;       //!< The pinned ring; null until set up.
+    HostDropRingRequest mHostDropRequest;               //!< What the ring was set up with.
+    size_t mHostDropSlotBytes = 0;                      //!< Stride between ring slots.
+    std::vector<int32_t> mHostDropFree;                 //!< Free ring slots.
+    std::vector<HostDropSlotState> mHostDropSlotState;  //!< Owner of each ring slot.
+    std::deque<HostDropBatch> mHostDropQueue;           //!< Staged batches the consumer has not drained.
+    std::unique_ptr<CachedCudaStream> mHostDropStream;  //!< Stream the ring copies run on.
+    CUcontext mHostDropCtx = nullptr;                   //!< Context the ring was set up in.
+    std::unique_ptr<BatchedPageCopier> mHostDropCopier; //!< Copier for the kernel path.
+    bool mHostDropKernel = false;                       //!< Whether ring copies use the batched page-copy kernel.
+    CudaUniqPtr<PageIndexPair> mHostDropPairsDev;       //!< Page-index pairs the copy kernel reads.
+    size_t mHostDropPairsCap = 0;                       //!< Capacity of mHostDropPairsDev, in pairs.
+    std::atomic<bool> mHostDropAsync{false};            //!< Whether the ring, rather than the hook, takes drops.
+    bool mHostDropLossless = false;                     //!< Lossless hand-off enabled.
+    int64_t mHostDropMaxWaitNs = 0;                     //!< Lossless waiting budget per window.
+    size_t mHostDropMinChunk = 0;                       //!< Slots a lossless wait asks for.
+    std::deque<std::pair<int64_t, int64_t>> mHostDropWaitSpans; //!< Recent lossless waits, as [start, end) in ns.
+    bool mHostDropClosing = false; //!< Set by teardown: nothing more is drained, and releases are lenient.
+    std::condition_variable mHostDropSlotsFreed; //!< Signalled when slots are released or the ring goes away.
 
     // Optional model-sized page staging is owned here and borrowed by CopyEngine.
     std::unique_ptr<StagingBufferManager> mPageStagingManager;
@@ -1075,8 +1322,6 @@ private:
     // Pages moved by each conversion, by the page's own layer group (atomic for lock-free snapshot reads).
     std::array<std::unique_ptr<std::atomic<uint64_t>[]>, kNumLevelConversions> mConversionPages;
     size_t mConversionPageCount{0};
-    std::atomic<uint64_t> mDeviceDemotedPages{0};
-    std::atomic<uint64_t> mDevicePromotedPages{0};
     // Failed remote levels takeNewlyFailedRemoteLevels() has returned.
     std::vector<CacheLevel> mRetiredRemoteLevels;
 
@@ -1153,7 +1398,8 @@ private:
 
     TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk tier
     TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk tier
-    std::optional<CacheLevel> mReadInPlaceLevel;          // readInPlaceLevel()
+    TypedVec<CacheLevel, bool> mReadInPlaceLevels;        // isReadInPlaceLevel()
+    std::vector<CacheLevel> mReadInPlaceLevelList;        // readInPlaceLevels()
     //! Retained copies the pool group may hold ahead of pages whose only copy is at \p level.
     [[nodiscard]] SlotCount protectedCopyShare(CacheLevel level, PoolGroupIndex pgIdx) const;
     // Oldest first.
@@ -1173,6 +1419,34 @@ private:
     bool promoteIfPending(RetainedCopy const& copy) const;
     bool mDiskWriteThrough{false};              // any disk tier writes through
     TypedVec<CacheLevel, bool> mWriteThroughAt; // per level: writeThrough of that disk tier
+};
+
+//! RAII guard that keeps pages out of the eviction queue across an allocation or transfer.
+//! Destructor returns still-evictable pages to the queue unless release() transfers ownership to a formal lock.
+class EvictionLock
+{
+public:
+    explicit EvictionLock(StorageManager& storage) noexcept
+        : mStorage(storage)
+    {
+    }
+
+    ~EvictionLock() noexcept;
+
+    EvictionLock(EvictionLock const&) = delete;
+    EvictionLock& operator=(EvictionLock const&) = delete;
+
+    void lock(SharedPtr<Page> page);
+    void unlock();
+
+    void release() noexcept
+    {
+        mPages.clear();
+    }
+
+private:
+    StorageManager& mStorage;
+    std::vector<SharedPtr<Page>> mPages;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
