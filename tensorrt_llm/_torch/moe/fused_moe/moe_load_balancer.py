@@ -1150,6 +1150,7 @@ moe_model_arch_list = [
     'Llama4ForConditionalGeneration',
     'NemotronHForCausalLM',
     'NemotronH_Omni_Reasoning_V3',
+    'NemotronShortcutForCausalLM',
     'Qwen2MoeForCausalLM',
     'Qwen3MoeForCausalLM',
     'Qwen3_5MoeForCausalLM',
