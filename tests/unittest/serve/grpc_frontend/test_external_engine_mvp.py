@@ -129,6 +129,14 @@ def test_serve_env_endpoint_validation_and_dispatch(
     assert res_hook.exit_code != 0
     assert "--post_processor_hook" in res_hook.output
 
+    res_embeds = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--enable_prompt_embeds"],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_embeds.exit_code != 0
+    assert "--enable_prompt_embeds" in res_embeds.output
+
     res_role = runner.invoke(
         serve_mod.serve,
         [str(tmp_path), "--server_role", "context"],

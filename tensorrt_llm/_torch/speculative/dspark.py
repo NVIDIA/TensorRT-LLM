@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 import torch
 from torch import nn
 
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import is_blackwell_datacenter, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -61,6 +61,7 @@ _GROUP_VERIFY_MAX_ROWS = 256
 
 # Widest draft the one-warp acceptance and next-token kernels serve: a lane per verified token.
 _ONE_WARP_MAX_DRAFT_LEN = 31
+
 
 # Unscored-slot fill: sigmoid saturates to 1.0, so an unwritten row schedules
 # as "verify the whole block" (fail-safe).
@@ -1628,7 +1629,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         )
 
     def _can_backfill_main_kv(self, draft_model) -> bool:
-        return False
+        return is_blackwell_datacenter()
 
     def _fork_backfill_projection(
         self, spec_metadata: "DSparkSpecMetadata", num_tokens: int
@@ -1716,6 +1717,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         all_rank_num_tokens: Optional[List[int]] = None,
         return_tokens: bool = False,
         prepared: Optional[tuple] = None,
+        next_tokens: bool = False,
     ) -> Optional[torch.Tensor]:
         """CUDA-graph-safe batched gen draft (all gen requests in one forward).
 
@@ -1732,6 +1734,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         enabled, fixed-shape confidence scores are stored separately for
         verification scheduling; they never truncate the proposal.
         ``prepared`` is ``_advance_generation_state``'s result when the acceptance launch ran it.
+        ``next_tokens``: a fused Markov chain writes the next inputs too (``take_next_new_tokens``).
         """
         num_gens = batch_size - num_contexts
 
@@ -1775,37 +1778,84 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         fork = self._take_prep_fork(
             spec_metadata, gen_start, accepted_tokens.shape[1], num_gens, captured.shape[0]
         )
-        if fork is not None:
-            # Projected on the side stream: request g's interim rows are its first K rows.
-            main_x, kv = fork
-            draft_model.write_context_windows_batched(
-                None, interim_pos, slots, interim_valid, self._kv_windows, kv=kv
-            )
-            # index_select: a vectorized gather; advanced indexing runs the slow generic kernel.
-            bonus_x = main_x.flatten(0, 1).index_select(0, main_rows)
-        else:
-            row_index = torch.cat((interim_rows, main_rows.unsqueeze(1)), dim=1)
-            projected = draft_model.project_captured_rows(captured, row_index)  # [G, K + 1, hidden]
-            draft_model.write_context_windows_batched(
-                None, interim_pos, slots, interim_valid, self._kv_windows, main_x=projected[:, :K]
-            )
-            bonus_x = projected[:, K]
+        windows_ready = None
+        main_kv_written = False
+        window_write_stream = None
+        try:
+            if fork is not None:
+                # Projected on the side stream: request g's interim rows are its first K rows.
+                main_x, kv = fork
+                if kv.shape[1] > K:
+                    # The fork projected all rows: the bonus rows' frames are back-filled too.
+                    from .dspark_backfill_inputs import ring_main_kv_backfill_inputs
 
-        # Keep the full padded generation batch and all window updates in either
-        # path. Token reuse bypasses only corrected-logit collection and sampling.
-        draft_output = draft_model.forward_batched(
-            None,
-            bonus,
-            start_pos,
-            kv_windows=self._kv_windows,
-            slots=slots,
-            valid_len=valid_len,
-            temperature=0.0,
-            return_confidence=self.return_confidence,
-            return_logits=not return_tokens,
-            all_rank_num_tokens=all_rank_num_tokens,
-            main_x=bonus_x,
-        )
+                    main = torch.cuda.current_stream()
+                    side = private_stream(kv.device.index, "dspark_prep_fork")
+                    draft_model.dspark_model._dspark_freqs_table(start_pos.device)
+                    window_write_stream = side
+                    side.wait_stream(main)
+                    for tensor in (num_accepted_tokens, start_pos, slots, kv, main_x, main_rows):
+                        tensor.record_stream(side)
+                    with torch.cuda.stream(side):
+                        positions, valid, bonus_x = ring_main_kv_backfill_inputs(
+                            start_pos,
+                            num_accepted_tokens[num_contexts:batch_size],
+                            main_rows,
+                            main_x.flatten(0, 1),
+                            kv.shape[1],
+                        )
+                        draft_model.write_context_windows_batched(
+                            None, positions, slots, valid, self._kv_windows, kv=kv
+                        )
+                        windows_ready = torch.cuda.Event()
+                        windows_ready.record(side)
+                    bonus_x.record_stream(main)
+                    main_kv_written = True
+                else:
+                    draft_model.write_context_windows_batched(
+                        None, interim_pos, slots, interim_valid, self._kv_windows, kv=kv
+                    )
+                    # index_select: a vectorized gather; advanced indexing runs the generic kernel.
+                    bonus_x = main_x.flatten(0, 1).index_select(0, main_rows)
+            else:
+                row_index = torch.cat((interim_rows, main_rows.unsqueeze(1)), dim=1)
+                projected = draft_model.project_captured_rows(
+                    captured, row_index
+                )  # [G, K + 1, hidden]
+                draft_model.write_context_windows_batched(
+                    None,
+                    interim_pos,
+                    slots,
+                    interim_valid,
+                    self._kv_windows,
+                    main_x=projected[:, :K],
+                )
+                bonus_x = projected[:, K]
+
+            # Keep the full padded generation batch and all window updates in either
+            # path. Token reuse bypasses only corrected-logit collection and sampling.
+            draft_output = draft_model.forward_batched(
+                None,
+                bonus,
+                start_pos,
+                kv_windows=self._kv_windows,
+                slots=slots,
+                valid_len=valid_len,
+                temperature=0.0,
+                return_confidence=self.return_confidence,
+                return_logits=not return_tokens,
+                all_rank_num_tokens=all_rank_num_tokens,
+                main_x=bonus_x,
+                next_tokens=next_tokens and return_tokens,
+                windows_ready=windows_ready,
+                main_kv_written=main_kv_written,
+            )
+        except BaseException:
+            # A failed eager forward may leave the worker alive before stage zero
+            # has joined the window writer. Drain it before slots can be reused.
+            if window_write_stream is not None and not torch.cuda.is_current_stream_capturing():
+                window_write_stream.synchronize()
+            raise
         confidence = draft_output[1]
         if confidence is not None:
             self._store_confidence(slots, confidence)
@@ -1990,6 +2040,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 total_target_tokens,
                 position_ids,
                 all_rank_num_tokens=all_rank_draft_tokens,
+                # Draft length is rank-local. Use the same head eligibility as
+                # peers that draft, so the split head's exchange stays matched.
+                return_tokens=self._can_reuse_draft_tokens(draft_model, spec_metadata),
             )
         elif max(spec_metadata.all_rank_num_gens) > 0:
             draft_model.run_moe_lockstep_noop(all_rank_draft_tokens, logits.device)
@@ -2006,44 +2059,6 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             output_verify_lens=self._output_verify_lens,
         )
         return outputs
-
-    def _sample_draft_tokens_guided(
-        self,
-        gen_logits: torch.Tensor,
-        spec_metadata: "DSparkSpecMetadata",
-        accepted_tokens: torch.Tensor,
-        num_accepted_tokens: torch.Tensor,
-        num_contexts: int,
-        batch_size: int,
-        K: int,
-    ):
-        """
-        Grammar-constrained draft sampling for the guided-decoding path.
-        """
-        vocab = gen_logits.shape[-1]
-        # Lay the block out step-major ([K, batch, vocab]) so each step's slice is
-        # a contiguous [batch, vocab] tensor.
-        if num_contexts > 0:
-            full_logits = gen_logits.new_zeros((K, batch_size, vocab))
-            full_logits[:, num_contexts:, :] = gen_logits.transpose(0, 1)
-        else:
-            full_logits = gen_logits.transpose(0, 1).contiguous()
-
-        gidx = (num_accepted_tokens - 1).clamp(min=0).unsqueeze(1).long()
-        new_tokens = accepted_tokens.gather(1, gidx).squeeze(1).to(torch.int32)
-
-        gen_draft_tokens = []
-        for k in range(K):
-            self.guided_decoder.add_draft_batch(new_tokens, num_accepted_tokens, draft_step=k)
-            step_logits = full_logits[k]
-            self.guided_decoder.execute_draft_batch(step_logits, draft_step=k)
-            step_tokens = self.sample_draft_tokens(
-                step_logits, spec_metadata, batch_size, draft_step=k
-            )
-            gen_draft_tokens.append(step_tokens[num_contexts:])
-            new_tokens = step_tokens
-        gen_draft_tokens = torch.stack(gen_draft_tokens, dim=1)
-        return gen_draft_tokens
 
     def _forward_impl(
         self,
@@ -2161,6 +2176,13 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             max(all_rank_num_gens) > 0 if all_rank_num_gens is not None else num_gens > 0
         )
 
+        # Gen-only batches (arange batch indices) take [bonus, drafts] from the fused Markov chain.
+        markov_next = (
+            num_contexts == 0
+            and num_gens > 0
+            and is_blackwell_datacenter()
+            and hasattr(draft_model, "take_next_new_tokens")
+        )
         if num_gens > 0:
             reuse_draft_tokens = self._can_reuse_draft_tokens(draft_model, spec_metadata)
             draft_output = self._draft_gen_block_batched(
@@ -2176,27 +2198,18 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 all_rank_num_tokens=all_rank_draft_tokens,
                 return_tokens=reuse_draft_tokens,
                 prepared=prepared,
+                next_tokens=markov_next,
             )
             if reuse_draft_tokens:
                 gen_draft_tokens = draft_output
                 gen_vocab = None
             elif draft_output is not None:
                 gen_logits = draft_output
-                if self.guided_decoder is not None:
-                    gen_draft_tokens = self._sample_draft_tokens_guided(
-                        gen_logits,
-                        spec_metadata,
-                        accepted_tokens,
-                        num_accepted_tokens,
-                        num_contexts,
-                        batch_size,
-                        K,
-                    )
-                else:
-                    # SpecWorkerBase samples the draft tokens.
-                    gen_draft_tokens = self.sample_draft_tokens(
-                        gen_logits, spec_metadata, batch_size, num_contexts=num_contexts
-                    )
+                # SpecWorkerBase samples the draft tokens, unmasked: the target verification
+                # applies the grammar, and the matcher is rolled back after it.
+                gen_draft_tokens = self.sample_draft_tokens(
+                    gen_logits, spec_metadata, batch_size, num_contexts=num_contexts
+                )
                 # The context one-hot must match the width the gen scatter just
                 # published to draft_probs, NOT gen_logits.shape[-1]: under TP the
                 # draft logits are vocab-sharded and sample_draft_tokens gathers
@@ -2226,13 +2239,20 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         else:
             next_draft_tokens = gen_draft_tokens
 
-        next_new_tokens = self._prepare_next_new_tokens(
-            accepted_tokens,
-            next_draft_tokens,
-            spec_metadata.batch_indices_cuda,
+        self._rollback_guided_decoder_after_verify(num_accepted_tokens)
+
+        next_new_tokens = draft_model.take_next_new_tokens() if markov_next else None
+        if next_new_tokens is None or next_new_tokens.shape != (
             batch_size,
-            num_accepted_tokens,
-        )
+            next_draft_tokens.shape[1] + 1,
+        ):
+            next_new_tokens = self._prepare_next_new_tokens(
+                accepted_tokens,
+                next_draft_tokens,
+                spec_metadata.batch_indices_cuda,
+                batch_size,
+                num_accepted_tokens,
+            )
         # A forked projection this forward did not take (no graph may end with side-stream work).
         self._join_prep_fork()
 

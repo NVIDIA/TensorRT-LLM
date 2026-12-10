@@ -295,7 +295,8 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2), True),
         # model_dump() writes the float field as 4.0.
         (generator.DISAGG_SCHEMA, _turboquant_cold_pages(turboquant_bits=4.0), True),
-        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2.5), False),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2.5), True),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=3.75), False),
         (
             generator.DISAGG_SCHEMA,
             _turboquant_cold_pages(turboquant_bits=3, turboquant_seed=7),
@@ -313,6 +314,70 @@ _COLD_PAGE_FORMAT_CASES = [
         ),
         (generator.DISAGG_SCHEMA, {"backend": "pytorch"}, True),
         (generator.DISAGG_SCHEMA, {"backend": "_autodeploy"}, False),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "cache_transceiver_config": {
+                    "nixl_progress_thread_delay_us": None,
+                    "nixl_num_workers": None,
+                    "enable_nixl_numa_affinity": False,
+                }
+            },
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "cache_transceiver_config": {
+                    "nixl_progress_thread_delay_us": 0,
+                    "nixl_num_workers": 2,
+                    "enable_nixl_numa_affinity": False,
+                }
+            },
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_progress_thread_delay_us": -1}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_progress_thread_delay_us": 2_147_483_648}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_num_workers": 0}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_num_workers": 257}},
+            False,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "context_servers": {
+                    "cache_transceiver_config": {
+                        "nixl_progress_thread_delay_us": 2000,
+                        "nixl_num_workers": 4,
+                        "enable_nixl_numa_affinity": True,
+                    }
+                }
+            },
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "cache_transceiver_config": {"nixl_num_workers": 0},
+                }
+            },
+            False,
+        ),
         (generator.DISAGG_SCHEMA, {"context_servers": {"urls": ["ctx:8001"]}}, True),
         (generator.DISAGG_SCHEMA, {"context_servers": {"num_instnces": 1}}, False),
         (generator.DISAGG_SCHEMA, {"context_servers": {"router": {"type": 42}}}, False),
@@ -1286,6 +1351,8 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
     [
         ({"num_slots": 288}, True),
         ({"mode": "standard", "num_slots": 288, "layer_updates_per_iter": 1}, True),
+        # A negative count is neither static nor online EPLB.
+        ({"num_slots": 288, "layer_updates_per_iter": -1}, False),
         ({"mode": "per_layer_dynamic", "num_slots": 320, "auxiliary_sms": 4}, True),
         (
             {"mode": "per_layer_dynamic", "num_slots": 320, "helper_slot_mode": "shared_banks"},
@@ -2754,14 +2821,23 @@ def test_pooled_router_keys_match_runtime(
 
 
 def test_disagg_node_id_matches_runtime(schemas: dict[str, dict]) -> None:
-    from tensorrt_llm.llmapi.disagg_utils import DISAGG_NODE_ID_BITS
+    from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
 
     validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     maximum = (1 << DISAGG_NODE_ID_BITS) - 1
     for value in (None, 0, maximum):
         validator.validate({"node_id": value})
+        config = extract_disagg_cfg(node_id=value)
+        if value is None:
+            assert isinstance(config.node_id, int) and not isinstance(config.node_id, bool)
+            assert 0 <= config.node_id <= maximum
+        else:
+            assert config.node_id == value
     for value in (-1, maximum + 1):
         assert not validator.is_valid({"node_id": value})
+        with pytest.raises(ValueError, match="node_id must be in range"):
+            extract_disagg_cfg(node_id=value)
 
 
 @pytest.mark.parametrize(
