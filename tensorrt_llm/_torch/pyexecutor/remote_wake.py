@@ -109,9 +109,11 @@ def _interface_addresses() -> dict[str, str]:
 
 # NIQL's never rules (niql_remote.h: NIQL_REMOTE_CF_DEFAULT_ROUTE, _STORAGE and _LNET): the rules its
 # topology applies to an RDMA card's network devices, applied by niql_remote_path_rules to the path
-# of one IPv4 address.
+# of one IPv4 address. NIQL_REMOTE_CF_UNCHECKED: a storage check that concerns the path could not
+# run (the scan could not hold every file system's server), so NIQL cannot say it meets none.
 NEVER_RULES = ("default-route", "storage", "lnet")
-_NEVER_FLAGS = ((0x10, "default-route"), (0x20, "storage"), (0x40, "lnet"))
+UNCHECKED = "unchecked"
+_NEVER_FLAGS = ((0x10, "default-route"), (0x20, "storage"), (0x40, "lnet"), (0x10000, UNCHECKED))
 _PATH_SIGNATURES = {
     # name: (restype, argtypes, releases the GIL): /proc reads and a route lookup, at setup only.
     "niql_remote_path_rules": (
@@ -154,7 +156,9 @@ def path_rules(address: str, sys_root: str | None = None) -> tuple[str, tuple[st
             (``name a.b.c.d`` lines) when that exists.
 
     Returns:
-        The device's name, and the rules it meets in ``NEVER_RULES`` order.
+        The device's name, and the rules it meets in ``NEVER_RULES`` order,
+        then ``UNCHECKED`` when a storage check that concerns the path could
+        not run.
 
     Raises:
         OSError: The helper cannot be loaded (:func:`remote_library`), or the
@@ -223,7 +227,9 @@ def _unscreened(error: OSError) -> str:
 
 
 def _refusal(netdev: str, rules: tuple[str, ...], allow_frontend: bool) -> str | None:
-    if not rules or (allow_frontend and "default-route" in rules and "lnet" not in rules):
+    if not rules:
+        return None
+    if allow_frontend and "default-route" in rules and not {"lnet", UNCHECKED} & set(rules):
         return None
     return f"{', '.join(rules)} on {netdev}"
 
@@ -237,7 +243,8 @@ def refused_path(
     NIQL's never rules. With ``allow_frontend``, a device that carries a
     default route and is not LNet's (the front end, which may also reach file
     servers) is allowed; a storage-only or LNet device never is. An address
-    NIQL cannot judge is refused.
+    NIQL cannot judge is refused, and so is a path whose storage check could
+    not run (``UNCHECKED``), even with ``allow_frontend``.
 
     Returns:
         The rules the device meets and its name, e.g. ``"default-route,
