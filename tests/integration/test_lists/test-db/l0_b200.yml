@@ -171,6 +171,8 @@ l0_b200:
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_mla_rope_generation.py
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_mla_rope_append_paged_kv_assign_q.py
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_load_paged_kv_cache_for_mla.py
+  # The family entry also covers its NVFP4 QSA operations.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut
   - unittest/_torch/modeling_v2/graph/test_modeling_v2_eager_on_graph.py
   # Kimi K3 MLA tests that run on sm_100 only (the MLA kernels the generic path picks there).
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/attention/test_modeling_v2_k3_cute_dsl_mla_decode.py
