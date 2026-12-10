@@ -655,9 +655,12 @@ async def test_responses_stream_failing_before_first_frame_ends_with_error_event
     with pytest.raises(RuntimeError, match="no generation worker"):
         async for frame in response.body_iterator:
             frames.append(frame)
-    assert len(frames) == 1
+    assert len(frames) == 2
     assert frames[0].startswith(b"event: error")
-    assert json.loads(frames[0].decode().split("data: ", 1)[1])["sequence_number"] == 0
+    assert frames[1].startswith(b"event: response.failed")
+    assert [
+        json.loads(frame.decode().split("data: ", 1)[1])["sequence_number"] for frame in frames
+    ] == [0, 1]
 
 
 @pytest.mark.asyncio

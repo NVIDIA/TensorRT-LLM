@@ -1693,8 +1693,9 @@ async def test_a_relayed_generation_stream_discards_truncated_frame_before_error
         "response.in_progress",
         "response.output_text.delta",
         "error",
+        "response.failed",
     ]
-    assert [data["sequence_number"] for _, data in events] == [0, 1, 2, 3]
+    assert [data["sequence_number"] for _, data in events] == [0, 1, 2, 3, 4]
 
 
 @pytest.mark.asyncio
