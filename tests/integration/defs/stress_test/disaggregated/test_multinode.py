@@ -51,6 +51,7 @@ from multinode_utils import (
 if TYPE_CHECKING:
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
 
+    from tensorrt_llm.evaluate.lm_eval import LmEvalEvaluator
     from tensorrt_llm.llmapi import SamplingParams
 
 __extra_import_path__ = ["~/tests/unittest/llmapi/apps"]
@@ -335,6 +336,8 @@ class _Cluster:
 
 
 def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
+    from typing import cast
+
     from defs.accuracy.accuracy_core import GSM8K, HypothesisTestingParams
     from openai import OpenAI
 
@@ -446,9 +449,16 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 sigma=task.SIGMA,
                 higher_is_better=task.HIGHER_IS_BETTER,
             )
-            evaluator = task.create_evaluator(
-                config.request_count,
-                dict(num_fewshot=5, log_samples=True, output_path=str(cluster.artifacts / "gsm8k")),
+            evaluator = cast(
+                "LmEvalEvaluator",
+                task.create_evaluator(
+                    config.request_count,
+                    dict(
+                        num_fewshot=5,
+                        log_samples=True,
+                        output_path=str(cluster.artifacts / "gsm8k"),
+                    ),
+                ),
             )
             assert evaluator.num_samples == config.request_count
             gsm8k_task = evaluator.task_dict["gsm8k"]
