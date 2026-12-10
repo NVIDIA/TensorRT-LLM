@@ -112,6 +112,7 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     ModelingV2Mode,
@@ -2932,6 +2933,7 @@ def _run_routed_chunks(
     return torch.cat(outs)
 
 
+@PrefillCudaGraph.supported()
 class PrefillTarget:
     """A step with context rows: prefill chunks, and the mixed steps that carry generation rows beside them. Every
     layer runs in its generic form; the attention core is the MSA backend's for every row.
@@ -3253,6 +3255,12 @@ class PrefillTarget:
         return output
 
 
+def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
+    """A prefill graph that leaves the steps without context rows uncompiled (``use_fx_for_pcg_fallback=False``)."""
+    return not feature.compiles_decode
+
+
+@PrefillCudaGraph.supported(when=_decode_left_uncompiled)
 class DecodeTarget:
     """A pure generation step (no context rows), of any width.
 
@@ -6098,6 +6106,8 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp2(
     # selects the drafter as it does built-in. The trunk runs its own expert kernels, which no
     # moe_config.tactic names, so it declares no moe_impls_honored.
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         assert torch.cuda.get_device_capability() == _SM, (
