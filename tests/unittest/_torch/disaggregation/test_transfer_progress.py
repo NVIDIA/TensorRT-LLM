@@ -7,6 +7,8 @@ import errno
 import os
 import queue
 import select
+import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -130,12 +132,49 @@ def test_a_ring_while_parked_writes_the_eventfd_and_ends_the_wait(doorbell, writ
     assert writes == [1]
 
 
-def test_rings_while_parked_end_one_wait(doorbell):
+class _ArmedPoll:
+    """Wraps a doorbell's poller. Each poll, which runs with the wait armed, sets ``armed`` and,
+    given ``release``, waits for it (bounded) before polling; ``returned`` gets what each poll
+    returned."""
+
+    def __init__(self, poller, release=None):
+        self._poller = poller
+        self.armed = threading.Event()
+        self.release = release
+        self.returned = []
+
+    def register(self, fd, events):
+        self._poller.register(fd, events)
+
+    def unregister(self, fd):
+        self._poller.unregister(fd)
+
+    def poll(self, timeout_ms):
+        self.armed.set()
+        if self.release is not None:
+            self.release.wait(5)
+        events = self._poller.poll(timeout_ms)
+        self.returned.append(events)
+        return events
+
+
+def test_rings_while_parked_end_one_wait(doorbell, writes):
+    """Two rings while the wait is armed both write the eventfd, and the wait drains both, so the
+    next wait does not end on either."""
+    poll = doorbell._poller = _ArmedPoll(doorbell._poller, release=threading.Event())
     since = doorbell.rings()
-    ringer = threading.Timer(0.05, lambda: (doorbell.ring(), doorbell.ring()))
+
+    def ring_twice():
+        if poll.armed.wait(5):
+            doorbell.ring()
+            doorbell.ring()
+        poll.release.set()
+
+    ringer = threading.Thread(target=ring_twice)
     ringer.start()
     assert doorbell.wait(since, 5.0) is True
-    ringer.join()
+    ringer.join(5)
+    assert writes == [1, 1]
     assert doorbell.wait(doorbell.rings(), 0.01) is False
 
 
@@ -201,6 +240,7 @@ def test_a_passed_deadline_ends_the_wait_at_once_and_is_dropped(doorbell):
     start = time.monotonic()
     assert doorbell.wait(doorbell.rings(), 5.0) is False
     assert time.monotonic() - start < 1.0
+    assert doorbell.next_deadline() is None
     assert doorbell.wait(doorbell.rings(), 0.01) is False
 
 
@@ -347,35 +387,55 @@ def test_a_stop_between_a_fences_pick_and_its_put_still_rings_for_it(doorbell, m
     assert doorbell._fence_thread is None
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
-def test_a_forked_child_starts_without_the_doorbell(doorbell):
-    """The fork hook's reset, run in a real child: the child closes its copy of the eventfd and
-    starts with no doorbell, while the parent's descriptor stays open and its doorbell rings."""
-    doorbell.ring()
-    fd = doorbell.fileno()
-    pid = os.fork()
-    if pid == 0:
-        code = 1
+# Run in a fresh interpreter, which loads the progress module from its file: the module registers
+# its own fork hook for its TRANSFER_PROGRESS, and the child checks what that hook left.
+_FORKED_CHILD = """
+import errno, importlib.util, os, sys
+
+spec = importlib.util.spec_from_file_location("progress_under_test", sys.argv[1])
+progress = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(progress)
+doorbell = progress.TRANSFER_PROGRESS
+assert doorbell.start()
+doorbell.ring()
+fd = doorbell.fileno()
+pid = os.fork()
+if pid == 0:
+    code = 2
+    try:
         try:
-            doorbell._forget()
-            try:
-                os.fstat(fd)
-                closed = False
-            except OSError as error:
-                closed = error.errno == errno.EBADF
-            reset = (
-                not doorbell.started and doorbell.rings() == 0 and doorbell._fence_thread is None
-            )
-            code = 0 if closed and reset else 2
-        finally:
-            os._exit(code)
-    _, status = os.waitpid(pid, 0)
-    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
-    os.fstat(fd)
-    assert doorbell.started and doorbell.fileno() == fd
-    since = doorbell.rings()
-    doorbell.ring()
-    assert doorbell.rings() == since + 1
+            os.fstat(fd)
+            closed = False
+        except OSError as error:
+            closed = error.errno == errno.EBADF
+        reset = not doorbell.started and doorbell.rings() == 0 and doorbell._fence_thread is None
+        code = 0 if closed and reset else 3
+    finally:
+        os._exit(code)
+_, status = os.waitpid(pid, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child status {status}"
+os.fstat(fd)
+assert doorbell.started and doorbell.fileno() == fd
+since = doorbell.rings()
+doorbell.ring()
+assert doorbell.rings() == since + 1
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_child_starts_without_the_doorbell():
+    """The module's registered fork hook, in a real child: the child closes its copy of the
+    eventfd and starts with no doorbell, while the parent's descriptor stays open and its
+    doorbell rings."""
+    if not TransferProgress.supported():
+        pytest.skip("needs eventfd and poll")
+    child = subprocess.run(
+        [sys.executable, "-I", "-c", _FORKED_CHILD, progress_module.__file__],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert child.returncode == 0, child.stderr
 
 
 def test_a_latched_retirement_deadline_rings(monkeypatch):
@@ -574,13 +634,14 @@ def test_a_resource_governor_request_ends_the_single_rank_pace(doorbell, monkeyp
 
     monkeypatch.setattr(coordinator_module, "TRANSFER_PROGRESS", doorbell)
     monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
-    # The request comes once the pace parks, and that park must end by it, not by its bound.
-    parked = threading.Event()
+    # The request comes once the pace's wait has armed (its poll starts), and that park must end
+    # by it, not by its bound.
+    poll = _ArmedPoll(doorbell._poller)
+    monkeypatch.setattr(doorbell, "_poller", poll)
     waits = []
     real_wait = doorbell.wait
 
     def wait(*args, **kwargs):
-        parked.set()
         woke = real_wait(*args, **kwargs)
         waits.append(woke)
         return woke
@@ -592,16 +653,19 @@ def test_a_resource_governor_request_ends_the_single_rank_pace(doorbell, monkeyp
         executor._sync_and_process_resource_governor_queue()  # the loop head: nothing yet
         c = _paced_single_rank(coordinator_module, doorbell, lambda: False)
         putter = threading.Thread(
-            target=lambda: parked.wait(5) and sender.put("truncate"), daemon=True
+            target=lambda: poll.armed.wait(5) and sender.put("truncate"), daemon=True
         )
         putter.start()
         start = time.monotonic()
         c.pace_idle()
         elapsed = time.monotonic() - start
         putter.join(5)
-        assert parked.is_set(), "the pace never parked"
+        assert poll.armed.is_set(), "the pace never parked"
         assert waits and waits[-1] is True and False not in waits, f"waits: {waits}"
         assert elapsed < 1.0, "the governor's request did not end the pace"
+        # The in-process put rings the eventfd; the multi-process one readies the watched socket.
+        expected = doorbell.fileno() if kind == "in_process" else governor.fileno()
+        assert {fd for events in poll.returned for fd, _ in events} == {expected}
         assert governor.drain() == ["truncate"]
     finally:
         if kind == "zeromq":

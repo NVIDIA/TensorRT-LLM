@@ -236,10 +236,31 @@ def test_a_late_relay_ends_only_the_next_pace(ranks):
     assert second >= 0.25, f"pace 3 ended early ({second:.3f} s)"
 
 
+def _second_wait_for_go(follower: PaceGroup) -> threading.Event:
+    """Set when ``follower`` starts its second wait for go: after its deadline's relay, it waits
+    for the leader's go again rather than returning."""
+    waiting = threading.Event()
+    calls = []
+    await_go = follower._await_go
+
+    def counted(epoch, until):
+        calls.append(epoch)
+        if len(calls) == 2:
+            waiting.set()
+        return await_go(epoch, until)
+
+    follower._await_go = counted
+    return waiting
+
+
 def test_a_followers_own_deadline_relays_and_waits_for_go(ranks):
-    """A follower's deadline wakes the group through the leader, not the follower alone."""
+    """A follower's deadline wakes the group through the leader, not the follower alone: it
+    relays, then waits for go, which the leader holds here until the follower waits."""
     lead, follow, leader, follower = ranks
+    waiting = _second_wait_for_go(follower)
     thread, ended = _pacing(follower, follow, 1, timeout=0.05)
+    assert waiting.wait(5), "the follower did not wait for go after its relay"
+    assert thread.is_alive() and not ended
     start = time.monotonic()
     leader.pace(1, lead.rings(), 5.0)
     took = time.monotonic() - start
@@ -268,15 +289,20 @@ def test_a_deadline_the_leader_registered_ends_the_groups_pace_by_then(ranks):
 
 def test_a_deadline_a_follower_registered_ends_the_groups_pace_by_then(ranks):
     """A quiet group, and a follower registered a deadline with its doorbell. It relays at the
-    deadline, so the leader's pace ends there, not at its bound, and go ends the follower's."""
+    deadline and waits for go, which the leader holds here until the follower waits; the
+    leader's pace then ends on the relay, not at its bound, and go ends the follower's."""
     lead, follow, leader, follower = ranks
+    waiting = _second_wait_for_go(follower)
     start = time.monotonic()
     follow.wake_by(start + 0.2)
     thread, ended = _pacing(follower, follow, 1)
+    assert waiting.wait(5), "the follower did not wait for go after its relay"
+    assert thread.is_alive() and not ended
+    assert time.monotonic() - start >= 0.15, "the follower relayed before its deadline"
     leader.pace(1, lead.rings(), None)
     took = time.monotonic() - start
     thread.join(5)
-    assert 0.15 <= took < 0.6, f"the leader's pace took {took:.3f} s"
+    assert took < 0.6, f"the leader's pace took {took:.3f} s"
     assert ended and ended[0] - start < 0.6
     assert follow.next_deadline() is None
 
@@ -1099,11 +1125,16 @@ def test_a_failed_relay_end_ends_the_leaders_pace_at_once():
 
     for broken in (_FailsAtArm(), _FailsAtRead()):
         with _leader_with_relays([_QueuedRelay(), broken], key) as (progress, leader):
-            timer = threading.Timer(0.05, broken.event)
-            timer.start()
+            since = progress.rings()
+            writer = None
+            if isinstance(broken, _FailsAtRead):
+                # The end turns readable once the leader polls: its arm found nothing, so only the
+                # poll reports it, and the read that follows fails.
+                writer = _once_polling(_poll_signal(leader), broken.event)
             start = time.monotonic()
-            leader.pace(1, progress.rings(), 5.0)
-            timer.join()
+            leader.pace(1, since, 5.0)
+            if writer is not None:
+                writer.join(5)
             assert time.monotonic() - start < 0.5
 
 
@@ -1779,7 +1810,7 @@ def test_one_rank_paces_on_progress_with_timed_admission_and_the_wait_cap(
         assert owner._pace_group_eligible is False  # the group pace needs more ranks
     finally:
         if doorbell.started:
-            doorbell.stop(5)
+            _close_doorbells(doorbell)
 
 
 @pytest.mark.parametrize("formed", [True, False], ids=["group_up", "group_inactive"])
@@ -1869,19 +1900,24 @@ def test_the_paces_keep_the_sleep_where_a_change_rings_nothing_or_the_vote_misse
         enable_iter_perf_stats=False,
         batch_wait_timeout_ms=0,
     )
+    doorbell = TransferProgress()
     namespace = dict(
         self=owner,
         max_batch_size=8,
         resource_governor_queue=object() if governor else None,
         paces_on_transfer_progress=paces_on_transfer_progress,
         idle_notification_opted_out=idle_notification_opted_out,
-        TRANSFER_PROGRESS=TransferProgress(),
+        TRANSFER_PROGRESS=doorbell,
         ExecutorRequestQueue=ExecutorRequestQueue,
     )
-    exec(compile(_request_queue_statements(), "PyExecutor", "exec"), namespace)
-    supported = TransferProgress.supported()
-    assert owner._paces_on_transfer_progress is (paces and supported)
-    assert owner._pace_group_eligible is (group and supported)
+    try:
+        exec(compile(_request_queue_statements(), "PyExecutor", "exec"), namespace)
+        supported = TransferProgress.supported()
+        assert owner._paces_on_transfer_progress is (paces and supported)
+        assert owner._pace_group_eligible is (group and supported)
+    finally:
+        if doorbell.started:
+            _close_doorbells(doorbell)
 
 
 @pytest.mark.parametrize("veto", [False, True], ids=["no_veto", "veto_on_the_last_rank"])
