@@ -34,7 +34,7 @@ from ...bindings.executor import FinishReason
 from ...sampling_params import SamplingParams
 from ..kernels.spec_step_copies import op as spec_step_copies
 from ..modules.multi_stream_utils import _record_stream
-from ..pyexecutor.llm_request import LlmRequest, LlmRequestState, get_draft_token_length
+from ..pyexecutor.llm_request import LlmRequest, LlmRequestState, get_effective_draft_token_length
 from ..pyexecutor.resource_manager import BaseResourceManager
 from ..pyexecutor.runtime_hooks import SpecStepFold
 from ..pyexecutor.sampler import (
@@ -948,12 +948,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             )
             spec_host.log_engaged("scan_sample2", "SpecSampler.sample_async")
         else:
-            draft_lens = [
-                min(r.py_draft_tokens_effective_len, get_draft_token_length(r))
-                if r.py_draft_tokens_effective_len is not None
-                else get_draft_token_length(r)
-                for r in sampling_requests
-            ]
+            draft_lens = [get_effective_draft_token_length(r) for r in sampling_requests]
             slot_ids, any_verify_len = None, None
 
         num_sampling_requests = len(sampling_requests)

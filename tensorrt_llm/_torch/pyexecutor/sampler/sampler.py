@@ -37,7 +37,12 @@ from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.logger import logger
 
 from ...utils import torch_multi_arange
-from ..llm_request import LlmRequest, LlmRequestState, get_draft_token_length
+from ..llm_request import (
+    LlmRequest,
+    LlmRequestState,
+    get_draft_token_length,
+    get_effective_draft_token_length,
+)
 from ..resource_manager import ResourceManager
 from ..scheduler import ScheduledRequests
 from .beam_search import (
@@ -1586,11 +1591,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     # static max for CUDA graphs, so use the pre-padding
                     # length the drafter recorded. py_rewind_len keeps the
                     # padded length (padding occupies KV cache).
-                    effective_len = req.py_draft_tokens_effective_len
-                    req.py_num_draft_tokens_verified = (
-                        min(effective_len, actual_draft_len)
-                        if effective_len is not None
-                        else actual_draft_len
+                    req.py_num_draft_tokens_verified = get_effective_draft_token_length(
+                        req, actual_draft_len
                     )
                     req.py_rewind_len = actual_draft_len - num_accepted
                 else:

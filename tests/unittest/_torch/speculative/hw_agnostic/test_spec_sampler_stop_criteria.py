@@ -27,7 +27,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     LlmRequestState,
     SamplingConfig,
-    get_draft_token_length,
+    get_effective_draft_token_length,
 )
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import add_token
@@ -405,12 +405,7 @@ def test_spec_host_scan_accumulate_and_store_parity(monkeypatch: pytest.MonkeyPa
     reqs[4].py_draft_tokens, reqs[4].py_draft_tokens_effective_len = [9, 8, 7], 1
     gen0 = spec_host.counters()["scan2_generic_types"]
     lens, slots, any_v = mod.scan_sample2(reqs, check_verify_len=True)
-    want = [
-        min(r.py_draft_tokens_effective_len, get_draft_token_length(r))
-        if r.py_draft_tokens_effective_len is not None
-        else get_draft_token_length(r)
-        for r in reqs
-    ]
+    want = [get_effective_draft_token_length(r) for r in reqs]
     assert lens == want == [2, 2, 0, 0, 1] and slots == [r.py_seq_slot for r in reqs]
     assert any_v and not mod.scan_sample2(reqs, check_verify_len=False)[2]
     assert spec_host.counters()["scan2_generic_types"] >= gen0 + 1
