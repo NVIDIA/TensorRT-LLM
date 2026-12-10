@@ -304,3 +304,30 @@ def test_late_break_capture_keeps_owner_and_steady_replay_is_async(
     assert runtime.events == [("replay",)]
     graph_break.reset()
     assert lease() is None
+
+
+@pytest.mark.parametrize(
+    "policy,expect_wait,expect_isolation",
+    [("sync", True, False), ("auto", False, False), ("split", False, True)],
+)
+def test_policy_selects_one_protection_strategy(
+    runtime: SimpleNamespace, policy: str, expect_wait: bool, expect_isolation: bool
+) -> None:
+    runtime.policy = policy
+    comms = runtime.module.NcclGraphCommunicators()
+    sync = runtime.module.NcclForwardSync()
+    stream = SimpleNamespace(
+        cuda_stream=1,
+        device=SimpleNamespace(index=0),
+        synchronize=lambda: runtime.events.append(("transition_wait",)),
+    )
+    runtime.torch.cuda.current_stream = lambda: stream
+    sync.synchronize(graph=True)
+    sync.synchronize(graph=False)
+    assert (("transition_wait",) in runtime.events) is expect_wait
+    runtime.events.clear()
+    with comms.prepare(), comms.capturing():
+        assert bool(runtime.stack) is expect_isolation
+    assert (("create",) in runtime.events) is expect_isolation
+    if not expect_isolation:
+        assert runtime.events == []

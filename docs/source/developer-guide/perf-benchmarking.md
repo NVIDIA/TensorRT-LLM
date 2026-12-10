@@ -99,12 +99,22 @@ any workers or creating communicators:
 export TRTLLM_NCCL_GRAPH_POLICY=sync  # Default: graphUsageMode=1 and transition stream waits
 # Or, for a separate run:
 export TRTLLM_NCCL_GRAPH_POLICY=auto  # graphUsageMode=2, without application transition waits
+# Or use isolated communicators for captured work:
+export TRTLLM_NCCL_GRAPH_POLICY=split # Separate eager/graph communicators, no transition waits
 ```
 
 `sync` waits at decoder eager/graph transitions and graph replay stream changes.
 Steady execution on the same stream stays asynchronous. `auto` delegates graph
 mixing protection to NCCL and requires NCCL 2.29 or newer. This setting is
 independent of the all-reduce strategy named `AUTO`.
+
+`split` uses mode 1 with independent communicators for eager and captured work.
+It requires NCCL 2.29 or newer. Graph preparation warms up the child communicators;
+graph wrappers retain native shared ownership through their final replay and reset.
+Preparation and retirement can synchronize, but serving eager/graph transitions do not.
+Use `sync` or `auto` to turn communicator isolation off; there is no separate
+isolation toggle to combine with the graph policy. Leave
+`NCCL_COMM_SPLIT_SHARE_RESOURCES` unset or set it to `0` when using `split`.
 
 Use the same value on every rank and restart all workers to change it. The
 policy is cached process-wide; it does not change with serving concurrency.
