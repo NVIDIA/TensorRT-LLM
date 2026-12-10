@@ -51,7 +51,7 @@ size_t tierAllocationGranularity(CacheTier tier, size_t quota)
         // way, so a large tier wants a large one: the mappings, not the bytes, are what a
         // bigger quota would otherwise multiply.
         constexpr size_t kPageSize = 2ULL << 20;
-        size_t maxPageBytes = 32ULL << 20;
+        size_t maxPageBytes = kDefaultMaxGpuPageSize;
         if (auto const* setting = std::getenv("TRTLLM_KV_CACHE_V2_MAX_GPU_PAGE_MIB"))
         {
             std::string_view const value{setting};

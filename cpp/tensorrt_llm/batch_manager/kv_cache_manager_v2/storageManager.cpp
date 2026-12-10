@@ -442,6 +442,11 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     // Derive hot-tier lifecycle byte weights. Cold initialization preserves the slot-count proportions implied by
     // those weights while accounting for the cold representation's page sizes.
+    // Larger physical pages amortize registration, but rounding a typical batch to those pages
+    // would change the workload mix used to divide the quota. Keep the allocator's effective
+    // grain (including hardware locality alignment) when the default page policy is in effect.
+    size_t const ratioGranularity
+        = gpuTierGranularity > kDefaultMaxGpuPageSize ? kDefaultMaxGpuPageSize : gpuGranularity;
     TypedVec<LifeCycleId, float> lifeCycleRatio;
     if (initialPoolRatio.has_value())
     {
@@ -465,20 +470,20 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     }
     else if (typicalBatch.has_value())
     {
-        lifeCycleRatio = ratioFromBatch(*typicalBatch, tokensPerBlock, mSwaScratchReuse, gpuGranularity, sparsePools);
+        lifeCycleRatio = ratioFromBatch(*typicalBatch, tokensPerBlock, mSwaScratchReuse, ratioGranularity, sparsePools);
     }
     else if (!constraints.empty())
     {
         auto lifeCycleSlots
             = computeSlotsFromConstraints(constraints, tokensPerBlock, mSwaScratchReuse, maxUtilForResume);
-        lifeCycleRatio = normalizeToRatio(slotsToBytes(lifeCycleSlots, gpuGranularity, sparsePools));
+        lifeCycleRatio = normalizeToRatio(slotsToBytes(lifeCycleSlots, ratioGranularity, sparsePools));
     }
     else
     {
         // Fallback: average history length 2048.
         BatchDesc fallback;
         fallback.kvCaches.push_back(KVCacheDesc{2049, 2048});
-        lifeCycleRatio = ratioFromBatch(fallback, tokensPerBlock, mSwaScratchReuse, gpuGranularity, sparsePools);
+        lifeCycleRatio = ratioFromBatch(fallback, tokensPerBlock, mSwaScratchReuse, ratioGranularity, sparsePools);
     }
 
     auto const hotRatio = toPoolGroupRatio(kHotLevel, lifeCycleRatio);

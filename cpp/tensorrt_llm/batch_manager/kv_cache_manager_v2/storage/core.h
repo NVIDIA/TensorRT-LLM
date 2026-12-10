@@ -279,6 +279,9 @@ private:
     std::optional<LocalityDomainId> mLocalityDomainId;
 };
 
+//! Default upper bound on the physical size of a GPU allocation.
+inline constexpr size_t kDefaultMaxGpuPageSize = size_t{32} << 20;
+
 //! Granularity a disk pool is sized in. Disk has no allocation unit to match,
 //! so this is just a rounding quantum.
 inline constexpr size_t kDiskPoolSizeGranularity = size_t{2} << 20;
@@ -301,9 +304,8 @@ inline size_t hotPoolSizeGranularity(CacheTier medium, size_t deviceGranularity)
 //! Unit a tier of the given size allocates and releases physical memory in,
 //! and therefore the quantum its pool sizes are rounded to.
 //!
-//! For GPU it scales with the tier: 2 MiB for small tiers, rising to 32 MiB, beyond
-//! which larger units measure no faster. A resize can give memory back only in whole
-//! units, so this trades that precision against the per-allocation cost.
+//! For GPU it scales with the quota from 2 MiB up to a configurable cap. A resize
+//! can give memory back only in whole units.
 //!
 //! This is the policy. What a given StorageManager actually uses for a tier can
 //! differ -- see StorageManager::tierCommitUnit -- because every GPU level
