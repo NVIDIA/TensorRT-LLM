@@ -203,8 +203,10 @@ def test_mamba2_decode_copies_misaligned_views(
     [
         pytest.param("native", 2, False, id="fixed_mtp2-native"),
         pytest.param("native", 1, False, id="shortened_draft1-native"),
+        pytest.param("native", 0, False, id="shortened_draft0-native"),
         pytest.param("flashinfer", 2, False, id="fixed_mtp2-flashinfer"),
         pytest.param("flashinfer", 1, False, id="shortened_draft1-flashinfer"),
+        pytest.param("flashinfer", 0, False, id="shortened_draft0-flashinfer"),
         pytest.param("native", 1, True, id="shortened_draft1-custom_op_fallback"),
     ],
 )
@@ -319,7 +321,7 @@ def test_mamba2_speculative_verify_banked_shortened_draft(
     before_conv = intermediate_conv.clone()
     assert not torch.equal(before_ssm[:max_batch], torch.full_like(before_ssm[:max_batch], -9.0))
 
-    # Microbatch 1: fixed MTP2 (width=3) or shortened draft (width=2) writes bank 1 (rows 2..3).
+    # Microbatch 1: fixed MTP2 (width=3) or shortened draft (width=1 or 2) writes bank 1 (rows 2..3).
     mb1_width = mb1_draft_len + 1
     zxbcdt_mb1 = torch.randn(
         max_batch * mb1_width, _D_IN_PROJ, generator=gen, device="cuda", dtype=torch.bfloat16

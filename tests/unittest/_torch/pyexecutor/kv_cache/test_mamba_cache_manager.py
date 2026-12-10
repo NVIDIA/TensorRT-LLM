@@ -8979,7 +8979,7 @@ def test_mamba2_state_pp_bank_promotion_cuda() -> None:
     torch.testing.assert_close(ssm[2], torch.full_like(ssm[2], 32.0))
     torch.testing.assert_close(conv[2], torch.full_like(conv[2], 42.0))
 
-    # Real CUDA native SSU with shortened dynamic draft length (T=2 on 3-step storage)
+    # Real CUDA native SSU with shortened dynamic draft lengths (T=1 or T=2 on 3-step storage)
     # and fixed full MTP2 (T=3 control): bank 1 must never corrupt pending bank 0 states
     # even when a caller passes runtime width as cache_steps.
     from tensorrt_llm._torch.modules.mamba.selective_state_update import (
@@ -8989,7 +8989,7 @@ def test_mamba2_state_pp_bank_promotion_cuda() -> None:
     nheads, dim, dstate = 2, 4, 4
     req_mb0_b = _register_pp_mamba_slot(mgr, 2, 1)
     req_mb1_b = _register_pp_mamba_slot(mgr, 3, 5)
-    for mb1_width, passed_cs in ((3, 3), (2, 2), (2, 3)):
+    for mb1_width, passed_cs in ((3, 3), (2, 2), (2, 3), (1, 1)):
         ssm.zero_()
         state.intermediate_ssm.fill_(-999.0)
         state.intermediate_conv.fill_(-888.0)
@@ -9023,7 +9023,7 @@ def test_mamba2_state_pp_bank_promotion_cuda() -> None:
         # Bank 0 verifies full width T=3 with value 2.0 (step k -> 2*(k+1): [2, 4, 6]).
         run_native_ssu(0, [4, 1], 3, 3, 2.0)
         before_inter = state.intermediate_ssm[0].clone()
-        # Bank 1 verifies with value 10.0 at full (T=3) or shortened (T=2) width.
+        # Bank 1 verifies with value 10.0 at full (T=3) or shortened (T=1 or T=2) width.
         run_native_ssu(1, [2, 5], mb1_width, passed_cs, 10.0)
 
         assert torch.equal(state.intermediate_ssm[0, :2], before_inter[:2])

@@ -6527,6 +6527,51 @@ def test_pp_mamba_width_one_draft_len_schedule_commit(monkeypatch: pytest.Monkey
     assert commit_calls == [(0, [req_a, req_b], [1, 1])]
 
 
+def test_pp_mamba_rebalance_synchronizes_execution_stream_before_rebalance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_maybe_finish_pp_rebalance must synchronize execution_stream before migrating pages."""
+    events: list[str] = []
+    current_stream = types.SimpleNamespace(synchronize=lambda: events.append("current_stream.sync"))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current_stream)
+
+    exe = PyExecutor.__new__(PyExecutor)
+    exe._pp_rebalance_drain_iters = 1
+    exe.unhandled_batch_counter = 0
+    exe.micro_batches = [None, None]
+    exe.pp_multi_stream_sample = True
+    exe.execution_stream = types.SimpleNamespace(
+        synchronize=lambda: events.append("execution_stream.sync")
+    )
+    exe.sample_stream = types.SimpleNamespace(
+        synchronize=lambda: events.append("sample_stream.sync")
+    )
+    exe._rebalance_kv_pools_now = lambda: events.append("rebalance")
+
+    exe._maybe_finish_pp_rebalance()
+    assert events == [
+        "current_stream.sync",
+        "execution_stream.sync",
+        "sample_stream.sync",
+        "rebalance",
+    ]
+    assert exe._pp_rebalance_drain_iters is None
+
+    events.clear()
+    exe._pp_rebalance_drain_iters = 1
+    exe.pp_multi_stream_sample = False
+    exe._maybe_finish_pp_rebalance()
+    assert events == ["current_stream.sync", "execution_stream.sync", "rebalance"]
+    assert exe._pp_rebalance_drain_iters is None
+
+    events.clear()
+    exe._pp_rebalance_drain_iters = 1
+    exe.execution_stream = None
+    exe._maybe_finish_pp_rebalance()
+    assert events == ["current_stream.sync", "rebalance"]
+    assert exe._pp_rebalance_drain_iters is None
+
+
 # -- first-token logprobs and logits transferred from prefill -----------------
 
 

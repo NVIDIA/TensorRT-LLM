@@ -9027,6 +9027,11 @@ class PyExecutor:
             return
 
         torch.cuda.current_stream().synchronize()
+        execution_stream = getattr(self, "execution_stream", None)
+        if execution_stream is not None:
+            # Non-last PP speculative Mamba commits and forward steps enqueue
+            # on execution_stream; their writes must land before pages move.
+            execution_stream.synchronize()
         if self.pp_multi_stream_sample:
             # Sampling for the last microbatch runs on its own stream; its
             # writes must land before pages move underneath them.
