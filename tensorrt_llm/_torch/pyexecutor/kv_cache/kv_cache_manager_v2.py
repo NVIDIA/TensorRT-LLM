@@ -7995,8 +7995,8 @@ class KVCacheManagerV2(BaseResourceManager):
     def reserve_context_completion(self, req: LlmRequest) -> bool:
         """Bound a first context chunk before allocating its pages.
 
-        Context-only requests reserve the prompt; full requests also reserve
-        decode growth. A failed reservation holds later newcomers behind this
+        A context-only request limited to one new token reserves the prompt;
+        other requests also reserve decode growth. A failed reservation holds later newcomers behind this
         request while admitted work continues and releases capacity. This
         applies to every request when completion reservation is enabled,
         independently of whether a connector offers an external prefix.
@@ -8010,12 +8010,12 @@ class KVCacheManagerV2(BaseResourceManager):
         self.validate_completion_capacity(req)
         prompt_len = self._completion_prompt_len(req)
         limit = (
-            # A context-only request hands off after prefill and never decodes
-            # on this server, so its bound takes no generation lead.
+            # It hands off after prefill and never decodes on this server, so
+            # its bound takes no generation lead.
             self._disagg_completion_limit(
                 self._context_only_completion_end(prompt_len), grows=False
             )
-            if req.is_context_only_request
+            if self._hands_off_at_prefill(req)
             else self._disagg_generation_limit(req, prompt_len)
         )
         if not self._can_reserve_disagg_completion(req.py_request_id, limit):
@@ -8135,6 +8135,19 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         return max(0, self._disagg_completion_capacity - dummy_blocks)
 
+    @staticmethod
+    def _hands_off_at_prefill(req: LlmRequest) -> bool:
+        """Whether `req` is a context-only request its prefill finishes.
+
+        `LLM.generate_async` limits context-only requests to one new token, so
+        the prefill's token ends them. A context-only request submitted
+        through `GenerationExecutor` keeps its own limit; with more than one
+        new token, a scheduling pass can grow its cache by a decode step
+        before the previous batch hands off its KV, so it is sized like a
+        full request.
+        """
+        return req.is_context_only_request and req.max_new_tokens == 1
+
     def _context_only_completion_end(self, prompt_len: int) -> int:
         """Tokens a context-only request allocates: its prompt plus the speculative padding."""
         return prompt_len + self._kv_alloc_extra_tokens
@@ -8162,7 +8175,7 @@ class KVCacheManagerV2(BaseResourceManager):
         only its generation init counts (`_ends_on_transferred_token`).
         """
         prompt_len = self._completion_prompt_len(req)
-        if req.is_context_only_request:
+        if self._hands_off_at_prefill(req):
             end = self._context_only_completion_end(prompt_len)
         else:
             end = self._generation_required_end(req, prompt_len)
@@ -8211,8 +8224,8 @@ class KVCacheManagerV2(BaseResourceManager):
         """Ledger blocks to reach `end`, plus the maximum generation lead if it `grows`.
 
         A request that `grows` is one whose decode steps can allocate ahead of
-        `end`. A context-only request, which hands off after prefill, and one
-        finished on its transferred first token never do.
+        `end`. A context-only request limited to one new token, which hands off
+        after prefill, and one finished on its transferred first token never do.
         """
         capacity = end + (self._generation_kv_capacity_headroom if grows else 0)
         blocks = (capacity + self._ledger_tokens_per_block - 1) // self._ledger_tokens_per_block

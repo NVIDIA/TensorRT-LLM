@@ -209,7 +209,6 @@ def _first_chunk(**overrides: object) -> SimpleNamespace:
     fields = dict(
         py_request_id=7,
         prompt_len=16,
-        max_new_tokens=4,
         is_context_only_request=True,
         is_finished=False,
         is_first_context_chunk=True,
@@ -220,6 +219,8 @@ def _first_chunk(**overrides: object) -> SimpleNamespace:
     )
     fields.update(overrides)
     fields.setdefault("request_id", fields["py_request_id"])
+    # `LLM.generate_async` limits a context-only request to one new token.
+    fields.setdefault("max_new_tokens", 1 if fields["is_context_only_request"] else 4)
     return SimpleNamespace(**fields)
 
 
@@ -517,19 +518,22 @@ def test_request_ended_by_its_transferred_token_reserves_no_generation_lead(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "is_context_only_request, second_fits",
-    [(True, True), (False, False)],
-    ids=["context_only", "decodes"],
+    "is_context_only_request, max_new_tokens, second_fits",
+    [(True, 1, True), (True, 2, False), (False, 2, False)],
+    ids=["context_only", "context_only_direct_api_limit", "decodes"],
 )
 def test_context_only_request_reserves_no_generation_lead(
-    is_context_only_request: bool, second_fits: bool
+    is_context_only_request: bool, max_new_tokens: int, second_fits: bool
 ) -> None:
-    """A context-only request reserves its prompt and padding, not a generation lead.
+    """A context-only request limited to one token reserves its prompt, not a generation lead.
 
     Two idle 32-slot blocks, no drafts and no block reuse: each 32-token prompt
-    prefills into one block. A context-only request hands off after prefill and
-    never decodes here, so two of them fit side by side. A full request with two
-    output tokens still reserves its lead, two blocks, and the second waits.
+    prefills into one block. A context-only request limited to one new token,
+    as `LLM.generate_async` sets it, hands off after prefill and never decodes
+    here, so two of them fit side by side. `GenerationExecutor.generate_async`
+    keeps an explicit limit of two, and a scheduling pass can then grow the
+    cache to 33 slots before the handoff, so that request is sized like a full
+    request with two output tokens: two blocks, and the second waits.
     """
     manager = _context_reservation_manager(available=2)
     manager._ledger_tokens_per_block = 32
@@ -541,12 +545,14 @@ def test_context_only_request_reserves_no_generation_lead(
         _first_chunk(
             py_request_id=request_id,
             prompt_len=32,
-            max_new_tokens=2,
+            max_new_tokens=max_new_tokens,
             is_context_only_request=is_context_only_request,
         )
         for request_id in (7, 8)
     )
 
+    # Arrival validation also counts the step past the prompt.
+    assert manager._completion_blocks_required(first) == (1 if second_fits else 2)
     assert manager.reserve_context_completion(first)
     assert manager._disagg_completion_limits == {7: 1 if second_fits else 2}
     assert manager.reserve_context_completion(second) is second_fits
