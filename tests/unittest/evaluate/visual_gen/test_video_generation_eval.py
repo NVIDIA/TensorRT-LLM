@@ -1161,3 +1161,102 @@ def test_reference_options_validated_before_generation(tmp_path, monkeypatch, ev
     )
     assert result.exit_code == 2
     assert "Invalid value" in result.output
+
+
+def test_latent_rmse_promotes_before_squaring(tmp_path):
+    import math
+
+    import torch
+    from safetensors.torch import save_file
+
+    from tensorrt_llm.evaluate.visual_gen.rmse import score_latent_files
+
+    reference, candidate = tmp_path / "ref.safetensors", tmp_path / "test.safetensors"
+    save_file({"video_latent": torch.zeros(1)}, str(reference))
+    save_file({"video_latent": torch.full((1,), 1e20, dtype=torch.float32)}, str(candidate))
+    score = score_latent_files(candidate, reference)["video_latent_rmse"]
+    assert math.isfinite(score)
+    assert score == pytest.approx(1e20)
+
+
+@pytest.mark.parametrize("first_has_audio", [False, True])
+def test_cli_rejects_cross_prompt_modality_changes(tmp_path, first_has_audio):
+    import torch
+    from safetensors.torch import save_file
+
+    baseline, target = tmp_path / "baseline", tmp_path / "target"
+    baseline.mkdir()
+    target.mkdir()
+    for index, has_audio in enumerate((first_has_audio, not first_has_audio)):
+        tensors = {"video_latent": torch.ones(2)}
+        if has_audio:
+            tensors["audio_latent"] = torch.ones(2)
+        for directory in (baseline, target):
+            save_file(tensors, str(directory / f"{index:04d}.safetensors"))
+    prompts = tmp_path / "prompts.json"
+    prompts.write_text(
+        json.dumps([{"id": "first", "prompt": "A fox"}, {"id": "second", "prompt": "A cat"}])
+    )
+    options = tmp_path / "rmse.yaml"
+    options.write_text("reference_dir: baseline\ngenerated_dir: target\n")
+    output = tmp_path / "reports"
+    result = CliRunner().invoke(
+        cli.VideoGenerationEval.command,
+        [
+            "--evaluator",
+            "rmse",
+            "--evaluator-options",
+            str(options),
+            "--prompts",
+            str(prompts),
+            "--output-dir",
+            str(output),
+        ],
+    )
+    assert result.exit_code == 1
+    assert "Prompt index 1 (id='second')" in result.output
+    assert "Scored modalities must match" in result.output
+    rows = [json.loads(line) for line in (output / "results.jsonl").read_text().splitlines()]
+    assert [row["id"] for row in rows] == ["first"]
+    assert not (output / "results.json").exists()
+
+
+@pytest.mark.parametrize("launcher", ["torchrun", "srun"])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_reference_generation_rejects_external_workers_before_loading(
+    tmp_path, monkeypatch, launcher, rank
+):
+    for key in ("RANK", "WORLD_SIZE", "SLURM_PROCID", "SLURM_NTASKS"):
+        monkeypatch.delenv(key, raising=False)
+    rank_key, size_key = (
+        ("RANK", "WORLD_SIZE") if launcher == "torchrun" else ("SLURM_PROCID", "SLURM_NTASKS")
+    )
+    monkeypatch.setenv(rank_key, str(rank))
+    monkeypatch.setenv(size_key, "2")
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+
+    def fail(*args, **kwargs):
+        raise AssertionError("Must reject before loading either model")
+
+    monkeypatch.setattr(cli, "build_visual_generator", fail)
+    reference, prompts = tmp_path / "reference.yaml", tmp_path / "prompts.txt"
+    reference.write_text("{}")
+    prompts.write_text("A fox")
+    result = CliRunner().invoke(
+        cli.VideoGenerationEval.command,
+        [
+            "--reference-config",
+            str(reference),
+            "--prompts",
+            str(prompts),
+            "--output-dir",
+            str(tmp_path / "reports"),
+            "--media-dir",
+            str(tmp_path / "media"),
+        ],
+        obj={"model": "MiniMax-H3"},
+    )
+    assert result.exit_code == 2
+    assert "external multi-rank torchrun/srun" in result.output
+    assert "reference_dir" in result.output
+    assert not (tmp_path / "media").exists()

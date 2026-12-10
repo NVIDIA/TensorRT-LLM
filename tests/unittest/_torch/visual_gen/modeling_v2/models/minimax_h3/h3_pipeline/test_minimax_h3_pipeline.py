@@ -2115,8 +2115,9 @@ def test_pipeline_accepts_masked_ulysses_backends(
     MiniMaxH3Pipeline(config)
 
 
+@pytest.mark.parametrize("conditioned", [False, True])
 @pytest.mark.parametrize("output_type", ["latent", "invalid"])
-def test_h3_final_latent_output_skips_decoders(monkeypatch, output_type):
+def test_h3_final_latent_output_skips_decoders(monkeypatch, output_type, conditioned):
     pipeline = _SyntheticMiniMaxH3Pipeline()
     final = {}
     denoise = pipeline.denoise
@@ -2142,6 +2143,17 @@ def test_h3_final_latent_output_skips_decoders(monkeypatch, output_type):
         num_inference_steps=2,
         output_type=output_type,
     )
+    if conditioned:
+        condition_rows = 64
+        monkeypatch.setattr(
+            pipeline,
+            "_encode_keyframes",
+            lambda *args: torch.full((condition_rows, 8), 12345.0),
+        )
+        kwargs.update(
+            keyframes=[Image.new("RGB", (32, 32))],
+            keyframe_anchors=("first",),
+        )
     if output_type == "invalid":
         with pytest.raises(ValueError, match="output_type"):
             pipeline.forward(**kwargs)

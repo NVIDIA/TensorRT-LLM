@@ -32,7 +32,12 @@ from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qw
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
-from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, ExtraParamSchema, RefSlotSpec, RoleSpec
+from tensorrt_llm._torch.visual_gen.pipeline import (
+    BasePipeline,
+    ExtraParamSchema,
+    RefSlotSpec,
+    RoleSpec,
+)
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
@@ -277,6 +282,7 @@ class H3PipelineBase(BasePipeline):
                 type="str",
                 default="pt",
                 description="Return decoded media (pt) or final denoising tensors (latent).",
+                tensor_output_values=("latent",),
             ),
         }
 

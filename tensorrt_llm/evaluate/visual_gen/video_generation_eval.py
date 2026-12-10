@@ -9,6 +9,8 @@ from typing import Any
 
 import click
 
+from tensorrt_llm._torch.visual_gen.executor import _detect_external_launch
+
 from .config import load_generator_config, load_prompt_records, load_yaml_mapping
 from .evaluators import (
     build_video_evaluator,
@@ -156,6 +158,13 @@ class VideoGenerationEval:
         reference_paths = None
         artifacts = None
         if reference_config:
+            if _detect_external_launch() is not None:
+                raise click.UsageError(
+                    "--reference-config does not support external multi-rank torchrun/srun "
+                    "launches: reference workers exit before target generation. Run without "
+                    "an external launcher to use spawned workers, or generate references "
+                    "separately and supply reference_dir in --evaluator-options."
+                )
             reference_options = load_generator_config(
                 reference_config,
                 explicit_cli_telemetry=root.get("explicit_cli_telemetry", False),

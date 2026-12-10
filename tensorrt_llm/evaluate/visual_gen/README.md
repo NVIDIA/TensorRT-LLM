@@ -200,6 +200,9 @@ LPIPS compares decoded video frames; it does not score audio. RMSE automatically
 latent outputs for both passes. The command generates one reference and one target
 per prompt: it finishes the reference pass and closes that model before loading
 the target, so both models do not need to fit in GPU memory simultaneously.
+This two-pass mode supports internally spawned workers, but rejects external
+multi-rank `torchrun`/`srun` launches before generation. For those launches,
+generate the baseline separately and supply `reference_dir` instead.
 
 `--media-dir comparisons` retains both sets of artifacts in a unique
 `comparisons/trtllm-eval-*/reference/` and `target/` directory, using prompt-order

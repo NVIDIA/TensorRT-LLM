@@ -70,7 +70,8 @@ def _resolve_tensor_only_format(fmt, extra_params, extra_param_specs):
     :class:`ExtraParamSchema` (Cosmos3 does so for ``action_mode``: a predicted
     trajectory has no representation in a video container). The rule keeps this
     route model-agnostic -- it reads the declaration, never the parameter's
-    meaning:
+    meaning. A parameter can instead declare ``tensor_output_values`` when only
+    particular values require tensors (for example, latent rather than decoded output):
 
     * ``auto`` resolves to ``safetensors``, so the default request returns
       everything it generated instead of silently dropping a modality;
@@ -84,7 +85,11 @@ def _resolve_tensor_only_format(fmt, extra_params, extra_param_specs):
     triggered = sorted(
         key
         for key, spec in extra_param_specs.items()
-        if getattr(spec, "requires_tensor_output", False) and extra_params.get(key) is not None
+        if extra_params.get(key) is not None
+        and (
+            getattr(spec, "requires_tensor_output", False)
+            or extra_params[key] in (getattr(spec, "tensor_output_values", None) or ())
+        )
     )
     if not triggered:
         return fmt
