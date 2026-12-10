@@ -144,6 +144,10 @@ def launch(tmp_path: Path):
             "MX_SERVER_IMAGE": "registry#modelexpress-server:0.5.1",
             "MX_SERVICES_ENROOT": "0",
             "MX_PORT_LOCK_DIR": str(tmp_path / "port-lock"),
+            # The stub services start in well under a second, so the readiness checks need not
+            # wait as long as for real containers.
+            "MX_READY_POLL_SECONDS": "0.2",
+            "MX_READY_SETTLE_SECONDS": "0.5",
             "FAKE_SERVICE_LOG": str(tmp_path / "services.log"),
             **environment,
         }
@@ -191,7 +195,7 @@ def test_services_listen_on_the_job_port_block_until_the_job_exits(launch, tmp_p
 def test_a_service_that_ignores_sigterm_is_killed_when_the_job_exits(
     launch, tmp_path: Path
 ) -> None:
-    result = launch(FAKE_SIGTERM_IGNORING_SERVICE="server", MX_STOP_TIMEOUT="2")
+    result = launch(FAKE_SIGTERM_IGNORING_SERVICE="server", MX_STOP_TIMEOUT="1")
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "TEST_STEP" in result.stdout

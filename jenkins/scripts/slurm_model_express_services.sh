@@ -39,6 +39,9 @@
 #   MX_IMPORT_RETRY_DELAY   seconds between failed image import attempts; default 60
 #   MX_STOP_TIMEOUT         seconds that the services get to exit after SIGTERM before they are
 #                           killed; default 30
+#   MX_READY_POLL_SECONDS   seconds between checks while a service starts; default 2
+#   MX_READY_SETTLE_SECONDS seconds that a service must keep running once its port answers;
+#                           default 5
 #
 # Outputs (exported): MODEL_EXPRESS_URL, TRTLLM_MX_E2E_REQUIRED, MX_METADATA_PORT,
 # MX_WORKER_GRPC_PORT.
@@ -225,9 +228,9 @@ mx_wait_for_port() {
             tail -n 50 "$logFile" || true
             return 1
         fi
-        sleep 2
+        sleep "${MX_READY_POLL_SECONDS:-2}"
     done
-    sleep 5
+    sleep "${MX_READY_SETTLE_SECONDS:-5}"
     if ! kill -0 "$pid" 2> /dev/null; then
         echo "ERROR: the $name step exited although port $port answers; another process holds it"
         tail -n 50 "$logFile" || true
