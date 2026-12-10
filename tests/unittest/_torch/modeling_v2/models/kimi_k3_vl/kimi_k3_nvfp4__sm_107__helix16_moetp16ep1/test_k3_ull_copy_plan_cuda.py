@@ -99,9 +99,13 @@ def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch, check_
             device_copy.copy(CopySite.GRAPH_INPUT_IDS, d_graph_draft, d_draft)
             device_copy.flush(in_graph=True)
 
-        # In-graph flush writes only to the staging window, not the destinations, until g.replay().
+        # In-graph flush writes only to the staging window, not the destinations, until g.replay()
+        # (check_mode poisons staged destinations with 0xA5 until the prologue overwrites them).
         torch.cuda.synchronize()
-        assert torch.equal(d_ids.cpu(), prev_ids), "destination changed before graph replay"
+        if check_mode:
+            assert d_ids.view(torch.uint8).cpu().eq(0xA5).all()
+        else:
+            assert torch.equal(d_ids.cpu(), prev_ids), "destination changed before graph replay"
 
         g.replay()
         copier.on_graph_replay()
