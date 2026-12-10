@@ -486,6 +486,19 @@ meta-models/Muse-Spark-Open-816B-A42B-NVFP4:
     kv_cache_quant_algo: FP8
     spec_dec_algo: SA
     accuracy: 94.81
+# Nemotron Shortcut, four GB300 GPUs, dense TP4 and MoE TP2 x EP2.
+# References average both exact-match filters on all 1319 questions
+# with raw five-shot prompts and greedy decoding.
+nemotron_shortcut/bf16:
+  - accuracy: 93.44
+nemotron_shortcut/nvfp4:
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: NVFP4
+    # Use the full GB300 qualification at e84e1f0a as the reference.
+    accuracy: 91.17
+nemotron_shortcut/mxfp8:
+  - quant_algo: MXFP8
+    accuracy: 93.33
 google/gemma-4-26B-A4B-it:
   - accuracy: 90.83
 google/gemma-3n-E2B-it:
