@@ -985,8 +985,14 @@ class Cosmos3EdgeInputProcessor(Qwen3VLInputProcessorBase):
             # `per_image_kwargs` gives each image slot its own resize bounds, so
             # the same image can get another grid in another slot. HF versions
             # differ on whether the flat key applies next to `images_kwargs`.
+            # A request without the option gets the processor's configured one.
             nested = mm_processor_kwargs.get("images_kwargs") or {}
-            slots = nested.get("per_image_kwargs") or mm_processor_kwargs.get("per_image_kwargs")
+            processor: Any = self.processor  # The class comes from the checkpoint.
+            slots = (
+                nested.get("per_image_kwargs")
+                or mm_processor_kwargs.get("per_image_kwargs")
+                or getattr(processor.image_processor, "per_image_kwargs", None)
+            )
             for entry, slot in zip(settings, slots or ()):
                 # A bound of 0 or None selects the processor default.
                 bounds = {

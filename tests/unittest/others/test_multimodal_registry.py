@@ -85,6 +85,7 @@ def _image_identities(checkpoint: str):
             if name in partitions
         }) for index in range(len(images))]
 
+    identities.processor = processor
     return identities
 
 
@@ -124,6 +125,11 @@ def test_cosmos3_edge_image_slots_with_own_resize_bounds_get_own_digests():
     first, second = identities([image, image],
                                mm_processor_kwargs={"per_image_kwargs": unset})
     assert first == second
+    # Bounds configured on the image processor apply to a request without them.
+    identities.processor.processor.image_processor.per_image_kwargs = bounds
+    small, large = identities([image, image])
+    assert small[1]["image_grid_thw"] != large[1]["image_grid_thw"]
+    assert small[0] != large[0]
 
 
 class TestMultimodalPlaceholderRegistry(unittest.TestCase):
