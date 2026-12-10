@@ -220,8 +220,8 @@ std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group)
     config.graphUsageMode = graphPolicy == common::NcclGraphPolicy::kAuto ? 2 : 1;
     NCCLCHECK_THROW(ncclCommInitRankConfig(ncclComm.get(), group.size(), id, groupRank, &config));
 #else
-    TLLM_CHECK_WITH_INFO(
-        graphPolicy == common::NcclGraphPolicy::kSync, "TRTLLM_NCCL_GRAPH_POLICY=auto or split requires NCCL 2.29 or newer");
+    TLLM_CHECK_WITH_INFO(graphPolicy == common::NcclGraphPolicy::kSync,
+        "TRTLLM_NCCL_GRAPH_POLICY=auto or split requires NCCL 2.29 or newer");
     NCCLCHECK_THROW(ncclCommInitRank(ncclComm.get(), group.size(), id, groupRank));
 #endif // NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
     // With NCCL_RUNTIME_CONNECT=0 (set above) NCCL allocates its connection buffers here and reports no size.
