@@ -788,7 +788,7 @@ def test_the_engine_keeps_the_int32_prompt_only_for_a_relayed_context_response(
     prompt, so no other request keeps the array, even when it asks for that encoding.
     """
     calls = []
-    client, _ = serve("qwen3", calls=calls)
+    client, prompts = serve("qwen3", calls=calls)
     body = {
         "model": "test-model",
         "stream": stream,
@@ -808,4 +808,11 @@ def test_the_engine_keeps_the_int32_prompt_only_for_a_relayed_context_response(
     assert response.status_code == 200, response.text
     assert [call["_keep_prompt_int32"] for call in calls] == [relayed]
     if not stream:
-        assert bool(response.json().get("prompt_token_ids_b64")) is relayed
+        payload = response.json()
+        assert bool(payload.get("prompt_token_ids_b64")) is relayed
+        if relayed:
+            # The relayed bytes are the prompt the engine got, and they replace the list.
+            (prompt,) = prompts
+            sent = base64.b64decode(payload["prompt_token_ids_b64"])
+            assert struct.unpack(f"<{len(prompt)}i", sent) == tuple(prompt)
+            assert payload.get("prompt_token_ids") is None
