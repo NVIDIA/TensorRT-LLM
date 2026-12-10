@@ -39,7 +39,6 @@ from starlette.routing import Mount
 from transformers import AutoProcessor
 
 from tensorrt_llm._startup import _StartupTimer
-from tensorrt_llm._torch.async_llm import AsyncLLM
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.checkpoint_format import CheckpointFormat
@@ -60,6 +59,7 @@ from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.inputs.utils import ConversationMessage
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import MultimodalEncoder, SchedulingParams, tracing
+from tensorrt_llm.llmapi.async_llm import AsyncLLM
 from tensorrt_llm.llmapi.disagg_utils import (DisaggClusterConfig,
                                               MetadataServerConfig, ServerRole)
 from tensorrt_llm.llmapi.llm import LLM, PreprocessedInputs, RequestOutput
@@ -130,6 +130,7 @@ from tensorrt_llm.serve.openai_protocol import (
     ResponseFormat, ResponsesRequest, ResponsesResponse,
     RuntimeMemoryUpdateRequest, StartProfileRequest, TokenizeRequest,
     TokenizeResponse, UpdateWeightsRequest, UsageInfo, VideoGenerationRequest,
+    _response_format_to_guided_decoding_params,
     ensure_request_chat_template_allowed, to_llm_conversation_params,
     to_llm_disaggregated_params)
 from tensorrt_llm.serve.openai_video_routes import _VideoRoutesMixin
@@ -2941,6 +2942,16 @@ class OpenAIServer(_VideoRoutesMixin):
                         "thinking": thinking,
                         "enable_thinking": thinking,
                     }
+                    if request.response_format is not None:
+                        resolved_guided = (
+                            _response_format_to_guided_decoding_params(
+                                request.response_format,
+                                reasoning_parser=postproc_args.reasoning_parser,
+                                chat_template_kwargs=postproc_args.
+                                chat_template_kwargs,
+                            ))
+                        if resolved_guided is not None:
+                            sampling_params.guided_decoding = resolved_guided
             if required_tool_grammar:
                 required_format = None
                 if thinking is not None:

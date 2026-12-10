@@ -42,6 +42,7 @@ from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.inputs.utils import (
     apply_chat_template,
     async_apply_chat_template,
+    gather_or_cancel,
     renders_from_loaded_media,
     uses_tokenizer_native_renderer,
 )
@@ -331,7 +332,8 @@ async def render_conversation_with_media(
     those of :func:`render_conversation`.
     """
     if not renders_from_loaded_media(res.model_type):
-        rendered, media = await asyncio.gather(
+        # A render failure cancels the media loads still running.
+        rendered, media = await gather_or_cancel(
             render_conversation(res, **render_kwargs), mm_coroutines
         )
         return rendered, media
