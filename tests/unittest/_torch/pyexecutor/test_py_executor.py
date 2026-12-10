@@ -1876,6 +1876,47 @@ def test_async_encoder_step_lifecycle():
     assert active_request.py_encoder_output_ready_event is None
 
 
+@pytest.mark.parametrize(("mode", "event_kwargs"), [("auto", {"blocking": True}), ("default", {})])
+def test_an_encoder_step_returns_a_ready_event_of_the_selected_host_completion_mode(
+    host_completion_mode, monkeypatch: pytest.MonkeyPatch, mode: str, event_kwargs: dict
+) -> None:
+    """Run the encoder step's producer on substituted CUDA bindings.
+
+    The TP encoder paths wait on the step's ready event from the host, so the producer creates
+    it through the host-completion factory: blocking under ``auto``, a default event under
+    ``default``. It records the event on the encoder stream after the encoder's forward and
+    returns that same event.
+    """
+    host_completion_mode(mode)
+    operations = []
+    event = Mock()
+    event.record.side_effect = lambda stream: operations.append(("record", stream))
+    factory = Mock(side_effect=lambda **kwargs: operations.append(("event", kwargs)) or event)
+    monkeypatch.setattr(torch.cuda, "Event", factory)
+    monkeypatch.setattr(torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    hidden_states, sequence_lengths = object(), object()
+
+    def forward_encoder(requests, *, resource_manager):
+        operations.append("forward")
+        return hidden_states, sequence_lengths
+
+    executor = types.SimpleNamespace(
+        device_id=0,
+        encoder_stream=object(),
+        resource_manager=object(),
+        model_engine=types.SimpleNamespace(forward_encoder=forward_encoder),
+    )
+
+    result = PyExecutor._run_encoder_step_unchecked(executor, [object()])
+
+    factory.assert_called_once_with(**event_kwargs)
+    assert operations == ["forward", ("event", event_kwargs), ("record", executor.encoder_stream)]
+    assert result.ready_event is event
+    assert result.hidden_states is hidden_states
+    assert result.sequence_lengths is sequence_lengths
+
+
 def test_tp_encoder_step_synchronizes_and_publishes_inline():
     call_order = []
     execution_stream = Mock()
