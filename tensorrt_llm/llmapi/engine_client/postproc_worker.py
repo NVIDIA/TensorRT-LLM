@@ -48,9 +48,12 @@ class PostprocProcessor:
         record_creator: Callable[
             ["PostprocWorker.Input", Optional[TransformersTokenizer]], Any],
         post_processor_hook: Optional[str] = None,
+        *,
+        allow_logits: bool = False,
     ) -> None:
         self._records: dict[int, DetokenizedGenerationResultBase] = {}
         self._record_creator = record_creator
+        self._allow_logits = allow_logits
         # Load the tokenizer and share in all records.
         # Guard against a None tokenizer_dir: transformers'
         # PreTrainedConfig._get_config_dict coerces it via str(None) → "None",
@@ -72,9 +75,10 @@ class PostprocProcessor:
         response = input.rsp
         assert not isinstance(response, ErrorResponse)
         result = response.result
-        if not isinstance(result, tllm.Result) and (
-                result.context_logits is not None
-                or result.generation_logits is not None):
+        if (not getattr(self, "_allow_logits", False)
+                and not isinstance(result, tllm.Result)
+                and (result.context_logits is not None
+                     or result.generation_logits is not None)):
             raise ValueError(
                 "Context logits or generation logits are not supposed to be "
                 "sent to postprocessing workers.")
@@ -172,8 +176,9 @@ class PostprocProcessor:
             if record is not None:
                 outputs = record.outputs if record.postproc_params else record._outputs
             finish_reason = outputs[0].finish_reason if outputs else None
-            num_generated_tokens = len(
-                outputs[0].token_ids) if outputs else None
+            num_generated_tokens = outputs[0].length if outputs else None
+            context_logits = (record._context_logits if record is not None
+                              and self._allow_logits else None)
             output = PostprocWorker.Output(
                 client_id=client_id,
                 res=res,
@@ -192,6 +197,7 @@ class PostprocProcessor:
                                             "ctx_computed_tokens", 0),
                 ctx_first_begin=getattr(response_result, "ctx_first_begin", -1),
                 ctx_num_chunks=getattr(response_result, "ctx_num_chunks", 0),
+                context_logits=context_logits,
             )
             if is_final:
                 self._records.pop(client_id, None)
@@ -223,8 +229,42 @@ class PostprocWorker(PostprocProcessor):
         disaggregated_params: Optional["DisaggregatedParams"] = None
         streaming: Optional[bool] = None
 
+    class CompletionDelta(NamedTuple):
+        index: int
+        text_delta: str
+        token_ids_delta: list[int]
+        logprobs_delta: Any
+        last_text_len: int
+        last_token_ids_len: int
+        last_logprobs_len: int
+        cumulative_logprob: Optional[float]
+        prompt_logprobs: Any
+        finish_reason: Optional[str]
+        stop_reason: Any
+        generation_logits: Any
+        additional_context_outputs: Any
+        additional_generation_outputs: Any
+        disaggregated_params: Any
+        request_perf_metrics: Any
+        wire_prompt_len: int
+        wire_prompt_text: Optional[str]
+        spec_dec_counters: Any
+
+        @property
+        def text_diff(self) -> str:
+            return self.text_delta
+
+        @property
+        def token_ids_diff(self) -> list[int]:
+            return self.token_ids_delta
+
+        @property
+        def logprobs_diff(self) -> Any:
+            return self.logprobs_delta
+
     class SequenceOutputs(NamedTuple):
-        outputs: tuple["CompletionOutput", ...]
+        outputs: tuple[Union["CompletionOutput",
+                             "PostprocWorker.CompletionDelta"], ...]
 
     class Output(NamedTuple):
         client_id: int
@@ -243,6 +283,7 @@ class PostprocWorker(PostprocProcessor):
         ctx_first_begin: int = -1
         ctx_num_chunks: int = 0
         abort_sent: bool = False
+        context_logits: Any = None
 
     _MAX_LOCALLY_FINISHED_CLIENT_IDS = 1024
 

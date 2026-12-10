@@ -2137,6 +2137,21 @@ class GenerationExecutorProxy(GenerationExecutor):
             if len(args) != 1 or command_kwargs:
                 raise TypeError(f"{method} expects one list of memory tags")
             command_kwargs["tags"] = args[0]
+        if "tags" in command_kwargs:
+            explicit_tags = command_kwargs["tags"]
+            if explicit_tags is None:
+                command_kwargs.pop("tags")
+            else:
+                tag_list = list(explicit_tags)
+                if not tag_list:
+                    # Protobuf omits empty repeated fields (server treats empty as all
+                    # runtime tags). Keep an explicit empty list a no-op like legacy RPC.
+                    if not non_block:
+                        return [None]
+                    done = concurrent.futures.Future()
+                    done.set_result(None)
+                    return [done]
+                command_kwargs["tags"] = tag_list
         if method == "sleep":
             request = control_pb2.AdminRequest(sleep=control_pb2.SleepCommand(
                 **command_kwargs))

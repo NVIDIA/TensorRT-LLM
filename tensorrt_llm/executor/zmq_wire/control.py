@@ -121,12 +121,23 @@ class ZmqControlClient:
         self._closed = Event()
         self._lock = Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zmq_control_client")
+        self._completion_queue: SimpleQueue[Callable[[], None] | None] = SimpleQueue()
         self._completion_thread: Thread | None = None
-        self._completion_executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="zmq_control_completion"
-        )
         self._socket: zmq.Socket | None = None
         self._call_id = 0
+
+    def _run_completions(self) -> None:
+        while (callback := self._completion_queue.get()) is not None:
+            callback()
+
+    def _ensure_completion_thread_locked(self) -> None:
+        if self._completion_thread is None:
+            self._completion_thread = Thread(
+                target=self._run_completions,
+                name="zmq_control_completion",
+                daemon=True,
+            )
+            self._completion_thread.start()
 
     def _enqueue(self, method: ControlMethod, request: Message, deadline: float) -> Future[Message]:
         request_type, response_type = _METHOD_TYPES[method]
@@ -148,23 +159,22 @@ class ZmqControlClient:
         result: Future[Message] = Future()
 
         def complete(response: Future[Message]) -> None:
-            self._completion_thread = current_thread()
             if result.set_running_or_notify_cancel():
                 if (error := response.exception()) is not None:
                     result.set_exception(error)
                 else:
                     result.set_result(response.result())
 
+        def schedule_complete(response: Future[Message]) -> None:
+            # Always dispatch onto _completion_thread so caller callbacks never
+            # run on the socket thread or inside submit()'s lock.
+            self._completion_queue.put(lambda: complete(response))
+
         with self._lock:
             pending = self._enqueue(method, request, deadline)
-            # Future callbacks can issue synchronous control calls. They must
-            # run outside the thread that owns the socket.
-            pending.add_done_callback(
-                lambda response: self._completion_executor.submit(complete, response)
-            )
-            result.add_done_callback(
-                lambda future: pending.cancel() if future.cancelled() else None
-            )
+            self._ensure_completion_thread_locked()
+            pending.add_done_callback(schedule_complete)
+        result.add_done_callback(lambda future: pending.cancel() if future.cancelled() else None)
         return result
 
     def call(
@@ -243,6 +253,7 @@ class ZmqControlClient:
             if self._closed.is_set():
                 return
             self._closed.set()
+            completion_thread = self._completion_thread
             try:
                 self._executor.submit(self._close_socket)
             except RuntimeError:
@@ -251,8 +262,14 @@ class ZmqControlClient:
                 pass
         self._executor.shutdown(wait=True)
         self._close_socket()
-        # A completion callback may itself close the client.
-        self._completion_executor.shutdown(wait=current_thread() is not self._completion_thread)
+        if completion_thread is not None:
+            # Enqueue exit sentinel after all accepted completions so queued
+            # public futures still resolve once any blocked callback returns.
+            self._completion_queue.put(None)
+            # Join briefly so idle completion threads exit cleanly, without
+            # blocking shutdown on a caller-owned callback waiting for shutdown.
+            if current_thread() is not completion_thread:
+                completion_thread.join(timeout=0.05)
 
 
 class ZmqControlServer:
@@ -278,9 +295,11 @@ class ZmqControlServer:
         if stats_max is None:
             stats_max = 1000
         maxlen = None if stats_max < 0 else stats_max
+        self._stats_maxlen = maxlen
         self._stats: deque[stats_pb2.IterationStats] = deque(maxlen=maxlen)
         # Native retention is per rank. A pull can contain more rows than the
         # history window, and a partial consume must retain the unread tail.
+        self._partial_consume_tail: deque[stats_pb2.IterationStats] = deque()
         self._unread_stats: deque[stats_pb2.IterationStats] = deque()
         self._ipc_path: Path | None = None
         self._kv_events: deque[stats_pb2.KvEvent] = deque()
@@ -541,6 +560,10 @@ class ZmqControlServer:
         self._stats.extend(stats)
         self._unread_stats.extend(stats)
         if not request.consume:
+            if stats and self._stats_maxlen is not None:
+                unread_limit = max(self._stats_maxlen, len(stats))
+                while len(self._unread_stats) > unread_limit:
+                    self._unread_stats.popleft()
             selected = [
                 row
                 for row in self._stats
@@ -549,17 +572,27 @@ class ZmqControlServer:
             return control_pb2.GetIterationStatsResponse(
                 stats=selected[: request.max_count or None]
             )
-        count = min(request.max_count or len(self._unread_stats), len(self._unread_stats))
-        return control_pb2.GetIterationStatsResponse(
-            stats=[self._unread_stats.popleft() for _ in range(count)]
-        )
+        total_unread = len(self._partial_consume_tail) + len(self._unread_stats)
+        count = min(request.max_count or total_unread, total_unread)
+        out: list[stats_pb2.IterationStats] = []
+        while len(out) < count and self._partial_consume_tail:
+            out.append(self._partial_consume_tail.popleft())
+        while len(out) < count and self._unread_stats:
+            out.append(self._unread_stats.popleft())
+        if request.max_count and self._unread_stats:
+            # Pin unread tail from a partial consume so subsequent history-only
+            # polls cannot evict it.
+            self._partial_consume_tail.extend(self._unread_stats)
+            self._unread_stats.clear()
+        return control_pb2.GetIterationStatsResponse(stats=out)
 
     def _get_kv_events(self, request: control_pb2.GetKvEventsRequest) -> stats_pb2.KvEventBatch:
         worker = self._worker
-        self._kv_events.extend(
-            kv_event_from_native(_as_dict(event, worker._kv_cache_events_serializer))
-            for event in worker.fetch_kv_cache_events()
-        )
+        if not request.max_count or len(self._kv_events) < request.max_count:
+            self._kv_events.extend(
+                kv_event_from_native(_as_dict(event, worker._kv_cache_events_serializer))
+                for event in worker.fetch_kv_cache_events()
+            )
         count = min(request.max_count or len(self._kv_events), len(self._kv_events))
         return stats_pb2.KvEventBatch(events=[self._kv_events.popleft() for _ in range(count)])
 

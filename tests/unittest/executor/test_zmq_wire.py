@@ -1695,10 +1695,19 @@ def test_single_beam_wire_appends_decoder_prefix_logprobs_once() -> None:
 
 
 @pytest.mark.parametrize(
-    ("max_seq_len", "return_logits"), [(None, False), (4, False), (None, True)]
+    ("max_seq_len", "extra_sp_kwargs", "reject_match"),
+    [
+        (None, {}, None),
+        (4, {}, None),
+        (None, {"return_generation_logits": True}, "return_generation_logits"),
+        (None, {"return_routed_experts": True}, "token-aligned generation outputs"),
+        (None, {"additional_model_outputs": ["hidden_gen"]}, "token-aligned generation outputs"),
+    ],
 )
 def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
-    max_seq_len: int | None, return_logits: bool
+    max_seq_len: int | None,
+    extra_sp_kwargs: dict[str, object],
+    reject_match: str | None,
 ) -> None:
     import threading
     from queue import Queue
@@ -1773,12 +1782,12 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
         sampling_params=SamplingParams(
             end_id=2,
             max_tokens=5,
-            return_generation_logits=return_logits,
             logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [30, 31]),
+            **extra_sp_kwargs,
         ),
     )
-    if return_logits:
-        with pytest.raises(StrictProtoWireError, match="return_generation_logits"):
+    if reject_match is not None:
+        with pytest.raises(StrictProtoWireError, match=reject_match):
             proxy.submit(request)
         assert not proxy.requests and not proxy._results
         return

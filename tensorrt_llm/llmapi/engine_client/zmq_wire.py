@@ -92,6 +92,10 @@ class ProxyThinkingBudget:
             raise StrictProtoWireError(
                 "thinking_token_budget does not support return_generation_logits"
             )
+        if sp.return_routed_experts or sp.additional_model_outputs:
+            raise StrictProtoWireError(
+                "thinking_token_budget does not support token-aligned generation outputs"
+            )
         dp = request.disaggregated_params
         if (
             (dp is not None and dp.request_type != "aggregated")

@@ -129,6 +129,7 @@ class CompletionOutput:
     _wire_prompt_text: Optional[str] = field(default=None,
                                              init=False,
                                              repr=False)
+    _text_append_only: bool = field(default=True, init=False, repr=False)
     # the result of result_handler passed to postprocess workers
     _postprocess_result: Any = None
     # this sequence's own spec-decode counters; see _handle_sequence
@@ -150,6 +151,7 @@ class CompletionOutput:
             for name in getattr(klass, "__slots__", ()) if hasattr(self, name)
         }
         state["_incremental_states"] = None
+        state.pop("_text_append_only", None)
         if (self._wire_prompt_len, self._wire_prompt_text) == (0, None):
             state.pop("_wire_prompt_len", None)
             state.pop("_wire_prompt_text", None)
@@ -158,6 +160,7 @@ class CompletionOutput:
     def __setstate__(self, state: dict) -> None:
         state.setdefault("_wire_prompt_len", 0)
         state.setdefault("_wire_prompt_text", None)
+        state.setdefault("_text_append_only", True)
         for name, value in state.items():
             object.__setattr__(self, name, value)
 
@@ -195,6 +198,36 @@ class CompletionOutput:
     @property
     def logprobs_diff(self) -> TokenLogprobs | SimpleTokenLogprobs:
         return self.logprobs[self._last_logprobs_len:]
+
+
+def _apply_completion_delta(
+    target: CompletionOutput,
+    delta: "PostprocWorker.CompletionDelta",
+) -> CompletionOutput:
+    target.index = delta.index
+    target.text += delta.text_delta
+    target.token_ids.extend(delta.token_ids_delta)
+    if delta.logprobs_delta:
+        if target.logprobs is None:
+            target.logprobs = list(delta.logprobs_delta)
+        else:
+            target.logprobs.extend(delta.logprobs_delta)
+    target._last_text_len = delta.last_text_len
+    target._last_token_ids_len = delta.last_token_ids_len
+    target._last_logprobs_len = delta.last_logprobs_len
+    target.cumulative_logprob = delta.cumulative_logprob
+    target.prompt_logprobs = delta.prompt_logprobs
+    target.finish_reason = delta.finish_reason
+    target.stop_reason = delta.stop_reason
+    target.generation_logits = delta.generation_logits
+    target.additional_context_outputs = delta.additional_context_outputs
+    target.additional_generation_outputs = delta.additional_generation_outputs
+    target.disaggregated_params = delta.disaggregated_params
+    target.request_perf_metrics = delta.request_perf_metrics
+    target._wire_prompt_len = delta.wire_prompt_len
+    target._wire_prompt_text = delta.wire_prompt_text
+    target._spec_dec_counters = delta.spec_dec_counters
+    return target
 
 
 class GenerationResultBase:
@@ -403,14 +436,21 @@ class GenerationResultBase:
                 self.sampling_params._decoder_output_token_prefix
         if self._logprobs_reported_cumulatively:
             # Beam search enforces returning all generated tokens
+            previous_token_ids = output.token_ids
             output.token_ids = [
                 *prompt_prefix,
                 *decoder_output_prefix,
                 *output_token_ids[src_idx],
             ]
             if prompt_prefix:
+                common_len = 0
+                for prev_id, cur_id in zip(previous_token_ids,
+                                           output.token_ids):
+                    if prev_id != cur_id:
+                        break
+                    common_len += 1
                 output._last_token_ids_len = min(output._last_token_ids_len,
-                                                 len(prompt_prefix))
+                                                 common_len)
         else:
             if not output.token_ids:
                 output.token_ids.extend(prompt_prefix)
@@ -624,11 +664,19 @@ class GenerationResultBase:
             self.ctx_num_chunks = getattr(response, 'ctx_num_chunks', 0)
             if isinstance(response.res, PostprocWorker.SequenceOutputs):
                 for seq_idx, output in enumerate(response.res.outputs):
-                    self._outputs[seq_idx] = output
+                    if isinstance(output, PostprocWorker.CompletionDelta):
+                        _apply_completion_delta(self._outputs[seq_idx], output)
+                    else:
+                        self._outputs[seq_idx] = output
+            elif isinstance(response.res, PostprocWorker.CompletionDelta):
+                _apply_completion_delta(self._outputs[0], response.res)
             elif isinstance(response.res, CompletionOutput):
                 self._outputs[0] = response.res
             else:
                 self._outputs[0]._postprocess_result = response.res
+
+            if getattr(response, 'context_logits', None) is not None:
+                self._context_logits = response.context_logits
 
             self._outputs[
                 0].request_perf_metrics = response.request_perf_metrics
@@ -661,7 +709,8 @@ class GenerationResultBase:
                 # token_ids/finish_reason must be carried separately and applied here.
                 if not isinstance(
                         response.res,
-                    (CompletionOutput, PostprocWorker.SequenceOutputs)):
+                    (CompletionOutput, PostprocWorker.CompletionDelta,
+                     PostprocWorker.SequenceOutputs)):
                     if response.finish_reason is not None:
                         self._outputs[0].finish_reason = response.finish_reason
                     if response.num_generated_tokens is not None:
@@ -1225,9 +1274,11 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                                or beam_output.finish_reason is not None),
                         stream_interval=self.sampling_params._stream_interval,
                         **kwargs)
+                    beam_output._text_append_only = True
                 else:
                     beam_output.text = self.tokenizer.decode(
                         token_ids, **kwargs)
+                    beam_output._text_append_only = False
                     if trimmed_streamed_ids:
                         # Drop the pending flush, and move the watermark to the
                         # kept ids so that later responses for sibling
