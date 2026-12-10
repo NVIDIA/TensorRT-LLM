@@ -289,3 +289,163 @@ def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder, f
             else:
                 op.build_tp_sum(rank, False)
     assert votes == [1, 0, 1, 1]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("builder", ["build", "build_tp_sum"])
+@pytest.mark.parametrize("fail_site", ["empty", "fill"])
+def test_rank_local_symmetric_alloc_failure_skips_rendezvous_on_every_rank(
+    monkeypatch, builder, fail_site
+):
+    """If local symmetric-buffer allocation or initialization fails on one rank, every rank
+    votes on the TP group first and raises without entering `symm_mem.rendezvous`."""
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+    import torch.distributed._symmetric_memory as symm_mem
+
+    votes = []
+    rendezvous_calls = []
+    compile_calls = []
+    cur_rank = {"value": 0}
+    cpu_dev = torch.device("cpu")
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: op.WORLD)
+    monkeypatch.setattr(dist, "get_rank", lambda: cur_rank["value"])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
+    monkeypatch.setattr(op.torch, "device", lambda *a, **kw: cpu_dev)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **kw: SimpleNamespace(multi_processor_count=148),
+    )
+    monkeypatch.setattr(op, "_check_rank_config_agreement", lambda *a, **kw: None)
+
+    class _FailingFillBuffer:
+        def view(self, _dtype):
+            raise RuntimeError("synthetic rank-1 symm_mem fill failure")
+
+    def fake_empty(shape, dtype, device):
+        if fail_site == "empty" and cur_rank["value"] == 1:
+            raise RuntimeError("synthetic rank-1 symm_mem OOM")
+        if fail_site == "fill" and cur_rank["value"] == 1:
+            return _FailingFillBuffer()
+        return torch.empty(shape, dtype=dtype, device="cpu")
+
+    def forbidden_rendezvous(*a, **kw):
+        rendezvous_calls.append(cur_rank["value"])
+        raise AssertionError("rendezvous must not be called after local preparation failure")
+
+    def fake_all_reduce(t, op=None, group=None):
+        assert op == dist.ReduceOp.MIN
+        votes.append(int(t.item()))
+        # Simulate rank 1 failing local preparation: MIN across TP group is 0 on every rank.
+        t.fill_(0)
+
+    def forbidden_compile(*a, **kw):
+        compile_calls.append(cur_rank["value"])
+        raise AssertionError("_compile must not run after symmetric allocation failure")
+
+    monkeypatch.setattr(symm_mem, "empty", fake_empty)
+    monkeypatch.setattr(symm_mem, "rendezvous", forbidden_rendezvous)
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(op, "_compile", forbidden_compile)
+
+    for rank in range(op.WORLD):
+        cur_rank["value"] = rank
+        match = "synthetic rank-1" if rank == 1 else "failed on a peer rank"
+        with pytest.raises(RuntimeError, match=match):
+            if builder == "build":
+                op.build(rank, False)
+            else:
+                op.build_tp_sum(rank, False)
+
+    assert votes == [1, 0, 1, 1]
+    assert rendezvous_calls == []
+    assert compile_calls == []
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("builder", ["build", "build_tp_sum"])
+def test_rank_local_symmetric_peer_map_failure_raises_on_every_rank(monkeypatch, builder):
+    """If peer-buffer mapping fails on one rank after `symm_mem.rendezvous`, every rank agrees
+    via `ReduceOp.MIN` and raises before entering workspace allocation or `_compile`."""
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+    import torch.distributed._symmetric_memory as symm_mem
+
+    pre_votes = []
+    post_votes = []
+    rendezvous_calls = []
+    compile_calls = []
+    cur_rank = {"value": 0}
+    rank_ar_round = {"value": 0}
+    cpu_dev = torch.device("cpu")
+
+    class _Handle:
+        def __init__(self, buf):
+            self._buf = buf
+
+        def get_buffer(self, p, shape, dtype):
+            if cur_rank["value"] == 1:
+                raise RuntimeError("synthetic rank-1 get_buffer failure")
+            return self._buf
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: op.WORLD)
+    monkeypatch.setattr(dist, "get_rank", lambda: cur_rank["value"])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
+    monkeypatch.setattr(op.torch, "device", lambda *a, **kw: cpu_dev)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **kw: SimpleNamespace(multi_processor_count=148),
+    )
+    monkeypatch.setattr(op, "_check_rank_config_agreement", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        symm_mem,
+        "empty",
+        lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device="cpu"),
+    )
+
+    def fake_rendezvous(buf, group=None):
+        rendezvous_calls.append(cur_rank["value"])
+        return _Handle(buf)
+
+    def fake_all_reduce(t, op=None, group=None):
+        assert op == dist.ReduceOp.MIN
+        if rank_ar_round["value"] == 0:
+            pre_votes.append(int(t.item()))
+            rank_ar_round["value"] = 1
+            # Local prep succeeded on all ranks -> MIN stays 1.
+        else:
+            post_votes.append(int(t.item()))
+            # Rank 1 failed get_buffer -> MIN is 0 on all ranks.
+            t.fill_(0)
+
+    def forbidden_compile(*a, **kw):
+        compile_calls.append(cur_rank["value"])
+        raise AssertionError("_compile must not run after peer mapping failure")
+
+    monkeypatch.setattr(symm_mem, "rendezvous", fake_rendezvous)
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(op, "_compile", forbidden_compile)
+
+    for rank in range(op.WORLD):
+        cur_rank["value"] = rank
+        rank_ar_round["value"] = 0
+        match = "synthetic rank-1" if rank == 1 else "failed on a peer rank"
+        with pytest.raises(RuntimeError, match=match):
+            if builder == "build":
+                op.build(rank, False)
+            else:
+                op.build_tp_sum(rank, False)
+
+    assert pre_votes == [1, 1, 1, 1]
+    assert rendezvous_calls == [0, 1, 2, 3]
+    assert post_votes == [1, 0, 1, 1]
+    assert compile_calls == []

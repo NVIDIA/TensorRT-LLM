@@ -2004,9 +2004,23 @@ class TepFinar:
         return out
 
 
+def _prepare_symmetric_buffer(shape, dev):
+    """Allocate and initialize this rank's local symmetric bf16 slot buffer to -0.0."""
+    import torch.distributed._symmetric_memory as symm_mem
+
+    buffer = symm_mem.empty(shape, dtype=torch.bfloat16, device=dev)
+    buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
+    return buffer
+
+
 def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
     """Allocate symmetric bf16 slots initialized to -0.0: TpMnnvlMemory across nodes / world>4,
-    else torch symmetric memory."""
+    else torch symmetric memory.
+
+    On the single-node symmetric-memory path, rank-local buffer preparation is separated from
+    `symm_mem.rendezvous` by a `ReduceOp.MIN` readiness vote over the TP group so a local
+    allocation or initialization failure propagates to every rank before any peer enters
+    rendezvous."""
     import torch.distributed as dist
 
     if mapping is not None and (mapping.is_multi_node() or world > 4):
@@ -2027,13 +2041,46 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
 
     import torch.distributed._symmetric_memory as symm_mem
 
-    buffer = symm_mem.empty(shape, dtype=torch.bfloat16, device=dev)
-    buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
     group = dist.group.WORLD
+    # Pre-allocate the 4-byte readiness vote before symmetric allocation so an OOM cannot prevent
+    # this rank from voting before healthy peers enter `symm_mem.rendezvous`.
+    ok = torch.ones(1, dtype=torch.int32, device=dev)
+    buffer = None
+    err = None
+    try:
+        buffer = _prepare_symmetric_buffer(shape, dev)
+    except Exception as exc:  # noqa: BLE001 - vote on TP group before rendezvous so no peer hangs
+        err = exc
+        ok.zero_()
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+    torch.cuda.synchronize(dev)
+    if err is not None:
+        raise err
+    if not int(ok.item()):
+        raise RuntimeError(
+            "tep_finalize_allreduce: symmetric buffer allocation failed on a peer rank"
+        )
+    assert buffer is not None
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(world)]
-    peers = tuple(int(b.data_ptr()) for b in peer_buffers)
-    assert all(p % 16 == 0 for p in peers), peers
+    peer_buffers = None
+    peers = None
+    try:
+        peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(world)]
+        peers = tuple(int(b.data_ptr()) for b in peer_buffers)
+        if not all(p % 16 == 0 for p in peers):
+            raise RuntimeError(f"tep_finalize_allreduce: unaligned peer buffers: {peers}")
+    except Exception as exc:  # noqa: BLE001 - vote on TP group before returning so no peer hangs
+        err = exc
+        ok.zero_()
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+    torch.cuda.synchronize(dev)
+    if err is not None:
+        raise err
+    if not int(ok.item()):
+        raise RuntimeError(
+            "tep_finalize_allreduce: symmetric peer buffer mapping failed on a peer rank"
+        )
+    assert peer_buffers is not None and peers is not None
     return buffer, peer_buffers, peers, None
 
 
@@ -2452,10 +2499,10 @@ def build_tp_sum(
     _check_rank_config_agreement(
         (chunk, small_max, mid_max, ts_min, ts_chunk, sms), world, "tep_tpsum"
     )
+    ok = torch.ones(1, dtype=torch.int32, device=dev)
     shape = (SLOTS, world, _TOTAL_BUF_ROWS * HIDDEN)
     buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(shape, world, rank, dev, mapping)
     group = dist.group.WORLD
-    ok = torch.ones(1, dtype=torch.int32, device=dev)
     err = None
     state = None
     counters = counters_mid = counters_2shot = None

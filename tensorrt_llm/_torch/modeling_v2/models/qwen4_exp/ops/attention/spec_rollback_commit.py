@@ -627,12 +627,15 @@ class SpecRollbackCommit(OpWrapper):
         assert conv_prev is None or conv_prev.shape == (n, channels, conv_pool.shape[2]), (
             f"conv_prev is {tuple(conv_prev.shape)}, expected {(n, channels, conv_pool.shape[2])}"
         )
-        assert position.dim() == 3 and position.shape[2] == 3, (
-            f"position must be the [pages, tokens_per_block, 3] plane; got {tuple(position.shape)}"
-        )
-        assert position_old.shape == (n * p, 3) and position_old.is_contiguous(), (
-            f"position_old must be the contiguous [n * p, 3] = [{n * p}, 3] gather"
-        )
+        is_compact = bool(compact) or index_old.dtype == torch.float8_e4m3fn
+        if not is_compact:
+            assert position.dim() == 3 and position.shape[2] == 3, (
+                f"position must be the [pages, tokens_per_block, 3] plane; "
+                f"got {tuple(position.shape)}"
+            )
+            assert position_old.shape == (n * p, 3) and position_old.is_contiguous(), (
+                f"position_old must be the contiguous [n * p, 3] = [{n * p}, 3] gather"
+            )
         assert pages.shape == within.shape == (n * p,), (
             f"pages and within must hold one entry per verify row ({n * p})"
         )
