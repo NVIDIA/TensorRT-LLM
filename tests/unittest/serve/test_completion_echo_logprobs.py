@@ -25,7 +25,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from test_common.serve.app_factory import AggConfig
+from test_common.serve.app_factory import AggConfig, ServeTestEnv
 from test_common.serve.fakes import ScriptedOutput, ScriptedStep
 
 from tensorrt_llm.llmapi.engine_client.result import Logprob
@@ -115,6 +115,9 @@ def test_echo_with_logprobs_requests_prompt_logprobs(echo, logprobs, prompt_logp
         ("context_only", None),
         ("generation_only", None),
         ("context_and_generation", 1),
+        # The engine accepts the request type in any case.
+        ("CONTEXT_ONLY", None),
+        ("Generation_Only", None),
     ],
 )
 def test_echo_with_logprobs_skips_prompt_logprobs_on_disaggregated_workers(
@@ -144,6 +147,26 @@ def test_echo_with_logprobs_skips_prompt_logprobs_on_an_external_engine():
     assert params.logprobs == 1
     assert params.prompt_logprobs is None
     assert warning_once.call_count == 1
+
+
+@pytest.mark.parametrize("higher_first", [True, False])
+def test_tokens_that_decode_to_the_same_text_keep_the_highest_logprob(higher_first: bool) -> None:
+    # Byte tokens decode to U+FFFD, and SentencePiece tokens can differ only by a dropped
+    # leading space. An echoed prompt token comes last among its position's candidates, so a
+    # lower-ranked token sharing the top token's text must not replace its value: lm-eval
+    # would then count the prompt token as greedy.
+    text = {30: "\ufffd", 31: "\ufffd", 32: " sky"}
+
+    class Tokenizer:
+        def decode(self, token_ids: int, **kwargs: object) -> str:
+            return text[token_ids]
+
+    candidates = [(30, Logprob(logprob=-0.5, rank=1)), (32, Logprob(logprob=-1.0, rank=2))]
+    actual = (31, Logprob(logprob=-3.0, rank=7))
+    entry = dict(candidates + [actual] if higher_first else [actual] + candidates)
+    result = create_completion_logprobs([31], Tokenizer(), [entry])
+    assert result.token_logprobs == [-3.0]
+    assert result.top_logprobs == [{"\ufffd": -0.5, " sky": -1.0}]
 
 
 def test_echoed_requests_note_the_internal_context_logits_once():
@@ -514,6 +537,44 @@ def test_the_completion_route_gives_postprocessing_the_prompt_ids(serve_env):
     assert logprobs["tokens"] == ["hello", "hi", "ok"]
     assert logprobs["token_logprobs"] == [None, -1.0, -0.25]
     assert logprobs["text_offset"] == [0, 5, 7]
+
+
+@pytest.mark.threadleak(enabled=False)
+def test_the_completion_route_asks_an_encoder_decoder_model_for_no_prompt_logprobs(
+    serve_env: ServeTestEnv,
+) -> None:
+    # An encoder-decoder model (BART, T5) feeds the prompt to its encoder, and the engine scores
+    # only the decoder's start tokens, so echo asks it for no prompt logprobs.
+    server = serve_env.build_openai_server(AggConfig())
+    server.model_config = SimpleNamespace(is_encoder_decoder=True)
+    server.generator.script(
+        ScriptedOutput(
+            steps=(
+                ScriptedStep(
+                    text="ok",
+                    token_ids=(7,),
+                    logprobs=({7: Logprob(logprob=-0.25, rank=1)},),
+                    finish_reason="length",
+                ),
+            ),
+        )
+    )
+    client = serve_env.client(server.app)
+
+    response = client.post(
+        "/v1/completions",
+        json={
+            "model": "fake-model",
+            "prompt": "hello hi",
+            "echo": True,
+            "logprobs": 1,
+            "max_tokens": 1,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert server.generator.generate_calls[0].sampling_params.prompt_logprobs is None
+    assert response.json()["choices"][0]["logprobs"]["token_logprobs"] == [-0.25]
 
 
 @pytest.mark.threadleak(enabled=False)

@@ -2122,7 +2122,7 @@ def _get_params_for_first_rsp(
 
 
 class IncompleteContextLogitsError(RuntimeError):
-    """Context logits do not cover the whole prompt, so prompt logprobs cannot be aligned."""
+    """A response lacks the prompt rows, first token or last row its prompt logprobs need."""
 
 
 def _compute_pytorch_prompt_logprobs(
@@ -2139,18 +2139,34 @@ def _compute_pytorch_prompt_logprobs(
     compact_rows = response.result.context_prompt_logprob_rows
     result = response.result.get_result()
     assert result is not None, "result must not be None when prompt_logprobs is requested."
-    if (context_logits is None and compact_rows is None
+    output_ids = result.output_token_ids[0] if result.output_token_ids else []
+    generation_request = getattr(generation_result, "_generation_request", None)
+    sampling_params = getattr(generation_request, "sampling_params", None)
+    if (generation_request is not None and not generation_result._streaming and
+            not getattr(sampling_params, "exclude_input_from_output", True)):
+        # A non-streamed output then starts with the prompt.
+        output_ids = output_ids[len(generation_request.prompt_token_ids):]
+    # Single element list
+    first_generation_token = list(output_ids[:1])
+    has_prompt_rows = context_logits is not None or compact_rows is not None
+    if ((not has_prompt_rows or not first_generation_token)
             and result.is_sequence_final and result.finish_reasons
             and all(reason == tllm.FinishReason.CANCELLED
                     for reason in result.finish_reasons)):
-        # Cancellation before execution has no prompt logits to report. Keep
-        # cached streaming logprobs above, but do not invent them for queued work.
+        # A cancelled request without its prompt rows or its first token has no
+        # prompt logprobs to report: it was queued, or stopped between prefill
+        # chunks. Keep cached streaming logprobs above, but do not invent them.
         return None
-    assert context_logits is not None or compact_rows is not None, \
-        "context_logits must not be None when prompt_logprobs is requested."
-    # Single element list
-    first_generation_token = result.output_token_ids[0][:1]
-    assert first_generation_token, "first generation token must not be empty when prompt_logprobs is requested."
+    # The checks below raise IncompleteContextLogitsError, which fails only
+    # this request; an AssertionError would escape the batched response loop.
+    if not has_prompt_rows:
+        raise IncompleteContextLogitsError(
+            "context_logits must not be None when prompt_logprobs is requested."
+        )
+    if not first_generation_token:
+        raise IncompleteContextLogitsError(
+            "first generation token must not be empty when prompt_logprobs is requested."
+        )
     # Pass prompt_token_ids with an offset of 1 for correct mapping to the context logits
     prompt_token_ids = generation_result._generation_request.prompt_token_ids[
         1:] + first_generation_token
@@ -2167,7 +2183,9 @@ def _compute_pytorch_prompt_logprobs(
                 "V1 KV cache manager, set kv_cache_config.enable_block_reuse=False "
                 "or kv_cache_config.use_kv_cache_manager_v2=True)")
         tail = response.result.context_prompt_last_logprobs
-        assert tail is not None, "Completed prompt must retain its last prediction row"
+        if tail is None:
+            raise IncompleteContextLogitsError(
+                "Completed prompt must retain its last prediction row")
         # The executor already normalized the last row on the logits' device,
         # matching the other rows; normalizing it again on the host would not.
         rows = torch.cat([

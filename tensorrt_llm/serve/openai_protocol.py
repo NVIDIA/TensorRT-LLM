@@ -913,7 +913,26 @@ class CompletionRequest(OpenAIBaseModel):
                            gather_generation_logits: bool = False,
                            backend: Optional[str] = None,
                            materialize_logit_bias: bool = True,
-                           external_engine: bool = False) -> SamplingParams:
+                           external_engine: bool = False,
+                           encoder_decoder: bool = False) -> SamplingParams:
+        """Build the engine's sampling parameters for this completion request.
+
+        Args:
+            vocab_size: The model's vocabulary size, which ``logit_bias`` needs.
+            gather_generation_logits: Whether the engine gathers generation
+                logits; off the PyTorch backend, ``logprobs`` needs it, and a
+                value above 1 is rejected without it.
+            backend: The engine's backend; ``"pytorch"`` returns logprobs and,
+                for an echoed prompt, prompt logprobs.
+            materialize_logit_bias: Whether to convert ``logit_bias`` into an
+                embedding bias here, or only validate it for a generator that
+                takes it as data.
+            external_engine: Whether the generator is an external engine; an
+                echoed prompt then gets no prompt logprobs.
+            encoder_decoder: Whether the model is an encoder-decoder (BART, T5),
+                whose prompt feeds the encoder; an echoed prompt then gets no
+                prompt logprobs.
+        """
         sampling_logprobs = None
         if self.logprobs:
             if backend == "pytorch" or gather_generation_logits:
@@ -931,8 +950,9 @@ class CompletionRequest(OpenAIBaseModel):
         # prefill, and a context-only worker's logprobs are dropped when its
         # response is handed to the generation worker, so computing them would
         # only cost it its KV cache reuse.
+        # The engine accepts the request type in any case (DisaggregatedParams).
         is_disagg_worker = (self.disaggregated_params is not None
-                            and self.disaggregated_params.request_type
+                            and self.disaggregated_params.request_type.lower()
                             in ("context_only", "generation_only"))
         if echo_prompt_logprobs and is_disagg_worker:
             logger.warning_once(
@@ -950,6 +970,15 @@ class CompletionRequest(OpenAIBaseModel):
                 "external engine; only the generated tokens' logprobs are "
                 "returned.",
                 key="completion_echo_prompt_logprobs_external_engine")
+            echo_prompt_logprobs = False
+        # Nor from an encoder-decoder model (BART, T5): the prompt feeds the
+        # encoder, and the engine scores only the decoder's start tokens.
+        if echo_prompt_logprobs and encoder_decoder:
+            logger.warning_once(
+                "Echoed /v1/completions prompts get no prompt logprobs from an "
+                "encoder-decoder model; only the generated tokens' logprobs "
+                "are returned.",
+                key="completion_echo_prompt_logprobs_encoder_decoder")
             echo_prompt_logprobs = False
         sampling_params = SamplingParams(
             best_of=self.best_of,

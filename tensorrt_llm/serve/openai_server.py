@@ -3674,7 +3674,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 materialize_logit_bias=not self._takes_request_data(),
                 # The generator that takes request data is the external-engine
                 # facade (ServeEngineLLM).
-                external_engine=self._takes_request_data())
+                external_engine=self._takes_request_data(),
+                encoder_decoder=getattr(getattr(self, "model_config", None),
+                                        "is_encoder_decoder", False) is True)
             if not self._takes_request_data():
                 add_thinking_budget_logits_processor(
                     sampling_params,
