@@ -227,3 +227,29 @@ def test_triton_block_offsets_copy_matches_reference_on_pinned_host() -> None:
     assert torch.equal(dst_cpu[:, :2, 0, :], expect_k)
     assert torch.equal(dst_cpu[:, :2, 1, :], expect_v)
     assert dst_cpu[:, 2:].eq(-99).all()
+
+
+def test_copy_plan_prologue_validates_inputs() -> None:
+    """Reject malformed window / epoch / max_desc before dereferencing raw pointers."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3r_step.copy_plan_prologue import (
+        copy_plan_prologue,
+    )
+
+    dev = _dev()
+    good_win = torch.zeros(16 + 24 * 4, dtype=torch.uint8, device=dev)
+    with pytest.raises(ValueError, match="max_desc"):
+        copy_plan_prologue(good_win, None, max_desc=0)
+    with pytest.raises(ValueError, match="window"):
+        copy_plan_prologue(torch.zeros(64, dtype=torch.uint8), None, max_desc=1)
+    with pytest.raises(ValueError, match="window"):
+        copy_plan_prologue(torch.zeros(64, dtype=torch.int32, device=dev), None, max_desc=1)
+    with pytest.raises(ValueError, match="window"):
+        copy_plan_prologue(
+            torch.zeros(16 + 24 * 4 - 1, dtype=torch.uint8, device=dev), None, max_desc=4
+        )
+    with pytest.raises(ValueError, match="epoch"):
+        copy_plan_prologue(good_win, torch.zeros(1, dtype=torch.int32, device=dev), max_desc=4)
+    with pytest.raises(ValueError, match="epoch"):
+        copy_plan_prologue(good_win, torch.zeros(2, dtype=torch.int64, device=dev), max_desc=4)
+    with pytest.raises(ValueError, match="epoch"):
+        copy_plan_prologue(good_win, torch.zeros(1, dtype=torch.int64), max_desc=4)
