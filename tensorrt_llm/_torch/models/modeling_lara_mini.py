@@ -150,6 +150,8 @@ class LaraMiniMoE(nn.Module):
     ):
         super().__init__()
         config = model_config.pretrained_config
+        if not config.norm_topk_prob:
+            raise ValueError("Lara Mini only supports norm_topk_prob=True")
         mapping = model_config.mapping
         self.gate = LaraMiniGate(
             config.hidden_size, config.num_experts, config.num_experts_per_tok, config.torch_dtype
