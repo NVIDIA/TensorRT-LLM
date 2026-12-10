@@ -62,14 +62,16 @@ _IPV6_LIST_MEMBER_PAT = (
     rf"(?:{_IPV6_ENTRY_PAT}|{_IPV4_ENTRY_PAT}"
     rf"|(?=[0-9a-fA-F]{{0,4}}:[0-9a-fA-F]{{0,4}}:){_SCHEME_CHAR_CLASS}+)"
 )
-_GRPC_ADDRESS_RE = re.compile(
+_GRPC_SCHEME_URI_RE = re.compile(
     rf"(?:\b{_HOST_SUFFIX_GUARD}ipv4:(?:///)?(?:{_IPV4_ENTRY_PAT}(?:,{_IPV4_LIST_MEMBER_PAT})*|{_SCHEME_CHAR_CLASS}+)"
     rf"|\b{_HOST_SUFFIX_GUARD}ipv6:(?:///)?(?:{_IPV6_ENTRY_PAT}(?:,{_IPV6_LIST_MEMBER_PAT})*|{_SCHEME_CHAR_CLASS}+)"
     rf"|\b{_HOST_SUFFIX_GUARD}dns:(?:{_SCHEME_CHAR_CLASS}|\[{_IPV6_LITERAL_PAT}\])+"
-    rf"|\b{_HOST_SUFFIX_GUARD}(?:unix|unix-abstract|vsock):{_SCHEME_CHAR_CLASS}+"
+    rf"|\b{_HOST_SUFFIX_GUARD}(?:unix|unix-abstract|vsock):{_SCHEME_CHAR_CLASS}+)"
+)
+_GRPC_ADDRESS_RE = re.compile(
+    rf"(?:{_GRPC_SCHEME_URI_RE.pattern}"
     rf"|(?<!\w)(?:\[\s*{_IPV6_LITERAL_PAT}\s*\]|%5[Bb]{_IPV6_LITERAL_PAT}%5[Dd]):\d+\b"
-    rf"|(?<![0-9A-Za-z_:])(?:(?:::[fF]{{4}}:|(?:[0-9A-Fa-f]{{1,4}}:){{6}})|(?:[0-9A-Fa-f]{{1,4}}:){{0,5}}[0-9A-Fa-f]{{0,4}}::(?:[0-9A-Fa-f]{{1,4}}:){{0,4}})(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+\b"
-    rf"|\b(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+\b)"
+    rf"|\b(?:\d{{1,3}}\.){{3}}\d{{1,3}}(?:{_IPV6_ZONE_PAT})?:\d+\b)"
 )
 _IPV4_LIST_TAIL_RE = rf"(?:,{_IPV4_LIST_MEMBER_PAT})*"
 _IPV6_LIST_TAIL_RE = rf"(?:,{_IPV6_LIST_MEMBER_PAT})*"
@@ -132,6 +134,145 @@ def _sub_outside_placeholders(pattern: re.Pattern[str], replacement: str, text: 
     if "<engine>" not in text:
         return pattern.sub(replacement, text)
     return "<engine>".join(pattern.sub(replacement, part) for part in text.split("<engine>"))
+
+
+def _sub_outside_spans(
+    pattern: re.Pattern[str],
+    replacement: str,
+    text: str,
+    protected_spans: list[tuple[int, int]],
+) -> str:
+    """Apply ``pattern.sub`` outside ``<engine>`` placeholders and ``protected_spans``."""
+    if not protected_spans:
+        return _sub_outside_placeholders(pattern, replacement, text)
+    out: list[str] = []
+    cursor = 0
+    for span_start, span_end in protected_spans:
+        if span_start > cursor:
+            out.append(_sub_outside_placeholders(pattern, replacement, text[cursor:span_start]))
+        out.append(text[span_start:span_end])
+        cursor = max(cursor, span_end)
+    if cursor < len(text):
+        out.append(_sub_outside_placeholders(pattern, replacement, text[cursor:]))
+    return "".join(out)
+
+
+def _sub_grpc_addresses(text: str) -> str:
+    """Apply ``_GRPC_ADDRESS_RE`` while expanding IPv4:port matches inside valid IPv4-mapped IPv6."""
+    matches = list(_GRPC_ADDRESS_RE.finditer(text))
+    if not matches:
+        return text
+    out: list[str] = []
+    cursor = 0
+    for m in matches:
+        start, end = m.span()
+        if start < cursor:
+            continue
+        matched = m.group(0)
+        # If this is a bare IPv4[zone]:port match immediately preceded by ":", check whether a
+        # preceding colon-delimited IPv6 prefix forms a valid IPv4-embedded IPv6 literal
+        # (e.g. "::ffff:10.0.0.1:50051", "0:0:0:0:0:ffff:10.0.0.1:50051",
+        # "64:ff9b::10.0.0.1:50051", "::0:0:0:0:ffff:10.0.0.1:50051",
+        # "peer:::ffff:10.0.0.1:50051", "::ffff:10.0.0.1%eth0:50051") and replace the full literal.
+        if start > cursor and matched[0].isdigit() and text[start - 1] == ":":
+            ipv4_host = matched.rpartition(":")[0]
+            scan_start = max(cursor, start - _MAX_IPV6_SCAN_CHARS)
+            i = start - 1
+            while i > scan_start and (
+                (text[i - 1].isascii() and text[i - 1].isalnum()) or text[i - 1] in "_-:"
+            ):
+                i -= 1
+            prefix = text[i:start]
+            expanded_start: int | None = None
+            # Try candidate starts (longest valid IPv6 prefix first) that begin at an IPv6
+            # token boundary (either start of prefix or right after a colon delimiter).
+            candidate_offsets = [0]
+            pos = prefix.find(":")
+            while pos != -1:
+                if pos + 1 < len(prefix):
+                    candidate_offsets.append(pos + 1)
+                pos = prefix.find(":", pos + 1)
+            for off in candidate_offsets:
+                cand_prefix = prefix[off:]
+                if not cand_prefix:
+                    continue
+                abs_start = i + off
+                # Do not start an IPv4-embedded IPv6 prefix in the middle of a longer hex/colon
+                # chain (e.g. "1:2:3:4:5:6::7:8:9:a:10.0.0.1:50051"): only accept a prefix after
+                # a non-IPv6 label boundary (e.g. "peer:", "backend:") or start of token.
+                if off > 0:
+                    before_colon = prefix[: off - 1]
+                    last_seg = before_colon.rsplit(":", 1)[-1]
+                    if (
+                        last_seg
+                        and len(last_seg) <= 4
+                        and all(ch in "0123456789abcdefABCDEF" for ch in last_seg)
+                    ):
+                        continue
+                # Do not swallow a leading ASCII/non-ASCII word directly glued to "::"
+                # (e.g. "bad::10.0.0.1:50051" or "模块::10.0.0.1:50051"), unless the prefix
+                # starts after a colon or non-word character (e.g. "peer:::ffff:10.0.0.1:50051").
+                if cand_prefix.startswith("::") and abs_start > cursor:
+                    prev_ch = text[abs_start - 1]
+                    if prev_ch.isalnum() or prev_ch in "_-":
+                        continue
+                if _is_valid_ipv6_literal(f"{cand_prefix}{ipv4_host}"):
+                    expanded_start = abs_start
+                    break
+            if expanded_start is not None:
+                start = expanded_start
+        out.append(text[cursor:start])
+        out.append("<engine>")
+        cursor = end
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _extract_target_fqdns(target: str) -> set[str]:
+    """Return lower-cased dotted FQDN hostnames (containing ``.``) present in ``target``."""
+    if not target:
+        return set()
+    raw_tokens: list[str] = []
+    if target.startswith("dns://"):
+        rest = target[len("dns://") :]
+        authority, slash, path_target = rest.partition("/")
+        if authority:
+            raw_tokens.append(authority)
+        if slash and path_target:
+            raw_tokens.append(path_target)
+    elif target.startswith("dns:"):
+        raw_tokens.append(target[len("dns:") :].lstrip("/"))
+    elif target.startswith("unix://") and not target.startswith("unix:///"):
+        authority = target[len("unix://") :].partition("/")[0]
+        if authority:
+            raw_tokens.append(authority)
+    elif not target.startswith(("unix:", "unix-abstract:", "ipv4:", "ipv6:", "vsock:")):
+        raw_tokens.append(target)
+
+    fqdns: set[str] = set()
+    for tok in raw_tokens:
+        if not tok or tok.startswith("[") or tok.lower().startswith("%5b"):
+            continue
+        host, sep, port = tok.rpartition(":")
+        candidate = host if (sep and port.isdigit()) else tok
+        if (
+            candidate
+            and "." in candidate
+            and ":" not in candidate
+            and _LOGICAL_FIELD_RE.fullmatch(candidate)
+        ):
+            fqdns.add(candidate.lower())
+    return fqdns
+
+
+def _contains_dotted_segment_seq(field_name: str, fqdn: str) -> bool:
+    """Return True if dot-delimited ``fqdn`` appears as contiguous dot segments in ``field_name``."""
+    field_parts = field_name.lower().split(".")
+    fqdn_parts = fqdn.split(".")
+    n = len(fqdn_parts)
+    if n == 0 or n > len(field_parts):
+        return False
+    return any(field_parts[idx : idx + n] == fqdn_parts for idx in range(len(field_parts) - n + 1))
 
 
 def _is_valid_ipv6_literal(text: str) -> bool:
@@ -551,27 +692,41 @@ def redact_addresses(text: str, target: str = "") -> str:
             )
         # Pre-redact configured host:port variants whose hostname ends with a gRPC scheme word
         # (e.g. "gpu-node-ipv6:50051", "dns:///gpu-node-dns:50051", "node-unix:50051") before
-        # _GRPC_ADDRESS_RE so suffixes like ":404" or ":503" cannot cause _GRPC_ADDRESS_RE to
-        # split the hostname and leak its prefix.
-        for candidate_hp in sorted(set(exact_variants), key=len, reverse=True):
-            if candidate_hp.startswith("/") or "://" in candidate_hp:
-                continue
-            hp_host, hp_sep, hp_port = candidate_hp.rpartition(":")
-            if (
-                hp_sep
-                and hp_port.isdigit()
-                and ":" not in hp_host
-                and _SCHEME_SUFFIX_HOST_RE.search(hp_host)
-            ):
-                text = _sub_outside_placeholders(
+        # _GRPC_ADDRESS_RE so suffixes like ":404", ":503", or "/v1/chat" cannot cause
+        # _GRPC_ADDRESS_RE to split the hostname and leak its prefix, while leaving genuine gRPC
+        # scheme URIs (e.g. "dns:///gpu-node-ipv6:50051") intact for single-unit replacement.
+        scheme_hp_candidates = [
+            candidate_hp
+            for candidate_hp in sorted(set(exact_variants), key=len, reverse=True)
+            if not (candidate_hp.startswith("/") or "://" in candidate_hp)
+            and ":" in candidate_hp
+            and candidate_hp.rpartition(":")[2].isdigit()
+            and ":" not in candidate_hp.rpartition(":")[0]
+            and _SCHEME_SUFFIX_HOST_RE.search(candidate_hp.rpartition(":")[0])
+        ]
+        if scheme_hp_candidates:
+            protected_scheme_spans = [
+                m.span()
+                for m in _GRPC_SCHEME_URI_RE.finditer(text)
+                if m.start() == 0 or text[m.start() - 1] not in ".-"
+            ]
+            for candidate_hp in scheme_hp_candidates:
+                text = _sub_outside_spans(
                     re.compile(
-                        rf"(?<![A-Za-z0-9_./-])(?<!dns:){re.escape(candidate_hp)}(?![0-9A-Za-z_.-])",
+                        rf"(?<![A-Za-z0-9_.-]){re.escape(candidate_hp)}(?![0-9A-Za-z_.-])",
                         flags=re.IGNORECASE,
                     ),
                     "<engine>",
                     text,
+                    protected_scheme_spans,
                 )
-        text = _GRPC_ADDRESS_RE.sub("<engine>", text)
+                if protected_scheme_spans:
+                    protected_scheme_spans = [
+                        m.span()
+                        for m in _GRPC_SCHEME_URI_RE.finditer(text)
+                        if m.start() == 0 or text[m.start() - 1] not in ".-"
+                    ]
+        text = _sub_grpc_addresses(text)
         if not is_bare_ipv6_target and not is_scheme_target:
             text = _sub_outside_placeholders(
                 re.compile(re.escape(target), flags=re.IGNORECASE),
@@ -619,6 +774,14 @@ def redact_addresses(text: str, target: str = "") -> str:
 
         for variant, mode in sorted(candidates.items(), key=lambda kv: len(kv[0]), reverse=True):
             if mode == "ipv6":
+                text = _sub_outside_placeholders(
+                    re.compile(
+                        rf"(?:\[\s*{re.escape(variant)}{_IPV6_ZONE_PAT}?\s*\]|%5[Bb]{re.escape(variant)}{_IPV6_ZONE_PAT}?%5[Dd])",
+                        flags=re.IGNORECASE,
+                    ),
+                    "<engine>",
+                    text,
+                )
                 text = _redact_ipv6_variant(text, variant)
             elif mode == "ipv6_strict":
                 text = _redact_ipv6_variant(text, variant, allow_zone_suffix=False)
@@ -643,7 +806,7 @@ def redact_addresses(text: str, target: str = "") -> str:
                     text,
                 )
         return text
-    return _GRPC_ADDRESS_RE.sub("<engine>", text)
+    return _sub_grpc_addresses(text)
 
 
 def error_code_to_http_status(code: int) -> HTTPStatus:
@@ -775,15 +938,16 @@ def error_info_to_exception(
     )
     if raw_field_name is None:
         field_name = None
+    elif _LOGICAL_FIELD_RE.fullmatch(raw_field_name) and not any(
+        _contains_dotted_segment_seq(raw_field_name, fqdn) for fqdn in _extract_target_fqdns(target)
+    ):
+        # Preserve standard dotted protobuf field paths (e.g. "sampling.top_k", "sampling") even
+        # when a single-label engine hostname collides with a field segment (e.g. "dns:///sampling"),
+        # while still redacting dotted FQDN matches (e.g. "internal.corp.example" or
+        # "route.internal.corp.example").
+        field_name = raw_field_name
     else:
-        redacted_field = redact_addresses(raw_field_name, target)
-        if _LOGICAL_FIELD_RE.fullmatch(raw_field_name) and redacted_field != "<engine>":
-            # Preserve standard dotted protobuf field paths (e.g. "sampling.top_k") when the
-            # configured hostname only collides with a partial segment (e.g. "dns:///sampling"),
-            # while still redacting exact FQDN/host matches (where the whole field becomes "<engine>").
-            field_name = raw_field_name
-        else:
-            field_name = redacted_field
+        field_name = redact_addresses(raw_field_name, target)
     msg = redact_addresses(str(getattr(error_info, "message", "")), target)
     return EngineRequestError(
         code=code,

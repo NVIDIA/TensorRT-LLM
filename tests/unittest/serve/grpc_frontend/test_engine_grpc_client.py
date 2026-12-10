@@ -4099,8 +4099,22 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         )
         == "peer <engine> refused"
     )
+    assert redact_addresses("peer ::0:0:0:0:ffff:10.0.0.1:50051 refused") == "peer <engine> refused"
+    assert redact_addresses("peer ::ffff:10.0.0.1%eth0:50051 refused") == "peer <engine> refused"
+    assert (
+        redact_addresses("peer:::ffff:10.0.0.1:50051 refused", "[::ffff:10.0.0.1]:50051")
+        == "peer:<engine> refused"
+    )
+    assert (
+        redact_addresses("backend:64:ff9b::10.0.0.1:50051 refused", "[64:ff9b::10.0.0.1]:50051")
+        == "backend:<engine> refused"
+    )
     assert redact_addresses("peer:10.0.0.1:50051 refused") == "peer:<engine> refused"
     assert redact_addresses("peer::10.0.0.1:50051 refused") == "peer::<engine> refused"
+    assert redact_addresses("模块::10.0.0.1:50051 refused") == "模块::<engine> refused"
+    assert (
+        redact_addresses("1:2:3:4:5:6::7:8:9:a:10.0.0.1:50051") == "1:2:3:4:5:6::7:8:9:a:<engine>"
+    )
     assert (
         redact_addresses("dial dns:///gpu-node-ipv6:50051 failed", "gpu-node-ipv6:50051")
         == "dial <engine> failed"
@@ -4108,6 +4122,34 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     assert (
         redact_addresses("dial dns:gpu-node-ipv6:50051 failed", "gpu-node-ipv6:50051")
         == "dial <engine> failed"
+    )
+    assert (
+        redact_addresses("dial ipv4:gpu-node-ipv6:50051 failed", "gpu-node-ipv6:50051")
+        == "dial <engine> failed"
+    )
+    assert (
+        redact_addresses("POST http://gpu-node-ipv6:50051/v1/chat failed", "gpu-node-ipv6:50051")
+        == "POST http://<engine>/v1/chat failed"
+    )
+    assert (
+        redact_addresses(
+            "GET https://secret-cluster-dns:8443/metrics failed", "secret-cluster-dns:8443"
+        )
+        == "GET https://<engine>/metrics failed"
+    )
+    assert (
+        redact_addresses(
+            "call grpc://corp-node-unix:50051/Engine/Submit failed", "corp-node-unix:50051"
+        )
+        == "call grpc://<engine>/Engine/Submit failed"
+    )
+    assert (
+        redact_addresses("dial DNS:///gpu-node-ipv6:50051:404 failed", "gpu-node-ipv6:50051")
+        == "dial DNS:///<engine>:404 failed"
+    )
+    assert (
+        redact_addresses("coredns:gpu-node-ipv6:50051:404 refused", "gpu-node-ipv6:50051")
+        == "coredns:<engine>:404 refused"
     )
     assert (
         redact_addresses("peer:gpu-node-ipv6:50051:404 refused", "gpu-node-ipv6:50051")
@@ -4122,8 +4164,16 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         == "peer <engine> refused"
     )
     assert (
+        redact_addresses("peer %5Bfd00::1%25eth0%5D refused", "ipv6:[fd00::1]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
         redact_addresses("peer %5Bfe80::1%25eth0%5D refused", "ipv6:[fe80::1%eth0]:50051")
         == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer %5Bfe80::1%enp0s3%5D refused", "ipv6:[fe80::1%eth0]:50051")
+        == "peer %5Bfe80::1%enp0s3%5D refused"
     )
 
     # JSON and parenthesis delimiters are preserved instead of consumed by greedy matching.
@@ -4183,26 +4233,32 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     assert "10.0.0.2" not in str(err)
 
     for logical_target in ("dns:///sampling:50051", "dns:///sampling", "sampling:50051"):
-        logical_err = error_info_to_exception(
+        for logical_field in ("sampling.top_k", "sampling"):
+            logical_err = error_info_to_exception(
+                pb.common_pb2.ErrorInfo(
+                    code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                    message="invalid value from sampling",
+                    field=logical_field,
+                ),
+                target=logical_target,
+            )
+            assert logical_err.field == logical_field
+            assert "<engine>" in str(logical_err)
+
+    for fqdn_field, expected_field in (
+        ("internal.corp.example", "<engine>"),
+        ("internal.corp.example.sub", "<engine>.sub"),
+        ("route.internal.corp.example", "route.<engine>"),
+    ):
+        fqdn_err = error_info_to_exception(
             pb.common_pb2.ErrorInfo(
                 code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                message="invalid value from sampling",
-                field="sampling.top_k",
+                message="bad target",
+                field=fqdn_field,
             ),
-            target=logical_target,
+            target="dns:///internal.corp.example:50051",
         )
-        assert logical_err.field == "sampling.top_k"
-        assert "<engine>" in str(logical_err)
-
-    fqdn_err = error_info_to_exception(
-        pb.common_pb2.ErrorInfo(
-            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-            message="bad target",
-            field="internal.corp.example",
-        ),
-        target="dns:///internal.corp.example:50051",
-    )
-    assert fqdn_err.field == "<engine>"
+        assert fqdn_err.field == expected_field
 
 
 def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> None:
