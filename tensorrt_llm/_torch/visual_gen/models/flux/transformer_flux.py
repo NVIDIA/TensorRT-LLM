@@ -66,6 +66,16 @@ def _remap_checkpoint_keys(weights: dict) -> dict:
     return remapped
 
 
+class _FluxLayerNorm(LayerNorm):
+    @maybe_compile(dynamic=True, options={"deterministic": True})
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor] = ...,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+        return super().forward(hidden_states, residual)
+
+
 class _AdaLayerNormBase(nn.Module):
     """Base class for adaptive layer normalization variants.
 
@@ -102,7 +112,7 @@ class _AdaLayerNormBase(nn.Module):
             force_dynamic_quantization=force_dynamic_quant,
             reduce_output=False,
         )
-        self.norm = LayerNorm(
+        self.norm = _FluxLayerNorm(
             hidden_size=embedding_dim,
             eps=eps,
             has_weights=elementwise_affine,
@@ -120,7 +130,7 @@ class AdaLayerNormZero(_AdaLayerNormBase):
     def __init__(self, embedding_dim: int, num_embeddings: Optional[int] = None, **kwargs):
         super().__init__(embedding_dim, num_chunks=6, **kwargs)
 
-    @maybe_compile()
+    @maybe_compile(dynamic=True, options={"deterministic": True})
     def forward(
         self, x: torch.Tensor, emb: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -139,7 +149,7 @@ class AdaLayerNormZeroSingle(_AdaLayerNormBase):
     def __init__(self, embedding_dim: int, **kwargs):
         super().__init__(embedding_dim, num_chunks=3, **kwargs)
 
-    @maybe_compile()
+    @maybe_compile(dynamic=True, options={"deterministic": True})
     def forward(self, x: torch.Tensor, emb: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         emb = self.linear(self.silu(emb))
         shift, scale, gate = emb.chunk(3, dim=1)
@@ -161,7 +171,7 @@ class AdaLayerNormContinuous(_AdaLayerNormBase):
             **kwargs,
         )
 
-    @maybe_compile()
+    @maybe_compile(dynamic=True, options={"deterministic": True})
     def forward(self, x: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
         emb = self.linear(self.silu(emb))
         scale, shift = emb.unsqueeze(1).chunk(2, dim=-1)
@@ -328,10 +338,10 @@ class FluxTransformerBlock(nn.Module):
         )
 
         # FFN normalization (TRT-LLM LayerNorm)
-        self.norm2 = LayerNorm(
+        self.norm2 = _FluxLayerNorm(
             hidden_size=dim, eps=1e-6, has_weights=False, has_bias=False, dtype=dtype
         )
-        self.norm2_context = LayerNorm(
+        self.norm2_context = _FluxLayerNorm(
             hidden_size=dim, eps=1e-6, has_weights=False, has_bias=False, dtype=dtype
         )
 

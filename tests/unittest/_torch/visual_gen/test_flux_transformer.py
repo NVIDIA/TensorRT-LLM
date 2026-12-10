@@ -11,7 +11,9 @@ Tests cover:
 
 import unittest
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -55,6 +57,198 @@ FLUX2_CONFIG = {
     "torch_dtype": "bfloat16",
     "axes_dim": [32, 32, 32, 32],
 }
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("normalization_kind", ["zero", "single", "continuous", "layer"])
+@pytest.mark.parametrize("first_sequence_length", [256, 3072])
+@pytest.mark.parametrize("compile_blocks", [False, True], ids=["normalization", "block"])
+def test_flux_adaptive_norm_is_stable_across_sequence_lengths(
+    normalization_kind: str,
+    first_sequence_length: int,
+    compile_blocks: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from torch._inductor import config as inductor_config
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+    from tensorrt_llm._torch.visual_gen.models.flux.pipeline_flux import FluxPipeline
+    from tensorrt_llm._torch.visual_gen.models.flux.pipeline_flux2 import Flux2Pipeline
+    from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux import (
+        AdaLayerNormContinuous,
+        AdaLayerNormZero,
+        AdaLayerNormZeroSingle,
+        FluxTransformerBlock,
+    )
+    from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux2 import (
+        Flux2SingleTransformerBlock,
+        Flux2TransformerBlock,
+    )
+
+    normalization_types = {
+        "zero": AdaLayerNormZero,
+        "single": AdaLayerNormZeroSingle,
+        "continuous": AdaLayerNormContinuous,
+    }
+    compiled_normalization_runs: list[dict[str, Any]] = []
+    original_bench = CachingAutotuner.bench
+    original_run = CachingAutotuner.run
+    first_size_hint = 1 << (first_sequence_length - 1).bit_length()
+
+    def controlled_bench(
+        autotuner: CachingAutotuner, launcher: Any, *args: Any, **kwargs: Any
+    ) -> float:
+        reduction_block = launcher.config.kwargs.get("R0_BLOCK")
+        if "native_layer_norm" in autotuner.inductor_meta.get("kernel_name", ""):
+            if reduction_block is not None:
+                if autotuner.size_hints["x"] == first_size_hint:
+                    return 1.0 / reduction_block
+                return float(reduction_block)
+        return original_bench(autotuner, launcher, *args, **kwargs)
+
+    def record_run(autotuner: CachingAutotuner, *args: Any, **kwargs: Any) -> Any:
+        result = original_run(autotuner, *args, **kwargs)
+        if "native_layer_norm" in autotuner.inductor_meta.get("kernel_name", ""):
+            compiled_normalization_runs.append(dict(autotuner.launchers[0].config.kwargs))
+        return result
+
+    monkeypatch.setattr(CachingAutotuner, "bench", controlled_bench)
+    monkeypatch.setattr(CachingAutotuner, "run", record_run)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
+    torch._dynamo.reset()
+    try:
+        with (
+            torch.random.fork_rng(devices=[torch.cuda.current_device()]),
+            torch.inference_mode(),
+            inductor_config.patch({"force_disable_caches": True}),
+        ):
+            generator = torch.Generator(device="cpu").manual_seed(1234)
+            if normalization_kind == "layer":
+                block_kwargs = dict(
+                    dim=3072,
+                    num_attention_heads=24,
+                    attention_head_dim=128,
+                    dtype=torch.bfloat16,
+                    skip_create_weights=True,
+                    config=DiffusionModelConfig(skip_create_weights_in_init=True),
+                )
+                flux1 = FluxTransformerBlock(**block_kwargs)
+                flux2 = Flux2TransformerBlock(**block_kwargs)
+                flux2_single = Flux2SingleTransformerBlock(**block_kwargs)
+                normalizations = [
+                    flux1.norm2,
+                    flux1.norm2_context,
+                    flux2.norm1,
+                    flux2.norm1_context,
+                    flux2_single.norm,
+                ]
+            else:
+                normalizations = [
+                    normalization_types[normalization_kind](
+                        embedding_dim=3072, conditioning_embedding_dim=8, dtype=torch.bfloat16
+                    )
+                ]
+            norms = torch.nn.ModuleList(normalizations).cuda().eval()
+            for parameter in norms.parameters():
+                parameter.copy_(
+                    torch.randn(
+                        parameter.shape, generator=generator, device="cpu", dtype=parameter.dtype
+                    )
+                    * 0.02
+                )
+            image_tokens = torch.randn(
+                (1, first_sequence_length, 3072),
+                generator=generator,
+                device="cpu",
+                dtype=torch.bfloat16,
+            ).cuda()
+            context_tokens = torch.randn(
+                (1, 512, 3072), generator=generator, device="cpu", dtype=torch.bfloat16
+            ).cuda()
+            embedding = torch.randn(
+                (1, 8), generator=generator, device="cpu", dtype=torch.bfloat16
+            ).cuda()
+
+            class NormalizationBlock(torch.nn.Module):
+                def __init__(self, norms: torch.nn.ModuleList) -> None:
+                    super().__init__()
+                    self.norms = norms
+
+                def forward(
+                    self, hidden_states: torch.Tensor, emb: torch.Tensor
+                ) -> tuple[torch.Tensor, ...]:
+                    outputs = []
+                    for norm in self.norms:
+                        output = (
+                            norm(hidden_states)
+                            if normalization_kind == "layer"
+                            else norm(hidden_states, emb)
+                        )
+                        outputs.append(output[0] if isinstance(output, tuple) else output)
+                    return tuple(outputs)
+
+            block = NormalizationBlock(norms)
+            if compile_blocks:
+                pipeline_type = (
+                    Flux2Pipeline if normalization_kind in ("continuous", "layer") else FluxPipeline
+                )
+                pipeline = pipeline_type.__new__(pipeline_type)
+                torch.nn.Module.__init__(pipeline)
+                pipeline.pipeline_config = SimpleNamespace(
+                    torch_compile=SimpleNamespace(enable_fullgraph=True)
+                )
+                pipeline.transformer = torch.nn.Module()
+                pipeline.transformer.transformer_blocks = torch.nn.ModuleList(
+                    [block, deepcopy(block)]
+                )
+                pipeline.torch_compile()
+                block = pipeline.transformer.transformer_blocks[0]
+            first_tensors = tuple(output.clone() for output in block(image_tokens, embedding))
+            block(context_tokens, embedding)
+            repeated_tensors = block(image_tokens, embedding)
+            assert compiled_normalization_runs
+            torch.testing.assert_close(first_tensors, repeated_tensors, rtol=0, atol=0)
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_flux_layer_norm_preserves_residual_contract() -> None:
+    from tensorrt_llm._torch.modules.layer_norm import LayerNorm
+    from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux import _FluxLayerNorm
+
+    generator = torch.Generator(device="cpu").manual_seed(1234)
+    hidden_states = torch.randn((1, 2, 16), generator=generator, dtype=torch.bfloat16).cuda()
+    residual = torch.randn((1, 2, 16), generator=generator, dtype=torch.bfloat16).cuda()
+    torch._dynamo.reset()
+    try:
+        with torch.inference_mode():
+            for residual_in_fp32 in (False, True):
+                kwargs = dict(
+                    hidden_size=16,
+                    eps=1e-6,
+                    dtype=torch.bfloat16,
+                    device="cuda",
+                    residual_in_fp32=residual_in_fp32,
+                )
+                reference = LayerNorm(**kwargs)
+                normalization = _FluxLayerNorm(**kwargs)
+                result = normalization(hidden_states)
+                assert isinstance(result, torch.Tensor)
+                torch.testing.assert_close(result, reference(hidden_states))
+                for explicit_residual in (None, residual):
+                    expected = reference(hidden_states, residual=explicit_residual)
+                    result = normalization(hidden_states, explicit_residual)
+                    assert isinstance(result, tuple)
+                    torch.testing.assert_close(result, expected)
+                    torch.testing.assert_close(
+                        normalization(hidden_states=hidden_states, residual=explicit_residual),
+                        expected,
+                    )
+    finally:
+        torch._dynamo.reset()
 
 
 def reduce_flux_config(mem_for_full_model: int, config_dict: dict):
