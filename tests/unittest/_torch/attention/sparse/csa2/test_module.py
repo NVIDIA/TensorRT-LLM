@@ -999,6 +999,63 @@ def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @torch.inference_mode()
+def test_native_reload_preserves_pointers_and_rejects_non_pow2_oa_scale():
+    """Reloading native CSA2 MXFP8 weights preserves graph-captured buffer pointers and
+    rejects non-power-of-two O-A block-128 scales before mutating any parameter."""
+    torch.manual_seed(944)
+    model, weights = _native_model(grouped_block=128)
+    assert model._fused_qkv_weight is not None
+    assert model._fused_qkv_scale is not None
+    assert model._o_a_mxfp8_scale is not None
+    ptrs = (
+        model._fused_qkv_weight.data_ptr(),
+        model._fused_qkv_scale.data_ptr(),
+        model.o_a_proj_scale.data_ptr(),
+        model._o_a_mxfp8_scale.data_ptr(),
+    )
+
+    updated = {k: v.clone() for k, v in weights.items()}
+    for k, v in updated.items():
+        if k.endswith("weight_scale_inv"):
+            updated[k] = torch.full_like(v, 124)
+        elif v.dtype == torch.float8_e4m3fn:
+            updated[k] = torch.randn_like(v.float()).to(torch.float8_e4m3fn)
+    model.load_hf_weights(updated)
+    assert (
+        model._fused_qkv_weight.data_ptr(),
+        model._fused_qkv_scale.data_ptr(),
+        model.o_a_proj_scale.data_ptr(),
+        model._o_a_mxfp8_scale.data_ptr(),
+    ) == ptrs
+
+    ref, _ = _native_model(grouped_block=128)
+    ref.load_hf_weights(updated)
+    assert torch.equal(model._fused_qkv_weight, ref._fused_qkv_weight)
+    assert torch.equal(model._fused_qkv_scale, ref._fused_qkv_scale)
+    assert torch.equal(model.o_a_proj_scale, ref.o_a_proj_scale)
+    assert torch.equal(model._o_a_mxfp8_scale, ref._o_a_mxfp8_scale)
+
+    bad = {k: v.clone() for k, v in updated.items()}
+    bad["wo_a.weight_scale_inv"] = torch.full(
+        updated["wo_a.weight_scale_inv"].shape, 1.5, dtype=torch.float32, device="cuda"
+    )
+    bad["wo_a.weight"] = torch.zeros_like(updated["wo_a.weight"])
+    with pytest.raises(ValueError, match="non-power-of-two"):
+        model.load_hf_weights(bad)
+    assert (
+        model._fused_qkv_weight.data_ptr(),
+        model._fused_qkv_scale.data_ptr(),
+        model.o_a_proj_scale.data_ptr(),
+        model._o_a_mxfp8_scale.data_ptr(),
+    ) == ptrs
+    assert torch.equal(model.o_a_proj, ref.o_a_proj)
+    assert torch.equal(model.o_a_proj_scale, ref.o_a_proj_scale)
+    assert torch.equal(model._o_a_mxfp8_scale, ref._o_a_mxfp8_scale)
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
 def test_fused_native_index_q_and_graph(monkeypatch):
     from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
         pack_rows,
