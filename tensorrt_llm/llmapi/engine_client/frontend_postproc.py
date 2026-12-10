@@ -43,7 +43,9 @@ def _snapshot_formatter_output(value: object) -> object:
         if id(item) in seen:
             continue
         seen.add(id(item))
-        if isinstance(item, Mapping):
+        if isinstance(item, CompletionOutput):
+            memo[id(item)] = _snapshot_completion(item)
+        elif isinstance(item, Mapping):
             if isinstance(item, MappingProxyType):
                 proxies.append(item)
             pending.extend(item.keys())

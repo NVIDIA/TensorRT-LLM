@@ -71,6 +71,24 @@ from tensorrt_llm.logger import logger
 from ..thinking_budget import ThinkingBudgetLogitsProcessor
 from .thinking_budget import ThinkingBudget
 
+__all__ = [
+    "ChannelTag",
+    "DisaggNotSupportedError",
+    "FrameAuthError",
+    "FrameFormatError",
+    "ProxyThinkingBudget",
+    "StrictProtoWireError",
+    "cleanup_proxy_pending_shm",
+    "clear_proxy_pending_shm_handle",
+    "finalize_step_responses",
+    "merge_raw_submit_frames",
+    "pack_raw_frame",
+    "proxy_decode_raw_frame",
+    "proxy_send_request",
+    "reset_proxy_wire_state",
+    "unpack_raw_frame",
+]
+
 # Highest frame_seq each frontend lane (optionally scoped by proxy session_key) has consumed;
 # reported back in every ClientMessage.
 _PROXY_SEQ_LOCK = threading.Lock()
@@ -1074,6 +1092,24 @@ def proxy_decode_raw_frame(
             return pre_out
         return step_rsps
 
+    return finalize_step_responses(step_rsps, results_map=results_map, row_errors=row_errors)
+
+
+def finalize_step_responses(
+    step_rsps: Sequence[ZmqStepResponse],
+    *,
+    results_map: Mapping[int, object] | None = None,
+    row_errors: list[tuple[int, Exception]] | None = None,
+    return_perf_metrics_default: bool = False,
+    preserve_prompt_logprobs_start: bool = False,
+    preserve_logprobs_dict_format: bool = False,
+) -> list[ZmqStepResponse | ErrorResponse | ResponseWrapper]:
+    """Post-process decoded step responses into objects consumed by ``GenerationResult``."""
+    if row_errors is None:
+        row_errors = []
+    if not step_rsps:
+        return []
+
     # Coalesce multi-beam rows belonging to the same request into one multi-beam
     # ZmqStepResponse ONLY when beam search is active for that request. Non-beam
     # n > 1 / best_of > 1 rows carry independent sequences indexed by sequence_index
@@ -1215,34 +1251,58 @@ def proxy_decode_raw_frame(
                 if sp is not None:
                     _apply_empty_additional_outputs(sr, sp, gen_res)
                     res = sr.result
-                if (
-                    sp is not None
-                    and getattr(sp, "logprobs_simple_format", False)
-                    and res.log_probs is not None
-                ):
-                    res.log_probs = [
-                        None
-                        if seq_lps is None
-                        else _collapse_logprobs_to_simple(
-                            seq_lps,
-                            seq_toks[-len(seq_lps) :]
-                            if seq_lps and len(seq_lps) < len(seq_toks)
-                            else seq_toks,
-                        )
-                        for seq_lps, seq_toks in zip(res.log_probs, res.output_token_ids)
-                    ]
+                if sp is not None and res.log_probs is not None:
+                    if getattr(sp, "logprobs_simple_format", False):
+                        res.log_probs = [
+                            None
+                            if seq_lps is None
+                            else _collapse_logprobs_to_simple(
+                                seq_lps,
+                                seq_toks[-len(seq_lps) :]
+                                if seq_lps and len(seq_lps) < len(seq_toks)
+                                else seq_toks,
+                            )
+                            for seq_lps, seq_toks in zip(res.log_probs, res.output_token_ids)
+                        ]
+                    elif preserve_logprobs_dict_format:
+                        res.log_probs = [
+                            None
+                            if seq_lps is None
+                            else _expand_logprobs_to_dict(
+                                seq_lps,
+                                seq_toks[-len(seq_lps) :]
+                                if seq_lps and len(seq_lps) < len(seq_toks)
+                                else seq_toks,
+                            )
+                            for seq_lps, seq_toks in zip(res.log_probs, res.output_token_ids)
+                        ]
                 if isinstance(res.prompt_logprobs, dict) and "entries" in res.prompt_logprobs:
-                    prompt_entries = res.prompt_logprobs["entries"]
+                    prompt_entries = list(res.prompt_logprobs["entries"])
+                    prompt_ids = res.prompt_logprobs.get("ids")
                     if sp is not None and getattr(sp, "prompt_logprobs_simple_format", False):
-                        prompt_entries = _collapse_logprobs_to_simple(
-                            prompt_entries, res.prompt_logprobs.get("ids")
+                        prompt_entries = _collapse_logprobs_to_simple(prompt_entries, prompt_ids)
+                    elif preserve_logprobs_dict_format:
+                        prompt_entries = _expand_logprobs_to_dict(prompt_entries, prompt_ids)
+                    if preserve_prompt_logprobs_start:
+                        raw_start = res.prompt_logprobs.get("start", 0)
+                        start_offset = (
+                            int(raw_start)
+                            if isinstance(raw_start, int)
+                            and not isinstance(raw_start, bool)
+                            and raw_start > 0
+                            else 0
                         )
+                        if start_offset > 0:
+                            prompt_entries = [None] * start_offset + prompt_entries
                     lp_res = LogProbsResult(prompt=prompt_entries)
                 base_s = 0.0
                 if isinstance(res.request_perf_metrics, dict):
                     timing_dict = res.request_perf_metrics
                     base_s = float(timing_dict.get("host_accept_ns", 0)) * 1e-9
-                    if sp is not None and not getattr(sp, "return_perf_metrics", False):
+                    want_perf = return_perf_metrics_default or (
+                        bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else True
+                    )
+                    if sp is not None and not want_perf:
                         # The client did not request RequestPerfMetrics; timing_dict was only
                         # emitted because worker-side time_breakdown/decoding_stats enabled perf
                         # collection (providing base_s to anchor time_breakdown_metrics).
@@ -1266,6 +1326,7 @@ def proxy_decode_raw_frame(
                         )
                         has_perf = (
                             bool(getattr(sp, "return_perf_metrics", False))
+                            or return_perf_metrics_default
                             or has_explicit_milestone
                             or any(
                                 timing_dict.get(k)
@@ -1300,11 +1361,13 @@ def proxy_decode_raw_frame(
 
 def _collapse_logprobs_to_simple(
     entries: Sequence[object], target_ids: Sequence[int] | None = None
-) -> list[float]:
+) -> list[float | None]:
     """Collapse per-token {token_id: Logprob} dicts into flat list[float] for *_simple_format."""
-    out: list[float] = []
+    out: list[float | None] = []
     for idx, entry in enumerate(entries):
-        if isinstance(entry, (int, float)):
+        if entry is None:
+            out.append(None)
+        elif isinstance(entry, (int, float)) and not isinstance(entry, bool):
             out.append(float(entry))
         elif isinstance(entry, dict) and entry:
             lp_obj = None
@@ -1315,6 +1378,24 @@ def _collapse_logprobs_to_simple(
             out.append(float(getattr(lp_obj, "logprob", lp_obj)))
         else:
             out.append(float("nan"))
+    return out
+
+
+def _expand_logprobs_to_dict(
+    entries: Sequence[object], target_ids: Sequence[int] | None = None
+) -> list[object]:
+    """Wrap bare float entries into ``{token_id: Logprob(logprob, rank=None)}`` when simple format is off."""
+    out: list[object] = []
+    for idx, entry in enumerate(entries):
+        if (
+            isinstance(entry, (int, float))
+            and not isinstance(entry, bool)
+            and target_ids is not None
+            and idx < len(target_ids)
+        ):
+            out.append({int(target_ids[idx]): Logprob(logprob=float(entry), rank=None)})
+        else:
+            out.append(entry)
     return out
 
 

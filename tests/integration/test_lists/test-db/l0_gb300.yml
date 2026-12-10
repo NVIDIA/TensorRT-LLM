@@ -18,6 +18,8 @@ l0_gb300:
       stage: pre_merge
       backend: pytorch
   tests:
+  # Exercise the sparse index and quantized weights on the target GPU.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/activation
@@ -139,6 +141,8 @@ l0_gb300:
   # Two-rank cases include uneven/empty attention-DP batches and bounded CSA2 replay.
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world2-row-sharded]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_bounded_replay[world2]
+  # SM103 mHC / quantizer multi-GPU CUDAGuard regression (device-1 tensors while device 0 is active).
+  - unittest/_torch/modules/test_mhc.py::test_sm103_ops_non_current_cuda_device
   # DSpark Markov chain and forked draft prep over IPC and MNNVL.
   - unittest/_torch/speculative/test_dspark_markov_chain.py
   - unittest/_torch/multi_gpu/test_dspark_draft_prep.py

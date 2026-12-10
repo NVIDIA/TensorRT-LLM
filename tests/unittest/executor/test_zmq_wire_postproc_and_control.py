@@ -342,10 +342,13 @@ def test_control_unread_stats_preserve_attention_dp_siblings(
     assert [(row.iter, row.rank) for row in first.stats] == [(7, 0)]
     assert [(row.iter, row.rank) for row in rest.stats] == [(7, 1), (8, 0)]
 
-    # 1. Rank-aware retention across history polls matches a single multi-iter fetch
-    # and prevents a busier rank from evicting a quieter rank's unread rows.
+    # 1. All-rank gather (TLLM_METRICS_ALL_RANKS=1) retains max_stats_len * tp_size
+    # across history polls (matching native FIFO on overflow).
+    monkeypatch.setenv("TLLM_METRICS_ALL_RANKS", "1")
     worker2 = _Worker()
     worker2.engine.max_stats_len = 2
+    worker2.engine.enable_attention_dp = True
+    worker2.mapping = SimpleNamespace(enable_attention_dp=True, tp_size=2)
     server2 = ZmqControlServer(worker2, get_unique_ipc_addr(), os.urandom(32))
     for it in (1, 2):
         worker2.stats = [{"iter": it, "attentionDpRank": r} for r in (0, 1)]
@@ -407,22 +410,25 @@ def test_control_unread_stats_preserve_attention_dp_siblings(
     )
     assert [row.iter for row in cursor_res.stats] == [9]
 
-    # With TLLM_METRICS_ALL_RANKS=0 (default), ADP TP=2 still uses single-rank
-    # native capacity max_stats_len + 1 = 3 (evicting iter 1 across 4 successive rows).
+    # With TLLM_METRICS_ALL_RANKS=0 (default), ADP TP=2 retains max_stats_len + 1 = 3
+    # even when regular fanout rows carry multiple rank IDs.
     monkeypatch.setenv("TLLM_METRICS_ALL_RANKS", "0")
     worker5_off = _Worker()
     worker5_off.engine.max_stats_len = 2
     worker5_off.engine.enable_attention_dp = True
     worker5_off.mapping = SimpleNamespace(enable_attention_dp=True, tp_size=2)
     server5_off = ZmqControlServer(worker5_off, get_unique_ipc_addr(), os.urandom(32))
-    for it in (1, 2, 3, 4):
-        worker5_off.stats = [{"iter": it, "attentionDpRank": 0}]
+    for batch in (
+        [{"iter": 1, "attentionDpRank": 0}, {"iter": 1, "attentionDpRank": 1}],
+        [{"iter": 2, "attentionDpRank": 0}, {"iter": 2, "attentionDpRank": 1}],
+    ):
+        worker5_off.stats = batch
         server5_off._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
     worker5_off.stats = []
     default_adp = server5_off._get_iteration_stats(
         control_pb2.GetIterationStatsRequest(consume=True)
     )
-    assert [row.iter for row in default_adp.stats] == [2, 3, 4]
+    assert [(row.iter, row.rank) for row in default_adp.stats] == [(1, 1), (2, 0), (2, 1)]
 
     # With TLLM_METRICS_ALL_RANKS=1, configured ADP tp_size=2 uses shared capacity
     # max_stats_len * tp_size = 4 even before rank 1 reports.
@@ -1284,9 +1290,12 @@ def test_frontend_snapshots_streaming_formatter_containers(
     class TokenHistory(list):
         pass
 
+    from tensorrt_llm.llmapi.engine_client import postproc_worker
+
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
+    monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _Tokenizer())
     proxy = _proxy("strict", os.urandom(32))
-    proxy._configure_frontend_postproc(PostprocWorkerConfig(1))
+    proxy._configure_frontend_postproc(PostprocWorkerConfig(1, "tokenizer"))
     dict_request = GenerationRequest(
         [1],
         SamplingParams(max_tokens=8, detokenize=False),
@@ -1328,11 +1337,21 @@ def test_frontend_snapshots_streaming_formatter_containers(
             postproc_args=PostprocArgs(num_prompt_tokens=1),
         ),
     )
+    outputs_list_request = GenerationRequest(
+        [1],
+        SamplingParams(max_tokens=8),
+        streaming=True,
+        postproc_params=PostprocParams(
+            post_processor=lambda record, _: record.outputs,
+            postproc_args=PostprocArgs(num_prompt_tokens=1),
+        ),
+    )
     try:
         dict_result = proxy.submit(dict_request)
         ordered_result = proxy.submit(ordered_request)
         dd_result = proxy.submit(defaultdict_request)
         nt_result = proxy.submit(namedtuple_request)
+        out_list_result = proxy.submit(outputs_list_request)
         _dispatch(proxy, dict_request.id, "a")
         _dispatch(proxy, dict_request.id, "b", final=True)
         _dispatch(proxy, ordered_request.id, "a")
@@ -1341,6 +1360,8 @@ def test_frontend_snapshots_streaming_formatter_containers(
         _dispatch(proxy, defaultdict_request.id, "b", final=True)
         _dispatch(proxy, namedtuple_request.id, "a")
         _dispatch(proxy, namedtuple_request.id, "b", final=True)
+        _dispatch(proxy, outputs_list_request.id, "a")
+        _dispatch(proxy, outputs_list_request.id, "b", final=True)
         proxy._frontend_postproc_pool.shutdown()
         assert dict_result.queue.get(timeout=2).res == {"ids": [97]}
         assert dict_result.queue.get(timeout=2).res == {"ids": [97, 98]}
@@ -1369,6 +1390,10 @@ def test_frontend_snapshots_streaming_formatter_containers(
         second_nt = nt_result.queue.get(timeout=2).res
         assert type(first_nt) is ChunkRow and first_nt.ids == [97]
         assert type(second_nt) is ChunkRow and second_nt.ids == [97, 98]
+        first_outs = out_list_result.queue.get(timeout=2).res
+        second_outs = out_list_result.queue.get(timeout=2).res
+        assert first_outs[0].token_ids == [97] and second_outs[0].token_ids == [97, 98]
+        assert first_outs[0].text == "a" and second_outs[0].text == "ab"
     finally:
         proxy.shutdown()
 

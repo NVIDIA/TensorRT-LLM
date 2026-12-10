@@ -2251,7 +2251,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         Returns:
             List[dict]: A list of runtime stats as dict.
         """
-        if self._proto_control_client is not None:
+        if getattr(self, "_proto_control_client", None) is not None:
             return self._poll_control_stats(timeout, kv_events=False)
 
         if self.rpc_client is None:
@@ -2268,7 +2268,7 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def get_kv_cache_capacity(self) -> dict:
         """Get static primary/GPU KV cache capacity from the runtime via RPC."""
-        if self._proto_control_client is not None:
+        if getattr(self, "_proto_control_client", None) is not None:
             from ...contracts.engine.v1.bindings import control_pb2
             from ...executor.zmq_wire.control import (ControlMethod,
                                                       ZmqControlError)
@@ -2328,7 +2328,7 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def get_kv_cache_load(self) -> dict:
         """Get a primary/GPU KV cache load snapshot via RPC."""
-        if self._proto_control_client is not None:
+        if getattr(self, "_proto_control_client", None) is not None:
             from ...contracts.engine.v1.bindings import control_pb2
             from ...executor.zmq_wire.control import (ControlMethod,
                                                       ZmqControlError)
@@ -2402,7 +2402,7 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def get_data_transceiver_state(self) -> bytes:
         """Get serialized DataTransceiverState from worker runtime via RPC."""
-        if self._proto_control_client is not None:
+        if getattr(self, "_proto_control_client", None) is not None:
             from ...contracts.engine.v1.bindings import control_pb2
             from ...executor.zmq_wire.control import ControlMethod
 
@@ -2462,7 +2462,7 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         # Fetch stats via RPC and populate the result
         try:
-            if self._proto_control_client is not None:
+            if getattr(self, "_proto_control_client", None) is not None:
                 stats = [json.dumps(row) for row in self.get_stats(timeout)]
             else:
                 stats = self.rpc_client.fetch_stats_wait_async(
@@ -2487,7 +2487,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         Returns:
             List[dict]: A list of runtime events as dict.
         """
-        if self._proto_control_client is not None:
+        if getattr(self, "_proto_control_client", None) is not None:
             from ...executor.zmq_wire.control import ZmqControlError
 
             try:
@@ -2526,7 +2526,7 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         # Fetch kv events via RPC and populate the result
         try:
-            if self._proto_control_client is not None:
+            if getattr(self, "_proto_control_client", None) is not None:
                 events = [
                     json.dumps(row) for row in self.get_kv_events(timeout)
                 ]

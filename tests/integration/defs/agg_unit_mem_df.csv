@@ -114,7 +114,7 @@ unittest/_torch/moe/kernels/parallel,NVIDIA Graphics Device,16,B200 Bring Up Boa
 unittest/_torch/kernels/parallel,NVIDIA Graphics Device,16,B200 Bring Up Board
 unittest/_torch/attention,NVIDIA B200,4,
 unittest/_torch/misc,NVIDIA B200,4,
-unittest/_torch/speculative/test_eagle3.py,NVIDIA B200,4,
+"unittest/_torch/speculative/test_eagle3.py -k ""test_deepseek_mla_eagle3 or test_multi_eagle3 or dl3_k4_dt12_bs1 or dl6_k10_dt30""",NVIDIA B200,2,
 unittest/_torch/moe/kernels/parallel,NVIDIA B200,16,
 unittest/_torch/kernels/parallel,NVIDIA B200,16,
 unittest/_torch/kernels/parallel/test_indexer_topk.py -m post_merge,NVIDIA B200,16,
@@ -122,6 +122,7 @@ unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py -m post_merge,NVI
 unittest/kv_cache_manager_v2_tests,NVIDIA B200,8,
 "unittest/kv_cache_manager_v2_tests -k ""not RemoteInPlaceOfDisk""",NVIDIA B200,8,
 unittest/_torch/attention/sparse/dsa,NVIDIA B200,4,
+unittest/_torch/attention/sparse/deepseek_v4/test_prims_ts_sparse_mla_fmha.py,NVIDIA B200,4,
 unittest/_torch/modules/mamba,NVIDIA B200,4,
 unittest/_torch/attention,NVIDIA H100 80GB HBM3,4,
 unittest/_torch/misc,NVIDIA H100 80GB HBM3,4,

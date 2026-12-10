@@ -178,7 +178,8 @@ class PostprocProcessor:
             finish_reason = outputs[0].finish_reason if outputs else None
             num_generated_tokens = outputs[0].length if outputs else None
             context_logits = (record._context_logits if record is not None
-                              and self._allow_logits else None)
+                              and getattr(self, "_allow_logits", False) else
+                              None)
             output = PostprocWorker.Output(
                 client_id=client_id,
                 res=res,

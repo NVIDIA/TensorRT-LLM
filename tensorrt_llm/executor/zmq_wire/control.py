@@ -337,8 +337,9 @@ class ZmqControlServer:
             or 1
         )
         gather_all_ranks = os.environ.get("TLLM_METRICS_ALL_RANKS", "0") == "1"
-        self._stats_min_ranks = tp_size if adp_enabled and tp_size > 1 and gather_all_ranks else 1
-        self._stats_ranks: set[int] = set()
+        self._stats_all_ranks_tp = (
+            tp_size if adp_enabled and tp_size > 1 and gather_all_ranks else 1
+        )
         self._stats: deque[stats_pb2.IterationStats] = deque(maxlen=maxlen)
         # Native retention is per rank. A pull can contain more rows than the
         # history window, and a partial consume must retain the unread tail.
@@ -637,14 +638,14 @@ class ZmqControlServer:
         if not latest_batch or self._unread_stats_maxlen is None:
             return
         # Mirror native PyExecutor FIFO capacity (from worker.engine.max_stats_len,
-        # independent of the history window): single-rank checks len > max_stats_len
-        # before appending (retaining max_stats_len + 1 rows), while multi-rank
-        # attention-DP caps the shared buffer at max_stats_len * dp_ranks.
-        rank_count = max(self._stats_min_ranks, len(self._stats_ranks))
+        # independent of the history window): only all-rank gather (TLLM_METRICS_ALL_RANKS=1
+        # with attention DP and tp_size > 1) uses max_stats_len * tp_size; regular
+        # _append_iter_stats / _append_stats_rows retains max_stats_len + 1 rows even
+        # when fanout rows carry multiple rank IDs.
         native_cap = (
-            self._unread_stats_maxlen + 1
-            if rank_count == 1
-            else self._unread_stats_maxlen * rank_count
+            self._unread_stats_maxlen * self._stats_all_ranks_tp
+            if self._stats_all_ranks_tp > 1
+            else self._unread_stats_maxlen + 1
         )
         cap = max(native_cap, len(latest_batch))
         overflow = len(self._unread_stats) - cap
@@ -686,8 +687,6 @@ class ZmqControlServer:
             stats = [
                 iteration_stats_from_native(_as_dict(row, worker._stats_serializer)) for row in rows
             ]
-            for row in stats:
-                self._stats_ranks.add(row.rank)
             self._stats.extend(stats)
             self._unread_stats.extend(stats)
             self._trim_unread_stats(stats)
