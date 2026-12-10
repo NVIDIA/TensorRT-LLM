@@ -348,6 +348,23 @@ class TestNemotronHMultimodalInputProcessor:
             [img], processor.img_context_token, [1] * 900 + [processor.img_context_token_id, 2]
         )
         assert tokenized["image_sizes"] == data_long["image_sizes"]
+        # The item key holds the size of the same plan, computed from the request's
+        # inputs before the processor runs. The text is tokenized once for both.
+        tokenizations = processor.tokenizer.encode.call_count
+        (entry,) = processor.get_mm_item_hash_inputs("image", [img], {"prompt": long_prompt})
+        assert entry == {"image_sizes": data_long["image_sizes"][0]}
+        assert processor.tokenizer.encode.call_count == tokenizations
+        (entry,) = processor.get_mm_item_hash_inputs("image", [img], {"prompt": short_prompt})
+        assert entry == {"image_sizes": data_short["image_sizes"][0]}
+        # The processor remembers a digest of that text, its length and its
+        # token count, not the text.
+        digest, length, count = processor._text_length_memo
+        assert (type(digest), len(digest), length, count) == (bytes, 32, 2, 2)
+        token_ids = [1] * 900 + [processor.img_context_token_id, 2]
+        (entry,) = processor.get_mm_item_hash_inputs(
+            "image", [img], {"prompt_token_ids": token_ids}
+        )
+        assert entry == {"image_sizes": tokenized["image_sizes"][0]}
 
     def test_process_images_dynamic_mismatched_placeholders_raises(self):
         """Mismatch between <image> placeholders and image count should raise."""
