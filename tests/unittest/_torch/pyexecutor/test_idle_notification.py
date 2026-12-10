@@ -2142,6 +2142,7 @@ def test_leader_offers_its_node_group_and_unlinks_after_attach() -> None:
     operations = []
     created = _FakeNodeGroup(operations)
     node = _FakeNodeComm([0, 1, 2, 3])
+    node.operations = operations  # one trace: the node's collectives and the group's calls
     comm, mpi = _tier_world(node, [True, True, True, False, False, False])
     fake_group = SimpleNamespace(create=Mock(return_value=created), attach=Mock())
     with (
@@ -2155,8 +2156,8 @@ def test_leader_offers_its_node_group_and_unlinks_after_attach() -> None:
     comm.allgather.assert_called_once_with(True)
     assert tiers == [remote, node_tier, node_tier, remote, remote, remote]
     assert group is created
-    assert node.operations == [("bcast", (created.name, created.nonce)), "barrier", "free"]
-    assert operations == ["unlink"]
+    # The offer, every same-node follower attached (the barrier), then the unlink, then the free.
+    assert operations == [("bcast", (created.name, created.nonce)), "barrier", "unlink", "free"]
     fake_group.attach.assert_not_called()
 
 
@@ -2597,6 +2598,29 @@ class _SignalledNodeGroup:
         return getattr(self._group, name)
 
 
+def _attached_group(impl: str):
+    """A node wake group and one attachment to it, its name already unlinked: ``(group, attached)``.
+
+    If a step fails, what it acquired is closed before the error propagates, so a caller's own
+    cleanup starts only once both exist.
+    """
+    from tensorrt_llm._torch.pyexecutor import cpu_wake
+
+    group = cpu_wake.NodeWakeGroup.create(impl=impl)
+    attached = None
+    acquired = False
+    try:
+        attached = cpu_wake.NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+        group.unlink()
+        acquired = True
+    finally:
+        if not acquired:
+            if attached is not None:
+                attached.close()
+            group.close()
+    return group, attached
+
+
 def _wait_parked(group, seconds: float = 5.0) -> None:
     """Return once the native node wake group counts a parked waiter, within ``seconds``.
 
@@ -2656,12 +2680,8 @@ def test_a_full_notice_cycle_wakes_a_real_node_follower_into_each_payload_broadc
         assert pair[0][0] == pair[1][0], f"collective mismatch: {pair[0][0]} != {pair[1][0]}"
         return pair[0][1]
 
-    leader_group = cpu_wake.NodeWakeGroup.create(impl=impl)
+    leader_group, follower_group = _attached_group(impl)
     try:
-        follower_group = cpu_wake.NodeWakeGroup.attach(
-            leader_group.name, leader_group.nonce, impl=impl
-        )
-        leader_group.unlink()
         waiting = threading.Event()
         groups = [leader_group, _SignalledNodeGroup(follower_group, waiting)]
         tiers = [runtime.WakeTier.REMOTE, runtime.WakeTier.NODE]
@@ -2717,6 +2737,7 @@ def test_a_full_notice_cycle_wakes_a_real_node_follower_into_each_payload_broadc
         with ThreadPoolExecutor(max_workers=2) as workers:
             (sent, leader_epoch), (got, follower_epoch) = workers.map(run, (0, 1))
     finally:
+        follower_group.close()
         leader_group.close()
 
     assert kinds[0] == kinds[1] == expected
@@ -2875,10 +2896,8 @@ def test_node_notice_count_crosses_a_real_node_group(impl) -> None:
 
     if not cpu_wake.node_wake_supported(impl):
         pytest.skip(f"needs Linux futexes, /dev/shm and the {impl} node wake implementation")
-    leader = cpu_wake.NodeWakeGroup.create(impl=impl)
+    leader, follower = _attached_group(impl)
     try:
-        follower = cpu_wake.NodeWakeGroup.attach(leader.name, leader.nonce, impl=impl)
-        leader.unlink()
         received = []
         waiter = threading.Thread(
             target=lambda: received.append(runtime._node_notice_decode(follower.wait(0, 5), 0))
@@ -2888,8 +2907,8 @@ def test_node_notice_count_crosses_a_real_node_group(impl) -> None:
         waiter.join(5)
         assert not waiter.is_alive()
         assert received == [(0, True, 7)]
-        follower.close()
     finally:
+        follower.close()
         leader.close()
 
 
@@ -3325,9 +3344,7 @@ def test_last_notice_reaches_a_same_node_follower_after_the_leader_closes(
         return receive(self, deadline)
 
     monkeypatch.setattr(_FakeChannel, "receive", receive_after_close)
-    group = cpu_wake.NodeWakeGroup.create(impl=impl)
-    attached = cpu_wake.NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
-    group.unlink()
+    group, attached = _attached_group(impl)
 
     class ReadAfterClose:
         """Rank 1's node wake group; it reads only after the leader's worker has closed it."""
@@ -6378,8 +6395,9 @@ def test_group_sends_every_notice_and_the_node_value_in_one_call(waiters) -> Non
 
 
 def test_group_members_are_every_follower_in_rank_order() -> None:
-    """RDMA and TCP followers alike are endpoints, in rank order: NIQL posts to the RDMA ones first
-    and then sends to the TCP ones inside the one call."""
+    """RDMA and TCP followers alike are the group's endpoints, in rank order, and each endpoint
+    gets its own follower's record. The order NIQL sends in within its one call (RDMA posts before
+    TCP sends) is NIQL's own and is not checked here: this stand-in visits members in order."""
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
     keys = [remote_wake.new_key() for _ in range(4)]
@@ -6785,6 +6803,33 @@ def _group_library_or_skip():
     return _helper_or_skip(_remote_wake.group_library, "the helper's NIQL wake group")
 
 
+def _parked_on_word(thread: threading.Thread, address: int) -> bool:
+    """Wait up to 5 s for ``thread`` to sleep in its futex wait on ``address``.
+
+    A sleeping state alone does not tell (the thread may wait for the GIL), so its system call is
+    read; where it cannot be, the test is skipped.
+    """
+    import os
+    import platform
+    import time
+
+    from tensorrt_llm._torch.pyexecutor import cpu_wake
+
+    path = f"/proc/{os.getpid()}/task/{thread.native_id}/syscall"
+    expected = [str(cpu_wake._SYS_FUTEX[platform.machine()]), hex(address)]
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            with open(path) as syscall_file:
+                fields = syscall_file.read().split()
+        except OSError:
+            pytest.skip("cannot see the waiter park: its system call is unreadable")
+        if fields[:2] == expected:
+            return True
+        time.sleep(0.001)
+    return False
+
+
 def _parked(thread: threading.Thread) -> bool:
     """Wait up to 5 s for ``thread`` to sleep in a system call."""
     import os
@@ -6887,7 +6932,10 @@ def _niql_tcp_pairs(count: int, bind_device: str | None = None, plain_follower=F
 @pytest.mark.parametrize("impl", ["native", "python"])
 def test_the_wake_group_notifies_every_tcp_follower_and_wakes_the_node(impl) -> None:
     """NIQL for real: each follower's sealed notice on its TCP channel, then the node value, which
-    wakes the parked same-node waiter."""
+    wakes the same-node waiter parked on its word. The waiter's own bound is far past the join's,
+    so only the group's wake ends it in time, and the group reports the wake. Fail-before: the
+    waiter's bound ran out within the join, so a fanout that stored the value without the wake
+    passed too."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
     from tensorrt_llm._torch.pyexecutor.cpu_wake import NodeWakeGroup, node_wake_supported
@@ -6908,21 +6956,24 @@ def test_the_wake_group_notifies_every_tcp_follower_and_wakes_the_node(impl) -> 
         notice = remote_wake.notice_record(6, True, 2)
         fanout.prepare([notice])
         seen = []
-        waiter = threading.Thread(target=lambda: seen.append(group.wait(0, 5.0)))
+        waiter = threading.Thread(target=lambda: seen.append(group.wait(0, 60.0)))
         waiter.start()
-        assert _parked(waiter)
+        assert _parked_on_word(waiter, group._address)
         fanout.send(notice, runtime._node_notice(6, True, 2))
         waiter.join(5)
-        assert seen == [runtime._node_notice(6, True, 2)]
+        assert not waiter.is_alive() and seen == [runtime._node_notice(6, True, 2)]
         for (_, follower), key in zip(pairs, keys):
             data = follower.receive(time.monotonic() + 5)
             assert remote_wake.open_notice(key, data, 6) == (6, True, 2)
-        assert fanout.publishes == 1
+        assert (fanout.publishes, fanout.wakes) == (1, 1)
     finally:
         if fanout is not None:
             fanout.close()
-        # The waiter's wait (bounded at 5 s) is on this group's mapping: close after it.
+        # The waiter's wait is on this group's mapping: release it if it still waits, and close
+        # after it.
         if waiter is not None and waiter.ident is not None:
+            if waiter.is_alive() and group is not None:
+                group.publish(runtime._node_notice(7, True, 0))
             waiter.join(10)
         if group is not None and (waiter is None or not waiter.is_alive()):
             group.close()

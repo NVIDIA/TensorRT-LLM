@@ -115,45 +115,62 @@ def _wait_until_parked(thread: threading.Thread, group: NodeWakeGroup) -> None:
 
     A sleeping state alone does not tell: a thread that waits for the GIL before
     its wait reaches the futex sleeps too, and a publish then finds no waiter.
-    Where the thread's system call cannot be read, a native group's waiter count
-    shows that the waiter counted itself; a Python waiter does not count itself,
-    so the test is skipped, and the waiter ends at its own bound.
+    Nor does a native group's waiter count: the waiter counts itself before it
+    rechecks the word and parks, so a publish in between finds no one parked.
+    Where the thread's system call cannot be read, the test is skipped, and the
+    waiter ends at its own bound.
     """
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         parked = _parked_on(os.getpid(), thread.native_id, group._address)
         if parked is None:
-            if group.impl != "native":
-                pytest.skip("cannot see a Python waiter park: its system call is unreadable")
-            parked = group._waiters.value > 0
+            pytest.skip("cannot see the waiter park: its system call is unreadable")
         if parked:
             return
         time.sleep(0.001)
     pytest.fail("The waiter did not park on its word")
 
 
-def _wait_for_child_park(
-    where: tuple[int, int, int], group: NodeWakeGroup, child: multiprocessing.Process
-) -> None:
+def _wait_for_child_park(where: tuple[int, int, int], child: multiprocessing.Process) -> None:
     """Return once the child's thread ``where`` (pid, tid, word address) sleeps in its futex wait.
 
-    Where this process may not read the child's system call, a native group's
-    waiter count shows that the child counted itself; a Python waiter does not
-    count itself, so the child is stopped and the test is skipped.
+    Where this process may not read the child's system call, the child is
+    stopped and the test is skipped: a native group's waiter count is no proof
+    of a park (see :func:`_wait_until_parked`).
     """
     pid, tid, address = where
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         parked = _parked_on(pid, tid, address)
         if parked is None:
-            if group.impl != "native":
-                child.terminate()
-                pytest.skip("cannot see a Python child park: its system call is unreadable")
-            parked = group._waiters.value > 0
+            child.terminate()
+            pytest.skip("cannot see the child park: its system call is unreadable")
         if parked:
             return
         time.sleep(0.001)
     pytest.fail("The child did not park on its word")
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_an_unreadable_park_skips_rather_than_trusting_the_waiter_count(
+    make_group, monkeypatch, impl
+) -> None:
+    # Where a waiter's system call cannot be read, nothing shows that it parked: a native
+    # group's waiter count is raised before the waiter rechecks the word and parks. So the
+    # helper skips, for either implementation. Fail-before: a native waiter's count passed as
+    # its park.
+    group = make_group(impl)
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+    waiter = threading.Thread(target=follower.wait, args=(0,), kwargs={"timeout": _WAIT_S})
+    monkeypatch.setitem(globals(), "_parked_on", lambda pid, tid, address: None)
+    try:
+        waiter.start()
+        with pytest.raises(pytest.skip.Exception):
+            _wait_until_parked(waiter, follower)
+    finally:
+        group.publish(1)
+        _close_after(waiter, follower)
 
 
 @needs_node_wake
@@ -164,8 +181,8 @@ def test_new_value_returns_without_a_system_call(make_group, futex_calls, impl) 
     try:
         group.publish(5)
         before = futex_calls()
-        assert follower.wait(0) == 5
-        assert follower.wait(4) == 5
+        assert follower.wait(0, timeout=_WAIT_S) == 5
+        assert follower.wait(4, timeout=_WAIT_S) == 5
         assert _delta(before, futex_calls()) == {"wait": 0, "wake": 0}
     finally:
         follower.close()
@@ -183,7 +200,7 @@ def test_publish_with_nobody_parked(make_group, futex_calls, impl) -> None:
         # makes none while no waiter is counted.
         expected = 1 if impl == "python" else 0
         assert _delta(before, futex_calls()) == {"wait": 0, "wake": expected}
-        assert follower.wait(0) == 7
+        assert follower.wait(0, timeout=_WAIT_S) == 7
     finally:
         follower.close()
 
@@ -292,7 +309,7 @@ def test_publish_wakes_a_waiter_in_another_process(make_group, impl) -> None:
         where = ready.get(timeout=10)
         group.unlink()
         # The child is in its futex wait, not about to read: the publish must wake it.
-        _wait_for_child_park(where, group, child)
+        _wait_for_child_park(where, child)
         group.publish(MAX_WAKE_VALUE)
         assert results.get(timeout=10) == MAX_WAKE_VALUE
     finally:
@@ -325,11 +342,11 @@ def test_a_stale_value_does_not_satisfy_the_next_wait(make_group, impl) -> None:
     follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
     try:
         group.publish(1)
-        seen = follower.wait(0)
+        seen = follower.wait(0, timeout=_WAIT_S)
         with pytest.raises(TimeoutError):
             follower.wait(seen, timeout=0.02)
         group.publish(2)
-        assert follower.wait(seen) == 2
+        assert follower.wait(seen, timeout=_WAIT_S) == 2
     finally:
         follower.close()
 
@@ -441,7 +458,7 @@ def test_close_wakes_a_parked_waiter_and_later_waits(make_group, impl, published
     last = 0
     if published is not None:
         group.publish(published)
-        last = follower.wait(0)
+        last = follower.wait(0, timeout=_WAIT_S)
     errors = []
 
     def wait() -> None:
@@ -459,7 +476,7 @@ def test_close_wakes_a_parked_waiter_and_later_waits(make_group, impl, published
         waiter.join(5)
         assert not waiter.is_alive() and len(errors) == 1
         with pytest.raises(ConnectionAbortedError):
-            follower.wait(last)
+            follower.wait(last, timeout=_WAIT_S)
         group.close()
     finally:
         _close_after(waiter, follower)
@@ -474,16 +491,16 @@ def test_close_keeps_the_last_value_for_a_waiter_that_has_not_read_it(
     follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
     try:
         group.publish(3)
-        assert follower.wait(0) == 3
+        assert follower.wait(0, timeout=_WAIT_S) == 3
         group.publish(MAX_WAKE_VALUE)
         group.close()
         before = futex_calls()
         # The value published before the close comes first, then the close;
         # a waiter whose last value is older still gets the value.
-        assert follower.wait(3) == MAX_WAKE_VALUE
+        assert follower.wait(3, timeout=_WAIT_S) == MAX_WAKE_VALUE
         with pytest.raises(ConnectionAbortedError):
-            follower.wait(MAX_WAKE_VALUE)
-        assert follower.wait(0) == MAX_WAKE_VALUE
+            follower.wait(MAX_WAKE_VALUE, timeout=_WAIT_S)
+        assert follower.wait(0, timeout=_WAIT_S) == MAX_WAKE_VALUE
         # A closed group never parks a waiter.
         assert _delta(before, futex_calls())["wait"] == 0
     finally:
@@ -525,7 +542,7 @@ def test_a_value_published_just_before_close_reaches_another_process(
         where = ready.get(timeout=10)
         group.unlink()
         if reader == "parked":
-            _wait_for_child_park(where, group, child)
+            _wait_for_child_park(where, child)
         group.publish(7)
         group.close()
         closed.set()
