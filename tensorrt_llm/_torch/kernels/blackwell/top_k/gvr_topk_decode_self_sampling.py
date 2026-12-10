@@ -19073,7 +19073,9 @@ class GvrClusKernel:
                     )
                     if prefix >= required_prefix:
                         prefix16 = prefix
+                        # The verified-prefix selection handles both full vectors and the scalar tail.
                         nCh = Int32(0)
+                        tailn = Int32(0)
                         T = GMIN
                 if tidx == Int32(0):
                     s_kmm[0] = Uint32(prefix16)  # reused by the rank-zero refinement after exit

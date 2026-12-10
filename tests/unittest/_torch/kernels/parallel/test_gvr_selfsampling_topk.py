@@ -749,6 +749,28 @@ def test_selfsampling_topk_varlen_fp16_cluster_prefix_probe():
     _check_exact(logits, out, n, logits.topk(k, dim=1).values)
 
 
+def test_selfsampling_topk_varlen_fp16_cluster_prefix_tail() -> None:
+    """Keep the winner in the last full FP16 vector for every possible scalar-tail length."""
+    rows, width, k = 64, 131072, 4
+    tail_start = width - 8
+    lengths = torch.arange(tail_start, width, device=_DEV, dtype=torch.int32).repeat_interleave(
+        rows // 8
+    )
+    logits = torch.zeros((rows, width), dtype=torch.float16, device=_DEV)
+    logits[:, tail_start - 4] = 2
+    # For each tail length, half the rows also have a winner at the last valid position.
+    logits[torch.arange(1, rows, 2, device=_DEV), lengths[1::2] - 1] = 3
+    logits.masked_fill_(torch.arange(width, device=_DEV) >= lengths[:, None], float("inf"))
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, lengths, out, max_seq_len=width)
+    props = torch.cuda.get_device_properties(logits.device)
+    if (props.major, props.minor, props.multi_processor_count) == (10, 0, 148):
+        key = _varlen_cache_key(rows, width, k, width, 1, 1, logits.get_device())
+        launcher = ss_host._VARLEN_CACHE_FP16[key]
+        assert launcher[0] == "clus" and launcher.cluster_size == 2
+    _check_low_varlen_exact(logits, out, lengths.tolist())
+
+
 @pytest.mark.parametrize("rest", ["distinct", "ties"])
 @pytest.mark.parametrize(
     "rows,top_k",
