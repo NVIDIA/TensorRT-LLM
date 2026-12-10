@@ -12,7 +12,11 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out as op  
 
 __extra_import_path__ = [".."]
 from _cells import certified_cells  # noqa: E402 — needs the path declared above
-from _validating import assert_within_ulp, validating  # noqa: E402 — needs the path declared above
+from _validating import (  # noqa: E402,F401 — path above; certifying is a pytest fixture
+    assert_within_ulp,
+    certifying,
+    validating,
+)
 
 assert torch.cuda.is_available(), "bmm_out requires a CUDA device"
 
@@ -27,10 +31,11 @@ def _compare(out: torch.Tensor, ref: torch.Tensor) -> None:
     torch's default band rejects, and what no bf16 result could represent
     anyway: one ulp at these rows' scale is about 6e-1.
 
-    So: 4 ulp element-wise against the row scale, 2 ulp of relative RMS.
-    Measured worst case across this entry's cells is 1.5e-4 absolute, or
-    roughly 3e-4 ulp -- four orders of margin, and a band that a genuinely
-    wrong product would miss by orders rather than squeak past.
+    So: 4 half-ULPs (ULP=2^-8) element-wise against the row scale, 2 half-ULPs
+    of relative RMS. Measured worst case across this entry's cells is 1.9845
+    half-ULPs (<= 1 bf16 LSB) element-wise and 0.0254 half-ULPs relative RMS,
+    leaving 2x element-wise and 78x RMS margin while rejecting wrong products
+    by orders of magnitude.
     """
     assert_within_ulp(out, ref, element_ulp=4.0, rms_ulp=2.0)
 
@@ -93,17 +98,104 @@ CELLS = certified_cells(op, TARGET_CELLS)
 
 
 @pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
-def test_certified_cells(cell) -> None:
+def test_certified_cells(cell, certifying) -> None:  # noqa: F811
+    certifying(op)
     a, w, out, parent = _build(cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31)
     parent_ptr = parent.data_ptr()
-    with validating(op):
-        # Identity, not equality: the op must have written this very buffer and
-        # returned it, not produced a copy that happens to match.
-        assert op(a, w, out) is out, "the op writes in place and returns what it wrote"
+    # Identity, not equality: the op must have written this very buffer and
+    # returned it, not produced a copy that happens to match.
+    assert op(a, w, out) is out, "the op writes in place and returns what it wrote"
     # The product has to be in the caller's buffer, not in a replacement the op
     # allocated: that is the whole reason this op exists over torch.bmm.
     assert parent.data_ptr() == parent_ptr
     _compare(out, op.reference(a, w, out))
+
+
+@pytest.mark.parametrize(
+    ("batch", "m"),
+    [(8, 6), (8, 384), (16, 64), (64, 64)],
+    ids=lambda v: str(v),
+)
+def test_mla_fused_query_strided_views_and_overwrite(batch, m, certifying) -> None:  # noqa: F811
+    """MLA absorb into fused_q[:, :, :512] from q[:, :, :192]: in-place, no clobber, overwrites."""
+    certifying(op)
+    g = torch.Generator(device="cuda").manual_seed(42 + batch * 1000 + m)
+    q_buf = torch.randn(m, batch, 256, generator=g, device="cuda").to(torch.bfloat16)
+    a = q_buf[:, :, :192].transpose(0, 1)
+    w_t = torch.randn(batch, 512, 192, generator=g, device="cuda").to(torch.bfloat16).transpose(1, 2)
+    w_c = w_t.contiguous()
+    fq = torch.full((m, batch, 576), 3.25, dtype=torch.bfloat16, device="cuda")
+    rope_orig = fq[:, :, 512:].clone()
+    out = fq[:, :, :512].transpose(0, 1)
+    fq_ptr = fq.data_ptr()
+
+    assert op(a, w_t, out) is out
+    assert fq.data_ptr() == fq_ptr
+    assert torch.equal(fq[:, :, 512:], rope_orig), "trailing RoPE slice was modified"
+    out_from_t = out.clone()
+
+    fq[:, :, :512].fill_(-7.5)
+    assert op(a, w_c, out) is out
+    assert torch.equal(out, out_from_t), "transposed-view b diverged from contiguous b"
+    _compare(out, op.reference(a, w_c, out))
+
+
+@pytest.mark.parametrize(
+    ("batch", "m", "k", "n"),
+    [
+        (8, 1, 192, 512),
+        (8, 6, 192, 512),
+        (8, 384, 192, 512),
+        (8, 6, 512, 256),
+        (64, 64, 512, 256),
+    ],
+)
+def test_cuda_graph_capture_replay(batch, m, k, n) -> None:
+    """Captured replay on fresh inputs is bitwise equal to eager execution."""
+    g = torch.Generator(device="cuda").manual_seed(99 + batch * 1000 + m + k)
+    a = torch.randn(batch, m, k, generator=g, device="cuda").to(torch.bfloat16)
+    w = torch.randn(batch, k, n, generator=g, device="cuda").to(torch.bfloat16)
+    parent = torch.zeros(m, batch, n, dtype=torch.bfloat16, device="cuda")
+    out = parent.transpose(0, 1)
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        op(a, w, out)
+    torch.cuda.current_stream().wait_stream(stream)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        op(a, w, out)
+
+    a_new = torch.randn(batch, m, k, generator=g, device="cuda").to(torch.bfloat16)
+    a.copy_(a_new)
+    parent.fill_(9.0)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    parent_eager = torch.full((m, batch, n), 9.0, dtype=torch.bfloat16, device="cuda")
+    out_eager = parent_eager.transpose(0, 1)
+    op(a_new, w, out_eager)
+    assert torch.equal(out, out_eager)
+
+
+def test_empty_m_is_noop() -> None:
+    a = torch.empty(8, 0, 192, dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(8, 192, 512, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty(0, 8, 512, dtype=torch.bfloat16, device="cuda").transpose(0, 1)
+    with validating(op):
+        assert op(a, w, out) is out
+
+
+def test_compare_rejects_wrong_head_mapping() -> None:
+    """Negative control: permuting head batches fails the comparison band."""
+    a, w, out, _ = _build(
+        dict(batch=8, m=64, k=192, n=512, dtype=torch.bfloat16, transposed_out=True), seed=7
+    )
+    op(a, w, out)
+    ref = op.reference(a, w, out)
+    with pytest.raises(AssertionError):
+        _compare(out.roll(1, dims=0), ref)
 
 
 def _ok(dtype=torch.bfloat16):
