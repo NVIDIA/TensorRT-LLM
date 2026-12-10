@@ -24,6 +24,7 @@ from ..attention.backends.interface import GraphVariant
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
 from ..distributed import Distributed
 from ..hostfunc import HOSTFUNC_USER_DATA_HANDLES, record_hostfunc_graph_replay
+from ..memory.monitor.claims import claim_attention_metadata, claim_buffer_pool
 from ..memory_buffer_utils import Buffers, get_memory_buffers
 from ..modules.multi_stream_utils import with_multi_stream
 from ..moe.expert_statistic import ExpertStatistic
@@ -458,11 +459,14 @@ class CUDAGraphRunner:
 
         self.shared_static_tensors: Dict[str, torch.Tensor] = {}
         self.forward_scratch_buffers = Buffers()
+        claim_buffer_pool(self.forward_scratch_buffers)
         if self.enabled:
             self._create_shared_static_tensors()
         self.cuda_graph_meta_buffers = (Buffers()
                                         if config.private_metadata_buffers else
                                         get_memory_buffers())
+        if self.cuda_graph_meta_buffers is not get_memory_buffers():
+            claim_buffer_pool(self.cuda_graph_meta_buffers)
 
         # On-the-fly capture is disabled by default to prevent workspace
         # tensor reallocation from invalidating addresses baked into existing
@@ -1288,6 +1292,7 @@ class CUDAGraphRunner:
             )
             graph_attn_metadata.num_contexts = key.num_contexts
         assert graph_attn_metadata.is_cuda_graph
+        claim_attention_metadata(graph_attn_metadata)
 
         if enable_spec_decode:
             graph_spec_metadata = spec_metadata.create_cuda_graph_metadata(
@@ -2833,6 +2838,8 @@ class EncoderCUDAGraphRunner:
             self._create_shared_static_tensors()
         self.cuda_graph_meta_buffers = (Buffers() if self.is_encoder_decoder
                                         else get_memory_buffers())
+        if self.cuda_graph_meta_buffers is not get_memory_buffers():
+            claim_buffer_pool(self.cuda_graph_meta_buffers)
 
         self._capture_allowed = False
         self.is_warmup_only = False
@@ -3457,6 +3464,7 @@ class EncoderCUDAGraphRunner:
             encode_only=True,
         )
         assert graph_attn_metadata.is_cuda_graph
+        claim_attention_metadata(graph_attn_metadata)
 
         # Lock FMHA kernel launch params to the padded max_seq_len so the
         # cubin + grid dims stay constant across replays for this key.

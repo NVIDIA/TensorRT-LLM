@@ -20,7 +20,9 @@ imported by every site that uses it.
 """
 
 __all__ = [
+    "ATTENTION_WORKSPACE",
     "CUDA_GRAPHS",
+    "MEMORY_BUFFERS",
     "REGION_KV_TRANSFER_BUFFERS",
     "REGION_LORA_DEVICE_CACHE",
     "REGION_TORCH_DISTRIBUTED_NCCL",
@@ -34,6 +36,11 @@ WEIGHTS = "WEIGHTS"
 #: pool, not from a tag: capture happens inside a creation step whose tag
 #: would otherwise claim the graph's memory as that step's.
 CUDA_GRAPHS = "CUDA_GRAPHS"
+#: Label for tensors cached inside ``memory_buffer_utils.Buffers`` pools.
+MEMORY_BUFFERS = "MEMORY_BUFFERS"
+#: Label for attention-backend workspace tensors (eager, CUDA-graph, locality-domain,
+#: and FlashInfer ``workspace_buffer``).
+ATTENTION_WORKSPACE = "ATTENTION_WORKSPACE"
 #: Label for live memory that no frozen tag claims. Always reported.
 UNTAGGED = "untagged"
 

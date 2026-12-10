@@ -33,7 +33,7 @@ from . import settings, startup
 from .capability import NVML_UNAVAILABLE, Capability, nvml_process_usage, probe_capability
 from .checks import CheckResult, check_kv_pool_conservation, check_tag_coverage
 from .frame import DeviceReading, Frame, TorchReading, build_frame
-from .names import CUDA_GRAPHS, UNTAGGED, WEIGHTS
+from .names import ATTENTION_WORKSPACE, CUDA_GRAPHS, MEMORY_BUFFERS, UNTAGGED, WEIGHTS
 from .pools import pool_usage, released_tags_pinned
 from .providers import collect_all
 from .report import render
@@ -158,6 +158,8 @@ def _segments(device_index: int) -> list[dict] | None:
 _TAG_CATEGORIES: dict[str, Category] = {
     WEIGHTS: Category.WEIGHTS,
     CUDA_GRAPHS: Category.CUDA_GRAPHS,
+    MEMORY_BUFFERS: Category.MEMORY_BUFFERS,
+    ATTENTION_WORKSPACE: Category.ATTENTION_WORKSPACE,
     "model": Category.MODEL_RUNTIME,
     "model_extra": Category.MODEL_RUNTIME,
     "sampler": Category.SAMPLER,
@@ -169,6 +171,12 @@ _TAG_CATEGORIES: dict[str, Category] = {
     "_no_capture_init_kv_cache": Category.KV_CACHE_AUX,
     "executor_extra": Category.EXECUTOR_RUNTIME,
     "_no_capture_init_extra_resources": Category.EXECUTOR_RUNTIME,
+}
+
+_TAG_OWNERS: dict[str, str] = {
+    CUDA_GRAPHS: "in use by graphs",
+    MEMORY_BUFFERS: "reusable memory buffers",
+    ATTENTION_WORKSPACE: "attention workspace",
 }
 
 
@@ -192,7 +200,7 @@ def _tag_entries(by_tag: dict[str, int]) -> list[Entry]:
                 size_bytes=size,
                 source=Source.TAG,
                 basis=Basis.LOGICAL,
-                owner="in use by graphs" if label == CUDA_GRAPHS else startup.step_name(label),
+                owner=_TAG_OWNERS.get(label) or startup.step_name(label),
                 placement=(
                     Placement.TORCH_GRAPH_POOL if label == CUDA_GRAPHS else Placement.TORCH_DEFAULT
                 ),
@@ -286,7 +294,7 @@ def capture(
         # One tag reading feeds the entries, check B and the stack breakdown;
         # reading twice would let the allocator move between them.
         resolved_tag_map = tag_map if tag_map is not None else get_frozen_map()
-        by_tag, sites = live_attribution(resolved_tag_map, segments)
+        by_tag, sites = live_attribution(resolved_tag_map, segments, device_index=device_index)
         pool_rows: dict[str, list[dict]] = {}
         entries = collect_all(pool_rows=pool_rows, device_index=device_index) + _tag_entries(by_tag)
     if (
