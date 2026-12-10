@@ -230,6 +230,7 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
     port_file = Path(sys.argv[2])
     state_file = Path(sys.argv[3])
     installed_pkg_root = sys.argv[4] if len(sys.argv) > 4 else ""
+    support_json_schema = len(sys.argv) > 5 and sys.argv[5] == "1"
 
     # Expose only the contract package without importing heavy tensorrt_llm runtime.
     gen_in_checkout = os.path.join(
@@ -250,7 +251,13 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
     from tensorrt_llm.contracts.engine.v1 import bindings as pb
     from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
 
-    STATE = {"submitted_handles": [], "cancelled_handles": [], "logit_bias_counts": []}
+    STATE = {
+        "submitted_handles": [],
+        "cancelled_handles": [],
+        "cancelled_reasons": [],
+        "logit_bias_counts": [],
+        "guided_schemas": [],
+    }
 
     def _atomic_write_text(path: Path, text: str) -> None:
         tmp_path = path.with_name(f"{path.name}.tmp")
@@ -302,7 +309,11 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                 rank=False,
                 modes=[pb.request_pb2.LOGPROBS_MODE_RAW],
             ),
-            guided=pb.capabilities_pb2.GuidedDecodingCapabilities(kinds=[]),
+            guided=pb.capabilities_pb2.GuidedDecodingCapabilities(
+                kinds=[pb.capabilities_pb2.GUIDED_DECODING_KIND_JSON_SCHEMA]
+                if support_json_schema
+                else [],
+            ),
             metrics=pb.capabilities_pb2.MetricsCapabilities(perf=True, iteration_stats=True),
         )
 
@@ -339,7 +350,31 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
             return pb.control_pb2.HealthResponse(state=pb.control_pb2.HEALTH_STATE_SERVING)
 
         async def GetIterationStats(self, request, context):
-            return pb.control_pb2.GetIterationStatsResponse()
+            return pb.control_pb2.GetIterationStatsResponse(
+                stats=[
+                    pb.stats_pb2.IterationStats(
+                        iter=1,
+                        iter_latency_ms=1.5,
+                        new_active_requests_queue_latency_ms=float("nan"),
+                        num_active_requests=1,
+                        rank=0,
+                    ),
+                    pb.stats_pb2.IterationStats(
+                        iter=1,
+                        iter_latency_ms=2.5,
+                        num_active_requests=2,
+                        rank=1,
+                    ),
+                ]
+            )
+
+        async def GetKvCapacity(self, request, context):
+            return pb.control_pb2.KvCapacityResponse(
+                max_blocks=64,
+                tokens_per_block=32,
+                max_tokens=2048,
+                host_blocks=16,
+            )
 
     class _SessionServicer(grpc_stubs.SessionServiceServicer):
         async def Stream(self, request_iterator, context):
@@ -438,6 +473,9 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                             STATE["logit_bias_counts"].append(
                                 len(req.sampling.logit_bias) if req.HasField("sampling") else 0
                             )
+                            STATE["guided_schemas"].append(
+                                req.guided.json_schema if req.HasField("guided") else None
+                            )
                             _flush_state()
                             active_tasks[h] = asyncio.create_task(
                                 _produce(req, ack if idx == 0 else None)
@@ -446,6 +484,7 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                         for item in msg.cancel_batch.cancels:
                             h = int(item.handle)
                             STATE["cancelled_handles"].append(h)
+                            STATE["cancelled_reasons"].append(int(item.reason))
                             _flush_state()
                             task = active_tasks.pop(h, None)
                             if task is not None and not task.done():
@@ -548,7 +587,9 @@ class _SimpleChatTokenizer:
 
 
 @contextmanager
-def _spawn_external_custom_engine(tmp_path: Path) -> Iterator[tuple[str, Path]]:
+def _spawn_external_custom_engine(
+    tmp_path: Path, *, support_json_schema: bool = False
+) -> Iterator[tuple[str, Path]]:
     script_path = tmp_path / "external_custom_engine.py"
     port_file = tmp_path / "engine.port"
     state_file = tmp_path / "engine.state.json"
@@ -563,6 +604,7 @@ def _spawn_external_custom_engine(tmp_path: Path) -> Iterator[tuple[str, Path]]:
             str(port_file),
             str(state_file),
             installed_pkg_root,
+            "1" if support_json_schema else "0",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1059,3 +1101,526 @@ def test_seq_detokenizer_fallback_stop_holdback_freeze_and_stop_collision() -> N
     assert req_out.outputs[0].text == "Hello"
     assert req_out.outputs[0].finish_reason == "stop"
     assert req_out.outputs[0].stop_reason == "world"
+
+
+def test_grpc_proxy_e2e_against_external_custom_engine(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """End-to-end test of GenerationExecutorGrpcProxy against the standalone custom engine."""
+    from tensorrt_llm.executor import (
+        EngineDeadError,
+        GenerationExecutor,
+        GenerationRequest,
+        PostprocWorkerConfig,
+    )
+    from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineUnsupportedError
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+    from tensorrt_llm.llmapi.llm import RequestOutput
+    from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+
+    tok = _SimpleChatTokenizer()
+
+    with _spawn_external_custom_engine(tmp_path) as (endpoint, state_file):
+        # Verify GenerationExecutor.create() dispatches on TLLM_ENGINE_ENDPOINT and rejects
+        # postproc workers.
+        monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", endpoint)
+        with pytest.raises(ValueError, match="num_postprocess_workers"):
+            GenerationExecutor.create(
+                tokenizer=tok,
+                postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
+            )
+
+        created = GenerationExecutor.create(
+            tokenizer=tok,
+            is_llm_executor=True,
+        )
+        assert isinstance(created, GenerationExecutorGrpcProxy)
+        created.shutdown()
+        monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
+
+        proxy = GenerationExecutorGrpcProxy(
+            endpoint,
+            tokenizer=tok,
+            is_llm_executor=True,
+            ready_timeout=15.0,
+            control_timeout=5.0,
+            check_tokenizer_fingerprint=False,
+            start_health_watcher=False,
+        )
+        try:
+            assert proxy.check_health() is True
+
+            # 1. Greedy non-streaming generate
+            sp_greedy = SamplingParams(max_tokens=4, temperature=0.0, end_id=2, pad_id=0)
+            res_greedy = proxy.submit(
+                GenerationRequest(prompt_token_ids=[21], sampling_params=sp_greedy, streaming=False)
+            )
+            out_greedy = RequestOutput._from_generation_result(res_greedy, "hi", tok)
+            out_greedy.result(timeout=10.0)
+            assert out_greedy.finished is True
+            assert out_greedy.outputs[0].token_ids == [10, 11, 12, 2]
+            assert out_greedy.outputs[0].text == "Hello world"
+            assert out_greedy.outputs[0].finish_reason == "stop"
+
+            # 2. Streaming generate (sync + async) with bounded waits
+            sp_stream = SamplingParams(max_tokens=3, temperature=0.0, end_id=2, pad_id=0)
+            res_stream = proxy.submit(
+                GenerationRequest(prompt_token_ids=[21], sampling_params=sp_stream, streaming=True)
+            )
+            out_stream = RequestOutput._from_generation_result(res_stream, "hi", tok)
+            chunks: list[str] = []
+            while not out_stream.finished:
+                out_stream._result_step(timeout=10.0)
+                if out_stream.outputs[0].text_diff:
+                    chunks.append(out_stream.outputs[0].text_diff)
+            assert "".join(chunks) == "Hello world"
+            assert out_stream.outputs[0].finish_reason == "length"
+
+            async def _run_async_stream() -> str:
+                req = GenerationRequest(
+                    prompt_token_ids=[21],
+                    sampling_params=SamplingParams(
+                        max_tokens=3, temperature=0.0, end_id=2, pad_id=0
+                    ),
+                    streaming=True,
+                )
+                r = proxy.submit(req)
+                ro = RequestOutput._from_generation_result(r, "hi", tok)
+                parts: list[str] = []
+                async for item in ro:
+                    if item.outputs[0].text_diff:
+                        parts.append(item.outputs[0].text_diff)
+                return "".join(parts)
+
+            assert asyncio.run(asyncio.wait_for(_run_async_stream(), timeout=10.0)) == "Hello world"
+
+            # 3. Stop string -> finish_reason == "stop" and CancelBatch(CANCEL_REASON_STOP_STRING)
+            sp_stop = SamplingParams(
+                max_tokens=8,
+                temperature=0.0,
+                end_id=2,
+                pad_id=0,
+                stop=["world"],
+                include_stop_str_in_output=False,
+            )
+            sp_stop._setup(tok, None, None)
+            res_stop = proxy.submit(
+                GenerationRequest(
+                    prompt_token_ids=[25, 21], sampling_params=sp_stop, streaming=True
+                )
+            )
+            stop_handle = proxy._client_to_handle.get(res_stop.id)
+            out_stop = RequestOutput._from_generation_result(res_stop, "SLOW_STREAM hi", tok)
+            out_stop.result(timeout=10.0)
+            assert out_stop.outputs[0].finish_reason == "stop"
+            assert out_stop.outputs[0].stop_reason == "world"
+            assert out_stop.outputs[0].text == "Hello "
+            assert out_stop.aborted() is True
+
+            deadline = time.monotonic() + 5.0
+            stop_pairs: list[tuple[int, int]] = []
+            while time.monotonic() < deadline:
+                state_data = json.loads(state_file.read_text(encoding="utf-8"))
+                stop_pairs = list(
+                    zip(state_data["cancelled_handles"], state_data["cancelled_reasons"])
+                )
+                if any(
+                    (stop_handle is None or h == stop_handle)
+                    and r == pb.common_pb2.CANCEL_REASON_STOP_STRING
+                    for h, r in stop_pairs
+                ):
+                    break
+                time.sleep(0.05)
+            assert any(
+                (stop_handle is None or h == stop_handle)
+                and r == pb.common_pb2.CANCEL_REASON_STOP_STRING
+                for h, r in stop_pairs
+            )
+
+            # 4. Capability-rejected param raises ValueError immediately
+            sp_bad = SamplingParams(
+                max_tokens=4,
+                temperature=0.0,
+                end_id=2,
+                pad_id=0,
+                guided_decoding=GuidedDecodingParams(json_object=True),
+            )
+            with pytest.raises(ValueError):
+                proxy.submit(
+                    GenerationRequest(
+                        prompt_token_ids=[21], sampling_params=sp_bad, streaming=False
+                    )
+                )
+            # Explicit non-default priority is still rejected when engine lacks priority support.
+            with pytest.raises(ValueError, match="priority"):
+                proxy.submit(
+                    GenerationRequest(
+                        prompt_token_ids=[21],
+                        sampling_params=sp_greedy,
+                        streaming=False,
+                        priority=0.9,
+                    )
+                )
+
+            # 5. Explicit client abort sends CANCEL_REASON_CLIENT_DISCONNECTED for that handle
+            prev_cancels = len(
+                json.loads(state_file.read_text(encoding="utf-8"))["cancelled_handles"]
+            )
+            sp_slow = SamplingParams(max_tokens=8, temperature=0.0, end_id=2, pad_id=0)
+            res_abort = proxy.submit(
+                GenerationRequest(
+                    prompt_token_ids=[25, 21], sampling_params=sp_slow, streaming=True
+                )
+            )
+            abort_handle = proxy._client_to_handle.get(res_abort.id)
+            res_abort._result_step(timeout=10.0)
+            assert res_abort.outputs[0].token_ids
+            res_abort.abort()
+            deadline = time.monotonic() + 5.0
+            new_cancel_pairs: list[tuple[int, int]] = []
+            while time.monotonic() < deadline:
+                state_after_abort = json.loads(state_file.read_text(encoding="utf-8"))
+                handles = state_after_abort["cancelled_handles"]
+                reasons = state_after_abort["cancelled_reasons"]
+                if len(handles) > prev_cancels:
+                    new_cancel_pairs = list(zip(handles[prev_cancels:], reasons[prev_cancels:]))
+                    break
+                time.sleep(0.05)
+            assert new_cancel_pairs
+            assert any(
+                (abort_handle is None or h == abort_handle)
+                and r == pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+                for h, r in new_cancel_pairs
+            )
+
+            # 6. get_stats / aget_stats (NaN stripped, per-rank dedupe), kv capacity/events, and 501s
+            stats = proxy.get_stats(timeout=2.0)
+            assert len(stats) == 2
+            assert {s["attentionDpRank"] for s in stats} == {0, 1}
+            rank0_stat = next(s for s in stats if s["attentionDpRank"] == 0)
+            assert "newActiveRequestsQueueLatencyMS" not in rank0_stat
+            # Repeat call deduplicates already-seen (rank, iter) entries.
+            assert proxy.get_stats(timeout=1.0) == []
+            assert proxy.get_stats(timeout=None) == []
+
+            async def _drain_aget_stats() -> list[dict[str, object]]:
+                return [entry async for entry in proxy.aget_stats(timeout=1.0)]
+
+            assert asyncio.run(_drain_aget_stats()) == []
+
+            async def _drain_aget_stats_none() -> list[dict[str, object]]:
+                return [entry async for entry in proxy.aget_stats(timeout=None)]
+
+            assert asyncio.run(_drain_aget_stats_none()) == []
+
+            assert proxy.get_kv_events(timeout=1.0) == []
+
+            async def _drain_kv_events() -> list[dict[str, object]]:
+                return [ev async for ev in proxy.aget_kv_events(timeout=1.0)]
+
+            assert asyncio.run(_drain_kv_events()) == []
+
+            kv_cap = proxy.get_kv_cache_capacity()
+            assert kv_cap == {
+                "maxNumBlocks": 64,
+                "tokensPerBlock": 32,
+                "maxNumTokens": 2048,
+            }
+            with pytest.raises(EngineUnsupportedError):
+                proxy.start_profile()
+            with pytest.raises(EngineUnsupportedError):
+                proxy.stop_profile()
+
+            # 7. Proxy shutdown unblocks pending requests with EngineDeadError (no hang)
+            res_pending = proxy.submit(
+                GenerationRequest(
+                    prompt_token_ids=[25, 21],
+                    sampling_params=SamplingParams(
+                        max_tokens=8, temperature=0.0, end_id=2, pad_id=0
+                    ),
+                    streaming=True,
+                )
+            )
+            proxy.shutdown()
+            assert proxy.check_health() is False
+            with pytest.raises(EngineDeadError):
+                res_pending.result(timeout=5.0)
+            # Subsequent submit fails fast with EngineDeadError.
+            with pytest.raises(EngineDeadError):
+                proxy.submit(
+                    GenerationRequest(
+                        prompt_token_ids=[21],
+                        sampling_params=SamplingParams(max_tokens=2, end_id=2, pad_id=0),
+                    )
+                )
+        finally:
+            proxy.shutdown()
+            proxy.shutdown()  # Idempotent
+
+
+def test_grpc_proxy_engine_exit_unblocks_pending_request(tmp_path: Path) -> None:
+    """When the external engine process terminates mid-request, GenerationResult fails fast."""
+    from tensorrt_llm.executor import GenerationRequest, RequestError
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    tok = _SimpleChatTokenizer()
+    script_path = tmp_path / "external_custom_engine_kill.py"
+    port_file = tmp_path / "engine_kill.port"
+    state_file = tmp_path / "engine_kill.state.json"
+    script_path.write_text(_STANDALONE_CUSTOM_ENGINE_SCRIPT, encoding="utf-8")
+    installed_pkg_root = str(Path(tensorrt_llm.__file__).resolve().parent)
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(script_path),
+            str(_REPO_ROOT),
+            str(port_file),
+            str(state_file),
+            installed_pkg_root,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    proxy: GenerationExecutorGrpcProxy | None = None
+    try:
+        deadline = time.monotonic() + 20.0
+        endpoint = ""
+        while time.monotonic() < deadline:
+            assert proc.poll() is None
+            if port_file.exists() and port_file.read_text(encoding="utf-8").strip():
+                endpoint = f"127.0.0.1:{int(port_file.read_text(encoding='utf-8').strip())}"
+                break
+            time.sleep(0.05)
+        assert endpoint
+
+        proxy = GenerationExecutorGrpcProxy(
+            endpoint,
+            tokenizer=tok,
+            is_llm_executor=True,
+            ready_timeout=15.0,
+            control_timeout=2.0,
+            engine_lost_timeout=1.0,
+            health_poll_interval=0.2,
+            check_tokenizer_fingerprint=False,
+            start_health_watcher=True,
+        )
+        res = proxy.submit(
+            GenerationRequest(
+                prompt_token_ids=[25, 21],
+                sampling_params=SamplingParams(max_tokens=8, temperature=0.0, end_id=2, pad_id=0),
+                streaming=True,
+            )
+        )
+        res._result_step(timeout=10.0)
+        assert res.outputs[0].token_ids
+
+        # Terminate external engine while request is still streaming.
+        proc.terminate()
+        proc.wait(timeout=5.0)
+
+        with pytest.raises((RequestError, RuntimeError)):
+            res.result(timeout=10.0)
+    finally:
+        if proxy is not None:
+            proxy.shutdown()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
+
+
+@pytest.mark.parametrize("request_mode", ["batch", "async", "preprocessed"])
+def test_llm_construction_via_env_endpoint_on_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request_mode: str
+) -> None:
+    """LLM() with TLLM_ENGINE_ENDPOINT connects via GenerationExecutorGrpcProxy on CPU."""
+    from tensorrt_llm.llmapi import LLM
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+    from tensorrt_llm.llmapi.llm import RequestOutput
+    from tensorrt_llm.llmapi.tokenizer import TokenizerBase
+    from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+
+    class _WrappedChatTokenizer(TokenizerBase):
+        def __init__(self) -> None:
+            self._inner = _SimpleChatTokenizer()
+
+        @property
+        def eos_token_id(self) -> int:
+            return self._inner.eos_token_id
+
+        @property
+        def pad_token_id(self) -> int:
+            return self._inner.pad_token_id
+
+        @property
+        def tokenizer(self) -> _SimpleChatTokenizer:
+            return self._inner
+
+        def encode(
+            self,
+            text: str,
+            add_special_tokens: bool = True,
+            **kwargs: object,
+        ) -> list[int]:
+            return self._inner.encode(text, add_special_tokens=add_special_tokens, **kwargs)
+
+        def decode(
+            self,
+            token_ids: list[int],
+            skip_special_tokens: bool = True,
+            **kwargs: object,
+        ) -> str:
+            return self._inner.decode(token_ids, skip_special_tokens=skip_special_tokens, **kwargs)
+
+        def batch_encode_plus(
+            self, texts: list[str], **kwargs: object
+        ) -> dict[str, list[list[int]]]:
+            return {"input_ids": [self.encode(t, **kwargs) for t in texts]}
+
+        def __len__(self) -> int:
+            return len(self._inner)
+
+    model_dir = tmp_path / "custom_arch_model"
+    model_dir.mkdir()
+    # Use a known HF model_type so AutoConfig parses config.json into a non-None
+    # PretrainedConfig, while giving an unregistered architectures entry + NVFP4
+    # quant config so constructing LLM() proves llm.py skips both
+    # check_quantization_compute_capability and check_architecture_registered.
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["UnregisteredCustomEngineForCausalLM"],
+                "model_type": "llama",
+                "vocab_size": 32,
+                "hidden_size": 32,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "intermediate_size": 64,
+                "eos_token_id": 2,
+                "bos_token_id": 1,
+                "pad_token_id": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (model_dir / "hf_quant_config.json").write_text(
+        json.dumps(
+            {
+                "producer": {"name": "modelopt", "version": "0.1.0"},
+                "quantization": {"quant_algo": "NVFP4"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with _spawn_external_custom_engine(tmp_path, support_json_schema=True) as (
+        endpoint,
+        state_file,
+    ):
+        monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", endpoint)
+        monkeypatch.setenv("TLLM_ENGINE_READY_TIMEOUT", "15")
+        monkeypatch.setenv("TLLM_ENGINE_CONTROL_TIMEOUT", "5")
+        # Simulate a CPU-only frontend host: neither get_sm_version nor
+        # torch.cuda.device_count may be needed when constructing a remote LLM.
+        monkeypatch.setattr("tensorrt_llm.executor.startup_checks.get_sm_version", lambda: 80)
+        cuda_probe_calls: list[int] = []
+
+        def _forbid_cuda_device_count() -> int:
+            cuda_probe_calls.append(1)
+            raise AssertionError("remote engine frontend must not probe torch.cuda.device_count")
+
+        monkeypatch.setattr("torch.cuda.device_count", _forbid_cuda_device_count)
+        llm = LLM(
+            model=str(model_dir),
+            tokenizer=_WrappedChatTokenizer(),
+            tensor_parallel_size=2,
+            return_perf_metrics=True,
+        )
+        try:
+            assert cuda_probe_calls == []
+            assert llm._hf_model_config is not None
+            assert llm._hf_model_config.architectures == ["UnregisteredCustomEngineForCausalLM"]
+            assert isinstance(llm._executor, GenerationExecutorGrpcProxy)
+            assert llm._check_health() is True
+            output = llm.generate(
+                "hi",
+                sampling_params=SamplingParams(max_tokens=4, temperature=0.0, end_id=2, pad_id=0),
+                use_tqdm=False,
+            )
+            assert output.outputs[0].text == "Hello world"
+            assert output.outputs[0].finish_reason == "stop"
+            assert llm.args.guided_decoding_backend is None
+
+            def generate_guided(params: SamplingParams) -> list[RequestOutput]:
+                if request_mode == "batch":
+                    return llm.generate(
+                        ["hi", "hi"], sampling_params=[params, params], use_tqdm=False
+                    )
+                inputs = (
+                    llm.preprocess("hi", sampling_params=params)
+                    if request_mode == "preprocessed"
+                    else "hi"
+                )
+                return [llm.generate_async(inputs, sampling_params=params).result(timeout=10.0)]
+
+            schema = {"type": "object", "properties": {"value": {"type": "string"}}}
+            guided_params = SamplingParams(
+                max_tokens=4,
+                temperature=0.0,
+                end_id=2,
+                pad_id=0,
+                guided_decoding=GuidedDecodingParams(json=schema),
+            )
+            for guided_output in generate_guided(guided_params):
+                assert guided_output.outputs[0].text == "Hello world"
+                assert guided_output.outputs[0].finish_reason == "stop"
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            expected_count = 2 if request_mode == "batch" else 1
+            assert state["guided_schemas"][0] is None
+            assert [json.loads(value) for value in state["guided_schemas"][1:]] == [
+                schema
+            ] * expected_count
+
+            unsupported_params = SamplingParams(
+                max_tokens=4,
+                temperature=0.0,
+                end_id=2,
+                pad_id=0,
+                guided_decoding=GuidedDecodingParams(json_object=True),
+            )
+            with pytest.raises(
+                ValueError, match=r"guided_decoding guided\.json_object is not supported"
+            ):
+                generate_guided(unsupported_params)
+            assert (
+                json.loads(state_file.read_text(encoding="utf-8"))["submitted_handles"]
+                == state["submitted_handles"]
+            )
+        finally:
+            llm.shutdown()
+
+
+def test_llm_rejects_malformed_env_endpoint_before_downloads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """LLM() validates TLLM_ENGINE_ENDPOINT before any tokenizer or model download."""
+    from tensorrt_llm.llmapi import LLM
+    from tensorrt_llm.llmapi import utils as llmapi_utils
+
+    downloads: list[str] = []
+
+    def _record_download(spec: str, **kwargs: object) -> Path:
+        downloads.append(spec)
+        return tmp_path / "missing"
+
+    monkeypatch.setattr(llmapi_utils, "download_hf_partial", _record_download)
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "bad host:1")
+    with pytest.raises(ValueError, match="TLLM_ENGINE_ENDPOINT"):
+        LLM(model=str(tmp_path), tokenizer="org/remote-tokenizer")
+    assert downloads == []

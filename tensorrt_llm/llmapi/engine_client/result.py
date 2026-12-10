@@ -810,7 +810,7 @@ class GenerationResultBase:
                     handler := self._background_error_handler()):
                 handler()
         elif isinstance(response, ErrorResponse):
-            self._error_msg = response.error_msg
+            self._error_msg = str(response.error_msg)
             self._done = True
             if self._background_error_handler is not None and (
                     handler := self._background_error_handler()):

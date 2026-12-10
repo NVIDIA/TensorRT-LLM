@@ -2043,6 +2043,15 @@ class CSA2SparseAttentionConfig(BaseSparseAttentionConfig):
         "maximum logits that the CuTe DSL paged MQA logits kernel emits. "
         "Requires enable_heuristic_topk=True, use_self_sampling_topk=False and "
         "use_cute_dsl_paged_mqa_logits=True; other combinations are rejected.")
+    enable_mxfp8_splitk: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Opt in to non-deterministic hardware TMA BF16-reduce Split-K MXFP8 "
+        "GEMM tactics in the CSA2 AutoTuner for low-M decode projections "
+        "(wq_a, wkv, o_b_proj) on SM100/SM103. Disabled by default so all "
+        "CSA2 MXFP8 projections remain deterministic and FP32-accumulated; "
+        "also overridden to off when FORCE_DETERMINISTIC=1.")
 
     @model_validator(mode="after")
     def _validate_gvr_emission(self):
@@ -2076,6 +2085,7 @@ class CSA2SparseAttentionConfig(BaseSparseAttentionConfig):
             enable_heuristic_topk=self.enable_heuristic_topk,
             use_self_sampling_topk=self.use_self_sampling_topk,
             use_gvr_emission=self.use_gvr_emission,
+            enable_mxfp8_splitk=self.enable_mxfp8_splitk,
         )
 
     def to_sparse_metadata_params(self, **kwargs):

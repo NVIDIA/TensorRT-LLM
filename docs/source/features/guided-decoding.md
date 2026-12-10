@@ -324,7 +324,7 @@ The output would look like:
 
 ## Offline API: LLM API
 
-If you are using LLM API, enable guided decoding by specifying `guided_decoding_backend` with `xgrammar` or `llguidance` when creating the LLM instance. Without `guided_decoding_backend`, passing an active `GuidedDecodingParams` constraint to `LLM.generate` or `LLM.generate_async` raises `ValueError`. For example,
+If you are using a local LLM API instance, enable guided decoding by specifying `guided_decoding_backend` with `xgrammar` or `llguidance` when creating the LLM instance. Without `guided_decoding_backend`, passing an active `GuidedDecodingParams` constraint to `LLM.generate`, `LLM.generate_async`, or `LLM.preprocess` raises `ValueError`. A direct Python `LLM` connected through `TLLM_ENGINE_ENDPOINT` instead validates guides against the remote engine's advertised capabilities when submitting a request; its local `guided_decoding_backend` need not be set. For example,
 
 ```python
 from tensorrt_llm import LLM
