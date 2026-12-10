@@ -100,7 +100,7 @@ class JumpForwardDrafter:
         self._styles = tuple(styles)
         self._ready_at_step = ready_at_step
         self._stale_after_steps = stale_after_steps
-        self._compile_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="grammar-jf")
+        self._compile_pool: ThreadPoolExecutor | None = self._new_compile_pool()
         self._grammar_cache: dict[str, Future] = {}
         self._encode_cache: dict[str, list[int]] = {}
         self._states: dict[int, _RequestState] = {}
@@ -136,11 +136,17 @@ class JumpForwardDrafter:
                 continue
         return grammars
 
+    @staticmethod
+    def _new_compile_pool() -> ThreadPoolExecutor:
+        return ThreadPoolExecutor(max_workers=2, thread_name_prefix="grammar-jf")
+
     def _grammars(self, schema: str) -> Future:
         future = self._grammar_cache.get(schema)
         if future is None:
             if len(self._grammar_cache) >= 4096:
                 self._grammar_cache.clear()
+            if self._compile_pool is None:
+                self._compile_pool = self._new_compile_pool()
             future = self._grammar_cache[schema] = self._compile_pool.submit(self._compile, schema)
         return future
 
@@ -262,8 +268,17 @@ class JumpForwardDrafter:
         return drafts
 
     def shutdown(self) -> None:
-        """Stop the compile threads."""
-        self._compile_pool.shutdown(wait=False, cancel_futures=True)
+        """Stop the compile threads and forget the followed requests.
+
+        The executor also calls this when it releases its resources after KV cache estimation and then keeps
+        serving, so the next request that needs a grammar starts new compile threads.
+        """
+        if self._compile_pool is not None:
+            self._compile_pool.shutdown(wait=False, cancel_futures=True)
+            self._compile_pool = None
+        # Cancelled compiles never finish, so nothing may wait for them.
+        self._grammar_cache.clear()
+        self._states.clear()
 
 
 class GrammarJumpForward:

@@ -188,6 +188,25 @@ def test_requests_that_start_without_drafts_compile_nothing() -> None:
 
 
 @pytest.mark.cpu_only
+def test_drafts_after_shutdown() -> None:
+    """The executor shuts the drafter down when it releases its resources after KV cache estimation, then serves."""
+    drafter = JumpForwardDrafter(_compiler(), _encode)
+    try:
+        pool = drafter._compile_pool
+        drafter.shutdown()
+        with pytest.raises(RuntimeError):
+            pool.submit(lambda: None)
+
+        answer = '{"city": "Paris", "days": 3}'
+        committed, steps, proposals = _decode(drafter, answer)
+        assert committed == _encode(answer) + [EOS]
+        assert 2 * steps <= len(answer)
+        assert _encode(', "days": ')[:8] in proposals
+    finally:
+        drafter.shutdown()
+
+
+@pytest.mark.cpu_only
 def test_without_drafts_every_token_takes_a_step() -> None:
     drafter = JumpForwardDrafter(_compiler(), _encode, styles=())
     answer = '{"city": "Paris", "days": 3}'
