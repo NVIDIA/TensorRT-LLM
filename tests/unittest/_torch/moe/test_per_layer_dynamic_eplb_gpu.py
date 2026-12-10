@@ -47,7 +47,7 @@ import cloudpickle
 import pytest
 import torch
 import torch.distributed as dist
-from _torch.moe.moe_test_utils import MoeBackendType, MoeModelConfig, should_skip_megamoe_cutedsl
+from _torch.moe.moe_test_utils import MoeModelConfig, MoeTestFamily, should_skip_megamoe_cutedsl
 from _torch.moe.quantize_utils import get_test_quant_params
 from cuda.bindings import driver as cuda
 from mpi4py import MPI
@@ -91,7 +91,7 @@ def _skip_reason() -> str | None:
     if not is_sm_100f():
         return "MegaMoE CuteDSL runs on SM10x only"
     reason = should_skip_megamoe_cutedsl(
-        MoeBackendType.MEGAMOE_CUTEDSL,
+        MoeTestFamily.MEGAMOE_CUTEDSL,
         quant_algo=QuantAlgo.NVFP4,
         dtype=torch.bfloat16,
         model_config=MODEL,
@@ -236,7 +236,7 @@ def _run_forwards(
 
     routing_method = RenormalizeMoeRoutingMethod(top_k=MODEL.top_k, force_enable_pytorch_op=True)
     quantize_util_cls, quant_config, quant_kwargs = get_test_quant_params(
-        QuantAlgo.NVFP4, all_x, MoeBackendType.MEGAMOE_CUTEDSL
+        QuantAlgo.NVFP4, all_x, MoeTestFamily.MEGAMOE_CUTEDSL
     )
     ref_cls = quant_kwargs.pop("ref_cls")
     quantize_util = quantize_util_cls(
@@ -268,7 +268,7 @@ def _run_forwards(
         pretrained_config=pretrained_config,
         mapping=mapping,
         quant_config=quant_config,
-        moe_backend=MoeBackendType.MEGAMOE_CUTEDSL.value,
+        moe_backend=MoeTestFamily.MEGAMOE_CUTEDSL.value,
         moe_load_balancer=MoePerLayerDynamicLoadBalancerConfig(
             num_slots=num_experts + world_size * HELPER_SLOTS_PER_RANK,
             helper_slot_mode=helper_slot_mode,

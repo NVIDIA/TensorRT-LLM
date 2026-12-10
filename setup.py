@@ -1188,7 +1188,7 @@ if (nccl_extensions_root / "nccl").is_dir():
     )
     package_dirs["nccl"] = str(nccl_extensions_root / "nccl")
     nccl_extensions_package_data = {
-        "nccl.ep": ["lib/*.so", "include/**/*"],
+        "nccl.ep": ["lib/*.so", "lib/cu*/libnccl_ep.so.0", "include/**/*"],
         "nccl._extensions.bindings": ["*.so", "_internal/*.so"],
         "nccl._extensions.bindings._internal": ["*.so"],
     }
@@ -1239,6 +1239,7 @@ setup(
         "Development Status :: 4 - Beta",
         "Intended Audience :: Developers",
         "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.14",
     ],
     distclass=BinaryDistribution,
     cmdclass={"build_py": BuildPy},

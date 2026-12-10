@@ -1523,11 +1523,23 @@ def test_await_response_helper_ignores_the_env_without_ipc_queues(
     assert helper.serve_engine_wire_mode == "off"
 
 
-def _uncarried_cases() -> list[tuple[str, dict[str, object], dict[str, object]]]:
+def _uncarried_cases() -> list[object]:
+    import torch
+
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    # Full rows, and the identity-only form a generation-only disaggregated
+    # request carries.
+    _, rows = build_prompt_embeds(None, torch.ones(3, 4))
     return [
         ("exclude_input_from_output", dict(exclude_input_from_output=False), {}),
         ("watermarking", dict(watermarking=False), {}),
         ("prompt_adapter_request", {}, dict(prompt_adapter_request=types.SimpleNamespace(id=1))),
+        pytest.param(("prompt_embeds", {}, dict(prompt_embeds=rows)), id="prompt_embeds_rows"),
+        pytest.param(
+            ("prompt_embeds", {}, dict(prompt_embeds=rows.identity_only())),
+            id="prompt_embeds_identity_only",
+        ),
     ]
 
 
@@ -1897,7 +1909,7 @@ def test_native_time_breakdown_and_perf_metrics_roundtrip() -> None:
 
 def test_prompt_and_gen_logprobs_out_of_topk_rank_and_native_type() -> None:
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -2657,7 +2669,6 @@ def test_worker_bridge_and_codec_edge_cases(monkeypatch: pytest.MonkeyPatch) -> 
     from tensorrt_llm.executor import worker as worker_mod
     from tensorrt_llm.executor.ipc import RawServeEngineFrame
     from tensorrt_llm.executor.request import GenerationRequest
-    from tensorrt_llm.executor.result import GenerationResult
     from tensorrt_llm.executor.utils import ErrorResponse, WorkerCommIpcAddrs
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         get_global_wire_stats,
@@ -2666,6 +2677,7 @@ def test_worker_bridge_and_codec_edge_cases(monkeypatch: pytest.MonkeyPatch) -> 
         worker_publish_responses,
     )
     from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
     from tensorrt_llm.llmapi.engine_client.zmq_wire import (
         proxy_decode_raw_frame,
         proxy_send_request,
@@ -3175,8 +3187,8 @@ def test_client_first_gen_token_worker_isolation(
 
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     class _WeakrefWorker:
         def __init__(self, **attrs: object) -> None:
@@ -3533,8 +3545,8 @@ def test_streaming_prompt_logprobs_dedup_and_seq_index_alignment(
     """Streaming prompt_logprobs skip chunks 2+ per (client, seq) and only seq 0 seeds first-token cache."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.metrics.enums import RequestEventTiming
 
     key = os.urandom(32)
@@ -4391,8 +4403,8 @@ def test_streaming_prompt_logprobs_after_chunk1_pickle_fallback_preserves_first_
     """Chunk 2 published over proto after chunk 1 pickle fallback preserves chunk 1's first token."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     key = os.urandom(32)
     cap_q = _CapQueue(key)
@@ -4767,8 +4779,8 @@ def test_streaming_prompt_logprobs_seq1_before_seq0_without_cached_first_token(
     """Streaming n=2 seq 1 arriving before seq 0 infers prompt_logprobs[-1] target from last_entry."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     key = os.urandom(32)
     cap_q = _CapQueue(key)
@@ -5110,8 +5122,8 @@ def test_non_streaming_n2_prompt_logprobs_uses_per_sequence_first_token(
     """Non-streaming n=2 uses each sequence's own first output token without polluting shared cache."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     key = os.urandom(32)
     monkeypatch.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
@@ -5367,8 +5379,8 @@ def test_worker_publish_empty_by_lane_empty_perf_and_send_seq_rollback(
     """Empty by_lane skips iter bump, empty perf dict unwraps, and send error rolls back seq."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     key = os.urandom(32)
     monkeypatch.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
@@ -5554,8 +5566,8 @@ def test_worker_publish_sent_zero_rolls_back_seq_and_cleans_done_client(
     """send_raw_proto returning 0 rolls back seq, skips prompt_lp commit, clears caches, and pops done client."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     key = os.urandom(32)
     cid = 981
@@ -6906,8 +6918,8 @@ def test_streaming_multi_seq_prompt_logprobs_no_mutate_and_seq1_before_seq0(
     """Multi-seq streaming prompt_logprobs uses get_result() without mutating _result and resolves seq1 first."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.sampling_params import SamplingParams
 
     key = os.urandom(32)
@@ -7337,8 +7349,8 @@ def test_streaming_prompt_logprobs_seq1_first_with_duplicate_ranks_does_not_misb
     """Streaming seq_idx=1 arriving first skips binding rank-2 candidate when last_entry has tied ranks."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     key = os.urandom(32)
     cap_q = _CapQueue(key)
@@ -8302,20 +8314,24 @@ def test_empty_multidim_and_scalar_bf16_tensors_and_cuda_ipc_refcounter_release(
         assert tuple(rt_s.shape) == () and rt_s.dtype == torch.bfloat16
         assert float(rt_s.item()) == pytest.approx(1.5)
 
-        # make_cuda_ipc_ref releases PyTorch caching-allocator refcounter when returning None.
-        released_calls: list[tuple[object, object, object]] = []
+        # make_cuda_ipc_ref returns None cleanly when raw CUDA IPC export fails (no event leak).
+        import types
 
-        def _fake_release_ipc_counter(
-            handle: object, offset: object, *, device: object = None
-        ) -> None:
-            released_calls.append((handle, offset, device))
+        class _FakeCudaDeviceCtx:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
 
-        class _FakeCudaStorage:
-            def _share_cuda_(self) -> tuple[object, ...]:
-                return (0, b"\x11" * 64, 128, 0, b"\x22" * 64, 16, b"", False)
+            def __enter__(self) -> None:
+                return None
+
+            def __exit__(self, *_args: object) -> None:
+                return None
 
         class _FakeCudaTensor:
             is_cuda = True
+            dtype = "torch.float32"
+            shape = (4,)
+            device = types.SimpleNamespace(index=0)
 
             def detach(self) -> "_FakeCudaTensor":
                 return self
@@ -8323,14 +8339,22 @@ def test_empty_multidim_and_scalar_bf16_tensors_and_cuda_ipc_refcounter_release(
             def contiguous(self) -> "_FakeCudaTensor":
                 return self
 
-            def untyped_storage(self) -> _FakeCudaStorage:
-                return _FakeCudaStorage()
+            def numel(self) -> int:
+                return 4
 
-        monkeypatch.setattr(
-            torch.UntypedStorage, "_release_ipc_counter", staticmethod(_fake_release_ipc_counter)
-        )
+            def element_size(self) -> int:
+                return 4
+
+            def data_ptr(self) -> int:
+                return 0x10008
+
+        class _FailingIpcBackend:
+            def get_address_range(self, _ptr: int) -> tuple[int, int]:
+                raise RuntimeError("CUDA IPC unavailable on CPU")
+
+        monkeypatch.setattr(torch.cuda, "device", _FakeCudaDeviceCtx)
+        monkeypatch.setattr(wc, "_CUDA_IPC", _FailingIpcBackend())
         assert wc.make_cuda_ipc_ref(_FakeCudaTensor()) is None
-        assert released_calls == [(b"\x22" * 64, 16, 0)]
 
 
 def test_worker_publish_responses_isolates_unexpected_per_response_encode_failure(

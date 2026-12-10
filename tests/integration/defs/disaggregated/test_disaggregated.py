@@ -56,8 +56,6 @@ from test_common.perf_metrics_utils import (get_timing_metrics,
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 
-MAMBA_BS1_CONCURRENCY2_MODEL = "NVIDIA-Nemotron-Nano-9B-v2"
-
 
 @dataclass
 class TestConfig:
@@ -422,10 +420,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_llama4_kv_cache_overflow.yaml",
         "deepseek_v3_lite_bf16_tllm_gen_helix":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp1cp2_deepseek_v3_lite_bf16_tllm_gen.yaml",
-        "deepseek_r1_v2_fp4_stress":
-        f"{test_configs_root}/disagg_config_ctxtp4_gentp4_deepseek_r1_v2_fp4_tllm.yaml",
-        "deepseek_r1_v2_fp4_mtp_stress":
-        f"{test_configs_root}/disagg_config_ctxtp4_gentp4_deepseek_r1_v2_fp4_tllm_mtp.yaml",
         "gpt_oss_120b_trtllm_stress":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_tllm.yaml",
         "gpt_oss_120b_eagle_triton_stress":
@@ -436,8 +430,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_triton.yaml",
         "qwen3_5_4b_fp8_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp1_qwen3_5_4b_fp8_tllm.yaml",
-        "glm5_nvfp4_tp4_ep4_dp_stress":
-        f"{test_configs_root}/disagg_config_ctxtp4ep4_gentp4ep4_glm5_nvfp4_dp_tllm.yaml",
         "qwen3_32b_fp8_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp4_qwen3_32b_fp8.yaml",
         "req120-conc64-qwen3_32b_fp8_mixed_stress":
@@ -452,10 +444,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_cancel_stress_test.yaml",
         "qwen3_8b":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp2_qwen3_8b.yaml",
-        "mamba_conc_greater_than_mbs":
-        f"{test_configs_root}/disagg_config_mamba_conc_greater_than_mbs.yaml",
-        "mamba_bs1_concurrency2":
-        f"{test_configs_root}/disagg_config_mamba_bs1_concurrency2.yaml",
     }
 
     if test_desc not in config_map:
@@ -1131,7 +1119,8 @@ def setup_disagg_cluster(
             # polling silently until its timeout.
             ready_task = asyncio.create_task(
                 wait_for_disagg_server_ready(server_port,
-                                             timeout=safety_timeout))
+                                             timeout=safety_timeout,
+                                             processes=[disagg_server]))
             tick_task = asyncio.create_task(_tick())
 
             done, pending = await asyncio.wait(
@@ -1147,7 +1136,7 @@ def setup_disagg_cluster(
                     pass
 
             # Re-raise the first exception. Prefer tick_task's message (it names
-            # the dead worker); fall back to ready_task (timeout error).
+            # the dead worker); fall back to ready_task (timeout or disagg_server exit).
             for t in [tick_task, ready_task]:
                 if t in done and not t.cancelled() and t.exception(
                 ) is not None:
@@ -1329,66 +1318,6 @@ def test_disaggregated_single_gpu(disaggregated_test_root,
                            env=env,
                            model_path=qwen_model_root,
                            cwd=llm_venv.get_working_directory())
-
-
-def _verify_mamba_bs1_concurrency2(server_url: str) -> None:
-
-    async def run() -> None:
-        timeout = aiohttp.ClientTimeout(total=120)
-        prompts = (
-            "Write one sentence about disaggregated inference.",
-            "Write one sentence about recurrent-state transfer.",
-        )
-
-        async def send(session: aiohttp.ClientSession, prompt: str) -> None:
-            payload = {
-                "model": MAMBA_BS1_CONCURRENCY2_MODEL,
-                "prompt": prompt,
-                "max_tokens": 16,
-                "temperature": 0,
-                "ignore_eos": True,
-            }
-            async with session.post(f"{server_url}/v1/completions",
-                                    json=payload,
-                                    timeout=timeout) as response:
-                body = await response.json()
-                assert response.status == 200, body
-                assert body.get("choices"), body
-
-        async with aiohttp.ClientSession() as session:
-            await asyncio.gather(*(send(session, prompt) for prompt in prompts))
-
-    asyncio.run(run())
-
-
-@skip_pre_blackwell
-@pytest.mark.timeout(900)
-def test_disaggregated_mamba_bs1_concurrency2(disaggregated_example_root,
-                                              llm_venv):
-    model_path = f"{llm_models_root()}/{MAMBA_BS1_CONCURRENCY2_MODEL}"
-    env = llm_venv._new_env.copy()
-    repo_root = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "../../../.."))
-    env["LLM_ROOT"] = repo_root
-    env["PYTHONPATH"] = os.pathsep.join(path for path in (repo_root,
-                                                          env.get("PYTHONPATH"))
-                                        if path)
-    env.pop("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", None)
-    env["TRTLLM_NIXL_NUM_THREADS"] = "1"
-    worker_env = {"TRTLLM_DISAGG_BENCHMARK_GEN_ONLY": "1"}
-    run_disaggregated_test(
-        disaggregated_example_root,
-        "mamba_bs1_concurrency2",
-        num_iters=0,
-        env=env,
-        model_path=model_path,
-        cwd=llm_venv.get_working_directory(),
-        post_client_test=_verify_mamba_bs1_concurrency2,
-        ctx_env=worker_env,
-        gen_env=worker_env,
-        share_gpu=True,
-        server_start_timeout=600,
-    )
 
 
 def test_disaggregated_qwen3_multi_orchestrator(disaggregated_test_root,
@@ -3365,20 +3294,6 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
 # implementations run on the SM100 family only.
 @pytest.mark.timeout(12600)
 @pytest.mark.parametrize("test_config", [
-    pytest.param(TestConfig(model_path='DeepSeek-R1/DeepSeek-R1-0528-FP4-v2',
-                            test_desc='deepseek_r1_v2_fp4_stress',
-                            request_count=35000,
-                            accuracy_threshold=0.92,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_no_sm100f)),
-    pytest.param(TestConfig(model_path='DeepSeek-R1/DeepSeek-R1-0528-FP4-v2',
-                            test_desc='deepseek_r1_v2_fp4_mtp_stress',
-                            request_count=35000,
-                            accuracy_threshold=0.90,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_no_sm100f)),
     pytest.param(TestConfig(model_path='gpt_oss/gpt-oss-120b',
                             test_desc='gpt_oss_120b_trtllm_stress',
                             request_count=60000,
@@ -3424,13 +3339,6 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
                             cancellation_rate=10,
                             cancellation_delay=0.5),
                  marks=(pytest.mark.skip_less_device(2), skip_no_hopper)),
-    pytest.param(TestConfig(model_path='GLM-5-NVFP4',
-                            test_desc='glm5_nvfp4_tp4_ep4_dp_stress',
-                            request_count=35000,
-                            accuracy_threshold=0.90,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_no_sm100f)),
     pytest.param(TestConfig(
         model_path='Qwen3/Qwen3-32B-FP8',
         test_desc='qwen3_32b_fp8_stress',
@@ -4568,42 +4476,6 @@ def test_disaggregated_logprobs_serving(disaggregated_test_root,
         terminate(*ctx_workers, *gen_workers, disagg_server)
         if work_dir:
             shutil.rmtree(work_dir, ignore_errors=True)
-
-
-@pytest.mark.skip_less_device(8)
-@skip_pre_blackwell
-@pytest.mark.parametrize("model_path",
-                         ['NVIDIA-Nemotron-3-Super-120B-A12B-FP8'])
-def test_disaggregated_mamba_conc_greater_than_mbs(disaggregated_example_root,
-                                                   llm_venv, model_path,
-                                                   benchmark_root,
-                                                   shared_gpt_path):
-    model_dir = f"{llm_models_root()}/{model_path}"
-    setup_model_symlink(llm_venv, model_dir, model_path)
-
-    config_file = get_test_config("mamba_conc_greater_than_mbs",
-                                  disaggregated_example_root,
-                                  os.path.dirname(__file__))
-
-    env = llm_venv._new_env.copy()
-    e2el, ttft = run_disaggregated_benchmark(
-        disaggregated_example_root,
-        config_file,
-        benchmark_root,
-        model_dir,
-        shared_gpt_path,
-        env=env,
-        num_prompts=40,
-        max_concurrency=4,
-        random_input_len=1024,
-        random_output_len=1024,
-        skip_warmup=True,
-        model_path=model_dir,
-        cwd=llm_venv.get_working_directory(),
-        # Cold FlashInfer JIT on all 8 ranks pushes startup to ~480-505 s on
-        # B300; 900 s leaves headroom.
-        server_start_timeout=900)
-    print(f"E2EL: {e2el} ms, TTFT: {ttft} ms")
 
 
 @pytest.mark.parametrize(

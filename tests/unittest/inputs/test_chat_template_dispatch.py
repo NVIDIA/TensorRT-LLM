@@ -398,6 +398,8 @@ class TestPythonChatTemplate:
         [(False, "native-rendered"), (True, [1, 2, 3])],
     )
     def test_uses_native_renderer_without_jinja_template(self, enable_tokenize, expected):
+        import copy
+
         class NativeTokenizer:
             chat_template = None
 
@@ -408,13 +410,15 @@ class TestPythonChatTemplate:
                 raise AssertionError("Jinja resolution should be bypassed")
 
             def apply_chat_template(self, conversation, **kwargs):
-                self.captured = (conversation, kwargs)
+                self.captured = (copy.deepcopy(conversation), kwargs)
                 return [1, 2, 3] if kwargs["tokenize"] else "native-rendered"
 
         class Processor:
             chat_template = None
 
-        conversation = [ConversationMessage(role="user", content="hello", media=[])]
+        conversation = [
+            ConversationMessage(role="user", content="hello", media=[], content_parts=["hello"])
+        ]
         tools = [{"type": "function", "function": {"name": "echo"}}]
         inner_tokenizer = NativeTokenizer()
 
@@ -432,7 +436,7 @@ class TestPythonChatTemplate:
 
         assert result == expected
         captured_conversation, captured_kwargs = inner_tokenizer.captured
-        assert captured_conversation == conversation
+        assert captured_conversation == [{"role": "user", "content": "hello"}]
         assert captured_kwargs == {
             "tools": tools,
             "tokenize": enable_tokenize,

@@ -68,6 +68,7 @@ from tensorrt_llm._torch.distributed import (
     MiniMaxAllReduceRMS,
     allgather,
 )
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._native import namespace_of
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.kernels.index_k_producer import (
     index_k_producer_cache as _index_k_producer_cache,
@@ -5287,6 +5288,7 @@ def _pin_allreduce_heuristic(rank: int) -> bool:
     return off
 
 
+@PrefillCudaGraph.supported()
 class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx(MiniMaxM3ForCausalLM):
     """MiniMax-M3.1 context (prefill) worker, sm_107, TP2 attention + EP2 experts, text only.
 

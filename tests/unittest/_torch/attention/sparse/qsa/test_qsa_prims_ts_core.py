@@ -722,8 +722,11 @@ def test_decode_graph_replay_survives_prefill_workspace_growth(
     )  # fmt: skip
     assert wrapper._prepared_plan is not prepared()
     del wrapper
+    drops = prims_ts_core.plan_drops()
     _sparse_gqa(*large_prefill[:7], is_decode=False, **kwargs)
     assert core._workspace is not workspace(), "the large prefill must grow the workspace"
+    # A capture pass reads this to keep its eager forwards, which prepare dropped shapes again.
+    assert prims_ts_core.plan_drops() == drops + 1
     gc.collect()
     assert eager_plan() is None
     assert prepared() is not None

@@ -3,6 +3,7 @@
 
 import asyncio
 import contextlib
+import os
 import time
 
 import pytest
@@ -33,6 +34,30 @@ def is_idle_heartbeat(stats: dict) -> bool:
     )
 
 
+_PP_ASYNC_RELAY_ENV = "TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE"
+
+
+def _inline_pp_relay(pp_size: int) -> contextlib.AbstractContextManager:
+    """Keep pipeline parallelism on the inline sample-state relay.
+
+    ``validate_stats`` expects the micro-batch ids of the inline relay, which
+    has ``pp_size`` micro-batch slots. The async relay
+    (TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE=1) uses more slots and moves the id
+    every iteration. The variable is pinned only when the inherited value is
+    not the default, so the environment the test-session MPI pools were
+    spawned with, and so their reuse, stays unchanged in CI.
+
+    Args:
+        pp_size: Pipeline-parallel size of the LLM under test.
+
+    Returns:
+        A context manager to build the LLM in.
+    """
+    if pp_size > 1 and os.environ.get(_PP_ASYNC_RELAY_ENV, "0") != "0":
+        return altered_env(**{_PP_ASYNC_RELAY_ENV: "0"})
+    return contextlib.nullcontext()
+
+
 def validate_stats(
     *,
     results,
@@ -44,6 +69,12 @@ def validate_stats(
     enable_chunked_prefill=False,
     enable_iter_req_stats=False,
 ):
+    """Check the iteration stats of one request.
+
+    With ``pp_size > 1`` the micro-batch id checks assume the inline
+    sample-state relay (``pp_size`` micro-batch slots); the harnesses build
+    their LLMs in ``_inline_pp_relay`` for that.
+    """
     assert results
     for iter, result in enumerate(results):
         ifbStats = result["inflightBatchingStats"]
@@ -84,15 +115,15 @@ def validate_stats(
             assert len(req_stats) == 1, f"iter: {iter}"
             req_stat = req_stats[0]
             if iter < (context_iterations - 1):
-                # If use_overlap, the stats are one iteration ahead
-                assert (
-                    req_stat["stage"] == "GENERATION_IN_PROGRESS"
-                    if use_overlap
-                    else "CONTEXT_IN_PROGRESS"
-                ), f"iter: {iter}"
-                assert req_stat["contextPrefillPosition"] == prompt_len if use_overlap else 32, (
-                    f"iter: {iter}"
-                )
+                # With the overlap scheduler or pipeline parallelism the request
+                # stats are one iteration ahead: the first chunk already reports
+                # the whole prompt prefilled. Otherwise they show the first
+                # chunk: max_num_tokens (32) prefilled.
+                stats_ahead = use_overlap or pp_size > 1
+                expected_stage = "GENERATION_IN_PROGRESS" if stats_ahead else "CONTEXT_IN_PROGRESS"
+                assert req_stat["stage"] == expected_stage, f"iter: {iter}"
+                expected_position = prompt_len if stats_ahead else 32
+                assert req_stat["contextPrefillPosition"] == expected_position, f"iter: {iter}"
                 assert req_stat["numGeneratedTokens"] == 0, f"iter: {iter}"
             elif iter < (context_iterations - 1 + generation_iterations):
                 assert req_stat["stage"] == "GENERATION_IN_PROGRESS", f"iter: {iter}"
@@ -192,16 +223,8 @@ def llm_get_stats_test_harness(
             )
         )
 
-    # Since we need to check pp's internal states, we disable the async broadcast
-    # to get a deterministic behavior.
-    env_ctx = (
-        altered_env(TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE="0")
-        if pp_size > 1
-        else contextlib.nullcontext()
-    )
-
     with (
-        env_ctx,
+        _inline_pp_relay(pp_size),
         LLM(
             model=llama_model_path,
             kv_cache_config=global_kvcache_config,
@@ -282,13 +305,16 @@ def llm_get_stats_async_test_harness(
             )
         )
 
-    with LLM(
-        model=llama_model_path,
-        kv_cache_config=global_kvcache_config,
-        tensor_parallel_size=tp_size,
-        pipeline_parallel_size=pp_size,
-        **llm_args_extra,
-    ) as llm:
+    with (
+        _inline_pp_relay(pp_size),
+        LLM(
+            model=llama_model_path,
+            kv_cache_config=global_kvcache_config,
+            tensor_parallel_size=tp_size,
+            pipeline_parallel_size=pp_size,
+            **llm_args_extra,
+        ) as llm,
+    ):
         max_tokens = 6
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_args_extra)
 

@@ -4578,7 +4578,8 @@ class Linear(nn.Module):
                 Marlin by default on SM120/121.
                 Configure via nvfp4_gemm_config.allowed_backends in extra_llm_api_options.yaml.
             mxfp8_allowed_backends: Candidates for automatic MXFP8 GEMM selection.
-                Defaults to FlashInfer CUTLASS, FlashInfer CuTeDSL and CuTeDSL Swap-AB.
+                Defaults to FlashInfer CUTLASS, FlashInfer CuTeDSL, CuTeDSL Swap-AB,
+                CuTeDSL Dense and TRT-LLM CUTLASS.
                 Explicit TRTLLM_MXFP8_GEMM_BACKEND overrides retain their routing policy.
         """
         from ..distributed import AllReduce

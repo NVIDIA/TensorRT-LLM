@@ -162,6 +162,11 @@ class DFlashRuntimePolicy:
     uses_paged_context: Optional[Callable[[Mapping, bool], bool]] = None
     # The target worker can do rejection sampling over the flattened Helix TP group.
     supports_helix_rejection_sampling: bool = False
+    # The target keeps a standalone DSpark drafter's context in its worker's buffers or in the target KV cache
+    # manager's draft layers, so the engine builds no separate draft KV cache manager for it. The model loader
+    # reads this off the routed target class before the model is built, so it takes effect only where
+    # ``runtime_hooks`` is a class attribute.
+    standalone_dspark_owns_context: bool = False
 
 
 class KvBalancedAdmissionPlanner(Protocol):
@@ -351,7 +356,9 @@ class RuntimeHooks:
     # A subclass of the KV cache manager class the engine resolves for the model's own KV cache; the
     # engine builds this subclass instead (KvCacheCreator rejects a class that is not a subclass). A
     # separate draft model's KV cache manager is resolved from the draft model and does not use it.
-    # None keeps the resolved class.
+    # A `MambaHybridCacheManagerV2` subclass for a model whose class declares no recurrent state is
+    # built by the attention-only or MLA branch of `_create_kv_cache_manager`; the recurrent-state
+    # developer guide says what it then handles itself. None keeps the resolved class.
     kv_cache_manager_cls: Optional[type] = None
     # A subclass of the attention backend class the engine resolves for the model (``attn_backend`` and the model's
     # sparse attention parameters); the engine uses this subclass instead, and with it the subclass's metadata class

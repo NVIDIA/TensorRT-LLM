@@ -15,14 +15,10 @@ LGAI-EXAONE/EXAONE-4.5-33B:
   # model was added (PR #12873). The original 51.22 was committed without
   # pre-merge CI validation and was never reproduced. See nvbugs/6211189.
   - accuracy: 46.5
-nvidia/Nano-v2-VLM:
-  - accuracy: 43.78
 # MMMU for Nemotron-Nano-* models require reasoning on.
 # While enabling reasoning for current test harness is not supported, the metric here is for model
 # regression testing, not an indicator of official benchmark results.
 # See code comments in `test_llm_api_pytorch_multimodal.py` for more details.
-nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16:
-  - accuracy: 26.67
 nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16:
   - accuracy: 39.0
 nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8:

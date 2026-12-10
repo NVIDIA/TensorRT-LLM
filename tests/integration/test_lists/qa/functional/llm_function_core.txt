@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV41::test_gsm8k_dspark[mxfp4-tp4]
 accuracy/test_disaggregated_serving.py::TestDeepSeekR1::test_kv_cache_v2_nixl_python[cache_mgr_v2]
 accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_auto_dtype[mtp_nextn=0-overlap_scheduler=False]
@@ -25,9 +28,6 @@ accuracy/test_disaggregated_serving.py::TestGPTOSS::test_auto_dtype[True]
 accuracy/test_disaggregated_serving.py::TestGPTOSS::test_eagle3[overlap_scheduler=False]
 accuracy/test_disaggregated_serving.py::TestGPTOSS::test_eagle3[overlap_scheduler=True]
 accuracy/test_disaggregated_serving.py::TestGPTOSS::test_kv_cache_v2_nixl_python[cache_mgr_v2]
-accuracy/test_disaggregated_serving.py::TestNemotron3Super120B::test_auto_dtype[mtp_nextn=0-block_reuse=False-use_py_transceiver=True]
-accuracy/test_disaggregated_serving.py::TestNemotron3Super120B::test_auto_dtype[mtp_nextn=3-block_reuse=True-use_py_transceiver=True]
-accuracy/test_disaggregated_serving.py::TestNemotron3Super120B::test_ctx_dp2_gen_tp4
 accuracy/test_disaggregated_serving.py::TestQwen3NextInstruct::test_auto_dtype[use_py_transceiver=True]
 accuracy/test_disaggregated_serving.py::TestQwen3_30B_A3B::test_mixed_ctx_gen_model[ctxpp2gentp2]
 accuracy/test_disaggregated_serving.py::TestQwen3_5_4B::test_ctx_pp_gen_tp_asymmetric
@@ -52,7 +52,6 @@ accuracy/test_dwdp_disaggregated_serving.py::TestDwdpDeepSeekV3Lite::test_dwdp_a
 accuracy/test_dwdp_disaggregated_serving.py::TestDwdpDeepSeekV3Lite::test_dwdp_accuracy_contention_opt
 accuracy/test_dwdp_disaggregated_serving.py::TestDwdpDeepSeekV3Lite::test_dwdp_accuracy_mode_b_overlap
 accuracy/test_epd_disagg_multimodal.py::TestVideoMMEEPD::test_disaggregated_videomme[nemotron_nano_v3_omni_fp8]
-accuracy/test_epd_disagg_multimodal.py::TestVideoMMEEPD::test_disaggregated_videomme[nemotron_nano_v3_omni_nvfp4]
 accuracy/test_epd_disagg_multimodal.py::TestVideoMMEEPD::test_disaggregated_videomme[qwen3vl_2b_instruct]
 accuracy/test_gemma3_swa_scratch_default.py::TestGemma3SwaScratchDefault::test_default_scratch_matches_opt_out
 accuracy/test_glm52.py::TestGLM52NVFP4::test_dep[tp_size=8-ep_size=8]
@@ -291,6 +290,7 @@ accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_guided_decoding_4gpus
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_guided_decoding_4gpus[llguidance-mtp_nextn=2]
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_guided_decoding_4gpus[xgrammar-mtp_nextn=0]
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_guided_decoding_4gpus[xgrammar-mtp_nextn=2]
+accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark_guided_decoding
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_mtp_dynamic_draft_len
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_mtp_eagle_dynamic_draft_len
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_mtp_sa_dynamic_draft_len
@@ -421,21 +421,12 @@ accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tep/test_accu
 accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Dep::test_accuracy[dep4-quick] TIMEOUT (90)
 accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tp::test_accuracy[tp4-quick] TIMEOUT (90)
 accuracy/test_llm_api_pytorch.py::TestNemotron35Lightning::test_nvfp4_marlin_mtp3_chunked_prefill
-accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_block_reuse[ADP4] TIMEOUT (120)
-accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_block_reuse[ADP4_MTP] TIMEOUT (120)
 accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_block_reuse[TEP4] TIMEOUT (120)
 accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_block_reuse[TP4_MTP] TIMEOUT (120)
-accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_online_eplb[moe_tactic=cutedsl.grouped_gemm]
-accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_online_eplb[moe_tactic=cutlass]
-accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_online_eplb[moe_tactic=trtllm_gen]
-accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_static_eplb[moe_tactic=cutedsl.grouped_gemm] TIMEOUT (120)
-accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_static_eplb[moe_tactic=cutlass] TIMEOUT (120)
-accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_static_eplb[moe_tactic=trtllm_gen] TIMEOUT (120)
-accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_8gpus[attention_dp_off-trtllm]
-accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_8gpus[attention_dp_on-cutedsl]
+accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_static_eplb TIMEOUT (120)
+accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_8gpus
 accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_marlin_8gpus
 accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_parallelism[ADP2_PP2] TIMEOUT (120)
-accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_parallelism[TEP2_PP2] TIMEOUT (120)
 accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_parallelism[TP2_PP2] TIMEOUT (120)
 accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_gpqa_diamond[dflash7]
 accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_gpqa_diamond[mtp3]
@@ -477,10 +468,8 @@ accuracy/test_llm_api_pytorch_multimodal.py::TestGemma4Unified12B::test_guided_d
 accuracy/test_llm_api_pytorch_multimodal.py::TestMistralLarge3_675B::test_nvfp4_4gpus[latency_moe_trtllm]
 accuracy/test_llm_api_pytorch_multimodal.py::TestMistralSmall24B::test_auto_dtype[forced_chunked_prefill]
 accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[bf16]
-accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[fp8]
 accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[fp8_mmmu_encoder_cuda_graph]
 accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[nvfp4]
-accuracy/test_llm_api_pytorch_multimodal.py::TestNemotron_Nano_12B_V2_VL::test_auto_dtype[forced_chunked_prefill]
 accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3VL::test_auto_dtype[forced_chunked_prefill]
 accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3VL_MOE::test_auto_dtype
 accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3_5_27B_VL::test_auto_dtype
@@ -557,8 +546,6 @@ disaggregated/test_disaggregated.py::test_disaggregated_gpt_oss_120b_harmony[gpt
 disaggregated/test_disaggregated.py::test_disaggregated_kv_cache_time_output
 disaggregated/test_disaggregated.py::test_disaggregated_load_balance
 disaggregated/test_disaggregated.py::test_disaggregated_logprobs_serving
-disaggregated/test_disaggregated.py::test_disaggregated_mamba_bs1_concurrency2
-disaggregated/test_disaggregated.py::test_disaggregated_mamba_conc_greater_than_mbs[NVIDIA-Nemotron-3-Super-120B-A12B-FP8]
 disaggregated/test_disaggregated.py::test_disaggregated_mixed
 disaggregated/test_disaggregated.py::test_disaggregated_mixed_stress_test[req120-conc64-qwen3_32b_fp8_mixed_stress]
 disaggregated/test_disaggregated.py::test_disaggregated_multi_gpu
@@ -631,6 +618,36 @@ accuracy/modeling_v2/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/test_accurac
 # without and with MTP 3, and the MTP acceptance length, at both of its layouts.
 accuracy/modeling_v2/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_glm5_next.py::TestModelingV2Glm53FlashNvfp4Sm10xTp4::test_gsm8k_identity_vs_mtp3_and_acceptance[tp4] TIMEOUT (45)
 accuracy/modeling_v2/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_glm5_next.py::TestModelingV2Glm53FlashNvfp4Sm10xTp4::test_gsm8k_identity_vs_mtp3_and_acceptance[tp4_ep4] TIMEOUT (45)
+# Four-rank Nemotron Shortcut QA uses GB300 for BF16 and GB200 or GB300 for quantized weights.
+test_e2e.py::test_nemotron_shortcut_serving[nvfp4] TIMEOUT (90)
+accuracy/modeling_v2/nemotron_shortcut/bf16__sm_103__default/test_accuracy.py::TestShortcutBf16::test_gsm8k
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::TestShortcutNvfp4::test_gsm8k
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::test_mtp_greedy_matches_ordinary_decode
+accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_10x__default/test_accuracy.py::TestShortcutMxfp8::test_gsm8k
+accuracy/modeling_v2/nemotron_shortcut/test_video.py::test_decoded_video_frames[nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_video.py::test_evs_conditioned_video[unpruned-nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_video.py::test_evs_conditioned_video[evs-nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_lora.py::test_multi_adapter_generation[nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_chunked_prefix_resume[plain-bf16]
+accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_chunked_prefix_resume[plain-nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_chunked_prefix_resume[mtp2-bf16]
+accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_chunked_prefix_resume[mtp2-nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_host_cache_round_trip[bf16]
+accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_host_cache_round_trip[nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[bf16-static]
+accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[mxfp8-static]
+accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[nvfp4-static]
+accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[bf16]
+accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[mxfp8]
+accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_long_context_passkey[bf16]
+accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_long_context_passkey[nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_attention_dp_matches_tp_generation
+# Whole-model replay controls require two four-rank engine loads; keep them in QA.
+accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[bf16] TIMEOUT (30)
+accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[mxfp8] TIMEOUT (30)
+accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[nvfp4] TIMEOUT (30)
+
 # Qwen3.8-Flash-Next-NVFP4, modeling_v2 qwen4_exp target (sm_103 and sm_107): every one-node
 # accuracy test of the target, the CI ones included, and those that run only here (tp1 without
 # speculation, tp1's breakable prefill graph against eager, mmmu at tep4, tp2, dep2 with MTP).

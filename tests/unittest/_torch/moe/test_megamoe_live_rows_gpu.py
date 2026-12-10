@@ -104,7 +104,7 @@ def _drop_worker(real_requests_by_rank: tuple, combine_format: str, routing: str
 @contextmanager
 def _megamoe_layer(combine_format: str, routing: str, rows: int = _REQUESTS * _ROWS_PER_REQUEST):
     """One MegaMoE CuteDSL layer on this rank, the same inputs and weights on every rank."""
-    from _torch.moe.moe_test_utils import MoeBackendType
+    from _torch.moe.moe_test_utils import MoeTestFamily
     from _torch.moe.quantize_utils import FP8BlockScalesQuantizeUtil, get_test_quant_params
     from _torch.moe.test_moe_module import (
         _create_mapping_for_parallel_mode,
@@ -131,7 +131,7 @@ def _megamoe_layer(combine_format: str, routing: str, rows: int = _REQUESTS * _R
     mapping = _create_mapping_for_parallel_mode(_WORLD, "DEP")
     mapping.rank = rank
     torch.cuda.set_device(rank)
-    backend_name = MoeBackendType.MEGAMOE_CUTEDSL.value
+    backend_name = MoeTestFamily.MEGAMOE_CUTEDSL.value
     _ensure_dist_for_megamoe(backend_name, rank, _WORLD)
     shared = routing == _FUSED_SHARED
     dsv4 = routing == "dsv4" or shared
@@ -157,7 +157,7 @@ def _megamoe_layer(combine_format: str, routing: str, rows: int = _REQUESTS * _R
             routing_method = RenormalizeMoeRoutingMethod(top_k=top_k, force_enable_pytorch_op=True)
             router_logits = torch.randn((rows, num_experts), dtype=dtype, device="cuda")
         quantize_util_cls, quant_config, quant_kwargs = get_test_quant_params(
-            QuantAlgo.NVFP4, x, MoeBackendType.MEGAMOE_CUTEDSL
+            QuantAlgo.NVFP4, x, MoeTestFamily.MEGAMOE_CUTEDSL
         )
         quant_kwargs.pop("ref_cls", None)
         quantize_util = quantize_util_cls(
@@ -181,7 +181,7 @@ def _megamoe_layer(combine_format: str, routing: str, rows: int = _REQUESTS * _R
             dtype=dtype,
             mapping=mapping,
             quant_config=quant_config,
-            moe_backend=backend_name,
+            impl_id="trtllm.cutedsl.mega_moe.nvfp4",
             max_num_tokens=max(256, rows),
         )
         if shared:

@@ -4180,6 +4180,8 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
 class ModelingV2MiniMaxM3Nvfp4Sm103Tp8(
     DecoderModelForCausalLM[MiniMaxM3Tp8ModelingV2, PretrainedConfig]
 ):
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
     """MiniMax-M3 NVFP4 / sm_103 / tp8, text only, with one-model Eagle3 or no speculation.
 
     The shell owns the vocab-parallel BF16 ``lm_head`` and the logits processor (``DecoderModelForCausalLM``); with

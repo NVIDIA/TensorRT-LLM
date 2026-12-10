@@ -1,0 +1,541 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Columnar Frame decoder and per-sequence state tracker for trtllm.engine.v1."""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Collection
+from typing import TypeVar
+
+from google.protobuf.message import Message as ProtoMessage
+
+from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.contracts.engine.v1 import wire_codec
+
+from .errors import EngineProtocolError
+
+_T = TypeVar("_T")
+
+__all__ = [
+    "DecodedPromptLogprobs",
+    "DecodedRow",
+    "DecodedTimeBreakdown",
+    "FrameDecoder",
+    "SequenceAssemblyState",
+    "decode_prompt_logprobs_proto",
+    "finish_reason_to_str",
+]
+
+_FINISH_TO_STR: dict[int, str | None] = {
+    pb.common_pb2.FINISH_REASON_NOT_FINISHED: None,
+    pb.common_pb2.FINISH_REASON_END_ID: "stop",
+    pb.common_pb2.FINISH_REASON_STOP_SEQUENCE: "stop",
+    pb.common_pb2.FINISH_REASON_LENGTH: "length",
+    pb.common_pb2.FINISH_REASON_TIMED_OUT: "timeout",
+    pb.common_pb2.FINISH_REASON_CANCELLED: "cancelled",
+    pb.common_pb2.FINISH_REASON_ERROR: None,
+    pb.common_pb2.FINISH_REASON_CONTEXT_DONE: "length",
+}
+
+_VALID_FINISHES: frozenset[int] = frozenset(_FINISH_TO_STR)
+_MAX_CONTINUATION_ENTRIES = 1_000_000
+_MAX_CONTINUATION_FRAGMENTS = 10_000
+
+
+def finish_reason_to_str(finish: int) -> str | None:
+    """Map trtllm.engine.v1.FinishReason enum to native CompletionOutput finish_reason string."""
+    return _FINISH_TO_STR.get(int(finish), None)
+
+
+def _unpack_le_int(raw: bytes, fmt_char: str, count: int, name: str) -> list[int]:
+    return [int(v) for v in wire_codec._unpack_col(raw, fmt_char, count, name)]
+
+
+def _unpack_le_float(raw: bytes, fmt_char: str, count: int, name: str) -> list[float]:
+    return [float(v) for v in wire_codec._unpack_col(raw, fmt_char, count, name)]
+
+
+@dataclasses.dataclass
+class DecodedPromptLogprobs:
+    """Reassembled inline PromptLogprobs."""
+
+    start: int = 0
+    ids: list[int] = dataclasses.field(default_factory=list)
+    sampled: list[float] = dataclasses.field(default_factory=list)
+    ranks: list[int] = dataclasses.field(default_factory=list)
+    topk: list[list[tuple[int, float]]] = dataclasses.field(default_factory=list)
+    complete: bool = False
+
+
+@dataclasses.dataclass
+class DecodedTimeBreakdown:
+    """Reassembled inline TimeBreakdown across continuation rows."""
+
+    steps: list[ProtoMessage] = dataclasses.field(default_factory=list)
+    ctx_chunks: list[ProtoMessage] = dataclasses.field(default_factory=list)
+    ctx_gpu_forward_ms: float | None = None
+    ctx_gpu_sample_ms: float | None = None
+    complete: bool = False
+
+
+def decode_prompt_logprobs_proto(plp: ProtoMessage) -> DecodedPromptLogprobs:
+    """Decode inline columnar bytes of output_pb2.PromptLogprobs into lists."""
+    count = int(plp.count)
+    start = int(plp.start)
+    if count == 0:
+        return DecodedPromptLogprobs(start=start, complete=not bool(plp.has_more))
+
+    ids = _unpack_le_int(plp.ids, "i", count, "prompt_logprobs.ids")
+    sampled = _unpack_le_float(plp.sampled, "f", count, "prompt_logprobs.sampled")
+    ranks = (
+        _unpack_le_int(plp.rank, "I", count, "prompt_logprobs.rank") if plp.rank else [0] * count
+    )
+    topk: list[list[tuple[int, float]]] = [[] for _ in range(count)]
+    if plp.topk_offsets:
+        offsets = _unpack_le_int(plp.topk_offsets, "I", count + 1, "prompt_logprobs.topk_offsets")
+        if offsets[0] != 0:
+            raise EngineProtocolError(f"prompt_logprobs.topk_offsets[0]={offsets[0]} != 0")
+        for i in range(count):
+            if offsets[i] > offsets[i + 1]:
+                raise EngineProtocolError(f"prompt_logprobs.topk_offsets not monotonic at {i}")
+        total = offsets[-1]
+        c_ids = (
+            _unpack_le_int(plp.topk_ids, "i", total, "prompt_logprobs.topk_ids")
+            if total > 0
+            else []
+        )
+        c_lps = (
+            _unpack_le_float(plp.topk_logprobs, "f", total, "prompt_logprobs.topk_logprobs")
+            if total > 0
+            else []
+        )
+        for i in range(count):
+            c0, c1 = offsets[i], offsets[i + 1]
+            topk[i] = [(c_ids[j], c_lps[j]) for j in range(c0, c1)]
+
+    return DecodedPromptLogprobs(
+        start=start,
+        ids=ids,
+        sampled=sampled,
+        ranks=ranks,
+        topk=topk,
+        complete=not bool(plp.has_more),
+    )
+
+
+def _extend_aligned(
+    target: list[_T | None],
+    prev_len: int,
+    values: list[_T | None] | None,
+) -> None:
+    if values is not None:
+        if len(target) < prev_len:
+            target.extend([None] * (prev_len - len(target)))
+        target.extend(values)
+
+
+@dataclasses.dataclass
+class SequenceAssemblyState:
+    """Per-(handle, seq) stateful token/logprobs/fragment tracker."""
+
+    handle: int
+    seq: int
+    token_ids: list[int] = dataclasses.field(default_factory=list)
+    lp_sampled: list[float | None] = dataclasses.field(default_factory=list)
+    lp_rank: list[int | None] = dataclasses.field(default_factory=list)
+    lp_topk: list[list[tuple[int, float]] | None] = dataclasses.field(default_factory=list)
+    cum_logprob: float | None = None
+    has_cum_logprob: bool = False
+    decoding_iter: int = 0
+    cached_tokens: int = 0
+    avg_decoded_tokens_per_iter: float | None = None
+    ctx_chunks: ProtoMessage | None = None
+    finish: int = pb.common_pb2.FINISH_REASON_NOT_FINISHED
+    stop_index: int = wire_codec.NO_STOP_INDEX
+    prompt_logprobs_buf: DecodedPromptLogprobs | None = None
+    prompt_logprobs_fragments: int = 0
+    time_breakdown_buf: DecodedTimeBreakdown | None = None
+    time_breakdown_fragments: int = 0
+
+
+@dataclasses.dataclass
+class DecodedRow:
+    """One decoded, stateful row ready for per-request delivery."""
+
+    frame_seq: int
+    iter_first: int
+    iter_last: int
+    handle: int
+    seq: int
+    tokens: list[int]
+    replace_from: int
+    all_token_ids: list[int]
+    finish: int
+    row_flags: int
+    stop_index: int
+    cum_logprob: float | None
+    decoding_iter: int
+    cached_tokens: int
+    lp_sampled: list[float] | None = None
+    lp_rank: list[int] | None = None
+    lp_topk: list[list[tuple[int, float]]] | None = None
+    has_logprobs: bool = False
+    omit_first_logprob: bool = False
+    has_cum_logprob: bool = False
+    avg_decoded_tokens_per_iter: float | None = None
+    ctx_chunks: ProtoMessage | None = None
+    prompt_info: ProtoMessage | None = None
+    prompt_logprobs: DecodedPromptLogprobs | None = None
+    final_info: ProtoMessage | None = None
+    time_breakdown: DecodedTimeBreakdown | None = None
+    step_metrics: ProtoMessage | None = None
+    error: ProtoMessage | None = None
+
+    @property
+    def is_first_row(self) -> bool:
+        return bool(self.row_flags & wire_codec.ROW_FLAG_FIRST_ROW)
+
+    @property
+    def is_seq_final(self) -> bool:
+        return bool(self.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL)
+
+    @property
+    def is_request_done(self) -> bool:
+        return bool(self.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE)
+
+
+class FrameDecoder:
+    """Stateful columnar Frame decoder for a single SessionClient."""
+
+    def __init__(self, *, accumulate_tokens: bool = True) -> None:
+        self._states: dict[tuple[int, int], SequenceAssemblyState] = {}
+        self._accumulate_tokens = bool(accumulate_tokens)
+
+    def clear_handle(self, handle: int) -> None:
+        """Drop state for all sequences of a finished handle."""
+        for key in [k for k in self._states if k[0] == handle]:
+            self._states.pop(key, None)
+
+    def clear_all(self) -> None:
+        self._states.clear()
+
+    def get_state(self, handle: int, seq: int = 0) -> SequenceAssemblyState | None:
+        return self._states.get((handle, seq))
+
+    def _get_or_create_state(self, handle: int, seq: int) -> SequenceAssemblyState:
+        key = (handle, seq)
+        st = self._states.get(key)
+        if st is None:
+            st = SequenceAssemblyState(handle=handle, seq=seq)
+            self._states[key] = st
+        return st
+
+    def decode(
+        self,
+        frame: ProtoMessage | wire_codec.DecodedFrame,
+        *,
+        active_handles: Collection[int] | None = None,
+    ) -> list[DecodedRow]:
+        """Decode all rows of an output_pb2.Frame or pre-decoded wire_codec.DecodedFrame."""
+        if isinstance(frame, wire_codec.DecodedFrame):
+            raw_rows = frame.rows
+        else:
+            try:
+                raw_rows = wire_codec.decode_frame(frame)
+            except ValueError as exc:
+                raise EngineProtocolError(
+                    f"Invalid columnar Frame(seq={frame.frame_seq}): {exc}"
+                ) from exc
+
+        decoded_rows: list[DecodedRow] = []
+        frame_seq = int(frame.frame_seq)
+        iter_first = int(frame.iter_first)
+        iter_last = int(frame.iter_last)
+
+        for row in raw_rows:
+            if active_handles is not None and row.handle not in active_handles:
+                self.clear_handle(row.handle)
+                continue
+            drow = self._apply_row(
+                row,
+                frame_seq=frame_seq,
+                iter_first=iter_first,
+                iter_last=iter_last,
+            )
+            decoded_rows.append(drow)
+            if drow.is_request_done:
+                self.clear_handle(drow.handle)
+        return decoded_rows
+
+    def _apply_row(
+        self,
+        row: wire_codec.FrameRow,
+        *,
+        frame_seq: int,
+        iter_first: int,
+        iter_last: int,
+    ) -> DecodedRow:
+        st = self._get_or_create_state(row.handle, row.seq)
+        row_flags = int(row.row_flags)
+
+        has_logprobs = bool(row_flags & wire_codec.ROW_FLAG_HAS_LOGPROBS)
+        omit_first_logprob = (
+            has_logprobs
+            and bool(row_flags & wire_codec.ROW_FLAG_OMIT_FIRST_LOGPROB)
+            and bool(row.tokens)
+        )
+        has_cum_logprob = bool(row_flags & wire_codec.ROW_FLAG_HAS_CUM_LOGPROB)
+
+        row_lp_sampled: list[float] | None = None
+        row_lp_rank: list[int] | None = None
+        row_lp_topk: list[list[tuple[int, float]]] | None = None
+        if has_logprobs:
+            if row.lp_sampled is not None:
+                row_lp_sampled = (
+                    list(row.lp_sampled[1:]) if omit_first_logprob else list(row.lp_sampled)
+                )
+            elif not row.tokens:
+                row_lp_sampled = []
+            if row.lp_rank is not None:
+                row_lp_rank = list(row.lp_rank[1:]) if omit_first_logprob else list(row.lp_rank)
+            if row.lp_topk is not None:
+                row_lp_topk = list(row.lp_topk[1:]) if omit_first_logprob else list(row.lp_topk)
+
+        st_lp_sampled: list[float | None] | None = None
+        st_lp_rank: list[int | None] | None = None
+        st_lp_topk: list[list[tuple[int, float]] | None] | None = None
+        if row_lp_sampled is not None:
+            st_lp_sampled = [None, *row_lp_sampled] if omit_first_logprob else list(row_lp_sampled)
+        if row_lp_rank is not None:
+            st_lp_rank = [None, *row_lp_rank] if omit_first_logprob else list(row_lp_rank)
+        if row_lp_topk is not None:
+            st_lp_topk = [None, *row_lp_topk] if omit_first_logprob else list(row_lp_topk)
+
+        if row.replace_from != wire_codec.NO_REPLACE_FROM:
+            raise EngineProtocolError(
+                f"Unexpected beam replace_from={row.replace_from} on non-beam client"
+            )
+
+        if self._accumulate_tokens:
+            prev_len = len(st.token_ids)
+            if row.tokens:
+                st.token_ids.extend(row.tokens)
+            _extend_aligned(st.lp_sampled, prev_len, st_lp_sampled)
+            _extend_aligned(st.lp_rank, prev_len, st_lp_rank)
+            _extend_aligned(st.lp_topk, prev_len, st_lp_topk)
+
+        if has_cum_logprob and row.cum_logprob is not None:
+            st.cum_logprob = float(row.cum_logprob)
+            st.has_cum_logprob = True
+        if row.decoding_iter:
+            st.decoding_iter = int(row.decoding_iter)
+        if row.cached_tokens:
+            st.cached_tokens = int(row.cached_tokens)
+        if row.avg_decoded_tokens_per_iter is not None:
+            st.avg_decoded_tokens_per_iter = float(row.avg_decoded_tokens_per_iter)
+        if row.stop_index != wire_codec.NO_STOP_INDEX:
+            st.stop_index = int(row.stop_index)
+
+        finish = int(row.finish)
+        synth_error: ProtoMessage | None = None
+        if finish not in _VALID_FINISHES:
+            synth_error = pb.common_pb2.ErrorInfo(
+                code=pb.common_pb2.ERROR_CODE_INTERNAL,
+                message=f"Unknown FinishReason={finish} received from engine",
+            )
+            finish = pb.common_pb2.FINISH_REASON_ERROR
+            row_flags |= wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE
+        st.finish = finish
+
+        prompt_info: ProtoMessage | None = None
+        prompt_logprobs_done: DecodedPromptLogprobs | None = None
+        final_info: ProtoMessage | None = None
+        time_breakdown_done: DecodedTimeBreakdown | None = None
+        step_metrics: ProtoMessage | None = None
+        ctx_chunks: ProtoMessage | None = None
+        error_info: ProtoMessage | None = synth_error
+
+        raw_extra = row.extra
+        if isinstance(raw_extra, (bytes, bytearray, memoryview)):
+            try:
+                extra: ProtoMessage | None = wire_codec._parse_message(
+                    pb.output_pb2.RowExtra, raw_extra
+                )
+            except ValueError as exc:
+                raise EngineProtocolError(
+                    f"Invalid RowExtra in Frame(seq={frame_seq}, handle={row.handle}): {exc}"
+                ) from exc
+        else:
+            extra = raw_extra
+
+        if extra is not None:
+            if extra.HasField("prompt_info"):
+                pinfo: ProtoMessage = extra.prompt_info
+                prompt_info = pinfo
+                if pinfo.HasField("ctx_chunks"):
+                    ctx_chunks = pinfo.ctx_chunks
+                    st.ctx_chunks = ctx_chunks
+                if pinfo.HasField("prompt_logprobs"):
+                    prompt_logprobs_done = self._apply_prompt_logprobs(st, pinfo.prompt_logprobs)
+            if extra.HasField("final_info"):
+                finfo: ProtoMessage = extra.final_info
+                final_info = finfo
+                if finfo.HasField("ctx_chunks"):
+                    ctx_chunks = finfo.ctx_chunks
+                    st.ctx_chunks = ctx_chunks
+                if finfo.HasField("time_breakdown"):
+                    time_breakdown_done = self._apply_time_breakdown(st, finfo.time_breakdown)
+            if extra.HasField("step_metrics"):
+                step_metrics = extra.step_metrics
+            if extra.HasField("error"):
+                error_info = extra.error
+
+        is_terminal_row = bool(
+            row_flags & (wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE)
+        )
+        if is_terminal_row and finish != pb.common_pb2.FINISH_REASON_ERROR:
+            if st.prompt_logprobs_buf is not None:
+                raise EngineProtocolError(
+                    f"Incomplete PromptLogprobs continuation on terminal row "
+                    f"(handle={row.handle}, seq={row.seq})"
+                )
+            if st.time_breakdown_buf is not None:
+                raise EngineProtocolError(
+                    f"Incomplete TimeBreakdown continuation on terminal row "
+                    f"(handle={row.handle}, seq={row.seq})"
+                )
+
+        return DecodedRow(
+            frame_seq=frame_seq,
+            iter_first=iter_first,
+            iter_last=iter_last,
+            handle=row.handle,
+            seq=row.seq,
+            tokens=list(row.tokens),
+            replace_from=row.replace_from,
+            all_token_ids=list(st.token_ids) if self._accumulate_tokens else [],
+            finish=finish,
+            row_flags=row_flags,
+            stop_index=row.stop_index,
+            cum_logprob=st.cum_logprob,
+            decoding_iter=st.decoding_iter,
+            cached_tokens=st.cached_tokens,
+            lp_sampled=row_lp_sampled,
+            lp_rank=row_lp_rank,
+            lp_topk=row_lp_topk,
+            has_logprobs=has_logprobs,
+            omit_first_logprob=omit_first_logprob,
+            has_cum_logprob=has_cum_logprob or st.has_cum_logprob,
+            avg_decoded_tokens_per_iter=st.avg_decoded_tokens_per_iter,
+            ctx_chunks=ctx_chunks,
+            prompt_info=prompt_info,
+            prompt_logprobs=prompt_logprobs_done,
+            final_info=final_info,
+            time_breakdown=time_breakdown_done,
+            step_metrics=step_metrics,
+            error=error_info,
+        )
+
+    def _apply_prompt_logprobs(
+        self, st: SequenceAssemblyState, plp: ProtoMessage
+    ) -> DecodedPromptLogprobs | None:
+        ref_kind = plp.WhichOneof("payload_ref")
+        if ref_kind in ("shm", "blob"):
+            raise EngineProtocolError(
+                f"PromptLogprobs payload_ref={ref_kind} is not supported on inline-only client"
+            )
+        frag = decode_prompt_logprobs_proto(plp)
+        buf = st.prompt_logprobs_buf
+        if buf is None:
+            if len(frag.ids) > _MAX_CONTINUATION_ENTRIES:
+                raise EngineProtocolError(
+                    f"PromptLogprobs entries {len(frag.ids)} exceed limit "
+                    f"{_MAX_CONTINUATION_ENTRIES}"
+                )
+            st.prompt_logprobs_buf = frag
+            st.prompt_logprobs_fragments = 1
+            buf = frag
+        else:
+            st.prompt_logprobs_fragments += 1
+            if st.prompt_logprobs_fragments > _MAX_CONTINUATION_FRAGMENTS:
+                raise EngineProtocolError(
+                    f"PromptLogprobs continuation fragment count {st.prompt_logprobs_fragments} "
+                    f"exceeds limit {_MAX_CONTINUATION_FRAGMENTS}"
+                )
+            expected_start = buf.start + len(buf.ids)
+            if frag.start != expected_start:
+                raise EngineProtocolError(
+                    f"PromptLogprobs continuation start mismatch: got {frag.start}, expected {expected_start}"
+                )
+            if len(buf.ids) + len(frag.ids) > _MAX_CONTINUATION_ENTRIES:
+                raise EngineProtocolError(
+                    f"PromptLogprobs accumulated entries {len(buf.ids) + len(frag.ids)} "
+                    f"exceed limit {_MAX_CONTINUATION_ENTRIES}"
+                )
+            buf.ids.extend(frag.ids)
+            buf.sampled.extend(frag.sampled)
+            buf.ranks.extend(frag.ranks)
+            buf.topk.extend(frag.topk)
+            buf.complete = frag.complete
+        if buf.complete:
+            st.prompt_logprobs_buf = None
+            st.prompt_logprobs_fragments = 0
+            return buf
+        return None
+
+    def _apply_time_breakdown(
+        self, st: SequenceAssemblyState, tb: ProtoMessage
+    ) -> DecodedTimeBreakdown | None:
+        ref_kind = tb.WhichOneof("payload_ref")
+        if ref_kind in ("shm", "blob"):
+            raise EngineProtocolError(
+                f"TimeBreakdown payload_ref={ref_kind} is not supported on inline-only client"
+            )
+        buf = st.time_breakdown_buf
+        if buf is None:
+            buf = DecodedTimeBreakdown()
+            st.time_breakdown_buf = buf
+            st.time_breakdown_fragments = 0
+        st.time_breakdown_fragments += 1
+        if st.time_breakdown_fragments > _MAX_CONTINUATION_FRAGMENTS:
+            raise EngineProtocolError(
+                f"TimeBreakdown continuation fragment count {st.time_breakdown_fragments} "
+                f"exceeds limit {_MAX_CONTINUATION_FRAGMENTS}"
+            )
+        offset = int(tb.steps_offset)
+        if tb.steps:
+            if offset != len(buf.steps):
+                raise EngineProtocolError(
+                    f"TimeBreakdown continuation steps_offset={offset} != current {len(buf.steps)}"
+                )
+            if len(buf.steps) + len(tb.steps) > _MAX_CONTINUATION_ENTRIES:
+                raise EngineProtocolError(
+                    f"TimeBreakdown accumulated steps {len(buf.steps) + len(tb.steps)} "
+                    f"exceed limit {_MAX_CONTINUATION_ENTRIES}"
+                )
+            buf.steps.extend(tb.steps)
+        ctx_offset = int(tb.ctx_chunks_offset)
+        if tb.ctx_chunks:
+            if ctx_offset != len(buf.ctx_chunks):
+                raise EngineProtocolError(
+                    f"TimeBreakdown continuation ctx_chunks_offset={ctx_offset} != current "
+                    f"{len(buf.ctx_chunks)}"
+                )
+            if len(buf.ctx_chunks) + len(tb.ctx_chunks) > _MAX_CONTINUATION_ENTRIES:
+                raise EngineProtocolError(
+                    f"TimeBreakdown accumulated ctx_chunks "
+                    f"{len(buf.ctx_chunks) + len(tb.ctx_chunks)} exceed limit "
+                    f"{_MAX_CONTINUATION_ENTRIES}"
+                )
+            buf.ctx_chunks.extend(tb.ctx_chunks)
+        if tb.HasField("ctx_gpu_forward_ms"):
+            buf.ctx_gpu_forward_ms = float(tb.ctx_gpu_forward_ms)
+        if tb.HasField("ctx_gpu_sample_ms"):
+            buf.ctx_gpu_sample_ms = float(tb.ctx_gpu_sample_ms)
+        if not tb.has_more:
+            buf.complete = True
+            st.time_breakdown_buf = None
+            st.time_breakdown_fragments = 0
+            return buf
+        return None

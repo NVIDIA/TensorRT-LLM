@@ -110,6 +110,7 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     ModelingV2Mode,
@@ -244,6 +245,7 @@ from tensorrt_llm._torch.speculative.interface import (
 from tensorrt_llm._torch.utils import ActType_TrtllmGen, is_torch_compiling
 from tensorrt_llm._utils import mpi_rank, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -2789,6 +2791,12 @@ def _run_routed_chunks(
     return torch.cat(outs)
 
 
+def _piecewise_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
+    """The compiled piecewise prefill CUDA graph (`PrefillTarget`)."""
+    return feature.backend == PrefillCudaGraphBackend.PIECEWISE
+
+
+@PrefillCudaGraph.supported(when=_piecewise_prefill_cuda_graph)
 class PrefillTarget:
     """A step with context rows: prefill chunks, and the mixed steps that carry generation rows beside them. Every
     layer runs in its generic form; the attention core is the MSA backend's for every row."""
@@ -3070,6 +3078,12 @@ class PrefillTarget:
         return output
 
 
+def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
+    """A prefill graph that leaves generation steps uncompiled."""
+    return not feature.compiles_decode
+
+
+@PrefillCudaGraph.supported(when=_decode_left_uncompiled)
 class DecodeTarget:
     """A pure generation step (no context rows), of any width.
 
@@ -5817,6 +5831,8 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp8(
 
     # Keep decode and above-ceiling prefill on their hand-fused eager paths.
     use_fx_for_pcg_fallback = False
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
 
     # The drafter config loads through _draft_loader_moe_kwargs, so speculative_config.moe_tactic
     # selects the drafter as it does built-in. The trunk runs its own expert kernels, which no

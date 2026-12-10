@@ -7,7 +7,8 @@ expert the load balancer's placement puts there, possibly an expert another slot
 The checks reuse the shares test's synthetic checkpoint and its world-size-1 oracle
 (``test_modeling_v2_deepseek_default_shards``): the slots tile every expert of every routed
 layer, and ``load`` fills each slot with exactly the oracle's tensors for its expert, reading
-each expert once per slot that holds it.
+each expert once per slot that holds it. Under online EPLB ``load`` also hands each layer's
+balancer handle this rank's share of the experts.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import torch
 from test_modeling_v2_deepseek_default_shards import (
     _TINY,
     _WS1,
+    _assert_slot_scales_are_the_expert_products,
     _Checkpoint,
     _default_core,
     _layout_id,
@@ -28,9 +30,14 @@ from test_modeling_v2_deepseek_default_shards import (
 )
 from torch import nn
 
+from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbLayers, EplbSlots
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3 import routing
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
     weights as D,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default.modeling import (  # noqa: E501
+    ModelingV2DeepseekR10528Nvfp4Sm10xDefault,
+    _DpRows,
 )
 from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
 
@@ -55,9 +62,10 @@ def _placement(layer: int, num_experts: int, ep_size: int, spare: int) -> list[i
     return out
 
 
-def _eplb_core(layout, rank: int, cfg, mtp: bool, spare: int = 2):
-    """`_default_core` under static EPLB: the config names the architecture the engine
-    balances, and the load balancer config places the experts of every routed layer."""
+def _eplb_core(layout, rank: int, cfg, mtp: bool, spare: int = 2, updates: int = 0):
+    """`_default_core` under EPLB, static unless `updates` layers move per forward: the
+    config names the architecture the engine balances, and the load balancer config places
+    the experts of every routed layer."""
     ep = layout[3]
     layers = range(cfg.first_k_dense_replace, cfg.num_hidden_layers + int(mtp))
     assignments = {i: _placement(i, cfg.n_routed_experts, ep, spare) for i in layers}
@@ -71,8 +79,10 @@ def _eplb_core(layout, rank: int, cfg, mtp: bool, spare: int = 2):
             moe_load_balancer=MoeLoadBalancerConfig(
                 num_slots=cfg.n_routed_experts + ep * spare,
                 initial_global_assignments=assignments,
+                layer_updates_per_iter=updates,
             ),
-        )
+        ),
+        eplb_layers={},
     )
     core.dims = D.MODEL_WEIGHTS.dims(core)
     return core, assignments
@@ -127,20 +137,245 @@ def test_eplb_load_fills_every_slot_with_its_expert(layout, mtp, monkeypatch):
         )
         ckpt = _Checkpoint(cfg, keys)
         D.MODEL_WEIGHTS.load(model, ckpt)
+        # Every key has left the dict: unread ones at the start, read ones after their last read.
+        assert not set(ckpt.keys()), sorted(ckpt.keys())[:4]
 
+        _assert_slot_scales_are_the_expert_products(core)
         reads = Counter(k for k, _, _ in ckpt.reads)
         for i in assignments:
             mine = d.slots[i].slot_experts
-            names = (
-                ("fc1_w", "fc1_s", "fc2_w", "fc2_s")
-                if i < cfg.num_hidden_layers
-                else ("fc1", "fc2")
-            )
+            names = _slot_names(i, cfg)
+            assert tuple(D.MODEL_WEIGHTS.slot_weights(core, i)) == names, i
             for e in range(cfg.n_routed_experts):
                 key = f"model.layers.{i}.mlp.experts.{e}.down_proj.weight"
                 assert reads[key] == mine.count(e), (layout, rank, i, e)
             for slot, e in enumerate(mine):
                 for name in names:
-                    ckpt_key, _, cut, transform = oracle.manifest[f"l{i}_{name}"][e]
-                    want = D.MODEL_WEIGHTS.read(_Checkpoint(cfg), ckpt_key, cut, transform, oracle)
+                    want = _ws1_expert(oracle, cfg, i, name, e)
                     assert torch.equal(core.w[f"l{i}_{name}"][slot], want), (rank, i, slot, name)
+
+
+def _slot_names(layer: int, cfg) -> tuple[str, ...]:
+    """A routed layer's slot weights: the trunk's NVFP4 operands and output scales, the MTP
+    layer's bf16 operands."""
+    if layer < cfg.num_hidden_layers:
+        return ("fc1_w", "fc1_s", "fc2_w", "fc2_s", "out1_scale", "out1_gate_scale", "out2_scale")
+    return ("fc1", "fc2")
+
+
+def _ws1_expert(oracle, cfg, layer: int, name: str, expert: int) -> torch.Tensor:
+    """What the world-size-1 table, which has no EPLB, loads into expert `expert`'s slot."""
+    ckpt_key, _, cut, transform = oracle.manifest[f"l{layer}_{name}"][expert]
+    return D.MODEL_WEIGHTS.read(_Checkpoint(cfg), ckpt_key, cut, transform, oracle)
+
+
+class _HostSharer:
+    """The balancer's host-tensor sharer: keeps the host copies `EplbLayer.share_experts`
+    hands it and the experts it only announces."""
+
+    def __init__(self):
+        self.copies: dict = {}
+        self.announced: set = set()
+        self.finalized = 0
+
+    def share_host_tensor_with_shape(self, expert, name, t):
+        self.copies[(name, expert)] = t
+
+    def pre_register_host_tensor_with_shape(self, expert, name, dtype, shape):
+        self.announced.add((name, expert))
+
+    def finalize_layer_weights(self):
+        self.finalized += 1
+
+
+class _OnlineHandle:
+    """A balancer layer handle under online EPLB whose rank keeps host copies of `experts`,
+    and whose slot memory needs no move."""
+
+    def __init__(self, experts):
+        self.experts = list(experts)
+        self.host_tensor_sharer = _HostSharer()
+
+    def is_dynamic_routing(self):
+        return True
+
+    def get_load_expert_ids(self):
+        return self.experts
+
+    def make_tensor_host_accessible(self, t):
+        pass
+
+    def register_weight_slot(self, local, name, t):
+        pass
+
+
+@pytest.mark.parametrize("mtp", [False, True], ids=["no_mtp", "mtp"])
+@pytest.mark.parametrize("layout", _EPLB_LAYOUTS, ids=_layout_id)
+def test_online_eplb_load_hands_over_this_ranks_experts(layout, mtp, monkeypatch):
+    """`load` under online EPLB, with the ranks on one node, through each routed layer's
+    `EplbLayer`: each rank hands the balancer every slot weight of its share of the experts
+    -- each one what the world-size-1 table loads for that expert -- and announces the
+    others, reads each of those experts' tensors once more, whether or not a slot already
+    did, and coverage still holds both ways. Once the slots are bound, so that the
+    balancer may move experts between them, `load` refuses to fill them again."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda *a, **k: None)
+    cfg = SimpleNamespace(**_TINY)
+    keys = _tiny_keys(cfg)
+    oracle = _default_core(_WS1, 0, cfg, mtp)
+    oracle.manifest = D.MODEL_WEIGHTS.manifest(oracle)
+    experts, ranks = cfg.n_routed_experts, layout[0]
+    for rank in range(ranks):
+        core, assignments = _eplb_core(layout, rank, cfg, mtp, updates=2)
+        d = core.dims
+        assert d.eplb == "online"
+        share = range(rank * experts // ranks, (rank + 1) * experts // ranks)
+        core.eplb_layers = {i: EplbLayer(_OnlineHandle(share), d.slots[i]) for i in assignments}
+        core.w = D.MODEL_WEIGHTS.declare(d)
+        lm_head = nn.Parameter(torch.empty(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16))
+        params = [("lm_head.weight", lm_head)] + [(f"model.w.{k}", p) for k, p in core.w.items()]
+        model = SimpleNamespace(
+            model=core, lm_head=SimpleNamespace(weight=lm_head), named_parameters=lambda: params
+        )
+        ckpt = _Checkpoint(cfg, keys)
+        D.MODEL_WEIGHTS.load(model, ckpt)
+        # Every key has left the dict: unread ones at the start, read ones after their last read.
+        assert not set(ckpt.keys()), sorted(ckpt.keys())[:4]
+
+        reads = Counter(k for k, _, _ in ckpt.reads)
+        for i, eplb in core.eplb_layers.items():
+            names = _slot_names(i, cfg)
+            sharer = eplb.balancer_layer.host_tensor_sharer
+            assert sharer.finalized == 1, i
+            assert set(sharer.copies) == {(n, e) for n in names for e in share}, i
+            others = set(range(experts)) - set(share)
+            assert sharer.announced == {(n, e) for n in names for e in others}, i
+            mine = d.slots[i].slot_experts
+            for e in range(experts):
+                key = f"model.layers.{i}.mlp.experts.{e}.down_proj.weight"
+                assert reads[key] == mine.count(e) + (e in share), (layout, rank, i, e)
+            for e in share:
+                for name in names:
+                    want = _ws1_expert(oracle, cfg, i, name, e)
+                    assert torch.equal(sharer.copies[(name, e)], want), (rank, i, e, name)
+
+        for i, eplb in core.eplb_layers.items():
+            eplb.bind_slots(D.MODEL_WEIGHTS.slot_weights(core, i))
+        with pytest.raises(NotImplementedError, match="online EPLB"):
+            D.MODEL_WEIGHTS.load(model, _Checkpoint(cfg, keys))
+
+
+class _Recording:
+    """An online balancer layer that records each step a forward asks of it, by name."""
+
+    def __init__(self, events: list, name: str):
+        self.events, self.name = events, name
+
+    def is_dynamic_routing(self) -> bool:
+        return True
+
+    def start_wait_gpu_stage(self) -> None:
+        self.events.append(f"wait {self.name}")
+
+    def done_wait_gpu_stage(self) -> None:
+        self.events.append(f"waited {self.name}")
+
+    def update_statistic_with_global_ids(self, ids, is_first_stage, is_last_stage) -> None:
+        self.events.append(f"count {self.name}")
+
+    def start_set_cpu_stage(self) -> None:
+        self.events.append(f"release {self.name}")
+
+    def done_set_cpu_stage(self) -> None:
+        self.events.append(f"join {self.name}")
+
+
+class _Core:
+    """The shell's core: the last trunk layer (60) and the MTP layer (61) registered in an
+    `EplbLayers`, and a forward that stands in for the trunk -- in its own scope, as the
+    core's is, releasing layer 60 after its expert call as `_experts` does."""
+
+    def __init__(self, events: list):
+        self.events = events
+        self.eplb = EplbLayers()
+        slots = EplbSlots.without_eplb(8, 2, 0)
+        self.trunk, self.mtp = (
+            self.eplb.add(EplbLayer(_Recording(events, name), slots)) for name in ("60", "61")
+        )
+
+    def __call__(self, **kwargs) -> torch.Tensor:
+        with self.eplb.forward_scope():
+            self.events.append("trunk")
+            self.trunk.prepare()
+            self.trunk.release()
+        return torch.zeros(4, 8)
+
+
+def _shell_forward(events: list, draft_steps: int, fail: bool = False):
+    """The target shell's forward over a `_Core`, with a spec worker that starts the MTP
+    layer's expert call `draft_steps` times and then returns, or raises when `fail`."""
+    core = _Core(events)
+
+    def worker(**kwargs):
+        for _ in range(draft_steps):
+            # `_mtp_experts` starts each draft step with this; only the first one waits.
+            core.mtp.prepare()
+            events.append("draft")
+        if fail:
+            raise MemoryError("the draft steps ran out of memory")
+        return "outputs"
+
+    shell = SimpleNamespace(
+        spec_worker=worker,
+        model=core,
+        logits_processor=SimpleNamespace(forward=lambda *a: events.append("logits")),
+        lm_head=object(),
+        draft_model=object(),
+    )
+    return ModelingV2DeepseekR10528Nvfp4Sm10xDefault.forward(
+        shell,
+        attn_metadata=None,
+        input_ids=torch.zeros(4, dtype=torch.int32),
+        position_ids=torch.zeros(1, 4, dtype=torch.int32),
+        spec_metadata=SimpleNamespace(gather_ids=torch.tensor([3])),
+    )
+
+
+@pytest.mark.parametrize("draft_steps", [0, 3], ids=["no_draft", "three_drafts"])
+def test_the_shell_hands_the_mtp_layer_back_once_after_the_worker(draft_steps):
+    """The shell runs the step in one EPLB forward scope around the core's: the trunk layer
+    goes back after its experts, the MTP layer once, after the worker returns -- also when
+    the worker drafts nothing, and never between draft steps -- and the forward's stream
+    joins the balancer's at the very end. A layer left open stalls the balancer and the
+    next forward under online EPLB."""
+    events: list = []
+    assert _shell_forward(events, draft_steps) == "outputs"
+    trunk = ["trunk", "wait 60", "waited 60", "release 60", "logits"]
+    mtp = ["wait 61", *["draft"] * draft_steps] if draft_steps else ["wait 61"]
+    assert events == [*trunk, *mtp, "waited 61", "release 61", "join 60", "join 61"]
+
+
+def test_the_shell_hands_every_layer_back_when_the_worker_raises():
+    """An error the engine recovers from, raised in the draft steps, still leaves every layer
+    handed back and joined, so the balancer does not wait forever on the MTP layer."""
+    events: list = []
+    with pytest.raises(MemoryError):
+        _shell_forward(events, 2, fail=True)
+    assert events[-4:] == ["waited 61", "release 61", "join 60", "join 61"]
+
+
+@pytest.mark.parametrize(
+    "counts, rows, want",
+    [
+        ([3, 5, 0, 5], 5, _DpRows(0, ((0, 3), (5, 10), (10, 10), (15, 20)))),
+        ([3, 5, 0, 5], 3, _DpRows(2, ((0, 3), (5, 10), (10, 10), (15, 20)))),
+        ([3, 5, 0, 5], 0, _DpRows(5, ((0, 3), (5, 10), (10, 10), (15, 20)))),
+        ([4, 4, 4, 4], 4, _DpRows(0, None)),
+    ],
+    ids=["largest", "smaller", "empty", "equal"],
+)
+def test_dp_rows_pad_to_the_largest_rank_and_name_the_token_rows(counts, rows, want):
+    """Each rank pads its block to the largest count, and the gathered rows that are tokens
+    are each rank's first `count` rows of its block; with equal counts nothing is padded and
+    every gathered row is a token. A wrong range would skew the online EPLB statistic."""
+    assert _DpRows.of(counts, rows) == want

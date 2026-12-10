@@ -366,9 +366,15 @@ def test_m3_family_sources_keep_companion_configurations(
 
 def _m3_family_check_stages() -> dict[str, set[str]]:
     root = "unittest/_torch/modeling_v2/models/minimax_m3"
-    cpu_stages = {f"CPU-Generic-{arch}-{split}" for arch in ("arm", "x86") for split in (1, 2)}
+    # l0_cpu runs the launcher test on both CPU architectures and the others on x86_64 only.
+    on_both = {"test_collective_launcher_cleanup.py"}
+
+    def cpu_stages(relative: str) -> set[str]:
+        archs = ("arm", "x86") if relative in on_both else ("x86",)
+        return {f"CPU-Generic-{arch}-{split}" for arch in archs for split in (1, 2)}
+
     return {
-        f"{root}/{relative}": cpu_stages
+        f"{root}/{relative}": cpu_stages(relative)
         | (
             {"GR100-PyTorch-Post-Merge-1"}
             if relative == "test_shared_kernel_contracts.py"
@@ -538,6 +544,7 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
         "test_modeling_v2_mnnvl_mcast_workspace_op_matrix.py",
         "kimi_k3_nvfp4__sm_107__dep16/test_k3_megamoe.py",
         "ops/comm/test_core_allreduce.py",
+        "ops/comm/test_k3_lamport_ar_ull.py",
         "ops/gemm/test_k3_fp8w_gemm_push_cells.py",
         *files("kernels/k3r_comm"),
     }

@@ -157,6 +157,9 @@ cache_transceiver_config:
   max_tokens_in_buffer: <int>
   kv_transfer_timeout_ms: <int>
   kv_cache_bounce_size_mb: <int>
+  nixl_progress_thread_delay_us: <int>
+  nixl_num_workers: <int>
+  enable_nixl_numa_affinity: <bool>
 ```
 
 `backend` selects the communication library used to transfer the KV cache. Set it to `NIXL`, which transfers over RDMA / NVLink. The field has no default — if it is left unset, the worker still starts, but it brings up no cache transceiver and rejects the disaggregated requests it is then routed. Set the same value on the context and the generation worker.
@@ -204,6 +207,14 @@ By default, only writes with at least 1024 descriptors averaging at most 16 KiB 
 The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
 
 `agent_bounce_buffer_enable` is deprecated and ignored. Remove it from existing configs.
+
+#### NIXL transfer agent tuning (Python transceiver)
+
+The following `cache_transceiver_config` fields configure the C++ NIXL bindings agent (`TRTLLM_USE_PY_NIXL_KVCACHE=0`) used by the Python (v2) transceiver (`transceiver_runtime: PYTHON`). They are ignored with a warning when explicitly set on the deprecated C++ transceiver or pure-Python NIXL agent.
+
+- `nixl_progress_thread_delay_us` (default `null`, range `0..2147483647`): sets the event-wait timeout (in microseconds) for the disaggregated transceiver's NIXL progress thread. When `null` (default), it resolves to `2000` us on UCX and `0` us on LIBFABRIC. On UCX, a positive delay arms UCX worker event fds and waits in `poll()` for `ceil(delay_us / 1000)` ms — armed worker events wake immediately and active status checks progress UCX directly without waiting for the progress thread, eliminating idle CPU spin-polling. On LIBFABRIC, the progress thread sleeps for the full duration after each idle pass, so `null` keeps `0` us on LIBFABRIC/EFA and an explicit positive value logs a warning. Set to `0` for zero-timeout spin-polling; scoped per agent so remote-cache NIXL agents in the same process keep `0` us polling.
+- `nixl_num_workers` (default `null`, range `1..256`): sets the number of **shared** UCX workers for the C++ NIXL transfer agent (added on top of dedicated `TRTLLM_NIXL_NUM_THREADS` workers when `num_threads > 0` so shared workers are never clamped to 1). Ignored with a one-time warning on non-UCX backends such as LIBFABRIC. When `null`, it falls back to `TRTLLM_NIXL_NUM_WORKERS` (raw total UCX worker count) if set, otherwise the backend default (`1` shared worker). An explicit positive integer overrides `TRTLLM_NIXL_NUM_WORKERS`.
+- `enable_nixl_numa_affinity` (default `false`): opt-in NUMA pinning for `nixlAgent` and backend initialization to the host NUMA node local to the rank's GPU, intersected with the calling thread's existing CPU affinity mask (fail-closed if disjoint). Only takes effect when worker-level NUMA affinity is opted out (`TLLM_NUMA_AWARE_WORKER_AFFINITY=0`); when worker-level affinity is active (unset or `1`), the worker affinity policy already governs thread placement and setting this flag to `true` logs a one-time warning and has no effect.
 
 #### KV transfer lifecycle enforcement (PACT)
 
@@ -329,7 +340,7 @@ A single disaggregated server process is itself a single-threaded orchestrator a
 
 The two roles split as follows:
 
-- **Coordinator** — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (`/select`, `/finish`, `/renew`, `/cluster_info`, `/health`, `/version`, and `/output_length` for [output-length prediction](#generation-admission-by-predicted-output-length)). The API has no authentication: any client that reaches the coordinator's port can reserve and release servers, and through `/output_length` record arbitrary in-range reply lengths, with or without a conversation ID. Such records change the named conversation's later predictions and also train the global models (median, ridge, trees) that predict every request, so they change the generation priority of all clients' requests, and the effect outlasts them (the ridge statistics cover all history). Keep the port reachable only from the fleet workers.
+- **Coordinator** — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (`/select`, `/finish`, `/renew`, `/cluster_info`, `/health`, `/version`, and `/output_length` for [output-length prediction](#generation-admission-by-predicted-output-length)). The API has no authentication: any client that reaches the coordinator's port can reserve and release servers, and through `/output_length` record arbitrary in-range reply lengths, with or without a conversation ID. Such records change the named conversation's later predictions and also train the global models (median, ridge, trees) that predict every request, so they change the generation priority of all clients' requests, and the effect outlasts them (the ridge statistics cover all history). Keep the port reachable only from the fleet workers. The coordinator writes per-request access log lines (for `/select`, `/finish`, `/renew`, `/health`, and its other routes on both its Unix-socket and TCP listeners) only when debug logging is enabled for the `serve` module in the process running the coordinator: set `TLLM_LOG_LEVEL_BY_MODULE=debug:serve` there, or start that process with `--log_level debug` (`TLLM_LOG_LEVEL`, when set, takes precedence over `--log_level`, and a `TLLM_LOG_LEVEL_BY_MODULE` entry for `serve` takes precedence over both; when `disagg_coordinator_url` is set, apply this to the external coordinator process).
 - **Fleet workers** — `num_workers` stateless disaggregated servers that share the public port via `SO_REUSEPORT` (each worker is its own process binding the same port, so the kernel load-balances incoming connections across them by 4-tuple hash). Each holds a lightweight delegating client: it computes the routing key locally (e.g. block hashes) and delegates the placement decision to the coordinator over HTTP. Workers own no routing state, so routing stays globally consistent no matter which worker terminates a connection. Each worker also gets a distinct `process_id` for the [global request ID](#unique-global-request-id).
 
 This is controlled by two fields in the disaggregated config:
@@ -823,14 +834,46 @@ the MPI executor containment path; other launchers retain their existing path.
 It requires bindings that
 expose `TransferStatus.release`; older bindings log
 `NIXL agent recovery requires rebuilt request-release bindings` and retain the
-legacy path. Released terminal peer errors remain request scoped; an unretirable
-native handle fences the local agent and starts recovery. If replaying a peer's
-metadata fails, healthy peers remain available. The sender retains the failed
-descriptor and retries it on a later request, at most once per second per peer,
-without requiring the receiver to send a new registration message. After three
-consecutive failures for one peer, the sender rebuilds its local agent and replays
-every retained descriptor, because a failed load can leave state that blocks
-later loads of the same peer on that agent.
+legacy path. Released terminal peer errors other than `NIXL_ERR_REMOTE_DISCONNECT` remain request
+scoped; an unretirable native handle fences the local agent and starts recovery.
+When a released transfer fails with `NIXL_ERR_REMOTE_DISCONNECT`, the sender keeps
+recovery peer-local: once active transfers to that peer drain, it defers the peer to
+invalidate and reload its retained descriptor with capped exponential backoff
+(`1 s` to `60 s`) and single-flight probing (at most one probe write in flight per
+disconnected rank and per generation instance). With more than one sender thread
+(`TRTLLM_KV_TRANSFER_NUM_THREADS` > 1), while a disconnected generation rank's probe
+write is in flight, writes to that rank, or to another disconnected rank of the same
+generation instance, that run on another sender thread fail at once with
+`is probing after disconnect`; healthy sibling ranks continue unaffected. With one
+sender thread, nothing is refused for probing, because writes run one at a time.
+
+From a generation instance's second disconnect or post-disconnect reload failure
+onward, the sender also holds further probes for disconnected ranks of that instance
+for `9 × wait_s` (uncapped; up to `9 × kv_transfer_timeout_ms` after a probe that
+times out, e.g. 9 minutes at the 60 s default). Disconnect counts, deferrals, and
+active instance holds are preserved across local-agent rebuilds—the rebuild skips
+replaying disconnected ranks until their backoff and hold pass—and clear once a probe
+write succeeds or when every disconnected rank of the instance registers a new
+descriptor. While a generation rank is unreachable over RDMA, each probe is a real KV
+or AUX write that blocks one of the context rank's sender threads
+(`TRTLLM_KV_TRANSFER_NUM_THREADS`, default 1) until it fails. With several such
+generation instances, probes take about a tenth of a sender thread per instance once
+their holds apply, and more right after the outage starts. Sends queued behind them,
+including sends to healthy generation instances, fail once they pass
+`kv_transfer_timeout_ms`. A probe that outlasts `kv_transfer_timeout_ms` also fences
+and rebuilds the local agent, which fails the context rank's in-flight sends.
+
+If replaying or loading a peer's metadata fails, healthy peers remain available. The
+sender retains the failed descriptor and retries it on a later request (at most once
+per second per peer outside disconnect backoff), without requiring the receiver to
+send a new registration message. After three counted load failures for one peer, the
+sender rebuilds its local agent and replays every eligible retained descriptor,
+because a failed load can leave state that blocks later loads of the same peer on
+that agent. For a disconnected rank, a failed reload counts toward that three-failure
+threshold only if the rank has sent a message (`REGISTER_RANK_INFO` or `REQUEST_DATA`)
+since its disconnect or its previous failed reload; unheard reload failures stay
+peer-local under disconnect backoff without resetting the count, so the counted
+failures need not be consecutive.
 
 The fence closes new send and receive admission. Pending GEN admissions remain
 queued and return speculative allocations while the agent recovers. New CTX

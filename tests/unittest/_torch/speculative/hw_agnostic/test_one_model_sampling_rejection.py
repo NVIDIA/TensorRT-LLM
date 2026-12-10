@@ -86,6 +86,7 @@ class _ArgsOnlyLLM:
 
     _check_arguments = LLM._check_arguments
     _check_one_model_speculative_sampling = LLM._check_one_model_speculative_sampling
+    _is_remote_engine_frontend = False
 
     def __init__(self, spec_config):
         self.args = types.SimpleNamespace(

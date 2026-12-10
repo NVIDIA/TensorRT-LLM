@@ -388,7 +388,7 @@
     },
     "DeCoQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores; V is smoothed over blocks of keys and quantized to fp8,\nor to nvfp4 on SM120. The recipe sets every scaling granularity itself, so the config\nnames only the element formats.",
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. Both terms use one shared basis estimated from sampled\nQ/K rows. V is smoothed over blocks of keys and quantized to fp8, or to nvfp4 on SM120.",
       "properties": {
         "algorithm": {
           "const": "deco_attention",
@@ -417,6 +417,64 @@
           "title": "Ignore Steps",
           "type": "array"
         },
+        "k_channels": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "multipleOf": 16,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Compensation channels of the K-residual term, in multiples of 16. Use 0 to drop the term. Defaults to null, which selects the GPU's default channel count.",
+          "status": "prototype",
+          "title": "K Channels"
+        },
+        "k_sample_rate": {
+          "default": 0.015625,
+          "description": "Fraction of the full sequence length, including padding, used to set the K Gram sample budget. In tagged sequences the budget applies to visual rows.",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "status": "prototype",
+          "title": "K Sample Rate",
+          "type": "number"
+        },
+        "min_sample_rows": {
+          "default": 1024,
+          "description": "Minimum sample budget per Gram matrix. Tagged sequences use at most the available valid visual rows. Untagged draws may repeat rows from a short valid prefix.",
+          "minimum": 1,
+          "status": "prototype",
+          "title": "Min Sample Rows",
+          "type": "integer"
+        },
+        "q_channels": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "multipleOf": 16,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Compensation channels of the Q-residual term, in multiples of 16. Use 0 to drop the term. Defaults to null, which selects the GPU's default channel count.",
+          "status": "prototype",
+          "title": "Q Channels"
+        },
+        "q_sample_rate": {
+          "default": 0.015625,
+          "description": "Fraction of the full sequence length, including padding, used to set the Q Gram sample budget. In tagged sequences the budget applies to visual rows.",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "status": "prototype",
+          "title": "Q Sample Rate",
+          "type": "number"
+        },
         "qk_dtype": {
           "const": "nvfp4",
           "default": "nvfp4",
@@ -427,7 +485,7 @@
         },
         "v_dtype": {
           "default": "fp8",
-          "description": "V quantization format. fp8 is the 8-bit floating-point element format; nvfp4 is a block-scaled format, on SM120.",
+          "description": "V quantization format. fp8 is the 8-bit floating-point element format, the default on every supported GPU; nvfp4 is a block-scaled format, on SM120.",
           "enum": [
             "fp8",
             "nvfp4"
@@ -1462,7 +1520,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc6/_static/schemas/trtllm-serve-visual-gen-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc7/_static/schemas/trtllm-serve-visual-gen-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -1788,6 +1846,6 @@
       "status": "prototype"
     }
   },
-  "title": "TensorRT-LLM 1.4.0rc6 trtllm-serve --visual_gen_args",
+  "title": "TensorRT-LLM 1.4.0rc7 trtllm-serve --visual_gen_args",
   "type": "object"
 }

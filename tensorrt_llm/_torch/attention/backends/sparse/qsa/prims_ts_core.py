@@ -267,6 +267,8 @@ class _PrimsTSSparseCore:
         self._qo_indptr_buffer_key: tuple | None = None
         self._host_route_offsets: dict[tuple[int, tuple[int, ...]], torch.Tensor] = {}
         self._lock = threading.Lock()
+        # Workspace replacements that dropped prepared plans (see plan_drops()).
+        self.plan_drops = 0
 
     def _workspace_for(self, nbytes: int, device: torch.device) -> torch.Tensor:
         ws = self._workspace
@@ -283,6 +285,8 @@ class _PrimsTSSparseCore:
                         if offsets is not None:
                             offsets.record_stream(stream)
             ws = torch.zeros(nbytes, dtype=torch.uint8, device=device)
+            if self._plans:
+                self.plan_drops += 1
             self._plans.clear()
             self._workspace = ws
         return ws
@@ -536,6 +540,16 @@ class _PrimsTSSparseCore:
 
 
 _CORE = _PrimsTSSparseCore()
+
+
+def plan_drops() -> int:
+    """How many times a new shared workspace has dropped the prepared plans of the process-wide core.
+
+    The next eager run of each dropped shape prepares it again. A CUDA graph capture of that shape
+    with no eager run first cannot, so a capture pass skips its eager forwards only when no plan
+    was dropped since the warmup-only pass prepared them.
+    """
+    return _CORE.plan_drops
 
 
 def prims_ts_sparse_gqa(

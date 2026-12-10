@@ -53,7 +53,9 @@ def _extract_class(source, class_name, methods, namespace, bases=()):
 
 
 _uses_collective_shutdown = _extract_function(
-    _ROOT / "tensorrt_llm/llmapi/_load_balance_env.py", "uses_collective_shutdown", {"Any": object}
+    _ROOT / "tensorrt_llm/executor/_load_balance_env.py",
+    "uses_collective_shutdown",
+    {"Any": object},
 )
 
 
@@ -63,7 +65,15 @@ def _llm_args(per_layer_dynamic=True, **fields):
 
 
 def test_collective_shutdown_is_limited_to_per_layer_dynamic_eplb():
-    assert _uses_collective_shutdown(_llm_args())
+    args = _llm_args()
+    assert _uses_collective_shutdown(args)
+    placement = args.moe_config.load_balancer
+    placement.mode = "standard"
+    # Standard EPLB keeps rank-local teardown even when weight updates are enabled.
+    placement.layer_updates_per_iter = 1
+    assert not _uses_collective_shutdown(args)
+    placement.layer_updates_per_iter = 0
+    assert not _uses_collective_shutdown(args)
     assert not _uses_collective_shutdown(_llm_args(per_layer_dynamic=False))
     assert not _uses_collective_shutdown(SimpleNamespace(backend="pytorch"))
     assert not _uses_collective_shutdown(None)
@@ -128,7 +138,7 @@ class _FakeRay:
 
 def _ray_executor(ray, per_layer_dynamic=True):
     cls = _extract_class(
-        _ROOT / "tensorrt_llm/executor/ray/executor.py",
+        _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
         "RayExecutor",
         {"shutdown", "_shutdown_workers_collectively"},
         {
@@ -321,7 +331,7 @@ class _RpcClient:
 
 def _rpc_proxy(per_layer_dynamic=True):
     cls = _extract_class(
-        _ROOT / "tensorrt_llm/executor/rpc_proxy.py",
+        _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
         "GenerationExecutorRpcProxy",
         {"_uses_collective_shutdown", "shutdown_remote", "shutdown", "_shutdown_rank_local"},
         {

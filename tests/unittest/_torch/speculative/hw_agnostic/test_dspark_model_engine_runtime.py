@@ -541,7 +541,7 @@ def test_decoder_enables_ragged_metadata_during_construction(monkeypatch, enable
     monkeypatch.setattr(
         decoder_metadata_module, "resolve_mamba_metadata_cls", lambda _model, _manager=None: None
     )
-    kv = object()
+    kv = SimpleNamespace(keeps_recurrent_state=False)
 
     result = decoder.setup_attention(kv)
     if enabled:
@@ -606,7 +606,10 @@ def test_model_loader_rejects_an_undeclared_target_before_loading_weights(tmp_pa
 
 @pytest.mark.parametrize("graph_type", [CUDAGraphRunner, DSparkCUDAGraphRunner])
 def test_current_main_warmup_keeps_serving_timeout_only_for_capture(monkeypatch, graph_type):
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
+
     graph = graph_type.__new__(graph_type)
+    graph.enabled = True
     graph.clear = lambda **_kwargs: None
     graph._capture_allowed = False
     graph.padding_dummy_requests = {5: object()}
@@ -637,6 +640,7 @@ def test_current_main_warmup_keeps_serving_timeout_only_for_capture(monkeypatch,
     monkeypatch.setattr(graphs_module, "moe_comm_serving_timeouts", serving_timeouts)
     decoder = object.__new__(DecoderCudaGraphs)
     decoder.cuda_graph_runner = graph
+    decoder._agreement = WarmupAgreement(None, Mapping())
     decoder.run_cuda_graph_warmup = warmup
     decoder._warm_inforward_split = lambda resource_manager: None
     decoder.warmup_and_capture(object())

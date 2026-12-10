@@ -90,11 +90,7 @@ class _CaptureFailure(Exception):
 
 
 def _skip_reason() -> str | None:
-    from _torch.moe.moe_test_utils import (
-        MoeBackendType,
-        MoeModelConfig,
-        should_skip_megamoe_cutedsl,
-    )
+    from _torch.moe.moe_test_utils import MoeModelConfig, MoeTestFamily, should_skip_megamoe_cutedsl
 
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
     from tensorrt_llm.models.modeling_utils import QuantAlgo
@@ -105,7 +101,7 @@ def _skip_reason() -> str | None:
     if not MnnvlMemory.supports_mnnvl():
         return "HALO-R requires an NVLink fabric"
     return should_skip_megamoe_cutedsl(
-        MoeBackendType.MEGAMOE_CUTEDSL,
+        MoeTestFamily.MEGAMOE_CUTEDSL,
         quant_algo=QuantAlgo.NVFP4,
         dtype=torch.bfloat16,
         model_config=MoeModelConfig(_NUM_EXPERTS, _TOP_K, _HIDDEN, _INTERMEDIATE),
@@ -284,7 +280,7 @@ def _run_rank(unittest_root: str, log_dir: str) -> tuple[int, list[str]]:
 
 
 def _run_steps(rank: int) -> list[str]:
-    from _torch.moe.moe_test_utils import MoeBackendType
+    from _torch.moe.moe_test_utils import MoeTestFamily
     from _torch.moe.quantize_utils import get_test_quant_params
     from transformers.configuration_utils import PretrainedConfig
 
@@ -318,7 +314,7 @@ def _run_steps(rank: int) -> list[str]:
 
     routing_method = RenormalizeMoeRoutingMethod(top_k=_TOP_K, force_enable_pytorch_op=True)
     quantize_util_cls, quant_config, quant_kwargs = get_test_quant_params(
-        QuantAlgo.NVFP4, all_x, MoeBackendType.MEGAMOE_CUTEDSL
+        QuantAlgo.NVFP4, all_x, MoeTestFamily.MEGAMOE_CUTEDSL
     )
     ref_cls = quant_kwargs.pop("ref_cls")
     quantize_util = quantize_util_cls(
@@ -350,7 +346,7 @@ def _run_steps(rank: int) -> list[str]:
         pretrained_config=pretrained_config,
         mapping=mapping,
         quant_config=quant_config,
-        moe_backend=MoeBackendType.MEGAMOE_CUTEDSL.value,
+        moe_backend=MoeTestFamily.MEGAMOE_CUTEDSL.value,
         # HALO-R at its defaults: 16 auxiliary SMs, per-layer resident helper slots.
         moe_load_balancer=MoePerLayerDynamicLoadBalancerConfig(
             num_slots=_NUM_EXPERTS + _EP_SIZE * _HELPER_SLOTS_PER_RANK, planner="halo_r"

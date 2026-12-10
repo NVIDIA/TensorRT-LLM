@@ -245,6 +245,11 @@ def part_of_the_forward() -> Iterator[None]:
         _PART.depth = depth
 
 
+def in_part_of_the_forward() -> bool:
+    """Whether the current launch runs inside :func:`part_of_the_forward` (a chunked forward)."""
+    return bool(getattr(_PART, "depth", 0))
+
+
 def all_rows_word(device: torch.device) -> torch.Tensor:
     """A word of ``device`` that is never written: it keeps every row."""
     index = (device if isinstance(device, torch.device) else torch.device(device)).index

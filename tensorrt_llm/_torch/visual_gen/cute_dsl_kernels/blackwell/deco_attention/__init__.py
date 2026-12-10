@@ -18,22 +18,38 @@ PV on RTX PRO 6000 (README.md)."""
 from .api import (
     TENSOR_ALIGNMENT,
     attention,
+    max_comp_channels,
     min_seq_len,
     prepare,
     pv_formats,
-    ranks,
+    rescale_thresholds,
     token_rows,
     workspace_size,
 )
-from .inputs import sample_rows
+from .inputs import (
+    basis_inputs,
+    capture_graph,
+    modality_grams,
+    rank_pair,
+    sample_count,
+    sample_rows,
+)
+from .target import default_rank
 
 __all__ = [
     "TENSOR_ALIGNMENT",
     "attention",
+    "basis_inputs",
+    "capture_graph",
+    "default_rank",
+    "max_comp_channels",
     "min_seq_len",
+    "modality_grams",
     "prepare",
     "pv_formats",
-    "ranks",
+    "rank_pair",
+    "rescale_thresholds",
+    "sample_count",
     "sample_rows",
     "token_rows",
     "workspace_size",

@@ -161,6 +161,68 @@ def test_composite_config_preserves_vision_without_remote_code(tmp_path) -> None
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("language_model_only", [False, True])
+def test_qwen4_moe_release_config_loads_as_qwen4_exp(tmp_path, language_model_only) -> None:
+    """Resolve qwen4_moe release checkpoints through AutoConfig and load_pretrained_config."""
+    from transformers import AutoConfig
+
+    from tensorrt_llm._torch.configs import Qwen4ExpConfig, Qwen4ExpTextConfig
+    from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+    from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
+
+    text_config = {**_text_config_dict(), "model_type": "qwen4_moe_text"}
+    text_config.pop("architectures")
+    config_dict = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "language_model_only": language_model_only,
+        "text_config": text_config,
+        "vision_config": {
+            "model_type": "qwen4_moe_vision",
+            "depth": 2,
+            "hidden_size": 64,
+            "num_heads": 4,
+            "out_hidden_size": text_config["hidden_size"],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config_dict))
+
+    auto_config = AutoConfig.from_pretrained(str(tmp_path))
+    assert isinstance(auto_config, Qwen4ExpConfig)
+    assert resolve_top_level_model_type(auto_config) == "qwen4_exp"
+
+    config = load_pretrained_config(str(tmp_path))
+
+    if language_model_only:
+        assert isinstance(config, Qwen4ExpTextConfig)
+        assert config.model_type == "qwen4_exp_text"
+        assert config.architectures == ["Qwen4ExpForCausalLM"]
+        assert resolve_top_level_model_type(config) == "qwen4_exp_text"
+    else:
+        assert isinstance(config, Qwen4ExpConfig)
+        assert config.model_type == "qwen4_exp"
+        assert config.text_config.model_type == "qwen4_exp_text"
+        assert config.architectures == ["Qwen4ExpForConditionalGeneration"]
+        assert config.vision_config.model_type == "qwen4_exp_vision"
+        assert resolve_top_level_model_type(config) == "qwen4_exp"
+
+
+@pytest.mark.cpu_only
+def test_qwen4_moe_model_type_resolves_the_multimodal_placeholders() -> None:
+    """Resolve qwen4_moe to the same multimodal placeholders as qwen4_exp."""
+    from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY as registry
+
+    for modality in ("image", "video"):
+        assert registry.is_valid("qwen4_moe", modality)
+        assert registry.get_placeholder("qwen4_moe", modality) == registry.get_placeholder(
+            "qwen4_exp", modality
+        )
+    assert registry.get_registered_modalities("qwen4_moe") == registry.get_registered_modalities(
+        "qwen4_exp"
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("language_model_only", [False, True])
 def test_fp8_config_preserves_mtp_exclusions(tmp_path: Path, language_model_only: bool) -> None:
     """Preserve layer and top-level MTP exclusions in both checkpoint loader modes.
 

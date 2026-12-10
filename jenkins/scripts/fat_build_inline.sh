@@ -128,9 +128,14 @@ echo "[fat_build] Creating writable container from base sqsh..."
 enroot create --name "$FAT_CONTAINER" "$BASE_SQSH_PATH"
 
 echo "[fat_build] Running install inside container..."
+enroot_env_args=()
+if [ -n "${PIP_INDEX_URL:-}" ]; then
+    enroot_env_args+=(--env PIP_INDEX_URL)
+fi
 enroot start \
     --rw \
     --mount "$WORK_DIR:/work" \
+    ${enroot_env_args[@]+"${enroot_env_args[@]}"} \
     "$FAT_CONTAINER" -- bash /work/install.sh "$LLM_TAR_ARTIFACT_PATH" "$TAR_NAME"
 
 echo "[fat_build] Exporting fat sqsh..."

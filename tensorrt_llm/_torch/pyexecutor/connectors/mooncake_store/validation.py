@@ -103,6 +103,9 @@ def validate_node_budget(
     *,
     ranks_on_node: Optional[int] = None,
     available_bytes: Optional[int] = None,
+    may_encode_pages: bool = False,
+    staging_bytes_per_direction: Optional[int] = None,
+    include_segment: bool = True,
 ) -> None:
     """Reject a segment size this node cannot afford once every rank asks.
 
@@ -118,6 +121,18 @@ def validate_node_budget(
             Defaults to the local MPI communicator's size.
         available_bytes: Host memory to measure against. Defaults to the
             kernel's own figure.
+        may_encode_pages: Whether pages may go through the cache's cold-page
+            codec, whose arenas are pinned staging of the same ceiling whether
+            or not `stage_through_host` is set. Only the cache knows once it is
+            built, so a caller that cannot rule it out passes True.
+        staging_bytes_per_direction: Override for the pinned staging size per
+            active direction per rank. Defaults to ``MAX_STAGING_BUFFER_BYTES``;
+            used to re-check oversized encoded arenas whose single-page floor
+            exceeds the default ceiling.
+        include_segment: Whether the local pool segment is still unallocated and
+            should be counted against ``available_bytes``. Pass ``False`` after
+            ``_open_store()`` has already mounted the segment so current
+            ``MemAvailable`` is not double-charged for it.
     """
     from tensorrt_llm._utils import local_mpi_size
 
@@ -127,16 +142,22 @@ def validate_node_budget(
         except Exception:  # noqa: BLE001 - a missing communicator must not block startup
             ranks_on_node = 1
 
-    segment_claim = ranks_on_node * max(0, config.global_segment_size)
+    segment_per_rank = max(0, config.global_segment_size) if include_segment else 0
+    segment_claim = ranks_on_node * segment_per_rank
     # Staging is pinned for the process's lifetime and comes out of the same
     # DRAM, so it belongs in the sum even when no segment is mounted.
     staging_claim = 0
-    if config.stage_through_host:
+    if config.stage_through_host or may_encode_pages:
         from .staging import MAX_STAGING_BUFFER_BYTES
 
+        per_direction = (
+            MAX_STAGING_BUFFER_BYTES
+            if staging_bytes_per_direction is None
+            else int(staging_bytes_per_direction)
+        )
         # One pool per direction, and a capacity-only rank opens neither.
         directions = int(config.role.loads) + int(config.role.saves)
-        staging_claim = ranks_on_node * directions * MAX_STAGING_BUFFER_BYTES
+        staging_claim = ranks_on_node * directions * per_direction
 
     claimed = segment_claim + staging_claim
     if claimed <= 0:
@@ -172,12 +193,23 @@ def validate_node_budget(
         remedy = (
             f"Lending nothing would not be enough: the {staging_claim / _GIB:.1f} "
             f"GiB of pinned staging buffers alone overruns the budget. Run fewer "
-            f"ranks per node, or turn off stage_through_host."
+            f"ranks per node"
+            + (
+                ", or turn off stage_through_host."
+                if config.stage_through_host and not may_encode_pages
+                else "."
+            )
+        )
+    if may_encode_pages and staging_claim:
+        remedy += (
+            " The staging is counted because kv_cache_compression_config is set: its "
+            "method may give the cache a cold-page codec, whose pages pass through "
+            "pinned arenas whatever stage_through_host says."
         )
     raise ValueError(
         f"mooncake-store: this node cannot afford what the pool is configured "
         f"to claim from it. {ranks_on_node} rank(s) here would lend "
-        f"{config.global_segment_size / _GIB:.1f} GiB each and pin "
+        f"{segment_per_rank / _GIB:.1f} GiB each and pin "
         f"{staging_claim / _GIB:.1f} GiB of staging between them, "
         f"{claimed / _GIB:.1f} GiB in total, but only "
         f"{available_bytes / _GIB:.1f} GiB is available and "

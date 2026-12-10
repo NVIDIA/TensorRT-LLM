@@ -261,13 +261,17 @@ class VCQuantAttentionConfig(BaseQuantAttentionConfig):
     )
 
 
+_DECO_MAX_COMPENSATION_CHANNELS = 128
+DeCoChannels = Annotated[int, Field(ge=0, multiple_of=16, strict=True)]
+DeCoSampleRate = Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)]
+
+
 class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
     """DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).
 
     nvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order
-    quantization error of the scores; V is smoothed over blocks of keys and quantized to fp8,
-    or to nvfp4 on SM120. The recipe sets every scaling granularity itself, so the config
-    names only the element formats.
+    quantization error of the scores. Both terms use one shared basis estimated from sampled
+    Q/K rows. V is smoothed over blocks of keys and quantized to fp8, or to nvfp4 on SM120.
     """
 
     algorithm: Literal["deco_attention"] = Field(
@@ -284,10 +288,72 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         "fp8",
         status="prototype",
         description=(
-            "V quantization format. fp8 is the 8-bit floating-point element format; nvfp4 is a "
-            "block-scaled format, on SM120."
+            "V quantization format. fp8 is the 8-bit floating-point element format, the default "
+            "on every supported GPU; nvfp4 is a block-scaled format, on SM120."
         ),
     )
+    q_channels: Optional[DeCoChannels] = Field(
+        None,
+        status="prototype",
+        description=(
+            "Compensation channels of the Q-residual term, in multiples of 16. Use 0 to drop "
+            "the term. Defaults to null, which selects the GPU's default channel count."
+        ),
+    )
+    k_channels: Optional[DeCoChannels] = Field(
+        None,
+        status="prototype",
+        description=(
+            "Compensation channels of the K-residual term, in multiples of 16. Use 0 to drop "
+            "the term. Defaults to null, which selects the GPU's default channel count."
+        ),
+    )
+    q_sample_rate: DeCoSampleRate = Field(
+        1 / 64,
+        status="prototype",
+        description=(
+            "Fraction of the full sequence length, including padding, used to set the Q Gram "
+            "sample budget. In tagged sequences the budget applies to visual rows."
+        ),
+    )
+    k_sample_rate: DeCoSampleRate = Field(
+        1 / 64,
+        status="prototype",
+        description=(
+            "Fraction of the full sequence length, including padding, used to set the K Gram "
+            "sample budget. In tagged sequences the budget applies to visual rows."
+        ),
+    )
+    min_sample_rows: int = Field(
+        1024,
+        ge=1,
+        strict=True,
+        status="prototype",
+        description=(
+            "Minimum sample budget per Gram matrix. Tagged sequences use at most the available "
+            "valid visual rows. Untagged draws may repeat rows from a short valid prefix."
+        ),
+    )
+
+    @field_validator("q_sample_rate", "k_sample_rate", mode="before")
+    @classmethod
+    def _reject_boolean_fraction(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("must be a number, not a boolean")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_deco_attention(self) -> "DeCoQuantAttentionConfig":
+        half = _DECO_MAX_COMPENSATION_CHANNELS // 2
+        q_channels = half if self.q_channels is None else self.q_channels
+        k_channels = half if self.k_channels is None else self.k_channels
+        if q_channels + k_channels > _DECO_MAX_COMPENSATION_CHANNELS:
+            raise ValueError(
+                f"DeCo-Attention takes at most {_DECO_MAX_COMPENSATION_CHANNELS} compensation "
+                f"channels; an unset term takes {half} on the widest supported GPU. Got "
+                f"q_channels={self.q_channels} and k_channels={self.k_channels}."
+            )
+        return self
 
 
 def _quant_attention_tag(value: Any) -> Optional[str]:

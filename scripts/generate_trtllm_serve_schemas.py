@@ -716,8 +716,8 @@ def _router_schema(router_type: dict) -> dict:
 
 def generate_disagg_schema() -> dict:
     """Describe orchestrator options and the inherited per-role worker options."""
+    from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
     from tensorrt_llm.llmapi.disagg_utils import (
-        DISAGG_NODE_ID_BITS,
         ConditionalDisaggConfig,
         OtlpConfig,
         RouterConfig,
