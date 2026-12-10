@@ -634,6 +634,48 @@ class TestMultiRankAckErrorPropagation:
     Covers both single-peer and multi-peer error aggregation.
     """
 
+    def test_kv_wakeup_publishes_all_ranks_after_registration(self):
+        from tensorrt_llm._torch.pyexecutor.py_executor import _SleepWakeupAction as Action
+        from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+        local = (0, "ctx_e1", "send-0", "info-0")
+        peer = (1, "ctx_e1", "send-1", "")
+        worker, _ = _make_proto_worker(
+            [
+                {"status": "ok", "rebuilding_v2_kv": True, "rebuild_transport": True},
+                {"status": "ok"},
+                {"status": "ok", "transport_endpoint": peer},
+            ],
+            world_size=2,
+        )
+        engine = worker.engine
+        engine.needs_transport_resume = lambda tags: True
+        engine.kv_cache_transceiver = Mock()
+        engine.kv_cache_transceiver.wake_endpoints.return_value = local
+        messages = []
+        send = engine._sleep_wakeup_comm.send
+
+        def capture(payload, **kwargs):
+            messages.append(payload.copy())
+            send(payload, **kwargs)
+
+        engine._sleep_wakeup_comm.send = capture
+        with (
+            patch("torch.cuda.synchronize"),
+            patch("tensorrt_llm._torch.virtual_memory.materialize_with_tag") as materialize,
+        ):
+            worker._multi_rank_sleep_wakeup("wakeup", [ExecutorMemoryType.KV_CACHE])
+        assert [msg["action"] for msg in messages] == [
+            Action.PREPARE,
+            Action.MATERIALIZE,
+            Action.REGISTER_TRANSPORT,
+            Action.COMMIT,
+        ]
+        assert messages[-1]["transport_endpoints"] == [local, peer]
+        materialize.assert_called_once()
+        engine.kv_cache_transceiver.rebuild_after_kv_map.assert_called_once()
+        engine.kv_cache_transceiver.publish_wake_endpoints.assert_called_once_with([local, peer])
+
     @pytest.mark.parametrize("peer_ready", [True, False])
     def test_mnnvl_waits_for_materialization(self, monkeypatch, peer_ready):
         from tensorrt_llm._torch.pyexecutor import py_executor
@@ -1862,6 +1904,12 @@ class TestListenerAbortAndShutdown:
         executor.control_action_done = threading.Event()
         executor._active_control_id = op_id
 
+        transport = Mock()
+        transport.abort_sleep.side_effect = lambda: release_order.append(
+            executor.control_request_barrier.is_set()
+        )
+        release_order = []
+        executor._sleep_transceiver = lambda: transport
         with (
             patch("torch.cuda.set_device"),
             patch("tensorrt_llm._torch.pyexecutor.py_executor.CUASSERT"),
@@ -1874,6 +1922,7 @@ class TestListenerAbortAndShutdown:
             except StopIteration:
                 pass
 
+        assert release_order == [True]
         assert executor.control_action_done.is_set()
         assert not executor.control_request_barrier.is_set()
         assert sent_acks

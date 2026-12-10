@@ -745,7 +745,9 @@ class BaseLLM:
     @property
     @set_api_status("beta")
     def disaggregated_params(self) -> dict:
-        if self._disaggregated_params is None:
+        # Waking a Python transfer worker publishes a new rank-info endpoint.
+        if (self._disaggregated_params is None
+                or getattr(self.args, "sleep_config", None) is not None):
             self._disaggregated_params = self._executor.get_disaggregated_params(
             ) if self._executor else {}
         return self._disaggregated_params

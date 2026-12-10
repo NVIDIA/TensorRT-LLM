@@ -2140,3 +2140,81 @@ def test_cache_transceiver_deferred_gen_receive(monkeypatch) -> None:
             is_mla=False,
             use_v2=True,
         )
+
+
+@pytest.mark.timeout(90)
+def test_kv_transfer_after_sleep_with_resident_peer():
+    """Transfer in both directions through a resumed agent and replay a graph over its KV VA."""
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+
+    managers = [
+        _create_managers_for_instance(1, 1, False, False, True, num_layers=1)[0] for _ in range(2)
+    ]
+    config = CacheTransceiverConfig(
+        backend="NIXL", transceiver_runtime="PYTHON", kv_cache_bounce_size_mb=0
+    )
+    with ExitStack() as cleanup:
+        peers = []
+        for manager in managers:
+            (peer,) = create_instance_transceivers(1, 1, False, [manager], config, False)
+            cleanup.callback(peer.shutdown)
+            peers.append(peer)
+        # Capture a read from the native V2 pool. The same graph reads remapped
+        # pages after wake and cannot be repaired by updating a Python reference.
+        pool = managers[1].get_buffers(0, kv_layout="HND")
+        scalar = pool[(0,) * pool.ndim]
+        result = torch.empty_like(scalar)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result.copy_(scalar)
+
+        for iteration, (source, target) in enumerate(((0, 1), (0, 1), (1, 0))):
+            ctx, gen = peers[source], peers[target]
+            ctx_manager, gen_manager = managers[source], managers[target]
+            if iteration == 1:
+                gen.prepare_sleep()
+                gen.stop_before_kv_unmap()
+                gen_manager.release_memory(RestoreMode.NONE)
+                gen.finish_kv_unmap()
+                gen_manager.materialize_memory()
+                gen.rebuild_after_kv_map()
+                gen.publish_wake_endpoints([gen.wake_endpoints()])
+                scalar.fill_(17)
+                graph.replay()
+                assert result.item() == 17
+            unique_id = 100 + iteration
+            sampling = SamplingParams()
+            prompt_len = TOKENS_PER_BLOCK
+            ctx_req = LlmRequest(
+                request_id=1,
+                max_new_tokens=1,
+                input_tokens=list(range(prompt_len)),
+                sampling_config=tensorrt_llm.bindings.SamplingConfig(
+                    sampling._get_sampling_config()
+                ),
+                is_streaming=False,
+                llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+            )
+            ctx_req.py_disaggregated_params = DisaggregatedParams(disagg_request_id=unique_id)
+            gen_req = _make_gen_request(
+                2, prompt_len, unique_id, 1, 0, ctx._context_info_endpoint, sampling
+            )
+            _add_sequence(ctx_manager, 1, prompt_len, True)
+            _add_sequence(gen_manager, 2, prompt_len, True, is_generation=True)
+            try:
+                _init_pool_data_v2([ctx_manager], 1, False, seed_base=unique_id)
+                _init_pool_data_v2([gen_manager], 1, False, fill_random=False)
+                torch.cuda.synchronize()
+                gen.request_and_receive_async(gen_req)
+                ctx.respond_and_send_async(ctx_req)
+                ctx.check_context_transfer_status(None, mark_complete=True)
+                gen.check_gen_transfer_status(None)
+                torch.testing.assert_close(
+                    _get_block_data_for_layer(gen_manager, 2, 0, True),
+                    _get_block_data_for_layer(ctx_manager, 1, 0, True),
+                    rtol=0,
+                    atol=0,
+                )
+            finally:
+                gen_manager._remove_kv_cache(2)
+                ctx_manager._remove_kv_cache(1)

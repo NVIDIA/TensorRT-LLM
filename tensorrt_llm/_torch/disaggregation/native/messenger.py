@@ -83,7 +83,7 @@ class ZMQMessenger(MessengerInterface):
         "REP": zmq.REP,  # Receives requests and sends replies (synchronous).
     }
 
-    def __init__(self, mode: str, endpoint: Optional[str] = None) -> None:
+    def __init__(self, mode: str, endpoint: Optional[str] = None, *, generation: str = "") -> None:
         if mode not in self.SOCKET_MODES:
             raise ValueError(
                 f"Invalid mode '{mode}'. Allowed modes are {list(self.SOCKET_MODES.keys())}"
@@ -103,11 +103,15 @@ class ZMQMessenger(MessengerInterface):
                 raise ValueError("endpoint is required for DEALER/REQ modes")
             endpoint = f"tcp://{get_local_ip()}:*"
 
+        address, _, peer_generation = endpoint.partition("#")
+        self._generation_frame = (generation or peer_generation).encode("ascii")
         if mode in ["ROUTER", "REP"]:
-            self._socket.bind(endpoint)
+            self._socket.bind(address)
             self._endpoint = self._socket.getsockopt_string(zmq.LAST_ENDPOINT)
+            if generation:
+                self._endpoint += f"#{generation}"
         elif mode in ["DEALER", "REQ"]:
-            self._socket.connect(endpoint)
+            self._socket.connect(address)
             self._endpoint = endpoint
 
         logger.info(f"Initialized ZMQMessenger(mode={mode}, endpoint={self._endpoint})")
@@ -123,6 +127,8 @@ class ZMQMessenger(MessengerInterface):
         pass
 
     def send(self, messages: list[bytes], recipient: Optional[bytes] = None) -> None:
+        if self._mode == "DEALER" and self._generation_frame:
+            messages = [self._generation_frame, *messages]
         if recipient:
             self._socket.send_multipart([recipient] + messages)
         else:
@@ -142,6 +148,8 @@ class ZMQMessenger(MessengerInterface):
         """
         if self._mode != "DEALER":
             raise ValueError("try_send requires a DEALER socket")
+        if self._generation_frame:
+            messages = [self._generation_frame, *messages]
         try:
             self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
         except zmq.Again:
@@ -185,6 +193,13 @@ class ZMQMessenger(MessengerInterface):
                         self._stop_event.set()
                     elif self._socket in events:
                         messages = self.receive()
+                        if self._generation_frame:
+                            # ROUTER adds the connection identity ahead of the
+                            # DEALER's generation frame. A reconnected old
+                            # socket must never reach the new agent's handlers.
+                            if len(messages) < 3 or messages[1] != self._generation_frame:
+                                continue
+                            del messages[1]
                         persist = on_message(messages)
                         if persist is False:
                             self._stop_event.set()
@@ -200,6 +215,10 @@ class ZMQMessenger(MessengerInterface):
         logger.info(f"Starting Messenger listener thread for {self._endpoint}")
         self._listener_thread = Thread(target=listener, daemon=True)
         self._listener_thread.start()
+
+    @property
+    def listener_alive(self) -> bool:
+        return self._listener_thread is not None and self._listener_thread.is_alive()
 
     def stop(self, timeout: int = 5) -> None:
         def _close_socket(socket: zmq.Socket) -> None:

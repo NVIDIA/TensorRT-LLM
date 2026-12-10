@@ -986,6 +986,10 @@ class BaseWorker(GenerationExecutor):
         has_mnnvl_resources = getattr(self.engine,
                                       "_has_mnnvl_checkpoint_resources",
                                       lambda _tags: False)(tags)
+        needs_resume = getattr(self.engine, "needs_transport_resume", None)
+        rebuild_transport = (target_action == _SleepWakeupAction.WAKEUP
+                             and needs_resume is not None
+                             and needs_resume(tags) is True)
         rebuilding_peers: set[int] = set()
         prepare_msg = {
             "action": _SleepWakeupAction.PREPARE,
@@ -1052,6 +1056,7 @@ class BaseWorker(GenerationExecutor):
                 received_acks = []
                 if target_action == _SleepWakeupAction.WAKEUP and phase in (
                         _SleepWakeupAction.COMMIT,
+                        _SleepWakeupAction.REGISTER_TRANSPORT,
                         _SleepWakeupAction.MATERIALIZE):
                     if not errors:
                         try:
@@ -1061,8 +1066,9 @@ class BaseWorker(GenerationExecutor):
                             return _wait_for_wakeup_commits(
                                 sleep_wakeup_comm, ranks, op_id, phase,
                                 time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S,
-                                set()
-                                if already_materialized else rebuilding_peers)
+                                set() if already_materialized or phase
+                                == _SleepWakeupAction.REGISTER_TRANSPORT else
+                                rebuilding_peers)
                         except Exception as exc:
                             errors.append(f"wake {phase.name} failed: {exc}")
                     return received_acks
@@ -1154,6 +1160,10 @@ class BaseWorker(GenerationExecutor):
                                 prepared_ranks, prepare_acks, strict=True)
                             if ack.get("rebuilding_v2_kv", False)
                         }
+                    if not errors and any(
+                            bool(ack.get("rebuild_transport")) !=
+                            rebuild_transport for ack in prepare_acks):
+                        errors.append("Ranks disagree on KV transport resume")
                     has_mnnvl_resources = has_mnnvl_resources or any(
                         ack.get("has_mnnvl_resources", False)
                         for ack in prepare_acks)
@@ -1162,7 +1172,8 @@ class BaseWorker(GenerationExecutor):
                     self._validate_sleep_config(tags)
                     self._validate_memory_release(tags)
 
-                if not errors and has_mnnvl_resources and action == _SleepWakeupAction.WAKEUP:
+                if (not errors and action == _SleepWakeupAction.WAKEUP
+                        and (has_mnnvl_resources or rebuild_transport)):
                     # Slow host/KV reconstruction must not consume a faster
                     # peer's bounded MNNVL handle-exchange budget.
                     materialize_msg = {
@@ -1178,6 +1189,24 @@ class BaseWorker(GenerationExecutor):
                     materialize_with_tag(*tags, resource=self.engine)
                     torch.cuda.synchronize()
                     drain_acks(prepared_ranks, _SleepWakeupAction.MATERIALIZE)
+                    if rebuild_transport and not errors:
+                        register = _SleepWakeupAction.REGISTER_TRANSPORT
+                        for dest in prepared_ranks:
+                            sleep_wakeup_comm.send(
+                                {
+                                    **commit_msg, "action": register
+                                },
+                                dest=dest,
+                                tag=_SleepWakeupTag.ACTION)
+                        self.engine.kv_cache_transceiver.rebuild_after_kv_map()
+                        transport_acks = drain_acks(prepared_ranks, register)
+                        if not errors:
+                            commit_msg["transport_endpoints"] = [
+                                self.engine.kv_cache_transceiver.wake_endpoints(
+                                ),
+                                *(ack["transport_endpoint"]
+                                  for ack in transport_acks),
+                            ]
                     commit_msg["materialized"] = True
 
                 if not errors:
@@ -1204,6 +1233,9 @@ class BaseWorker(GenerationExecutor):
                         gc.collect()
                         torch.cuda.empty_cache()
                     else:
+                        if rebuild_transport:
+                            self.engine.kv_cache_transceiver.publish_wake_endpoints(
+                                commit_msg["transport_endpoints"])
                         if not commit_msg.get("materialized", False):
                             materialize_with_tag(*tags, resource=self.engine)
                             torch.cuda.synchronize()

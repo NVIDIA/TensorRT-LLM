@@ -25,8 +25,9 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, defaultdict
+from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Optional, Set, Union
 
@@ -851,6 +852,8 @@ class Sender(SenderBase):
     _RETIRED_SESSION_TTL_S = 600.0
     # Fabric batch writer (native/fabric_writer.py); None = transfer agent only.
     _fabric = None
+    _sleep_fenced = False
+    _peer_sleep_epochs: Optional[dict[tuple[str, int], int]] = None
 
     def __init__(
         self,
@@ -859,6 +862,7 @@ class Sender(SenderBase):
         enforce_physical_ownership: bool = False,
         retirement_watchdog: Optional[RetirementWatchdog] = None,
         context_first_ownership: bool = False,
+        generation: str = "",
     ) -> None:
         self._registrar = peer_registrar
         self._device_id = peer_registrar.self_rank_info.device_id
@@ -869,7 +873,7 @@ class Sender(SenderBase):
         self._peer_requests: dict = {}
         self._peer_requests_timestamps: dict[int, float] = {}  # unique_rid -> insert time
         self._peer_requests_lock = threading.Lock()
-        self._messenger = ZMQMessenger(mode="ROUTER")
+        self._messenger = ZMQMessenger(mode="ROUTER", generation=generation)
         self._dealers = {}  # used by listener thread only (single-threaded path)
         self._thread_local = threading.local()  # per-thread DEALER cache for worker threads
         self._sessions = {}  # unique_rid -> TxSession
@@ -1221,6 +1225,8 @@ class Sender(SenderBase):
         pre_cancel = False
         cancelled_by_peer = False
         with self._sessions_lock:
+            if self._sleep_fenced:
+                raise RuntimeError("KV send admission is closed for sleep")
             if self._shutdown_requested:
                 raise RuntimeError("cannot create a TxSession after Sender shutdown")
             if owned and unique_rid in self._sessions:
@@ -1239,6 +1245,8 @@ class Sender(SenderBase):
                 # creation cannot reopen admission while the listener
                 # acknowledges the generation-first cancellation.
                 with self._sessions_lock:
+                    if self._sleep_fenced:
+                        raise RuntimeError("KV send admission is closed for sleep")
                     if self._shutdown_requested:
                         raise RuntimeError("cannot create a TxSession after Sender shutdown")
                     if unique_rid in self._sessions:
@@ -1263,6 +1271,8 @@ class Sender(SenderBase):
                 else:
                     tx_session.cancel(by_peer=cancelled_by_peer)
                 with self._sessions_lock:
+                    if self._sleep_fenced:
+                        raise RuntimeError("KV send admission is closed for sleep")
                     if self._shutdown_requested:
                         raise RuntimeError("cannot create a TxSession after Sender shutdown")
                     self._sessions[unique_rid] = weakref.ref(tx_session)
@@ -1595,6 +1605,10 @@ class Sender(SenderBase):
             now = time.monotonic()
             for name in names:
                 instance = self._peer_instance_key(name)
+                if self._peer_sleep_epochs and instance != name:
+                    rank = int(name.removeprefix(instance))
+                    if self._stale_peer_epoch(instance, rank):
+                        raise _TransferNotSubmittedError("KV peer registration was retired")
                 if name in probing or (
                     disconnect_failures.get(name, 0) > 0 and instance in instance_probing
                 ):
@@ -1644,7 +1658,12 @@ class Sender(SenderBase):
                 if on_release is not None:
                     on_release()
                 for name in drained:
-                    self._load_deferred_peer_locked(name)
+                    retiring = getattr(self, "_retiring_peer_agents", None)
+                    if retiring and name in retiring:
+                        self._retire_peer_agent_locked(name)
+                        retiring.remove(name)
+                    else:
+                        self._load_deferred_peer_locked(name)
 
     def _submit_direct_transfer(
         self,
@@ -1862,6 +1881,12 @@ class Sender(SenderBase):
             return self._submit_fabric_job(task, peer_rank, request, on_submitted, session)
         requests = request.requests if isinstance(request, _TransferRequestGroup) else (request,)
         owned = self._owns_task(task)
+        if self._peer_sleep_epochs:
+            instance_name = requests[0].remote_name.removesuffix(str(peer_rank))
+            if self._stale_peer_epoch(instance_name, peer_rank):
+                if owned:
+                    task.retire_unsubmitted_physical_operation(peer_rank)
+                raise _TransferNotSubmittedError("KV write targets a retired peer registration")
         if not owned and getattr(self, "_recover_agent", None) is not None:
             return self._submit_direct_transfer(
                 task, peer_rank, requests, on_submitted, agent_generation, session
@@ -2102,6 +2127,9 @@ class Sender(SenderBase):
                     write_meta = task_queue.get()
                 if write_meta is None:
                     break
+                if isinstance(write_meta, threading.Event):
+                    write_meta.set()
+                    continue
                 if isinstance(write_meta, _SessionQuiescence):
                     if not self._send_session_quiesced(write_meta):
                         task_queue.put(write_meta)
@@ -3099,6 +3127,49 @@ class Sender(SenderBase):
 
         self._messenger.start_listener(handle_message)
 
+    @staticmethod
+    def _split_sleep_epoch(instance_name: str) -> tuple[str, int]:
+        if instance_name.endswith("_"):
+            base, separator, number = instance_name[:-1].rpartition("_e")
+            if separator and number.isdecimal() and len(number) < 20:
+                return base, int(number)
+        return instance_name, 0
+
+    def _stale_peer_epoch(self, instance_name: str, rank: int) -> bool:
+        if not self._peer_sleep_epochs:
+            return False
+        base, generation = self._split_sleep_epoch(instance_name)
+        return generation < self._peer_sleep_epochs.get((base, rank), 0)
+
+    def _advance_peer_epoch_locked(self, instance_name: str, rank: int) -> bool:
+        """Retire the preceding agent identity after its owner remapped its KV pages."""
+        base, generation = self._split_sleep_epoch(instance_name)
+        current = (self._peer_sleep_epochs or {}).get((base, rank), 0)
+        if generation <= current:
+            return generation == current
+        prior = f"{base}_e{current}_" if current else base
+        old_agent = prior + str(rank)
+        self._registrar.unregister(prior, rank)
+        if self._peer_transfer_counts.get(old_agent):
+            # A terminal handle may still be retiring on this peer's worker.
+            self.__dict__.setdefault("_retiring_peer_agents", set()).add(old_agent)
+        else:
+            self._retire_peer_agent_locked(old_agent)
+        if self._peer_sleep_epochs is None:
+            self._peer_sleep_epochs = {}
+        self._peer_sleep_epochs[(base, rank)] = generation
+        return True
+
+    def _retire_peer_agent_locked(self, name: str) -> None:
+        if name in self._loaded_remote_agents:
+            self._agent.invalidate_remote_agent(name)
+            self._loaded_remote_agents.remove(name)
+        self._remote_agent_descriptors.pop(name, None)
+        self._deferred_remote_agents.pop(name, None)
+        self._forget_peer_disconnect_locked(name)
+        for table in ("_peer_heard_seq", "_peer_load_failures", "_peer_rebuild_descriptors"):
+            getattr(self, table, {}).pop(name, None)
+
     def _register_peer_rank(self, _send_id: bytes, message: list[bytes]):
         if self._shutdown_requested:
             return
@@ -3114,7 +3185,10 @@ class Sender(SenderBase):
         with self._loaded_remote_agents_lock:
             if self._shutdown_requested:
                 return
+            if self._stale_peer_epoch(ri.instance_name, ri.instance_rank):
+                return
             self._registrar.register(ri.instance_name, ri.instance_rank, ri)
+            self._advance_peer_epoch_locked(ri.instance_name, ri.instance_rank)
             self.__dict__.setdefault("_peer_instance_names", {})[agent_name] = ri.instance_name
             refresh_enabled = (
                 getattr(self, "_peer_refresh_enabled", False)
@@ -3316,6 +3390,8 @@ class Sender(SenderBase):
         if len(message) != 3:
             raise ValueError("REQUEST_DATA must carry a KV result report token")
         info.kv_result_report_token = _check_kv_result_report_token(message[2])
+        if self._stale_peer_epoch(info.instance_name, info.instance_rank):
+            return
         self._note_peer_heard(info.instance_name + str(info.instance_rank))
         # _sessions_lock prevents a race between session lookup and req_info save.
         # session.lock atomically saves peer info and snapshots tasks against send().
@@ -3351,7 +3427,9 @@ class Sender(SenderBase):
                     info.sender_req_id != info.unique_rid
                     and self._get_session(info.sender_req_id) is not None
                 )
-                refused = retired or retry_of_live_session or pre_cancelled
+                refused = retired or retry_of_live_session or pre_cancelled or self._sleep_fenced
+                if self._sleep_fenced and info.wants_no_submission_result:
+                    rejected_publication = True
                 if not refused:
                     self._save_peer_req_info(info)
         if received_timestamp is not None:
@@ -3371,7 +3449,7 @@ class Sender(SenderBase):
                     peer_instance=info.instance_name,
                     timestamp=received_timestamp,
                 )
-        if fenced:
+        if fenced or rejected_publication:
             if rejected_publication:
                 # This receiver publication never entered the dispatch table.
                 # Echo its token so it cannot settle any earlier publication.
@@ -3386,7 +3464,9 @@ class Sender(SenderBase):
                 # context side timed out waiting for it while the peer's request sat in
                 # its generation queue, or it is a retry of a request still in flight.
                 reason = (
-                    "was cancelled"
+                    "is fenced for sleep"
+                    if self._sleep_fenced
+                    else "was cancelled"
                     if pre_cancelled
                     else ("already retired" if retired else "serves an earlier attempt")
                 )
@@ -4615,6 +4695,8 @@ class KVRecvTask(_LogicalTask):
 class Receiver(ReceiverBase):
     # Set once this rank's KV pool fabric export is attached to its RankInfo (or not wanted).
     _fabric_export_done = True
+    _unproven_sleep_retirement = False
+    _sleep_fenced = False
 
     def __init__(
         self,
@@ -4625,6 +4707,7 @@ class Receiver(ReceiverBase):
         context_first_ownership: bool = False,
         rank_info_auth_key: Optional[bytes] = None,
         rank_info_timeout_s: float = _FALLBACK_TX_OVERALL_TIMEOUT_S,
+        generation: str = "",
     ):
         self._registrar = peer_registrar
         self._agent = agent
@@ -4644,7 +4727,7 @@ class Receiver(ReceiverBase):
         # its failures must not poison unrelated requests to the same endpoint.
         self._context_first_incompatible_peers: dict[str, str] = {}
 
-        self._messenger = ZMQMessenger(mode="ROUTER")
+        self._messenger = ZMQMessenger(mode="ROUTER", generation=generation)
         self._sessions = {}  # unique_rid -> RxSession
         self._sessions_lock = threading.Lock()  # Protects _sessions and _pre_cancelled_rids
         # unique_rid -> whether the peer asked, for cancels that arrive before the session exists.
@@ -4748,6 +4831,8 @@ class Receiver(ReceiverBase):
         cancelled_by_peer = False
         try:
             with self._sessions_lock:
+                if self._sleep_fenced:
+                    raise ReceiveAdmissionFenced("KV receive admission is closed for sleep")
                 if self._shutdown:
                     raise RuntimeError("cannot create an RxSession after Receiver shutdown")
                 sender = self._live_recovery_sender()
@@ -5062,6 +5147,9 @@ class Receiver(ReceiverBase):
             raise PeerIncompatibleError(self._incompatible_peers[info_endpoint])
         if self._should_register_peer(params):
             logger.info(f"Registering peer in first request to endpoint '{info_endpoint}'")
+            # A resumed instance may bind a port previously used by another
+            # registration. Keep its generation in the cache key and verify it.
+            _, _, instance_name = info_endpoint.partition("#")
             messenger = ZMQMessenger(mode="DEALER", endpoint=info_endpoint)
             deadline = time.monotonic() + self._rank_info_timeout_s
             try:
@@ -5128,6 +5216,8 @@ class Receiver(ReceiverBase):
             try:
                 # from_bytes rejects a peer on another protocol version.
                 sender_info = RankInfo.from_bytes(message[0])
+                if instance_name and instance_name != sender_info.instance_name:
+                    raise ValueError("RankInfo belongs to a different KV registration generation")
                 validate_protocol_version(sender_info)
                 self._registrar.validate_bounded_replay_compatible(sender_info)
                 MambaPolicy.validate_peer_compatible(
@@ -6095,9 +6185,11 @@ class RxSession(RxSessionBase):
         aux_drained = self._aux_physical_owner is None or self._aux_physical_owner.resources_drained
         return kv_drained and aux_drained
 
-    def _legacy_outstanding_writers(self, task: KVRecvTask) -> set[int]:
+    def _legacy_outstanding_writers(
+        self, task: KVRecvTask, *, require_physical_proof: bool = False
+    ) -> set[int]:
         reports = task._writer_reports.keys()
-        if self._uses_legacy_bounce:
+        if self._uses_legacy_bounce or require_physical_proof:
             if task.status == TaskStatus.TRANSFERRED:
                 return set()
             reports = {rank for rank, succeeded in task._writer_reports.items() if succeeded}
@@ -6398,6 +6490,21 @@ class RxSession(RxSessionBase):
                     )
                 ):
                     return False
+                # Legacy failure can quarantine a published slot until process exit.
+                # Even after the request is removed, sleep may not unmap that target.
+                if (
+                    self._receiver is not None
+                    and self.status != SessionStatus.TRANSFERRED
+                    and (
+                        getattr(self, "_aux_slot_quarantined", False)
+                        or any(
+                            task._legacy_published
+                            and self._legacy_outstanding_writers(task, require_physical_proof=True)
+                            for task in self._kv_tasks
+                        )
+                    )
+                ):
+                    self._receiver._unproven_sleep_retirement = True
                 self._closed = True
         if self._aux_buffer is not None and self.aux_slot is not None:
             if getattr(self, "_aux_slot_quarantined", False):
@@ -6445,6 +6552,7 @@ class RankInfoServer:
         addr: Optional[str] = None,
         port: Optional[int] = None,
         rank_info_auth_key: Optional[bytes] = None,
+        generation: str = "",
     ):
         self._rank_info = rank_info
         self._rank_info_auth_key = _validate_rank_info_auth_key(rank_info_auth_key)
@@ -6454,7 +6562,7 @@ class RankInfoServer:
             endpoint = f"tcp://{get_local_ip()}:*"
         else:
             endpoint = f"tcp://{addr}:{port}"
-        self._messenger = ZMQMessenger(mode="ROUTER", endpoint=endpoint)
+        self._messenger = ZMQMessenger(mode="ROUTER", endpoint=endpoint, generation=generation)
         if self._rank_info_auth_key is None:
             logger.warning(
                 "Native RankInfo authentication is disabled: internal_request_auth_key is not "
@@ -6649,6 +6757,8 @@ class TransferWorkerConfig:
     agent_enable_numa_affinity: bool = False
     rank_info_auth_key: Optional[bytes] = field(default=None, repr=False)
     recovery_fatal_callback: Optional[Callable[[QuiescenceFatalEvent], None]] = None
+    # Set only when replacing the original agent following a KV unmap.
+    generation: str = ""
 
 
 class TransferWorker:
@@ -6710,6 +6820,101 @@ class TransferWorker:
             getattr(sender, "_agent_failed", False) is True
             or getattr(sender, "_shutdown_requested", False) is True
         )
+
+    def prepare_sleep(self) -> None:
+        """Fence new peer publications under the same lock as REQUEST_DATA admission."""
+        sender = self._sender
+        with sender._sessions_lock, sender._peer_requests_lock:
+            if (
+                sender._shutdown_requested
+                or sender._agent_failed
+                or sender._ownership_poisoned is not None
+                or sender._sessions
+                or sender._peer_requests
+                or sender._pending_session_quiescence
+            ):
+                raise RuntimeError("KV transfer worker has unretired sends or peer publications")
+            sender._sleep_fenced = True
+        try:
+            # Legacy sessions can leave a descriptor on a sender FIFO after the
+            # executor retires the request. Every earlier submission must finish.
+            barriers = []
+            for task_queue in sender._send_task_queues:
+                barrier = threading.Event()
+                task_queue.put(barrier)
+                barriers.append(barrier)
+            deadline = time.monotonic() + 5.0
+            if not all(barrier.wait(max(0.0, deadline - time.monotonic())) for barrier in barriers):
+                raise RuntimeError("KV transfer workers did not drain before sleep")
+            if (
+                any(sender._pending_settlements)
+                or sender._unreleased_statuses
+                or sender._agent_failed
+            ):
+                raise RuntimeError("KV transfer worker has unretired transfer handles")
+            with self._receiver._sessions_lock:
+                if (
+                    self._receiver._sessions
+                    or self._receiver._unproven_sleep_retirement
+                    or self._receiver._ownership_poisoned is not None
+                ):
+                    raise RuntimeError("KV transfer worker has unretired receives")
+                self._receiver._sleep_fenced = True
+            if self._retirement_watchdog is not None:
+                self._retirement_watchdog.require_retired()
+        except BaseException:
+            self.abort_sleep()
+            raise
+
+    def abort_sleep(self) -> None:
+        with self._sender._sessions_lock:
+            self._sender._sleep_fenced = False
+        with self._receiver._sessions_lock:
+            self._receiver._sleep_fenced = False
+
+    def stop_for_sleep(self) -> None:
+        """Stop all listeners while their original memory registrations still pin KV."""
+        if not self._sender._sleep_fenced:
+            raise RuntimeError("KV sleep requires a prepared transfer worker")
+        if self._sender._unreleased_statuses:
+            raise RuntimeError("KV sleep refused with unreleased transfer handles")
+        self.prepare_shutdown(retain_registrations=True)
+        listeners = (self._sender, self._receiver, self._rank_info_server)
+        if any(thread.is_alive() for thread in self._sender._worker_threads) or any(
+            owner is not None and owner._messenger.listener_alive for owner in listeners
+        ):
+            raise RuntimeError("KV transfer threads failed to stop for sleep")
+
+    def release_after_kv_unmap(self) -> None:
+        """Strict deregistration after VMM unmap. Keep failed descriptors owned."""
+        if not self._shutdown_prepared or self._agent is None:
+            raise RuntimeError("KV unmap requires a stopped transfer worker with registrations")
+        while self._registered_mem:
+            self._agent.deregister_memory(self._registered_mem[-1])
+            self._registered_mem.pop()
+        self._agent.shutdown()
+        self._agent = None
+        self._shutdown = True
+
+    def rebuild(self, instance_name: str) -> "TransferWorker":
+        if not self._shutdown:
+            raise RuntimeError("KV transfer agent still owns its previous registrations")
+        result: Future[TransferWorker] = Future()
+        config = replace(self._config, instance_name=instance_name, generation=instance_name)
+
+        def register():
+            try:
+                # CUDA device selection is thread-local.
+                torch.cuda.set_device(config.device_id)
+                result.set_result(TransferWorker(config))
+            except BaseException as error:
+                result.set_exception(error)
+
+        threading.Thread(target=register, daemon=True, name="kv-transport-register").start()
+        try:
+            return result.result(timeout=_FALLBACK_TX_OVERALL_TIMEOUT_S)
+        except TimeoutError as error:
+            raise RuntimeError("Timed out re-registering KV transport memory") from error
 
     def request_shutdown(self) -> None:
         """Close admission and start drain before any potentially blocking teardown."""
@@ -6799,7 +7004,11 @@ class TransferWorker:
 
     def _setup_peer_infrastructure(self, kvm: KVCacheManagerV2):
         self._rank_info_server = (
-            RankInfoServer(self._rank_info, rank_info_auth_key=self._rank_info_auth_key)
+            RankInfoServer(
+                self._rank_info,
+                rank_info_auth_key=self._rank_info_auth_key,
+                generation=self._config.generation,
+            )
             if kvm.mapping.rank == 0
             else None
         )
@@ -6864,6 +7073,7 @@ class TransferWorker:
                 enforce_physical_ownership=self._config.enforce_physical_ownership,
                 retirement_watchdog=self._retirement_watchdog,
                 context_first_ownership=self._config.context_first_ownership,
+                generation=self._config.generation,
             )
             self._receiver = Receiver(
                 self._peer_registrar,
@@ -6871,6 +7081,7 @@ class TransferWorker:
                 enforce_physical_ownership=self._config.enforce_physical_ownership,
                 retirement_watchdog=self._retirement_watchdog,
                 context_first_ownership=self._config.context_first_ownership,
+                generation=self._config.generation,
                 rank_info_auth_key=self._rank_info_auth_key,
                 rank_info_timeout_s=self._config.rx_timeout_s or _FALLBACK_TX_OVERALL_TIMEOUT_S,
             )
@@ -7184,10 +7395,12 @@ class TransferWorker:
         )
         return armed
 
-    def prepare_shutdown(self) -> None:
-        """Stop listeners and transfers, refusing active owners; retain registrations."""
+    def prepare_shutdown(self, *, retain_registrations: bool = False) -> None:
+        """Stop transfers and keep registrations unless final shutdown must retire a failed agent."""
         if getattr(self, "_shutdown_prepared", False):
             return
+        if retain_registrations and self._sender._agent_failed:
+            raise RuntimeError("KV sleep cannot shut down an agent undergoing recovery")
         self.request_shutdown()
         recovery_stop = getattr(self, "_agent_recovery_stop", None)
         if recovery_stop is not None:
@@ -7197,6 +7410,10 @@ class TransferWorker:
                 recovery_thread.join()
         sender = getattr(self, "_sender", None)
         if sender is not None and getattr(sender, "_unreleased_statuses", ()):
+            if retain_registrations:
+                raise RuntimeError(
+                    "KV sleep cannot retire transfer handles by shutting down the agent"
+                )
             with sender._loaded_remote_agents_lock, sender._agent_operation_gate.metadata():
                 if self._agent is not None:
                     self._agent.shutdown()
