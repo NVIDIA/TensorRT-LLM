@@ -50,6 +50,8 @@ cases:
       fewshot_as_multiturn: true
       chat_template_kwargs:
         reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
       dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: core-e2e-tep8
   feature: core
@@ -96,6 +98,8 @@ cases:
       fewshot_as_multiturn: true
       chat_template_kwargs:
         reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
       dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: core-e2e-dep4
   feature: core
@@ -142,6 +146,8 @@ cases:
       fewshot_as_multiturn: true
       chat_template_kwargs:
         reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
       dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: core-e2e-tp4
   feature: core
@@ -188,6 +194,8 @@ cases:
       fewshot_as_multiturn: true
       chat_template_kwargs:
         reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
       dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: host_offload-e2e-tep4
   feature: host_offload
@@ -234,6 +242,8 @@ cases:
       fewshot_as_multiturn: true
       chat_template_kwargs:
         reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
       dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: multimodal-e2e-tep4
   feature: multimodal
@@ -284,6 +294,8 @@ cases:
       fewshot_as_multiturn: true
       chat_template_kwargs:
         reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
       dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: dflash-e2e-tep4
   feature: dflash
@@ -343,6 +355,8 @@ cases:
       fewshot_as_multiturn: true
       chat_template_kwargs:
         reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
       dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
   - name: acceptance
     kind: acceptance
@@ -405,6 +419,8 @@ cases:
       fewshot_as_multiturn: true
       chat_template_kwargs:
         reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
       dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: chunked-e2e-tep4
   feature: chunked
@@ -451,6 +467,8 @@ cases:
       fewshot_as_multiturn: true
       chat_template_kwargs:
         reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
       dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: reuse-e2e-tep4
   feature: reuse
@@ -497,4 +515,6 @@ cases:
       fewshot_as_multiturn: true
       chat_template_kwargs:
         reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
       dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
