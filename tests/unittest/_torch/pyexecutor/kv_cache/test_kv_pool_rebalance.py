@@ -393,6 +393,34 @@ class TestMaybeRebalanceKvPools:
         exe.kv_cache_manager.suspend_request.assert_not_called()
         exe.kv_cache_manager.resume_request.assert_not_called()
 
+    @pytest.mark.parametrize("in_place_relocation", [False, True])
+    def test_adjust_invalidates_block_table_keys(self, monkeypatch, in_place_relocation):
+        # adjust() can move any block of a running request; the steady decode step must not reuse a
+        # block table keyed before it, whether or not the requests were suspended.
+        exe = _make_executor(
+            active_requests=[_make_request(1)], in_place_relocation=in_place_relocation
+        )
+        exe._consume_previous_batch_for_rebalance = MagicMock()
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+        mgr = exe.kv_cache_manager
+        order = []
+        mgr.impl.adjust.side_effect = lambda: order.append("adjust")
+        mgr.invalidate_batch_block_table_keys.side_effect = lambda: order.append("invalidate")
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        assert order == ["adjust", "invalidate"]
+
+    def test_failed_adjust_still_invalidates_block_table_keys(self, monkeypatch):
+        exe = _make_executor(active_requests=[_make_request(1)], in_place_relocation=True)
+        exe._consume_previous_batch_for_rebalance = MagicMock()
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+        exe.kv_cache_manager.impl.adjust.side_effect = OutOfPagesError("partial move")
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        exe.kv_cache_manager.invalidate_batch_block_table_keys.assert_called_once()
+
     def test_skips_already_suspended_requests(self, monkeypatch):
         active = _make_request(1)
         suspended = _make_request(2)

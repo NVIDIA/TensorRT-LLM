@@ -18,7 +18,8 @@
 // Copy-based rebalancing (CoReba) with pool groups of fixed size: a group holding host-backed
 // (sparse) pools -- sparse attention KV cache offload -- is fixed at its initial slot count and
 // lives beside the GPU arena, which rebalances the other groups. The fixed group's memory never
-// moves, and every block's bytes survive the rebalances.
+// moves, and every block's bytes survive the rebalances. Also: an arena whose kernel page indices
+// could pass INT32_MAX is rejected at construction.
 
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/config.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/introspection.h"
@@ -30,8 +31,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <limits>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace
@@ -354,6 +358,61 @@ TEST_F(ArenaFixedGroupTest, OnlyFixedGroupsFallsBackToTheVmmStorage)
     TypedVec<PoolGroupIndex, float> target(PoolGroupIndex{1}, 1.F);
     rebalance(target);
     checkLive();
+}
+
+// Kernels take page indices as int32. In an arena every pool is addressed from the arena start, so a pool's indices
+// reach (arena bytes / page bytes) whatever its share, and the manager refuses a layout where that passes INT32_MAX.
+// One-byte pages put the limit at a 2 GiB arena: 64 full-attention layers whose 1-byte pages (one token, expanded to
+// the 256-token block) coalesce into 16 KiB slots, so the slot count stays small, and a sliding-window group beside
+// them so that the arena is built.
+constexpr int kTinyPageTokensPerBlock = 256;
+constexpr int kTinyPageLayers = 64;
+
+KVCacheManagerConfig makeTinyPageConfig(size_t gpuQuota)
+{
+    KVCacheManagerConfig config;
+    config.tokensPerBlock = kTinyPageTokensPerBlock;
+    config.cacheTiers.emplace_back(GpuCacheTierConfig{gpuQuota});
+    for (LayerId layer = 0; layer < kTinyPageLayers; ++layer)
+    {
+        config.layers.emplace_back(AttentionLayerConfig{
+            .layerId = layer, .buffers = {BufferConfig{.role = "key", .size = 1, .tokensPerBlockOverride = 1}}});
+    }
+    config.layers.emplace_back(AttentionLayerConfig{.layerId = kTinyPageLayers,
+        .buffers = {BufferConfig{.role = "key", .size = 4 << 10}},
+        .slidingWindowSize = 2 * kTinyPageTokensPerBlock});
+    config.poolRebalance.copyBasedRebalancing = true;
+    return config;
+}
+
+TEST(ArenaPageIndexRangeTest, ArenaWhosePageIndicesPassInt32IsRejected)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    // 3 GiB of 1-byte pages: indices up to ~3.2e9.
+    try
+    {
+        KvCacheManager manager(makeTinyPageConfig(size_t{3} << 30));
+        FAIL() << "a 3 GiB arena of 1-byte pages was accepted";
+    }
+    catch (std::exception const& e)
+    {
+        std::string const what = e.what();
+        EXPECT_NE(what.find("past INT32_MAX"), std::string::npos) << what;
+        EXPECT_NE(what.find("copy_based_rebalancing"), std::string::npos) << what;
+    }
+}
+
+TEST(ArenaPageIndexRangeTest, ArenaWhosePageIndicesFitInt32IsAccepted)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    // 1 GiB of 1-byte pages: indices up to ~1.1e9.
+    KvCacheManager manager(makeTinyPageConfig(size_t{1} << 30));
+    // The arena was built: its two groups' windows tile it, so one starts past id 0 (under VMM both start at 0).
+    auto const windows = KvCacheIntrospection::gpuSlotWindows(manager);
+    ASSERT_EQ(windows.size(), 2U);
+    EXPECT_TRUE(windows[0].first > 0 || windows[1].first > 0);
+    EXPECT_LE(manager.getPageIndexUpperBound(0, "key"), static_cast<size_t>(std::numeric_limits<int32_t>::max()));
+    manager.shutdown();
 }
 
 } // namespace

@@ -33,9 +33,12 @@
 #include "kv_cache_manager_v2/stats.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
+#include "kv_cache_manager_v2/storageManager.h"
 #include "kv_cache_manager_v2/streamingEventSink.h"
 #include "kv_cache_manager_v2/utils/copyUtils.h"
+#include "kv_cache_manager_v2/utils/cudaContextScope.h"
 #include "kv_cache_manager_v2/utils/optionalGilRelease.h"
+#include "tensorrt_llm/common/logger.h"
 
 #include <algorithm>
 #include <cassert>
@@ -465,7 +468,7 @@ static nb::list tokenList(std::vector<kv::TokenIdExt> const& tokens)
         else
         {
             auto const& context = tok.mmItemContext();
-            if (context.uuid.has_value())
+            if (context.uuid.has_value() || context.promptEmbed)
             {
                 result.append(nb::cast(context));
             }
@@ -667,6 +670,39 @@ public:
     {
         nb::gil_scoped_acquire acquire;
         return nb::cast<std::vector<std::vector<kv::KVCacheEvent>>>(nb::borrow<nb::object>(mCallback)(events));
+    }
+
+private:
+    PyObject* mCallback;
+};
+
+//! Owns a reference to the host-drop hook's Python callable and drops it under the GIL, wherever the last copy of the
+//! hook is destroyed (removal, replacement or manager teardown).
+class PythonHostDropCallback
+{
+public:
+    explicit PythonHostDropCallback(nb::handle callback)
+        : mCallback(callback.ptr())
+    {
+        Py_INCREF(mCallback);
+    }
+
+    ~PythonHostDropCallback()
+    {
+        if (Py_IsInitialized())
+        {
+            nb::gil_scoped_acquire acquire;
+            Py_DECREF(mCallback);
+        }
+    }
+
+    PythonHostDropCallback(PythonHostDropCallback const&) = delete;
+    PythonHostDropCallback& operator=(PythonHostDropCallback const&) = delete;
+
+    //! The caller must hold the GIL.
+    [[nodiscard]] nb::handle get() const noexcept
+    {
+        return nb::handle(mCallback);
     }
 
 private:
@@ -1019,7 +1055,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     nb::class_<kv::MmItemContext>(m, "MmItemContext")
         .def(
             "__init__",
-            [](kv::MmItemContext* self, nb::bytes digestBytes, std::optional<std::string> uuid)
+            [](kv::MmItemContext* self, nb::bytes digestBytes, std::optional<std::string> uuid, bool promptEmbed)
             {
                 if (nb::len(digestBytes) != kv::kDIGEST_LEN)
                 {
@@ -1027,13 +1063,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 }
                 kv::Digest digest;
                 std::memcpy(digest.data(), digestBytes.c_str(), kv::kDIGEST_LEN);
-                new (self) kv::MmItemContext{digest, std::move(uuid)};
+                new (self) kv::MmItemContext{digest, std::move(uuid), promptEmbed};
             },
-            nb::arg("digest"), nb::arg("uuid") = std::nullopt)
+            nb::arg("digest"), nb::arg("uuid") = std::nullopt, nb::arg("prompt_embed") = false)
         .def_prop_ro("digest",
             [](kv::MmItemContext const& self)
             { return nb::bytes(reinterpret_cast<char const*>(self.digest.data()), self.digest.size()); })
         .def_ro("uuid", &kv::MmItemContext::uuid)
+        .def_ro("prompt_embed", &kv::MmItemContext::promptEmbed)
         .def(
             "__eq__",
             [](kv::MmItemContext const& self, nb::handle other)
@@ -1060,7 +1097,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             [](kv::MmItemContext const& self)
             {
                 auto digest = nb::bytes(reinterpret_cast<char const*>(self.digest.data()), self.digest.size());
-                return nb::make_tuple(nb::type<kv::MmItemContext>(), nb::make_tuple(std::move(digest), self.uuid));
+                return nb::make_tuple(
+                    nb::type<kv::MmItemContext>(), nb::make_tuple(std::move(digest), self.uuid, self.promptEmbed));
             });
 
     // ---- KV cache events ----------------------------------------------------
@@ -2042,7 +2080,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 bool textOnly, bool enablePartialCommit, kv::PoolRebalanceConfig poolRebalance,
                 kv::Priority coldTierOffloadMinPriority, std::optional<size_t> hostSparsePoolQuota,
                 std::vector<kv::RegionConfig> regions, kv::HostMemBackingConfig hostMemBacking,
-                std::optional<kv::BatchDesc> coldTypicalStep)
+                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment)
             {
                 new (cfg) kv::KVCacheManagerConfig();
                 cfg->tokensPerBlock = tokensPerBlock;
@@ -2058,6 +2096,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->maxUtilForResume = maxUtilForResume;
                 cfg->enablePartialReuse = enablePartialReuse;
                 cfg->reuseMatchBackoff = reuseMatchBackoff;
+                cfg->reuseMatchAlignment = reuseMatchAlignment;
                 cfg->typicalStep = std::move(typicalStep);
                 cfg->constraints = std::move(constraints);
                 cfg->initialPoolRatio = std::move(initialPoolRatio);
@@ -2087,7 +2126,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("host_sparse_pool_quota").none() = std::nullopt,
             nb::arg("regions") = std::vector<kv::RegionConfig>{},
             nb::arg("host_mem_backing") = kv::HostMemBackingConfig{},
-            nb::arg("cold_typical_step").none() = std::nullopt)
+            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1)
         .def_rw("tokens_per_block", &kv::KVCacheManagerConfig::tokensPerBlock)
         .def_rw("cache_tiers", &kv::KVCacheManagerConfig::cacheTiers)
         .def_rw("layers", &kv::KVCacheManagerConfig::layers)
@@ -2097,6 +2136,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("max_util_for_resume", &kv::KVCacheManagerConfig::maxUtilForResume)
         .def_rw("enable_partial_reuse", &kv::KVCacheManagerConfig::enablePartialReuse)
         .def_rw("reuse_match_backoff", &kv::KVCacheManagerConfig::reuseMatchBackoff)
+        .def_rw("reuse_match_alignment", &kv::KVCacheManagerConfig::reuseMatchAlignment)
         .def_rw("enable_partial_commit", &kv::KVCacheManagerConfig::enablePartialCommit)
         .def_rw("cold_tier_offload_min_priority", &kv::KVCacheManagerConfig::coldTierOffloadMinPriority)
         .def_rw("typical_step", &kv::KVCacheManagerConfig::typicalStep)
@@ -2330,6 +2370,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro("reuse_status", &kv::KvCache::reuseStatus, nb::rv_policy::copy)
         .def("_get_num_reusable_tokens_before_hybrid_pruning", &kv::KvCache::numReusableTokensBeforeHybridPruning)
         .def("_get_num_reusable_tokens_before_pruning", &kv::KvCache::numReusableTokensBeforePruning)
+        .def("_get_num_reusable_tokens_before_alignment", &kv::KvCache::numReusableTokensBeforeAlignment)
         // Both setters reach resize(), which takes the exclusive API lock: release the GIL first.
         .def_prop_rw("history_length", &kv::KvCache::historyLength,
             [](kv::KvCache& self, int hist)
@@ -4027,6 +4068,130 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             {
                 nb::gil_scoped_release release;
                 return self.poolGroupDescs().raw();
+            })
+        .def(
+            "set_host_drop_hook",
+            [](kv::KvCacheManager& self, nb::object callback)
+            {
+                kv::HostDropHook hook;
+                if (!callback.is_none())
+                {
+                    KVCM2_REJECT_IF_POISONED();
+                    TLLM_CHECK_WITH_INFO(
+                        PyCallable_Check(callback.ptr()), "set_host_drop_hook: callback must be callable or None");
+                    auto holder = std::make_shared<PythonHostDropCallback>(callback);
+                    hook = [holder = std::move(holder)](std::vector<kv::HostDropRecord> const& records)
+                    {
+                        // Keeps the callable alive for this call even if the closure that holds it is destroyed.
+                        auto const callable = holder;
+                        nb::gil_scoped_acquire gil;
+                        // ~CommittedPage can get here from tp_dealloc while an exception is in flight: park it, so
+                        // the hook starts with a clean error indicator and the caller gets its exception back.
+                        nb::error_scope const pendingError;
+                        try
+                        {
+                            nb::list items;
+                            for (auto const& r : records)
+                            {
+                                items.append(nb::make_tuple(nb::bytes(r.key.data(), r.key.size()), r.lifeCycle,
+                                    r.numTokens, r.address, r.bytes));
+                            }
+                            callable->get()(items);
+                        }
+                        catch (std::exception const& error) // nb::python_error included
+                        {
+                            // Rethrown as a plain C++ exception while the GIL is held (a python_error must not leave
+                            // it), so the storage manager counts and logs the failed hand-off as for a C++ hook.
+                            throw std::runtime_error(error.what());
+                        }
+                    };
+                }
+                // Never wait for the API lock with the GIL held: an evicting thread holds that lock while it waits
+                // for the GIL inside the hook. The replaced hook is destroyed after the lock is released (its
+                // callable takes the GIL to drop its reference), but before the GIL is taken back.
+                nb::gil_scoped_release release;
+                kv::HostDropHook previous;
+                {
+                    auto const apiLock = self.lockExclusive();
+                    // A hook runs under this lock: a nested call would replace, and destroy, the running hook.
+                    TLLM_CHECK_WITH_INFO(
+                        apiLock.owns(), "set_host_drop_hook cannot be called from inside a KVCacheManager callback");
+                    previous = self.storage().setHostDropHook(std::move(hook));
+                }
+            },
+            nb::arg("callback").none())
+        .def(
+            "host_drop_ring",
+            [](kv::KvCacheManager& self, size_t ringBytes, bool preferKernel, bool lossless, double losslessMaxWaitS,
+                size_t losslessChunk)
+            {
+                kv::HostDropRingInfo info{};
+                {
+                    // Setup shares the storage with eviction and shutdown, so it takes the exclusive API lock (after
+                    // the GIL is released, as in set_host_drop_hook) and runs in the manager's CUDA context.
+                    KVCM2_REJECT_IF_POISONED();
+                    nb::gil_scoped_release release;
+                    kv::CudaContextScope const context(self.cudaContext());
+                    TLLM_CHECK_WITH_INFO(context.usable(), "host_drop_ring: the manager's CUDA context is unusable");
+                    auto const apiLock = self.lockExclusive();
+                    TLLM_CHECK_WITH_INFO(
+                        apiLock.owns(), "host_drop_ring cannot be called from inside a KVCacheManager callback");
+                    info = self.storage().setUpHostDropRing(ringBytes, preferKernel,
+                        kv::HostDropLosslessConfig{
+                            .enabled = lossless, .maxWaitS = losslessMaxWaitS, .minChunk = losslessChunk});
+                }
+                return nb::make_tuple(info.address, info.slotBytes, info.numSlots, info.kernelCopy);
+            },
+            nb::arg("ring_bytes"), nb::arg("prefer_kernel") = true, nb::arg("lossless") = false,
+            nb::arg("lossless_max_wait_s") = 2.0, nb::arg("lossless_chunk") = 64)
+        .def(
+            "drain_host_drops",
+            [](kv::KvCacheManager& self, size_t maxRecords)
+            {
+                std::vector<kv::HostDropRingRecord> records;
+                {
+                    nb::gil_scoped_release release;
+                    records = self.storage().drainHostDrops(maxRecords);
+                }
+                // The slots are drained, so only these records can release them: if converting one fails, the
+                // slots go back to the ring rather than leave it for good.
+                try
+                {
+                    nb::list items;
+                    for (auto const& r : records)
+                    {
+                        items.append(nb::make_tuple(
+                            nb::bytes(r.key.data(), r.key.size()), r.lifeCycle, r.numTokens, r.slot, r.bytes));
+                    }
+                    return items;
+                }
+                catch (...)
+                {
+                    self.storage().returnUndeliveredHostDrops(records);
+                    throw;
+                }
+            },
+            nb::arg("max_records") = 4096)
+        .def(
+            "release_host_drop_slots",
+            [](kv::KvCacheManager& self, std::vector<int32_t> const& slots)
+            {
+                nb::gil_scoped_release release;
+                self.storage().releaseHostDropSlots(slots);
+            },
+            nb::arg("slots"))
+        .def("host_drop_stats",
+            [](kv::KvCacheManager& self)
+            {
+                auto& c = self.storage().hostDropStats();
+                nb::dict out;
+                out["handed"] = c.handed.load();
+                out["ring_full"] = c.ringFull.load();
+                out["errors"] = c.errors.load();
+                out["waits"] = c.waits.load();
+                out["wait_ns"] = c.waitNs.load();
+                out["timeouts"] = c.timeouts.load();
+                return out;
             })
         .def("clamp_max_seq_len_for_mem", &kv::KvCacheManager::clampMaxSeqLenForMem, nb::arg("batch_size"),
             nb::arg("token_num_upper_bound"), nb::call_guard<nb::gil_scoped_release>())

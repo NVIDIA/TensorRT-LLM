@@ -45,7 +45,8 @@ take the layouts, server roles, MoE backends and draft lengths of ``_SPECIALIZED
 else; a context server keeps just the drafter history (``context_kv_only``). Their drafter
 history lives in the unified draft cache of KV cache manager V2. The server role is the
 one the runtime publishes for the server's ranks (:func:`server_role`); the targets read the same
-role at construction.
+role at construction. ``dep16`` also takes a static expert placement (``moe_config.load_balancer``);
+``tep8`` and ``helix8`` take none.
 
 ``kimi_k31_pro_nvfp4__sm_10x__default`` takes the export on sm_103, and on sm_107 the deployments
 the specialized targets refuse, on its validated cells only (``_NVFP4_DEFAULT_CELLS``): TP8 with MoE
@@ -604,6 +605,39 @@ def static_placement_mismatch(config, num_experts: int) -> Optional[str]:
     return None
 
 
+def _dep16_placement_mismatch(llm_args: TorchLlmArgs, text) -> Optional[str]:
+    """Why the sm_107 dep16 target cannot run ``moe_config.load_balancer``, or None: it takes a
+    static placement only (one slot per expert, no online updates, a permutation per MoE layer)."""
+    placement = llm_args.moe_config.load_balancer
+    if placement is None:
+        return None
+    mode = getattr(placement, "mode", "standard")
+    if mode != "standard" or getattr(placement, "warmup_placement", None) is not None:
+        what = f"mode {mode!r}" if mode != "standard" else "warmup_placement"
+        return (
+            f"moe_config.load_balancer {what}: a dep16 server takes a static expert placement only "
+            "(the standard load balancer, layer_updates_per_iter 0, no warmup_placement)"
+        )
+    if (mismatch := static_placement_mismatch(placement, _NUM_EXPERTS)) is not None:
+        return mismatch
+    assignments = getattr(placement, "initial_global_assignments", None)
+    if assignments is None:
+        return None
+    what = "moe_config.load_balancer initial_global_assignments"
+    for layer in _moe_layers(text):
+        if layer not in assignments:
+            return f"{what} has no entry for routed-MoE layer {layer}"
+        slots = [int(expert) for expert in assignments[layer]]
+        if len(slots) != placement.num_slots:
+            return (
+                f"{what} of layer {layer} has {len(slots)} entries, not one per slot "
+                f"(num_slots {placement.num_slots})"
+            )
+        if sorted(slots) != list(range(_NUM_EXPERTS)):
+            return f"{what} of layer {layer} is not a permutation of the {_NUM_EXPERTS} experts"
+    return None
+
+
 def _dep_perf_mismatch(llm_args: TorchLlmArgs, text, mapping) -> Optional[str]:
     """Why the sm_103 DEP16 perf target cannot build this deployment, or None.
 
@@ -880,10 +914,12 @@ def _draft_schedule_mismatch(
 
 
 def _engine_settings_mismatch(
-    llm_args: TorchLlmArgs, targets: str = "the specialized targets"
+    llm_args: TorchLlmArgs,
+    targets: str = "the specialized targets",
+    placement_checked: bool = False,
 ) -> Optional[str]:
     """Why the engine settings rule the sm_107 targets out, or None. ``targets`` names the targets
-    the reason is about."""
+    the reason is about; ``placement_checked``: the caller has ruled on ``moe_config.load_balancer``."""
     if str(llm_args.prefill_cuda_graph_backend.value) != "disabled":
         return (
             f"prefill_cuda_graph_backend {str(llm_args.prefill_cuda_graph_backend.value)!r}: "
@@ -892,7 +928,7 @@ def _engine_settings_mismatch(
         )
     if llm_args.torch_compile_config is not None:
         return f"{targets}' kernels are not torch ops: no torch_compile_config"
-    if llm_args.moe_config.load_balancer is not None:
+    if llm_args.moe_config.load_balancer is not None and not placement_checked:
         return f"{targets} have a static expert partition: no MoE load balancer"
     kv = llm_args.kv_cache_config
     if kv.use_kv_cache_manager_v2 is False:
@@ -923,9 +959,24 @@ def _engine_settings_mismatch(
     return None
 
 
-def _specialized_engine_mismatch(llm_args: TorchLlmArgs, spec_config) -> Optional[str]:
-    """Why the engine settings rule the specialized targets out, or None."""
-    return _draft_schedule_mismatch(spec_config) or _engine_settings_mismatch(llm_args)
+def _specialized_engine_mismatch(
+    llm_args: TorchLlmArgs, spec_config, text, layout: str
+) -> Optional[str]:
+    """Why the engine settings rule the specialized target of ``layout`` out, or None."""
+    if layout == "dep16":
+        placement = _dep16_placement_mismatch(llm_args, text)
+    elif llm_args.moe_config.load_balancer is not None:
+        placement = (
+            f"{layout} has a static expert partition: no MoE load balancer (dep16 takes a static "
+            "expert placement)"
+        )
+    else:
+        placement = None
+    return (
+        _draft_schedule_mismatch(spec_config)
+        or placement
+        or _engine_settings_mismatch(llm_args, placement_checked=True)
+    )
 
 
 def _helix8_mismatch(llm_args: TorchLlmArgs) -> Optional[str]:
@@ -1007,7 +1058,7 @@ def _specialized_decision(
             None,
             f"{layout} requires MNNVL MoE collectives, got allreduce_strategy={llm_args.allreduce_strategy}",
         )
-    if (mismatch := _specialized_engine_mismatch(llm_args, spec_config)) is not None:
+    if (mismatch := _specialized_engine_mismatch(llm_args, spec_config, text, layout)) is not None:
         return None, mismatch
     if mapping.enable_attention_dp and llm_args.enable_lm_head_tp_in_adp:
         return None, _LM_HEAD_TP_IN_ADP

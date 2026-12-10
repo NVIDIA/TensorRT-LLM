@@ -161,6 +161,68 @@ def test_composite_config_preserves_vision_without_remote_code(tmp_path) -> None
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("language_model_only", [False, True])
+def test_qwen4_moe_release_config_loads_as_qwen4_exp(tmp_path, language_model_only) -> None:
+    """Resolve qwen4_moe release checkpoints through AutoConfig and load_pretrained_config."""
+    from transformers import AutoConfig
+
+    from tensorrt_llm._torch.configs import Qwen4ExpConfig, Qwen4ExpTextConfig
+    from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+    from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
+
+    text_config = {**_text_config_dict(), "model_type": "qwen4_moe_text"}
+    text_config.pop("architectures")
+    config_dict = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "language_model_only": language_model_only,
+        "text_config": text_config,
+        "vision_config": {
+            "model_type": "qwen4_moe_vision",
+            "depth": 2,
+            "hidden_size": 64,
+            "num_heads": 4,
+            "out_hidden_size": text_config["hidden_size"],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config_dict))
+
+    auto_config = AutoConfig.from_pretrained(str(tmp_path))
+    assert isinstance(auto_config, Qwen4ExpConfig)
+    assert resolve_top_level_model_type(auto_config) == "qwen4_exp"
+
+    config = load_pretrained_config(str(tmp_path))
+
+    if language_model_only:
+        assert isinstance(config, Qwen4ExpTextConfig)
+        assert config.model_type == "qwen4_exp_text"
+        assert config.architectures == ["Qwen4ExpForCausalLM"]
+        assert resolve_top_level_model_type(config) == "qwen4_exp_text"
+    else:
+        assert isinstance(config, Qwen4ExpConfig)
+        assert config.model_type == "qwen4_exp"
+        assert config.text_config.model_type == "qwen4_exp_text"
+        assert config.architectures == ["Qwen4ExpForConditionalGeneration"]
+        assert config.vision_config.model_type == "qwen4_exp_vision"
+        assert resolve_top_level_model_type(config) == "qwen4_exp"
+
+
+@pytest.mark.cpu_only
+def test_qwen4_moe_model_type_resolves_the_multimodal_placeholders() -> None:
+    """Resolve qwen4_moe to the same multimodal placeholders as qwen4_exp."""
+    from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY as registry
+
+    for modality in ("image", "video"):
+        assert registry.is_valid("qwen4_moe", modality)
+        assert registry.get_placeholder("qwen4_moe", modality) == registry.get_placeholder(
+            "qwen4_exp", modality
+        )
+    assert registry.get_registered_modalities("qwen4_moe") == registry.get_registered_modalities(
+        "qwen4_exp"
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("language_model_only", [False, True])
 def test_fp8_config_preserves_mtp_exclusions(tmp_path: Path, language_model_only: bool) -> None:
     """Preserve layer and top-level MTP exclusions in both checkpoint loader modes.
 
@@ -794,6 +856,42 @@ def test_v2_cache_estimator_counts_ple_lifecycle_state(
     )
     assert with_ple[0] == without_ple[0]
     assert with_ple[1] - without_ple[1] == expected_state_slots * bytes_per_slot
+
+
+@pytest.mark.parametrize(
+    "is_draft,payload",
+    [(False, 2 * 64 + 12), (True, 64 + 12)],
+    ids=["target", "separate-mtp-draft"],
+)
+def test_v2_cache_estimator_charges_the_qsa_pages(is_draft: bool, payload: int) -> None:
+    from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
+    from tensorrt_llm.llmapi import QSASparseAttentionConfig
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    fields = _text_config_dict()
+    fields["layer_types"] *= 2
+    fields["num_hidden_layers"] = len(fields["layer_types"])
+    config = Qwen4ExpTextConfig.from_dict(fields)
+
+    def slope(sparse: QSASparseAttentionConfig | None) -> int:
+        model_config = SimpleNamespace(
+            pretrained_config=config, quant_config=None, sparse_attention_config=sparse
+        )
+        return Qwen4ExpHybridCacheManager.get_cache_size_per_token(
+            model_config,
+            Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+            max_batch_size=2,
+            tokens_per_block=32,
+            kv_cache_config=KvCacheConfig(),
+            spec_config=MTPDecodingConfig(max_draft_len=3),
+            is_draft=is_draft,
+            use_separate_draft_kv_cache=True,
+        )[0]
+
+    delta = slope(QSASparseAttentionConfig()) - slope(None)
+    assert payload <= delta <= payload + 1
 
 
 def test_ple_states_use_v2_lifecycle_buffers(monkeypatch) -> None:
