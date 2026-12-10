@@ -437,7 +437,8 @@ def test_launch_disaggregated_server_sets_worker_role(
 ) -> None:
     """Publish the topology's role to both the proxy and prestarted model ranks."""
     monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
-    monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE, raising=False)
+    monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE, "")
+    monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE)
 
     role_env = serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE.value
     llm_args = {

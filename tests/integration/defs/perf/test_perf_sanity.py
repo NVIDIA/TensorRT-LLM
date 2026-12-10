@@ -2637,9 +2637,7 @@ class ServerConfig:
         # has to know the count before it builds the command line.
         self.num_serve_frontends = self.extra_llm_api_config_data.get("num_serve_frontends", 1)
 
-    def to_cmd(
-        self, output_dir: str, numa_bind: bool = False, server_role: Optional[str] = None
-    ) -> List[str]:
+    def to_cmd(self, output_dir: str, numa_bind: bool = False) -> List[str]:
         """Generate server command."""
         model_dir = get_model_dir(self.model_name)
         self.model_path = model_dir if os.path.exists(model_dir) else self.model_name
@@ -2658,6 +2656,7 @@ class ServerConfig:
             "--config",
             config_path,
         ]
+        server_role = {"ctx": "context", "gen": "generation"}.get(self.disagg_run_type)
         if server_role is not None:
             cmd.extend(["--server_role", server_role])
         return cmd
@@ -5822,7 +5821,7 @@ class PerfSanityTestConfig:
             disagg_serving_type = disagg_config.disagg_serving_type
 
             # Generate ctx server command
-            ctx_cmd = ctx_config.to_cmd(test_output_dir, numa_bind, server_role="context")
+            ctx_cmd = ctx_config.to_cmd(test_output_dir, numa_bind)
             if disagg_serving_type == "CTX_0" or local_launch:
                 config_content = ctx_config.generate_extra_llm_api_config(
                     self.page_cache_release_default
@@ -5834,7 +5833,7 @@ class PerfSanityTestConfig:
                     f.write(config_content)
 
             # Generate gen server command
-            gen_cmd = gen_config.to_cmd(test_output_dir, numa_bind, server_role="generation")
+            gen_cmd = gen_config.to_cmd(test_output_dir, numa_bind)
             if disagg_serving_type == "GEN_0" or local_launch:
                 config_content = gen_config.generate_extra_llm_api_config(
                     self.page_cache_release_default
@@ -5906,7 +5905,7 @@ class PerfSanityTestConfig:
                     f"without _parse_disagg_config_file's override."
                 )
 
-            gen_cmd = gen_config.to_cmd(test_output_dir, numa_bind, server_role="generation")
+            gen_cmd = gen_config.to_cmd(test_output_dir, numa_bind)
             config_content = gen_config.generate_extra_llm_api_config(
                 self.page_cache_release_default
             )
