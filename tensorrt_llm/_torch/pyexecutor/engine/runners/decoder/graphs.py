@@ -24,6 +24,7 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancer,
     MoeLoadBalancerIterContext,
 )
+from tensorrt_llm._torch.nccl_utils import NcclForwardSync
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
@@ -309,6 +310,7 @@ class DecoderCudaGraphs:
         self.breakable_cuda_graph_runner = breakable_cuda_graph_runner
         self._config = config
         self.mapping = mapping
+        self._nccl_forward_sync = NcclForwardSync()
         self.model = model
         self.sparse_attention_config = sparse_attention_config
         self._metrics = metrics
@@ -875,6 +877,17 @@ class DecoderCudaGraphs:
         text_model = getattr(llm, "model", llm)
         return bool(getattr(text_model, "has_ple", False))
 
+    def _synchronize_forward_transition(self, *, graph: bool) -> None:
+        """Complete prior NCCL work before changing execution mode or stream.
+
+        NCCL graphUsageMode=1 requires graph completion to be observed by the
+        host before eager NCCL work is submitted. Graphs on different streams
+        also need completion ordering. Ordinary eager stream changes stay async.
+        """
+        if self.mapping.world_size == 1 or torch.cuda.is_current_stream_capturing():
+            return
+        self._nccl_forward_sync.synchronize(graph=graph)
+
     def run(
         self,
         key: KeyType | None,
@@ -899,6 +912,7 @@ class DecoderCudaGraphs:
         """
         with with_shared_pool(self.cuda_graph_runner.get_graph_pool()):
             if self.captures_model_body(key):
+                self._synchronize_forward_transition(graph=True)
                 return self.breakable_cuda_graph_runner.capture_model_body(
                     lambda: run_model(inputs)
                 )
@@ -945,13 +959,18 @@ class DecoderCudaGraphs:
                 and not gather_context_logits
                 and breakable_runner.has_graph(num_tokens)
             )
-            if can_run_breakable_graph and not breakable_runner.is_warming_up:
+            use_breakable_graph = can_run_breakable_graph and not breakable_runner.is_warming_up
+            self._synchronize_forward_transition(graph=use_breakable_graph)
+            if use_breakable_graph:
                 outputs = breakable_runner.execute(num_tokens, lambda: run_model(inputs))
             else:
                 # real eager or BCG warmup or PCG
                 outputs = run_model(inputs)
         else:
             needs_capture = self.cuda_graph_runner.needs_capture(key)
+            self._synchronize_forward_transition(
+                graph=not needs_capture and not self.cuda_graph_runner.is_warmup_only
+            )
             if needs_capture:
 
                 def capture_model(model_inputs: dict[str, Any]) -> Any:
@@ -972,6 +991,7 @@ class DecoderCudaGraphs:
             if self.cuda_graph_runner.is_warmup_only:
                 outputs = capture_outputs
             elif needs_capture:
+                self._synchronize_forward_transition(graph=True)
                 if self._capturing_in_one_pass:
                     # The replay waits on peers under serving timeouts, so line the ranks up first.
                     torch.cuda.synchronize()
