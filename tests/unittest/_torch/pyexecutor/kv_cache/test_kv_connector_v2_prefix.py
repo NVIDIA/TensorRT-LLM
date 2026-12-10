@@ -293,6 +293,8 @@ def make_manager(connector, num_extra_kv_tokens=0, is_draft=False):
     manager._pending_preemption = {}
     manager._early_freed_index_requests = set()
     manager.impl = Mock()
+    # The real property reads `impl.init_config.layers`; the Mock has no layers.
+    manager._has_windowed_layer_groups = False
     manager.index_mapper = Mock()
     manager._fill_fresh_kv_pages = Mock()
     manager._log_window_crossing = Mock()
@@ -1359,11 +1361,21 @@ class TestAdmissionGrow:
     """`cover_admission_offer`: an admission-time offer past the chunk gets its pages before later admissions."""
 
     @staticmethod
-    def _asked(num_matched=128, grow_ok=True, capacity=64, chunk=64, scratch_reuse=False):
+    def _asked(
+        num_matched=128,
+        grow_ok=True,
+        capacity=64,
+        chunk=64,
+        scratch_reuse=False,
+        windowed=False,
+        backoff=0,
+    ):
         connector = FakeConnectorManager(num_matched=num_matched, load_async=True)
         connector.admission_query_capable = True
         manager = make_manager(connector)
         manager.enable_swa_scratch_reuse = scratch_reuse
+        manager._has_windowed_layer_groups = windowed
+        manager.reuse_match_backoff = backoff
         req = FakeRequest()
         req.context_chunk_size = chunk
         kv_cache = FakeKvCache(committed=0, capacity=capacity, grow_ok=grow_ok)
@@ -1435,9 +1447,66 @@ class TestAdmissionGrow:
         assert kv_cache.capacity == 64
 
     @pytest.mark.parametrize("grow_ok", [True, False])
-    def test_swa_scratch_reuse_leaves_the_shift_to_prepare(self, grow_ok):
-        """A grow past the cursor would be replayed exactly as a pre-grown chunk, so it is not made."""
-        connector, manager, req, kv_cache = self._asked(grow_ok=grow_ok, scratch_reuse=True)
+    def test_a_backed_off_offer_at_the_chunk_end_needs_no_pages(self, grow_ok):
+        """The cover trims the offer as prepare_resources does.
+
+        An offer of 64 ends at the chunk end, but the backoff trims it to the
+        block at 32, inside the chunk: nothing shifts, so nothing is grown or
+        deferred.
+        """
+        connector, manager, req, kv_cache = self._asked(num_matched=64, grow_ok=grow_ok, backoff=1)
+
+        assert manager.cover_admission_offer(req)
+        assert kv_cache.resize_calls == []
+
+        manager._run_kv_connector_hooks(scheduled(req))
+
+        assert (req.context_current_position, req.context_chunk_size) == (32, 32)
+        assert kv_cache.capacity == 64
+        assert connector.commits == [(0, 32, True)]
+
+    def test_after_a_failed_load_nothing_is_booked_or_served(self):
+        """Both sites zero an offer for a request whose earlier load failed."""
+        connector, manager, req, kv_cache = self._asked(num_matched=128)
+        req.py_connector_load_failed = True
+
+        assert manager.cover_admission_offer(req)
+        assert kv_cache.resize_calls == []
+
+        manager._run_kv_connector_hooks(scheduled(req))
+
+        assert req.context_current_position == 0
+        assert kv_cache.capacity == 64
+        # The asynchronous load is still awaited, so its flag passes through.
+        assert connector.commits == [(0, 0, True)]
+
+    def test_a_backed_off_shift_books_the_prepare_time_capacity(self):
+        """Offer 128 trims to 96, so the shifted window is [96, 160), not [128, 192)."""
+        connector, manager, req, kv_cache = self._asked(num_matched=128, backoff=1)
+
+        assert manager.cover_admission_offer(req)
+        assert kv_cache.resize_calls == [(160, None)]
+
+        manager._run_kv_connector_hooks(scheduled(req))
+
+        assert kv_cache.resize_calls == [(160, None), (160, 96)]
+        assert (req.context_current_position, req.context_chunk_size) == (96, 64)
+        assert connector.commits == [(0, 96, True)]
+
+    @pytest.mark.parametrize("grow_ok", [True, False])
+    @pytest.mark.parametrize("layout", ["swa_scratch_reuse", "windowed_layer_group"])
+    def test_swa_layouts_leave_the_shift_to_prepare(self, grow_ok, layout):
+        """Neither SWA layout grows at admission.
+
+        Under SWA scratch reuse a grow past the cursor would be replayed exactly
+        as a pre-grown chunk. A sliding-window layer group would need a page per
+        block of the offer before its history moves at prepare time.
+        """
+        connector, manager, req, kv_cache = self._asked(
+            grow_ok=grow_ok,
+            scratch_reuse=layout == "swa_scratch_reuse",
+            windowed=layout == "windowed_layer_group",
+        )
 
         assert manager.cover_admission_offer(req)
         assert kv_cache.resize_calls == []
