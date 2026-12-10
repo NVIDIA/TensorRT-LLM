@@ -271,7 +271,9 @@ def prepare_sparse_runtime_params(
         sparse_kv_offsets=kv_offsets,
         sparse_attn_indices=attn_indices,
         sparse_attn_offsets=attn_offsets,
-        sparse_attn_indices_block_size=sparse_params.indices_block_size if has_attn_indices else 0,
+        sparse_attn_indices_block_size=(
+            getattr(sparse_params, "indices_block_size") if has_attn_indices else 0
+        ),
         block_sparse_inputs=block_sparse_inputs,
     )
     if isinstance(sparse_params, SkipSoftmaxParams):
