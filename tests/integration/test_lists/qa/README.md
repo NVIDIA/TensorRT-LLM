@@ -55,10 +55,10 @@ This directory contains various test configuration files:
 - `functional/llm_function_stress.txt` - Functional stress test cases
 
 Test lists whose names start with `llm_function` belong in `functional/`.
-Spark, Triton and performance lists keep their existing paths directly in `qa/`.
 The pinned `trt-test-db` reader scans `qa/*.yml` without recursion and parses every
-file before selecting a context; multinode launch YAML must remain outside that
-scan because it uses `defaults` and `tests[].case` rather than the database schema.
+file before selecting a context. Keep the functional launch YAML in `functional/`
+and the multi-node performance YAML in `perf_multinode/` so that only database
+YAML files are visible to that scan.
 Both QA validators discover text and YAML lists under `functional/`.
 No compatibility links remain in `qa/`.
 
@@ -96,12 +96,10 @@ and any job defaults must use `qa/functional/llm_function_multinode.yml`, relati
 to `tests/integration/test_lists/`. Coordinate that consumer update with this
 layout change. Consumers of the former text list must also parse the YAML launch
 parameters and generate temporary single-case text lists before invoking the runner.
-Do not pass this case list to `trt-test-db`; multi-node performance cases are listed in
-`qa/llm_perf_multinode.yml`. That file is not a `trt-test-db` list either: it holds
-blocks of `tests`, each with an optional `condition` that trtllm-ci evaluates (format
-in the file header).
 
 ### Performance Test Files
+- [`perf_multinode/llm_perf_multinode.yml`](perf_multinode/llm_perf_multinode.yml) lists multi-node performance cases.
+  The `trtllm-ci` runner reads the file directly and evaluates each block's optional `condition`.
 - `llm_perf_full.yml` - Main performance test configuration
 - `llm_perf_cluster.yml` - Cluster-based performance tests
 - `llm_perf_sanity.yml` - Performance sanity checks
