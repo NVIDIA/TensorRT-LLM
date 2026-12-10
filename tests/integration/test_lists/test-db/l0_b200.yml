@@ -390,6 +390,7 @@ l0_b200:
   - kv_cache/test_kv_cache_iteration_stats.py::TestKvCacheIterationStats::test_field_completeness
   # ------------- Visual Gen tests ---------------
   - unittest/_torch/visual_gen/kernels/test_nvfp4_conv3d.py
+  - unittest/_torch/visual_gen/kernels/test_fused_qk_norm.py
   - unittest/_torch/visual_gen/test_media_decode.py
   - unittest/_torch/visual_gen/test_warmup.py
   - unittest/_torch/visual_gen/test_cuda_graph_cache.py
@@ -491,6 +492,10 @@ l0_b200:
   - unittest/_torch/visual_gen/test_cosmos3_fp8.py
   - unittest/_torch/visual_gen/test_cosmos3_step_precision_component.py
   - unittest/_torch/visual_gen/test_cosmos3_transfer.py
+  - unittest/_torch/visual_gen/test_cosmos3_multiview.py
+  - unittest/_torch/visual_gen/test_cosmos3_multiview_attention.py
+  - unittest/_torch/visual_gen/test_cosmos3_multiview_inputs.py
+  - unittest/_torch/visual_gen/test_cosmos3_multiview_pipeline.py
   - unittest/_torch/visual_gen/test_control_kernels.py
   - unittest/_torch/visual_gen/test_hunyuan_video1_5_transformer.py
   - unittest/_torch/visual_gen/test_hunyuan_video1_5_pipeline.py
@@ -509,6 +514,7 @@ l0_b200:
   - examples/visual_gen/test_visual_gen_wan.py::test_wan_i2v_example
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_example[nano-1gpu]
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_example[super-1gpu]
+  - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_nano_transfer_auto_multiview_example TIMEOUT (30)
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_policy_droid_example TIMEOUT (20)
   - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_example
   - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_layered_example

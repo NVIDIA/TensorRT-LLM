@@ -1,0 +1,154 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CUDA-graph runner of the Cosmos3 multiview transformer."""
+
+import functools
+from collections import OrderedDict
+from typing import Any, Callable, Dict, FrozenSet, Hashable, Optional, Tuple
+
+import torch
+
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+    CUDAGraphRunner,
+    CUDAGraphRunnerConfig,
+    KeyType,
+    SharedGraphPool,
+)
+
+from .transformer_cosmos3 import Cosmos3VFMTransformer, TransformerOutput
+
+
+def _output_fields(fn: Callable[..., TransformerOutput]) -> Callable[..., Tuple[Any, ...]]:
+    """``fn`` returning its ``TransformerOutput`` as a ``(video, image, audio, action)`` tuple."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Tuple[Any, ...]:
+        output = fn(*args, **kwargs)
+        return (output.video, output.image, output.audio, output.action)
+
+    return wrapper
+
+
+class Cosmos3MultiviewCUDAGraphRunner(CUDAGraphRunner):
+    """``CUDAGraphRunner`` of a multiview ``Cosmos3VFMTransformer.forward``.
+
+    * The forward returns a ``TransformerOutput``. A graph is captured on its fields as a
+      tuple and every call returns a ``TransformerOutput`` over the graph's output tensors.
+    * Every call of the wrapped forward (capture, replay or eager fallback) starts from a
+      reset transformer text cache, so it never reads the caption K/V, rotary tables or
+      attention plan that an earlier call (a capture, for instance) left behind.
+    * Multiview graphs are keyed by the request's cameras, caption lengths, mode and shape.
+      Each new key costs two eager forwards plus a capture on its first step, and a replay
+      saves about 0.3-1.2% of a step, so graphs pay off only for workloads that repeat the
+      same key. At most ``MAX_GRAPHS`` graphs are kept: a successful capture of
+      another evicts the least recently used one; a failed capture evicts none. The
+      transformer's CUDA-graph constants (rotary tables, attention plans) are released with
+      the last graph that reads them, and all of them by ``clear()``.
+
+    As with the base runner, a returned output is valid until the next call of the runner:
+    a replay overwrites it, and a capture may evict its graph.
+    """
+
+    # At most four graphs per rank, least recently used evicted first: the conditional and
+    # unconditional graphs of two requests, or with guidance 1 (one branch) the graphs of up
+    # to four requests.
+    MAX_GRAPHS = 4
+
+    def __init__(
+        self,
+        config: CUDAGraphRunnerConfig,
+        shared_pool: Optional[SharedGraphPool] = None,
+        *,
+        transformer: Cosmos3VFMTransformer,
+    ) -> None:
+        """Create the runner of ``transformer``.
+
+        Args:
+            config: the base runner's configuration.
+            shared_pool: graph memory pool shared with other runners, or ``None``.
+            transformer: the multiview transformer whose ``forward`` this runner wraps; its
+                text cache is reset before every call and its CUDA-graph constants are
+                released with the graphs that read them.
+
+        Raises:
+            NotImplementedError: if ``transformer`` is not a multiview checkpoint.
+        """
+        if not transformer.recipe.multiview:
+            raise NotImplementedError(
+                "CUDA graphs are supported for Cosmos3 multiview checkpoints only."
+            )
+        super().__init__(config, shared_pool)
+        self._transformer = transformer
+        self._graph_constant_keys: Dict[KeyType, FrozenSet[Hashable]] = {}
+        # Graph keys, least recently used first.
+        self._recent_keys: OrderedDict[KeyType, None] = OrderedDict()
+
+    def wrap(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        run = super().wrap(fn)
+
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            # A capture leaves graph-pool caption K/V in the transformer; an eager fallback
+            # with another key would otherwise reuse it instead of running the text tower.
+            self._transformer.reset_cache()
+            return run(*args, **kwargs)
+
+        return wrapper
+
+    def capture(
+        self, key: KeyType, fn: Callable, args: Tuple[Any, ...], kwargs: Dict[str, Any]
+    ) -> None:
+        try:
+            with self._transformer.record_cuda_graph_constants() as used:
+                super().capture(key, _output_fields(fn), args, kwargs)
+            self._graph_constant_keys[key] = frozenset(used)
+            self._recent_keys[key] = None
+            # Evict only after a successful capture, so a failed one keeps every graph.
+            while len(self.graphs) > self.MAX_GRAPHS:
+                self._evict(next(iter(self._recent_keys)))
+        finally:
+            # Also drops what a failed capture built.
+            self._release_unused_constants()
+
+    def replay(self, key: KeyType, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
+        self._recent_keys.move_to_end(key)
+        video, image, audio, action = super().replay(key, args, kwargs)
+        return TransformerOutput(video=video, image=image, audio=audio, action=action)
+
+    def clear(self) -> None:
+        super().clear()
+        self._graph_constant_keys.clear()
+        self._recent_keys.clear()
+        self._release_unused_constants()
+
+    def _evict(self, key: KeyType) -> None:
+        # The graph may still run on the device; its pool memory is reused by the next capture.
+        torch.cuda.synchronize()
+        self.graphs.pop(key).reset()
+        for per_key in (
+            self.graph_outputs,
+            self._graph_output_refs,
+            self.static_inputs,
+            self._graph_constant_keys,
+            self._recent_keys,
+        ):
+            per_key.pop(key, None)
+
+    def _release_unused_constants(self) -> None:
+        live = frozenset().union(*self._graph_constant_keys.values())
+        self._transformer.release_cuda_graph_constants(keep=live)
+
+
+__all__ = ["Cosmos3MultiviewCUDAGraphRunner"]

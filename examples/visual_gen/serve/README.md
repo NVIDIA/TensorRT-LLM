@@ -288,6 +288,7 @@ generator checkpoint:
 | I2V / TI2V — image-conditioned video | same | `image_reference` |
 | V2V — video-conditioned video | same | `video_reference` |
 | Transfer — control-video generation | same | a control hint in `extra_params` |
+| Multi-camera transfer (Cosmos3-Nano-Transfer-Auto) | same | `extra_params.multiview` (see [below](#multi-camera-requests-cosmos3-nano-transfer-auto)) |
 | Action — policy / forward / inverse dynamics | same | `extra_params.action_mode`, or a checkpoint-selected Policy mode; returns a tensor payload |
 | T2AV — video with synchronized audio | same | `extra_params: {"enable_audio": true}` |
 | T2I — text-to-image | `/v1/images/generations` | `extra_params: {"output_type": "image"}` |
@@ -520,6 +521,57 @@ With the default `"response_format": "url"` the response carries a
   matter.
 
 ---
+
+### Multi-camera requests (Cosmos3-Nano-Transfer-Auto)
+
+Cosmos3-Nano-Transfer-Auto takes one caption and its media per camera in
+`extra_params.multiview`; the top-level `"prompt"` must be `""`. `control` (WSM
+control video) is optional: send it for every camera or for none. `vision`
+(conditioning video) is required for every camera with `image2video` and
+`video2video`, and not allowed with `text2video`. Each is a
+**base64-encoded** MP4/AVI string, decoded at the HTTP boundary. Send plain
+single-line (unwrapped) base64 without a `data:` URI prefix:
+
+```json
+{
+  "prompt": "",
+  "extra_params": {
+    "multiview": {
+      "model_mode": "image2video",
+      "views": [
+        {
+          "camera_key": "camera_front_wide_120fov",
+          "caption": "<this camera's caption>",
+          "control": "<base64 MP4/AVI>",
+          "vision": "<base64 MP4/AVI>"
+        }
+      ]
+    }
+  }
+}
+```
+
+When PyNvVideoCodec loads in the API server, each camera video is demuxed on
+the CPU when the request is submitted (container only, no frame is decoded): a
+video that cannot be demuxed, or whose coded frame is larger than 3840 x 2160
+pixels, is rejected with HTTP 400 on both `/v1/videos` and `/v1/videos/sync`.
+The cover-resize limit, and corruption that shows only when frames are decoded,
+are checked when the request runs: `/v1/videos/sync` returns 400 and a
+`/v1/videos` job ends `failed`.
+
+Each camera's caption, and `per_view_negative_prompt` (which becomes every
+camera's unconditional caption), may take at most 4096 tokens, including its
+system prompt and the chat-template tokens. A `per_view_negative_prompt` that
+is a JSON object is counted as its serialized JSON, with every non-ASCII
+character escaped as `\uXXXX`. A longer text is rejected, never truncated:
+with HTTP 400 on both routes when the API server can load the checkpoint's
+`text_tokenizer`, else when the request runs.
+
+Base64 media in `extra_params` (transfer-hint controls and the
+cameras' `control` and `vision` in Cosmos3-Nano-Transfer-Auto's
+`extra_params.multiview`) is decoded in the API server without a size limit.
+Set a request-body size limit for the deployment, in a reverse proxy or in ASGI
+middleware added with `trtllm-serve --middleware`.
 
 ## API Configuration
 

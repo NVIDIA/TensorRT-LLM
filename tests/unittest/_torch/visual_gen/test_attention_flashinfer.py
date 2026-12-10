@@ -232,6 +232,62 @@ def test_flashinfer_unquantized_batch_size_one_dispatches_by_architecture(
     unexpected.assert_not_called()
 
 
+class _StubPrefillWrapper:
+    """Stands in for ``BatchPrefillWithRaggedKVCacheWrapper``; counts its plans."""
+
+    def __init__(self, workspace: torch.Tensor, layout: str) -> None:
+        self.plans = 0
+
+    def plan(self, *args: object, **kwargs: object) -> None:
+        self.plans += 1
+
+    def run(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, return_lse: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return q.clone(), torch.zeros(q.shape[:2], dtype=torch.float32)
+
+
+@pytest.mark.cpu_only
+def test_flashinfer_prefill_plan_cache_keeps_the_most_recent_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flashinfer_module = importlib.import_module(FlashInferAttention.__module__)
+    cap = flashinfer_module._MAX_PREFILL_PLANS
+    assert cap == 64
+    stream = Mock(cuda_stream=0)
+    monkeypatch.setattr(flashinfer_module, "_WORKSPACE_BYTES", 16)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: stream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    attention = FlashInferAttention(num_heads=2, head_dim=4)
+    attention._batch_prefill_cls = _StubPrefillWrapper
+
+    def run(query_length: int) -> None:
+        q = torch.zeros((2, query_length, 2, 4), dtype=torch.bfloat16)
+        attention._run_batch_prefill(q, q, q, is_causal=False, key_padding_mask=None)
+
+    def wrappers() -> dict[int, _StubPrefillWrapper]:
+        cache = attention._metadata_state["flashinfer_prefill_plan_cache"]
+        # Key layout: (device, stream, batch, query length, ...).
+        return {key[3]: entry["wrapper"] for key, entry in cache.items()}
+
+    for query_length in range(1, cap + 1):
+        run(query_length)
+    kept = wrappers()[1]
+    # Reusing the oldest shape makes it the most recent one.
+    run(1)
+    run(cap + 1)
+    run(cap + 2)
+    cached = wrappers()
+    assert len(cached) == cap
+    assert cached[1] is kept and kept.plans == 1
+    # The least recently used shapes went first.
+    assert 2 not in cached and 3 not in cached
+    assert sorted(cached) == [1, *range(4, cap + 3)]
+    # A dropped shape is planned again on a new wrapper.
+    run(2)
+    assert wrappers()[2].plans == 1 and len(wrappers()) == cap
+
+
 @pytest.mark.usefixtures("require_flashinfer_cuda")
 def test_flashinfer_rejects_causal_cross_attention() -> None:
     q = torch.randn((1, 47, 4, 64), device="cuda", dtype=torch.bfloat16)

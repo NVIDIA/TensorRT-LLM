@@ -4,6 +4,7 @@
 
 import hashlib
 import math
+from collections import OrderedDict
 from typing import Any, Literal
 
 import flashinfer
@@ -15,6 +16,9 @@ from ....attention.backends.interface import PredefinedAttentionMask
 from .interface import AttentionBackend, AttentionTensorLayout
 
 _WORKSPACE_BYTES = 128 * 1024 * 1024
+# Batched-prefill plans (one wrapper per stream and attention shape) kept by the
+# non-capture-safe path, least recently used evicted first.
+_MAX_PREFILL_PLANS = 64
 _BlockScaledQKMode = Literal["mxfp8", "nvfp4"]
 
 
@@ -176,7 +180,10 @@ class FlashInferAttention(AttentionBackend):
             is_causal,
             key_padding_mask is not None,
         )
-        plan_cache = self._metadata_state.setdefault("flashinfer_prefill_plan_cache", {})
+        plan_cache = self._metadata_state.get("flashinfer_prefill_plan_cache")
+        if plan_cache is None:
+            plan_cache = OrderedDict()
+            self._metadata_state["flashinfer_prefill_plan_cache"] = plan_cache
         plan_entry = plan_cache.get(plan_key)
         if plan_entry is None:
             plan_entry = {
@@ -186,6 +193,11 @@ class FlashInferAttention(AttentionBackend):
                 "is_planned": False,
             }
             plan_cache[plan_key] = plan_entry
+            # Least recently used plans are dropped first.
+            while len(plan_cache) > _MAX_PREFILL_PLANS:
+                plan_cache.popitem(last=False)
+        else:
+            plan_cache.move_to_end(plan_key)
 
         mask_signature = None
         if key_padding_mask is not None:
