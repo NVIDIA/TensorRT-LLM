@@ -404,18 +404,23 @@ class MultimodalHasher:
                 formats = [_media_format(frame) for frame in frames]
                 if len(items) > 1:
                     for frame, fmt in zip(frames, formats):
-                        # HF infers channels first when the leading image dimension is 1 or 3.
+                        # HF reads a dimension of 1 or 3 as the channel axis, and a
+                        # processor can change the layout of a frame before that.
                         if isinstance(frame, Image.Image):
-                            leading_dim = frame.height
-                        elif isinstance(frame, (np.ndarray, torch.Tensor)) and frame.ndim >= 3:
-                            leading_dim = frame.shape[-3]
+                            shape = (frame.height, frame.width)
+                        elif isinstance(frame, (np.ndarray, torch.Tensor)):
+                            shape = tuple(frame.shape[-3:])
                         else:
-                            leading_dim = None
-                        conventions[fmt[0], leading_dim in (1, 3)] = None
+                            shape = ()
+                        conventions[fmt[0], tuple(dim in (1, 3) for dim in shape)] = None
                 options = [formats[0] if len(set(formats)) == 1 else formats, hash_inputs[i]]
-                item_scopes[modality, i] = cls._hash_chunks(
-                    (settings_digest, cls.serialize_item(options))
-                ).digest()
+                try:
+                    serialized = cls.serialize_item(options)
+                except (TypeError, ValueError, OverflowError, RuntimeError):
+                    # As for request settings: a value without a canonical
+                    # encoding cannot key a shared entry.
+                    serialized = b"<unserializable settings>" + os.urandom(32)
+                item_scopes[modality, i] = cls._hash_chunks((settings_digest, serialized)).digest()
             if len(conventions) > 1:
                 # Processors can select the channel axis from the first frame and
                 # convert float tensors differently in a mixed-container batch.

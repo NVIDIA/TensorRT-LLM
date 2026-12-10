@@ -559,10 +559,11 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
     ) -> list[dict[str, Any]]:
         settings = super().get_mm_item_hash_inputs(modality, items, inputs)
         mm_processor_kwargs = inputs.get("mm_processor_kwargs") or {}
-        if modality != "video" or "videos_kwargs" in mm_processor_kwargs:
-            # HF reads a nested `videos_kwargs` in place of the flat sampling
-            # keys, so no clip then changes the frames of another one.
+        if modality != "video":
             return settings
+        # HF versions differ on whether the flat sampling keys apply next to a
+        # nested `videos_kwargs`. Where they do not, these values only cost
+        # reuse.
         target = _frame_sampling_kwargs(list(items), mm_processor_kwargs)
         if not target["do_sample_frames"]:
             return settings

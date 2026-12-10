@@ -7,6 +7,7 @@ import copy
 import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
+from decimal import Decimal
 from multiprocessing import get_context
 from pathlib import Path
 from types import SimpleNamespace
@@ -1193,6 +1194,10 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
         patch.setattr(processor, "get_mm_item_hash_inputs", lambda *_: [{}, {}])
         assert identity({})[0] == resolved[0]
         assert identity({})[1] != resolved[1]
+        # A value without a canonical encoding keeps its item out of shared entries.
+        patch.setattr(processor, "get_mm_item_hash_inputs", lambda *_: [{}, {"scale": Decimal(2)}])
+        unshared = identity({})
+        assert unshared[0] == resolved[0] and unshared[1] != identity({})[1]
     # A decoded file and a converted copy of it have one identity.
     jpeg = tmp_path / "image.jpg"
     Image.new("RGB", (8, 8), (10, 20, 30)).save(jpeg)
@@ -1231,6 +1236,13 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
             request["multi_modal_data"]["video"] = [peer, target]
             paired.append(identity({})[1])
         assert paired[0] == paired[1] != solo
+    # A processor can turn CHW tensor frames into HWC before the channel axis is
+    # inferred, so a frame 3 pixels high is ambiguous there too.
+    low, tall = (VideoData([torch.zeros(3, h, 8, dtype=torch.uint8)] * 2, {}) for h in (3, 64))
+    request["multi_modal_data"] = {"video": [low]}
+    solo = identity({})[0]
+    request["multi_modal_data"] = {"video": [tall, low]}
+    assert identity({})[1] != solo
 
     request["multi_modal_data"] = {"video": [b"target"]}
     request["multi_modal_uuids"] = {"video": ["clip"]}

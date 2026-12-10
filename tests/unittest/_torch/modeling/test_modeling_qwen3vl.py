@@ -1869,16 +1869,77 @@ def test_qwen3vl_video_digest_includes_sampled_frames() -> None:
     assert torch.equal(grid, solo_grid)
     assert not torch.equal(pixels, solo_pixels)
     assert digest != solo_digest
-    # HF ignores the flat target next to a nested videos_kwargs and samples
-    # each clip alone, so the short clip leaves the first one its key.
+    # HF versions differ on whether the flat target applies next to a nested
+    # videos_kwargs. Where it does, the short clip changes the frames of the
+    # first one, so the first clip gets another key.
     nested = {"fps": 29, "videos_kwargs": {"do_rescale": True}}
     _, solo_pixels, solo_digest = first_clip([video], **nested)
     _, pixels, digest = first_clip([video, short], **nested)
-    assert torch.equal(pixels, solo_pixels) and digest == solo_digest
+    assert digest != solo_digest
     # A frame count keeps all 20 frames, sampled or not, under one key.
     _, solo_pixels, solo_digest = first_clip([video], num_frames=20)
     _, pixels, digest = first_clip([video, short], num_frames=20)
     assert torch.equal(pixels, solo_pixels) and digest == solo_digest
+
+
+@pytest.mark.cpu_only
+def test_qwen2_5_clip_is_keyed_by_the_metadata_of_its_slot() -> None:
+    from tensorrt_llm.inputs.multimodal_data import MultimodalHasher, VideoData
+
+    processor = _make_qwen_media_processor("qwen2.5")
+    frames = np.random.default_rng(1210).integers(0, 256, (8, 64, 64, 3), dtype=np.uint8)
+    clips = [VideoData(frames, {})] * 3
+    refs = [("video", slot) for slot in range(len(clips))]
+    prompt = "<|vision_start|><|video_pad|><|vision_end|>" * len(clips)
+    # HF samples each clip with the metadata of its slot: at 2 fps it keeps
+    # the 8 frames of a slow clip and 4 of a fast one.
+    slow, fast = {"total_num_frames": 8, "fps": 2}, {"total_num_frames": 8, "fps": 4}
+    reordered = {"fps": 2, "total_num_frames": 8}
+    sampling = {"do_sample_frames": True, "fps": 2}
+
+    def keys(options, sampled=False):
+        if sampled:
+            # HF pairs the entries with the clips the way the hook does.
+            processed = processor._preprocess(prompt, {"video": clips}, copy.deepcopy(options))
+            frame_counts = [grid[0] for grid in processed["video_grid_thw"].tolist()]
+            assert frame_counts[0] == frame_counts[2] != frame_counts[1]
+        inputs = {"multi_modal_data": {"video": clips}, "mm_processor_kwargs": options}
+        scopes = MultimodalHasher.item_scopes(processor, inputs, refs)
+        return [scopes[ref] for ref in refs]
+
+    def request(metadata, nested):
+        values = {**sampling, "video_metadata": metadata}
+        return {"videos_kwargs": values} if nested else values
+
+    for nested in (True, False):
+        # Equal metadata gives one key in every slot, in any key order.
+        first, second, third = keys(request([slow, fast, reordered], nested), sampled=True)
+        assert first == third != second
+        # A list of lists is flattened.
+        first, second, third = keys(request([[slow], [fast, reordered]], nested), sampled=True)
+        assert first == third != second
+        # One value belongs to the first slot. The other slots have no entry.
+        first, second, third = keys(request(slow, nested))
+        assert first != second == third
+    # Without metadata the clip has one key in every slot.
+    first, second, third = keys({})
+    assert first == second == third
+    # HF versions differ on a flat value next to a nested dictionary, and the
+    # nested value can be HF's marker of a missing one. The key holds both.
+    marker = {**sampling, "video_metadata": "__empty__"}
+    first, second, third = keys({"video_metadata": [slow, slow, fast], "videos_kwargs": marker})
+    assert second != third
+    # A NumPy number computes in its own precision: its slot is not shared.
+    typed = {"total_num_frames": 8, "fps": np.float32(2)}
+    first, second, third = keys(request([typed, typed, slow], nested=False))
+    assert len({first, second, third}) == 3
+    # The default of the video processor is paired with the clips as well,
+    # also next to a request value that HF may not use.
+    processor.processor.video_processor.video_metadata = [slow, fast, slow]
+    first, second, third = keys(dict(sampling), sampled=True)
+    assert first == third != second
+    first, second, third = keys({"video_metadata": [slow] * 3, "videos_kwargs": dict(sampling)})
+    assert first == third != second
 
 
 @pytest.mark.cpu_only

@@ -3,6 +3,7 @@
 
 import base64
 import copy
+import json
 import math
 import re
 from dataclasses import dataclass
@@ -126,6 +127,46 @@ def _qwen_rescale(processor: AutoProcessor,
         rescale["video"] = not (isinstance(videos[0][0], torch.Tensor)
                                 or scaled_arrays(videos))
     return rescale
+
+
+def _video_metadata_keys(processor: AutoProcessor, kwargs: Mapping[str, Any],
+                         count: int) -> list[Any]:
+    """Return what identifies the `video_metadata` of each of `count` clip slots.
+
+    The request can give the value inside `videos_kwargs` or flat, and the
+    video processor can hold a default. HF versions differ on which of them
+    they use, so a slot is keyed by its entry in each of them. HF pairs a
+    value with the clips this way: a single value belongs to the first clip,
+    a list of lists is flattened and a clip past the end has no entry.
+
+    A slot without an entry gets None. Metadata that is not plain data gets a
+    value without an encoding, so its clips are not shared: a NumPy number
+    computes in its own precision.
+    """
+    values = [(kwargs.get("videos_kwargs") or {}).get("video_metadata"),
+              kwargs.get("video_metadata"),
+              getattr(getattr(processor, "video_processor", None),
+                      "video_metadata", None)]
+    try:
+        values = json.loads(json.dumps(values))
+    except (TypeError, ValueError, OverflowError, RuntimeError):
+        return [object()] * count
+    sources = []
+    for metadata in values:
+        if metadata is None:
+            continue
+        if not isinstance(metadata, list):
+            metadata = [metadata]
+        elif metadata and all(isinstance(group, list) for group in metadata):
+            metadata = [entry for group in metadata for entry in group]
+        sources.append(metadata)
+    keys: list[Any] = []
+    for slot in range(count):
+        given = [
+            source[slot] if slot < len(source) else None for source in sources
+        ]
+        keys.append(None if all(entry is None for entry in given) else given)
+    return keys
 
 
 def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
@@ -559,6 +600,14 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             for i, entry in enumerate(settings):
                 entry["do_rescale"] = scale[i] if isinstance(scale,
                                                              list) else scale
+        if modality == "video":
+            # HF samples each clip with the metadata of its slot, so the same
+            # clip can get other frames in another slot.
+            keys = _video_metadata_keys(self.processor, mm_processor_kwargs,
+                                        len(settings))
+            for entry, key in zip(settings, keys):
+                if key is not None:
+                    entry["video_metadata"] = key
         return settings
 
     def _build_mm_item_metadata(

@@ -133,10 +133,13 @@ items of the request. The values are added to the item's hash. `inputs` is
 the request as the hashing wrapper holds it before the processor call: the
 prompt or prompt token IDs, `mm_processor_kwargs` and the decoded media. The
 hook reads the request inputs only, not the processed output. It is not
-called for audio. The default adds nothing. Qwen-VL adds the
-resolved `do_rescale`, Qwen3-VL the frames that its sampler selects from a
-clip, Cosmos3-Edge the resize bounds that `per_image_kwargs` gives an image
-slot, and Nemotron-H the size that its token budget leaves a dynamic image.
+called for audio. The default adds nothing. Qwen-VL adds the resolved
+`do_rescale` and the `video_metadata` entry that the request or the video
+processor gives the slot of a clip. Qwen3-VL adds the frames that its sampler
+selects from a clip, Cosmos3-Edge the resize bounds that `per_image_kwargs`
+gives an image slot, and Nemotron-H the size that its token budget leaves a
+dynamic image.
+A value without a canonical encoding keeps its item out of shared entries.
 Device normalization is not part of the digest: the device applies the
 processor's own normalization, so the encoder input is the same. Item digests
 read processor settings only through these two hooks and
@@ -146,7 +149,9 @@ read processor settings only through these two hooks and
 The hashing wrapper calls it before it computes the item digests, so every
 digest is known before the processor runs. The default decodes video bytes
 with the standard decoder. A processor with its own video decoder sets
-`decodes_video_bytes` and overrides it, as Kimi K2.5 does.
+`decodes_video_bytes` and overrides it, as Kimi K2.5 does. A decoder that
+runs inside `__call__` no longer gets the encoded video: the standard decoder
+has decoded it by then.
 
 `get_mm_framing_token_ids()` returns the token ID sequences that open and that
 close one item of each modality, as `{modality: (openings, closings)}`. The

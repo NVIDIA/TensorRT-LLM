@@ -70,10 +70,15 @@ def _image_identities(checkpoint: str):
         processed = extra["multimodal_data"]
         metadata = processed[MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
         partitions = metadata.input_partitions["image"]
+        # Every tensor that the encoder gets for the images has a declared
+        # owner, so no field is left out of the comparison.
+        assert all(name in partitions
+                   for name, value in processed["image"].items()
+                   if isinstance(value, torch.Tensor))
         digests = dict(
             zip(metadata.item_refs,
                 extra["multimodal_input"].multimodal_hashes))
-        return [(digests["image", index], {
+        return [(tuple(digests["image", index]), {
             name: raw(value)
             for name, value in select_multimodal_fields(
                 processed["image"], partitions, [index]).items()
@@ -91,16 +96,16 @@ def test_images_with_one_digest_have_one_payload(checkpoint):
     target, peer = _image(320, 256, 1), _image(640, 384, 2)
     tensor = torch.from_numpy(np.array(_image(96, 64, 3))).permute(2, 0, 1)
     alone = identities([target])[0]
-    seen = [
-        alone, *identities([peer, target])[1:],
-        *identities([target, peer, target])[::2],
-        *identities([tensor, target])[1:]
-    ]
+    paired = identities([peer, target])
+    tripled = identities([target, peer, target])
     # An image keeps its digest next to images of its own container kind.
-    assert [digest for digest, _ in seen[:4]] == [alone[0]] * 4
-    for digest, payload in seen:
-        if digest == alone[0]:
-            assert payload == alone[1]
+    same_kind = (paired[1], tripled[0], tripled[2])
+    assert [digest for digest, _ in same_kind] == [alone[0]] * 3
+    mixed = identities([tensor, target])
+    payloads = {}
+    for digest, payload in (alone, *paired, *tripled, *mixed):
+        # Every image that got this digest has the same payload, byte for byte.
+        assert payloads.setdefault(digest, payload) == payload
 
 
 def test_cosmos3_edge_image_slots_with_own_resize_bounds_get_own_digests():
@@ -114,6 +119,11 @@ def test_cosmos3_edge_image_slots_with_own_resize_bounds_get_own_digests():
                               mm_processor_kwargs={"per_image_kwargs": bounds})
     assert small[1]["image_grid_thw"] != large[1]["image_grid_thw"]
     assert small[0] != large[0]
+    # A bound of 0 or None selects the processor default, in any slot.
+    unset = [{"max_pixels": 0}, {"max_pixels": None}]
+    first, second = identities([image, image],
+                               mm_processor_kwargs={"per_image_kwargs": unset})
+    assert first == second
 
 
 class TestMultimodalPlaceholderRegistry(unittest.TestCase):
