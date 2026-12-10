@@ -55,11 +55,11 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3PaddingDelivery,
     H3PrimsRoutedAttention,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
-    ffn_swiglu as ffn_swiglu_module,
-)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
+    ffn_swiglu as ffn_swiglu_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.weights import (
     remap_feed_forward_weights,

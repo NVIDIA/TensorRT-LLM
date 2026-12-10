@@ -706,8 +706,7 @@ def test_shared_ulysses_ce_source_selects_only_importing_family_dependency_check
     for family, imports in (("future_ce", ce_import), ("unrelated", "")):
         files = {
             f"{source_root}/{family}/pipeline_registry.py": (
-                "from .target.pipeline import Pipeline\n"
-                "def route(config):\n    return Pipeline\n"
+                "from .target.pipeline import Pipeline\ndef route(config):\n    return Pipeline\n"
             ),
             f"{source_root}/{family}/target/pipeline.py": f"{imports}class Pipeline: pass\n",
             f"tests/{unit_root}/{family}/test_dependencies.py": "",
