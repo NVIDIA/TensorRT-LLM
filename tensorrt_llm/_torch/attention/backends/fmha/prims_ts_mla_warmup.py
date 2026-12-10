@@ -213,12 +213,13 @@ class PrimsTSDenseMlaWarmup:
             TrtllmAttention,
             TrtllmAttentionMetadata,
         )
+        from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
         from tensorrt_llm._torch.attention.mla import MLA
         from tensorrt_llm.logger import logger
 
         from .prims_ts import PrimsTSFmha
 
-        if not isinstance(metadata, TrtllmAttentionMetadata):
+        if not isinstance(metadata, (TrtllmAttentionMetadata, TrtllmCoreMetadata)):
             return 0, 0
         context_profiles: set[_MlaContextPlan] = set()
         decode_profiles: set[_MlaDecodePlan] = set()

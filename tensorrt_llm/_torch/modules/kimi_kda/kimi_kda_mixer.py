@@ -30,6 +30,7 @@ from torch import nn
 from ....models.modeling_utils import QuantConfig
 from ....quantization import QuantAlgo
 from ...attention.backends import AttentionMetadata
+from ...attention.metadata.core import TrtllmCoreMetadata
 from ...cute_dsl_utils import sm_reserve
 from ...distributed import AllReduce, AllReduceStrategy
 from ...model_config import ModelConfig
@@ -167,7 +168,9 @@ def _extract_kda_extra_attrs(layer_idx: str):
     metadata_ref = extra_attrs.get("attention_metadata")
     assert metadata_ref is not None, "Attention metadata is not set"
     metadata = metadata_ref()
-    assert isinstance(metadata, AttentionMetadata), "Metadata must be AttentionMetadata"
+    assert isinstance(metadata, (AttentionMetadata, TrtllmCoreMetadata)), (
+        "Metadata must be AttentionMetadata or TrtllmCoreMetadata"
+    )
 
     kda_layers = extra_attrs.get("kda_layers")
     assert kda_layers is not None, "KDA layer registry is not set"

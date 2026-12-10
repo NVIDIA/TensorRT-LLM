@@ -18,6 +18,8 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.prims_ts_mla_warmup import PrimsTSDenseMlaWarmup
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+from tensorrt_llm._torch.attention.metadata.draft.base import DraftMetadata
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.distributed.ops import warmup_named_allreduce_topologies
@@ -89,6 +91,16 @@ def _gather_prewarm_errors(
         if mapping.tp_size > 1:
             return dist.tp_allgather(error)
     return [error]
+
+
+def _dsa_metadata(attn_metadata: Any, legacy_dsa_type: type) -> Any:
+    """The metadata that holds the DSA indexer state of ``attn_metadata``, or None without DSA."""
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+    from tensorrt_llm._torch.attention.metadata.dsa import DSAMetadata
+
+    if isinstance(attn_metadata, TrtllmCoreMetadata):
+        return attn_metadata.get_metadata(DSAMetadata)
+    return attn_metadata if isinstance(attn_metadata, legacy_dsa_type) else None
 
 
 class WarmupAgreement:
@@ -729,8 +741,12 @@ class DecoderWarmup:
                 "CP, sparse, compiled, or breakable-graph models"
             )
             return None
+        reclaimable_metadata = type(metadata) is TrtllmAttentionMetadata or (
+            isinstance(metadata, TrtllmCoreMetadata)
+            and metadata.get_metadata(DraftMetadata) is None
+        )
         if (
-            type(metadata) is not TrtllmAttentionMetadata
+            not reclaimable_metadata
             or not metadata.workspace_reclaimable
             or metadata.workspace is None
             or metadata.workspace.untyped_storage().nbytes() == 0
@@ -787,7 +803,8 @@ class DecoderWarmup:
             )
         except ImportError:
             return
-        if not isinstance(attn_meta, DSAtrtllmAttentionMetadata):
+        attn_meta = _dsa_metadata(attn_meta, DSAtrtllmAttentionMetadata)
+        if attn_meta is None:
             return
         try:
             from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
@@ -1195,7 +1212,8 @@ class DecoderWarmup:
             from tensorrt_llm._torch.attention.backends.sparse.dsa import DSAtrtllmAttentionMetadata
         except ImportError:
             return
-        if isinstance(attn_meta, DSAtrtllmAttentionMetadata):
+        attn_meta = _dsa_metadata(attn_meta, DSAtrtllmAttentionMetadata)
+        if attn_meta is not None:
             next_n = 1 + self._config.original_max_draft_len
             attn_meta.warmup_cute_dsl_radix_topk(next_n)
             if hasattr(attn_meta, "warmup_selfsampling_topk"):

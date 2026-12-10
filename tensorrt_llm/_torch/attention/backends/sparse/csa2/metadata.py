@@ -921,6 +921,18 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             memo[memo_key] = (key, shared_plan, context_lengths)
         return metadata
 
+    @staticmethod
+    def _csa2_stage_owner(metadata):
+        """Resolve the CSA2 request-state object that owns ``_csa2_stage_groups``."""
+        get_metadata = getattr(metadata, "get_metadata", None)
+        if get_metadata is not None:
+            from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
+
+            owner = get_metadata(CSA2Metadata)
+            if owner is not None:
+                return owner
+        return metadata
+
     def _release_context_tiles(self) -> None:
         """Free the previous prepare's eager context tiles and their staging scratch, which this prepare
         replaces; each tile's native scratch waits for its family's next tile."""
@@ -928,7 +940,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if not tiles:
             return
         families = self.__dict__.setdefault("_csa2_family_workspaces", {})
-        groups = self.__dict__.get("_csa2_stage_groups", {})
+        owner = self._csa2_stage_owner(self)
+        groups = owner.__dict__.get("_csa2_stage_groups", {})
         for key in [k for k, t in tiles.items() if k[4] and not t._csa2_graph_reserved]:
             tile = tiles.pop(key)
             families[(*key[:2], *key[3:6], key[8])] = tile.workspace
@@ -1005,10 +1018,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         updated: ``"serial"`` for the compaction, ``"scale_serial"`` for the
         group's recorded main-row scale bits (``main_bits``).
         """
-        groups = source.__dict__.setdefault("_csa2_stage_groups", {})
+        owner = self._csa2_stage_owner(source)
+        groups = owner.__dict__.setdefault("_csa2_stage_groups", {})
         key = (group, self.prepared_lens.shape[0], self.num_sparse_topk)
         capturing = torch.cuda.is_current_stream_capturing()
-        frame = (id(source), id(source.kv_cache_manager), getattr(source, "_csa2_stage_epoch", 0))
+        frame = (id(owner), id(owner.kv_cache_manager), getattr(owner, "_csa2_stage_epoch", 0))
         entry = groups.get(key)
         if entry is None:
             if capturing:
