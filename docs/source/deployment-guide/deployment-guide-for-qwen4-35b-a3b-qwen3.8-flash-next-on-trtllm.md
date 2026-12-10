@@ -1,12 +1,12 @@
-# Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware
+# Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware
 
 ## Introduction
 
-This guide describes how to serve Qwen3.8-Flash-Next with the TensorRT LLM PyTorch backend. It covers the BF16, block-scaled FP8, and NVFP4 checkpoints, aggregated and disaggregated serving, MTP speculative decoding, and image-language input.
+This guide describes how to serve Qwen4-35B-A3B and Qwen3.8-Flash-Next with the TensorRT LLM PyTorch backend. It covers the BF16, block-scaled FP8, and NVFP4 checkpoints, aggregated and disaggregated serving, MTP speculative decoding, and image- and video-language input.
 
-The Hugging Face checkpoint is a composite vision-language model registered as `Qwen4ExpForConditionalGeneration`. Language-only serving flattens it to the `qwen4_exp_text` decoder, which TensorRT LLM registers as `Qwen4ExpForCausalLM`. The same decoder serves both modes; the vision tower is loaded only when the server accepts image input.
+The Hugging Face checkpoints are composite vision-language models registered as `Qwen4ExpForConditionalGeneration` (`model_type: qwen4_moe` for Qwen4-35B-A3B, `qwen4_exp` for Qwen3.8-Flash-Next). Language-only serving flattens them to the text decoder, which TensorRT LLM registers as `Qwen4ExpForCausalLM`. The same decoder serves both modes; the vision tower is loaded unless `disable_mm_encoder: true` is set.
 
-The decoder is a hybrid model rather than a plain MoE transformer. It interleaves Gated DeltaNet (GDN) linear-attention layers with QSA sparse full-attention layers, routes tokens through 512 experts with top-10 routing plus a shared expert, mixes several residual streams with Hyper-Connections, and adds a PLE n-gram side path. One recurrent MTP module ships with the checkpoint.
+The decoder is a hybrid model rather than a plain MoE transformer. It interleaves Gated DeltaNet (GDN) linear-attention layers with QSA sparse full-attention layers, routes tokens through routed experts (256 experts with top-8 routing on Qwen4-35B-A3B; 512 experts with top-10 routing on Qwen3.8-Flash-Next) plus a shared expert, mixes several residual streams with Hyper-Connections, and adds a PLE n-gram side path. One recurrent MTP module ships with the checkpoint.
 
 ## Support Status
 
@@ -16,10 +16,10 @@ The BF16, block-FP8, and NVFP4 checkpoints support the same feature set:
 |---|---|
 | Aggregated and disaggregated serving | Supported |
 | MTP speculative decoding with draft length 3 | Supported |
-| Image-language input | Supported |
+| Image- and video-language input | Supported |
 | Tensor, expert, and attention data parallelism (TP, EP, ADP) | Supported |
 | Chunked prefill | Supported |
-| FP8 KV cache | Supported |
+| FP8 and NVFP4 KV cache | Supported |
 | Prefix caching (block reuse) | Supported |
 | KV cache manager V2 | Required, and selected by default |
 
@@ -29,7 +29,7 @@ With an FP8 KV cache, QSA sparse attention selects the PrimTS kernel on SM100/SM
 
 ## Prerequisites
 
-* GPU: NVIDIA Blackwell architecture. The BF16 checkpoint also runs on Hopper.
+* GPU: NVIDIA Hopper or Blackwell architecture (see [GPU Requirements](#gpu-requirements))
 * OS: Linux
 * Drivers: CUDA Driver 575 or later
 * Docker with NVIDIA Container Toolkit installed
@@ -37,6 +37,8 @@ With an FP8 KV cache, QSA sparse attention selects the PrimTS kernel on SM100/SM
 
 ## Models
 
+* [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (base, BF16)
+* [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (block-scaled FP8 routed experts)
 * [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (base, BF16)
 * [Qwen/Qwen3.8-Flash-Next-FP8](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8) (block-scaled FP8 routed experts)
 * [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) (mixed-precision NVFP4)
@@ -47,13 +49,15 @@ The FP8 checkpoint is pre-quantized. It is not produced by enabling an FP8 optio
 
 ## GPU Requirements
 
-The following table lists the minimum resources for each checkpoint. All three configurations enable PLE host offload, which is what makes the host-memory floor part of the requirement.
+The following table lists the minimum resources for each checkpoint. Configurations that enable PLE host offload or a host KV cache tier require additional host memory.
 
 | Checkpoint | Platform | Minimum GPUs | GPU memory per GPU | Host memory |
 |---|---|---:|---:|---:|
-| BF16 | Hopper or Blackwell | 2 | 142 GB | 128 GiB |
-| Block-FP8 | Blackwell | 1 | 145 GB | 96 GiB |
-| NVFP4 | Blackwell | 1 | 100 GB | 96 GiB |
+| Qwen4-35B-A3B BF16 | Hopper or Blackwell | 1 | 96 GB | 64 GiB |
+| Qwen4-35B-A3B Block-FP8 | Hopper or Blackwell | 1 | 80 GB | 64 GiB |
+| Qwen3.8-Flash-Next BF16 | Hopper or Blackwell | 2 | 142 GB | 128 GiB |
+| Qwen3.8-Flash-Next Block-FP8 | Blackwell | 1 | 145 GB | 96 GiB |
+| Qwen3.8-Flash-Next NVFP4 | Blackwell | 1 | 100 GB | 96 GiB |
 
 ## Deployment Steps
 
@@ -89,7 +93,7 @@ The PLE n-gram table is a large weight that is read once per token. Offloading i
 export TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1
 ```
 
-This is an environment-only option; there is no YAML field for it. It moves the table only. The per-request PLE short-convolution state and n-gram context stay in the cache manager on the device, and remain part of every disaggregated handoff.
+This is an environment-only option (for example via `env_overrides` in [`qwen4-35b-a3b-bf16-rtx-pro-6000.yaml`](../../../examples/configs/curated/qwen4-35b-a3b-bf16-rtx-pro-6000.yaml)); the Qwen4-35B-A3B GB300 configurations keep the PLE table on GPU and leave it unset. It moves the table only. The per-request PLE short-convolution state and n-gram context stay in the cache manager on the device, and remain part of every disaggregated handoff.
 
 ### Recommended Performance Settings
 
@@ -104,9 +108,15 @@ EXTRA_LLM_API_FILE=${TRTLLM_DIR}/examples/configs/curated/qwen3.8-flash-next.yam
 
 | Deployment | Configuration file |
 |---|---|
-| Aggregated serving | [`qwen3.8-flash-next.yaml`](../../../examples/configs/curated/qwen3.8-flash-next.yaml) |
-| Disaggregated context worker | [`qwen3.8-flash-next-disagg-ctx.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-ctx.yaml) |
-| Disaggregated generation worker | [`qwen3.8-flash-next-disagg-gen.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-gen.yaml) |
+| Qwen4-35B-A3B BF16 on GB300 (general) | [`qwen4-35b-a3b-bf16.yaml`](../../../examples/configs/curated/qwen4-35b-a3b-bf16.yaml) |
+| Qwen4-35B-A3B FP8 on GB300 (general) | [`qwen4-35b-a3b-fp8.yaml`](../../../examples/configs/curated/qwen4-35b-a3b-fp8.yaml) |
+| Qwen4-35B-A3B FP8 on GB300 (TP4 low latency) | [`qwen4-35b-a3b-fp8-tp4-low-latency.yaml`](../../../examples/configs/curated/qwen4-35b-a3b-fp8-tp4-low-latency.yaml) |
+| Qwen4-35B-A3B FP8 on GB300 (high throughput, NVFP4 KV) | [`qwen4-35b-a3b-fp8-high-throughput.yaml`](../../../examples/configs/curated/qwen4-35b-a3b-fp8-high-throughput.yaml) |
+| Qwen4-35B-A3B BF16 on RTX PRO 6000 | [`qwen4-35b-a3b-bf16-rtx-pro-6000.yaml`](../../../examples/configs/curated/qwen4-35b-a3b-bf16-rtx-pro-6000.yaml) |
+| Qwen4-35B-A3B FP8 on RTX PRO 6000 | [`qwen4-35b-a3b-fp8-rtx-pro-6000.yaml`](../../../examples/configs/curated/qwen4-35b-a3b-fp8-rtx-pro-6000.yaml) |
+| Qwen3.8-Flash-Next aggregated serving | [`qwen3.8-flash-next.yaml`](../../../examples/configs/curated/qwen3.8-flash-next.yaml) |
+| Qwen3.8-Flash-Next disaggregated context worker | [`qwen3.8-flash-next-disagg-ctx.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-ctx.yaml) |
+| Qwen3.8-Flash-Next disaggregated generation worker | [`qwen3.8-flash-next-disagg-gen.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-gen.yaml) |
 
 `Qwen4ExpForCausalLM` already selects QSA sparse attention and KV cache manager V2, and already disables block reuse, so these files set only what differs from those defaults. They target the block-FP8 and NVFP4 checkpoints on one GPU; size `max_batch_size`, `max_num_tokens`, and `max_seq_len` for your workload before treating them as a performance baseline.
 
@@ -150,18 +160,18 @@ Block reuse stays on only if `mamba_state_config` sets at least one snapshot pla
 ```shell
 trtllm-serve <model_path_or_hf_id> \
   --host 0.0.0.0 --port 8000 \
-  --reasoning_parser qwen3_5 \
-  --tool_parser qwen3 \
+  --reasoning_parser auto \
+  --tool_parser auto \
   --config ${EXTRA_LLM_API_FILE}
 ```
 
-The chat template pre-injects a `<think>` block, so reasoning starts at the beginning of the response and the `qwen3_5` reasoning parser applies. This architecture is not in the parser auto-detection table, so pass both parsers explicitly. Thinking is controlled per request through `chat_template_kwargs`, for example `{"chat_template_kwargs": {"enable_thinking": false}}` to answer directly, or `{"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "xhigh"}}` for a longer trace.
+The chat template pre-injects a `<think>` block, so reasoning starts at the beginning of the response. When `<model_path_or_hf_id>` is a local checkpoint directory, `auto` selects `qwen4` / `qwen4` for Qwen4-35B-A3B and `qwen3_5` / `qwen3_coder` for Qwen3.8-Flash-Next from `config.json`; when serving by Hugging Face Hub ID, pass those parser names explicitly. Thinking is controlled per request through `chat_template_kwargs`, for example `{"chat_template_kwargs": {"enable_thinking": false}}` to answer directly, or `{"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "xhigh"}}` for a longer trace.
 
 ### Disaggregated Serving
 
 Disaggregated serving separates prefill (context) and decode (generation) onto different workers. For this model the transferred request state is larger than an attention KV cache: it also carries the QSA index state, the GDN recurrent state, and the PLE n-gram context and short-convolution state. Only the Python NIXL transceiver can move that state, and this model does not declare a preferred runtime, so both workers must set `cache_transceiver_config.transceiver_runtime` to `PYTHON` explicitly. Leaving it at its `auto` default selects the C++ transceiver, and KV cache manager V2 then rejects the configuration rather than serving wrong results.
 
-Use [`qwen3.8-flash-next-disagg-ctx.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-ctx.yaml) and [`qwen3.8-flash-next-disagg-gen.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-gen.yaml) for the two workers. Both must load the same checkpoint revision, use the same parallel layout, and use the same PLE host-offload setting. Add `speculative_config` to the generation worker only. For long generations, raise `cache_transceiver_config.kv_transfer_timeout_ms` above the expected request duration.
+Use [`qwen3.8-flash-next-disagg-ctx.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-ctx.yaml) and [`qwen3.8-flash-next-disagg-gen.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-gen.yaml) for the two workers (for Qwen4-35B-A3B, pass `--set moe_config.backend=AUTO` on both workers). Both must load the same checkpoint revision, use the same parallel layout, and use the same PLE host-offload setting. Add `speculative_config` to the generation worker only. For long generations, raise `cache_transceiver_config.kv_transfer_timeout_ms` above the expected request duration.
 
 The orchestrator is launched with a disaggregated config that lists the worker URLs:
 
@@ -210,7 +220,7 @@ Sets the tensor-parallel size for attention, GDN, and PLE layers. This should ty
 
 #### `moe_tensor_parallel_size`
 
-Sets the tensor-parallel size for routed experts, independently of `tensor_parallel_size`. Keep it at `1` and use expert parallelism instead: the routed-expert intermediate dimension is five 128-element blocks, so a pure MoE tensor-parallel split of 2 or 4 would cut FP8 scale blocks.
+Sets the tensor-parallel size for routed experts, independently of `tensor_parallel_size`. On Qwen3.8-Flash-Next, keep it at `1` and use expert parallelism instead: the routed-expert intermediate dimension is five 128-element blocks, so a pure MoE tensor-parallel split of 2 or 4 would cut FP8 scale blocks. Qwen4-35B-A3B (intermediate size 512, four 128-element blocks) also supports `moe_tensor_parallel_size: 2` or `4` on GB300, as in `qwen4-35b-a3b-fp8-tp4-low-latency.yaml`.
 
 #### `moe_expert_parallel_size`
 
@@ -336,11 +346,13 @@ The reference scores committed with the model are:
 
 | Checkpoint | GSM8K | MMLU | MMMU |
 |---|--:|--:|--:|
-| BF16 | 95.72 | 87.82 | — |
-| Block-FP8 with MTP3 | 95.11 | 87.91 | — |
-| NVFP4 with MTP3 | 95.57 | 87.57 | 59.22 |
+| Qwen4-35B-A3B BF16 with MTP3 | 95.45 | — | 59.00 |
+| Qwen4-35B-A3B Block-FP8 with MTP3 | 95.00 | — | 60.44 |
+| Qwen3.8-Flash-Next BF16 | 95.72 | 87.82 | — |
+| Qwen3.8-Flash-Next Block-FP8 with MTP3 | 95.11 | 87.91 | — |
+| Qwen3.8-Flash-Next NVFP4 with MTP3 | 95.57 | 87.57 | 59.22 |
 
-The GSM8K and MMLU runs use the chat template with `enable_thinking` on and off respectively; see `TestQwen3_8_Flash_Next` in `tests/integration/defs/accuracy/test_llm_api_pytorch.py` for the exact evaluator settings. Small differences of roughly half a point are expected across checkpoint and dependency revisions.
+The GSM8K and MMLU runs use the chat template with `enable_thinking` on and off respectively; see `TestQwen4_35B_A3B` and `TestQwen3_8_Flash_Next` in `tests/integration/defs/accuracy/test_llm_api_pytorch.py` for the exact evaluator settings. Small differences of roughly half a point are expected across checkpoint and dependency revisions.
 
 ## Benchmarking Performance
 
@@ -406,6 +418,6 @@ Complete initialization, CUDA graph capture, and warmup before measuring; the fi
 * If block reuse appears to have no effect, check the effective LLM arguments for `enable_block_reuse`. The runtime turns it off when `kv_cache_config.mamba_state_config` configures no snapshot placement, because the recurrent state cannot be restored from attention blocks alone.
 * If a disaggregated worker fails to start with a KV cache manager V2 error, check that both workers set `cache_transceiver_config.backend: NIXL` and `transceiver_runtime: PYTHON`.
 * If MTP output is empty or incorrect, confirm that the checkpoint contains its MTP weights and that `max_draft_len` is configured identically on every rank.
-* If reasoning content is not separated from the answer, confirm that the server was started with `--reasoning_parser qwen3_5`; this architecture is not auto-detected.
+* If reasoning content is not separated from the answer, confirm that the server was started with `--reasoning_parser auto` for a local checkpoint directory, or `--reasoning_parser qwen4` (for Qwen4-35B-A3B) / `--reasoning_parser qwen3_5` (for Qwen3.8-Flash-Next) when serving by Hub ID.
 * If the container fails to start, verify that the NVIDIA Container Toolkit is properly installed.
 * For connection issues, make sure the server port (`8000` in this guide) is not being used by another application.

@@ -106,11 +106,7 @@ from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
-from tensorrt_llm._torch.modeling_v2._router_index import (
-    NoTarget,
-    disable_v2_by_default,
-    step_contract_enabled,
-)
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import fused_qk_norm_rope
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
     QM_FP8_KV_CACHE,
@@ -6269,14 +6265,10 @@ class _WideningLogitsProcessor(LogitsProcessor):
         )
 
 
-@disable_v2_by_default
 class ModelingV2Qwen435bA3bBf16Sm103Default(
     DecoderModelForCausalLM[Qwen435bA3bBf16Core, PretrainedConfig]
 ):
-    """Qwen4-35B-A3B BF16 on sm_103 at tp1, tp2, tep2, dep2, tp4, tep4 or dep4.
-
-    Built only when ``modeling_v2`` is set explicitly (``@disable_v2_by_default``).
-    """
+    """Qwen4-35B-A3B BF16 on sm_103 at tp1, tp2, tep2, dep2, tp4, tep4 or dep4."""
 
     step_targets = (PrefillTarget, DecodeTarget)
 

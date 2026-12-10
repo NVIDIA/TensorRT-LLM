@@ -4447,6 +4447,15 @@ class TestQwen4_35B_A3B(LlmapiAccuracyTestHarness):
 
     MODEL_NAME = "Qwen/Qwen4-35B-A3B"
     MODEL_PATH = f"{llm_models_root()}/Qwen4-35B-A3B-FP8"
+    GSM8K_MAX_OUTPUT_LEN = 512
+    GSM8K_EVALUATOR_KWARGS = dict(
+        apply_chat_template=True,
+        fewshot_as_multiturn=True,
+        system_prompt=("Use at most three short reasoning sentences, then "
+                       "end with `#### NUMBER`. Do not restate the problem."),
+        chat_template_kwargs=dict(enable_thinking=True,
+                                  reasoning_effort="xhigh"),
+    )
 
     @skip_pre_hopper
     @pytest.mark.skip_less_device_memory(80000)
@@ -4470,7 +4479,10 @@ class TestQwen4_35B_A3B(LlmapiAccuracyTestHarness):
                  enable_iter_perf_stats=True) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
             task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
+            task.evaluate(llm,
+                          extra_evaluator_kwargs=self.GSM8K_EVALUATOR_KWARGS,
+                          sampling_params=SamplingParams(
+                              max_tokens=self.GSM8K_MAX_OUTPUT_LEN))
             assert_acceptance_length_for_llm("TestQwen4_35B_A3B::test_fp8_mtp3",
                                              llm)
             assert_guided_decoding_regex(llm)

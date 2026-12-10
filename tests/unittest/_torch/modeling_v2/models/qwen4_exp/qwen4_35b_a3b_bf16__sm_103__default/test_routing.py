@@ -65,7 +65,7 @@ def test_claimed_deployments_and_profiles(ckpt, monkeypatch, case_id, member, en
         monkeypatch.setenv(name, value)
     claimed(TARGET, ckpt, member=member, options=options)
     if case_id.startswith("layout-"):
-        assert resolve(ckpt, None, member=member, options=options) is None
+        assert resolve(ckpt, None, member=member, options=options) is TARGET
 
 
 @pytest.mark.parametrize("draft", [1, 3, 7])
