@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import _deco_eligibility
 from tensorrt_llm.logger import logger
 
 from ._key_padding import AttentionOpWrapper, KeyPadding
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 # Self-attention over fewer rows runs unquantized.
-DECO_MIN_SEQ_LEN = 8192
+DECO_MIN_SEQ_LEN = _deco_eligibility.SELF_ATTENTION_MIN_SEQ_LEN
 
 
 def _kernels() -> ModuleType:
@@ -55,7 +56,7 @@ def deco_attention_ineligible_reason(
 ) -> str | None:
     """Why the kernels do not take a self-attention call of q, k and v ``[B, S, H, D]``; None
     when they do."""
-    return _kernels().ineligible_reason(q, k, v, quantize_min_seq_len=DECO_MIN_SEQ_LEN)
+    return _deco_eligibility.ineligible_reason(q, k, v, quantize_min_seq_len=DECO_MIN_SEQ_LEN)
 
 
 def deco_attention_unquantized(
@@ -72,7 +73,12 @@ def deco_attention_unquantized(
     """
     padded = None
     if key_padding_mask is not None:
-        mask = key_padding_mask.to(device=q.device, dtype=torch.bool)
+        # A traced no-op copy would add a graph in a compiled caller.
+        mask = (
+            key_padding_mask.to(device=q.device, dtype=torch.bool)
+            if key_padding_mask.device != q.device or key_padding_mask.dtype != torch.bool
+            else key_padding_mask
+        )
         counts = mask.sum(dim=1, dtype=torch.int32)
         positions = torch.arange(q.shape[1], dtype=torch.int32, device=q.device)
         key_padding_mask = positions[None] < counts[:, None]
@@ -176,11 +182,6 @@ class DeCoAttention(AttentionOpWrapper):
             f"DeCo-Attention runs unquantized because of {reason}.",
             key=("deco_unquantized", reason),
         )
-        # A traced no-op copy would add a graph in a compiled caller.
-        if key_padding_mask is not None and (
-            key_padding_mask.device != q.device or key_padding_mask.dtype != torch.bool
-        ):
-            key_padding_mask = key_padding_mask.to(device=q.device, dtype=torch.bool)
         return deco_attention_unquantized(q, k, v, key_padding_mask)
 
     def reference(

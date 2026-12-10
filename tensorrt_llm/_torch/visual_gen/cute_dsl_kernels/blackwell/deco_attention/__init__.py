@@ -18,6 +18,7 @@ PV on RTX PRO 6000 (README.md)."""
 import torch
 
 from .api import (
+    HEAD_DIM,
     SELF_ATTENTION_MIN_SEQ_LEN,
     TENSOR_ALIGNMENT,
     attention,
@@ -99,8 +100,9 @@ def run_self_attention(
     q, k, v = _as_kernel_input(q), _as_kernel_input(k), _as_kernel_input(v)
     valid_seq_lens = None
     if key_padding_mask is not None:
-        key_padding_mask = key_padding_mask.to(device=q.device, dtype=torch.bool)
-        valid_seq_lens = key_padding_mask.sum(dim=1, dtype=torch.int32)
+        valid_seq_lens = key_padding_mask.to(device=q.device, dtype=torch.bool).sum(
+            dim=1, dtype=torch.int32
+        )
     resolved_rank = rank_pair(rank)
     rows, grams = basis_inputs(
         q,
@@ -130,6 +132,7 @@ def run_self_attention(
 
 
 __all__ = [
+    "HEAD_DIM",
     "SELF_ATTENTION_MIN_SEQ_LEN",
     "TENSOR_ALIGNMENT",
     "attention",

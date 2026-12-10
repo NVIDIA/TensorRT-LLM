@@ -26,7 +26,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 
-from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.config import (
+    DiffusionModelConfig,
+    create_attention_metadata_state,
+)
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import AttentionConfig
@@ -719,6 +722,14 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         *,
         attention_cls: type[MiniMaxH3Attention] | None = None,
     ) -> None:
+        if (
+            model_config.attention.backend == "CUDNN"
+            and model_config.attention_metadata_state is None
+        ):
+            model_config = model_config.model_copy(
+                deep=False,
+                update={"attention_metadata_state": create_attention_metadata_state()},
+            )
         super().__init__(model_config)
         padding = key_padding(model_config.attention)
         self._padding_delivery = padding_delivery(model_config.attention)

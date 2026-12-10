@@ -1021,8 +1021,6 @@ class H3PipelineBase(BasePipeline):
             else:
                 attach_layout_info(bundle, **layout_attach_kwargs)
 
-        static_context = None
-        static_contexts: dict[bool, object] | None = None
         with self.offloader.context_if_requested("transformer"):
             if self._has_attention_ignore_steps():
                 static_contexts = {}

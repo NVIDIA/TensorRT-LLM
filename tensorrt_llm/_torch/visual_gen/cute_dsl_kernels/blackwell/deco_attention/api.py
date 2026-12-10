@@ -59,8 +59,11 @@ from typing import NamedTuple
 
 import torch
 
+from .._deco_eligibility import HEAD_DIM as HEAD_DIM
+from .._deco_eligibility import SELF_ATTENTION_MIN_SEQ_LEN as SELF_ATTENTION_MIN_SEQ_LEN
+from .._deco_eligibility import ineligible_reason as ineligible_reason
 from . import target
-from .constants import BASES, HEAD_DIM, RESCALE_THRESHOLDS
+from .constants import BASES, RESCALE_THRESHOLDS
 from .inputs import Compensation, rank_pair, sample_rows
 from .runtime import Basis
 
@@ -139,40 +142,6 @@ def _check_seq_len(family: ModuleType, pv: str, seq_len: int) -> None:
 # The kernels move q, k, v and out through TMA descriptors and vector stores built on 256-byte aligned base addresses,
 # the alignment of every allocation and of the workspace.
 TENSOR_ALIGNMENT = 256
-
-# Minimum sequence length where VisualGen diffusion self-attention routes to quantized DeCo kernels.
-SELF_ATTENTION_MIN_SEQ_LEN = 8192
-
-
-def ineligible_reason(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    quantize_min_seq_len: int = SELF_ATTENTION_MIN_SEQ_LEN,
-) -> str | None:
-    """Return why ``(q, k, v)`` cannot run quantized DeCo self-attention, or ``None`` if eligible.
-
-    Args:
-        q, k, v: Query, key, and value tensors in ``[B, S, H, D]`` layout.
-        quantize_min_seq_len: Minimum sequence length threshold for routing to quantized kernels.
-    """
-    if q.ndim != 4:
-        return f"{q.ndim}-D inputs, while DeCo-Attention takes 4-D [B, S, H, {HEAD_DIM}]"
-    if not (q.shape == k.shape == v.shape):
-        return "cross-attention (q and k of different shapes)"
-    if q.shape[-1] != HEAD_DIM:
-        return f"head_dim {q.shape[-1]}, while the kernels take {HEAD_DIM}"
-    if not q.is_cuda:
-        return "inputs that are not on a CUDA device"
-    if q.numel() == 0:
-        return "empty inputs"
-    if q.shape[1] < quantize_min_seq_len:
-        return f"a sequence under the {quantize_min_seq_len}-row quantization threshold"
-    if not (q.dtype == k.dtype == v.dtype == torch.bfloat16):
-        dtypes = sorted({str(x.dtype) for x in (q, k, v)} - {"torch.bfloat16"})
-        return f"{' and '.join(dtypes)} inputs"
-    return None
 
 
 def token_rows(x: torch.Tensor) -> bool:

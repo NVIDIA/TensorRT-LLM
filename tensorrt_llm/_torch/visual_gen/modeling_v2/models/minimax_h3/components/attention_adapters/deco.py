@@ -117,9 +117,9 @@ class H3DeCoUnquantizedAttention(H3AdapterBase):
     ) -> torch.Tensor:
         del batch_size, seq_len, seq_len_kv, token_tags
         if key_padding_mask is None and q.is_cuda and self._cute_fmha_supported:
-            from .cute_fmha import _cute_output
+            from .cute_fmha import run_cute_fmha
 
-            return _cute_output(q, k, v, self.scale)
+            return run_cute_fmha(q, k, v, self.scale)
         from .....catalog.attention.deco_attention import deco_attention_unquantized
 
         return deco_attention_unquantized(q, k, v, key_padding_mask)

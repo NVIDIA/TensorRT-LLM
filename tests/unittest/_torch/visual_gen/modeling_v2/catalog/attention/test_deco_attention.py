@@ -1,15 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import nullcontext
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
+    deco_attention as deco_attention_module,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.deco_attention import (
     DECO_MIN_SEQ_LEN,
     deco_attention,
+    deco_attention_ineligible_reason,
 )
 from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
@@ -165,10 +172,9 @@ def test_deco_v1_and_v2_share_host_threshold_and_validation() -> None:
     assert (
         DECO_MIN_SEQ_LEN == deco_backend.MIN_SEQ_LEN == kernels.SELF_ATTENTION_MIN_SEQ_LEN == 8192
     )
+    assert kernels.HEAD_DIM == kernels.api.HEAD_DIM == 128
 
     # Constant threshold reason avoids sequence-length log/compile specialization.
-    from types import SimpleNamespace
-
     q_short = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
     assert (
         kernels.ineligible_reason(q_short, q_short, q_short)
@@ -177,11 +183,17 @@ def test_deco_v1_and_v2_share_host_threshold_and_validation() -> None:
     assert kernels.ineligible_reason(q_short[:, :, 0], q_short[:, :, 0], q_short[:, :, 0]) == (
         "3-D inputs, while DeCo-Attention takes 4-D [B, S, H, 128]"
     )
-    cuda_8 = SimpleNamespace(
-        ndim=4, shape=(1, 8, 2, 128), is_cuda=True, numel=lambda: 2048, dtype=torch.bfloat16
+    cuda_8 = cast(
+        torch.Tensor,
+        SimpleNamespace(
+            ndim=4, shape=(1, 8, 2, 128), is_cuda=True, numel=lambda: 2048, dtype=torch.bfloat16
+        ),
     )
-    cuda_16 = SimpleNamespace(
-        ndim=4, shape=(1, 16, 2, 128), is_cuda=True, numel=lambda: 4096, dtype=torch.bfloat16
+    cuda_16 = cast(
+        torch.Tensor,
+        SimpleNamespace(
+            ndim=4, shape=(1, 16, 2, 128), is_cuda=True, numel=lambda: 4096, dtype=torch.bfloat16
+        ),
     )
     assert (
         kernels.ineligible_reason(cuda_8, cuda_8, cuda_8)
@@ -211,3 +223,71 @@ def test_deco_v1_and_v2_share_host_threshold_and_validation() -> None:
         kernels.run_self_attention(
             q_short, k_short, v_short, pv="fp8", token_tags=torch.zeros(7, dtype=torch.int32)
         )
+
+
+@pytest.mark.cpu_only
+def test_deco_eligibility_without_kernels_and_is_valid_fails_loudly(monkeypatch) -> None:
+    def _raise_import_error():
+        raise ImportError("cutlass unavailable")
+
+    monkeypatch.setattr(deco_attention_module, "_kernels", _raise_import_error)
+    recipe = DeCoQuantAttentionConfig(v_dtype="fp8")
+
+    cpu_q = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
+    cpu_k = torch.randn_like(cpu_q)
+    cpu_v = torch.randn_like(cpu_q)
+    assert (
+        deco_attention_ineligible_reason(cpu_q, cpu_k, cpu_v)
+        == "inputs that are not on a CUDA device"
+    )
+    deco_attention.is_valid(cpu_q, cpu_k, cpu_v, recipe=recipe)
+    out = deco_attention(cpu_q, cpu_k, cpu_v, recipe=recipe)
+    assert out.shape == cpu_q.shape
+
+    eligible = cast(
+        torch.Tensor,
+        SimpleNamespace(
+            ndim=4,
+            shape=(1, DECO_MIN_SEQ_LEN, 2, 128),
+            is_cuda=True,
+            numel=lambda: DECO_MIN_SEQ_LEN * 256,
+            dtype=torch.bfloat16,
+        ),
+    )
+    assert deco_attention_ineligible_reason(eligible, eligible, eligible) is None
+    with pytest.raises(AssertionError):
+        deco_attention.is_valid(eligible, eligible, eligible, recipe=recipe)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mask_dtype", [torch.int32, torch.int64])
+def test_deco_run_self_attention_preserves_key_padding_mask_identity(
+    monkeypatch, mask_dtype: torch.dtype
+) -> None:
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention as kernels
+
+    q = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    mask = torch.tensor([[2, 2, 2, 2, 2, 0, 0, 0]], dtype=mask_dtype)
+    captured: dict[str, object] = {}
+
+    def _fake_basis_inputs(q_in, k_in, resolved_rank, tokens, valid_seq_lens, token_tags, **kwargs):
+        captured["tokens"] = tokens
+        captured["valid_seq_lens"] = valid_seq_lens
+        return None, None
+
+    monkeypatch.setattr(kernels, "rank_pair", lambda rank: (32, 32))
+    monkeypatch.setattr(kernels, "basis_inputs", _fake_basis_inputs)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(kernels, "workspace_size", lambda *args: 16)
+    monkeypatch.setattr(kernels, "prepare", lambda *args, **kwargs: "operands")
+    monkeypatch.setattr(kernels, "attention", lambda operands, out: out)
+
+    out = kernels.run_self_attention(q, k, v, pv="fp8", key_padding_mask=mask)
+    assert out.shape == q.shape
+    assert captured["tokens"] is mask
+    valid_lens = captured["valid_seq_lens"]
+    assert isinstance(valid_lens, torch.Tensor)
+    assert valid_lens.dtype == torch.int32
+    assert valid_lens.tolist() == [5]

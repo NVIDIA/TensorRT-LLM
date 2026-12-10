@@ -127,11 +127,14 @@ def _is_quant_excluded(
     if not recipe.ignore:
         return False
     qualified = _qualified_module_name(component_name, module_name)
-    relative = qualified.split(".", 1)[1] if "." in qualified else qualified
     matcher = QuantConfig(exclude_modules=recipe.ignore)
-    return matcher.is_module_excluded_from_quantization(
-        qualified
-    ) or matcher.is_module_excluded_from_quantization(relative)
+    if matcher.is_module_excluded_from_quantization(qualified):
+        return True
+    if component_name and qualified.startswith(f"{component_name}."):
+        return matcher.is_module_excluded_from_quantization(
+            qualified.removeprefix(f"{component_name}.")
+        )
+    return False
 
 
 def _unquantized_model_config(config: DiffusionModelConfig) -> DiffusionModelConfig:

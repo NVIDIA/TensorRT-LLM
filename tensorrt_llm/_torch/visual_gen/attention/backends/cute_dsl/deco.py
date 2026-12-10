@@ -28,6 +28,7 @@ from typing import Any
 
 import torch
 
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import _deco_eligibility
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
@@ -43,7 +44,7 @@ except (ImportError, OSError) as e:
     _deco_import_error = e
 
 # Self-attention over fewer rows runs on VANILLA, such as the text of a token refiner.
-MIN_SEQ_LEN = deco_attention.SELF_ATTENTION_MIN_SEQ_LEN if deco_attention is not None else 8192
+MIN_SEQ_LEN = _deco_eligibility.SELF_ATTENTION_MIN_SEQ_LEN
 
 
 def supported_v_dtypes() -> tuple[str, ...]:
@@ -152,8 +153,7 @@ class DeCoAttention(AttentionBackend):
     def _fallback_reason(
         q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attention_mask: Any
     ) -> str | None:
-        assert deco_attention is not None
-        reason = deco_attention.ineligible_reason(q, k, v, quantize_min_seq_len=MIN_SEQ_LEN)
+        reason = _deco_eligibility.ineligible_reason(q, k, v, quantize_min_seq_len=MIN_SEQ_LEN)
         if reason is not None:
             return reason
         if attention_mask != PredefinedAttentionMask.FULL:

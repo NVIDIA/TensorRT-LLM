@@ -372,18 +372,29 @@ def _logic_h3_deco_ulysses_quant_exclusions(
                 actual.audio_sample, expected.audio_sample, rtol=2e-3, atol=2e-3
             )
         else:
-            for ignored in (True, False):
-                ref_cfg.attention_metadata_state["attention_quant_ignored"] = ignored
-                cand_cfg.attention_metadata_state["attention_quant_ignored"] = ignored
-                assert b0_inner.active_adapter is (
-                    b0_inner.unquantized if ignored else b0_inner.quantized
-                )
-                expected = reference(**inputs)
-                actual = candidate(**inputs)
-                torch.testing.assert_close(actual.sample, expected.sample, rtol=2e-3, atol=2e-3)
-                torch.testing.assert_close(
-                    actual.audio_sample, expected.audio_sample, rtol=2e-3, atol=2e-3
-                )
+            with (
+                patch.object(
+                    b0_inner.unquantized, "forward", wraps=b0_inner.unquantized.forward
+                ) as unquant_spy,
+                patch.object(
+                    b0_inner.quantized, "forward", wraps=b0_inner.quantized.forward
+                ) as quant_spy,
+            ):
+                for ignored in (True, False):
+                    ref_cfg.attention_metadata_state["attention_quant_ignored"] = ignored
+                    cand_cfg.attention_metadata_state["attention_quant_ignored"] = ignored
+                    assert b0_inner.active_adapter is (
+                        b0_inner.unquantized if ignored else b0_inner.quantized
+                    )
+                    unquant_before, quant_before = unquant_spy.call_count, quant_spy.call_count
+                    expected = reference(**inputs)
+                    actual = candidate(**inputs)
+                    assert unquant_spy.call_count - unquant_before == int(ignored)
+                    assert quant_spy.call_count - quant_before == int(not ignored)
+                    torch.testing.assert_close(actual.sample, expected.sample, rtol=2e-3, atol=2e-3)
+                    torch.testing.assert_close(
+                        actual.audio_sample, expected.audio_sample, rtol=2e-3, atol=2e-3
+                    )
     dist.barrier()
 
 

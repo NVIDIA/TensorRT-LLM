@@ -20,7 +20,7 @@ from .skip_softmax_threshold import (
 )
 
 
-def _cute_output(
+def run_cute_fmha(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -123,4 +123,4 @@ class H3CuteFMHAAttention(H3AdapterBase):
             if self.sparse_params is not None
             else None
         )
-        return _cute_output(q, k, v, self.scale, recipe=self.recipe, threshold=threshold)
+        return run_cute_fmha(q, k, v, self.scale, recipe=self.recipe, threshold=threshold)

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import itertools
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pydantic
 import pytest
@@ -10,7 +12,10 @@ from torch.nn import functional as F
 
 import tensorrt_llm.visual_gen.args as vg_args
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
-from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.config import (
+    DiffusionModelConfig,
+    create_attention_metadata_state,
+)
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import KeyPadding
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
@@ -19,11 +24,13 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3CudnnAttention,
     H3CuteFMHAAttention,
     H3DeCoAttention,
+    H3DeCoUnquantizedAttention,
     H3FA4Attention,
     H3FlashInferAttention,
     H3PaddingDelivery,
     H3PrimsDenseAttention,
     H3PrimsRoutedAttention,
+    H3ScheduledQuantAttention,
     H3ScheduledSparseAttention,
     H3SkipSoftmax,
     H3SolAttention,
@@ -41,6 +48,11 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
     dispatch as dispatch_module,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.transformer import (
+    MiniMaxH3Transformer3DModel,
+)
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     DeCoQuantAttentionConfig,
@@ -756,29 +768,41 @@ def test_h3_dense_attention_padding(backend):
 
 @pytest.mark.cpu_only
 def test_h3_quant_ignore_and_ignore_steps_cpu(monkeypatch):
-    from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
     from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
         cute_fmha as cute_fmha_catalog,
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
         deco_attention as deco_catalog,
     )
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
-        H3CudnnAttention,
-        H3CuteFMHAAttention,
-        H3DeCoAttention,
-        H3DeCoUnquantizedAttention,
-        H3FlashInferAttention,
-        H3ScheduledQuantAttention,
-        H3TrtllmContextAttention,
-        filter_adapter_inputs,
-    )
-    from tensorrt_llm.visual_gen import args as vg_args
-    from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
     monkeypatch.setattr(vg_args, "get_sm_version", lambda: 100)
     monkeypatch.setattr(deco_catalog, "deco_unavailable_reason", lambda recipe: None)
     monkeypatch.setattr(cute_fmha_catalog, "is_cute_fmha_supported", lambda: False)
+
+    # component_name=None matches only explicit paths without stripping a real path segment.
+    for pattern in ("0.attn", "0"):
+        recipe = QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore=[pattern])
+        assert not dispatch_module._is_quant_excluded(recipe, None, "transformer_blocks.0.attn")
+    refiner_recipe = QuantAttentionConfig(
+        qk_dtype="fp8", v_dtype="fp8", ignore=["refiner_blocks.0.attn"]
+    )
+    assert not dispatch_module._is_quant_excluded(
+        refiner_recipe, None, "token_refiner.refiner_blocks.0.attn"
+    )
+    exact_recipe = QuantAttentionConfig(
+        qk_dtype="fp8", v_dtype="fp8", ignore=["transformer_blocks.0.attn"]
+    )
+    assert dispatch_module._is_quant_excluded(exact_recipe, None, "transformer_blocks.0.attn")
+    for pattern in ("transformer_blocks.0.attn", "transformer.transformer_blocks.0.attn"):
+        recipe = QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore=[pattern])
+        assert dispatch_module._is_quant_excluded(
+            recipe, "transformer", "transformer_blocks.0.attn"
+        )
+    assert not dispatch_module._is_quant_excluded(
+        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore=["0.attn"]),
+        "transformer",
+        "transformer_blocks.0.attn",
+    )
 
     # Layer-level ignore selects the unquantized counterpart with isolated BF16 state.
     for backend, recipe, expected_cls in (
@@ -825,9 +849,7 @@ def test_h3_quant_ignore_and_ignore_steps_cpu(monkeypatch):
     ):
         cfg = DiffusionModelConfig(
             component_name="transformer",
-            attention=AttentionConfig.model_construct(
-                backend=backend, quant_attention_config=recipe
-            ),
+            attention=AttentionConfig(backend=backend, quant_attention_config=recipe),
             attention_metadata_state=create_attention_metadata_state(),
         )
         cfg_state = cfg.attention_metadata_state
@@ -840,11 +862,18 @@ def test_h3_quant_ignore_and_ignore_steps_cpu(monkeypatch):
             module_name="transformer_blocks.0.attn",
         )
         assert isinstance(ignored, expected_cls)
-        if hasattr(ignored, "metadata_state"):
+        if isinstance(ignored, H3TrtllmContextAttention):
             assert ignored.metadata_state is cfg_state["bf16_attention_metadata_state"]
-        if hasattr(ignored, "state"):
-            assert ignored.state is cfg_state["bf16_attention_metadata_state"]
-        if hasattr(ignored, "recipe"):
+            assert ignored.recipe is None
+        elif isinstance(ignored, H3FlashInferAttention):
+            assert ignored.runner._cache is cfg_state["bf16_attention_metadata_state"]
+            assert ignored.recipe is None
+        elif isinstance(ignored, H3CudnnAttention):
+            bf16_state = cfg_state["bf16_attention_metadata_state"]
+            assert ignored.runner._graphs is bf16_state["h3_cudnn_graphs"]
+            assert ignored.runner._scales is bf16_state["h3_cudnn_softmax_scales"]
+            assert ignored.recipe is None
+        elif isinstance(ignored, H3CuteFMHAAttention):
             assert ignored.recipe is None
 
     # ignore_steps requires attention_metadata_state without mutating config.
@@ -865,7 +894,7 @@ def test_h3_quant_ignore_and_ignore_steps_cpu(monkeypatch):
     assert no_state_cfg.attention_metadata_state is None
 
     # DeCo ignore_steps switches via H3ScheduledQuantAttention; H3DeCoUnquantizedAttention handles
-    # both unpadded and padded calls on SM120 / non-CuTe-FMHA hosts without calling _cute_output.
+    # both unpadded and padded calls on SM120 / non-CuTe-FMHA hosts without calling run_cute_fmha.
     deco_cfg = DiffusionModelConfig(
         component_name="transformer",
         attention=AttentionConfig(backend="CUTEDSL", quant_attention_config=deco_step_recipe),
@@ -913,22 +942,71 @@ def test_h3_quant_ignore_and_ignore_steps_cpu(monkeypatch):
     torch.testing.assert_close(padded_out, padded_ref, rtol=0, atol=0)
 
 
+@pytest.mark.cpu_only
+def test_h3_cudnn_ignore_shares_caches_without_mutating_model_config(monkeypatch):
+    monkeypatch.setattr(vg_args, "get_sm_version", lambda: 100)
+    pretrained_config = SimpleNamespace(
+        num_attention_heads=2,
+        attention_head_dim=16,
+        hidden_size=32,
+        num_layers=3,
+        num_refiner_layers=1,
+        ffn_dim=32,
+        in_channels=2,
+        audio_in_channels=3,
+        patch_size=(1, 1, 1),
+        text_dim=5,
+        freq_dim=8,
+        time_embed_hidden_dim=12,
+        time_embed_dim=6,
+        rope_freq_dim=1,
+        rope_theta=10000.0,
+        norm_eps=1e-5,
+        qk_norm_eps=1e-5,
+        final_norm_eps=1e-5,
+    )
+    model_config = DiffusionModelConfig(
+        component_name="transformer",
+        pretrained_config=pretrained_config,
+        quant_config=QuantConfig(),
+        mapping=Mapping(),
+        attention=AttentionConfig(
+            backend="CUDNN",
+            quant_attention_config=QuantAttentionConfig(
+                qk_dtype="fp8",
+                v_dtype="fp8",
+                ignore=["token_refiner.*", "transformer_blocks.0.attn"],
+            ),
+        ),
+        attention_metadata_state=None,
+    )
+    model = MiniMaxH3Transformer3DModel(model_config)
+    assert model_config.attention_metadata_state is None
+
+    refiner_attn = model.token_refiner.refiner_blocks[0].attn.attn
+    block0_attn = model.transformer_blocks[0].attn.attn
+    block1_attn = model.transformer_blocks[1].attn.attn
+    block2_attn = model.transformer_blocks[2].attn.attn
+    assert isinstance(refiner_attn, H3CudnnAttention) and refiner_attn.recipe is None
+    assert isinstance(block0_attn, H3CudnnAttention) and block0_attn.recipe is None
+    assert isinstance(block1_attn, H3CudnnAttention) and block1_attn.recipe is not None
+    assert isinstance(block2_attn, H3CudnnAttention) and block2_attn.recipe is not None
+
+    assert refiner_attn.runner._graphs is block0_attn.runner._graphs
+    assert refiner_attn.runner._scales is block0_attn.runner._scales
+    assert block1_attn.runner._graphs is block2_attn.runner._graphs
+    assert block1_attn.runner._scales is block2_attn.runner._scales
+    assert refiner_attn.runner._graphs is not block1_attn.runner._graphs
+    assert refiner_attn.runner._scales is not block1_attn.runner._scales
+
+
 def test_h3_deco_unpadded_ignore_steps_cuda(require_deco_kernels):
     """Run an 8192-token unpadded H3 DeCo step switch on SM100/SM103/SM120."""
-    from unittest.mock import patch
-
-    from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention as kernels
     from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.deco_attention import (
         DECO_MIN_SEQ_LEN,
         deco_attention,
     )
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
-        H3DeCoAttention,
-        H3DeCoUnquantizedAttention,
-        H3ScheduledQuantAttention,
-    )
-    from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
     device = require_deco_kernels("fp8")
     recipe = DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8", ignore_steps=[0])
@@ -977,15 +1055,10 @@ def test_h3_deco_unpadded_ignore_steps_cuda(require_deco_kernels):
 
 
 def test_h3_deco_padded_ignore_steps_cuda(require_deco_kernels):
-    """Excluded DeCo step with trailing padding zeros padded rows and blocks NaN propagation."""
-    from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
+    """Padded DeCo ignore_steps switches adapters, zeros padded rows, and blocks NaN leakage."""
     from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.deco_attention import (
-        deco_attention_unquantized,
+        deco_attention,
     )
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
-        H3ScheduledQuantAttention,
-    )
-    from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
     device = require_deco_kernels("fp8")
     recipe = DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8", ignore_steps=[0])
@@ -1012,13 +1085,29 @@ def test_h3_deco_padded_ignore_steps_cuda(require_deco_kernels):
     mask = torch.arange(seq_len, device=device)[None] < valid
     k[:, valid:] = float("nan")
     v[:, valid:] = float("nan")
+    ref = deco_attention.reference(q, k, v, recipe=recipe, key_padding_mask=mask)
 
-    state["attention_quant_ignored"] = True
-    out = layer.forward(q, k, v, batch_size=1, seq_len=seq_len, key_padding_mask=mask)
-    expected = deco_attention_unquantized(q, k, v, mask)
-    assert torch.isfinite(out).all()
-    assert torch.equal(out[:, valid:], torch.zeros_like(out[:, valid:]))
-    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    with (
+        patch.object(layer.unquantized, "forward", wraps=layer.unquantized.forward) as unquant_spy,
+        patch.object(layer.quantized, "forward", wraps=layer.quantized.forward) as quant_spy,
+    ):
+        state["attention_quant_ignored"] = True
+        ignored_out = layer.forward(q, k, v, batch_size=1, seq_len=seq_len, key_padding_mask=mask)
+        assert (unquant_spy.call_count, quant_spy.call_count) == (1, 0)
+        assert torch.isfinite(ignored_out).all()
+        assert torch.equal(ignored_out[:, valid:], torch.zeros_like(ignored_out[:, valid:]))
+        torch.testing.assert_close(
+            ignored_out[:, :valid].float(), ref[:, :valid].float(), rtol=2e-2, atol=2e-2
+        )
+
+        state["attention_quant_ignored"] = False
+        active_out = layer.forward(q, k, v, batch_size=1, seq_len=seq_len, key_padding_mask=mask)
+        assert (unquant_spy.call_count, quant_spy.call_count) == (1, 1)
+        assert torch.isfinite(active_out).all()
+        assert torch.equal(active_out[:, valid:], torch.zeros_like(active_out[:, valid:]))
+        torch.testing.assert_close(
+            active_out[:, :valid].float(), ref[:, :valid].float(), rtol=2e-2, atol=2e-2
+        )
 
 
 def test_h3_trtllm_sage_ignore_steps_cuda():
@@ -1028,12 +1117,6 @@ def test_h3_trtllm_sage_ignore_steps_cuda():
         (10, 3),
     ):
         pytest.skip("TRTLLM Sage attention requires SM100 or SM103")
-
-    from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
-        H3ScheduledQuantAttention,
-        H3TrtllmContextAttention,
-    )
 
     recipe = SageQuantAttentionConfig(
         qk_dtype="fp8",
@@ -1080,11 +1163,13 @@ def test_h3_trtllm_sage_ignore_steps_cuda():
 
     state["attention_quant_ignored"] = True
     bf16_out = layer.forward(q, k, v, batch_size=1, seq_len=seq_len)
+    assert "h3_thop" in state["bf16_attention_metadata_state"] and "h3_thop" not in state
     assert torch.isfinite(bf16_out).all()
     torch.testing.assert_close(bf16_out.float(), ref.float(), rtol=2e-2, atol=2e-2)
 
     state["attention_quant_ignored"] = False
     quant_out = layer.forward(q, k, v, batch_size=1, seq_len=seq_len)
+    assert "h3_thop" in state
     assert torch.isfinite(quant_out).all()
     rel_err = float((quant_out.float() - ref.float()).norm() / ref.float().norm())
     assert rel_err < 0.15
