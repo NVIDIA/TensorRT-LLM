@@ -250,3 +250,57 @@ def test_clear_drains_then_resets_then_retires(
             ("empty_cache",),
         ]
         assert not hasattr(graph, "_nccl_communicator_lease")
+
+
+def test_late_break_capture_keeps_owner_and_steady_replay_is_async(
+    runtime: SimpleNamespace,
+) -> None:
+    source = _ROOT / "tensorrt_llm/_torch/pyexecutor/breakable_cuda_graph/breakable_cuda_graph.py"
+    original = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "_GraphedBreak"
+    )
+
+    class Graph:
+        def capture_begin(self, **kwargs: Any) -> None:
+            assert runtime.stack == [("warmup", 7), ("capture", 7)]
+
+        def capture_end(self) -> None:
+            pass
+
+        def replay(self) -> None:
+            runtime.events.append(("replay",))
+
+        def reset(self) -> None:
+            runtime.events.append(("reset",))
+
+    runtime.torch.cuda.CUDAGraph = Graph
+    namespace = {
+        "torch": runtime.torch,
+        "nullcontext": contextlib.nullcontext,
+        "preparing_nccl_communicators": runtime.module.preparing_nccl_communicators,
+        "NcclGraphCommunicators": runtime.module.NcclGraphCommunicators,
+    }
+    module = ast.fix_missing_locations(ast.Module(body=[original], type_ignores=[]))
+    exec(
+        compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace
+    )
+    calls = []
+    with runtime.owner.prepare():
+        graph_break = namespace["_GraphedBreak"](
+            lambda: pytest.fail("capture must use the graph body"),
+            lambda: calls.append(tuple(runtime.stack)),
+            lambda: 1,
+        )
+    runtime.events.clear()
+    graph_break(capture_pool=(1, 2))
+    assert calls == [(("warmup", 7),), (("warmup", 7), ("capture", 7))]
+    graph = graph_break.graphs[1]
+    lease = weakref.ref(graph._nccl_communicator_lease)
+    assert lease() is not None
+    runtime.events.clear()
+    graph_break(capture_pool=(1, 2))
+    assert runtime.events == [("replay",)]
+    graph_break.reset()
+    assert lease() is None
