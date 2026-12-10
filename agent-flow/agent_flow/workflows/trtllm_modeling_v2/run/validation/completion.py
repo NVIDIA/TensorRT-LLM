@@ -255,7 +255,10 @@ def tests_check(workflow, report: DeliveryReport, *, run: bool = False) -> Deliv
                 continue
     head = (workflow._git(str(repo), "rev-parse", "HEAD") or "").strip()
     files = test_results.list_test_files(repo, head, paths) if head else []
+    entries = [check for check in report.checks if check.cell_tests]
     if not files:
+        if run and entries:
+            return DeliveryCheck("tests", False, "INCOMPLETE: no committed cell tests at HEAD")
         return None
     cache_dir = workflow.workspace / test_results.CACHE_DIRNAME
     ran = ""
@@ -281,6 +284,12 @@ def tests_check(workflow, report: DeliveryReport, *, run: bool = False) -> Deliv
     found = test_results.head_results(results, files)
     if not run and found.verdict != "FAILING":
         return None
-    if found.verdict == "CLEAN":
-        return DeliveryCheck("tests", True, found.describe() + ran)
-    return DeliveryCheck("tests", False, found.describe() + ran)
+    if run and found.verdict == "CLEAN":
+        # Match the whole function id, never another test in the same file or a case's id text.
+        passed = {node.partition("[")[0] for node in found.passed}
+        missing = [c.name for c in entries if passed.isdisjoint(c.cell_tests)]
+        if missing:
+            return DeliveryCheck(
+                "tests", False, "no passing cell test at HEAD: " + ", ".join(missing)
+            )
+    return DeliveryCheck("tests", found.verdict == "CLEAN", found.describe() + ran)

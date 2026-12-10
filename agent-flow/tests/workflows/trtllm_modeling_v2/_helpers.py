@@ -106,7 +106,9 @@ def _write_entry(wrapper: Path, test: Path, *, entry: str = _ENTRY) -> None:
     wrapper.parent.mkdir(parents=True, exist_ok=True)
     wrapper.write_text(entry, encoding="utf-8")
     test.parent.mkdir(parents=True, exist_ok=True)
-    test.write_text(_ENTRY_TEST, encoding="utf-8")
+    parts = wrapper.with_suffix("").parts
+    module = ".".join(parts[parts.index("tensorrt_llm") :])
+    test.write_text(f"from {module} import Entry as op\n" + _ENTRY_TEST, encoding="utf-8")
 
 
 def _build_repo(tmp_path: Path, *, modeling: str = _MODELING) -> Path:

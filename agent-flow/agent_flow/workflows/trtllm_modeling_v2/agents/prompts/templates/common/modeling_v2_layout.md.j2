@@ -54,8 +54,11 @@ it into each module. Keep unit tests on ops, routing and weights: no
 whole-model engine runs, and at most one CUDA graph test per independently
 captured part. Each local entry or variant brings a test module of its
 own, named by it (delivery looks for it there), so add one only for cells the
-shared entry and the variants the target already has cannot hold. Delivery
-states the count and warns past 20.
+shared entry and the variants the target already has cannot hold. At assembly,
+ordinary target-local tests may be grouped by domain instead. Parametrize each
+on its own imported entry's `CELLS` or `certified_cells` result: delivery needs
+a passing case for each entry on the delivered tree. Keep shared tests and
+multi-rank launchers in place. Delivery states the count and warns past 20.
 
 The existing targets (`{{ MODELING_V2_PACKAGE }}/models/`, one directory per
 family) are tested exemplars, and reading them is part of the work. Find the

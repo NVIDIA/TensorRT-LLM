@@ -36,6 +36,7 @@ from ..operators.coverage import (
     collected_test_names,
     entry_tests_dir,
 )
+from .entry_tests import target_cell_tests
 
 ACCURACY_REFERENCES_DIR = "tests/integration/defs/accuracy/references"
 ACCURACY_TESTS_DIR = "tests/integration/defs/accuracy"
@@ -57,6 +58,8 @@ class Check:
     detail: str
     #: Why the run does not owe this check, when it does not: it passes, and says so.
     waived: str = ""
+    #: Unparametrized, repo-relative pytest node ids belonging to this entry.
+    cell_tests: tuple[str, ...] = ()
 
     def render(self) -> str:
         if self.waived:
@@ -335,6 +338,25 @@ def _test_check(repo_root: Path, tests_dir: str, label: str, name: str) -> Check
     )
 
 
+def _target_test_check(
+    repo: Path, tests_dir: str, label: str, name: str, claims: dict[Path, set[str]]
+) -> Check:
+    ordinary, matrix = (repo / tests_dir / n for n in collected_test_names(name))
+    if matrix.is_file() or (matrix.parent / f"_{name}{OP_MATRIX_SUFFIX}.py").is_file():
+        return _test_check(repo, tests_dir, label, name)
+    if len(claims) > 1:
+        return Check(label, False, "ambiguous cell tests: " + ", ".join(str(p) for p in claims))
+    if claims:
+        ((path, functions),) = claims.items()
+        rel = path.relative_to(repo).as_posix()
+        return Check(
+            label, True, str(path), cell_tests=tuple(f"{rel}::{f}" for f in sorted(functions))
+        )
+    if ordinary.is_file():
+        return Check(label, False, f"{ordinary} never reads the entry's .CELLS as test inputs")
+    return Check(label, False, f"missing: {ordinary.relative_to(repo)}")
+
+
 def check_catalog_tests(repo_root: Path, entries: Iterable[tuple[str, str]]) -> list[Check]:
     """Every shared entry has its GPU test, under the name CI matches, driving its cells.
 
@@ -357,17 +379,23 @@ def check_model_op_tests(
     repo_root: Path, target_rel: str, ops: Iterable[tuple[str, str, str]]
 ) -> list[Check]:
     """Every own ``ops/`` entry has its GPU test under the target's mirror of the tests tree."""
-    own = Path(target_rel.rstrip("/")).name
-    return [
-        _test_check(
-            repo_root,
-            entry_tests_dir(category, name, repo_root, owner_rel=target_rel),
-            f"test:ops/{category}/{name}",
-            name,
+    owner = Path(target_rel)
+    local = owner.parent != Path(MODELING_V2_PACKAGE) / "models"
+    claims = target_cell_tests(repo_root, target_rel) if local else {}
+    checks = []
+    for target_dir, category, name in ops:
+        if target_dir != owner.name:
+            continue
+        directory = entry_tests_dir(category, name, repo_root, owner_rel=target_rel)
+        label = f"test:ops/{category}/{name}"
+        checks.append(
+            _target_test_check(
+                repo_root, directory, label, name, claims.get(f"{category}/{name}", {})
+            )
+            if local
+            else _test_check(repo_root, directory, label, name)
         )
-        for target_dir, category, name in ops
-        if target_dir == own
-    ]
+    return checks
 
 
 def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
@@ -523,6 +551,11 @@ def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
                                             )
                             required = alias.name not in exported and "*" not in exported
                         follow(child, source, node.lineno, required=required)
+    local_tests = (
+        target_cell_tests(repo_root, target_rel)
+        if any(e.is_relative_to(target) for e in entries)
+        else {}
+    )
     for entry in sorted(entries):
         problems, contract = _entry_problems(entry)
         rel = entry.relative_to(repo_root)
@@ -543,7 +576,18 @@ def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
                 repo_root,
                 owner_rel=str(owner.relative_to(repo_root)),
             )
-        checks.append(_test_check(repo_root, tests_dir, label, entry.stem))
+        if entry.is_relative_to(target / MODEL_OPS_DIRNAME):
+            checks.append(
+                _target_test_check(
+                    repo_root,
+                    tests_dir,
+                    label,
+                    entry.stem,
+                    local_tests.get(f"{category}/{entry.stem}", {}),
+                )
+            )
+        else:
+            checks.append(_test_check(repo_root, tests_dir, label, entry.stem))
     return checks
 
 

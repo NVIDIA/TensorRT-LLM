@@ -1236,6 +1236,70 @@ def test_shared_moe_mixed_layout_resolves_each_entry_separately(tmp_path: Path) 
     assert delivery.check_catalog_tests(tmp_path, [("gemm", "dense")])[0].passed
 
 
+def test_grouped_target_tests_bind_each_entry_to_its_own_cell_test(tmp_path, monkeypatch):
+    root = _build_repo(tmp_path, modeling="from .ops.moe import router, gate\n")
+    target = root / TARGET_REL
+    (target / "ops/moe/gate.py").write_text(_ENTRY)
+    tests = root / catalog_paths.model_ops_tests_dir(TARGET_REL)
+    named = tests / "moe/test_modeling_v2_router.py"
+    named.unlink()
+    domain = tests / "test_routing.py"
+    module = TARGET_REL.replace("/", ".") + ".ops.moe"
+    domain.write_text(
+        f"import pytest\nfrom {module}.router import Entry as Route\n"
+        f"from {module}.gate import Entry as Gate\nfrom _cells import certified_cells\n"
+        "GATE_CELLS = certified_cells(Gate, {})\n"
+        "@pytest.mark.parametrize('cell', Route.CELLS)\ndef test_route(cell): pass\n"
+        "@pytest.mark.parametrize('cell', GATE_CELLS)\ndef test_gate(cell): pass\n"
+    )
+    report = _verify(root)
+    assert report.passed, report.render()
+    # A genuine pass elsewhere in this file does not certify the skipped entry.
+    file = domain.relative_to(root).as_posix()
+    stage = _Delivery(root)
+    stage._preflight.target_rel = TARGET_REL
+    results = test_results.Results(
+        "c0ffee1234567890", "env", collected={file: ["test_route[decode]", "test_gate[prefill]"]}
+    )
+    route, gate = results.test_ids(file)
+    results.tests[route] = {"outcome": "passed"}
+    monkeypatch.setattr(test_results, "list_test_files", lambda *_: [file])
+    monkeypatch.setattr(test_jobs, "job_runner", lambda *_: (None, None, "python"))
+    monkeypatch.setattr(test_jobs, "record_at", lambda *a, **kw: (results, 0, 0, ""))
+    for outcome in (None, "skipped", "xfailed"):
+        if outcome:
+            results.tests[gate] = {"outcome": outcome}
+        check = delivered_tests(stage, report, run=True)
+        assert not check.passed and "gate" in check.detail, check
+    results.tests[gate] = {"outcome": "passed"}
+    assert delivered_tests(stage, report, run=True).passed
+    # Two domain modules must not silently compete to own the same certificate.
+    duplicate = tests / "test_duplicate.py"
+    duplicate.write_text(domain.read_text())
+    assert any("ambiguous" in check.detail for check in _verify(root).failures)
+    # Pytest only collects the last definition when tests are combined without renaming them.
+    duplicate.unlink()
+    domain.write_text(domain.read_text().replace("def test_gate(", "def test_route("))
+    assert len(_verify(root).failures) == 2
+
+
+def test_a_canonical_filename_or_an_id_label_cannot_lend_another_entry_coverage(tmp_path):
+    root = _build_repo(tmp_path)
+    tests = root / catalog_paths.model_ops_tests_dir(TARGET_REL)
+    file = tests / "moe/test_modeling_v2_router.py"
+    module = TARGET_REL.replace("/", ".") + ".ops.moe"
+    file.write_text(
+        f"import pytest\nfrom {module}.router import Entry as Route\n"
+        f"from {module}.other import Entry as Other\n"
+        "@pytest.mark.parametrize('cell', Other.CELLS, ids=[c.why for c in Route.CELLS])\n"
+        "def test_certified_cells(cell): pass\n"
+    )
+    [check] = delivery.check_model_op_tests(
+        root, TARGET_REL, [(Path(TARGET_REL).name, "moe", "router")]
+    )
+    assert not check.passed
+
+
 @pytest.mark.parametrize("owner", ["family", "target"])
 @pytest.mark.parametrize("category", ["moe", "comm"])
 @pytest.mark.parametrize("mirrored", [False, True], ids=["category_dir", "ops_dir"])
