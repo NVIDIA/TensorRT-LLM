@@ -3628,6 +3628,8 @@ def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
     multi_err_rows = decoder.decode(f_err_and_sibling)
     assert [r.seq for r in multi_err_rows] == [0, 1]
     assert multi_err_rows[1].is_request_done is True
+    assert multi_err_rows[1].error is not None
+    assert multi_err_rows[1].error.message == "seq 1 done"
     assert multi_err_rows[1].all_token_ids == [42]
     assert decoder.get_state(24, 0) is None
     assert decoder.get_state(24, 1) is None
@@ -3802,9 +3804,99 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         redact_addresses("ipv6:[fd00::1]:50051,%5Bfd00::2%5D:50052: Failed", "ipv6:[fd00::1]:50051")
         == "<engine>: Failed"
     )
+    assert (
+        redact_addresses("ipv6:[fd00::1]:50051,fd00::2:Failed", "ipv6:[fd00::1]:50051")
+        == "<engine>:Failed"
+    )
+    assert redact_addresses("ipv6:[fd00::1]:50051,fd00::2:Failed") == "<engine>:Failed"
+    assert redact_addresses("peer `ipv6:fd00::1` down", "[fd00::1]:50051") == "peer `<engine>` down"
+    assert redact_addresses("peer `ipv6:fd00::1` down") == "peer `<engine>` down"
+    assert (
+        redact_addresses("err ipv6:fe80::1%eth0|next", "[fe80::1%eth0]:50051")
+        == "err <engine>|next"
+    )
+    assert redact_addresses("err ipv6:fe80::1%eth0|next") == "err <engine>|next"
+    assert redact_addresses("ipv6:2001:db8::1/64") == "<engine>/64"
     assert redact_addresses("ipv6:[::1],ipv6:[::2]") == "<engine>,<engine>"
     assert redact_addresses("ipv6:[::1],retrying") == "<engine>,retrying"
     assert redact_addresses("ipv6:[::1],face:book") == "<engine>,face:book"
+    # Non-ASCII/CJK-adjacent configured IPv6 hosts and addr.port notation are redacted,
+    # while longer dotted IPv4-embedded IPv6 literals and CJK-adjacent "::" remain intact.
+    assert redact_addresses("连接fd00::1失败", "[fd00::1]:50051") == "连接<engine>失败"
+    assert (
+        redact_addresses("fd00::1に接続できません", "[fd00::1]:50051") == "<engine>に接続できません"
+    )
+    assert redact_addresses("连接fe80::1%eth0失败", "[fe80::1%eth0]:50051") == "连接<engine>失败"
+    assert redact_addresses("节点1:fd00::1 refused", "[fd00::1]:50051") == "节点1:<engine> refused"
+    assert (
+        redact_addresses("连接：fd00::1:9000失败", "[fd00::1]:50051") == "连接：<engine>:9000失败"
+    )
+    assert redact_addresses("模块::函数", "[::]:50051") == "模块::函数"
+    assert (
+        redact_addresses("peer fd00::1.50051 reset", "[fd00::1]:50051")
+        == "peer <engine>.50051 reset"
+    )
+    assert (
+        redact_addresses("peer fd00::1.2.3.4 reset", "[fd00::1]:50051")
+        == "peer fd00::1.2.3.4 reset"
+    )
+    assert (
+        redact_addresses("peer fd00::1.2.3.4.50051 reset", "[fd00::1]:50051")
+        == "peer fd00::1.2.3.4.50051 reset"
+    )
+    assert (
+        redact_addresses("peer fe80::1:2.50051 reset", "[fe80::1]:50051")
+        == "peer fe80::1:2.50051 reset"
+    )
+    # Hostnames ending in -ipv6/-dns/-unix/.vsock, parenthesized unix: targets followed by
+    # gRPC's ": reason", and a host named "engine" do not leak or nest "<engine>".
+    assert (
+        redact_addresses(
+            "DNS resolution failed for gpu-node-ipv6:50051: timeout", "gpu-node-ipv6:50051"
+        )
+        == "DNS resolution failed for <engine>: timeout"
+    )
+    assert (
+        redact_addresses(
+            "DNS resolution failed for gpu-node-dns:50051: timeout",
+            "dns:///gpu-node-dns:50051",
+        )
+        == "DNS resolution failed for <engine>: timeout"
+    )
+    assert redact_addresses("peer-unix:/workspace/peer.sock refused") == "peer-<engine> refused"
+    assert redact_addresses("kv-vsock:3:50051 refused") == "kv-<engine> refused"
+    assert (
+        redact_addresses("KV peer 10.0.0.9:8001 unreachable", "engine:50051")
+        == "KV peer <engine> unreachable"
+    )
+    assert (
+        redact_addresses(
+            "unix:///workspace/run/(private)/engine.sock: Connection refused",
+            "unix:///workspace/run/(private)/engine.sock",
+        )
+        == "<engine> Connection refused"
+    )
+    assert (
+        redact_addresses(
+            "unix:/workspace/models/llama(70b)/engine.sock: No such file or directory",
+            "unix:///workspace/models/llama(70b)/engine.sock",
+        )
+        == "<engine> No such file or directory"
+    )
+    assert (
+        redact_addresses(
+            "unix:///workspace/models/llama(70b)/engine.sock: No such file or directory",
+            "unix:/workspace/models/llama(70b)/engine.sock",
+        )
+        == "<engine> No such file or directory"
+    )
+    assert (
+        redact_addresses(
+            "unix-abstract:trtllm-engine(0): Address already in use",
+            "unix-abstract:trtllm-engine(0)",
+        )
+        == "<engine> Address already in use"
+    )
     # Portless ipv6:[...], dns://[v6]:port/host, and triple-slash multi-target ipv4/ipv6.
     assert redact_addresses("peer ipv6:[fd00::1] failed") == "peer <engine> failed"
     assert redact_addresses('{"peer":"ipv6:[fd00::1]"}') == '{"peer":"<engine>"}'
@@ -4209,12 +4301,14 @@ def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches(
         try:
             s1 = RequestStream(sess, 1, pb.common_pb2.PHASE_AGGREGATED)
             s2 = RequestStream(sess, 2, pb.common_pb2.PHASE_AGGREGATED)
+            s2_live = RequestStream(sess, 20, pb.common_pb2.PHASE_AGGREGATED)
             s3 = RequestStream(sess, 3, pb.common_pb2.PHASE_AGGREGATED)
             sess._inflight[1] = s1
             sess._inflight[2] = s2
+            sess._inflight[20] = s2_live
             sess._inflight[3] = s3
             sess._pending_batches.append((1, [1]))
-            sess._pending_batches.append((2, [2]))
+            sess._pending_batches.append((2, [2, 20]))
             sess._pending_batches.append((3, [3]))
 
             # First batch_seq=0 ack pops head batch 1 (accepting handle 1) and rejects handle 2
@@ -4237,12 +4331,30 @@ def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches(
             assert isinstance(s2._terminal_error, EngineRequestError)
             assert s2._terminal_error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
             assert 2 not in sess._inflight
+            assert s2_live.accepted is False
             assert s3.accepted is False
-            assert list(sess._pending_batches) == [(2, [2]), (3, [3])]
+            assert list(sess._pending_batches) == [(2, [2, 20]), (3, [3])]
 
-            # Second batch_seq=0 ack pops batch 2 (handle 2 already rejected); handle 3 stays
-            # pending until the third batch_seq=0 ack arrives.
-            sess._apply_submit_ack(pb.common_pb2.SubmitAck(batch_seq=0))
+            # Second batch_seq=0 ack pops batch 2 and rejects its live handle 20 (verifying that
+            # rejected handles in the matched head batch fail wait_accepted instead of being marked
+            # accepted); batch 3 stays pending until the third batch_seq=0 ack arrives.
+            ack2 = pb.common_pb2.SubmitAck(
+                batch_seq=0,
+                rejected=[
+                    pb.common_pb2.RejectedRequest(
+                        handle=20,
+                        error=pb.common_pb2.ErrorInfo(
+                            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                            message="batch 2 live rejected",
+                        ),
+                    )
+                ],
+            )
+            sess._apply_submit_ack(ack2)
+            assert s2_live.accepted is False
+            with pytest.raises(EngineRequestError, match="batch 2 live rejected"):
+                await s2_live.wait_accepted(timeout=1.0)
+            assert 20 not in sess._inflight
             assert s3.accepted is False
             assert list(sess._pending_batches) == [(3, [3])]
 
