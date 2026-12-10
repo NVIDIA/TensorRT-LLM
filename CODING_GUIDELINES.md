@@ -925,3 +925,5 @@ This repository includes configuration files for AI coding agents (Claude Code, 
  * limitations under the License.
  */
 ```
+
+2. When moving, copying, or extracting existing code into a new file, carry over the source file's copyright notices and license header, including the original start year, year range, and copyright holder(s). Extend the ending year when required by meaningful modifications. If code comes from files with different notices, retain all applicable notices. For example, code extracted from a file bearing `2020-2026 NVIDIA CORPORATION` retains that notice in the new file.
