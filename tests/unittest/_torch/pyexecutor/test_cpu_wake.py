@@ -10,6 +10,7 @@ without it.
 """
 
 import ctypes
+import ctypes.util
 import errno
 import multiprocessing
 import os
@@ -34,8 +35,20 @@ IMPLS = ["python", "native"]
 
 
 def _require(impl: str) -> None:
-    if not cpu_wake.node_wake_supported(impl):
-        pytest.skip(f"needs the {impl} node wake implementation")
+    """Skip where this host cannot run ``impl``; a native helper that is there but broken fails.
+
+    Both need Linux futexes and ``/dev/shm``. ``native`` also needs its helper
+    (``TLLM_NODE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``), and is skipped
+    only where neither is there: a helper that cannot be loaded or lacks an export
+    fails the test, since a skip would hide the broken helper these tests check.
+    """
+    if not cpu_wake.node_wake_supported("python"):
+        pytest.skip("needs Linux futexes and /dev/shm")
+    if impl != "native":
+        return
+    if not os.environ.get(cpu_wake._LIBRARY_ENV) and not os.path.exists(cpu_wake._DEFAULT_LIBRARY):
+        pytest.skip("needs the node wake helper (libth_common.so or TLLM_NODE_WAKE_LIBRARY)")
+    cpu_wake._native_library()
 
 
 @pytest.fixture
@@ -117,13 +130,16 @@ def _wait_until_parked(thread: threading.Thread, group: NodeWakeGroup) -> None:
     its wait reaches the futex sleeps too, and a publish then finds no waiter.
     Nor does a native group's waiter count: the waiter counts itself before it
     rechecks the word and parks, so a publish in between finds no one parked.
-    Where the thread's system call cannot be read, the test is skipped, and the
-    waiter ends at its own bound.
+    Where a live thread's system call cannot be read, the test is skipped, and
+    the waiter ends at its own bound. A thread that has exited never parked:
+    that fails the test.
     """
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         parked = _parked_on(os.getpid(), thread.native_id, group._address)
         if parked is None:
+            if not thread.is_alive():
+                pytest.fail("The waiter exited before it parked")
             pytest.skip("cannot see the waiter park: its system call is unreadable")
         if parked:
             return
@@ -134,15 +150,18 @@ def _wait_until_parked(thread: threading.Thread, group: NodeWakeGroup) -> None:
 def _wait_for_child_park(where: tuple[int, int, int], child: multiprocessing.Process) -> None:
     """Return once the child's thread ``where`` (pid, tid, word address) sleeps in its futex wait.
 
-    Where this process may not read the child's system call, the child is
+    Where this process may not read a live child's system call, the child is
     stopped and the test is skipped: a native group's waiter count is no proof
-    of a park (see :func:`_wait_until_parked`).
+    of a park (see :func:`_wait_until_parked`). A child that has exited never
+    parked: that fails the test.
     """
     pid, tid, address = where
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         parked = _parked_on(pid, tid, address)
         if parked is None:
+            if not child.is_alive():
+                pytest.fail("The child exited before it parked")
             child.terminate()
             pytest.skip("cannot see the child park: its system call is unreadable")
         if parked:
@@ -171,6 +190,38 @@ def test_an_unreadable_park_skips_rather_than_trusting_the_waiter_count(
     finally:
         group.publish(1)
         _close_after(waiter, follower)
+
+
+def _observed(observe) -> str:
+    """What ``observe()`` ended in: its failure's text; a skip or a return fails this test."""
+    try:
+        observe()
+    except pytest.skip.Exception as skipped:
+        pytest.fail(f"skipped, not failed: {skipped}")
+    except pytest.fail.Exception as failed:
+        return str(failed)
+    pytest.fail("the observer saw a park that never happened")
+
+
+@needs_node_wake
+def test_a_waiter_that_exits_before_it_parks_fails_rather_than_skips() -> None:
+    # A wait that returns at once (a regression) leaves no system call to read: that is a
+    # failure, not an unreadable park. Fail-before: both observers skipped.
+    thread = threading.Thread(target=lambda: None)
+    thread.start()
+    thread.join()
+    word = SimpleNamespace(_address=0)
+    assert _observed(lambda: _wait_until_parked(thread, word)) == (
+        "The waiter exited before it parked"
+    )
+    child = multiprocessing.get_context("fork").Process(target=lambda: None)
+    child.start()
+    child.join(_WAIT_S)
+    assert not child.is_alive()
+    where = (child.pid, child.pid, 0)
+    assert _observed(lambda: _wait_for_child_park(where, child)) == (
+        "The child exited before it parked"
+    )
 
 
 @needs_node_wake
@@ -628,6 +679,23 @@ def test_python_is_used_without_the_helper(monkeypatch) -> None:
     finally:
         monkeypatch.undo()
         cpu_wake.node_wake_impl.cache_clear()
+
+
+@needs_node_wake
+def test_a_missing_native_helper_skips_and_a_broken_one_fails(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv(cpu_wake._LIBRARY_ENV, raising=False)
+    monkeypatch.setattr(cpu_wake, "_DEFAULT_LIBRARY", str(tmp_path / "libth_common.so"))
+    with pytest.raises(pytest.skip.Exception):
+        _require("native")
+    _require("python")
+    # A helper that loads but lacks the helper's exports (the C library here) fails.
+    monkeypatch.setenv(cpu_wake._LIBRARY_ENV, ctypes.util.find_library("c") or "libc.so.6")
+    with pytest.raises(OSError, match="does not export trtllm_node_wake_"):
+        _require("native")
+    # So does a helper that the setting names and that is not there.
+    monkeypatch.setenv(cpu_wake._LIBRARY_ENV, str(tmp_path / "missing.so"))
+    with pytest.raises(OSError):
+        _require("native")
 
 
 @needs_node_wake
