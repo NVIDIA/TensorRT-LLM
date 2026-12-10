@@ -2295,6 +2295,12 @@ def test_static_load_weights_preserves_checkpoint_layouts(
 def test_h3_linear_resolves_quant_strategies_and_ignores_v1_env_globals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        linear as h3_linear_mod,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        linear_strategies,
+    )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.linear_strategies import (
         DEFAULT_NVFP4_BACKENDS,
         H3Bf16LinearStrategy,
@@ -2302,6 +2308,7 @@ def test_h3_linear_resolves_quant_strategies_and_ignores_v1_env_globals(
         H3Fp8QdqLinearStrategy,
         H3Nvfp4LinearStrategy,
     )
+    from tensorrt_llm.mapping import Mapping
 
     monkeypatch.setenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "1")
     monkeypatch.setenv("USE_CUTE_DSL_FP8_PER_TENSOR_MM", "1")
@@ -2325,6 +2332,130 @@ def test_h3_linear_resolves_quant_strategies_and_ignores_v1_env_globals(
         if isinstance(linear.strategy, H3Nvfp4LinearStrategy):
             assert linear.strategy.nvfp4_backends == ",".join(DEFAULT_NVFP4_BACKENDS)
             assert linear.use_fused_gemm_allreduce is False
+
+    # With SM107 + Rubin prerequisites satisfied, legacy env vars must stay ignored unless
+    # use_rubin_fp8=True is passed explicitly.
+    monkeypatch.setattr(linear_strategies.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(linear_strategies, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(linear_strategies, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", True)
+
+    fp8_env_only = h3.Linear(
+        128,
+        128,
+        bias=False,
+        dtype=torch.bfloat16,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8),
+    )
+    assert isinstance(fp8_env_only.strategy, H3Fp8QdqLinearStrategy)
+    assert fp8_env_only.strategy.use_rubin_fp8 is False
+
+    fp8_explicit = h3.Linear(
+        128,
+        128,
+        bias=False,
+        dtype=torch.bfloat16,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8),
+        use_rubin_fp8=True,
+    )
+    assert isinstance(fp8_explicit.strategy, H3Fp8QdqLinearStrategy)
+    assert fp8_explicit.strategy.use_rubin_fp8 is True
+    fp8_calls: list[bool] = []
+    monkeypatch.setattr(
+        linear_strategies,
+        "native_static_fp8_per_tensor_quantize",
+        lambda x, _scale: x.to(torch.float8_e4m3fn),
+    )
+    monkeypatch.setattr(
+        linear_strategies,
+        "fp8_scaled_gemm",
+        lambda x, _w, _xs, _ws, dtype, _cc, use_rubin, _k, _g: (
+            fp8_calls.append(use_rubin) or torch.zeros(x.shape[0], 128, dtype=dtype)
+        ),
+    )
+    fp8_out = fp8_explicit(torch.zeros(4, 128, dtype=torch.bfloat16))
+    assert fp8_out.shape == (4, 128)
+    assert fp8_calls == [True]
+
+    # With TP2 row-parallel + SM100 + NVLS prerequisites satisfied, legacy env vars must stay
+    # ignored unless fuse_gemm_allreduce=True is passed explicitly, and fused execution skips
+    # the separate TensorParallelSum reducer.
+    reduce_calls: list[torch.Tensor] = []
+
+    class _FakeReducer(torch.nn.Module):
+        def __init__(self, **_kwargs) -> None:
+            super().__init__()
+
+        def output_allocation(self) -> tuple[int, list[int] | None]:
+            return int(linear_strategies.BufferKind.DEFAULT), None
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            reduce_calls.append(x)
+            return x
+
+    monkeypatch.setattr(h3_linear_mod, "TensorParallelSum", _FakeReducer)
+    monkeypatch.setattr(linear_strategies, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(linear_strategies, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(linear_strategies, "ipc_nvls_supported", lambda: True)
+    tp2_mapping = Mapping(world_size=2, tp_size=2, rank=0)
+
+    nvfp4_env_only = h3.Linear(
+        256,
+        128,
+        bias=False,
+        dtype=torch.bfloat16,
+        tensor_parallel_mode="row",
+        mapping=tp2_mapping,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+    )
+    assert isinstance(nvfp4_env_only.strategy, H3Nvfp4LinearStrategy)
+    assert nvfp4_env_only.all_reduce is not None
+    assert nvfp4_env_only.use_fused_gemm_allreduce is False
+
+    nvfp4_fused = h3.Linear(
+        256,
+        128,
+        bias=False,
+        dtype=torch.bfloat16,
+        tensor_parallel_mode="row",
+        mapping=tp2_mapping,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+        fuse_gemm_allreduce=True,
+    )
+    assert isinstance(nvfp4_fused.strategy, H3Nvfp4LinearStrategy)
+    assert nvfp4_fused.use_fused_gemm_allreduce is True
+    fused_calls: list[int] = []
+    unfused_calls: list[str] = []
+    monkeypatch.setattr(
+        linear_strategies,
+        "tunable_fp4_quantize",
+        lambda x, _scale, _gs: (
+            torch.zeros(x.shape[0], x.shape[1] // 2, dtype=torch.uint8),
+            torch.zeros(1, dtype=torch.uint8),
+        ),
+    )
+    monkeypatch.setattr(
+        linear_strategies,
+        "nvfp4_gemm",
+        lambda q, _w, _sf, _ws, _alpha, dtype, _kind, backends, _group, _bias: (
+            unfused_calls.append(backends) or torch.ones(q.shape[0], 128, dtype=dtype)
+        ),
+    )
+    monkeypatch.setattr(
+        linear_strategies,
+        "nvfp4_gemm_allreduce",
+        lambda q, _w, _sf, _ws, _alpha, dtype, tp_rank, _group: (
+            fused_calls.append(tp_rank) or torch.ones(q.shape[0], 128, dtype=dtype)
+        ),
+    )
+    unfused_out = nvfp4_env_only(torch.ones(4, 128, dtype=torch.bfloat16))
+    assert unfused_out.shape == (4, 128)
+    assert unfused_calls == [",".join(DEFAULT_NVFP4_BACKENDS)]
+    assert len(reduce_calls) == 1
+
+    fused_out = nvfp4_fused(torch.ones(4, 128, dtype=torch.bfloat16))
+    assert fused_out.shape == (4, 128)
+    assert fused_calls == [0]
+    assert len(reduce_calls) == 1
 
     nvfp4_custom = h3.Linear(
         128,
