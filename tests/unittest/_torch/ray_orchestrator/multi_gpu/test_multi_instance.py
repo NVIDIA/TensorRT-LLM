@@ -14,9 +14,7 @@
 # limitations under the License.
 
 import asyncio
-import os
-import time
-from collections.abc import Generator
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -29,51 +27,6 @@ from tensorrt_llm.executor.postproc_worker import PostprocWorkerConfig
 from tensorrt_llm.executor.ray.executor import RayExecutor
 from tensorrt_llm.executor.rpc import RPCServer
 from tensorrt_llm.llmapi.llm_args import RayPlacementConfig
-
-
-def _wait_for_gpus(min_gpus: int, timeout: float = 30.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if ray.available_resources().get("GPU", 0.0) >= min_gpus:
-            return
-        time.sleep(0.1)
-    available = ray.available_resources().get("GPU", 0.0)
-    raise TimeoutError(
-        f"Timed out after {timeout}s waiting for {min_gpus} GPUs; available={available}"
-    )
-
-
-@pytest.fixture(scope="module")
-def ray_cluster() -> Generator[int, None, None]:
-    os.environ.setdefault("RAY_raylet_start_wait_time_s", "120")
-    ray_init_args: dict[str, Any] = {
-        "include_dashboard": False,
-        "namespace": "test",
-        "ignore_reinit_error": True,
-        "runtime_env": {
-            "env_vars": {
-                "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
-            },
-        },
-    }
-    max_retries = 3
-    for attempt in range(max_retries):
-        try:
-            ray.init(address="local", **ray_init_args)
-            break
-        except (ray.exceptions.RayError, ConnectionError, RuntimeError, TimeoutError):
-            if ray.is_initialized():
-                ray.shutdown()
-            if attempt == max_retries - 1:
-                raise
-            time.sleep(5)
-    try:
-        gcs_addr = ray.get_runtime_context().gcs_address
-        port = int(gcs_addr.split(":")[1])
-        yield port
-    finally:
-        if ray.is_initialized():
-            ray.shutdown()
 
 
 class _LightweightWorker:
@@ -96,8 +49,8 @@ class _LightweightWorker:
             self.rpc_server.bind(rpc_addr)
             self.rpc_server.start()
 
-    def ping(self) -> str:
-        return self.rpc_addr
+    def ping(self, round_idx: int) -> tuple[str, int]:
+        return self.rpc_addr, round_idx
 
     def verify_collective(self) -> tuple[int, int]:
         tensor = torch.tensor([self.rank + 1], device="cuda", dtype=torch.int64)
@@ -120,9 +73,33 @@ class _LightweightWorker:
 class _LightweightRayExecutor(RayExecutor):
     """RayExecutor variant that spawns _LightweightWorker instead of loading a model."""
 
+    def __init__(
+        self,
+        worker_kwargs: dict[str, Any],
+        model_world_size: int,
+        postproc_worker_config: PostprocWorkerConfig,
+        is_llm_executor: bool,
+        tp_size: int = 1,
+    ) -> None:
+        self.tcp_store_port: int | None = None
+        super().__init__(
+            worker_kwargs=worker_kwargs,
+            model_world_size=model_world_size,
+            postproc_worker_config=postproc_worker_config,
+            is_llm_executor=is_llm_executor,
+            tp_size=tp_size,
+        )
+
     def create_workers(self, worker_cls: Any, worker_kwargs: dict[str, Any]) -> None:
         del worker_cls
         super().create_workers(_LightweightWorker, worker_kwargs)
+
+    def call_all_ray_workers(
+        self, func: str, leader_only: bool, async_call: bool, *args: Any, **kwargs: Any
+    ) -> Any:
+        if func == "setup_distributed_env_and_worker" and "port" in kwargs:
+            self.tcp_store_port = kwargs["port"]
+        return super().call_all_ray_workers(func, leader_only, async_call, *args, **kwargs)
 
     async def rebootstrap_distributed_async(self) -> int:
         port: int = (
@@ -142,16 +119,21 @@ class _LightweightRayExecutor(RayExecutor):
 
 
 async def _verify_executor(
-    executor: _LightweightRayExecutor, tp_size: int
-) -> tuple[str, list[str]]:
-    rpc_reply = executor.rpc_client.ping().remote(timeout=30.0)
-    assert rpc_reply == executor.rpc_addr
+    executor: _LightweightRayExecutor, tp_size: int, round_idx: int
+) -> tuple[int, list[str]]:
+    rpc_reply = await asyncio.to_thread(executor.rpc_client.ping(round_idx).remote, timeout=30.0)
+    assert rpc_reply == (executor.rpc_addr, round_idx)
     collective_results = await executor.collective_rpc_async("verify_collective")
     ranks = sorted(rank for rank, _ in collective_results)
     assert ranks == list(range(tp_size))
-    device_ids = executor.report_device_ids()
+    device_ids = sorted(
+        await asyncio.gather(
+            *executor.call_all_ray_workers("report_device_id", leader_only=False, async_call=True)
+        )
+    )
     assert len(device_ids) == tp_size
-    return executor.rpc_addr, device_ids
+    assert executor.tcp_store_port is not None
+    return executor.tcp_store_port, device_ids
 
 
 async def _run_concurrent_bootstrap_rounds(
@@ -161,6 +143,9 @@ async def _run_concurrent_bootstrap_rounds(
     num_gpus: int,
     rounds: int,
 ) -> None:
+    rpc_addrs = [ex.rpc_addr for ex in executors]
+    assert len(set(rpc_addrs)) == num_instances, f"Duplicate RPC addresses: {rpc_addrs}"
+
     await asyncio.gather(*(ex.init_workers_async() for ex in executors))
 
     for round_idx in range(rounds):
@@ -175,17 +160,16 @@ async def _run_concurrent_bootstrap_rounds(
                     for ex in executors
                 )
             )
-            store_ports = await asyncio.gather(
-                *(ex.rebootstrap_distributed_async() for ex in executors)
-            )
-            assert len(set(store_ports)) == num_instances, (
-                f"Duplicate TCPStore ports in round {round_idx}: {store_ports}"
-            )
+            await asyncio.gather(*(ex.rebootstrap_distributed_async() for ex in executors))
 
-        results = await asyncio.gather(*(_verify_executor(ex, tp_size) for ex in executors))
+        results = await asyncio.gather(
+            *(_verify_executor(ex, tp_size, round_idx) for ex in executors)
+        )
 
-        rpc_addrs = [addr for addr, _ in results]
-        assert len(set(rpc_addrs)) == num_instances, f"Duplicate RPC addresses: {rpc_addrs}"
+        store_ports = [port for port, _ in results]
+        assert len(set(store_ports)) == num_instances, (
+            f"Duplicate TCPStore ports in round {round_idx}: {store_ports}"
+        )
 
         all_device_ids = [dev_id for _, dev_ids in results for dev_id in dev_ids]
         assert len(all_device_ids) == num_gpus
@@ -199,6 +183,7 @@ async def _run_concurrent_bootstrap_rounds(
 )
 def test_multi_instance(
     ray_cluster: int,
+    wait_for_gpus: Callable[..., bool],
     monkeypatch: pytest.MonkeyPatch,
     tp_size: int,
     num_instances: int,
@@ -220,13 +205,14 @@ def test_multi_instance(
         raise ValueError(
             f"Number of GPUs ({available_gpus}) is less than number of GPUs required ({num_gpus})."
         )
-    _wait_for_gpus(num_gpus)
+    wait_for_gpus(num_gpus)
 
     monkeypatch.setenv("TLLM_RAY_FORCE_LOCAL_CLUSTER", "0")
     monkeypatch.setenv("RAY_ADDRESS", f"localhost:{port}")
 
     pg = None
     executors: list[_LightweightRayExecutor] = []
+    failed = False
     try:
         pg = placement_group(
             [{"GPU": 1, "CPU": 2} for _ in range(num_gpus)], strategy="STRICT_PACK"
@@ -265,12 +251,22 @@ def test_multi_instance(
                 rounds=5,
             )
         )
+    except BaseException:
+        failed = True
+        raise
     finally:
+        shutdown_errors: list[Exception] = []
         for ex in executors:
             try:
                 ex.shutdown()
-            except (ray.exceptions.RayError, RuntimeError):
-                pass
-        if pg is not None:
-            remove_placement_group(pg)
-        _wait_for_gpus(num_gpus)
+            except Exception as err:
+                shutdown_errors.append(err)
+        if pg is not None and ray.is_initialized():
+            try:
+                remove_placement_group(pg)
+            except Exception as err:
+                shutdown_errors.append(err)
+        if ray.is_initialized():
+            wait_for_gpus(num_gpus, raise_on_timeout=not failed and not shutdown_errors)
+        if not failed and shutdown_errors:
+            raise shutdown_errors[0]

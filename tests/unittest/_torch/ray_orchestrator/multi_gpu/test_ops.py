@@ -14,8 +14,7 @@
 # limitations under the License.
 
 import os
-import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from operator import attrgetter
 from typing import Any
 
@@ -55,20 +54,9 @@ def _worker_runtime_env() -> Any:
     return runtime_env
 
 
-def _wait_for_gpus(min_gpus: int, timeout: float = 30.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if ray.available_resources().get("GPU", 0.0) >= min_gpus:
-            return
-        time.sleep(0.1)
-    available = ray.available_resources().get("GPU", 0.0)
-    raise TimeoutError(
-        f"Timed out after {timeout}s waiting for {min_gpus} GPUs; available={available}"
-    )
-
-
-def _start_workers(actor_cls: Any, worker_args: list[tuple[Any,
-                                                           ...]]) -> list[Any]:
+def _start_workers(actor_cls: Any, worker_args: list[tuple[Any, ...]],
+                   wait_for_gpus: Callable[..., bool]) -> list[Any]:
+    wait_for_gpus(len(worker_args))
     runtime_env = _worker_runtime_env()
     workers = [
         actor_cls.options(runtime_env=runtime_env).remote(*args)
@@ -79,13 +67,20 @@ def _start_workers(actor_cls: Any, worker_args: list[tuple[Any,
         port = ray.get(workers[0].setup_tcp_store.remote())
         ray.get(
             [worker.setup_distributed_env.remote(port) for worker in workers])
-    except Exception:
-        _stop_workers(workers, len(worker_args))
+    except BaseException:
+        _stop_workers(workers,
+                      len(worker_args),
+                      wait_for_gpus,
+                      raise_on_timeout=False)
         raise
     return workers
 
 
-def _stop_workers(workers: list[Any], expected_gpus: int) -> None:
+def _stop_workers(workers: list[Any],
+                  expected_gpus: int,
+                  wait_for_gpus: Callable[..., bool],
+                  *,
+                  raise_on_timeout: bool = True) -> None:
     try:
         ray.get([worker.shutdown.remote() for worker in workers], timeout=30.0)
     except (ray.exceptions.RayError, TimeoutError, RuntimeError):
@@ -96,42 +91,7 @@ def _stop_workers(workers: list[Any], expected_gpus: int) -> None:
         except (ray.exceptions.RayError, RuntimeError):
             pass
     if ray.is_initialized():
-        _wait_for_gpus(expected_gpus)
-
-
-@pytest.fixture(scope="module")
-def ray_cluster() -> Generator[int, None, None]:
-    os.environ.setdefault("RAY_raylet_start_wait_time_s", "120")
-    ray_init_args: dict[str, Any] = {
-        "include_dashboard": False,
-        "namespace": "test",
-        "ignore_reinit_error": True,
-        "runtime_env": {
-            "env_vars": {
-                "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
-            },
-        },
-    }
-    max_retries = 3
-    for attempt in range(max_retries):
-        try:
-            ray.init(address="local", **ray_init_args)
-            break
-        except (ray.exceptions.RayError, ConnectionError, RuntimeError,
-                TimeoutError):
-            if ray.is_initialized():
-                ray.shutdown()
-            if attempt == max_retries - 1:
-                raise
-            time.sleep(5)
-    try:
-        gcs_addr = ray.get_runtime_context().gcs_address
-        port = int(gcs_addr.split(":")[1])
-        _wait_for_gpus(2)
-        yield port
-    finally:
-        if ray.is_initialized():
-            ray.shutdown()
+        wait_for_gpus(expected_gpus, raise_on_timeout=raise_on_timeout)
 
 
 class _DistributedRayWorkerBase:
@@ -352,16 +312,28 @@ class CpBroadcastTest(_DistributedRayWorkerBase):
 class TestPgOps:
 
     @pytest.fixture(scope="class")
-    def pg_workers(self, ray_cluster: int) -> Generator[list[Any], None, None]:
+    def pg_workers(
+        self,
+        ray_cluster: int,
+        wait_for_gpus: Callable[..., bool],
+        request: pytest.FixtureRequest,
+    ) -> Generator[list[Any], None, None]:
+        del ray_cluster
         world_size = 2
+        failures_before = request.session.testsfailed
         workers = _start_workers(
             PgOpTest,
             [(rank, world_size) for rank in range(world_size)],
+            wait_for_gpus,
         )
         try:
             yield workers
         finally:
-            _stop_workers(workers, world_size)
+            failed = request.session.testsfailed > failures_before
+            _stop_workers(workers,
+                          world_size,
+                          wait_for_gpus,
+                          raise_on_timeout=not failed)
 
     @pytest.mark.parametrize("var_len", [True, False],
                              ids=lambda x: f"var_len:{x}")
@@ -549,19 +521,31 @@ class TestPgOps:
 class TestCpBroadcastOps:
 
     @pytest.fixture(scope="class")
-    def cp_workers(self, ray_cluster: int) -> Generator[list[Any], None, None]:
+    def cp_workers(
+        self,
+        ray_cluster: int,
+        wait_for_gpus: Callable[..., bool],
+        request: pytest.FixtureRequest,
+    ) -> Generator[list[Any], None, None]:
+        del ray_cluster
         world_size = 2
         tp_size = 1
         cp_size = 2
+        failures_before = request.session.testsfailed
         workers = _start_workers(
             CpBroadcastTest,
             [(rank, world_size, tp_size, cp_size)
              for rank in range(world_size)],
+            wait_for_gpus,
         )
         try:
             yield workers
         finally:
-            _stop_workers(workers, world_size)
+            failed = request.session.testsfailed > failures_before
+            _stop_workers(workers,
+                          world_size,
+                          wait_for_gpus,
+                          raise_on_timeout=not failed)
 
     def test_cp_broadcast_tensor(self, cp_workers: list[Any]) -> None:
         """Test TorchDist.cp_broadcast with tensor data."""
@@ -573,9 +557,9 @@ class TestCpBroadcastOps:
                 worker.run_tensor_broadcast.remote(root_tensor, root=0)
                 for worker in cp_workers
             ])
-            assert all(
-                r is True for r in results
-            ), f"Tensor broadcast from root=0 failed for shape {(seq_len, hidden_size)}"
+            assert all(r is True for r in results), (
+                f"Tensor broadcast from root=0 failed for shape "
+                f"{(seq_len, hidden_size)}")
 
     def test_compiled_cp_allgather(self, cp_workers: list[Any]) -> None:
         """Test cp_allgather under full-graph compilation."""
@@ -604,6 +588,6 @@ class TestCpBroadcastOps:
                 getattr(worker, broadcast_method).remote(test_object, root=0)
                 for worker in cp_workers
             ])
-            assert all(
-                r is True for r in results
-            ), f"{broadcast_method} from root=0 failed for {type(test_object)}"
+            assert all(r is True for r in results), (
+                f"{broadcast_method} from root=0 failed for {type(test_object)}"
+            )
