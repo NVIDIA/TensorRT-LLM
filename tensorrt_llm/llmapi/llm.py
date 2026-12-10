@@ -920,6 +920,21 @@ class BaseLLM:
             "decoder_start_token_id is required for encoder-decoder models.")
 
     @staticmethod
+    def _is_raw_text(inputs: Any) -> bool:
+        """A raw prompt that brings no media: a placeholder in it is text."""
+        if isinstance(inputs, str):
+            return True
+        if (not isinstance(inputs, dict) or "prompt" not in inputs
+                or "prompt_token_ids" in inputs
+                or inputs.get("multi_modal_embeddings") is not None):
+            return False
+        # As for hashing, None and empty containers hold no media items.
+        mm_data = inputs.get("multi_modal_data") or {}
+        return not any(
+            d is not None and not (isinstance(d, (list, tuple)) and not d)
+            for d in mm_data.values())
+
+    @staticmethod
     def _carries_media(params: MultimodalParams) -> bool:
         data = params.multimodal_data or {}
         return any(
@@ -1158,16 +1173,11 @@ class BaseLLM:
                                            multimodal_lengths=[])
         if is_gen_only:
             assert disaggregated_params is not None
-            raw_text = isinstance(
-                inputs,
-                str) or (isinstance(inputs, dict) and "prompt" in inputs
-                         and "prompt_token_ids" not in inputs
-                         and inputs.get("multi_modal_data") is None
-                         and inputs.get("multi_modal_embeddings") is None)
-            self._check_generation_only_inputs(prompt_token_ids,
-                                               multimodal_params,
-                                               disaggregated_params,
-                                               raw_text=raw_text)
+            self._check_generation_only_inputs(
+                prompt_token_ids,
+                multimodal_params,
+                disaggregated_params,
+                raw_text=self._is_raw_text(inputs))
 
             if (disaggregated_params.multimodal_input is not None or
                     disaggregated_params.mrope_position_ids_handle is not None):
@@ -1674,8 +1684,10 @@ class BaseLLM:
                     if is_gen_only:
                         # Before the export: a rejected request leaves none.
                         self._check_generation_only_inputs(
-                            prompt_token_ids, multimodal_params,
-                            disaggregated_params)
+                            prompt_token_ids,
+                            multimodal_params,
+                            disaggregated_params,
+                            raw_text=self._is_raw_text(inputs))
                     multimodal_params.to_handle("multimodal_data")
         else:
             raise TypeError(

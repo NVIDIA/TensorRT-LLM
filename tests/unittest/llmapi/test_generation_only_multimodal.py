@@ -353,6 +353,31 @@ def test_text_request_with_empty_media_needs_no_cache_identity(llm, monkeypatch)
         assert llm._executor.requests[-1]["cache_salt"] is None
 
 
+@pytest.mark.parametrize("data", [None, {}, {"mrope_config": {}}], ids=["none", "empty", "mrope"])
+def test_placeholder_in_a_text_request_is_text(llm, monkeypatch, data):
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+
+    state = {"mrope_position_ids": torch.zeros(3, 1, 3), "mrope_position_deltas": torch.zeros(1, 1)}
+
+    class LiteralProcessor(NoItemsProcessor):
+        def __call__(self, *args, **kwargs):
+            # Token 91 is a media placeholder typed as text. For a request
+            # without media a processor returns no data, empty data, or
+            # mRoPE state without vision spans.
+            if data is None:
+                return [1, 91, 2], None
+            return [1, 91, 2], {"multimodal_data": {key: dict(state) for key in data}}
+
+    monkeypatch.setattr(MultimodalParams, "to_handle", lambda self, element: None)
+    llm.input_processor = LiteralProcessor()
+    llm.args.multimodal_config = None
+    # No spans are relayed, so only the request says that it brings no media.
+    disagg = DisaggregatedParams(request_type="generation_only")
+    for media in ({}, {"multi_modal_data": {}}, {"multi_modal_data": {"image": None, "video": []}}):
+        submit(llm, {"prompt": "text", **media}, disagg)
+        assert llm._executor.requests[-1]["cache_salt"] is None
+
+
 def test_media_without_cache_identity_gets_private_salt(llm):
     from tensorrt_llm.conversation_params import ConversationParams
     from tensorrt_llm.inputs.multimodal import (
