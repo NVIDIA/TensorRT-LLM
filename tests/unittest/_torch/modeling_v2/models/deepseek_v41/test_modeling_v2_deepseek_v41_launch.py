@@ -63,3 +63,29 @@ def test_deadlines_end_before_the_ci_timeouts(launcher, entry):
     )
     minutes = [int(m) for p in lists for m in re.findall(pattern, p.read_text())]
     assert minutes and all(deadline < m * 60 for m in minutes), (launcher, minutes)
+
+
+@pytest.mark.parametrize(
+    "launcher",
+    [
+        "flash_nvfp4__sm_103__dep/ops/moe/_cute_dsl_megamoe_nvfp4_op_matrix.py",
+        "ops/moe/_moe_a2a_op_matrix.py",
+        "ops/moe/_moe_a2a_vs_stock.py",
+        "_megamoe_target_layer_matrix.py",
+        "_megamoe_placement_invariance.py",
+    ],
+)
+def test_mpirun_launchers_allow_root_containers(launcher):
+    """CI containers run as root; every standalone mpirun launcher must pass --allow-run-as-root."""
+    src = (_HERE / launcher).read_text()
+    assert "--allow-run-as-root" in src, f"{launcher} omits --allow-run-as-root for PRRTE"
+
+
+def test_moe_a2a_worker_adds_modeling_v2_root_for_fp4_helpers():
+    """`_fp4_moe_test_utils` imports `_precision` / `_validating` from `tests/unittest/_torch/modeling_v2`."""
+    launcher = _HERE / "ops/moe/_moe_a2a_op_matrix.py"
+    mv2_tests = launcher.resolve().parents[4]
+    assert (mv2_tests / "_precision.py").is_file()
+    assert (mv2_tests / "moe" / "_fp4_moe_test_utils.py").is_file()
+    src = launcher.read_text()
+    assert "mv2_tests" in src and 'mv2_tests / "moe"' in src

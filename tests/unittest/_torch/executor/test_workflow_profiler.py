@@ -16,7 +16,8 @@
 
 import inspect
 import json
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -444,7 +445,11 @@ def test_batch_dummy_counts_mapping_and_microbatch_metadata(
     assert fields["workflow.batch.live_context_tokens"] == 5
 
 
-@pytest.mark.parametrize("warmup_only", [False, True])
+@pytest.mark.parametrize(
+    "warmup_only,skip_capture_warmup",
+    [(False, False), (False, True), (True, False)],
+    ids=["capture", "capture_without_eager_forwards", "warmup_only"],
+)
 @pytest.mark.parametrize(
     "temperature_only,ragged_verify_bucket",
     [(False, None), (True, None), (False, 8), (True, 8)],
@@ -454,10 +459,12 @@ def test_decoder_capture_and_replay_named_capacity(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     warmup_only: bool,
+    skip_capture_warmup: bool,
     temperature_only: bool,
     ragged_verify_bucket: int | None,
 ) -> None:
-    """Actual graph owners must not present padded token rows as live requests."""
+    """Actual graph owners must not present padded token rows as live requests, and a capture
+    reports the eager forwards it ran."""
     select_regions(monkeypatch, "workflow")
     monkeypatch.setattr(
         cuda_graph_runner, "with_multi_stream", lambda value: nullcontext(), raising=False
@@ -470,9 +477,23 @@ def test_decoder_capture_and_replay_named_capacity(
     )
     graph = SimpleNamespace(replay=lambda: None, pool=lambda: None, reset=lambda: None)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
-    monkeypatch.setattr(
-        cuda_graph_runner, "nccl_window_graph_capture", lambda *args, **kwargs: nullcontext()
-    )
+    capturing: list[bool] = []
+    eager_forwards: list[None] = []
+
+    @contextmanager
+    def graph_capture(*args: object, **kwargs: object) -> Iterator[None]:
+        capturing.append(True)
+        try:
+            yield
+        finally:
+            capturing.pop()
+
+    def forward(inputs: dict[str, torch.Tensor]) -> torch.Tensor:
+        if not capturing:
+            eager_forwards.append(None)
+        return inputs["input_ids"] + 1
+
+    monkeypatch.setattr(cuda_graph_runner, "nccl_window_graph_capture", graph_capture)
     key = cuda_graph_runner.KeyType(
         batch_size=4,
         draft_len=2,
@@ -500,6 +521,7 @@ def test_decoder_capture_and_replay_named_capacity(
         max_beam_width=1,
         padding_enabled=True,
         is_warmup_only=warmup_only,
+        skip_capture_warmup=skip_capture_warmup,
         WARMUP_STEPS=1,
         shared_static_tensors={
             "input_ids": torch.zeros(12, dtype=torch.int64),
@@ -520,9 +542,7 @@ def test_decoder_capture_and_replay_named_capacity(
             activities=[torch.profiler.ProfilerActivity.CPU], execution_trace_observer=observer
         ) as trace,
     ):
-        cuda_graph_runner.CUDAGraphRunner.capture(
-            owner, key, lambda inputs: inputs["input_ids"] + 1, inputs
-        )
+        cuda_graph_runner.CUDAGraphRunner.capture(owner, key, forward, inputs)
         if not warmup_only:
             for live_count, staged_count in ((1, 0), (3, num_tokens)):
                 batch = SimpleNamespace(
@@ -568,6 +588,14 @@ def test_decoder_capture_and_replay_named_capacity(
         assert "workflow.graph.padding_requests" not in fields
     first = decode_node_metadata(graph_nodes[0])[1]
     assert first["workflow.graph.operation"] == ("warmup_only" if warmup_only else "capture")
+    # The capture reports the eager forwards it ran (one, or none when it skips them); a replay
+    # runs none.
+    assert (
+        first["workflow.graph.warmup_steps"] == len(eager_forwards) == int(not skip_capture_warmup)
+    )
+    assert [
+        decode_node_metadata(node)[1]["workflow.graph.warmup_steps"] for node in graph_nodes[1:]
+    ] == [0] * (len(graph_nodes) - 1)
     if not warmup_only:
         parent_counts = [
             decode_node_metadata(node)[1]["workflow.batch.live_requests"]
@@ -591,6 +619,7 @@ def test_decoder_graph_metadata_distinguishes_kv_graph_families(
     owner = SimpleNamespace(
         padding_enabled=True,
         is_warmup_only=False,
+        skip_capture_warmup=False,
         WARMUP_STEPS=1,
         max_beam_width=1,
         _get_num_tokens_for_key=lambda key: 4,
@@ -643,6 +672,7 @@ def test_graph_metadata_accepts_additive_call_keywords(kind: str, operation: str
     owner = SimpleNamespace(
         padding_enabled=True,
         is_warmup_only=False,
+        skip_capture_warmup=False,
         WARMUP_STEPS=1,
         max_beam_width=1,
         feature_mode=True,
