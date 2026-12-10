@@ -2276,6 +2276,9 @@ def test_qwen3vl_video_digest_includes_sampled_frames() -> None:
     _, solo_pixels, solo_digest = first_clip([video], num_frames=20)
     _, pixels, digest = first_clip([video, short], num_frames=20)
     assert torch.equal(pixels, solo_pixels) and digest == solo_digest
+    rejected = {"num_frames": 4, "fps": 2, "videos_kwargs": {"do_rescale": True}}
+    with pytest.raises(ValueError, match="Specify only one of fps and num_frames"):
+        first_clip([video], **rejected)
 
 
 @pytest.mark.cpu_only
