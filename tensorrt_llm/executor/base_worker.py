@@ -586,6 +586,17 @@ class BaseWorker(GenerationExecutor):
         disagg_request_id = 0
 
         if request.disaggregated_params is not None:
+            disagg_params = request.disaggregated_params
+            if (disagg_params.request_type
+                    in ("context_only", "generation_only")
+                    and disagg_params.schedule_style
+                    == DisaggScheduleStyle.GENERATION_FIRST
+                    and request.sampling_params.return_generation_logits):
+                # The auxiliary transfer carries the first token's logprobs
+                # but not its vocabulary-sized logits.
+                raise RequestError(
+                    "return_generation_logits is not supported with "
+                    "disaggregated schedule_style generation_first.")
             assert (
                 self.engine.kv_cache_transceiver is not None
                 or request.disaggregated_params.request_type

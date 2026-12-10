@@ -417,113 +417,186 @@ def _disagg_engine(model: str) -> LLM:
     )
 
 
-def test_disaggregated_handoff() -> None:
+@pytest.fixture(scope="module")
+def disagg_engines() -> Iterator[tuple[LLM, LLM]]:
+    """A context and a generation engine on one GPU, shared by the handoff tests."""
+    model = get_model_path(QWEN3)
+    if not os.path.isdir(model):
+        pytest.skip(f"{model} not found")
+    with _disagg_engine(model) as ctx, _disagg_engine(model) as gen:
+        yield ctx, gen
+
+
+_GENERATION_FIRST_IDS = iter(range(1 << 40, (1 << 40) + 1000))
+
+
+def _generation_first(
+    ctx: LLM, gen: LLM, context_prompt: dict, gen_prompt: dict, params: SamplingParams, salt: str
+) -> tuple:
+    """Submit a generation_first handoff, generation leg first; return both legs' futures."""
+    rid = next(_GENERATION_FIRST_IDS)
+    style = DisaggScheduleStyle.GENERATION_FIRST
+    endpoint = ctx._executor.get_disaggregated_params()["ctx_info_endpoint"][0]
+    generation = gen.generate_async(
+        gen_prompt,
+        sampling_params=params,
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            ctx_request_id=rid,
+            disagg_request_id=rid,
+            schedule_style=style,
+            ctx_info_endpoint=endpoint,
+        ),
+        cache_salt=salt,
+    )
+    context = ctx.generate_async(
+        context_prompt,
+        sampling_params=SamplingParams(max_tokens=1, temperature=0.0, logprobs=params.logprobs),
+        disaggregated_params=DisaggregatedParams(
+            request_type="context_only", disagg_request_id=rid, schedule_style=style
+        ),
+        cache_salt=salt,
+    )
+    return context, generation
+
+
+def test_disaggregated_handoff(disagg_engines: tuple[LLM, LLM]) -> None:
     # Context and generation engines share one GPU; both key the transferred
     # blocks by the embedding identity.
-    model = get_model_path(QWEN3)
-    if not os.path.isdir(model):
-        pytest.skip(f"{model} not found")
-    table = _embedding_table(model)
+    ctx, gen = disagg_engines
+    table = _embedding_table(get_model_path(QWEN3))
+    ids = _token_ids(ctx, [LONG_PROMPT])[0]
+    mask = [p % 3 == 1 for p in range(len(ids))]
+    request = _placeholder_request(ids, mask, table)
+    other = {**request, "prompt_embeds": request["prompt_embeds"] * 1.5}
+    salt = uuid.uuid4().hex
 
-    with _disagg_engine(model) as ctx, _disagg_engine(model) as gen:
-        ids = _token_ids(ctx, [LONG_PROMPT])[0]
-        mask = [p % 3 == 1 for p in range(len(ids))]
-        request = _placeholder_request(ids, mask, table)
-        other = {**request, "prompt_embeds": request["prompt_embeds"] * 1.5}
-        salt = uuid.uuid4().hex
+    def handoff(req: dict) -> tuple[List[int], int]:
+        first = ctx.generate_async(
+            req,
+            sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+            disaggregated_params=DisaggregatedParams(request_type="context_only"),
+            cache_salt=salt,
+        ).result(timeout=HANDOFF_TIMEOUT)
+        params = first.disaggregated_params
+        # The context result hands off the rows' identity, not the rows.
+        identity = params.prompt_embeds
+        assert identity is not None and identity.embeds is None and not identity.prefillable
+        params.request_type = "generation_only"
+        # The generation request takes the rows' identity from the context result.
+        gen_request = {"prompt_token_ids": req["prompt_token_ids"]}
+        out = gen.generate_async(
+            gen_request, sampling_params=_greedy(), disaggregated_params=params, cache_salt=salt
+        ).result(timeout=HANDOFF_TIMEOUT)
+        return list(out.outputs[0].token_ids), out.cached_tokens
 
-        def handoff(req: dict) -> tuple[List[int], int]:
-            first = ctx.generate_async(
-                req,
-                sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
-                disaggregated_params=DisaggregatedParams(request_type="context_only"),
-                cache_salt=salt,
-            ).result(timeout=HANDOFF_TIMEOUT)
-            params = first.disaggregated_params
-            # The context result hands off the rows' identity, not the rows.
-            identity = params.prompt_embeds
-            assert identity is not None and identity.embeds is None and not identity.prefillable
-            params.request_type = "generation_only"
-            # The generation request takes the rows' identity from the context result.
-            gen_request = {"prompt_token_ids": req["prompt_token_ids"]}
-            out = gen.generate_async(
-                gen_request, sampling_params=_greedy(), disaggregated_params=params, cache_salt=salt
-            ).result(timeout=HANDOFF_TIMEOUT)
-            return list(out.outputs[0].token_ids), out.cached_tokens
-
-        assert handoff(request) == (_run(ctx, [ids])[0], 0)
-        tokens, cached = handoff(request)
-        assert tokens == _run(ctx, [ids])[0] and cached > mask.index(True)
-        tokens, cached = handoff(other)
-        assert tokens == _run(ctx, [other])[0] and cached <= mask.index(True)
-        # Rows differing from the context request's, or added to a plain one.
-        for context_prompt, gen_prompt in ((request, other), ({"prompt_token_ids": ids}, request)):
-            params = (
-                ctx.generate_async(
-                    context_prompt,
-                    sampling_params=SamplingParams(max_tokens=1),
-                    disaggregated_params=DisaggregatedParams(request_type="context_only"),
-                )
-                .result(timeout=HANDOFF_TIMEOUT)
-                .disaggregated_params
-            )
-            params.request_type = "generation_only"
-            with pytest.raises(ValueError, match="must match"):
-                gen.generate_async(
-                    gen_prompt, sampling_params=_greedy(), disaggregated_params=params
-                )
-
-
-def test_generation_first_handoff() -> None:
-    # The generation request reaches its worker before the context request, so
-    # each side carries its own rows' identity; the receive fails when they differ.
-    model = get_model_path(QWEN3)
-    if not os.path.isdir(model):
-        pytest.skip(f"{model} not found")
-    table = _embedding_table(model)
-
-    with _disagg_engine(model) as ctx, _disagg_engine(model) as gen:
-        ids = _token_ids(ctx, [LONG_PROMPT])[0]
-        mask = [p % 3 == 1 for p in range(len(ids))]
-        request = _placeholder_request(ids, mask, table)
-        other = {**request, "prompt_embeds": request["prompt_embeds"] * 1.5}
-        plain = {"prompt_token_ids": ids}
-        endpoint = ctx._executor.get_disaggregated_params()["ctx_info_endpoint"][0]
-        next_id = iter(range(1 << 40, (1 << 40) + 100))
-
-        def handoff(context_prompt: dict, gen_prompt: dict) -> List[int]:
-            rid = next(next_id)
-            style = DisaggScheduleStyle.GENERATION_FIRST
-            generation = gen.generate_async(
-                gen_prompt,
-                sampling_params=_greedy(),
-                disaggregated_params=DisaggregatedParams(
-                    request_type="generation_only",
-                    ctx_request_id=rid,
-                    disagg_request_id=rid,
-                    schedule_style=style,
-                    ctx_info_endpoint=endpoint,
-                ),
-            )
+    assert handoff(request) == (_run(ctx, [ids])[0], 0)
+    tokens, cached = handoff(request)
+    assert tokens == _run(ctx, [ids])[0] and cached > mask.index(True)
+    tokens, cached = handoff(other)
+    assert tokens == _run(ctx, [other])[0] and cached <= mask.index(True)
+    # Rows differing from the context request's, or added to a plain one.
+    for context_prompt, gen_prompt in ((request, other), ({"prompt_token_ids": ids}, request)):
+        params = (
             ctx.generate_async(
                 context_prompt,
-                sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
-                disaggregated_params=DisaggregatedParams(
-                    request_type="context_only", disagg_request_id=rid, schedule_style=style
-                ),
-            ).result(timeout=HANDOFF_TIMEOUT)
-            return list(generation.result(timeout=HANDOFF_TIMEOUT).outputs[0].token_ids)
+                sampling_params=SamplingParams(max_tokens=1),
+                disaggregated_params=DisaggregatedParams(request_type="context_only"),
+            )
+            .result(timeout=HANDOFF_TIMEOUT)
+            .disaggregated_params
+        )
+        params.request_type = "generation_only"
+        with pytest.raises(ValueError, match="must match"):
+            gen.generate_async(gen_prompt, sampling_params=_greedy(), disaggregated_params=params)
 
-        assert handoff(request, request) == _run(ctx, [request])[0]
-        assert handoff(plain, plain) == _run(ctx, [ids])[0]
-        # Rows differing from the context request's, added, or left out.
-        for context_prompt, gen_prompt in ((request, other), (plain, request), (request, plain)):
-            with pytest.raises(RequestError, match="kv cache transfer"):
-                handoff(context_prompt, gen_prompt)
-        # The failed receives left both engines serving, and "other", never
-        # handed off before, still matches aggregate output.
-        assert handoff(other, other) == _run(ctx, [other])[0]
-        assert handoff(request, request) == _run(ctx, [request])[0]
+
+def test_generation_first_handoff(disagg_engines: tuple[LLM, LLM]) -> None:
+    # The generation request reaches its worker before the context request, so
+    # each side carries its own rows' identity; the context worker compares
+    # them before writing and fails both legs when they differ.
+    ctx, gen = disagg_engines
+    table = _embedding_table(get_model_path(QWEN3))
+    ids = _token_ids(ctx, [LONG_PROMPT])[0]
+    mask = [p % 3 == 1 for p in range(len(ids))]
+    request = _placeholder_request(ids, mask, table)
+    other = {**request, "prompt_embeds": request["prompt_embeds"] * 1.5}
+    plain = {"prompt_token_ids": ids}
+    salt = uuid.uuid4().hex
+
+    def handoff(context_prompt: dict, gen_prompt: dict) -> tuple[List[int], int]:
+        context, generation = _generation_first(
+            ctx, gen, context_prompt, gen_prompt, _greedy(), salt
+        )
+        context.result(timeout=HANDOFF_TIMEOUT)
+        out = generation.result(timeout=HANDOFF_TIMEOUT)
+        return list(out.outputs[0].token_ids), out.cached_tokens
+
+    assert handoff(request, request)[0] == _run(ctx, [request])[0]
+    assert handoff(plain, plain)[0] == _run(ctx, [ids])[0]
+    # Rows differing from the context request's, added, or left out.
+    for context_prompt, gen_prompt in ((request, other), (plain, request), (request, plain)):
+        context, generation = _generation_first(
+            ctx, gen, context_prompt, gen_prompt, _greedy(), salt
+        )
+        with pytest.raises(RequestError, match="kv cache transfer for generation requests"):
+            generation.result(timeout=HANDOFF_TIMEOUT)
+        with pytest.raises(RequestError, match="kv cache transfer"):
+            context.result(timeout=HANDOFF_TIMEOUT)
+    # The refused handoffs left both engines serving, and the generation
+    # worker kept no blocks under the refused rows' keys.
+    tokens, cached = handoff(other, other)
+    assert tokens == _run(ctx, [other])[0] and cached <= mask.index(True)
+    tokens, cached = handoff(request, request)
+    assert tokens == _run(ctx, [request])[0] and cached > mask.index(True)
+
+
+@pytest.mark.parametrize("max_tokens", [1, 4])
+def test_generation_first_first_token_logprobs(
+    disagg_engines: tuple[LLM, LLM], max_tokens: int
+) -> None:
+    # The first token's logprobs ride the auxiliary transfer, so a
+    # generation_first handoff reports every token's logprobs as aggregate
+    # serving does, including a completion that ends on the first token.
+    ctx, gen = disagg_engines
+    prompt = {"prompt_token_ids": _token_ids(ctx, [PROMPTS[0]])[0]}
+
+    def params() -> SamplingParams:
+        return SamplingParams(max_tokens=max_tokens, temperature=0.0, logprobs=2)
+
+    expected = ctx.generate([prompt], params(), cache_salt=uuid.uuid4().hex)[0].outputs[0]
+    context, generation = _generation_first(ctx, gen, prompt, prompt, params(), uuid.uuid4().hex)
+    context.result(timeout=HANDOFF_TIMEOUT)
+    output = generation.result(timeout=HANDOFF_TIMEOUT).outputs[0]
+    assert output.token_ids == expected.token_ids
+    assert len(output.logprobs) == len(expected.logprobs) == max_tokens
+    for got, want in zip(output.logprobs, expected.logprobs):
+        assert list(got) == list(want)
+        for token, logprob in want.items():
+            assert got[token].rank == logprob.rank
+            assert got[token].logprob == pytest.approx(logprob.logprob, abs=1e-2)
+
+    # The auxiliary transfer carries no generation logits, so either leg asking
+    # for them is refused before it reaches the transceiver.
+    style = DisaggScheduleStyle.GENERATION_FIRST
+    endpoint = ctx._executor.get_disaggregated_params()["ctx_info_endpoint"][0]
+    logits = SamplingParams(max_tokens=2, return_generation_logits=True)
+    for engine, disagg in (
+        (ctx, DisaggregatedParams(request_type="context_only", schedule_style=style)),
+        (
+            gen,
+            DisaggregatedParams(
+                request_type="generation_only",
+                ctx_request_id=next(_GENERATION_FIRST_IDS),
+                schedule_style=style,
+                ctx_info_endpoint=endpoint,
+            ),
+        ),
+    ):
+        with pytest.raises(RequestError, match="return_generation_logits"):
+            engine.generate_async(
+                prompt, sampling_params=logits, disaggregated_params=disagg
+            ).result(timeout=HANDOFF_TIMEOUT)
 
 
 @pytest.mark.parametrize("model_dtype", [torch.float16, torch.bfloat16, None])

@@ -1224,6 +1224,44 @@ def test_worker_enqueues_serializable_python_input_envelope(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+@pytest.mark.parametrize("schedule_style",
+                         ["GENERATION_FIRST", "CONTEXT_FIRST"])
+def test_generation_first_rejects_generation_logits(
+        request_type: str, schedule_style: str) -> None:
+    # The auxiliary transfer carries no first-token logits, whatever the prompt.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    captured = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        enqueue_request=lambda request: captured.append(request) or 42)
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=2, return_generation_logits=True),
+        disaggregated_params=DisaggregatedParams(
+            request_type=request_type,
+            first_gen_tokens=[4],
+            ctx_request_id=5,
+            disagg_request_id=5,
+            schedule_style=getattr(base_worker.DisaggScheduleStyle,
+                                   schedule_style)),
+    ).set_id(11)
+
+    if schedule_style == "GENERATION_FIRST":
+        with pytest.raises(RequestError, match="return_generation_logits"):
+            worker._enqueue_request(request)
+        assert not captured
+    else:
+        assert worker._enqueue_request(request) == 42
+
+
+@pytest.mark.cpu_only
 def test_generation_only_request_keeps_only_prompt_embeds_identity() -> None:
     # A generation_first generation-only request carries the rows; the worker
     # enqueues only their identity.
@@ -1411,13 +1449,15 @@ def test_prompt_embeds_disaggregated_deployment_checks(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
 @pytest.mark.parametrize("candidates", [
     dict(n=2, top_k=4),
+    dict(n=1, best_of=2, top_k=4),
     dict(n=2, use_beam_search=True),
     dict(use_beam_search=True, beam_width_array=[1, 2])
 ])
 def test_prompt_embeds_generation_first_rejects_candidates(
-        candidates: dict) -> None:
+        candidates: dict, request_type: str) -> None:
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
     from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
@@ -1427,7 +1467,7 @@ def test_prompt_embeds_generation_first_rejects_candidates(
         SamplingParams(max_tokens=1, **candidates),
         prompt_embeds=pe,
         disaggregated_params=DisaggregatedParams(
-            request_type="context_only",
+            request_type=request_type,
             schedule_style=base_worker.DisaggScheduleStyle.GENERATION_FIRST))
     worker = _prompt_embeds_worker("float16", keys_rows=True)
     with pytest.raises(RequestError, match="only n=1 and best_of=1"):

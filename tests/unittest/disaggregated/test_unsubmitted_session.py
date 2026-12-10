@@ -688,9 +688,10 @@ def test_request_data_from_an_older_generation_server_fails_it_at_once(
     assert errors[0].startswith("Failing every request from generation server gen rank 0")
 
 
-def _digest_request_data(digest: bytes | None) -> list[bytes]:
+def _digest_request_data(digest: bytes | None, *, bounce: bool = False) -> list[bytes]:
     info = _request_info()
     info.prompt_embeds_digest = digest
+    info.wants_no_submission_result = bounce
     return [transfer_mod.MessageType.REQUEST_DATA, info.to_bytes(), _KV_RESULT_REPORT_TOKEN]
 
 
@@ -725,6 +726,7 @@ def test_receiver_sends_prompt_embeds_digest_only_for_generation_first(
     assert info.prompt_embeds_digest == expected
 
 
+@pytest.mark.parametrize("bounce", [False, True])
 @pytest.mark.parametrize("ownership", [False, True])
 @pytest.mark.parametrize("request_data_first", [False, True])
 @pytest.mark.parametrize(
@@ -738,6 +740,7 @@ def test_receiver_sends_prompt_embeds_digest_only_for_generation_first(
     ],
 )
 def test_sender_refuses_mismatched_prompt_embeds_before_writing(
+    bounce: bool,
     ownership: bool,
     request_data_first: bool,
     ctx_digest: bytes | None,
@@ -751,12 +754,12 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
     sender._build_kv_write_meta = Mock(return_value="write")
     sender._enqueue = Mock()
     if request_data_first:
-        sender._respond_with_kv(b"gen", _digest_request_data(gen_digest))
+        sender._respond_with_kv(b"gen", _digest_request_data(gen_digest, bounce=bounce))
     session = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=ctx_digest)
     try:
         session.send(_piece())
         if not request_data_first:
-            sender._respond_with_kv(b"gen", _digest_request_data(gen_digest))
+            sender._respond_with_kv(b"gen", _digest_request_data(gen_digest, bounce=bounce))
         sent = [message for _endpoint, message in _drain(sender._send_task_queues[0])]
         sent += [call.args[0] for call in dealer.send.call_args_list]
         if ctx_digest == gen_digest:
@@ -771,7 +774,10 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
                 401,
                 0,
                 True,
-                transfer_mod.AgentResult.FAILED,
+                # A bounce receiver needs to know no write was submitted.
+                transfer_mod.AgentResult.NOT_SUBMITTED
+                if bounce
+                else transfer_mod.AgentResult.FAILED,
                 kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
             ),
             transfer_mod._make_aux_result_msg(
@@ -783,8 +789,16 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
         ]
         assert session.status is SessionStatus.ERROR
         assert "prompt_embeds mismatch for disagg_request_id=401" in str(session.exception)
+        # A bounce publication's peer is settled, so nothing waits on a write to it.
+        assert (0 in session._kv_settled_peer_ranks) is bounce
         # A later dispatch to the refused peer neither writes nor reports again.
         reports = dealer.send.call_count
+        republished = transfer_mod.RecvReqInfo.from_bytes(
+            _digest_request_data(gen_digest, bounce=bounce)[1]
+        )
+        # The refusal itself, not the failed session, stops a repeat.
+        assert sender._refuse_prompt_embeds_mismatch(session.kv_tasks[0], republished)
+        sender._dispatch_task_to_peer(session.kv_tasks[0], republished)
         with pytest.raises(RuntimeError):
             session.send_aux()
         sender._enqueue.assert_not_called()

@@ -5590,3 +5590,28 @@ def test_interrupted_bounce_request_fan_out_stops_awaiting_only_unasked_writers(
         session.process_kv_agent_result(rank, 0, True, AgentResult.SUCCESS, tokens[rank])
     slot.apply_reuse_decision(session.close())
     assert slot.is_reusable
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("log_probs", [None, b"packed-logprobs"])
+def test_aux_success_carries_first_token_logprobs(monkeypatch, log_probs) -> None:
+    # The writer's auxiliary SUCCESS carries the logprobs pack_aux captured, if any.
+    rid = 502
+    sender, ctx = _make_bounce_ctx(rid, aux=True)
+    sender._agent = SimpleNamespace(name="ctx", bounce_enabled=True)
+    ctx._first_gen_log_probs = log_probs
+    aux_task = ctx.send_aux()
+    dealer = _capture_bounce_results(sender, monkeypatch)
+    sender._submit_transfer = lambda *_a, **_k: (True, None)
+
+    sender._deliver_aux_to_agent(_bounce_aux_write_meta(aux_task, rid))
+
+    dealer.send.assert_called_once_with(
+        transfer_mod._make_aux_result_msg(
+            0,
+            rid,
+            AgentResult.SUCCESS,
+            kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+            first_gen_log_probs=log_probs,
+        )
+    )

@@ -27,9 +27,11 @@ from tensorrt_llm._utils import get_size_in_bytes
 
 # Native transfer wire-protocol version. Bumped whenever the control-plane
 # frames change so a mismatched peer is rejected at registration instead of
-# failing or hanging per request. Version 4 recognizes failure-driven
-# cancellation and retains the destination until its writers settle.
-NATIVE_TRANSFER_PROTOCOL_VERSION = 4
+# failing or hanging per request. Version 5 adds the optional
+# prompt_embeds_digest key to REQUEST_DATA, the report-token frame to every
+# AUX_AGENT_RESULT, and the optional first-token logprobs frame to an
+# auxiliary SUCCESS.
+NATIVE_TRANSFER_PROTOCOL_VERSION = 5
 # A peer whose RankInfo carries no version field predates the versioned frames.
 _LEGACY_PROTOCOL_VERSION = 1
 

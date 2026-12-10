@@ -106,7 +106,9 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._utils import CUASSERT, nvtx_range
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.inputs.prompt_embeds import prompt_embeds_transfer_identity
+from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.disaggregation.base.agent import TransferStatus
@@ -641,20 +643,84 @@ def _make_kv_result_msg(
 
 
 def _make_aux_result_msg(
-    instance_rank: int, unique_rid: int, result: AgentResult, *, kv_result_report_token: bytes
+    instance_rank: int,
+    unique_rid: int,
+    result: AgentResult,
+    *,
+    kv_result_report_token: bytes,
+    first_gen_log_probs: Optional[bytes] = None,
 ) -> list[bytes]:
     """Build an AUX_AGENT_RESULT message.
 
     The writer echoes the KV report token the receiver handed it, so a forged
-    auxiliary result is dropped like a forged KV result.
+    auxiliary result is dropped like a forged KV result. A SUCCESS may append
+    the packed first-token logprobs (``_pack_first_gen_log_probs``).
     """
-    return [
+    message = [
         MessageType.AUX_AGENT_RESULT,
         str(instance_rank).encode("ascii"),
         str(unique_rid).encode("ascii"),
         result.value.encode("ascii"),
         bytes(kv_result_report_token),
     ]
+    if first_gen_log_probs is not None:
+        message.append(first_gen_log_probs)
+    return message
+
+
+# The sampled token plus at most MAX_TOP_LOGPROBS top tokens, each a
+# (token, logprob, rank) triple of a few msgpack bytes.
+_MAX_FIRST_GEN_LOG_PROBS_ENTRIES = MAX_TOP_LOGPROBS + 1
+_MAX_FIRST_GEN_LOG_PROBS_FRAME_BYTES = 32 * _MAX_FIRST_GEN_LOG_PROBS_ENTRIES
+
+
+def _pack_first_gen_log_probs(request: LlmRequest) -> Optional[bytes]:
+    """Pack the logprobs of ``request``'s first generated token, or None without them.
+
+    A float is the simple format; otherwise a list of (token, logprob, rank)
+    triples in the order the sampler stored them, sampled token first.
+    """
+    log_probs = request.py_result.log_probs
+    if not isinstance(log_probs, list) or len(log_probs) != 1 or not log_probs[0]:
+        return None
+    entry = log_probs[0][0]
+    if isinstance(entry, dict):
+        payload = [[int(token), float(lp.logprob), lp.rank] for token, lp in entry.items()]
+    else:
+        payload = float(entry)
+    return msgpack.packb(payload)
+
+
+def _unpack_first_gen_log_probs(frame: bytes) -> list:
+    """Restore ``DisaggregatedParams.first_gen_log_probs`` from a packed frame.
+
+    Raises:
+        ValueError: The frame is oversized or malformed.
+    """
+    if len(frame) > _MAX_FIRST_GEN_LOG_PROBS_FRAME_BYTES:
+        raise ValueError(f"first-token logprobs frame of {len(frame)} bytes is too large")
+    payload = msgpack.unpackb(frame, raw=False)
+    # A logprob may be -inf, never NaN or +inf.
+    if isinstance(payload, float):
+        if math.isnan(payload) or payload == math.inf:
+            raise ValueError("malformed first-token logprob")
+        return [payload]
+    if not isinstance(payload, list) or not 0 < len(payload) <= _MAX_FIRST_GEN_LOG_PROBS_ENTRIES:
+        raise ValueError("malformed first-token logprobs frame")
+    entry = {}
+    for token, logprob, rank in payload:
+        if (
+            type(token) is not int
+            or token < 0
+            or token in entry
+            or type(logprob) not in (int, float)
+            or math.isnan(logprob)
+            or logprob == math.inf
+            or not (rank is None or type(rank) is int)
+        ):
+            raise ValueError("malformed first-token logprobs entry")
+        entry[token] = Logprob(float(logprob), rank)
+    return [entry]
 
 
 def _expired_oldest_first(entries: dict, now: float, ttl_s: float) -> list:
@@ -2609,6 +2675,11 @@ class Sender(SenderBase):
                     write_meta.unique_rid,
                     agent_result,
                     kv_result_report_token=write_meta.kv_result_report_token,
+                    first_gen_log_probs=(
+                        getattr(session, "_first_gen_log_probs", None)
+                        if agent_result == AgentResult.SUCCESS
+                        else None
+                    ),
                 )
             )
             if not owned:
@@ -3697,6 +3768,8 @@ class TxSession(TxSessionBase):
         # Compared with every generation_first REQUEST_DATA before any write to it.
         self._prompt_embeds_digest = prompt_embeds_digest
         self._prompt_embeds_refused_peer_ranks: set[int] = set()
+        # Packed first-token logprobs that every auxiliary SUCCESS carries.
+        self._first_gen_log_probs: Optional[bytes] = None
         self._deadline_monotonic_s: Optional[float] = None
         self._need_aux = params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
         self._enforce_physical_ownership = Sender.ownership_enabled(
@@ -4010,6 +4083,7 @@ class TxSession(TxSessionBase):
         assert self._aux_buffer is not None, "No aux_buffer set for this session"
         assert self.aux_slot is not None, "No aux_slot set for this session"
         self._aux_buffer.fill_slot(self.aux_slot, request)
+        self._first_gen_log_probs = _pack_first_gen_log_probs(request)
 
     def is_completed(self) -> bool:
         """Non-blocking check: has the transfer completed successfully?"""
@@ -5272,7 +5346,7 @@ class Receiver(ReceiverBase):
         )
 
     def _process_aux_agent_result(self, _send_id: bytes, message: list[bytes]):
-        if len(message) != 5:
+        if len(message) not in (5, 6):
             logger.error("_process_aux_agent_result: malformed auxiliary result, dropping")
             return
         _msg_type, peer_rank, unique_rid, status = decode_message(message[:4])
@@ -5299,7 +5373,36 @@ class Receiver(ReceiverBase):
                 f"{peer_rank} does not match its report token, dropping"
             )
             return
-        session.process_aux_agent_result(peer_rank, AgentResult(status))
+        result = AgentResult(status)
+        first_gen_log_probs = None
+        if len(message) == 6 and result != AgentResult.SUCCESS:
+            # Only a SUCCESS carries logprobs; the status itself is still the
+            # writer's evidence, so it is kept.
+            logger.error(
+                f"_process_aux_agent_result: request {unique_rid} from writer {peer_rank}: "
+                f"first-token logprobs on a {result.name} result, ignoring them"
+            )
+        elif len(message) == 6:
+            # The writer is authenticated, so a bad logprobs frame fails its
+            # result rather than leaving the request to time out.
+            try:
+                first_gen_log_probs = _unpack_first_gen_log_probs(message[5])
+            except (ValueError, TypeError) as error:
+                logger.error(
+                    f"_process_aux_agent_result: request {unique_rid} from writer "
+                    f"{peer_rank}: {error}; failing the auxiliary transfer"
+                )
+                result = AgentResult.FAILED
+        if first_gen_log_probs is not None:
+            with session.lock:
+                if session._first_gen_log_probs is None:
+                    session._first_gen_log_probs = first_gen_log_probs
+                elif session._first_gen_log_probs != first_gen_log_probs:
+                    logger.warning(
+                        f"_process_aux_agent_result: writer {peer_rank} reported other "
+                        f"first-token logprobs for request {unique_rid}; keeping the first"
+                    )
+        session.process_aux_agent_result(peer_rank, result)
 
     def _request_sender_data(
         self, endpoint: str, receiver_info_bytes: bytes, kv_result_report_token: bytes
@@ -5346,6 +5449,8 @@ class RxSession(RxSessionBase):
         self._timeout_s = timeout_s
         self._need_aux = params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
         self._prompt_embeds_digest = prompt_embeds_digest
+        # The first accepted auxiliary SUCCESS's first-token logprobs.
+        self._first_gen_log_probs: Optional[list] = None
         self._enforce_physical_ownership = Receiver.ownership_enabled(
             receiver, params.schedule_style == DisaggScheduleStyle.CONTEXT_FIRST
         )
@@ -6004,6 +6109,8 @@ class RxSession(RxSessionBase):
         )
         request.py_first_gen_tokens = first_gen_tokens  # type: ignore[attr-defined]
         request.py_draft_tokens = draft_tokens  # type: ignore[attr-defined]
+        if request.py_disaggregated_params is not None and self._first_gen_log_probs is not None:
+            request.py_disaggregated_params.first_gen_log_probs = self._first_gen_log_probs
         if request.py_disaggregated_params is not None:
             request.py_disaggregated_params.ctx_usage = {
                 "prompt_tokens": prompt_tokens,
