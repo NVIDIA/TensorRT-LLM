@@ -31,8 +31,9 @@
 #   MX_SERVER_IMAGE         ModelExpress server image, in the same form
 #   MX_SERVICES_ENROOT      1 to import both images to squashfs files first, 0 to let pyxis pull
 #   MX_CONTAINER_DIR        directory of the cached squashfs files (MX_SERVICES_ENROOT=1)
-#   MX_ENROOT_CONFIG_PATH   enroot config directory holding the registry credentials; removed
-#                           once the images are imported, and on every earlier exit
+#   MX_ENROOT_CONFIG_PATH   enroot config directory with the registry credentials, if the job
+#                           sent any (enroot pulls anonymously from a registry it has none for);
+#                           removed once the images are imported, and on every earlier exit
 #                           (MX_SERVICES_ENROOT=1)
 #   MX_PORT_LOCK_DIR        directory of the port lock; default: a per-user directory in /tmp
 #   MX_IMPORT_RETRY_DELAY   seconds between failed image import attempts; default 60
