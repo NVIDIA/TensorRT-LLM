@@ -57,7 +57,6 @@ def gates() -> SimpleNamespace:
             "_check_aiperf_request_counts",
             "_check_accuracy",
             "_evaluate_accuracy",
-            "_accuracy_task",
             "_Workload",
             "_AccuracyConfig",
             "_StressConfig",
@@ -157,7 +156,6 @@ def test_metadata_cancellations_are_not_successes(gates: SimpleNamespace, tmp_pa
         "completion-failure",
     ],
 )
-@pytest.mark.parametrize("task_name", ["gsm8k", "gsm8k_inferencex"])
 def test_accuracy_acceptance_gate(
     gates: SimpleNamespace,
     tmp_path: Path,
@@ -168,7 +166,6 @@ def test_accuracy_acceptance_gate(
     expected: float | None,
     failure: str | None,
     completion_error: bool,
-    task_name: str,
 ) -> None:
     def create_completion(*, prompt: str, **kwargs: object) -> SimpleNamespace:
         if completion_error:
@@ -208,7 +205,7 @@ def test_accuracy_acceptance_gate(
     task.evaluate.side_effect = evaluate
     evaluator = SimpleNamespace(
         num_samples=2,
-        task_dict={task_name: Mock(config=SimpleNamespace(generation_kwargs={}))},
+        task_dict={"gsm8k": Mock(config=SimpleNamespace(generation_kwargs={}))},
         evaluate=evaluate,
     )
     task.create_evaluator.return_value = evaluator
@@ -221,7 +218,6 @@ def test_accuracy_acceptance_gate(
         "openai": {"OpenAI": openai},
         "defs.accuracy.accuracy_core": {
             "GSM8K": Mock(return_value=task),
-            "GSM8KInferenceX": Mock(return_value=task),
             "HypothesisTestingParams": Mock(return_value=hypothesis),
         },
         "tensorrt_llm.llmapi": {"SamplingParams": sampling_params},
@@ -257,8 +253,8 @@ def test_accuracy_acceptance_gate(
                 ref_accuracy=95.0,
                 threshold=90.0,
                 scores_filter=None,
+                apply_chat_template=True,
                 min_acceptance_length=minimum,
-                task=task_name,
             ),
         ),
     )
@@ -270,7 +266,8 @@ def test_accuracy_acceptance_gate(
         gates._check_accuracy(cluster, "http://unused")
         summary = json.loads((tmp_path / "accuracy.json").read_text())
         assert summary["score"] == 95.0
-        assert summary["task"] == task_name
+        assert summary["task"] == "gsm8k"
+        assert summary["apply_chat_template"] is True
         assert summary["length_limited_requests"] == 0
         if minimum is None:
             assert "acceptance_length" not in summary
@@ -278,6 +275,7 @@ def test_accuracy_acceptance_gate(
             assert summary["acceptance_length"] == pytest.approx(expected)
             assert summary["acceptance_request_count"] == 2
             assert summary["non_speculative_request_count"] == 1
+    assert task.create_evaluator.call_args.args[1]["apply_chat_template"] is True
     openai.assert_called_once_with(api_key="unused", base_url="http://unused/v1", max_retries=0)
     if failure is None:
         hypothesis.assert_passing.assert_called_once_with(95.0)

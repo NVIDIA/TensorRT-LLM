@@ -49,7 +49,6 @@ from multinode_utils import (
 )
 
 if TYPE_CHECKING:
-    from defs.accuracy.accuracy_core import AccuracyTask
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
 
     from tensorrt_llm.evaluate.lm_eval import LmEvalEvaluator
@@ -103,11 +102,11 @@ class _AccuracyConfig:
     threshold: float | None = None
     scores_filter: str | None = None
     min_acceptance_length: float | None = None
-    task: str = "gsm8k"
+    apply_chat_template: bool = False
 
     def __post_init__(self) -> None:
-        if self.task not in ("gsm8k", "gsm8k_inferencex"):
-            raise ValueError(f"Unsupported accuracy task: {self.task}")
+        if type(self.apply_chat_template) is not bool:
+            raise ValueError("Accuracy apply_chat_template must be boolean")
         for name, value in (("ref_accuracy", self.ref_accuracy), ("threshold", self.threshold)):
             if name == "threshold" and value is None:
                 continue
@@ -339,16 +338,10 @@ class _Cluster:
             assert any("Using KvCacheTransceiverV2" in line for line in log), self.worker.log_path
 
 
-def _accuracy_task(config: _AccuracyConfig) -> "AccuracyTask":
-    from defs.accuracy.accuracy_core import GSM8K, GSM8KInferenceX
-
-    task_class = {"gsm8k": GSM8K, "gsm8k_inferencex": GSM8KInferenceX}[config.task]
-    return task_class(config.model_name)
-
-
 def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
     from typing import cast
 
+    from defs.accuracy.accuracy_core import GSM8K
     from openai import OpenAI
 
     from tensorrt_llm.llmapi import SamplingParams
@@ -450,7 +443,7 @@ def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
             return SimpleNamespace(result=result)
 
         try:
-            task = _accuracy_task(config)
+            task = GSM8K(config.model_name)
             task.NUM_SAMPLES = config.request_count
             if config.scores_filter is not None:
                 task.EVALUATE_KWARGS = {
@@ -465,11 +458,12 @@ def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
                         num_fewshot=5,
                         log_samples=True,
                         output_path=str(cluster.artifacts / "gsm8k"),
+                        apply_chat_template=config.apply_chat_template,
                     ),
                 ),
             )
             assert evaluator.num_samples == config.request_count
-            gsm8k_task = evaluator.task_dict[config.task]
+            gsm8k_task = evaluator.task_dict["gsm8k"]
             gsm8k_task.set_config(
                 key="generation_kwargs",
                 value={
@@ -493,7 +487,8 @@ def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
                 raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
             summary = dict(
                 score=score,
-                task=config.task,
+                task="gsm8k",
+                apply_chat_template=config.apply_chat_template,
                 request_count=submitted,
                 concurrency=workload.concurrency,
                 max_batch_size=worker["max_batch_size"],
@@ -520,10 +515,10 @@ def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
 
 
 def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
-    from defs.accuracy.accuracy_core import HypothesisTestingParams
+    from defs.accuracy.accuracy_core import GSM8K, HypothesisTestingParams
 
     config = cluster.config.accuracy
-    task = _accuracy_task(config)
+    task = GSM8K(config.model_name)
     hypothesis = HypothesisTestingParams(
         ref_accuracy=config.ref_accuracy,
         threshold=config.threshold,
