@@ -17,7 +17,8 @@ from tensorrt_llm._torch.visual_gen.ulysses_ce_context import (
 from ....catalog.comm.ulysses_ce_exchange import ulysses_ce_exchange
 from ..ops.ulysses_qkv import exchange_shards, ulysses_qkv_all_to_all, ulysses_unscatter_qkv
 from ..runtime import H3AttentionRuntime
-from .dense_attention import H3DenseAttention
+from .attention_adapters.fa4 import H3FA4Attention
+from .attention_adapters.vanilla import H3VanillaAttention
 
 # These describe the full sequence and apply unchanged to every group of heads.
 _HEAD_GROUP_KWARGS = {
@@ -221,11 +222,9 @@ def wrap_parallel_attention(
             streams[device] = torch.cuda.Stream(device=device)
         stream = streams[device]
     elif plan is not None:
-        if type(inner) is not H3DenseAttention:
-            reason = f"{type(inner).__name__} has no CE head-group adapter"
-        elif inner.backend not in ("VANILLA", "FA4"):
-            reason = f"H3 {inner.backend} attention has no CE head-group adapter"
-        elif inner.recipe is not None:
+        if type(inner) not in (H3VanillaAttention, H3FA4Attention):
+            reason = f"H3 {config.attention.backend} attention has no CE head-group adapter"
+        elif config.attention.quant_attention_config is not None:
             reason = "the H3 attention quantization recipe has no CE head-group adapter"
         elif config.attention.sparse_attention_config is not None:
             reason = "sparse attention has no CE head-group adapter"

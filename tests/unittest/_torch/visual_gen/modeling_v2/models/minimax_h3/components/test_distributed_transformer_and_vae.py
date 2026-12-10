@@ -20,8 +20,10 @@ from tensorrt_llm._torch.visual_gen.config import (
     create_attention_metadata_state,
 )
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
-    H3DenseAttention,
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+    H3CuteFMHAAttention,
+    H3FA4Attention,
+    H3VanillaAttention,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tiled_vae import (
     TiledAutoencoderKLMiniMaxH3,
@@ -456,13 +458,13 @@ def test_h3_unsupported_ce_plan_logs_native_fallback_once(plan: str, severity: s
     """The V2 wrapper keeps CUTEDSL on native Ulysses and reports CE ineligibility."""
 
     config = SimpleNamespace(
-        attention=SimpleNamespace(quant_attention_config=None, sparse_attention_config=None),
+        attention=SimpleNamespace(
+            backend="CUTEDSL", quant_attention_config=None, sparse_attention_config=None
+        ),
         attention_metadata_state={},
         parallel=SimpleNamespace(ulysses_head_plan=plan),
     )
-    inner = H3DenseAttention(
-        config, "CUTEDSL", num_heads=2, head_dim=16, layer_idx=0, sparse_params=None
-    )
+    inner = H3CuteFMHAAttention(None, num_heads=2, head_dim=16)
     mapping = SimpleNamespace(ulysses_size=2, ulysses_group=object())
     with (
         patch.object(dist, "get_world_size", return_value=2),
@@ -490,7 +492,9 @@ def test_h3_unsupported_ce_plan_logs_native_fallback_once(plan: str, severity: s
 def test_h3_explicit_head_plan_validated_during_construction(backend: str) -> None:
     exchange = object()
     config = SimpleNamespace(
-        attention=SimpleNamespace(quant_attention_config=None, sparse_attention_config=None),
+        attention=SimpleNamespace(
+            backend=backend, quant_attention_config=None, sparse_attention_config=None
+        ),
         attention_metadata_state={},
         parallel=SimpleNamespace(ulysses_head_plan="2,1"),
         torch_compile=SimpleNamespace(enable=False, enable_fullgraph=False),
@@ -499,9 +503,8 @@ def test_h3_explicit_head_plan_validated_during_construction(backend: str) -> No
     runtime = H3AttentionRuntime(SimpleNamespace(get_exchange=lambda *_: exchange))
     head_dim = 128 if backend == "FA4" else 16
     with patch.object(dist, "get_world_size", return_value=2):
-        valid = H3DenseAttention(
-            config, backend, num_heads=3, head_dim=head_dim, layer_idx=0, sparse_params=None
-        )
+        adapter = H3FA4Attention if backend == "FA4" else H3VanillaAttention
+        valid = adapter(num_heads=3, head_dim=head_dim)
         wrapped = wrap_parallel_attention(
             valid,
             visual_gen_mapping=mapping,
@@ -510,9 +513,7 @@ def test_h3_explicit_head_plan_validated_during_construction(backend: str) -> No
             attention_runtime=runtime,
         )
         assert wrapped.ce_exchange is exchange
-        invalid = H3DenseAttention(
-            config, backend, num_heads=2, head_dim=head_dim, layer_idx=0, sparse_params=None
-        )
+        invalid = adapter(num_heads=2, head_dim=head_dim)
         with pytest.raises(ValueError, match="sum to 2"):
             wrap_parallel_attention(
                 invalid,
