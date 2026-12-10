@@ -14,6 +14,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.distributed.allreduce_helper import force_all_reduce_deterministic
+from tensorrt_llm._torch.distributed.communicator import pp_recv_tensors, pp_send_tensors
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
@@ -31,6 +32,14 @@ from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
 from .indexer import IndexPlan, IndexState
 from .lora import ShortcutLoraOwner
 from .moe import clamped_relu2, grouped_experts, routing_weights
+from .ops.attention.qsa_paged_kv_store_nvfp4 import (
+    qsa_paged_kv_store_nvfp4,
+    qsa_paged_kv_store_nvfp4_sm90,
+)
+from .ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
+    qsa_paged_sparse_gqa_nvfp4,
+    qsa_paged_sparse_gqa_nvfp4_sm90,
+)
 
 _CALL_CONSTANTS = dict(
     output_sf=None,
@@ -149,6 +158,8 @@ class ShortcutDecoder(DecoderModel):
     supports_prefill_cuda_graph = False
     nvfp4_kv = False
     bf16_triton_kv = False
+    nvfp4_kv_store = qsa_paged_kv_store_nvfp4
+    nvfp4_sparse_gqa = qsa_paged_sparse_gqa_nvfp4
 
     def __init__(self, model_config: Any) -> None:
         super().__init__(model_config)
@@ -298,6 +309,8 @@ class ShortcutDecoder(DecoderModel):
                 batch_invariant=self.batch_invariant,
                 nvfp4_kv=self.nvfp4_kv,
                 bf16_triton_kv=self.bf16_triton_kv,
+                nvfp4_kv_store=self.nvfp4_kv_store,
+                nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
             )
             if (self.index_topk is not None and attention_layers)
             else None
@@ -786,9 +799,11 @@ class ShortcutDecoder(DecoderModel):
 class Sm90ShortcutDecoder(ShortcutDecoder):
     """Shared Hopper (SM90) decoder base for BF16, MXFP8, and NVFP4 targets."""
 
-    # Hopper lacks SM100 trtllm-gen token-sparse FMHA; route BF16 sparse attention
-    # through the paged Triton QSA path over HND pool views.
+    # Hopper lacks SM100 trtllm-gen token-sparse FMHA and native FP4 PTX conversion;
+    # route BF16 sparse attention through Triton QSA and bind software NVFP4 ops at load.
     bf16_triton_kv = True
+    nvfp4_kv_store = qsa_paged_kv_store_nvfp4_sm90
+    nvfp4_sparse_gqa = qsa_paged_sparse_gqa_nvfp4_sm90
 
     def _read_streams(
         self, streams: torch.Tensor, factors: torch.Tensor, weight: torch.Tensor
@@ -872,8 +887,6 @@ class _DecoderTarget:
                 return embedding
             streams = embedding.float()[:, None, :].expand(-1, core.streams, -1)
         else:
-            from tensorrt_llm._torch.distributed.communicator import pp_recv_tensors
-
             rows = inputs_embeds.shape[0] if inputs_embeds is not None else input_ids.numel()
             device = next(iter(core.w.values())).device
             if rows == 0:
@@ -932,8 +945,6 @@ class _DecoderTarget:
                 pending = (u, p["moe_write"], p["moe_retain"])
 
         if not core.is_last_pp:
-            from tensorrt_llm._torch.distributed.communicator import pp_send_tensors
-
             if pending is not None:
                 update, write, retain = pending
                 streams = torch.addcmul(

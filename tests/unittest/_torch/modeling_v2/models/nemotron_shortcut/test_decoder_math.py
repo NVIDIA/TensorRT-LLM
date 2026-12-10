@@ -351,9 +351,11 @@ def test_native_nvfp4_kv_continuation_across_pages():
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexPlan
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_kv_store_nvfp4 import (
         qsa_paged_kv_store_nvfp4,
+        qsa_paged_kv_store_nvfp4_sm90,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
         qsa_paged_sparse_gqa_nvfp4,
+        qsa_paged_sparse_gqa_nvfp4_sm90,
     )
 
     page_size, head_dim, query_heads = 32, 256, 8
@@ -376,10 +378,27 @@ def test_native_nvfp4_kv_continuation_across_pages():
         planes = (data[:, 0], data[:, 1], scales[:, 0], scales[:, 1])
         layout = SimpleNamespace(nvfp4_planes={5: planes}, slot_scale=slot_scale)
         calibration = torch.tensor([1.0, 0.25, 0.5])
+        if torch.cuda.get_device_capability()[0] >= 10:
+            kv_store_op, sparse_gqa_op = qsa_paged_kv_store_nvfp4, qsa_paged_sparse_gqa_nvfp4
+        else:
+            kv_store_op, sparse_gqa_op = (
+                qsa_paged_kv_store_nvfp4_sm90,
+                qsa_paged_sparse_gqa_nvfp4_sm90,
+            )
         for start, count in ((0, page_size), (page_size, 2)):
             positions = torch.arange(start, start + count, dtype=torch.int32)
             req = torch.zeros_like(positions)
-            plan = IndexPlan(layout, offsets, req, positions, count if not start else 0, 64, [])
+            plan = IndexPlan(
+                layout,
+                offsets,
+                req,
+                positions,
+                count if not start else 0,
+                64,
+                [],
+                nvfp4_kv_store=kv_store_op,
+                nvfp4_sparse_gqa=sparse_gqa_op,
+            )
             qkv = torch.randn(
                 count, query_heads + 2, head_dim, dtype=torch.bfloat16, generator=generator
             )
@@ -461,7 +480,7 @@ def test_bf16_triton_kv_continuation_across_pages():
 
 
 @pytest.mark.cpu_only
-def test_read_streams_dispatch_hopper_vs_blackwell(monkeypatch):
+def test_read_streams_dispatch_hopper_vs_blackwell(monkeypatch: pytest.MonkeyPatch):
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
         ShortcutBf16Sm90ForCausalLM,
     )
@@ -472,6 +491,7 @@ def test_read_streams_dispatch_hopper_vs_blackwell(monkeypatch):
         ShortcutDecoder,
         Sm90ShortcutDecoder,
     )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexState
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__default.modeling import (
         Mxfp8Decoder,
     )
@@ -485,6 +505,14 @@ def test_read_streams_dispatch_hopper_vs_blackwell(monkeypatch):
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.modeling import (
         Nvfp4Sm90Decoder,
     )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_kv_store_nvfp4 import (
+        qsa_paged_kv_store_nvfp4,
+        qsa_paged_kv_store_nvfp4_sm90,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
+        qsa_paged_sparse_gqa_nvfp4,
+        qsa_paged_sparse_gqa_nvfp4_sm90,
+    )
 
     hopper_decoders = (ShortcutBf16Sm90ForCausalLM.decoder_cls, Mxfp8Sm90Decoder, Nvfp4Sm90Decoder)
     blackwell_decoders = (ShortcutBf16ForCausalLM.decoder_cls, Mxfp8Decoder, Nvfp4Decoder)
@@ -492,11 +520,54 @@ def test_read_streams_dispatch_hopper_vs_blackwell(monkeypatch):
         assert issubclass(cls, Sm90ShortcutDecoder)
         assert cls._read_streams is Sm90ShortcutDecoder._read_streams
         assert cls.bf16_triton_kv is True
+        assert cls.nvfp4_kv_store is qsa_paged_kv_store_nvfp4_sm90
+        assert cls.nvfp4_sparse_gqa is qsa_paged_sparse_gqa_nvfp4_sm90
     for cls in blackwell_decoders:
         assert not issubclass(cls, Sm90ShortcutDecoder)
         assert cls._read_streams is ShortcutDecoder._read_streams
         assert cls.bf16_triton_kv is False
+        assert cls.nvfp4_kv_store is qsa_paged_kv_store_nvfp4
+        assert cls.nvfp4_sparse_gqa is qsa_paged_sparse_gqa_nvfp4
     assert Sm90ShortcutDecoder._read_streams is not ShortcutDecoder._read_streams
+
+    class _DummyManager:
+        pass
+
+    mgr = _DummyManager()
+    for store_op, gqa_op in (
+        (qsa_paged_kv_store_nvfp4_sm90, qsa_paged_sparse_gqa_nvfp4_sm90),
+        (qsa_paged_kv_store_nvfp4, qsa_paged_sparse_gqa_nvfp4),
+    ):
+        state = IndexState(
+            64,
+            [0],
+            1,
+            index_dim=64,
+            nvfp4_kv=True,
+            nvfp4_kv_store=store_op,
+            nvfp4_sparse_gqa=gqa_op,
+        )
+        assert state.nvfp4_kv_store is store_op and state.nvfp4_sparse_gqa is gqa_op
+        layout = SimpleNamespace(nvfp4_planes={}, bf16_planes={}, slot_scale=1, pool=0)
+        state._layouts[mgr] = layout
+        md = SimpleNamespace(
+            kv_cache_manager=mgr,
+            num_seqs=1,
+            num_contexts=1,
+            num_ctx_tokens=1,
+            seq_lens=torch.tensor([1], dtype=torch.int32),
+            seq_lens_cuda=torch.tensor([1], dtype=torch.int32),
+            kv_lens_runtime=torch.tensor([1], dtype=torch.int32),
+            kv_lens_cuda_runtime=torch.tensor([1], dtype=torch.int32),
+            kv_cache_block_offsets=torch.zeros((1, 1, 2, 1), dtype=torch.int32),
+            max_seq_len=64,
+        )
+        prefill = state.prefill_plan(md, 1)
+        assert prefill.nvfp4_kv_store is store_op and prefill.nvfp4_sparse_gqa is gqa_op
+        state._rows = torch.arange(1, dtype=torch.int32)
+        state._width = 64
+        decode = state.decode_plan(md, 1)
+        assert decode.nvfp4_kv_store is store_op and decode.nvfp4_sparse_gqa is gqa_op
     for causal_cls in (ShortcutBf16Sm90ForCausalLM, ShortcutMxfp8Sm90ForCausalLM):
         assert causal_cls.get_model_defaults(None) == {
             "kv_cache_config": {"free_gpu_memory_fraction": 0.6}
@@ -512,6 +583,12 @@ def test_read_streams_dispatch_hopper_vs_blackwell(monkeypatch):
     factors = torch.randn(4, dtype=torch.float32)
     weight = torch.ones(16, dtype=torch.bfloat16)
 
+    expected_sm90 = (
+        ((streams[:, 0] * factors[0] + streams[:, 1] * factors[1]) + streams[:, 2] * factors[2])
+        + streams[:, 3] * factors[3]
+    ).to(weight.dtype)
+    expected_sm100 = torch.matmul(factors, streams).to(weight.dtype)
+
     matmul_calls = 0
     orig_matmul = torch.matmul
 
@@ -523,8 +600,10 @@ def test_read_streams_dispatch_hopper_vs_blackwell(monkeypatch):
     monkeypatch.setattr(torch, "matmul", _spy_matmul)
     sm90_out = Sm90ShortcutDecoder._read_streams(stub, streams, factors, weight)
     assert matmul_calls == 0
+    assert torch.equal(sm90_out, expected_sm90)
     sm100_out = ShortcutDecoder._read_streams(stub, streams, factors, weight)
     assert matmul_calls == 1
+    assert torch.equal(sm100_out, expected_sm100)
     torch.testing.assert_close(sm90_out, sm100_out, rtol=1e-2, atol=1e-2)
 
 
@@ -615,6 +694,9 @@ def test_pp_zero_local_attention_binds_cache_once(monkeypatch: pytest.MonkeyPatc
     ):
         dec = _make_decoder(block_types, pp_rank, mtp=True)
         assert (dec.index is not None) is expect_index
+        if dec.index is not None:
+            assert dec.index.nvfp4_kv_store is dec_mod.Sm90ShortcutDecoder.nvfp4_kv_store
+            assert dec.index.nvfp4_sparse_gqa is dec_mod.Sm90ShortcutDecoder.nvfp4_sparse_gqa
         bind_calls = 0
         index_bind_calls = 0
         orig_bind = dec._bind_cache_layout

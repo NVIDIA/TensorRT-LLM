@@ -710,6 +710,7 @@ def _sparse_gqa_nvfp4(
     query_positions: Optional[torch.Tensor] = None,
     compress_ratio: Optional[int] = None,
     batch_invariant: bool = False,
+    has_fp4_cvt: bool = True,
 ) -> torch.Tensor:
     """Sparse GQA over the selected tokens of an NVFP4 HND paged pool (see the entry)."""
     if q.ndim != 3:
@@ -807,7 +808,6 @@ def _sparse_gqa_nvfp4(
         v_scale_cache.stride(0),
         v_scale_cache.stride(1),
     )
-    has_fp4_cvt = torch.cuda.get_device_capability(q.device)[0] >= 10
     if not batch_invariant and query_positions is not None and rows * num_kv_heads > 512:
         final_topk = selected_tokens.shape[1]
         token_topk = final_topk - compress_ratio + 1
@@ -989,7 +989,7 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
     K/V to the pool, and q's projection, norm, RoPE and output gate are not.
     """
 
-    ARCHS = frozenset({Arch.SM_90, Arch.SM_100, Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -1119,7 +1119,8 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
       - `D` a power of two >= 32; `Hq % Hkv == 0`; `tokens_per_block % 4 == 0`.
       - `q` within f16's range: the kernels convert it (the target's q follows its
         RMS norm).
-      - An SM 100-family GPU: the byte decode is `cvt.rn.f16x2.e2m1x2`.
+      - An SM 100-family GPU: the byte decode is `cvt.rn.f16x2.e2m1x2`
+        (`qsa_paged_sparse_gqa_nvfp4_sm90` binds the software e2m1 decode for SM 90).
 
     The callable rejects loudly (ValueError) every operand whose dtype, shape or
     layout it cannot read (the test pins the half-passed prefill pair); `rows ==
@@ -1169,6 +1170,7 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
             query_positions=query_positions,
             compress_ratio=compress_ratio,
             batch_invariant=batch_invariant,
+            has_fp4_cvt=True,
         )
 
     def reference(
@@ -1239,3 +1241,82 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
 
 
 qsa_paged_sparse_gqa_nvfp4 = QsaPagedSparseGqaNvfp4()
+
+
+class QsaPagedSparseGqaNvfp4Sm90(OpWrapper):
+    """Software-decode NVFP4 sparse GQA for Hopper (SM90), matching native SM100+ precision."""
+
+    ARCHS = frozenset({Arch.SM_90})
+    CELLS = QsaPagedSparseGqaNvfp4.CELLS
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale_cache: torch.Tensor,
+        v_scale_cache: torch.Tensor,
+        kv_scale_quant_orig: torch.Tensor,
+        block_table: torch.Tensor,
+        selected_tokens: torch.Tensor,
+        request_indices: torch.Tensor,
+        tokens_per_block: int,
+        softmax_scale: float,
+        query_positions: Optional[torch.Tensor] = None,
+        compress_ratio: Optional[int] = None,
+        batch_invariant: bool = False,
+    ) -> torch.Tensor:
+        return _sparse_gqa_nvfp4(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            k_scale_cache=k_scale_cache,
+            v_scale_cache=v_scale_cache,
+            kv_scale_quant_orig=kv_scale_quant_orig,
+            block_table=block_table,
+            selected_tokens=selected_tokens,
+            request_indices=request_indices,
+            tokens_per_block=tokens_per_block,
+            softmax_scale=softmax_scale,
+            query_positions=query_positions,
+            compress_ratio=compress_ratio,
+            batch_invariant=batch_invariant,
+            has_fp4_cvt=False,
+        )
+
+    def reference(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale_cache: torch.Tensor,
+        v_scale_cache: torch.Tensor,
+        kv_scale_quant_orig: torch.Tensor,
+        block_table: torch.Tensor,
+        selected_tokens: torch.Tensor,
+        request_indices: torch.Tensor,
+        tokens_per_block: int,
+        softmax_scale: float,
+        query_positions: Optional[torch.Tensor] = None,
+        compress_ratio: Optional[int] = None,
+        batch_invariant: bool = False,
+    ) -> torch.Tensor:
+        return qsa_paged_sparse_gqa_nvfp4.reference(
+            q,
+            k_cache,
+            v_cache,
+            k_scale_cache,
+            v_scale_cache,
+            kv_scale_quant_orig,
+            block_table,
+            selected_tokens,
+            request_indices,
+            tokens_per_block,
+            softmax_scale,
+            query_positions=query_positions,
+            compress_ratio=compress_ratio,
+            batch_invariant=batch_invariant,
+        )
+
+
+qsa_paged_sparse_gqa_nvfp4_sm90 = QsaPagedSparseGqaNvfp4Sm90()

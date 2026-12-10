@@ -99,9 +99,11 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget("The text decoder requires BF16 activations.")
     quant = model_config.quant_config.quant_algo
     if compute_capability == (9, 0):
-        # Hopper SKU memory budgets: BF16 needs 8 GPUs (H200), MXFP8 and NVFP4 need 4+ (H200) / 8 (H100).
+        # With H200 HBM the checkpoint weights need at least eight ranks for BF16 and four for MXFP8/NVFP4.
         if quant is None and mapping.world_size < 8:
-            raise NoTarget("The BF16 Nemotron Shortcut checkpoint requires eight GPUs on SM90.")
+            raise NoTarget(
+                "The BF16 Nemotron Shortcut checkpoint requires at least eight GPUs on SM90."
+            )
         if quant == QuantAlgo.MXFP8 and mapping.world_size < 4:
             raise NoTarget(
                 "The MXFP8 Nemotron Shortcut checkpoint requires at least four GPUs on SM90."

@@ -73,8 +73,7 @@ class Nvfp4W4A16Projection(OpWrapper):
     ) -> torch.Tensor:
         if x.shape[0] == 0:
             return x.new_empty((0, weight.shape[0]))
-        # MV2-EXCEPTION(op): W4A16 dequantizes linear NVFP4 weights to BF16 immediately before
-        # cuBLAS GEMM on SM90, keeping checkpoint weights packed in 4-bit HBM storage.
+        # Dequantize linear NVFP4 weights to BF16 right before cuBLAS GEMM to keep HBM storage 4-bit.
         w_bf16 = dequant_nvfp4_2d_triton(
             weight, weight_scale, weight_scale_2, target_dtype=x.dtype, sf_vec_size=16
         )
@@ -140,8 +139,8 @@ class Nvfp4W4A16Experts(OpWrapper):
         ep_rank: int,
         clamp: float,
     ) -> torch.Tensor:
-        # MV2-EXCEPTION(op): active-only dequantization materializes BF16 tiles only for
-        # routed local experts in bounded chunks to cap peak temporary workspace memory.
+        # Active-only dequantization materializes BF16 tiles only for routed local experts
+        # in bounded chunks to cap peak temporary workspace memory.
         return grouped_chunked_experts(
             x,
             expert_ids,

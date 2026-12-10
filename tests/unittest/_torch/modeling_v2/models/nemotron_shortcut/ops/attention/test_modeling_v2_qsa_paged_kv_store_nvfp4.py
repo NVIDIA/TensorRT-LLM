@@ -17,7 +17,8 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_kv_store_nvfp4 import (
-    qsa_paged_kv_store_nvfp4 as op,
+    qsa_paged_kv_store_nvfp4,
+    qsa_paged_kv_store_nvfp4_sm90,
 )
 
 __extra_import_path__ = ["../../../.."]
@@ -26,6 +27,11 @@ from _validating import certifying, validating  # noqa: E402,F401
 assert torch.cuda.is_available(), "qsa_paged_kv_store_nvfp4 requires a CUDA device"
 
 DEV = "cuda"
+op = (
+    qsa_paged_kv_store_nvfp4
+    if torch.cuda.get_device_capability()[0] >= 10
+    else qsa_paged_kv_store_nvfp4_sm90
+)
 DATA_FILL, SCALE_FILL = 0xA5, 0x5A
 QUANT_MODE_NVFP4_KV = 8192
 
@@ -304,8 +310,6 @@ _CELL_PARAMS = [
 
 @pytest.mark.parametrize("cell", _CELL_PARAMS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
-    if cell.spec["thop_append"] and torch.cuda.get_device_capability()[0] < 10:
-        pytest.skip("thop_attention NVFP4 append requires SM100+")
     certifying(op)
     seed = zlib.crc32(cell.why.encode())
     if cell.spec["thop_append"]:
