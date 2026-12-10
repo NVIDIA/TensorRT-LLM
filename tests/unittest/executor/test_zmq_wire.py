@@ -6065,6 +6065,42 @@ def test_zeromq_queue_fileno_after_close_raises_the_documented_error(used) -> No
 
 
 @pytest.mark.skipif(not HAS_PYZMQ, reason="pyzmq not installed")
+def test_zeromq_queue_setup_that_raised_runs_again_at_the_next_use(monkeypatch) -> None:
+    """A client whose first connect raises is not left half set up.
+
+    The next use connects again, and fileno() returns the descriptor of a queue whose setup is
+    done. Fail-before: setup was marked done before the connect, so the second fileno()
+    returned the descriptor of a socket that never connected, with no poller.
+    """
+    from tensorrt_llm.executor.ipc import ZeroMqQueue
+
+    q = ZeroMqQueue(
+        ("tcp://127.0.0.1:1", os.urandom(32)),
+        is_server=False,
+        socket_type=_pyzmq.PUSH,
+        name="test_setup_after_a_failed_connect",
+    )
+    real_connect = type(q.socket).connect
+    calls = []
+
+    def connect(socket, address):
+        calls.append(address)
+        if len(calls) == 1:
+            raise _pyzmq.ZMQError(_pyzmq.EINVAL)
+        return real_connect(socket, address)
+
+    monkeypatch.setattr(type(q.socket), "connect", connect)
+    try:
+        with pytest.raises(_pyzmq.ZMQError):
+            q.fileno()
+        assert q.poller is None
+        assert q.fileno() >= 0
+        assert len(calls) == 2 and q.poller is not None
+    finally:
+        q.close()
+
+
+@pytest.mark.skipif(not HAS_PYZMQ, reason="pyzmq not installed")
 def test_zeromq_queue_close_before_send_raw_noblock() -> None:
     """ZeroMqQueue.send_raw_noblock() returns False cleanly after close() (before or after setup)."""
     from tensorrt_llm.executor.ipc import ZeroMqQueue
