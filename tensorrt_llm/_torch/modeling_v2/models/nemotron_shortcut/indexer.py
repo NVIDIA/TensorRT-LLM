@@ -124,6 +124,8 @@ class IndexPlan:
         *,
         verify_width: int = 1,
         batch_invariant: bool = False,
+        nvfp4_kv_store: Any = qsa_paged_kv_store_nvfp4,
+        nvfp4_sparse_gqa: Any = qsa_paged_sparse_gqa_nvfp4,
     ) -> None:
         self.layout = layout
         self.offsets = offsets
@@ -135,6 +137,8 @@ class IndexPlan:
         self.passes = passes
         self.buffers = buffers
         self.batch_invariant = batch_invariant
+        self.nvfp4_kv_store = nvfp4_kv_store
+        self.nvfp4_sparse_gqa = nvfp4_sparse_gqa
         self.causal_indices = None
         self.block_table = (
             offsets[:, 0] // layout.slot_scale
@@ -231,7 +235,7 @@ class IndexPlan:
         head_dim = packed_dim * 2
         heads = qkv.view(qkv.shape[0], -1, head_dim)
         q, k, v = heads.split((heads.shape[1] - 2 * kv_heads, kv_heads, kv_heads), dim=1)
-        qsa_paged_kv_store_nvfp4(
+        self.nvfp4_kv_store(
             k,
             v,
             k_data,
@@ -245,7 +249,7 @@ class IndexPlan:
             inv_kv_scales,
         )
         selected = self.select(layer, index_q)
-        return qsa_paged_sparse_gqa_nvfp4(
+        return self.nvfp4_sparse_gqa(
             q,
             k_data,
             v_data,
@@ -326,6 +330,8 @@ class IndexState:
         batch_invariant: bool = False,
         nvfp4_kv: bool = False,
         bf16_triton_kv: bool = False,
+        nvfp4_kv_store: Any = qsa_paged_kv_store_nvfp4,
+        nvfp4_sparse_gqa: Any = qsa_paged_sparse_gqa_nvfp4,
     ) -> None:
         if topk <= 0 or topk % 4:
             raise ValueError("Token-sparse attention requires a positive top-k divisible by four")
@@ -336,6 +342,8 @@ class IndexState:
         self.batch_invariant = batch_invariant
         self.nvfp4_kv = nvfp4_kv
         self.bf16_triton_kv = bf16_triton_kv and not nvfp4_kv
+        self.nvfp4_kv_store = nvfp4_kv_store
+        self.nvfp4_sparse_gqa = nvfp4_sparse_gqa
         self._layouts: weakref.WeakKeyDictionary[object, _Layout] = weakref.WeakKeyDictionary()
         self._rows: torch.Tensor | None = None
         self._width = 0
@@ -443,6 +451,8 @@ class IndexState:
                 n_rows - md.num_ctx_tokens, md.num_seqs - md.num_contexts
             ),
             batch_invariant=self.batch_invariant,
+            nvfp4_kv_store=self.nvfp4_kv_store,
+            nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
         )
 
     def plan(self, md: Any, n_rows: int) -> IndexPlan:
@@ -504,4 +514,6 @@ class IndexState:
             buffers,
             verify_width=width_per_request,
             batch_invariant=self.batch_invariant,
+            nvfp4_kv_store=self.nvfp4_kv_store,
+            nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
         )

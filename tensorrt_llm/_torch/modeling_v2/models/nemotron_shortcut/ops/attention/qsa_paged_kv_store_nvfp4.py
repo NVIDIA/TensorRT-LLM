@@ -10,8 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SM10X_ARCHS
 
 #: Values per e4m3 block scale, and e2m1 values per stored byte.
 _SF_VEC = 16
@@ -275,6 +275,7 @@ def _store_nvfp4(
     block_table: torch.Tensor,
     tokens_per_block: int,
     kv_scale_orig_quant: torch.Tensor,
+    has_fp4_cvt: bool = True,
 ) -> None:
     """Quantize rows of K and V to NVFP4 and store them into their pages (see the entry)."""
     if k.ndim != 3 or v.shape != k.shape:
@@ -326,7 +327,6 @@ def _store_nvfp4(
         raise ValueError("NVFP4 K/V store: every operand must be on k's CUDA device")
     if rows == 0:
         return
-    has_fp4_cvt = torch.cuda.get_device_capability(k.device)[0] >= 10
     _qsa_paged_kv_store_nvfp4_kernel[(rows, heads)](
         k,
         v,
@@ -422,7 +422,7 @@ class QsaPagedKvStoreNvfp4(OpWrapper):
     of K are the caller's; the QSA index plane is not touched.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = SM10X_ARCHS
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -555,6 +555,7 @@ class QsaPagedKvStoreNvfp4(OpWrapper):
             block_table=block_table,
             tokens_per_block=tokens_per_block,
             kv_scale_orig_quant=kv_scale_orig_quant,
+            has_fp4_cvt=True,
         )
         return k_cache, v_cache, k_scale_cache, v_scale_cache
 
@@ -617,3 +618,71 @@ class QsaPagedKvStoreNvfp4(OpWrapper):
 
 
 qsa_paged_kv_store_nvfp4 = QsaPagedKvStoreNvfp4()
+
+
+class QsaPagedKvStoreNvfp4Sm90(OpWrapper):
+    """Software-conversion NVFP4 K/V store for Hopper (SM90), bitwise equal to native SM100+."""
+
+    ARCHS = frozenset({Arch.SM_90})
+    CELLS = tuple(c for c in QsaPagedKvStoreNvfp4.CELLS if not c.spec["thop_append"])
+
+    def __call__(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale_cache: torch.Tensor,
+        v_scale_cache: torch.Tensor,
+        request_indices: torch.Tensor,
+        logical_positions: torch.Tensor,
+        block_table: torch.Tensor,
+        tokens_per_block: int,
+        kv_scale_orig_quant: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _store_nvfp4(
+            k=k,
+            v=v,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            k_scale_cache=k_scale_cache,
+            v_scale_cache=v_scale_cache,
+            request_indices=request_indices,
+            logical_positions=logical_positions,
+            block_table=block_table,
+            tokens_per_block=tokens_per_block,
+            kv_scale_orig_quant=kv_scale_orig_quant,
+            has_fp4_cvt=False,
+        )
+        return k_cache, v_cache, k_scale_cache, v_scale_cache
+
+    def reference(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale_cache: torch.Tensor,
+        v_scale_cache: torch.Tensor,
+        request_indices: torch.Tensor,
+        logical_positions: torch.Tensor,
+        block_table: torch.Tensor,
+        tokens_per_block: int,
+        kv_scale_orig_quant: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return qsa_paged_kv_store_nvfp4.reference(
+            k,
+            v,
+            k_cache,
+            v_cache,
+            k_scale_cache,
+            v_scale_cache,
+            request_indices,
+            logical_positions,
+            block_table,
+            tokens_per_block,
+            kv_scale_orig_quant,
+        )
+
+
+qsa_paged_kv_store_nvfp4_sm90 = QsaPagedKvStoreNvfp4Sm90()

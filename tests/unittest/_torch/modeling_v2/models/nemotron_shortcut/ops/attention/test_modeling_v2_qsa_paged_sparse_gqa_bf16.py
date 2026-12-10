@@ -96,6 +96,7 @@ def test_batch_invariant_matches_single_row_bitwise():
         assert torch.equal(batched[r : r + 1], single)
 
 
+# MV2-EXCEPTION(unit-test): regression test; leading all-padded (-1) tiles produced NaN in #23484
 @pytest.mark.parametrize("batch_invariant", [True, False], ids=["batch_invariant", "splitk"])
 def test_leading_padded_tile_matches_reference(batch_invariant: bool):
     spec = {**qsa_paged_sparse_gqa_bf16.CELLS[1].spec, "rows": 3, "topk": 128}
