@@ -180,15 +180,15 @@ def _draft_r2_k(
             t_start = wt_base + inc_t - nt
             mTE = cute.make_tensor(
                 cute.make_ptr(Int32, tile_exp_base, cute.AddressSpace.gmem, assumed_align=4),
-                cute.make_layout((1024,), stride=(1,)),
+                cute.make_layout((1 << 20,), stride=(1,)),
             )  # noqa: E501
             mTM0 = cute.make_tensor(
                 cute.make_ptr(Int32, tile_m0_base, cute.AddressSpace.gmem, assumed_align=4),
-                cute.make_layout((1024,), stride=(1,)),
+                cute.make_layout((1 << 20,), stride=(1,)),
             )  # noqa: E501
             mTMC = cute.make_tensor(
                 cute.make_ptr(Int32, tile_mcnt_base, cute.AddressSpace.gmem, assumed_align=4),
-                cute.make_layout((1024,), stride=(1,)),
+                cute.make_layout((1 << 20,), stride=(1,)),
             )  # noqa: E501
             mNMT = cute.make_tensor(
                 cute.make_ptr(Int32, num_mtiles_base, cute.AddressSpace.gmem, assumed_align=4),
@@ -472,7 +472,7 @@ def fp8_draft_moe_fast(
     chunk = max(1, (m + n_chunks - 1) // n_chunks)
     assert chunk <= 128 and local_num_experts in (16, 32, 64, 128)
     max_rows = m * top_k
-    max_mt = min(512, (max_rows + bm - 1) // bm + local_num_experts)
+    max_mt = (max_rows + bm - 1) // bm + local_num_experts
 
     rkey = (dev_idx, n_chunks, chunk, local_num_experts, top_k, bm, False)
     rfns = _ROUTE_CACHE.get(rkey)
@@ -512,24 +512,29 @@ def fp8_draft_moe_fast(
         rfns = (f1, f2)
         _ROUTE_CACHE[rkey] = rfns
 
-    wkey = (dev_idx, m, h, i_dim, local_num_experts, top_k, bm)
+    wkey = (dev_idx, h, i_dim, local_num_experts, top_k, bm)
     ws = _WS_CACHE.get(wkey)
-    if ws is None:
+    if ws is None or ws["max_m"] < m:
+        ws_m = max(m, 2048) if not torch.cuda.is_current_stream_capturing() else m
+        ws_rows = ws_m * top_k
+        ws_mt = (ws_rows + bm - 1) // bm + local_num_experts
         ws = dict(
+            max_m=ws_m,
             part=torch.empty((n_chunks, local_num_experts), dtype=torch.int32, device=dev),
-            tok_cnt=torch.empty((m,), dtype=torch.int32, device=dev),
-            tok_ids=torch.empty((max_rows,), dtype=torch.int32, device=dev),
-            tok_wts=torch.empty((max_rows,), dtype=torch.float32, device=dev),
-            tok_map=torch.empty((m, top_k), dtype=torch.int32, device=dev),
-            tile_exp=torch.empty((1024,), dtype=torch.int32, device=dev),
-            tile_m0=torch.empty((1024,), dtype=torch.int32, device=dev),
-            tile_mcnt=torch.empty((1024,), dtype=torch.int32, device=dev),
+            tok_cnt=torch.empty((ws_m,), dtype=torch.int32, device=dev),
+            tok_ids=torch.empty((ws_rows,), dtype=torch.int32, device=dev),
+            tok_wts=torch.empty((ws_rows,), dtype=torch.float32, device=dev),
+            tok_map=torch.empty((ws_m, top_k), dtype=torch.int32, device=dev),
+            tile_exp=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
+            tile_m0=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
+            tile_mcnt=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
             num_mtiles=torch.empty((1,), dtype=torch.int32, device=dev),
-            mid_q=torch.empty((max_rows, i_dim), dtype=torch.float8_e4m3fn, device=dev),
-            mid_s=torch.empty((max_rows, i_dim // 128), dtype=torch.float32, device=dev),
-            fc2_out=torch.empty((max_rows, h), dtype=torch.bfloat16, device=dev),
+            mid_q=torch.empty((ws_rows, i_dim), dtype=torch.float8_e4m3fn, device=dev),
+            mid_s=torch.empty((ws_rows, i_dim // 128), dtype=torch.float32, device=dev),
+            fc2_out=torch.empty((ws_rows, h), dtype=torch.bfloat16, device=dev),
         )
-        _WS_CACHE[wkey] = ws
+        if not torch.cuda.is_current_stream_capturing():
+            _WS_CACHE[wkey] = ws
 
     if pre_routed is not None:
         topk_ids, topk_wts = pre_routed
@@ -559,8 +564,8 @@ def fp8_draft_moe_fast(
         int(local_expert_offset),
         st,
     )
-    # Tight upper bound on live M-tiles for grid launch (handles EP4/EP8/EP16!)
-    grid_mt = min(max_mt, max(96, local_num_experts * 2))
+    # Full worst-case M-tile upper bound (unused tiles exit immediately via `t_id >= n_mt`).
+    grid_mt = max_mt
     _fp8_draft_fc1_flat_k[(grid_mt, i_dim // 128)](
         xq,
         xsf,
@@ -582,7 +587,6 @@ def fp8_draft_moe_fast(
         EXACT_REQUANT_Y1=exact_requant_y1,
         num_warps=4,
         num_stages=3,
-        launch_pdl=True,
     )
     _fp8_draft_fc2_flat_k[(grid_mt, h // 128)](
         ws["mid_q"],
@@ -602,7 +606,6 @@ def fp8_draft_moe_fast(
         BK=128,
         num_warps=4,
         num_stages=3,
-        launch_pdl=True,
     )
     out = torch.empty((m, h), dtype=torch.bfloat16, device=dev)
     _draft_finalize_bf16_k[(m, h // 512)](
@@ -615,6 +618,5 @@ def fp8_draft_moe_fast(
         MAX_K=top_k,
         BLOCK_H=512,
         num_warps=4,
-        launch_pdl=True,
     )
     return out

@@ -26,9 +26,9 @@ def _ldg_v2(addr: Int64, *, loc=None, ip=None):
     st = llvm.inline_asm(
         llvm.StructType.get_literal([_T.i32(), _T.i32()]),
         [addr.ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.v2.b32 {$0,$1}, [$2];",
+        "ld.global.v2.b32 {$0,$1}, [$2];",
         "=r,=r,l",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,

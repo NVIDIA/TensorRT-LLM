@@ -215,3 +215,25 @@ def test_verify_hands_the_replay_the_commit(monkeypatch, ikc):
     else:
         assert "in_kernel_commit" not in kw and kw["use_all_layer_commit"] is True
         assert kw["config"] == M._gdn_replay_map(n)
+
+
+@pytest.mark.cpu_only
+def test_ikc_bind_silent_when_unset_and_norm_follows_commit_mapping(monkeypatch):
+    """Unset default-on `DP_GDN_COMMIT_IN_REPLAY_ENV` emits no warning when max_batch < lo, and
+    `_gdn_lean_step` skips `step.rnorm` when the committing mapping does not support norm mode."""
+    warned = []
+    monkeypatch.delenv(M.DP_GDN_COMMIT_IN_REPLAY_ENV, raising=False)
+    monkeypatch.delenv(M.DP_GDN_COMMIT_IN_REPLAY_MAP_ENV, raising=False)
+    monkeypatch.setattr(M.logger, "warning", warned.append)
+    small_core = _core(ikc=None)
+    small_core._gdn_xsave_all = torch.empty(1, 8, 4, 1)  # max_batch=8 < lo=16
+    _bind(monkeypatch, small_core, _State())
+    assert small_core._gdn_ikc is None and warned == []
+
+    # When commit-in-replay mapping does not support norm (`tpc=4`), step.rnorm stays False.
+    core = _core(ikc=(16, 32, dict(tpc=4, warps=4, pf=0, minb=4, early_acc=True)))
+    core._gdn_rnorm = frozenset({16})
+    core._gdn_ikc_norm_ok = False
+    M._gdn_lean_step(core, 16, 64, 4)
+    assert core._gdn_step.ikc is True
+    assert core._gdn_step.rnorm is False

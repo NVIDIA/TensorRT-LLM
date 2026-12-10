@@ -313,6 +313,9 @@ class IdxFp8CuteFlatV2:
             _cp16z_cg(dst0 + k * K_LD + 16 * (c0 ^ swz), src + 16 * c0, nb)
             _cp16z_cg(dst0 + k * K_LD + 16 * (c1 ^ swz), src + 16 * c1, nb)
         cute.arch.cp_async_commit_group()
+        # Synchronize before returning so the next `_issue_tile` cannot overwrite `s_pg` while
+        # warps are still reading page indices from it.
+        cute.arch.sync_threads()
 
     @cute.kernel
     def kernel(
@@ -557,6 +560,10 @@ class IdxFp8CuteFlatV2:
                                 tok_stride_bytes,
                                 max_vis,
                             )
+                        else:
+                            # Keep `stages - 1` cp.async groups in flight so `cp_async_wait_group(stages - 2)`
+                            # still waits for the tail tiles to land in `s_ring` before MMA reads them.
+                            cute.arch.cp_async_commit_group()
                         tile_base = s_ring + buf * (bn * K_LD)
                         col0_tile = (first + j) * bn
                         for tw in cutlass.range_constexpr(ntw):

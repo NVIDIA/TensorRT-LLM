@@ -70,21 +70,20 @@ rows (`_sparse_gqa_nvfp4_context`); and the opt-in FP8 / NVFP4 copies of the den
 projections and heads (`_ONE_RANK_SWITCHES`: `_DENSE_FP8_ENV`, `_GDN_INPROJ_NVFP4_ENV`,
 `_TARGET_HEAD_NVFP4_ENV`, `_MTP_HEAD_NVFP4_ENV`, `_MTP_MOE_NVFP4_ENV`, `_MTP_DENSE_FP8_ENV`).
 
-**tep4.** A rank of attention TP4 with 128-expert windows takes some of those forms at its shard
-for a captured generation-only step (`tep_fast`, `TEP_FAST_DECODE_ENV`, on by default): the
-decode hyper-connection sites' rows pairs (`hc_decode_pairs`), the CuTe split-K sparse GQA over
-its e4m3 KV head, and the MoE route front over its own rows. With `TEP_FINAR_ENV` (opt-in) such a
-MoE block's finalize and TP all-reduce are one Lamport launch (`ops/moe/tep_finalize_allreduce`),
-and with `TEP_FINAR_SHARED_ENV` (opt-in) that launch also adds the rank's quarter of the shared
-expert at `_TEP_FINAR_SHARED_ROWS` rows;
-with `TEP_MOE_FRONT_ENV` (opt-in) its router GEMM runs in the front's launch
-(`ops/moe/moe_decode_front__decode`). With `TEP_INDEX_PREFETCH_ENV` (opt-in) a verify step's
-trunk index scores at 1-2 requests read their keys before the PDL wait on the attention decode
-prologue. With `TEP_GQA_E4M3_ENV` (opt-in) the decode GQA of the trunk and the draft layer runs
-on the half-height e4m3 entry (`qsa_paged_sparse_gqa_e4m3_decode`) instead of the split-K one.
-With `TEP_DRAFT_LAYER_ENV` (opt-in) a generation-only
-draft step runs the draft layer on the one-rank decode form at the rank's shard
-(`DecodeTarget._mtp_layer`), a draft-extend step's continuing rows included.
+**tep4 / tep8.** A rank of attention TP4/TP8 with 128- or 64-expert windows takes some of those
+forms at its shard for a captured generation-only step (`tep_fast`, `TEP_FAST_DECODE_ENV`, on by
+default): the decode hyper-connection sites' rows pairs (`hc_decode_pairs`), the CuTe split-K
+sparse GQA over its e4m3 KV head, and the MoE route front over its own rows. On qualified TEP
+deployments these six forms also default on (opt-out with `=0`): `TEP_FINAR_ENV` folds a MoE
+block's finalize and TP all-reduce into one Lamport launch (`ops/moe/tep_finalize_allreduce`),
+and `TEP_FINAR_SHARED_ENV` also adds the rank's shard of the shared expert at
+`_TEP_FINAR_SHARED_ROWS` rows; `TEP_MOE_FRONT_ENV` runs the router GEMM in the front's launch
+(`ops/moe/moe_decode_front__decode`); `TEP_INDEX_PREFETCH_ENV` prefetches trunk index keys at
+1-2 requests before the PDL wait on the attention decode prologue; `TEP_GQA_E4M3_ENV` runs decode
+GQA of the trunk and draft layer on the half-height e4m3 entry (`qsa_paged_sparse_gqa_e4m3_decode`)
+instead of the split-K one; and `TEP_DRAFT_LAYER_ENV` runs a generation-only draft step on the
+one-rank decode form at the rank's shard (`DecodeTarget._mtp_layer`), a draft-extend step's
+continuing rows included.
 
 **QSA sparse attention.** The index plane is maintained on every step so a request can
 cross `dense_seq_len_threshold` later without rebuilding its prefix; above it the sparse
@@ -2628,7 +2627,8 @@ TEP_DRAFT_LAYER_ENV = "TRTLLM_QWEN4_EXP_TEP_DRAFT_LAYER"
 
 def _tep_draft_layer(core) -> bool:
     """`TEP_DRAFT_LAYER_ENV` at this core's layout: whether a tep4 rank with MTP runs the draft
-    layer as `DecodeTarget._mtp_layer`. Off by default; set where it cannot apply, one warning."""
+    layer as `DecodeTarget._mtp_layer`. On by default for qualified tep4+MTP deployments (opt-out
+    with `=0`); explicitly set where it cannot apply, one warning."""
     if not _switch(TEP_DRAFT_LAYER_ENV, default=True):
         return False
     if _tep4_layout(core) and core.mtp_enabled:
@@ -3709,11 +3709,15 @@ def _gdn_ikc_bind(core, cm, state) -> None:
     p = core._gdn_xsave_all.shape[2]
     hi = min(hi, core._gdn_xsave_all.shape[1])
     if not hasattr(state, "commit_all_layers") or hi < lo:
-        logger.warning(f"{DP_GDN_COMMIT_IN_REPLAY_ENV} set but not engaged at rank {core.dp_rank}")
+        if os.environ.get(DP_GDN_COMMIT_IN_REPLAY_ENV, "").strip():
+            logger.warning(
+                f"{DP_GDN_COMMIT_IN_REPLAY_ENV} set but not engaged at rank {core.dp_rank}"
+            )
         return
+    ikc_norm_ok = bool(_cr.norm_tpc_ok(lo, p, True, cfg))
     try:
         for norm in (False, True):
-            if norm and not _cr.norm_tpc_ok(lo, p, True, cfg):
+            if norm and not ikc_norm_ok:
                 continue
             kw = _cr._kernel_kw(
                 lo, p, core.num_k_heads, core.num_v_heads, commit=True, pdl=_GDN_REPLAY_PDL,
@@ -3742,6 +3746,7 @@ def _gdn_ikc_bind(core, cm, state) -> None:
         state.commit_all_layers = commit_all_layers
         setattr(state, _GDN_IKC_WRAPPED, core)
     core._gdn_ikc = (lo, hi, cfg)
+    core._gdn_ikc_norm_ok = ikc_norm_ok
     logger.info(
         f"DP GDN commit in replay ({DP_GDN_COMMIT_IN_REPLAY_ENV}): rank {core.dp_rank}, "
         f"{lo}..{hi} requests, mapping {cfg} (bind {core._binds})"
@@ -3760,16 +3765,19 @@ def _gdn_lean_step(core, num_gens: int, rows: int, p: int) -> None:
         _gdn_lean_seen(
             core, "conv lean", rows, "rows (gdn_conv_lean, gdn_promote_x, PDL gated norm)"
         )
-        if num_gens in getattr(core, "_gdn_rnorm", ()):
-            step.rnorm = True
-            _gdn_lean_seen(
-                core, "replay norm bf16", num_gens, "requests (the gated norm in the replay)"
-            )
         ikc = getattr(core, "_gdn_ikc", None)
         if ikc is not None and ikc[0] <= num_gens <= ikc[1]:
             step.ikc = True
             _gdn_lean_seen(
                 core, "commit in replay", num_gens, "requests (no all-layer commit launch)"
+            )
+        # When commit-in-replay overrides the launch config, only fuse gated norm if the
+        # committing mapping itself supports norm mode (`_gdn_ikc_norm_ok`).
+        ikc_allows_norm = not step.ikc or bool(getattr(core, "_gdn_ikc_norm_ok", True))
+        if ikc_allows_norm and num_gens in getattr(core, "_gdn_rnorm", ()):
+            step.rnorm = True
+            _gdn_lean_seen(
+                core, "replay norm bf16", num_gens, "requests (the gated norm in the replay)"
             )
         if rows in getattr(core, "_gdn_inconv", {}):
             step.inconv = True
@@ -5312,8 +5320,6 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
             f"it serves a dep8 rank on SM103 on the host-index Lamport transport "
             f"({DP_MOE_COMM_ENV}=lamport_step)"
         )
-    elif st is None or not st.tactics:
-        why = f"it needs the dep8 route front ({DP_ROUTE_FRONT_ENV})"
     if why:
         if os.environ.get(DP_MOE_PACK_GATHER_ENV, "").strip():
             logger.warning(f"{DP_MOE_PACK_GATHER_ENV} is set but ignored: {why}")
@@ -5322,60 +5328,70 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
 
     dist = Distributed.get(core.mapping)
     pk, error = None, ""
-    try:
-        with torch.cuda.device(device):
-            gather = _PackGather(trip, core.hidden, core.num_experts)
-            rows = set()
-            for g in sorted(st.tactics):
-                tile = int(st.tactics[g][0])
-                if _route_front_compile(
-                    g,
-                    core.hidden,
-                    core.hidden,
-                    core.local_experts,
-                    tile,
-                    st.fast2.get(g, 0),
-                    True,
-                    **_route_front_early_kw(st, g),
-                ):
-                    rows.add(g)
-            mids, mid_rows = {}, set()
-            if mode == "mid":
-                layers = core._decode._layers
-                for L in layers:
-                    mids[L.router.data_ptr()] = MidWeight(L.router.t())
-                own = sorted({g // trip.world for g in rows if g // trip.world <= _MID_ROWS_MAX})
-                if own:
-                    mw = mids[layers[0].router.data_ptr()]
-                    mid_rows_precompile(mw, min(own), max(own))
-                    gen = torch.Generator(device=device).manual_seed(20261127)
-                    for r in own:
-                        if _dp_router_front_check(mw, r, gen, device) == 0:
-                            mid_rows.add(r)
-            pk = _DpPack(gather, frozenset(rows), mids, frozenset(mid_rows))
-            _dec = getattr(core, "_decode", None)
-            if _PACK_FUSED_RS and _dec is not None:
-                _rs_gug_w = {}
-                for _Ly in _dec._layers:
-                    if _Ly.router.dtype == torch.bfloat16 and _Ly.sh_gug.dtype == torch.bfloat16:
-                        _cat = torch.cat([_Ly.router.t(), _Ly.sh_gug.t()], dim=0)
-                        _pad_n = (-int(_cat.shape[0])) % 8
-                        if _pad_n:
-                            _cat = torch.cat(
-                                [
-                                    _cat,
-                                    torch.zeros(
-                                        (_pad_n, _cat.shape[1]),
-                                        dtype=_cat.dtype,
-                                        device=_cat.device,
-                                    ),
-                                ],
-                                dim=0,
-                            )
-                        _rs_gug_w[_Ly.router.data_ptr()] = _cat.contiguous().t()
-                pk.rs_gug_w = _rs_gug_w
-    except Exception as e:  # noqa: BLE001 -- every rank decides together below
-        error = f"{type(e).__name__}: {e}"
+    if st is None or not st.tactics:
+        # `_route_front_build` can return None on a single rank after its local window check;
+        # vote via `tp_allgather(error)` below instead of exiting early and stranding peers.
+        error = f"it needs the dep8 route front ({DP_ROUTE_FRONT_ENV})"
+    else:
+        try:
+            with torch.cuda.device(device):
+                gather = _PackGather(trip, core.hidden, core.num_experts)
+                rows = set()
+                for g in sorted(st.tactics):
+                    tile = int(st.tactics[g][0])
+                    if _route_front_compile(
+                        g,
+                        core.hidden,
+                        core.hidden,
+                        core.local_experts,
+                        tile,
+                        st.fast2.get(g, 0),
+                        True,
+                        **_route_front_early_kw(st, g),
+                    ):
+                        rows.add(g)
+                mids, mid_rows = {}, set()
+                if mode == "mid":
+                    layers = core._decode._layers
+                    for L in layers:
+                        mids[L.router.data_ptr()] = MidWeight(L.router.t())
+                    own = sorted(
+                        {g // trip.world for g in rows if g // trip.world <= _MID_ROWS_MAX}
+                    )
+                    if own:
+                        mw = mids[layers[0].router.data_ptr()]
+                        mid_rows_precompile(mw, min(own), max(own))
+                        gen = torch.Generator(device=device).manual_seed(20261127)
+                        for r in own:
+                            if _dp_router_front_check(mw, r, gen, device) == 0:
+                                mid_rows.add(r)
+                pk = _DpPack(gather, frozenset(rows), mids, frozenset(mid_rows))
+                _dec = getattr(core, "_decode", None)
+                if _PACK_FUSED_RS and _dec is not None:
+                    _rs_gug_w = {}
+                    for _Ly in _dec._layers:
+                        if (
+                            _Ly.router.dtype == torch.bfloat16
+                            and _Ly.sh_gug.dtype == torch.bfloat16
+                        ):
+                            _cat = torch.cat([_Ly.router.t(), _Ly.sh_gug.t()], dim=0)
+                            _pad_n = (-int(_cat.shape[0])) % 8
+                            if _pad_n:
+                                _cat = torch.cat(
+                                    [
+                                        _cat,
+                                        torch.zeros(
+                                            (_pad_n, _cat.shape[1]),
+                                            dtype=_cat.dtype,
+                                            device=_cat.device,
+                                        ),
+                                    ],
+                                    dim=0,
+                                )
+                            _rs_gug_w[_Ly.router.data_ptr()] = _cat.contiguous().t()
+                    pk.rs_gug_w = _rs_gug_w
+        except Exception as e:  # noqa: BLE001 -- every rank decides together below
+            error = f"{type(e).__name__}: {e}"
     errors = [e for e in dist.tp_allgather(error) if e]
     if errors:
         if os.environ.get(DP_MOE_PACK_GATHER_ENV, "").strip():
@@ -8647,6 +8663,7 @@ def _mtp_index_branch(
         req_idx,
         logical,
         tokens_per_block,
+        clear_pos0=bool(is_prefill_step),
     )
     return _index_query(core, index_scratch)
 
@@ -8726,6 +8743,7 @@ def _mtp_moe_block(
                         core.topk,
                         bm=_DRAFT_MOE_BM,
                         exact_requant_y1=True,
+                        pre_routed=None if route else (topk_ids, topk_w),
                     )
                 )
             else:
@@ -10894,9 +10912,10 @@ def _tep_tpsum_build(core, device):
     elif device.type != "cuda" or torch.cuda.get_device_capability(device) != archs.SM_103:
         why = "it serves SM103 CUDA devices"
     elif core.mapping.is_multi_node():
+        from tensorrt_llm._torch.distributed.communicator import Distributed
         from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 
-        if not MnnvlMemory.supports_mnnvl():
+        if not all(Distributed.get(core.mapping).tp_allgather(bool(MnnvlMemory.supports_mnnvl()))):
             why = "the TP group spans nodes without MNNVL"
     if why is None and core.hidden != _TEP_FINAR.HIDDEN:
         why = f"hidden {core.hidden}"
@@ -10973,9 +10992,10 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
     if not getattr(core, "tep_fast", False) or world not in (4, 8):
         why = f"it needs a tep4/tep8 rank with {TEP_FAST_DECODE_ENV} on"
     elif core.mapping.is_multi_node():
+        from tensorrt_llm._torch.distributed.communicator import Distributed
         from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 
-        if not MnnvlMemory.supports_mnnvl():
+        if not all(Distributed.get(core.mapping).tp_allgather(bool(MnnvlMemory.supports_mnnvl()))):
             why = "the TP group spans nodes without MNNVL"
     if why is None and (core.hidden, core.topk) != (_TEP_FINAR.HIDDEN, _TEP_FINAR.TOP_K):
         why = f"hidden {core.hidden}, top-{core.topk}"
@@ -11023,7 +11043,7 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
     if not int(ok.item()):
         raise RuntimeError(
             f"{TEP_FINAR_ENV}: the fused finalize all-reduce failed its build check on a rank "
-            f"(this rank, rows {list(rows)}: {[v[0] for v in verdicts]}); unset the switch"
+            f"(this rank, rows {list(rows)}: {[v[0] for v in verdicts]}); set {TEP_FINAR_ENV}=0"
         )
     logger.info(
         f"MoE finalize all-reduce ({TEP_FINAR_ENV}={mode}): rank {rank} of {world}, "
@@ -11273,6 +11293,13 @@ def _routed_experts(
             )
             parts.append(_out_c)
         else:
+            assert (
+                getattr(core, "_eplb544_slots", None) is None
+                and getattr(core, "_eplb544_dir4", None) is None
+            ), (
+                "TRTLLM_QWEN4_EXP_EPLB544_JSON is incompatible with trtllm-gen logits-routed "
+                "fallback; enable DEP CuTeDSL MoE (TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=1)"
+            )
             parts.append(
                 fp4_block_scale_moe_renorm_routed(
                     logits,
@@ -12075,10 +12102,12 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
     if errors:
         notes.append(f"fin / inject not built: {errors[0]}")
         return
+    smax_cap = getattr(fold, "smax", 0) or _rs_inject_op.MAX_ROWS
     rows_list = [
         r
         for r in own
-        if (fold.world > 16 or fold.ctas(r) is not None) and r <= _rs_inject_op.MAX_ROWS
+        if (fold.world > 16 or fold.ctas(r) is not None)
+        and r <= min(_rs_inject_op.MAX_ROWS, smax_cap)
     ]
     forms = [(True, False)] if "fin" in want else []
     forms += [(False, True)] if "inject" in want else []
@@ -12578,20 +12607,39 @@ def _dp_a2a_fc12_build(core, a2a: _DpA2a, device, notes: list[str]) -> None:
     from tensorrt_llm._torch.distributed.communicator import Distributed
 
     dist = Distributed.get(core.mapping)
+    fb, fb_err = None, ""
     try:
         fb = _load_fc12_bridge()
         core._fc12_bridge_mod = fb
     except Exception as e:
-        notes.append(f"DEP_FUSED_FC12 unavailable: {type(e).__name__}: {e}")
-        return
-    gate_max = fb.fc12_max_m()
-    fc12_rows = sorted(
-        g for g in a2a.routed if g < gate_max and int(a2a.states[g].tactics[g][0]) == 128
+        fb_err = f"{type(e).__name__}: {e}"
+    gate_max = fb.fc12_max_m() if fb is not None else 0
+    local_fc12_rows = (
+        sorted(g for g in a2a.routed if g < gate_max and int(a2a.states[g].tactics[g][0]) == 128)
+        if fb is not None
+        else []
     )
-    if not fc12_rows:
-        notes.append(f"DEP_FUSED_FC12 skipped: no routed rows < {gate_max} with tile=128")
+    # Include decode CUDA-graph buckets above `DP_MOE_A2A_ROWS` (fallback paths that still read
+    # primary FC1/FC2 weights) so in-place repacking and workspace pre-allocation cover all graphs.
+    graph_max_g = max(
+        (
+            int(b) * core.dp_size * core.max_verify_rows
+            for b in (getattr(core.model_config, "cuda_graph_batch_sizes", None) or ())
+        ),
+        default=0,
+    )
+    local_max_g = max(max(a2a.routed, default=0), graph_max_g)
+    agreed = dist.tp_allgather((fb_err, local_fc12_rows, local_max_g))
+    fb_errs = [e for e, _, _ in agreed if e]
+    if fb_errs:
+        notes.append(f"DEP_FUSED_FC12 unavailable: {fb_errs[0]}")
         return
-    max_g_served = max(a2a.routed)
+    assert fb is not None
+    fc12_rows = sorted(set.intersection(*(set(r) for _, r, _ in agreed)))
+    if not fc12_rows:
+        notes.append(f"DEP_FUSED_FC12 skipped: no agreed routed rows < {gate_max} with tile=128")
+        return
+    max_g_served = max(mg for _, _, mg in agreed)
     dual_copy = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_DUAL_COPY", "0") == "1"
     if max_g_served >= gate_max and not dual_copy:
         notes.append(
@@ -12653,15 +12701,23 @@ def _dp_a2a_fc12_build(core, a2a: _DpA2a, device, notes: list[str]) -> None:
             unfin_ref = _dp_a2a_routed_front(core, a2a, L0, r, gx, gsf, gid, gw, None)
             ref = a2a.fold.run(r, r, None, unfin_ref, None, None, core.eps, close_cpp=False).clone()
             torch.cuda.synchronize(device)
-            # Candidate: SM103 FC12 -> fold_combine across 2 consecutive epochs
+            # Candidate: SM103 FC12 -> fold_combine across 2 consecutive epochs.
+            # Never break early on one rank: every rank finishes every collective round before
+            # `tp_allgather(err)` so no peer can strand inside `fold.run` or `dispatch`.
             core._fc12_ready = True
             for _ep in range(2):
                 unfin_got = _dp_a2a_routed_front(core, a2a, L0, r, gx, gsf, gid, gw, None)
-                got = a2a.fold.run(r, r, None, unfin_got, None, None, core.eps, close_cpp=False)
+                close_round = (not use_fdisp) and (_ep == 1)
+                got = a2a.fold.run(
+                    r, r, None, unfin_got, None, None, core.eps, close_cpp=close_round
+                )
+                if close_round:
+                    a2a.fold.join()
                 torch.cuda.synchronize(device)
                 if not torch.isfinite(got).all():
-                    err = f"non-finite output at g={g} ep={_ep}"
-                    break
+                    if not err:
+                        err = f"non-finite output at g={g} ep={_ep}"
+                    continue
                 md = float((got.float() - ref.float()).abs().max().item())
                 ref_max = float(ref.float().abs().max().item())
                 cos = float(
@@ -12672,16 +12728,21 @@ def _dp_a2a_fc12_build(core, a2a: _DpA2a, device, notes: list[str]) -> None:
                 worst_md = max(worst_md, md)
                 worst_cos = min(worst_cos, cos)
                 if cos < 0.999 or md > max(0.35, 0.12 * ref_max):
-                    err = (
-                        f"mismatch at g={g} ep={_ep}: max_diff={md:.4g} "
-                        f"ref_max={ref_max:.4g} cos={cos:.6f}"
-                    )
-                    break
-            if err:
-                break
+                    if not err:
+                        err = (
+                            f"mismatch at g={g} ep={_ep}: max_diff={md:.4g} "
+                            f"ref_max={ref_max:.4g} cos={cos:.6f}"
+                        )
     except Exception as e:
-        err = f"{type(e).__name__}: {e}"
+        if not err:
+            err = f"{type(e).__name__}: {e}"
     finally:
+        if a2a.comm._dispatch_state.get("phase") == "dispatched":
+            _st_d = a2a.comm._dispatch_state
+            a2a.fold.close(
+                int(_st_d["runtime_max_tokens_per_rank"]), int(_st_d["local_num_tokens"])
+            )
+            a2a.fold.join()
         core._fc12_ready = False
         fb.clear_fc12_repacked(core, L0)
 
@@ -16172,6 +16233,7 @@ class PrefillTarget:
                     req_idx,
                     logical,
                     tokens_per_block,
+                    clear_pos0=True,
                 )
             _store_kv(core, kv, k_dst, v_dst, req_idx, logical, block_table, tokens_per_block)
             # Pruned keep-rows-only Q, gate, and index Q.
@@ -16400,6 +16462,7 @@ class PrefillTarget:
                     row_starts,
                     selected,
                     _live_score_columns(core, md, batch),
+                    sort_topk=share,
                 )
                 if share:
                     self._capture_selection(md, topk_indices, visible_blocks)

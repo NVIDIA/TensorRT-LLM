@@ -457,9 +457,12 @@ def _group_interleave_perm(rows: int, group: int, device) -> torch.Tensor:
 def resolve_dep_cutedsl_moe(dp_size: int) -> bool:
     """Resolve once at model load whether DEP CuTeDSL MoE weights/runners are used.
 
-    Checks SM103 capability when CUDA is available so SM107 never materializes CuTeDSL-only
-    weights when its fast path is SM103-only.
+    Requires an attention-DP deployment (`dp_size > 1`, so TP1 / TEP never materialize
+    CuTeDSL-only primary weights while `moe_fold` runs trtllm-gen) and SM103 capability
+    when CUDA is available so SM107 never materializes SM103-only CuTeDSL weights.
     """
+    if dp_size <= 1:
+        return False
     raw = os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "").strip().lower()
     if raw:
         want = raw in ("1", "true", "yes", "on")
@@ -806,8 +809,13 @@ def _mtp_window(d) -> tuple[int, int]:
 
 
 def _routing_space(d) -> tuple[int, int]:
-    """Every expert: what the replicated per-tensor scalars cover."""
+    """Every trunk physical expert slot: what the replicated per-tensor scalars cover."""
     return 0, getattr(d, "physical_experts", d.num_experts)
+
+
+def _mtp_routing_space(d) -> tuple[int, int]:
+    """Every logical expert of the draft layer (MTP is never EPLB544-expanded)."""
+    return 0, d.num_experts
 
 
 _EPLB_PERM_CACHE = None
@@ -821,11 +829,30 @@ def _eplb544_for(d):
         and getattr(d, "moe_ep_size", None) == int(e["num_ranks"])
         and getattr(d, "num_experts", None) == int(e["logical_experts"])
     ):
+        if not _use_cutedsl_weights(d):
+            raise ValueError(
+                "TRTLLM_QWEN4_EXP_EPLB544_JSON requires DEP CuTeDSL MoE "
+                "(TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=1); trtllm-gen fallback routes logical logits "
+                "directly without physical-slot remapping"
+            )
         return e
     return None
 
 
 def _eplb544():
+    """Load optional static offline EPLB544 placement (`TRTLLM_QWEN4_EXP_EPLB544_JSON`).
+
+    Placement guarantees vs. `catalog/moe/eplb.py` (`moe_config.load_balancer`, declined at
+    `modeling.py` because dynamic runtime weight migration is incompatible with captured
+    static-slot A2A dispatch/route CUDA graphs):
+    - `EPLB544_JSON` defines an immutable load-time mapping from 512 logical experts onto 544
+      physical slots (32 redundant hot-expert replicas distributed across EP ranks, fixed for the
+      lifetime of the engine so CUDA-graph dispatch/route kernels never repack weights).
+    - `weights.py` (`_experts`) owns physical weight materialization into `[0, physical_experts)`
+      slots per rank; `modeling.py` owns logical-to-physical ID remapping at runtime
+      (`_eplb544_map_ids` for stock dispatch / CuTeDSL execution, and per-layer `lut_buf` inside
+      `dep_a2a_dispatch_fused` for fused 2-kernel A2A dispatch).
+    """
     global _EPLB544_CACHE
     if _EPLB544_CACHE is not None:
         return _EPLB544_CACHE or None
@@ -835,12 +862,19 @@ def _eplb544():
         return None
     import json as _j544
 
-    _EPLB544_CACHE = _j544.load(open(path))
+    with open(path) as _f544:
+        _EPLB544_CACHE = _j544.load(_f544)
     return _EPLB544_CACHE
 
 
 def _eplb_perm() -> list[list[int]] | None:
-    """Optional zero-overhead static per-layer expert permutation (`TRTLLM_QWEN4_EXP_EPLB_PERM_JSON`)."""
+    """Optional zero-overhead static per-layer 1-to-1 expert permutation
+    (`TRTLLM_QWEN4_EXP_EPLB_PERM_JSON`).
+
+    Unlike `EPLB544_JSON` (which expands logical->physical slots with replicas), this permutes
+    the 512 logical experts in place at load time (`weights.py` `_experts` + router row permute)
+    so runtime routing requires no LUT remapping across backends.
+    """
     global _EPLB_PERM_CACHE
     if _EPLB_PERM_CACHE is not None:
         return None if _EPLB_PERM_CACHE is False else _EPLB_PERM_CACHE
@@ -1596,7 +1630,7 @@ class Qwen4ExpDefaultWeights:
                 f"mtp_{name}",
                 shape=lambda dims: (dims.num_experts,),
                 dtype=f32,
-                src=_experts(_mtp_mlp, suffix, window=_routing_space),
+                src=_experts(_mtp_mlp, suffix, window=_mtp_routing_space),
                 layers=_mtp_nvfp4_only,
             )
             for name, suffix in _EXPERT_SCALARS

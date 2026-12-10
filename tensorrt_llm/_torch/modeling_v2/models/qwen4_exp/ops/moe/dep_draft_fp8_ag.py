@@ -87,7 +87,7 @@ def _ld_u32_p(addr: Int64, pred: Int32, default: Int32, *, loc=None, ip=None) ->
             "=r,l,r,r",
             loc,
             ip,
-            side_effects=False,
+            side_effects=True,
         )
     )
 
@@ -115,7 +115,7 @@ def _ld_u16_p(addr: Int64, pred: Int32, *, loc=None, ip=None) -> Int32:
             "=r,l,r",
             loc,
             ip,
-            side_effects=False,
+            side_effects=True,
         )
     )
 
@@ -424,6 +424,7 @@ class DraftFp8AllGather:
     world: int
     max_rows: int
     topk: int
+    pdl: bool
     mem: object
     ws: torch.Tensor
     state: torch.Tensor
@@ -438,49 +439,86 @@ class DraftFp8AllGather:
         cls, mapping, rank: int, world: int, max_rows: int = 128, topk: int = 10
     ) -> "DraftFp8AllGather":
         from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+        from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
+        comm = MnnvlMemory.get_comm(mapping)
+        pdl = bool(get_env_enable_pdl())
         rank_stride = ((max_rows * _ROW_B + 255) // 256) * 256
         slot_stride = world * rank_stride
         total_b = _SLOTS * slot_stride
         mem = MnnvlMemory(mapping, total_b)
-        ws = mem.as_torch_strided_tensor(torch.uint8)
-        ws[rank].fill_(0xFF)
-        state = torch.zeros((2,), dtype=torch.int32, device=ws.device)
-        torch.cuda.synchronize(ws.device)
-        MnnvlMemory.get_comm(mapping).barrier()
+        ws = None
+        state = None
+        prep_err = None
+        try:
+            ws = mem.as_torch_strided_tensor(torch.uint8)
+            ws[rank].fill_(0xFF)
+            state = torch.zeros((2,), dtype=torch.int32, device=ws.device)
+            torch.cuda.synchronize(ws.device)
+        except Exception as exc:  # noqa: BLE001 - coordinate before barrier so no peer hangs
+            prep_err = exc
+        prep_errs = comm.allgather(
+            None if prep_err is None else f"{type(prep_err).__name__}: {prep_err}"
+        )
+        if prep_err is not None:
+            raise prep_err
+        peer_prep = [e for e in prep_errs if e]
+        if peer_prep:
+            raise RuntimeError(
+                f"DraftFp8AllGather.create failed local preparation on a peer rank: {peer_prep[0]}"
+            )
+        assert ws is not None and state is not None
+        comm.barrier()
         dev = ws.device
         dev_idx = dev.index or 0
         c_ag = 2
-        key = (rank, world, dev_idx, topk, True, c_ag)
-        if key not in _COMPILED:
-            cutlass.cuda.initialize_cuda_context(dev_idx)
-            i64 = Int64(1 << 20)
-            _COMPILED[key] = cute.compile(
-                _draft_fp8_ag_entry,
-                *([i64] * 13),
-                Int32(1),
-                make_fake_stream(),
-                rank,
-                world,
-                topk,
-                True,
-                c_ag,
-                options="--enable-tvm-ffi",
+        key = (rank, world, dev_idx, topk, pdl, c_ag)
+        out_bufs = None
+        build_err = None
+        try:
+            if key not in _COMPILED:
+                cutlass.cuda.initialize_cuda_context(dev_idx)
+                i64 = Int64(1 << 20)
+                _COMPILED[key] = cute.compile(
+                    _draft_fp8_ag_entry,
+                    *([i64] * 13),
+                    Int32(1),
+                    make_fake_stream(),
+                    rank,
+                    world,
+                    topk,
+                    pdl,
+                    c_ag,
+                    options="--enable-tvm-ffi",
+                )
+            gmax = world * max_rows
+            out_bufs = {
+                "_max": (
+                    torch.empty((gmax, 2560), dtype=torch.float8_e4m3fn, device=dev),
+                    torch.empty((20 * gmax,), dtype=torch.float32, device=dev),
+                    torch.empty((gmax, topk), dtype=torch.int32, device=dev),
+                    torch.empty((gmax, topk), dtype=torch.bfloat16, device=dev),
+                )
+            }
+        except Exception as exc:  # noqa: BLE001 - coordinate across ranks so no peer diverges
+            build_err = exc
+        build_errs = comm.allgather(
+            None if build_err is None else f"{type(build_err).__name__}: {build_err}"
+        )
+        if build_err is not None:
+            raise build_err
+        peer_build = [e for e in build_errs if e]
+        if peer_build:
+            raise RuntimeError(
+                f"DraftFp8AllGather.create failed compile/allocation on a peer rank: {peer_build[0]}"
             )
-        gmax = world * max_rows
-        out_bufs = {
-            "_max": (
-                torch.empty((gmax, 2560), dtype=torch.float8_e4m3fn, device=dev),
-                torch.empty((20 * gmax,), dtype=torch.float32, device=dev),
-                torch.empty((gmax, topk), dtype=torch.int32, device=dev),
-                torch.empty((gmax, topk), dtype=torch.bfloat16, device=dev),
-            )
-        }
+        assert out_bufs is not None
         return cls(
             rank=rank,
             world=world,
             max_rows=max_rows,
             topk=topk,
+            pdl=pdl,
             mem=mem,
             ws=ws,
             state=state,
@@ -506,7 +544,7 @@ class DraftFp8AllGather:
         all_xsf = mxsf[: 20 * g].view(20, g)
         all_ids = mids[:g]
         all_wts = mwts[:g]
-        fn = _COMPILED[(self.rank, self.world, dev_idx, self.topk, True, 2)]
+        fn = _COMPILED[(self.rank, self.world, dev_idx, self.topk, self.pdl, 2)]
         stream = cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
         fn(
             self.ws_base,

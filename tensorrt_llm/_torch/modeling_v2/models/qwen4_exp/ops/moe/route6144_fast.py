@@ -28,9 +28,9 @@ def _ldg_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
         llvm.inline_asm(
             T.i32(),
             [addr.ir_value(loc=loc, ip=ip)],
-            "ld.global.nc.s32 $0, [$1];",
+            "ld.global.s32 $0, [$1];",
             "=r,l",
-            has_side_effects=False,
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -44,9 +44,9 @@ def _ldg_v4(addr: Int64, *, loc=None, ip=None):
     st = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [addr.ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.v4.b32 {$0,$1,$2,$3}, [$4];",
+        "ld.global.v4.b32 {$0,$1,$2,$3}, [$4];",
         "=r,=r,=r,=r,l",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,

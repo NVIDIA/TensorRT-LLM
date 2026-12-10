@@ -808,16 +808,33 @@ def build(
     max_rows = min(max_rows, MAX_ROWS)
     assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
     dev = torch.device("cuda", torch.cuda.current_device())
-    buffer = symm_mem.empty(
-        workspace_shape(hidden, max_rows, world), dtype=torch.bfloat16, device=dev
-    )
-    # Every slot starts not-ready, or the first exchange reads uninitialized memory as data.
-    buffer.view(torch.int16).fill_(_NEG_ZERO)
     group = dist.group.WORLD
-    handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    # Every rank reaches the readiness all-reduce, its own build failed or not: pre-allocate the
-    # 4-byte vote before fallible assembly so an OOM cannot prevent this rank from voting.
+    # Pre-allocate the 4-byte readiness vote before symmetric allocation so an OOM cannot prevent
+    # this rank from voting before healthy peers enter `symm_mem.rendezvous`.
     ok = torch.ones(1, dtype=torch.int32, device=dev)
+    buffer = None
+    prep_failure = None
+    try:
+        buffer = symm_mem.empty(
+            workspace_shape(hidden, max_rows, world), dtype=torch.bfloat16, device=dev
+        )
+        # Every slot starts not-ready, or the first exchange reads uninitialized memory as data.
+        buffer.view(torch.int16).fill_(_NEG_ZERO)
+    except Exception as e:  # noqa: BLE001 — vote on TP group before rendezvous so no peer hangs
+        prep_failure = e
+        ok.zero_()
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+    if prep_failure is not None:
+        raise RuntimeError(
+            f"dep_lamport_round_trip: rank {rank} failed to allocate symmetric buffer"
+        ) from prep_failure
+    if not int(ok.item()):
+        raise RuntimeError(
+            f"dep_lamport_round_trip: another rank failed to allocate symmetric buffer "
+            f"(rank {rank} succeeded)"
+        )
+    assert buffer is not None
+    handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
     built, failure = None, None
     try:
         peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(world)]

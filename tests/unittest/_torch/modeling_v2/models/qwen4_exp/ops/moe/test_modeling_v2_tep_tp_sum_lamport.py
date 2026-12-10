@@ -449,3 +449,45 @@ def test_rank_local_symmetric_peer_map_failure_raises_on_every_rank(monkeypatch,
     assert rendezvous_calls == [0, 1, 2, 3]
     assert post_votes == [1, 0, 1, 1]
     assert compile_calls == []
+
+
+@pytest.mark.cpu_only
+def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch):
+    """On the multi-node / world>4 MNNVL path, a rank-local post-export error after
+    `TpMnnvlMemory` is reduced with `ReduceOp.MIN` so healthy peers raise instead of hanging."""
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    import tensorrt_llm._torch.distributed.mnnvl_memory as mnnvl_mod
+
+    votes = []
+    cur_rank = {"value": 0}
+    cpu_dev = torch.device("cpu")
+
+    class _FakeTpMnnvl:
+        def __init__(self, mapping, nbytes):
+            self._nbytes = nbytes
+
+        def as_torch_strided_tensor(self, dtype):
+            if cur_rank["value"] == 1:
+                raise RuntimeError("synthetic rank-1 MNNVL view failure")
+            return torch.empty((8, self._nbytes // 2), dtype=dtype, device="cpu")
+
+    monkeypatch.setattr(mnnvl_mod, "TpMnnvlMemory", _FakeTpMnnvl)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
+
+    def fake_all_reduce(t, op=None, group=None):
+        assert op == dist.ReduceOp.MIN
+        votes.append(int(t.item()))
+        t.fill_(0)
+
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+    mapping = SimpleNamespace(is_multi_node=lambda: True)
+
+    for rank in range(8):
+        cur_rank["value"] = rank
+        match = "synthetic rank-1" if rank == 1 else "failed on a peer rank"
+        with pytest.raises(RuntimeError, match=match):
+            op._alloc_symmetric((1, 8, 16), 8, rank, cpu_dev, mapping=mapping)
+    assert votes == [1, 0, 1, 1, 1, 1, 1, 1]

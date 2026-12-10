@@ -976,7 +976,13 @@ class A2aDispatchFused:
         zc_par=0,
     ):
         """Fused top-10 + NVFP4 quant + single-phase 16-src parallel dispatch."""
-        if _COMM_2K and (slots >= 24 or lut_buf is not None or self.world > 16):
+        # LUT-remapped EPLB544 (or logical logits narrower than physical experts) requires the
+        # LUT-aware 2-kernel path even when TRTLLM_QWEN4_EXP_COMM_2K=0.
+        if (
+            lut_buf is not None
+            or int(logits.shape[1]) != self.num_experts
+            or (_COMM_2K and (slots >= 24 or self.world > 16))
+        ):
             if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty(
                     (max(slots, 512),), dtype=torch.int32, device=x.device
@@ -1020,6 +1026,10 @@ class A2aDispatchFused:
                 pf_ptr=pf_ptr,
                 pf_bytes=pf_bytes,
             )
+        assert lut_buf is None, "1-kernel fused dispatch does not support EPLB LUT remapping"
+        assert logits.dim() == 2 and int(logits.shape[1]) == self.num_experts, (
+            f"1-kernel fused dispatch requires logits width {self.num_experts}, got {tuple(logits.shape)}"
+        )
         if not logits.is_contiguous():
             logits = logits.contiguous()
         local = int(x.shape[0])

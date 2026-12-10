@@ -1740,6 +1740,12 @@ class A2aFold:
     closer_meta: torch.Tensor
     #: The stream the closer runs on, and whether one is not joined yet.
     closer: torch.cuda.Stream
+    #: Maximum sentinel slots per rank (`SENTINEL_MAX_NUM_TOKENS`) and closer scratch coordinates.
+    smax: int = 0
+    ws_mine: object = None
+    scratch_off: int = 0
+    scratch_a: int = 0
+    scratch_b: int = 0
     pending: bool = False
     #: Test aid: an int64 buffer `[T * C * 8]` the launch stamps its phases into (0: off).
     dbg: int = 0
@@ -1777,6 +1783,25 @@ class A2aFold:
         pre=None,
         close_cpp=True,
     ):
+        """After a sentinel dispatch of `slots` token slots a rank (`local` this rank's own): the
+        fold launch on the current stream (the whole round: C1..C4), then the closer. `src`: the
+        finalized rows in the workspace payload `[W * slots, H]` (None with `fin`); `fin`: the
+        runner's unfinalized output `(g2, w, e2p)`; `site`: the next site's `(hc, inject, norm
+        weight)` and `operands` the shared expert's `(shared, gate logits)` (both or neither);
+        `pre`: an event recorded before the dispatch, behind which the closer may run.
+        Returns `(hc_out, normed)` with `site`, else the `[local, H]` routed rows."""
+        if self.smax > 0:
+            assert slots <= self.smax, f"fold slots={slots} exceeds sentinel_max_tokens={self.smax}"
+        if close_cpp:
+            comm = self.comm
+            st = comm._dispatch_state
+            assert st.get("phase") == "dispatched" and st.get("sentinel"), (
+                "not after a sentinel dispatch"
+            )
+            assert (
+                int(st["runtime_max_tokens_per_rank"]) == slots
+                and int(st["local_num_tokens"]) == local
+            )
         if _COMM_2K and (slots >= 24 or self.world > 16):
             _cp = _FOLD2K_CPUSH if _FOLD2K_CPUSH is not None else (self.world - 1)
             return run_2k(
@@ -1790,23 +1815,6 @@ class A2aFold:
                 eps=eps,
                 c_push=_cp,
                 close_cpp=close_cpp,
-            )
-        """After a sentinel dispatch of `slots` token slots a rank (`local` this rank's own): the
-        fold launch on the current stream (the whole round: C1..C4), then the closer. `src`: the
-        finalized rows in the workspace payload `[W * slots, H]` (None with `fin`); `fin`: the
-        runner's unfinalized output `(g2, w, e2p)`; `site`: the next site's `(hc, inject, norm
-        weight)` and `operands` the shared expert's `(shared, gate logits)` (both or neither);
-        `pre`: an event recorded before the dispatch, behind which the closer may run.
-        Returns `(hc_out, normed)` with `site`, else the `[local, H]` routed rows."""
-        if close_cpp:
-            comm = self.comm
-            st = comm._dispatch_state
-            assert st.get("phase") == "dispatched" and st.get("sentinel"), (
-                "not after a sentinel dispatch"
-            )
-            assert (
-                int(st["runtime_max_tokens_per_rank"]) == slots
-                and int(st["local_num_tokens"]) == local
             )
         ctas = self.ctas(slots)
         assert ctas is not None, f"{slots} slots: the grid is not one resident wave"
@@ -1885,6 +1893,13 @@ class A2aFold:
         else:
             self.closer.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.closer):
+            # Re-arm the closer's zero masks and -1 target ranks before every close so an
+            # intervening eager fence dispatch (which uses DISPATCH_PAYLOAD_OFFSET) cannot
+            # corrupt a subsequent sentinel close.
+            if self.ws_mine is not None and self.scratch_a > 0:
+                s0 = self.scratch_off
+                self.ws_mine[s0 : s0 + self.scratch_a].zero_()
+                self.ws_mine[s0 + self.scratch_a : s0 + self.scratch_a + self.scratch_b].fill_(0xFF)
             payload = comm.get_combine_payload_tensor_in_workspace(
                 slots, self.hidden, torch.bfloat16
             )
@@ -1979,6 +1994,11 @@ def build(comm, rank: int, world: int, hidden: int, topk: int, hc_count: int, pd
         ids_set=ids_set,
         closer_meta=closer_meta,
         closer=torch.cuda.Stream(device=dev),
+        smax=smax,
+        ws_mine=mine,
+        scratch_off=scratch,
+        scratch_a=a,
+        scratch_b=b,
     )
 
 
@@ -2023,7 +2043,7 @@ def _a2a_fold_push_kernel(
     s_m = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.smem, alignment=16)
     s_sl = cutlass.Array(cutlass.Int32, MP * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     s_sw = cutlass.Array(cutlass.Float32, MP * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
-    s_cn = cutlass.Array(cutlass.Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+    s_cn = cutlass.Array(cutlass.Int32, max(16, MP), space=cutlass.AddressSpace.smem, alignment=16)
     s_cs = cutlass.Array(cutlass.Int32, MP * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     s_cw = cutlass.Array(cutlass.Float32, MP * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
 

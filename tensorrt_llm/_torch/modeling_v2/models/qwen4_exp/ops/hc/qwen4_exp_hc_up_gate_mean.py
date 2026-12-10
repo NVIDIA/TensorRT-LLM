@@ -853,6 +853,7 @@ class HcUpGateMeanKernel:
                                 sf_base + row64 * (self.hidden // 16) + cutlass.Int64(blk0),
                                 sfs[0] | (sfs[1] << 8),
                             )
+                cute.arch.fence_view_async_tmem_load()
                 with cute.arch.elect_one():
                     acc_pipeline.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()

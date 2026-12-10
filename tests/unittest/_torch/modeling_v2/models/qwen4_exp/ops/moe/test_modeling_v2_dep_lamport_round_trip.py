@@ -695,8 +695,14 @@ def test_build_preallocates_readiness_vote_and_clears_in_place_on_assemble_oom(m
 
     monkeypatch.setattr(op, "_assemble", fake_assemble)
 
+    rank_round = {"value": 0}
+
     def fake_all_reduce(t, op=None, group=None):
         assert op == dist.ReduceOp.MIN
+        if rank_round["value"] == 0:
+            # Round 0: pre-rendezvous symmetric allocation succeeded on every rank.
+            rank_round["value"] = 1
+            return
         votes.append(int(t.item()))
         t.fill_(0)
 
@@ -704,6 +710,7 @@ def test_build_preallocates_readiness_vote_and_clears_in_place_on_assemble_oom(m
 
     for rank in range(4):
         cur_rank["value"] = rank
+        rank_round["value"] = 0
         failed_assemble["active"] = False
         with pytest.raises(
             RuntimeError,
@@ -711,3 +718,60 @@ def test_build_preallocates_readiness_vote_and_clears_in_place_on_assemble_oom(m
         ):
             op.build(16, 4, rank, 4)
     assert votes == [1, 0, 1, 1]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fail_site", ["empty", "fill"])
+def test_build_symmetric_alloc_failure_skips_rendezvous_on_every_rank(monkeypatch, fail_site):
+    """If local symmetric-buffer allocation or marker initialization fails on one rank, every
+    rank votes via `ReduceOp.MIN` and raises without entering `symm_mem.rendezvous`."""
+    import torch.distributed as dist
+    import torch.distributed._symmetric_memory as symm_mem
+
+    votes = []
+    rendezvous_calls = []
+    cur_rank = {"value": 0}
+    cpu_dev = torch.device("cpu")
+
+    class _FailFill:
+        def view(self, _dtype):
+            raise RuntimeError("synthetic rank-1 fill failure")
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda: cur_rank["value"])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(op.torch, "device", lambda *a, **kw: cpu_dev)
+
+    def fake_empty(shape, dtype, device):
+        if fail_site == "empty" and cur_rank["value"] == 1:
+            raise RuntimeError("synthetic rank-1 symm_mem OOM")
+        if fail_site == "fill" and cur_rank["value"] == 1:
+            return _FailFill()
+        return torch.empty(shape, dtype=dtype, device="cpu")
+
+    def forbidden_rendezvous(*a, **kw):
+        rendezvous_calls.append(cur_rank["value"])
+        raise AssertionError("rendezvous must not run after local symmetric allocation failure")
+
+    def fake_all_reduce(t, op=None, group=None):
+        assert op == dist.ReduceOp.MIN
+        votes.append(int(t.item()))
+        t.fill_(0)
+
+    monkeypatch.setattr(symm_mem, "empty", fake_empty)
+    monkeypatch.setattr(symm_mem, "rendezvous", forbidden_rendezvous)
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+
+    for rank in range(4):
+        cur_rank["value"] = rank
+        match = (
+            "rank 1 failed to allocate symmetric buffer"
+            if rank == 1
+            else "another rank failed to allocate symmetric buffer"
+        )
+        with pytest.raises(RuntimeError, match=match):
+            op.build(16, 4, rank, 4)
+
+    assert votes == [1, 0, 1, 1]
+    assert rendezvous_calls == []

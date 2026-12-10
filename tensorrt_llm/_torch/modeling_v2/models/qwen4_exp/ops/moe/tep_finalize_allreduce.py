@@ -2026,17 +2026,37 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
     if mapping is not None and (mapping.is_multi_node() or world > 4):
         from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
 
+        group = dist.group.WORLD
+        ok = torch.ones(1, dtype=torch.int32, device=dev)
         numel = 1
         for s in shape:
             numel *= int(s)
         nbytes = numel * 2
         mem = TpMnnvlMemory(mapping, nbytes)
-        all_buf = mem.as_torch_strided_tensor(torch.bfloat16)
-        buffer = all_buf[rank, :numel].view(shape)
-        buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
-        peer_buffers = [all_buf[p, :numel].view(shape) for p in range(world)]
-        peers = tuple(int(b.data_ptr()) for b in peer_buffers)
-        assert all(p % 16 == 0 for p in peers), peers
+        buffer = None
+        peer_buffers = None
+        peers = None
+        err = None
+        try:
+            all_buf = mem.as_torch_strided_tensor(torch.bfloat16)
+            buffer = all_buf[rank, :numel].view(shape)
+            buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
+            peer_buffers = [all_buf[p, :numel].view(shape) for p in range(world)]
+            peers = tuple(int(b.data_ptr()) for b in peer_buffers)
+            if not all(p % 16 == 0 for p in peers):
+                raise RuntimeError(f"tep_finalize_allreduce: unaligned MNNVL peer buffers: {peers}")
+        except Exception as exc:  # noqa: BLE001 - agree across TP group before returning to build
+            err = exc
+            ok.zero_()
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+        torch.cuda.synchronize(dev)
+        if err is not None:
+            raise err
+        if not int(ok.item()):
+            raise RuntimeError(
+                "tep_finalize_allreduce: MNNVL symmetric buffer setup failed on a peer rank"
+            )
+        assert buffer is not None and peer_buffers is not None and peers is not None
         return buffer, peer_buffers, peers, mem
 
     import torch.distributed._symmetric_memory as symm_mem

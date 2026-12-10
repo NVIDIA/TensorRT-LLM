@@ -511,3 +511,32 @@ def test_check_holds_the_codes_to_what_the_transport_delivers(monkeypatch, ownk)
     what = M._dp_pack_check(core, pk, st, 1, "cpu", ownk=gather if ownk else None)
     assert what == ""
     assert len(transported) == 1 and torch.equal(transported[0], raw)
+
+
+def test_build_missing_route_front_still_participates_in_group_vote(monkeypatch):
+    """If `_route_front_build` returned None on one rank, `_dp_pack_build` still joins the
+    `tp_allgather(error)` collective so peers exit cleanly instead of hanging."""
+    import tensorrt_llm._torch.distributed.communicator as comm
+
+    monkeypatch.setenv(M.DP_MOE_PACK_GATHER_ENV, "1")
+    monkeypatch.setenv(M.DP_MOE_PACK_ROUTER_ENV, "0")
+    monkeypatch.setattr(M, "_dp_decode_rank", lambda core, device: True)
+    seen = []
+
+    class _VoteDist:
+        def tp_allgather(self, mine):
+            seen.append(mine)
+            return [mine, "", "", "", "", "", "", ""]
+
+    monkeypatch.setattr(
+        comm, "Distributed", SimpleNamespace(get=lambda m: _VoteDist()), raising=False
+    )
+    core = SimpleNamespace(
+        dp_size=8,
+        dp_rank=0,
+        _lamport_trip=SimpleNamespace(steps=object(), world=8),
+        _route_front=None,
+        mapping=None,
+    )
+    assert M._dp_pack_build(core, "cuda") is None
+    assert len(seen) == 1 and M.DP_ROUTE_FRONT_ENV in seen[0]

@@ -77,9 +77,9 @@ def _build_silu_v4():
         st = _llvm_sm.inline_asm(
             _llvm_sm.StructType.get_literal([_T_sm.i32()] * 4),
             [addr.ir_value(loc=loc, ip=ip)],
-            "ld.global.nc.v4.b32 {$0,$1,$2,$3}, [$4];",
+            "ld.global.v4.b32 {$0,$1,$2,$3}, [$4];",
             "=r,=r,=r,=r,l",
-            has_side_effects=False,
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=_llvm_sm.AsmDialect.AD_ATT,
             loc=loc,
