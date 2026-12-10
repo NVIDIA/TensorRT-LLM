@@ -6767,6 +6767,37 @@ class TestContextChunkCap:
         out = tight.schedule_request([filler, req_skip], set())
         assert ids(out.context_requests) == [2]
 
+    def test_cap_mm_snap_down_does_not_split_earlier_block(self):
+        import torch
+
+        def _multi_mm_req(request_id, prompt_len, runs):
+            req = make_ctx_request(
+                request_id, context_remaining_length=prompt_len, prompt_len=prompt_len
+            )
+            mask = torch.zeros(prompt_len, dtype=torch.int64)
+            for start, end in runs:
+                mask[start:end] = 1
+            req.py_multimodal_data = {
+                "mm_bidirectional_blocks": True,
+                "multimodal_embed_mask_cumsum": mask.cumsum(0),
+            }
+            return req
+
+        # [8, 264) and [268, 524) with cap=512: flooring 268->256 lands inside the first
+        # block and walking back reaches 0 <= lo, so snap-up overflows cap to 576.
+        sched = self._make(max_tokens_per_request=512, min_waiting_requests=0, max_num_tokens=2048)
+        req_overflow = _multi_mm_req(0, 1024, [(8, 264), (268, 524)])
+        out = sched.schedule_request([req_overflow], set())
+        assert ids(out.context_requests) == [0]
+        assert req_overflow.context_chunk_size == 576
+
+        # [128, 264) and [268, 524) with cap=512: walking back past the first block lands
+        # cleanly at 128, respecting the cap without splitting either block.
+        req_before_both = _multi_mm_req(1, 1024, [(128, 264), (268, 524)])
+        out = sched.schedule_request([req_before_both], set())
+        assert ids(out.context_requests) == [1]
+        assert req_before_both.context_chunk_size == 128
+
     def test_cap_exempts_atomic_remote_destination_replay(self):
         sched = self._make(max_tokens_per_request=256, min_waiting_requests=0, max_num_tokens=1024)
         req = make_ctx_request(0, context_remaining_length=512, prompt_len=512)

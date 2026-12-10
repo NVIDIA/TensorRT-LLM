@@ -2375,6 +2375,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"livelock. Increase max_num_tokens to at least {block_size}."
             )
 
+        def _is_mm(pos: int) -> bool:
+            return (
+                int(cumsum[0].item()) == 1
+                if pos == 0
+                else (int(cumsum[pos].item()) - int(cumsum[pos - 1].item())) == 1
+            )
+
         # --- snap-up target ---
         # Round up to unit_size so setPrepopulatedPromptLen's downstream
         # floor() doesn't clip the extension back into the block.
@@ -2383,6 +2390,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         else:
             up_block_end = block_end_abs
         up_block_end = min(up_block_end, prompt_len)
+        while 0 < up_block_end < prompt_len and _is_mm(up_block_end - 1) and _is_mm(up_block_end):
+            while up_block_end < prompt_len and _is_mm(up_block_end):
+                up_block_end += 1
+            if unit_size > 0 and up_block_end < prompt_len:
+                up_block_end = min(
+                    ((up_block_end + unit_size - 1) // unit_size) * unit_size, prompt_len
+                )
         up_chunk_size = up_block_end - lo
 
         up_fits_budget = remaining_budget is None or up_chunk_size <= remaining_budget
@@ -2397,6 +2411,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             down_block_start = (block_start_abs // unit_size) * unit_size
         else:
             down_block_start = block_start_abs
+        while down_block_start > lo and _is_mm(down_block_start - 1) and _is_mm(down_block_start):
+            while down_block_start > lo and _is_mm(down_block_start - 1):
+                down_block_start -= 1
+            if unit_size > 0:
+                down_block_start = (down_block_start // unit_size) * unit_size
 
         # Allow snap-up past a per-request cap only when snap-down would zero the chunk.
         up_fits_limit = limit is None or up_chunk_size <= limit or down_block_start <= lo
