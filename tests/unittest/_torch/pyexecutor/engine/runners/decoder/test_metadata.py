@@ -9,12 +9,41 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
+    merged_sampling_graphs_blocker,
     set_spec_metadata_all_rank_num_tokens,
     update_spec_metadata,
 )
+from tensorrt_llm._torch.speculative import graph_conditional
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize(
+    ("variants", "blocked"),
+    [
+        (["greedy"], True),
+        (["advanced"], True),
+        (["temperature_only"], True),
+        (["greedy", "advanced"], False),
+        (None, False),
+    ],
+)
+def test_merge_sampling_graphs_skips_single_variant(monkeypatch, variants, blocked) -> None:
+    monkeypatch.setattr(graph_conditional, "conditional_nodes_available", lambda: True)
+    monkeypatch.delenv("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", raising=False)
+    metadata = object.__new__(DSparkSpecMetadata)
+    metadata.use_rejection_sampling = False
+    config = SimpleNamespace(
+        cuda_graph_config=SimpleNamespace(sampling_variants=variants),
+        spec_config=SimpleNamespace(enable_penalty=False),
+        samples_from_vocab_shards=False,
+    )
+
+    reason = merged_sampling_graphs_blocker(metadata, config)
+
+    expected = f"only the {variants[0]!r} sampling variant is configured" if blocked else None
+    assert reason == expected
 
 
 def test_update_spec_metadata_handles_parallel_draft_and_dynamic_tree() -> None:

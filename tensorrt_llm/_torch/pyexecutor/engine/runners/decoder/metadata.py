@@ -384,8 +384,12 @@ def merged_sampling_graphs_blocker(
     """Why this engine cannot merge its greedy and sampling graphs, or None when it can.
 
     Merged graphs record the greedy and the sampling variant of DSpark's fused acceptance
-    under conditional nodes (``graph_conditional``); any other engine keeps two graphs.
+    under conditional nodes (``graph_conditional``).
     """
+    listed = getattr(config.cuda_graph_config, "sampling_variants", None)
+    if listed is not None and len(listed) == 1:
+        return f"only the {listed[0]!r} sampling variant is configured"
+
     from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 
     if not graph_conditional.conditional_nodes_available():
@@ -438,8 +442,8 @@ def create_spec_metadata(
                 )
             else:
                 logger.warning(
-                    f"{graph_conditional.MERGE_SAMPLING_GRAPHS_ENV}=1 ignored, keeping separate "
-                    f"greedy and sampling graphs: {blocker}"
+                    f"{graph_conditional.MERGE_SAMPLING_GRAPHS_ENV}=1 ignored, using configured "
+                    f"sampling variants: {blocker}"
                 )
     return metadata
 
