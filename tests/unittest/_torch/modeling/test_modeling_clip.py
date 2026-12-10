@@ -10,10 +10,13 @@ from parameterized import parameterized
 # Import CLIP specific classes from HF
 from transformers import CLIPVisionConfig
 from transformers import CLIPVisionModel as HFCLIPVisionModel
+from transformers import LlavaNextConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
 # Import TRT-LLM CLIP model
 from tensorrt_llm._torch.models.modeling_clip import CLIPVisionModel
+from tensorrt_llm._torch.models.modeling_llava_next import LlavaNextVisionModel
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # Default CLIP config from HF (https://github.com/huggingface/transformers/blob/v4.51.3/src/transformers/models/clip/configuration_clip.py#L144-L172)
 CLIP_CONFIG = {
@@ -56,6 +59,44 @@ class TestCLIPVisionModel(unittest.TestCase):
     def setUp(self):
         super().setUp()
         torch.random.manual_seed(720)
+
+    @torch.inference_mode()
+    def test_llava_next_skips_last_clip_layer(self):
+        vision_config = CLIPVisionConfig(hidden_size=64,
+                                         intermediate_size=128,
+                                         num_attention_heads=1,
+                                         num_hidden_layers=2,
+                                         image_size=32,
+                                         patch_size=16,
+                                         dtype=torch.float16)
+        config = LlavaNextConfig(vision_config=vision_config,
+                                 text_config={"hidden_size": 64},
+                                 image_grid_pinpoints=[[32, 32]],
+                                 dtype=torch.float16)
+        tower = LlavaNextVisionModel(
+            ModelConfig(pretrained_config=config)).cuda().eval()
+        clip = tower.vision_model
+        clip.setup_attn_metadata(max_num_tokens=16)
+        clip.load_weights(HFCLIPVisionModel(vision_config).state_dict())
+        pixels = torch.randn(2, 3, 32, 32, dtype=torch.float16, device="cuda")
+        states = clip(pixels, attn_metadata=clip.prepare_attn_metadata(2))
+        self.assertEqual(len(states), vision_config.num_hidden_layers + 1)
+        params = MultimodalParams(
+            multimodal_data={
+                "image": {
+                    "pixel_values": pixels.unsqueeze(0),
+                    "image_sizes": torch.tensor([[32, 32]]),
+                }
+            })
+        selected = []
+        last_layer = clip.vision_model.encoder.layers[-1]
+        with last_layer.register_forward_hook(
+                lambda *_: self.fail("LLaVA-NeXT executed the last CLIP layer")
+        ), tower.mm_projector.register_forward_pre_hook(
+                lambda _, args: selected.append(args[0])):
+            tower([params])
+        patches, = selected
+        torch.testing.assert_close(patches, states[-2][:, 1:], rtol=0, atol=0)
 
     @parameterized.expand([
         Scenario(backend="VANILLA", num_images=2, dtype=torch.float16),
@@ -117,6 +158,7 @@ class TestCLIPVisionModel(unittest.TestCase):
         rtol, atol = ACCURACY_CONFIG[dtype]
 
         # Compare all hidden states
+        self.assertEqual(len(tllm_outputs), len(hf_outputs.hidden_states))
 
         for i, (hf_hs, tllm_hs) in enumerate(
                 zip(hf_outputs.hidden_states,
