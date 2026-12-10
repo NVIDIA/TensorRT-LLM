@@ -61,12 +61,14 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.py_executor import (
+    _GPU_MEM_USAGE_REFRESH_INTERVAL_S,
     ATTENTION_DP_DUMMY_REQUEST_ID,
     BatchState,
     BatchStatePP,
     EncoderStepResult,
     PyExecutor,
     _ADPForwardIntent,
+    _GpuMemUsageSampler,
 )
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
@@ -836,6 +838,7 @@ def test_context_model_without_decoder_requires_replay_configuration(
         ("py_beam_width", 2, "requires beam_width == 1"),
         ("py_return_context_logits", True, "does not support context logits"),
         ("py_multimodal_data", {"image": object()}, "supports text prompts only"),
+        ("py_prompt_embeds", object(), "does not support prompt_embeds"),
     ],
 )
 def test_remote_tail_short_prompt_rejects_unsupported_requests(
@@ -845,6 +848,19 @@ def test_remote_tail_short_prompt_rejects_unsupported_requests(
     setattr(request, field, value)
 
     with pytest.raises(ValueError, match=message):
+        PyExecutor._configure_csa2_remote_tail(executor, request)
+
+
+def test_remote_tail_destination_rejects_prompt_embeds_identity() -> None:
+    # A generation-only request carries the rows' identity but no rows to replay.
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    executor, request = _make_remote_tail_executor_and_request(64, context_only=False)
+    request.py_llm_request_type = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+    request.py_disaggregated_params.remote_tail_start = 0
+    request.py_prompt_embeds = build_prompt_embeds([0] * 64, torch.ones(64, 4))[1].identity_only()
+
+    with pytest.raises(ValueError, match="does not support prompt_embeds"):
         PyExecutor._configure_csa2_remote_tail(executor, request)
 
 
@@ -3787,6 +3803,7 @@ class _ResponseStub:
         self._response_channel = ResponseChannel()
         self.is_shutdown = False
         self._event_loop_error = None
+        self._fatal_error = None
         # Set when the stashed error is handed to a caller: that is what tells
         # the rank-crash kill the crash was already reported and the world does
         # not need tearing down.
@@ -3794,6 +3811,9 @@ class _ResponseStub:
 
     # Bind the real production method so the test exercises real code.
     _await_single_response = PyExecutor._await_single_response
+    # And the members it reads: the terminal error and the delivery mark.
+    execution_error = PyExecutor.execution_error
+    _mark_loop_error_delivered = PyExecutor._mark_loop_error_delivered
 
 
 class TestAwaitSingleResponseShutdown:
@@ -6613,3 +6633,95 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor._handle_responses(emit_first_iter=False)
     assert len(executor._response_channel.responses[42]) == 2
     assert executor._terminate_request.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("kv_is_v2", "draft_kind", "cross_kind", "transceiver_reads", "expected"),
+    [
+        (True, None, None, None, False),
+        (True, "v2", "v2", False, False),
+        (False, None, None, None, True),
+        (True, "v1", None, False, True),
+        (True, None, "v1", False, True),
+        (True, None, None, True, True),
+    ],
+)
+def test_track_unique_tokens_contract(
+    kv_is_v2: bool,
+    draft_kind: str | None,
+    cross_kind: str | None,
+    transceiver_reads: bool | None,
+    expected: bool,
+) -> None:
+    """Pure V2 KV managers (even with block reuse) skip C++ UniqueToken tracking,
+    while V1 managers and unique-token-reading transceivers keep it enabled."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    def _make_v2():
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.enable_block_reuse = True
+        return mgr
+
+    def _make_optional(kind: str | None):
+        if kind == "v2":
+            return _make_v2()
+        if kind == "v1":
+            return types.SimpleNamespace(enable_block_reuse=False)
+        return None
+
+    kv_mgr = _make_v2() if kv_is_v2 else types.SimpleNamespace(enable_block_reuse=False)
+    draft_mgr = _make_optional(draft_kind)
+    cross_mgr = _make_optional(cross_kind)
+    transceiver = (
+        None
+        if transceiver_reads is None
+        else types.SimpleNamespace(reads_unique_tokens=transceiver_reads)
+    )
+    assert (
+        PyExecutor._should_track_unique_tokens(kv_mgr, draft_mgr, cross_mgr, transceiver)
+        is expected
+    )
+
+
+def test_gpu_mem_usage_sampler_throttles_within_interval_and_refreshes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First query reads mem_get_info; calls inside the interval reuse cache; expiry refreshes."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+
+    now = [100.0]
+    samples = iter([(300, 1000), (200, 1000), (100, 1000)])
+    calls = 0
+
+    def fake_mem_get_info() -> tuple[int, int]:
+        nonlocal calls
+        calls += 1
+        return next(samples)
+
+    monkeypatch.setattr(py_executor_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "mem_get_info", fake_mem_get_info)
+
+    sampler = _GpuMemUsageSampler()
+    interval = _GPU_MEM_USAGE_REFRESH_INTERVAL_S
+
+    assert sampler.get() == 700
+    assert calls == 1
+
+    # Still within the refresh interval: returns cached value without querying CUDA.
+    now[0] = 100.0 + interval - 1e-3
+    assert sampler.get() == 700
+    assert calls == 1
+
+    # Exact expiry triggers a fresh query and advances the next refresh deadline.
+    now[0] = 100.0 + interval
+    assert sampler.get() == 800
+    assert calls == 2
+
+    now[0] = 100.0 + 2.0 * interval - 0.5
+    assert sampler.get() == 800
+    assert calls == 2
+
+    # Past the refreshed interval triggers another update.
+    now[0] = 100.0 + 3.0 * interval
+    assert sampler.get() == 900
+    assert calls == 3

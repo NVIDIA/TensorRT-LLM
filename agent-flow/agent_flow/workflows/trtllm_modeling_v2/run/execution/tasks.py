@@ -22,6 +22,7 @@ import contextlib
 import json
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -33,7 +34,7 @@ from agent_flow.console import print_message, print_rule
 from ...agents.decisions import DECISION_REMINDER
 from ...agents.prompts.survey import capture_lists_block
 from ...agents.prompts.tags import tag_section, task_tags
-from ...checks import check_config, gate_cli
+from ...checks import check_config, e2e, gate_cli
 from ...infra.compute.scheduler import WATCHER_STALE_S, watcher_records
 from ...infra.git import CommitPolicy
 from ...operators import survey_review
@@ -151,6 +152,7 @@ class ExecutionStage:
             stage_notes=self._take_stage_notes,
             narrow=getattr(self.workflow, "_narrowed", None),
             holds=getattr(self.workflow, "_verdict_holds", None),
+            judge_digest=getattr(self.workflow, "_judge_digest", None),
         )
         self._own_paths = self._target_paths()
         orchestrator = GraphOrchestrator(
@@ -201,11 +203,13 @@ class ExecutionStage:
             if gate is not None:
                 gate.side_limit = None
         marker = self.workflow._target_marker()
+        judge_fn = getattr(self.workflow, "_judge_digest", None)
         evaluation = contract_mod.evaluate(
             contract,
             self.workflow._contract_status(),
             marker=marker,
             holds=getattr(self.workflow, "_verdict_holds", None),
+            judge_digest=(lambda c: judge_fn(c)) if judge_fn is not None else None,
         )
         self.workflow.journal.section(
             f"execution stage: {verdict}",
@@ -326,6 +330,12 @@ class ExecutionStage:
             self.workflow.journal.event("integration", f"tasks share the checkout {repo}")
             return None
         policy = CommitPolicy.from_task(self.workflow.task_data, workspace=self.workflow.workspace)
+        preflight = getattr(self.workflow, "_preflight", None)
+        if preflight is not None and getattr(preflight, "target_rel", ""):
+            policy = replace(
+                policy,
+                generated_paths=e2e.generated_paths(preflight.family, preflight.target_rel),
+            )
         env = {}
         if policy.identity is not None:
             # The rebase's committer; each commit keeps its author.
@@ -346,8 +356,6 @@ class ExecutionStage:
         files the gates read. What an earlier process left that no check
         needs any more goes now.
         """
-        from ..workflow import gate_inputs
-
         repo = Path(str(self.workflow.task_data.get("trtllm_repo_path") or ""))
         if not (repo / ".git").exists():
             self.workflow.journal.event(
@@ -357,7 +365,7 @@ class ExecutionStage:
         snapshots = snapshots_mod.Snapshots(
             repo,
             self.workflow.workspace / snapshots_mod.SNAPSHOTS_DIRNAME,
-            cone_paths=gate_inputs(self.workflow.task_data, repo),
+            cone_paths=self.workflow._gate_inputs(repo),
             log=lambda message: self.workflow.journal.event("snapshots", message),
         )
         snapshots.prune()
@@ -666,6 +674,22 @@ class ExecutionStage:
             outcome = integration.integrate(task.id)
             self.workflow.journal.event("integration", f"{task.id}: {outcome.detail}")
             if outcome.merged:
+                preflight = getattr(self.workflow, "_preflight", None)
+                if preflight is not None and getattr(preflight, "target_rel", "") and outcome.files:
+                    extra_files = set(e2e.extra_check_files(preflight.family, preflight.target_rel))
+                    edited_judges = sorted(p for p in outcome.files if p in extra_files)
+                    if edited_judges:
+                        self.workflow.journal.event(
+                            "judging file modified",
+                            f"{task.id}: commit(s) modified extra-check file(s): "
+                            f"{', '.join(edited_judges)}",
+                        )
+                        deliver.record_judge_edit(
+                            self.workflow.workspace,
+                            task.id,
+                            edited_judges,
+                            tip=integration.integrated_tip(task.id),
+                        )
                 integration.close(task.id)
                 # How many commits went in: the receipt lists them.
                 self._merged[task.id] = outcome
@@ -1016,7 +1040,7 @@ class ExecutionStage:
             evaluation,
             self.workflow._contract.required(),
             f"all {len(evaluation.passed)} required checks of the contract passed, the "
-            "delivery tier's included, and a check that passed on it confirms it",
+            "delivery stage's included, and a check that passed on it confirms it",
         )
 
     def _take_stage_notes(self) -> list[str]:

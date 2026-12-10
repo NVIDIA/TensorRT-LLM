@@ -881,7 +881,8 @@ class FlashInferMXFP8GemmRunner(TunableRunner):
 
 
 def _choose_mxfp8_tactic(custom_op: str,
-                         runner: TunableRunner,
+                         runner: Union[MXFP8GemmUnifiedRunner,
+                                       MXFP8QuantizeRunner],
                          inputs: List[torch.Tensor],
                          tune: Optional[bool] = None):
     """Pick this token bucket's tactic; ``tune`` profiles on a cache miss (None: inside
@@ -3308,6 +3309,14 @@ def _(inputs: List[torch.Tensor]) -> None:
 @torch.library.register_fake("trtllm::end_nccl_window_tensor_scope")
 def _(inputs: List[torch.Tensor], outputs: List[torch.Tensor],
       failed: bool) -> None:
+    return None
+
+
+@torch.library.register_fake("trtllm::release_nccl_window_tensor_scope_leases")
+def _fake_release_nccl_window_tensor_scope_leases(
+    inputs: List[torch.Tensor],
+    outputs: List[torch.Tensor],
+) -> None:
     return None
 
 

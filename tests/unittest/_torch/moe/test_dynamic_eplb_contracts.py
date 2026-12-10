@@ -23,8 +23,8 @@ import pytest
 pytestmark = pytest.mark.cpu_only
 
 _ROOT = Path(__file__).resolve().parents[4]
-# Worker shutdown contracts below cover the collective path, which only
-# per-layer dynamic EPLB takes.
+# Worker shutdown contracts below cover the collective path, which per-layer
+# dynamic EPLB and online expert placement take.
 _PER_LAYER_DYNAMIC_SHUTDOWN = {"uses_collective_shutdown": lambda llm_args: True}
 _TORCH_ROOT = _ROOT / "tensorrt_llm/_torch"
 _QUEUE = "CUDA_SCALE_LAUNCH_QUEUES"
@@ -945,6 +945,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
     executor.draft_model_engine = None
     executor._closed = False
     executor._resources_released = False
+    executor._torch_mem_fraction = None
     executor.kv_cache_transceiver = None
     executor.shutdown_all_ranks = True
     executor.can_shutdown = lambda: True
@@ -1077,7 +1078,7 @@ class _StageTensor:
 
 
 def test_launch_queue_is_enabled_only_for_per_layer_dynamic_mode(monkeypatch):
-    path = _ROOT / "tensorrt_llm/llmapi/_load_balance_env.py"
+    path = _ROOT / "tensorrt_llm/executor/_load_balance_env.py"
     spec = importlib.util.spec_from_file_location("load_balance_env_under_test", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
