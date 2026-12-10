@@ -726,6 +726,84 @@ def test_private_metadata_buffers_give_each_runner_its_own_pool() -> None:
     assert first.cuda_graph_meta_buffers is not second.cuda_graph_meta_buffers
 
 
+def test_buffers_hardening_shared_pool_device_and_oom_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+
+    orig_empty = torch.empty
+
+    def _cpu_empty(shape, *, device=None, dtype=torch.uint8):
+        return orig_empty(shape, dtype=dtype)
+
+    use_pool_calls: list[object] = []
+    monkeypatch.setattr(
+        torch.cuda.memory,
+        "use_mem_pool",
+        lambda pool: use_pool_calls.append(pool) or contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(mbu, "_current_cuda_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch, "empty", _cpu_empty)
+
+    # 1. None or tuple graph-pool handles must not enter torch.cuda.memory.use_mem_pool.
+    bufs = Buffers()
+    with mbu.with_shared_pool((0, 1)):
+        view = bufs.get_buffer([4], torch.int32, "a", reserve_buffer=False)
+    assert view.shape == (4,)
+    assert use_pool_calls == []
+
+    # 2. Blocks on another device are neither reused nor evicted for this device.
+    other_dev_tensor = SimpleNamespace(numel=lambda: 64, device=torch.device("meta"))
+    bufs.buffers["dev_buf"] = [BufferBlock(buffer=other_dev_tensor, is_reserved=False)]
+    view_dev = bufs.get_buffer([4], torch.int32, "dev_buf", reserve_buffer=False)
+    assert view_dev.numel() == 4
+    assert any(b.buffer is other_dev_tensor for b in bufs.buffers["dev_buf"])
+
+    # 3. OOM on allocation evicts unreserved blocks from OTHER buffer names, flushes cache,
+    #    and preserves reserved blocks.
+    bufs.buffers["idle_other"] = [
+        BufferBlock(buffer=orig_empty((32,), dtype=torch.uint8), is_reserved=False)
+    ]
+    reserved_other = orig_empty((32,), dtype=torch.uint8)
+    bufs.buffers["reserved_other"] = [BufferBlock(buffer=reserved_other, is_reserved=True)]
+    empty_cache_calls: list[int] = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append(1))
+
+    attempts = {"count": 0}
+
+    def _oom_once(shape, *, device=None, dtype=torch.uint8):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise torch.OutOfMemoryError("simulated OOM")
+        return orig_empty(shape, dtype=dtype)
+
+    monkeypatch.setattr(torch, "empty", _oom_once)
+    recovered = bufs.get_buffer([8], torch.int32, "new_buf", reserve_buffer=False)
+    assert recovered.shape == (8,)
+    assert attempts["count"] == 2
+    assert empty_cache_calls == [1]
+    assert "idle_other" not in bufs.buffers
+    assert bufs.buffers["reserved_other"][0].buffer is reserved_other
+
+    # 4. During stream capture, OOM must propagate without calling empty_cache() or evicting.
+    bufs.buffers["idle_capture"] = [
+        BufferBlock(buffer=orig_empty((16,), dtype=torch.uint8), is_reserved=False)
+    ]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, *, device=None, dtype=torch.uint8: (_ for _ in ()).throw(
+            torch.OutOfMemoryError("capture OOM")
+        ),
+    )
+    with pytest.raises(torch.OutOfMemoryError, match="capture OOM"):
+        bufs.get_buffer([4], torch.int32, "capture_buf", reserve_buffer=True)
+    assert empty_cache_calls == [1]
+    assert "idle_capture" in bufs.buffers
+
+
 def _generation_batch(*num_tokens: int) -> ScheduledRequests:
     batch = ScheduledRequests()
     batch.generation_requests = [

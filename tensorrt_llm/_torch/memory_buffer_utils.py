@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import contextlib
 import math
 from dataclasses import dataclass
@@ -10,6 +13,18 @@ from tensorrt_llm.logger import logger
 
 def get_size_in_byte(target_shape: list[int], target_dtype: torch.dtype):
     return math.prod(target_shape) * target_dtype.itemsize
+
+
+def _current_cuda_device() -> Optional[torch.device]:
+    """Return the active CUDA device, or ``None`` if CUDA is unavailable."""
+    if not torch.cuda.is_available():
+        return None
+    return torch.device("cuda", torch.cuda.current_device())
+
+
+def _is_mem_pool(pool) -> bool:
+    """Return True when ``pool`` is a ``torch.cuda.MemPool`` accepted by ``use_mem_pool``."""
+    return isinstance(pool, torch.cuda.MemPool)
 
 
 @dataclass
@@ -49,6 +64,47 @@ class Buffers:
         return buffer[:required_memory_size].view(target_dtype).view(
             target_shape)
 
+    def _evict_unreserved(self,
+                          *,
+                          device: Optional[torch.device] = None,
+                          exclude_name: Optional[str] = None) -> int:
+        """Release unreserved blocks (optionally filtered by device) and return freed bytes."""
+        freed_bytes = 0
+        for name, blocks in list(self.buffers.items()):
+            if exclude_name is not None and name == exclude_name:
+                continue
+            remaining: list[BufferBlock] = []
+            for block in blocks:
+                if (not block.is_reserved
+                        and (device is None or block.buffer.device == device)):
+                    freed_bytes += block.buffer.numel()
+                    del block.buffer
+                else:
+                    remaining.append(block)
+            if remaining:
+                self.buffers[name] = remaining
+            else:
+                del self.buffers[name]
+        return freed_bytes
+
+    @staticmethod
+    def _allocate_raw(required_memory_size: int) -> torch.Tensor:
+        """Allocate a raw uint8 CUDA tensor, honoring a ``torch.cuda.MemPool`` if set."""
+        shared_pool = get_shared_pool()
+        if _is_mem_pool(shared_pool):
+            try:
+                with torch.cuda.memory.use_mem_pool(shared_pool):
+                    return torch.empty((required_memory_size, ),
+                                       device='cuda',
+                                       dtype=torch.uint8)
+            except torch.OutOfMemoryError as ex:
+                logger.debug(
+                    f"Shared memory pool OOM allocating {required_memory_size} bytes: {ex}; "
+                    "falling back to default pool")
+        return torch.empty((required_memory_size, ),
+                           device='cuda',
+                           dtype=torch.uint8)
+
     def get_buffer(self, tensor_shape: list[int], dtype: torch.dtype,
                    buffer_name: str, reserve_buffer: bool):
         """Return a reusable buffer view for the requested shape/dtype.
@@ -59,13 +115,17 @@ class Buffers:
 
         # all buffers are allocated with 1 byte element size
         required_memory_size = math.prod(tensor_shape) * dtype.itemsize
+        target_device = _current_cuda_device()
 
         candidate_blocks = self.buffers.get(buffer_name, [])
 
-        # Find the best-fit available buffer.
+        # Find the best-fit available buffer on the current device.
         best_fit_block: Optional[BufferBlock] = None
         smallest_sufficient_size = float('inf')
         for block in candidate_blocks:
+            if target_device is not None and block.buffer.device != target_device:
+                continue
+
             # Skip buffers that are too small.
             if block.buffer.numel() < required_memory_size:
                 continue
@@ -86,7 +146,9 @@ class Buffers:
             return self._view_as(best_fit_block.buffer, tensor_shape, dtype)
 
         for block in list(candidate_blocks):
-            if not block.is_reserved:
+            if (not block.is_reserved
+                    and (target_device is None
+                         or block.buffer.device == target_device)):
                 # Need to call del BufferBlock.buffer, otherwise memory isn't
                 # released and OOM may happen.
                 buffer_size = block.buffer.numel()
@@ -97,22 +159,24 @@ class Buffers:
 
         # No suitable buffer was found, so allocate a new one.
         # The new buffer is created with uint8 to represent raw bytes.
-        new_buffer_tensor = None
         try:
-            with torch.cuda.memory.use_mem_pool(get_shared_pool()):
-                new_buffer_tensor = torch.empty((required_memory_size, ),
-                                                device='cuda',
-                                                dtype=torch.uint8)
-        except Exception as ex:
-            # Need to check if this is an OOM exception
+            new_buffer_tensor = self._allocate_raw(required_memory_size)
+        except torch.OutOfMemoryError:
+            # Outside stream capture, evict idle unreserved blocks across all
+            # buffer names on this device and flush the caching allocator before
+            # retrying once.
+            if torch.cuda.is_current_stream_capturing():
+                raise
+            freed_bytes = self._evict_unreserved(device=target_device,
+                                                 exclude_name=buffer_name)
+            if freed_bytes == 0:
+                raise
             logger.debug(
-                f"Exception happened to create tensor from given memory pool: {str(ex)}"
+                f"Evicted {freed_bytes} bytes of unreserved buffers after OOM; "
+                f"retrying allocation of {required_memory_size} bytes for {buffer_name!r}"
             )
-            # if exception happens during allocating memory from shared pool, retry
-            # to allocate from default pool
-            new_buffer_tensor = torch.empty((required_memory_size, ),
-                                            device='cuda',
-                                            dtype=torch.uint8)
+            torch.cuda.empty_cache()
+            new_buffer_tensor = self._allocate_raw(required_memory_size)
 
         new_block = BufferBlock(buffer=new_buffer_tensor,
                                 is_reserved=reserve_buffer)
