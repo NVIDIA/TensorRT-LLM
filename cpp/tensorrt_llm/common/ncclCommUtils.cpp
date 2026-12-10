@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/nativeMemory.h"
 #include "tensorrt_llm/common/ncclUtils.h"
 #include "tensorrt_llm/common/opUtils.h"
@@ -104,6 +105,7 @@ ncclUniqueId getUniqueId(std::set<int> const& group)
 
 std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group)
 {
+    auto const graphPolicy = common::getEnvNcclGraphPolicy();
     auto const hostPg = useMPI() ? nullptr : pg_utils::get_world_pg();
     TLLM_CHECK_WITH_INFO(useMPI() || hostPg != nullptr, "Host process group is not initialized");
     auto const rank = useMPI() ? COMM_SESSION.getRank() : hostPg->getRank();
@@ -206,9 +208,11 @@ std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group)
     auto const freeBefore = tensorrt_llm::common::currentDeviceFreeBytes();
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
     ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
-    config.graphUsageMode = 1;
+    config.graphUsageMode = graphPolicy == common::NcclGraphPolicy::kSync ? 1 : 2;
     NCCLCHECK_THROW(ncclCommInitRankConfig(ncclComm.get(), group.size(), id, groupRank, &config));
 #else
+    TLLM_CHECK_WITH_INFO(
+        graphPolicy == common::NcclGraphPolicy::kSync, "TRTLLM_NCCL_GRAPH_POLICY=auto requires NCCL 2.29 or newer");
     NCCLCHECK_THROW(ncclCommInitRank(ncclComm.get(), group.size(), id, groupRank));
 #endif // NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
     // With NCCL_RUNTIME_CONNECT=0 (set above) NCCL allocates its connection buffers here and reports no size.

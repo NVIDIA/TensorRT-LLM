@@ -29,9 +29,13 @@ class NcclForwardSync:
     """
 
     def __init__(self) -> None:
+        # The native accessor freezes the same startup policy used at NCCL init.
+        self._enabled = torch.ops.trtllm.nccl_graph_transition_sync_enabled()
         self._states: dict[int, _ForwardState] = {}
 
     def synchronize(self, *, graph: bool) -> None:
+        if not self._enabled:
+            return
         stream = torch.cuda.current_stream()
         device = stream.device.index
         assert device is not None

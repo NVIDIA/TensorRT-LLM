@@ -38,7 +38,7 @@ def decoder(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     ]
     original.body = methods
     module = ast.fix_missing_locations(ast.Module(body=[original], type_ignores=[]))
-    state = SimpleNamespace(capturing=False, events=[], stream_id=1)
+    state = SimpleNamespace(capturing=False, events=[], stream_id=1, sync_enabled=True)
 
     class Stream:
         def __init__(self, identifier: int) -> None:
@@ -52,10 +52,15 @@ def decoder(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     state.streams = {identifier: Stream(identifier) for identifier in (1, 2)}
     namespace: dict[str, Any] = {
         "torch": SimpleNamespace(
+            ops=SimpleNamespace(
+                trtllm=SimpleNamespace(
+                    nccl_graph_transition_sync_enabled=lambda: state.sync_enabled,
+                )
+            ),
             cuda=SimpleNamespace(
                 current_stream=lambda: state.streams[state.stream_id],
                 is_current_stream_capturing=lambda: state.capturing,
-            )
+            ),
         ),
         "functools": functools,
         "moe_comm_serving_timeouts": lambda **_: contextlib.nullcontext(),
@@ -260,3 +265,21 @@ def test_eager_streams_stay_async_and_all_drain_before_graph(decoder: SimpleName
     assert decoder.events == []
     runner._synchronize_forward_transition(graph=True)
     assert decoder.events == [("sync", 1), ("sync", 2)]
+
+
+def test_auto_policy_skips_transition_waits_and_tracking(decoder: SimpleNamespace) -> None:
+    decoder.sync_enabled = False
+    sync = decoder.new_sync()
+    for graph, stream in [(True, 1), (False, 2), (True, 1)]:
+        decoder.stream_id = stream
+        sync.synchronize(graph=graph)
+    assert decoder.events == []
+    assert sync._states == {}
+
+
+def test_policy_is_frozen_when_coordinator_is_created(decoder: SimpleNamespace) -> None:
+    sync = decoder.runner._nccl_forward_sync
+    decoder.sync_enabled = False
+    sync.synchronize(graph=True)
+    sync.synchronize(graph=False)
+    assert decoder.events == [("sync", 1)]
