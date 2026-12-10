@@ -2584,9 +2584,9 @@ class TestDeepSeekV4Flash(LlmapiAccuracyTestHarness):
     @DEEPSEEKV4_PARALLELISM
     @pytest.mark.threadleak(enabled=False)
     def test_mixed_breakable_cuda_graph(self, tp_size, attention_dp):
-        from transformers import AutoTokenizer
+        from tensorrt_llm.tokenizer import TransformersTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(self.MODEL_PATH)
+        tokenizer = TransformersTokenizer.from_pretrained(self.MODEL_PATH)
         base_prompt_ids = tokenizer.encode(
             "TensorRT-LLM accelerates reliable large language model inference "
             "with efficient attention, parallelism, and CUDA graphs. ",

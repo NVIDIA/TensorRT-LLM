@@ -38,8 +38,8 @@ import torch
 from cuda.bindings import runtime as cudart
 from tokenizers import Regex, normalizers
 from torch import nn
-from transformers import AutoTokenizer
 
+from tensorrt_llm._torch.deepseekv4_config import auto_tokenizer_from_pretrained
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.kernels.blackwell.engram.decode_hash import (
     compile_engram_decode_hash,
@@ -177,7 +177,7 @@ class CompressedTokenizer:
             self.num_new_token = num_new_token
             return
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
+        self.tokenizer = auto_tokenizer_from_pretrained(
             tokenizer_name_or_path, trust_remote_code=True
         )
 

@@ -1,8 +1,7 @@
 from enum import Enum
 from typing import List
 
-from transformers import AutoTokenizer
-
+from tensorrt_llm._torch.deepseekv4_config import auto_tokenizer_from_pretrained
 from tensorrt_llm.scaffolding import Controller, GenerationTask
 
 from .evaluator import equal_group
@@ -41,7 +40,7 @@ class DynasorGenerationController(Controller):
         self.probe_suffix = "... Oh, I suddenly got the answer to the whole problem, **Final Answer**\n\n\\[ \\boxed{"
         self.answer_suffix = "\n\n... Oh, I have got the answer to the whole problem\n**Final Answer:**\n\\[\n \\boxed{"
         self.answer_suffix_with_marker = "\n\n...</think>\n Oh, I have got the answer to the whole problem\n**Final Answer:**\n\\[\n \\boxed{"
-        self.tokenizer = AutoTokenizer.from_pretrained(
+        self.tokenizer = auto_tokenizer_from_pretrained(
             self.generation_dir,
             legacy=False,
             padding_side='left',

@@ -711,6 +711,429 @@ assert tokenizer.encode("hello") == [1]
     assert result.returncode == 0, result.stderr
 
 
+def _run_in_clean_process(tmp_path: Path, script: str, *args: str) -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", script, *args],
+        # Do not put the source checkout first on sys.path: CPU L0 runs this
+        # test against the built wheel, while the checkout has no compiled
+        # tensorrt_llm.bindings extension for a fresh interpreter to import.
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _write_deepseek_v4_plain_fixture(tmp_path: Path) -> Path:
+    from test_common.mistral_tekken import write_hf_tokenizer
+
+    config_dict = {
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "model_type": "deepseek_v4",
+        "max_position_embeddings": 1048576,
+        "rope_theta": 10000,
+        "rope_scaling": {
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "factor": 16,
+            "original_max_position_embeddings": 65536,
+            "type": "yarn",
+        },
+        "tokenizer_class": "PreTrainedTokenizerFast",
+    }
+    model_dir = Path(_write_config(tmp_path, "deepseek_v4_plain", config_dict))
+    write_hf_tokenizer(model_dir)
+    return model_dir
+
+
+def _write_deepseek_v4_auto_map_fixture(
+    tmp_path: Path,
+    name: str = "deepseek_v4_auto_map",
+    *,
+    max_position_embeddings: int = 8192,
+    include_fast_tokenizer: bool = False,
+) -> Path:
+    from test_common.mistral_tekken import write_hf_tokenizer
+
+    config_dict = {
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "model_type": "deepseek_v4",
+        "max_position_embeddings": max_position_embeddings,
+        "rope_theta": 10000,
+        "rope_scaling": {
+            "type": "yarn",
+            "factor": 4,
+            "original_max_position_embeddings": 2048,
+        },
+        "auto_map": {
+            "AutoConfig": "configuration_custom_v4.CustomDeepseekV4Config",
+        },
+    }
+    model_dir = Path(_write_config(tmp_path, name, config_dict))
+    (model_dir / "configuration_custom_v4.py").write_text(
+        """from transformers import PretrainedConfig
+
+
+class CustomDeepseekV4Config(PretrainedConfig):
+    model_type = "deepseek_v4"
+
+    def __init__(
+        self,
+        max_position_embeddings=8192,
+        rope_theta=10000,
+        rope_scaling=None,
+        **kwargs,
+    ):
+        if max_position_embeddings <= 0:
+            raise ValueError("max_position_embeddings must be positive")
+        self.max_position_embeddings = max_position_embeddings
+        self.rope_theta = rope_theta
+        self.rope_scaling = rope_scaling
+        super().__init__(**kwargs)
+        self.tokenizer_class = "BertTokenizer"
+"""
+    )
+    if include_fast_tokenizer:
+        write_hf_tokenizer(model_dir)
+    (model_dir / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nhello\n")
+    # Omit tokenizer_class here and in config.json so tokenizer selection
+    # depends on whether CustomDeepseekV4Config or DeepseekV4Config was chosen.
+    (model_dir / "tokenizer_config.json").write_text(
+        json.dumps({"do_lower_case": True, "unk_token": "[UNK]"})
+    )
+    return model_dir
+
+
+def test_deepseek_v4_loaders_and_load_order_in_clean_process(tmp_path):
+    from test_common.mistral_tekken import HF_TOKENIZER_IDS, HF_TOKENIZER_TEXT
+
+    plain_dir = _write_deepseek_v4_plain_fixture(tmp_path)
+    trusted_dir = _write_deepseek_v4_auto_map_fixture(tmp_path, "deepseek_v4_trusted")
+    invalid_dir = _write_deepseek_v4_auto_map_fixture(
+        tmp_path, "deepseek_v4_invalid", max_position_embeddings=0
+    )
+    provider_tok_err_dir = Path(
+        _write_config(tmp_path, "deepseek_v4_provider_tok_err", {"model_type": "deepseek_v4"})
+    )
+    (provider_tok_err_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "auto_map": {
+                    "AutoTokenizer": [None, "tokenization_failing_v4.FailingV4Tokenizer"],
+                }
+            }
+        )
+    )
+    (provider_tok_err_dir / "tokenization_failing_v4.py").write_text(
+        """from types import SimpleNamespace
+
+
+class FailingV4Tokenizer:
+    calls = 0
+
+    @classmethod
+    def register_for_auto_class(cls, *args, **kwargs):
+        pass
+
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        cls.calls += 1
+        if cls.calls == 1:
+            _ = SimpleNamespace().max_position_embeddings
+        raise RuntimeError(f"unexpected retry call #{cls.calls}")
+"""
+    )
+
+    script = f"""
+import sys
+import types
+from unittest import mock
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+eval_stub = types.ModuleType("tensorrt_llm.scaffolding.contrib.Dynasor.evaluator")
+eval_stub.equal_group = lambda *args, **kwargs: []
+sys.modules["tensorrt_llm.scaffolding.contrib.Dynasor.evaluator"] = eval_stub
+
+import tensorrt_llm.bench.dataset.prepare_dataset as pd_mod
+import tensorrt_llm.scaffolding.worker as worker_mod
+from tensorrt_llm._torch.modules.engram.engram import CompressedTokenizer
+from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+from tensorrt_llm.llmapi.llm_utils import ModelLoader
+from tensorrt_llm.scaffolding.contrib.Dynasor.dynasor_controller import (
+    DynasorGenerationController,
+)
+
+plain_dir, trusted_dir, invalid_dir, provider_tok_err_dir = sys.argv[1:5]
+expected_text = {HF_TOKENIZER_TEXT!r}
+expected_ids = {HF_TOKENIZER_IDS!r}
+
+assert "tensorrt_llm._torch.configs" not in sys.modules
+had_native = "deepseek_v4" in CONFIG_MAPPING
+
+cfg = ModelLoader.load_hf_model_config(plain_dir)
+assert cfg is not None
+assert cfg.max_position_embeddings == 1048576
+assert cfg.name_or_path == plain_dir
+if not had_native:
+    assert type(cfg).__name__ == "DeepseekV4Config", type(cfg)
+
+with mock.patch.object(worker_mod, "LLM", return_value=mock.MagicMock()) as llm_mock:
+    worker = worker_mod.TRTLLMWorker.init_with_new_llm(plain_dir)
+assert llm_mock.called
+assert worker.tokenizer.encode(expected_text, add_special_tokens=False) == expected_ids
+
+controller = DynasorGenerationController(generation_dir=plain_dir)
+assert controller.tokenizer.encode(expected_text, add_special_tokens=False) == expected_ids
+
+with mock.patch.object(
+    pd_mod,
+    "PreTrainedTokenizerFast",
+    mock.MagicMock(from_pretrained=mock.MagicMock(side_effect=OSError("forced"))),
+):
+    args = pd_mod.RootArgs(
+        tokenizer=plain_dir, output=None, random_seed=0, task_id=0, rand_task_id=None
+    )
+assert args.tokenizer.encode(expected_text, add_special_tokens=False) == expected_ids
+
+ct = CompressedTokenizer(plain_dir)
+assert ct.tokenizer.encode(expected_text, add_special_tokens=False) == expected_ids
+
+assert "tensorrt_llm._torch.configs" not in sys.modules
+if not had_native:
+    assert "deepseek_v4" not in CONFIG_MAPPING
+
+# Load-order regression control: after plain V4 loads, a trusted auto_map V4
+# checkpoint must still select its own config and provider-chosen tokenizer.
+trusted_cfg = ModelLoader.load_hf_model_config(trusted_dir, trust_remote_code=True)
+assert trusted_cfg is not None
+assert type(trusted_cfg).__name__ == "CustomDeepseekV4Config", type(trusted_cfg)
+assert trusted_cfg.max_position_embeddings == 8192
+
+trusted_args = pd_mod.RootArgs(
+    tokenizer=trusted_dir,
+    output=None,
+    random_seed=0,
+    task_id=0,
+    trust_remote_code=True,
+    rand_task_id=None,
+)
+assert "BertTokenizer" in type(trusted_args.tokenizer).__name__, type(trusted_args.tokenizer)
+assert trusted_args.tokenizer.encode("Hello", add_special_tokens=False) == [5]
+
+trusted_ct = CompressedTokenizer(trusted_dir)
+assert "BertTokenizer" in type(trusted_ct.tokenizer).__name__, type(trusted_ct.tokenizer)
+assert trusted_ct.tokenizer.encode("Hello", add_special_tokens=False) == [5]
+
+# Validation errors from a selected trusted provider must propagate unchanged.
+try:
+    load_pretrained_config(invalid_dir, trust_remote_code=True)
+except ValueError as exc:
+    assert "max_position_embeddings must be positive" in str(exc), str(exc)
+else:
+    raise AssertionError("Expected ValueError from invalid trusted auto_map provider")
+
+# Trusted tokenizer AttributeError on its own object must not retry or mask the original error.
+import transformers
+
+with mock.patch.object(
+    transformers.AutoTokenizer,
+    "from_pretrained",
+    wraps=transformers.AutoTokenizer.from_pretrained,
+) as tok_spy:
+    try:
+        CompressedTokenizer(provider_tok_err_dir)
+    except AttributeError as exc:
+        assert exc.name == "max_position_embeddings", exc.name
+        assert type(exc.obj).__name__ == "SimpleNamespace", type(exc.obj)
+    else:
+        raise AssertionError("Expected original AttributeError from trusted tokenizer provider")
+    assert tok_spy.call_count == 1, f"Expected 1 HF tokenizer call, got {{tok_spy.call_count}}"
+"""
+    _run_in_clean_process(
+        tmp_path,
+        script,
+        str(plain_dir),
+        str(trusted_dir),
+        str(invalid_dir),
+        str(provider_tok_err_dir),
+    )
+
+
+def test_deepseek_v4_pre_registered_provider_wins_in_clean_process(tmp_path):
+    from test_common.mistral_tekken import HF_TOKENIZER_IDS, HF_TOKENIZER_TEXT
+
+    plain_dir = _write_deepseek_v4_plain_fixture(tmp_path)
+    script = f"""
+import sys
+from unittest import mock
+from transformers import PretrainedConfig
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+assert "tensorrt_llm._torch.configs" not in sys.modules
+
+
+class ProviderConfig(PretrainedConfig):
+    model_type = "deepseek_v4"
+    init_count = 0
+
+    def __init__(
+        self,
+        max_position_embeddings=16384,
+        rope_theta=10000,
+        rope_scaling=None,
+        **kwargs,
+    ):
+        type(self).init_count += 1
+        self.max_position_embeddings = max_position_embeddings
+        self.rope_theta = rope_theta
+        self.rope_scaling = rope_scaling
+        super().__init__(**kwargs)
+
+
+CONFIG_MAPPING.register("deepseek_v4", ProviderConfig, exist_ok=True)
+
+import tensorrt_llm.scaffolding.worker as worker_mod
+from tensorrt_llm._torch.modules.engram.engram import CompressedTokenizer
+from tensorrt_llm.llmapi.llm_utils import ModelLoader
+
+cfg = ModelLoader.load_hf_model_config(sys.argv[1])
+assert isinstance(cfg, ProviderConfig), type(cfg)
+assert ProviderConfig.init_count > 0
+assert CONFIG_MAPPING["deepseek_v4"] is ProviderConfig
+
+before_worker = ProviderConfig.init_count
+with mock.patch.object(worker_mod, "LLM", return_value=mock.MagicMock()) as llm_mock:
+    worker = worker_mod.TRTLLMWorker.init_with_new_llm(sys.argv[1])
+assert llm_mock.called
+assert ProviderConfig.init_count > before_worker
+assert CONFIG_MAPPING["deepseek_v4"] is ProviderConfig
+assert worker.tokenizer.encode({HF_TOKENIZER_TEXT!r}, add_special_tokens=False) == {HF_TOKENIZER_IDS!r}
+
+before_ct = ProviderConfig.init_count
+ct = CompressedTokenizer(sys.argv[1])
+assert ProviderConfig.init_count > before_ct
+assert CONFIG_MAPPING["deepseek_v4"] is ProviderConfig
+assert ct.tokenizer.encode({HF_TOKENIZER_TEXT!r}, add_special_tokens=False) == {HF_TOKENIZER_IDS!r}
+assert "tensorrt_llm._torch.configs" not in sys.modules
+"""
+    _run_in_clean_process(tmp_path, script, str(plain_dir))
+
+
+def test_deepseek_v4_untrusted_auto_map_in_clean_process(tmp_path):
+    from test_common.mistral_tekken import HF_TOKENIZER_IDS, HF_TOKENIZER_TEXT
+
+    auto_map_dir = _write_deepseek_v4_auto_map_fixture(tmp_path, include_fast_tokenizer=True)
+    script = f"""
+import sys
+from unittest import mock
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+import tensorrt_llm.scaffolding.worker as worker_mod
+from tensorrt_llm.llmapi.llm_utils import ModelLoader
+
+assert "tensorrt_llm._torch.configs" not in sys.modules
+had_native = "deepseek_v4" in CONFIG_MAPPING
+
+# Run worker before config loading to confirm it does not rely on prior registration.
+with mock.patch.object(worker_mod, "LLM", return_value=mock.MagicMock()) as llm_mock:
+    worker = worker_mod.TRTLLMWorker.init_with_new_llm(sys.argv[1])
+assert llm_mock.called
+assert "BertTokenizer" not in type(worker.tokenizer).__name__, type(worker.tokenizer)
+assert worker.tokenizer.encode({HF_TOKENIZER_TEXT!r}, add_special_tokens=False) == {HF_TOKENIZER_IDS!r}
+assert worker.tokenizer.encode("Hello", add_special_tokens=False) == [0]
+if not had_native:
+    assert "deepseek_v4" not in CONFIG_MAPPING
+
+cfg = ModelLoader.load_hf_model_config(sys.argv[1], trust_remote_code=False)
+assert cfg is not None
+if not had_native:
+    assert type(cfg).__name__ == "DeepseekV4Config", type(cfg)
+    assert "deepseek_v4" not in CONFIG_MAPPING
+assert "tensorrt_llm._torch.configs" not in sys.modules
+"""
+    _run_in_clean_process(tmp_path, script, str(auto_map_dir))
+
+
+def test_deepseek_v4_unrelated_model_no_retry_or_registry_pollution(tmp_path):
+    healthy_bert = Path(_write_config(tmp_path, "healthy_bert", {"model_type": "bert"}))
+    (healthy_bert / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nhello\n")
+    (healthy_bert / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "BertTokenizer", "do_lower_case": True})
+    )
+    incomplete_bert = _write_config(tmp_path, "incomplete_bert", {"model_type": "bert"})
+    (Path(incomplete_bert) / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"})
+    )
+    trusted_dir = _write_deepseek_v4_auto_map_fixture(tmp_path)
+    script = """
+import sys
+from unittest import mock
+import transformers
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+import tensorrt_llm.bench.dataset.prepare_dataset as pd_mod
+from tensorrt_llm._torch.modules.engram.engram import CompressedTokenizer
+
+healthy_bert, incomplete_bert, trusted_dir = sys.argv[1:4]
+assert "tensorrt_llm._torch.configs" not in sys.modules
+had_native = "deepseek_v4" in CONFIG_MAPPING
+
+with (
+    mock.patch.object(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        wraps=transformers.AutoTokenizer.from_pretrained,
+    ) as tok_spy,
+    mock.patch.object(
+        transformers.PretrainedConfig,
+        "get_config_dict",
+        wraps=transformers.PretrainedConfig.get_config_dict,
+    ) as cfg_spy,
+):
+    healthy_ct = CompressedTokenizer(healthy_bert)
+    assert healthy_ct.tokenizer.encode("Hello", add_special_tokens=False) == [5]
+    assert tok_spy.call_count == 1, f"Expected 1 HF tokenizer call, got {tok_spy.call_count}"
+    assert cfg_spy.call_count == 1, f"Expected 1 config read, got {cfg_spy.call_count}"
+
+    tok_spy.reset_mock()
+    cfg_spy.reset_mock()
+    try:
+        pd_mod.RootArgs(
+            tokenizer=incomplete_bert, output=None, random_seed=0, task_id=0, rand_task_id=None
+        )
+    except Exception:
+        pass
+    else:
+        raise AssertionError("Expected RootArgs to fail on incomplete BERT tokenizer")
+    assert tok_spy.call_count == 1, f"Expected 1 HF call for RootArgs, got {tok_spy.call_count}"
+    assert cfg_spy.call_count == 1, f"Expected 1 config read for RootArgs, got {cfg_spy.call_count}"
+
+    tok_spy.reset_mock()
+    cfg_spy.reset_mock()
+    try:
+        CompressedTokenizer(incomplete_bert)
+    except Exception:
+        pass
+    else:
+        raise AssertionError("Expected CompressedTokenizer to fail on incomplete BERT tokenizer")
+    assert tok_spy.call_count == 1, f"Expected 1 HF call for CompressedTokenizer, got {tok_spy.call_count}"
+    assert cfg_spy.call_count == 1, f"Expected 1 config read for CompressedTokenizer, got {cfg_spy.call_count}"
+
+assert "tensorrt_llm._torch.configs" not in sys.modules
+if not had_native:
+    assert "deepseek_v4" not in CONFIG_MAPPING
+
+# Subsequent trusted V4 tokenizer must still select its own provider-chosen tokenizer.
+trusted_ct = CompressedTokenizer(trusted_dir)
+assert "BertTokenizer" in type(trusted_ct.tokenizer).__name__, type(trusted_ct.tokenizer)
+assert trusted_ct.tokenizer.encode("Hello", add_special_tokens=False) == [5]
+"""
+    _run_in_clean_process(
+        tmp_path, script, str(healthy_bert), str(incomplete_bert), str(trusted_dir)
+    )
+
+
 def test_load_hf_model_config_handles_dense_nemotron_h(tmp_path):
     # ModelLoader.load_hf_model_config swallows exceptions and returns None,
     # which is how the KeyError surfaced as a confusing downstream failure.
