@@ -593,8 +593,11 @@ class BaseWorker(GenerationExecutor):
             request_type = request.disaggregated_params.get_request_type()
             disagg_request_id = request.disaggregated_params.disagg_request_id
             if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
-                context_phase_params = request.disaggregated_params.get_context_phase_params(
-                )
+                try:
+                    context_phase_params = request.disaggregated_params.get_context_phase_params(
+                    )
+                except Exception as e:
+                    raise RequestError("Invalid disaggregated_params") from e
 
         assert request.id is not None
 
@@ -2222,18 +2225,21 @@ def _send_rsp_to_postproc(
         worker, response: Union[tllm.Response, ResponseWrapper, ErrorResponse],
         postproc_batches: Optional[List[List["PostprocWorker.Input"]]]):
     """Shard a raw response to the postproc workers (batched or direct put)."""
-    sampling_params, postproc_params, disaggregated_params = (
-        _get_params_for_first_rsp(worker, response.client_id))
-    inp = PostprocWorker.Input(
-        response,
-        # sampling_params is necessary for creating fake GenerationResult
-        # instances in the postproc processes. They are for incremental
-        # detokenize. They should be transmitted only once for each
-        # Request.
-        sampling_params=sampling_params,
-        postproc_params=postproc_params,
-        disaggregated_params=disaggregated_params,
-        streaming=worker._results.get(response.client_id, None)._streaming)
+    if isinstance(response, ErrorResponse):
+        inp = PostprocWorker.Input(response)
+    else:
+        sampling_params, postproc_params, disaggregated_params = (
+            _get_params_for_first_rsp(worker, response.client_id))
+        inp = PostprocWorker.Input(
+            response,
+            # sampling_params is necessary for creating fake GenerationResult
+            # instances in the postproc processes. They are for incremental
+            # detokenize. They should be transmitted only once for each
+            # Request.
+            sampling_params=sampling_params,
+            postproc_params=postproc_params,
+            disaggregated_params=disaggregated_params,
+            streaming=worker._results.get(response.client_id, None)._streaming)
 
     # Group the responses into buckets for the postprocessing steps.
     # Bucketing is used instead of random dispatching because the
