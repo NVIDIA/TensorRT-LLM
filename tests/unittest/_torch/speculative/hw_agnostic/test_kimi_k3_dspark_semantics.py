@@ -912,6 +912,127 @@ def test_speculators_causal_window_block_decode_matches_reference():
         )
 
 
+class _RecordingGenOps:
+    """Stands in for the TRTLLM-Gen attention ops of the paged block decode: keeps the operands
+    of every call and returns an output that follows the query."""
+
+    def __init__(self):
+        self.calls = []
+
+    def get_workspace_size(self, **kwargs):
+        return 64
+
+    def get_multi_ctas_kv_counter_size(self, *args):
+        return 64
+
+    def batch_decode_with_kv_cache(self, *, query, kv_cache, block_tables, seq_lens, out, **kwargs):
+        self.calls.append(
+            dict(
+                query=query.view(torch.uint8).clone(),
+                keys=kv_cache[0].contiguous().view(torch.uint8).clone(),
+                values=kv_cache[1].contiguous().view(torch.uint8).clone(),
+                block_tables=block_tables.clone(),
+                seq_lens=seq_lens.clone(),
+                window_left=kwargs["window_left"],
+                q_len_per_req=kwargs["q_len_per_req"],
+            )
+        )
+        out.copy_(query.to(out.dtype) * 0.25)
+
+
+@needs_gpu
+@pytest.mark.parametrize("one_launch_store", [False, True], ids=["eager_store", "one_launch_store"])
+def test_fp8_paged_block_decode_takes_the_block_placement(monkeypatch, one_launch_store):
+    """Over an FP8 paged cache, a block decode handed the worker's block placement writes the same pages and
+    gives the attention the same operands as one that places the block itself."""
+    from transformers import Qwen3Config
+
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.speculative.spec_tail_kernels import DraftBlockPlacement
+    from tensorrt_llm.llmapi.llm_args import translate_speculators_dspark_config
+
+    if one_launch_store:
+        monkeypatch.setenv("TLLM_DFLASH_KV_STORE_ONE_LAUNCH", "1")
+    pretrained_config = Qwen3Config.from_dict(
+        translate_speculators_dspark_config(_tiny_speculators_config())
+    )
+    drafter = GQADSparkForCausalLM(
+        ModelConfig(pretrained_config=pretrained_config, attn_backend="TRTLLM"),
+        dflash_attention_backend="VANILLA",
+    ).to("cuda")
+    drafter.load_weights(dict(_tiny_weights(published_head_keys=True)))
+    drafter._build_fused_kv_buffers()  # the cache geometry read below
+    ops = _RecordingGenOps()
+    drafter.dflash_attention_backend = "TRTLLM"
+    drafter._dflash_trtllm_gen_ops = ops
+
+    block, hidden = TINY["block_size"], TINY["hidden_size"]
+    kv_heads, head_dim, layers = drafter._num_kv_heads, drafter._head_dim, drafter._num_attn_layers
+    page, pages_per_row, table_rows, batch = 16, 4, 5, 3
+    g = torch.Generator(device="cuda").manual_seed(45)
+    # The second request's block crosses a page boundary.
+    num_ctx = torch.tensor([5, 30, 16], device="cuda")
+    rows = torch.tensor([1, 2, 3], device="cuda")
+    table = torch.randperm(table_rows * pages_per_row, device="cuda", generator=g).to(torch.int32)
+    table = table.view(table_rows, pages_per_row)
+    noise = (torch.randn(batch, block, hidden, device="cuda", generator=g) * 0.5).to(torch.bfloat16)
+    query_positions = num_ctx.view(-1, 1) + torch.arange(block, device="cuda")
+    storage = (
+        torch.rand(
+            (layers, table_rows * pages_per_row, 2, kv_heads, page, head_dim),
+            device="cuda",
+            generator=g,
+        )
+        + 0.5
+    ).to(torch.float8_e4m3fn)
+
+    positions = query_positions.reshape(-1)
+    block_rows = rows.repeat_interleave(block)
+    seq_lens = (num_ctx + block).to(torch.int32)
+    placement = DraftBlockPlacement(
+        pages=table[block_rows, positions // page].long().view(batch, block),
+        offsets=(positions % page).view(batch, block),
+        seq_lens=seq_lens,
+        kv_bounds=seq_lens.repeat_interleave(block),
+    )
+
+    def decode(block_placement):
+        pools = list(storage.clone())
+        ops.calls.clear()
+        out = drafter.dflash_forward(
+            noise_embedding=noise,
+            query_positions=query_positions,
+            num_ctx_per_req=num_ctx,
+            ctx_k_cache=None,
+            ctx_v_cache=None,
+            ctx_cache_batch_idx=rows,
+            ctx_kv_cache=pools,
+            ctx_page_table=table,
+            block_placement=block_placement,
+        )
+        return out.clone(), pools, list(ops.calls)
+
+    ref_out, ref_pools, ref_calls = decode(None)
+    out, pools, calls = decode(placement)
+
+    assert len(calls) == len(ref_calls) == layers
+    for call, ref in zip(calls, ref_calls):
+        assert call["window_left"] == ref["window_left"] == SWA_WINDOW - 1
+        assert call["q_len_per_req"] == ref["q_len_per_req"] == block
+        for key in ("query", "keys", "values", "block_tables", "seq_lens"):
+            assert call[key].dtype == ref[key].dtype and torch.equal(call[key], ref[key]), key
+    assert torch.equal(out, ref_out)
+    for pool, ref_pool, init in zip(pools, ref_pools, storage):
+        assert torch.equal(pool.view(torch.uint8), ref_pool.view(torch.uint8))
+        # The block's K and V went to its own positions, and only there.
+        changed = (
+            (pool.view(torch.uint8) != init.view(torch.uint8)).any(dim=-1).any(dim=2).any(dim=1)
+        )
+        expected = torch.zeros_like(changed)
+        expected[placement.pages.reshape(-1), placement.offsets.reshape(-1)] = True
+        assert torch.equal(changed, expected)
+
+
 @needs_gpu
 def test_plain_dflash_block_decode_matches_full_attention_reference():
     """No-regression numeric check: the plain-DFlash drafter (no dspark

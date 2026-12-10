@@ -25,8 +25,10 @@ from torch import nn
 from tensorrt_llm._torch.models.modeling_dspark import _build_mla_block_fixup
 from tensorrt_llm._torch.pyexecutor import input_commit
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+from tensorrt_llm._torch.speculative.dflash_attention import to_draft_fp8
 from tensorrt_llm._torch.speculative.spec_tail_kernels import (
     decode_draft_block_table,
+    store_kv_planes,
     strict_accept,
 )
 from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig
@@ -276,6 +278,162 @@ def test_paged_latent_prepare_matches_eager(draft_len):
     assert torch.equal(placement.offsets, fixup.offsets)
     assert torch.equal(placement.seq_lens, fixup.seq_lens_i32)
     assert torch.equal(placement.kv_bounds, fixup.kv_bounds_i32)
+
+
+class _KVDrafter(_LatentDrafter):
+    """The surface of a drafter with separate K and V pages the worker's preparation reads."""
+
+    _kv_factor = 2
+    _uses_lilicorr = False
+
+    def __init__(self, vocab, hidden, features, layers, heads, head_dim, mask_token_id):
+        super().__init__(vocab, hidden, features, layers, heads * head_dim, mask_token_id)
+        gen = torch.Generator(device="cuda").manual_seed(6)
+        bf16 = dict(device="cuda", dtype=torch.bfloat16)
+        self.value_weight = torch.randn(self.latent_weight.shape, generator=gen, **bf16) * 0.1
+        self.kv_shape = (-1, layers, heads, head_dim)
+
+    def precompute_context_kv(self, projected, positions):
+        k = F.linear(projected, self.latent_weight).view(self.kv_shape)
+        k = k + (positions.view(-1, 1, 1, 1) % 7).to(k.dtype)
+        v = F.linear(projected, self.value_weight).view(self.kv_shape)
+        return k.contiguous(), v.contiguous()
+
+
+@pytest.mark.parametrize("one_launch_store", [False, True], ids=["eager_store", "one_launch_store"])
+@pytest.mark.parametrize("draft_len", [3, 7])
+def test_paged_kv_prepare_matches_eager(draft_len, one_launch_store, monkeypatch):
+    """Separate K and V pages in an FP8 pool: the one-kernel preparation with the one-launch
+    store leaves what the eager preparation leaves, and places the block where the block
+    decode's own index math does."""
+    vocab, hidden, features, layers, heads, head_dim = 100, 64, 128, 3, 2, 64
+    page_size, max_blocks, num_slots, max_ctx = 16, 6, 10, 70
+    num_ctx_reqs, num_gens = 1, 6
+    batch = num_ctx_reqs + num_gens
+    width = draft_len + 1
+    if one_launch_store:
+        monkeypatch.setenv("TLLM_DFLASH_KV_STORE_ONE_LAUNCH", "1")
+    gen = torch.Generator(device="cuda").manual_seed(draft_len)
+    worker, _ = _paged_worker(
+        draft_len, page_size, max_blocks, num_slots, layers, head_dim, max_ctx, gen
+    )
+    worker._dflash_attention_backend = "TRTLLM"
+    num_pages = num_slots * max_blocks
+    # Nonzero contents, so that a write (even of a zeroed row) and a missing or stray one show.
+    storage = (
+        torch.rand((layers, num_pages, 2, heads, page_size, head_dim), device="cuda", generator=gen)
+        + 0.5
+    ).to(torch.float8_e4m3fn)
+    drafter = _KVDrafter(vocab, hidden, features, layers, heads, head_dim, mask_token_id=3)
+
+    # Rows: an ordinary request, one at the max_ctx ceiling, one whose context
+    # outruns its pages, one with no pages, and two padding rows on the dummy slot.
+    slots = torch.tensor([0, 2, 4, 1, 3, worker._dummy_slot, worker._dummy_slot], device="cuda")
+    worker._batch_to_slot_buffer.tensor[:batch] = slots
+    worker._ctx_len[:5] = torch.tensor([10, 3, 66, 5, 40], device="cuda")
+    worker._ctx_block_counts[:batch] = torch.tensor([0, 3, 6, 2, 0, 1, 1], device="cuda")
+    num_accepted = torch.tensor([1, 2, width, 3, 1, 2, 1], dtype=torch.int32, device="cuda")
+    accepted = torch.randint(
+        0, vocab, (batch, width), dtype=torch.int32, device="cuda", generator=gen
+    )
+    num_ctx_tokens = 5
+    captured = torch.randn(
+        num_ctx_tokens + num_gens * width + 4, features, device="cuda", generator=gen
+    )
+    spec_metadata = SimpleNamespace(
+        runtime_draft_len=draft_len,
+        hidden_size=0,
+        captured_hidden_states=captured,
+        get_hidden_states=lambda n: captured[:n],
+    )
+
+    def prepare(fused):
+        w = copy.copy(worker)
+        w._ctx_len = worker._ctx_len.clone()
+        pool_storage = storage.clone()
+        w._ctx_kv_buf = [pool_storage[layer] for layer in range(layers)]
+        w._ctx_kv_ptrs = torch.tensor([p.data_ptr() for p in w._ctx_kv_buf], device="cuda")
+        w._paged_kv_prepare = fused
+        md = SimpleNamespace(
+            num_contexts=num_ctx_reqs,
+            num_seqs=batch,
+            num_ctx_tokens=num_ctx_tokens,
+            _seq_lens_cuda=torch.full((batch,), 99, dtype=torch.int32, device="cuda"),
+            _seq_lens=torch.full((batch,), 99, dtype=torch.int32),
+        )
+        assert w._fused_gen_prepare_applies(spec_metadata) == fused
+        inputs = w.prepare_1st_drafter_inputs(
+            input_ids=None,
+            position_ids=None,
+            hidden_states=captured,
+            accepted_tokens=accepted,
+            num_accepted_tokens=num_accepted,
+            attn_metadata=md,
+            spec_metadata=spec_metadata,
+            draft_model=drafter,
+            total_target_tokens=captured.shape[0],
+        )
+        return inputs, w._ctx_len, md, pool_storage
+
+    eager, eager_len, eager_md, eager_pool = prepare(False)
+    fused, fused_len, fused_md, fused_pool = prepare(True)
+
+    for key in ("noise_embedding", "query_positions", "num_ctx_per_req", "first_prev_tokens"):
+        assert torch.equal(fused[key], eager[key]), key
+    assert torch.equal(fused["ctx_cache_batch_idx"], eager["ctx_cache_batch_idx"])
+    assert fused["ctx_page_table"] is eager["ctx_page_table"]
+    assert fused["lilicorr_anchor"] is None and eager["lilicorr_anchor"] is None
+    assert torch.equal(fused_len, eager_len)
+    assert torch.equal(fused_md._seq_lens_cuda, eager_md._seq_lens_cuda)
+    assert torch.equal(fused_md._seq_lens, eager_md._seq_lens)
+    # Tokens whose column is clamped into a short allocation share a destination, and which
+    # of them lands last is unordered in both paths; every other pool byte must match.
+    writers = {}
+    old_len = worker._ctx_len.tolist()
+    counts = worker._ctx_block_counts.tolist()
+    for g in range(num_gens):
+        row = num_ctx_reqs + g
+        capacity = counts[row] * page_size
+        for j in range(width):
+            col = max(min(old_len[slots[row].item()] + j, capacity - 1), 0)
+            page = worker._ctx_block_tables[row, col // page_size].item()
+            writers.setdefault((page, col % page_size), []).append((g, j))
+    shared = torch.zeros(num_pages, page_size, dtype=torch.bool)
+    written = torch.zeros(num_pages, page_size, dtype=torch.bool)
+    for (page, offset), tokens in writers.items():
+        shared[page, offset] = len(tokens) > 1
+        written[page, offset] = True
+    entry_shape = (1, num_pages, 1, 1, page_size, 1)
+    keep = ~shared.view(entry_shape).cuda()
+    untouched = ~written.view(entry_shape).cuda()
+    fused_bits, eager_bits = _raw(fused_pool), _raw(eager_pool)
+    assert torch.equal(fused_bits * keep, eager_bits * keep)
+    # Every entry outside this step's destinations keeps its contents, and every destination
+    # is overwritten (a stored or a zeroed row), in every layer, plane and head.
+    init_bits = _raw(storage)
+    for bits in (fused_bits, eager_bits):
+        assert torch.equal(bits * untouched, init_bits * untouched)
+        changed = (bits != init_bits).any(dim=-1).permute(1, 4, 0, 2, 3).flatten(2).all(dim=-1)
+        assert bool(changed[written.cuda()].all())
+    assert bool(shared.any()) and bool(untouched.any())
+
+    # The block decode's own placement of the block (DFlashForCausalLM.dflash_forward over an
+    # FP8 paged cache): row g of the gathered page table, positions num_ctx[g] + j.
+    placement = fused["block_placement"]
+    assert eager["block_placement"] is None and placement.owned is None
+    num_ctx = eager["num_ctx_per_req"].to(torch.int32)
+    block_tables = worker._ctx_block_tables.index_select(0, eager["ctx_cache_batch_idx"])
+    positions = (
+        num_ctx.view(-1, 1) + torch.arange(draft_len, dtype=torch.int32, device="cuda")
+    ).reshape(-1)
+    block_rows = torch.arange(num_gens, device="cuda").repeat_interleave(draft_len)
+    positions = positions.long()
+    assert torch.equal(
+        placement.pages.reshape(-1), block_tables[block_rows, positions // page_size].long()
+    )
+    assert torch.equal(placement.offsets.reshape(-1), positions % page_size)
+    assert placement.seq_lens.dtype == torch.int32
+    assert torch.equal(placement.seq_lens, num_ctx + draft_len)
 
 
 class _OtherRanksAllReduce:
@@ -604,3 +762,187 @@ def test_side_stream_context_latents_in_cuda_graph(num_gens, monkeypatch):
     assert torch.equal(w._ctx_len, ref_w._ctx_len)
     assert torch.equal(md._seq_lens_cuda, ref_md._seq_lens_cuda)
     assert torch.equal(pool.view(torch.int16), ref_pool.view(torch.int16))
+
+
+def test_side_stream_stays_off_for_separate_kv_pages(monkeypatch):
+    """A drafter with separate K and V pages (``_paged_kv_prepare``) and a TP-split ``fc``:
+    the side stream carries one latent per layer, so it does not start and the main stream
+    projects both planes."""
+    import tensorrt_llm._torch.speculative.private_mnnvl_allreduce as pm
+
+    monkeypatch.setattr(pm, "PrivateMNNVLAllReduce", _PrivateRmsNormAllReduce)
+    _k31_scope(monkeypatch, role="generation")
+    case = _side_case(4, 7, 400)
+    worker, storage, drafter, _, _, spec_metadata, make_md, captured = case
+
+    w, _ = _fresh(worker, storage)
+    assert w._launch_ctx_side(drafter, spec_metadata, make_md(), captured.shape[0]) is not None
+    torch.cuda.synchronize()
+
+    w, _ = _fresh(worker, storage)
+    w._paged_latent_prepare, w._paged_kv_prepare = False, True
+    assert w._launch_ctx_side(drafter, spec_metadata, make_md(), captured.shape[0]) is None
+
+
+def _raw(t: torch.Tensor) -> torch.Tensor:
+    """A tensor's bytes (a view of a contiguous tensor, so writes go through)."""
+    return t.view(torch.uint8)
+
+
+@pytest.mark.parametrize("with_keep", [False, True], ids=["all_rows", "keep_mask"])
+@pytest.mark.parametrize("fp8_pool", [True, False], ids=["fp8", "bf16"])
+@pytest.mark.parametrize("num_layers", [1, 3])
+def test_store_kv_planes_matches_the_eager_page_writes(num_layers, fp8_pool, with_keep):
+    """One launch writes what the per-layer, per-plane cast and index assignment write."""
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    rows, heads, dim, num_pages, page = 12, 2, 64, 5, 32
+    pool_dtype = torch.float8_e4m3fn if fp8_pool else torch.bfloat16
+    k = (torch.randn(rows, num_layers, heads, dim, device="cuda", generator=gen) * 3).to(
+        torch.bfloat16
+    )
+    v = (torch.randn(rows, num_layers, heads, dim, device="cuda", generator=gen) * 3).to(
+        torch.bfloat16
+    )
+    # Saturating, in range and subnormal values.
+    edge = torch.tensor([600.0, -1000.0, 447.0, 1e-3], device="cuda").to(torch.bfloat16)
+    k[0, :, 0, :4] = edge
+    v[1, :, 1, :4] = edge
+    flat = torch.randperm(num_pages * page, device="cuda", generator=gen)[:rows]
+    pages, offsets = flat // page, flat % page
+    keep = (torch.rand(rows, device="cuda", generator=gen) > 0.4) if with_keep else None
+
+    pools = [
+        torch.full((num_pages, 2, heads, page, dim), 7.0, device="cuda").to(pool_dtype)
+        for _ in range(num_layers)
+    ]
+    expected = [pool.clone() for pool in pools]
+    for layer in range(num_layers):
+        view = _raw(expected[layer]) if fp8_pool else expected[layer]
+        for plane, new in ((0, k), (1, v)):
+            new = new[:, layer]
+            if fp8_pool:
+                new = _raw(to_draft_fp8(new))
+            if keep is not None:
+                new = torch.where(keep.view(-1, 1, 1), new, view[pages, plane, :, offsets])
+            view[pages, plane, :, offsets] = new
+    ptrs = torch.tensor([pool.data_ptr() for pool in pools], dtype=torch.int64, device="cuda")
+
+    assert store_kv_planes(k, v, pools, pages, offsets, pool_ptrs=ptrs, keep=keep) is None
+
+    for layer in range(num_layers):
+        assert torch.equal(_raw(pools[layer]), _raw(expected[layer]))
+    if fp8_pool and keep is None:
+        assert pools[0][pages[0], 0, 0, offsets[0], :3].float().tolist() == [448.0, -448.0, 448.0]
+        assert not any(pool.float().isnan().any() for pool in pools)
+
+
+@pytest.mark.parametrize("index_dtype", [torch.int64, torch.int32])
+def test_store_kv_planes_block_rows_and_query(index_dtype):
+    """The block decode's use: K and V are views of the fused [q | k | v] rows, the pool is one
+    layer's, and the query comes back as FP8. In range, the bytes are the plain cast's."""
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    rows, q_heads, kv_heads, dim, num_pages, page = 10, 12, 2, 64, 4, 32
+    q_size, kv_size = q_heads * dim, kv_heads * dim
+    qkv = (torch.randn(rows, q_size + 2 * kv_size, device="cuda", generator=gen) * 3).to(
+        torch.bfloat16
+    )
+    query = qkv[:, :q_size].reshape(rows, q_heads, dim)
+    k = qkv[:, q_size : q_size + kv_size].reshape(rows, 1, kv_heads, dim)
+    v = qkv[:, q_size + kv_size :].reshape(rows, 1, kv_heads, dim)
+    assert k.stride(0) == qkv.shape[1] and not k.is_contiguous()
+    flat = torch.randperm(num_pages * page, device="cuda", generator=gen)[:rows]
+    pages, offsets = (flat // page).to(index_dtype), (flat % page).to(index_dtype)
+
+    pool = torch.full((num_pages, 2, kv_heads, page, dim), 7.0, device="cuda").to(
+        torch.float8_e4m3fn
+    )
+    expected = pool.clone()
+    view = _raw(expected)
+    for plane, new in ((0, k), (1, v)):
+        new = new.reshape(-1, kv_heads, dim).to(torch.float8_e4m3fn)
+        view[pages.long(), plane, :, offsets.long()] = _raw(new)
+
+    query_fp8 = store_kv_planes(k, v, (pool,), pages, offsets, query=query)
+
+    assert torch.equal(_raw(pool), _raw(expected))
+    assert query_fp8.dtype == torch.float8_e4m3fn and query_fp8.shape == query.shape
+    assert torch.equal(_raw(query_fp8), _raw(query.to(torch.float8_e4m3fn)))
+
+
+@pytest.mark.parametrize("fp8_pool", [True, False], ids=["fp8", "bf16"])
+def test_store_kv_planes_write_mask(fp8_pool):
+    """The preparation's write mask: 1 stores the row, 0 stores it times zero (the eager
+    fixed-size write of an unaccepted token, signed zeros included), -1 writes nothing."""
+    gen = torch.Generator(device="cuda").manual_seed(19)
+    rows, num_layers, heads, dim, num_pages, page = 15, 3, 2, 64, 5, 32
+    pool_dtype = torch.float8_e4m3fn if fp8_pool else torch.bfloat16
+    shape = (rows, num_layers, heads, dim)
+    k = (torch.randn(shape, device="cuda", generator=gen) * 3).to(torch.bfloat16)
+    v = (torch.randn(shape, device="cuda", generator=gen) * 3).to(torch.bfloat16)
+    flat = torch.randperm(num_pages * page, device="cuda", generator=gen)[:rows]
+    pages, offsets = flat // page, flat % page
+    mask = torch.tensor([1, 0, -1] * (rows // 3), dtype=torch.int8, device="cuda")
+
+    pools = [
+        torch.full((num_pages, 2, heads, page, dim), 7.0, device="cuda").to(pool_dtype)
+        for _ in range(num_layers)
+    ]
+    expected = [pool.clone() for pool in pools]
+    scale = (mask > 0).view(-1, 1, 1).to(k.dtype)
+    written = (mask >= 0).view(-1, 1, 1)
+    for layer in range(num_layers):
+        view = _raw(expected[layer]) if fp8_pool else expected[layer]
+        for plane, new in ((0, k), (1, v)):
+            new = new[:, layer] * scale
+            if fp8_pool:
+                new = _raw(to_draft_fp8(new))
+            view[pages, plane, :, offsets] = torch.where(
+                written, new, view[pages, plane, :, offsets]
+            )
+    ptrs = torch.tensor([pool.data_ptr() for pool in pools], dtype=torch.int64, device="cuda")
+
+    assert store_kv_planes(k, v, pools, pages, offsets, pool_ptrs=ptrs, mask=mask) is None
+
+    for layer in range(num_layers):
+        assert torch.equal(_raw(pools[layer]), _raw(expected[layer]))
+    # A zeroed row keeps the sign of what it zeroes, and an untouched one its contents.
+    zeroed = pools[0][pages[1], 0, 0, offsets[1]].float()
+    assert bool((zeroed == 0).all()) and bool(torch.signbit(zeroed).any())
+    assert bool((pools[0][pages[2], :, :, offsets[2]].float() == 7.0).all())
+
+
+def test_store_kv_planes_in_a_cuda_graph():
+    """The launch replays inside a CUDA graph on new values (fixed shapes, no host reads)."""
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    rows, q_heads, kv_heads, dim, num_pages, page = 6, 4, 2, 64, 3, 32
+    k = torch.zeros(rows, 1, kv_heads, dim, dtype=torch.bfloat16, device="cuda")
+    v = torch.zeros_like(k)
+    query = torch.zeros(rows, q_heads, dim, dtype=torch.bfloat16, device="cuda")
+    pages = torch.zeros(rows, dtype=torch.int64, device="cuda")
+    offsets = torch.zeros(rows, dtype=torch.int64, device="cuda")
+    pool = torch.zeros(num_pages, 2, kv_heads, page, dim, device="cuda").to(torch.float8_e4m3fn)
+    out = torch.zeros(rows, q_heads, dim, device="cuda").to(torch.float8_e4m3fn)
+
+    def step():
+        _raw(out).copy_(_raw(store_kv_planes(k, v, (pool,), pages, offsets, query=query)))
+
+    step()  # compile outside the capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+
+    k.copy_((torch.randn(k.shape, device="cuda", generator=gen) * 3).to(torch.bfloat16))
+    v.copy_((torch.randn(v.shape, device="cuda", generator=gen) * 3).to(torch.bfloat16))
+    query.copy_((torch.randn(query.shape, device="cuda", generator=gen) * 3).to(torch.bfloat16))
+    flat = torch.randperm(num_pages * page, device="cuda", generator=gen)[:rows]
+    pages.copy_(flat // page)
+    offsets.copy_(flat % page)
+    pool.zero_()
+    graph.replay()
+
+    expected = torch.zeros_like(pool)
+    view = _raw(expected)
+    for plane, new in ((0, k), (1, v)):
+        view[pages, plane, :, offsets] = _raw(to_draft_fp8(new[:, 0]))
+    assert torch.equal(_raw(pool), _raw(expected))
+    assert torch.equal(_raw(out), _raw(to_draft_fp8(query)))

@@ -25,6 +25,7 @@ import pytest
 import torch
 
 from tensorrt_llm._device_copy import DeviceCopyBuffer
+from tensorrt_llm._torch.speculative import dflash as dflash_module
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm.llmapi import DFlashDecodingConfig
 from tensorrt_llm.mapping import Mapping
@@ -271,13 +272,27 @@ def test_unified_draft_tables_fall_back_to_host_on_mismatch(monkeypatch):
     assert not worker._device_draft_tables
 
 
-def test_fp8_draft_cache_stores_context_kv_by_direct_page_writes(monkeypatch):
+@pytest.mark.parametrize("one_launch", [False, True], ids=["eager", "one_launch"])
+def test_fp8_draft_cache_stores_context_kv_by_direct_page_writes(monkeypatch, one_launch):
     worker = _make_worker(monkeypatch)
     num_layers, nkv, page_size, hd = 2, 2, 32, 64
     worker._ctx_kv_buf = [
         torch.zeros(4, 2, nkv, page_size, hd, dtype=torch.float8_e4m3fn, device="cuda")
         for _ in range(num_layers)
     ]
+    launches = []
+    if one_launch:
+        # TLLM_DFLASH_KV_STORE_ONE_LAUNCH=1: every layer and plane in one launch, same bytes.
+        monkeypatch.setenv("TLLM_DFLASH_KV_STORE_ONE_LAUNCH", "1")
+        worker._ctx_kv_ptrs = torch.tensor(
+            [pool.data_ptr() for pool in worker._ctx_kv_buf], dtype=torch.int64, device="cuda"
+        )
+        store = dflash_module.store_kv_planes
+        monkeypatch.setattr(
+            dflash_module,
+            "store_kv_planes",
+            lambda *args, **kwargs: launches.append(1) or store(*args, **kwargs),
+        )
     worker._ctx_block_tables = torch.tensor([[3, 1], [0, 2]], dtype=torch.int32, device="cuda")
     worker._ctx_page_size = page_size
     rows = torch.tensor([0, 0, 1], device="cuda")
@@ -286,6 +301,7 @@ def test_fp8_draft_cache_stores_context_kv_by_direct_page_writes(monkeypatch):
     v = torch.randn_like(k)
 
     worker._store_context_kv_paged(k, v, rows, positions)
+    assert len(launches) == int(one_launch)
 
     pages = torch.tensor([3, 1, 2], device="cuda")
     offsets = positions % page_size

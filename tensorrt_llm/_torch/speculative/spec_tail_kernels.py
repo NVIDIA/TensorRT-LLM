@@ -25,11 +25,14 @@ produces the same values:
   DFlash generation step whose drafter context is a paged single-latent cache.
 * :func:`store_context_latents` -- the masked store of the context latents of
   every drafter layer into its page pool.
+* :func:`store_kv_planes` -- the store of the K and V rows of every drafter
+  layer into its K/V page pool (and the FP8 cast of the block's query).
 
 Launch shapes depend only on host batch sizes, so all of them are CUDA-graph
 capturable.
 """
 
+import os
 from typing import NamedTuple, Optional
 
 import torch
@@ -1229,6 +1232,224 @@ def scatter_rows_to_pool(
         HAS_ROWS_MASK=rows_mask is not None,
         num_warps=4,
     )
+
+
+KV_STORE_ONE_LAUNCH_ENV_VAR = "TLLM_DFLASH_KV_STORE_ONE_LAUNCH"
+
+
+def kv_store_one_launch_enabled() -> bool:
+    """Whether a DFlash drafter with separate K and V pages stores them through
+    :func:`store_kv_planes` (``TLLM_DFLASH_KV_STORE_ONE_LAUNCH=1``; off by default)."""
+    return os.environ.get(KV_STORE_ONE_LAUNCH_ENV_VAR, "0") == "1"
+
+
+KV_PREPARE_ONE_LAUNCH_ENV_VAR = "TLLM_DFLASH_KV_PREPARE_ONE_LAUNCH"
+
+
+def kv_prepare_one_launch_enabled() -> bool:
+    """Whether a DFlash drafter with separate K and V pages in an FP8 pool of the draft KV cache
+    manager prepares a generation step through :func:`dflash_paged_latent_prepare` and
+    :func:`store_kv_planes` (``TLLM_DFLASH_KV_PREPARE_ONE_LAUNCH=1``; off by default)."""
+    return os.environ.get(KV_PREPARE_ONE_LAUNCH_ENV_VAR, "0") == "1"
+
+
+@triton.jit
+def _store_kv_planes_kernel(
+    k_ptr,
+    v_ptr,
+    stride_k_row,
+    stride_v_row,
+    stride_src_layer,
+    q_ptr,
+    stride_q_row,
+    q_out_ptr,
+    pool_arg,
+    stride_pool_page,
+    stride_pool_plane,
+    stride_pool_head,
+    stride_pool_off,
+    pages_ptr,
+    offsets_ptr,
+    keep_ptr,
+    num_kv_parts,
+    num_kv_heads,
+    num_q_heads,
+    head_dim,
+    BLOCK_D: tl.constexpr,
+    POOL_FP8: tl.constexpr,
+    POOL_TABLE: tl.constexpr,
+    HAS_KEEP: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    HAS_QUERY: tl.constexpr,
+):
+    # One program per (row, part). Parts [0, num_kv_parts) are (layer, plane, kv head) in that
+    # order; with a query, parts from num_kv_parts on are its heads.
+    row = tl.program_id(0).to(tl.int64)
+    part = tl.program_id(1)
+    offs = tl.arange(0, BLOCK_D)
+    dmask = offs < head_dim
+    is_kv = part < num_kv_parts
+    kv_part = tl.minimum(part, num_kv_parts - 1)
+    layer = kv_part // (2 * num_kv_heads)
+    in_layer = kv_part - layer * (2 * num_kv_heads)
+    plane = in_layer // num_kv_heads
+    head = in_layer - plane * num_kv_heads
+    src = layer * stride_src_layer + head * head_dim
+    kmask = dmask & is_kv & (plane == 0)
+    vmask = dmask & is_kv & (plane == 1)
+    vals = tl.load(k_ptr + row * stride_k_row + src + offs, mask=kmask, other=0.0)
+    vals = tl.where(
+        vmask, tl.load(v_ptr + row * stride_v_row + src + offs, mask=vmask, other=0.0), vals
+    )
+    if HAS_MASK:
+        # The eager path multiplies by the write mask in the source dtype: x * 1 is x and
+        # x * 0 a signed zero either way.
+        flag = tl.load(keep_ptr + row)
+        vals = (vals.to(tl.float32) * (flag > 0).to(tl.float32)).to(vals.dtype)
+    if HAS_QUERY:
+        q_head = tl.maximum(part - num_kv_parts, 0)
+        qmask = dmask & (part >= num_kv_parts)
+        q_vals = tl.load(
+            q_ptr + row * stride_q_row + q_head * head_dim + offs, mask=qmask, other=0.0
+        )
+        vals = tl.where(qmask, q_vals, vals)
+    if POOL_FP8:
+        # Saturated E4M3 at unit scale, round to nearest even, NaN kept (to_draft_fp8).
+        wide = vals.to(tl.float32)
+        clamped = tl.minimum(tl.maximum(wide, -448.0), 448.0)
+        out = tl.where(wide != wide, wide, clamped).to(tl.float8e4nv)
+    else:
+        out = vals
+    page = tl.load(pages_ptr + row).to(tl.int64)
+    off = tl.load(offsets_ptr + row).to(tl.int64)
+    wmask = dmask & is_kv
+    if HAS_KEEP:
+        wmask = wmask & (tl.load(keep_ptr + row) != 0)
+    if HAS_MASK:
+        # A -1 flag leaves the slot untouched.
+        wmask = wmask & (flag >= 0)
+    if POOL_TABLE:
+        pool = tl.load(pool_arg + layer).to(tl.pointer_type(out.dtype))
+    else:
+        pool = pool_arg
+    tl.store(
+        pool
+        + page * stride_pool_page
+        + plane * stride_pool_plane
+        + head * stride_pool_head
+        + off * stride_pool_off
+        + offs,
+        out,
+        mask=wmask,
+    )
+    if HAS_QUERY:
+        tl.store(q_out_ptr + (row * num_q_heads + q_head) * head_dim + offs, out, mask=qmask)
+
+
+def store_kv_planes(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    pools,
+    pages: torch.Tensor,
+    offsets: torch.Tensor,
+    pool_ptrs: Optional[torch.Tensor] = None,
+    keep: Optional[torch.Tensor] = None,
+    query: Optional[torch.Tensor] = None,
+    mask: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """``pools[l][pages[i], 0, :, offsets[i]] = k[i, l]`` and ``pools[l][pages[i], 1, :, offsets[i]] =
+    v[i, l]`` for every row ``i`` and layer ``l``, in one launch.
+
+    The same writes as the eager per-layer, per-plane cast and advanced-index assignment of a DFlash
+    drafter with separate K and V pages. An FP8 E4M3 pool stores ``to_draft_fp8`` of the values: the
+    plain cast's bytes for every magnitude up to 464 and from 480 on; in between, where the plain cast
+    gives the NaN encoding, the store saturates to 448.
+
+    Args:
+        k, v: ``[N, L, Hkv, D]`` (unit inner stride, heads ``D`` apart); they may be views with
+            different row strides.
+        pools: the ``L`` per-layer ``[pages, 2, Hkv, page_size, D]`` pools (HND), all with the same
+            strides and dtype: the drafter's dtype or FP8 E4M3.
+        pages, offsets: ``[N]`` destination page and offset in the page.
+        pool_ptrs: ``[L]`` int64 base addresses of ``pools``; required for more than one layer.
+        keep: ``[N]`` bool or integer; rows where it is 0 / False write nothing (the slot keeps its
+            value, as ``torch.where(keep, new, current)`` written back would leave it).
+        query: ``[N, Hq, D]`` (FP8 pools only): also returned as FP8, cast by the same launch.
+        mask: ``[N]`` int8 write mask, in place of ``keep``: 1 stores the row, 0 stores it zeroed
+            (the row times 0, as the eager path's fixed-size write of an unaccepted token) and -1
+            writes nothing.
+
+    Returns:
+        ``to_draft_fp8(query)`` as a new ``[N, Hq, D]`` tensor, or None without ``query``.
+    """
+    rows, num_layers, num_kv_heads, head_dim = k.shape
+    pool0 = pools[0]
+    pool_fp8 = pool0.dtype == torch.float8_e4m3fn
+    assert v.shape == k.shape and v.dtype == k.dtype and len(pools) == num_layers
+    assert pool0.dim() == 5 and pool0.shape[1] == 2 and pool0.shape[2] == num_kv_heads
+    assert pool0.shape[4] == head_dim and pool0.stride(4) == 1
+    assert all(p.stride() == pool0.stride() and p.dtype == pool0.dtype for p in pools)
+    assert pool_fp8 or pool0.dtype == k.dtype
+    for src in (k, v):
+        assert src.stride(3) == 1 and (num_kv_heads == 1 or src.stride(2) == head_dim)
+    assert num_layers == 1 or (k.stride(1) == v.stride(1) and pool_ptrs is not None)
+    assert pages.numel() == rows and offsets.numel() == rows
+    assert pages.is_contiguous() and offsets.is_contiguous()
+    q_out = None
+    num_q_heads = 0
+    if query is not None:
+        assert pool_fp8 and query.dim() == 3 and query.shape[0] == rows
+        assert query.shape[2] == head_dim and query.dtype == k.dtype
+        assert query.stride(2) == 1 and (query.shape[1] == 1 or query.stride(1) == head_dim)
+        num_q_heads = query.shape[1]
+        q_out = torch.empty(
+            (rows, num_q_heads, head_dim), dtype=torch.float8_e4m3fn, device=query.device
+        )
+    if rows == 0:
+        return q_out
+    if keep is not None:
+        assert mask is None
+        keep = keep.reshape(-1)
+        assert keep.numel() == rows and keep.is_contiguous()
+        if keep.dtype == torch.bool:
+            keep = keep.view(torch.uint8)
+    if mask is not None:
+        assert mask.dtype == torch.int8 and mask.numel() == rows and mask.is_contiguous()
+        keep = mask.reshape(-1)
+    use_table = num_layers > 1
+    if use_table:
+        assert pool_ptrs.dtype == torch.int64 and pool_ptrs.numel() == num_layers
+    num_kv_parts = num_layers * 2 * num_kv_heads
+    _store_kv_planes_kernel[(rows, num_kv_parts + num_q_heads)](
+        k,
+        v,
+        k.stride(0),
+        v.stride(0),
+        k.stride(1) if use_table else 0,
+        k if query is None else query,
+        0 if query is None else query.stride(0),
+        pool0 if q_out is None else q_out,
+        pool_ptrs if use_table else pool0,
+        pool0.stride(0),
+        pool0.stride(1),
+        pool0.stride(2),
+        pool0.stride(3),
+        pages,
+        offsets,
+        pages if keep is None else keep,
+        num_kv_parts,
+        num_kv_heads,
+        num_q_heads,
+        head_dim,
+        BLOCK_D=triton.next_power_of_2(head_dim),
+        POOL_FP8=pool_fp8,
+        POOL_TABLE=use_table,
+        HAS_KEEP=keep is not None and mask is None,
+        HAS_MASK=mask is not None,
+        HAS_QUERY=query is not None,
+        num_warps=4,
+    )
+    return q_out
 
 
 @triton.jit

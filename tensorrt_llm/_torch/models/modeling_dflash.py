@@ -29,7 +29,11 @@ from ..speculative.dflash_attention import (
     get_dflash_trtllm_gen_ops,
 )
 from ..speculative.interface import SpeculativeDecodingMode
-from ..speculative.spec_tail_kernels import DraftBlockPlacement
+from ..speculative.spec_tail_kernels import (
+    DraftBlockPlacement,
+    kv_store_one_launch_enabled,
+    store_kv_planes,
+)
 from .modeling_utils import FUSED_MODULE_COMPONENTS, get_model_architecture, register_draft_model
 
 
@@ -897,6 +901,51 @@ class DFlashForCausalLM(nn.Module):
         """
         return attn_output
 
+    # The block decode's projections. A drafter family may run them on its own kernels by overriding these
+    # (GQADSparkForCausalLM); the values stay those of the modules up to GEMM rounding.
+
+    def _block_qkv(self, attn_mod, hidden: torch.Tensor) -> torch.Tensor:
+        """A layer's [q | k | v] projection of the normed block rows, [rows, qkv_size], in a tensor the caller may
+        write (the fused QK-norm + RoPE kernel works in place)."""
+        return attn_mod.qkv_proj(hidden)
+
+    def _block_o_proj_partial(self, attn_mod, attn_output: torch.Tensor) -> torch.Tensor:
+        """This rank's o_proj output before the all-reduce (the TP fusions only)."""
+        return attn_mod.o_proj(
+            attn_output, all_reduce_params=AllReduceParams(enable_allreduce=False)
+        )
+
+    def _block_mlp_partial(self, mlp, hidden: torch.Tensor) -> torch.Tensor:
+        """This rank's MLP output before the down projection's all-reduce (the TP fusions only)."""
+        return mlp(hidden, final_all_reduce_params=AllReduceParams(enable_allreduce=False))
+
+    @staticmethod
+    def _all_reduce_add_norm(
+        all_reduce: AllReduce, partial: torch.Tensor, residual: torch.Tensor, norm
+    ):
+        """``norm(all_reduce(partial) + residual)`` and the new residual, in the all-reduce's own kernel."""
+        return all_reduce(
+            partial,
+            all_reduce_params=AllReduceParams(
+                fusion_op=AllReduceFusionOp.RESIDUAL_RMS_NORM,
+                residual=residual,
+                norm_weight=norm.weight,
+                eps=norm.variance_epsilon,
+            ),
+        )
+
+    def _block_fuses_reduces(self) -> bool:
+        """Whether the block decode fuses each all-reduce with the residual add and the RMSNorm after it: the TP
+        fusions are on and every layer's o_proj and down projection reduce over the TP group. DFlash 2's block
+        convolutions sit between a projection and its norm, so those drafters keep the separate steps."""
+        if not self._tp_split or self.has_block_conv:
+            return False
+        return all(
+            getattr(layer.self_attn.o_proj, "all_reduce", None) is not None
+            and getattr(getattr(layer.mlp, "down_proj", None), "all_reduce", None) is not None
+            for layer in self.model.layers
+        )
+
     def load_weights(self, weights: Dict, weight_mapper=None, **kwargs):
         """Load weights into the DFlash draft model.
 
@@ -1006,6 +1055,10 @@ class DFlashForCausalLM(nn.Module):
             self._fc_input_slice = slice(mapping.tp_rank * width, (mapping.tp_rank + 1) * width)
             self._fc_all_reduce = AllReduce(
                 mapping, strategy=self.model_config.allreduce_strategy, dtype=weight.dtype
+            )
+            logger.info(
+                f"{type(self).__name__}: fc split over tp_size={mapping.tp_size}: this rank projects input "
+                f"features [{self._fc_input_slice.start}, {self._fc_input_slice.stop}) of {weight.shape[1]}."
             )
             weight = weight[:, self._fc_input_slice]
         self.fc = nn.Linear(
@@ -1605,8 +1658,10 @@ class DFlashForCausalLM(nn.Module):
             ctx_v_cache: [pool_batch, L, max_ctx+block_size, nkv, hd]
             ctx_cache_batch_idx: [B] — slot index into the pool per batch entry
             block_placement: where the block's own positions sit in the
-                context pages, from the worker's paged single-latent
-                preparation; a drafter that appends the block itself ignores it
+                context pages, from the worker's paged preparation. The TRTLLM
+                block decode over an FP8 cache takes its page writes and
+                lengths from it; a drafter that appends the block itself
+                ignores it
         Returns:
             [B * block_size, hidden_size]
         """
@@ -1660,10 +1715,21 @@ class DFlashForCausalLM(nn.Module):
             q_rope_cos, q_rope_sin = self._get_rope_cos_sin(query_positions, dtype=rope_dtype)
         _rope = RotaryEmbedding.apply_rotary_pos_emb
 
-        # cache_seqlens BEFORE the block's K/V are stored.
-        cache_seqlens_i32 = num_ctx_per_req[:B].to(torch.int32)
-        cache_batch_idx_i32 = ctx_cache_batch_idx.to(torch.int32)
-        seq_lens_after = cache_seqlens_i32 + block_size
+        # The worker's paged preparation has already placed the block for the
+        # direct page writes of an FP8 cache (the rows, pages, offsets and
+        # lengths computed below).
+        placed = (
+            block_placement is not None
+            and self.dflash_attention_backend == "TRTLLM"
+            and ctx_kv_cache[0].dtype == torch.float8_e4m3fn
+        )
+        if placed:
+            seq_lens_after = block_placement.seq_lens
+        else:
+            # cache_seqlens BEFORE the block's K/V are stored.
+            cache_seqlens_i32 = num_ctx_per_req[:B].to(torch.int32)
+            cache_batch_idx_i32 = ctx_cache_batch_idx.to(torch.int32)
+            seq_lens_after = cache_seqlens_i32 + block_size
 
         fp8_cache = False
         if is_paged:
@@ -1680,36 +1746,44 @@ class DFlashForCausalLM(nn.Module):
                 )
             else:  # FA4 needs no workspace or counter buffers.
                 self._prepare_dflash_index_buffers(hidden_states.device, max_batch_size, block_size)
-            block_tables = ctx_page_table.index_select(0, cache_batch_idx_i32.long())
+            block_tables = ctx_page_table.index_select(
+                0, ctx_cache_batch_idx if placed else cache_batch_idx_i32.long()
+            )
             pages_per_slot = block_tables.size(1)
             # Index the layer first: ctx_kv_cache is an [L, ...] tensor for the
             # private arena but a per-layer list when bound to the draft KV
             # cache manager's pool. page_size sits at -2 either way.
             page_size = ctx_kv_cache[0].size(-2)
-            kv_indices = block_tables.flatten()
-            kv_indptr = torch.arange(
-                0,
-                (B + 1) * pages_per_slot,
-                pages_per_slot,
-                dtype=torch.int32,
-                device=hidden_states.device,
-            )
-            kv_last_page_len = ((seq_lens_after - 1) % page_size) + 1
-            batch_indices = self._dflash_batch_indices
-            append_batch_indices = batch_indices[:B].reshape(-1)
-            append_positions = (
-                (cache_seqlens_i32.view(-1, 1) + self._dflash_block_offsets)
-                .reshape(-1)
-                .contiguous()
-            )
             # An FP8 cache takes the block's K/V through direct page writes
             # (the same rows and kv positions the append addresses).
             fp8_cache = ctx_kv_cache[0].dtype == torch.float8_e4m3fn
-            if fp8_cache:
-                append_rows = append_batch_indices.long()
-                append_pos_long = append_positions.long()
-                fp8_pages = block_tables[append_rows, append_pos_long // page_size].long()
-                fp8_offsets = append_pos_long % page_size
+            if not (fp8_cache and self.dflash_attention_backend == "TRTLLM"):
+                # Operands of the paged append; the direct page writes need none.
+                kv_indices = block_tables.flatten()
+                kv_indptr = torch.arange(
+                    0,
+                    (B + 1) * pages_per_slot,
+                    pages_per_slot,
+                    dtype=torch.int32,
+                    device=hidden_states.device,
+                )
+                kv_last_page_len = ((seq_lens_after - 1) % page_size) + 1
+            if placed:
+                fp8_pages = block_placement.pages.reshape(-1)
+                fp8_offsets = block_placement.offsets.reshape(-1)
+            else:
+                batch_indices = self._dflash_batch_indices
+                append_batch_indices = batch_indices[:B].reshape(-1)
+                append_positions = (
+                    (cache_seqlens_i32.view(-1, 1) + self._dflash_block_offsets)
+                    .reshape(-1)
+                    .contiguous()
+                )
+                if fp8_cache:
+                    append_rows = append_batch_indices.long()
+                    append_pos_long = append_positions.long()
+                    fp8_pages = block_tables[append_rows, append_pos_long // page_size].long()
+                    fp8_offsets = append_pos_long % page_size
         else:  # VANILLA
             # Slot and column that each block K/V row occupies
             self._prepare_dflash_index_buffers(
@@ -1727,19 +1801,35 @@ class DFlashForCausalLM(nn.Module):
 
         # Flatten query positions once for the fused QK-norm-RoPE kernel.
         query_positions_flat_i32 = query_positions.reshape(-1).to(torch.int32)
+        # One launch per layer for the block's FP8 page writes and query cast.
+        kv_store_one_launch = fp8_cache and kv_store_one_launch_enabled()
 
         residual = None
         has_block_conv = self.has_block_conv
+        # With the TP fusions, o_proj and the MLP's down projection leave their outputs un-reduced, and the
+        # all-reduce that sums them also adds the residual and applies the RMSNorm that follows. ``partial`` is a
+        # layer's un-reduced MLP output, consumed by the next layer's input_layernorm or by the final norm.
+        fuse_reduces = self._block_fuses_reduces()
+        partial, partial_all_reduce = None, None
 
         for layer_idx, layer in enumerate(self.model.layers):
             attn_mod = layer.self_attn
 
             # Apply input_layernorm (flatten to 2D for norm, reshape back)
-            hs_flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-            if residual is None:
+            if partial is not None:
+                hs_normed_flat, res_flat = self._all_reduce_add_norm(
+                    partial_all_reduce,
+                    partial,
+                    residual.reshape(-1, residual.shape[-1]),
+                    layer.input_layernorm,
+                )
+                residual = res_flat.reshape(B, block_size, -1)
+            elif residual is None:
+                hs_flat = hidden_states.reshape(-1, hidden_states.shape[-1])
                 residual = hidden_states.clone()
                 hs_normed_flat = layer.input_layernorm(hs_flat)
             else:
+                hs_flat = hidden_states.reshape(-1, hidden_states.shape[-1])
                 res_flat = residual.reshape(-1, residual.shape[-1])
                 hs_normed_flat, res_flat = layer.input_layernorm(hs_flat, res_flat)
                 residual = res_flat.reshape(B, block_size, -1)
@@ -1754,7 +1844,7 @@ class DFlashForCausalLM(nn.Module):
                 )
 
             # QKV projection on normed query tokens (2D)
-            qkv_query = attn_mod.qkv_proj(hs_normed_flat)  # [B*blk, qkv_size]
+            qkv_query = self._block_qkv(attn_mod, hs_normed_flat)  # [B*blk, qkv_size]
 
             if use_fused_qk_norm_rope:
                 # One kernel does q_norm + k_norm + RoPE in-place on qkv.
@@ -1828,7 +1918,27 @@ class DFlashForCausalLM(nn.Module):
             causal, window_size = self._resolve_block_attention(layer_idx)
             if self.dflash_attention_backend == "TRTLLM":
                 layer_cache = ctx_kv_cache[layer_idx]
-                if fp8_cache:
+                q_fp8 = None
+                if (
+                    kv_store_one_launch
+                    and k_noise_bshd.dtype == Q_bshd.dtype
+                    and v_noise_bshd.dtype == Q_bshd.dtype
+                ):
+                    # The page writes of the loop below and the query cast further down,
+                    # in one launch (saturated, as to_draft_fp8).
+                    logger.info_once(
+                        "DFlash: block K and V page writes and query cast in one launch per layer.",
+                        key="dflash_block_kv_store_one_launch",
+                    )
+                    q_fp8 = store_kv_planes(
+                        k_noise_bshd.reshape(-1, 1, num_kv_heads_per_rank, head_dim),
+                        v_noise_bshd.reshape(-1, 1, num_kv_heads_per_rank, head_dim),
+                        (layer_cache,),
+                        fp8_pages,
+                        fp8_offsets,
+                        query=Q_bshd.reshape(-1, num_heads_per_rank, head_dim),
+                    )
+                elif fp8_cache:
                     cache_view = layer_cache.view(torch.uint8)
                     for plane, new in ((0, k_noise_bshd), (1, v_noise_bshd)):
                         new = new.reshape(-1, num_kv_heads_per_rank, head_dim).to(layer_cache.dtype)
@@ -1852,7 +1962,9 @@ class DFlashForCausalLM(nn.Module):
                     )
                 out = torch.empty_like(Q_bshd)
                 q_flat = Q_bshd.reshape(-1, num_heads_per_rank, head_dim)
-                if fp8_cache:
+                if q_fp8 is not None:
+                    q_flat = q_fp8
+                elif fp8_cache:
                     # TRTLLM-Gen reads an FP8 cache with FP8 queries (the
                     # context kernels have no BF16-query variant); scales stay
                     # 1, matching the K/V writes.
@@ -2054,6 +2166,18 @@ class DFlashForCausalLM(nn.Module):
                 attn_output, hs_normed_flat, attn_mod, num_heads_per_rank, head_dim
             )
 
+            if fuse_reduces:
+                hidden_out, res_flat = self._all_reduce_add_norm(
+                    attn_mod.o_proj.all_reduce,
+                    self._block_o_proj_partial(attn_mod, attn_output),
+                    residual.reshape(-1, residual.shape[-1]),
+                    layer.post_attention_layernorm,
+                )
+                partial = self._block_mlp_partial(layer.mlp, hidden_out)
+                partial_all_reduce = layer.mlp.down_proj.all_reduce
+                residual = res_flat.reshape(B, block_size, -1)
+                continue
+
             # o_proj (flat 2D, handles all-reduce internally)
             hidden_out = attn_mod.o_proj(attn_output)
             if has_block_conv:
@@ -2078,10 +2202,18 @@ class DFlashForCausalLM(nn.Module):
             residual = res_flat.reshape(B, block_size, -1)
 
         # Final norm
-        hidden_states_out, _ = self.model.norm(
-            hidden_states.reshape(-1, hidden_states.shape[-1]),
-            residual.reshape(-1, residual.shape[-1]),
-        )
+        if partial is not None:
+            hidden_states_out, _ = self._all_reduce_add_norm(
+                partial_all_reduce,
+                partial,
+                residual.reshape(-1, residual.shape[-1]),
+                self.model.norm,
+            )
+        else:
+            hidden_states_out, _ = self.model.norm(
+                hidden_states.reshape(-1, hidden_states.shape[-1]),
+                residual.reshape(-1, residual.shape[-1]),
+            )
         return hidden_states_out
 
     def forward(

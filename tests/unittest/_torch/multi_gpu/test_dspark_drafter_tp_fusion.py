@@ -25,6 +25,10 @@ projection and the unfused norm under TP.
 With ``TLLM_DSPARK_DRAFT_FP8=1`` the TP-sharded drafter runs its large projections on FP8 copies of their weights:
 the block decode stays within the FP8 conversion's error of the BF16 one, and every rank still ends with the same
 output.
+
+The GQA DSpark drafter runs the inherited DFlash block decode. With its TP fusions declared it takes the same split
+projection, and that block decode fuses each all-reduce with the residual add and the RMSNorm after it; with the
+FP8 switch its [q | k | v], o_proj and gate_up projections read FP8 copies as well.
 """
 
 import os
@@ -139,9 +143,23 @@ def _weights():
     return w
 
 
-def _dflash_config():
+GQA_KV_HEADS = 2
+GQA_HEAD_DIM = 128
+
+
+def _dflash_config(dspark=False):
     from transformers import Qwen3Config
 
+    dflash = {"target_layer_ids": [0, 1], "mask_token_id": VOCAB - 3}
+    if dspark:
+        dflash.update(
+            projector_type="dspark",
+            causal=False,
+            shift_label=True,
+            markov_rank=RANK,
+            markov_head_type="vanilla",
+            use_confidence_head=True,
+        )
     return Qwen3Config.from_dict(
         dict(
             architectures=["DFlashDraftModel"],
@@ -150,8 +168,8 @@ def _dflash_config():
             hidden_size=HIDDEN,
             num_hidden_layers=LAYERS,
             num_attention_heads=HEADS,
-            num_key_value_heads=2,
-            head_dim=128,
+            num_key_value_heads=GQA_KV_HEADS,
+            head_dim=GQA_HEAD_DIM,
             intermediate_size=INTERMEDIATE,
             hidden_act="silu",
             rms_norm_eps=1e-6,
@@ -163,23 +181,28 @@ def _dflash_config():
             torch_dtype="bfloat16",
             num_target_layers=4,
             tie_word_embeddings=False,
-            dflash_config={"target_layer_ids": [0, 1], "mask_token_id": VOCAB - 3},
+            dflash_config=dflash,
         )
     )
 
 
-def _dflash_weights():
+def _dflash_weights(dspark=False):
     g = torch.Generator().manual_seed(13)
 
     def rnd(*shape):
         return (torch.randn(*shape, generator=g) * 0.05).to(torch.bfloat16)
 
-    kv, hd = 2, 128
+    kv, hd = GQA_KV_HEADS, GQA_HEAD_DIM
     w = {
         "fc.weight": rnd(HIDDEN, HIDDEN * NUM_CAPTURE),
         "hidden_norm.weight": rnd(HIDDEN).abs() + 1.0,
         "norm.weight": rnd(HIDDEN).abs() + 1.0,
     }
+    if dspark:
+        w["markov_w1.weight"] = rnd(VOCAB, RANK)
+        w["markov_w2.weight"] = rnd(VOCAB, RANK)
+        w["confidence_proj.weight"] = rnd(1, HIDDEN + RANK)
+        w["confidence_proj.bias"] = rnd(1)
     for i in range(LAYERS):
         p = f"layers.{i}."
         w[p + "self_attn.q_proj.weight"] = rnd(HEADS * hd, HIDDEN)
@@ -206,6 +229,52 @@ def _dflash_drafter(mapping):
     drafter = DFlashForCausalLM(model_config, dflash_attention_backend="VANILLA").to("cuda")
     drafter.load_weights(_dflash_weights())
     return drafter
+
+
+def _gqa_drafter(mapping):
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
+
+    model_config = ModelConfig(
+        pretrained_config=_dflash_config(dspark=True), mapping=mapping, attn_backend="TRTLLM"
+    )
+    drafter = GQADSparkForCausalLM(model_config, dflash_attention_backend="VANILLA").to("cuda")
+    drafter.load_weights(_dflash_weights(dspark=True))
+    return drafter
+
+
+def _has_flash_attn():
+    try:
+        import flash_attn  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+@torch.inference_mode()
+def _gqa_block_decode(drafter, captured, noise):
+    """Eager block decode of the inherited DFlash loop over the private K / V arenas (see ``_block_decode``)."""
+    batch, ctx_len = captured.shape[0], captured.shape[1]
+    with discard_nccl_window_tensor_outputs((captured, noise)):
+        projected = drafter.project_target_hidden(captured.reshape(-1, captured.shape[-1]))
+        positions = torch.arange(ctx_len, device="cuda").repeat(batch)
+        k, v = drafter.precompute_context_kv(projected, positions)
+        heads, head_dim = drafter._num_kv_heads, drafter._head_dim
+        pool_k = torch.zeros(
+            batch, LAYERS, ctx_len + BLOCK, heads, head_dim, dtype=torch.bfloat16, device="cuda"
+        )
+        pool_v = torch.zeros_like(pool_k)
+        pool_k[:, :, :ctx_len] = k.view(batch, ctx_len, LAYERS, heads, head_dim).transpose(1, 2)
+        pool_v[:, :, :ctx_len] = v.view(batch, ctx_len, LAYERS, heads, head_dim).transpose(1, 2)
+        out = drafter.dflash_forward(
+            noise_embedding=noise,
+            query_positions=torch.arange(ctx_len, ctx_len + BLOCK, device="cuda").expand(batch, -1),
+            num_ctx_per_req=torch.full((batch,), ctx_len, device="cuda"),
+            ctx_k_cache=pool_k,
+            ctx_v_cache=pool_v,
+            ctx_cache_batch_idx=torch.arange(batch, device="cuda"),
+        )
+        return projected.clone(), out.clone()
 
 
 @torch.inference_mode()
@@ -373,6 +442,98 @@ def _check_undeclared(tp):
         traceback.print_exc()
         raise
     return True
+
+
+def _check_gqa(tp):
+    """The GQA DSpark drafter with its TP fusions declared: the split fc and the inherited block decode with
+    fused all-reduces match the single-GPU drafter, also on FP8 weight copies."""
+    from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
+    from tensorrt_llm._torch.speculative import dspark_draft_gemm as dg
+
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    mapping = Mapping(world_size=tp, tp_size=tp, rank=rank)
+    declared = GQADSparkForCausalLM._tp_fusions
+    try:
+        g = torch.Generator(device="cuda").manual_seed(45)
+        captured = torch.randn(3, 20, HIDDEN * NUM_CAPTURE, device="cuda", generator=g)
+        captured = (captured * 0.5).to(torch.bfloat16)
+        noise = (torch.randn(3, BLOCK, HIDDEN, device="cuda", generator=g) * 0.5).to(torch.bfloat16)
+        dg._FP8_COPIES.clear()
+        os.environ.pop(dg.DRAFT_FP8_ENV_VAR, None)
+
+        GQADSparkForCausalLM._tp_fusions = False
+        ref_proj, ref_out = _gqa_block_decode(_gqa_drafter(Mapping()), captured, noise)
+        unfused = _gqa_drafter(mapping)
+        assert not unfused._tp_split and not unfused._block_fuses_reduces()
+        unfused_proj, unfused_out = _gqa_block_decode(unfused, captured, noise)
+        torch.testing.assert_close(unfused_proj, ref_proj, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(unfused_out, ref_out, rtol=3e-2, atol=3e-2)
+        # Without the fusions the FP8 switch leaves this drafter's block decode alone.
+        os.environ[dg.DRAFT_FP8_ENV_VAR] = "1"
+        try:
+            _, unfused_out8 = _gqa_block_decode(unfused, captured, noise)
+            assert not dg._FP8_COPIES
+        finally:
+            os.environ.pop(dg.DRAFT_FP8_ENV_VAR, None)
+            dg._FP8_COPIES.clear()
+        assert torch.equal(unfused_out8, unfused_out)
+
+        GQADSparkForCausalLM._tp_fusions = True
+        fused = _gqa_drafter(mapping)
+        assert fused._tp_split and fused._fc_input_slice is not None
+        assert fused.fc.weight.shape[1] == HIDDEN * NUM_CAPTURE // tp
+        assert fused._block_fuses_reduces()
+        proj, out = _gqa_block_decode(fused, captured, noise)
+        # bf16 rounding of differently ordered sums and of the fused norms.
+        torch.testing.assert_close(proj, ref_proj, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(out, ref_out, rtol=3e-2, atol=3e-2)
+        gathered = MPI.COMM_WORLD.allgather(out.float().cpu())
+        assert all(torch.equal(o, gathered[0]) for o in gathered)
+        assert not dg._FP8_COPIES
+
+        os.environ[dg.DRAFT_FP8_ENV_VAR] = "1"
+        try:
+            proj8, out8 = _gqa_block_decode(fused, captured, noise)
+            shapes = {key[1:] for key in dg._FP8_COPIES}
+        finally:
+            os.environ.pop(dg.DRAFT_FP8_ENV_VAR, None)
+            dg._FP8_COPIES.clear()
+        # The context projection is not a drafter GEMM of the switch.
+        assert torch.equal(proj8, proj)
+        if dg._fp8_gemm_available():
+            # A layer's [q | k | v] and o_proj shards. The down shard has 64 columns, off the 128-column grid: it
+            # keeps its BF16 GEMM.
+            assert {
+                ((HEADS + 2 * GQA_KV_HEADS) * GQA_HEAD_DIM // tp, HIDDEN),
+                (HIDDEN, HEADS * GQA_HEAD_DIM // tp),
+            } <= shapes
+            assert (HIDDEN, INTERMEDIATE // tp) not in shapes
+            error = torch.linalg.vector_norm(out8.float() - out.float())
+            error = (error / torch.linalg.vector_norm(out.float())).item()
+            print(
+                f"TLLM_DSPARK_DRAFT_FP8 GQA block decode: relative error {error:.4f}, copies {sorted(shapes)}"
+            )
+            assert 0 < error < 0.1
+        else:
+            assert not shapes and torch.equal(out8, out)
+        gathered = MPI.COMM_WORLD.allgather(out8.float().cpu())
+        assert all(torch.equal(o, gathered[0]) for o in gathered)
+    except Exception:
+        traceback.print_exc()
+        raise
+    finally:
+        GQADSparkForCausalLM._tp_fusions = declared
+    return True
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")
+@pytest.mark.skipif(not _has_flash_attn(), reason="the VANILLA block decode needs flash_attn")
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_tp_sharded_gqa_drafter_with_fusions_matches_single_gpu(mpi_pool_executor):
+    tp = mpi_pool_executor.num_workers
+    results = mpi_pool_executor.map(_check_gqa, [tp] * tp)
+    assert all(results)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")
