@@ -510,6 +510,19 @@ Configured under `VisualGenArgs.parallel_config`. Modes can be combined:
   prompt encoding, then broadcasts prompt embeddings to the remaining VisualGen
   ranks. This does not enable DiT tensor parallelism for MiniMax-H3.
 
+When VisualGen starts two or more of its own workers on one host, it starts each
+worker with `OMP_NUM_THREADS` set to the CPUs the launching thread may run on
+divided by the number of workers (at least 1), so the workers do not oversubscribe
+the host CPUs; a single worker is started unchanged. A non-empty
+`OMP_NUM_THREADS` already set in the environment is kept. If a spawn batch waits
+more than 30 s for another worker-spawn batch in the same process to release the
+environment lock, its workers are started after that wait without this batch's
+value: they inherit whatever `OMP_NUM_THREADS` is set at that moment, which may
+be the other batch's temporary value, and a warning is logged. Workers started by
+an external launcher keep that launcher's setting (`torchrun` sets 1 when it starts
+more than one process per node; `srun` sets none). Set `OMP_NUM_THREADS`
+explicitly when several GPUs share one NUMA node.
+
 For multi-node execution, VisualGen relies on the external launcher to terminate
 the remaining ranks when any rank exits. `torchrun` provides this behavior. With
 SLURM, launch the VisualGen rank group with `srun --kill-on-bad-exit=1`; without

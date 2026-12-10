@@ -154,10 +154,13 @@ def _lightweight_background(client: DiffusionRemoteClient) -> None:
 
 
 def _rendezvous_worker(**worker_kwargs) -> None:
+    # READY carries default_generation_params back to the client: report the worker's
+    # OMP_NUM_THREADS through it.
     pipeline = SimpleNamespace(
-        default_generation_params={},
+        default_generation_params={"omp_num_threads": os.environ.get("OMP_NUM_THREADS")},
         extra_param_specs={},
         supports_image_edit=False,
+        supports_dynamic_batching=False,
         ref_slot_specs={},
         cleanup=MagicMock(),
     )
@@ -699,7 +702,11 @@ def test_temporary_constructor_thread_does_not_kill_worker() -> None:
 
 @pytest.mark.timeout(_COLD_SPAWN_TIMEOUT)
 @pytest.mark.skipif(sys.platform != "linux", reason="native parent monitoring is Linux-specific")
-def test_local_rendezvous_port_is_owned_until_shutdown(tmp_path: Path) -> None:
+def test_local_rendezvous_port_is_owned_until_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The CPU stages export OMP_NUM_THREADS; without it the launcher sets the per-worker split.
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
     context = executor_module._get_mp_context("spawn")
     create_process = context.Process
     master_ports = []
@@ -725,6 +732,7 @@ def test_local_rendezvous_port_is_owned_until_shutdown(tmp_path: Path) -> None:
         patch.object(
             executor_module, "_get_mp_context", return_value=SimpleNamespace(Process=create_worker)
         ),
+        patch.object(executor_module, "_available_cpu_count", return_value=8),
         patch.object(
             executor_module,
             "run_diffusion_worker",
@@ -734,6 +742,9 @@ def test_local_rendezvous_port_is_owned_until_shutdown(tmp_path: Path) -> None:
         client = DiffusionRemoteClient(args=args)
         try:
             assert all(worker.is_alive() for worker in client.worker_processes)
+            # Rank 0 started with 8 CPUs // 2 workers; the coordinator's environment is restored.
+            assert client.default_generation_params == {"omp_num_threads": "4"}
+            assert "OMP_NUM_THREADS" not in os.environ
         finally:
             client.shutdown()
 
@@ -972,7 +983,7 @@ def test_cleanup_is_registered_before_waiting_for_ready() -> None:
         DiffusionRemoteClient(args=args)
 
     assert events == ["register", "spawn", "wait_ready"]
-    spawner_class.assert_called_once_with([process])
+    spawner_class.assert_called_once_with([process], env_overrides={})
     spawner.wait_for_spawn.assert_called_once_with()
 
 
@@ -999,6 +1010,357 @@ def test_worker_spawner_propagates_spawn_failure() -> None:
     spawner._thread.join(timeout=10.0)
 
     assert not spawner._thread.is_alive()
+
+
+@pytest.mark.parametrize(
+    ("world_size", "cpu_count", "expected"),
+    [
+        (1, 64, {}),
+        (2, 64, {"OMP_NUM_THREADS": "32"}),
+        (4, 30, {"OMP_NUM_THREADS": "7"}),
+        (8, 4, {"OMP_NUM_THREADS": "1"}),
+    ],
+    ids=["single-worker", "2-of-64", "4-of-30", "8-of-4"],
+)
+def test_local_worker_env_overrides(
+    world_size: int,
+    cpu_count: int,
+    expected: dict[str, str],
+) -> None:
+    assert executor_module._local_worker_env_overrides(world_size, cpu_count) == expected
+
+
+def test_available_cpu_count_is_the_affinity_mask(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The CPUs this process may run on, not every CPU of the host, are split among workers.
+    monkeypatch.setattr(executor_module.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3})
+    monkeypatch.setattr(executor_module.os, "cpu_count", lambda: 64)
+    cpu_count = executor_module._available_cpu_count()
+    assert cpu_count == 4
+    assert executor_module._local_worker_env_overrides(2, cpu_count) == {"OMP_NUM_THREADS": "2"}
+
+
+@pytest.mark.parametrize("affinity", ["oserror", "unavailable"])
+@pytest.mark.parametrize(("host_cpus", "expected"), [(8, 8), (None, 1)], ids=["8-cpus", "unknown"])
+def test_available_cpu_count_falls_back_to_the_host_cpu_count(
+    monkeypatch: pytest.MonkeyPatch, affinity: str, host_cpus: int | None, expected: int
+) -> None:
+    # Without an affinity mask (a failing call, or a platform without sched_getaffinity) the
+    # host CPU count is used, and one CPU when even that is unknown.
+    if affinity == "oserror":
+
+        def sched_getaffinity(pid: int) -> set[int]:
+            raise OSError("affinity unavailable")
+
+        monkeypatch.setattr(executor_module.os, "sched_getaffinity", sched_getaffinity)
+    else:
+        monkeypatch.delattr(executor_module.os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(executor_module.os, "cpu_count", lambda: host_cpus)
+    assert executor_module._available_cpu_count() == expected
+
+
+@pytest.mark.parametrize("start_fails", [False, True], ids=["started", "start-fails"])
+@pytest.mark.parametrize("previous", [None, "", "3"], ids=["key-absent", "key-empty", "key-set"])
+def test_worker_spawner_scopes_env_overrides_to_process_start(
+    monkeypatch: pytest.MonkeyPatch, start_fails: bool, previous: str | None
+) -> None:
+    if previous is None:
+        monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("OMP_NUM_THREADS", previous)
+    environ_before = dict(os.environ)
+    seen_at_start = []
+
+    def record_start() -> None:
+        seen_at_start.append(os.environ.get("OMP_NUM_THREADS"))
+        if start_fails:
+            raise RuntimeError("spawn failed")
+
+    processes = [MagicMock(), MagicMock()]
+    for process in processes:
+        process.start.side_effect = record_start
+    spawner = executor_module._WorkerProcessSpawner(
+        processes, env_overrides={"OMP_NUM_THREADS": "7"}
+    )
+
+    with patch.object(executor_module.logger, "info") as log_info:
+        spawner.start()
+        if start_fails:
+            with pytest.raises(RuntimeError, match="spawn failed"):
+                spawner.wait_for_spawn(timeout=10.0)
+        else:
+            assert spawner.wait_for_spawn(timeout=10.0)
+        spawner._thread.join(timeout=10.0)
+
+    # An unset or empty value is overridden while the workers start and restored exactly
+    # (None is removed, "" is put back); a non-empty value is the user's and is kept.
+    expected = previous if previous else "7"
+    assert not spawner._thread.is_alive()
+    assert seen_at_start == ([expected] if start_fails else [expected, expected])
+    assert dict(os.environ) == environ_before
+    omp_logs = [
+        call.args[0] for call in log_info.call_args_list if "OMP_NUM_THREADS" in call.args[0]
+    ]
+    if previous:
+        assert omp_logs == []
+    else:
+        assert omp_logs == [
+            "DiffusionClient: Starting each worker with OMP_NUM_THREADS=7; "
+            "set OMP_NUM_THREADS to override"
+        ]
+
+
+def test_worker_spawner_skips_env_overrides_when_lock_is_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.setattr(executor_module, "_SPAWN_ENVIRON_LOCK_TIMEOUT", 0.01)
+    environ_before = dict(os.environ)
+    seen_at_start = []
+    processes = [MagicMock(), MagicMock()]
+    for process in processes:
+        process.start.side_effect = lambda: seen_at_start.append(os.environ.get("OMP_NUM_THREADS"))
+    spawner = executor_module._WorkerProcessSpawner(
+        processes, env_overrides={"OMP_NUM_THREADS": "7"}
+    )
+
+    assert executor_module._SPAWN_ENVIRON_LOCK.acquire(timeout=10.0)
+    try:
+        with patch.object(executor_module.logger, "warning") as log_warning:
+            spawner.start()
+            assert spawner.wait_for_spawn(timeout=10.0)
+            spawner._thread.join(timeout=10.0)
+    finally:
+        executor_module._SPAWN_ENVIRON_LOCK.release()
+
+    assert not spawner._thread.is_alive()
+    assert seen_at_start == [None, None]
+    assert dict(os.environ) == environ_before
+    log_warning.assert_called_once()
+    message = log_warning.call_args.args[0]
+    assert "Could not apply OMP_NUM_THREADS=7" in message
+    assert (
+        "workers inherit the current environment (OMP_NUM_THREADS was unset when the wait timed out)"
+        in message
+    )
+
+
+@pytest.mark.parametrize(
+    ("current_value", "expected"),
+    [
+        (None, "(OMP_NUM_THREADS was unset when the wait timed out)"),
+        ("", "(OMP_NUM_THREADS was empty when the wait timed out)"),
+        ("16", "(OMP_NUM_THREADS was 16 when the wait timed out)"),
+    ],
+)
+def test_env_lock_timeout_warning_names_the_current_value(
+    monkeypatch: pytest.MonkeyPatch, current_value: str | None, expected: str
+) -> None:
+    if current_value is None:
+        monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("OMP_NUM_THREADS", current_value)
+    monkeypatch.setattr(executor_module, "_SPAWN_ENVIRON_LOCK_TIMEOUT", 0.01)
+    assert executor_module._SPAWN_ENVIRON_LOCK.acquire(timeout=10.0)
+    try:
+        with patch.object(executor_module.logger, "warning") as log_warning:
+            with executor_module._spawn_environ({"OMP_NUM_THREADS": "7"}, threading.Event()):
+                assert os.environ.get("OMP_NUM_THREADS") == current_value
+    finally:
+        executor_module._SPAWN_ENVIRON_LOCK.release()
+
+    log_warning.assert_called_once()
+    message = log_warning.call_args.args[0]
+    assert "Could not apply OMP_NUM_THREADS=7" in message
+    assert f"workers inherit the current environment {expected}" in message
+
+
+def test_worker_spawner_cancel_interrupts_env_lock_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.setattr(executor_module, "_SPAWN_ENVIRON_LOCK_TIMEOUT", 3600.0)
+    held_lock = threading.Lock()
+    assert held_lock.acquire(timeout=10.0)
+    waiting_for_lock = threading.Event()
+
+    class SignallingLock:
+        def acquire(self, timeout: float) -> bool:
+            waiting_for_lock.set()
+            return held_lock.acquire(timeout=timeout)
+
+        def release(self) -> None:
+            held_lock.release()
+
+    monkeypatch.setattr(executor_module, "_SPAWN_ENVIRON_LOCK", SignallingLock())
+    environ_before = dict(os.environ)
+    process = MagicMock()
+    process.pid = None
+    spawner = executor_module._WorkerProcessSpawner(
+        [process], env_overrides={"OMP_NUM_THREADS": "7"}
+    )
+
+    try:
+        with patch.object(executor_module.logger, "warning") as log_warning:
+            spawner.start()
+            assert waiting_for_lock.wait(timeout=10.0)
+            spawner.cancel_spawn()
+            assert spawner.wait_for_spawn(timeout=10.0)
+            spawner._thread.join(timeout=10.0)
+    finally:
+        spawner.cancel_spawn()
+        held_lock.release()
+
+    assert not spawner._thread.is_alive()
+    process.start.assert_not_called()
+    assert dict(os.environ) == environ_before
+    log_warning.assert_not_called()
+
+
+def test_concurrent_client_does_not_take_another_batch_value_for_the_user_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.setattr(executor_module, "_SPAWN_ENVIRON_LOCK_TIMEOUT", 3600.0)
+    spawner_thread_name = "visualgen-worker-process-spawner"
+    real_lock = threading.Lock()
+    progress = threading.Event()
+
+    class SignallingLock:
+        def acquire(self, timeout: float) -> bool:
+            if threading.current_thread().name == spawner_thread_name:
+                progress.set()
+            return real_lock.acquire(timeout=timeout)
+
+        def release(self) -> None:
+            real_lock.release()
+
+    monkeypatch.setattr(executor_module, "_SPAWN_ENVIRON_LOCK", SignallingLock())
+    environ_before = dict(os.environ)
+    seen_at_start = []
+    processes = []
+    for _ in range(2):
+        process = MagicMock()
+        process.pid = None
+        process.is_alive.return_value = False
+        process.start.side_effect = lambda: seen_at_start.append(os.environ.get("OMP_NUM_THREADS"))
+        processes.append(process)
+    context = MagicMock()
+    context.Process.side_effect = processes
+    args = MagicMock()
+    args.parallel_config.n_workers = 2
+    clients = []
+    errors = []
+
+    def construct() -> None:
+        try:
+            clients.append(DiffusionRemoteClient(args=args))
+        except BaseException as e:
+            errors.append(e)
+        finally:
+            progress.set()
+
+    with (
+        patch.object(executor_module, "_detect_external_launch", return_value=None),
+        patch.object(executor_module, "find_free_port", side_effect=[29501, 29502]),
+        patch.object(executor_module.dist, "TCPStore", return_value=SimpleNamespace(port=29500)),
+        patch.object(executor_module, "get_ip_address", return_value="127.0.0.1"),
+        patch.object(executor_module, "_get_mp_context", return_value=context),
+        patch.object(executor_module, "_available_cpu_count", return_value=64),
+        patch.object(executor_module, "_register_atexit"),
+        patch.object(
+            DiffusionRemoteClient,
+            "_serve_forever_thread",
+            lambda self: self.event_loop_ready.set(),
+        ),
+        patch.object(DiffusionRemoteClient, "_wait_ready"),
+    ):
+        constructor = threading.Thread(target=construct, daemon=True)
+        try:
+            with executor_module._spawn_environ({"OMP_NUM_THREADS": "16"}, threading.Event()):
+                assert os.environ["OMP_NUM_THREADS"] == "16"
+                constructor.start()
+                # Either the second batch waits for the lock or it has already finished.
+                assert progress.wait(timeout=10.0)
+        finally:
+            constructor.join(timeout=10.0)
+            for client in clients:
+                client.shutdown()
+
+    assert not constructor.is_alive()
+    assert errors == []
+    assert len(clients) == 1
+    assert seen_at_start == ["32", "32"]
+    assert dict(os.environ) == environ_before
+
+
+@pytest.mark.parametrize(
+    ("n_workers", "user_value", "expected"),
+    [
+        (4, None, {"OMP_NUM_THREADS": "16"}),
+        (4, "8", {"OMP_NUM_THREADS": "16"}),
+    ],
+    ids=["applied", "user-set"],
+)
+def test_local_launch_passes_worker_env_overrides_to_spawner(
+    monkeypatch: pytest.MonkeyPatch,
+    n_workers: int,
+    user_value: str | None,
+    expected: dict[str, str],
+) -> None:
+    if user_value is None:
+        monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("OMP_NUM_THREADS", user_value)
+    environ_before = dict(os.environ)
+    processes = [MagicMock() for _ in range(n_workers)]
+    context = MagicMock()
+    context.Process.side_effect = processes
+    args = MagicMock()
+    args.parallel_config.n_workers = n_workers
+
+    with (
+        patch.object(executor_module, "_detect_external_launch", return_value=None),
+        patch.object(executor_module, "find_free_port", side_effect=[29501, 29502]),
+        patch.object(executor_module.dist, "TCPStore", return_value=SimpleNamespace(port=29500)),
+        patch.object(executor_module, "get_ip_address", return_value="127.0.0.1"),
+        patch.object(executor_module, "_get_mp_context", return_value=context),
+        patch.object(executor_module, "_available_cpu_count", return_value=64),
+        patch.object(executor_module, "_Thread", return_value=MagicMock()),
+        patch.object(executor_module, "_Event", side_effect=_pre_set_event),
+        patch.object(executor_module, "_WorkerProcessSpawner") as spawner_class,
+        patch.object(executor_module, "_register_atexit"),
+        patch.object(DiffusionRemoteClient, "_wait_ready"),
+    ):
+        DiffusionRemoteClient(args=args)
+
+    # The user's value is honored by the spawner under its lock, not here.
+    spawner_class.assert_called_once_with(processes, env_overrides=expected)
+    assert dict(os.environ) == environ_before
+
+
+def test_external_launch_does_not_set_worker_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    environ_before = dict(os.environ)
+    args = MagicMock()
+    args.parallel_config.n_workers = 4
+
+    with (
+        patch.object(
+            executor_module,
+            "_detect_external_launch",
+            return_value=(0, 0, 4, "127.0.0.1", 29500),
+        ),
+        patch.object(executor_module, "find_free_port", side_effect=[29501, 29502]),
+        patch.object(executor_module, "_local_worker_env_overrides") as env_overrides,
+        patch.object(executor_module, "_Thread", return_value=MagicMock()),
+        patch.object(executor_module, "_Event", side_effect=_pre_set_event),
+        patch.object(executor_module, "_WorkerProcessSpawner") as spawner_class,
+        patch.object(executor_module, "_register_atexit"),
+        patch.object(DiffusionRemoteClient, "_wait_ready"),
+    ):
+        DiffusionRemoteClient(args=args)
+
+    env_overrides.assert_not_called()
+    spawner_class.assert_not_called()
+    assert dict(os.environ) == environ_before
 
 
 def test_shutdown_waits_for_spawn_batch_before_reaping() -> None:
