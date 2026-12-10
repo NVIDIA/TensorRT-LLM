@@ -469,6 +469,9 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
         # The kernel's scheduler warp owns the expert-sizes gate (W3); this scheduler never blocks on it.
         self._expert_sizes_ready_region = None
         self.shared_die_split = self._resolve_shared_die_split(impl_desc.get("shared_die_aware"))
+        if self.shared_die_split and self._shared_runtime_rows:
+            # The per-die claims count every static token block.
+            raise ValueError("shared_runtime_rows is not supported with a die-split shared expert.")
         if self.shared_die_split and self._shared_fc1_swizzle >= self.shared_die_feature_blocks[0][0]:
             self._shared_fc1_swizzle = 0  # a group as wide as a die's part is the unswizzled walk
         self._shared_die = None

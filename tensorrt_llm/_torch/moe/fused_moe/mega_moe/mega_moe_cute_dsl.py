@@ -130,6 +130,7 @@ from .shared_expert import (
     build_shared_expert_weights,
     mxfp8_quantize_megamoe,
     shared_activation_buffers,
+    shared_output_buffer,
 )
 from .ugpu_weights import (
     LocalizedAllocationOutOfMemory,
@@ -162,6 +163,11 @@ __all__ = [
 
 
 _DEEPSEEK_V4_ARCHITECTURES = _V4_ARCHITECTURES | _V41_ARCHITECTURES
+# SM107: add the fused shared expert's output in the standalone top-k reduce when the bucket
+# runs one (PROTOTYPE: MEGAMOE_SHARED_REDUCE=0 adds it after the kernel instead, for A/B runs).
+_MEGAMOE_SHARED_REDUCE = os.environ.get("MEGAMOE_SHARED_REDUCE", "1") != "0"
+# Fused-kernel sizes already noted, by the bucket kernel inputs (``_note_fused_shared_sizes``).
+_MEGAMOE_FUSED_SHARED_SIZED: set = set()
 
 
 def _warn_shared_expert_fusion_ignored(reason: str) -> None:
@@ -902,6 +908,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             _warn_shared_expert_fusion_ignored("needs the bf16 combine and a plain SwiGLU")
             self.num_fused_shared_expert = 0
         self._shared_expert: Optional[dict] = None
+        self._shared_outputs: dict[int, torch.Tensor] = {}
         # (launch bucket, live tokens) of the last MXFP8 quantization of the shared expert's input.
         self._shared_quantized: Optional[Tuple[int, int]] = None
 
@@ -1294,7 +1301,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     def fused_shared_expert_count(cls, model_config: ModelConfig) -> int:
         """Run the FP8 shared expert inside the fused kernel (moe_config.megamoe_fuse_shared_expert).
 
-        Only on SM100/SM103 under attention DP with one shared expert, which is then rank-local.
+        Only on SM100/SM103/SM107 under attention DP with one shared expert, which is then
+        rank-local. SM107 keeps it separate with localized (uGPU) weights.
         """
         if not model_config.megamoe_fuse_shared_expert:
             return 0
@@ -1302,10 +1310,13 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         architectures = getattr(model_config.pretrained_config, "architectures", None) or ()
         mapping = model_config.mapping
         n_shared_experts = getattr(model_config.pretrained_config, "n_shared_experts", 0) or 0
+        sm_version = get_sm_version()
         if not any(architecture in _DEEPSEEK_V4_ARCHITECTURES for architecture in architectures):
             reason = "not a DeepSeek-V4 model"
-        elif get_sm_version() not in (100, 103):
-            reason = "needs SM100/SM103"
+        elif sm_version not in (100, 103, 107):
+            reason = "needs SM100/SM103/SM107"
+        elif sm_version == 107 and os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none":
+            reason = "SM107 localized (MEGAMOE_UGPU_LAYOUT) weights keep the shared expert separate"
         elif not mapping.enable_attention_dp or mapping.moe_tp_size != 1:
             reason = "needs attention DP with moe_tensor_parallel_size 1"
         elif n_shared_experts != 1:
@@ -1320,8 +1331,27 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         return (
             self.num_fused_shared_expert > 0
             and self._shared_expert is None
-            and build_shared_expert_weights(shared_experts, self.hidden_size) is not None
+            and self._fusable_shared_weights(shared_experts) is not None
         )
+
+    def _fusable_shared_weights(self, shared_experts) -> Optional[dict]:
+        """The MegaMoE-format shared weights, or None if this kernel cannot run them."""
+        weights = build_shared_expert_weights(shared_experts, self.hidden_size)
+        if weights is None or get_sm_version() != 107:
+            return weights
+        # The SM107 kernels' shared SwiGLU reuses the routed clamp, and they run the shared expert
+        # neither beside helper experts nor on localized weights.
+        balancer = self.layer_load_balancer
+        if weights["gate_up_clamp"] != (None if self.act_clamp is None else float(self.act_clamp)):
+            reason = "a shared gate_up_clamp other than the routed one"
+        elif self._ugpu_weight_layout != "none":
+            reason = "localized (MEGAMOE_UGPU_LAYOUT) weights"
+        elif balancer is not None and balancer.produces_replica_plan:
+            reason = "the helper experts of per-layer dynamic EPLB"
+        else:
+            return weights
+        _warn_shared_expert_fusion_ignored(f"the SM107 kernels cannot run it with {reason}")
+        return None
 
     def decline_shared_expert(self) -> None:
         """Keep the shared expert separate: ``fuse_shared_expert`` refuses it from now on."""
@@ -1331,7 +1361,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         """Take over a gated FP8 block-scale MLP; returns whether the fused kernel now runs it."""
         if self.num_fused_shared_expert == 0 or self._shared_expert is not None:
             return False
-        weights = build_shared_expert_weights(shared_experts, self.hidden_size)
+        weights = self._fusable_shared_weights(shared_experts)
         if weights is None:
             logger.warning_once(
                 "[MegaMoECuteDsl] the shared expert is not a fusable FP8 block-scale MLP; "
@@ -1345,11 +1375,59 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         device = self.shared_fc1_weight.device
         for max_T in self._maxt_buckets:
             shared_activation_buffers(max_T, self.hidden_size, device)
+            if get_sm_version() == 107:
+                # Allocated here, outside any CUDA graph capture, like the input buffers.
+                self._shared_outputs[max_T] = shared_output_buffer(max_T, self.hidden_size, device)
+        if get_sm_version() == 107:
+            self._note_fused_shared_sizes()
         logger.info_once(
             "[MegaMoECuteDsl] the FP8 shared expert runs inside the fused kernel.",
             key="megamoe_shared_expert_fused",
         )
         return True
+
+    def _shared_reduced_in_kernel(self, max_T: int) -> bool:
+        """Whether an SM107 launch at bucket ``max_T`` adds the fused shared expert's output in the
+        standalone top-k reduce (``reduce_shared_output``); else the caller adds it after."""
+        return not self._use_in_kernel_fc2_reduce(max_T) and _MEGAMOE_SHARED_REDUCE
+
+    def _note_fused_shared_sizes(self) -> None:
+        """Size the shared tmp buffer for the fused kernels once the shared expert is fused (SM107).
+
+        The ladder plan (``_alloc_symm_provider``) ran before the fusion, on the kernels without the
+        shared expert. The shared expert's FC1 output lives in the generic kernel's tmp buffer, so
+        the buffer is noted again before any launch allocates it, and the KV-cache estimation run
+        counts it. The symmetric workspace does not change (every launch checks it).
+        """
+        if self.ep_size == 1:
+            # A single rank sizes its staging and tmp buffers from its first launches.
+            return
+        from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+            _megamoe_sm107_shared_impl,
+            note_megamoe_tmp_arena_bytes,
+        )
+
+        device = self.shared_fc1_weight.device
+        key = (
+            str(device),
+            _megamoe_sm107_shared_impl(),
+            tuple(tuple(sorted(self._bucket_kernel_kwargs(b).items())) for b in self._maxt_buckets),
+        )
+        if key in _MEGAMOE_FUSED_SHARED_SIZED:
+            return
+        tmp_bytes = max(
+            int(self._query_bucket_kernel_properties(max_T).tmp_buffer_bytes)
+            for max_T in self._maxt_buckets
+        )
+        if tmp_bytes:
+            note_megamoe_tmp_arena_bytes(tmp_bytes, device)
+        _MEGAMOE_FUSED_SHARED_SIZED.add(key)
+        if self.ep_rank == 0:
+            logger.info(
+                "[MegaMoECuteDsl] the fused shared expert's kernels take a shared tmp buffer of "
+                "%.2f GiB",
+                tmp_bytes / 2**30,
+            )
 
     def _shared_activation_target(
         self, num_tokens: int
@@ -1584,7 +1662,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     def _bucket_kernel_kwargs(self, max_T: int) -> dict:
         """The kernel inputs of a launch at bucket ``max_T``, as
         ``query_megamoe_kernel_properties`` takes them."""
-        return dict(
+        kwargs = dict(
             world_size=self.ep_size,
             num_topk=self.routing_method.experts_per_token,
             num_experts_per_rank=self.compute_slot_count,
@@ -1609,6 +1687,15 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             ugpu_weight_layout=self._ugpu_weight_layout,
             tactic_autotune=self.tactic_autotune,
         )
+        if self._shared_expert is not None and get_sm_version() == 107:
+            # An SM107 bucket is sized for its fused kernel (``_note_fused_shared_sizes``); the
+            # SM100 / SM103 join keeps its sizes out of the ladder plan.
+            kwargs.update(
+                shared_intermediate_size=self._shared_expert["intermediate_size"],
+                shared_gate_up_clamp=self._shared_expert["gate_up_clamp"],
+                reduce_shared_output=self._shared_reduced_in_kernel(max_T),
+            )
+        return kwargs
 
     def _query_bucket_kernel_properties(self, max_T: int):
         """The kernel properties (``query_megamoe_kernel_properties``) of the kernels a launch at
@@ -2565,6 +2652,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             combine_output[:num_tokens].zero_()
         shared_kwargs = {}
         if self._shared_expert is not None:
+            sm107 = get_sm_version() == 107
             shared_activation, shared_activation_sf = shared_activation_buffers(
                 launch_max_T, hidden, combine_output.device
             )
@@ -2580,13 +2668,25 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 shared_gate_up_clamp=self._shared_expert["gate_up_clamp"],
                 # The shared expert drops the rows the staging dropped from the routes: only the live rows of
                 # the forward's word get its output, so the dropped rows of the result stay zero.
+                # SM107 has no live-row bound (see below).
                 shared_live_row_word=(
                     live_rows.current_word(combine_output.device)
-                    if launch_max_T in self._padding_drop_buckets
+                    if launch_max_T in self._padding_drop_buckets and not sm107
                     else None
                 ),
             )
-            if num_tokens > 0:
+            reduce_shared_output = False
+            if sm107:
+                # The kernel writes the shared term of the launch's rows into its own BF16
+                # buffer, the rows the staging dropped included (as a separate shared expert
+                # would); the standalone top-k reduce adds it, the in-kernel one cannot (the
+                # caller adds it after the launch then).
+                reduce_shared_output = self._shared_reduced_in_kernel(launch_max_T)
+                shared_kwargs.update(
+                    shared_output=self._shared_outputs[launch_max_T],
+                    reduce_shared_output=reduce_shared_output,
+                )
+            if num_tokens > 0 and (not sm107 or reduce_shared_output):
                 # The bucket's combine buffer is overwritten by the next layer, and no add
                 # copies the result out of it any more. The kernel ABI requires the output's
                 # row count to keep the bucket's divisibility; rows past num_tokens are dropped.
@@ -2720,6 +2820,11 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             set_active_megamoe_cute_buffer_cache(None)
         if num_tokens == 0:
             return torch.empty((0, hidden), dtype=output_dtype, device=combine_output.device)
+        if "shared_output" in shared_kwargs and not shared_kwargs["reduce_shared_output"]:
+            # A new tensor: the bucket's combine buffer is overwritten by the next layer.
+            return combine_output[:num_tokens].squeeze(1) + shared_kwargs["shared_output"][
+                :num_tokens
+            ].to(output_dtype)
         # The kernel already collapsed the top-k axis into the (T, 1, hidden)
         # output (TopkReduce form-A / REDG form-B); just drop the singleton.
         return combine_output[:num_tokens].squeeze(1).to(output_dtype)

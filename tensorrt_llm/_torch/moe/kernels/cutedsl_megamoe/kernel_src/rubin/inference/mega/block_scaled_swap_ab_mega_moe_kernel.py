@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Fused pull-dispatch MegaMoE kernel composition for Rubin."""
 
 import hashlib
@@ -511,10 +512,14 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         if self.reduce_topk_in_kernel:
             self._topk_reduce = None
         elif self.combine_dedup:
-            self._topk_reduce = TopkReduceDedup(self.hidden_size, self.world_size, self.combine_format)
+            self._topk_reduce = TopkReduceDedup(
+                self.hidden_size, self.world_size, self.combine_format,
+                round_routed_before_shared=self.round_routed_before_shared,
+            )
         else:
             self._topk_reduce = TopkReduce(
-                self.hidden_size, self.topk, self.combine_format, shared_term=self.reduce_shared_output
+                self.hidden_size, self.topk, self.combine_format, shared_term=self.reduce_shared_output,
+                round_routed_before_shared=self.round_routed_before_shared,
             )
 
     def _validate_cta_partition(self) -> None:
@@ -1302,9 +1307,12 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_weight: Optional[cute.Tensor] = None,  # (1, shared_intermediate_downproj, shared_output)
         shared_fc2_weight_sf: Optional[cute.Tensor] = None,  # (1, packed)
         shared_output: Optional[cute.Tensor] = None,  # (max_tokens_per_rank, shared_output) BF16, local
+        # Iff shared_runtime_rows: the launch's rows; the shared tiles cover the leading ones only.
+        shared_num_tokens: Optional[Int32] = None,
     ) -> None:
         """Launch router, fused MegaMoE compute, and optional TopK reduce."""
         check_reduce_operand_alignment(output_activation=output_activation, shared_output=shared_output)
+        self._check_shared_rows_operand(shared_num_tokens)
 
         helper_ready_bundle = (
             hot_expert_weight_ready_flags,
@@ -1608,6 +1616,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             shared_fc2_output_tma_atom,
             shared_fc2_output_tma_tensor,
             shared_fc2_output,
+            shared_num_tokens,
         )
         if cutlass.const_expr(self.mixed_cga_config.is_mixed):
             kernel.launch(
@@ -1731,6 +1740,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_output_tma_atom: Optional[cute.CopyAtom],
         shared_fc2_output_tma_tensor: Optional[cute.Tensor],
         shared_fc2_output: Optional[cute.Tensor],
+        shared_rows: Optional[Int32],
     ):
         """Compose TokenComm, Scheduler, Mainloop, and Epilogue."""
         self._mainloop.materialize_codegen_members()
@@ -1812,6 +1822,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             device_workspace=self._device_workspace,
             is_fallback_cluster=is_fallback_cluster,
         )
+        self._bind_shared_rows(shared_rows)
         scheduler = self.scheduler
 
         fc2_spin_threshold = (intermediate_gateup + self._mainloop.cta_tile_m - 1) // self._mainloop.cta_tile_m
@@ -2135,6 +2146,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_output_tma_atom: Optional[cute.CopyAtom],
         shared_fc2_output_tma_tensor: Optional[cute.Tensor],
         shared_fc2_output: Optional[cute.Tensor],
+        shared_rows: Optional[Int32],
     ):
         """Run communication and FC12 on distinct, whole-cluster CTA sets."""
         storage_type = self._arena_workspace.storage_class()
@@ -2223,6 +2235,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 device_workspace=self._device_workspace,
                 is_fallback_cluster=is_fallback_cluster,
             )
+            self._bind_shared_rows(shared_rows)
             scheduler = self.scheduler
 
             fc2_spin_threshold = (intermediate_gateup + self._mainloop.cta_tile_m - 1) // self._mainloop.cta_tile_m
@@ -2400,3 +2413,13 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
 
         self.token_comm.remove_device_members()
         workspace.remove_device_members()
+
+
+BlockScaledSwapAbMegaMoeKernel._kernel.set_name_prefix(
+    BlockScaledSwapAbMegaMoeKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
+BlockScaledSwapAbMegaMoeKernel._kernel_cta_specialized.set_name_prefix(
+    BlockScaledSwapAbMegaMoeKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

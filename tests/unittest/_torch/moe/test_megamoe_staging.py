@@ -284,6 +284,7 @@ def test_rubin_glm_buckets_read_the_kernel_properties_by_name(monkeypatch):
         tactic_autotune=False,
         _ugpu_weight_layout="none",
         _profiling_scratch_kwargs=None,
+        _shared_expert=None,
     )
     # The generic allocator plans the ladder from the runner's own kernel query.
     rubin = megamoe.RubinMegaMoE

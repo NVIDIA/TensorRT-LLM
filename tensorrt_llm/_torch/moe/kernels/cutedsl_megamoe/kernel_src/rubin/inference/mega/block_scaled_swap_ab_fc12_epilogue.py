@@ -952,6 +952,7 @@ class SwapABGatedActEpilogue(KernelComponent):
             "cluster_shape_mn": tuple,
             "use_2cta_instrs": bool,
             "fc2_use_bulk": bool,
+            "fc2_predicate_tokens": OptionalRequirement(bool),
             "communication_enabled": bool,
             "fc1_epi_flag_batch": int,
             "fc2_epi_flag_batch": int,
@@ -1024,6 +1025,7 @@ class SwapABGatedActEpilogue(KernelComponent):
         self.cluster_shape_mn = impl_desc["cluster_shape_mn"]
         self.use_2cta_instrs = impl_desc["use_2cta_instrs"]
         self.fc2_use_bulk = impl_desc["fc2_use_bulk"]
+        self.fc2_predicate_tokens = impl_desc.get("fc2_predicate_tokens", False)
         self.communication_enabled = impl_desc["communication_enabled"]
         self.fc1_epi_flag_batch = impl_desc["fc1_epi_flag_batch"]
         self.fc2_epi_flag_batch = impl_desc["fc2_epi_flag_batch"]
@@ -1062,6 +1064,10 @@ class SwapABGatedActEpilogue(KernelComponent):
                 "fc2_output_ring_blocks needs an epilogue that stores the FC2 output with TMA into the local FC2 "
                 "output for the kernel's combine warps (token_back_push_data with fc2_use_bulk)."
             )
+        if self.fc2_predicate_tokens and (
+            not self.fc2_use_tma or self.communication_enabled or self.combine_format.name != "bf16"
+        ):
+            raise ValueError("Predicated FC2 tokens require a local, communication-disabled BF16 TMA layout.")
         if self.fc2_use_ublk and self.combine_format.act_dtype.width == 4:
             raise ValueError("FC2 UBLK does not support an FP4 combine payload.")
         if self.reduce_topk_in_kernel and self.combine_format.act_dtype is not cutlass.BFloat16:
@@ -2528,6 +2534,7 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
                 combine_format=base.combine_format,
                 cta_token_tile_size=base.cta_tile_n,
                 cta_hidden_tile_size=base.cta_tile_m,
+                predicate_tokens=base.fc2_predicate_tokens,
             )
         elif cutlass.const_expr(base.fc2_use_ublk):
             self.smem_tensor = smem_tensor
@@ -2644,10 +2651,10 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
             valid_hidden_this_cta_tile=valid_hidden_this_cta_tile,
             reduce_topk_in_epilogue=self.reduce_topk_in_epilogue,
             output_mappings=output_mappings,
-            # With two warpgroups the push mapping spans both (0-255).
+            # Only the bulk push mapping spans both warpgroups; local stores use warpgroup-local threads.
             epi_tid=(
                 self.tidx + self.warpgroup_idx * cutlass.Int32(self._EpilogueWarpCnt * 32)
-                if self.two_epilogue_warpgroups
+                if self.two_epilogue_warpgroups and self.fc2_use_ublk
                 else self.tidx
             ),
             combine_format=self.combine_format,
@@ -3498,7 +3505,11 @@ def make_fc2_stg_process_pipeline(
 
 
 def make_fc2_tma_process_pipeline(
-    *, combine_format: CombineFormat, cta_token_tile_size: int, cta_hidden_tile_size: int
+    *,
+    combine_format: CombineFormat,
+    cta_token_tile_size: int,
+    cta_hidden_tile_size: int,
+    predicate_tokens: bool = False,
 ) -> Fc2ProcessPipeline:
     store_out_mapping, sf_store_out_mapping, fundamental_mapping = make_fc2_stg_cta_store_out_mapping(
         combine_format, cta_token_tile_size, cta_hidden_tile_size
@@ -3507,7 +3518,8 @@ def make_fc2_tma_process_pipeline(
         tmem_acc_load=fc2_stg_tmem_acc_load,
         f2fp=fc2_f2fp,
         post_f2fp_reorder=fc2_stg_post_f2fp_reorder,
-        store_function=fc2_tma_store_function,
+        # Runtime row bounds require per-row stores; retain the TMA layout and warpgroup ownership.
+        store_function=fc2_stg_store_function if predicate_tokens else fc2_tma_store_function,
         fc2_cta_tile_mapping=fundamental_mapping,
         store_out_mapping=store_out_mapping,
         sf_store_out_mapping=sf_store_out_mapping,
