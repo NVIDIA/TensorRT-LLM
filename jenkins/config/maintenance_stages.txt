@@ -28,8 +28,5 @@
 # H100_PCIe-*
 # DGX_H100-*
 
-Reason: NSC-SVG is under maintenance; temporarily skipping UB2404 PackageSanityCheck on A100X and GH200 due to severe Blossom single-GPU backlog; H100_PCIe-PyTorch-Perf-1 was retired from main.
+Reason: H100_PCIe-PyTorch-Perf-1 was retired from main.
 H100_PCIe-PyTorch-Perf-1
-DGX_B200-*
-A100X-PackageSanityCheck-PY312-UB2404
-GH200-PackageSanityCheck-PY312-UB2404
