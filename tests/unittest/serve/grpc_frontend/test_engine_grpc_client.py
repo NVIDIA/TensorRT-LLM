@@ -3865,7 +3865,8 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         redact_addresses("dial dns://10.0.0.1:53/svc: Connection refused", "dns://10.0.0.1:53")
         == "dial <engine>: Connection refused"
     )
-    # Non-ASCII/CJK-adjacent configured IPv6 hosts and addr.port notation are redacted,
+    # Non-ASCII/CJK-adjacent configured IPv6 hosts and addr.port notation are redacted (an ASCII
+    # run glued directly to a non-ASCII word counts as part of that label unless it contains ":"),
     # while longer valid IPv6 literals (including dotted IPv4-embedded IPv6) and CJK "::" stay intact.
     assert redact_addresses("连接fd00::1失败", "[fd00::1]:50051") == "连接<engine>失败"
     assert (
@@ -3874,7 +3875,9 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     assert redact_addresses("连接fe80::1%eth0失败", "[fe80::1%eth0]:50051") == "连接<engine>失败"
     assert redact_addresses("连接fd00::1:50051失败", "[fd00::1]:50051") == "连接<engine>失败"
     assert redact_addresses("连接::1失败", "[::1]:50051") == "连接<engine>失败"
-    assert redact_addresses("连接2001:db8::1失败", "[db8::1]:50051") == "连接2001:db8::1失败"
+    assert redact_addresses("连接2001:db8::1失败", "[db8::1]:50051") == "连接2001:<engine>失败"
+    assert redact_addresses("连接2001:0:db8::1失败", "[db8::1]:50051") == "连接2001:0:db8::1失败"
+    assert redact_addresses("连接：2001:db8::1失败", "[db8::1]:50051") == "连接：2001:db8::1失败"
     assert redact_addresses("连接fe80::1:2失败", "[fe80::1]:50051") == "连接fe80::1:2失败"
     assert redact_addresses("连接：fd00::1:9000失败", "[fd00::1]:50051") == "连接：fd00::1:9000失败"
     assert redact_addresses("连接：fd00::1失败", "[fd00::1]:50051") == "连接：<engine>失败"
@@ -3882,6 +3885,16 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     assert (
         redact_addresses("节点12:fd00::1 refused", "[fd00::1]:50051") == "节点12:<engine> refused"
     )
+    assert (
+        redact_addresses("错误码1234:fd00::1 连接失败", "[fd00::1]:50051")
+        == "错误码1234:<engine> 连接失败"
+    )
+    assert (
+        redact_addresses("端口8080:fd00::1:50051 拒绝", "[fd00::1]:50051")
+        == "端口8080:<engine> 拒绝"
+    )
+    assert redact_addresses("त्रुटि1:fd00::1 refused", "[fd00::1]:50051") == "त्रुटि1:<engine> refused"
+    assert redact_addresses("ที่1234:fd00::1", "[fd00::1]:50051") == "ที่1234:<engine>"
     assert redact_addresses("模块::函数", "[::]:50051") == "模块::函数"
     assert (
         redact_addresses("peer fd00::1.50051 reset", "[fd00::1]:50051")
@@ -3918,6 +3931,37 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     assert (
         redact_addresses("DNS resolution failed for gpu-node-ipv6:50051:bad", "gpu-node-ipv6:50051")
         == "DNS resolution failed for <engine>:bad"
+    )
+    assert (
+        redact_addresses("dial gpu-node-ipv6:50051.bak", "gpu-node-ipv6:50051")
+        == "dial <engine>.bak"
+    )
+    assert (
+        redact_addresses("GET http://gpu-node-ipv6:8000/metrics failed", "gpu-node-ipv6:50051")
+        == "GET http://<engine>:8000/metrics failed"
+    )
+    assert (
+        redact_addresses("KV peer gpu-node-unix-abstract:8001 down", "gpu-node-unix-abstract:50051")
+        == "KV peer <engine>:8001 down"
+    )
+    assert (
+        redact_addresses(
+            "connect to unix:/workspace/run/gpu-node-ipv6:50051.kv-peer.sock failed",
+            "gpu-node-ipv6:50051",
+        )
+        == "connect to <engine> failed"
+    )
+    assert "kv-peer" not in redact_addresses(
+        "route unix:///workspace/run/engine.sock|unix:/workspace/run/kv-peer.sock failed",
+        "unix:///workspace/run/engine.sock",
+    )
+    assert "kv-peer" not in redact_addresses(
+        "route dns:///gpu-node-7:50051|unix:/workspace/run/kv-peer.sock failed",
+        "dns:///gpu-node-7:50051",
+    )
+    assert "fd00::9" not in redact_addresses(
+        "target=dns:///gpu-node-7:50051&peer=ipv6:fd00::9",
+        "dns:///gpu-node-7:50051",
     )
     assert (
         redact_addresses(

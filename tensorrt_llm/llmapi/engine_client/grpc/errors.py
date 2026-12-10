@@ -8,6 +8,7 @@ import copyreg
 import dataclasses
 import ipaddress
 import re
+import unicodedata
 from http import HTTPStatus
 from typing import Literal
 
@@ -42,7 +43,8 @@ _UNBRACKETED_IPV6_ENTRY_PAT = (
     rf"(?:{_IPV6_ZONE_PAT}(?::\d+)?)?(?!%){_IPV_ENTRY_END_PAT}"
 )
 _SCHEME_CHAR_CLASS = r"[^\s\"'<>()\[\]{},;]"
-_SCHEME_SUFFIX_CONT_PAT = r"[^\s\"'<>()\[\]{},;`:]*"
+_SCHEME_WORD_STOP = r"(?!(?:ipv4|ipv6|dns|unix-abstract|unix|vsock):)"
+_SCHEME_SUFFIX_CONT_PAT = rf"(?:{_SCHEME_WORD_STOP}[^\s\"'<>()\[\]{{}},;`:|&?])*"
 _HOST_SUFFIX_GUARD = (
     r"(?!(?<=[.-])(?:ipv4|ipv6|dns|unix|vsock):\d+"
     r"(?![0-9A-Za-z_\[%/]|[-.][0-9A-Za-z_]|::|:\d|:[0-9a-fA-F]{1,4}(?![0-9A-Za-z_])|:[/\[]))"
@@ -51,6 +53,7 @@ _SCHEME_SUFFIX_HOST_RE = re.compile(
     r"[.-](?:ipv4|ipv6|dns|unix-abstract|unix|vsock)$",
     flags=re.IGNORECASE,
 )
+_SHIELD_PREFIX = "\ue000"
 _IPV4_ENTRY_PAT = r"(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?"
 _IPV6_ENTRY_PAT = (
     rf"(?:\[{_IPV6_LITERAL_PAT}\](?::\d+)?"
@@ -136,25 +139,14 @@ def _sub_outside_placeholders(pattern: re.Pattern[str], replacement: str, text: 
     return "<engine>".join(pattern.sub(replacement, part) for part in text.split("<engine>"))
 
 
-def _sub_outside_spans(
-    pattern: re.Pattern[str],
-    replacement: str,
-    text: str,
-    protected_spans: list[tuple[int, int]],
-) -> str:
-    """Apply ``pattern.sub`` outside ``<engine>`` placeholders and ``protected_spans``."""
-    if not protected_spans:
-        return _sub_outside_placeholders(pattern, replacement, text)
-    out: list[str] = []
-    cursor = 0
-    for span_start, span_end in protected_spans:
-        if span_start > cursor:
-            out.append(_sub_outside_placeholders(pattern, replacement, text[cursor:span_start]))
-        out.append(text[span_start:span_end])
-        cursor = max(cursor, span_end)
-    if cursor < len(text):
-        out.append(_sub_outside_placeholders(pattern, replacement, text[cursor:]))
-    return "".join(out)
+def _make_shield_token(text: str, index: int) -> str:
+    """Create a collision-free temporary placeholder accepted by ``_SCHEME_CHAR_CLASS``."""
+    pad = ""
+    while True:
+        tok = f"{_SHIELD_PREFIX}{pad}{index}{_SHIELD_PREFIX}"
+        if tok not in text:
+            return tok
+        pad += "x"
 
 
 def _sub_grpc_addresses(text: str) -> str:
@@ -492,26 +484,27 @@ def _redact_ipv6_variant(
         if start > 0 and text[start - 1] == ":":
             i = start - 1
             i_limit = max(0, start - _MAX_IPV6_SCAN_CHARS)
-            while i > i_limit and (text[i - 1].isalnum() or text[i - 1] in "_-:."):
+            while i > i_limit and (
+                text[i - 1].isalnum()
+                or unicodedata.category(text[i - 1]).startswith("M")
+                or text[i - 1] in "_-:.\u200c\u200d"
+            ):
                 i -= 1
+            # Combining marks and ZWJ/ZWNJ belong to a word only after a letter or digit (not emoji).
+            while i < start - 1 and not (text[i].isalnum() or text[i] in "_-:."):
+                i += 1
             prefix = text[i : start - 1]
-            # Preserve a longer valid IPv6 literal glued to CJK/non-ASCII text (e.g.
-            # "连接2001:db8::1失败") only when the ASCII tail after non-ASCII text has an explicit
-            # multi-group IPv6 prefix (contains ":") or is an unambiguous 4-char hex group
-            # (e.g. "连接2001:db8::1"), while keeping short CJK labels like "节点1:fd00::1" or
-            # "节点12:fd00::1" recognized as labels rather than IPv6 groups.
+            # An ASCII run glued directly to a non-ASCII word is part of that non-ASCII label
+            # unless it contains ":" (an explicit multi-group IPv6 prefix such as
+            # "连接2001:0:db8::1失败"), while non-ASCII labels like "错误码1234:fd00::1" or
+            # "त्रुटि1:fd00::1" remain recognized as labels rather than IPv6 groups.
             ascii_prefix = prefix
             if prefix and not prefix.isascii():
                 last_non_ascii = max(idx for idx, ch in enumerate(prefix) if not ch.isascii())
                 tail_after_non_ascii = prefix[last_non_ascii + 1 :]
-                if ":" in tail_after_non_ascii:
-                    ascii_prefix = tail_after_non_ascii.lstrip(":")
-                elif len(tail_after_non_ascii) == 4 and all(
-                    ch in "0123456789abcdefABCDEF" for ch in tail_after_non_ascii
-                ):
-                    ascii_prefix = tail_after_non_ascii
-                else:
-                    ascii_prefix = ""
+                ascii_prefix = (
+                    tail_after_non_ascii.lstrip(":") if ":" in tail_after_non_ascii else ""
+                )
             check_body = matched_text.rpartition(":")[0] if has_port else matched_text
             if start >= 2 and text[start - 2] == ":":
                 # Two preceding colons may be part of a larger IPv6 literal (e.g. "fe80::1" for
@@ -558,8 +551,11 @@ def redact_addresses(text: str, target: str = "") -> str:
     - Bare IPv6 variants preserve longer valid IPv6 addresses sharing a prefix or suffix: hex
       groups of 1–4 digits and a colon before the host (e.g. ``dead:fd00::1``, ``2001:db8::1``),
       or ``:`` and hex groups after it (e.g. ``fd00::1:dead``, ``fd00::1:9000``), keep the match
-      only when together they form a longer valid IPv6 literal, while ``::`` or a ``%`` that does
-      not start an expected zone right after the host preserve it. For explicitly zoned targets,
+      only when together they form a longer valid IPv6 literal (an ASCII run glued directly to a
+      non-ASCII word counts as part of that label unless it contains ``:``, e.g.
+      ``错误码1234:fd00::1`` masks the host while ``连接2001:0:db8::1失败`` and ``连接：2001:db8::1失败``
+      keep the longer address), while ``::`` or a ``%`` that does not start an expected zone right
+      after the host preserve it. For explicitly zoned targets,
       zoned ``addr%zone.port`` strings (e.g. ``fe80::1%eth0.50051``) are likewise preserved
       because a numeric dotted tail cannot be distinguished from a VLAN zone such as ``eth0.100``.
     """
@@ -672,7 +668,10 @@ def redact_addresses(text: str, target: str = "") -> str:
                     scheme_pat += rf"(?:{_IPV6_ZONE_PAT}(?::\d+)?)?"
                 scheme_pat += _IPV6_LIST_TAIL_RE + _IPV_ENTRY_END_PAT + r"(?!:\d|[-.][0-9A-Za-z_])"
             elif target.startswith("dns:"):
-                scheme_pat += rf"(?:[^\s\"'<>()\[\]{{}},;`:]|\[{_IPV6_LITERAL_PAT}\]|:\d+)*"
+                scheme_pat += (
+                    rf"(?:{_SCHEME_WORD_STOP}[^\s\"'<>()\[\]{{}},;`:|&?]"
+                    rf"|\[{_IPV6_LITERAL_PAT}\]|:\d+)*"
+                )
             else:
                 scheme_pat += _SCHEME_SUFFIX_CONT_PAT
             text = re.sub(scheme_pat, "<engine>", text, flags=re.IGNORECASE)
@@ -690,11 +689,13 @@ def redact_addresses(text: str, target: str = "") -> str:
                 text,
                 flags=re.IGNORECASE,
             )
-        # Pre-redact configured host:port variants whose hostname ends with a gRPC scheme word
-        # (e.g. "gpu-node-ipv6:50051", "dns:///gpu-node-dns:50051", "node-unix:50051") before
-        # _GRPC_ADDRESS_RE so suffixes like ":404", ":503", or "/v1/chat" cannot cause
-        # _GRPC_ADDRESS_RE to split the hostname and leak its prefix, while leaving genuine gRPC
-        # scheme URIs (e.g. "dns:///gpu-node-ipv6:50051") intact for single-unit replacement.
+        # Temporarily shield configured hostnames ending in a gRPC scheme word (e.g.
+        # "gpu-node-ipv6:50051", "dns:///gpu-node-dns:50051", "gpu-node-unix-abstract:50051")
+        # while _sub_grpc_addresses runs: shield tokens match _SCHEME_CHAR_CLASS so enclosing
+        # gRPC URIs (e.g. "dns:///gpu-node-ipv6:50051" or "unix:/.../gpu-node-ipv6:50051.sock")
+        # still collapse to a single "<engine>", while other ports/suffixes (e.g.
+        # "http://gpu-node-ipv6:8000/metrics", "gpu-node-ipv6:50051.bak") cannot split the host.
+        shielded: dict[str, str] = {}
         scheme_hp_candidates = [
             candidate_hp
             for candidate_hp in sorted(set(exact_variants), key=len, reverse=True)
@@ -704,29 +705,38 @@ def redact_addresses(text: str, target: str = "") -> str:
             and ":" not in candidate_hp.rpartition(":")[0]
             and _SCHEME_SUFFIX_HOST_RE.search(candidate_hp.rpartition(":")[0])
         ]
-        if scheme_hp_candidates:
-            protected_scheme_spans = [
-                m.span()
-                for m in _GRPC_SCHEME_URI_RE.finditer(text)
-                if m.start() == 0 or text[m.start() - 1] not in ".-"
-            ]
-            for candidate_hp in scheme_hp_candidates:
-                text = _sub_outside_spans(
-                    re.compile(
-                        rf"(?<![A-Za-z0-9_.-]){re.escape(candidate_hp)}(?![0-9A-Za-z_.-])",
-                        flags=re.IGNORECASE,
-                    ),
-                    "<engine>",
-                    text,
-                    protected_scheme_spans,
-                )
-                if protected_scheme_spans:
-                    protected_scheme_spans = [
-                        m.span()
-                        for m in _GRPC_SCHEME_URI_RE.finditer(text)
-                        if m.start() == 0 or text[m.start() - 1] not in ".-"
-                    ]
+        for candidate_hp in scheme_hp_candidates:
+            hp_host = candidate_hp.rpartition(":")[0]
+            host_key = hp_host.lower()
+            token = shielded.get(host_key)
+            if token is None:
+                token = _make_shield_token(text, len(shielded))
+                shielded[host_key] = token
+            text = _sub_outside_placeholders(
+                re.compile(
+                    rf"(?<![A-Za-z0-9_-]){re.escape(candidate_hp)}(?![0-9])",
+                    flags=re.IGNORECASE,
+                ),
+                token,
+                text,
+            )
+        for hp_host in sorted(set(anchored_variants), key=len, reverse=True):
+            if ":" not in hp_host and _SCHEME_SUFFIX_HOST_RE.search(hp_host):
+                host_key = hp_host.lower()
+                if host_key not in shielded:
+                    shielded[host_key] = _make_shield_token(text, len(shielded))
+        for host_key, token in sorted(shielded.items(), key=lambda kv: len(kv[0]), reverse=True):
+            text = _sub_outside_placeholders(
+                re.compile(
+                    rf"(?<![A-Za-z0-9_-]){re.escape(host_key)}(?![A-Za-z0-9_-])",
+                    flags=re.IGNORECASE,
+                ),
+                token,
+                text,
+            )
         text = _sub_grpc_addresses(text)
+        for token in shielded.values():
+            text = text.replace(token, "<engine>")
         if not is_bare_ipv6_target and not is_scheme_target:
             text = _sub_outside_placeholders(
                 re.compile(re.escape(target), flags=re.IGNORECASE),
