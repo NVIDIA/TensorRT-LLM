@@ -3686,3 +3686,20 @@ def test_prims_ts_main_bank_plan(manager_requests, monkeypatch):
     assert metadata._prims_ts_main_bank(q, 512, 1) is not None
     monkeypatch.setattr(_prims_ts_bank, "_MAX_BANK_BYTES", (owner_rows - 1) * 512)
     assert metadata._prims_ts_main_bank(q, 512, 1) is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "heads,main_keys,swa_keys,cluster",
+    [(16, 16, 16, 1), (16, 16, 0, 1), (16, 16, 16, 8), (64, 48, 16, 4), (16, 64, 16, 8)],
+)
+def test_fp8_pre_main_early_pv_layout_covers_rounded_tile(
+    heads: int, main_keys: int, swa_keys: int, cluster: int
+) -> None:
+    """FP8 early MAIN PV rounds up to 32-row MMA tiles; layout tracks and fits that extent."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import direct_decode
+
+    layout = direct_decode.smem_layout(heads, main_keys, swa_keys, cluster, fp8=True)
+    expected_early = ((main_keys + 31) // 32) * 32
+    assert layout["early_main_rows"] == expected_early
+    assert layout["k_rows"] >= expected_early
