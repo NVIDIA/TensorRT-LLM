@@ -1932,7 +1932,9 @@ def _create_py_executor(
             raise
 
     torch_mem_fraction = _adjust_torch_mem_fraction(
-        runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
+        runtime_hooks_of(model_engine.model).torch_mem_safety_margin,
+        use_reclaimable_memory=kv_cache_creator is not None
+        and kv_cache_creator._is_kv_cache_manager_v2)
     if torch_mem_fraction is not None and isinstance(py_executor, PyExecutor):
         py_executor.register_torch_mem_fraction(torch_mem_fraction)
 
