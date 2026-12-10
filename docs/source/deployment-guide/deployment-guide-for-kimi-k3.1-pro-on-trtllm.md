@@ -674,51 +674,51 @@ The configurations in this guide use the Kimi K3 DSpark draft. Kimi K3.1 Pro can
 The two draft models differ in their attention. The Kimi K3 draft has MLA layers and stores one latent per token and layer. The Kimi K3.1 Pro draft has grouped-query attention (GQA) layers that attend a causal sliding window of 2048 positions, and it stores keys and values. Its checkpoint is in the speculators format, which TensorRT LLM reads as downloaded.
 
 * **Software:** the release container listed in [Install TensorRT LLM](#install-tensorrt-llm) predates the support for this draft model. Build the current `feat/kimi-k3.1-pro` branch from source, as in [Build from Source](#build-from-source).
-* **Validated:** disaggregated serving with one TEP8 context server and one generation server on 8 GPUs (TEP8, and [Helix](../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.md) with `context_parallel_size: 8`), at `max_draft_len: 5`. The TEP16, TEP32 and DEP16 servers of this guide have not been validated with this draft model.
+* **Validated:** disaggregated serving with one TEP8 context server and one generation server on 8 GPUs (TEP8, and [Helix](../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.md) with `context_parallel_size: 8`), at `max_draft_len: 5`. This guide has no configuration file for these two generation servers. The TEP16, TEP32 and DEP16 servers of this guide, and their draft lengths of 6 and 7, have not been validated with this draft model.
 
 ### Configuration Changes
 
-Download the draft model to the shared filesystem and use its directory as `<DSPARK_DRAFT_MODEL_DIR>`:
+Download the draft model to the shared filesystem. The examples below use `<KIMI_K31_DSPARK_DRAFT_MODEL_DIR>` for its directory; use the same directory as `DRAFT` in the launch commands, so that it is mounted into the containers.
 
 ```bash
-huggingface-cli download Inferact/Kimi-K3.1-Pro-DSpark --local-dir <DSPARK_DRAFT_MODEL_DIR>
+huggingface-cli download Inferact/Kimi-K3.1-Pro-DSpark --local-dir <KIMI_K31_DSPARK_DRAFT_MODEL_DIR>
 ```
 
-In the configuration file of every context and generation server, `speculative_config` becomes:
+In `speculative_config` of every context and generation server (see [Configuration Files](#configuration-files)):
+
+* **Set `speculative_model` to `<KIMI_K31_DSPARK_DRAFT_MODEL_DIR>`.**
+* **Remove `context_kv_only` and `context_kv_dtype`.** Both are implemented for MLA draft models only. A server that sets one of them with this draft model stops at startup with `speculative_config.context_kv_only is implemented for standalone MLA DSpark drafters only.` (or the same message for `context_kv_dtype`). Without `context_kv_only`, a context server loads the whole draft model; it still builds the draft's context keys and values during prefill and transfers them with the KV cache. With the default `speculative_config.attention_backend`, they are stored in FP8 without `context_kv_dtype`.
+* **Keep the other keys.** `max_draft_len` stays equal to `block_size`, with the same value on the context and generation servers, and the generation servers keep `advanced_sampling_mode`.
+
+For example, `speculative_config` of `tep8_ctx.yaml` becomes:
 
 ```yaml
 speculative_config:
   decoding_type: DSpark
   max_draft_len: 5
   block_size: 5
-  speculative_model: <DSPARK_DRAFT_MODEL_DIR>
+  speculative_model: <KIMI_K31_DSPARK_DRAFT_MODEL_DIR>
 ```
-
-Compared with the files in [Configuration Files](#configuration-files):
-
-* **Remove `context_kv_only` and `context_kv_dtype`.** Both are implemented for MLA draft models only. A server that sets one of them with this draft model stops at startup with `speculative_config.context_kv_only is implemented for standalone MLA DSpark drafters only.` (or the same message for `context_kv_dtype`). Without `context_kv_only`, a context server loads the whole draft model; it still builds the draft's context keys and values during prefill and transfers them with the KV cache. They are stored in FP8, as before, without `context_kv_dtype`.
-* **Keep `max_draft_len` equal to `block_size`**, with the same value on the context and generation servers.
-* **Keep `advanced_sampling_mode`** on the generation servers.
 
 ### Check the Startup Log
 
-Each server logs one line when it reads the draft model's configuration (`trtllm-serve` logs at the `info` level by default):
+Every rank of a server logs this line when it reads the draft model's configuration (`trtllm-serve` logs at the `info` level by default):
 
 ```text
-<DSPARK_DRAFT_MODEL_DIR>: speculators-format DSpark drafter, read as qwen3 with target_layer_ids [75, 79, 83, 87, 91] (aux_hidden_state_layer_ids - 1) and a causal sliding window of 2048 positions
+<KIMI_K31_DSPARK_DRAFT_MODEL_DIR>: speculators-format DSpark drafter, read as qwen3 with target_layer_ids [75, 79, 83, 87, 91] (aux_hidden_state_layer_ids - 1) and a causal sliding window of 2048 positions
 ```
 
-The line must end with `a causal sliding window of 2048 positions`. A line without that part comes from a build that predates the support for this draft model: the servers start and answer, but the draft model runs without its causal window and fewer draft tokens are accepted.
+The line must end with `a causal sliding window of 2048 positions`. A line that ends with `no sliding window` comes from a build that predates the support for this draft model: the servers start and answer, but the draft model runs without its causal window and fewer draft tokens are accepted.
 
 ### Optional Draft Switches
 
-Three environment variables shorten the draft model's share of each decode step. All are off by default. To use them, export them with the value `1` in the launch command of the context and generation servers, next to `UCX_CUDA_IPC_ENABLE_MNNVL=y`. Each one logs a line when its code path is taken.
+Three environment variables shorten the draft model's share of each decode step. All are off by default; a variable is on when it is set to `1`. Export them in the launch command of the servers, next to `UCX_CUDA_IPC_ENABLE_MNNVL=y`. The first two also act during prefill on a context server; the third acts on generation steps only. The validation runs exported all three on both servers.
 
 | Environment variable | Effect | Log line |
 | :-- | :-- | :-- |
-| `TLLM_DSPARK_GQA_TP_FUSIONS` | Where the draft layers run tensor-parallel (TEP servers and Helix generation servers; no effect with attention DP), each rank projects its own share of the captured target hidden states and one all-reduce sums the parts. Each all-reduce of the draft layers also adds the residual and applies the RMSNorm that follows. | `GQADSparkForCausalLM: fc split over tp_size=8: this rank projects input features [0, 4480) of 35840.` on rank 0 of an 8-GPU server, and the same line with its own range on every other rank |
-| `TLLM_DFLASH_KV_STORE_ONE_LAUNCH` | The draft's context keys and values of all draft layers are stored in one kernel launch, and the keys, values and query of a draft block in one launch per layer. | `DFlash: context K and V rows of every layer stored in one launch.` and, once draft blocks are decoded, `DFlash: block K and V page writes and query cast in one launch per layer.` |
-| `TLLM_DFLASH_KV_PREPARE_ONE_LAUNCH` | The draft's inputs of a generation step are prepared in one kernel launch. | `DFlash: generation steps prepare the drafter's separate K and V pages in one launch.` |
+| `TLLM_DSPARK_GQA_TP_FUSIONS` | Where the draft layers run tensor-parallel (TEP servers and Helix generation servers; no effect on the DEP16 servers), each rank projects its own share of the captured target hidden states and one all-reduce sums the parts. Each all-reduce of the draft layers also adds the residual and applies the RMSNorm that follows. | At startup, on every rank with its own range; on rank 0 of an 8-GPU server: `GQADSparkForCausalLM: fc split over tp_size=8: this rank projects input features [0, 4480) of 35840.` |
+| `TLLM_DFLASH_KV_STORE_ONE_LAUNCH` | The draft's context keys and values of all draft layers are stored in one kernel launch, and the keys, values and query of a draft block in one launch per layer. | At the first prefill (on a generation server: at the first generation step, unless the third switch is set): `DFlash: context K and V rows of every layer stored in one launch.` At the first draft block: `DFlash: block K and V page writes and query cast in one launch per layer.` |
+| `TLLM_DFLASH_KV_PREPARE_ONE_LAUNCH` | In a generation step, the draft's bookkeeping runs in one kernel launch, and the new context keys and values of all draft layers are stored in one more. | When the draft's context buffers are set up, also on a context server, where the switch has no effect: `DFlash: generation steps prepare the drafter's separate K and V pages in one launch.` |
 
 The switches change the rounding of the draft tokens only. The target model verifies every draft token, so the output distribution is unchanged. They were validated together, on the 8-GPU servers named above, with `TLLM_DSPARK_DRAFT_FP8=1` also set on the generation server; with that variable and `TLLM_DSPARK_GQA_TP_FUSIONS`, the large projections of the draft layers read FP8 copies of their weights. In those runs the decode step was 0.3 to 0.5 ms shorter with the three switches set.
 
