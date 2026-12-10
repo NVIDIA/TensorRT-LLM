@@ -14,13 +14,106 @@
 # limitations under the License.
 import unittest
 
+import numpy as np
 import pytest
+import torch
+from PIL import Image
+from utils.llm_data import get_checkpoint
 
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY, select_multimodal_fields)
 from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
                                           MultimodalPlaceholderMetadata,
-                                          MultimodalPlaceholderPlacement)
+                                          MultimodalPlaceholderPlacement,
+                                          create_input_processor,
+                                          create_input_processor_with_hash)
+from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.tokenizer.tokenizer import tokenizer_factory
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _image(width: int, height: int, seed: int) -> Image.Image:
+    pixels = np.random.default_rng(seed).integers(0,
+                                                  256, (height, width, 3),
+                                                  dtype=np.uint8)
+    return Image.fromarray(pixels)
+
+
+def _image_identities(checkpoint: str):
+    """Return a function that gives each image of a request its digest and payload.
+
+    The payload is the image's part of every processed field, selected by the
+    partitions that the processor declares, as raw bytes with dtype and shape.
+    """
+    path = get_checkpoint(checkpoint)
+    processor = create_input_processor(path, tokenizer_factory(path))
+    process = create_input_processor_with_hash(processor)
+    marker = MULTIMODAL_PLACEHOLDER_REGISTRY.get_placeholder(
+        processor.config.model_type, "image")
+
+    def raw(value):
+        if not isinstance(value, torch.Tensor):
+            return value
+        data = value.contiguous().reshape(-1).view(torch.uint8)
+        return str(value.dtype), tuple(value.shape), data.numpy().tobytes()
+
+    def identities(images: list, **request) -> list[tuple[list[int], dict]]:
+        _, extra = process(
+            {
+                "prompt": marker * len(images) + "Describe.",
+                "multi_modal_data": {
+                    "image": list(images)
+                },
+                **request
+            }, SamplingParams())
+        processed = extra["multimodal_data"]
+        metadata = processed[MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+        partitions = metadata.input_partitions["image"]
+        digests = dict(
+            zip(metadata.item_refs,
+                extra["multimodal_input"].multimodal_hashes))
+        return [(digests["image", index], {
+            name: raw(value)
+            for name, value in select_multimodal_fields(
+                processed["image"], partitions, [index]).items()
+            if name in partitions
+        }) for index in range(len(images))]
+
+    return identities
+
+
+@pytest.mark.parametrize(
+    "checkpoint",
+    ["Cosmos3-Edge", "Qwen3.8-Flash-Next-FP8", "gemma/gemma-4-26B-A4B-it"])
+def test_images_with_one_digest_have_one_payload(checkpoint):
+    identities = _image_identities(checkpoint)
+    target, peer = _image(320, 256, 1), _image(640, 384, 2)
+    tensor = torch.from_numpy(np.array(_image(96, 64, 3))).permute(2, 0, 1)
+    alone = identities([target])[0]
+    seen = [
+        alone, *identities([peer, target])[1:],
+        *identities([target, peer, target])[::2],
+        *identities([tensor, target])[1:]
+    ]
+    # An image keeps its digest next to images of its own container kind.
+    assert [digest for digest, _ in seen[:4]] == [alone[0]] * 4
+    for digest, payload in seen:
+        if digest == alone[0]:
+            assert payload == alone[1]
+
+
+def test_cosmos3_edge_image_slots_with_own_resize_bounds_get_own_digests():
+    identities = _image_identities("Cosmos3-Edge")
+    image = _image(512, 512, 4)
+    first, second = identities([image, image])
+    assert first == second
+    # `per_image_kwargs` gives the same image another grid in another slot.
+    bounds = [{"max_pixels": 65536}, {"max_pixels": 262144}]
+    small, large = identities([image, image],
+                              mm_processor_kwargs={"per_image_kwargs": bounds})
+    assert small[1]["image_grid_thw"] != large[1]["image_grid_thw"]
+    assert small[0] != large[0]
 
 
 class TestMultimodalPlaceholderRegistry(unittest.TestCase):
