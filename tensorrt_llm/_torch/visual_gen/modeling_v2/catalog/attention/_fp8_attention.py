@@ -14,7 +14,7 @@ import math
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — loads libth_common (the vg_* C++ ops)
-from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 
 HEAD_DIM = 128
 #: Keys per KV step of the kernel (its running max and rescale happen per step).

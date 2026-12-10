@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ._text_rms_norm import DIMS, supported, text_rms_norm_op  # noqa: F401 — registers the op
 

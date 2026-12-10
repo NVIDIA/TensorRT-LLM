@@ -11,7 +11,7 @@ and every tile (arms 1, 3, 4) gives the same bytes.
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.flux3.ops.gemm import (  # noqa: E501
     _prepare as prep,
 )
