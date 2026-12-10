@@ -16,11 +16,11 @@
 
     workspace = torch.empty(workspace_size(batch, seq_len, heads), dtype=torch.uint8, device="cuda")
     out = torch.empty_like(q)
-    attention(prepare(q, k, v, workspace), out)     # BF16 [B, S, H, 128] in and out
+    attention(prepare(q, k, v, workspace), out)     # BF16 [B, SQ, H, 128] in and out
 
 Cross-attention:
-    * k and v may hold another sequence, BF16 [B, Sk, H, 128]. q and out keep [B, S, H, 128].
-    * workspace_size takes kv_seq_len. The default draw samples the rows of Q over S and the rows of K over Sk.
+    * k and v may hold another sequence, BF16 [B, SK, H, 128]. q and out keep [B, SQ, H, 128].
+    * workspace_size takes seq_len_kv. The default draw samples the rows of Q over SQ and the rows of K over SK.
     * A cross-attention call takes no valid_seq_lens.
 
 Workspace:
@@ -264,17 +264,17 @@ def workspace_size(
     rank: int | tuple[int, int] | None = None,
     *,
     bases: str = "shared",
-    kv_seq_len: int | None = None,
+    seq_len_kv: int | None = None,
 ) -> int:
     """Return the bytes of workspace that one call of this shape, rank and bases needs on `device`, whose SM count
     sets the launch plans: the operands, the scratch of the preparation and the scratch of the attention.
-    kv_seq_len is the sequence length of k and v in cross-attention. None takes seq_len."""
+    seq_len_kv is the sequence length of k and v in cross-attention. None takes seq_len."""
     family, pv = _family(pv)
     rank, bases, _ = _terms(rank, bases)
-    if kv_seq_len is None:
-        kv_seq_len = seq_len
-    _check_seq_len(family, pv, min(seq_len, kv_seq_len))
-    return family.workspace_size(batch, seq_len, kv_seq_len, heads, device, pv, rank, bases)
+    if seq_len_kv is None:
+        seq_len_kv = seq_len
+    _check_seq_len(family, pv, min(seq_len, seq_len_kv))
+    return family.workspace_size(batch, seq_len, seq_len_kv, heads, device, pv, rank, bases)
 
 
 def prepare(
@@ -294,20 +294,20 @@ def prepare(
     """Run the preparation: write the operands of the attention into the workspace and return them (views into it).
 
     Args:
-        q, k, v: BF16 [B, S, H, 128] on one device, at 256-byte aligned addresses (as every allocation and every view
+        q, k, v: BF16 [B, SQ, H, 128] on one device, at 256-byte aligned addresses (as every allocation and every view
             at an offset of a multiple of 128 elements is): contiguous, or the slices of a fused projection
-            [B, S, Hq + 2 Hkv, 128], whose tokens the kernels read in place at the projection's pitch. In
-            cross-attention k and v are [B, Sk, H, 128].
-        workspace: uint8 [>= workspace_size(B, S, H, device, pv, rank, bases=bases, kv_seq_len=Sk)] on that device,
+            [B, SQ, Hq + 2 Hkv, 128], whose tokens the kernels read in place at the projection's pitch. In
+            cross-attention k and v are [B, SK, H, 128].
+        workspace: uint8 [>= workspace_size(B, SQ, H, device, pv, rank, bases=bases, seq_len_kv=SK)] on that device,
             256-byte aligned, any content.
         rank, bases: the compensation channels and their bases (module docstring).
         rows: int32 [m] on that device at a 16-byte aligned address, not empty: the tokens the Gram matrices of Q and
             of K are estimated on; a pair (rows of Q, rows of K) gives each operand its own.
             * None selects the default draw, sample_rows(seq_len, device, rank=rank), when grams and basis are absent.
             * A caller's draw should hold at least twice the channels of the larger term where the sequence has that
-              many tokens, as the default draw does; the kernels clamp a row outside [0, S) to the sequence.
-            * Cross-attention draws the rows of Q over S and the rows of K over Sk by default. The kernels clamp a
-              row of K to [0, Sk).
+              many tokens, as the default draw does; the kernels clamp a row outside [0, SQ) to the sequence.
+            * Cross-attention draws the rows of Q over SQ and the rows of K over SK by default. The kernels clamp a
+              row of K to [0, SK).
         grams: FP32 [2, B, H, 128, 128] on the input device. The matrices of Q and K, in that order, are read in
             place before trace normalization and must lie outside the workspace. A packed sequence can pass
             modality_grams(...). Mutually exclusive with rows and basis.
@@ -321,11 +321,11 @@ def prepare(
               (ValueError otherwise); a clone lies anywhere else.
         valid_seq_lens: None (every batch element is full), or int32 [B] on that device at a 16-byte aligned address.
             * A call with valid_seq_lens is self-attention. Its q, k and v have one shape.
-            * Batch element b has valid tokens on its first n = clamp(valid_seq_lens[b], 0, S) positions: it attends
+            * Batch element b has valid tokens on its first n = clamp(valid_seq_lens[b], 0, SQ) positions: it attends
               only its valid keys, its output rows from n on are zero, and q, k and v from n on have no influence.
             * The kernels read the tensor in place, also in the attention (it must hold until then); nothing reads it
               on the host.
-            * The default draw is mapped into each valid prefix (row r stands for token floor(r n / S)); rows of the
+            * The default draw is mapped into each valid prefix (row r stands for token floor(r n / SQ)); rows of the
               caller, [m] or [B, m] per batch element, are taken as given, and a row from n on stands for token n - 1.
               A caller's draw is therefore made within the valid tokens:
               sample_rows(seq_len, device, rank=rank, tokens=mask, rate=..., min_rows=...) with the bool mask
@@ -413,7 +413,7 @@ def prepare(
 def attention(
     operands: Operands, out: torch.Tensor, *, rescale_threshold: float | None = None
 ) -> torch.Tensor:
-    """Run the attention on operands of prepare: fill and return out, contiguous BF16 [B, S, H, 128] on their device at
+    """Run the attention on operands of prepare: fill and return out, contiguous BF16 [B, SQ, H, 128] on their device at
     a 256-byte aligned address. rescale_threshold: T of the online softmax, one of rescale_thresholds(pv) (None: the
     first): the anchor of a row moves, and its output is rescaled, when a key tile exceeds it by more than T binades."""
     if not isinstance(operands, Operands):

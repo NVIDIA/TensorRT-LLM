@@ -277,13 +277,13 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         h_r = 1
         # Q, K (and their scale factors) as the QK component lays them out
         qk_tensors = self.qk.global_tensors(qk_ptrs, s, sk, h, b)
-        # V: [B, Sk, H, 128] -> (dv, sk, ((h_r, h), b))
+        # V: [B, SK, H, 128] -> (dv, sk, ((h_r, h), b))
         v_layout = cute.make_layout(
             (dv, sk, ((h_r, h), b)),
             stride=(1, dv * h, ((0, dv), Int64(sk) * h * dv)),
         )
         v = cute.make_tensor(v_ptr, v_layout)
-        # O: [B, S, H, 128] -> (s, dv, ((h_r, h), b))
+        # O: [B, SQ, H, 128] -> (s, dv, ((h_r, h), b))
         o_layout = cute.make_layout(
             (s, dv, ((h_r, h), b)),
             stride=(dv * h, 1, ((dv, dv), Int64(s) * h * dv)),
@@ -430,7 +430,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             0,
             cute.make_layout(((64, 2), self.vs_tiles, 2), stride=((1, 1024), 64, 2048)),
         )
-        # v_mean [B, H, ceil(Sk / 128), 128] -> (128, rows, ((h_r, h), b)): one row per KV tile, loaded vs_tiles rows
+        # v_mean [B, H, ceil(SK / 128), 128] -> (128, rows, ((h_r, h), b)): one row per KV tile, loaded vs_tiles rows
         # at a time (the TMA fills the rows of a last batch past the last tile with zeros)
         vm_rows = cute.ceil_div(sk, self.qk_mma_tiler[1])
         mVM = cute.make_tensor(

@@ -282,18 +282,18 @@ def _kind_len(st, kind):
     """Return (tokens, 128-token blocks) of the tensor of a tile: those of q for kind 0, of k for kind 1."""
     q_tile = kind == 0
     return (
-        Int32(cutlass.select_(q_tile, st.S, st.SK)),
+        Int32(cutlass.select_(q_tile, st.SQ, st.SK)),
         Int32(cutlass.select_(q_tile, st.NB, st.NBK)),
     )
 
 
-def _blocks(lens, b, S):
+def _blocks(lens, b, SQ):
     """With lengths: the 128-token blocks of batch element b that hold a valid token."""
-    return (valid_len(lens, b, S) + 127) >> 7
+    return (valid_len(lens, b, SQ) + 127) >> 7
 
 
 def _live_blocks(st, b):
-    return _blocks(st.lens, cutlass.min(b, st.B - 1), st.S)
+    return _blocks(st.lens, cutlass.min(b, st.B - 1), st.SQ)
 
 
 def _first_tile(st):
@@ -788,7 +788,7 @@ def _compensation_warps(st, codes, scales, gmax):
         tcgen05_fence(Tcgen05Fence.AFTER_THREAD_SYNC)
         tok = sblk * 128 + row
         if cutlass.const_expr(st.lens is not None):
-            n_tok = valid_len(st.lens, b, st.S)
+            n_tok = valid_len(st.lens, b, st.SQ)
         code_base, scale_base, row0 = _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h)
         soff = _scale_tile(st, kind, bh, sblk) + Int64(1024 + lq * 32 + st.lane)
         if cutlass.const_expr(len(loads) == 0):
@@ -917,7 +917,7 @@ def _math_warps(st, codes, scales, gmax):
         tok = sblk * 128 + row
         if cutlass.const_expr(st.lens is not None):
             # a token past the valid prefix of its batch element: zero block scales, outside the maxima
-            live = tok < valid_len(st.lens, b, st.S)
+            live = tok < valid_len(st.lens, b, st.SQ)
             sc0 = Float32(cutlass.select_(live, sc0, Float32(0.0)))
             sc1 = Float32(cutlass.select_(live, sc1, Float32(0.0)))
         code_base, scale_base, row0 = _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h)
@@ -954,7 +954,7 @@ def _qk_body(
     q_sfv,
     k_sfv,
     gmax,
-    S,
+    SQ,
     SK,
     H,
     NB,
@@ -1030,7 +1030,7 @@ def _qk_body(
     t0_all, n_all, first, batch = t0, n, None, None
     if cutlass.const_expr(lens is not None):
         batch = ntiles // (nb2 * H)
-        n, first = _live_tiles(lens, S, H, batch, bidx, gdim)
+        n, first = _live_tiles(lens, SQ, H, batch, bidx, gdim)
     st = State(
         warp=warp,
         lane=lane,
@@ -1047,7 +1047,7 @@ def _qk_body(
         t0=t0,
         n=n,
         nb2=nb2,
-        S=S,
+        SQ=SQ,
         SK=SK,
         H=H,
         NB=NB,
@@ -1113,23 +1113,23 @@ def _qk_body(
 
 
 @cute.jit
-def _live_tiles(lens, S, H, batch, bidx, gdim):
+def _live_tiles(lens, SQ, H, batch, bidx, gdim):
     """With lengths: return (the number of live tiles of CTA bidx of gdim, its first one as the tile iterator). The
     live tiles, in the order of all tiles, are the q and k tiles of the blocks that hold a valid token, in every head
     of their batch element; the CTAs take contiguous ranges of them of the same size."""
     total = Int32(0)
     for b in cutlass.range(batch):
-        total = total + H * 2 * _blocks(lens, b, S)
+        total = total + H * 2 * _blocks(lens, b, SQ)
     l0 = (bidx * total) // gdim
     n = ((bidx + 1) * total) // gdim - l0
     # the batch element that holds live tile l0, and the live tiles before it
     b = Int32(0)
     before = Int32(0)
-    per_head = 2 * _blocks(lens, cutlass.min(b, batch - 1), S)
+    per_head = 2 * _blocks(lens, cutlass.min(b, batch - 1), SQ)
     while (b < batch) & (l0 >= before + H * per_head):
         before = before + H * per_head
         b = b + 1
-        per_head = 2 * _blocks(lens, cutlass.min(b, batch - 1), S)
+        per_head = 2 * _blocks(lens, cutlass.min(b, batch - 1), SQ)
     local = l0 - before
     h = local // cutlass.max(per_head, Int32(1))
     rem = local - h * per_head
@@ -1149,7 +1149,7 @@ def qk_kernel(
     q_sfv: cute.Tensor,
     k_sfv: cute.Tensor,
     gmax: cute.Tensor,
-    S: Int32,
+    SQ: Int32,
     SK: Int32,
     H: Int32,
     NB: Int32,
@@ -1177,7 +1177,7 @@ def qk_kernel(
         q_sfv,
         k_sfv,
         gmax,
-        S,
+        SQ,
         SK,
         H,
         NB,

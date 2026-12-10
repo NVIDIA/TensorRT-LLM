@@ -95,7 +95,7 @@ def make_host(
 ) -> Callable:
     """Return the host function of the chain of a kernel package.
 
-    * Every launch takes the shape at run time: S tokens and T key tiles of q, SK and TK of k and v. FUSED, LENS,
+    * Every launch takes the shape at run time: SQ tokens and T key tiles of q, SK and TK of k and v. FUSED, LENS,
       RANK, SEPARATE and WITH_GRAMS are trace-time switches.
     * ut_q_p, ut_k_p: the addresses of the basis of the Q-residual term and of that of the K-residual term
       (basis_rows); with bases "shared" the one address, twice.
@@ -136,7 +136,7 @@ def make_host(
         done_p: Int64,
         lens_p: Int64,
         B: Int32,
-        S: Int32,
+        SQ: Int32,
         SK: Int32,
         H: Int32,
         QP: Int32,
@@ -185,7 +185,7 @@ def make_host(
             done_p,
             *vout,
             B,
-            S,
+            SQ,
             SK,
             H,
             QP,
@@ -223,7 +223,7 @@ def make_host(
             prov_p,
             gmax_p,
             B,
-            S,
+            SQ,
             SK,
             H,
             QP,
@@ -279,7 +279,7 @@ class Grids(NamedTuple):
 
 
 def _grids(
-    B: int, S: int, SK: int, H: int, nsm: int, rank: tuple[int, int], separate: bool
+    B: int, SQ: int, SK: int, H: int, nsm: int, rank: tuple[int, int], separate: bool
 ) -> Grids:
     """Return the form and the launch sizes of a chain at a shape on a device of nsm SMs.
 
@@ -291,7 +291,7 @@ def _grids(
       second problem per (batch, head) takes none of them.
     """
     BH = B * H
-    T, TK = key_tiles(S), key_tiles(SK)
+    T, TK = key_tiles(SQ), key_tiles(SK)
     neig = basis_plan(rank, separate)[0] * BH
     fused = 4 * neig <= nsm and nsm - neig >= 16
     nspare = nsm - neig if fused else max(nsm - min(neig, BH), 16)
@@ -305,7 +305,9 @@ def _grids(
     return Grids(neig, fused, nspare, nqk_items, nqk_cta, nv_items, nv_cta, nenc_cta)
 
 
-def scratch(B: int, S: int, SK: int, H: int, nsm: int, rank: tuple[int, int], bases: str) -> Layout:
+def scratch(
+    B: int, SQ: int, SK: int, H: int, nsm: int, rank: tuple[int, int], bases: str
+) -> Layout:
     """Return the scratch of a chain at this shape on a device of nsm SMs, name -> (dtype, shape), for the rank
     (r_q, r_k) of the compensation terms and a bases kind.
 
@@ -315,7 +317,7 @@ def scratch(B: int, S: int, SK: int, H: int, nsm: int, rank: tuple[int, int], ba
       counter, V-scan maximum), must be zero at its start.
     """
     separate = bases == "separate"
-    grids = _grids(B, S, SK, H, nsm, rank, separate)
+    grids = _grids(B, SQ, SK, H, nsm, rank, separate)
     return {
         **{
             name: (torch.float32, (B, H, rows, HEAD_DIM))
@@ -340,7 +342,7 @@ def run(
     lens: torch.Tensor | None,
     comp: Compensation,
 ) -> None:
-    """Run the launches of a chain on the current stream: raw BF16 q [B, S, H, 128] and k, v [B, SK, H, 128] into the
+    """Run the launches of a chain on the current stream: raw BF16 q [B, SQ, H, 128] and k, v [B, SK, H, 128] into the
     buffers of the call.
 
     * q, k, v: contiguous, or views of a fused projection; the kernels read their tokens at the pitch of each tensor.
@@ -353,12 +355,12 @@ def run(
       then takes the tokens of a batch element below its length only.
     * comp: the compensation of the call (inputs.Compensation).
     """
-    B, S, H, _ = q.shape
+    B, SQ, H, _ = q.shape
     SK = k.shape[1]
     dev = q.device
     nsm = num_sms(dev)
     separate = comp.bases == "separate"
-    grids = _grids(B, S, SK, H, nsm, comp.rank, separate)
+    grids = _grids(B, SQ, SK, H, nsm, comp.rank, separate)
     with_grams = comp.grams is not None
     fn = _compile(host, cache, dev, grids.fused, lens is not None, comp.rank, separate, with_grams)
     neig, rows, ut = grids.neig, (comp.rows_q, comp.rows_k), basis(buffers, comp.bases)
@@ -377,12 +379,12 @@ def run(
         *(buffers[n].data_ptr() if n else 0 for n in host_buffers),
         lens.data_ptr() if lens is not None else 0,
         B,
-        S,
+        SQ,
         SK,
         H,
         *token_pitches(q, k, v),
         *(r.shape[-1] if r is not None else 0 for r in rows),
-        key_tiles(S),
+        key_tiles(SQ),
         key_tiles(SK),
         min_score_log2,
         neig,

@@ -89,7 +89,7 @@ def _take_piece(units: Int32, taken: Int32, gb: Int64, tidx: Int32, pieces: Int3
 
 
 @cute.jit
-def _v_scan_body(v, v_mean, gmax, S, H, VP, NB, nunits, counted, lens):
+def _v_scan_body(v, v_mean, gmax, SK, H, VP, NB, nunits, counted, lens):
     """The scan: per chunk (8 channels of a head) of every block the sum, minimum and maximum over the block's valid
     keys, the BF16 mean mu into v_mean (row = block) and max(max - mu, mu - min) into the grid's maximum (_grid_max).
     VP: the bytes between consecutive tokens of v. lens: None, or the global address of the valid prefix lengths: the
@@ -106,7 +106,7 @@ def _v_scan_body(v, v_mean, gmax, S, H, VP, NB, nunits, counted, lens):
     vb = Int64(v.iterator.toint())
     mb = Int64(v_mean.iterator.toint())
     gb = Int64(gmax.iterator.toint())
-    nblk = (S + Int32(V_BLOCK - 1)) // Int32(V_BLOCK)
+    nblk = (SK + Int32(V_BLOCK - 1)) // Int32(V_BLOCK)
     nchunk = H * Int32(16)
     row_bytes = Int64(VP)
     acc = Float32(0.0)
@@ -119,17 +119,17 @@ def _v_scan_body(v, v_mean, gmax, S, H, VP, NB, nunits, counted, lens):
         b = u // nblk
         j = u - b * nblk
         s0 = j * Int32(V_BLOCK)
-        nvalid = cutlass.min(Int32(V_BLOCK), S - s0)
+        nvalid = cutlass.min(Int32(V_BLOCK), SK - s0)
         rcp_n = Float32(1.0) / Float32(nvalid)
         if cutlass.const_expr(lens is not None):
-            nvalid = cutlass.max(cutlass.min(nvalid, valid_len(lens, b, S) - s0), Int32(0))
+            nvalid = cutlass.max(cutlass.min(nvalid, valid_len(lens, b, SK) - s0), Int32(0))
             rcp_n = Float32(1.0) / Float32(cutlass.max(nvalid, Int32(1)))
         q = tidx + (piece - u * pieces) * Int32(V_THREADS)
         if q < nchunk:
             hh = q >> 4
             cg = q & 15
             base = (
-                (Int64(b) * Int64(S) + Int64(s0)) * row_bytes
+                (Int64(b) * Int64(SK) + Int64(s0)) * row_bytes
                 + Int64(hh) * Int64(256)
                 + Int64(cg) * Int64(16)
             )
@@ -180,7 +180,7 @@ def _v_scan_body(v, v_mean, gmax, S, H, VP, NB, nunits, counted, lens):
 
 
 @cute.jit
-def _v_encode_body(v, v8, v_mean, gmax, S, H, VP, NB, nunits, lens):
+def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NB, nunits, lens):
     """The encode: v8 = E4M3((V - mu) / s), s the power-of-two scale of the maximum of the scan (the encode launch's
     v8_scale), and v_mean = mu / s (exact). lens: as for _v_scan_body; the keys from the length on get zero codes."""
     tidx, _, _ = cute.arch.thread_idx()
@@ -190,7 +190,7 @@ def _v_encode_body(v, v8, v_mean, gmax, S, H, VP, NB, nunits, lens):
     ob = Int64(v8.iterator.toint())
     mb = Int64(v_mean.iterator.toint())
     gb = Int64(gmax.iterator.toint())
-    nblk = (S + Int32(V_BLOCK - 1)) // Int32(V_BLOCK)
+    nblk = (SK + Int32(V_BLOCK - 1)) // Int32(V_BLOCK)
     nchunk = H * Int32(16)
     row_bytes = Int64(VP)
     inv8 = Float32(1.0) / pow2_ceil_448(load_invariant(Float32, gb + Int64(4 * GMAX_V)))
@@ -200,10 +200,10 @@ def _v_encode_body(v, v8, v_mean, gmax, S, H, VP, NB, nunits, lens):
         b = u // nblk
         j = u - b * nblk
         s0 = j * Int32(V_BLOCK)
-        nrows = cutlass.min(Int32(V_BLOCK), S - s0)
+        nrows = cutlass.min(Int32(V_BLOCK), SK - s0)
         nvalid = nrows
         if cutlass.const_expr(lens is not None):
-            nvalid = cutlass.max(cutlass.min(nrows, valid_len(lens, b, S) - s0), Int32(0))
+            nvalid = cutlass.max(cutlass.min(nrows, valid_len(lens, b, SK) - s0), Int32(0))
         q = tidx
         while q < nchunk:
             hh = q >> 4
@@ -215,13 +215,13 @@ def _v_encode_body(v, v8, v_mean, gmax, S, H, VP, NB, nunits, lens):
             for e in cutlass.range_constexpr(4):
                 mu += [u2f(mw[e] << Uint32(16)), u2f(mw[e] & Uint32(0xFFFF0000))]
             base = (
-                (Int64(b) * Int64(S) + Int64(s0)) * row_bytes
+                (Int64(b) * Int64(SK) + Int64(s0)) * row_bytes
                 + Int64(hh) * Int64(256)
                 + Int64(cg) * Int64(16)
             )
-            obase = ((Int64(b) * Int64(S) + Int64(s0)) * Int64(H) + Int64(hh)) * Int64(128) + Int64(
-                cg
-            ) * Int64(8)
+            obase = ((Int64(b) * Int64(SK) + Int64(s0)) * Int64(H) + Int64(hh)) * Int64(
+                128
+            ) + Int64(cg) * Int64(8)
             for r in cutlass.range(nvalid, unroll=8):
                 w = load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4)
                 f = []
@@ -252,7 +252,7 @@ def v_scan_kernel(
     v: cute.Tensor,
     v_mean: cute.Tensor,
     gmax: cute.Tensor,
-    S: Int32,
+    SK: Int32,
     H: Int32,
     VP: Int32,
     NB: Int32,
@@ -263,7 +263,7 @@ def v_scan_kernel(
 ):
     """The scan (_v_scan_body); counted: nonzero when its CTAs take their work from the counter of the call; with
     LENS the call has valid prefix lengths, int32 [B] at the address lens."""
-    _v_scan_body(v, v_mean, gmax, S, H, VP, NB, nunits, counted, lens if LENS else None)
+    _v_scan_body(v, v_mean, gmax, SK, H, VP, NB, nunits, counted, lens if LENS else None)
 
 
 @cute.kernel
@@ -272,7 +272,7 @@ def v_encode_kernel(
     v8: cute.Tensor,
     v_mean: cute.Tensor,
     gmax: cute.Tensor,
-    S: Int32,
+    SK: Int32,
     H: Int32,
     VP: Int32,
     NB: Int32,
@@ -281,4 +281,4 @@ def v_encode_kernel(
     LENS: cutlass.Constexpr,
 ):
     """The encode (_v_encode_body); with LENS the call has valid prefix lengths, int32 [B] at the address lens."""
-    _v_encode_body(v, v8, v_mean, gmax, S, H, VP, NB, nunits, lens if LENS else None)
+    _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NB, nunits, lens if LENS else None)

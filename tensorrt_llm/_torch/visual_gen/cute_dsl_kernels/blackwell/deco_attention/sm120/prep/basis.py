@@ -131,7 +131,7 @@ def sampled_token(st, mat, sidx):
     * With lengths (st.lens_p is their address) the batch element has st.nv valid tokens, and the rows mode of
       the operand decides (st.rows_mode holds it once per operand: that of q in bits 0..1, that of k in bits
       2..3):
-        - 0, the default draw over the padded sequence: row r stands for token floor(r nv / S).
+        - 0, the default draw over the padded sequence: row r stands for token floor(r nv / SQ).
         - 1 and 2, the caller's rows, shared by the batch [N] or per batch element [B, N]: taken as given
           below nv, and as the last valid token from nv on.
     """
@@ -803,7 +803,7 @@ def _eig(
     had_p: Int64,
     ut_addrs,
     problem: Int32,
-    S: Int32,
+    SQ: Int32,
     SK: Int32,
     H: Int32,
     QP: Int32,
@@ -837,7 +837,7 @@ def _eig(
     * st gets the coordinates, the region addresses and the typed views of a phase where the phase begins. A view
       (s...) covers a regular array of one scalar type, for the scalar loads and stores that index it; the 16-byte
       vector loads and stores, the asynchronous copies, ldmatrix and the predicated loads take the region addresses.
-    * S, SK: the tokens of q and of k. QP, KP: the bytes between consecutive tokens of q and of k.
+    * SQ, SK: the tokens of q and of k. QP, KP: the bytes between consecutive tokens of q and of k.
     * lens_p, rows_mode: None, or the global address of the valid prefix lengths and the rows mode of
       sampled_token: the sampled tokens then lie in the valid prefix of the batch element.
     """
@@ -867,10 +867,10 @@ def _eig(
     st.used = (Int32(weights[0] != Float32(0.0)), Int32(weights[1] != Float32(0.0)))
     b = bh // H
     st.h = bh - b * H  # head, of batch b
-    st.S = (S, SK)
+    st.S = (SQ, SK)
     if cutlass.const_expr(lens_p is not None):
         st.b = b
-        st.nv = valid_len(lens_p, b, S)  # the valid tokens of the batch element
+        st.nv = valid_len(lens_p, b, SQ)  # the valid tokens of the batch element
     st.work = sb + SM_WORK  # also Z [128][directions], once G has left it
     # the 16 warp parts of two sums or bounds (the second set at 16; at 4 for the bounds of four warps)
     st.sRed = cute.make_tensor(sptr(Float32, sb + SM_RED), cute.make_layout(32))
@@ -885,7 +885,7 @@ def _eig(
     if cutlass.const_expr(grams is None):
         nrounds = (cutlass.max(N[0] * st.used[0], N[1] * st.used[1]) + 47) // 48
         # the first token row of the batch: that of q, that of k
-        st.rowoff = (Int64(b) * Int64(S), Int64(b) * Int64(SK))
+        st.rowoff = (Int64(b) * Int64(SQ), Int64(b) * Int64(SK))
         part = cute.make_rmem_tensor((64,), Float32)
         part.fill(0.0)
         preload_tokens(st)
@@ -1142,12 +1142,12 @@ def key_count(k0, n):
     return cutlass.max(cutlass.min(n - k0, 16), 0)
 
 
-def tile_live(tl, S, H, T, lens_p):
+def tile_live(tl, SK, H, T, lens_p):
     """Whether V tile tl (flat over (batch, head, tile)) holds a valid key: every tile without lens_p."""
     if lens_p is None:
         return True
     bh = tl // T
-    return (tl - bh * T) * 128 < valid_len(lens_p, bh // H, S)
+    return (tl - bh * T) * 128 < valid_len(lens_p, bh // H, SK)
 
 
 def tok_addr(p, bb, row, hh, S, pitch):
@@ -1195,22 +1195,22 @@ def group16(base, rstride, cnt):
     return sums, vmx, vmn
 
 
-def stage_rows(v_p, vin, tid_h, tl, S, H, VP, T, lens_p=None):
+def stage_rows(v_p, vin, tid_h, tl, SK, H, VP, T, lens_p=None):
     """cp.async of the 128 x 256 B rows of V tile tl (flat over (batch, head, tile)) into the shared-memory buffer
     vin by the 256 threads of a V-pass half, thread tid_h eight of the 16-byte parts: row `key` at key * 256, its part p
-    at (p ^ (key >> 4)) % 16. The keys past S are zeros, and with lens_p (the global address of the valid prefix
+    at (p ^ (key >> 4)) % 16. The keys past SK are zeros, and with lens_p (the global address of the valid prefix
     lengths) those from the length of the batch element on. VP: the bytes between consecutive tokens of V."""
     bh = tl // T
     tt = tl - bh * T
     bb = bh // H
     hh = bh - bb * H
-    nk = valid_len(lens_p, bb, S)
+    nk = valid_len(lens_p, bb, SK)
     for it in range(8):
         c = it * 256 + tid_h
         key = c >> 4
         part = c & 15
         kg = tt * 128 + key
-        src = tok_addr(v_p, bb, cutlass.min(kg, S - 1), hh, S, VP) + Int64(part * 16)
+        src = tok_addr(v_p, bb, cutlass.min(kg, SK - 1), hh, SK, VP) + Int64(part * 16)
         cp_async16(
             vin + key * 256 + ((part ^ (key >> 4)) & 15) * 16,
             src,
@@ -1219,7 +1219,7 @@ def stage_rows(v_p, vin, tid_h, tl, S, H, VP, T, lens_p=None):
 
 
 @cute.jit
-def vscan_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, lane_map, fold):
+def vscan_tiles(v_p, done_p, SK, H, VP, T, ntiles, tid, sb, lens_p, lane_map, fold):
     """Scan the 128-key tiles that the claim counter of the done buffer hands out (flat over (batch, head, tile)) for
     max|v - vbar|, four tiles at a time. lane_map(u): the (16-key group, 8-channel chunk) of thread u of a tile;
     fold(sums, vmx, vmn, cnt, mx): mx raised by the group of the lane (group16), by the mean of the PV format. The
@@ -1239,9 +1239,9 @@ def vscan_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, lane_map, fol
         bb = bh // H
         hh = bh - bb * H
         k0 = tt * 128 + 16 * grp
-        nk = valid_len(lens_p, bb, S)
+        nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk) * tv
-        base = tok_addr(v_p, bb, cutlass.min(k0, S - 1), hh, S, VP) + Int64(cc * 16)
+        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hh, SK, VP) + Int64(cc * 16)
         # with lengths: a tile without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or tt * 128 < nk
         if live:
@@ -1253,7 +1253,7 @@ def vscan_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, lane_map, fol
 
 
 @cute.jit
-def vpass_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, encode):
+def vpass_tiles(v_p, done_p, SK, H, VP, T, ntiles, tid, sb, lens_p, encode):
     """Run the tile loop of a V pass in the basis launch: a counter hands out the tiles in descending order to two
     256-thread halves per CTA; thread = (16-key group, 4-channel quad), the 8 groups of a quad in lanes 8 j .. 8 j + 7.
     A tile with a valid key goes through the buffer of its half (stage_rows; the next tile is staged while this one
@@ -1270,8 +1270,8 @@ def vpass_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, encode):
     tix = next_tile(word, ctr, tid_h, half)
     if tix < ntiles:
         tl = ntiles - 1 - tix
-        if tile_live(tl, S, H, T, lens_p):
-            stage_rows(v_p, vin, tid_h, tl, S, H, VP, T, lens_p)
+        if tile_live(tl, SK, H, T, lens_p):
+            stage_rows(v_p, vin, tid_h, tl, SK, H, VP, T, lens_p)
     cute.arch.cp_async_commit_group()
     cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
     nix = next_tile(word, ctr, tid_h, half)
@@ -1280,7 +1280,7 @@ def vpass_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, encode):
         bh = tile // T
         tt = tile - bh * T
         k0 = tt * 128 + 16 * grp
-        nk = valid_len(lens_p, bh // H, S)
+        nk = valid_len(lens_p, bh // H, SK)
         cnt = key_count(k0, nk)
         cute.arch.cp_async_wait_group(0)
         cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
@@ -1307,8 +1307,8 @@ def vpass_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, encode):
         cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
         if nix < ntiles:
             tl = ntiles - 1 - nix
-            if tile_live(tl, S, H, T, lens_p):
-                stage_rows(v_p, vin, tid_h, tl, S, H, VP, T, lens_p)
+            if tile_live(tl, SK, H, T, lens_p):
+                stage_rows(v_p, vin, tid_h, tl, SK, H, VP, T, lens_p)
         cute.arch.cp_async_commit_group()
         if live:
             encode(wv, sv, tile, bh, tt, k0, cnt, nk, tid_h)
@@ -1323,7 +1323,7 @@ def basis_cta(
     k_p: Int64,
     had_p: Int64,
     done_p: Int64,
-    S: Int32,
+    SQ: Int32,
     SK: Int32,
     H: Int32,
     QP: Int32,
@@ -1351,7 +1351,7 @@ def basis_cta(
     * eig, the run-time arguments of the eigenproblems: (the addresses of the basis of the Q-residual term and
       of that of the K-residual term, the rows of q and of k, their counts NQ and NK, neig, the weights weight_q and
       weight_k, the rows mode). neig is 0 when the caller gave the basis.
-    * S, SK, QP, KP: the tokens and the token pitches of q and k; T: the key tiles of v; lens_p, rank, separate: as
+    * SQ, SK, QP, KP: the tokens and the token pitches of q and k; T: the key tiles of v; lens_p, rank, separate: as
       in _eig.
     """
     ut_q_p, ut_k_p, rows_q_p, rows_k_p, NQ, NK, neig, weight_q, weight_k, rows_mode = eig
@@ -1372,7 +1372,7 @@ def basis_cta(
                 had_p,
                 (ut_q_p, ut_k_p),
                 pid,
-                S,
+                SQ,
                 SK,
                 H,
                 QP,

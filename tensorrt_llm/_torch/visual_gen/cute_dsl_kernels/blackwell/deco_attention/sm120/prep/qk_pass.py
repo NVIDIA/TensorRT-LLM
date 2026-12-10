@@ -248,7 +248,7 @@ def ntile_row(r):
     return 8 * (8 * (r >> 6) + 4 * ((r >> 5) & 1) + ((rp & 7) >> 1)) + 2 * (rp >> 3) + (rp & 1)
 
 
-def _store_tile(stg, lane, warp, tok0, kimg, S):
+def _store_tile(stg, lane, warp, tok0, kimg, SK):
     """Store the warp's staged K' rows in the tile image at kimg: K_CHUNKS arrays of 128 16-byte rows, n-tile order."""
     rl = lane & 15
     chn = lane >> 4
@@ -256,7 +256,7 @@ def _store_tile(stg, lane, warp, tok0, kimg, S):
     key_dst = kimg + (chn * K_ARRAY + ntile_row(warp * 16 + rl) * 16)
     for m in range(K_CHUNKS // 2):
         wv = load_vector(sptr(Uint32, src + 32 * m, 16), 4)
-        kv = [Uint32(cutlass.select_(tok0 + rl < S, w, Uint32(0))) for w in wv]
+        kv = [Uint32(cutlass.select_(tok0 + rl < SK, w, Uint32(0))) for w in wv]
         store_vector(gptr(Uint32, key_dst + 2 * K_ARRAY * m, 16), kv, cop="cs")
 
 
@@ -272,7 +272,7 @@ def qk_kernel(
     prov_p: Int64,
     gmax_p: Int64,
     B: Int32,
-    S: Int32,
+    SQ: Int32,
     SK: Int32,
     H: Int32,
     QP: Int32,
@@ -289,7 +289,7 @@ def qk_kernel(
 ):
     """Run the Q'/K' pass of the CTA's share of the nitems items (side, batch, head, tile).
 
-    * S, T and SK, TK: the tokens and the 128-token tiles of q and of k. QP, KP: the bytes between consecutive
+    * SQ, T and SK, TK: the tokens and the 128-token tiles of q and of k. QP, KP: the bytes between consecutive
       tokens of q and of k.
     * lens_p: None, or the global address of the valid prefix lengths: the tokens from the length of their batch
       element on are then read as zeros (zero codes and block scales, outside the group maxima), and a tile
@@ -355,7 +355,7 @@ def qk_kernel(
     item_hi = ((cta + 1) * nitems) // ncta
     cur = Int32(-1)
     pitches = (QP, KP)
-    seqs = (S, SK)
+    seqs = (SQ, SK)
     BH = B * H
     af = cute.make_rmem_tensor((32,), Uint32)
     afn = cute.make_rmem_tensor((32,), Uint32)
@@ -525,7 +525,7 @@ def qk_kernel(
             if cutlass.const_expr(tile_pitch is None):
                 _store_rows(stg, lane, tok0, dst, bb, hh, seq, H)
             elif side == 0:
-                _store_rows(stg, lane, tok0, q4_p, bb, hh, S, H)
+                _store_rows(stg, lane, tok0, q4_p, bb, hh, SQ, H)
             else:
                 _store_tile(stg, lane, warp, tok0, k4_p + Int64(bh * TK + tile) * tile_pitch, SK)
             # provisional scales: 16 rows x 3 atoms x 8 B
