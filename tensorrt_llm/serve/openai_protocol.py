@@ -822,13 +822,13 @@ class CompletionRequest(OpenAIBaseModel):
     # https://platform.openai.com/docs/api-reference/completions/create
     model: str
     prompt: Union[List[int], List[List[int]], str, List[str]]
-    best_of: Optional[int] = None
+    best_of: Optional[int] = Field(default=None, ge=1, le=16)
     echo: Optional[bool] = False
     frequency_penalty: Optional[float] = 0.0
     logit_bias: Optional[Dict[str, float]] = None
     logprobs: Optional[int] = None
     max_tokens: Optional[int] = None
-    n: int = 1
+    n: int = Field(default=1, ge=1, le=16)
     presence_penalty: Optional[float] = 0.0
     seed: Optional[int] = Field(default=None)
     stop: Optional[Union[str, List[str]]] = Field(default_factory=list)
@@ -1298,7 +1298,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
     top_logprobs: Optional[int] = 0
     max_completion_tokens: Optional[int] = Field(default=None,
                                                  validation_alias='max_tokens')
-    n: int = 1
+    n: int = Field(default=1, ge=1, le=16)
     presence_penalty: Optional[float] = 0.0
     response_format: Optional[ResponseFormat] = None
     seed: Optional[int] = Field(None)
@@ -1362,7 +1362,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
                      "Accepted and ignored."))
 
     # doc: begin-chat-completion-sampling-params
-    best_of: Optional[int] = None
+    best_of: Optional[int] = Field(default=None, ge=1, le=16)
     use_beam_search: bool = False
     top_k: int = 0
     top_p_min: float = 0.0
