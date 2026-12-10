@@ -3772,11 +3772,14 @@ def test_decoder_skip_bf16_gated_to_decode_only_swa_reuse(
 def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected_audit(
     monkeypatch,
 ):
-    """allow_partial_loading=True updates present modules, scopes Engram cache reset, and rejects unexpected keys."""
+    """allow_partial_loading=True handles partial buckets, split pairs/subtrees, and in-place caches."""
+    from tensorrt_llm._torch.models import modeling_deepseekv4 as v4
     from tensorrt_llm._torch.models.checkpoints import model_hooks
     from tensorrt_llm._torch.models.modeling_deepseekv41_multimodal import (
         DeepseekV41ForConditionalGeneration,
     )
+    from tensorrt_llm._torch.modules.engram.engram import ShardedFp8MultiHeadEmbedding
+    from tensorrt_llm._torch.pyexecutor.model_loader import _reject_megamoe_deepgemm_update
     from tensorrt_llm.mapping import Mapping
 
     class _FakeNorm(nn.Module):
@@ -3789,7 +3792,32 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
             nn.Module.__init__(self)
             self.query_norm_weight = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
             self.key_norm_weight = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
-            self._gate_norm_product = torch.ones(4)
+            self._gate_norm_product = torch.ones(4, dtype=torch.float32)
+
+    class _FakeCompressor(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.state_dim = 2
+            self.wkv_gate = nn.Module()
+            self.wkv_gate.weight = nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
+            self.ape = nn.Parameter(torch.zeros(2, 2, dtype=torch.float32))
+
+    class _FakeFusedA(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.has_nvfp4 = False
+            self._weights_transformed = True
+            self._output_slice_cache = ("stale",)
+            self.weight = nn.Parameter(torch.zeros(256, 4, dtype=torch.bfloat16))
+            self.weight_scale = nn.Parameter(torch.zeros(2, 1, dtype=torch.float32))
+
+    class _FakeSelfAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn_sink = nn.Parameter(torch.zeros(4, dtype=torch.float32), requires_grad=False)
+            self.mqa = SimpleNamespace(attn_sink=self.attn_sink)
+            self.kv_a_proj_with_mqa = _FakeFusedA()
+            self.compressor = _FakeCompressor()
 
     class _FakeModel(v41.DeepseekV41ForCausalLM):
         def __post_init__(self):
@@ -3801,10 +3829,12 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
         def __init__(self):
             nn.Module.__init__(self)
             self.spec_config = None
+            self.draft_model = None
+            self.spec_worker = None
             cfg = SimpleNamespace(
                 num_hidden_layers=2,
-                kv_lora_rank=448,
-                q_lora_rank=1536,
+                kv_lora_rank=128,
+                q_lora_rank=128,
                 num_nextn_predict_layers=0,
                 num_attention_heads=16,
                 qk_nope_head_dim=128,
@@ -3813,46 +3843,152 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
             self.model_config = SimpleNamespace(
                 pretrained_config=cfg,
                 mapping=Mapping(),
+                quant_config=None,
+                quant_config_dict={},
                 extra_attrs={},
             )
             self.model = nn.Module()
+            self.model.disagg_context_only = False
             self.model.norm = _FakeNorm(0.0)
             self.model.untouched = _FakeNorm(1.0)
             self.model.engram = _FakeEngram()
+            self.model.engram2 = _FakeEngram()
+            layer0 = nn.Module()
+            layer0.self_attn = _FakeSelfAttn()
+            layer0.mlp = nn.Module()
+            layer0.mlp.gate = v4.DeepseekV4Gate(
+                hidden_size=4,
+                num_experts=2,
+                top_k=1,
+                n_group=1,
+                topk_group=1,
+                routed_scaling_factor=1.0,
+                is_hashed=False,
+                dtype=torch.bfloat16,
+            )
+            self.model.layers = nn.ModuleList([layer0, nn.Module()])
             self.lm_head = _FakeNorm(0.0)
 
     model = _FakeModel()
 
-    # 1. Partial HF-key update leaves untouched modules and untouched Engram cache intact.
+    # 1. Partial HF-key update leaves untouched modules and Engram caches intact.
+    engram_ptr = model.model.engram._gate_norm_product.data_ptr()
+    engram2_ptr = model.model.engram2._gate_norm_product.data_ptr()
     weights = {"model.norm.weight": torch.full((4,), 2.5, dtype=torch.bfloat16)}
     model_hooks.call_load_weights(model.load_weights, weights, None, allow_partial_loading=True)
-
     assert torch.equal(model.model.norm.weight.data, torch.full((4,), 2.5, dtype=torch.bfloat16))
     assert torch.equal(
         model.model.untouched.weight.data, torch.full((4,), 1.0, dtype=torch.bfloat16)
     )
-    assert model.model.engram._gate_norm_product is not None
 
-    # 2. Updating Engram norm weights invalidates only that Engram's cached product.
+    # 2. Engram norm update + post_load_weights refreshes _gate_norm_product in place (same data_ptr).
     engram_weights = {"model.engram.query_norm_weight": torch.full((4,), 3.0, dtype=torch.bfloat16)}
     model_hooks.call_load_weights(
         model.load_weights, engram_weights, None, allow_partial_loading=True
     )
-    assert torch.equal(
-        model.model.engram.query_norm_weight.data, torch.full((4,), 3.0, dtype=torch.bfloat16)
+    model.model.engram.post_load_weights()
+    model.model.engram2.post_load_weights()
+    assert model.model.engram._gate_norm_product.data_ptr() == engram_ptr
+    assert model.model.engram2._gate_norm_product.data_ptr() == engram2_ptr
+    assert torch.equal(model.model.engram._gate_norm_product, torch.full((4,), 3.0))
+    assert torch.equal(model.model.engram2._gate_norm_product, torch.ones(4))
+
+    # 3. Single-key raw buckets (head, norm, MTP-only MXFP4) remap accurately.
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"head.weight": torch.full((4,), 4.0, dtype=torch.bfloat16)},
+        None,
+        allow_partial_loading=True,
     )
-    assert model.model.engram._gate_norm_product is None
-
-    # 3. Partial raw DS-V4.1 top-level bucket (head.weight / norm.weight without embed/layers) remaps.
-    raw_head = {
-        "head.weight": torch.full((4,), 4.0, dtype=torch.bfloat16),
-        "norm.weight": torch.full((4,), 5.0, dtype=torch.bfloat16),
-    }
-    model_hooks.call_load_weights(model.load_weights, raw_head, None, allow_partial_loading=True)
     assert torch.equal(model.lm_head.weight.data, torch.full((4,), 4.0, dtype=torch.bfloat16))
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"norm.weight": torch.full((4,), 5.0, dtype=torch.bfloat16)},
+        None,
+        allow_partial_loading=True,
+    )
     assert torch.equal(model.model.norm.weight.data, torch.full((4,), 5.0, dtype=torch.bfloat16))
+    mtp_remapped = v4._remap_deepseek_v4_checkpoint_keys(
+        {
+            "mtp.0.ffn.experts.0.w1.weight": torch.ones((4, 4), dtype=torch.int8),
+            "mtp.0.ffn.experts.0.w1.scale": torch.ones((4, 1), dtype=torch.uint8),
+        },
+        num_hidden_layers=2,
+    )
+    assert "model.layers.2.mlp.experts.0.w1.weight_scale" in mtp_remapped
+    assert mtp_remapped["model.layers.2.mlp.experts.0.w1.weight"].dtype == torch.uint8
 
-    # 4. assert_load_complete(allow_partial_loading=True) permits unfed params but rejects unexpected keys.
+    # 4. In-place attn_sink copy, split fused_a weight/scale + _weights_transformed clear,
+    #    lone compressor wkv/wgate halves, and partial DeepseekV4Gate update.
+    attn = model.model.layers[0].self_attn
+    sink_ptr = attn.mqa.attn_sink.data_ptr()
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"model.layers.0.self_attn.attn_sink": torch.full((4,), 1.5, dtype=torch.float32)},
+        None,
+        allow_partial_loading=True,
+    )
+    assert attn.mqa.attn_sink.data_ptr() == sink_ptr
+    assert torch.equal(attn.mqa.attn_sink.data, torch.full((4,), 1.5))
+
+    q_w = torch.full((128, 4), 2.0, dtype=torch.bfloat16)
+    kv_s = torch.full((1, 1), 3.0, dtype=torch.float32)
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"model.layers.0.self_attn.q_a_proj.weight": q_w},
+        None,
+        allow_partial_loading=True,
+    )
+    assert not attn.kv_a_proj_with_mqa._weights_transformed
+    assert attn.kv_a_proj_with_mqa._output_slice_cache is None
+    assert torch.equal(attn.kv_a_proj_with_mqa.weight.data[:128], q_w)
+    attn.kv_a_proj_with_mqa._weights_transformed = True
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"model.layers.0.self_attn.kv_a_proj_with_mqa.weight_scale_inv": kv_s},
+        None,
+        allow_partial_loading=True,
+    )
+    assert not attn.kv_a_proj_with_mqa._weights_transformed
+    assert torch.equal(attn.kv_a_proj_with_mqa.weight_scale.data[1:2], kv_s)
+
+    wkv_half = torch.full((2, 4), 6.0, dtype=torch.bfloat16)
+    wgate_half = torch.full((2, 4), 7.0, dtype=torch.bfloat16)
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"model.layers.0.self_attn.compressor.wkv.weight": wkv_half},
+        None,
+        allow_partial_loading=True,
+    )
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"model.layers.0.self_attn.compressor.wgate.weight": wgate_half},
+        None,
+        allow_partial_loading=True,
+    )
+    assert torch.equal(attn.compressor.wkv_gate.weight.data, torch.cat([wkv_half, wgate_half]))
+
+    gate = model.model.layers[0].mlp.gate
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"model.layers.0.mlp.gate.weight": torch.full((2, 4), 9.0, dtype=torch.bfloat16)},
+        None,
+        allow_partial_loading=True,
+    )
+    assert torch.equal(gate.weight.data, torch.full((2, 4), 9.0, dtype=torch.bfloat16))
+
+    # 5. V4.1 split requant stem staging rejects incomplete leftovers at post_load_weights.
+    model.pre_reload_weights()
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"layers.0.ffn.shared_experts.w1.weight": torch.zeros((4, 4), dtype=torch.bfloat16)},
+        None,
+        allow_partial_loading=True,
+    )
+    with pytest.raises(ValueError, match="incomplete staged weights"):
+        model.post_load_weights()
+
+    # 6. assert_load_complete permits unfed params under partial loading but rejects unexpected keys.
     loader = v41.DeepseekV41WeightLoader(model)
     loader._forwarded = SimpleNamespace(
         all_keys={"model.norm.weight"},
@@ -3863,7 +3999,6 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
         v41, "_v41_load_coverage", lambda *args, **kwargs: ([], ["model.untouched.weight"])
     )
     loader.assert_load_complete(allow_partial_loading=True)
-
     monkeypatch.setattr(
         v41,
         "_v41_load_coverage",
@@ -3872,11 +4007,45 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     with pytest.raises(ValueError, match="no module would load"):
         loader.assert_load_complete(allow_partial_loading=True)
 
-    # 5. V4.1 multimodal wrapper skips absent vision weights under allow_partial_loading=True.
+    # 7. V4.1 multimodal wrapper copies partial vision & separator tensors in place (same data_ptr).
     vlm = DeepseekV41ForConditionalGeneration.__new__(DeepseekV41ForConditionalGeneration)
     nn.Module.__init__(vlm)
+    vlm.config = SimpleNamespace(hidden_size=4)
     vlm.vision = _FakeNorm(1.0)
     vlm.aligner = _FakeNorm(1.0)
-    vlm.llm = SimpleNamespace(load_weights=Mock())
-    model_hooks.call_load_weights(vlm.load_weights, raw_head, None, allow_partial_loading=True)
-    vlm.llm.load_weights.assert_called_once_with(raw_head, allow_partial_loading=True)
+    vlm.image_start = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    vlm.image_end = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+    vlm.image_newline = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+    vlm.llm = SimpleNamespace(
+        load_weights=Mock(),
+        model=SimpleNamespace(
+            embed_tokens=SimpleNamespace(weight=torch.zeros(4, 4, dtype=torch.bfloat16))
+        ),
+    )
+    vis_ptr = vlm.vision.weight.data_ptr()
+    sep_ptr = vlm.image_start.data_ptr()
+    partial_vis = {
+        "vision.weight": torch.full((4,), 8.0, dtype=torch.bfloat16),
+        "image_start": torch.full((4,), 9.0, dtype=torch.bfloat16),
+    }
+    model_hooks.call_load_weights(vlm.load_weights, partial_vis, None, allow_partial_loading=True)
+    assert vlm.vision.weight.data_ptr() == vis_ptr
+    assert vlm.image_start.data_ptr() == sep_ptr
+    assert torch.equal(vlm.vision.weight.data, torch.full((4,), 8.0, dtype=torch.bfloat16))
+    assert torch.equal(vlm.aligner.weight.data, torch.ones(4, dtype=torch.bfloat16))
+    assert torch.equal(vlm.image_start.data, torch.full((4,), 9.0, dtype=torch.bfloat16))
+    assert torch.equal(vlm.image_end.data, torch.ones(4, dtype=torch.bfloat16))
+    vlm.llm.load_weights.assert_called_once_with(partial_vis, allow_partial_loading=True)
+
+    # 8. Engram table refuses weight-only write before touching rows; MegaMoE DeepGEMM refit rejected.
+    emb = ShardedFp8MultiHeadEmbedding.__new__(ShardedFp8MultiHeadEmbedding)
+    with pytest.raises(KeyError, match="scale"):
+        emb._load_rows({"weight": torch.zeros(2, 2)})
+    from tensorrt_llm._torch.moe.fused_moe.quantization import W4A8MXFP4MXFP8MegaMoEDeepGemmMethod
+
+    mega_holder = nn.Module()
+    mega_holder.quant_method = W4A8MXFP4MXFP8MegaMoEDeepGemmMethod.__new__(
+        W4A8MXFP4MXFP8MegaMoEDeepGemmMethod
+    )
+    with pytest.raises(RuntimeError, match="W4A8MXFP4MXFP8MegaMoEDeepGemmMethod"):
+        _reject_megamoe_deepgemm_update(mega_holder, "update weights")

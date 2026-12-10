@@ -1759,12 +1759,11 @@ def test_mhc_fused_hc_force_deterministic(
 @pytest.mark.parametrize(
     "deterministic_env", ["FORCE_DETERMINISTIC", "FORCE_MHC_KERNEL_DETERMINISTIC"]
 )
-@pytest.mark.parametrize("n_out,expected_tile_n", [(24, 6), (8, 4), (15, 3), (10, 2), (7, 1)])
+@pytest.mark.parametrize("num_rows", [1, 16, 17, 1024])
 def test_mhc_pre_mapping_force_deterministic_dispatch(
     monkeypatch: pytest.MonkeyPatch,
     deterministic_env: str,
-    n_out: int,
-    expected_tile_n: int,
+    num_rows: int,
 ) -> None:
     """Deterministic mhc_pre_mapping_fused must bypass autotuning and pin one FMA+BigFuse tactic."""
     from tensorrt_llm._torch.modules.mhc import mhc_cuda
@@ -1785,11 +1784,11 @@ def test_mhc_pre_mapping_force_deterministic_dispatch(
     monkeypatch.setattr(mhc_cuda.AutoTuner, "get", unexpected_choose_one)
     monkeypatch.setattr(mhc_cuda, "_get_pre_mapping_runner", lambda **kwargs: fake_runner)
 
-    x = torch.zeros(4, 16, dtype=torch.bfloat16)
-    w_t = torch.zeros(n_out, 16, dtype=torch.float32)
-    residual = torch.zeros(4, 4, 4, dtype=torch.bfloat16)
+    x = torch.zeros(num_rows, 16, dtype=torch.bfloat16)
+    w_t = torch.zeros(24, 16, dtype=torch.float32)
+    residual = torch.zeros(num_rows, 4, 4, dtype=torch.bfloat16)
     hc_scale = torch.ones(3, dtype=torch.float32)
-    hc_base = torch.zeros(n_out, dtype=torch.float32)
+    hc_base = torch.zeros(24, dtype=torch.float32)
 
     out = mhc_cuda.mhc_pre_mapping_fused(
         x,
@@ -1806,7 +1805,69 @@ def test_mhc_pre_mapping_force_deterministic_dispatch(
         sinkhorn_repeat=4,
     )
     assert out == ("ok",)
-    assert seen == [("fma", expected_tile_n, 1, 256)]
+    assert seen == [("fma", 6, 1, 256)]
+    assert [mhc_cuda._pre_mapping_deterministic_tactic(n)[1] for n in (24, 8, 15, 10, 7)] == [
+        6,
+        4,
+        3,
+        2,
+        1,
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "deterministic_env", ["FORCE_DETERMINISTIC", "FORCE_MHC_KERNEL_DETERMINISTIC"]
+)
+def test_mhc_pre_mapping_force_deterministic_row_independent(
+    monkeypatch: pytest.MonkeyPatch, deterministic_env: str
+) -> None:
+    """Under either deterministic flag, row 0 of mhc_pre_mapping_fused is bitwise identical at M=1 and M=129."""
+    from tensorrt_llm._torch.modules.mhc import mhc_cuda
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    monkeypatch.setenv(deterministic_env, "1")
+
+    torch.manual_seed(7)
+    n, hidden = 4, 256
+    n_out = n + n + n * n
+    residual = torch.randn(129, n, hidden, device="cuda", dtype=torch.bfloat16)
+    x = residual.reshape(129, n * hidden)
+    w_t = torch.randn(n_out, n * hidden, device="cuda", dtype=torch.float32) * 0.02
+    hc_scale = torch.tensor([0.1, 0.1, 0.1], device="cuda", dtype=torch.float32)
+    hc_base = torch.randn(n_out, device="cuda", dtype=torch.float32) * 0.1
+
+    out_full = mhc_cuda.mhc_pre_mapping_fused(
+        x,
+        w_t,
+        residual,
+        n=n,
+        hc_scale=hc_scale,
+        hc_base=hc_base,
+        hidden_size=hidden,
+        rms_eps=1e-6,
+        hc_pre_eps=1e-6,
+        hc_sinkhorn_eps=1e-6,
+        hc_post_mult_value=2.0,
+        sinkhorn_repeat=4,
+    )
+    out_one = mhc_cuda.mhc_pre_mapping_fused(
+        x[:1].contiguous(),
+        w_t,
+        residual[:1].contiguous(),
+        n=n,
+        hc_scale=hc_scale,
+        hc_base=hc_base,
+        hidden_size=hidden,
+        rms_eps=1e-6,
+        hc_pre_eps=1e-6,
+        hc_sinkhorn_eps=1e-6,
+        hc_post_mult_value=2.0,
+        sinkhorn_repeat=4,
+    )
+    for full_t, one_t in zip(out_full, out_one):
+        torch.testing.assert_close(full_t[:1], one_t, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -2714,6 +2775,7 @@ def test_prewarm_boundary_covers_every_eager_size(monkeypatch: pytest.MonkeyPatc
 
     # The deterministic fallback skips the prewarm and these kernels alike.
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
     # A Sinkhorn count no other test builds, so the prewarm itself compiles the tile kernels.
     sinkhorn_iters = V41_SINKHORN_ITERS + 1
     module = _build_mhc(
@@ -2741,10 +2803,17 @@ def test_prewarm_boundary_covers_every_eager_size(monkeypatch: pytest.MonkeyPatc
 
 @skip_pre_blackwell
 @requires_cuda
-def test_fused_hc_lagged_force_deterministic_row_independent(monkeypatch: pytest.MonkeyPatch):
-    """Under FORCE_DETERMINISTIC a row's lagged boundary is bitwise the same in a 1024-token batch
-    and alone, whichever boundary kernels the device has."""
-    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+@pytest.mark.parametrize(
+    "deterministic_env", ["FORCE_DETERMINISTIC", "FORCE_MHC_KERNEL_DETERMINISTIC"]
+)
+def test_fused_hc_lagged_force_deterministic_row_independent(
+    monkeypatch: pytest.MonkeyPatch, deterministic_env: str
+):
+    """Under either deterministic flag a row's lagged boundary is bitwise the same in a 1024-token
+    batch and alone, whichever boundary kernels the device has."""
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    monkeypatch.setenv(deterministic_env, "1")
     hidden = V41_REAL_HIDDEN_SIZE
     module_prev = _build_mhc(hidden, seed=0)
     module = _build_mhc(hidden, seed=2, single_pass=True)

@@ -514,28 +514,66 @@ class DeepseekV41Attention(nn.Module):
             self.mapping.tp_size,
             self.mapping.tp_rank,
         )
-        self._fused_qkv_weight = self._fused_qkv_scale = None
-        if (
+        can_fuse_qkv = (
             self.projection_quantization == "mxfp8"
             and hasattr(self, "wq_a")
             and hasattr(self, "wkv")
             and self.wq_a.weight.shape[0] % 128 == 0
             and self.wkv.weight.shape[0] % 128 == 0
-        ):
-            # Each projection ends at a complete 128-row scale tile, so both become views of the
-            # fused copy instead of keeping their own storage.
-            weight = torch.cat((self.wq_a.weight, self.wkv.weight))
-            scale = torch.cat((self.wq_a.weight_scale, self.wkv.weight_scale))
-            rows, scale_rows = self.wq_a.weight.shape[0], self.wq_a.weight_scale.shape[0]
-            self.wq_a.weight.data, self.wkv.weight.data = weight[:rows], weight[rows:]
-            self.wq_a.weight_scale.data = scale[:scale_rows]
-            self.wkv.weight_scale.data = scale[scale_rows:]
-            self._fused_qkv_weight, self._fused_qkv_scale = weight, scale
-        self._o_a_mxfp8_scale = None
-        if self._o_a_fp8_block128 and is_sm_100f():
+        )
+        if can_fuse_qkv:
+            existing_w = getattr(self, "_fused_qkv_weight", None)
+            existing_s = getattr(self, "_fused_qkv_scale", None)
+            expected_w_shape = (
+                self.wq_a.weight.shape[0] + self.wkv.weight.shape[0],
+                self.wq_a.weight.shape[1],
+            )
+            expected_s_shape = (
+                self.wq_a.weight_scale.shape[0] + self.wkv.weight_scale.shape[0],
+                self.wq_a.weight_scale.shape[1],
+            )
+            # On reload, wq_a and wkv are already row views into the fused buffers so
+            # load_attention_weights copied the new bytes in place; preserve storage for CUDA graphs.
+            if not (
+                existing_w is not None
+                and existing_s is not None
+                and existing_w.shape == expected_w_shape
+                and existing_s.shape == expected_s_shape
+                and existing_w.dtype == self.wq_a.weight.dtype
+                and existing_s.dtype == self.wq_a.weight_scale.dtype
+                and existing_w.device == self.wq_a.weight.device
+                and existing_s.device == self.wq_a.weight_scale.device
+                and self.wq_a.weight.data.untyped_storage().data_ptr()
+                == existing_w.untyped_storage().data_ptr()
+            ):
+                # Each projection ends at a complete 128-row scale tile, so both become views of the
+                # fused copy instead of keeping their own storage.
+                weight = torch.cat((self.wq_a.weight, self.wkv.weight))
+                scale = torch.cat((self.wq_a.weight_scale, self.wkv.weight_scale))
+                rows, scale_rows = self.wq_a.weight.shape[0], self.wq_a.weight_scale.shape[0]
+                self.wq_a.weight.data, self.wkv.weight.data = weight[:rows], weight[rows:]
+                self.wq_a.weight_scale.data = scale[:scale_rows]
+                self.wkv.weight_scale.data = scale[scale_rows:]
+                self._fused_qkv_weight, self._fused_qkv_scale = weight, scale
+        else:
+            self._fused_qkv_weight = self._fused_qkv_scale = None
+
+        new_o_a_mxfp8 = None
+        if getattr(self, "_o_a_fp8_block128", False) and is_sm_100f():
             from .projection import mxfp8_weight_scale
 
-            self._o_a_mxfp8_scale = mxfp8_weight_scale(self.o_a_proj_scale)
+            new_o_a_mxfp8 = mxfp8_weight_scale(self.o_a_proj_scale)
+        existing_o_a_mxfp8 = getattr(self, "_o_a_mxfp8_scale", None)
+        if (
+            existing_o_a_mxfp8 is not None
+            and new_o_a_mxfp8 is not None
+            and existing_o_a_mxfp8.shape == new_o_a_mxfp8.shape
+            and existing_o_a_mxfp8.dtype == new_o_a_mxfp8.dtype
+            and existing_o_a_mxfp8.device == new_o_a_mxfp8.device
+        ):
+            existing_o_a_mxfp8.copy_(new_o_a_mxfp8)
+        else:
+            self._o_a_mxfp8_scale = new_o_a_mxfp8
 
     @property
     def takes_mxfp8_input(self) -> bool:

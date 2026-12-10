@@ -442,8 +442,42 @@ def _copy_deepseek_v4_fused_a_weight_scale(
     module.weight_scale.data.copy_(fused_a_scale)
 
 
+_ROUTED_MOE_WEIGHT_SCALE_ALGOS = frozenset(
+    algo
+    for algo in (
+        getattr(QuantAlgo, "W4A16_MXFP4", None),
+        getattr(QuantAlgo, "W4A8_MXFP4_MXFP8", None),
+        getattr(QuantAlgo, "W4A8_MXFP4_FP8", None),
+        getattr(QuantAlgo, "NVFP4_PLUS", None),
+        getattr(QuantAlgo, "NVFP4", None),
+    )
+    if algo is not None
+)
+
+
+def _routed_moe_scale_names_from_model_config(
+    model_config: Any, num_hidden_layers: int, num_mtp_layers: int = 1
+) -> Dict[int, str]:
+    """Build per-layer routed-MoE scale suffixes from ``model_config``."""
+    qdict = getattr(model_config, "quant_config_dict", None) or {}
+    default_qc = getattr(model_config, "quant_config", None)
+    result: Dict[int, str] = {}
+    for layer_idx in range(num_hidden_layers + max(1, num_mtp_layers)):
+        qc = qdict.get(f"model.layers.{layer_idx}.mlp.experts", default_qc)
+        algo = getattr(qc, "quant_algo", None)
+        if algo is not None:
+            result[layer_idx] = (
+                "weight_scale" if algo in _ROUTED_MOE_WEIGHT_SCALE_ALGOS else "weight_scale_inv"
+            )
+    return result
+
+
 def _remap_deepseek_v4_checkpoint_keys(
-    weights: Dict, num_hidden_layers: int, kv_lora_rank: int = 448
+    weights: Dict,
+    num_hidden_layers: int,
+    kv_lora_rank: int = 448,
+    *,
+    routed_moe_scale_names: Optional[Dict[int, str]] = None,
 ) -> Dict:
     """Convert DeepSeek-V4 checkpoint keys to model named-parameter keys.
 
@@ -461,9 +495,11 @@ def _remap_deepseek_v4_checkpoint_keys(
       * ``self_attn.indexer.wk.weight`` and ``self_attn.indexer.k_norm.{weight,bias}``
         are zero-filled — V4 indexer's k path is served by the compressor, so
         the base ``Indexer.wk`` / ``k_norm`` are unused at forward time.
-      * Routed experts can use either FP8 block scales or the packed MXFP4
-        layout. The first routed expert weight determines the scale suffix used
-        for all routed expert tensors in the shard.
+      * Routed experts can use either FP8 block scales or packed MXFP4/NVFP4
+        layouts. When ``routed_moe_scale_names`` is supplied by the loader, each
+        layer uses its configured suffix (supporting MTP-only and scale-only
+        partial buckets); otherwise the first expert weight under ``layers.``
+        (or ``mtp.`` for MTP keys) selects the suffix.
       * ``self_attn.o_a_proj`` is loaded by the DeepSeek-V4 loader because it
         is a direct MLA parameter, not a child Linear module.
       * ``mtp.0.head.weight`` is dropped — DeepSeekV4MTP reuses the main
@@ -471,9 +507,17 @@ def _remap_deepseek_v4_checkpoint_keys(
         carries it but matches the main head, so we let the main head win.
     """
     mtp_layer_prefix = f"model.layers.{num_hidden_layers}"
-    routed_moe_scale_name = _get_deepseek_v4_routed_moe_scale_name(weights, "layers.")
+    body_fallback_scale = _get_deepseek_v4_routed_moe_scale_name(weights, "layers.")
+    mtp_fallback_scale = _get_deepseek_v4_routed_moe_scale_name(weights, "mtp.")
+    if mtp_fallback_scale == "weight_scale_inv" and body_fallback_scale == "weight_scale":
+        mtp_fallback_scale = body_fallback_scale
 
-    def _rename_layer_subkey(rest: str) -> Optional[str]:
+    def _scale_name_for_layer(layer_idx: int, *, is_mtp: bool = False) -> str:
+        if routed_moe_scale_names and layer_idx in routed_moe_scale_names:
+            return routed_moe_scale_names[layer_idx]
+        return mtp_fallback_scale if is_mtp else body_fallback_scale
+
+    def _rename_layer_subkey(rest: str, scale_name: str) -> Optional[str]:
         # rest examples: "attn_norm.weight", "ffn_norm.weight",
         # "hc_attn_fn", "attn.wkv.weight", "ffn.experts.0.w1.weight"
         if rest == "attn_norm.weight":
@@ -489,7 +533,7 @@ def _remap_deepseek_v4_checkpoint_keys(
         if rest.startswith("attn."):
             return f"self_attn.{_rename_deepseek_v4_attn_subkey(rest[len('attn.') :])}"
         if rest.startswith("ffn."):
-            new_sub = _rename_deepseek_v4_ffn_subkey(rest[len("ffn.") :], routed_moe_scale_name)
+            new_sub = _rename_deepseek_v4_ffn_subkey(rest[len("ffn.") :], scale_name)
             return f"mlp.{new_sub}"
         return rest
 
@@ -506,7 +550,7 @@ def _remap_deepseek_v4_checkpoint_keys(
         bucket = model_key.rsplit(f".{part}.", 1)[0]
         compressor_split.setdefault(bucket, {})[part] = tensor
 
-    def _emit_or_collect(model_key: str, tensor: torch.Tensor):
+    def _emit_or_collect(model_key: str, tensor: torch.Tensor, scale_name: str):
         """Route a (model_key, tensor) pair and collect compressor fusions."""
         if ".compressor." in model_key and (
             model_key.endswith(".wkv.weight") or model_key.endswith(".wgate.weight")
@@ -514,7 +558,7 @@ def _remap_deepseek_v4_checkpoint_keys(
             part = "wkv" if model_key.endswith(".wkv.weight") else "wgate"
             _record_compressor_part(model_key, part, tensor)
             return
-        tensor = _maybe_view_deepseek_v4_routed_moe_tensor(model_key, tensor, routed_moe_scale_name)
+        tensor = _maybe_view_deepseek_v4_routed_moe_tensor(model_key, tensor, scale_name)
         out[model_key] = tensor
         # Hopper's W4A16 MXFP4 loader consumes the legacy suffix, while the
         # Blackwell loaders consume the canonical suffix. Both keys reference
@@ -575,10 +619,11 @@ def _remap_deepseek_v4_checkpoint_keys(
                     break
             else:
                 # General per-layer transform reused for the MTP layer.
-                new_rest = _rename_layer_subkey(rest)
+                mtp_scale_name = _scale_name_for_layer(num_hidden_layers, is_mtp=True)
+                new_rest = _rename_layer_subkey(rest, mtp_scale_name)
                 if new_rest is None:
                     continue
-                _emit_or_collect(f"{mtp_layer_prefix}.{new_rest}", v)
+                _emit_or_collect(f"{mtp_layer_prefix}.{new_rest}", v, mtp_scale_name)
             continue
 
         # layers.<i>.* — route to model.layers.<i>.*
@@ -587,10 +632,11 @@ def _remap_deepseek_v4_checkpoint_keys(
             if len(parts) < 3:
                 continue
             layer_idx, rest = parts[1], parts[2]
-            new_rest = _rename_layer_subkey(rest)
+            layer_scale_name = _scale_name_for_layer(int(layer_idx))
+            new_rest = _rename_layer_subkey(rest, layer_scale_name)
             if new_rest is None:
                 continue
-            _emit_or_collect(f"model.layers.{layer_idx}.{new_rest}", v)
+            _emit_or_collect(f"model.layers.{layer_idx}.{new_rest}", v, layer_scale_name)
             continue
 
         # Anything else: pass through. This catches future top-level keys
@@ -632,28 +678,33 @@ def _has_raw_deepseek_v4_keys(weights: Dict) -> bool:
     )
 
 
+def _is_forced_full_moe_method(module: nn.Module) -> bool:
+    """Return True for MXFP4 MoE methods that copy in place on whole-layer loads."""
+    quant_method = getattr(module, "quant_method", None) or getattr(
+        getattr(module, "backend", None), "quant_method", None
+    )
+    if quant_method is None:
+        return False
+    from ..moe.fused_moe.quantization import MXFP4WeightFusedMoEMethod, WFP4A16FusedMoEMethod
+
+    return isinstance(quant_method, (MXFP4WeightFusedMoEMethod, WFP4A16FusedMoEMethod))
+
+
 def _call_child_load_weights(
     module: nn.Module, weight_groups: List[Dict], *, allow_partial_loading: bool = False
 ) -> None:
-    """Forward ``allow_partial_loading`` to child loaders that support it."""
+    """Forward ``allow_partial_loading`` to child loaders that support it.
+
+    MXFP4 MoE backends (``MXFP4WeightFusedMoEMethod`` / ``WFP4A16FusedMoEMethod``)
+    do not implement partial expert subsets; whole-layer MoE buckets are validated
+    up-front by ``_validate_forced_full_moe_layers`` and loaded via their in-place
+    full-layer path.
+    """
     if (
         allow_partial_loading
         and "allow_partial_loading" in inspect.getfullargspec(module.load_weights).args
+        and not _is_forced_full_moe_method(module)
     ):
-        quant_method = getattr(module, "quant_method", None) or getattr(
-            getattr(module, "backend", None), "quant_method", None
-        )
-        if quant_method is not None:
-            from ..moe.fused_moe.quantization import (
-                MXFP4WeightFusedMoEMethod,
-                W4A8MXFP4MXFP8MegaMoEDeepGemmMethod,
-            )
-
-            if isinstance(
-                quant_method, (MXFP4WeightFusedMoEMethod, W4A8MXFP4MXFP8MegaMoEDeepGemmMethod)
-            ):
-                module.load_weights(weights=weight_groups)
-                return
         module.load_weights(weights=weight_groups, allow_partial_loading=True)
         return
     module.load_weights(weights=weight_groups)
@@ -671,12 +722,92 @@ class DeepseekV4WeightLoader:
         self.model_config = model.model_config
         self.is_draft_model = is_draft_model
 
+    def _build_routed_moe_scale_names(self) -> Dict[int, str]:
+        return _routed_moe_scale_names_from_model_config(
+            self.model_config,
+            num_hidden_layers=int(getattr(self.config, "num_hidden_layers", 0)),
+            num_mtp_layers=int(getattr(self.config, "num_nextn_predict_layers", 1) or 1),
+        )
+
+    def _validate_forced_full_moe_layers(self, weights: Dict, skip_modules: List[str] = []) -> None:
+        """Ensure forced-full MXFP4 MoE layers arrive whole-layer per partial bucket."""
+        from ..moe.fused_moe.quantization import WFP4A16FusedMoEMethod
+
+        num_hidden = int(getattr(self.config, "num_hidden_layers", 0))
+        ckpt_mtp = int(getattr(self.config, "num_nextn_predict_layers", 0) or 0)
+        proj_map = {"down_proj": "w2", "up_proj": "w3", "gate_proj": "w1"}
+        for name, module in self.model.named_modules():
+            if not getattr(module, "_parameters", None):
+                continue
+            if any(skip in name for skip in skip_modules):
+                continue
+            names = name.split(".")
+            is_experts = names[-1] == "experts"
+            is_backend = names[-1] == "backend" and is_moe_weight_owner(module)
+            if not (is_experts or is_backend) or not _is_forced_full_moe_method(module):
+                continue
+            if (
+                "model.layers" in name
+                and len(names) > 2
+                and int(names[2]) >= num_hidden
+                and ckpt_mtp
+            ):
+                mtp_idx = int(names[2]) - num_hidden
+                names[2] = str(mtp_idx % ckpt_mtp + num_hidden)
+            prefix = ".".join(names[:-1] if is_backend else names)
+            mod_weights = filter_weights(prefix, weights)
+            if not mod_weights:
+                continue
+            local_ids = set(getattr(module, "initial_local_expert_ids", ()))
+            if not local_ids:
+                continue
+            quant_method = getattr(module, "quant_method", None) or getattr(
+                getattr(module, "backend", None), "quant_method", None
+            )
+            scale_suffix = (
+                "weight_scale_inv"
+                if isinstance(quant_method, WFP4A16FusedMoEMethod)
+                else "weight_scale"
+            )
+            renamed = set()
+            for k in mod_weights:
+                for old, new in proj_map.items():
+                    if old in k:
+                        k = k.replace(old, new)
+                        break
+                renamed.add(k)
+            expected = [
+                f"{eid}.{proj}.{kind}"
+                for eid in sorted(local_ids)
+                for proj in ("w1", "w2", "w3")
+                for kind in ("weight", scale_suffix)
+            ]
+            present = [k for k in expected if k in renamed]
+            if not present:
+                continue
+            missing = [k for k in expected if k not in renamed]
+            if missing:
+                raise ValueError(
+                    f"DeepSeek-V4 partial load for MXFP4 MoE layer {prefix!r} requires a complete "
+                    f"layer of local experts per bucket ({len(present)}/{len(expected)} present; "
+                    f"missing e.g. {missing[:6]})"
+                )
+
     def load_weights(
         self,
         weights: Dict,
         skip_modules: List[str] = [],
         allow_partial_loading: bool = False,
-    ):
+    ) -> None:
+        """Load checkpoint weights into ``self.model``.
+
+        Args:
+            weights: Mapping of raw or HF-style checkpoint keys to tensors or slices.
+            skip_modules: Substring patterns for module paths to skip.
+            allow_partial_loading: If True, accept an incomplete bucket of weights for
+                incremental refit; absent modules are skipped while MXFP4 MoE layers
+                must arrive complete per bucket.
+        """
         # Opt-in WAR (TRTLLM_PINNED_WEIGHT_STAGING=1) for drivers where
         # pageable H2D copies stall during weight loading; staging buffers
         # are freed on scope exit. See pinned_weight_staging.py.
@@ -692,17 +823,22 @@ class DeepseekV4WeightLoader:
         weights: Dict,
         skip_modules: List[str] = [],
         allow_partial_loading: bool = False,
-    ):
+    ) -> None:
         # If the checkpoint uses raw DS-V4 keys (layers.X.attn.wkv.weight,
         # mtp.0.*, embed.weight, head.weight, norm.weight, hc_head_*), rewrite
         # them to the model's named-parameter keys before iterating modules;
         # HF-style checkpoints use "model.*" / "lm_head.*" and skip this branch.
         if _has_raw_deepseek_v4_keys(weights):
-            remapped_weights = self.remap_checkpoint_keys(
-                weights,
-                num_hidden_layers=self.config.num_hidden_layers,
-                kv_lora_rank=self.config.kv_lora_rank,
-            )
+            remap_kwargs: Dict[str, Any] = {
+                "num_hidden_layers": self.config.num_hidden_layers,
+                "kv_lora_rank": self.config.kv_lora_rank,
+            }
+            if (
+                "routed_moe_scale_names"
+                in inspect.getfullargspec(self.remap_checkpoint_keys).kwonlyargs
+            ):
+                remap_kwargs["routed_moe_scale_names"] = self._build_routed_moe_scale_names()
+            remapped_weights = self.remap_checkpoint_keys(weights, **remap_kwargs)
             weights = ConsumableWeightsDict.take_ownership(weights, remapped_weights)
             if not allow_partial_loading:
                 # Synthesize defaults (with correct shape pulled from the model)
@@ -997,6 +1133,11 @@ class DeepseekV4WeightLoader:
                 getattr(module, attr).data.copy_(weights[key][:])
             return True
 
+        if allow_partial_loading:
+            self._validate_forced_full_moe_layers(weights, skip_modules=skip_modules)
+        sink_loaded_attns: set[int] = set()
+        sink_candidate_attns: list[tuple[str, nn.Module]] = []
+
         for name, module in tqdm(all_named_modules.items(), desc="Loading weights"):
             if name.startswith("draft_model"):
                 continue
@@ -1015,17 +1156,6 @@ class DeepseekV4WeightLoader:
                 pageout_previous_moe_layer()
             names = name.split(".")
             parent_module_name = ".".join(names[:-1])
-
-            if names[-1] == "mqa":
-                parent_attn_name = ".".join(names[:-1])
-                attn_sink_key = f"{parent_attn_name}.attn_sink"
-                if attn_sink_key in weights:
-                    sink_full = weights[attn_sink_key][:]
-                    if not self.model_config.mapping.enable_attention_dp:
-                        sink_full = split(sink_full, tp_size, tp_rank)
-                    sink_full = sink_full.to(torch.float32).cuda()
-                    module.attn_sink = nn.Parameter(sink_full, requires_grad=False)
-                continue
 
             if len(module._parameters) <= 0:
                 continue
@@ -1106,20 +1236,59 @@ class DeepseekV4WeightLoader:
                     if mark_consumed:
                         weights.mark_consumed(name)
                 elif names[-1] == "kv_a_proj_with_mqa":
+                    parent_prefix = ".".join(names[:-1])
+                    kv_a_w_key = f"{parent_prefix}.kv_a_proj_with_mqa.weight"
+                    q_a_w_key = f"{parent_prefix}.q_a_proj.weight"
+                    kv_a_s_key = f"{parent_prefix}.kv_a_proj_with_mqa.weight_scale_inv"
+                    q_a_s_key = f"{parent_prefix}.q_a_proj.weight_scale_inv"
+                    nvfp4_keys = (
+                        f"{parent_prefix}.kv_a_proj_with_mqa.input_scale",
+                        f"{parent_prefix}.kv_a_proj_with_mqa.weight_scale",
+                        f"{parent_prefix}.kv_a_proj_with_mqa.weight_scale_2",
+                        *(
+                            ()
+                            if is_lite
+                            else (
+                                f"{parent_prefix}.q_a_proj.input_scale",
+                                f"{parent_prefix}.q_a_proj.weight_scale",
+                                f"{parent_prefix}.q_a_proj.weight_scale_2",
+                            )
+                        ),
+                    )
                     if allow_partial_loading:
-                        parent_prefix = ".".join(names[:-1])
-                        if f"{parent_prefix}.kv_a_proj_with_mqa.weight" not in weights and (
-                            is_lite or f"{parent_prefix}.q_a_proj.weight" not in weights
-                        ):
+                        any_present = any(
+                            k in weights
+                            for k in (
+                                kv_a_w_key,
+                                kv_a_s_key,
+                                *(() if is_lite else (q_a_w_key, q_a_s_key)),
+                                *nvfp4_keys,
+                            )
+                        )
+                        if not any_present:
                             continue
                     nvfp4_fused_a = (
-                        self.model_config.get_quant_config().layer_quant_mode.has_nvfp4()
-                        and weights[f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight"].dtype
-                        == fp4_utils.float4_e2m1x2
-                        and weights[f"{'.'.join(names[:-1])}.q_a_proj.weight"].dtype
-                        == fp4_utils.float4_e2m1x2
+                        getattr(module, "has_nvfp4", False)
+                        if allow_partial_loading
+                        else (
+                            self.model_config.get_quant_config().layer_quant_mode.has_nvfp4()
+                            and weights[kv_a_w_key].dtype == fp4_utils.float4_e2m1x2
+                            and weights[q_a_w_key].dtype == fp4_utils.float4_e2m1x2
+                        )
                     )
                     if nvfp4_fused_a:
+                        if allow_partial_loading:
+                            req_nvfp4 = (
+                                kv_a_w_key,
+                                *(() if is_lite else (q_a_w_key,)),
+                                *nvfp4_keys,
+                            )
+                            missing_nvfp4 = [k for k in req_nvfp4 if k not in weights]
+                            if missing_nvfp4:
+                                raise ValueError(
+                                    f"DeepSeek-V4 NVFP4 partial load for {name!r} requires the "
+                                    f"complete fused q_a/kv_a group; missing {missing_nvfp4}"
+                                )
                         ########### input_scale
                         kv_a_proj_with_mqa_input_scale = weights[
                             f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.input_scale"
@@ -1159,12 +1328,10 @@ class DeepseekV4WeightLoader:
                         module.scalar_alpha = alpha.item()
 
                         ########### weights
-                        kv_a_proj_with_mqa = weights[
-                            f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight"
-                        ][:]
+                        kv_a_proj_with_mqa = weights[kv_a_w_key][:]
 
                         if not is_lite:
-                            q_a_proj = weights[f"{'.'.join(names[:-1])}.q_a_proj.weight"][:]
+                            q_a_proj = weights[q_a_w_key][:]
 
                         ########### weight_scale
                         kv_a_proj_with_mqa_scale = weights[
@@ -1223,30 +1390,62 @@ class DeepseekV4WeightLoader:
                         # For DeepseekV32: kv_a_proj_with_mqa is oversized
                         # to include indexer k weights, which is filled in post_load_weights.
                         _copy_deepseek_v4_fused_a_weight_scale(module, fused_a, fused_a_scale)
+                        module._weights_transformed = False
+                        module._output_slice_cache = None
+                    elif allow_partial_loading:
+                        q_offset = 0 if is_lite else int(self.config.q_lora_rank)
+                        if not is_lite and q_a_w_key in weights:
+                            q_w = weights[q_a_w_key][:]
+                            module.weight.data[: q_w.shape[0]].copy_(q_w)
+                        if kv_a_w_key in weights:
+                            kv_w = weights[kv_a_w_key][:]
+                            module.weight.data[q_offset : q_offset + kv_w.shape[0]].copy_(kv_w)
+                        if (not is_lite and q_a_s_key in weights) or kv_a_s_key in weights:
+                            assert q_offset % 128 == 0, (
+                                f"q_lora_rank ({q_offset}) must be divisible by 128 for partial "
+                                "FP8 scale reload"
+                            )
+                            q_s_offset = q_offset // 128
+                            if not is_lite and q_a_s_key in weights:
+                                q_s = weights[q_a_s_key][:]
+                                module.weight_scale.data[: q_s.shape[0]].copy_(q_s)
+                            if kv_a_s_key in weights:
+                                kv_s = weights[kv_a_s_key][:]
+                                module.weight_scale.data[
+                                    q_s_offset : q_s_offset + kv_s.shape[0]
+                                ].copy_(kv_s)
+                        module._weights_transformed = False
+                        module._output_slice_cache = None
                     else:
-                        fused_a = weights[f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight"][:]
+                        fused_a = weights[kv_a_w_key][:]
                         if not is_lite:
-                            q_a_proj = weights[f"{'.'.join(names[:-1])}.q_a_proj.weight"][:]
+                            q_a_proj = weights[q_a_w_key][:]
                             fused_a = torch.cat([q_a_proj, fused_a], dim=0)
 
-                        if f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight_scale_inv" in weights:
-                            fused_a_scale = weights[
-                                f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight_scale_inv"
-                            ]
+                        if kv_a_s_key in weights:
+                            fused_a_scale = weights[kv_a_s_key]
                             if not is_lite:
-                                q_a_proj_scale = weights[
-                                    f"{'.'.join(names[:-1])}.q_a_proj.weight_scale_inv"
-                                ][:]
+                                q_a_proj_scale = weights[q_a_s_key][:]
                                 fused_a_scale = torch.cat([q_a_proj_scale, fused_a_scale], dim=0)
 
                             _copy_deepseek_v4_fused_a_weight_scale(module, fused_a, fused_a_scale)
                         # For DeepseekV32: kv_a_proj_with_mqa is oversized
                         # to include indexer k weights, which is filled in post_load_weights.
                         module.weight.data[0 : fused_a.shape[0]].copy_(fused_a)
+                        module._weights_transformed = False
+                        module._output_slice_cache = None
                     if mark_consumed:
-                        parent_prefix = ".".join(names[:-1])
-                        weights.mark_consumed(f"{parent_prefix}.kv_a_proj_with_mqa")
-                        if not is_lite:
+                        if (
+                            not allow_partial_loading
+                            or kv_a_w_key in weights
+                            or kv_a_s_key in weights
+                        ):
+                            weights.mark_consumed(f"{parent_prefix}.kv_a_proj_with_mqa")
+                        if not is_lite and (
+                            not allow_partial_loading
+                            or q_a_w_key in weights
+                            or q_a_s_key in weights
+                        ):
                             weights.mark_consumed(f"{parent_prefix}.q_a_proj")
                 elif names[-1] in params_map:
                     module_weights = []
@@ -1308,28 +1507,44 @@ class DeepseekV4WeightLoader:
                     if f"{name}.o_a_proj" in weights:
                         load_o_a_proj(name, module)
                     attn_sink_key = f"{name}.attn_sink"
+                    mqa = getattr(module, "mqa", None)
+                    if (
+                        not allow_partial_loading
+                        and mqa is not None
+                        and not name.startswith("draft_model")
+                        and not is_shared_mtp_layer
+                    ):
+                        sink_candidate_attns.append((name, module))
                     if attn_sink_key in weights:
                         sink_full = weights[attn_sink_key][:]
                         if not self.model_config.mapping.enable_attention_dp:
                             sink_full = split(sink_full, tp_size, tp_rank)
-                        sink_full = sink_full.to(torch.float32).cuda()
-                        module.mqa.attn_sink = nn.Parameter(sink_full, requires_grad=False)
-                    continue
-                elif names[-1] == "mqa":
-                    # DeepseekV4TrtllmAttention owns the optional attn_sink
-                    # (per-head fp32, already TP-sharded). The checkpoint key
-                    # uses the parent attention module name, not the .mqa
-                    # suffix. When the key is absent we leave module.attn_sink
-                    # as None so DeepseekV4TrtllmAttention.forward does not pass
-                    # attention_sinks to the kernel.
-                    parent_attn_name = ".".join(names[:-1])
-                    attn_sink_key = f"{parent_attn_name}.attn_sink"
-                    if attn_sink_key in weights:
-                        sink_full = weights[attn_sink_key][:]
-                        if not self.model_config.mapping.enable_attention_dp:
-                            sink_full = split(sink_full, tp_size, tp_rank)
-                        sink_full = sink_full.to(torch.float32).cuda()
-                        module.attn_sink = nn.Parameter(sink_full, requires_grad=False)
+                        if mqa is not None:
+                            existing_sink = getattr(mqa, "attn_sink", None)
+                            if existing_sink is None:
+                                if allow_partial_loading:
+                                    raise ValueError(
+                                        f"DeepSeek-V4 partial load cannot add attn_sink to "
+                                        f"{name!r}, which was initialized without one"
+                                    )
+                                target_dev = (
+                                    next(module.parameters()).device
+                                    if any(True for _ in module.parameters())
+                                    else torch.device("cuda", torch.cuda.current_device())
+                                )
+                                sink_param = nn.Parameter(
+                                    sink_full.to(device=target_dev, dtype=torch.float32).clone(),
+                                    requires_grad=False,
+                                )
+                                module.attn_sink = sink_param
+                                mqa.attn_sink = sink_param
+                            else:
+                                existing_sink.data.copy_(
+                                    sink_full.to(
+                                        device=existing_sink.device, dtype=existing_sink.dtype
+                                    )
+                                )
+                            sink_loaded_attns.add(id(module))
                     continue
                 elif names[-1] == "next_layer_layernorm":
                     continue
@@ -1346,15 +1561,40 @@ class DeepseekV4WeightLoader:
                     # V4-Flash ships no engram tensors at all, so this loop body
                     # is inert for V4 and only fires for V4.1.
                     module_weights = filter_weights(name, weights)
-                    updated_engram = False
                     for pname, param in module._parameters.items():
                         if param is not None and pname in module_weights:
                             param.data.copy_(module_weights[pname][:])
-                            updated_engram = True
-                    if updated_engram and hasattr(module, "_gate_norm_product"):
-                        module._gate_norm_product = None
                     continue
                 else:
+                    if (
+                        allow_partial_loading
+                        and hasattr(module, "wkv_gate")
+                        and hasattr(module, "state_dim")
+                    ):
+                        # Raw buckets that split a V4 compressor's wkv/wgate pair emit
+                        # lone `<compressor>.wkv.weight` / `.wgate.weight` keys; write
+                        # each half into its slice of the fused `wkv_gate.weight`.
+                        state_dim = int(module.state_dim)
+                        wkv_key = f"{name}.wkv.weight"
+                        wgate_key = f"{name}.wgate.weight"
+                        if wkv_key in weights:
+                            src = weights[wkv_key][:]
+                            dst = module.wkv_gate.weight.data[:state_dim]
+                            if tuple(src.shape) != tuple(dst.shape):
+                                raise ValueError(
+                                    f"DeepSeek-V4 partial load shape mismatch for {wkv_key!r}: "
+                                    f"{tuple(src.shape)} != {tuple(dst.shape)}"
+                                )
+                            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+                        if wgate_key in weights:
+                            src = weights[wgate_key][:]
+                            dst = module.wkv_gate.weight.data[state_dim : 2 * state_dim]
+                            if tuple(src.shape) != tuple(dst.shape):
+                                raise ValueError(
+                                    f"DeepSeek-V4 partial load shape mismatch for {wgate_key!r}: "
+                                    f"{tuple(src.shape)} != {tuple(dst.shape)}"
+                                )
+                            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
                     module_weights = filter_weights(name, weights)
                     if allow_partial_loading and not module_weights:
                         continue
@@ -1365,7 +1605,7 @@ class DeepseekV4WeightLoader:
                                 [module_weights],
                                 allow_partial_loading=allow_partial_loading,
                             )
-                        except (AssertionError, KeyError) as error:
+                        except (AssertionError, KeyError, ValueError) as error:
                             raise RuntimeError(
                                 f"Failed loading {name} ({type(module).__name__}); "
                                 f"checkpoint fields: {list(module_weights)}"
@@ -1375,6 +1615,12 @@ class DeepseekV4WeightLoader:
                             if allow_partial_loading and n not in module_weights:
                                 continue
                             p.data.copy_(module_weights[n][:])
+
+        if not allow_partial_loading:
+            # Clear pre-allocated attn_sink on layers whose checkpoint carries no sink.
+            for _, attn_mod in sink_candidate_attns:
+                if id(attn_mod) not in sink_loaded_attns:
+                    attn_mod.mqa.attn_sink = None
 
 
 @torch.compile(options={"max-autotune": True})
@@ -1614,6 +1860,14 @@ class DeepseekV4Attention(MLA):
             reduce_output=reduce_output,
             enable_locality_domain_bf16_linear=True,
         )
+        # Pre-allocate the per-head sink buffer before CUDA graph capture so
+        # refit updates it in place without changing its device pointer. Full
+        # loads clear mqa.attn_sink back to None when a layer has no sink key.
+        self.attn_sink = nn.Parameter(
+            torch.zeros(self.num_heads, dtype=torch.float32), requires_grad=False
+        )
+        if getattr(self, "mqa", None) is not None:
+            self.mqa.attn_sink = self.attn_sink
 
 
 class DeepseekV4Gate(nn.Module):
@@ -1738,22 +1992,25 @@ class DeepseekV4Gate(nn.Module):
                     return DeferredRouterGemm(hidden_states, self.weight)
         return router_gemm_autotuned(hidden_states, self.weight)
 
-    def load_weights(self, weights: List[Dict]):
+    def load_weights(self, weights: List[Dict], allow_partial_loading: bool = False) -> None:
         assert len(weights) == 1
-
-        self.weight.copy_(weights[0]["weight"][:])
+        w = weights[0]
+        if not allow_partial_loading or "weight" in w:
+            self.weight.copy_(w["weight"][:])
 
         if self.is_hashed:
-            self.tid2eid.copy_(weights[0]["tid2eid"][:].to(self.tid2eid.dtype))
+            if not allow_partial_loading or "tid2eid" in w:
+                self.tid2eid.copy_(w["tid2eid"][:].to(self.tid2eid.dtype))
         else:
-            self.e_score_correction_bias.copy_(
-                weights[0]["e_score_correction_bias"][:].to(self.e_score_correction_bias.dtype)
-            )
-            if self.e_score_correction_bias_vl is not None:
+            if not allow_partial_loading or "e_score_correction_bias" in w:
+                self.e_score_correction_bias.copy_(
+                    w["e_score_correction_bias"][:].to(self.e_score_correction_bias.dtype)
+                )
+            if self.e_score_correction_bias_vl is not None and (
+                not allow_partial_loading or "e_score_correction_bias_vl" in w
+            ):
                 self.e_score_correction_bias_vl.copy_(
-                    weights[0]["e_score_correction_bias_vl"][:].to(
-                        self.e_score_correction_bias_vl.dtype
-                    )
+                    w["e_score_correction_bias_vl"][:].to(self.e_score_correction_bias_vl.dtype)
                 )
 
     @property
@@ -4073,7 +4330,13 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
             **kwargs,
         )
 
-    def load_weights(self, weights: Dict, allow_partial_loading: bool = False):
+    def load_weights(self, weights: Dict, allow_partial_loading: bool = False) -> None:
+        """Load checkpoint weights into this model.
+
+        Args:
+            weights: Mapping of checkpoint keys to tensors or lazy slices.
+            allow_partial_loading: Allow incremental bucketed refit reloads.
+        """
         weight_loader = self.weight_loader_cls(self)
         weight_loader.load_weights(weights, allow_partial_loading=allow_partial_loading)
 

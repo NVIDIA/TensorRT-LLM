@@ -3,7 +3,7 @@
 """DeepSeek-V4.1 image encoder and text-model integration."""
 
 import copy
-from typing import Sequence
+from typing import Any, Dict, Optional, Sequence
 
 import torch
 from torch import nn
@@ -162,8 +162,19 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
         self.llm.post_load_weights()
 
     def load_weights(
-        self, weights, weight_mapper=None, allow_partial_loading: bool = False
+        self,
+        weights: Dict[str, Any],
+        weight_mapper: Optional[Any] = None,
+        allow_partial_loading: bool = False,
     ) -> None:
+        """Load vision/aligner/separator weights and delegate language weights to ``self.llm``.
+
+        Args:
+            weights: Mapping of checkpoint keys to tensors or lazy slices.
+            weight_mapper: Optional checkpoint weight mapper (unused; preserved for hook parity).
+            allow_partial_loading: Allow updating a subset of weights in place during refit
+                without requiring absent vision or language tensors.
+        """
         if self.vision is not None and (
             not allow_partial_loading
             or any(
@@ -204,7 +215,15 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
                 if allow_partial_loading and name not in weights:
                     continue
                 value = load_image_weight(name, (self.embedding_dim,), self.embedding_dtype)
-                setattr(self, name, nn.Parameter(value))
+                existing = getattr(self, name, None)
+                if (
+                    allow_partial_loading
+                    and isinstance(existing, nn.Parameter)
+                    and not existing.is_meta
+                ):
+                    existing.data.copy_(value)
+                else:
+                    setattr(self, name, nn.Parameter(value))
         # Preserve lazy checkpoint metadata and consumable-weight ownership.
         self.llm.load_weights(weights, allow_partial_loading=allow_partial_loading)
 

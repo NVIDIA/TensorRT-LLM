@@ -2199,6 +2199,11 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         return True
 
     def _load_rows(self, weights: Dict) -> None:
+        missing = [name for name in ("weight", "scale") if name not in weights]
+        if missing:
+            raise KeyError(
+                f"Engram table requires both 'weight' and 'scale' before writing; missing {missing}"
+            )
         start, end = self.vocab_start_idx, self.vocab_end_idx
         for name, param in (("weight", self.weight), ("scale", self.scale)):
             src = weights[name]
