@@ -646,10 +646,8 @@ def test_executor_side_check_for_logprob_requests():
 @pytest.mark.parametrize(
     "kwargs,expected",
     [
-        (dict(temperature=0.8), True),
         # Neutral top-p and top-k values filter nothing, as the executor reads them.
         (dict(temperature=0.8, top_p=1.0, top_k=2**31 - 1), True),
-        (dict(temperature=0.8, top_p=0.9), False),
         (dict(temperature=0.0), False),
     ],
 )

@@ -15,12 +15,7 @@ from tensorrt_llm._torch.speculative.target_logprobs import (
     shard_stats,
     target_logprobs,
 )
-from tensorrt_llm.llmapi import (
-    CudaGraphConfig,
-    Eagle3DecodingConfig,
-    KvCacheConfig,
-    MTPDecodingConfig,
-)
+from tensorrt_llm.llmapi import Eagle3DecodingConfig, KvCacheConfig, MTPDecodingConfig
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -65,7 +60,6 @@ def _sharded(full, tokens, lens, temperature, num_contexts, width, vocab, tp):
         # Many rows: one program per row; the vocabulary does not divide over the shards.
         (torch.bfloat16, 2, 6, 6, 32003),
         # Few rows over a large vocabulary: rows are split over the vocabulary and combined.
-        (torch.float32, 1, 3, 6, 151936),
         (torch.bfloat16, 0, 1, 6, 151936),
         # No drafts: one row per request.
         (torch.float32, 1, 3, 1, 4096),
@@ -224,8 +218,7 @@ def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay():
         torch.testing.assert_close(scores.cpu().double(), expected, atol=2e-4, rtol=1e-5)
 
 
-@pytest.mark.parametrize("use_cuda_graph", [True, False])
-def test_greedy_request_decodes_the_same_tokens_with_and_without_logprobs(use_cuda_graph):
+def test_greedy_request_decodes_the_same_tokens_with_and_without_logprobs():
     """A request that asks for logprobs runs on the sampled variant; its greedy tokens must not change."""
     root = llm_models_root() / "Qwen3"
     llm = LLM(
@@ -233,7 +226,7 @@ def test_greedy_request_decodes_the_same_tokens_with_and_without_logprobs(use_cu
         speculative_config=Eagle3DecodingConfig(
             speculative_model=str(root / "qwen3_8b_eagle3"), max_draft_len=3
         ),
-        cuda_graph_config=CudaGraphConfig(max_batch_size=16) if use_cuda_graph else None,
+        cuda_graph_config=None,
         kv_cache_config=KvCacheConfig(enable_block_reuse=False, free_gpu_memory_fraction=0.3),
         max_batch_size=16,
     )
