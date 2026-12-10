@@ -36,11 +36,10 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components imp
     attention as attention_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-    linear,
-    projection_weights,
+    mlp as gated_mlp_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-    mlp as gated_mlp_module,
+    projection_weights,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     transformer as h3,
@@ -2109,8 +2108,12 @@ def test_static_nvfp4_forward_passes_the_checkpoint_activation_scale(
         calls["alpha"] = torch.as_tensor(alpha).float().reshape(())
         return torch.zeros(q.shape[0], 32, dtype=dtype)
 
-    monkeypatch.setattr(linear, "tunable_fp4_quantize", quantize)
-    monkeypatch.setattr(linear, "nvfp4_gemm", gemm)
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        linear_strategies,
+    )
+
+    monkeypatch.setattr(linear_strategies, "tunable_fp4_quantize", quantize)
+    monkeypatch.setattr(linear_strategies, "nvfp4_gemm", gemm)
     config = _make_static_model_config()
     name = "proj"
     weights = {
@@ -2286,3 +2289,54 @@ def test_static_load_weights_preserves_checkpoint_layouts(
         elif module.has_fp8_qdq:
             torch.testing.assert_close(module.weight_scale, torch.tensor(0.5))
             torch.testing.assert_close(module.input_scale, torch.tensor(0.25))
+
+
+@pytest.mark.cpu_only
+def test_h3_linear_resolves_quant_strategies_and_ignores_v1_env_globals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.linear_strategies import (
+        DEFAULT_NVFP4_BACKENDS,
+        H3Bf16LinearStrategy,
+        H3Fp8BlockLinearStrategy,
+        H3Fp8QdqLinearStrategy,
+        H3Nvfp4LinearStrategy,
+    )
+
+    monkeypatch.setenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "1")
+    monkeypatch.setenv("USE_CUTE_DSL_FP8_PER_TENSOR_MM", "1")
+
+    for quant_algo, expected_cls in (
+        (None, H3Bf16LinearStrategy),
+        (QuantAlgo.FP8, H3Fp8QdqLinearStrategy),
+        (QuantAlgo.FP8_BLOCK_SCALES, H3Fp8BlockLinearStrategy),
+        (QuantAlgo.NVFP4, H3Nvfp4LinearStrategy),
+    ):
+        linear = h3.Linear(
+            128,
+            128,
+            bias=False,
+            dtype=torch.bfloat16,
+            quant_config=QuantConfig(quant_algo=quant_algo) if quant_algo is not None else None,
+        )
+        assert isinstance(linear.strategy, expected_cls)
+        if isinstance(linear.strategy, H3Fp8QdqLinearStrategy):
+            assert linear.strategy.use_rubin_fp8 is False
+        if isinstance(linear.strategy, H3Nvfp4LinearStrategy):
+            assert linear.strategy.nvfp4_backends == ",".join(DEFAULT_NVFP4_BACKENDS)
+            assert linear.use_fused_gemm_allreduce is False
+
+    nvfp4_custom = h3.Linear(
+        128,
+        128,
+        bias=False,
+        dtype=torch.bfloat16,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+        nvfp4_backends=("cutlass", "cublaslt"),
+    )
+    assert isinstance(nvfp4_custom.strategy, H3Nvfp4LinearStrategy)
+    assert nvfp4_custom.strategy.nvfp4_backends == "cutlass,cublaslt"
+    nvfp4_custom.disable_quantization()
+    assert isinstance(nvfp4_custom.strategy, H3Bf16LinearStrategy)
+    assert not nvfp4_custom.has_any_quant
+    assert nvfp4_custom.weight.dtype == torch.bfloat16

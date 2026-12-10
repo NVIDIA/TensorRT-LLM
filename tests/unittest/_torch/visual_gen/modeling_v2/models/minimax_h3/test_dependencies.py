@@ -45,7 +45,6 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.distributed.AllReduce",
     f"{_TORCH}.flashinfer_utils.IS_FLASHINFER_AVAILABLE",
     f"{_TORCH}.utils.get_last_power_of_2_num_tokens_buckets",
-    f"{_TORCH}.utils.get_model_extra_attrs",
     f"{_TORCH}.utils.last_positive_power_of_2",
     f"{_V2}._native.load_native_op",
     "tensorrt_llm._utils.get_sm_version",
@@ -80,7 +79,7 @@ _H3_PROVIDERS = {
         f"{_TORCH}.attention.backends.fmha.registry.FMHA_LIBS",
         f"{_TORCH}.attention.backends.fmha.registry.get_enabled_fmha_lib_classes",
     },
-    "components/linear.py": {
+    "components/linear_strategies.py": {
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_dispatcher",
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_takes_rows",
     },
