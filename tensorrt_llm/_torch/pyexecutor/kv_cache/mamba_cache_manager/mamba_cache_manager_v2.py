@@ -88,6 +88,7 @@ from .common import (
     MambaStateLayout,
     _estimate_mamba_hybrid_cache_cost,
     _get_num_cuda_graph_padding_dummy_slots,
+    _is_disagg_context_server,
     _mamba_effective_tp_size,
     _mamba_regular_snapshot_interval,
     _mamba_snapshot_rule_counts,
@@ -418,6 +419,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             spec_config=spec_config,
             conv_section_dims=tuple(self.conv_section_dims),
             conv_state_layout=conv_state_layout,
+            is_context_only=_is_disagg_context_server(kwargs.get("is_disagg", False)),
         )
         self._speculative_state: MambaState | None = self._initialize_spec_state()
         if isinstance(num_kv_heads, int):
@@ -1722,11 +1724,33 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             return state
         return None
 
+    def _is_context_only_layout(self) -> bool:
+        layout = getattr(self, "_state_layout", None)
+        return bool(getattr(self, "_context_only", False)) or (
+            layout is not None and layout.is_context_only
+        )
+
+    @property
+    @override
+    def commits_every_generation_step(self) -> bool:
+        """Whether draft-free generation steps still write to scratch and need commit.
+
+        Banked speculative Mamba state verifies width-1 (``runtime_draft_len == 0``)
+        decode steps into scratch slot 0 on the last PP stage (including PP=1), so
+        ``skip_drafting()`` must promote slot 0 via ``update_mamba_states()``.
+        """
+        return (
+            not self._is_context_only_layout()
+            and self.spec_config is not None
+            and self._banked_speculative_state() is not None
+        )
+
     @property
     def supports_pp_speculative_state_commit(self) -> bool:
         """Whether this rank owns recurrent layers needing deferred non-last-PP commit."""
         return (
-            self.local_num_mamba_layers > 0
+            not self._is_context_only_layout()
+            and self.local_num_mamba_layers > 0
             and self.spec_config is not None
             and self._banked_speculative_state() is not None
         )
@@ -1739,7 +1763,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         same microbatch-bound decision, including the last stage and stages without local
         Mamba layers.
         """
-        if self.spec_config is None or self._banked_speculative_state() is None:
+        if (
+            self._is_context_only_layout()
+            or self.spec_config is None
+            or self._banked_speculative_state() is None
+        ):
             return False
         layout = getattr(self, "_state_layout", None)
         if layout is None or layout.mapping.pp_size <= 1:

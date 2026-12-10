@@ -215,10 +215,15 @@ class Mamba2State:
             tokens_per_step = context.spec_config.tokens_per_gen_step
             # Non-last PP stages keep one intermediate bank per in-flight microbatch so
             # subsequent microbatches do not overwrite uncommitted verify states before
-            # acceptance returns from the last PP stage.
+            # acceptance returns from the last PP stage. Disaggregated context-only
+            # workers never commit generation microbatches and keep a single bank.
             num_banks = (
                 context.mapping.pp_size
-                if context.mapping.pp_size > 1 and not context.mapping.is_last_pp_rank()
+                if (
+                    context.mapping.pp_size > 1
+                    and not context.mapping.is_last_pp_rank()
+                    and not context.is_context_only
+                )
                 else 1
             )
             common_shape = [

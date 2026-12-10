@@ -755,7 +755,7 @@ class BatchState:
 @dataclasses.dataclass
 class BatchStatePP(BatchState):
     microbatch_id: int = -1
-    pp_mamba_commit_draft_len: int = 0
+    needs_pp_mamba_speculative_commit: bool = False
 
 
 @dataclasses.dataclass
@@ -5226,18 +5226,15 @@ class PyExecutor:
                     # categories so trtllm-serve /start_profile output exposes
                     # per-iteration boundaries to downstream trace viewers.
                     # Elided entirely when no profile window is active.
-                    pp_mamba_commit_draft_len = 0
+                    needs_pp_mamba_speculative_commit = False
                     if not self.dist.is_last_pp_rank:
                         if self._has_pp_speculative_mamba_commit:
                             with CudaStreamScope(self.execution_stream):
                                 self.kv_cache_manager.select_pp_speculative_bank(
                                     microbatch_id)
-                            if (self.enable_spec_decode
-                                    and self.runtime_draft_len > 0 and any(
-                                        get_draft_token_length(req) > 0
-                                        for req in
-                                        scheduled_batch.generation_requests)):
-                                pp_mamba_commit_draft_len = self.runtime_draft_len
+                            needs_pp_mamba_speculative_commit = (
+                                self._needs_pp_mamba_speculative_commit(
+                                    scheduled_batch))
                         with torch.cuda.nvtx.range(
                                 f"_forward_step_inter_pp pp_rank {self.dist.pp_rank}"
                         ), self._step_scope(scheduled_batch):
@@ -5326,7 +5323,8 @@ class PyExecutor:
                         gpu_forward_events_from_perf_pool,
                         guided_batch_id=self._capturable_guided_batch_id(),
                         microbatch_id=microbatch_id,
-                        pp_mamba_commit_draft_len=pp_mamba_commit_draft_len,
+                        needs_pp_mamba_speculative_commit=
+                        needs_pp_mamba_speculative_commit,
                     )
 
                     self.micro_batches[microbatch_id] = batch_state
@@ -9757,12 +9755,12 @@ class PyExecutor:
                     getattr(self.kv_cache_manager,
                             "uses_pp_speculative_state_banks", False))):
             spec_config = self.model_engine.spec_config
-            if (spec_config.spec_dec_mode.is_mtp_eagle_one_model()
-                    and bool(getattr(spec_config, "use_dynamic_tree", False))):
+            if (not getattr(spec_config, "is_linear_tree", True)
+                    or bool(getattr(spec_config, "use_dynamic_tree", False))):
                 raise ValueError(
-                    "Dynamic-tree MTP (use_dynamic_tree=True) is not supported "
-                    "when pipeline parallelism places Mamba2 layers on non-last "
-                    "PP stages.")
+                    "Non-linear or dynamic-tree speculative decoding is not "
+                    "supported when pipeline parallelism places Mamba2 layers "
+                    "on non-last PP stages.")
             if self.pp_async_broadcast_sample_state:
                 # Bound in-flight microbatches to pp_size on every PP rank when any
                 # non-last stage allocates pp_size-banked speculative Mamba scratch.
@@ -9772,10 +9770,17 @@ class PyExecutor:
                     "buffers.")
                 self.pp_async_broadcast_sample_state = False
 
+    def _needs_pp_mamba_speculative_commit(
+            self, scheduled_batch: ScheduledRequests) -> bool:
+        """Whether this non-last PP microbatch wrote decode states to scratch."""
+        return (self._has_pp_speculative_mamba_commit
+                and self.enable_spec_decode
+                and bool(scheduled_batch.generation_requests))
+
     def _commit_pp_mamba_speculative_states(
             self, executed_batch: BatchStatePP) -> None:
         if (not self._has_pp_speculative_mamba_commit
-                or executed_batch.pp_mamba_commit_draft_len <= 0):
+                or not executed_batch.needs_pp_mamba_speculative_commit):
             return
         gen_requests = executed_batch.scheduled_requests.generation_requests
         if not gen_requests:

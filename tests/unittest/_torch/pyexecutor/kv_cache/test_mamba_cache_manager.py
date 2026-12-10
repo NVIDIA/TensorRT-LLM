@@ -8772,36 +8772,40 @@ def test_v2_hybrid_dynamic_tree_promotes_accepted_leaf_state(monkeypatch):
 
 
 def _make_pp_mamba_state_manager(
-    *, mapping: Mapping, device: str, max_batch: int = 2, max_draft_len: int = 2
+    *,
+    mapping: Mapping,
+    device: str,
+    max_batch: int = 2,
+    max_draft_len: int = 2,
+    is_context_only: bool = False,
 ) -> tuple[Mamba2State, MambaHybridCacheManagerV2, torch.Tensor, torch.Tensor]:
     slots = 6
     conv = torch.zeros((slots, 4, 3), dtype=torch.float32, device=device)
     ssm = torch.zeros((slots, 2, 4, 4), dtype=torch.float32, device=device)
     spec_config = MTPDecodingConfig(max_draft_len=max_draft_len)
     state = Mamba2State()
-    state.bind(
-        MambaStateLayout(
-            layer_mask=(True,),
-            pp_layers=(0,),
-            mamba_pp_layers=(0,),
-            mapping=mapping,
-            conv_state_shape=(4, 3),
-            ssm_state_shape=(2, 4, 4),
-            conv_state_dtype=torch.float32,
-            ssm_state_dtype=torch.float32,
-            n_groups_per_rank=2,
-            max_batch_size=max_batch,
-            state_index_capacity=slots,
-            slot_capacity=slots,
-            spec_config=spec_config,
-        ),
-        [ssm],
-        [conv],
+    layout = MambaStateLayout(
+        layer_mask=(True,),
+        pp_layers=(0,),
+        mamba_pp_layers=(0,),
+        mapping=mapping,
+        conv_state_shape=(4, 3),
+        ssm_state_shape=(2, 4, 4),
+        conv_state_dtype=torch.float32,
+        ssm_state_dtype=torch.float32,
+        n_groups_per_rank=2,
+        max_batch_size=max_batch,
+        state_index_capacity=slots,
+        slot_capacity=slots,
+        spec_config=spec_config,
+        is_context_only=is_context_only,
     )
+    state.bind(layout, [ssm], [conv])
     mgr = object.__new__(MambaHybridCacheManagerV2)
     mgr.local_num_mamba_layers = 1
     mgr.spec_config = spec_config
     mgr._speculative_state = state
+    mgr._state_layout = layout
     mgr.ssm_layer_group_id = 0
     mgr.kv_cache_map = {}
     return state, mgr, conv, ssm
@@ -8900,6 +8904,53 @@ def test_mamba2_state_pp_bank_allocation_and_interleaved_commit(
     for bad_acc in (0, 4):
         with pytest.raises(ValueError, match=r"outside \[1, 3\]"):
             mgr.commit_pp_speculative_states(0, [mb0_reqs[0]], [bad_acc])
+
+
+@pytest.mark.cpu_only
+def test_mamba2_state_pp_context_only_and_commits_every_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Context-only disagg workers keep one scratch bank and disable PP commit/step commit."""
+    from tensorrt_llm._torch.modules.mamba.cache_manager import ReplayHistory
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        _is_disagg_context_server,
+    )
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    assert _is_disagg_context_server(True) is True
+    assert _is_disagg_context_server(False) is False
+
+    pp0 = Mapping(world_size=2, rank=0, tp_size=1, pp_size=2)
+    ctx_state, ctx_mgr, _, _ = _make_pp_mamba_state_manager(
+        mapping=pp0,
+        device="cpu",
+        max_batch=3,
+        is_context_only=_is_disagg_context_server(True),
+    )
+    assert ctx_state._num_intermediate_banks == 1
+    assert ctx_state.intermediate_ssm is not None and ctx_state.intermediate_ssm.shape[1] == 3
+    assert ctx_state.intermediate_conv is not None and ctx_state.intermediate_conv.shape[1] == 3
+    assert ctx_mgr.supports_pp_speculative_state_commit is False
+    assert ctx_mgr.uses_pp_speculative_state_banks is False
+    assert ctx_mgr.commits_every_generation_step is False
+
+    # Non-context-only banked Mamba2State commits every generation step (PP=1 and PP>1),
+    # whereas ReplayHistory and non-speculative configs return False.
+    for mapping in (
+        Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        Mapping(world_size=2, rank=0, tp_size=1, pp_size=2),
+        Mapping(world_size=2, rank=1, tp_size=1, pp_size=2),
+    ):
+        _, mgr, _, _ = _make_pp_mamba_state_manager(mapping=mapping, device="cpu")
+        assert mgr.commits_every_generation_step is True
+
+    _, replay_mgr, _, _ = _make_pp_mamba_state_manager(mapping=pp0, device="cpu")
+    replay_mgr._speculative_state = ReplayHistory(tokens_per_gen_step=3)
+    assert replay_mgr.commits_every_generation_step is False
+
+    _, nospec_mgr, _, _ = _make_pp_mamba_state_manager(mapping=pp0, device="cpu")
+    nospec_mgr.spec_config = None
+    assert nospec_mgr.commits_every_generation_step is False
 
 
 @skip_no_cuda

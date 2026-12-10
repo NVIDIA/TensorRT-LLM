@@ -5985,7 +5985,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
                     guided_batch_id=None,
                     guided_failures=None,
                     microbatch_id=-1,
-                    pp_mamba_commit_draft_len=0,
+                    needs_pp_mamba_speculative_commit=False,
                 ),
                 "tensorrt_llm._torch.pyexecutor.py_executor:BatchStatePP",
                 members_only=True,
@@ -6008,13 +6008,17 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
     )
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaStateLayout
     from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateSpec, SpecSampler
-    from tensorrt_llm.llmapi.llm_args import EagleDecodingConfig
+    from tensorrt_llm.llmapi.llm_args import Eagle3DecodingConfig, EagleDecodingConfig
 
     inter_state = SampleStateSpec(requests=[], runtime_draft_len=2, draft_lens=[2, 0])
     assert inter_state.device is None and inter_state.host is None
     assert inter_state.draft_lens == [2, 0]
 
     spec_cfg = MTPDecodingConfig(max_draft_len=2)
+    linear_eagle3_cfg = Eagle3DecodingConfig(
+        speculative_model="unused-draft",
+        max_draft_len=2,
+    )
     tree_mtp_cfg = MTPDecodingConfig(
         max_draft_len=2, use_dynamic_tree=True, dynamic_tree_max_topK=2
     )
@@ -6023,6 +6027,17 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
         max_draft_len=2,
         use_dynamic_tree=True,
         dynamic_tree_max_topK=2,
+    )
+    tree_eagle3_cfg = Eagle3DecodingConfig(
+        speculative_model="unused-draft",
+        max_draft_len=2,
+        use_dynamic_tree=True,
+        dynamic_tree_max_topK=2,
+    )
+    static_branching_cfg = types.SimpleNamespace(
+        is_linear_tree=False,
+        use_dynamic_tree=False,
+        tokens_per_gen_step=5,
     )
 
     def _make_v2_mgr(
@@ -6033,6 +6048,7 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
         spec_state: object,
         pp_partition: list[int] | None = None,
         spec_config: object = spec_cfg,
+        is_context_only: bool = False,
     ) -> MambaHybridCacheManagerV2:
         mapping = Mapping(
             world_size=pp_size,
@@ -6070,6 +6086,7 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
             state_index_capacity=4,
             slot_capacity=4,
             spec_config=spec_config,
+            is_context_only=is_context_only,
         )
         return mgr
 
@@ -6135,6 +6152,16 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
                 spec_state=ReplayHistory(tokens_per_gen_step=3),
             ),
         ),
+        (
+            "context_only_disagg_worker",
+            lambda r: _make_v2_mgr(
+                pp_size=2,
+                pp_rank=r,
+                layer_mask=(True, True),
+                spec_state=Mamba2State(),
+                is_context_only=True,
+            ),
+        ),
         ("v1_mamba_manager", lambda _r: object.__new__(MambaCacheManager)),
     ]
     for _name, make_mgr in no_bank_cases:
@@ -6149,33 +6176,35 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
             assert exe.pp_async_broadcast_sample_state is True
             assert exe._has_pp_speculative_mamba_commit is False
 
-    # 3. Dynamic-tree MTP guard: reject symmetrically on EVERY PP rank (including Mamba-free
-    #    middle stages and the last PP stage) when banked non-last Mamba2State is active,
-    #    while keeping PP1 + tree MTP, non-banked PP2 + tree MTP, and other spec modes allowed.
-    for pp_size, layer_mask in ((2, (True, True)), (3, (True, False, True))):
-        for pp_rank in range(pp_size):
-            mgr = _make_v2_mgr(
-                pp_size=pp_size,
-                pp_rank=pp_rank,
-                layer_mask=layer_mask,
-                spec_state=Mamba2State(),
-                spec_config=tree_mtp_cfg,
-            )
-            exe = make_partial_executor(
-                dist=types.SimpleNamespace(
-                    pp_size=pp_size, is_last_pp_rank=(pp_rank == pp_size - 1)
-                ),
-                model_engine=types.SimpleNamespace(spec_config=tree_mtp_cfg),
-                kv_cache_manager=mgr,
-                pp_async_broadcast_sample_state=False,
-            )
-            with pytest.raises(ValueError, match="Dynamic-tree MTP"):
-                exe._configure_pp_mamba_speculative_commit()
+    # 3. Non-linear / dynamic-tree guard: reject symmetrically on EVERY PP rank (including
+    #    Mamba-free middle stages and the last PP stage) whenever banked non-last Mamba2State
+    #    is active — covering dynamic-tree MTP, branching EAGLE/EAGLE3, and static branching
+    #    trees — while allowing PP1, non-banked PP2, context-only workers, and linear EAGLE3.
+    for rejected_cfg in (tree_mtp_cfg, tree_eagle_cfg, tree_eagle3_cfg, static_branching_cfg):
+        for pp_size, layer_mask in ((2, (True, True)), (3, (True, False, True))):
+            for pp_rank in range(pp_size):
+                mgr = _make_v2_mgr(
+                    pp_size=pp_size,
+                    pp_rank=pp_rank,
+                    layer_mask=layer_mask,
+                    spec_state=Mamba2State(),
+                    spec_config=rejected_cfg,
+                )
+                exe = make_partial_executor(
+                    dist=types.SimpleNamespace(
+                        pp_size=pp_size, is_last_pp_rank=(pp_rank == pp_size - 1)
+                    ),
+                    model_engine=types.SimpleNamespace(spec_config=rejected_cfg),
+                    kv_cache_manager=mgr,
+                    pp_async_broadcast_sample_state=False,
+                )
+                with pytest.raises(ValueError, match="Non-linear or dynamic-tree"):
+                    exe._configure_pp_mamba_speculative_commit()
 
-    # Allowed dynamic-tree combinations:
-    # (a) PP1 + dynamic-tree MTP, (b) PP2 + dynamic-tree MTP with Mamba only on last stage,
-    # (c) PP2 + dynamic-tree MTP with ReplayHistory, V1 manager, or non-Mamba KV manager,
-    # (d) PP2 + dynamic-tree Eagle3 (non-MTP speculative mode).
+    # Allowed combinations:
+    # (a) PP1 + dynamic-tree MTP/EAGLE3, (b) PP2 + tree with Mamba only on last stage,
+    # (c) PP2 + tree with ReplayHistory, context-only worker, V1 manager, or non-Mamba KV manager,
+    # (d) PP2 + linear EAGLE3 (disables async sample-state relay symmetrically).
     allowed_tree_cases = [
         (
             1,
@@ -6190,6 +6219,18 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
             ),
         ),
         (
+            1,
+            0,
+            tree_eagle3_cfg,
+            _make_v2_mgr(
+                pp_size=1,
+                pp_rank=0,
+                layer_mask=(True,),
+                spec_state=Mamba2State(),
+                spec_config=tree_eagle3_cfg,
+            ),
+        ),
+        (
             2,
             0,
             tree_mtp_cfg,
@@ -6199,6 +6240,19 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
                 layer_mask=(False, True),
                 spec_state=Mamba2State(),
                 spec_config=tree_mtp_cfg,
+            ),
+        ),
+        (
+            2,
+            0,
+            tree_eagle3_cfg,
+            _make_v2_mgr(
+                pp_size=2,
+                pp_rank=0,
+                layer_mask=(True, True),
+                spec_state=Mamba2State(),
+                spec_config=tree_eagle3_cfg,
+                is_context_only=True,
             ),
         ),
         (
@@ -6218,13 +6272,13 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
         (
             2,
             0,
-            tree_eagle_cfg,
+            linear_eagle3_cfg,
             _make_v2_mgr(
                 pp_size=2,
                 pp_rank=0,
                 layer_mask=(True, True),
                 spec_state=Mamba2State(),
-                spec_config=tree_eagle_cfg,
+                spec_config=linear_eagle3_cfg,
             ),
         ),
     ]
@@ -6236,7 +6290,7 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
             pp_async_broadcast_sample_state=True,
         )
         exe._configure_pp_mamba_speculative_commit()
-        if pp_size == 2 and cfg is tree_eagle_cfg:
+        if pp_size == 2 and cfg is linear_eagle3_cfg:
             assert exe.pp_async_broadcast_sample_state is False
         else:
             assert exe.pp_async_broadcast_sample_state is True
@@ -6318,7 +6372,7 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
             sample_state=sample_state,
             iter_start_time=0.0,
             microbatch_id=1,
-            pp_mamba_commit_draft_len=2,
+            needs_pp_mamba_speculative_commit=True,
         )
     )
     assert events[:4] == ["update_requests", "mamba_commit", "v2_ctx", "v2_gen"]
@@ -6330,10 +6384,147 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
             scheduled_requests=gen_batch,
             sample_state=sample_state,
             microbatch_id=0,
-            pp_mamba_commit_draft_len=0,
+            needs_pp_mamba_speculative_commit=False,
         )
     )
     assert commit_calls == []
+
+
+def test_pp_mamba_width_one_draft_len_schedule_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Width-1 steps (runtime_draft_len==0 under draft_len_schedule) still promote slot 0."""
+    from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2State
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        MambaHybridCacheManagerV2,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaStateLayout
+    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+    from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateSpec
+    from tensorrt_llm._torch.speculative.utils import resolve_draft_len
+
+    spec_cfg = MTPDecodingConfig(max_draft_len=2, draft_len_schedule={1: 2})
+    req_a = types.SimpleNamespace(
+        py_request_id=10,
+        py_seq_slot=0,
+        is_dummy=False,
+        py_draft_tokens=[],
+        py_draft_tokens_effective_len=0,
+        py_needs_onehot_draft_probs=False,
+    )
+    req_b = types.SimpleNamespace(
+        py_request_id=11,
+        py_seq_slot=1,
+        is_dummy=False,
+        py_draft_tokens=[],
+        py_draft_tokens_effective_len=0,
+        py_needs_onehot_draft_probs=False,
+    )
+    gen_batch = ScheduledRequests()
+    gen_batch.generation_requests = [req_a, req_b]
+    ctx_only_batch = ScheduledRequests()
+    ctx_only_batch.context_requests_last_chunk = [types.SimpleNamespace(py_request_id=12)]
+
+    # batch_size=2 exceeds draft_len_schedule={1: 2}, selecting runtime_draft_len == 0 while
+    # one-model speculative decoding remains enabled (mamba2_mixer writes slot 0 into scratch).
+    runtime_draft_len = resolve_draft_len(spec_cfg, gen_batch, max_draft_len=2, static_draft_len=2)
+    assert runtime_draft_len == 0
+
+    commit_calls: list[tuple[int, list[object], list[int]]] = []
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.CudaStreamScope",
+        lambda _stream: nullcontext(),
+    )
+    exe = make_partial_executor(
+        _has_pp_speculative_mamba_commit=True,
+        enable_spec_decode=True,
+        runtime_draft_len=runtime_draft_len,
+        kv_cache_manager=types.SimpleNamespace(
+            commit_pp_speculative_states=lambda mb, reqs, acc: commit_calls.append(
+                (mb, list(reqs), list(acc))
+            )
+        ),
+        execution_stream=MagicMock(),
+    )
+    assert exe._needs_pp_mamba_speculative_commit(gen_batch) is True
+    assert exe._needs_pp_mamba_speculative_commit(ctx_only_batch) is False
+    exe.enable_spec_decode = False
+    assert exe._needs_pp_mamba_speculative_commit(gen_batch) is False
+    exe.enable_spec_decode = True
+
+    # Last PP stage (and PP=1) runs skip_drafting() when runtime_draft_len == 0: it returns
+    # new_tokens_lens == [1, 1] and invokes update_mamba_states() because
+    # commits_every_generation_step is True for non-context-only banked Mamba2State.
+    last_mgr = object.__new__(MambaHybridCacheManagerV2)
+    last_mgr.local_num_mamba_layers = 1
+    last_mgr.spec_config = spec_cfg
+    last_mgr._speculative_state = Mamba2State()
+    last_mgr._state_layout = MambaStateLayout(
+        layer_mask=(True, True),
+        pp_layers=(1,),
+        mamba_pp_layers=(1,),
+        mapping=Mapping(world_size=2, rank=1, tp_size=1, pp_size=2),
+        conv_state_shape=(4, 3),
+        ssm_state_shape=(2, 4, 4),
+        conv_state_dtype=torch.float32,
+        ssm_state_dtype=torch.float32,
+        n_groups_per_rank=2,
+        max_batch_size=2,
+        state_index_capacity=4,
+        slot_capacity=4,
+        spec_config=spec_cfg,
+    )
+    assert last_mgr.commits_every_generation_step is True
+    last_stage_updates: list[list[int]] = []
+    last_mgr.update_mamba_states = lambda *, attn_metadata, num_accepted_tokens, state_indices: (
+        last_stage_updates.append(num_accepted_tokens.tolist())
+    )
+
+    class _DummySkipWorker(SpecWorkerBase):
+        max_draft_len = 2
+
+        def __init__(self) -> None:
+            self.guided_decoder = None
+
+        def _forward_impl(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def _sample_tokens_for_batch(self, logits, spec_metadata, num_contexts, batch_size):
+            return torch.argmax(logits, dim=-1).to(torch.int32)
+
+    attn_meta = types.SimpleNamespace(
+        num_seqs=2,
+        num_contexts=0,
+        kv_cache_manager=last_mgr,
+        mamba_metadata=types.SimpleNamespace(state_indices=torch.tensor([0, 1], dtype=torch.int32)),
+    )
+    spec_meta = types.SimpleNamespace(enable_penalty=False)
+    logits = torch.tensor([[0.1, 0.9, 0.0], [0.0, 0.2, 0.8]], dtype=torch.float32)
+    skip_out = _DummySkipWorker().skip_drafting(
+        input_ids=None,
+        position_ids=None,
+        hidden_states=None,
+        logits=logits,
+        attn_metadata=attn_meta,
+        spec_metadata=spec_meta,
+        draft_model=None,
+    )
+    assert skip_out["new_tokens_lens"].tolist() == [1, 1]
+    assert last_stage_updates == [[1, 1]]
+
+    # Non-last PP stage receives host.new_tokens_lens == [1, 1] and commits slot 0.
+    sample_state = SampleStateSpec(
+        requests=[req_a, req_b],
+        host=types.SimpleNamespace(new_tokens_lens=skip_out["new_tokens_lens"]),
+        runtime_draft_len=0,
+    )
+    exe._commit_pp_mamba_speculative_states(
+        BatchStatePP(
+            scheduled_requests=gen_batch,
+            sample_state=sample_state,
+            microbatch_id=0,
+            needs_pp_mamba_speculative_commit=exe._needs_pp_mamba_speculative_commit(gen_batch),
+        )
+    )
+    assert commit_calls == [(0, [req_a, req_b], [1, 1])]
 
 
 # -- first-token logprobs and logits transferred from prefill -----------------
