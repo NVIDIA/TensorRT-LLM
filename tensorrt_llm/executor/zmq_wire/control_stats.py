@@ -144,7 +144,7 @@ def iteration_stats_to_native(msg: stats_pb2.IterationStats) -> dict:
     return row
 
 
-def _encode_stored_block(data: dict) -> stats_pb2.KvStoredBlock:
+def _encode_stored_block(data: dict, *, skip_mm_keys: bool = False) -> stats_pb2.KvStoredBlock:
     msg = stats_pb2.KvStoredBlock(
         block_hash=data["block_hash"], cache_level=data["cache_level"], priority=data["priority"]
     )
@@ -153,6 +153,8 @@ def _encode_stored_block(data: dict) -> stats_pb2.KvStoredBlock:
             setattr(msg, field, data[field])
     for token in data["tokens"]:
         msg.tokens.add(token_id=token["token_id"], token_extra_id=token["token_extra_id"])
+    if skip_mm_keys:
+        return msg
     for key in data.get("mm_keys") or ():
         mm_key = msg.mm_keys.add(start_offset=key["start_offset"])
         if key.get("uuid") is not None:
@@ -177,7 +179,35 @@ def _encode_stored_block(data: dict) -> stats_pb2.KvStoredBlock:
     return msg
 
 
-def kv_event_from_native(row: dict) -> stats_pb2.KvEvent:
+def _encode_native_mm_keys(block_obj: object, msg: stats_pb2.KvStoredBlock) -> bool:
+    """Populate mm_keys directly from a native V1/V2 KVCacheStoredBlockData object."""
+    raw_keys = getattr(block_obj, "mm_keys", None)
+    if raw_keys is None:
+        return False
+    encoded: list[stats_pb2.KvMmKey] = []
+    for raw_key in raw_keys:
+        if not isinstance(raw_key, (tuple, list)) or len(raw_key) < 2:
+            return False
+        preserve_digest_hash = len(raw_key) == 4 and bool(raw_key[3])
+        hash_array = raw_key[0]
+        start_offset = int(raw_key[1])
+        uuid = raw_key[2] if len(raw_key) >= 3 else None
+        digest_bytes = bytes(hash_array)
+        mm_key = stats_pb2.KvMmKey(start_offset=start_offset)
+        if uuid is not None and not preserve_digest_hash:
+            # Native V1 key: UUID replaces the content digest (keep hash empty so typed
+            # consumers see uuid without mistaking UUID bytes for a content digest).
+            mm_key.uuid = str(uuid)
+        else:
+            mm_key.hash = digest_bytes
+            if uuid is not None:
+                mm_key.uuid = str(uuid)
+        encoded.append(mm_key)
+    msg.mm_keys.extend(encoded)
+    return True
+
+
+def kv_event_from_native(row: dict, *, native_event: object = None) -> stats_pb2.KvEvent:
     data = row["data"]
     kind = data["type"]
     msg = stats_pb2.KvEvent(
@@ -198,7 +228,24 @@ def kv_event_from_native(row: dict) -> stats_pb2.KvEvent:
         msg.stored.SetInParent()
         if data["parent_hash"] is not None:
             msg.stored.parent_hash = data["parent_hash"]
-        msg.stored.blocks.extend(_encode_stored_block(block) for block in data["blocks"])
+        native_blocks = (
+            getattr(getattr(native_event, "data", None), "blocks", None)
+            if native_event is not None and not isinstance(native_event, dict)
+            else None
+        )
+        for idx, block in enumerate(data["blocks"]):
+            native_block = (
+                native_blocks[idx]
+                if native_blocks is not None and idx < len(native_blocks)
+                else None
+            )
+            if native_block is not None:
+                block_msg = _encode_stored_block(block, skip_mm_keys=True)
+                if not _encode_native_mm_keys(native_block, block_msg):
+                    block_msg = _encode_stored_block(block)
+            else:
+                block_msg = _encode_stored_block(block)
+            msg.stored.blocks.append(block_msg)
     elif kind == "removed":
         msg.removed.block_hashes.extend(data["block_hashes"])
     elif kind == "updated":

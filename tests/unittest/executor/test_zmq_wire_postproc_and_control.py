@@ -354,32 +354,69 @@ def test_control_unread_stats_preserve_attention_dp_siblings() -> None:
     worker3 = _Worker()
     worker3.engine.max_stats_len = 2
     server3 = ZmqControlServer(worker3, get_unique_ipc_addr(), os.urandom(32))
+    # Shared attention-DP budget is max_stats_len * 2 = 4: feeding 4 uneven rows across
+    # history polls retains all 4 (matching a single fetch); a 5th row evicts oldest from
+    # the over-represented rank while preserving the quieter rank.
     for batch in (
         [{"iter": 1, "attentionDpRank": 1}, {"iter": 1, "attentionDpRank": 0}],
         [{"iter": 2, "attentionDpRank": 0}],
         [{"iter": 3, "attentionDpRank": 0}],
-        [{"iter": 4, "attentionDpRank": 0}],
     ):
         worker3.stats = batch
         server3._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [(row.iter, row.rank) for row in server3._unread_stats] == [
+        (1, 1),
+        (1, 0),
+        (2, 0),
+        (3, 0),
+    ]
+    worker3.stats = [{"iter": 4, "attentionDpRank": 0}]
+    server3._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
     worker3.stats = []
     uneven = server3._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
-    assert [(row.iter, row.rank) for row in uneven.stats] == [(1, 1), (3, 0), (4, 0)]
+    assert [(row.iter, row.rank) for row in uneven.stats] == [(1, 1), (2, 0), (3, 0), (4, 0)]
 
-    # 2. Repeated partial consumes drain buffered rows before fetching fresh pairs.
+    # 2. Repeated partial consumes drain buffered rows before fetching fresh pairs;
+    # exclusive since_iter is honored on consume=True; interleaved history polls stay bounded.
     worker2.stats = [{"iter": 3, "attentionDpRank": r} for r in (0, 1)]
     p1 = server2._get_iteration_stats(
         control_pb2.GetIterationStatsRequest(consume=True, max_count=1)
     )
     assert [(row.iter, row.rank) for row in p1.stats] == [(3, 0)]
     worker2.stats = [{"iter": 4, "attentionDpRank": r} for r in (0, 1)]
+    # Interleaved history poll stages iter 4 into _unread_stats; consuming the remaining
+    # pinned row (3, 1) must NOT move iter 4 into _partial_consume_tail.
+    server2._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
     p2 = server2._get_iteration_stats(
         control_pb2.GetIterationStatsRequest(consume=True, max_count=1)
     )
     assert [(row.iter, row.rank) for row in p2.stats] == [(3, 1)]
-    assert len(worker2.stats) == 2  # fresh pair not fetched while buffer satisfied max_count=1
+    assert not server2._partial_consume_tail
+    assert len(server2._unread_stats) == 2
     p_rest = server2._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
     assert [(row.iter, row.rank) for row in p_rest.stats] == [(4, 0), (4, 1)]
+
+    # Exclusive since_iter on consume=True skips rows <= since_iter before applying max_count.
+    worker4 = _Worker()
+    worker4.stats = [{"iter": 8}, {"iter": 9}]
+    server4 = ZmqControlServer(worker4, get_unique_ipc_addr(), os.urandom(32))
+    cursor_res = server4._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, since_iter=8, max_count=1)
+    )
+    assert [row.iter for row in cursor_res.stats] == [9]
+
+    # Configured attention-DP tp_size=2 preserves shared budget even before rank 1 reports.
+    worker5 = _Worker()
+    worker5.engine.max_stats_len = 2
+    worker5.engine.enable_attention_dp = True
+    worker5.mapping = SimpleNamespace(enable_attention_dp=True, tp_size=2)
+    server5 = ZmqControlServer(worker5, get_unique_ipc_addr(), os.urandom(32))
+    for it in (1, 2, 3):
+        worker5.stats = [{"iter": it, "attentionDpRank": 0}]
+        server5._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    worker5.stats = []
+    early_adp = server5._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [row.iter for row in early_adp.stats] == [1, 2, 3]
 
 
 @pytest.mark.parametrize("max_count", [0, 1])
@@ -402,6 +439,38 @@ def test_control_preserves_large_native_kv_event_batch(max_count: int) -> None:
         assert [event.event_id for event in first.events] + [
             event.event_id for event in second.events
         ] + [event.event_id for event in rest.events] == list(range(count + 1))
+
+        # Native ring eviction (gap in event_id) sets KvEventBatch.truncated=True on delivery.
+        ring_worker = _Worker()
+        ring_worker.events = [worker_event(0)[0], worker_event(1)[0]]
+        ring_server = ZmqControlServer(ring_worker, get_unique_ipc_addr(), os.urandom(32))
+        b0 = ring_server._get_kv_events(control_pb2.GetKvEventsRequest(max_count=1))
+        assert [e.event_id for e in b0.events] == [0] and not b0.truncated
+        ring_worker.events = [worker_event(2)[0], worker_event(3)[0]]
+        b1 = ring_server._get_kv_events(control_pb2.GetKvEventsRequest(max_count=1))
+        assert [e.event_id for e in b1.events] == [1] and not b1.truncated
+        # Finite native ring of size 2 evicts event 2 when event 4 arrives.
+        ring_worker.events = [worker_event(3)[0], worker_event(4)[0]]
+        b_evicted = ring_server._get_kv_events(control_pb2.GetKvEventsRequest())
+        assert [e.event_id for e in b_evicted.events] == [3, 4]
+        assert b_evicted.truncated is True
+
+        # V2 EventManager shares one monotonic event_id counter across layer groups.
+        lg_worker = _Worker()
+        lg_worker.events = [
+            {
+                "event_id": i,
+                "window_size": 0,
+                "attention_dp_rank": 0,
+                "layer_group_id": lg,
+                "data": {"type": "created", "num_blocks_per_cache_level": [1]},
+            }
+            for i, lg in ((0, 0), (1, 1), (2, 0))
+        ]
+        lg_server = ZmqControlServer(lg_worker, get_unique_ipc_addr(), os.urandom(32))
+        lg_batch = lg_server._get_kv_events(control_pb2.GetKvEventsRequest())
+        assert [e.event_id for e in lg_batch.events] == [0, 1, 2]
+        assert not lg_batch.truncated
         return
     rest = server._get_kv_events(control_pb2.GetKvEventsRequest())
     assert len(first.events) == count
@@ -1103,7 +1172,8 @@ def test_frontend_preserves_prompt_echo_for_pickled_response_batch(
 def test_frontend_snapshots_streaming_formatter_containers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from collections import OrderedDict
+    from collections import OrderedDict, defaultdict
+    from types import MappingProxyType
 
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
     proxy = _proxy("strict", os.urandom(32))
@@ -1126,13 +1196,28 @@ def test_frontend_snapshots_streaming_formatter_containers(
             postproc_args=PostprocArgs(num_prompt_tokens=1),
         ),
     )
+    defaultdict_request = GenerationRequest(
+        [1],
+        SamplingParams(max_tokens=8, detokenize=False),
+        streaming=True,
+        postproc_params=PostprocParams(
+            post_processor=lambda record, _: {
+                "nested": defaultdict(list, ids=record.outputs[0].token_ids),
+                "proxy": MappingProxyType({"ids": record.outputs[0].token_ids}),
+            },
+            postproc_args=PostprocArgs(num_prompt_tokens=1),
+        ),
+    )
     try:
         dict_result = proxy.submit(dict_request)
         ordered_result = proxy.submit(ordered_request)
+        dd_result = proxy.submit(defaultdict_request)
         _dispatch(proxy, dict_request.id, "a")
         _dispatch(proxy, dict_request.id, "b", final=True)
         _dispatch(proxy, ordered_request.id, "a")
         _dispatch(proxy, ordered_request.id, "b", final=True)
+        _dispatch(proxy, defaultdict_request.id, "a")
+        _dispatch(proxy, defaultdict_request.id, "b", final=True)
         proxy._frontend_postproc_pool.shutdown()
         assert dict_result.queue.get(timeout=2).res == {"ids": [97]}
         assert dict_result.queue.get(timeout=2).res == {"ids": [97, 98]}
@@ -1140,6 +1225,19 @@ def test_frontend_snapshots_streaming_formatter_containers(
         second_ordered = ordered_result.queue.get(timeout=2).res
         assert type(first_ordered) is OrderedDict and first_ordered == OrderedDict(ids=[97])
         assert type(second_ordered) is OrderedDict and second_ordered == OrderedDict(ids=[97, 98])
+        first_wrap = dd_result.queue.get(timeout=2).res
+        second_wrap = dd_result.queue.get(timeout=2).res
+        assert isinstance(first_wrap["nested"], defaultdict) and first_wrap["nested"]["ids"] == [97]
+        assert isinstance(second_wrap["nested"], defaultdict) and second_wrap["nested"]["ids"] == [
+            97,
+            98,
+        ]
+        assert isinstance(first_wrap["proxy"], MappingProxyType) and first_wrap["proxy"]["ids"] == [
+            97
+        ]
+        assert isinstance(second_wrap["proxy"], MappingProxyType) and second_wrap["proxy"][
+            "ids"
+        ] == [97, 98]
     finally:
         proxy.shutdown()
 
@@ -2122,6 +2220,89 @@ def test_control_stats_mm_key_roundtrip_preserves_non_digest_hashes() -> None:
     }
     with pytest.raises(ValueError, match="non-digest hash and a distinct uuid"):
         kv_event_from_native(bad)
+
+    # Native V1 key with 32-byte digest + lowercase uuid4().hex must populate protobuf uuid
+    # (not hash!), while native V2 additive 4-tuple preserves both 32-byte digest and uuid.
+    import uuid as uuid_mod
+
+    from tensorrt_llm._utils import KVCacheEventSerializer
+
+    digest32 = bytes(range(32))
+    lower_uuid = uuid_mod.uuid4().hex
+
+    class KVCacheStoredData:
+        def __init__(self, blocks):
+            self.parent_hash = None
+            self.blocks = blocks
+
+    native_block = SimpleNamespace(
+        block_hash=9,
+        tokens=[],
+        cache_salt=None,
+        cache_level=0,
+        priority=0,
+        mm_keys=[
+            (list(digest32), 0, lower_uuid),  # V1 3-tuple: uuid replaces hash
+            (list(digest32), 1, lower_uuid, True),  # V2 4-tuple: additive digest + uuid
+            (list(digest32), 2, None),  # digest only
+        ],
+    )
+    native_event = SimpleNamespace(
+        event_id=0,
+        window_size=0,
+        attention_dp_rank=None,
+        data=KVCacheStoredData([native_block]),
+    )
+    pb_ev = kv_event_from_native(
+        KVCacheEventSerializer.to_json_str(native_event), native_event=native_event
+    )
+    pb_keys = pb_ev.stored.blocks[0].mm_keys
+    assert pb_keys[0].hash == b"" and pb_keys[0].HasField("uuid") and pb_keys[0].uuid == lower_uuid
+    assert pb_keys[1].hash == digest32 and pb_keys[1].uuid == lower_uuid
+    assert pb_keys[2].hash == digest32 and not pb_keys[2].HasField("uuid")
+    rt_keys = kv_event_to_native(pb_ev)["data"]["blocks"][0]["mm_keys"]
+    assert rt_keys[0] == {"type": "mm_key", "start_offset": 0, "hash": lower_uuid}
+    assert rt_keys[1] == {
+        "type": "mm_key",
+        "start_offset": 1,
+        "hash": digest32.hex(),
+        "uuid": lower_uuid,
+    }
+    assert rt_keys[2] == {"type": "mm_key", "start_offset": 2, "hash": digest32.hex()}
+
+
+@pytest.mark.parametrize("action", ["suppress", "terminate"])
+def test_non_streaming_prompt_echo_hook_withhold_keeps_nonnegative_length(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import postproc_worker
+    from tensorrt_llm.llmapi.engine_client.postprocessor_hook import suppress
+
+    class _WithholdHook:
+        def __call__(self, chunk):
+            return suppress() if action == "suppress" else terminate("blocked")
+
+    monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
+    monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _Tokenizer())
+    monkeypatch.setattr(postproc_worker, "load_post_processor_hook", lambda _: _WithholdHook())
+    proxy = _proxy("strict", os.urandom(32))
+    proxy._configure_frontend_postproc(PostprocWorkerConfig(1, "tokenizer", "hook"))
+    try:
+        req = GenerationRequest(
+            [ord("p"), ord("q")],
+            SamplingParams(max_tokens=4, exclude_input_from_output=False),
+            streaming=False,
+        )
+        res = proxy.submit(req)
+        _dispatch(proxy, req.id, "x", final=True)
+        proxy._frontend_postproc_pool.shutdown()
+        chunk = res.queue.get(timeout=2)
+        assert isinstance(chunk, PostprocWorker.Output)
+        assert chunk.num_generated_tokens == 0
+        assert chunk.res.length == 0
+        assert chunk.res.token_ids == []
+    finally:
+        proxy.shutdown()
 
 
 def test_attached_frontend_init_negotiation_failure_cleans_up_resources(

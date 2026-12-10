@@ -299,13 +299,29 @@ class ZmqControlServer:
             stats_max = 1000
         maxlen = None if stats_max < 0 else stats_max
         self._stats_maxlen = maxlen
+        mapping = getattr(worker, "mapping", None)
+        parallel = getattr(worker.llm_args, "parallel_config", None)
+        adp_enabled = bool(
+            getattr(mapping, "enable_attention_dp", False)
+            or getattr(parallel, "enable_attention_dp", False)
+            or getattr(worker.engine, "enable_attention_dp", False)
+        )
+        tp_size = (
+            getattr(mapping, "tp_size", None)
+            or getattr(parallel, "tp_size", None)
+            or getattr(getattr(worker.engine, "dist", None), "tp_size", None)
+            or 1
+        )
+        self._stats_min_ranks = tp_size if adp_enabled and tp_size > 1 else 1
+        self._stats_ranks: set[int] = set()
         self._stats: deque[stats_pb2.IterationStats] = deque(maxlen=maxlen)
         # Native retention is per rank. A pull can contain more rows than the
         # history window, and a partial consume must retain the unread tail.
         self._partial_consume_tail: deque[stats_pb2.IterationStats] = deque()
         self._unread_stats: deque[stats_pb2.IterationStats] = deque()
         self._ipc_path: Path | None = None
-        self._kv_events: deque[stats_pb2.KvEvent] = deque()
+        self._kv_events: deque[tuple[stats_pb2.KvEvent, bool]] = deque()
+        self._kv_event_next_id: dict[int | None, int] = {}
 
     def start(self) -> None:
         self._thread.start()
@@ -567,53 +583,91 @@ class ZmqControlServer:
                 dp.sampled_at_unix_nanos = sampled
         return response
 
+    def _trim_unread_stats(self, latest_batch: list[stats_pb2.IterationStats]) -> None:
+        if not latest_batch or self._stats_maxlen is None:
+            return
+        # Mirror native shared attention-DP capacity (max_stats_len * tp_size)
+        # while preferring to evict oldest rows from over-represented ranks so a
+        # busier rank does not evict a quieter rank's unread rows on overflow.
+        rank_count = max(self._stats_min_ranks, len(self._stats_ranks))
+        cap = max(self._stats_maxlen * rank_count, len(latest_batch))
+        if len(self._unread_stats) <= cap:
+            return
+        overflow = len(self._unread_stats) - cap
+        counts_by_rank: dict[int, int] = {}
+        for row in self._unread_stats:
+            counts_by_rank[row.rank] = counts_by_rank.get(row.rank, 0) + 1
+        kept: list[stats_pb2.IterationStats] = []
+        for row in self._unread_stats:
+            if overflow > 0 and counts_by_rank[row.rank] > self._stats_maxlen:
+                counts_by_rank[row.rank] -= 1
+                overflow -= 1
+                continue
+            kept.append(row)
+        if overflow > 0:
+            kept = kept[overflow:]
+        self._unread_stats = deque(kept)
+
     def _get_iteration_stats(
         self, request: control_pb2.GetIterationStatsRequest
     ) -> control_pb2.GetIterationStatsResponse:
         worker = self._worker
-        buffered = len(self._partial_consume_tail) + len(self._unread_stats)
-        should_fetch = not request.consume or not request.max_count or buffered < request.max_count
+        has_since = request.HasField("since_iter")
+        since_iter = request.since_iter if has_since else None
+
+        def _eligible(row: stats_pb2.IterationStats) -> bool:
+            return since_iter is None or row.iter > since_iter
+
+        if request.consume and request.max_count:
+            if since_iter is None:
+                should_fetch = (
+                    len(self._partial_consume_tail) + len(self._unread_stats) < request.max_count
+                )
+            else:
+                eligible_buffered = 0
+                for queue in (self._partial_consume_tail, self._unread_stats):
+                    for row in queue:
+                        if row.iter > since_iter:
+                            eligible_buffered += 1
+                            if eligible_buffered >= request.max_count:
+                                break
+                    if eligible_buffered >= request.max_count:
+                        break
+                should_fetch = eligible_buffered < request.max_count
+        else:
+            should_fetch = True
+
         stats: list[stats_pb2.IterationStats] = []
         if should_fetch:
             rows = worker.fetch_stats()
             stats = [
                 iteration_stats_from_native(_as_dict(row, worker._stats_serializer)) for row in rows
             ]
+            for row in stats:
+                self._stats_ranks.add(row.rank)
             self._stats.extend(stats)
             self._unread_stats.extend(stats)
         if not request.consume:
-            if stats and self._stats_maxlen is not None:
-                batch_by_rank: dict[int, int] = {}
-                for row in stats:
-                    batch_by_rank[row.rank] = batch_by_rank.get(row.rank, 0) + 1
-                counts_by_rank: dict[int, int] = {}
-                kept_rev: list[stats_pb2.IterationStats] = []
-                for row in reversed(self._unread_stats):
-                    limit = max(self._stats_maxlen, batch_by_rank.get(row.rank, 0))
-                    seen = counts_by_rank.get(row.rank, 0)
-                    if seen < limit:
-                        counts_by_rank[row.rank] = seen + 1
-                        kept_rev.append(row)
-                kept_rev.reverse()
-                self._unread_stats = deque(kept_rev)
-            selected = [
-                row
-                for row in self._stats
-                if not request.HasField("since_iter") or row.iter > request.since_iter
-            ]
+            self._trim_unread_stats(stats)
+            selected = [row for row in self._stats if _eligible(row)]
             return control_pb2.GetIterationStatsResponse(
                 stats=selected[: request.max_count or None]
             )
-        total_unread = len(self._partial_consume_tail) + len(self._unread_stats)
-        count = min(request.max_count or total_unread, total_unread)
         out: list[stats_pb2.IterationStats] = []
-        while len(out) < count and self._partial_consume_tail:
-            out.append(self._partial_consume_tail.popleft())
-        while len(out) < count and self._unread_stats:
-            out.append(self._unread_stats.popleft())
-        if request.max_count and self._unread_stats:
-            # Pin unread tail from a partial consume so subsequent history-only
-            # polls cannot evict it.
+        limit = request.max_count or None
+        while (limit is None or len(out) < limit) and self._partial_consume_tail:
+            row = self._partial_consume_tail.popleft()
+            if _eligible(row):
+                out.append(row)
+        pulled_from_unread = False
+        while (limit is None or len(out) < limit) and self._unread_stats:
+            pulled_from_unread = True
+            row = self._unread_stats.popleft()
+            if _eligible(row):
+                out.append(row)
+        if request.max_count and pulled_from_unread and self._unread_stats:
+            # Pin only the remaining tail of the unread batch actually being
+            # consumed; leave untouched history-staged rows under bounded trim.
             self._partial_consume_tail.extend(self._unread_stats)
             self._unread_stats.clear()
         return control_pb2.GetIterationStatsResponse(stats=out)
@@ -621,12 +675,24 @@ class ZmqControlServer:
     def _get_kv_events(self, request: control_pb2.GetKvEventsRequest) -> stats_pb2.KvEventBatch:
         worker = self._worker
         if not request.max_count or len(self._kv_events) < request.max_count:
-            self._kv_events.extend(
-                kv_event_from_native(_as_dict(event, worker._kv_cache_events_serializer))
-                for event in worker.fetch_kv_cache_events()
-            )
+            for raw_event in worker.fetch_kv_cache_events():
+                ev = kv_event_from_native(
+                    _as_dict(raw_event, worker._kv_cache_events_serializer),
+                    native_event=raw_event,
+                )
+                # Native V1 and V2 EventManagers share one monotonic event_id counter
+                # across all layer groups on the same attention-DP rank.
+                stream_key = ev.dp_rank if ev.HasField("dp_rank") else None
+                expected = self._kv_event_next_id.get(stream_key, 0)
+                gap = ev.event_id > expected
+                self._kv_event_next_id[stream_key] = max(expected, ev.event_id + 1)
+                self._kv_events.append((ev, gap))
         count = min(request.max_count or len(self._kv_events), len(self._kv_events))
-        return stats_pb2.KvEventBatch(events=[self._kv_events.popleft() for _ in range(count)])
+        popped = [self._kv_events.popleft() for _ in range(count)]
+        return stats_pb2.KvEventBatch(
+            events=[ev for ev, _ in popped],
+            truncated=any(gap for _, gap in popped),
+        )
 
     def _admin(self, request: control_pb2.AdminRequest) -> control_pb2.AdminResponse:
         worker = self._worker

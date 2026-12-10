@@ -166,7 +166,7 @@ class CompletionOutput:
 
     @property
     def length(self) -> int:
-        return len(self.token_ids) - self._wire_prompt_len
+        return max(0, len(self.token_ids) - self._wire_prompt_len)
 
     @property
     def routed_experts(self) -> Optional[torch.Tensor]:

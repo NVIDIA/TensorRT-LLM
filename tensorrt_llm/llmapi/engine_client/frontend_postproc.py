@@ -5,12 +5,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import copy, deepcopy
 from queue import Empty, SimpleQueue
 from threading import Lock, Thread
 from time import monotonic
+from types import MappingProxyType
 from weakref import WeakSet
 
 import zmq
@@ -32,23 +32,31 @@ _CompletionState = tuple[list[int], int, object, int, int]
 def _snapshot_formatter_output(value: object) -> object:
     # Copy the formatter's containers while preserving opaque values that
     # the formatter may have embedded in them.
-    if type(value) not in (dict, OrderedDict, list, tuple, set, bytearray):
+    if not isinstance(value, (Mapping, list, tuple, set, bytearray)):
         return value
     memo: dict[int, object] = {}
     seen: set[int] = set()
+    proxies: list[MappingProxyType[object, object]] = []
     pending = [value]
     while pending:
         item = pending.pop()
         if id(item) in seen:
             continue
         seen.add(id(item))
-        if type(item) in (dict, OrderedDict):
-            pending.extend(item)
+        if isinstance(item, Mapping):
+            if isinstance(item, MappingProxyType):
+                proxies.append(item)
+            pending.extend(item.keys())
             pending.extend(item.values())
         elif type(item) is list or type(item) is tuple or type(item) is set:
             pending.extend(item)
         elif type(item) is not bytearray:
             memo[id(item)] = item
+    for proxy in reversed(proxies):
+        backing: dict[object, object] = {}
+        memo[id(proxy)] = MappingProxyType(backing)
+        for k, v in proxy.items():
+            backing[deepcopy(k, memo)] = deepcopy(v, memo)
     return deepcopy(value, memo)
 
 
