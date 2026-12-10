@@ -489,6 +489,7 @@ class RemoteMemDonor:
     device: Optional[int] = None
     prefer_gpu_numa_node: bool = True
     name: str = ""
+    required_bytes: int = 0  # standalone donors must publish the requested whole chunks
     host: str = ""
     _files: Optional[_DonorFiles] = None  # files written, withdrawn by close() or the finalizer
     # start_in_background()'s thread, joined by close().
@@ -535,6 +536,10 @@ class RemoteMemDonor:
     def _publish(
         self, extra_files: list[tuple[str, bytes]], meta_lines: list[str], timing: str
     ) -> None:
+        if self.nbytes < self.required_bytes:
+            raise RuntimeError(
+                f"{self.name} allocated {self.nbytes} of {self.required_bytes} required bytes"
+            )
         meta = "\n".join(
             [
                 "version 1",
@@ -566,7 +571,7 @@ class RemoteMemDonor:
                 f"host {self.host}",
                 f"pid {os.getpid()}",
                 f"transport {self.transport.kind}",
-                f"planned_bytes {self.nbytes}",
+                f"planned_bytes {self.required_bytes or self.nbytes}",
                 f"error {error!r}".replace("\n", " "),
                 "",
             ]
@@ -1186,12 +1191,16 @@ def _donor_for(
     device: Optional[int],
     *,
     prefer_gpu_numa_node: bool = True,
+    numa_node: int | None = None,
+    name: str | None = None,
 ) -> RemoteMemDonor:
     return make_donor(
         resolve_rendezvous_directory(remote_config.directory),
         remote_config.donor.size,
         remote_config.transport.kind,
         device=device,
+        numa_node=numa_node,
+        name=name,
         prefer_gpu_numa_node=prefer_gpu_numa_node,
         **DONOR_TRANSPORTS[remote_config.transport.kind].options_from(remote_config),
     )
@@ -1202,10 +1211,21 @@ def start_donation(
     device: int,
     *,
     prefer_gpu_numa_node: bool = True,
+    numa_node: int | None = None,
+    name: str | None = None,
+    require_full: bool = False,
 ) -> RemoteMemDonor:
     """Start donating ``remote_config.donor.size`` bytes of host memory near CUDA device `device`, in the background.
     Every start error, UCX device token resolution included, surfaces as the donor's failure marker."""
-    donor = _donor_for(remote_config, device, prefer_gpu_numa_node=prefer_gpu_numa_node)
+    donor = _donor_for(
+        remote_config,
+        device,
+        prefer_gpu_numa_node=prefer_gpu_numa_node,
+        numa_node=numa_node,
+        name=name,
+    )
+    if require_full:
+        donor.required_bytes = donor.nbytes
     directory = donor.directory
     donor.start_in_background()
     size = remote_config.donor.size

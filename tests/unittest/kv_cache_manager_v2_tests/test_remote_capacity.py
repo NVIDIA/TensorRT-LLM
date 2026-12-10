@@ -34,6 +34,7 @@ import threading
 import time
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -45,6 +46,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import (
     make_donor,
     scan_donors,
 )
+from tensorrt_llm.commands import remote_donor as donor_cli
+from tensorrt_llm.llmapi.llm_args import RemoteCacheConfig
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _ADDED_TEST_DIR = _TEST_DIR not in sys.path
@@ -101,6 +104,41 @@ class TestCapacityCheck(unittest.TestCase):
         self.assertEqual([f["name"] for f in failed], ["c"])
         self.assertEqual(failed[0]["planned_bytes"], 160 * _GIB)
         self.assertIn("OUT_OF_MEMORY", failed[0]["error"])
+
+    def test_standalone_donors_fence_duplicate_start_and_retire_dead_incarnation(self):
+        directory = Path(self.dir)
+        with donor_cli._donor_slot(directory, "slot-1") as old:
+            _publish(self.dir, old, 1)
+            (directory / f"claim.{old}.0").touch()
+            with self.assertRaisesRegex(RuntimeError, "already running"):
+                with donor_cli._donor_slot(directory, "slot-1"):
+                    self.fail("duplicate acquired slot")
+            self.assertEqual(scan_donors(self.dir)[0][0]["name"], old)
+
+        with donor_cli._donor_slot(directory, "slot-1") as replacement:
+            self.assertNotEqual(replacement, old)
+            self.assertEqual(scan_donors(self.dir), ([], []))
+            self.assertTrue((directory / f"claim.{old}.0").exists())
+
+    def test_standalone_requires_the_published_capacity(self):
+        class ShortTransport(remote_donor.DonorTransport):
+            kind = "nixl"
+
+            def start(self, donor):
+                donor.nbytes -= donor.chunk_bytes
+                donor._publish([], [f"segment 0 {donor.nbytes}"], "short")
+
+        config = RemoteCacheConfig.model_validate(
+            {"directory": self.dir, "donor": {"size": 2 * _GIB}}
+        )
+        with (
+            mock.patch.dict(remote_donor.DONOR_TRANSPORTS, nixl=ShortTransport),
+            self.assertRaisesRegex(RuntimeError, "required bytes"),
+        ):
+            donor_cli._serve(config, 0, None, "short", threading.Event())
+        published, failed = scan_donors(self.dir)
+        self.assertFalse(published)
+        self.assertEqual([f["planned_bytes"] for f in failed], [2 * _GIB])
 
     def test_a_donor_file_without_its_transport_is_malformed(self):
         """Every writer names its transport; a .meta or .failed without it counts as no donor."""
