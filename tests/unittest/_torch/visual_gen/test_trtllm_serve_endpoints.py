@@ -4369,6 +4369,8 @@ class TestPathResponseStartupCheck:
                 server_role=None,
                 metadata_server_cfg=None,
             )
+
+
 # =========================================================================
 # Response fast paths (spliced b64_json body, log trimming)
 # =========================================================================
