@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import concurrent.futures
 import dataclasses
 import ipaddress
@@ -57,6 +58,7 @@ from tensorrt_llm.llmapi.engine_client.grpc.errors import (
 from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import (
     RequestMapper,
     apply_prompt_truncation,
+    perf_metrics_emitted,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.session import RequestStream, SessionClient
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
@@ -560,6 +562,26 @@ def _queue_depth(queue: object) -> int:
     return 0
 
 
+def _log_engine_lost_close_error(task: asyncio.Task[None]) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.debug(f"Session close after engine loss failed: {exc!r}")
+
+
+def _drop_buffered_responses(queue: object) -> None:
+    """Drop unread responses from a ``_SyncQueue`` or ``queue.Queue``."""
+    if isinstance(queue, _SyncQueue):
+        queue._aq._q.clear()
+        return
+    mutex = getattr(queue, "mutex", None)
+    items = getattr(queue, "queue", None)
+    if mutex is not None and isinstance(items, collections.deque):
+        with mutex:
+            items.clear()
+
+
 # Bounded wait for the pending-result sweep at shutdown.
 _SHUTDOWN_SWEEP_TIMEOUT_S = 5.0
 
@@ -823,6 +845,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     logger.debug(f"gRPC proxy event loop teardown error (ignored): {exc!r}")
                 finally:
                     loop.close()
+                    # Clear only after teardown, so a concurrent shutdown() still waits for it.
+                    with self._shutdown_lock:
+                        if self._loop is loop:
+                            self._loop = None
+                        if self._thread is threading.current_thread():
+                            self._thread = None
 
         thread = threading.Thread(
             target=_thread_main,
@@ -1052,7 +1080,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 if self._cap_notice_gen == cap_gen_before:
                     self._capabilities.update(cast(ProtoMessage, info_resp.capabilities))
             except grpc.aio.AioRpcError:
-                pass
+                # The cached info may describe the previous engine instance.
+                self._server_info_cache = None
         if self._closing:
             return
         self._verify_tokenizer_fingerprint()
@@ -1082,13 +1111,17 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 self._handle_to_client.pop(handle, None)
         self._stop_entries_by_client.pop(client_id, None)
         self._wire_decode_logged_handles.discard(client_id)
+        self._drop_frag_states(client_id)
+        if handle is None or session_gen is None:
+            return None
+        return (handle, session_gen)
+
+    def _drop_frag_states(self, client_id: int) -> None:
+        """Drop the fragment reassembly state of every sequence of ``client_id``."""
         # The event-loop thread mutates _frag_states without _results_lock; list() snapshots the
         # keys in one C-level call so a concurrent insert cannot break this iteration.
         for key in [k for k in list(self._frag_states) if k[0] == client_id]:
             self._frag_states.pop(key, None)
-        if handle is None or session_gen is None:
-            return None
-        return (handle, session_gen)
 
     def _fail_all_pending_results(self, error: BaseException | str) -> None:
         """Deliver a terminal error to every pending GenerationResult so none hangs."""
@@ -1170,6 +1203,36 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             [ErrorResponse(client_id, "Failed to decode response payload", client_id)]
         )
 
+    def _engine_is_lost(self) -> bool:
+        return self._engine_dead or self._fatal_error is not None
+
+    def _stop_background_after_engine_lost(self) -> None:
+        """Cancel the health watch and close the session once the engine is declared lost."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        def _stop() -> None:
+            task = self._health_task
+            if task is not None and not task.done() and task is not asyncio.current_task():
+                task.cancel()
+            session = self._session
+            if session is not None and not self._closing:
+                close_task = loop.create_task(session.close(cancel_inflight=True))
+                close_task.add_done_callback(_log_engine_lost_close_error)
+
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is loop:
+            _stop()
+        else:
+            try:
+                loop.call_soon_threadsafe(_stop)
+            except RuntimeError:
+                pass
+
     def _mark_engine_lost(self, reason: str, *, log_detail: str | None = None) -> None:
         if self._engine_lost_notified:
             return
@@ -1180,6 +1243,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._verified_ready = False
         safe_reason = redact_addresses(reason, self.endpoint)
         self._set_fatal_error(RuntimeError(safe_reason))
+        self._stop_background_after_engine_lost()
         if self._on_engine_lost is not None:
             try:
                 self._on_engine_lost(self)
@@ -1190,7 +1254,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         lost_since: float | None = None
         while not self._closing:
             await asyncio.sleep(self._health_poll_interval)
-            if self._closing:
+            if self._closing or self._engine_is_lost():
                 return
             ok = False
             rpc_ok = False
@@ -1201,7 +1265,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 if control is None:
                     return
                 resp = cast("_HealthRespProto", await control.health(timeout=self._control_timeout))
-                if self._closing:
+                if self._closing or self._engine_is_lost():
                     return
                 rpc_ok = True
                 if resp.state == pb.control_pb2.HEALTH_STATE_DEAD:
@@ -1246,7 +1310,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                             return
                     verified_state = self._session.state
                     await self._on_session_reconnected()
-                    if self._closing:
+                    if self._closing or self._engine_is_lost():
                         return
                     if (
                         self._session is None
@@ -1289,7 +1353,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 finally:
                     self._reconnecting = False
 
-            if self._closing:
+            if self._closing or self._engine_is_lost():
                 return
 
             is_draining = (
@@ -1418,12 +1482,15 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         overflow_handles_to_abort.append(cleared)
                     overflow_err = ErrorResponse(
                         client_id,
-                        (
+                        EngineRequestError(
+                            pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
                             f"Slow consumer queue overflow: {self._max_queued_responses} "
-                            "unread responses buffered"
+                            "unread responses buffered",
                         ),
                         client_id,
                     )
+                    # The request is failed, so deliver the error ahead of the backlog.
+                    _drop_buffered_responses(queue)
                     if isinstance(queue, _SyncQueue):
                         queue.put_nowait(overflow_err)
                         async_queues_by_loop.setdefault(queue.loop, []).append(queue)
@@ -1731,6 +1798,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             ) as row_exc:
                 failed_cids.add(cid)
                 row_errors.append((cid, row_exc))
+                # The request fails here; no later row will clean up its fragment state.
+                self._drop_frag_states(cid)
                 generic_msg = "Failed to decode response payload"
                 step_rsps.append(
                     ZmqStepResponse(
@@ -1877,6 +1946,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         caps = self._caps_proto()
         caps_metrics = caps.metrics if caps.HasField("metrics") else None
         tb_supported = bool(caps_metrics is not None and caps_metrics.time_breakdown)
+        perf_supported = bool(caps_metrics is not None and caps_metrics.perf)
+        forced_perf = bool(caps_metrics is not None and caps_metrics.forced_perf)
         caps_sched = caps.sched if caps.HasField("sched") else None
         priority_supported = bool(
             caps_sched is not None
@@ -1897,11 +1968,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             and float(eff_priority) == DEFAULT_REQUEST_PRIORITY
         ):
             eff_priority = None
-        return_perf_requested = bool(
-            self._return_perf_metrics_default()
-            or getattr(request.sampling_params, "return_perf_metrics", False)
+        # Request the time breakdown only when RequestMapper also emits perf metrics.
+        perf_emitted = perf_metrics_emitted(
+            request.sampling_params,
+            default_perf=bool(self._return_perf_metrics_default()),
+            perf_supported=perf_supported,
+            forced_perf=forced_perf,
         )
-        eff_return_time_breakdown = return_perf_requested and tb_supported
+        eff_return_time_breakdown = perf_emitted and tb_supported
         # request.proto defines arrival_time_ns as a same-machine monotonic stamp, so only
         # send it over a Unix socket; a TCP engine may run on another host's clock.
         arrival_time_ns = (
@@ -2414,6 +2488,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
 
             loop = self._loop
             thread = self._thread
+            close_started = self._close_task is not None
             reentrant = (
                 loop is not None
                 and not loop.is_closed()
@@ -2431,15 +2506,19 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                             t.exception()
                         except (asyncio.CancelledError, Exception):
                             pass
-                        self._loop = None
-                        self._thread = None
+                        # _thread_main clears _loop and _thread once teardown has finished.
                         if not loop.is_closed():
                             loop.stop()
 
                     close_task.add_done_callback(_stop_after_close)
 
         if not reentrant:
-            if loop is not None and not loop.is_closed():
+            if close_started and thread is not None and threading.current_thread() is not thread:
+                # Another shutdown() already closed the session and stopped the loop; wait for
+                # the loop thread to finish its teardown.
+                if thread.is_alive():
+                    thread.join(timeout=5.0)
+            elif loop is not None and not loop.is_closed():
                 try:
                     fut = asyncio.run_coroutine_threadsafe(self._ensure_async_close(), loop)
                     fut.result(timeout=min(self._control_timeout + 5.0, 10.0))

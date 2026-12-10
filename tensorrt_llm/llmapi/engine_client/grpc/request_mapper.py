@@ -20,6 +20,7 @@ __all__ = [
     "MappedRequest",
     "RequestMapper",
     "apply_prompt_truncation",
+    "perf_metrics_emitted",
     "tokenize_stop_sequences",
 ]
 
@@ -44,6 +45,26 @@ class MappedRequest:
     stop_sequence_entries: list[tuple[int | str, tuple[int, ...]]] = dataclasses.field(
         default_factory=list
     )
+
+
+def perf_metrics_emitted(
+    sp: object | None, *, default_perf: bool, perf_supported: bool, forced_perf: bool
+) -> bool:
+    """Return whether a request asks the engine for perf metrics.
+
+    An explicit ``return_perf_metrics`` is always sent; a default (from ``LLM`` args or
+    ``default_perf``) only when the engine advertises perf metrics.  Nothing is sent when the
+    engine forces perf metrics on but does not support returning them.
+    """
+    sp_perf_flag = bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else False
+    from_llm_args = (
+        bool(getattr(sp, "_return_perf_metrics_from_llm_args", False)) if sp is not None else False
+    )
+    if forced_perf and not perf_supported:
+        return False
+    explicit_perf = sp_perf_flag and not from_llm_args
+    defaulted_perf = default_perf or (sp_perf_flag and from_llm_args)
+    return explicit_perf or (defaulted_perf and perf_supported)
 
 
 def apply_prompt_truncation(
@@ -749,20 +770,12 @@ class RequestMapper:
         caps_metrics = (
             self._caps.capabilities.metrics if self._caps.capabilities.HasField("metrics") else None
         )
-        perf_supported = bool(caps_metrics is not None and caps_metrics.perf)
-        forced_perf = bool(caps_metrics is not None and caps_metrics.forced_perf)
-        sp_perf_flag = bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else False
-        from_llm_args = (
-            bool(getattr(sp, "_return_perf_metrics_from_llm_args", False))
-            if sp is not None
-            else False
+        emit_perf = perf_metrics_emitted(
+            sp,
+            default_perf=bool(self._return_perf_metrics_default),
+            perf_supported=bool(caps_metrics is not None and caps_metrics.perf),
+            forced_perf=bool(caps_metrics is not None and caps_metrics.forced_perf),
         )
-        explicit_perf = sp_perf_flag and not from_llm_args
-        default_perf = self._return_perf_metrics_default or (sp_perf_flag and from_llm_args)
-        if forced_perf and not perf_supported:
-            emit_perf = False
-        else:
-            emit_perf = explicit_perf or (default_perf and perf_supported)
         want_tb = bool(return_time_breakdown)
         if sp is None and not (emit_perf or want_tb or return_decoding_stats):
             return

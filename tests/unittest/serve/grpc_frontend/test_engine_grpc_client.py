@@ -3015,3 +3015,193 @@ def test_grpc_proxy_review_followups_end_id_pickle_and_fragments() -> None:
     with pytest.raises(EngineProtocolError, match="sequence 1 at REQUEST_DONE"):
         proxy._reassemble_step_fragments(step)
     assert proxy._frag_states == {}
+
+
+def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
+    """Pin engine-lost teardown, typed slow-consumer errors, perf gating and state cleanup."""
+    from queue import Queue
+
+    from tensorrt_llm.executor import GenerationRequest, GenerationResult
+    from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import perf_metrics_emitted
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import (
+        GenerationExecutorGrpcProxy,
+        _FragmentAssemblyState,
+    )
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    def _make_proxy(*, max_queued_responses: int = 16384) -> GenerationExecutorGrpcProxy:
+        p = object.__new__(GenerationExecutorGrpcProxy)
+        p.endpoint = "127.0.0.1:50051"
+        p._closing = False
+        p._shutdown_lock = threading.Lock()
+        p.doing_shutdown = False
+        p._engine_dead = False
+        p._engine_lost_notified = False
+        p._on_engine_lost = None
+        p._fatal_error = None
+        p._error_queue = Queue()
+        p._healthy = True
+        p._verified_ready = True
+        p._reconnecting = False
+        p._control_timeout = 2.0
+        p._health_poll_interval = 0.0
+        p._max_queued_responses = max_queued_responses
+        p._llm_args = None
+        p._session_gen = 1
+        p._results = {}
+        p._results_lock = threading.Lock()
+        p._client_to_handle = {}
+        p._handle_to_client = {}
+        p._client_session_gen = {}
+        p._stop_entries_by_client = {}
+        p._frag_states = {}
+        p._wire_decode_logged_handles = set()
+        p._health_task = None
+        p._session = None
+        p._control = None
+        p._loop = None
+        p._thread = None
+        p._cap_notice_gen = 0
+        p._server_info_cache = None
+        p._capabilities = CapabilityCache()
+        p.postproc_config = SimpleNamespace(num_postprocess_workers=0)
+        return p
+
+    def _register(
+        proxy: GenerationExecutorGrpcProxy, client_id: int, handle: int
+    ) -> GenerationResult:
+        req = GenerationRequest(
+            prompt_token_ids=[1],
+            sampling_params=SamplingParams(max_tokens=10, end_id=2, pad_id=0),
+            streaming=True,
+        )
+        req.set_id(client_id)
+        res = GenerationResult(
+            req, background_error_handler=proxy._handle_background_error, executor=proxy
+        )
+        proxy._results[client_id] = res
+        proxy._client_to_handle[client_id] = handle
+        proxy._handle_to_client[handle] = client_id
+        proxy._client_session_gen[client_id] = 1
+        return res
+
+    def _token_row(handle: int, token: int, *, first: bool) -> wire_codec.FrameRow:
+        return wire_codec.FrameRow(
+            handle=handle,
+            seq=0,
+            tokens=[token],
+            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+            row_flags=wire_codec.ROW_FLAG_FIRST_ROW if first else 0,
+        )
+
+    # A lost engine stops the health watch before another health RPC or reconnect.
+    health_calls: list[float] = []
+
+    class _Control:
+        async def health(self, timeout: float) -> SimpleNamespace:
+            health_calls.append(timeout)
+            return SimpleNamespace(state=pb.control_pb2.HEALTH_STATE_SERVING)
+
+    watched = _make_proxy()
+    watched._control = _Control()
+    watched._engine_dead = True
+    asyncio.run(asyncio.wait_for(watched._watch_health(), timeout=2.0))
+    assert health_calls == []
+
+    # Declaring the engine lost cancels the health watch and closes the session.
+    closed: list[bool] = []
+
+    class _Session:
+        async def close(self, *, cancel_inflight: bool = True) -> None:
+            closed.append(cancel_inflight)
+
+    async def _lose_engine() -> asyncio.Task[None]:
+        p = _make_proxy()
+        p._loop = asyncio.get_running_loop()
+        p._session = _Session()
+        p._health_task = asyncio.create_task(asyncio.sleep(30))
+        p._mark_engine_lost("engine gone")
+        for _ in range(3):
+            await asyncio.sleep(0)
+        return p._health_task
+
+    health_task = asyncio.run(_lose_engine())
+    assert health_task.cancelled()
+    assert closed == [True]
+
+    # Slow-consumer overflow fails with a typed 503 error ahead of the unread backlog.
+    overflow = _make_proxy(max_queued_responses=2)
+    aborted: list[int] = []
+
+    class _AbortSession:
+        def abort_inflight_handle(
+            self, handle: int, *, reason: int = 0, send_cancel: bool = True
+        ) -> None:
+            del reason, send_cancel
+            aborted.append(handle)
+
+    overflow._session = _AbortSession()
+    overflow._thread = threading.current_thread()
+    res = _register(overflow, 1, 88)
+    for step_idx in range(3):
+        overflow._on_frame_rows(step_idx + 1, [_token_row(88, 10 + step_idx, first=step_idx == 0)])
+    assert aborted == [88]
+    assert res.queue.qsize() == 1
+    with pytest.raises(EngineRequestError, match="Slow consumer queue overflow") as overflow_exc:
+        res.result(timeout=5.0)
+    assert overflow_exc.value.code == pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
+    assert overflow_exc.value.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+
+    # The time breakdown follows the same perf gate as RequestMapper.
+    from_args = SimpleNamespace(return_perf_metrics=True, _return_perf_metrics_from_llm_args=True)
+    explicit = SimpleNamespace(return_perf_metrics=True, _return_perf_metrics_from_llm_args=False)
+    gate = {"default_perf": False, "forced_perf": False}
+    assert perf_metrics_emitted(from_args, perf_supported=False, **gate) is False
+    assert perf_metrics_emitted(from_args, perf_supported=True, **gate) is True
+    assert perf_metrics_emitted(explicit, perf_supported=False, **gate) is True
+    assert (
+        perf_metrics_emitted(explicit, default_perf=False, perf_supported=False, forced_perf=True)
+        is False
+    )
+
+    # A failed GetInfo after reconnect drops server info cached from the previous engine.
+    class _FailingControl:
+        async def get_info(self, timeout: float) -> object:
+            raise grpc.aio.AioRpcError(
+                grpc.StatusCode.UNAVAILABLE, grpc.aio.Metadata(), grpc.aio.Metadata(), "down"
+            )
+
+    stale = _make_proxy()
+    stale._control = _FailingControl()
+    stale._server_info_cache = object()
+    stale._last_iter_seen_by_rank = {}
+    stale._last_load_stat_key = None
+    stale._verify_tokenizer_fingerprint = lambda: None
+    stale._build_request_mapper = lambda: None
+    asyncio.run(stale._on_session_reconnected())
+    assert stale._server_info_cache is None
+
+    # A decode failure drops the fragment state of every sequence of that request.
+    leaking = _make_proxy()
+    leaking._thread = threading.current_thread()
+    _register(leaking, 5, 55)
+    pending = _FragmentAssemblyState()
+    pending.plp_active = True
+    leaking._frag_states = {(5, 1): pending, (6, 0): _FragmentAssemblyState()}
+
+    def _raise(step_rsp: object) -> None:
+        raise EngineProtocolError("broken continuation")
+
+    leaking._reassemble_step_fragments = _raise
+    leaking._on_frame_rows(1, [_token_row(55, 10, first=True)])
+    assert list(leaking._frag_states) == [(6, 0)]
+
+    # The event-loop thread clears _loop and _thread only after its teardown finishes.
+    looped = _make_proxy()
+    looped._start_event_loop_thread()
+    loop_thread = looped._thread
+    assert loop_thread is not None and looped._loop is not None
+    looped._loop.call_soon_threadsafe(looped._loop.stop)
+    loop_thread.join(timeout=5.0)
+    assert not loop_thread.is_alive()
+    assert looped._loop is None and looped._thread is None
