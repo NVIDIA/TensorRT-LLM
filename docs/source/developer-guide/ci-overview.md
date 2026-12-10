@@ -80,7 +80,7 @@ Example from `l0_a30.yml`:
         stage: pre_merge
         backend: pytorch
   tests:
-  - unittest/_torch/sampler/test_beam_search.py
+  - unittest/_torch/modeling/test_modeling_speculative.py
 ```
 
 ## Unit tests
