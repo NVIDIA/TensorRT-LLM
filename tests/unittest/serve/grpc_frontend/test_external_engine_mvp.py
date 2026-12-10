@@ -1532,3 +1532,23 @@ def test_llm_construction_via_env_endpoint_on_cpu(
             assert output.outputs[0].finish_reason == "stop"
         finally:
             llm.shutdown()
+
+
+def test_llm_rejects_malformed_env_endpoint_before_downloads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """LLM() validates TLLM_ENGINE_ENDPOINT before any tokenizer or model download."""
+    from tensorrt_llm.llmapi import LLM
+    from tensorrt_llm.llmapi import utils as llmapi_utils
+
+    downloads: list[str] = []
+
+    def _record_download(spec: str, **kwargs: object) -> Path:
+        downloads.append(spec)
+        return tmp_path / "missing"
+
+    monkeypatch.setattr(llmapi_utils, "download_hf_partial", _record_download)
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "bad host:1")
+    with pytest.raises(ValueError, match="TLLM_ENGINE_ENDPOINT"):
+        LLM(model=str(tmp_path), tokenizer="org/remote-tokenizer")
+    assert downloads == []

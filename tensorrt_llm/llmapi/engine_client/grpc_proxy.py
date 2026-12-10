@@ -643,8 +643,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 ``validate_engine_endpoint``.
             tokenizer: Frontend tokenizer used for stop strings and the CAP-02
                 fingerprint check.
-            llm_args: The ``LLM`` arguments the requests are mapped from.
-            hf_model_dir: Local model directory, used for metadata and the fingerprint.
+            llm_args: The ``LLM`` arguments; only ``return_perf_metrics`` is read, as the
+                default for requests that do not set it.
+            hf_model_dir: Local model directory used as the tokenizer source for the CAP-02
+                fingerprint check.
             tokenizer_dir: Local tokenizer directory when it differs from the model's.
             postproc_worker_config: Must not enable postprocess workers; detokenization
                 runs inline.
@@ -1566,14 +1568,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if step_res.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
             # REQUEST_DONE ends every sequence of the request, so no sibling sequence may
             # still be waiting for continuation rows.
+            # abort_request() may clear these keys from another thread, so pop each one once
+            # and skip keys that are already gone.
             sibling_keys = [k for k in list(self._frag_states) if k[0] == key[0] and k != key]
-            incomplete = [
-                k
-                for k in sibling_keys
-                if self._frag_states[k].plp_active or self._frag_states[k].tb_active
-            ]
+            incomplete: list[tuple[int, int]] = []
             for sibling_key in sibling_keys:
-                self._frag_states.pop(sibling_key, None)
+                sibling = self._frag_states.pop(sibling_key, None)
+                if sibling is not None and (sibling.plp_active or sibling.tb_active):
+                    incomplete.append(sibling_key)
             if incomplete and not is_cancelled_row:
                 self._frag_states.pop(key, None)
                 raise EngineProtocolError(

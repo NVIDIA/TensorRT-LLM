@@ -472,18 +472,23 @@ class BaseLLM:
             self._is_remote_engine_frontend = endpoint_env is not None
             self._is_attached_frontend = bool(
                 attach_env) or self._is_remote_engine_frontend
+            if self._is_remote_engine_frontend:
+                from .engine_client.grpc_proxy import validate_engine_endpoint
+
+                # Reject a malformed endpoint before any tokenizer or model download.
+                validate_engine_endpoint(endpoint_env)
             if self._is_remote_engine_frontend and kwargs.get(
                     "gpus_per_node") is None:
-                # Cover the whole parallel world so validation never probes GPUs.
-                parallel_sizes = (tensor_parallel_size,
-                                  kwargs.get("pipeline_parallel_size") or 1,
-                                  kwargs.get("context_parallel_size") or 1)
-                if all(
-                        isinstance(size, int) and not isinstance(size, bool)
-                        and size > 0 for size in parallel_sizes):
-                    kwargs["gpus_per_node"] = (parallel_sizes[0] *
-                                               parallel_sizes[1] *
-                                               parallel_sizes[2])
+                # Always set it to the whole parallel world so validation never probes
+                # GPUs; invalid sizes are still rejected by the args validators.
+                try:
+                    world_size = (
+                        int(tensor_parallel_size) *
+                        int(kwargs.get("pipeline_parallel_size") or 1) *
+                        int(kwargs.get("context_parallel_size") or 1))
+                except (TypeError, ValueError):
+                    world_size = 1
+                kwargs["gpus_per_node"] = max(1, world_size)
             if kwargs.get("backend") == "pytorch":
                 # This must precede TorchLlmArgs validators and GPU probes.
                 moe_config = kwargs.get("moe_config")
