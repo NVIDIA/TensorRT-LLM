@@ -464,14 +464,16 @@ class CSA2TrtllmAttention(TrtllmAttention):
 
     def _forward_gen_fmha(self, q, metadata, forward_args):
         """Stage this tile with its indices as bank rows, then attend with the ``gen_fmha`` core."""
-        from .gen_fmha import gen_sparse_attention
+        from .gen_fmha import gen_sparse_attention, validate_gen_fmha_output
 
-        if forward_args.output is None:
-            forward_args.output = torch.empty_like(q)
-        self.sparse_attn_predict(q, None, metadata, forward_args, bank=True)
         count = metadata.num_tokens
         state = getattr(forward_args.sparse_backend_args, "state", None)
         mxfp8 = None if state is None else state.output_mxfp8
+        if mxfp8 is None and forward_args.output is not None:
+            validate_gen_fmha_output(q, count, self.num_heads, forward_args.output, metadata)
+        if forward_args.output is None:
+            forward_args.output = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        self.sparse_attn_predict(q, None, metadata, forward_args, bank=True)
         gen_sparse_attention(
             forward_args.quant_q_buffer.view(count, self.num_heads, _HEAD_DIM),
             metadata,

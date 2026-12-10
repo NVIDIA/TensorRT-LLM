@@ -3074,24 +3074,22 @@ def test_selected_decode_prepare_controls_indexer_dispatch(
 
 
 @pytest.mark.cpu_only
-def test_sm103_gen_fmha_non_sm103_python_fail_closed(monkeypatch):
+def test_sm103_gen_fmha_non_sm103_python_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Non-SM103 capability and missing SM103 op fail closed in gen_fmha Python dispatch helpers."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
 
     gen_fmha.gen_fmha_device_supported.cache_clear()
-    gen_fmha._gen_fmha_sm103_op_supported.cache_clear()
     try:
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 0))
         assert not gen_fmha.gen_fmha_device_supported(0)
         assert not gen_fmha._gen_fmha_sm103_op_supported(0)
     finally:
         gen_fmha.gen_fmha_device_supported.cache_clear()
-        gen_fmha._gen_fmha_sm103_op_supported.cache_clear()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @torch.inference_mode()
-def test_sm103_gen_fmha_non_sm103_op_fail_closed(monkeypatch):
+def test_sm103_gen_fmha_non_sm103_op_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     """On non-SM103 CUDA GPUs, csa2_sparse_gen_fmha fails closed without module-level fused-decode skip."""
     import tensorrt_llm  # noqa: F401
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
@@ -3112,11 +3110,9 @@ def test_sm103_gen_fmha_non_sm103_op_fail_closed(monkeypatch):
                 torch.empty((4, 64, 512), device="cuda", dtype=torch.bfloat16),
             )
     gen_fmha.gen_fmha_device_supported.cache_clear()
-    gen_fmha._gen_fmha_sm103_op_supported.cache_clear()
     try:
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 0))
         assert not gen_fmha.gen_fmha_device_supported(dev)
         assert not gen_fmha._gen_fmha_sm103_op_supported(dev)
     finally:
         gen_fmha.gen_fmha_device_supported.cache_clear()
-        gen_fmha._gen_fmha_sm103_op_supported.cache_clear()

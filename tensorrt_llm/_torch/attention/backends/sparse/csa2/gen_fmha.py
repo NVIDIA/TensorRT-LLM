@@ -32,9 +32,11 @@ def gen_fmha_device_supported(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index) == (10, 3)
 
 
-@functools.cache
 def _gen_fmha_sm103_op_supported(device_index: int) -> bool:
-    """Whether the precompiled SM103 exact-softmax ``csa2_sparse_gen_fmha`` op is available."""
+    """Whether the precompiled SM103 exact-softmax ``csa2_sparse_gen_fmha`` op is available.
+
+    Relies on the C++ per-(device, CUDA context generation) cache rather than a duplicate Python cache.
+    """
     if not gen_fmha_device_supported(device_index):
         return False
     if not hasattr(torch.ops.trtllm, "csa2_sparse_gen_fmha_supported"):
@@ -51,16 +53,105 @@ def gen_fmha_fits(heads: int, width: int) -> bool:
 def staging_bank(metadata) -> tuple[int, int] | None:
     """``(base address, extra pool's first row)`` of a tile whose E4M3 pools ``CSA2TrtllmMetadata``
     allocated as one bank (``gen_fmha_bank``), in 512-byte rows from the primary pool's base; else None."""
-    bank = metadata.gen_fmha_bank
+    bank: tuple[torch.Tensor, int] | None = metadata.gen_fmha_bank
     if bank is None or bank[0].dtype != torch.float8_e4m3fn:
         return None
     backing, extra_row = bank
     return backing.data_ptr(), extra_row
 
 
+def _tensor_byte_range(tensor: torch.Tensor) -> tuple[int, int]:
+    if tensor.numel() == 0:
+        return 0, 0
+    max_off = 0
+    for dim in range(tensor.dim()):
+        stride = tensor.stride(dim)
+        if stride < 0:
+            raise ValueError("gen_fmha: negative tensor strides are unsupported")
+        if tensor.size(dim) > 1:
+            max_off += (tensor.size(dim) - 1) * stride
+    begin = tensor.data_ptr()
+    return begin, begin + (max_off + 1) * tensor.element_size()
+
+
+def _ranges_overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    return a[0] < a[1] and b[0] < b[1] and a[0] < b[1] and b[0] < a[1]
+
+
+def validate_gen_fmha_output(
+    q: torch.Tensor,
+    tokens: int,
+    heads: int,
+    output: torch.Tensor,
+    metadata,
+    device_index: int | None = None,
+) -> None:
+    """Validate a caller-supplied BF16 output BEFORE staging mutates ``q`` in place.
+
+    The native SM103 op supports padded non-overlapping BF16 strides; the CuTe fallback writes a
+    packed layout using only the output base pointer, so padded BF16 destinations are rejected when
+    falling back to CuTe instead of silently overwriting padding.
+    """
+    if tokens == 0:
+        return
+    dev = q.device
+    if device_index is None:
+        device_index = dev.index if dev.index is not None else torch.cuda.current_device()
+    if (
+        not output.is_cuda
+        or output.device != dev
+        or output.dtype != torch.bfloat16
+        or output.is_neg()
+        or output.data_ptr() % 16 != 0
+    ):
+        raise ValueError(
+            "gen_fmha BF16 output must be non-negated, 16-byte aligned CUDA BF16 on the query device"
+        )
+    shape = tuple(output.shape)
+    if shape == (tokens, heads * HEAD_DIM):
+        if output.stride(1) != 1 or (
+            tokens > 1 and (output.stride(0) < heads * HEAD_DIM or output.stride(0) % 8 != 0)
+        ):
+            raise ValueError("gen_fmha 2D BF16 output has invalid or overlapping strides")
+        packed = output.is_contiguous()
+    elif shape == (tokens, heads, HEAD_DIM):
+        if (
+            output.stride(2) != 1
+            or output.stride(1) < HEAD_DIM
+            or output.stride(1) % 8 != 0
+            or (
+                tokens > 1
+                and (output.stride(0) < heads * output.stride(1) or output.stride(0) % 8 != 0)
+            )
+        ):
+            raise ValueError("gen_fmha 3D BF16 output has invalid or overlapping strides")
+        packed = output.is_contiguous()
+    else:
+        raise ValueError(
+            f"gen_fmha BF16 output shape {shape} does not match ({tokens}, {heads}, {HEAD_DIM})"
+        )
+    out_range = _tensor_byte_range(output)
+    live_inputs: list[torch.Tensor | None] = [
+        q,
+        metadata.gen_fmha_bank[0] if metadata.gen_fmha_bank is not None else None,
+        metadata.prepared_indices[:tokens] if metadata.prepared_indices is not None else None,
+        metadata.prepared_lens[:tokens] if metadata.prepared_lens is not None else None,
+        getattr(metadata, "mla_bmm1_scale", None),
+        getattr(metadata, "mla_bmm2_scale", None),
+    ]
+    for tensor in live_inputs:
+        if tensor is not None and _ranges_overlap(out_range, _tensor_byte_range(tensor)):
+            raise ValueError("gen_fmha BF16 output must not alias live inputs")
+    if not _gen_fmha_sm103_op_supported(device_index) and not packed:
+        raise ValueError(
+            "gen_fmha CuTe fallback requires a packed contiguous BF16 output (padded strides "
+            "require the precompiled sm_103a native engine)"
+        )
+
+
 def _can_use_sm103_op(
     q8: torch.Tensor,
-    bank,
+    bank: tuple[torch.Tensor, int] | None,
     indices: torch.Tensor,
     lens: torch.Tensor,
     bmm1_scale: torch.Tensor,
@@ -76,6 +167,7 @@ def _can_use_sm103_op(
     if (
         not q8.is_cuda
         or q8.dtype != torch.float8_e4m3fn
+        or q8.is_neg()
         or not q8.is_contiguous()
         or q8.data_ptr() % 16 != 0
         or q8.shape[1:] != (HEADS, HEAD_DIM)
@@ -88,6 +180,7 @@ def _can_use_sm103_op(
         not backing.is_cuda
         or backing.device != dev
         or backing.dtype != torch.float8_e4m3fn
+        or backing.is_neg()
         or not backing.is_contiguous()
         or backing.data_ptr() % 16 != 0
         or backing.numel() < HEAD_DIM
@@ -97,6 +190,7 @@ def _can_use_sm103_op(
         not indices.is_cuda
         or indices.device != dev
         or indices.dtype != torch.int32
+        or indices.is_neg()
         or indices.dim() != 2
         or indices.size(1) <= 0
         or (indices.size(1) > 1 and indices.stride(1) != 1)
@@ -108,6 +202,7 @@ def _can_use_sm103_op(
         not lens.is_cuda
         or lens.device != dev
         or lens.dtype != torch.int32
+        or lens.is_neg()
         or lens.dim() != 1
         or (lens.size(0) > 1 and lens.stride(0) != 1)
     ):
@@ -115,10 +210,12 @@ def _can_use_sm103_op(
     if (
         not bmm1_scale.is_cuda
         or bmm1_scale.device != dev
+        or bmm1_scale.is_neg()
         or not bmm1_scale.is_contiguous()
         or bmm1_scale.numel() < 2
         or not bmm2_scale.is_cuda
         or bmm2_scale.device != dev
+        or bmm2_scale.is_neg()
         or not bmm2_scale.is_contiguous()
         or bmm2_scale.numel() < 1
     ):
@@ -127,6 +224,7 @@ def _can_use_sm103_op(
         not sinks.is_cuda
         or sinks.device != dev
         or sinks.dtype != torch.float32
+        or sinks.is_neg()
         or not sinks.is_contiguous()
         or sinks.numel() != HEADS
     ):
@@ -136,7 +234,10 @@ def _can_use_sm103_op(
             return False
         out_fp8, out_scale, positions, rope_table = mxfp8
         return (
-            all(t.is_cuda and t.device == dev and t.is_contiguous() for t in mxfp8)
+            all(
+                t.is_cuda and t.device == dev and not t.is_neg() and t.is_contiguous()
+                for t in mxfp8
+            )
             and out_fp8.dtype == torch.float8_e4m3fn
             and out_fp8.shape == (8, tokens, HEADS // 8 * HEAD_DIM)
             and out_fp8.data_ptr() % 32 == 0
@@ -156,6 +257,7 @@ def _can_use_sm103_op(
         and output.is_cuda
         and output.device == dev
         and output.dtype == torch.bfloat16
+        and not output.is_neg()
         and output.shape == q8.shape
         and output.data_ptr() % 16 == 0
         and output.stride(2) == 1
@@ -221,6 +323,19 @@ def gen_sparse_attention(
             bool(TRTLLM_ENABLE_PDL),
         )
         return
+
+    if mxfp8 is None:
+        if output is None:
+            raise ValueError(
+                "gen_fmha CuTe fallback requires a BF16 output tensor when mxfp8 is None"
+            )
+        validate_gen_fmha_output(q8, tokens, HEADS, output, metadata, device_index=device_index)
+        if not output.is_contiguous():
+            raise ValueError("gen_fmha CuTe fallback requires a packed contiguous BF16 output")
+        if sinks is not None and _ranges_overlap(
+            _tensor_byte_range(output), _tensor_byte_range(sinks)
+        ):
+            raise ValueError("gen_fmha BF16 output must not alias sinks")
 
     from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.launch_gb300 import (
         sparse_mla_attention_gb300,

@@ -836,7 +836,17 @@ def test_ratio2_group_large_decode_on_gen_fmha(monkeypatch, large_decode_cache):
     torch.cuda.synchronize()
 
 
-def _sm103_exact_inputs(tokens: int, max_keys: int, seed: int):
+def _sm103_exact_inputs(
+    tokens: int, max_keys: int, seed: int
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
     gen = torch.Generator(device="cuda").manual_seed(seed)
     bank_rows = max_keys + 64
     q_fp8 = (torch.randn(tokens, HEADS, DIM, device="cuda", generator=gen) * 0.5).to(
@@ -849,9 +859,9 @@ def _sm103_exact_inputs(tokens: int, max_keys: int, seed: int):
     idx = torch.randint(
         1, bank_rows - 32, (tokens, max_keys), device="cuda", generator=gen, dtype=torch.int32
     )
-    # Exercise contiguous TMA-2D path on early rows and gather path on the rest.
-    if max_keys >= 128 and tokens >= 4:
-        idx[2, :128] = torch.arange(1, 129, device="cuda", dtype=torch.int32)
+    # Exercise a fully live contiguous 128-key TMA-2D tile on row 10 (kept at full length) and gather on the rest.
+    if max_keys >= 128 and tokens > 10:
+        idx[10, :128] = torch.arange(1, 129, device="cuda", dtype=torch.int32)
     idx[:, -1] = spike
     lens = torch.full((tokens,), max_keys, device="cuda", dtype=torch.int32)
     for row, k in enumerate((1, 63, 64, 65, 127, 128, 129)):
@@ -875,22 +885,40 @@ def _ref_attention_fp32(
     idx: torch.Tensor,
     lens: torch.Tensor,
     sinks: torch.Tensor | None,
-):
-    """Independent FP32 reference returning both continuous-softmax and E4M3-P-softmax outputs."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Independent FP32 reference returning continuous-softmax and block-wise online E4M3-P outputs."""
     kv = bank[idx.long()].float()
     scores = torch.einsum("thd,tkd->thk", q.float(), kv) * SCALE
     mask = torch.arange(idx.shape[1], device=q.device)[None, :] < lens[:, None]
     scores = scores.masked_fill(~mask[:, None, :], float("-inf"))
-    m = scores.max(dim=-1, keepdim=True).values
-    p_exact = torch.exp(scores - m)
-    p_e4m3 = (p_exact * 448.0).to(torch.float8_e4m3fn).float()
-    sink_term = 0.0 if sinks is None else torch.exp(sinks[None, :, None] - m)
+    m_all = scores.max(dim=-1, keepdim=True).values
+    p_exact = torch.exp(scores - m_all)
+    sink_exact = 0.0 if sinks is None else torch.exp(sinks[None, :, None] - m_all)
     out_fp32 = torch.einsum("thk,tkd->thd", p_exact, kv) / (
-        p_exact.sum(-1, keepdim=True) + sink_term
+        p_exact.sum(-1, keepdim=True) + sink_exact
     )
-    out_e4m3p = torch.einsum("thk,tkd->thd", p_e4m3, kv) / (
-        p_e4m3.sum(-1, keepdim=True) + 448.0 * sink_term
-    )
+
+    # Online 128-key block E4M3-P reference keeping running numerator/denominator in FP32.
+    t_cnt, h_cnt, k_cnt = scores.shape
+    m_run = torch.full((t_cnt, h_cnt, 1), float("-inf"), device=q.device, dtype=torch.float32)
+    l_run = torch.zeros((t_cnt, h_cnt, 1), device=q.device, dtype=torch.float32)
+    o_run = torch.zeros((t_cnt, h_cnt, DIM), device=q.device, dtype=torch.float32)
+    for k0 in range(0, k_cnt, 128):
+        s_blk = scores[:, :, k0 : k0 + 128]
+        v_blk = kv[:, k0 : k0 + 128, :]
+        m_blk = s_blk.max(dim=-1, keepdim=True).values
+        m_new = torch.maximum(m_run, m_blk)
+        alpha = torch.where(torch.isfinite(m_run), torch.exp(m_run - m_new), 0.0)
+        p_blk = torch.where(
+            torch.isfinite(s_blk),
+            (torch.exp(s_blk - m_new) * 448.0).to(torch.float8_e4m3fn).float(),
+            0.0,
+        )
+        l_run = l_run * alpha + p_blk.sum(dim=-1, keepdim=True)
+        o_run = o_run * alpha + torch.einsum("thk,tkd->thd", p_blk, v_blk)
+        m_run = m_new
+    sink_e4m3 = 0.0 if sinks is None else 448.0 * torch.exp(sinks[None, :, None] - m_run)
+    out_e4m3p = o_run / (l_run + sink_e4m3)
     return out_fp32, out_e4m3p
 
 
@@ -901,9 +929,14 @@ def _ref_attention_fp32(
 )
 @pytest.mark.parametrize("max_keys", [128, 2048], ids=["swa128", "full2048"])
 @torch.inference_mode()
-def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(max_keys):
-    """Spiky logits, independent FP32 reference, one-key large-logit/large-sink invariants, boundary
-    lengths, RoPE bounds, writable-layout validation, FP8/MXFP8 epilogues, and CUDA Graph replay."""
+def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
+    max_keys: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spiky logits, independent FP32/FP64 references, bank[0]=NaN partial-tile isolation,
+    negative bmm1 scale, sink=90 subnormal-gain preservation, RoPE bounds, CuTe fallback stride
+    guards, writable-layout validation, FP8/MXFP8 epilogues, and CUDA Graph replay."""
+    from types import SimpleNamespace
+
     from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import inverse_rope_mxfp8
 
     assert torch.ops.trtllm.csa2_sparse_gen_fmha_supported()
@@ -940,10 +973,13 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(max_keys):
     gen_op(bank, q, idx, dec_lens, bmm1, bmm2, sinks, mx_out, mx_s, pos, cs, True)
     torch.cuda.synchronize()
 
-    # Compare against independent FP32 / E4M3-P ground truth and exact legacy CUDA reference.
-    ref_fp32, ref_e4m3p = _ref_attention_fp32(bank, q[:8], idx[:8], lens[:8], sinks)
-    assert _snr_db(dec_out[:8], ref_e4m3p) > 45.0
-    assert _snr_db(dec_out[:8], ref_fp32) >= _snr_db(ref[:8], ref_fp32) - 0.1
+    # Compare against independent FP32 / block-wise E4M3-P ground truth (including contiguous row 10).
+    check_rows = [0, 1, 2, 3, 4, 5, 6, 7, 10]
+    ref_fp32, ref_e4m3p = _ref_attention_fp32(
+        bank, q[check_rows], idx[check_rows], lens[check_rows], sinks
+    )
+    assert _snr_db(dec_out[check_rows], ref_e4m3p) > 45.0
+    assert _snr_db(dec_out[check_rows], ref_fp32) >= _snr_db(ref[check_rows], ref_fp32) - 0.1
     assert _snr_db(ctx_out, ref) > 100.0
     assert _snr_db(dec_out[0], ref[0]) > 100.0  # Spiky needle row bit-exact to exact softmax.
     assert _snr_db(dec_out, ref) > 75.0
@@ -963,7 +999,17 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(max_keys):
     assert torch.equal(mx_out[:, :-1].view(torch.uint8), exp_fp8[:, :-1].view(torch.uint8))
     assert (mx_out[:, -1].view(torch.uint8) == 0).all() and torch.equal(mx_s, exp_sf)
 
-    # One-key large-logit invariant (no log2(448)-mNew cancellation loss) + null sink + singleton [1,1] index.
+    # Unselected bank[0] = NaN must not poison partial-tile outputs (padding repeats first live key).
+    bank_nan = bank.clone()
+    bank_nan[0].view(torch.uint8).fill_(0x7F)  # E4M3 NaN
+    dec_nan = torch.empty_like(dec_out)
+    gen_op(bank_nan, q, idx, lens, bmm1, bmm2, sinks, dec_nan)
+    torch.cuda.synchronize()
+    assert dec_nan.isfinite().all()
+    assert torch.equal(dec_nan.view(torch.int16), dec_out.view(torch.int16))
+
+    # One-key large-logit invariant + sink=90 subnormal-gain preservation (BF16 & MXFP8 vs FP64)
+    # + large common logit/sink offset.
     q_big = torch.full((1, HEADS, DIM), 448.0, device="cuda", dtype=torch.float8_e4m3fn)
     bank_big = torch.zeros((4, DIM), device="cuda", dtype=torch.float8_e4m3fn)
     bank_big[1, :502] = 448.0
@@ -972,19 +1018,103 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(max_keys):
     lens1 = torch.ones((1,), device="cuda", dtype=torch.int32)
     out1 = torch.empty((1, HEADS, DIM), device="cuda", dtype=torch.bfloat16)
     gen_op(bank_big, q_big, idx1, lens1, bmm1, bmm2, None, out1)
-    # Large finite sink (84.0) must not overflow exp2(sinkLog2 - m) to 0.
+
     q_zero = torch.zeros_like(q_big)
-    sinks_hi = torch.full((HEADS,), 84.0, device="cuda", dtype=torch.float32)
-    out_sink = torch.empty_like(out1)
-    gen_op(bank_big, q_zero, idx1, lens1, bmm1, bmm2, sinks_hi, out_sink)
-    # Out-of-bounds RoPE positions clamp safely to row 0 without faulting.
+    bank_v448 = torch.zeros((4, DIM), device="cuda", dtype=torch.float8_e4m3fn)
+    bank_v448[1].fill_(448.0)
+    bmm1_unit = torch.tensor([1.0, 1.4426950408889634], device="cuda", dtype=torch.float32)
+    sinks_90 = torch.full((HEADS,), 90.0, device="cuda", dtype=torch.float32)
+    out_s90 = torch.empty_like(out1)
+    mx_s90 = torch.empty((8, 1, 4096), device="cuda", dtype=torch.float8_e4m3fn)
+    sf_s90 = torch.empty((8 * 128 * 128,), device="cuda", dtype=torch.uint8)
+    gen_op(bank_v448, q_zero, idx1, lens1, bmm1_unit, bmm2, sinks_90, out_s90)
+    gen_op(bank_v448, q_zero, idx1, lens1, bmm1_unit, bmm2, sinks_90, mx_s90, sf_s90, pos[:1], cs)
+    # Large common logit/sink offset: logit = 1000.0, sink = 1090.0 -> same gap -90.
+    q_off = torch.zeros_like(q_big)
+    q_off[:, :, 0] = 2.0
+    bank_off = bank_v448.clone()
+    bank_off[1, 0] = 448.0
+    bmm1_off = torch.tensor(
+        [1000.0 / 896.0, (1000.0 / 896.0) * 1.4426950408889634], device="cuda", dtype=torch.float32
+    )
+    sinks_1090 = torch.full((HEADS,), 1090.0, device="cuda", dtype=torch.float32)
+    out_s1090 = torch.empty_like(out1)
+    gen_op(bank_off, q_off, idx1, lens1, bmm1_off, bmm2, sinks_1090, out_s1090)
+
+    # Negative logit scale bmm1=[-ln(2), -1] across 2, 65 and 129 live keys (both reduction boundaries).
+    bmm1_neg = torch.tensor([-math.log(2.0), -1.0], device="cuda", dtype=torch.float32)
+    q_neg = torch.zeros((1, HEADS, DIM), device="cuda", dtype=torch.float8_e4m3fn)
+    q_neg[:, :, 0] = 1.0
+    bank_neg = torch.zeros((4, DIM), device="cuda", dtype=torch.float8_e4m3fn)
+    bank_neg[1, :] = 0.0
+    bank_neg[2, :] = 1.0
+    neg_outs = {}
+    for k_live in (2, 65, 129):
+        if k_live > max_keys:
+            continue
+        idx_neg = torch.full((1, max_keys), 2, device="cuda", dtype=torch.int32)
+        idx_neg[0, k_live - 1] = 1  # Place raw minimum 0.0 at the last live key across boundaries.
+        len_neg = torch.tensor([k_live], device="cuda", dtype=torch.int32)
+        out_neg = torch.empty((1, HEADS, DIM), device="cuda", dtype=torch.bfloat16)
+        gen_op(bank_neg, q_neg, idx_neg, len_neg, bmm1_neg, bmm2, None, out_neg)
+        neg_outs[k_live] = out_neg
+
+    # Out-of-bounds RoPE positions must match explicit row-0 rotation bitwise.
     oob_pos = pos.clone()
     oob_pos[0], oob_pos[1] = -5, tokens + 100
+    zero_pos = pos.clone()
+    zero_pos[0], zero_pos[1] = 0, 0
     mx_oob, mx_oob_s = torch.empty_like(mx_out), torch.empty_like(mx_s)
+    mx_z0, mx_z0_s = torch.empty_like(mx_out), torch.empty_like(mx_s)
     gen_op(bank, q, idx, dec_lens, bmm1, bmm2, sinks, mx_oob, mx_oob_s, oob_pos, cs, False)
+    gen_op(bank, q, idx, dec_lens, bmm1, bmm2, sinks, mx_z0, mx_z0_s, zero_pos, cs, False)
     torch.cuda.synchronize()
+
     assert torch.allclose(out1[0, 0].float(), bank_big[1].float(), atol=1.0, rtol=1e-3)
-    assert out_sink.isfinite().all() and (out_sink[0, 0, :502].float() > 0).all()
+    exp_s90_val = 448.0 / (1.0 + math.exp(90.0))
+    exp_s90_bf16 = torch.full_like(out_s90, exp_s90_val, dtype=torch.bfloat16)
+    assert torch.equal(out_s90.view(torch.int16), exp_s90_bf16.view(torch.int16))
+    assert torch.equal(out_s1090.view(torch.int16), exp_s90_bf16.view(torch.int16))
+    exp_s90_fp8, exp_s90_sf = inverse_rope_mxfp8(exp_s90_bf16.flatten(1), pos[:1], cs, 8)
+    assert torch.equal(mx_s90.view(torch.uint8), exp_s90_fp8.view(torch.uint8))
+    assert torch.equal(sf_s90, exp_s90_sf)
+
+    for k_live, out_neg in neg_outs.items():
+        # 1 key with score 0 (weight 1, V=0) and (k_live-1) keys with score 1 (weight 0.5, V=1).
+        expected = (0.5 * (k_live - 1)) / (1.0 + 0.5 * (k_live - 1))
+        exp_bf16 = torch.tensor(expected, device="cuda", dtype=torch.bfloat16)
+        assert torch.allclose(out_neg.float(), exp_bf16.float(), atol=1e-2, rtol=1e-2)
+
+    assert torch.equal(mx_oob.view(torch.uint8), mx_z0.view(torch.uint8))
+    assert torch.equal(mx_oob_s, mx_z0_s)
+
+    # Exercise gen_sparse_attention with padded BF16 (stride=32776): works natively, rejected cleanly
+    # on CuTe fallback without overwriting output padding or mutating q.
+    if max_keys <= 640:
+        pad_buf = torch.full((tokens, HEADS * DIM + 8), 11.0, device="cuda", dtype=torch.bfloat16)
+        pad_view = pad_buf[:, : HEADS * DIM].view(tokens, HEADS, DIM)
+        fake_meta = SimpleNamespace(
+            gen_fmha_bank=(bank, 0),
+            prepared_indices=idx,
+            prepared_lens=lens,
+            mla_bmm1_scale=bmm1,
+            mla_bmm2_scale=bmm2,
+        )
+        gen_fmha.gen_sparse_attention(q, fake_meta, sinks, pad_view)
+        torch.cuda.synchronize()
+        assert torch.equal(pad_view.view(torch.int16), dec_out.view(torch.int16))
+        assert (pad_buf[:, HEADS * DIM :] == 11.0).all()
+
+        pad_before = pad_buf.clone()
+        q_before = q.clone()
+        monkeypatch.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _dev: False)
+        with pytest.raises(ValueError, match="packed contiguous BF16"):
+            gen_fmha.validate_gen_fmha_output(q, tokens, HEADS, pad_view, fake_meta)
+        with pytest.raises(ValueError, match="packed contiguous BF16"):
+            gen_fmha.gen_sparse_attention(q, fake_meta, sinks, pad_view)
+        assert torch.equal(pad_buf.view(torch.int16), pad_before.view(torch.int16))
+        assert torch.equal(q.view(torch.uint8), q_before.view(torch.uint8))
+        monkeypatch.undo()
 
     # Non-writable zero-stride output, aliased output, and empty rope_cos_sin must be rejected.
     with pytest.raises(RuntimeError):
@@ -1048,34 +1178,47 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(max_keys):
     reason="SM103 exact-softmax Sparse MLA engine required",
 )
 @torch.inference_mode()
-def test_sm103_gen_fmha_high_batch_queue_wrap_concurrent_and_pdl_graph():
-    """Verify queue-wrap deadlock freedom (empty runs >= 16), concurrent multi-stream BF16+MXFP8
-    launches without shared counter races, all-empty batches, and high-batch PDL CUDA Graph replay."""
+def test_sm103_gen_fmha_high_batch_queue_wrap_concurrent_and_pdl_graph() -> None:
+    """Verify queue-wrap deadlock freedom (empty runs >= 16 with live tail on the SAME CTA 0),
+    concurrent multi-stream BF16+MXFP8 launches, all-empty batches, and high-batch PDL CUDA Graph."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import inverse_rope_mxfp8
 
     gen_op = torch.ops.trtllm.csa2_sparse_gen_fmha
     ctx_op = torch.ops.trtllm.csa2_sparse_context
     unit = torch.ones(1, device="cuda", dtype=torch.float32)
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
-    # 1. Queue-wrap deadlock test on both 10w (M=1200) and 12w (M=3600): CTA 0 sees 1 non-empty token
-    #    followed by >20 empty tokens and a non-empty tail, forcing full tokEmpty[16] wrap-around.
-    for tokens in (1200, 3600):
+    # 1. Queue-wrap deadlock test on both 10w (M=1200) and 12w (M=22*sms): CTA 0 sees live item 0,
+    #    19 consecutive empty items (wrapping tokEmpty[16]), and a live tail on CTA 0 at item 20.
+    for tokens, tail_tok in ((1200, 1200 - 1), (22 * sms, 20 * sms)):
         bank, q, idx, lens, bmm1, bmm2, sinks = _sm103_exact_inputs(tokens, 256, 700 + tokens)
         lens.zero_()
         lens[0] = 64
-        lens[-1] = 192
+        lens[tail_tok] = 192
         out = torch.full((tokens, HEADS, DIM), 7.0, device="cuda", dtype=torch.bfloat16)
         gen_op(bank, q, idx, lens, bmm1, bmm2, sinks, out)
         torch.cuda.synchronize()
         ref0 = torch.empty((1, HEADS, DIM), device="cuda", dtype=torch.bfloat16)
-        ref_last = torch.empty_like(ref0)
+        ref_tail = torch.empty_like(ref0)
         ctx_op(bank, q[:1].to(torch.bfloat16), unit, idx[:1], lens[:1], bmm1, bmm2, sinks, ref0)
         ctx_op(
-            bank, q[-1:].to(torch.bfloat16), unit, idx[-1:], lens[-1:], bmm1, bmm2, sinks, ref_last
+            bank,
+            q[tail_tok : tail_tok + 1].to(torch.bfloat16),
+            unit,
+            idx[tail_tok : tail_tok + 1],
+            lens[tail_tok : tail_tok + 1],
+            bmm1,
+            bmm2,
+            sinks,
+            ref_tail,
         )
         torch.cuda.synchronize()
-        assert _snr_db(out[:1], ref0) > 80.0 and _snr_db(out[-1:], ref_last) > 80.0
-        assert (out[1:-1] == 0).all()
+        assert (
+            _snr_db(out[:1], ref0) > 80.0 and _snr_db(out[tail_tok : tail_tok + 1], ref_tail) > 80.0
+        )
+        assert (out[1:tail_tok] == 0).all()
+        if tail_tok + 1 < tokens:
+            assert (out[tail_tok + 1 :] == 0).all()
 
     # 2. Concurrent overlapping 12w BF16 + MXFP8 launches on separate streams + all-empty batch.
     tokens = 1600
