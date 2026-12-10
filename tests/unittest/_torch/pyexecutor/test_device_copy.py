@@ -1288,7 +1288,7 @@ def test_check_mode_verifies_unchanged(monkeypatch):
     assert dst.tolist() == [7, 7, 7]
 
 
-def test_merges_now_and_ull_copy_sites():
+def test_merges_now_and_ull_copy_sites(monkeypatch):
     ull_h2d_sites = (
         CopySite.INPUT_IDS,
         CopySite.INPUT_DRAFT_TOKENS,
@@ -1306,6 +1306,9 @@ def test_merges_now_and_ull_copy_sites():
         device_copy.begin()
         assert device_copy.merges_now(_Site.H2D)
         assert not device_copy.merges_now(_Site.PLAIN)
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            assert not device_copy.merges_now(_Site.H2D)
         device_copy.flush()
         assert not device_copy.merges_now(_Site.H2D)
         device_copy.begin()
