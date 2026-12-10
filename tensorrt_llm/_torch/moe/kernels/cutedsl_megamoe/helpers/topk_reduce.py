@@ -206,12 +206,24 @@ def load_shared_term(
 
 
 @cute.jit
-def add_shared_term(acc: cute.Tensor, values: cute.Tensor, hidden_per_thread: cutlass.Constexpr[int]) -> None:
-    """Add the BF16 shared-term values into the FP32 accumulators, after the routed terms."""
-    for i in cutlass.range_constexpr(0, hidden_per_thread, 2):
-        acc[i], acc[i + 1] = cute.arch.add_packed_f32x2(
-            (acc[i], acc[i + 1]), (Float32(values[i]), Float32(values[i + 1]))
-        )
+def add_shared_term(
+    acc: cute.Tensor,
+    values: cute.Tensor,
+    hidden_per_thread: cutlass.Constexpr[int],
+    scalar_math: cutlass.Constexpr[bool] = False,
+    round_routed_before_shared: cutlass.Constexpr[bool] = False,
+) -> None:
+    """Add the shared term with optional scalar math and a BF16 routed rounding boundary."""
+    if cutlass.const_expr(round_routed_before_shared):
+        acc.store(acc.load().to(cutlass.BFloat16).to(cutlass.Float32))
+    if cutlass.const_expr(scalar_math):
+        for i in cutlass.range_constexpr(hidden_per_thread):
+            acc[i] = acc[i] + Float32(values[i])
+    else:
+        for i in cutlass.range_constexpr(0, hidden_per_thread, 2):
+            acc[i], acc[i + 1] = cute.arch.add_packed_f32x2(
+                (acc[i], acc[i + 1]), (Float32(values[i]), Float32(values[i + 1]))
+            )
 
 
 def _mixed_add_bf16_asm(n: int):
@@ -317,6 +329,7 @@ class TopkReduce:
         internode: Optional[Tuple[int, int, int]] = None,
         shared_term: bool = False,
         outlive_producer: bool = False,
+        round_routed_before_shared: bool = False,
     ) -> None:
         """``internode = (experts_per_rank, ranks_per_node, remote_node_slots)`` enables the ordered reduce
         with one BF16 node partial per remote node (design invariant I11): a token's local top-k cells
@@ -328,6 +341,9 @@ class TopkReduce:
         self.num_topk = int(num_topk)
         self.num_experts = None if num_experts is None else int(num_experts)
         self.combine_format = combine_format
+        self.round_routed_before_shared = bool(round_routed_before_shared)
+        if self.round_routed_before_shared and (not shared_term or combine_format.name != "bf16"):
+            raise ValueError("Routed-output rounding requires a shared term with BF16 combine.")
         # ``sm_arch=None`` means "Blackwell or newer", the greenfield default.
         # SM90 has no packed f32x2 math, so the Hopper MegaMoE kernel passes its
         # arch explicitly and gets the scalar form of _fma/_fmul below.
@@ -874,13 +890,15 @@ class TopkReduce:
                 if cutlass.const_expr(shared_live_word is None):
                     add_shared_term(
                         acc, load_shared_term(shared_term, token_idx, hidden_tile_idx, hidden_per_thread),
-                        hidden_per_thread,
+                        hidden_per_thread, scalar_math=self.use_scalar_math,
+                        round_routed_before_shared=self.round_routed_before_shared,
                     )
                 elif token_idx < live_rows_at(shared_live_word, shared_rows):
                     # Rows past the bound hold no shared output of this launch.
                     add_shared_term(
                         acc, load_shared_term(shared_term, token_idx, hidden_tile_idx, hidden_per_thread),
-                        hidden_per_thread,
+                        hidden_per_thread, scalar_math=self.use_scalar_math,
+                        round_routed_before_shared=self.round_routed_before_shared,
                     )
 
             out = cute.make_rmem_tensor((hidden_per_thread,), out_dtype)
@@ -1168,12 +1186,14 @@ class TopkReduce:
                 if cutlass.const_expr(shared_bound is None):
                     add_shared_term(
                         acc, load_shared_term(shared_term, token_idx, hidden_tile_idx, hidden_per_thread),
-                        hidden_per_thread,
+                        hidden_per_thread, scalar_math=self.use_scalar_math,
+                        round_routed_before_shared=self.round_routed_before_shared,
                     )
                 elif token_idx < shared_bound:
                     add_shared_term(
                         acc, load_shared_term(shared_term, token_idx, hidden_tile_idx, hidden_per_thread),
-                        hidden_per_thread,
+                        hidden_per_thread, scalar_math=self.use_scalar_math,
+                        round_routed_before_shared=self.round_routed_before_shared,
                     )
 
             out = cute.make_rmem_tensor((hidden_per_thread,), out_dtype)
@@ -1487,3 +1507,18 @@ class TopkReduce:
                     mark_alignment(dst, hidden_per_thread * out_dtype.width // 8),
                 )
                 worker_idx = worker_idx + worker_stride
+
+
+TopkReduce._reduce_static.set_name_prefix(
+    TopkReduce.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
+TopkReduce._reduce_bf16_ll.set_name_prefix(
+    TopkReduce.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
+TopkReduce._reduce_persistent.set_name_prefix(
+    TopkReduce.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

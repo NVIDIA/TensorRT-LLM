@@ -142,11 +142,13 @@ MOE_KERNELS: Dict[str, Tuple[object, str]] = {
     "tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op": (
         {
             "megamoe_activation_sf_bytes_per_row",
+            "megamoe_ladder",
             "run_cute_dsl_megamoe_nvfp4_blackwell",
             "set_active_megamoe_cute_buffer_cache",
             "set_active_megamoe_cute_weight_cache",
         },
-        "the MegaMoE CuTe DSL op: its launch, buffer / weight cache binding and SF row size",
+        "the MegaMoE CuTe DSL op: its launch, buffer / weight cache binding, SF row size and "
+        "capacity ladder (the dep16 target sizes its buckets with the op's own rungs)",
     ),
 }
 

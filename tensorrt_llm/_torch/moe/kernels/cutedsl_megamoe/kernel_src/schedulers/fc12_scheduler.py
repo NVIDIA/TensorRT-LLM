@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Composable grouped and phase-interleaved FC12 schedulers."""
 
 import math
@@ -118,6 +119,9 @@ def shared_expert_impl_requirements() -> dict:
         "shared_l2_position": OptionalRequirement(Optional[str]),
         "shared_work_id_mode": OptionalRequirement(Optional[str]),
         "shared_fc1_swizzle": OptionalRequirement(Optional[int]),
+        # True: the shared tiles cover the leading rows a runtime bound gives (``bind_shared_rows``) instead of every
+        # max_tokens_per_rank row; False (the default) keeps the static row count.
+        "shared_runtime_rows": OptionalRequirement(bool),
         "expert_sizes_ready_region": OptionalRequirement(str),
         "expert_sizes_ready_target": OptionalRequirement(int),
         "expert_sizes_ready_scope": OptionalRequirement(str),
@@ -155,7 +159,12 @@ class SharedExpertStreamMixin:
         self._routed_done = None
         self.shared_fc2_position = None
         self._shared_fc1_swizzle = 0
+        self._shared_runtime_rows = bool(impl_desc.get("shared_runtime_rows", False))
+        # Device: the runtime row bound of the shared tiles (``bind_shared_rows``), with shared_runtime_rows only.
+        self._shared_rows = None
         if not (impl_desc.get("shared_expert_stream", False) and problem_desc.get("shared_expert", False)):
+            if self._shared_runtime_rows:
+                raise ValueError("shared_runtime_rows bounds the shared expert tiles: it needs a shared expert stream.")
             return
         if not self.is_swap_ab:
             raise ValueError("shared_expert tiles need the swap-AB work tile layout.")
@@ -206,6 +215,28 @@ class SharedExpertStreamMixin:
         """The extra atomic counters the work-id worker carries for shared ids: one for FC1, one for FC2."""
         return 2 if self.shared_fc2_position is not None and self.shared_ids_atomic else 0
 
+    def bind_shared_rows(self, rows: Int32) -> None:
+        """Device, after ``assign_device_members`` and before the first claim (shared_runtime_rows only): the shared
+        tiles cover the leading ``rows`` rows of the launch, at most max_tokens_per_rank; the rows past them are never
+        computed."""
+        if not self._shared_runtime_rows:
+            raise ValueError("bind_shared_rows needs a scheduler built with shared_runtime_rows.")
+        self._shared_rows = cutlass.max(cutlass.min(Int32(rows), Int32(self._shared_token_count)), Int32(0))
+
+    def _shared_row_bound(self) -> Int32:
+        """The rows the shared tiles cover: every max_tokens_per_rank row, or the bound rows (trace-time choice)."""
+        if not self._shared_runtime_rows:
+            return Int32(self._shared_token_count)
+        if self._shared_rows is None:
+            raise ValueError("shared_runtime_rows: bind_shared_rows must run before the first shared claim.")
+        return self._shared_rows
+
+    def _shared_live_token_blocks(self) -> Int32:
+        """The token blocks the shared tiles cover (the static count without shared_runtime_rows)."""
+        if not self._shared_runtime_rows:
+            return Int32(self.shared_token_blocks)
+        return (self._shared_row_bound() + Int32(self._shared_tile_n - 1)) // Int32(self._shared_tile_n)
+
     @cute.jit
     def _assign_shared_expert_stream(self, block_idx: Tuple, device_workspace: DeviceWorkspace) -> None:
         if cutlass.const_expr(self._expert_sizes_ready_region is not None):
@@ -243,7 +274,7 @@ class SharedExpertStreamMixin:
         if cutlass.const_expr(phase_offset == 0 and self._shared_fc1_swizzle > 0):
             # L2 swizzle: every token block of one group of feature blocks before the next group.
             group_width = Int32(self._shared_fc1_swizzle)
-            group_tiles = group_width * Int32(self.shared_token_blocks)
+            group_tiles = group_width * self._shared_live_token_blocks()
             group = local_id // group_tiles
             in_group = local_id - group * group_tiles
             width = cutlass.min(group_width, feature_blocks - group * group_width)
@@ -256,7 +287,7 @@ class SharedExpertStreamMixin:
             # A fallback cluster's CTAs take their place in the logical preferred cluster their group claims for.
             cta_m = Int32(self._work_id_worker.cta_coord_in_preferred_cluster[0]) % Int32(self._shared_cluster_m)
         valid_tokens = cutlass.min(
-            Int32(self._shared_token_count) - token_block * Int32(self._shared_tile_n), Int32(self._shared_tile_n)
+            self._shared_row_bound() - token_block * Int32(self._shared_tile_n), Int32(self._shared_tile_n)
         )
         return SwapAbFc12WorkTileInfo(
             expert_idx=Int32(0),
@@ -279,6 +310,8 @@ class SharedExpertStreamMixin:
             local_id = next_id
             next_id = next_id + Int32(self.compute_cluster_count)
         phase_tiles = Int32(self._shared_phase_tiles[fc2])
+        if cutlass.const_expr(self._shared_runtime_rows):
+            phase_tiles = Int32(self._shared_feature_blocks[fc2]) * self._shared_live_token_blocks()
         work_tile = make_fc12_done_tile(True)
         if local_id < phase_tiles:
             work_tile = self._decode_shared_tile(local_id, fc2)

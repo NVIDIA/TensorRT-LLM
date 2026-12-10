@@ -188,6 +188,8 @@ The *Backend Capability Matrix* and *Quantization Support* tables: [`MOE_DEVELOP
 
 For DeepSeek-V4 and DeepSeek-V4.1 on `MEGAMOE_CUTEDSL`, `moe_config.megamoe_fuse_shared_expert: true` (prototype) runs the model's single FP8 block-scale shared expert inside the MegaMoE kernel instead of as a separate MLP. It applies on SM100 / SM103 under attention DP with `moe_tensor_parallel_size` 1, to the target, one-model MTP and draft MoE layers together: either all of them fuse or none does. Otherwise the shared expert stays separate, and on `MEGAMOE_CUTEDSL` a warning names the reason.
 
+On `MEGAMOE_CUTEDSL`, each bucket of tokens per rank runs a default kernel tactic picked for its MoE shape. Setting the environment variable `MEGAMOE_TACTIC_AUTOTUNE=1` (prototype), identically on every rank, tunes the tactic of each bucket instead during the engine's autotune warmup (`enable_autotuner`, on by default): the EP ranks time the default and a short list of candidates in lockstep, and every rank keeps the candidate whose slowest rank is fastest. It lengthens the warmup, sizes the symmetric workspaces for the candidates, and holds one more symmetric buffer per rank, sized for the largest bucket, from model build until that warmup ends; when the KV cache is sized without its estimation run, that buffer is still held and the KV cache comes out smaller. The GLM 5.2 high-throughput target is not used under it, and the Kimi K3 DEP16 target keeps its fixed tactics.
+
 ##### How to pin an implementation with `tactic`? (prototype)
 
 A backend names a family of implementations, picks one of them per layer, and falls back to CUTLASS when none of them can serve the layer. `moe_config.tactic` names the implementations themselves, by their id `provider.technique.kernel_name.quant`, and never falls back: a layer it applies to runs one of them or fails to build. (A MoE tactic selects implementations; it is unrelated to the autotuner's kernel tactics, which are still tuned inside the chosen implementation.)
@@ -415,7 +417,7 @@ Communication
 > - Coverage: B300 at `world_size` 4/8; GB300 and Vera Rubin NVL72 at 4/8/16/32, within one NVLink domain. All five models cover NVFP4 and W4A8_MXFP4_MXFP8.
 > - `MEGAMOE_*` requires `num_slots % moe_ep_size == 0` (`num_slots == num_experts` without EPLB).
 > - For MiniMax M3.1 Flash W4A8 attention-DP prefill at 16/32 GPUs, NVLINK_TWO_SIDED was faster than NVLINK_ONE_SIDED on GB300 and Rubin.
-> - The sweeps use balanced routing and request `--use_low_precision_moe_combine`. Real routing imbalance can change latency and backend rankings.
+> - The sweeps use balanced routing and request `--use_low_precision_moe_combine`. Real routing imbalance can change latency and backend rankings. On SM107, `MEGAMOE_CUTEDSL` now combines capacity rungs of at least 4096 tokens per rank in MXFP8 under this flag; the sweeps predate that and ran it in BF16.
 > - The decision tree is a fit to those sweeps, and may not be optimal for a specific workload. Meanwhile, results can become outdated as kernels and autotuning change. To push performance further, test the options yourself with `bench_moe`, as described in *Tuning a Specific Workload*.
 
 ### Hints for Making the Choice

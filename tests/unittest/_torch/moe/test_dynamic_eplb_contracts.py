@@ -19,6 +19,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any, List, Optional, Tuple
 
 import pytest
+from _torch.moe.megamoe_host_defs import SM107_CLUSTER_OCCUPANCY, load_megamoe_host_definitions
 
 pytestmark = pytest.mark.cpu_only
 
@@ -872,8 +873,13 @@ def test_executor_terminal_cleanup_propagates_prepare_failure_to_all_managers(mo
     assert len(executor._terminal_model_engines) == 2
 
 
-def test_pyexecutor_shutdown_tail_failure_is_retryable():
+def test_pyexecutor_shutdown_tail_failure_is_retryable(monkeypatch):
     events = []
+
+    module_name = "tensorrt_llm._torch.custom_ops.torch_custom_ops"
+    ops = ModuleType(module_name)
+    ops.MoERunner = SimpleNamespace(clear_all_workspaces=lambda: events.append("clear_workspaces"))
+    monkeypatch.setitem(sys.modules, module_name, ops)
 
     class AsyncWorkerMixin:
         pass
@@ -1005,6 +1011,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
         "listener_shutdown",
         "monitor_release",
         ("sampler_stop", 1),
+        "clear_workspaces",
         "release_graphs",
         "monitor_unregister",
         "resource_shutdown",
@@ -2046,15 +2053,20 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
     runner_cls = _extract_class(
         _TORCH_ROOT / "moe/custom_ops/cute_dsl_megamoe_custom_op.py",
         "Sm100MegaMoENvfp4Runner",
-        {"get_tuning_config", "_autotuner_inputs_pre_hook"},
+        {
+            "get_tuning_config",
+            "_autotuner_inputs_pre_hook",
+            "_profiling_workloads",
+            "_profiling_workload_inputs",
+        },
         {
             "TuningConfig": tuning_config,
             "DynamicTensorSpec": lambda *args: args,
             "ConstraintSpec": lambda *args: args,
-            "DistributedTuningStrategy": SimpleNamespace(MERGE="merge"),
-            "get_last_power_of_2_num_tokens_buckets": None,
-            "last_positive_power_of_2": None,
+            "DistributedTuningStrategy": SimpleNamespace(COLLECTIVE="collective"),
             "_megamoe_autotune_num_tokens": None,
+            "functools": functools,
+            "MEGAMOE_PROFILING_WORKLOADS": ("bal_full", "bal_partial", "recv_hotspot"),
         },
     )
     first, scalar, graph = runner_cls(), runner_cls(), runner_cls()
@@ -2067,13 +2079,21 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
 
     config = first.get_tuning_config()
     assert first.get_tuning_config() is config
+    # One profile per capacity bucket, tuned collectively across the EP ranks on three workloads.
+    assert config.dynamic_tensor_specs == ((0, 0, (8192,)),)
+    assert config.distributed_tuning_strategy == "collective"
+    assert [w.args for w in config.profiling_workloads] == [
+        ("bal_full",),
+        ("bal_partial",),
+        ("recv_hotspot",),
+    ]
+    assert all(w.func.__self__ is first for w in config.profiling_workloads)
     # The profiling pre-hook stays bound to the runner that built the config.
     assert config.inputs_pre_hook.__self__ is first
-    assert config.dynamic_tensor_specs == ((0, 0, None, None),)
     for runner in (scalar, graph):
         halo_config = runner.get_tuning_config()
         assert halo_config.inputs_pre_hook.__self__ is runner
-        assert halo_config.dynamic_tensor_specs == ((0, 0),)
+        assert halo_config.dynamic_tensor_specs == ((0, 0, (runner.max_tokens_per_rank,)),)
         assert halo_config.tune_max_num_tokens == runner.max_tokens_per_rank
     assert len(configs) == 3
 
@@ -2094,105 +2114,25 @@ def test_megamoe_runner_identity_is_built_once():
     assert builds == [1]
 
 
-def _autotune_helpers(torch):
-    source = _TORCH_ROOT / "moe/custom_ops/cute_dsl_megamoe_custom_op.py"
-    functions = {
-        "_autotune_pl_alpha",
-        "synthesize_profiling_topk",
-        "_token_back_ready_granularity_choices",
-        "_megamoe_tuning_op_name",
-        "_unpack_tactic",
-        "_is_pow2_in_range",
-        "validate_megamoe_tactic",
-        "_epi_flag_batch_for_tokens",
-        "_expand_megamoe_ready_tactics",
-        "_atomic_counter_twin",
-        "_load_balanced_work_ids",
-        "enumerate_megamoe_candidate_tactics",
-        "_default_megamoe_tactic_for_problem",
-        "_default_megamoe_tactic_for_key",
-        "_shape_tuned_megamoe_tactic",
-        "_megamoe_problem_key",
-        "_megamoe_weight_evict_first",
-        "_sm107_dsv4_pro_problem_key",
-        "_sm107_default_combine_dedup",
-        "_with_combine_dedup",
-        "_sm107_tactic_bucket",
-        "_sm107_glm52_problem_key",
-        "_sm107_dsv41_flash_problem_key",
-        "_sm107_kimi_k3_problem_key",
-        "_sm107_decode_tactic",
-        "_sm107_genphase_shape_tactic",
-        "default_megamoe_tactic",
-    }
-    constants = {
-        "MEGAMOE_TUNING_OP_PREFIX",
-        "_NVFP4_BLOCK_SIZE",
-        "_SUPPORTED_MMA_TILE_M",
-        "_SUPPORTED_MMA_TILE_N",
-        "_AUTOTUNE_PL_SEED",
-        "_DEFAULT_TOKEN_BACK_READY_GRANULARITY",
-        "_TOKEN_BACK_READY_GRANULARITIES",
-        "_TACTIC_LEN",
-        "_TACTIC_LEN_V5",
-        "_TACTIC_LEN_V4",
-        "_ATOMIC_COUNTER_TWIN_SM_VERSIONS",
-        "_LEGACY_TACTIC_LEN",
-        "_FLAG_BATCH_MAX",
-        "_GEOMETRIES",
-        "_TOKEN_BACK_MODES",
-        "_TOKEN_BACK_STORE_BINDING",
-        "_WORK_ID_MODE_CANDIDATES",
-        "_GROUP_HINTS",
-        "_FLAG_BATCHES",
-        "_EPI_FLAG_BATCH_SMALL",
-        "_EPI_FLAG_BATCH_LARGE",
-        "_EPI_FLAG_BATCH_TOKEN_THRESHOLD",
-        "_MEGAMOE_NONBULK_STANDALONE_TACTIC",
-        "_MEGAMOE_QUANTIZED_COMBINE_TACTIC",
-        "_MEGAMOE_NVFP4_COMBINE_BULK_MIN_TOKENS",
-        "_MEGAMOE_NVFP4_COMBINE_BULK_TACTIC",
-        "_SM107_DSV4_PRO_DEFAULT_TACTICS",
-        "_SM107_DSV4_PRO_COMBINE_DEDUP_TOKENS",
-        "_SM107_DSV41_FLASH_DEFAULT_TACTICS",
-        "_SM103_DSV41_FLASH_DEFAULT_TACTICS",
-        "_SM103_DSV41_FLASH_GROUPED_MAX_ROWS_PER_EXPERT",
-        "_SM103_DSV41_FLASH_SMALL_RUNG_TACTICS",
-        "_SM107_N128_LEAD27",
-        "_SM107_N128_LEAD14",
-        "_SM107_N256_LEAD14",
-        "_SM107_GENPHASE_SHAPE_TACTICS",
-        "_SM107_GENPHASE_TACTICS",
-        "_SM107_GENPHASE_MAX_TOKENS_PER_RANK",
-        "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_EXPERT",
-        "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_RANK",
-    }
-    tree = ast.parse(source.read_text())
-    nodes = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)]
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in functions:
-            nodes.append(node)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if any(isinstance(target, ast.Name) and target.id in constants for target in targets):
-                nodes.append(node)
-    namespace = {
-        "torch": torch if torch is not None else SimpleNamespace(bfloat16="torch.bfloat16"),
-        "math": math,
-        "functools": functools,
-        "Tuple": Tuple,
-        "List": List,
-        "Optional": Optional,
-        "Any": Any,
-        "logger": SimpleNamespace(debug=lambda *args: None),
-    }
-    exec(
-        compile(
-            ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(source), "exec"
-        ),
-        namespace,
+@pytest.fixture
+def megamoe_op(monkeypatch):
+    class Kernel:
+        def __init__(self, problem, implementation):
+            pass
+
+        @staticmethod
+        def problem_desc_require():
+            return {"swiglu_alpha": True}
+
+    module = load_megamoe_host_definitions(
+        monkeypatch,
+        "_megamoe_dynamic_eplb_cpu",
+        generic_kernel=Kernel,
+        genphase_kernel=Kernel,
+        max_active_clusters=lambda size, *args: SM107_CLUSTER_OCCUPANCY[size],
     )
-    return namespace
+    module.math = math
+    return module
 
 
 def test_megamoe_runner_cache_reuses_only_production_runners():
@@ -2277,36 +2217,21 @@ def test_megamoe_runner_cache_reuses_only_production_runners():
     assert len(created) == 4
 
 
-def _autotune_runner(helpers, sm):
-    return _extract_class(
-        _TORCH_ROOT / "moe/custom_ops/cute_dsl_megamoe_custom_op.py",
-        "Sm100MegaMoENvfp4Runner",
-        {
-            "__init__",
-            "get_valid_tactics",
-            "unique_id",
-            "_build_unique_id",
-            "_tactic_lookup_key",
-            "_build_tactic_key",
-            "_autotuner_inputs_pre_hook",
-        },
-        dict(helpers, get_sm_version=lambda: sm),
-    )
-
-
 @pytest.mark.parametrize("sm,tokens", [(100, 8192), (103, 8192), (100, 16384), (107, 8192)])
-def test_on_autotune_uses_distinct_tactics(sm, tokens):
-    helpers = _autotune_helpers(None)
-    off_key = helpers["_megamoe_tuning_op_name"](0)
-    on_key = helpers["_megamoe_tuning_op_name"](4)
-    assert off_key == "trtllm::cute_dsl_megamoe_nvfp4_blackwell"
-    assert "profile_v3:load_balance=1:alpha=1.5" in on_key
-    runner = _autotune_runner(helpers, sm)
+def test_on_autotune_uses_distinct_tactics(sm, tokens, megamoe_op):
+    megamoe_op.get_sm_version = lambda: sm
+    off_key = megamoe_op._megamoe_tuning_op_name(0)
+    on_key = megamoe_op._megamoe_tuning_op_name(4)
+    assert off_key == (
+        "trtllm::cute_dsl_megamoe_nvfp4_blackwell"
+        ":profile_v4:workloads=bal_full,bal_partial,recv_hotspot"
+    )
+    assert on_key != off_key and "alpha=1.5" in on_key and ":profile_v4:" in on_key
     world_size = 4 if sm == 107 else 16
     inputs = [SimpleNamespace(shape=(tokens,))]
 
     def tactics(helper_count, graph=False):
-        instance = runner(
+        instance = megamoe_op.Sm100MegaMoENvfp4Runner(
             local_rank=0,
             world_size=world_size,
             num_topk=6,
@@ -2315,7 +2240,7 @@ def test_on_autotune_uses_distinct_tactics(sm, tokens):
             intermediate_size_per_partition=3072,
             expand_intermediate_size_per_partition=6144,
             max_tokens_per_rank=tokens,
-            output_dtype=helpers["torch"].bfloat16,
+            output_dtype=megamoe_op.torch.bfloat16,
             gate_up_clamp=10.0,
             combine_format="bf16" if sm == 107 else "16e2m1xbf16",
             helper_expert_count=helper_count,
@@ -2327,7 +2252,13 @@ def test_on_autotune_uses_distinct_tactics(sm, tokens):
     assert all(t[10] == "expert" for t in off)
     for count in (2, 3):
         on = tactics(count)
-        assert on == tactics(count, graph=True)
+        if sm in (100, 103):
+            assert on == tactics(count, graph=True)
+        else:
+            with pytest.raises(
+                RuntimeError, match="Device READY generation is supported on SM100/103"
+            ):
+                tactics(count, graph=True)
         # The provider sizes the combine-dedup default only for a helper-free runner.
         assert not any(t[11] for t in on)
         assert all(t in on for t in off if not t[11])
@@ -2351,9 +2282,9 @@ def single_thread_torch(request):
     return torch
 
 
-def test_on_autotune_builds_balanced_powerlaw_input(single_thread_torch):
+def test_on_autotune_builds_balanced_powerlaw_input(single_thread_torch, megamoe_op):
     torch = single_thread_torch
-    helpers = _autotune_helpers(torch)
+    megamoe_op.torch = torch
     kwargs = dict(
         num_tokens=8192,
         num_topk=6,
@@ -2363,22 +2294,22 @@ def test_on_autotune_builds_balanced_powerlaw_input(single_thread_torch):
         device=torch.device("cpu"),
         source_rank=0,
     )
-    routes = helpers["synthesize_profiling_topk"](**kwargs)
-    assert torch.equal(routes, helpers["synthesize_profiling_topk"](**kwargs))
+    routes = megamoe_op.synthesize_profiling_topk(**kwargs)
+    assert torch.equal(routes, megamoe_op.synthesize_profiling_topk(**kwargs))
     counts = torch.bincount(routes.reshape(-1), minlength=8 * 52).view(8, 52)
     assert bool((counts[:, 1:] >= counts[:, :-1]).all())
     per_rank = counts.sum(1)
     assert int(per_rank.max() - per_rank.min()) <= 1
     assert bool((counts[:, -1] > 0).all())
 
-    uniform = helpers["synthesize_profiling_topk"](**{**kwargs, "alpha": 0.0})
+    uniform = megamoe_op.synthesize_profiling_topk(**{**kwargs, "alpha": 0.0})
     expected = (torch.arange(8192 * 6) % (8 * 52)).view(8192, 6)
     assert torch.equal(uniform, expected)
 
     # Exercise rotation when a source's assignment count is not divisible by EP.
     total = torch.zeros(8, 52, dtype=torch.long)
     for source in range(8):
-        routes = helpers["synthesize_profiling_topk"](
+        routes = megamoe_op.synthesize_profiling_topk(
             **{**kwargs, "num_tokens": 127, "source_rank": source}
         )
         total += torch.bincount(routes.flatten(), minlength=8 * 52).view(8, 52)
@@ -2386,9 +2317,10 @@ def test_on_autotune_builds_balanced_powerlaw_input(single_thread_torch):
     assert (total[:, 1:] >= total[:, :-1]).all()
 
 
-def test_kimi_k3_autotune_prepares_balanced_ranks_and_hot_experts(single_thread_torch):
+def test_kimi_k3_autotune_prepares_balanced_ranks_and_hot_experts(single_thread_torch, megamoe_op):
     torch = single_thread_torch
-    runner_cls = _autotune_runner(_autotune_helpers(torch), sm=107)
+    megamoe_op.torch = torch
+    runner_cls = megamoe_op.Sm100MegaMoENvfp4Runner
     world_size, topk, home_experts = 16, 16, 896 // 16
     tokens = 512
     activation = torch.zeros(tokens, 1, dtype=torch.uint8)
@@ -2690,6 +2622,7 @@ def test_fused_comm_chunk_routes_once_after_recording_the_planner_input(mode, ta
     _extract_function(source, "_record_routes", namespace)
     _extract_function(source, "_leading_rows", namespace)
     _extract_function(source, "_num_rows", namespace)
+    _extract_function(source, "fused_route_quant_admits", namespace)
     _extract_class(source, "MoEScheduler", {"_try_fused_route_quant"}, namespace)
     scheduler_cls = _extract_class(
         source, "FusedCommMoEScheduler", {"_forward_chunk"}, namespace, bases=("MoEScheduler",)

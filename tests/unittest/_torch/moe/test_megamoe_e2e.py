@@ -308,7 +308,7 @@ def _check_draft_bank(mapping: Mapping, rank: int, world_size: int) -> None:
         _assert_on_all_ranks(None if torch.equal(slot, eager) else "draft graph differs")
 
 
-def _run(one_round: bool) -> list:
+def _run(one_round: bool, sm107_shared_parity: bool = False) -> list:
     """This rank's checks; returns the default path's mid outputs on the CPU for the one-round comparison."""
     from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
     from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain import (
@@ -436,7 +436,7 @@ def _run(one_round: bool) -> list:
 
         torch.manual_seed(1702 + rank)
         calls = []
-        for shape, patterns in _SHAPES.items():
+        for shape, patterns in () if sm107_shared_parity else _SHAPES.items():
             for pattern, counts in enumerate(patterns):
                 for variant in _VARIANTS if pattern == 0 else ("base",):
                     # Both passes draw every input, so the one-round pass gets the same mid inputs.
@@ -522,6 +522,23 @@ def _run(one_round: bool) -> list:
                 if not all(map(torch.equal, *routes)):
                     problems.append(f"route+quant of the partials differs at {rows} rows")
             return f"{label}: {problems}" if problems else None
+
+        if sm107_shared_parity:
+            for rows in (31, 32, 127, 128, 1023):
+                counts = [rows] * world_size
+                x = torch.randn((rows, _HIDDEN_SIZE), dtype=torch.bfloat16)
+                routed = separate.compute_routed_output(x, None, None, counts, True).clone()
+                expected = routed.float() + shared_reference(x)
+                separate_out = separate(x, all_rank_num_tokens=counts).clone()
+                fused_out = layers[0](x, all_rank_num_tokens=counts)
+                separate_error = _rel_rms(separate_out, expected)
+                fused_error = _rel_rms(fused_out, expected)
+                _assert_on_all_ranks(
+                    None
+                    if fused_error <= separate_error * _ERROR_RATIO
+                    else f"{rows} rows: fused rel-RMS {fused_error}, separate {separate_error}"
+                )
+            return []
 
         staged, kernels = [], []
         resolve = op.Sm100MegaMoENvfp4Runner._resolve_kernel_descriptor
@@ -830,3 +847,21 @@ def test_megamoe_e2e() -> None:
             assert torch.equal(got, expected), (
                 f"rank {rank}, mid call {i}: one-round output differs"
             )
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.device_count() < _WORLD_SIZE
+    or get_sm_version() != 107,
+    reason="Requires four SM107 GPUs",
+)
+def test_sm107_shared_expert_output_parity() -> None:
+    if mpi_world_size() > 1:
+        pytest.skip("Spawns its own worker processes")
+    with MPIPoolExecutor(
+        max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path,)
+    ) as executor:
+        futures = [executor.submit(_run, False, True) for _ in range(_WORLD_SIZE)]
+        for future in futures:
+            future.result()

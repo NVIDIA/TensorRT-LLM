@@ -3,6 +3,7 @@
 """The FP8 shared expert fused into the MegaMoE CuteDSL kernel: weight layout, input buffers and the
 standalone MXFP8 quantization of its input."""
 
+import weakref
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -22,6 +23,10 @@ _CLUSTER_ROWS = 512
 
 # Per-(device, bucket rows, hidden) MXFP8 activation buffers, shared by every MoE layer.
 _ACTIVATION_BUFFERS: Dict[Tuple[str, int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
+# Per-(device, bucket rows, hidden) SM107 shared-expert outputs, shared by every MoE layer.
+_OUTPUT_BUFFERS: weakref.WeakValueDictionary[Tuple[str, int, int], torch.Tensor] = (
+    weakref.WeakValueDictionary()
+)
 
 
 def shared_activation_buffers(
@@ -32,7 +37,10 @@ def shared_activation_buffers(
     buffers = _ACTIVATION_BUFFERS.get(key)
     if buffers is None:
         buffers = (
-            torch.empty((max_tokens, hidden), dtype=torch.float8_e4m3fn, device=device),
+            # Zeroed once. The SM107 kernel computes whole token tiles, so the rows past a launch's
+            # last token in its last tile hold zeros or an earlier launch's input; their outputs are
+            # never read.
+            torch.zeros((max_tokens, hidden), dtype=torch.float8_e4m3fn, device=device),
             torch.zeros(
                 (pad_up(max_tokens, 128) * hidden // _MXFP8_BLOCK,),
                 dtype=torch.uint8,
@@ -41,6 +49,17 @@ def shared_activation_buffers(
         )
         _ACTIVATION_BUFFERS[key] = buffers
     return buffers
+
+
+def shared_output_buffer(max_tokens: int, hidden: int, device: torch.device) -> torch.Tensor:
+    """The BF16 (rows, hidden) output of one launch bucket's fused shared expert on SM107."""
+    key = (str(device), int(max_tokens), int(hidden))
+    buffer = _OUTPUT_BUFFERS.get(key)
+    if buffer is None:
+        buffer = _OUTPUT_BUFFERS[key] = torch.empty(
+            (max_tokens, hidden), dtype=torch.bfloat16, device=device
+        )
+    return buffer
 
 
 @triton.jit
@@ -191,4 +210,9 @@ def build_shared_expert_weights(shared_experts, hidden_size: int) -> Optional[di
     }
 
 
-__all__ = ["build_shared_expert_weights", "mxfp8_quantize_megamoe", "shared_activation_buffers"]
+__all__ = [
+    "build_shared_expert_weights",
+    "mxfp8_quantize_megamoe",
+    "shared_activation_buffers",
+    "shared_output_buffer",
+]

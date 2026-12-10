@@ -471,6 +471,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 ll_encoded=True,
                 num_experts=self.expert_count,
                 shared_term=self.reduce_shared_output,
+                round_routed_before_shared=self.round_routed_before_shared,
                 outlive_producer=self.shared_expert,
             )
         )
@@ -902,9 +903,12 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_weight: Optional[cute.Tensor] = None,  # (1, shared_intermediate_downproj, shared_output)
         shared_fc2_weight_sf: Optional[cute.Tensor] = None,  # (1, packed)
         shared_output: Optional[cute.Tensor] = None,  # (max_tokens_per_rank, shared_output) BF16, local
+        # Iff shared_runtime_rows: the launch's rows; the shared tiles cover the leading ones only.
+        shared_num_tokens: Optional[Int32] = None,
     ) -> None:
         """Launch generation-phase dispatch, fused FC12, and the optional top-k reduce."""
         check_reduce_operand_alignment(output_activation=output_activation, shared_output=shared_output)
+        self._check_shared_rows_operand(shared_num_tokens)
 
         helper_ready_bundle = (hot_expert_weight_ready_flags, hot_expert_weight_ready_generation)
         if cutlass.const_expr(
@@ -1210,6 +1214,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             shared_fc2_output_tma_atom,
             shared_fc2_output_tma_tensor,
             shared_fc2_output,
+            shared_num_tokens,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1487,6 +1492,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_output_tma_atom: Optional[cute.CopyAtom],
         shared_fc2_output_tma_tensor: Optional[cute.Tensor],
         shared_fc2_output: Optional[cute.Tensor],
+        shared_rows: Optional[Int32],
     ):
         """Compose scheduler, mainloop, epilogue, and the workspace tail reset."""
         self._mainloop.materialize_codegen_members()
@@ -1576,6 +1582,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             expert_remap=expert_remap,
             die=die,
         )
+        self._bind_shared_rows(shared_rows)
         scheduler = self.scheduler
 
         fc2_spin_threshold = (intermediate_gateup + self._mainloop.cta_tile_m - 1) // self._mainloop.cta_tile_m
@@ -1929,6 +1936,11 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                     iket.range_pop()
 
         self._device_workspace.remove_device_members()
+
+
+BlockScaledSwapAbGenphaseMoeKernel._kernel.set_name_prefix(
+    BlockScaledSwapAbGenphaseMoeKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 __all__ = ["BlockScaledSwapAbGenphaseMoeKernel"]

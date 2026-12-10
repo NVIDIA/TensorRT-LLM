@@ -21,7 +21,10 @@ class TopkReduceDedup:
     _threads: ClassVar[int] = 128
     _hidden_per_thread: ClassVar[int] = 16  # one 32 B (ld/st.256) access of bf16 per slot
 
-    def __init__(self, hidden: int, world_size: int, combine_format: CombineFormat) -> None:
+    def __init__(
+        self, hidden: int, world_size: int, combine_format: CombineFormat,
+        *, round_routed_before_shared: bool = False,
+    ) -> None:
         if combine_format.is_quantized or combine_format.act_dtype is not cutlass.BFloat16:
             raise ValueError("TopkReduceDedup supports the BF16 combine format only.")
         if world_size > 32:
@@ -29,6 +32,7 @@ class TopkReduceDedup:
         self.hidden = int(hidden)
         self.world_size = int(world_size)
         self.combine_format = combine_format
+        self.round_routed_before_shared = bool(round_routed_before_shared)
         if self.hidden % self._hidden_per_thread != 0:
             raise ValueError(f"hidden ({self.hidden}) must be divisible by {self._hidden_per_thread}.")
         self.hidden_tiles = self.hidden // self._hidden_per_thread
@@ -116,7 +120,10 @@ class TopkReduceDedup:
                         acc[i], acc[i + 1] = cute.arch.fma_packed_f32x2(value_pair, one_pair, (acc[i], acc[i + 1]))
 
             if cutlass.const_expr(shared_term is not None):
-                add_shared_term(acc, shared_reg, hidden_per_thread)
+                add_shared_term(
+                    acc, shared_reg, hidden_per_thread,
+                    round_routed_before_shared=self.round_routed_before_shared,
+                )
 
             out = cute.make_rmem_tensor((hidden_per_thread,), out_dtype)
             out.store(acc.load().to(out_dtype))
@@ -125,6 +132,11 @@ class TopkReduceDedup:
                 out,
                 mark_alignment(dst, hidden_per_thread * out_dtype.width // 8),
             )
+
+
+TopkReduceDedup._reduce_bf16.set_name_prefix(
+    TopkReduceDedup.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 __all__ = ["TopkReduceDedup"]

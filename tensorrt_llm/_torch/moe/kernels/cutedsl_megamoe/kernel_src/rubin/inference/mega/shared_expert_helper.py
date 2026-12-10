@@ -29,6 +29,7 @@ def shared_kernel_problem_requirements() -> dict:
         "shared_output_size": OptionalRequirement(Optional[int]),
         # Add ``shared_output`` into ``output_activation`` in the separate reduce launch.
         "reduce_shared_output": OptionalRequirement(bool),
+        "round_routed_before_shared": OptionalRequirement(bool),
     }
 
 
@@ -42,6 +43,10 @@ def shared_kernel_impl_requirements() -> dict:
         # Shared FC1 L2 swizzle: walk the tiles G feature blocks at a time so fewer weight bytes are live (0: off,
         # unset: the kernel's default).
         "shared_fc1_swizzle": OptionalRequirement(Optional[int]),
+        # True: the shared tiles cover the launch's leading ``shared_num_tokens`` rows (a runtime operand) instead of
+        # every max_tokens_per_rank row, so a launch that fills part of its bucket skips the rest; False (the
+        # default) keeps the static row count and the operand list.
+        "shared_runtime_rows": OptionalRequirement(bool),
     }
 
 
@@ -94,10 +99,16 @@ class SharedExpertKernelMixin:
         self.shared_work_id_mode = impl_desc.get("shared_work_id_mode")
         self.shared_fc1_swizzle = impl_desc.get("shared_fc1_swizzle")
         self.reduce_shared_output = bool(problem_desc.get("reduce_shared_output", False))
+        self.round_routed_before_shared = bool(problem_desc.get("round_routed_before_shared", False))
+        if self.round_routed_before_shared and (not self.reduce_shared_output or self.combine_format.name != "bf16"):
+            raise ValueError("Routed-output rounding requires shared output reduction with BF16 combine.")
+        self.shared_runtime_rows = bool(impl_desc.get("shared_runtime_rows", False))
         if not self.shared_expert:
             stray = [key for key, value in supplied.items() if value is not None]
             if self.reduce_shared_output:
                 stray.append("reduce_shared_output")
+            if self.shared_runtime_rows:
+                stray.append("shared_runtime_rows")
             if position is not None:
                 stray.append("shared_l2_position")
             if self.shared_work_id_mode is not None:
@@ -203,8 +214,9 @@ class SharedExpertKernelMixin:
             {
                 **resolved_impl_desc,
                 "communication_enabled": False,
-                # Communication off makes the bulk path the local FC2 TMA store.
+                # Keep the local TMA layout and warpgroup ownership; runtime rows use predicated stores.
                 "fc2_use_bulk": True,
+                "fc2_predicate_tokens": self.shared_runtime_rows,
                 "reduce_topk_in_kernel": False,
                 "token_back_push_data": False,
                 # shared_output is a plain local tensor; only the routed combine plane is self-validating.
@@ -230,7 +242,19 @@ class SharedExpertKernelMixin:
             "shared_l2_position": position if position is not None else self._shared_l2_position_request,
             "shared_work_id_mode": self.shared_work_id_mode,
             "shared_fc1_swizzle": fc1_swizzle if fc1_swizzle is not None else self.shared_fc1_swizzle,
+            # Only when set, so a kernel built without it resolves the scheduler exactly as before.
+            **({"shared_runtime_rows": True} if self.shared_runtime_rows else {}),
         }
+
+    def _check_shared_rows_operand(self, shared_num_tokens) -> None:
+        """``shared_num_tokens`` is passed iff the kernel is built with shared_runtime_rows."""
+        if (shared_num_tokens is not None) != self.shared_runtime_rows:
+            raise ValueError("shared_num_tokens is passed iff the kernel is built with shared_runtime_rows.")
+
+    def _bind_shared_rows(self, shared_rows) -> None:
+        """Device, right after the scheduler's ``assign_device_members``: bound its shared tiles by the rows."""
+        if self.shared_runtime_rows:
+            self.scheduler.bind_shared_rows(shared_rows)
 
     def _shared_smem_kwargs(self) -> dict:
         """Epilogue SMEM arguments that widen the routed scratch for the shared FC1 / FC2 staging."""
@@ -283,6 +307,8 @@ class SharedExpertKernelMixin:
             + f"_l2{self.shared_l2_position}"
             + (f"_fc1sw{self.scheduler._shared_fc1_swizzle}" if self.scheduler._shared_fc1_swizzle else "")
             + ("_reduced" if self.reduce_shared_output else "")
+            + ("_rounded" if self.round_routed_before_shared else "")
+            + ("_rows" if self.shared_runtime_rows else "")
         )
 
     def _shared_fake_arguments(self, fake_tensor, tokens: int) -> dict:
@@ -297,7 +323,10 @@ class SharedExpertKernelMixin:
         shared_activation_sf_elements = round_up(tokens, 128) * round_up(shared_hidden // shared_vec, 4)
         shared_fc1_weight_sf_columns = round_up(shared_gateup, 128) * round_up(shared_hidden // shared_vec, 4)
         shared_fc2_weight_sf_columns = round_up(shared_output_size, 128) * round_up(shared_downproj // shared_vec, 4)
+        # A runtime scalar, never a compile-time constant: one compiled kernel serves every row count.
+        rows = dict(shared_num_tokens=Int32(0)) if self.shared_runtime_rows else {}
         return dict(
+            **rows,
             shared_activation=fake_tensor(
                 self.shared_quant_kind.activation_dtype, (tokens, shared_hidden), (1, 0), {}, 16
             ),

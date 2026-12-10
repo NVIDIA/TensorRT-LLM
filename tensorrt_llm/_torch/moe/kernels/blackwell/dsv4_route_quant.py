@@ -1664,6 +1664,96 @@ def dsv4_route_nvfp4_quant(
     return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
 
 
+@functools.cache
+def dsv4_route_nvfp4_quant_variants(
+    num_experts: int,
+    hidden_size: int,
+    max_tokens: int,
+    logit_partials: bool = False,
+    max_router_rows: Optional[int] = None,
+) -> tuple[tuple[int, bool], ...]:
+    """The (logit partial count, CTA scoring) pairs ``dsv4_route_nvfp4_quant`` compiles for launches
+    of 1 to ``max_tokens`` tokens: FP32 logits at any count and, with ``logit_partials``, the
+    partials of a router of up to ``router_logit_partials.MAX_ROWS`` rows, taken whole or as a row
+    slice (the launch counts the slice's tokens and keeps the router's partial count). A router can
+    have more rows than a launch has tokens (a forward's chunks slice one router), up to
+    ``max_router_rows`` when given."""
+    from tensorrt_llm._torch.custom_ops import router_logit_partials as router_partials
+
+    # CTA scoring only switches off above a token count, so the two ends of a range give both values.
+    variants = {(1, _cta_scoring(n, num_experts)) for n in (1, max_tokens)}
+    if logit_partials:
+        router_rows = router_partials.MAX_ROWS
+        if max_router_rows is not None:
+            router_rows = min(router_rows, max_router_rows)
+        for rows in range(1, router_rows + 1):
+            for small_m in (False, True):
+                splits = router_partials.row_splits(rows, num_experts, hidden_size, small_m)
+                if splits:
+                    variants.update(
+                        (splits, _cta_scoring(n, num_experts)) for n in (1, min(rows, max_tokens))
+                    )
+    return tuple(sorted(variants))
+
+
+def warm_dsv4_route_nvfp4_quant(
+    num_experts: int,
+    top_k: int,
+    routed_scaling_factor: float,
+    hidden_size: int,
+    weights_dtype: torch.dtype,
+    max_tokens: int,
+    *,
+    staged_index_dtype: Optional[torch.dtype] = None,
+    remap: bool = False,
+    mxfp8: bool = False,
+    replicas: bool = False,
+    logit_partials: bool = False,
+    count: bool = False,
+    count_mask: bool = False,
+    max_router_rows: Optional[int] = None,
+    drop_rows: bool = False,
+) -> int:
+    """Compile, without launching, every kernel ``dsv4_route_nvfp4_quant`` takes for launches of 1
+    to ``max_tokens`` tokens with these settings, so that none compiles inside a serving step: which
+    one a launch takes depends on its token count and router (``dsv4_route_nvfp4_quant_variants``).
+
+    The launches stage into a bucket whose ids are ``staged_index_dtype`` (None: they do not stage),
+    pass ``slot_of_expert`` if ``remap``, MXFP8 buffers if ``mxfp8``, a replica table if
+    ``replicas``, warmup-placement counters if ``count`` (with a row mask if ``count_mask``), a
+    live-row word if ``drop_rows`` (staged launches only), and no routing tables or dynamic EP, and
+    their routers have at most ``max_router_rows`` rows (None: any router that hands over logit
+    partials). Returns the number of kernels this call compiled (none that an earlier launch or
+    warm-up compiled)."""
+    variants = dsv4_route_nvfp4_quant_variants(
+        num_experts, hidden_size, max_tokens, logit_partials, max_router_rows
+    )
+    cache_info = getattr(_compile, "cache_info", None)
+    compiled_before = cache_info().currsize if cache_info else 0
+    for splits, cta_scoring in variants:
+        # The arguments of dsv4_route_nvfp4_quant's launch, in the same form: one _compile entry.
+        _compile(
+            num_experts,
+            top_k,
+            routed_scaling_factor,
+            hidden_size,
+            weights_dtype,
+            (),
+            staged_index_dtype,
+            remap,
+            count,
+            count_mask,
+            mxfp8,
+            replicas,
+            num_local=num_experts,
+            cta_scoring=cta_scoring,
+            splits=splits,
+            dynamic_ep=(0, 0),
+            drop_rows=drop_rows,
+        )
+    return cache_info().currsize - compiled_before if cache_info else len(variants)
+
+
 def dsv4_route(
     router_logits: torch.Tensor,
     selection_bias: torch.Tensor,

@@ -106,6 +106,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
     megamoe_activation_sf_bytes_per_row,
+    megamoe_ladder,
 )
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
@@ -233,10 +234,6 @@ COMBINE_FORMAT = "bf16"
 MAX_TOP_K = 16
 #: FC1 rows are stored as alternating groups of this many gate rows and up rows.
 FC1_GATE_UP_INTERLEAVE = 16
-#: Rungs of the per-rank token bucket ladder, by architecture (each rung is one compiled kernel).
-BUCKET_RUNGS_RUBIN = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
-BUCKET_RUNGS_BLACKWELL = (256, 1024, 4096)
-
 # Ladders whose buckets have been primed in this process, by layout.
 _PRIMED_LADDERS: set = set()
 
@@ -257,16 +254,10 @@ def fc2_sf_elements(hidden_size: int, intermediate_size: int) -> int:
 
 
 def resolve_buckets(max_num_tokens: int) -> List[int]:
-    """The per-rank token bucket ladder: the architecture's rungs below ``max_num_tokens``, then
-    ``max_num_tokens`` itself. A pure function of rank-identical inputs, so every EP rank has the
-    same ladder."""
-    full = int(max_num_tokens)
-    if full <= 0:
-        full = 4096
-    rungs = BUCKET_RUNGS_RUBIN if get_sm_version() == 107 else BUCKET_RUNGS_BLACKWELL
-    buckets = {b for b in rungs if b < full}
-    buckets.add(full)
-    return sorted(buckets)
+    """The per-rank token bucket ladder: the generic MegaMoE ladder of this architecture and
+    ``max_num_tokens`` (``megamoe_ladder``; each bucket is one compiled kernel). A pure function of
+    rank-identical inputs, so every EP rank has the same ladder."""
+    return megamoe_ladder(get_sm_version(), max_num_tokens)
 
 
 def interleave_gate_up(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
@@ -687,8 +678,9 @@ class K3MegaMoE(nn.Module):
                 f"the MegaMoE CuTe DSL op is unavailable: {op.MEGAMOE_OP_UNAVAILABLE_REASON}"
             )
         b = self.backend
-        for max_t in self._buckets:
-            properties = op.query_megamoe_kernel_properties(
+
+        def query(max_t: int) -> op.MegaMoeKernelProperties:
+            return op.query_megamoe_kernel_properties(
                 world_size=self.ep_size,
                 num_topk=self.top_k,
                 num_experts_per_rank=b.expert_size_per_partition,
@@ -705,8 +697,13 @@ class K3MegaMoE(nn.Module):
                 in_kernel_fc2_reduce=False,
                 combine_format=COMBINE_FORMAT,
             )
-            if properties.supports_direct_inputs:
-                self._direct_input_buckets.add(max_t)
+
+        # The generic MegaMoE ladder rules: a bucket whose launches take more tmp buffer than the
+        # cap's leaves the ladder, and the shared tmp buffer's size is noted for the first launch.
+        plan = op.plan_megamoe_ladder(self._buckets, query, "cuda")
+        self._buckets = plan.buckets
+        self._direct_input_buckets.update(plan.direct_input_buckets)
+        for max_t in self._buckets:
             self._symm_providers[max_t] = op.get_megamoe_symm_provider(
                 process_group=self._ep_pg,
                 world_size=self.ep_size,
@@ -716,13 +713,20 @@ class K3MegaMoE(nn.Module):
                 num_topk=self.top_k,
                 output_dtype=self.dtype,
                 combine_format=COMBINE_FORMAT,
-                shared_workspace_bytes=properties.shared_workspace_bytes,
+                shared_workspace_bytes=plan.shared_workspace_bytes[max_t],
             )
-        if len(self._buckets) > 1 and self.ep_rank == 0:
+        if len(self._buckets) + len(plan.dropped) > 1 and self.ep_rank == 0:
             logger.info(
                 "[K3MegaMoE] max_tokens_per_rank buckets=%s (one symmetric provider + kernel per "
-                "bucket; per-launch bucket = smallest >= max(all_rank_num_tokens))",
+                "bucket; per-launch bucket = smallest >= max(all_rank_num_tokens); shared tmp "
+                "buffer %.2f GiB%s)",
                 self._buckets,
+                plan.tmp_bytes / 2**30,
+                (
+                    f"; left out {plan.dropped}, whose launches would grow it"
+                    if plan.dropped
+                    else ""
+                ),
             )
 
     # ------------------------------------------------------------------
@@ -1051,8 +1055,6 @@ class K3MegaMoE(nn.Module):
 
 
 __all__ = [
-    "BUCKET_RUNGS_BLACKWELL",
-    "BUCKET_RUNGS_RUBIN",
     "K3MegaMoE",
     "K3MegaMoeNvfp4Experts",
     "blocked_block_scales",
