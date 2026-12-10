@@ -701,6 +701,12 @@
           "description": "The communication backend type to use for the cache transceiver.",
           "title": "Backend"
         },
+        "enable_nixl_numa_affinity": {
+          "default": false,
+          "description": "Opt-in NUMA pinning for NIXL agent and backend initialization (spawned NIXL progress, listener, and UCX threads) to the host NUMA node local to the rank's GPU, intersected with the calling thread's existing CPU affinity mask (fail-closed if disjoint). Applies to the Python (v2) transceiver with the C++ NIXL bindings agent only when worker-level NUMA affinity is opted out (TLLM_NUMA_AWARE_WORKER_AFFINITY=0); when worker-level affinity is active (unset or 1), the worker policy already governs thread placement and setting this flag to True logs a one-time warning and has no effect.",
+          "title": "Enable Nixl Numa Affinity",
+          "type": "boolean"
+        },
         "enable_pipelined_transfer": {
           "default": false,
           "description": "Transfer each completed prefill chunk's KV cache while later chunks compute. Requires Python NIXL, generation-first scheduling, chunked prefill, pipeline_parallel_size=1, context_parallel_size=1 on both peers, beam_width=1, no Mamba/hybrid cache, and block reuse disabled or set to all_reusable. Invalid static settings fail at startup; per-request constraints reject the request.",
@@ -768,6 +774,36 @@
           "default": null,
           "description": "The max number of tokens the transfer buffer can fit.",
           "title": "Max Tokens In Buffer"
+        },
+        "nixl_num_workers": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 256,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Number of shared UCX workers for the C++ NIXL transfer agent on the Python (v2) transceiver (ignored on the deprecated C++ transceiver, pure-Python NIXL agent, and non-UCX backends such as LIBFABRIC). Added on top of dedicated TRTLLM_NIXL_NUM_THREADS workers when num_threads > 0 so shared workers are never clamped to 1. When None (default), falls back to TRTLLM_NIXL_NUM_WORKERS (raw total UCX worker count) if set, otherwise the backend default (1 shared worker). An explicit positive integer overrides TRTLLM_NIXL_NUM_WORKERS.",
+          "title": "Nixl Num Workers"
+        },
+        "nixl_progress_thread_delay_us": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Event-wait timeout in microseconds for the NIXL progress thread on the Python (v2) transceiver with the C++ NIXL bindings agent (ignored on the deprecated C++ transceiver and pure-Python NIXL agent). When None (default), resolves to 2000 us on UCX and 0 us on LIBFABRIC. On UCX, the progress thread arms worker event fds and waits in poll() for the value rounded up to whole milliseconds, so armed worker events wake immediately and active status checks progress UCX directly, avoiding idle CPU spin-polling. On LIBFABRIC, a positive value sleeps for that duration after each idle pass, which can add latency. Upper bound 2,147,483,647 matches NIXL UCX's signed 32-bit poll timeout. Set to 0 for zero-timeout spin-polling; scoped per agent so remote-cache NIXL agents keep 0 us polling.",
+          "title": "Nixl Progress Thread Delay Us"
         },
         "transceiver_runtime": {
           "anyOf": [
@@ -3239,7 +3275,7 @@
         },
         "iter_perf_stats_interval": {
           "default": 1,
-          "description": "Build an iteration statistics record only every N executor iterations when enable_iter_perf_stats is true, which reduces the host overhead of collecting the statistics (including the per-request statistics of enable_iter_req_stats). A value of 1 builds a record every iteration. With N > 1, numCompletedRequests, numNewActiveRequests and the KV cache iteration deltas of skipped iterations are carried into a later record, so their totals stay exact but can be reported late. Without attention DP, one extra record is emitted when the last active request finishes in a skipped iteration; with attention DP, what is left after the last record of a busy period is reported when the executor resumes. All other fields describe only the sampled iteration, so Prometheus counters built from them (e.g. speculative decoding draft and accepted token totals) reach only about 1/N of the true totals, and gauges such as KV cache utilization refresh every N iterations. With enable_iter_req_stats, requests that finish in a skipped iteration get no requestStats entry. With print_iter_log, the iteration log likewise prints only on every Nth iteration, and a printed line's num_fetched counts the requests fetched since the previous line.",
+          "description": "Build an iteration statistics record only every N executor iterations when enable_iter_perf_stats is true, which reduces the host overhead of collecting the statistics (including the per-request statistics of enable_iter_req_stats). A value of 1 builds a record every iteration. With N > 1, numCompletedRequests, numNewActiveRequests and the KV cache iteration deltas of skipped iterations are carried into a later record, so their totals stay exact but can be reported late. Without attention DP, one extra record is emitted when the last active request finishes in a skipped iteration; with attention DP, what is left after the last record of a busy period is reported when the executor resumes. All other fields describe only the sampled iteration, except gpuMemUsage, which is refreshed at most once every 2 seconds (so it can lag by up to 2 seconds and miss brief memory spikes that start and end between reads, even when N = 1). Prometheus counters built from sampled fields (e.g. speculative decoding draft and accepted token totals) reach only about 1/N of the true totals, and gauges such as KV cache utilization refresh every N iterations. With enable_iter_req_stats, requests that finish in a skipped iteration get no requestStats entry. With print_iter_log, the iteration log likewise prints only on every Nth iteration, and a printed line's num_fetched counts the requests fetched since the previous line.",
           "exclusiveMinimum": 0,
           "status": "prototype",
           "title": "Iter Perf Stats Interval",
@@ -12181,7 +12217,7 @@
     },
     "iter_perf_stats_interval": {
       "default": 1,
-      "description": "Build an iteration statistics record only every N executor iterations when enable_iter_perf_stats is true, which reduces the host overhead of collecting the statistics (including the per-request statistics of enable_iter_req_stats). A value of 1 builds a record every iteration. With N > 1, numCompletedRequests, numNewActiveRequests and the KV cache iteration deltas of skipped iterations are carried into a later record, so their totals stay exact but can be reported late. Without attention DP, one extra record is emitted when the last active request finishes in a skipped iteration; with attention DP, what is left after the last record of a busy period is reported when the executor resumes. All other fields describe only the sampled iteration, so Prometheus counters built from them (e.g. speculative decoding draft and accepted token totals) reach only about 1/N of the true totals, and gauges such as KV cache utilization refresh every N iterations. With enable_iter_req_stats, requests that finish in a skipped iteration get no requestStats entry. With print_iter_log, the iteration log likewise prints only on every Nth iteration, and a printed line's num_fetched counts the requests fetched since the previous line.",
+      "description": "Build an iteration statistics record only every N executor iterations when enable_iter_perf_stats is true, which reduces the host overhead of collecting the statistics (including the per-request statistics of enable_iter_req_stats). A value of 1 builds a record every iteration. With N > 1, numCompletedRequests, numNewActiveRequests and the KV cache iteration deltas of skipped iterations are carried into a later record, so their totals stay exact but can be reported late. Without attention DP, one extra record is emitted when the last active request finishes in a skipped iteration; with attention DP, what is left after the last record of a busy period is reported when the executor resumes. All other fields describe only the sampled iteration, except gpuMemUsage, which is refreshed at most once every 2 seconds (so it can lag by up to 2 seconds and miss brief memory spikes that start and end between reads, even when N = 1). Prometheus counters built from sampled fields (e.g. speculative decoding draft and accepted token totals) reach only about 1/N of the true totals, and gauges such as KV cache utilization refresh every N iterations. With enable_iter_req_stats, requests that finish in a skipped iteration get no requestStats entry. With print_iter_log, the iteration log likewise prints only on every Nth iteration, and a printed line's num_fetched counts the requests fetched since the previous line.",
       "exclusiveMinimum": 0,
       "status": "prototype",
       "title": "Iter Perf Stats Interval",

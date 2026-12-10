@@ -42,11 +42,13 @@ from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.inputs.utils import (
     apply_chat_template,
     async_apply_chat_template,
+    gather_or_cancel,
     renders_from_loaded_media,
     uses_tokenizer_native_renderer,
 )
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+from tensorrt_llm.serve.prompt_embeds import has_prompt_embeds_parts
 from tensorrt_llm.serve.serving_extensions import ServingExtension
 
 from .prompt_types import (
@@ -331,7 +333,8 @@ async def render_conversation_with_media(
     those of :func:`render_conversation`.
     """
     if not renders_from_loaded_media(res.model_type):
-        rendered, media = await asyncio.gather(
+        # A render failure cancels the media loads still running.
+        rendered, media = await gather_or_cancel(
             render_conversation(res, **render_kwargs), mm_coroutines
         )
         return rendered, media
@@ -444,12 +447,16 @@ def render_chat(
 ) -> RenderedPrompt:
     """Render a text-only chat request into a prompt, synchronously.
 
-    The whole pipeline for a caller that has only a request. A request that
+    The whole pipeline for a caller that has only a request. ``prompt_embeds``
+    parts raise :class:`UnsupportedRenderError`; otherwise a request that
     already carries ``prompt_token_ids`` renders to exactly those. Multimodal
     input raises :class:`UnsupportedRenderError` rather than returning ids that
     ignore the media, and so do messages the request model rejects unless the
     caller passes the raw body's ``raw_messages`` (see :func:`_parse_text_conversation`).
     """
+    if has_prompt_embeds_parts(request.messages) or has_prompt_embeds_parts(raw_messages):
+        # The parts' rows replace their marker text only on the chat route.
+        raise UnsupportedRenderError("prompt_embeds parts are not supported by prompt rendering.")
     if request.prompt_token_ids is not None:
         return RenderedPrompt(token_ids=list(request.prompt_token_ids))
     prepared = prepare_chat_request(request, res)
