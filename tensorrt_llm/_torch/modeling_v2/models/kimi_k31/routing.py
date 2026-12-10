@@ -34,7 +34,12 @@ is attention DP with MoE EP, ``helix8`` is Helix context parallelism over 8 rank
 TEP32 with TP4 x EP8) and ``kimi_k31_pro_mxfp4__sm_103__dep`` the attention DP layouts in
 ``_SM103_DEP_LAYOUTS`` (DEP16, DEP20, DEP24, DEP28, DEP32; DEP20/24/28 require W4A8 MegaMoE), where
 it also admits online EPLB or static expert placement from ``moe_config.load_balancer``. Both support
-DFlash2 and standalone GQA DSpark speculative decoding. ``kimi_k31_pro_mxfp4__sm_103__helix8`` takes Helix
+DFlash2 and standalone GQA DSpark speculative decoding, the latter on the engine's GQA drafter under their own
+checks (``_dflash2_mla_mismatch``). That drafter keeps its context as K / V planes, the family's as one row per
+token and layer, so a disaggregated context server of the ``tep`` target builds the family's drafter instead,
+context only and under ``_dspark_mismatch``, where ``TRTLLM_K31_DSPARK_CONTEXT_ROWS=1`` asks for it: its generation
+server then runs the general or the Helix target. The switch is refused on a context server of the other perf
+targets and ignored on generation and aggregated servers. ``kimi_k31_pro_mxfp4__sm_103__helix8`` takes Helix
 context parallelism over CP 8 (TP 1, no attention DP) with the MoE splits in ``_SM103_HELIX8_LAYOUTS`` (MoE
 TP8 x EP1, TP4 x EP2, TP2 x EP4), a drafter (DFlash2 or standalone DSpark) and FP8 index keys, on a disaggregated
 generation server (a cache transceiver, no block reuse) whose GPUs have MNNVL multicast memory (the MoE front and
@@ -100,8 +105,10 @@ from ..._router_index import (
 )
 from .config import FROZEN_PP4_MOE_EP_SIZES
 from .ops.spec.dspark_config import (
+    ENV_DSPARK_CONTEXT_ROWS,
     dspark_backbone_config,
     dspark_checkpoint_config,
+    dspark_context_rows_requested,
     dspark_drafter_mismatch,
     dspark_head_setting,
     dspark_sliding_window,
@@ -523,7 +530,8 @@ def _dflash2_settings_mismatch(spec_config) -> Optional[str]:
 
 def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
     """Why ``spec_config`` is not DSpark as the general target and the Helix perf target run it (the family's
-    drafter), or None: the first check that fails.
+    drafter, which a ``tep`` perf context server asked for its rows also builds), or None: the first check that
+    fails.
 
     One-engine DSpark with a standalone drafter (Kimi K3.1 has no draft embedded in the target checkpoint), which
     decodes its block with its own attention (``attention_backend`` VANILLA; ``AUTO`` stands for it) and keeps its
@@ -1886,7 +1894,9 @@ def route(
             "recurrent state in FP32 ('auto' or 'float32')"
         )
     spec_config = model_config.spec_config
-    # DSpark runs on the general target only: the perf targets draft with DFlash2.
+    # Standalone DSpark: the sm_103 tep and dep perf targets build the engine's GQA drafter, every other target the
+    # family's drafter (ops/spec/dspark_drafter), which the checks before the dispatch below admit (a tep context
+    # server asked for the family drafter's rows among them).
     dspark = spec_config is not None and spec_config.spec_dec_mode.is_dspark()
     if spec_config is not None:
         if not dspark and (mismatch := _dflash2_mla_mismatch(spec_config)) is not None:
@@ -2054,6 +2064,20 @@ def route(
         and not bf16_latents
         and (layout in _SM103_TEP_LAYOUTS or dep_perf_layout)
     )
+    # A context server asked for the family drafter's rows (ENV_DSPARK_CONTEXT_ROWS, for a generation server on
+    # the general or the Helix target): the MXFP4 tep perf target builds the family's drafter there, context only,
+    # under the family's checks. The other perf targets' context servers have no such build, and a target that
+    # builds the family's drafter anyway needs no switch.
+    context_rows = (
+        dspark and server_role() == "context" and dspark_context_rows_requested(overrides)
+    )
+    if context_rows and sm103_perf_route and (sm103_nvfp4 or layout not in _SM103_TEP_LAYOUTS):
+        raise NoTarget(
+            f"{ENV_DSPARK_CONTEXT_ROWS}=1 on a context server of {'an NVFP4' if sm103_nvfp4 else 'the dep'} "
+            "perf target: among the perf targets only the MXFP4 tep target's context server builds the family's "
+            f"DSpark drafter for its rows; unset {ENV_DSPARK_CONTEXT_ROWS} (the generation server then runs a "
+            "tep or dep perf target), or serve the context from an MXFP4 tep layout"
+        )
     if spec_config is not None:
         if dspark:
             if not is_standalone_dspark(spec_config):
@@ -2061,7 +2085,7 @@ def route(
                     "Kimi K3.1 DSpark is one-engine DSpark with a standalone drafter checkpoint "
                     "(speculative_model); the Kimi K3.1 checkpoint embeds no DSpark draft"
                 )
-            if not sm103_perf_route:
+            if not sm103_perf_route or context_rows:
                 if (mismatch := _dspark_mismatch(spec_config, model_config.mapping)) is not None:
                     raise NoTarget(mismatch)
                 if (
