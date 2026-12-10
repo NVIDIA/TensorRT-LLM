@@ -5,7 +5,7 @@
 import torch
 from torch import nn
 
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.quantization.utils import fp8_utils
 
 _NATIVE_LINEARS = frozenset(("wq_a", "wq_b", "wkv", "index_wq_b", "o_b_proj"))
@@ -208,6 +208,18 @@ def load_attention_weights(
                     f"{tuple(grouped_scales.shape)}/{grouped_scales.dtype} != "
                     f"{tuple(existing_scale.shape)}/{existing_scale.dtype}"
                 )
+            if (
+                grouped_block128
+                and is_sm_100f()
+                and getattr(module, "_o_a_mxfp8_scale", None) is not None
+            ):
+                from .projection import mxfp8_weight_scale
+
+                if mxfp8_weight_scale(grouped_scales) is None:
+                    raise ValueError(
+                        "CSA2 reload cannot replace MXFP8-eligible o_a_proj_scale with "
+                        "non-power-of-two block-128 scales"
+                    )
     with torch.no_grad():
         for name, parameter in module.named_parameters():
             if name in prepared:
