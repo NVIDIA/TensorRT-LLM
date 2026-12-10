@@ -129,6 +129,43 @@ def test_unsigned_start_profile_resolves_symlink_inside_root(
     )
 
 
+def test_unsigned_start_profile_accepts_canonical_path_under_symlinked_root(
+    server_with_mock_generator, tmp_path, monkeypatch
+) -> None:
+    server = server_with_mock_generator
+    real_root = tmp_path / "real_traces"
+    real_root.mkdir()
+    link_root = tmp_path / "traces_link"
+    link_root.symlink_to(real_root, target_is_directory=True)
+    monkeypatch.setenv("TLLM_TORCH_PROFILER_DIR", str(link_root))
+
+    canonical_target = str((real_root / "run").resolve())
+    response = asyncio.run(server.start_profile(StartProfileRequest(output_dir=canonical_target)))
+
+    assert response.status_code == 200
+    server.generator.start_profile.assert_called_once()
+    assert server.generator.start_profile.call_args.kwargs["output_dir"] == canonical_target
+
+
+def test_unsigned_start_profile_resolves_symlink_before_parent_traversal(
+    server_with_mock_generator, tmp_path, monkeypatch
+) -> None:
+    server = server_with_mock_generator
+    root = tmp_path / "traces"
+    nested = root / "a" / "b"
+    nested.mkdir(parents=True)
+    (root / "link").symlink_to(nested, target_is_directory=True)
+    monkeypatch.setenv("TLLM_TORCH_PROFILER_DIR", str(root))
+
+    response = asyncio.run(server.start_profile(StartProfileRequest(output_dir="link/../run")))
+
+    assert response.status_code == 200
+    server.generator.start_profile.assert_called_once()
+    assert server.generator.start_profile.call_args.kwargs["output_dir"] == str(
+        (root / "a" / "run").resolve()
+    )
+
+
 @pytest.mark.parametrize("path_kind", ["absolute", "parent", "symlink"])
 def test_unsigned_start_profile_rejects_paths_outside_root(
     server_with_mock_generator, tmp_path, monkeypatch, path_kind

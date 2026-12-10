@@ -41,15 +41,14 @@ from tensorrt_llm.logger import logger
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import customized_gc_thresholds, mpi_rank, nvtx_range_debug
-from ...executor.executor import GenerationExecutor
 from ...executor.ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
-from ...executor.postproc_worker import PostprocWorker
-from ...executor.prompt_tail import PromptTailPolicy
+from ...executor.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
+                                     RemoteMpiCommSessionClient,
+                                     validate_session_world_size)
 from ...executor.request import (PROFILE_EXPORT_FAILED, PROFILE_STOP_TIMEOUT,
                                  PROFILE_STOP_TIMEOUT_S, CancellingRequest,
                                  GenerationRequest, StartProfileRequest,
                                  StopProfileRequest)
-from ...executor.result import GenerationResult, IterationResult
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
 # yapf: disable
@@ -67,12 +66,13 @@ from ...executor.worker_process_monitor import (WorkerProcessIdentity,
                                                 WorkerProcessMonitor)
 from ...executor.zmq_wire.transport import get_zmq_wire_mode
 from ..llm_args import TorchLlmArgs
-from ..mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
-                           RemoteMpiCommSessionClient,
-                           validate_session_world_size)
 from ..tracer import enable_llm_tracer, get_tracer, global_tracer
 from ..utils import (AsyncQueue, ManagedThread, _SyncQueue, enable_llm_debug,
                      logger_debug, print_colored)
+from .executor import GenerationExecutor
+from .postproc_worker import PostprocWorker
+from .prompt_tail import PromptTailPolicy
+from .result import GenerationResult, IterationResult
 
 __all__ = [
     "GenerationExecutorProxy",
@@ -1542,7 +1542,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         if self._request_sender is None:
             self.request_queue.put(request)
             return True
-        accepted = self._request_sender.send(pickle.dumps(request))
+        accepted = self._request_sender.send(
+            pickle.dumps(request, pickle.HIGHEST_PROTOCOL))
         return accepted is not False
 
     def _close_request_sender(self, send_sentinel: bool = False) -> None:
@@ -2037,7 +2038,7 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         if self._iter_stats_result is None:
             logger.warning("Iteration statistics are not available yet.")
-            from ...executor.executor import empty_async_iterable
+            from .executor import empty_async_iterable
             return empty_async_iterable()
 
         # Fetch stats via RPC and populate the result
@@ -2089,7 +2090,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._maybe_initialize_iteration_results()
 
         if self._iter_kv_events_result is None:
-            from ...executor.executor import empty_async_iterable
+            from .executor import empty_async_iterable
             return empty_async_iterable()
 
         # Fetch kv events via RPC and populate the result

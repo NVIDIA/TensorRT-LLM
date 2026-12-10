@@ -219,6 +219,8 @@ The Responses API takes an image as an ``input_image`` content part whose ``imag
 
 Images referenced by ``file_id`` and ``input_file`` content are not supported; a request that carries them is rejected with a 400 error.
 
+The ``image_embeds`` and ``video_embeds`` parts described below are accepted in Responses input as well, unchanged.
+
 Multimodal Modality Coverage
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -308,6 +310,57 @@ model.
          {"type": "text", "text": "What's in this video?"},
          {"type": "video_url", "video_url": {"url": "https://example.com/video.mp4"}}
      ]}
+
+**Video embeddings**
+
+Qwen2.5-VL, Qwen3-VL and Qwen3.5 also take precomputed video embeddings, with
+the video's grid and timing.
+
+* Using "video_embeds" with base64-encoded data (Qwen3-VL timing):
+
+  .. code-block:: json
+
+     {"role": "user", "content": [
+         {"type": "text", "text": "What happens in this video?"},
+         {"type": "video_embeds", "video_embeds": {"data": "{video_embeddings_base64}", "video_grid_thw": [4, 34, 60], "fps": 2.0, "frames_indices": [0, 1, 2, 3, 4, 5, 6, 7]}}
+     ]}
+
+* The same part for Qwen2.5-VL, which takes ``second_per_grid_ts`` instead:
+
+  .. code-block:: json
+
+     {"type": "video_embeds", "video_embeds": {"data": "{video_embeddings_base64}", "video_grid_thw": [4, 34, 60], "second_per_grid_ts": 1.0}}
+
+.. note::
+   `data` is a base64 `torch.save` float tensor of shape `[rows, width]`, and
+   `video_grid_thw` is the video's grid `[t, h, w]` from the model's video
+   processor. `width` is the text model's `hidden_size` for Qwen2.5-VL and
+   Qwen3.5; for Qwen3-VL it is `hidden_size * (1 + len(deepstack_visual_indexes))`,
+   with the deepstack levels after the main embedding, as the TRT-LLM vision
+   encoder emits them. Image embeddings use the same width. Qwen3-VL and
+   Qwen3.5 take either `video_timestamps` (one per temporal patch) or `fps`
+   with `frames_indices`, where `fps` is the source frame rate the indices
+   count in; Qwen2.5-VL takes only `second_per_grid_ts`. Other keys are
+   rejected, and a key sent as `null` counts as absent.
+
+.. note::
+   The embedding parts of one request share a byte limit,
+   ``TRTLLM_MM_EMBEDS_MAX_BYTES`` (default 256 MiB), checked against their
+   base64 length before anything is decoded. It applies to ``image_embeds``
+   and ``video_embeds`` alike, and counts every embeddings part the request
+   carries, resent conversation history included. Each part counts as at
+   least 64 KiB, so the default limit admits at most 4,096 embeddings parts
+   per request. Both take float16, bfloat16 or float32
+   tensors; cast float64 embeddings before sending them. Tensors holding NaN,
+   Inf or values outside +-1024 are rejected. The bound catches malformed
+   input; it does not make embeddings from untrusted clients safe. On a model
+   served in float16, rows crafted within the bound can still overflow, and
+   the NaN logits of a sampled request can then fail the sampler's device-side
+   assert, which ends every in-flight request until the server is restarted.
+   Until that is fixed, keep ``image_embeds`` and ``video_embeds`` parts from
+   untrusted clients away from a model served in float16, for example with a
+   gateway that drops them, or with ``TRTLLM_MM_EMBEDS_MAX_BYTES=1`` on every
+   server of the deployment, which refuses every embeddings part with a 400.
 
 **Audio**
 
@@ -592,7 +645,7 @@ Start a profile window. All fields in the JSON body are optional.
    * - ``output_dir``
      - string
      - Directory where chrome traces are written. Defaults to ``$TLLM_TORCH_PROFILER_DIR`` if set, otherwise a temporary directory. One trace file per rank is written as ``trtllm-trace-<profile_id>-rank-<N>.json``; ``<profile_id>`` is a timestamp + short uuid so successive cycles don't collide.
-       Without runtime-control request signing, an explicit path requires a nonempty ``TLLM_TORCH_PROFILER_DIR`` and must resolve within it. Relative paths are resolved from that directory. Signed requests may specify any server-side path.
+       Without runtime-control request signing, an explicit path requires a nonempty ``TLLM_TORCH_PROFILER_DIR`` and is validated on the HTTP frontend to resolve within it (relative paths resolve from ``TLLM_TORCH_PROFILER_DIR``; multi-node workers should share consistent mount/symlink paths). Signed requests may specify any server-side path (signed relative paths resolve from the worker's current working directory).
    * - ``num_steps``
      - int
      - Number of engine iterations to capture. When set, the engine stops the window automatically and you do not need to call ``/stop_profile``. When omitted, profiling runs until ``/stop_profile`` is called.

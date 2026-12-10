@@ -1187,6 +1187,7 @@ def test_stop_with_retained_runtime_failure_closes_peer_env_window(
     monkeypatch, tmp_path, mock_runtime_profiler
 ):
     env_var = profiling.PROFILE_START_STOP_ENV_VAR_NAME
+    monkeypatch.delenv("TLLM_TORCH_PROFILE_TRACE", raising=False)
     profiling.load_iteration_indexes.cache_clear()
     try:
         with monkeypatch.context() as env:

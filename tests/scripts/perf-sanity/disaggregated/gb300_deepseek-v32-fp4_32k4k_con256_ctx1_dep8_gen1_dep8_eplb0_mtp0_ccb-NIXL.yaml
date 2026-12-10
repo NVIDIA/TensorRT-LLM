@@ -86,9 +86,7 @@ worker_config:
     max_seq_len: 121000
     enable_chunked_prefill: true
     disable_overlap_scheduler: false
-    cuda_graph_config:
-      enable_padding: true
-      max_batch_size: 32
+    cuda_graph_config: null
     kv_cache_config:
       enable_block_reuse: true
       free_gpu_memory_fraction: 0.9

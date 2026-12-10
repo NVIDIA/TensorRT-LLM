@@ -332,6 +332,12 @@ def test_stop_profile_discards_delayed_ack_from_previous_stop(bare_proxy, scenar
             bare_proxy.stop_profile()
         delayed_acks.clear()
 
+    if scenario == "late-successful-start":
+        get_ack.side_effect = acks("stop", "current stop ack")
+        with pytest.raises(RuntimeError, match="current stop ack"):
+            bare_proxy.stop_profile()
+        return
+
     get_ack.side_effect = acks("stop")
     if scenario in {"export-failure", "two-timeouts", "rejected-start", "matching-stop-error"}:
         with pytest.raises(RuntimeError, match=export_error):

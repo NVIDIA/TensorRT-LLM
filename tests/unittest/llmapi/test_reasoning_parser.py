@@ -17,6 +17,8 @@ import itertools
 import json
 import os
 import random
+import time
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -615,8 +617,8 @@ def test_resolved_mode_overrides_whatever_the_caller_sent(
 
 
 @pytest.mark.parametrize("parser", [
-    "deepseek-r1", "deepseek_v4", "deepseek_v41", "qwen3", "qwen3_5",
-    "minimax_m2", "gemma4", "kimi_k2", "kimi_k25"
+    "deepseek-r1", "deepseek_v4", "deepseek_v41", "qwen3", "minimax_m2",
+    "gemma4", "kimi_k2", "kimi_k25"
 ])
 def test_resolve_prefilled_thinking_requires_opt_in(parser: str) -> None:
     """Parsers that have not opted in must never be resolved from the prompt.
@@ -1469,15 +1471,8 @@ def test_auto_detect_exaone_moe(tmp_path: Path) -> None:
     assert isinstance(reasoning_parser, NemotronV3ReasoningParser)
 
 
-@pytest.mark.parametrize("model_type",
-                         ["nemotron_h", "nemotron_h_puzzle", "nemotron_h_omni"])
+@pytest.mark.parametrize("model_type", ["nemotron_h", "nemotron_h_puzzle"])
 def test_auto_detect_nemotron_h(tmp_path, model_type):
-    """Nemotron-H models → 'nemotron-v3' parser (preferred over 'nano-v3').
-
-    `nemotron_h_omni` (Nemotron 3.5 Super VL) has a `model_type` that diverges
-    from its architecture string, and the lookup is exact-match, so without its
-    own row `--reasoning_parser auto` resolves to None.
-    """
     model_dir = str(tmp_path / model_type)
     os.makedirs(model_dir)
     _write_config(model_dir, model_type)
@@ -1587,6 +1582,319 @@ def test_gemma4_reasoning_parser_finish_unterminated_reasoning():
     result = parser.finish()
     assert result.content == ""
     assert result.reasoning_content == "<chan"
+
+
+# --- Inkling typed-content reasoning parser -----------------------------------
+INK_MM = "<|message_model|>"
+INK_CT = "<|content_text|>"
+INK_CH = "<|content_thinking|>"
+INK_EM = "<|end_message|>"
+INK_END = "<|content_model_end_sampling|>"
+INK_EOT = "<|endoftext|>"
+INK_IT = "<|content_invoke_tool_json|>"
+
+
+@pytest.mark.parametrize(
+    ("text", "content", "reasoning"),
+    [
+        # A thought, then the answer: only the text block is visible.
+        (f"{INK_MM}{INK_CH}3+4=7{INK_EM}{INK_MM}{INK_CT}The answer is 7{INK_EM}{INK_END}",
+         "The answer is 7", "3+4=7"),
+        # An answer without a thought.
+        (f"{INK_CT}42{INK_EM}", "42", ""),
+        # A thought without an answer is no answer, even when it stops at the token cap.
+        (f"{INK_CH}reasoning only, no answer{INK_EM}{INK_END}", "",
+         "reasoning only, no answer"),
+        (f"{INK_CH}looping 12 13 14", "", "looping 12 13 14"),
+        # Output without markers passes through as content.
+        ("plain text no markers", "plain text no markers", ""),
+        # Text blocks concatenate.
+        (f"{INK_CT}Step 1{INK_EM}{INK_MM}{INK_CT} Step 2{INK_EM}",
+         "Step 1 Step 2", ""),
+        # A tool error and a text tool invocation are content; their headers are framing.
+        (f"{INK_MM}<|content_tool_error|>timed out{INK_EM}", "timed out", ""),
+        (f"{INK_MM}python<|content_invoke_tool_text|>print(1+1){INK_EM}",
+         "print(1+1)", ""),
+        # An XML block is not text.
+        (f"{INK_MM}<|content_xml|><a/>{INK_EM}{INK_MM}{INK_CT}ok{INK_EM}", "ok",
+         ""),
+        # A JSON tool invocation goes to content whole, for the tool parser.
+        (f'{INK_MM}f{INK_IT}{{"s":"{INK_EOT}{INK_END}"}}{INK_EM}{INK_END}',
+         f'{INK_MM}f{INK_IT}{{"s":"{INK_EOT}{INK_END}"}}{INK_EM}', ""),
+        # Inside an open block, a control token's text is not structure: a space stands for it,
+        # and the block stays open until an end token.
+        (f"{INK_MM}{INK_CT}GPT-2 separates documents with {INK_EOT} and Qwen reuses it."
+         f"{INK_EM}", "GPT-2 separates documents with   and Qwen reuses it.", ""
+         ),
+        (f"{INK_CH}quote {INK_MM}{INK_CT}here{INK_EM}{INK_CT}answer{INK_EM}",
+         "answer", "quote   here"),
+        (f"{INK_CT}Answer<|content_image|>not text{INK_EM}{INK_END}tail",
+         "Answer not text", ""),
+        # The space keeps the text on either side of a quoted token from joining into another
+        # token, and a block's text from joining the start of one its channel ends with.
+        (f"{INK_CT}a<|message_model{INK_EOT}|>b{INK_EM}",
+         "a<|message_model |>b", ""),
+        (f"{INK_CT}a<|end_<|endof{INK_CT}text|>message|>b{INK_EM}",
+         "a<|end_<|endof text|>message|>b", ""),
+        (f"{INK_CT}a<|end{INK_EM}{INK_MM}{INK_CT}_message|>b{INK_EM}",
+         "a<|end _message|>b", ""),
+        # Inkling v1's audio and text-tool tokens are not Inkling 2 tokens: they are text.
+        (f'{INK_CT}INKLING_AUDIO_END = "<|audio_end|>"{INK_EM}',
+         'INKLING_AUDIO_END = "<|audio_end|>"', ""),
+        # An `<|end_message|>` in a string of a tool call's arguments stays in its payload.
+        (f'{INK_MM}f{INK_IT}{{"name":"f","args":{{"s":"x{INK_EM}y"}}}}{INK_EM}{INK_END}',
+         f'{INK_MM}f{INK_IT}{{"name":"f","args":{{"s":"x{INK_EM}y"}}}}{INK_EM}',
+         ""),
+        # A call that is not complete JSON, or that the output cuts off, is dropped, not replayed.
+        (f'{INK_MM}f{INK_IT}{{"name":"f","args":{{{INK_EM}{INK_MM}{INK_CT}hi{INK_EM}{INK_END}',
+         "hi", ""),
+        (f'{INK_MM}f{INK_IT}{{"name":"f","args":{{"x":"ab', "", ""),
+    ],
+    ids=[
+        "thought_then_answer",
+        "answer_only",
+        "thought_only",
+        "truncated_thought",
+        "no_markers",
+        "two_text_blocks",
+        "tool_error",
+        "text_tool_invocation",
+        "xml_block",
+        "json_tool_invocation",
+        "token_text_in_an_answer",
+        "header_text_in_a_thought",
+        "image_marker_in_an_answer",
+        "token_split_by_a_quoted_token",
+        "tokens_nested_in_quoted_tokens",
+        "token_split_across_blocks",
+        "inkling_v1_token_is_text",
+        "end_token_in_a_tool_call_argument",
+        "dropped_tool_call",
+        "cut_off_tool_call",
+    ])
+def test_inkling_reasoning_parser(text: str, content: str, reasoning: str):
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    result = parser.parse(text)
+    assert result.content == content
+    assert result.reasoning_content == reasoning
+
+
+def test_inkling_reasoning_parser_registered_needs_raw_special_tokens():
+    """The parser is registered and declares needs_raw_special_tokens.
+
+    That flag is what makes the OpenAI server keep the <|content_*|>
+    delimiters in the decoded text.
+    """
+    from tensorrt_llm.llmapi.reasoning.inkling import InklingReasoningParser
+    from tensorrt_llm.llmapi.reasoning_parser import \
+        InklingReasoningParser as reexported
+
+    assert reexported is InklingReasoningParser
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    assert isinstance(parser, InklingReasoningParser)
+    assert ReasoningParserFactory.needs_raw_special_tokens("inkling")
+    # `--reasoning_parser auto` finds it from Inkling 2's model_type.
+    assert MODEL_TYPE_TO_REASONING_PARSER["inkling2"] == "inkling"
+
+
+def test_inkling_structured_output_constrains_the_answer_block():
+    """A response format applies to the text block that follows the thought."""
+    from tensorrt_llm.serve.openai_protocol import (
+        ResponseFormat, _response_format_to_guided_decoding_params)
+
+    params = _response_format_to_guided_decoding_params(
+        ResponseFormat(type="json_object"), reasoning_parser="inkling")
+    assert params is not None
+    reasoning, answer = json.loads(params.structural_tag)["format"]["elements"]
+    assert (reasoning["begin"],
+            reasoning["end"]) == (f"{INK_MM}{INK_CH}",
+                                  f"{INK_EM}{INK_MM}{INK_CT}")
+    assert answer["json_schema"] == {"type": "object"}
+    # What the grammar lets the model write parses into the constrained answer.
+    result = ReasoningParserFactory.create_reasoning_parser("inkling").parse(
+        reasoning["begin"] + "t" + reasoning["end"] + '{"a":1}')
+    assert (result.content, result.reasoning_content) == ('{"a":1}', "t")
+
+
+def test_inkling_thinking_budget_is_rejected():
+    """The budget counts one span, and a tool call may follow the thought instead of an answer."""
+    from tensorrt_llm.llmapi.thinking_budget import \
+        add_thinking_budget_logits_processor
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    params = SamplingParams(thinking_token_budget=64)
+    with pytest.raises(ValueError, match="inkling reasoning parser"):
+        add_thinking_budget_logits_processor(params,
+                                             reasoning_parser="inkling",
+                                             tokenizer=object())
+    assert params.logits_processor is None
+
+
+@pytest.mark.parametrize(("deltas", "content", "reasoning"), [
+    ([f"{INK_CH}think a", " <|content_te"], "", "think a <|content_te"),
+    ([f"{INK_CT}answer", " <|content_te"], "answer <|content_te", ""),
+],
+                         ids=["in_thinking", "in_content"])
+def test_inkling_reasoning_parser_finish_releases_a_held_partial_marker(
+        deltas, content, reasoning):
+    """A stream that ends on a partial marker gets it back from finish(), in its channel.
+
+    The next stream on the same parser starts fresh: its plain text is visible content,
+    not routed by the channel the previous stream ended in.
+    """
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    results = [parser.parse_delta(d) for d in deltas]
+    # parse_delta holds the partial marker back; only finish() can tell it is text.
+    assert results[-1].content + results[-1].reasoning_content == " "
+    results.append(parser.finish())
+    assert "".join(r.content for r in results) == content
+    assert "".join(r.reasoning_content for r in results) == reasoning
+
+    second = [parser.parse_delta("next stream"), parser.finish()]
+    assert "".join(r.content for r in second) == "next stream"
+    assert "".join(r.reasoning_content for r in second) == ""
+
+
+# --- streaming == batch under any chunk boundary -----------------------------
+# The streamed result (deltas + finish) must equal the full parse for every chunk
+# boundary, including one that splits a control token mid-token.
+_INK_STREAM_CASES = [
+    f"{INK_MM}{INK_CH}3+4=7{INK_EM}{INK_MM}{INK_CT}The answer is 7{INK_EM}{INK_END}",
+    (f"{INK_CH}try A{INK_EM}{INK_MM}{INK_CT}Step 1{INK_EM}"
+     f"{INK_CH}reconsider{INK_EM}{INK_MM}{INK_CT} Step 2{INK_EM}{INK_END}"),
+    f'{INK_CH}need a tool{INK_EM}{INK_MM}f{INK_IT}{{"name":"f","s":"{INK_END}"}}{INK_EM}{INK_END}',
+    f"{INK_CH}reason{INK_EM}" +
+    f"{INK_MM}{INK_CT}Answer: A{INK_EM}{INK_END}" * 6,
+    f"{INK_MM}python<|content_invoke_tool_text|>print(1){INK_EM}{INK_MM}<|content_xml|>x{INK_EM}",
+    f"{INK_CT}GPT-2 uses {INK_EOT} and {INK_MM}, then <|end_<|endof{INK_CT}text|>message|>.{INK_EM}",
+    f"{INK_CT}a<|message_model{INK_EOT}|>b<|end{INK_EOT}_message|>c{INK_EM}",
+    f"{INK_CT}Quote: <|content_invoke_tool{INK_EM}{INK_CT}_json|>x<|end{INK_EM}{INK_CT}_message|> end.{INK_EM}",
+    f'{INK_MM}f{INK_IT}{{"args":{{"s":"a{INK_EM}{INK_MM}{INK_CT}b{INK_EM}"}}}}{INK_EM}{INK_MM}{INK_CT}ok{INK_EM}',
+    f'{INK_MM}f{INK_IT}{{"args":{{"x":"abc}}}}{INK_EM}{INK_MM}{INK_CT}The answer{INK_EM}{INK_END}',
+    "plain answer without any markers",
+]
+
+
+def _ink_stream(text: str, splits: Iterable[int]) -> tuple[str, str]:
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    edges = [0] + list(splits) + [len(text)]
+    content = reasoning = ""
+    for a, b in zip(edges, edges[1:]):
+        r = parser.parse_delta(text[a:b])
+        content += r.content
+        reasoning += r.reasoning_content
+    r = parser.finish()
+    return content + r.content, reasoning + r.reasoning_content
+
+
+@pytest.mark.parametrize("text", _INK_STREAM_CASES)
+def test_inkling_reasoning_parser_stream_equals_batch_any_split(text: str):
+    """Streamed result equals the full parse for every possible split.
+
+    Covers char-by-char streaming and a split at every single index, each of
+    which may land mid-control-token.
+    """
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    batch = parser.parse(text)
+    c, r = _ink_stream(text, range(1, len(text)))
+    assert (c, r) == (batch.content, batch.reasoning_content)
+    for k in range(1, len(text)):
+        c, r = _ink_stream(text, [k])
+        assert c == batch.content, f"content mismatch at split {k}"
+        assert r == batch.reasoning_content, f"reasoning mismatch at split {k}"
+
+
+_INK_FUZZ_PIECES = [
+    INK_MM, INK_CT, INK_CH, INK_EM, INK_END, INK_EOT, INK_IT, "<|content_xml|>",
+    "<|content_invoke_tool_text|>", "<|end_", "message|>", "<|endof", "text|>",
+    "<|message_model", "|>", "<|", "<", "a", " b", "\n", '{"x":1}'
+]
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_inkling_reasoning_parser_stream_equals_batch_on_random_framing(seed):
+    """Any output, split anywhere, streams to what the full parse returns."""
+    rng = random.Random(seed)
+    text = "".join(
+        rng.choice(_INK_FUZZ_PIECES) for _ in range(rng.randint(1, 24)))
+    batch = ReasoningParserFactory.create_reasoning_parser("inkling").parse(
+        text)
+    expected = (batch.content, batch.reasoning_content)
+    assert _ink_stream(text, range(1, len(text))) == expected
+    for _ in range(4):
+        cuts = rng.sample(range(1, len(text)),
+                          min(len(text) - 1, rng.randint(1, 6)))
+        assert _ink_stream(text, sorted(cuts)) == expected
+
+
+def test_inkling_reasoning_parser_drops_many_tokens_in_linear_time():
+    """An answer full of control-token text costs no more than its length."""
+    text = f"{INK_CT}" + "x" * 100 + f"{INK_EOT}" * 100_000 + f"{INK_EM}"
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    began = time.perf_counter()
+    result = parser.parse(text)
+    assert time.perf_counter() - began < 2.0
+    assert result.content == "x" * 100 + " " * 100_000
+
+
+def test_inkling_reasoning_parser_reparses_malformed_calls_in_linear_time():
+    """A call that quotes many invocations makes the text after it be read again only once."""
+    text = (f'{INK_MM}f{INK_IT}{{"a":"x{INK_EM}' + f"{INK_IT}{INK_EM}" * 64000 +
+            f'"{INK_EM}')
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    began = time.perf_counter()
+    result = parser.parse(text)
+    assert time.perf_counter() - began < 3.0
+    assert result.content == ""
+
+
+@pytest.mark.parametrize("copies", [182, 4000])
+def test_inkling_reasoning_parser_keeps_the_answer_after_calls_quoting_end_tokens(
+        copies: int):
+    """Each such call is dropped at the control token after its closing quote."""
+    call = f'{INK_MM}g{INK_IT}{{"name":"g","args":{{"v":1}}}}{INK_EM}'
+    text = (f'{INK_MM}f{INK_IT}"{INK_EM}"' * copies + call +
+            f"{INK_MM}{INK_CT}The answer{INK_EM}{INK_END}")
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    assert parser.parse(text).content == call + "The answer"
+
+
+def test_inkling_reasoning_parser_streams_a_long_header_in_linear_time():
+    """A header that no control token ends is held in pieces, not copied at every delta."""
+    text = INK_MM + "x" * 1_600_000
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    began = time.perf_counter()
+    for start in range(0, len(text), 4):
+        parser.parse_delta(text[start:start + 4])
+    result = parser.finish()
+    assert time.perf_counter() - began < 3.0
+    assert (result.content, result.reasoning_content) == ("", "")
+
+
+def test_inkling_reasoning_parser_tool_and_repetition_segmentation():
+    """A JSON tool invocation reaches content with its framing, for the tool parser.
+
+    trtllm-serve runs this parser first and hands its content to the tool parser,
+    which matches on the header, the marker and the end token. A text invocation
+    is content without its framing. A separator-interleaved repetition splits into
+    one reasoning block plus the repeated visible answers, with no control tokens
+    leaking into either channel.
+    """
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    r = parser.parse(
+        f'{INK_CH}need tool{INK_EM}{INK_MM}get_n{INK_IT}{{"n":1}}{INK_EM}{INK_END}'
+    )
+    assert r.content == f'{INK_MM}get_n{INK_IT}{{"n":1}}{INK_EM}'
+    assert r.reasoning_content == "need tool"
+    r = parser.parse(
+        f'{INK_CH}need tool{INK_EM}{INK_MM}<|content_invoke_tool_text|>lookup{INK_EM}{INK_END}'
+    )
+    assert r.content == "lookup"
+    assert r.reasoning_content == "need tool"
+    rep = f"{INK_CH}reason{INK_EM}" + f"{INK_MM}{INK_CT}Answer: A{INK_EM}{INK_END}" * 6
+    r = parser.parse(rep)
+    assert r.reasoning_content == "reason"
+    assert r.content == "Answer: A" * 6
 
 
 # ---------------------------------------------------------------------------

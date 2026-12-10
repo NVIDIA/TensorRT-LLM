@@ -302,6 +302,7 @@ def _spawn_ranks() -> None:
     command = [
         "mpirun",
         "--oversubscribe",
+        "--allow-run-as-root",
         "-n",
         str(world_size),
         sys.executable,

@@ -741,7 +741,7 @@ class TestMoeConfigPerLayerDynamicEplb:
 
     def test_per_layer_dynamic_yaml_configures_queue_before_cuda_init(
             self, tmp_path: Path, monkeypatch) -> None:
-        from tensorrt_llm.llmapi._load_balance_env import \
+        from tensorrt_llm.executor._load_balance_env import \
             configure_moe_launch_queues
 
         config_path = tmp_path / "eplb.yaml"
@@ -771,7 +771,7 @@ class TestMoeConfigPerLayerDynamicEplb:
 
     def test_standard_yaml_does_not_configure_launch_queues(
             self, tmp_path: Path, monkeypatch) -> None:
-        from tensorrt_llm.llmapi._load_balance_env import \
+        from tensorrt_llm.executor._load_balance_env import \
             configure_moe_launch_queues
 
         config_path = tmp_path / "eplb.yaml"
@@ -871,7 +871,7 @@ moe_tactic: cutlass.nvfp4
 class TestMoeConfigTactic:
     """``MoeConfig.tactic`` is checked by MoE resolution's request parsing when built.
 
-    ``test_moe_impl.py`` covers what is checked only at resolution.
+    ``test_moe_impl_identity.py`` covers what is checked only at resolution.
     """
 
     @pytest.mark.parametrize(
@@ -1065,6 +1065,89 @@ def test_rejection_sampling_still_gated_on_context_parallel():
                      context_parallel_size=2,
                      cp_config=CpConfig(cp_type="HELIX"),
                      speculative_config=spec_cfg)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("config_cls", [
+    "MTPDecodingConfig", "PARDDecodingConfig", "DFlashDecodingConfig",
+    "DSparkDecodingConfig"
+])
+def test_rejection_sampling_guided_decoding_gate(monkeypatch, config_cls):
+    """Guided decoding with rejection sampling is allowed for DSpark only.
+
+    Its verification runs against the grammar-masked target and its workers roll the matcher back.
+    DSpark shares is_parallel_draft() with PARD and DFlash, which stay gated like MTP.
+    """
+    import tensorrt_llm._torch.flashinfer_utils as fi_utils
+    from tensorrt_llm.llmapi import llm_args
+    monkeypatch.setattr(fi_utils, "IS_FLASHINFER_AVAILABLE", True)
+
+    if config_cls == "MTPDecodingConfig":
+        spec_cfg = MTPDecodingConfig(max_draft_len=2,
+                                     use_rejection_sampling=True,
+                                     use_mtp_vanilla=True)
+    else:  # the drafter is embedded in the target, so no checkpoint is needed
+        spec_cfg = getattr(llm_args,
+                           config_cls)(max_draft_len=3,
+                                       speculative_model=llama_model_path,
+                                       use_rejection_sampling=True)
+    kwargs = dict(model=llama_model_path,
+                  guided_decoding_backend="xgrammar",
+                  speculative_config=spec_cfg)
+    if config_cls == "DSparkDecodingConfig":
+        assert TorchLlmArgs(**kwargs).speculative_config.use_rejection_sampling
+    else:
+        with pytest.raises(ValueError, match="guided decoding is enabled"):
+            TorchLlmArgs(**kwargs)
+
+
+def _dspark():
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
+    return DSparkDecodingConfig(max_draft_len=3,
+                                speculative_model=llama_model_path,
+                                use_rejection_sampling=True)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("kwargs, missing", [
+    ({}, "guided_decoding_backend"),
+    ({
+        "guided_decoding_backend": "xgrammar",
+        "tensor_parallel_size": 2
+    }, "DSpark"),
+    ({
+        "guided_decoding_backend": "xgrammar",
+        "speculative_config": "dspark"
+    }, "tensor_parallel_size > 1"),
+    ({
+        "guided_decoding_backend": "xgrammar",
+        "speculative_config": "dspark",
+        "tensor_parallel_size": 2,
+        "enable_attention_dp": True
+    }, "enable_attention_dp"),
+    ({
+        "guided_decoding_backend": "xgrammar",
+        "speculative_config": "dspark",
+        "tensor_parallel_size": 2,
+        "pipeline_parallel_size": 2
+    }, "pipeline_parallel_size"),
+])
+def test_guided_decoding_rank_split_is_validated(kwargs, missing):
+    """The rank split is off by default and rejects setups that cannot split the build."""
+    assert TorchLlmArgs(
+        model=llama_model_path).guided_decoding_rank_split is False
+    if kwargs.get("speculative_config") == "dspark":
+        kwargs = {**kwargs, "speculative_config": _dspark()}
+    with pytest.raises(ValueError, match=missing):
+        TorchLlmArgs(model=llama_model_path,
+                     guided_decoding_rank_split=True,
+                     **kwargs)
+    args = TorchLlmArgs(model=llama_model_path,
+                        guided_decoding_backend="xgrammar",
+                        speculative_config=_dspark(),
+                        tensor_parallel_size=2,
+                        guided_decoding_rank_split=True)
+    assert args.guided_decoding_rank_split is True
 
 
 @pytest.mark.cpu_only

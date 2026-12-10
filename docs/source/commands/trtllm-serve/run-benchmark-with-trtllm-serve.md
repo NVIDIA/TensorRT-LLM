@@ -290,12 +290,12 @@ curl -s -X POST http://127.0.0.1:8000/start_profile \
 
 ### Troubleshooting
 
-> `output_dir` is a server-side filesystem path created and written by every rank. For multi-node jobs, use a shared directory visible to all ranks. Without runtime-control request signing, an explicit `output_dir` requires a nonempty `TLLM_TORCH_PROFILER_DIR` and must resolve within it. Relative paths are resolved from that directory. If you omit `output_dir`, the server uses `TLLM_TORCH_PROFILER_DIR` when configured. Otherwise rank 0 creates a temporary directory, and peers use a local temporary directory if the rank 0 path is inaccessible. When `TRTLLM_RUNTIME_CONTROL_API_KEY` (or the server's `runtime_control_api_key`) is configured, both profiling endpoints require signed requests, and `/start_profile` may specify any server-side path.
+> `output_dir` is a server-side filesystem path created and written by every rank. For multi-node jobs, use a shared directory with consistent mount/symlink paths across all ranks. Without runtime-control request signing, an explicit `output_dir` requires a nonempty `TLLM_TORCH_PROFILER_DIR` and is validated on the HTTP frontend to resolve within it (relative paths resolve from `TLLM_TORCH_PROFILER_DIR`). If you omit `output_dir`, the server uses `TLLM_TORCH_PROFILER_DIR` when configured. Otherwise rank 0 creates a temporary directory, and peers use a local temporary directory if the rank 0 path is inaccessible. When `TRTLLM_RUNTIME_CONTROL_API_KEY` (or the server's `runtime_control_api_key`) is configured, both profiling endpoints require signed requests, and `/start_profile` may specify any server-side path (signed relative paths resolve from the worker's current working directory).
 
 | Symptom | Cause / fix |
 | --- | --- |
 | `/start_profile` returns **409** | A profile window is already active or pending. Call `/stop_profile` first or wait for `num_steps` to elapse. |
-| `/stop_profile` returns **504** | The profile window did not finish flushing within the 30 s budget (for example, an idle engine or a large `with_stack`/`profile_memory` trace). Traces may still finish writing on disk; retry `/stop_profile` or pass a smaller `num_steps`. |
+| `/stop_profile` returns **504** | The profile window did not finish flushing within the 30 s budget (for example, an idle engine or a large `with_stack`/`profile_memory` trace). Traces may still finish writing on disk; retry `/stop_profile`, and consider passing a smaller `num_steps` for subsequent captures. |
 | Trace file missing on non-zero ranks | The engine is not running the PyTorch backend, or you built the server with `--disable-overlap-scheduler` against an older code path that lacks the broadcast plumbing. Verify with `POST /version` and with the server log line `_apply_profile_start_config[rank=N]:` appearing on every rank when `TLLM_LOG_LEVEL=info`. |
 
 ## About `--config`

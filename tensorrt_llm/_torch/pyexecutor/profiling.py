@@ -40,6 +40,7 @@ timing and iteration log around the controller's windows.
 
 import functools
 import hashlib
+import itertools
 import os
 import stat
 import tempfile
@@ -205,10 +206,14 @@ def _prepare_peer_default_temp_dir(output_dir: str, rank: int) -> str:
     return fallback
 
 
+_COMPLETION_TOKENS = itertools.count(1)
+
+
 class _ProfileCompletion:
     """The result shared by callers waiting for the same runtime window."""
 
     def __init__(self) -> None:
+        self.token = next(_COMPLETION_TOKENS)
         self.event = threading.Event()
         self.error: Exception | None = None
 
@@ -660,8 +665,9 @@ class ProfileController:
             error = completion.error
             if error is not None:
                 with self._profile_state_lock:
-                    if self._last_export_failure is not None and self._last_export_failure[0] == id(
-                        completion
+                    if (
+                        self._last_export_failure is not None
+                        and self._last_export_failure[0] == completion.token
                     ):
                         self._last_export_failure = None
                     elif (
@@ -782,7 +788,8 @@ class ProfileController:
     ) -> None:
         self._runtime_profile_output_error = None
         if failure is not None:
-            self._last_export_failure = (id(completion), str(failure))
+            token = completion.token if completion is not None else 0
+            self._last_export_failure = (token, str(failure))
         if completion is not None:
             completion.error = failure
             if self._runtime_completion is completion:
@@ -1185,7 +1192,20 @@ class ProfileController:
                 finally:
                     stops = []
                     if self._active_cuda_profiler_started:
-                        stops.append(lambda: torch.cuda.cudart().cudaProfilerStop())
+
+                        def _stop_cuda_profiler() -> None:
+                            cuda_err = torch.cuda.cudart().cudaProfilerStop()
+                            err_code = (
+                                cuda_err
+                                if isinstance(cuda_err, int)
+                                else getattr(cuda_err, "value", None)
+                            )
+                            if isinstance(err_code, int) and err_code != 0:
+                                raise RuntimeError(
+                                    f"cudaProfilerStop() returned status {cuda_err!r}"
+                                )
+
+                        stops.append(_stop_cuda_profiler)
                     stops.append(self._calibrator.stop)
                     for stop in stops:
                         try:
