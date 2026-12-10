@@ -236,6 +236,34 @@ def _futex(address: int, op: int, value: int, timeout: _Timespec | None) -> int:
     return result if result >= 0 else -ctypes.get_errno()
 
 
+def _back_pages(fd: int, size: int) -> None:
+    """Allocate a new segment's pages before it is mapped.
+
+    tmpfs allocates a page at its first write, and a ``/dev/shm`` at its size
+    limit answers that write's fault with SIGBUS. Allocated here, a full
+    ``/dev/shm`` raises ``OSError`` (``ENOSPC``) instead. Where the file system
+    has no ``fallocate``, writing the zeros allocates them.
+
+    Raises:
+        OSError: The pages cannot be allocated.
+    """
+    fallocate = getattr(os, "posix_fallocate", None)
+    if fallocate is not None:
+        try:
+            fallocate(fd, 0, size)
+            return
+        except OSError as error:
+            if error.errno not in (errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)):
+                raise
+    zeros = bytes(size)
+    written = 0
+    while written < size:
+        count = os.pwrite(fd, zeros[written:], written)
+        if count == 0:
+            raise OSError(errno.ENOSPC, "the segment's pages could not be written")
+        written += count
+
+
 class NodeWakeGroup:
     """A value that one process publishes and other same-node processes wait on.
 
@@ -315,6 +343,7 @@ class NodeWakeGroup:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             os.ftruncate(fd, _SIZE)
+            _back_pages(fd, _SIZE)
             memory = mmap.mmap(fd, _SIZE)
         except OSError:
             os.unlink(path)
