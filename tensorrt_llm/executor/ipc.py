@@ -463,13 +463,18 @@ class ZeroMqQueue:
                 raise Empty()
 
     def drain(self) -> list[Any]:
-        """Non-blocking drain: return all currently available messages without waiting."""
+        """Non-blocking drain: return all currently available messages without waiting.
+
+        On bound listener sockets, stops after skipping ``_MAX_ZERO_TIMEOUT_DROPS``
+        rejected frames so a continuous stream of invalid frames cannot wedge callers.
+        """
         self.setup_lazily()
         self._check_thread_safety()
         results = []
         has_staged, staged_result = self._take_staged(return_identity=False)
         if has_staged:
             results.append(staged_result)
+        dropped = 0
         while self.socket.poll(timeout=0):
             try:
                 valid, obj = self._recv_one(flags=zmq.NOBLOCK)
@@ -477,6 +482,10 @@ class ZeroMqQueue:
                 break
             if valid:
                 results.append(obj)
+            else:
+                dropped += 1
+                if dropped >= _MAX_ZERO_TIMEOUT_DROPS:
+                    break
         return results
 
     async def get_async(self) -> Any:
@@ -493,7 +502,10 @@ class ZeroMqQueue:
         to prevent cancelling recv operations which can cause message drops.
 
         Args:
-            timeout: Timeout in seconds
+            timeout: Timeout in seconds. Positive sub-millisecond remainders round up to
+                1 ms when polling. A non-positive timeout (e.g. ``0``) performs a single
+                non-blocking receive attempt if a frame is already ready and raises
+                ``asyncio.TimeoutError`` otherwise without polling.
             return_identity: Whether to return the identity of the sender (for ROUTER sockets)
 
         Returns:

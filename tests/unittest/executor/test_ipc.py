@@ -1112,6 +1112,13 @@ class TestIpcInvalidFrameHandling:
                 server.get(timeout=0)
             assert server.get(timeout=0) == {"step": "after_get_cap"}
 
+            raw_push.send(server._prepare_data({"step": "before_drain_cap"}))
+            for _ in range(drop_cap):
+                raw_push.send(forged_frame)
+            raw_push.send(server._prepare_data({"step": "after_drain_cap"}))
+            assert server.drain() == [{"step": "before_drain_cap"}]
+            assert server.drain() == [{"step": "after_drain_cap"}]
+
             # Positive-timeout poll() and get() stop immediately when their deadline expires
             # instead of scanning additional rejected frames.
             for _ in range(4):
