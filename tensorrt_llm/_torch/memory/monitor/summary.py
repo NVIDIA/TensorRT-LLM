@@ -200,6 +200,7 @@ def render_summary(
     totals: GroupTotals,
     *,
     baseline: dict[Group, int | None] | None = None,
+    baseline_sites: dict[str, int] | None = None,
     headline: str = "",
     advice: dict[Group, str] | None = None,
     suggestion: str = "",
@@ -213,8 +214,8 @@ def render_summary(
     group, for when the cause is already known (a startup step that failed).
     """
     if unattributed_sites:
-        # Parts sum to the row: whatever no recorded stack covers -- blocks
-        # allocated before recording began -- is listed as such.
+        # Parts sum to the row: whatever carries no recorded stack -- blocks
+        # allocated when stack recording was inactive -- is listed as such.
         row = totals.sizes.get(Group.TORCH_UNATTRIBUTED) or 0
         parts = dict(unattributed_sites)
         parts["no stack recorded"] = row - sum(parts.values())
@@ -228,7 +229,7 @@ def render_summary(
     device = frame.device
 
     if headline:
-        out.append(f"  {headline}")
+        out.extend(f"  {line}" for line in headline.splitlines())
 
     bound = (
         f" (upper bound: {frame.device.process_missing_reason})"
@@ -320,6 +321,7 @@ def render_summary(
             suggestion,
             device,
             sites=unattributed_sites,
+            baseline_sites=baseline_sites,
             alarm=bool(headline),
             activation=startup_report.plan.activation if startup_report.plan else None,
         )
@@ -334,6 +336,7 @@ def _conclusion(
     suggestion: str = "",
     device: DeviceReading | None = None,
     sites: dict[str, int] | None = None,
+    baseline_sites: dict[str, int] | None = None,
     alarm: bool = False,
     activation: int | None = None,
 ) -> list[str]:
@@ -398,6 +401,7 @@ def _conclusion(
         sites,
         activation,
         includes_other_processes=totals.process_total_is_upper_bound,
+        baseline_sites=baseline_sites,
     )
     unexplained = grew
     if focus is Group.TORCH_UNATTRIBUTED and activation:
@@ -423,6 +427,7 @@ def _growth_suggestion(
     sites: dict[str, int] | None,
     activation: int | None = None,
     includes_other_processes: bool = False,
+    baseline_sites: dict[str, int] | None = None,
 ) -> str:
     """What to do about a row that grew since warmup, or ``""``.
 
@@ -449,8 +454,17 @@ def _growth_suggestion(
             )
         else:
             beyond = "and no forward pass was profiled to tell activations apart"
-        if sites:
-            site, size = max(sites.items(), key=lambda kv: kv[1])
+        # Rank sites by their growth since the warmup baseline so live startup
+        # blocks that already carried stacks at baseline are not blamed for
+        # post-warmup growth.
+        base = baseline_sites or {}
+        grown_sites = (
+            {site: delta for site, size in sites.items() if (delta := size - base.get(site, 0)) > 0}
+            if sites
+            else {}
+        )
+        if grown_sites:
+            site, size = max(grown_sites.items(), key=lambda kv: kv[1])
             if 2 * size > grew:
                 where = (
                     f"most of it was allocated by {site} ({size / GIB:.2f} GiB) and is still held"

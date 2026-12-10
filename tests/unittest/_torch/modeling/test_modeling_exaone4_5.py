@@ -285,7 +285,7 @@ def test_exaone4_5_language_model_replays_breakable_prefill_graph() -> None:
     model = object.__new__(Exaone4_5_ForConditionalGeneration)
     torch.nn.Module.__init__(model)
     model.llm = llm
-    model.model_config = SimpleNamespace(disable_mm_encoder=False)
+    model.model_config = SimpleNamespace(disable_mm_encoder=False, extra_attrs={})
     metadata = _make_exaone4_metadata()
 
     def forward(inputs):

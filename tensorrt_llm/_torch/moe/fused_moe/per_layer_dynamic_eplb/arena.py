@@ -5,21 +5,26 @@
 Every layer owns its home-expert storage and maps a helper-slot set directly
 after it in virtual address space: either its own set, which lets helper experts
 stay resident across forwards, or one of two banks that all layers alternate
-between. Per-layer READY terminals and small planes remain independent.
+between. The owner of a pair-level record multicasts its large planes into the
+aligned rank pair through layer-spanning pair and team objects, and writes the
+small planes of each receiver's helper row through the peer views, which map
+every peer's home and helper rows.
+Per-layer READY terminals and small planes remain independent.
 Allocation and binding are collective across the EP group; vendor imports stay
 lazy until the rebalance path is enabled.
 """
 
 import math
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+import os
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 from torch.utils._python_dispatch import _disable_current_modes
 
 from tensorrt_llm.logger import logger
 
-__all__ = ["SharedSlotArenaProvider", "allocate_rebalance_arena"]
+__all__ = ["SharedSlotArenaProvider", "allocate_rebalance_arena", "run_collective_phase"]
 
 BUFFER_ALIGNMENT = 2 * 1024 * 1024
 
@@ -186,6 +191,34 @@ class _EpComm:
         return values
 
 
+def run_collective_phase(
+    comm: _EpComm, world: int, label: str, operation: Callable[[], object]
+) -> None:
+    """Run ``operation`` on this rank, then raise on every EP rank if it failed on any.
+
+    An EP collective: every rank of ``comm`` must call it with the same
+    ``label`` at the same point. The ranks exchange their outcomes, so that a
+    failure on one rank (VMM resources, for example) raises the root cause on
+    every rank instead of leaving the others waiting at their next collective.
+    The error names each failed rank and chains this rank's own exception.
+    """
+    error: Exception | None = None
+    try:
+        operation()
+    except Exception as exc:  # noqa: BLE001 - shared with the peers, then raised
+        error = exc
+    outcomes = list(comm.allgather(None if error is None else f"{type(error).__name__}: {error}"))
+    if len(outcomes) != world:
+        raise RuntimeError(
+            f"{label}: the outcome exchange returned {len(outcomes)} EP ranks; expected {world}"
+        ) from error
+    failures = [f"rank {rank}: {outcome}" for rank, outcome in enumerate(outcomes) if outcome]
+    if failures:
+        raise RuntimeError(
+            f"{label} failed on {len(failures)} of {world} EP ranks: " + "; ".join(failures)
+        ) from error
+
+
 class _RawPointer:
     """Expose a CUDA address through __cuda_array_interface__.
 
@@ -210,6 +243,12 @@ _RECORD_PLANE_ALIGNMENT = 256
 
 
 _HELPER_BANK_COUNT = 2
+
+#: Helper sets that one pair-multicast object spans when every layer has its
+#: own set. The pool is built by its first layer and never learns the model's
+#: MoE layer count, so this bounds it (DeepSeek-V4-Pro has 61 MoE layers).
+_PAIR_SPAN_LAYERS_ENV = "TRTLLM_HALOQ_PAIR_SPAN_LAYERS"
+_PAIR_SPAN_LAYERS_DEFAULT = 128
 
 
 class _ViewSpec:
@@ -438,6 +477,54 @@ class _MulticastSpec:
         self.handles: List[Any] = []
 
 
+def _join_multicast(
+    vmm: _Vmm,
+    comm: Any,
+    rank: int,
+    objects: List[Tuple[Tuple[int, ...], Tuple[int, ...], int]],
+    label: str,
+) -> Dict[int, List[Any]]:
+    """Collectively create multicast objects and add this rank's device to those it joins.
+
+    An object is ``(members, creators, nbytes)``: every creator makes one alias of it, which the
+    other members import. Every rank passes the same objects in the same order. Returns, by
+    object index, this rank's handles of the objects it is a member of, one per creator.
+    """
+    cuda, check = vmm.cuda, vmm.check
+    created: Dict[Tuple[int, int], Any] = {}
+    exported: Dict[Tuple[int, int], bytes] = {}
+    for index, (members, creators, nbytes) in enumerate(objects):
+        for alias, creator in enumerate(creators):
+            if rank == creator:
+                handle = check(
+                    cuda.cuMulticastCreate(vmm.multicast_properties(len(members), nbytes)),
+                    f"cuMulticastCreate({label})",
+                )
+                vmm.register_created_multicast(handle)
+                created[(index, alias)] = handle
+                exported[(index, alias)] = bytes(
+                    check(
+                        cuda.cuMemExportToShareableHandle(handle, vmm.fabric, 0),
+                        f"cuMemExportToShareableHandle({label})",
+                    ).data
+                )
+    gathered = comm.allgather(exported)
+    joined: Dict[int, List[Any]] = {}
+    for index, (members, creators, _) in enumerate(objects):
+        if rank not in members:
+            continue
+        handles = []
+        for alias, creator in enumerate(creators):
+            handle = created.get((index, alias))
+            if handle is None:
+                handle = vmm.import_multicast(gathered[creator][(index, alias)])
+            check(cuda.cuMulticastAddDevice(handle, vmm.device), f"cuMulticastAddDevice({label})")
+            handles.append(handle)
+        joined[index] = handles
+    comm.barrier()
+    return joined
+
+
 def _create_multicast(vmm: _Vmm, comm: Any, rank: int, specs: List[_MulticastSpec]) -> None:
     """Collectively create, bind and map dual-creator multicast objects.
 
@@ -447,38 +534,12 @@ def _create_multicast(vmm: _Vmm, comm: Any, rank: int, specs: List[_MulticastSpe
     outside a group join only the collectives; specs are rank-ordered alike.
     """
     cuda, check = vmm.cuda, vmm.check
-    created: Dict[Tuple[int, int], Any] = {}
-    exported: Dict[Tuple[int, int], bytes] = {}
-    for index, spec in enumerate(specs):
-        for alias, creator in enumerate(spec.members[:2]):
-            if rank == creator:
-                handle = check(
-                    cuda.cuMulticastCreate(
-                        vmm.multicast_properties(len(spec.members), spec.nbytes)
-                    ),
-                    "cuMulticastCreate(shared slots)",
-                )
-                vmm.register_created_multicast(handle)
-                created[(index, alias)] = handle
-                exported[(index, alias)] = bytes(
-                    check(
-                        cuda.cuMemExportToShareableHandle(handle, vmm.fabric, 0),
-                        "cuMemExportToShareableHandle(shared multicast)",
-                    ).data
-                )
-    gathered = comm.allgather(exported)
-    joined = [(index, spec) for index, spec in enumerate(specs) if rank in spec.members]
-    for index, spec in joined:
-        for alias, creator in enumerate(spec.members[:2]):
-            handle = created.get((index, alias))
-            if handle is None:
-                handle = vmm.import_multicast(gathered[creator][(index, alias)])
-            spec.handles.append(handle)
-            check(
-                cuda.cuMulticastAddDevice(handle, vmm.device), "cuMulticastAddDevice(shared slots)"
-            )
-    comm.barrier()
-    for _, spec in joined:
+    objects = [(spec.members, spec.members[:2], spec.nbytes) for spec in specs]
+    joined = []
+    for index, handles in _join_multicast(vmm, comm, rank, objects, "shared slots").items():
+        specs[index].handles.extend(handles)
+        joined.append(specs[index])
+    for spec in joined:
         for handle in spec.handles:
             for offset, memory, nbytes in spec.binds:
                 check(
@@ -487,7 +548,7 @@ def _create_multicast(vmm: _Vmm, comm: Any, rank: int, specs: List[_MulticastSpe
                 )
                 vmm.record_multicast_bind(handle, offset, nbytes)
     comm.barrier()
-    for _, spec in joined:
+    for spec in joined:
         selected = spec.handles[1 if len(spec.handles) > 1 and rank == spec.members[0] else 0]
         for address in spec.mappings:
             vmm.map(address, spec.nbytes, selected)
@@ -497,12 +558,44 @@ def _create_multicast(vmm: _Vmm, comm: Any, rank: int, specs: List[_MulticastSpe
 @dataclass
 class _HelperSet:
     """One physical helper-slot set: a chunk per large plane, one multicast
-    object per hierarchy level, and that object's view base per plane."""
+    object per hierarchy level, that object's view base per plane, and every
+    peer's imported chunk per plane (None for this rank). A pool without helper
+    multicast keeps only the chunks and their fabric handles."""
 
     chunks: Dict[str, Any]
     level_bases: Tuple[Dict[str, int], ...]
     level_specs: Tuple[_MulticastSpec, ...]
     zeroed: bool = False
+    #: Fabric handle of each chunk, for peers that map it with unicast access.
+    shareables: Dict[str, bytes] = field(default_factory=dict)
+    peer_chunks: Dict[str, Tuple[Any, ...]] = field(default_factory=dict)
+
+
+@dataclass
+class _PairObjects:
+    """Layer-spanning multicast objects through which owners write rank pairs.
+
+    The owner of a pair-level record multicasts it into the aligned pair
+    ``[2j, 2j + 1]``: through the pair's own object when it is a member (both
+    members bind their helper chunks; two aliases as in ``_create_multicast``),
+    else through its team object ``{owner, 2j, 2j + 1}``, which only the owner
+    maps and to which it binds a dummy chunk for its own replica. Each object
+    spans ``span`` helper sets ``set_bytes`` apart and binds a set when the pool
+    creates it, so the object count does not grow with the layers: at EP8 a
+    GPU holds 2 pair aliases and 9 team objects.  Each still binds once per
+    helper set (geometry.MAX_PAIR_TEAM_EP).
+    """
+
+    span: int
+    #: ``[pair]`` base address of the object this rank maps for that pair.
+    bases: Tuple[int, ...]
+    #: Objects this rank binds its helper chunks to: both aliases of its own
+    #: pair and the team of every owner outside it.
+    member_handles: Tuple[Any, ...]
+    #: Team objects this rank owns; they bind its dummy chunks.
+    owner_handles: Tuple[Any, ...]
+    #: Plane name -> dummy chunk that receives this rank's own replica.
+    dummies: Dict[str, Any]
 
 
 @dataclass
@@ -533,11 +626,21 @@ class _SharedSlotPool:
     ``per_layer_sets`` the pool adds one set per layer as the layers are built,
     so only a layer's own copies write its helper rows; otherwise every layer
     shares two sets. No extra synchronization guards reuse of a shared set:
-    layer ``i``'s copy follows HALO-Q's all-rank exchange, which every rank
+    layer ``i``'s copy follows its planner's all-rank exchange, which every rank
     enters only after MAIN finished the previous layers' MegaMoE.
 
     READY terminals stay per layer because one forward shares its generation
     across layers. They and the fp32 planes live in per-layer records.
+
+    Without ``helper_multicast`` (HALO-R) a helper set gets no multicast
+    object: peers write its rows with unicast stores through mappings of its
+    chunks (``peer_helper_bases``). Every multicast object and bind then
+    belongs to the record pages, and per-layer sets add none.
+
+    With helper multicast and EP >= 4, the pool also owns the pair and team
+    objects of HALO-Q's pair level (``_PairObjects``); every helper set it
+    creates is bound into them, and every layer view maps each peer's helper
+    chunk behind that peer's home rows.
     """
 
     def __init__(
@@ -552,6 +655,7 @@ class _SharedSlotPool:
         comm: Any,
         owner_registry: List["_SharedSlotPool"],
         per_layer_sets: bool,
+        helper_multicast: bool = True,
     ) -> None:
         from tensorrt_llm._torch.moe.kernels.megamoe_scheduler.sami import hierarchy_group_sizes
 
@@ -572,7 +676,41 @@ class _SharedSlotPool:
             tuple(range(rank // size * size, rank // size * size + size))
             for size in self.group_sizes
         )
-        self.vmm = _Vmm(device, self.group_sizes)
+        # Pair objects have two members and team objects three.  A ladder that
+        # ends in pairs copies pair records like any multicast level; its pair
+        # level lives in the layer-spanning pair objects (no teams), so it
+        # costs two multicast objects per GPU instead of two per helper set.
+        # EP2's one level is the whole world, an ordinary multicast level.
+        self.pair_ladder = len(self.group_sizes) > 1 and self.group_sizes[-1] == 2
+        # The balanced copy route lets an owner outside a pair write part of a
+        # pair copy itself: through team objects up to MAX_PAIR_TEAM_EP, else
+        # with unicast stores through the peer views.
+        from tensorrt_llm._torch.moe.kernels.megamoe_scheduler.geometry import (
+            balanced_copy_enabled,
+            pair_team_objects_enabled,
+            per_layer_helper_set_limit,
+            per_layer_helper_sets_supported,
+        )
+
+        # The resident-set limits come from HALO-Q's multicast binds; a pool
+        # without helper multicast (HALO-R) binds none per helper set.
+        if per_layer_sets and helper_multicast and not per_layer_helper_sets_supported(world):
+            raise ValueError(
+                f"helper_slot_mode='per_layer_resident' is not supported at EP{world}; "
+                "use helper_slot_mode='shared_banks'"
+            )
+        self.helper_set_limit: Optional[int] = (
+            per_layer_helper_set_limit(world) if helper_multicast else None
+        )
+        self.balanced_pairs = balanced_copy_enabled(world, helper_count)
+        self.pair_teams = pair_team_objects_enabled(world, helper_count)
+        if world < 4 or not helper_multicast:
+            pair_members = ()
+        elif self.pair_ladder:
+            pair_members = (3,) if self.pair_teams else ()
+        else:
+            pair_members = (2, 3)
+        self.vmm = _Vmm(device, self.group_sizes + pair_members)
         granularity = self.vmm.granularity
 
         self.large = tuple(p for p in bundle.planes if p.nbytes * self.slots > _RECORD_PLANE_BYTES)
@@ -605,11 +743,20 @@ class _SharedSlotPool:
         self.layer_count = 0
         self.sets: Tuple[_HelperSet, ...] = ()
         self.per_layer_sets = per_layer_sets
+        self.helper_multicast = helper_multicast
+        self._peer_helper_bases: Dict[int, Dict[Tuple[int, str], int]] = {}
+        self.pair_objects: Optional[_PairObjects] = None
         self._construction_complete = False
         self._owner_registry = owner_registry
         self._owner_registry.append(self)
+        if helper_multicast and world >= 4 and self.large:
+            self.pair_objects = self._create_pair_objects(
+                self._pair_span(comm), comm, teams=not self.pair_ladder or self.pair_teams
+            )
         if not per_layer_sets:
-            self.sets = self._create_sets(_HELPER_BANK_COUNT, comm)
+            self.sets = self._create_sets(_HELPER_BANK_COUNT, comm, 0)
+            for index, helper_set in enumerate(self.sets):
+                self._bind_pair_set(index, helper_set, comm)
         self._construction_complete = True
 
     def register_producer(self, producer: Any) -> None:
@@ -630,6 +777,7 @@ class _SharedSlotPool:
             self.layer_count,
             len(self.pages),
             len(self.sets),
+            self.pair_objects.span if self.pair_objects is not None else 0,
             tuple((plane.name, int(plane.nbytes)) for plane in self.bundle.planes),
             tuple(
                 (
@@ -640,20 +788,8 @@ class _SharedSlotPool:
             ),
         )
 
-    def _collective_phase(self, label: str, operation: Any) -> None:
-        error = None
-        try:
-            operation()
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-        errors = self.comm.allgather(error)
-        if len(errors) != self.world:
-            raise RuntimeError(
-                f"shared-slot cleanup {label} returned {len(errors)} ranks; expected {self.world}"
-            )
-        failures = [f"rank {rank}: {item}" for rank, item in enumerate(errors) if item]
-        if failures:
-            raise RuntimeError(f"shared-slot cleanup {label} failed: {'; '.join(failures)}")
+    def _collective_phase(self, label: str, operation: Callable[[], object]) -> None:
+        run_collective_phase(self.comm, self.world, f"shared-slot cleanup {label}", operation)
 
     def _close_producers(self) -> None:
         for producer in self._producers.values():
@@ -682,8 +818,8 @@ class _SharedSlotPool:
         )
         if len(preflight) != self.world:
             raise RuntimeError(
-                f"shared-slot cleanup preflight returned {len(preflight)} ranks; "
-                f"expected {self.world}"
+                f"shared-slot cleanup preflight: the outcome exchange returned "
+                f"{len(preflight)} EP ranks; expected {self.world}"
             )
         if not all(item["local_safe"] for item in preflight):
             return False
@@ -713,22 +849,42 @@ class _SharedSlotPool:
                 lambda: self._on_device(self.vmm.release_created_handles),
             )
             self._closed = True
+            self._peer_helper_bases = {}
             if self in self._owner_registry:
                 self._owner_registry.remove(self)
             self.sets = ()
+            self.pair_objects = None
             self.pages.clear()
             return True
         finally:
             self._closing = False
 
-    def _create_sets(self, count: int, comm: Any) -> Tuple[_HelperSet, ...]:
+    def _create_sets(self, count: int, comm: Any, first_index: int) -> Tuple[_HelperSet, ...]:
         if not self.large:
             return tuple(_HelperSet({}, tuple({} for _ in self.groups), ()) for _ in range(count))
-        sets, specs = [], []
-        for _ in range(count):
-            chunks = {p.name: self.vmm.create(self.helper_bytes[p.name])[0] for p in self.large}
+        sets, specs, exports = [], [], []
+        for k in range(count):
+            created = {p.name: self.vmm.create(self.helper_bytes[p.name]) for p in self.large}
+            chunks = {name: handle for name, (handle, _) in created.items()}
+            shareables = {name: shareable for name, (_, shareable) in created.items()}
+            exports.append(tuple(created[p.name][1] for p in self.large))
             level_bases, level_specs = [], []
-            for members in self.groups:
+            # Unicast-only sets keep their chunks and get no multicast object.
+            for members in self.groups if self.helper_multicast else ():
+                if self.pair_ladder and len(members) == 2:
+                    # Set i of the pair level sits i * set_bytes into this
+                    # rank's pair object; _bind_pair_set binds it.
+                    pair_set = (
+                        self.pair_objects.bases[self.rank // 2] + (first_index + k) * self.set_bytes
+                    )
+                    level_bases.append(
+                        {
+                            p.name: pair_set + self.mc_offsets[p.name] - self.home_count * p.nbytes
+                            for p in self.large
+                        }
+                    )
+                    level_specs.append(self.pair_objects)
+                    continue
                 bases: Dict[str, int] = {}
                 mappings: List[int] = []
                 for plane in self.large:
@@ -754,9 +910,140 @@ class _SharedSlotPool:
                 specs.append(spec)
                 level_specs.append(spec)
                 level_bases.append(bases)
-            sets.append(_HelperSet(chunks, tuple(level_bases), tuple(level_specs)))
+            sets.append(
+                _HelperSet(chunks, tuple(level_bases), tuple(level_specs), shareables=shareables)
+            )
+        if not self.helper_multicast:
+            # Peers map these chunks on demand, once per set (peer_helper_bases).
+            return tuple(sets)
         _create_multicast(self.vmm, comm, self.rank, specs)
+        # Import every peer's chunk of each new set once; each layer on the set
+        # maps it behind that peer's home rows (build_layer).
+        peer_exports = comm.allgather(tuple(exports))
+        if len(peer_exports) != self.world or any(
+            len(peer_sets) != count or any(len(row) != len(self.large) for row in peer_sets)
+            for peer_sets in peer_exports
+        ):
+            raise RuntimeError("shared-slot helper exchange returned an incomplete EP")
+        for index, helper_set in enumerate(sets):
+            helper_set.peer_chunks = {
+                plane.name: tuple(
+                    None
+                    if peer == self.rank
+                    else self.vmm.import_(peer_exports[peer][index][large_index])
+                    for peer in range(self.world)
+                )
+                for large_index, plane in enumerate(self.large)
+            }
         return tuple(sets)
+
+    def _pair_span(self, comm: Any) -> int:
+        """Helper sets one pair object spans: the two banks, or a layer bound."""
+        if not self.per_layer_sets:
+            return _HELPER_BANK_COUNT
+        value = os.environ.get(_PAIR_SPAN_LAYERS_ENV, str(_PAIR_SPAN_LAYERS_DEFAULT))
+        try:
+            span = int(value)
+        except ValueError:
+            span = 0
+        # The ranks exchange their values before any of them rejects one, so
+        # that they all leave the collective and raise together.  Every member
+        # must bind the same offsets, so the span must also agree.
+        gathered = comm.allgather((span, value))
+        invalid = {rank: text for rank, (item, text) in enumerate(gathered) if item <= 0}
+        if invalid:
+            raise ValueError(
+                f"{_PAIR_SPAN_LAYERS_ENV} must be a positive int; got {invalid} by EP rank"
+            )
+        spans = [item for item, _ in gathered]
+        if any(item != span for item in spans):
+            raise ValueError(f"{_PAIR_SPAN_LAYERS_ENV} differs across the EP group: {spans}")
+        return span
+
+    def _create_pair_objects(self, span: int, comm: Any, teams: bool) -> _PairObjects:
+        """Collectively create and map the pair and team objects of
+        ``_PairObjects``; ``_bind_pair_set`` binds each helper set later.
+
+        Every rank lists the objects in the same order: pair ``j``'s object,
+        with one alias per member, then (with ``teams``) the team of every
+        owner outside pair ``j``, created by the pair's first rank and imported
+        by the others.  A member maps the alias that it did not create, as in
+        ``_create_multicast``; a team is mapped only by its owner.  Each mapping
+        follows a reserved prefix, so a view whose row 0 sits H rows before a
+        set stays inside this rank's reservation.
+        """
+        vmm, world, rank = self.vmm, self.world, self.rank
+        nbytes = span * self.set_bytes
+        objects = []
+        for j in range(world // 2):
+            pair = (2 * j, 2 * j + 1)
+            objects.append((pair, pair, nbytes))
+            if teams:
+                objects.extend(
+                    ((owner,) + pair, (pair[0],), nbytes)
+                    for owner in range(world)
+                    if owner not in pair
+                )
+        joined = _join_multicast(vmm, comm, rank, objects, "pair multicast")
+        # An object is mapped before any set is bound into it; binds follow
+        # when the pool creates each set (validated on VR200).
+        bases = [0] * (world // 2)
+        prefix = max(self.home_bytes.values())
+        member_handles: List[Any] = []
+        owner_handles: List[Any] = []
+        for index, handles in joined.items():
+            members = objects[index][0]
+            if len(members) == 2:
+                member_handles.extend(handles)
+                selected = handles[1 if rank == members[0] else 0]
+            elif rank == members[0]:
+                owner_handles.append(handles[0])
+                selected = handles[0]
+            else:
+                member_handles.append(handles[0])
+                continue
+            address = vmm.reserve(prefix + nbytes) + prefix
+            vmm.map(address, nbytes, selected)
+            bases[members[-1] // 2] = address
+        comm.barrier()
+        if not all(bases) if teams else not bases[rank // 2]:
+            raise RuntimeError("pair multicast setup left a pair without a mapped object")
+        dummies = (
+            {p.name: vmm.create(self.helper_bytes[p.name])[0] for p in self.large} if teams else {}
+        )
+        return _PairObjects(
+            span, tuple(bases), tuple(member_handles), tuple(owner_handles), dummies
+        )
+
+    def _bind_pair_set(self, index: int, helper_set: _HelperSet, comm: Any) -> None:
+        """Bind helper set ``index`` into every pair and team object this rank
+        joins: its own chunks as a pair member, its dummies as a team owner."""
+        pairs = self.pair_objects
+        if pairs is None:
+            return
+        if index >= pairs.span:
+            raise RuntimeError(
+                f"helper set {index} exceeds the pair multicast span of {pairs.span} sets; "
+                f"raise {_PAIR_SPAN_LAYERS_ENV} to at least the MoE layer count"
+            )
+        cuda, check = self.vmm.cuda, self.vmm.check
+        for handles, chunks in (
+            (pairs.member_handles, helper_set.chunks),
+            (pairs.owner_handles, pairs.dummies),
+        ):
+            for handle in handles:
+                for plane in self.large:
+                    offset = index * self.set_bytes + self.mc_offsets[plane.name]
+                    nbytes = self.helper_bytes[plane.name]
+                    check(
+                        cuda.cuMulticastBindMem_v2(
+                            handle, self.vmm.device, offset, chunks[plane.name], 0, nbytes, 0
+                        ),
+                        "cuMulticastBindMem_v2(pair multicast)",
+                    )
+                    self.vmm.record_multicast_bind(handle, offset, nbytes)
+        # No rank may write a range before every member has bound it.
+        comm.barrier()
 
     def _create_page(self, comm: Any) -> _RecordPage:
         handle, shareable = self.vmm.create(self.page_bytes)
@@ -783,6 +1070,46 @@ class _SharedSlotPool:
         _create_multicast(self.vmm, comm, self.rank, specs)
         return _RecordPage(tuple(uc_ptrs), tuple(mc_ptrs), tuple(specs))
 
+    def peer_helper_bases(self, helper_set: int) -> Dict[Tuple[int, str], int]:
+        """Map every peer's chunks of one helper set for unicast access, collectively once per set.
+
+        Layer views expose only a peer's home rows; a unicast copy into a
+        peer's helper slots needs the chunks themselves. Returns
+        ``{(peer, plane name): address of the peer's helper row 0}`` for every
+        large plane of ``helper_set``. The first call for a set is collective;
+        later calls return the cached mappings, which are released with the
+        pool. Layers map their sets in construction order, so every rank makes
+        the same collective calls.
+        """
+        if self._closed:
+            raise RuntimeError("cannot map helper chunks of a closed shared-slot pool")
+        if not 0 <= helper_set < len(self.sets):
+            raise ValueError(
+                f"helper set {helper_set} is not one of the pool's {len(self.sets)} sets"
+            )
+        bases = self._peer_helper_bases.get(helper_set)
+        if bases is None:
+            local = dict(self.sets[helper_set].shareables)
+            gathered = self.comm.allgather(local)
+            if len(gathered) != self.world:
+                raise RuntimeError("shared-slot helper exchange returned an incomplete EP")
+            names = {plane.name for plane in self.large}
+            bases = {}
+            for peer, shareables in enumerate(gathered):
+                if peer == self.rank:
+                    continue
+                if set(shareables) != names:
+                    raise RuntimeError(
+                        "shared-slot helper chunks differ across the EP communicator"
+                    )
+                for plane in self.large:
+                    nbytes = self.helper_bytes[plane.name]
+                    address = self.vmm.reserve(nbytes)
+                    self.vmm.map(address, nbytes, self.vmm.import_(shareables[plane.name]))
+                    bases[(peer, plane.name)] = address
+            self._peer_helper_bases[helper_set] = bases
+        return bases
+
     def _flat(self, owner: _SharedLayer, pointer: int, nbytes: int) -> torch.Tensor:
         holder = _RawPointer(pointer, nbytes)
         owner.holders.append(holder)
@@ -805,7 +1132,13 @@ class _SharedSlotPool:
         page = self.pages[-1]
         record = (index % self.records_per_page) * self.record_stride
         if self.per_layer_sets:
-            self.sets += self._create_sets(1, comm)
+            if self.helper_set_limit is not None and index >= self.helper_set_limit:
+                raise ValueError(
+                    f"helper_slot_mode='per_layer_resident' holds at most {self.helper_set_limit} MoE "
+                    f"layers at EP{world}; use helper_slot_mode='shared_banks'"
+                )
+            self.sets += self._create_sets(1, comm, index)
+            self._bind_pair_set(index, self.sets[-1], comm)
         helper_set = self.sets[index % len(self.sets)]
         layer = _SharedLayer(self, index % len(self.sets))
         self.layer_count += 1
@@ -837,14 +1170,24 @@ class _SharedSlotPool:
                     if peer == rank:
                         uc_ptrs.append(address + pad)
                         continue
-                    # Peers expose only home rows; the reservation keeps the
-                    # view's helper tail clear of every other mapping.
+                    # A peer view maps its home rows and, with helper multicast,
+                    # right after them the peer's helper chunk of this set: the
+                    # owner of a pair-level record writes the receivers'
+                    # small-plane rows through it. Without helper multicast the
+                    # reservation keeps the view's helper tail clear, and the
+                    # unicast copy maps the chunks itself (peer_helper_bases).
                     peer_address = self.vmm.reserve(home_bytes + helper_bytes)
                     self.vmm.map(
                         peer_address,
                         home_bytes,
                         self.vmm.import_(peer_handles[peer][large_index]),
                     )
+                    if self.helper_multicast:
+                        self.vmm.map(
+                            peer_address + home_bytes,
+                            helper_bytes,
+                            helper_set.peer_chunks[plane.name][peer],
+                        )
                     uc_ptrs.append(peer_address + pad)
                 level_ptrs = tuple(bases[plane.name] for bases in helper_set.level_bases)
                 owners = helper_set.level_specs
@@ -865,7 +1208,8 @@ class _SharedSlotPool:
                 LivePlaneView(
                     name=plane.name,
                     uc_views=uc_views,
-                    mc_view=level_views[0],
+                    # A unicast-only helper set has no multicast alias.
+                    mc_view=level_views[0] if level_views else None,
                     aliases_same_backing=True,
                     backing_owner=layer,
                 )
@@ -880,12 +1224,41 @@ class _SharedSlotPool:
             aliases_same_backing=True,
             backing_owner=layer,
         )
+        base = LiveWeightArena(planes=tuple(planes), terminals=terminals)
+        if not self.helper_multicast:
+            # Without helper multicast there are no HALO levels to bind: the
+            # unicast copy binds the base arena directly.
+            return base, tekit_views, layer, sum(self.home_bytes.values())
+        # [pair][helper][plane]: where this rank multicasts helper row h of a
+        # large plane into both ranks of pair j; 0 for the record-page planes,
+        # which the owner writes per receiver.
+        pair_ptrs: Tuple[int, ...] = ()
+        if self.pair_objects is not None and (not self.pair_ladder or self.pair_teams):
+            set_offset = layer.helper_set * self.set_bytes
+            pair_ptrs = tuple(
+                self.pair_objects.bases[pair]
+                + set_offset
+                + self.mc_offsets[plane.name]
+                + helper * plane.nbytes
+                if plane.name in self.home_bytes
+                else 0
+                for pair in range(world // 2)
+                for helper in range(self.helper_count)
+                for plane in self.bundle.planes
+            )
         arena = HierarchicalLiveWeightArena(
-            base=LiveWeightArena(planes=tuple(planes), terminals=terminals),
+            base=base,
             group_sizes=self.group_sizes,
             group_mc_views=tuple(group_views),
             group_mc_owners=tuple(group_owners),
             aliases_same_backing=True,
+            # Large planes map every peer's helper chunk above; small planes
+            # live in record pages that every rank maps whole.  A pair ladder
+            # has no pair-level records: it writes peer rows only when a
+            # balanced copy reaches pairs without team objects.
+            peer_helper_rows_mapped=not self.pair_ladder
+            or (self.balanced_pairs and not self.pair_teams),
+            pair_destination_ptrs=pair_ptrs,
         )
         return arena, tekit_views, layer, sum(self.home_bytes.values())
 
@@ -897,9 +1270,19 @@ class SharedSlotArenaProvider:
     maps one of the two banks shared by all layers. The broadcaster requests
     the arena again after Parameters are bound, so a provider memoizes its
     first build and requires identical geometry.
+
+    ``helper_multicast`` off (HALO-R) gives helper sets no multicast object;
+    the provider then returns the layer's base ``LiveWeightArena``, without
+    HALO levels.
     """
 
-    def __init__(self, owner: Any, *, per_layer_helper_sets: bool = False) -> None:
+    def __init__(
+        self,
+        owner: Any,
+        *,
+        per_layer_helper_sets: bool = False,
+        helper_multicast: bool = True,
+    ) -> None:
         # The model-level per-layer dynamic manager owns both the geometry cache
         # and creation order. No Mapping attribute or process-global registry
         # participates in allocation lifetime.
@@ -911,6 +1294,7 @@ class SharedSlotArenaProvider:
         self._pools = pools
         self._pool_order = order
         self._per_layer_helper_sets = bool(per_layer_helper_sets)
+        self._helper_multicast = bool(helper_multicast)
         self.buffer_bytes = 0
         self.group_sizes: Tuple[int, ...] = ()
         self.pool: Optional[_SharedSlotPool] = None
@@ -938,6 +1322,7 @@ class SharedSlotArenaProvider:
             int(device),
             bundle,
             self._per_layer_helper_sets,
+            self._helper_multicast,
         )
         if self._built is not None:
             if self._signature != signature:
@@ -970,6 +1355,7 @@ class SharedSlotArenaProvider:
                 comm=comm,
                 owner_registry=self._pool_order,
                 per_layer_sets=self._per_layer_helper_sets,
+                helper_multicast=self._helper_multicast,
             )
             self._pools[key] = pool
         self._built, self._tekit_views, self.layer, self.buffer_bytes = pool.build_layer(comm)
@@ -1025,7 +1411,8 @@ def allocate_rebalance_arena(
     )
     # Initialize READY terminals explicitly before peers can observe them.
     # This startup-only reset does not depend on allocator initialization details.
-    arena.base.terminals.local_view.zero_()
+    # A pool without helper multicast returns the base arena itself.
+    getattr(arena, "base", arena).terminals.local_view.zero_()
     torch.cuda.synchronize()
     ep_comm.barrier()
     bound = arena.bind(
@@ -1045,7 +1432,7 @@ def allocate_rebalance_arena(
         bundle=bundle,
         plane_names=plane_names,
         # The bound hierarchy exposes local plane views through its base arena.
-        local_plane_views=tuple(bound.base.local_plane_views),
+        local_plane_views=tuple(getattr(bound, "base", bound).local_plane_views),
         tekit_alias_views=tuple(provider.tekit_alias(name) for name in plane_names),
         home_experts=int(home_experts),
         helper_slots=int(helper_slots),

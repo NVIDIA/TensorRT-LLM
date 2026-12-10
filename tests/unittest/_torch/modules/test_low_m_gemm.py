@@ -689,7 +689,7 @@ def test_fp8_lowm_bf16_dequant_and_swap_ab_bitwise(m, monkeypatch):
 
 @_skip_no_lowm_fp8
 @torch.inference_mode()
-@pytest.mark.parametrize("m", [1, 12])
+@pytest.mark.parametrize("m", [1, 6, 12, 16])
 def test_fp8_lowm_index_query_matches_packed_rope_projection(m):
     """The packed index queries are ``pack_index_queries_split`` of the RoPE'd projection, bit for
     bit, with zero, tiny, huge, NaN and infinite rows."""

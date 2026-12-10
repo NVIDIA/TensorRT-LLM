@@ -33,6 +33,10 @@ from tensorrt_llm._torch.configs import (
     DeepseekV41Config,
     DeepseekV41TextConfig,
     DeepseekV41VisionConfig,
+    Inkling2Config,
+    Inkling2TextConfig,
+    Inkling2VisionConfig,
+    MistralLarge4Config,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -145,6 +149,34 @@ _DEEPSEEK_V41_MIN_CONFIG = {
 }
 
 
+# The layout of thinkingmachines/Inkling-2-Small's config.json, shrunk to 12 layers. Its
+# text_config carries no model_type, and the checkpoint ships no auto_map.
+_INKLING2_MIN_CONFIG = {
+    "architectures": ["Inkling2ForConditionalGeneration"],
+    "model_type": "inkling2",
+    "eos_token_id": 200006,
+    "text_config": {
+        "model_max_length": 1048576,
+        "torch_dtype": "bfloat16",
+        "hidden_size": 4608,
+        "num_hidden_layers": 12,
+        "vocab_size": 201024,
+        "num_attention_heads": 48,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10],
+        "sliding_window_size": 1024,
+        "log_scaling_n_floor": 8192,
+        "n_routed_experts": 384,
+        "num_experts_per_tok": 8,
+        "intermediate_size": 2304,
+    },
+    "vision_config": {"hidden_size": 1024, "num_hidden_layers": 23, "native_patch_size": 20},
+    "mtp_config": {"num_hidden_layers": 5, "block_size": 8, "markov_head_type": "rnn_hidden"},
+    "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"},
+}
+
+
 def _verify_autoconfig_from_pretrained(cfg, model_type: str, config_cls) -> None:
     assert isinstance(cfg, _expected_autoconfig_class(model_type, config_cls))
     assert cfg.model_type == model_type
@@ -165,6 +197,17 @@ def _verify_autoconfig_from_pretrained(cfg, model_type: str, config_cls) -> None
         assert cfg.vision_config.out_hidden_size == 2048
         assert cfg.vision_config.temporal_patch_size == 1
         assert cfg.vision_config.num_heads == 16
+    elif model_type == "inkling2":
+        assert isinstance(cfg.text_config, Inkling2TextConfig)
+        assert isinstance(cfg.vision_config, Inkling2VisionConfig)
+        assert cfg.text_config.global_layer_ids == [5, 11]
+        assert cfg.text_config.sliding_window == 1024
+        assert cfg.text_config.max_position_embeddings == 1048576
+        assert cfg.text_config.log_scaling_n_floor == 8192
+        assert cfg.vision_config.native_patch_size == 20
+        assert cfg.mtp_config["markov_head_type"] == "rnn_hidden"
+        assert cfg.eos_token_id == 200006
+        assert cfg.quantization_config["quant_algo"] == "NVFP4"
     elif model_type == "deepseek_v41":
         assert not isinstance(cfg.text_config, dict)
         assert not isinstance(cfg.vision_config, dict)
@@ -191,6 +234,8 @@ def _verify_autoconfig_from_pretrained(cfg, model_type: str, config_cls) -> None
         # The composite is covered by from_pretrained below; check subtypes directly.
         ("deepseek_v41_text", DeepseekV41TextConfig),
         ("deepseek_v41_vision", DeepseekV41VisionConfig),
+        ("inkling2_text", Inkling2TextConfig),
+        ("inkling2_vision", Inkling2VisionConfig),
     ],
 )
 def test_custom_model_type_registered_with_autoconfig(model_type, config_cls):
@@ -208,6 +253,7 @@ def test_custom_model_type_registered_with_autoconfig(model_type, config_cls):
         ("deepseek_v32", DeepseekV3Config, _deepseek_min_config("deepseek_v32")),
         ("kimi_k2", DeepseekV3Config, _deepseek_min_config("kimi_k2")),
         ("deepseek_v41", DeepseekV41Config, _DEEPSEEK_V41_MIN_CONFIG),
+        ("inkling2", Inkling2Config, _INKLING2_MIN_CONFIG),
     ],
 )
 def test_autoconfig_from_pretrained_resolves_to_registered_config(
@@ -226,6 +272,130 @@ def test_autoconfig_from_pretrained_resolves_to_registered_config(
     _verify_autoconfig_from_pretrained(cfg, model_type, config_cls)
     if model_type in ("cosmos3", "cosmos3_edge"):
         assert cfg._name_or_path == str(model_dir)
+
+
+def test_inkling2_text_config_publishes_kv_cache_layout():
+    # The engine sizes sliding-window and full-attention KV pools from layer_types and
+    # sliding_window; Inkling 2 states the same layout as local_layer_ids.
+    from tensorrt_llm._torch.pyexecutor.config_utils import get_layer_attention_window
+
+    cfg = Inkling2Config(**_INKLING2_MIN_CONFIG)
+    text = cfg.text_config
+    assert text.layer_types == [
+        "full_attention" if i in (5, 11) else "sliding_attention" for i in range(12)
+    ]
+    assert [get_layer_attention_window(text, i) for i in range(12)] == [
+        None if i in (5, 11) else 1024 for i in range(12)
+    ]
+
+
+def test_inkling2_text_config_derives_layout_from_local_layer_ids():
+    # A stale serialized layout must not override local_layer_ids.
+    text = Inkling2TextConfig(
+        num_hidden_layers=4,
+        local_layer_ids=[0, 2],
+        layer_types=["full_attention"] * 4,
+        sliding_window=7,
+        sliding_window_size=512,
+    )
+    assert text.layer_types == [
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+        "full_attention",
+    ]
+    assert text.sliding_window == 512
+    assert text.global_layer_ids == [1, 3]
+    # Without local_layer_ids, every sixth layer is global, as in the release.
+    assert Inkling2TextConfig(num_hidden_layers=12).global_layer_ids == [5, 11]
+    with pytest.raises(ValueError, match="outside the 4 decoder layers"):
+        Inkling2TextConfig(num_hidden_layers=4, local_layer_ids=[0, 4])
+
+
+def test_inkling2_text_config_derives_layout_after_from_dict_overrides():
+    # from_dict sets keyword overrides after construction; the layout follows the final values.
+    from tensorrt_llm._torch.pyexecutor.config_utils import get_layer_attention_window
+
+    text, unused = Inkling2TextConfig.from_dict(
+        {"num_hidden_layers": 4, "local_layer_ids": [0, 2]},
+        local_layer_ids=[3, 1],
+        sliding_window_size=512,
+        not_a_field=1,
+        return_unused_kwargs=True,
+    )
+    assert unused == {"not_a_field": 1}
+    assert text.local_layer_ids == [1, 3]
+    assert text.layer_types == [
+        "full_attention",
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+    ]
+    assert [get_layer_attention_window(text, i) for i in range(4)] == [None, 512, None, 512]
+    with pytest.raises(ValueError, match="outside the 4 decoder layers"):
+        Inkling2TextConfig.from_dict({"num_hidden_layers": 4}, local_layer_ids=[1, 4])
+
+
+def test_inkling2_text_config_keeps_layout_in_step_with_later_assignments():
+    # model_kwargs assign fields of an existing config the same way.
+    text = Inkling2TextConfig(num_hidden_layers=4, local_layer_ids=[0, 2])
+    text.sliding_window_size = 2048
+    text.model_max_length = 4096
+    assert (text.sliding_window, text.max_position_embeddings) == (2048, 4096)
+    text.num_hidden_layers = 6
+    assert text.layer_types[4:] == ["full_attention", "full_attention"]
+    # A rejected value leaves the config as it was.
+    with pytest.raises(ValueError, match="outside the 6 decoder layers"):
+        text.local_layer_ids = [0, 6]
+    assert text.local_layer_ids == [0, 2]
+    assert text.layer_types[:3] == ["sliding_attention", "full_attention", "sliding_attention"]
+    # Shrinking the model keeps the explicit sliding-window layers it still has, and growing it
+    # back restores the others.
+    text.num_hidden_layers = 2
+    assert text.local_layer_ids == [0, 2]
+    assert text.layer_types == ["sliding_attention", "full_attention"]
+    text.num_hidden_layers = 4
+    assert text.global_layer_ids == [1, 3]
+    # Ids given after a shrink are checked against the smaller model.
+    text.num_hidden_layers = 2
+    with pytest.raises(ValueError, match="outside the 2 decoder layers"):
+        text.local_layer_ids = [0, 2]
+
+
+def test_inkling2_text_config_shrinks_with_the_checkpoints_explicit_layout():
+    # The released config lists its 40 sliding-window layers; the usual dev shrink sets only
+    # num_hidden_layers (model_kwargs, or a from_dict keyword override) and must not fail.
+    released = [i for i in range(48) if i % 6 != 5]
+    text = Inkling2TextConfig(num_hidden_layers=48, local_layer_ids=released)
+    text.num_hidden_layers = 2
+    assert text.layer_types == ["sliding_attention", "sliding_attention"]
+    # Growing it back restores the released split, 40 sliding-window and 8 global layers.
+    text.num_hidden_layers = 48
+    assert text.local_layer_ids == released
+    assert text.global_layer_ids == [i for i in range(48) if i % 6 == 5]
+    shrunk = Inkling2TextConfig.from_dict(
+        {"num_hidden_layers": 48, "local_layer_ids": released}, num_hidden_layers=6
+    )
+    assert shrunk.global_layer_ids == [5]
+
+
+@pytest.mark.parametrize("before, after", [(6, 12), (12, 6), (48, 2)])
+def test_inkling2_text_config_keeps_the_released_pattern_when_the_layer_count_changes(
+    before, after
+):
+    # Without local_layer_ids the release's pattern applies to any layer count: every sixth layer
+    # is global. Explicit local_layer_ids are kept as given (see the tests above).
+    expected = ["full_attention" if i % 6 == 5 else "sliding_attention" for i in range(after)]
+    text = Inkling2TextConfig(num_hidden_layers=before)
+    text.num_hidden_layers = after
+    assert text.local_layer_ids is None
+    assert text.layer_types == expected
+    assert text.global_layer_ids == [i for i in range(after) if i % 6 == 5]
+    # The same through from_dict's keyword override.
+    overridden = Inkling2TextConfig.from_dict(
+        {"num_hidden_layers": before}, num_hidden_layers=after
+    )
+    assert overridden.layer_types == expected
 
 
 def test_edge_text_config_keeps_legacy_torch_dtype():
@@ -569,3 +739,73 @@ def test_load_hf_model_config_handles_dense_nemotron_h(tmp_path):
 
     assert cfg is not None
     assert cfg.hybrid_override_pattern == _NEMOTRON_H_DENSE_PATTERN
+
+
+@pytest.mark.parametrize("tokenizer_metadata", [False, True])
+def test_beam_standard_config_and_tokenizer_loading(tmp_path, tokenizer_metadata: bool) -> None:
+    import pickle
+
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    from tensorrt_llm._torch.configs import BeamConfig
+    from tensorrt_llm._torch.pyexecutor.config_utils import _CONFIG_REGISTRY, load_pretrained_config
+    from tensorrt_llm.tokenizer import load_hf_tokenizer
+
+    config = BeamConfig().to_dict()
+    # The full-attention NoPE entry must survive both config-loading paths.
+    assert config["rope_parameters"]["full_attention"] is None
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    words = ["<unk>", "old", "prompt", "latest", "user", "turn"]
+    backend = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    if tokenizer_metadata:
+        PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>").save_pretrained(
+            tmp_path
+        )
+    else:
+        backend.save(str(tmp_path / "tokenizer.json"))
+
+    assert _CONFIG_REGISTRY["beam"] is BeamConfig
+    for loaded in (AutoConfig.from_pretrained(tmp_path), load_pretrained_config(str(tmp_path))):
+        assert isinstance(loaded, BeamConfig)
+        assert loaded.name_or_path == str(tmp_path)
+        assert loaded.rope_parameters == config["rope_parameters"]
+    automatic = AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
+    assert isinstance(automatic, PreTrainedTokenizerFast)
+    # This is also the standard loader called by PostprocWorker.__init__.
+    worker_tokenizer = load_hf_tokenizer(str(tmp_path), trust_remote_code=False)
+    assert worker_tokenizer is not None
+    prompt = "old prompt latest user turn"
+    assert automatic.encode(prompt) == worker_tokenizer.encode(prompt) == [1, 2, 3, 4, 5]
+    assert worker_tokenizer.tokenizer.padding_side == "left"
+    assert worker_tokenizer.tokenizer.truncation_side == "left"
+    assert worker_tokenizer.encode(prompt, truncation=True, max_length=3) == [3, 4, 5]
+    assert worker_tokenizer.decode([3, 4, 5]) == "latest user turn"
+    restored = pickle.loads(pickle.dumps(worker_tokenizer))
+    assert type(restored) is type(worker_tokenizer)
+    assert restored.encode(prompt) == [1, 2, 3, 4, 5]
+
+    # A worker starts in a fresh interpreter and loads the tokenizer without a
+    # Beam-specific class or prior model construction.
+    script = """
+import sys
+from tensorrt_llm.tokenizer import load_hf_tokenizer
+worker = load_hf_tokenizer(sys.argv[1], trust_remote_code=False)
+assert worker.encode("old prompt latest user turn", truncation=True, max_length=3) == [3, 4, 5]
+assert worker.decode([3, 4, 5]) == "latest user turn"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_mistral_large4_index_sharing_rejects_unknown_role():
+    cfg = MistralLarge4Config(index_sharing=["full", "partial"])
+    with pytest.raises(ValueError, match="'full' or 'shared'"):
+        _ = cfg.index_topk_pattern

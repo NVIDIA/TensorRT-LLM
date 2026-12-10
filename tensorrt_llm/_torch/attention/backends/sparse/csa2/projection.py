@@ -133,6 +133,64 @@ def l2_touch(tensors: tuple[torch.Tensor, ...], sink: torch.Tensor, block: int =
     _l2_touch_kernel[(sink.numel(),)](*args, sink, block, num_warps=8)
 
 
+_PREFETCH_COMPILED = {}
+# Per device: a word whose only use is to carry the TVM FFI stream into the prefetch launch.
+_PREFETCH_ANCHOR: dict[int, torch.Tensor] = {}
+
+
+def prefetch_output_weights(
+    o_a_weight: torch.Tensor,
+    o_b_weight: torch.Tensor,
+    ctas: int,
+    budget_ns: int,
+) -> bool:
+    """TMA-prefetch E4M3 O-A ``[groups, R, D]`` and O-B ``[hidden, groups*R]`` into L2 from
+    ``ctas`` CTAs, each issuing for at most ``budget_ns``; False (nothing launched) if a capture
+    would compile the kernel."""
+    import cutlass
+    import cutlass.cute as cute
+
+    from tensorrt_llm._torch.kernels.blackwell.csa2_weight_prefetch import Csa2WeightPrefetch
+    from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
+
+    shapes = tuple(
+        (weight.numel() // weight.shape[-1], weight.shape[-1])
+        for weight in (o_a_weight, o_b_weight)
+    )
+    device = o_a_weight.device
+    key = (device.index, shapes)
+    compiled = _PREFETCH_COMPILED.get(key)
+    anchor = _PREFETCH_ANCHOR.get(device.index)
+    if compiled is None or anchor is None:
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        if anchor is None:
+            anchor = _PREFETCH_ANCHOR[device.index] = torch.zeros(
+                1, device=device, dtype=torch.int32
+            )
+        if compiled is None:
+            pointers = (
+                make_ptr(
+                    cutlass.Float8E4M3FN,
+                    weight.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                for weight in (o_a_weight, o_b_weight)
+            )
+            compiled = _PREFETCH_COMPILED[key] = cute.compile(
+                Csa2WeightPrefetch(*shapes).run,
+                *pointers,
+                cute.runtime.from_dlpack(anchor),
+                ctas,
+                budget_ns,
+                cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                options="--opt-level 2 --enable-tvm-ffi",
+            )
+    compiled(o_a_weight.data_ptr(), o_b_weight.data_ptr(), anchor, ctas, budget_ns)
+    return True
+
+
 # QUANTIZE is a runtime value, so both modes run one compiled kernel and write the same BF16
 # rows; it only masks the MXFP8 stores.
 @triton.jit(do_not_specialize=["M", "QUANTIZE"])
@@ -207,6 +265,93 @@ def _rms_norm_mxfp8_kernel(
     tl.store(S + offset, tl.where(row < M, exponent, 0).to(tl.uint8), (blocks < N // 32) & quantize)
 
 
+@cache
+def _sm103_norm_quant_supported() -> bool:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        return False
+    try:
+        return bool(torch.ops.trtllm.mhc_sm103_supported())
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def fused_qnorm_mxfp8_swa_scatter(
+    combined: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    q_eps: float,
+    kv_norm_w: torch.Tensor,
+    kv_eps: float,
+    positions: torch.Tensor,
+    cos_sin: torch.Tensor,
+    swa_pool: torch.Tensor,
+    swa_slots: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Single-pass SM103 QKV-A split [M, 1792] -> Q-Norm+MXFP8 + SWA K-Norm+RoPE+FP8 QuantizeScatter.
+
+    Args:
+        combined: ``[M, 1792]`` CUDA BF16 QKV-A output (``[:, :1280]`` Q latent, ``[:, 1280:]`` SWA KV).
+        q_norm_w: ``[1280]`` contiguous CUDA BF16 Q-Norm weight.
+        q_eps: RMSNorm epsilon for Q-Norm.
+        kv_norm_w: ``[512]`` contiguous CUDA BF16 SWA K-Norm weight.
+        kv_eps: RMSNorm epsilon for SWA K-Norm.
+        positions: ``[M]`` CUDA int32 token positions for RoPE.
+        cos_sin: ``[..., 64]`` CUDA FP32 RoPE cos/sin table.
+        swa_pool: ``[capacity, >=528]`` CUDA uint8 SWA cache pool buffer (written in place).
+        swa_slots: ``[M]`` CUDA int64 destination slot indices (negative slots skip scatter).
+
+    Returns:
+        ``(quantized_q, scales_q)`` MXFP8 pair when the SM103 kernel runs, else ``None``.
+    """
+    if not _sm103_norm_quant_supported():
+        return None
+    rows, total_w = combined.shape
+    if (
+        rows <= 0
+        or total_w != 1792
+        or combined.dtype != torch.bfloat16
+        or combined.stride(1) != 1
+        or combined.data_ptr() % 16 != 0
+        or (rows > 1 and combined.stride(0) % 8 != 0)
+        or q_norm_w.dtype != torch.bfloat16
+        or not q_norm_w.is_contiguous()
+        or q_norm_w.data_ptr() % 16 != 0
+        or q_norm_w.numel() != 1280
+        or kv_norm_w.dtype != torch.bfloat16
+        or not kv_norm_w.is_contiguous()
+        or kv_norm_w.data_ptr() % 16 != 0
+        or kv_norm_w.numel() != 512
+        or positions.dtype != torch.int32
+        or positions.numel() != rows
+        or cos_sin.dtype != torch.float32
+        or cos_sin.shape[-1] != 64
+        or swa_pool.dtype != torch.uint8
+        or swa_pool.stride(1) != 1
+        or swa_pool.data_ptr() % 16 != 0
+        or swa_pool.stride(0) % 16 != 0
+        or swa_slots.dtype != torch.int64
+        or swa_slots.numel() != rows
+    ):
+        return None
+    padded_rows = triton.cdiv(rows, 128) * 128
+    quantized = torch.empty((rows, 1280), device=combined.device, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(padded_rows * 40, device=combined.device, dtype=torch.uint8)
+    torch.ops.trtllm.mhc_fused_qnorm_mxfp8_swa_scatter_sm103(
+        combined,
+        q_norm_w,
+        quantized,
+        scales,
+        kv_norm_w,
+        positions.contiguous(),
+        cos_sin.contiguous(),
+        swa_pool,
+        swa_slots,
+        float(q_eps),
+        float(kv_eps),
+        bool(_pdl()),
+    )
+    return quantized, scales
+
+
 def rms_norm_mxfp8(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -250,6 +395,26 @@ def rms_norm_mxfp8(
         scales = torch.empty(programs * (width // 32), device=x.device, dtype=torch.uint8)
     if rows:
         pdl = _pdl()
+        if (
+            quantize
+            and width == 1280
+            and rows >= 1024
+            and not prefetch
+            and _sm103_norm_quant_supported()
+            and x.data_ptr() % 16 == 0
+            and weight.data_ptr() % 16 == 0
+            and x.stride(0) % 8 == 0
+        ):
+            torch.ops.trtllm.mhc_rms_norm_mxfp8_1280_sm103(
+                x,
+                weight,
+                output,
+                quantized,
+                scales,
+                float(eps),
+                bool(pdl),
+            )
+            return output, quantized, scales
         _rms_norm_mxfp8_kernel[(programs,)](
             x,
             weight,
@@ -300,6 +465,21 @@ def mxfp8_quantize_rows(
     scales = torch.empty(padded_rows * (width // 32), device=x.device, dtype=torch.uint8)
     if rows:
         pdl = _pdl()
+        if (
+            not prefetch
+            and rows >= 128
+            and (width >= 2048 or rows <= 4096)
+            and _sm103_norm_quant_supported()
+            and x.data_ptr() % 32 == 0
+            and (x.stride(0) * 2) % 32 == 0
+        ):
+            torch.ops.trtllm.mhc_mxfp8_quantize_v256_sm103(
+                x,
+                quantized,
+                scales,
+                bool(pdl),
+            )
+            return quantized, scales
         _rms_norm_mxfp8_kernel[(padded_rows,)](
             x,
             x,

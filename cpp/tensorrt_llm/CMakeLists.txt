@@ -40,6 +40,8 @@ set(TRTLLM_FMHA_PARAMS_USAGE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/thop/attentionFeature.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/thop/attentionVariant.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/thop/attentionOp.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thop/phasedFmha.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thop/phasedFmha.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/nanobind/thop/bindings.cpp")
 set(TRTLLM_FMHA_PARAMS_SCHEMA_ARGS "")
 foreach(_schema ${TRTLLM_FMHA_PARAMS_SCHEMAS})
@@ -240,8 +242,10 @@ set(TRTLLM_LINK_LIBS
     compressorKernels_src
     csa2_sparse_context_src
     csa2_sparse_decode_src
+    csa2_indexer_sm103_src
     fusedSamplingKernels_src
     mhcKernels_src
+    mhcSm103Kernels_src
     ${DECODER_SHARED_TARGET_0}
     ${DECODER_SHARED_TARGET_1})
 if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)
@@ -378,6 +382,10 @@ set(TLLM_FACADE_COMPONENT_TARGETS
     tllm_runtime_utils
     tllm_runtime_worker_pool
     userbuffers_src)
+
+if(BUILD_PYT)
+  list(APPEND TLLM_FACADE_COMPONENT_TARGETS tllm_common_profiler_metadata)
+endif()
 
 foreach(component ${TLLM_FACADE_COMPONENT_TARGETS} fp8_blockscale_gemm_src
                   ${INTERNAL_CUTLASS_KERNELS_TARGET})
