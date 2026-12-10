@@ -22,6 +22,7 @@ from tensorrt_llm._torch.attention.backends.fp4_mla.graph_resolvers import (
     packed_split_variant,
 )
 from tensorrt_llm._torch.memory_buffer_utils import BufferBlock, Buffers, get_memory_buffers
+from tensorrt_llm._torch.nccl_utils import NcclGraphCommunicators
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner,
     CUDAGraphRunnerConfig,
@@ -52,6 +53,7 @@ pytestmark = pytest.mark.cpu_only
 
 def _empty_runner() -> CUDAGraphRunner:
     runner = object.__new__(CUDAGraphRunner)
+    runner._nccl_graph_comms = NcclGraphCommunicators(enabled=False)
     runner.memory_pool = None
     runner.graphs = {}
     runner.graph_outputs = {}
@@ -414,6 +416,7 @@ def test_encoder_capture_discards_warmup_and_capture_outputs(
     )
 
     runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner._nccl_graph_comms = NcclGraphCommunicators(enabled=False)
     runner.feature_mode = False
     runner.is_warmup_only = False
     runner.memory_pool = (1, 2)
@@ -462,6 +465,7 @@ def test_feature_encoder_padding_rejects_excessive_extra_work() -> None:
 
 def test_token_encoder_padding_survives_context_exit_without_mutating_inputs() -> None:
     runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner._nccl_graph_comms = NcclGraphCommunicators(enabled=False)
     runner.enabled = True
     runner.padding_enabled = True
     runner.is_encoder_decoder = False
@@ -518,6 +522,7 @@ def test_encoder_graph_zero_fill_attention_output(
     )
 
     runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner._nccl_graph_comms = NcclGraphCommunicators(enabled=False)
     runner.enabled = True
     runner.padding_enabled = padding_enabled
     runner.feature_mode = feature_mode
@@ -583,6 +588,7 @@ def test_encoder_graph_zero_fill_attention_output(
 
 def test_encoder_decoder_fixed_slots_restore_source_order() -> None:
     runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner._nccl_graph_comms = NcclGraphCommunicators(enabled=False)
     runner.is_encoder_decoder = True
     runner.use_fixed_sequence_slots = True
     runner.supported_batch_sizes = [2]

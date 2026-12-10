@@ -41,6 +41,7 @@ enum class NcclGraphPolicy
 {
     kSync,
     kAuto,
+    kSplit,
 };
 
 //! Read TRTLLM_NCCL_GRAPH_POLICY once; reject unsupported or conflicting values.

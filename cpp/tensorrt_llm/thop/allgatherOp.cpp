@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "tensorrt_llm/common/ncclUtils.h"
 #include "tensorrt_llm/common/opUtils.h"
 #include "tensorrt_llm/runtime/torchUtils.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
@@ -72,6 +73,8 @@ public:
             = sizes.has_value() ? std::accumulate(sizes.value().begin(), sizes.value().end(), 0, std::plus<>{}) : 0;
         std::vector<torch::Tensor> output_list;
         output_list.reserve(input_list.size());
+        auto const streamForComm = at::cuda::getCurrentCUDAStream(input_list[0].get_device());
+        auto const comm = common::nccl_util::getExecutionComm(mNcclComm, mGroup, streamForComm);
         ncclGroupStart();
         for (auto const& input : input_list)
         {
@@ -89,8 +92,8 @@ public:
             auto output = torch::empty(outputShape, input.options());
             if (use_nccl_allgather)
             {
-                ncclAllGather(input.data_ptr(), output.mutable_data_ptr(), input.numel(), (*getDtypeMap())[type],
-                    *mNcclComm, stream);
+                ncclAllGather(
+                    input.data_ptr(), output.mutable_data_ptr(), input.numel(), (*getDtypeMap())[type], *comm, stream);
             }
             else
             {
@@ -102,7 +105,7 @@ public:
                     auto split_size = sizes.value()[root];
                     ncclBroadcast(input.data_ptr(),
                         output.index({torch::indexing::Slice(split_offset, torch::indexing::None)}).mutable_data_ptr(),
-                        numel_base * split_size, (*getDtypeMap())[type], root, *mNcclComm, stream);
+                        numel_base * split_size, (*getDtypeMap())[type], root, *comm, stream);
                     split_offset += split_size;
                 }
             }
@@ -243,7 +246,8 @@ void allgatherIntoTensor(
     {
         std::set<int> group(ranks.begin(), ranks.end());
         TLLM_CHECK_WITH_INFO(group.size() == ranks.size(), "All-gather ranks must be unique");
-        auto comm = getComm(group);
+        auto comm = common::nccl_util::getExecutionComm(
+            getComm(group), group, at::cuda::getCurrentCUDAStream(input.get_device()));
         auto type = tensorrt_llm::runtime::TorchUtils::dataType(input.scalar_type());
         auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
         NCCLCHECK_THROW(ncclAllGather(
