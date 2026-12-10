@@ -69,6 +69,10 @@ from cutlass.utils.smem_allocator import SmemAllocator
 from ....cute_dsl_file_cache import KernelCache
 from . import gvr_topk_decode_self_sampling_bf16 as _bf16
 from . import gvr_topk_decode_self_sampling_fp16 as _fp16
+from .gvr_topk_decode_self_sampling_host import (
+    F16_DENSE_BIN_MULT__main,
+    _fp16_dense_sampling_capacity,
+)
 
 # `C.` references throughout resolve against this module itself.
 C = sys.modules[__name__]
@@ -331,6 +335,15 @@ def fkey_bits(u):
 def fkey(x):
     """CUDA fkey(float). x: dynamic Float32 -> Uint32 key."""
     return fkey_bits(u32_of_f32(x))
+
+
+def _complement_fp32_key(bits):
+    # Reserve UINT32_MAX for masked entries and rank either sign of NaN above +inf.
+    return Uint32(
+        cutlass.select_(
+            (bits & Uint32(0x7FFFFFFF)) > Uint32(0x7F800000), Uint32(0xFFFFFFFE), fkey_bits(bits)
+        )
+    )
 
 
 def invkey_bits(K):
@@ -614,6 +627,27 @@ def _l2_evict_first_policy(*, loc=None, ip=None):
             [],
             "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
             "=l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=mlir_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _sampled_l2_policy(evict_first, *, loc=None, ip=None):
+    """Choose the eviction priority for this row's streaming loads."""
+    return cutlass.Int64(
+        mlir_llvm.inline_asm(
+            T.i64(),
+            [evict_first.ir_value(loc=loc, ip=ip)],
+            "{ .reg .pred p; .reg .b64 first, normal; "
+            "createpolicy.fractional.L2::evict_first.b64 first, 1.0; "
+            "createpolicy.fractional.L2::evict_normal.b64 normal, 1.0; "
+            "setp.ne.s32 p, $1, 0; selp.b64 $0, first, normal, p; }",
+            "=l,r",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=mlir_llvm.AsmDialect.AD_ATT,
@@ -1534,7 +1568,6 @@ MAXC__main = C.MAXC
 GCAP__main = C.GCAP
 IDXB__main = C.IDXB
 IDXM__main = C.IDXM
-F16_DENSE_BIN_MULT__main = 8  # fp16 dense window: codes per bf16 code (= bins / NBS)
 QUADC_CLUS__main = C.QUADC_CLUS
 WS_BYTES = C.GVR_WS_BUF_OFF + MAXC__main * GCAP__main * 8  # 20,973,568
 
@@ -3015,7 +3048,7 @@ class GvrMainKernel:
         v16: 16-bit BLK=256 non-SPLIT: stage code16 << 16 | idx16 words (npad <= 65536).
         dense: 16-bit non-prefill: one histogram bin per 16-bit code.
         regsel: BF16 8-element U=8 MINB=4 non-SPLIT: read survivors from the tile registers.
-        envf: BF16 varlen decode: the launch n/SMP/SS2/TGT/TGT2/Q hold the envelope's ladder.
+        envf: Varlen decode: the launch n/SMP/SS2/TGT/TGT2/Q hold the envelope's ladder.
         p2: FP16 8-element non-SPLIT decode: P3 stages indices; a pass after the row
             barrier bins them.
         samp_rounds: FP16 8-element varlen decode: BLK-wide sample rounds kept packed in
@@ -3057,15 +3090,23 @@ class GvrMainKernel:
         env_first: bool = False,
         load_ahead: bool = False,
         pdl: bool = False,
+        sample_center: bool = False,
+        dense_bounds: bool = False,
+        sampled_l2: bool = False,
+        lane_reservations: bool = False,
     ) -> None:
         self.det = bool(det)
+        self.lane_reservations = (
+            bool(lane_reservations) and varlen and not (det or split or prefill)
+        )
         # pdl: wait for the predecessor before any load, then release the dependents.
         self.pdl = bool(pdl)
+        self.sample_center = bool(sample_center) and dtype is cutlass.Float16 and envf and not split
         self.fused_k = int(fused_k) if det else 0  # det: compile-time top-K
         self.regsel = bool(regsel) and dtype is cutlass.BFloat16
         self.envf = (
             bool(envf)
-            and dtype is cutlass.BFloat16
+            and dtype in (cutlass.Float32, cutlass.BFloat16, cutlass.Float16)
             and bool(varlen)
             and not bool(prefill)
             and not bool(det)
@@ -3103,7 +3144,7 @@ class GvrMainKernel:
         # the scalar n/SMP/TGT/Q/SS2/TGT2 launch args become dead.  next_n /
         # cr_shift (log2 compressRatio: 0 = DSv3.2, 2 = DSv4) / r_const (the
         # frozen grid.x) are compile-time so their divisions strength-reduce.
-        # Exception: envf (BF16) builds read the launch n/SMP/SS2/TGT/TGT2/Q as the ladder
+        # Exception: envf builds read the launch n/SMP/SS2/TGT/TGT2/Q as the ladder
         # of the launch envelope, and env_first (FP16) builds read the launch n.
         self.varlen = bool(varlen)
         self.next_n = int(next_n)
@@ -3195,9 +3236,7 @@ class GvrMainKernel:
             self.nbd = 2 * nbs
         if bool(dense) and dtype is cutlass.Float16 and not self.prefill and blk >= 1024:
             self.nbd = nbs * F16_DENSE_BIN_MULT__main
-            item_bytes = 8 if self.vstg else 4
-            hist_slots = (((self.nbd - nbs) * 4 + 4 * item_bytes - 1) // (4 * item_bytes)) * 4
-            self.scpb -= hist_slots
+            self.scpb = _fp16_dense_sampling_capacity(self.sample_scpb, nbs, self.staged_k)
             assert self.scpb > 0
             self.sample_scpb = self.scpb
         # 16-bit-only value-in-word staging: a cbuf word holds code16|idx16
@@ -3291,6 +3330,20 @@ class GvrMainKernel:
         # idxb shrinks when NBD outgrows the staged word's bin field.
         assert self.nbd == nbs or (self.dense and self.nbd % blk == 0), "dense bins tile the CTA"
         self.hb = max(self.hb, self.nbd)  # histogram words (static smem)
+        self.dense_bounds = (
+            dense_bounds
+            and self.dense
+            and dtype is cutlass.BFloat16
+            and not (self.split or self.prefill or self.det)
+        )
+        if self.dense_bounds:
+            self.ck_key_shift = 16
+        self.sampled_l2 = (
+            sampled_l2
+            and self.dense
+            and self.vector_elems == 8
+            and not (self.det or self.split or self.prefill)
+        )
         self.anchor_lo = self.nbd // 2 - 1  # re-anchored window: bins below the sampled K-th
         self.idxb = IDXB__main  # staged-word index bits (bin field = 32 - idxb)
         if self.nbd > (1 << (32 - IDXB__main)):
@@ -3529,11 +3582,8 @@ class GvrMainKernel:
         if cutlass.const_expr(self.det):
             wid = tidx >> cutlass.Int32(5)  # DET WSEG
 
-        # envf (BF16 varlen): the launch n/SMP/SS2/TGT/TGT2 (and Q) carry the host's ladder
-        # for the launch envelope.  Load that sample into fsa/fsb and issue the first U-batch
-        # of L2 hints before the per-row prologue; a row whose n equals the envelope n
-        # reuses the ladder (envhit), any other row rederives it and P1 reloads the sample.
-        # Other builds bind env_* only so the dynamic envhit branch below traces.
+        # Full rows reuse the host sampling parameters. BF16 also preloads its sample
+        # and the first tile. FP32 and FP16 load their samples after resolving the row length.
         if cutlass.const_expr(self.envf):
             env_n = n
             env_smp = SMP
@@ -3542,25 +3592,26 @@ class GvrMainKernel:
             env_tgt2 = TGT2
             fsa = cute.make_rmem_tensor((4,), cutlass.Float32)
             fsb = cute.make_rmem_tensor((4,), cutlass.Float32)
-            env_x_addr = logits.iterator.toint() + cutlass.Int64(row) * cutlass.Int64(
-                npad
-            ) * cutlass.Int64(2)
-            if tidx < env_smp:
-                ld_g_16x8_pair(self.dtype, None, env_x_addr, tidx * env_ss2, fsa, fsb)
-            env_n4 = env_n >> cutlass.Int32(3)
-            env_c0 = cutlass.Int32(0)
-            env_c1 = env_n4
-            if cutlass.const_expr(self.split):
-                env_c0 = bx * Q
-                env_c1 = env_c0 + Q
-                if env_c1 > env_n4:
-                    env_c1 = env_n4
-            env_lim4 = (npad >> cutlass.Int32(3)) - cutlass.Int32(1)
-            for uu in cutlass.range_constexpr(U):
-                epic = env_c0 + tidx + cutlass.Int32(uu * BLK)
-                if epic >= env_c1:
-                    epic = env_lim4
-                C._prefetch_l2(env_x_addr + cutlass.Int64(epic) * cutlass.Int64(16))
+            if cutlass.const_expr(self.dtype == cutlass.BFloat16):
+                env_x_addr = logits.iterator.toint() + cutlass.Int64(row) * cutlass.Int64(
+                    npad
+                ) * cutlass.Int64(2)
+                if tidx < env_smp:
+                    ld_g_16x8_pair(self.dtype, None, env_x_addr, tidx * env_ss2, fsa, fsb)
+                env_n4 = env_n >> Int32(3)
+                env_lim4 = (npad >> Int32(3)) - Int32(1)
+                env_c0 = cutlass.Int32(0)
+                env_c1 = env_n4
+                if cutlass.const_expr(self.split):
+                    env_c0 = bx * Q
+                    env_c1 = env_c0 + Q
+                    if env_c1 > env_n4:
+                        env_c1 = env_n4
+                for uu in cutlass.range_constexpr(U):
+                    epic = env_c0 + tidx + cutlass.Int32(uu * BLK)
+                    if epic >= env_c1:
+                        epic = env_lim4
+                    C._prefetch_l2(env_x_addr + cutlass.Int64(epic) * cutlass.Int64(16))
 
         else:
             env_smp = SMP
@@ -3588,12 +3639,15 @@ class GvrMainKernel:
                 n, k, aim_base, sfac, amin, sd_en, self.r_const, self.sample_scpb
             )
             x_e = logits.iterator.toint() + Int64(row) * Int64(npad) * Int64(2)
+            x_sample_e = x_e
+            if cutlass.const_expr(self.sample_center):
+                x_sample_e = x_e + Int64(ss2_e >> Int32(1)) * Int64(16)
             atom_e = C.g2r_atom_f32(128, invariant=True)
             spk_e = [cute.make_rmem_tensor((4,), Uint32) for _ in range(self.samp_rounds)]
             for r_ in cutlass.range_constexpr(self.samp_rounds):
                 jr_ = tidx + Int32(r_ * BLK)
                 if jr_ < smp_e:
-                    ld_g_b16x8_pk(atom_e, x_e, jr_ * ss2_e, spk_e[r_])
+                    ld_g_b16x8_pk(atom_e, x_sample_e, jr_ * ss2_e, spk_e[r_])
             c1_e = n >> Int32(3)
             plim_e = (npad >> Int32(3)) - Int32(1)
             for uu in cutlass.range_constexpr(U):
@@ -3790,10 +3844,6 @@ class GvrMainKernel:
                     cute.make_ordered_layout((NW * NBS,), order=(0,)),
                     byte_alignment=16,
                 )
-        s_ck64 = cute.make_tensor(
-            cute.make_ptr(cutlass.Uint64, ck_addr, cute.AddressSpace.smem, assumed_align=16),
-            cute.make_layout((CMPB + 1,)),
-        )
 
         # emission smem bases pinned ONCE, outside the attempt/tile loops
         # (asm identity mov) — LLVM otherwise refolds the shared-window
@@ -4220,6 +4270,9 @@ class GvrMainKernel:
                     TGT = s_lad[2]
                     TGT2 = s_lad[3]
 
+        x_sample = x_addr
+        if cutlass.const_expr(self.sample_center):
+            x_sample = x_addr + Int64(SS2 >> Int32(1)) * Int64(16)
         # ============ P1: sample prefetch (hint gather LAZY) =================
         atom128 = C.g2r_atom_f32(128, invariant=True)
         # l2ef: the P3 row-stream loads below take an evict_first L2 policy (None: plain loads)
@@ -4237,13 +4290,13 @@ class GvrMainKernel:
                     for r_ in cutlass.range_constexpr(self.samp_rounds):
                         jr_ = tidx + Int32(r_ * BLK)
                         if jr_ < SMP:
-                            ld_g_b16x8_pk(atom128, x_addr, jr_ * SS2, spk[r_])
+                            ld_g_b16x8_pk(atom128, x_sample, jr_ * SS2, spk[r_])
             else:
                 spk = [cute.make_rmem_tensor((4,), Uint32) for _ in range(self.samp_rounds)]
                 for r_ in cutlass.range_constexpr(self.samp_rounds):
                     jr_ = tidx + Int32(r_ * BLK)
                     if jr_ < SMP:
-                        ld_g_b16x8_pk(atom128, x_addr, jr_ * SS2, spk[r_])
+                        ld_g_b16x8_pk(atom128, x_sample, jr_ * SS2, spk[r_])
                 for uu in cutlass.range_constexpr(U):
                     pic = c0 + tidx + Int32(uu * BLK)
                     if pic >= c1:
@@ -4264,7 +4317,7 @@ class GvrMainKernel:
             fmb_ = cute.make_rmem_tensor((4,), cutlass.Float32)
             j = tidx + Int32(BLK * self.samp_rounds)
             while j < SMP:
-                ld_g_16x8_pair(self.dtype, atom128, x_addr, j * SS2, fma_, fmb_)
+                ld_g_16x8_pair(self.dtype, atom128, x_sample, j * SS2, fma_, fmb_)
                 for t in cutlass.range_constexpr(4):
                     smn = C.fmin_f32(smn, fma_[t])
                     smx = C.fmax_f32(smx, fma_[t])
@@ -4279,7 +4332,7 @@ class GvrMainKernel:
                 s_wmx[tidx >> Int32(5)] = c0m
             cute.arch.barrier()
         elif cutlass.const_expr(self.envf):
-            # BF16 envelope arm: fsa/fsb already hold the kernel-entry envelope
+            # Envelope arm: fsa/fsb already hold the kernel-entry envelope
             # sample; a row that missed the launch envelope reloads it here.
             shas = cutlass.Int32(0)
             if tidx < SMP:
@@ -4287,9 +4340,14 @@ class GvrMainKernel:
             if shas != cutlass.Int32(0):
                 p4 = tidx * SS2 * cutlass.Int32(2)
                 # one bf16x8 vector covers the same 8 sampled elements
-                if cutlass.const_expr(self.vector_elems == 8):
-                    if envhit == cutlass.Int32(0):
-                        ld_g_16x8_pair(self.dtype, atom128, x_addr, tidx * SS2, fsa, fsb)
+                if cutlass.const_expr(self.dtype == cutlass.Float32):
+                    C.ld_g_f32x4(atom128, x_addr, p4, fsa)
+                    C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fsb)
+                elif cutlass.const_expr(self.vector_elems == 8):
+                    if cutlass.const_expr(self.dtype == cutlass.Float16):
+                        ld_g_16x8_pair(self.dtype, atom128, x_sample, tidx * SS2, fsa, fsb)
+                    elif envhit == cutlass.Int32(0):
+                        ld_g_16x8_pair(self.dtype, atom128, x_sample, tidx * SS2, fsa, fsb)
                 else:
                     ld_g_16x4(self.dtype, atom128, x_addr, p4, fsa)
                     ld_g_16x4(self.dtype, atom128, x_addr, p4 + cutlass.Int32(1), fsb)
@@ -4309,8 +4367,11 @@ class GvrMainKernel:
             j = tidx + cutlass.Int32(BLK)  # strided tail
             while j < SMP:
                 p4 = j * SS2 * cutlass.Int32(2)
-                if cutlass.const_expr(self.vector_elems == 8):
-                    ld_g_16x8_pair(self.dtype, atom128, x_addr, j * SS2, fma_, fmb_)
+                if cutlass.const_expr(self.dtype == cutlass.Float32):
+                    C.ld_g_f32x4(atom128, x_addr, p4, fma_)
+                    C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fmb_)
+                elif cutlass.const_expr(self.vector_elems == 8):
+                    ld_g_16x8_pair(self.dtype, atom128, x_sample, j * SS2, fma_, fmb_)
                 else:
                     ld_g_16x4(self.dtype, atom128, x_addr, p4, fma_)
                     ld_g_16x4(self.dtype, atom128, x_addr, p4 + cutlass.Int32(1), fmb_)
@@ -4341,7 +4402,7 @@ class GvrMainKernel:
                 else:
                     # one 8-element 16-bit vector covers the same 8 sampled elements
                     if cutlass.const_expr(self.vector_elems == 8):
-                        ld_g_16x8_pair(self.dtype, atom128, x_addr, tidx * SS2, fsa, fsb)
+                        ld_g_16x8_pair(self.dtype, atom128, x_sample, tidx * SS2, fsa, fsb)
                     else:
                         ld_g_16x4(self.dtype, atom128, x_addr, p4, fsa)
                         ld_g_16x4(self.dtype, atom128, x_addr, p4 + cutlass.Int32(1), fsb)
@@ -4395,7 +4456,7 @@ class GvrMainKernel:
                     C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fmb_)
                 else:
                     if cutlass.const_expr(self.vector_elems == 8):
-                        ld_g_16x8_pair(self.dtype, atom128, x_addr, j * SS2, fma_, fmb_)
+                        ld_g_16x8_pair(self.dtype, atom128, x_sample, j * SS2, fma_, fmb_)
                     else:
                         ld_g_16x4(self.dtype, atom128, x_addr, p4, fma_)
                         ld_g_16x4(self.dtype, atom128, x_addr, p4 + cutlass.Int32(1), fmb_)
@@ -4559,7 +4620,7 @@ class GvrMainKernel:
                             C.atomic_add_cta(s_hist.iterator + bq, Int32(1))
                 j = tidx + Int32(BLK * self.samp_rounds)
                 while j < SMP:
-                    ld_g_16x8_pair(self.dtype, atom128, x_addr, j * SS2, fma_, fmb_)
+                    ld_g_16x8_pair(self.dtype, atom128, x_sample, j * SS2, fma_, fmb_)
                     for t in cutlass.range_constexpr(4):
                         bq = C.f2s_rz((fma_[t] - SMIN) * sc_s)
                         if bq > Int32(NBS - 1):
@@ -4591,7 +4652,7 @@ class GvrMainKernel:
                         C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fmb_)
                     else:
                         if cutlass.const_expr(self.vector_elems == 8):
-                            ld_g_16x8_pair(self.dtype, atom128, x_addr, j * SS2, fma_, fmb_)
+                            ld_g_16x8_pair(self.dtype, atom128, x_sample, j * SS2, fma_, fmb_)
                         else:
                             ld_g_16x4(self.dtype, atom128, x_addr, p4, fma_)
                             ld_g_16x4(self.dtype, atom128, x_addr, p4 + cutlass.Int32(1), fmb_)
@@ -4684,6 +4745,17 @@ class GvrMainKernel:
                 if t5s > cutlass.Float32(_NEG_INF):
                     if t5s < T:
                         T = t5s
+
+        if cutlass.const_expr(self.sampled_l2):
+            # Each lane already holds one sampling warp's maximum. Count regions that may
+            # be revisited by the survivor pass without rereading logits or adding a barrier.
+            sample_warps = min(Int32(NW), (SMP + Int32(31)) >> Int32(5))
+            covered = C.popc(C.ballot((lane < sample_warps) & (C.invkey(cv) >= T)))
+            evict_first = Int32(0)
+            if sample_warps > Int32(0):
+                if covered * Int32(8) <= sample_warps * Int32(7):
+                    evict_first = Int32(1)
+            l2pol = _sampled_l2_policy(evict_first)
 
         # ============ attempt loop — MUST NOT unroll ============
         listN = cutlass.Int32(0)
@@ -5147,14 +5219,16 @@ class GvrMainKernel:
                                         ld_g_b16x8_pk(atom128, x_addr, jc, pf[uu], pol=l2pol)
                                     else:
                                         ld_g_16x4(self.dtype, atom128, x_addr, jc, pf[uu])
-                # warp-aggregated reservation
+                # Reserve a contiguous run for each lane's candidate indices.
                 cnt = cutlass.Int32(C.popc(M))
                 if cutlass.const_expr(self.m2):
                     cnt = cnt + cutlass.Int32(C.popc(M1))
-                if cutlass.const_expr(self.dtype == cutlass.BFloat16):
-                    inc = _bf16_emit_prefix_agg(cnt)
-                else:
-                    inc = C.warp_incl_scan_add(cnt, lane)
+                inc = cutlass.Int32(0)
+                if cutlass.const_expr(not self.lane_reservations):
+                    if cutlass.const_expr(self.dtype == cutlass.BFloat16):
+                        inc = _bf16_emit_prefix_agg(cnt)
+                    else:
+                        inc = C.warp_incl_scan_add(cnt, lane)
                 bpos = cutlass.Int32(0)
                 if cutlass.const_expr(self.det):
                     pos = cutlass.Int32(0)
@@ -5173,6 +5247,10 @@ class GvrMainKernel:
                             pos + cnt > wend
                         ):  # a lane whose run crosses the segment end writes the trash slot
                             pos = cutlass.Int32(SCPB)
+                elif cutlass.const_expr(self.lane_reservations):
+                    pos = cutlass.Int32(0)
+                    if cnt != cutlass.Int32(0):
+                        pos = C.atomic_add_cta(s_scal.iterator, cnt)
                 else:
                     if lane == cutlass.Int32(31):
                         if inc != cutlass.Int32(0):
@@ -6133,7 +6211,21 @@ class GvrMainKernel:
             degen = cutlass.Int32(0)
             if valid == cutlass.Int32(0):
                 degen = cutlass.Int32(1)
-            if m > cutlass.Int32(CMPB):
+            cross_limit = Int32(CMPB)
+            if cutlass.const_expr(self.dense_bounds and not self.vstg):
+                if (
+                    valid != Int32(0)
+                    and complete != Int32(0)
+                    and whole == Int32(0)
+                    and m > cross_limit
+                ):
+                    # The survivor list no longer grows. Borrow its unused tail for crossing keys.
+                    # Round to two 64-bit slots to preserve the 16-byte vector-load alignment.
+                    extra = (m - cross_limit + Int32(1)) & ~Int32(1)
+                    if extra * Int32(2) <= Int32(SCPB) - listN:
+                        ck_addr = ck_addr - extra * Int32(8)
+                        cross_limit = m
+            if m > cross_limit:
                 if cutlass.const_expr(self.dense):
                     if whole == cutlass.Int32(0):
                         degen = cutlass.Int32(1)
@@ -6154,6 +6246,15 @@ class GvrMainKernel:
                 mc = m
 
             if degen == cutlass.Int32(0):
+                cross_extent = CMPB + 1
+                if cutlass.const_expr(self.dense_bounds and not self.vstg):
+                    cross_extent = cross_limit + Int32(1)
+                s_ck64 = cute.make_tensor(
+                    cute.make_ptr(
+                        cutlass.Uint64, ck_addr, cute.AddressSpace.smem, assumed_align=16
+                    ),
+                    cute.make_layout((cross_extent,)),
+                )
                 # ---- P5 cursor emit ----
                 if complete != cutlass.Int32(0):
                     if cutlass.const_expr(self.det):
@@ -6202,7 +6303,7 @@ class GvrMainKernel:
                                     else:
                                         if whole == cutlass.Int32(0):
                                             q2 = p - above
-                                            if q2 < cutlass.Int32(CMPB):
+                                            if q2 < cross_limit:
                                                 if cutlass.const_expr(self.vstg):
                                                     kk = C.fkey(xv)
                                                 else:
@@ -6272,7 +6373,7 @@ class GvrMainKernel:
                                         else:
                                             if whole == cutlass.Int32(0):
                                                 q2 = p - above
-                                                if q2 < cutlass.Int32(CMPB):
+                                                if q2 < cross_limit:
                                                     if cutlass.const_expr(self.vstg):
                                                         kk = C.fkey(xv)
                                                     else:
@@ -6739,7 +6840,7 @@ class GvrMainKernel:
                                                             & cutlass.Int32(cute.arch.lanemask_lt())
                                                         )
                                                     )
-                                                    if q2 < cutlass.Int32(CMPB):
+                                                    if q2 < cross_limit:
                                                         if cutlass.const_expr(self.vstg):
                                                             kk = C.fkey(xv)
                                                         else:
@@ -6814,7 +6915,7 @@ class GvrMainKernel:
                                 else:
                                     if whole == cutlass.Int32(0):
                                         q2 = p - above
-                                        if q2 < cutlass.Int32(CMPB):
+                                        if q2 < cross_limit:
                                             if cutlass.const_expr(self.vstg or self.v16):
                                                 kk = C.fkey(xv)
                                             else:
@@ -6869,7 +6970,7 @@ class GvrMainKernel:
                                     else:
                                         if whole == cutlass.Int32(0):
                                             q2 = p - above
-                                            if q2 < cutlass.Int32(CMPB):
+                                            if q2 < cross_limit:
                                                 s_ck64[q2] = (
                                                     cutlass.Uint64(C.fkey(x)) << cutlass.Uint64(32)
                                                 ) | cutlass.Uint64(cutlass.Uint32(i_))
@@ -6878,7 +6979,7 @@ class GvrMainKernel:
                 # ---- P6 refine ----
                 if whole == cutlass.Int32(0):
                     cute.arch.barrier()  # ---- barrier (emit done) ----
-                    if mc <= Int32(QUADC_CLUS__main):
+                    if mc <= Int32(96 if self.dense_bounds else QUADC_CLUS__main):
                         warp_quad = cutlass.Int32(0)
                         if cutlass.const_expr(self.warp_rank):
                             if mc <= cutlass.Int32(32):
@@ -6970,21 +7071,41 @@ class GvrMainKernel:
                                     out_row[above + r_] = idv6
                                 i = i + cutlass.Int32(BLK)
                     else:
-                        if tidx == cutlass.Int32(0):
-                            s_kmm[0] = cutlass.Uint32(0xFFFFFFFF)
-                            s_kmm[1] = cutlass.Uint32(0)
-                        if tidx < Int32(NBS):
-                            s_hist[tidx] = cutlass.Int32(0)
-                        cute.arch.barrier()  # ---- barrier (narrowing init) ----
-                        i = tidx
-                        while i < mc:
-                            kk = cutlass.Uint32(s_ck64[i] >> cutlass.Uint64(32 + self.ck_key_shift))
-                            C.atomic_min_cta(s_kmm.iterator + 0, kk)
-                            C.atomic_max_cta(s_kmm.iterator + 1, kk)
-                            i = i + cutlass.Int32(BLK)
-                        cute.arch.barrier()  # ---- barrier (key range) ----
-                        rlo = s_kmm[0]
-                        rhi = s_kmm[1]
+                        if cutlass.const_expr(self.dense_bounds):
+                            # The clamped end bins supply exact inclusive bounds for ordered BF16 keys.
+                            i = tidx
+                            if tidx < Int32(NBS):
+                                s_hist[tidx] = Int32(0)
+                            cute.arch.barrier()
+                            low = Int32(0)
+                            high = Int32(65535)
+                            if B == Int32(0):
+                                high = min(high, Int32(SC))
+                            elif B == Int32(NBD - 1):
+                                low = max(low, Int32(SC) + Int32(NBD - 1))
+                            else:
+                                low = Int32(SC) + B
+                                high = low
+                            rlo = Uint32(low)
+                            rhi = Uint32(high)
+                        else:
+                            if tidx == cutlass.Int32(0):
+                                s_kmm[0] = cutlass.Uint32(0xFFFFFFFF)
+                                s_kmm[1] = cutlass.Uint32(0)
+                            if tidx < Int32(NBS):
+                                s_hist[tidx] = cutlass.Int32(0)
+                            cute.arch.barrier()  # ---- barrier (narrowing init) ----
+                            i = tidx
+                            while i < mc:
+                                kk = cutlass.Uint32(
+                                    s_ck64[i] >> cutlass.Uint64(32 + self.ck_key_shift)
+                                )
+                                C.atomic_min_cta(s_kmm.iterator + 0, kk)
+                                C.atomic_max_cta(s_kmm.iterator + 1, kk)
+                                i = i + cutlass.Int32(BLK)
+                            cute.arch.barrier()  # ---- barrier (key range) ----
+                            rlo = s_kmm[0]
+                            rhi = s_kmm[1]
                         ethr = cutlass.Int64(cutlass.Uint32(rlo))
                         aboveC = cutlass.Int32(0)
                         needC = need
@@ -8267,6 +8388,11 @@ class GvrMainKernel:
         )
 
 
+GvrMainKernel.kern.set_name_prefix(
+    GvrMainKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 # ---------------------------------------------------------------------------
 # compile cache + torch-facing entry
 # ---------------------------------------------------------------------------
@@ -8294,6 +8420,10 @@ def get_compiled(
     env_first: bool = False,
     load_ahead: bool = False,
     pdl: bool = False,
+    sample_center: bool = False,
+    dense_bounds: bool = False,
+    sampled_l2: bool = False,
+    lane_reservations: bool = False,
 ) -> Any:
     """Return the compiled gvr_main launcher for ``tpl``, cached per option set.
 
@@ -8357,6 +8487,14 @@ def get_compiled(
             key = key + (True,)
         if samp_rounds:
             key = key + (("sr", int(samp_rounds)),)
+        if lane_reservations:
+            key += (("lane_reservations", True),)
+        if sampled_l2:
+            key += (("sampled_l2", True),)
+        if dense_bounds:
+            key += (("dense_bounds", True),)
+        if sample_center:
+            key += (("sample_center", True),)
         if env_first:
             key = key + (("ef", True),)
         if load_ahead:
@@ -8414,6 +8552,10 @@ def get_compiled(
                 p2=bool(p2),
                 samp_rounds=int(samp_rounds),
                 env_first=bool(env_first),
+                sample_center=sample_center,
+                dense_bounds=dense_bounds,
+                sampled_l2=sampled_l2,
+                lane_reservations=lane_reservations,
                 load_ahead=bool(load_ahead),
                 pdl=pdl,
             )
@@ -10380,6 +10522,7 @@ class GvrTopkRegKernel:
         lane_hash: bool = False,
         static_n: int | None = None,
         succ_la: int = 0,
+        early_pf: bool = False,
     ) -> None:
         self.det = bool(det)
         self.lane_hash = bool(lane_hash)
@@ -10525,7 +10668,10 @@ class GvrTopkRegKernel:
         self.lblk = self.blk.bit_length() - 1
         if self.clus > 1:
             assert (
-                dtype == cutlass.Float16 and self.code_radix and self.parts == 1 and self.clus <= 16
+                dtype in (cutlass.BFloat16, cutlass.Float16)
+                and self.code_radix
+                and self.parts == 1
+                and self.clus <= 16
             )
         if self.parts > 1:
             assert dtype is not cutlass.Float32 and self.cur and self.brl and self.hint_free
@@ -10539,6 +10685,15 @@ class GvrTopkRegKernel:
         # prefetches row + succ_la into L2 (0: off). The launcher passes one wave of co-resident
         # CTAs (SMs * minb), so the next wave's row loads overlap this wave's select.
         self.succ_la = int(succ_la) if self.code_radix and self.clus == 1 and not self.cr2 else 0
+        self.early_pf = (
+            bool(early_pf)
+            and dtype is cutlass.Float32
+            and self.varlen
+            and self.hint_free
+            and not self.code_radix
+            and self.parts == 1
+            and self.clus == 1
+        )
         assert self.succ_la >= 0
 
     def _part_hist_offset(self, s: int) -> int:
@@ -10585,7 +10740,7 @@ class GvrTopkRegKernel:
             dw = tid >> cutlass.Int32(5)  # DET SLOTS: warp index
 
         # Prefetch within the physical row before reading its effective length.
-        if cutlass.const_expr(
+        static_early_pf = cutlass.const_expr(
             self.varlen
             and self.dtype == cutlass.Float32
             and self.hint_free
@@ -10594,7 +10749,8 @@ class GvrTopkRegKernel:
             and logits.shape[1] > out.shape[1]
             and cute.is_static(out.shape[1])
             and (out.shape[1] == 1024 or out.shape[1] >= 2048)
-        ):
+        )
+        if cutlass.const_expr(static_early_pf):
             if cutlass.Int32(logits.shape[1]) > cutlass.Int32(out.shape[1]):
                 early_base = logits[row, None].iterator.toint()
                 prefetch_elements = cutlass.const_expr(8 if out.shape[1] == 1024 else 32)
@@ -10607,6 +10763,15 @@ class GvrTopkRegKernel:
                     )
                     if early_col < cutlass.Int32(logits.shape[1]):
                         C._prefetch_l2(early_base + cutlass.Int64(early_col) * cutlass.Int64(4))
+
+        if cutlass.const_expr(self.early_pf and not static_early_pf):
+            # Prefetch one address per cache line before waiting on the row length.
+            early_row = logits[row, None].iterator.toint()
+            early_lines = (n + cutlass.Int32(31)) >> cutlass.Int32(5)
+            for early_u in cutlass.range_constexpr((VPT + 7) // 8):
+                early_line = tid + cutlass.Int32(early_u * BLK)
+                if early_line < early_lines:
+                    C._prefetch_l2(early_row + cutlass.Int64(early_line) * cutlass.Int64(128))
 
         # 16-bit-only temporaries (the kernel-head prefetch) must not enter the FP32 specialization.
         if cutlass.const_expr(self.dtype != cutlass.Float32):
@@ -14453,10 +14618,10 @@ class GvrTopkRegKernel:
     def _vector4_cr(self, thread, slot: int):
         """CTA-local index of the vector (four 16-bit values) ``thread`` holds in ``slot``.
 
-        FP16 builds with an even ``vpt`` hold adjacent vector pairs (one 16-byte load per pair);
+        FP16 and cluster builds with even ``vpt`` hold adjacent pairs (one 16-byte load per pair);
         otherwise the index is ``thread + slot * blk``.
         """
-        if self.dtype == cutlass.Float16 and self.vpt % 2 == 0:
+        if (self.dtype == cutlass.Float16 or self.clus > 1) and self.vpt % 2 == 0:
             return (thread << Int32(1)) + Int32((slot // 2) * self.blk * 2 + slot % 2)
         return thread + Int32(slot * self.blk)
 
@@ -15017,7 +15182,7 @@ class GvrTopkRegKernel:
         qc: Int32,
         smem_bytes: Int32,
     ):
-        """FP16 code-radix row split over a cluster of ``clus`` CTAs (``code_radix``, ``clus`` > 1).
+        """16-bit code-radix row split over a cluster of ``clus`` CTAs (``code_radix``, ``clus`` > 1).
 
         Rank r holds row vectors [r * blk * vpt, (r + 1) * blk * vpt) and the last rank also the
         scalar tail. Each pass's 256-bin histogram and each rank's count above the crossing block
@@ -15172,7 +15337,7 @@ class GvrTopkRegKernel:
 
             hb1 = _smem_addr_reg__reg(sbase + Int32(STATIC_WORDS * 4))
             if cutlass.const_expr(
-                self.dtype == cutlass.Float16 and out.shape[1] <= 1024 and VPT <= 4
+                self.dtype != cutlass.Float32 and out.shape[1] <= 1024 and VPT <= 4
             ):
                 s_trash = _smem_view(Int32, sbase, STATIC_WORDS + 768, 32)
                 if tid < Int32(32):
@@ -15190,11 +15355,11 @@ class GvrTopkRegKernel:
             # Bytes per peer: mb1 = 256 pass-1 bins (u32, or u16 pairs when CS >= 4); mb2 = the
             # pass-2 bins plus one word, the peer's count above B1.
             if tid == Int32(0):
-                if cutlass.const_expr(self.dtype == cutlass.Float16 and CS >= 4):
+                if cutlass.const_expr(self.dtype != cutlass.Float32 and CS >= 4):
                     cute.arch.mbarrier_arrive_and_expect_tx(mb1, CS * 512)
                 else:
                     cute.arch.mbarrier_arrive_and_expect_tx(mb1, CS * 1024)
-                if cutlass.const_expr(self.dtype == cutlass.Float16 and CS >= 4):
+                if cutlass.const_expr(self.dtype != cutlass.Float32 and CS >= 4):
                     cute.arch.mbarrier_arrive_and_expect_tx(mb2, CS * 516)
                 else:
                     cute.arch.mbarrier_arrive_and_expect_tx(mb2, CS * 1028)
@@ -15215,7 +15380,7 @@ class GvrTopkRegKernel:
             b1hi = b1u << Uint32(8)
 
             if cutlass.const_expr(
-                self.dtype == cutlass.Float16 and out.shape[1] <= 1024 and VPT <= 4
+                self.dtype != cutlass.Float32 and out.shape[1] <= 1024 and VPT <= 4
             ):
                 hb2 = hb1 + Int32(1024)
                 hb3 = hb1 + Int32(2048)
@@ -16067,6 +16232,18 @@ class GvrTopkRegKernel:
             )
 
 
+for _kernel in (
+    GvrTopkRegKernel.kern,
+    GvrTopkRegKernel.kern_cr,
+    GvrTopkRegKernel.kern_crc,
+    GvrTopkRegKernel.kern_crl,
+    GvrTopkRegKernel.kern_cr2,
+):
+    _kernel.set_name_prefix(
+        GvrTopkRegKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
+
+
 # ---------------------------------------------------------------------------
 # host wrapper: compile cache + route()-driven entry
 # ---------------------------------------------------------------------------
@@ -16109,6 +16286,9 @@ def get_compiled__reg(
     fp16_radix_impl: int = 0,
     static_n: int | None = None,
     succ_la: int = 0,
+    vector_output: bool = False,
+    early_pf: bool = False,
+    pack_sample_pairs: bool = False,
 ) -> Any:
     """Compile (or fetch) the variant for constexpr tuple
     (BLK, VPT, MINB, KPT, CUR, DEG, IMG, NBH).
@@ -16126,8 +16306,8 @@ def get_compiled__reg(
     when it provably holds one 16-bit value; alignbins (hint-free) bins the
     16-bit codes directly, one code per bin. parts runs 1, 2 or 4 CTAs per row.
     code_radix (varlen, hint-free) compiles the two-pass code-radix row
-    ``kern_cr``. FP16 code-radix builds also take clus > 1 (one row per
-    cluster: ``kern_crl`` with candidate_list, else ``kern_crc``), cr2
+    ``kern_cr``. BF16 and FP16 code-radix builds also take clus > 1 (one row per
+    cluster: ``kern_crc``). FP16 additionally supports candidate_list (``kern_crl``), cr2
     (``kern_cr2``; static_k, clus == 1), fp16_radix_impl=2 (the FP16
     satellite's ``GvrCodeRadixCounterKernel`` instead), lane_hash and static_n
     (the envelope length compiled in). BF16 builds take packed_signcount_bf16
@@ -16138,6 +16318,8 @@ def get_compiled__reg(
     pcw_cluster, and ignores the other kernel options. succ_la > 0 (``kern_cr`` builds
     only: code_radix, clus == 1, not cr2, pcw or fp16_radix_impl=2) makes the BF16 window prefetch
     the row succ_la rows ahead into L2 once a CTA's own row has landed.
+    early_pf (FP32 varlen, hint-free ``kern`` builds without the static-shape prefetch) prefetches
+    the envelope's 128-byte lines into L2 before the dependent kv_lens read.
     """
     if static_k is not None:
         assert static_k > 0
@@ -16188,6 +16370,8 @@ def get_compiled__reg(
     )
     if dtype == "f16" and fp16_radix_impl:
         key += (("fp16_radix_impl", fp16_radix_impl),)
+        if vector_output:
+            key += (("vector_output", True),)
     if dtype == "f16" and static_n is not None:
         key += (("static_n", int(static_n)),)
     if not (
@@ -16201,8 +16385,15 @@ def get_compiled__reg(
         succ_la = 0  # only GvrTopkRegKernel.kern_cr takes the lookahead
     if succ_la:
         key += (("succ_la", int(succ_la)),)
+    early_pf = bool(early_pf) and dtype == "f32" and varlen and hint_free and not code_radix
+    if early_pf:
+        key += (("early_pf", True),)
     if pcw:
-        key += (("pcw_bins", int(pcw_bins)),)
+        packed_sample = static_k == 1024 and static_npad in (2112, 4160)
+        if pack_sample_pairs and static_k is not None and static_k % 4 == 0:
+            # Larger tiles sample a resident warp instead of the first K scores.
+            packed_sample |= 4 * tpl[0] * tpl[1] < 16384
+        key += (("pcw_bins", int(pcw_bins)), ("packed_sample", packed_sample))
     static_env_bf16 = (
         tuple(map(int, static_env_bf16))
         if dtype == "bf16" and not pcw and not code_radix and static_env_bf16 is not None
@@ -16237,7 +16428,7 @@ def get_compiled__reg(
                 varlen=varlen,
                 parts=parts,
                 stage_output=stage_output,
-                packed_sample_bf16=static_k == 1024 and static_npad in (2112, 4160),
+                packed_sample_bf16=packed_sample,
                 dtype=cutlass.BFloat16,
                 cluster=pcw_cluster,
             )
@@ -16278,9 +16469,10 @@ def get_compiled__reg(
                 cr2=cr2,
                 static_n=static_n,
                 succ_la=succ_la,
+                early_pf=early_pf,
             )
             if dtype == "f16" and fp16_radix_impl == 2:
-                kernel = _fp16.GvrCodeRadixCounterKernel(kernel)
+                kernel = _fp16.GvrCodeRadixCounterKernel(kernel, vector_output=vector_output)
         nb_, nc_ = cute.sym_int(), cute.sym_int()
         if static_npad is not None:
             assert static_npad > 0
@@ -16527,7 +16719,7 @@ class GvrClusKernel:
     builds it for 16-bit logits). ``sample_floor`` is the minimum sample count of the
     varlen ladder of 16-bit and 3-CTA builds (other FP32 builds: 256). With ``det`` off:
 
-    - ``envf`` (BFloat16 varlen only): SMP/TGT/SS2/TGT2 carry the ladder of the envelope
+    - ``envf`` (varlen decode): SMP/TGT/SS2/TGT2 carry the ladder of the envelope
       length ``n``; its sample is loaded before the prologue, and rows of length
       ``n`` reuse both.
     - ``fused_merge`` (BFloat16 and Float32, ``nbs == 256``): the merge runs
@@ -16578,7 +16770,7 @@ class GvrClusKernel:
         )
         self.push_merge = bool(push_merge) and allow_merge_opt
         self.sample_floor = 256 if dtype is cutlass.Float32 and cs != 3 else int(sample_floor)
-        self.envf = bool(envf) and dtype is cutlass.BFloat16 and bool(varlen) and not bool(det)
+        self.envf = bool(envf) and bool(varlen) and not bool(det)
         self.async_refine_bf16 = (
             bool(async_refine_bf16) and dtype is cutlass.BFloat16 and not self.det
         )
@@ -17109,14 +17301,23 @@ class GvrClusKernel:
             env_tgt2 = TGT2
             env_fsa = cute.make_rmem_tensor((4,), cutlass.Float32)
             env_fsb = cute.make_rmem_tensor((4,), cutlass.Float32)
-            env_x_addr = logits.iterator.toint() + cutlass.Int64(row) * cutlass.Int64(
-                npad
-            ) * cutlass.Int64(2)
+            if cutlass.const_expr(self.dtype == cutlass.Float32):
+                env_x_addr = logits[row, None].iterator.toint()
+            else:
+                env_x_addr = logits.iterator.toint() + cutlass.Int64(row) * cutlass.Int64(
+                    npad
+                ) * cutlass.Int64(2)
             if tidx < env_smp * cutlass.Int32(2):
                 ep8 = tidx * env_ss2 * cutlass.Int32(2)
                 if tidx >= env_smp:
                     ep8 = (tidx - env_smp) * env_ss2 * cutlass.Int32(2) + cutlass.Int32(1)
-                ld_g_16x8_pair(self.dtype, None, env_x_addr, ep8, env_fsa, env_fsb)
+                if cutlass.const_expr(self.dtype == cutlass.Float32):
+                    atom = C.g2r_atom_f32(128, invariant=True)
+                    p4 = ep8 * cutlass.Int32(2)
+                    C.ld_g_f32x4(atom, env_x_addr, p4, env_fsa)
+                    C.ld_g_f32x4(atom, env_x_addr, p4 + cutlass.Int32(1), env_fsb)
+                else:
+                    ld_g_16x8_pair(self.dtype, None, env_x_addr, ep8, env_fsa, env_fsb)
         # The fold: rank 0 loads the row's previous output (the slots the selection leaves keep it)
         # and its visible length up front; they land in shared memory once it is allocated.
         fin_old = cutlass.Int32(-1)
@@ -19422,6 +19623,15 @@ class GvrClusKernel:
         )
 
 
+for _kernel in (
+    GvrClusKernel.kern,
+    GvrClusKernel.kern_fin,
+):
+    _kernel.set_name_prefix(
+        GvrClusKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
+
+
 # ---------------------------------------------------------------------------
 # compile cache + torch-facing entry
 # ---------------------------------------------------------------------------
@@ -19458,7 +19668,7 @@ def get_compiled__clus(
 
     ``dtype`` is the logits tag ('f32', 'bf16' or 'f16'); 16-bit tags need
     ``hint_free`` and ``det=False``. ``sample_floor`` applies to the 16-bit tags and to
-    3-CTA clusters, ``envf`` and ``async_refine_bf16`` to 'bf16' only, and
+    3-CTA clusters. ``envf`` supports all three dtypes, ``async_refine_bf16`` requires 'bf16', and
     ``push_merge`` / ``fused_merge`` to non-deterministic 'bf16' and 'f32'
     builds with ``nbs == 256``; see GvrClusKernel.
     """
@@ -19888,16 +20098,26 @@ class GvrRegClusKernel:
         push_merge_bf16: bool = False,
         wcenter: bool = False,
         tailsamp: int = 0,
+        early_pf: bool = False,
+        fused_scan_fp32: bool = False,
     ) -> None:
         blk, vpt, cs, k = tpl
         assert 0 < k <= 2 * blk, "reg_clus supports at most two hint slots per thread"
+        self.fused_scan_fp32 = (
+            fused_scan_fp32
+            and dtype is cutlass.Float32
+            and not det
+            and blk >= NB__regclus
+            and cs in (2, 4, 8, 16)
+        )
+        self.push_merge_fp32 = self.fused_scan_fp32 and cs == 16 and varlen and hint_free
         self.top_k = k
         self.det = bool(det)
         assert blk == BLKC, "all instantiations BLK=BLKC=1024"
         assert dtype in (cutlass.Float32, cutlass.BFloat16, cutlass.Float16), dtype
         assert nbh in (512, 1024) and quadc in (96, 384)
         if dtype is cutlass.Float32:
-            assert vpt in (1, 2, 4) and cs in (2, 4, 8)
+            assert vpt in (1, 2, 4) and cs in (2, 4, 8, 16)
             assert nbh == 1024
         else:
             assert vpt in (1, 2, 4) and (
@@ -19964,6 +20184,9 @@ class GvrRegClusKernel:
         self.wcenter = bool(wcenter) and dtype is cutlass.Float16
         self.tailsamp = bool(tailsamp) and self.alignbins and dtype is cutlass.Float16 and k == 2048
         self.anchor_margin = int(tailsamp)
+        self.early_pf = (
+            bool(early_pf) and dtype is cutlass.Float32 and self.varlen and self.hint_free
+        )
         # The quadc rank gate applies only to 512-bin builds; 1024-bin builds use 96.
         self.quadc = int(quadc) if self.nbh == 512 else 96
         # Shared-memory map: the family map with nbh-word hist / mrg / hoff, then ck and ci (CMPC words
@@ -19993,7 +20216,7 @@ class GvrRegClusKernel:
             and (self.fused_scan_bf16 or (self.nbh == 512 and vpt == 1 and cs == 4))
         )
         self.w_recv = STATIC_WORDS__regclus + 3 * self.nbh + 2 * CMPC
-        if self.push_merge_bf16:
+        if self.push_merge_bf16 or self.push_merge_fp32:
             self.smem_bytes += cs * self.nbh * 2
         self.push_miss_bf16 = self.push_merge_bf16 and self.alignbins and self.nbh < self.blk
         self.w_recv2 = self.w_recv + cs * self.nbh // 2
@@ -20155,6 +20378,21 @@ class GvrRegClusKernel:
             # guard and cluster barriers cluster-uniform. Short rows (n <= k):
             # rank 0 emits identity + (-1) and the body is SKIPped — a zero-work
             # pass would reach the crossing-overflow emitter and poison the output.
+            if cutlass.const_expr(self.early_pf):
+                # Each rank owns span float4s, with eight float4s per cache line.
+                early_row = logits[row, None].iterator.toint()
+                early_lines = (n + cutlass.Int32(31)) >> cutlass.Int32(5)
+                early_first = rank * cutlass.Int32(self.span >> 3)
+                for early_u in cutlass.range_constexpr(
+                    ((self.span >> 3) + self.blk - 1) // self.blk
+                ):
+                    early_l = tid + cutlass.Int32(early_u * self.blk)
+                    if early_l < cutlass.Int32(self.span >> 3):
+                        if early_first + early_l < early_lines:
+                            C._prefetch_l2(
+                                early_row
+                                + cutlass.Int64(early_first + early_l) * cutlass.Int64(128)
+                            )
             short = cutlass.Int32(0)
             prow = row
             if cutlass.const_expr(self.varlen):
@@ -20189,6 +20427,7 @@ class GvrRegClusKernel:
             # dynamic if/while must pre-exist with a stable type; constant inits
             # are dead-coded).
             # ------------------------------------------------------------------
+            ma = cutlass.Int32(0)
             i = cutlass.Int32(0)
             j = cutlass.Int32(0)
             rnk = cutlass.Int32(0)
@@ -20258,6 +20497,11 @@ class GvrRegClusKernel:
                 sptr = cute.arch.get_dyn_smem(cutlass.Int32, alignment=16)
                 sbase = sptr.toint()  # Int32 shared addr
 
+                if cutlass.const_expr(self.push_merge_fp32):
+                    if tid == Int32(0):
+                        _mbar_init__regclus(sbase + Int32(56), Int32(1))
+                        _mbar_init_fence__regclus()
+                    _cluster_arrive_relaxed_aligned()
                 s_res = _smem_view__regclus(cutlass.Int32, sbase, 0, 6)
                 s_cnt = _smem_view__regclus(cutlass.Int32, sbase, 6, 2)  # [0]=s_o1 [1]=s_o2
                 s_kmm = _smem_view__regclus(cutlass.Uint32, sbase, 8, 2)  # [0]=s_kmin [1]=s_kmax
@@ -20290,12 +20534,21 @@ class GvrRegClusKernel:
                 # One coalesced word per thread per slot, NO cluster barrier —
                 # GMIN/GMAX identical everywhere by construction.
                 if cutlass.const_expr(self.hint_free):
-                    # Prefix sample: the first K row values set GMIN (the bin grid) and GMAX as before #20998.
+                    # Use K distinct hints. A resident 16-rank cluster spreads warp-sized
+                    # groups across the valid prefix to limit overflow in its top bucket.
                     if tid < k:
                         pv0 = tid
                     if cutlass.const_expr(HINT_SLOTS == 2):
                         if tid + cutlass.Int32(self.blk) < k:
                             pv1 = tid + cutlass.Int32(self.blk)
+                    if cutlass.const_expr(self.push_merge_fp32):
+                        step = n // Int32(K)
+                        if tid < k:
+                            pv0 = (tid & Int32(-32)) * step + lane
+                        if cutlass.const_expr(HINT_SLOTS == 2):
+                            second = tid + Int32(self.blk)
+                            if second < k:
+                                pv1 = (second & Int32(-32)) * step + lane
                     if cutlass.const_expr(SFX):
                         # Suffix sample on SFXL otherwise idle threads: the last SFXL valid positions.
                         if tid >= k and tid < k + cutlass.Int32(SFXL):
@@ -20401,29 +20654,70 @@ class GvrRegClusKernel:
                 atomic_add_cta(s_hist.iterator + cutlass.Int32(bn), cutlass.Int32(1))
 
                 # ---- P5: cluster merge
-                _cluster_sync_aligned()  # histograms complete on every rank
-                for z in cutlass.range_constexpr(NB__regclus // self.blk):
-                    i = tid + cutlass.Int32(z * self.blk)
-                    # CS-unrolled remote u32 loads: batch-issue, then fold
-                    # (one mapa per (i, r) exactly like the CUDA)
-                    hvals = []
-                    for r in cutlass.range_constexpr(CS):
-                        ma = _mapa_shared_cluster_addr(
-                            hist_addr + (i << cutlass.Int32(2)), cutlass.Int32(r)
-                        )
-                        hvals.append(_ld_shared_cluster_i32(ma))
-                    tot_a = cutlass.Int32(0)
-                    pre_a = cutlass.Int32(0)
-                    for r in cutlass.range_constexpr(CS):
-                        if cutlass.Int32(r) < rank:
-                            pre_a = pre_a + hvals[r]  # rank-exclusive
-                        tot_a = tot_a + hvals[r]
-                    s_mrg[i] = tot_a
-                    s_hoff[i] = pre_a
+                receive_fp = None
+                if cutlass.const_expr(self.push_merge_fp32):
+                    cute.arch.barrier()
+                    _cluster_wait_aligned()
+                    _bf16.push_histogram(
+                        s_hist,
+                        sbase + Int32(self.w_recv * 4),
+                        sbase + Int32(56),
+                        rank,
+                        tid,
+                        nb=NB__regclus,
+                        cs=CS,
+                        blk=BLK,
+                    )
+                    if tid < Int32(32):
+                        if tid == Int32(0):
+                            _mbar_arrive_expect_tx__regclus(
+                                sbase + Int32(56), Int32((CS - 1) * NB__regclus * 2)
+                            )
+                        done_push = Int32(0)
+                        while done_push == Int32(0):
+                            done_push = _mbar_try_wait_cluster__regclus(sbase + Int32(56), Int32(0))
+                    cute.arch.barrier()
+                    receive_fp = _smem_view__regclus(
+                        Int32, sbase, self.w_recv, CS * NB__regclus // 2
+                    )
+                else:
+                    _cluster_sync_aligned()
+                if cutlass.const_expr(self.fused_scan_fp32):
+                    _bf16.cluster_merge_scan_cross(
+                        s_hist,
+                        s_mrg,
+                        s_ws,
+                        rank,
+                        k,
+                        tid,
+                        s_res,
+                        nb=NB__regclus,
+                        cs=CS,
+                        receive=receive_fp,
+                    )
+                else:
+                    for z in cutlass.range_constexpr(NB__regclus // self.blk):
+                        i = tid + cutlass.Int32(z * self.blk)
+                        # CS-unrolled remote u32 loads: batch-issue, then fold
+                        # (one mapa per (i, r) exactly like the CUDA)
+                        hvals = []
+                        for r in cutlass.range_constexpr(CS):
+                            ma = _mapa_shared_cluster_addr(
+                                hist_addr + (i << cutlass.Int32(2)), cutlass.Int32(r)
+                            )
+                            hvals.append(_ld_shared_cluster_i32(ma))
+                        tot_a = cutlass.Int32(0)
+                        pre_a = cutlass.Int32(0)
+                        for r in cutlass.range_constexpr(CS):
+                            if cutlass.Int32(r) < rank:
+                                pre_a = pre_a + hvals[r]  # rank-exclusive
+                            tot_a = tot_a + hvals[r]
+                        s_mrg[i] = tot_a
+                        s_hoff[i] = pre_a
 
-                # ---- P6: scan
-                cute.arch.barrier()  # merge published
-                scan_cross_w(s_mrg, s_ws, k, tid, s_res, blk=self.blk, nb=NB__regclus)
+                    # ---- P6: scan
+                    cute.arch.barrier()  # merge published
+                    scan_cross_w(s_mrg, s_ws, k, tid, s_res, blk=self.blk, nb=NB__regclus)
                 cute.arch.barrier()  # scan published
                 above = s_res[RES_ABOVE]
                 m = s_res[RES_M]
@@ -20453,11 +20747,12 @@ class GvrRegClusKernel:
                     dsp = cutlass.Int32(warp_add_i32(dsp))
                     if lane == cutlass.Int32(0):
                         s_dx[dw] = dsp
-                else:
+                elif cutlass.const_expr(not self.fused_scan_fp32):
                     for z in cutlass.range_constexpr(NB__regclus // self.blk):
                         i = tid + cutlass.Int32(z * self.blk)
                         s_mrg[i] = s_mrg[i] + s_hoff[i]  # global cursor
-                cute.arch.barrier()  # cursors published
+                if cutlass.const_expr(not self.fused_scan_fp32):
+                    cute.arch.barrier()  # cursors published
 
                 # ---- P7: register sweep emit (!degen)
                 if cutlass.const_expr(self.det):
@@ -23844,6 +24139,11 @@ class GvrRegClusKernel:
         )
 
 
+GvrRegClusKernel.kern.set_name_prefix(
+    GvrRegClusKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 # ---------------------------------------------------------------------------
 # host wrapper: compile cache + route()-driven entry
 # ---------------------------------------------------------------------------
@@ -23870,6 +24170,8 @@ def get_compiled__regclus(
     push_merge_bf16: bool = False,
     wcenter: bool = False,
     tailsamp: int = 0,
+    early_pf: bool = False,
+    fused_scan_fp32: bool = False,
 ) -> Any:
     """Compile (or fetch) the variant for constexpr tuple (BLK, VPT, CS, K).
 
@@ -23897,6 +24199,8 @@ def get_compiled__regclus(
         tailsamp: FP16, K = 2048 window builds only: when non-zero, the anchor sample adds
             the last BLK row elements and the window bins start ``tailsamp - 1`` codes
             below the anchor.
+        early_pf: FP32 varlen, hint-free only: each rank prefetches its slice of the envelope
+            into L2 before the dependent kv_lens read.
     """
     if quadc is None:
         quadc = 96 if dtype == "f32" else 384
@@ -23920,10 +24224,15 @@ def get_compiled__regclus(
         + ((True,) if wcenter else ())
         + ((("tail", int(tailsamp)),) if tailsamp else ())
     )
+    early_pf = bool(early_pf) and dtype == "f32" and bool(varlen) and bool(hint_free)
+    if early_pf:
+        key = key + (("early_pf", True),)
     if dtype == "bf16" and hint_samples != 1024:
         key = key + (int(hint_samples),)
     if dtype == "bf16" and fused_scan_bf16:
         key = key + ("fused_scan_bf16",)
+    if dtype == "f32" and not det and fused_scan_fp32:
+        key += ("fused_scan_fp32",)
     if dtype == "bf16" and async_refine_bf16:
         key = key + ("async_refine_bf16",)
     if dtype == "bf16" and push_merge_bf16:
@@ -23946,6 +24255,8 @@ def get_compiled__regclus(
         from cutlass.cute import runtime as _crt
 
         sampler_options = {}
+        if dtype == "f32" and not det and fused_scan_fp32:
+            sampler_options["fused_scan_fp32"] = True
         if dtype == "bf16" and hint_samples != 1024:
             sampler_options["hint_samples"] = int(hint_samples)
         if dtype == "bf16" and fused_scan_bf16:
@@ -23972,6 +24283,7 @@ def get_compiled__regclus(
             **sampler_options,
             wcenter=wcenter,
             tailsamp=tailsamp,
+            early_pf=early_pf,
         )
         nb_, nc_ = (cute.sym_int(), cute.sym_int())
         nb2_, nc2_ = (cute.sym_int(), cute.sym_int())
@@ -24130,26 +24442,25 @@ def _bf16_composite_order_pair(packed, *, loc=None, ip=None):
 
 
 class ComplementKernel:
-    """Exact top-K of 16-bit rows whose envelope holds K+1 to K+3 values, one CTA per row.
+    """Exact top-K of rows whose envelope holds K+1 to K+3 values, one CTA per row.
 
     Row ``r`` has length ``len = (kv_lens[r // next_n] - next_n + r % next_n + 1) >> cr_shift``,
     clamped to ``[0, envelope]``. A row of at most K values is written as ``0 .. len - 1``
     followed by -1. A longer row drops its ``len - K`` smallest keys and writes the other K
-    indices. A key is ``ordered_code << 16 | index``, so equal codes drop the lower index
-    first; NaN of either sign orders above +inf, as in torch.topk. Each warp stores its
-    ``envelope - K`` smallest keys in the 128-byte dynamic shared buffer, and a warp
-    reduction over these candidates yields the dropped indices. BF16 with K % 4 == 0 runs
-    ``kernel_bf``; FP16, and BF16 with other K, run ``kernel``.
+    indices. Equal values drop the lower index first. Each warp stores its smallest keys
+    in shared memory, then warp zero chooses the dropped indices from these candidates.
 
     Args:
         k: Number of indices to select (K).
         envelope: Compiled row envelope in values, K+1 to K+3; indices must fit in 16 bits.
         next_n: Query rows per request.
         cr_shift: Right shift from a token count to a row length (log2 of the compression ratio).
-        dtype: ``cutlass.BFloat16`` (default) or ``cutlass.Float16``.
+        dtype: Logits type. FP32 requires an aligned K.
         packed_bf16_keys: BF16 only: ``kernel_bf`` keys both values of a packed pair with one
             ``_bf16_composite_order_pair``.
-        block_threads: FP16 threads per CTA, a multiple of 32 up to 256; BF16 always uses 256.
+        block_threads: Threads per CTA. The original BF16 layout uses 256.
+        aligned_head: Reduce aligned groups of four head values and merge up to three
+            tail values in warp zero.
     """
 
     def __init__(
@@ -24161,8 +24472,9 @@ class ComplementKernel:
         dtype=cutlass.BFloat16,
         packed_bf16_keys: bool = False,
         block_threads: int = 256,
+        aligned_head: bool = False,
     ) -> None:
-        assert dtype in (cutlass.BFloat16, cutlass.Float16), dtype
+        assert dtype in (cutlass.BFloat16, cutlass.Float16, cutlass.Float32), dtype
         self.dtype = dtype
         self.packed_bf16_keys = bool(packed_bf16_keys) and dtype is cutlass.BFloat16
         self.local_top3 = dtype == cutlass.Float16 and k == 1024 and envelope == 1027
@@ -24172,13 +24484,136 @@ class ComplementKernel:
         self.cr_shift = cr_shift
         self.excluded_max = envelope - k
         self.repair_output = dtype == cutlass.Float16 and k in (1024, 2048) and envelope - k == 3
-        self.blk = int(block_threads) if dtype == cutlass.Float16 else 256
+        self.aligned_head = aligned_head or dtype == cutlass.Float32
+        self.blk = (
+            256 if dtype == cutlass.BFloat16 and not self.aligned_head else int(block_threads)
+        )
         self.warps = self.blk // 32
+        if self.aligned_head:
+            assert k % (4 * self.blk) == 0 and (1 + self.warps) * self.excluded_max <= 32
+            assert 0 < self.excluded_max <= 3
         self.candidate_count = self.warps * self.excluded_max
         self.candidate_slots = self.warps * 3
         self.vector_batches = ((envelope // 4) + self.blk - 1) // self.blk
         self.has_tail = envelope % 4 != 0
         self.slots = 4 * self.vector_batches + int(self.has_tail)
+
+    @cute.kernel
+    def kernel_aligned(
+        self, logits: cute.Tensor, kv_lens: cute.Tensor, output: cute.Tensor, envelope: Int32
+    ):
+        """Reduce the K aligned head entries per warp, then merge the tail in warp zero."""
+        tid, _, _ = cute.arch.thread_idx()
+        row, _, _ = cute.arch.block_idx()
+        lane = tid & Int32(31)
+        warp = tid >> Int32(5)
+        missing = Uint32(0xFFFFFFFF)
+        slots = cutlass.const_expr(self.k // self.blk)
+        fp32 = cutlass.const_expr(self.dtype == cutlass.Float32)
+        keys = cute.make_rmem_tensor((slots,), Uint32)
+        base = logits[row, None].iterator.toint()
+        tail = Int32(self.k - self.candidate_count) + lane
+        tail_key = missing
+        # Fetch the envelope tail alongside the head. Warp zero masks it by valid length.
+        if (
+            (tid >= Int32(self.candidate_count))
+            & (tid < Int32(self.candidate_count + self.excluded_max))
+            & (tail < envelope)
+        ):
+            if cutlass.const_expr(fp32):
+                tail_key = _complement_fp32_key(u32_of_f32(logits[row, tail]))
+            else:
+                raw = _ld_g_nc_u16(base + Int64(2) * Int64(tail))
+                tail_key = Uint32(_composite_key(raw, tail, self.dtype))
+        for step in cutlass.range_constexpr(slots // 4):
+            vector = tid + Int32(step * self.blk)
+            if cutlass.const_expr(fp32):
+                words = _ld_g_nc_v4_b32(base + Int64(vector) * Int64(16))
+                for item in cutlass.range_constexpr(4):
+                    keys[4 * step + item] = _complement_fp32_key(words[item])
+            else:
+                lo, hi = _ld_g_nc_v2_b32(base + Int64(vector) * Int64(8))
+                if cutlass.const_expr(self.dtype == cutlass.Float16):
+                    lo, hi = _fp16.ordered_key16x2_nan_max(lo), _fp16.ordered_key16x2_nan_max(hi)
+                else:
+                    lo, hi = _bf16_composite_order_pair(lo), _bf16_composite_order_pair(hi)
+                codes = [lo, lo >> Uint32(16), hi, hi >> Uint32(16)]
+                for item in cutlass.range_constexpr(4):
+                    keys[4 * step + item] = (codes[item] << Uint32(16)) | Uint32(4 * vector + item)
+        valid = (
+            kv_lens[row // Int32(self.next_n)] - Int32(self.next_n) + row % Int32(self.next_n) + 1
+        ) >> Int32(self.cr_shift)
+        valid = cutlass.min(cutlass.max(valid, Int32(0)), envelope)
+        if cutlass.const_expr(fp32):
+            for item in cutlass.range_constexpr(slots):
+                col = tid + Int32(item * self.blk)
+                output[row, col] = cutlass.select_(col < valid, col, Int32(-1))
+        else:
+            dst = output[row, None].iterator.toint()
+            for step in cutlass.range_constexpr(slots // 4):
+                col = (tid + Int32(step * self.blk)) * 4
+                vals = [Int32(0), Int32(0), Int32(0), Int32(0)]
+                for item in cutlass.range_constexpr(4):
+                    vals[item] = Int32(cutlass.select_(col + item < valid, col + item, Int32(-1)))
+                _st_g_v4_b32(dst + Int64(4) * Int64(col), vals[0], vals[1], vals[2], vals[3])
+        if valid > Int32(self.k):
+            shared = cute.arch.get_dyn_smem(Uint32, alignment=16)
+            minima = cute.make_tensor(shared, cute.make_layout((32,)))
+            if cutlass.const_expr(fp32):
+                indices = cute.make_tensor(shared + 32, cute.make_layout((32,)))
+            else:
+                first, second, third = _compl16_top3(keys, slots)
+            for pick in cutlass.range_constexpr(self.excluded_max):
+                if cutlass.const_expr(fp32):
+                    low = missing
+                    low_col = missing
+                    for item in cutlass.range_constexpr(slots):
+                        if keys[item] < low:
+                            low = keys[item]
+                            low_col = Uint32((tid + Int32((item // 4) * self.blk)) * 4 + item % 4)
+                    value = warp_min_u32(low)
+                    index = warp_min_u32(Uint32(cutlass.select_(low == value, low_col, missing)))
+                    if lane == 0:
+                        indices[warp * self.excluded_max + pick] = index
+                    for item in cutlass.range_constexpr(slots):
+                        if Uint32((tid + Int32((item // 4) * self.blk)) * 4 + item % 4) == index:
+                            keys[item] = missing
+                else:
+                    value = warp_min_u32(first)
+                    if first == value:
+                        first, second = second, third
+                if lane == 0:
+                    minima[warp * self.excluded_max + pick] = value
+            cute.arch.barrier()
+            if warp == 0:
+                candidate = missing
+                candidate_col = missing
+                if lane < Int32(self.candidate_count):
+                    candidate = Uint32(minima[lane])
+                    if cutlass.const_expr(fp32):
+                        candidate_col = Uint32(indices[lane])
+                elif tail < valid:
+                    candidate = tail_key
+                    if cutlass.const_expr(fp32):
+                        candidate_col = Uint32(tail)
+                removed = [Int32(0), Int32(0), Int32(0)]
+                for pick in cutlass.range_constexpr(self.excluded_max):
+                    smallest = warp_min_u32(candidate)
+                    if cutlass.const_expr(fp32):
+                        winner = warp_min_u32(
+                            Uint32(cutlass.select_(candidate == smallest, candidate_col, missing))
+                        )
+                        removed[pick] = Int32(winner)
+                        if candidate_col == winner:
+                            candidate = missing
+                            candidate_col = missing
+                    else:
+                        removed[pick] = Int32(smallest & Uint32(0xFFFF))
+                        if candidate == smallest:
+                            candidate = missing
+                _fp16.repair_complement(
+                    removed, valid - Int32(self.k), output[row, None], lane, self.k
+                )
 
     @cute.kernel
     def kernel(
@@ -24509,12 +24944,19 @@ class ComplementKernel:
         envelope: cutlass.Int32,
         stream,
     ):
-        """Launch ``kernel_bf`` or ``kernel`` with one CTA per logits row on ``stream``.
+        """Launch one CTA per logits row on ``stream``.
 
         The arguments match ``GvrRegClusKernel.__call__``. ``pre_idx`` is unused, and
         ``envelope`` clamps each row's length; it must not exceed the compiled envelope.
         """
-        if cutlass.const_expr(self.dtype == cutlass.BFloat16 and self.k % 4 == 0):
+        if cutlass.const_expr(self.aligned_head):
+            self.kernel_aligned(logits, kv_lens, output, envelope).launch(
+                grid=(logits.shape[0], 1, 1),
+                block=(self.blk, 1, 1),
+                smem=256 if self.dtype == cutlass.Float32 else 128,
+                stream=stream,
+            )
+        elif cutlass.const_expr(self.dtype == cutlass.BFloat16 and self.k % 4 == 0):
             self.kernel_bf(logits, kv_lens, output, envelope).launch(
                 grid=(logits.shape[0], 1, 1),
                 block=(256, 1, 1),
@@ -24532,6 +24974,16 @@ class ComplementKernel:
             )
 
 
+for _kernel in (
+    ComplementKernel.kernel_aligned,
+    ComplementKernel.kernel,
+    ComplementKernel.kernel_bf,
+):
+    _kernel.set_name_prefix(
+        ComplementKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
+
+
 _COMPLEMENT_COMPILE_CACHE: dict[tuple[Any, ...], Any] = KernelCache(
     f"{__name__}._COMPLEMENT_COMPILE_CACHE", __file__
 )
@@ -24546,22 +24998,19 @@ def get_compiled_complement(
     options_extra: str = "",
     packed_bf16_keys: bool = False,
     block_threads: int = 256,
+    aligned_head: bool = False,
 ) -> Any:
-    """Compile (or fetch) ``ComplementKernel`` for a 16-bit envelope of K+1 to K+3 values.
-
-    ``dtype`` is the logits tag, "bf16" or "f16"; any other tag raises ValueError, since FP32
-    has no complement route. ``packed_bf16_keys`` applies to BF16 only and ``block_threads``
-    to FP16 only; each is part of the cache key only for its dtype. ``options_extra`` is
-    appended to the compile options and is part of the cache key.
-    """
-    if dtype not in ("bf16", "f16"):
-        raise ValueError("The complement specialization requires BF16 or FP16 logits")
+    """Compile the small-complement kernel for this row layout and logits type."""
+    if dtype not in ("bf16", "f16", "f32"):
+        raise ValueError(f"Unsupported complement dtype {dtype}")
     packed_bf16_keys = bool(packed_bf16_keys) and dtype == "bf16"
     key = (k, envelope, next_n, cr_shift, dtype, options_extra)
     if packed_bf16_keys:
         key += ("packed_bf16_keys",)
-    if dtype == "f16":
-        key = key + (block_threads,)
+    if aligned_head:
+        key += ("aligned_head",)
+    if aligned_head or dtype != "bf16":
+        key += (block_threads,)
     compiled = _COMPLEMENT_COMPILE_CACHE.get(key)
     if compiled is None:
         kernel = ComplementKernel(
@@ -24571,6 +25020,7 @@ def get_compiled_complement(
             cr_shift,
             _dtype_of(dtype),
             packed_bf16_keys=packed_bf16_keys,
+            aligned_head=aligned_head,
             block_threads=block_threads,
         )
         logits = _crt.make_fake_compact_tensor(

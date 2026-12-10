@@ -78,9 +78,10 @@ from .gvr_topk_decode_self_sampling import (
     widen_f16,
     widen_f16_hi,
 )
+from .gvr_topk_decode_self_sampling_host import TALL_WS_CONSUMER_THREADS
 
 WS_KS = (512, 1024, 2048)  # the top-K values the engine serves
-WS_NCT = 512  # consumer threads (the BLK = 512 selection)
+WS_NCT = TALL_WS_CONSUMER_THREADS
 WS_NCW = WS_NCT // 32  # consumer warps: the arrive count of a ring stage's empty mbarrier
 WS_SCPB = 8192  # survivor staging slots ({value bits, idx}, 8 B); the ladder clamps aim to SCPB / 2
 WS_CMPB = 1024  # crossing-bin candidate slots (s_ck64)
@@ -238,10 +239,17 @@ class GvrTallWsKernel(GvrMainKernel):
         next_n: rows per request. Row ``r`` holds ``n = (kv_lens[r // next_n] - next_n +
             r % next_n + 1) >> cr_shift`` scores, clamped to ``[0, npad]``.
         cr_shift: log2 of the KV compression ratio (0 or 2).
+        rubin_reservations: reserve survivor slots per nonempty lane on Rubin.
     """
 
     def __init__(
-        self, dtype=cutlass.BFloat16, k: int = 2048, next_n: int = 1, cr_shift: int = 0
+        self,
+        dtype=cutlass.BFloat16,
+        k: int = 2048,
+        next_n: int = 1,
+        cr_shift: int = 0,
+        *,
+        rubin_reservations: bool = False,
     ) -> None:
         assert k in WS_KS, f"the tall-batch engine serves K in {WS_KS}"
         fp32 = dtype is cutlass.Float32
@@ -276,6 +284,7 @@ class GvrTallWsKernel(GvrMainKernel):
             self.hb = self.nbd
             self.anchor_lo = self.nbd // 2 - 1
         assert self.nbs == NB_PLAN and self.vstg and not self.split
+        self.rubin_reservations = bool(rubin_reservations)
         self.kk = int(k)
         self.nt = 32 * _CONSUMER_WARP0 + WS_NCT
         self.eb = 4 if dtype is cutlass.Float32 else 2  # element bytes
@@ -669,14 +678,22 @@ class GvrTallWsKernel(GvrMainKernel):
 
     @cute.jit
     def _reserve(self, m_, lane, s_scal):
-        """Warp-aggregated staging reservation: the thread's first slot."""
-        cnt = Int32(C.popc(m_))
-        inc = _bf16_emit_prefix_agg(cnt)  # predicated shfl.up inclusive scan
-        bpos = Int32(0)
-        if lane == Int32(31):
-            if inc != Int32(0):
-                bpos = C.atomic_add_cta(s_scal.iterator + 0, inc)
-        return cute.arch.shuffle_sync(bpos, Int32(31)) + (inc - cnt)
+        """Return the start of this lane's exclusive run of survivor slots."""
+        if cutlass.const_expr(self.rubin_reservations):
+            # Each lane appends all of its survivors with one shared-memory atomic.
+            # Empty lanes skip both the reservation and the warp prefix scan.
+            pos = Int32(0)
+            if m_ != Int32(0):
+                pos = C.atomic_add_cta(s_scal.iterator, Int32(C.popc(m_)))
+            return pos
+        else:
+            cnt = Int32(C.popc(m_))
+            inc = _bf16_emit_prefix_agg(cnt)  # predicated shfl.up inclusive scan
+            bpos = Int32(0)
+            if lane == Int32(31):
+                if inc != Int32(0):
+                    bpos = C.atomic_add_cta(s_scal.iterator + 0, inc)
+            return cute.arch.shuffle_sync(bpos, Int32(31)) + (inc - cnt)
 
     @cute.jit
     def _consume_stage(
@@ -697,8 +714,8 @@ class GvrTallWsKernel(GvrMainKernel):
         s_cbuf2,
         s_scal,
     ):
-        """Classify the thread's vectors of one stage (scores >= n masked), reserve staging slots
-        warp-aggregated, then stage each survivor (``_emitc``: {value, idx} and its bin) with its
+        """Classify the thread's vectors of one stage (scores >= n masked), reserve staging slots,
+        then stage each survivor (``_emitc``: {value, idx} and its bin) with its
         value read back from the stage. Whole stages skip the bound masks."""
         VE = self.ve
         m_ = Int32(0)
@@ -1936,6 +1953,11 @@ class GvrTallWsKernel(GvrMainKernel):
         )
 
 
+GvrTallWsKernel.kern_ws.set_name_prefix(
+    GvrTallWsKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 _TALLWS_CACHE = {}
 
 
@@ -1945,9 +1967,11 @@ def grid_of(rows: int, num_sms: int) -> int:
     return -(-rows // -(-rows // num_sms))
 
 
-def get_compiled__tallws(dtype: str, k: int, next_n: int = 1, cr_shift: int = 0):
+def get_compiled__tallws(
+    dtype: str, k: int, next_n: int = 1, cr_shift: int = 0, *, rubin_reservations: bool = False
+):
     """Compiled ``GvrTallWsKernel`` launcher for logits dtype tag ``dtype`` ('f32', 'bf16' or 'f16'),
-    K, next_n and cr_shift, cached per key.
+    K, next_n, cr_shift and the survivor reservation policy, cached per key.
 
     Call: ``fn(logits [rows, npad], out [rows, K] int32, kv_lens [rows // next_n] int32, grid,
     npad, rows, aim_base, sfac, sd_en)`` with ``grid = grid_of(rows, SMs)`` and
@@ -1955,11 +1979,14 @@ def get_compiled__tallws(dtype: str, k: int, next_n: int = 1, cr_shift: int = 0)
     logits and out bases are 16-B aligned. The build depends on nothing else: the ring, sample
     buffer, window bins and crossing-bin rank follow from (dtype, K).
     """
-    key = (dtype, int(k), int(next_n), int(cr_shift))
+    rubin_reservations = bool(rubin_reservations)
+    key = (dtype, int(k), int(next_n), int(cr_shift), rubin_reservations)
     hit = _TALLWS_CACHE.get(key)
     if hit is not None:
         return hit
-    kern = GvrTallWsKernel(_dtype_of(dtype), k, next_n=next_n, cr_shift=cr_shift)
+    kern = GvrTallWsKernel(
+        _dtype_of(dtype), k, next_n=next_n, cr_shift=cr_shift, rubin_reservations=rubin_reservations
+    )
     r0, c0 = cute.sym_int(), cute.sym_int()
     r2 = cute.sym_int()
     logits_fake = _crt.make_fake_compact_tensor(

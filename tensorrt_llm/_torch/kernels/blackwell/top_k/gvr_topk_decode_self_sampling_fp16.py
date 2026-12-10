@@ -762,7 +762,7 @@ class GvrCodeRadixCounterKernel:
             ``varlen``, ``next_n``, ``cr_shift`` and ``stage_output`` are copied.
     """
 
-    def __init__(self, register_kernel):
+    def __init__(self, register_kernel, *, vector_output=False):
         assert register_kernel.dtype == cutlass.Float16
         assert register_kernel.code_radix and (not register_kernel.det)
         assert not register_kernel.pdl and register_kernel.parts == 1
@@ -776,6 +776,8 @@ class GvrCodeRadixCounterKernel:
         self.next_n = register_kernel.next_n
         self.cr_shift = register_kernel.cr_shift
         self.stage_output = register_kernel.stage_output
+        self.vector_output = vector_output
+        self.static_n = register_kernel.static_n
         self.fixed_smem_bytes = 3264
 
     def _vector4(self, thread, slot: int):
@@ -823,6 +825,8 @@ class GvrCodeRadixCounterKernel:
         word = Uint32(0)
         input_addr = logits[row, None].iterator.toint()
         packed = [cute.make_rmem_tensor((2,), Uint32) for _ in range(slots)]
+        if cutlass.const_expr(self.static_n is not None):
+            n = Int32(self.static_n)
         env4 = n >> Int32(2)
         if env4 > Int32(block * slots):
             env4 = Int32(block * slots)
@@ -985,7 +989,16 @@ class GvrCodeRadixCounterKernel:
                 )
             if cutlass.const_expr(self.stage_output):
                 cute.arch.barrier()
-                if cutlass.const_expr(cute.is_static(out.shape[1])):
+                if cutlass.const_expr(
+                    self.vector_output and cute.is_static(out.shape[1]) and out.shape[1] % 4 == 0
+                ):
+                    dst = out[row, None].iterator.toint()
+                    for step in cutlass.range_constexpr((out.shape[1] // 4 + block - 1) // block):
+                        index = tid + Int32(step * block)
+                        if index < Int32(out.shape[1] // 4):
+                            a, b, c, d = gvr._lds_v4_u32(out_addr + index * Int32(16))
+                            st_global_v4_b32(dst + Int64(index) * Int64(16), a, b, c, d)
+                elif cutlass.const_expr(cute.is_static(out.shape[1])):
                     for output_step in cutlass.range_constexpr(out.shape[1] // block):
                         out_index = tid + Int32(output_step * block)
                         out[row, out_index] = stage_row[out_index]
@@ -1176,3 +1189,8 @@ __all__ = [
     "threshold_masks",
     "warp_inclusive_sum",
 ]
+
+
+GvrCodeRadixCounterKernel.kern_cr.set_name_prefix(
+    GvrCodeRadixCounterKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
