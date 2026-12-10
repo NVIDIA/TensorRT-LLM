@@ -3523,6 +3523,18 @@ class TestLagunaXS_2_1(LlmapiAccuracyTestHarness):
                                   expected_kv_cache_quant_algo=QuantAlgo.FP8)
 
 
+class TestLaraMini4Base(LlmapiAccuracyTestHarness):
+    MODEL_NAME = "translated/Lara-4-Mini-Base"
+    MODEL_PATH = f"{llm_models_root()}/Lara-4-Mini-Base"
+
+    @pytest.mark.skip_less_device_memory(40000)
+    def test_auto_dtype(self):
+        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.8)
+        with LLM(self.MODEL_PATH, kv_cache_config=kv_cache_config) as llm:
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+
+
 @pytest.mark.skip_less_device_memory(80000)
 @skip_pre_blackwell
 class TestQwen3_6_35B_A3B(LlmapiAccuracyTestHarness):

@@ -105,7 +105,7 @@ Rules:
 ### Who declares, and how it is found
 
 `get_recurrent_state_spec(pretrained_config, *, quant_config=None)` is a staticmethod of the model
-class; `DecoderModelForCausalLM` returns `None`. The five family classes implement it by converting
+class; `DecoderModelForCausalLM` returns `None`. The family classes implement it by converting
 the result of their geometry function (`recurrent_state_spec_from_mamba_params`).
 
 A VLM wrapper forwards to the class of its language model and passes on the config that its
