@@ -501,6 +501,7 @@ void SharedPageLock::acquirePageIndex()
     {
         // A page read in place has no hot slot. Its entry in the base page indices stays bad;
         // KvCache::getFirstReadInPlacePageIndices() reports its slot at the read-in-place level.
+        kvc->notifyPageStorageChanged();
         return;
     }
     int old = kvc->updateBasePageIndex(
@@ -524,7 +525,8 @@ void SharedPageLock::releasePageIndex()
     }
     if (page()->cacheLevel != kHotLevel)
     {
-        return; // read in place: acquirePageIndex() published nothing
+        mUser.kvCache->notifyPageStorageChanged();
+        return; // read in place: acquirePageIndex() published no level-0 base index
     }
     int oldBaseIndex
         = mUser.kvCache->updateBasePageIndex(mUser.beamIndex, mUser.ordinal, mUser.lifeCycle, kBadPageIndex.value());

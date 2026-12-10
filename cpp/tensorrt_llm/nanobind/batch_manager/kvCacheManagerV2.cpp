@@ -4200,10 +4200,15 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "device_level_moves",
             [](kv::KvCacheManager& self)
             {
-                auto const moves = self.storage().deviceLevelMoves();
+                kv::StorageManager::DeviceLevelMoves moves{};
+                {
+                    nb::gil_scoped_release release;
+                    auto const apiLock = self.lockShared();
+                    moves = self.storage().deviceLevelMoves();
+                }
                 return std::make_pair(moves.demotedPages, moves.promotedPages);
             },
-            "(demoted, promoted): pages moved GPU high -> GPU low and GPU low -> GPU high since construction. "
+            "(demoted, promoted): pages moved to deeper vs shallower GPU cache levels since construction. "
             "They are neither offloads nor onboards. Always (0, 0) without a level table.")
         .def(
             "transition",
