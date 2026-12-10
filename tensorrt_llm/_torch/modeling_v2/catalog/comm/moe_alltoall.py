@@ -25,13 +25,17 @@ at a time: dispatch and combine alternate, and every rank runs the same rounds
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 
 from .._op import Arch, Cell, OpWrapper
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+    from tensorrt_llm.mapping import Mapping
 
 #: The slot id of a row that goes to no rank. A received row that holds no token for this
 #: rank carries it in every slot; a caller gives it to a row it does not want dispatched, such
@@ -45,7 +49,7 @@ PAYLOAD_FORMATS = frozenset({"NVFP4", "BF16"})
 
 def alltoall_rounds(
     all_rank_num_tokens: Sequence[int], max_tokens_per_rank: int
-) -> List[List[int]]:
+) -> list[list[int]]:
     """Every rank's row count in each round of a MoE alltoall that sends at most
     `max_tokens_per_rank` rows a rank a round.
 
@@ -73,7 +77,7 @@ def alltoall_rounds(
 
 
 def moe_alltoall_workspace(
-    mapping,
+    mapping: Mapping,
     *,
     num_slots: int,
     top_k: int,
@@ -81,7 +85,7 @@ def moe_alltoall_workspace(
     hidden_size: int,
     payload: str,
     eplb_num_experts: Optional[int] = None,
-):
+) -> NVLinkOneSided:
     """Build the communicator of one dispatch payload: the NVLink workspace every EP rank maps,
     and the state of the round in flight.
 
@@ -98,8 +102,8 @@ def moe_alltoall_workspace(
         max_tokens_per_rank: The most rows a rank sends a round.
         hidden_size: Elements of one token's hidden state; combine returns BF16 rows of it.
         payload: What a dispatch carries, one of `PAYLOAD_FORMATS`: NVFP4 codes with their
-            linear block scales, or BF16 rows. It selects the transport the ranks agree on for
-            small rounds.
+            linear block scales, or BF16 rows. Small rounds without an EPLB histogram may take
+            the sentinel transport in this format; the others take the fence transport.
         eplb_num_experts: Under online EPLB, the experts a histogram counts when a dispatch
             carries one (`EplbLayer.local_statistic`); None otherwise.
     """
@@ -165,20 +169,21 @@ class MoeAlltoallDispatch(OpWrapper):
     Sending each row once to every rank that holds any of its slots, whatever how many of
     its slots that rank holds, and the transport the ranks agree on for small rounds, are
     the engine's `NVLinkOneSided`; this entry certifies the rows each rank receives, not the
-    route they took. CUDA graph capture and replay of a round, and a histogram carried by
-    the dispatch under online EPLB, are checked by name in the entry's test.
+    route they took. A histogram carried by the dispatch under online EPLB is checked by name
+    in the entry's test; CUDA graph capture and replay of a round, through the DeepSeek-R1
+    target's experts (`test_modeling_v2_deepseek_alltoall.py`).
     """
 
     def __call__(
         self,
-        workspace,
+        workspace: NVLinkOneSided,
         hidden_states: torch.Tensor,
         hidden_states_sf: Optional[torch.Tensor],
         token_selected_slots: torch.Tensor,
         token_final_scales: torch.Tensor,
         all_rank_num_tokens: Sequence[int],
         eplb_local_stats: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
         """Dispatch one round.
 
         Args:
@@ -215,7 +220,7 @@ class MoeAlltoallDispatch(OpWrapper):
         rank: int,
         per_rank_slots: Sequence[torch.Tensor],
         local_slots: int,
-    ) -> List[List[int]]:
+    ) -> list[list[int]]:
         """Which rows rank `rank` receives: for every source rank, the indices of its rows
         that select a slot in `rank`'s window `[rank * local_slots, (rank + 1) *
         local_slots)`, in the source's order.
@@ -233,7 +238,7 @@ class MoeAlltoallDispatch(OpWrapper):
 
     def is_valid(
         self,
-        workspace,
+        workspace: NVLinkOneSided,
         hidden_states: torch.Tensor,
         hidden_states_sf: Optional[torch.Tensor],
         token_selected_slots: torch.Tensor,
@@ -277,7 +282,9 @@ class MoeAlltoallCombine(OpWrapper):
     holds it to an fp32 reference within a band.
     """
 
-    def __call__(self, workspace, final_hidden_states: torch.Tensor) -> torch.Tensor:
+    def __call__(
+        self, workspace: NVLinkOneSided, final_hidden_states: torch.Tensor
+    ) -> torch.Tensor:
         """Combine the round the last dispatch on `workspace` sent.
 
         Args:
@@ -310,7 +317,9 @@ class MoeAlltoallCombine(OpWrapper):
         return out
 
 
-def moe_alltoall_combine_rows(workspace, max_tokens: int, hidden_size: int) -> torch.Tensor:
+def moe_alltoall_combine_rows(
+    workspace: NVLinkOneSided, max_tokens: int, hidden_size: int
+) -> torch.Tensor:
     """The rows the next combine on `workspace` reads, `[ep_size * max_tokens, hidden_size]`
     BF16 in the communicator's workspace, `max_tokens` the largest count any rank sent in the
     round the last dispatch on `workspace` opened. An expert kernel that writes its finalized
@@ -322,12 +331,12 @@ def moe_alltoall_combine_rows(workspace, max_tokens: int, hidden_size: int) -> t
     )
 
 
-def moe_alltoall_gathered_statistic(workspace) -> Optional[torch.Tensor]:
+def moe_alltoall_gathered_statistic(workspace: NVLinkOneSided) -> Optional[torch.Tensor]:
     """Every rank's histogram, `[ep_size, eplb_num_experts]`, that the last dispatch on
-    `workspace` carried, copied out of the workspace on the current stream; None when it
-    carried none. `EplbLayer.gathered` takes it. The workspace holds one histogram, which a
-    peer's next dispatch overwrites once this rank's combine has run, and the balancer reads
-    the copy later, on its own stream."""
+    `workspace` carried, copied out of the workspace on the current stream. Only for a
+    communicator built with `eplb_num_experts`. `EplbLayer.gathered` takes it. The workspace
+    holds one histogram, which a peer's next dispatch overwrites once this rank's combine has
+    run, and the balancer reads the copy later, on its own stream."""
     statistic = workspace.get_eplb_gathered_statistics()
     return None if statistic is None else statistic.clone()
 

@@ -31,6 +31,7 @@ from test_modeling_v2_deepseek_default_shards import (
 )
 from torch import nn
 
+from tensorrt_llm._torch.distributed import communicator
 from tensorrt_llm._torch.modeling_v2.catalog.moe import eplb as eplb_module
 from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import (
     EplbLayer,
@@ -571,8 +572,11 @@ def test_the_ranks_agree_on_the_alltoall(ep, mine, others, want, monkeypatch):
         return [ok, *others]
 
     monkeypatch.setattr(M, "_multi_node_nvlink", lambda: mine)
-    monkeypatch.setattr(M, "mpi_disabled", lambda: False)
-    monkeypatch.setattr(M, "mpi_allgather", allgather)
+    monkeypatch.setattr(
+        communicator.Distributed,
+        "get",
+        staticmethod(lambda m: SimpleNamespace(allgather=allgather)),
+    )
     mapping = SimpleNamespace(
         enable_attention_dp=True, moe_tp_size=1, moe_ep_size=ep, world_size=ep
     )
@@ -584,8 +588,9 @@ def test_a_forced_allgather_gathers_on_every_rank(monkeypatch):
     """TRTLLM_FORCE_COMM_METHOD=ALLGATHER gathers at dep16 on every rank, without probing."""
     monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", "allgather")
     monkeypatch.setattr(M, "_multi_node_nvlink", lambda: True)
-    monkeypatch.setattr(M, "mpi_disabled", lambda: False)
-    monkeypatch.setattr(M, "mpi_allgather", lambda ok: pytest.fail("no agreement needed"))
+    monkeypatch.setattr(
+        communicator.Distributed, "get", staticmethod(lambda m: pytest.fail("no agreement needed"))
+    )
     mapping = SimpleNamespace(
         enable_attention_dp=True, moe_tp_size=1, moe_ep_size=16, world_size=16
     )

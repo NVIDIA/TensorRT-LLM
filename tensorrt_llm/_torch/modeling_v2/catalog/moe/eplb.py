@@ -677,12 +677,14 @@ class EplbLayer:
                     self._counted_ids.append(ids)
                     self._count_closed = last
         if token_selected_experts.shape[0] == 0:
-            # A rank with no tokens this round under an alltoall: nothing to route.
+            # No tokens this call (a rank with none this round under an alltoall): nothing to route.
             yield token_selected_experts, None
             return
         yield eplb_route(token_selected_experts, self.balancer_layer, offset_by_ep_rank), None
 
-    def _count_own(self, token_selected_experts: torch.Tensor, rows: Optional[Rows], last: bool):
+    def _count_own(
+        self, token_selected_experts: torch.Tensor, rows: Optional[Rows], last: bool
+    ) -> None:
         """Alltoall: add this rank's tokens' experts to its histogram. A call with no
         tokens of this rank still counts, no rows: the histogram has to exist on every
         rank for the dispatch that carries it."""
@@ -700,6 +702,8 @@ class EplbLayer:
         `[num_experts]`, once the `call` that completes it has counted. The
         dispatch that follows that call carries it to every rank, and `gathered` takes
         what it returns. None on every other call, and gathered or without online EPLB.
+        A tensor commits the caller to hand what the dispatch gathers to `gathered`: the
+        layer refuses to go back to the balancer without it.
 
         Every rank routes every round, so every rank gets it on the same call."""
         if not (self.online and self.alltoall and self._count_closed and not self._gathered):

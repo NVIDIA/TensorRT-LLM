@@ -26,7 +26,8 @@ ACT_TYPE_SWIGLU = 0
 
 #: The top of the certified token column at the R1 and qwen4_exp geometries:
 #: trtllm's default `max_num_tokens`. A caller at those geometries whose own
-#: token count exceeds it must chunk. The Mistral Large 4 cells certify 1..131072
+#: token count exceeds it chunks, except over the R1 windows of wide expert
+#: parallelism, certified up to 262144 rows (`fp4_block_scale_moe_runner`). The Mistral Large 4 cells certify 1..131072
 #: at theirs (H 6144 / I 6144 / 128 experts / top-4 / 32-wide windows): the
 #: tep4 cells 1..32768, the dep4 cells the gathered 32769..131072; and the
 #: tp4 and tp8 cells 1..32768 at theirs (H 6144 / I 1536 and 768 / all 128

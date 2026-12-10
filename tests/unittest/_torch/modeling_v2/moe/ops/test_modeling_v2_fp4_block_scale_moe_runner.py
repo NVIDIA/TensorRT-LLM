@@ -2232,7 +2232,7 @@ def test_wide_calls_match_their_chunks(window, num_tokens):
 
     Above 8192 rows the kernel takes another permutation path, so a wide call is certified
     against the certified column itself: bitwise equal to the same rows run 8192 at a time
-    into one output, the way the DeepSeek-R1 target chunked them. At 16384 rows it is also
+    into one output, as a caller chunking at 8192 rows does. At 16384 rows it is also
     held to the fp32 reference. Rows are independent through routing, quantization, the
     expert GEMMs and finalize, so equality to the chunks is the whole contract.
     """

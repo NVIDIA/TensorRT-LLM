@@ -57,7 +57,6 @@ import os
 from typing import Callable, NamedTuple, cast
 
 import torch
-import torch.distributed as dist
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -122,9 +121,11 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
-from tensorrt_llm._utils import mpi_allgather, mpi_disabled
+from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..routing import ALLTOALL_MIN_EP, _multi_node_nvlink
@@ -265,7 +266,7 @@ _ALLTOALL_MAX_T = 4 * 8192
 _MTP_MAX_T = 8192
 
 
-def _moe_alltoall(mapping) -> bool:
+def _moe_alltoall(mapping: Mapping) -> bool:
     """Whether the routed experts exchange tokens with an alltoall: attention DP with pure
     expert parallelism over `ALLTOALL_MIN_EP` or more ranks, on multi-node NVLink
     (`_multi_node_nvlink`). Every
@@ -289,7 +290,7 @@ def _moe_alltoall(mapping) -> bool:
     if os.environ.get("TRTLLM_FORCE_COMM_METHOD", "").upper() == "ALLGATHER":
         return False
     local = _multi_node_nvlink()
-    every = _every_rank(local)
+    every = _every_rank(mapping, local)
     if local and not every:
         logger.warning(
             "modeling_v2: some ranks lack multi-node NVLink, so every rank gathers the routed "
@@ -298,16 +299,11 @@ def _moe_alltoall(mapping) -> bool:
     return every
 
 
-def _every_rank(ok: bool) -> bool:
+def _every_rank(mapping: Mapping, ok: bool) -> bool:
     """Whether every rank reports `ok` (a collective: every rank calls it)."""
-    if not mpi_disabled():
-        result = mpi_allgather(bool(ok))
-        return all(result) if isinstance(result, list) else bool(result)
-    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
-        return ok
-    flag = torch.tensor([1 if ok else 0], dtype=torch.int32, device="cuda")
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
-    return bool(flag.item())
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    return all(Distributed.get(mapping).allgather(bool(ok)))
 
 
 def _yarn_mscale(factor: float, mscale: float) -> float:
@@ -434,7 +430,7 @@ class DeepseekV3DefaultModelingV2(DecoderModel):
 
         # Wide expert parallelism exchanges the routed experts' tokens with an alltoall; its
         # communicators are built with the weights (`post_load_weights`).
-        self.moe_alltoall = _moe_alltoall(m)
+        self.use_moe_alltoall = _moe_alltoall(m)
         self.alltoall: _Alltoall | None = None
 
         # Under EPLB every routed MoE layer registers with the engine's load
@@ -447,7 +443,7 @@ class DeepseekV3DefaultModelingV2(DecoderModel):
         self.eplb = EplbLayers()
         self.eplb_layers: dict[int, EplbLayer] = {}
         if self.dims.eplb is not None:
-            view = TokenView.ALLTOALL if self.moe_alltoall else TokenView.GATHERED
+            view = TokenView.ALLTOALL if self.use_moe_alltoall else TokenView.GATHERED
             for i, slots in self.dims.slots.items():
                 repeat = model_config.spec_config.max_draft_len if i == self.dims.num_layers else 1
                 self.eplb_layers[i] = self.eplb.register(
@@ -534,7 +530,7 @@ class DeepseekV3DefaultModelingV2(DecoderModel):
         self._rope = self._rope_tables(device, self._rope_positions)
         self._side_stream = torch.cuda.Stream(device=device)
         self._residual_norm = _residual_norm(self)
-        if self.moe_alltoall and self.alltoall is None:
+        if self.use_moe_alltoall and self.alltoall is None:
             self.alltoall = _alltoall_communicators(self)
         if self.dims.mtp_enabled:
             self._mtp = _mtp_views(self)
@@ -671,8 +667,8 @@ class _Alltoall(NamedTuple):
     """The alltoall communicators of wide expert parallelism (`comm/moe_alltoall`), one per
     payload: the trunk's NVFP4 rows, and the MTP layer's bf16 rows when it runs."""
 
-    trunk: object
-    mtp: object | None
+    trunk: NVLinkOneSided
+    mtp: NVLinkOneSided | None
 
 
 def _alltoall_communicators(core: "DeepseekV3DefaultModelingV2") -> _Alltoall:
@@ -684,7 +680,7 @@ def _alltoall_communicators(core: "DeepseekV3DefaultModelingV2") -> _Alltoall:
     cfg = core.model_config.pretrained_config
     d = core.dims
 
-    def build(payload: str):
+    def build(payload: str) -> NVLinkOneSided:
         return moe_alltoall_workspace(
             core.model_config.mapping,
             num_slots=d.num_slots,
@@ -887,7 +883,7 @@ def _trunk_runner(
     outside this rank's window, and `INVALID_SLOT`, add nothing."""
     cfg = core.model_config.pretrained_config
     d = core.dims
-    return fp4_block_scale_moe_runner(
+    rows = fp4_block_scale_moe_runner(
         routing_logits=None,
         routing_bias=None,
         hidden_states=xq,
@@ -919,6 +915,7 @@ def _trunk_runner(
         topk_ids=topk_ids,
         output=out,
     )[0]
+    return rows if out is None else out
 
 
 def _received_in_runner_calls(
@@ -1296,7 +1293,7 @@ _ALLTOALL_EXPERTS: dict[Callable, Callable] = {
 def _routed_block(core: DeepseekV3DefaultModelingV2) -> RoutedBlock:
     """The routed-expert block this layout runs, chosen once per target. The trunk layers
     and the MTP layer share it: only the expert call inside the round trip differs."""
-    if core.moe_alltoall:
+    if core.use_moe_alltoall:
         return _routed_alltoall
     return _routed_attention_dp if core.dp_size > 1 else _routed_on_every_token
 

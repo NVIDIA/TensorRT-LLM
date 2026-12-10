@@ -508,5 +508,5 @@ and run the same configuration files with `--tp 32 --ep 32` (`--tp_size 32 --ep_
 #### Limits
 
 - The target runs EPLB at dep4, dep8, dep16, dep32 and dep36: attention DP with pure expert parallelism, from dep16 on over multi-node NVLink only. With EPLB at any other layout, or a slot count the EP size does not divide, `auto` runs the built-in model and `require` fails, naming the reason.
-- Static and online EPLB only. Per-layer dynamic EPLB runs the built-in model.
+- Static and online EPLB only. Under per-layer dynamic EPLB, `modeling_v2: auto` runs the built-in model and `modeling_v2: require` fails.
 - The statistics in step 1 come from the built-in model.

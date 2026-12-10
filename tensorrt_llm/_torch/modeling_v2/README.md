@@ -472,7 +472,9 @@ MoE layers into it:
 A ModelCore reaches the balancer only through
 [`catalog/moe/eplb.py`](catalog/moe/eplb.py). The balancer
 (`_torch/moe/fused_moe/moe_load_balancer.py`) is engine runtime, like the KV
-cache managers, not Modeling V1 model code.
+cache managers, not Modeling V1 model code; so are the MoE communication
+strategies in `_torch/moe/fused_moe/communication/`, which
+[`catalog/comm/moe_alltoall.py`](catalog/comm/moe_alltoall.py) wraps.
 
 ### Static EPLB in a ModelCore
 
@@ -584,7 +586,11 @@ ModelCore does three more, and its innermost step target(s) declare
    step: pass `last=True` on the last round of each pass, and the pass that
    completes `repeat_count` of them completes the histogram its dispatch
    carries. A forward that runs fewer passes, as when drafting stops early,
-   carries none, and `release` completes an empty statistic on every rank.
+   carries none, and `release` completes an empty statistic on every rank. A
+   forward that raised after a dispatch carried the histogram and before
+   `gathered()` took what it returned is the exception to step 7: the layer
+   refuses to go back, since the other ranks may have handed the balancer
+   those histograms, and the next forward is refused too.
    Such a target passes `offset_by_ep_rank=True` to `eplb_call`, which
    spreads the ranks' tokens over an expert's replicas; a target that gathers
    its tokens keeps the default, since there every rank has to pick the same
