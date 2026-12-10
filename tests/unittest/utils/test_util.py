@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import ctypes
 import faulthandler
+import subprocess
+import sys
+import textwrap
 from contextlib import nullcontext
+from pathlib import Path
 
 import pytest
 import torch
@@ -74,17 +77,54 @@ def test_assert_no_cuda_sync(uut_syncs: bool):
 @force_ampere
 def test_device_sleep_does_not_deadlock_while_holding_gil():
     """A GIL-holding CUDA stream sync must not deadlock with device_sleep."""
-    cudart = ctypes.PyDLL("libcudart.so")
-    cudart.cudaStreamSynchronize.argtypes = [ctypes.c_void_p]
-    cudart.cudaStreamSynchronize.restype = ctypes.c_int
+    unittest_dir = str(Path(__file__).resolve().parents[1])
+    probe = textwrap.dedent(f"""
+        import ctypes, sys, torch
 
-    stream = torch.cuda.Stream()
-    sleep_ctl = DeviceSleepCtl()
-    with torch.cuda.stream(stream):
-        device_sleep(0.15, ctl=sleep_ctl, spin_s=0.01)
+        sys.path.insert(0, {unittest_dir!r})
+        from utils.util import DeviceSleepCtl, device_sleep
+
         # PyDLL keeps the Python GIL held across the C call.
-        err = cudart.cudaStreamSynchronize(ctypes.c_void_p(stream.cuda_stream))
-    assert err == 0
+        cudart = ctypes.PyDLL("libcudart.so")
+        cudart.cudaStreamSynchronize.argtypes = [ctypes.c_void_p]
+        cudart.cudaStreamSynchronize.restype = ctypes.c_int
+
+        stream = torch.cuda.Stream()
+        ctl = DeviceSleepCtl()
+        with torch.cuda.stream(stream):
+            device_sleep(0.15, ctl=ctl, spin_s=0.01)
+            err = cudart.cudaStreamSynchronize(ctypes.c_void_p(stream.cuda_stream))
+        assert err == 0, f"cudaStreamSynchronize returned {{err}}"
+    """)
+    proc = subprocess.Popen([sys.executable, "-c", probe],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=180)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        pytest.fail("device_sleep deadlocked with GIL-holding CUDA stream sync")
+    assert proc.returncode == 0, f"probe failed ({proc.returncode}): {stdout}\n{stderr}"
+
+
+@force_ampere
+def test_native_launch_sleep_hostfunc_rejects_cuda_graph_capture():
+    """The C++ binding itself must reject a capturing stream and allow an ordinary stream."""
+    capture_stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="CUDA graph capture"):
+        with torch.cuda.graph(graph, stream=capture_stream):
+            hostfunc_mod.bindings.launch_sleep_hostfunc(
+                capture_stream.cuda_stream, DeviceSleepCtl(), 0.1, 0.01)
+
+    ordinary_stream = torch.cuda.Stream()
+    ctl = DeviceSleepCtl()
+    hostfunc_mod.bindings.launch_sleep_hostfunc(ordinary_stream.cuda_stream,
+                                                ctl, 0.05, 0.01)
+    ctl.cancel()
+    ordinary_stream.synchronize()
 
 
 @force_ampere
@@ -109,10 +149,12 @@ def test_launch_sleep_hostfunc_rejects_cuda_graph_capture(monkeypatch):
         (-0.1, 0.01),
         (float("nan"), 0.01),
         (float("inf"), 0.01),
+        (1e20, 0.01),
         (0.1, 0.0),
         (0.1, -0.01),
         (0.1, float("nan")),
         (0.1, float("inf")),
+        (0.1, 1e20),
     ],
 )
 def test_device_sleep_rejects_invalid_timings(duration_s: float, spin_s: float):

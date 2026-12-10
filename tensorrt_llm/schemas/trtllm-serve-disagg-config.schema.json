@@ -920,10 +920,12 @@
         },
         "turboquant_bits": {
           "default": 4.0,
-          "description": "TurboQuant bits per quantized value (codebook indices), excluding per-vector scales: one of 2, 3, or 4. TurboQuant minimizes the reconstruction error (the paper's TurboQuant-mse).",
+          "description": "TurboQuant bits per quantized value: one of 2, 2.5, 3, 3.5, or 4. 2, 3, and 4 are codebook bits per value, plus one BF16 scale per vector. 2.5 and 3.5 follow the paper: a quarter of the channels, those with the largest energy, take one bit more than the rest, so that with two BF16 scales a 128-value vector takes 2.5 or 3.5 bits per value; they need quantized widths divisible by 64 and a head-major KV cache. TurboQuant minimizes the reconstruction error (the paper's TurboQuant-mse).",
           "enum": [
             2,
+            2.5,
             3,
+            3.5,
             4
           ],
           "status": "prototype",
@@ -1826,7 +1828,7 @@
             }
           ],
           "default": null,
-          "description": "Sampling variants captured as CUDA graphs with one-engine speculative decoding. 'greedy' serves decode batches whose requests all decode greedily; 'advanced' serves batches with a sampled request, one whose temperature, top-k, top-p or min-p does not resolve to greedy decoding (a seed or a penalty alone does not); 'temperature_only' serves sampled batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the target tokens are sampled from vocabulary-sharded logits: MTP-Eagle one-model decode with spec-decode fast paths, or with TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, relaxed acceptance, guided decoding or watermark_config. Embedded DSpark drafts in the target checkpoint (the DeepSeek-V4 family) support this with tensor parallelism, or with attention DP and enable_lm_head_tp_in_adp. Both need no rejection sampling or penalties; elsewhere the first capture rejects it. By default every variant the engine supports is captured. Without 'temperature_only', temperature-only batches use 'advanced'. Without 'greedy', greedy batches use the sampled graphs ('temperature_only' if listed, else 'advanced') and still decode greedily, but add sampling-parameter and RNG-state uploads, take the sampled path in eager steps too, can break exact ties differently on 'advanced', and lose the argmax fast paths: with rejection sampling, argmax drafting and its LM-head-TP path, and the vocabulary-sharded target argmax where the model has one (models with the spec-decode fast paths and embedded DSpark drafts keep it by listing 'temperature_only', unless they use rejection sampling; DFlash with tensor parallelism keeps its shard selection without rejection sampling and with advanced_sampling_mode 'no_topk_no_topp'). Without 'advanced', a sampled batch that 'temperature_only' does not serve runs eagerly; under attention DP the whole step then runs eagerly on every rank.",
+          "description": "Sampling variants captured as CUDA graphs with one-engine speculative decoding. 'greedy' serves decode batches whose requests all decode greedily; 'advanced' serves batches with a sampled request, one whose temperature, top-k, top-p or min-p does not resolve to greedy decoding (a seed or a penalty alone does not); 'temperature_only' serves sampled batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the target tokens are sampled from vocabulary-sharded logits or a fused Blackwell BF16 Gumbel-Max target head: MTP-Eagle one-model decode with spec-decode fast paths, or with TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, relaxed acceptance, guided decoding or watermark_config. Embedded DSpark drafts in the target checkpoint (the DeepSeek-V4 family) support this without pipeline parallelism: from vocabulary shards (with tensor parallelism, or with attention DP and enable_lm_head_tp_in_adp), or from a replicated BF16 LM head on Blackwell (SM100/SM103). Both need no rejection sampling or penalties; elsewhere the first capture rejects it. By default every variant the engine supports is captured. Without 'temperature_only', temperature-only batches use 'advanced'. Without 'greedy', greedy batches use the sampled graphs ('temperature_only' if listed, else 'advanced') and still decode greedily, but add sampling-parameter and RNG-state uploads, take the sampled path in eager steps too, can break exact ties differently on 'advanced', and lose the argmax fast paths: with rejection sampling, argmax drafting and its LM-head-TP path, and the vocabulary-sharded target argmax where the model has one (models with the spec-decode fast paths and embedded DSpark drafts keep it by listing 'temperature_only', unless they use rejection sampling; DFlash with tensor parallelism keeps its shard selection without rejection sampling and with advanced_sampling_mode 'no_topk_no_topp'). Without 'advanced', a sampled batch that 'temperature_only' does not serve runs eagerly; under attention DP the whole step then runs eagerly on every rank.",
           "status": "prototype",
           "title": "Sampling Variants"
         }
@@ -3203,6 +3205,13 @@
           "default": null,
           "description": "Guided decoding backend. llguidance is supported in PyTorch backend only.",
           "title": "Guided Decoding Backend"
+        },
+        "guided_decoding_rank_split": {
+          "default": false,
+          "description": "Split the guided decoding bitmask build across the tensor parallel ranks of one node: each rank fills its share of the rows and the ranks exchange them through shared host memory, instead of every rank building all rows. Needs guided_decoding_backend, tensor_parallel_size > 1, one node, no attention data parallelism, no pipeline or context parallelism, and DSpark speculative decoding. Useful when the grammars are complex (for example JSON schemas with many properties or bounded strings) and many guided requests run together, so that building the mask takes longer than the target forward step. With simple grammars (enum, regular expression, small schemas) or fast targets it brings no benefit.",
+          "status": "prototype",
+          "title": "Guided Decoding Rank Split",
+          "type": "boolean"
         },
         "hf_revision": {
           "anyOf": [
@@ -7764,6 +7773,7 @@
         "layer_updates_per_iter": {
           "default": 0,
           "description": "Number of MoE layers whose expert placement is updated per iteration. 0 keeps the initial placement (static EPLB); a positive value enables online EPLB.",
+          "minimum": 0,
           "title": "Layer Updates Per Iter",
           "type": "integer"
         },
@@ -7933,6 +7943,14 @@
           "title": "Decay",
           "type": "number"
         },
+        "drift_alpha": {
+          "default": 0.0,
+          "description": "First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round normalized routing distribution delta; 0 disables extrapolation.",
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Drift Alpha",
+          "type": "number"
+        },
         "interval_steps": {
           "description": "A placement round every this many steps after start_step.",
           "minimum": 1,
@@ -8006,6 +8024,15 @@
           "status": "prototype",
           "title": "Start Step",
           "type": "integer"
+        },
+        "step_ema": {
+          "default": 0.0,
+          "description": "Per-planned-round exponential smoothing factor over counter increments on rank 0; 0 disables EMA and plans directly on the decayed counters.",
+          "exclusiveMaximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Step Ema",
+          "type": "number"
         }
       },
       "required": [
@@ -12115,6 +12142,13 @@
       "default": null,
       "description": "Guided decoding backend. llguidance is supported in PyTorch backend only.",
       "title": "Guided Decoding Backend"
+    },
+    "guided_decoding_rank_split": {
+      "default": false,
+      "description": "Split the guided decoding bitmask build across the tensor parallel ranks of one node: each rank fills its share of the rows and the ranks exchange them through shared host memory, instead of every rank building all rows. Needs guided_decoding_backend, tensor_parallel_size > 1, one node, no attention data parallelism, no pipeline or context parallelism, and DSpark speculative decoding. Useful when the grammars are complex (for example JSON schemas with many properties or bounded strings) and many guided requests run together, so that building the mask takes longer than the target forward step. With simple grammars (enum, regular expression, small schemas) or fast targets it brings no benefit.",
+      "status": "prototype",
+      "title": "Guided Decoding Rank Split",
+      "type": "boolean"
     },
     "hf_revision": {
       "anyOf": [
