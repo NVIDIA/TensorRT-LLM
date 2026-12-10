@@ -2245,7 +2245,7 @@ def reserve_multi_frontend_port(host: str) -> int:
     return port
 
 
-def reserve_mpi_worker_port(host: str) -> int:
+def reserve_mpi_worker_port(host: str, purpose: str = "MPI worker") -> int:
     """Reserve a port for a `trtllm-serve disaggregated_mpi_worker` instance.
 
     That entry point reads every instance's host:port from its config file and
@@ -2253,7 +2253,9 @@ def reserve_mpi_worker_port(host: str) -> int:
     reserve_multi_frontend_port, the socket stays bound so nothing else on the
     node can take the port. It is bound with SO_REUSEADDR and never listen()ed,
     which lets launch_server's own SO_REUSEADDR bind of the same port succeed
-    while a plain bind() from any other process is still refused.
+    while a plain bind() from any other process is still refused. A disagg
+    server fleet's coordinator binds its port the same way, so its port is
+    reserved here too (``purpose`` only names the port in the log).
     """
     addr_info = socket.getaddrinfo(host, 0, socket.AF_UNSPEC, socket.SOCK_STREAM)
     family = (
@@ -2266,7 +2268,7 @@ def reserve_mpi_worker_port(host: str) -> int:
     sock.bind((host, 0))
     port = sock.getsockname()[1]
     _RESERVED_PORT_SOCKETS.append(sock)
-    print_info(f"Reserved MPI worker port {host}:{port} (holding SO_REUSEADDR socket)")
+    print_info(f"Reserved {purpose} port {host}:{port} (holding SO_REUSEADDR socket)")
     return port
 
 
@@ -3626,8 +3628,12 @@ class DisaggTestCmds(NamedTuple):
         os.makedirs(hostnames_dir, exist_ok=True)
         return os.path.join(hostnames_dir, f"{worker_name or self.disagg_serving_type}.txt")
 
-    def _generate_disagg_server_config(self, server_idx: int) -> str:
-        """Generate disagg server config from hostname files."""
+    def _generate_disagg_server_config(self, server_idx: int, port: int = 0) -> str:
+        """Generate disagg server config from hostname files.
+
+        ``port`` is 0 unless the config asks for a fleet of disaggregated
+        server workers, whose public port the caller has already reserved.
+        """
         print_info(f"Generating disagg server config for server index {server_idx}")
         hostnames_folder = self._hostnames_dir(server_idx)
         expected_count = self.num_ctx_servers + self.num_gen_servers
@@ -3670,10 +3676,11 @@ class DisaggTestCmds(NamedTuple):
 
         # port 0: the disagg server binds a kernel-assigned port and reports it
         # back via --report_addr, so there is no window between choosing a port
-        # here and the server binding it.
+        # here and the server binding it. A fleet gets a port reserved by the
+        # DISAGG_SERVER launch instead (see _disagg_server_num_workers).
         server_config = {
             "hostname": self.hostname,
-            "port": 0,
+            "port": port,
             "backend": "pytorch",
             "internal_request_auth_key": self.internal_request_auth_key,
             "context_servers": {
@@ -3721,27 +3728,28 @@ class DisaggTestCmds(NamedTuple):
                     "the server urls are discovered at runtime."
                 )
             # Distinct from the above: these keys override nothing, but they put
-            # trtllm-serve into fleet mode, which it refuses to combine with the
-            # port-0 + --report_addr discovery this harness depends on (see
-            # tensorrt_llm/commands/serve.py, "single self-contained
-            # disaggregated server"). A fleet hands one port to N SO_REUSEPORT
-            # workers; with port 0 each would get a *different* kernel-assigned
-            # port, so the reported address would serve 1/N of requests.
-            # Rejected here so the cause is named at config time instead of
-            # surfacing ~30s later as "DISAGG_SERVER server exited unexpectedly
-            # with code 2", which points nowhere near this key.
-            fleet_keys = sorted(
-                {"num_workers", "disagg_coordinator_url"} & set(self.server_config_extra)
-            )
-            if fleet_keys and (
-                self.server_config_extra.get("num_workers", 1) > 1
-                or self.server_config_extra.get("disagg_coordinator_url")
-            ):
+            # trtllm-serve into fleet mode, which it refuses to combine with
+            # port 0 + --report_addr (see tensorrt_llm/commands/serve.py, "single
+            # self-contained disaggregated server"). A fleet hands one port to N
+            # SO_REUSEPORT workers; with port 0 each would get a *different*
+            # kernel-assigned port. num_workers > 1 works because the
+            # DISAGG_SERVER launch reserves the fleet's ports and passes the
+            # public one in as `port`. An external coordinator
+            # (disagg_coordinator_url) is never started by this harness, so it
+            # is rejected. Both are checked here so the cause is named at config
+            # time instead of surfacing ~30s later as "DISAGG_SERVER server
+            # exited unexpectedly with code 2", which points nowhere near the key.
+            if self.server_config_extra.get("disagg_coordinator_url"):
                 raise RuntimeError(
-                    f"server_config_extra sets {fleet_keys}, which selects a disaggregated "
-                    "server fleet. perf-sanity binds port 0 and discovers the address via "
-                    "--report_addr, and trtllm-serve rejects that combination. Remove the "
-                    "key, or teach the harness to bind a fixed port first."
+                    "server_config_extra sets disagg_coordinator_url, which delegates to a "
+                    "coordinator perf-sanity does not start. Remove the key; num_workers > 1 "
+                    "starts a fleet together with its own coordinator."
+                )
+            if self._disagg_server_num_workers() > 1 and port == 0:
+                raise RuntimeError(
+                    "server_config_extra sets num_workers > 1, which selects a disaggregated "
+                    "server fleet, but no port was reserved for it, and trtllm-serve rejects "
+                    "port 0 for a fleet."
                 )
             server_config.update(copy.deepcopy(self.server_config_extra))
 
@@ -3766,6 +3774,16 @@ class DisaggTestCmds(NamedTuple):
         print_info(f"Server config file {config_path} generated")
         return config_path
 
+    def _disagg_server_num_workers(self) -> int:
+        """Number of worker processes server_config_extra asks the disagg server for.
+
+        Above 1, trtllm-serve starts a fleet: that many SO_REUSEPORT workers on
+        one public port, delegating to a coordinator that listens on a second
+        port. It refuses port 0 and --report_addr for a fleet, so the
+        DISAGG_SERVER launch reserves both ports and publishes the address.
+        """
+        return int((self.server_config_extra or {}).get("num_workers", 1) or 1)
+
     def _disagg_server_addr_file(self, server_idx: int) -> str:
         """Path the disagg server reports its bound address to."""
         return os.path.join(self._hostnames_dir(server_idx), f"DISAGG_SERVER.{server_idx}.addr")
@@ -3774,7 +3792,8 @@ class DisaggTestCmds(NamedTuple):
         """Wait for the disagg server to report the address it bound.
 
         The config carries port 0, so the address is only known once the server
-        has bound; reading it from the config would yield 0.
+        has bound; reading it from the config would yield 0. A fleet's address
+        is published by the DISAGG_SERVER launch, which reserved its port.
         """
         addr_path = self._disagg_server_addr_file(server_idx)
         print_info(f"Waiting for disagg server address file {addr_path}")
@@ -4407,19 +4426,32 @@ class DisaggTestCmds(NamedTuple):
                 disagg_addr_path = self._disagg_server_addr_file(server_idx)
                 if os.path.exists(disagg_addr_path):
                     os.remove(disagg_addr_path)
-                self._generate_disagg_server_config(server_idx)
-                # The config carries port 0; publish the resolved address so
-                # the BENCHMARK task can find the server.
-                disagg_cmd = disagg_cmd + ["--report_addr", disagg_addr_path]
+                disagg_env = copy.deepcopy(os.environ)
+                if configs_for_idx is not None:
+                    _, _, disagg_cfg = configs_for_idx
+                    disagg_env.update(to_env_dict(disagg_cfg.server_env_var))
+                if self._disagg_server_num_workers() > 1:
+                    # A fleet's workers share one public port and its coordinator
+                    # listens on a second one. Both stay reserved by this process,
+                    # bound but never listened, so the server's own binds share
+                    # them while nothing else on the node can take them; the
+                    # address is published from this side, which picked it.
+                    fleet_port = reserve_multi_frontend_port(self.hostname)
+                    disagg_env["TRTLLM_DISAGG_COORDINATOR_PORT"] = str(
+                        reserve_mpi_worker_port(self.hostname, purpose="disagg coordinator")
+                    )
+                    self._generate_disagg_server_config(server_idx, port=fleet_port)
+                    publish_addr_file(disagg_addr_path, self.hostname, fleet_port)
+                else:
+                    self._generate_disagg_server_config(server_idx)
+                    # The config carries port 0; publish the resolved address so
+                    # the BENCHMARK task can find the server.
+                    disagg_cmd = disagg_cmd + ["--report_addr", disagg_addr_path]
                 print_info(f"Starting disagg server. cmd is {disagg_cmd}")
                 disagg_server_file_path = os.path.join(
                     self.test_output_dir,
                     f"trtllm-serve.{self.disagg_serving_type}.{server_idx}.log",
                 )
-                disagg_env = copy.deepcopy(os.environ)
-                if configs_for_idx is not None:
-                    _, _, disagg_cfg = configs_for_idx
-                    disagg_env.update(to_env_dict(disagg_cfg.server_env_var))
                 with open(disagg_server_file_path, "w") as disagg_server_ctx:
                     disagg_server_proc = subprocess.Popen(
                         disagg_cmd,
