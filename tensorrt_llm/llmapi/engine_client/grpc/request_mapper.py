@@ -55,6 +55,16 @@ def perf_metrics_emitted(
     An explicit ``return_perf_metrics`` is always sent; a default (from ``LLM`` args or
     ``default_perf``) only when the engine advertises perf metrics.  Nothing is sent when the
     engine forces perf metrics on but does not support returning them.
+
+    Args:
+        sp: Sampling params; ``return_perf_metrics`` and ``_return_perf_metrics_from_llm_args``
+            are read when present.
+        default_perf: Whether perf metrics are requested by default for this frontend.
+        perf_supported: The engine advertises ``metrics.perf``.
+        forced_perf: The engine advertises ``metrics.forced_perf``.
+
+    Returns:
+        True when the request should set ``output.metrics.perf``.
     """
     sp_perf_flag = bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else False
     from_llm_args = (

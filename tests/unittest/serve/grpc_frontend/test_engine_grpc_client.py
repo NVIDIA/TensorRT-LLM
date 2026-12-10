@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import json
 import struct
 import threading
@@ -3057,6 +3058,8 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
         p._frag_states = {}
         p._wire_decode_logged_handles = set()
         p._health_task = None
+        p._close_task = None
+        p._engine_lost_close_task = None
         p._session = None
         p._control = None
         p._loop = None
@@ -3121,8 +3124,11 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
         p._session = _Session()
         p._health_task = asyncio.create_task(asyncio.sleep(30))
         p._mark_engine_lost("engine gone")
-        for _ in range(3):
-            await asyncio.sleep(0)
+        close_task = p._engine_lost_close_task
+        assert close_task is not None
+        await asyncio.wait_for(close_task, timeout=5.0)
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(p._health_task, timeout=5.0)
         return p._health_task
 
     health_task = asyncio.run(_lose_engine())
@@ -3146,7 +3152,9 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
     for step_idx in range(3):
         overflow._on_frame_rows(step_idx + 1, [_token_row(88, 10 + step_idx, first=step_idx == 0)])
     assert aborted == [88]
-    assert res.queue.qsize() == 1
+    assert res.queue.qsize() == 3
+    queued_first = res.queue.queue[0]
+    assert isinstance(queued_first.error_msg, EngineRequestError)
     with pytest.raises(EngineRequestError, match="Slow consumer queue overflow") as overflow_exc:
         res.result(timeout=5.0)
     assert overflow_exc.value.code == pb.common_pb2.ERROR_CODE_SLOW_CONSUMER

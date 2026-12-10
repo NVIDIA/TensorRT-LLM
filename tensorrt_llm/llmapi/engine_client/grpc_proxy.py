@@ -5,12 +5,12 @@
 from __future__ import annotations
 
 import asyncio
-import collections
 import concurrent.futures
 import dataclasses
 import ipaddress
 import math
 import os
+import queue as stdlib_queue
 import re
 import struct
 import threading
@@ -570,16 +570,25 @@ def _log_engine_lost_close_error(task: asyncio.Task[None]) -> None:
         logger.debug(f"Session close after engine loss failed: {exc!r}")
 
 
-def _drop_buffered_responses(queue: object) -> None:
-    """Drop unread responses from a ``_SyncQueue`` or ``queue.Queue``."""
+def _put_front(queue: object, item: object) -> None:
+    """Queue ``item`` ahead of unread responses in a ``_SyncQueue`` or ``queue.Queue``.
+
+    The consumer pops from the left without a lock, so the backlog is never cleared:
+    ``appendleft`` keeps the deque non-empty for a consumer that already saw it non-empty.
+    The caller notifies a ``_SyncQueue``; a ``queue.Queue`` is notified here.
+    """
     if isinstance(queue, _SyncQueue):
-        queue._aq._q.clear()
+        queue._aq._q.appendleft(item)
         return
-    mutex = getattr(queue, "mutex", None)
-    items = getattr(queue, "queue", None)
-    if mutex is not None and isinstance(items, collections.deque):
-        with mutex:
-            items.clear()
+    if isinstance(queue, stdlib_queue.Queue):
+        with queue.not_empty:
+            queue.queue.appendleft(item)
+            queue.unfinished_tasks += 1
+            queue.not_empty.notify()
+        return
+    put = getattr(queue, "put", None)
+    if callable(put):
+        put(item)
 
 
 # Bounded wait for the pending-result sweep at shutdown.
@@ -715,6 +724,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._frag_states: dict[tuple[int, int], _FragmentAssemblyState] = {}
         self._wire_decode_logged_handles: set[int] = set()
         self._close_task: asyncio.Task[None] | None = None
+        # Holds the session close started on engine loss; the loop keeps only weak task refs.
+        self._engine_lost_close_task: asyncio.Task[None] | None = None
         self._session_gen = 0
         self._engine_dead = False
         self._engine_lost_notified = False
@@ -1217,9 +1228,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if task is not None and not task.done() and task is not asyncio.current_task():
                 task.cancel()
             session = self._session
-            if session is not None and not self._closing:
+            if session is not None and not self._closing and self._engine_lost_close_task is None:
                 close_task = loop.create_task(session.close(cancel_inflight=True))
                 close_task.add_done_callback(_log_engine_lost_close_error)
+                self._engine_lost_close_task = close_task
 
         try:
             running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
@@ -1278,12 +1290,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 reason = f"HealthState={resp.state}"
                 log_detail = reason
             except grpc.aio.AioRpcError as exc:
-                if self._closing:
+                if self._closing or self._engine_is_lost():
                     return
                 reason = f"health RPC failed ({exc.code().name})"
                 log_detail = f"{reason}: {exc.details()}"
             except Exception as exc:
-                if self._closing:
+                if self._closing or self._engine_is_lost():
                     return
                 reason = f"health check failed ({type(exc).__name__})"
                 log_detail = f"{reason}: {exc}"
@@ -1302,7 +1314,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         await self._session.reconnect(timeout=self._control_timeout, max_attempts=1)
                         reconnected_new_session = True
                         self._session_gen += 1
-                        if self._closing:
+                        if self._closing or self._engine_is_lost():
                             try:
                                 await self._session.close(cancel_inflight=True)
                             except Exception as close_exc:
@@ -1490,12 +1502,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         client_id,
                     )
                     # The request is failed, so deliver the error ahead of the backlog.
-                    _drop_buffered_responses(queue)
+                    _put_front(queue, overflow_err)
                     if isinstance(queue, _SyncQueue):
-                        queue.put_nowait(overflow_err)
                         async_queues_by_loop.setdefault(queue.loop, []).append(queue)
-                    else:
-                        queue.put(overflow_err)
                     continue
 
                 if is_terminal:
@@ -2513,21 +2522,30 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     close_task.add_done_callback(_stop_after_close)
 
         if not reentrant:
+            close_timeout = min(self._control_timeout + 5.0, 10.0)
             if close_started and thread is not None and threading.current_thread() is not thread:
-                # Another shutdown() already closed the session and stopped the loop; wait for
-                # the loop thread to finish its teardown.
+                # Another shutdown() is already closing; give it the same close budget to
+                # stop the loop, then stop it here if that caller never got to.
                 if thread.is_alive():
+                    thread.join(timeout=close_timeout + 5.0)
+                if thread.is_alive() and loop is not None and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(loop.stop)
+                    except RuntimeError:
+                        pass
                     thread.join(timeout=5.0)
             elif loop is not None and not loop.is_closed():
                 try:
                     fut = asyncio.run_coroutine_threadsafe(self._ensure_async_close(), loop)
-                    fut.result(timeout=min(self._control_timeout + 5.0, 10.0))
+                    fut.result(timeout=close_timeout)
                 except Exception as exc:
                     logger.debug(f"gRPC proxy async close error during shutdown (ignored): {exc!r}")
-                try:
-                    loop.call_soon_threadsafe(loop.stop)
-                except RuntimeError:
-                    pass
+                finally:
+                    # Stop the loop even when the wait above is interrupted.
+                    try:
+                        loop.call_soon_threadsafe(loop.stop)
+                    except RuntimeError:
+                        pass
                 if thread is not None and thread.is_alive():
                     thread.join(timeout=5.0)
                 with self._shutdown_lock:
