@@ -101,6 +101,7 @@ def test_decode_matches_prefill_of_the_same_tokens(generations: Generations):
     diffs = []
     for prompt, decode, prefill in zip(PROMPTS, generations.decoded, generations.prefilled):
         completion = decode.outputs[0]
+        assert len(completion.token_ids) == DECODE_TOKENS
         sequence = prompt + list(completion.token_ids)
         rows = prefill.outputs[0].prompt_logprobs[len(prompt) - 1 : len(sequence) - 1]
         prefill_logprobs = _token_logprobs(rows, completion.token_ids)
