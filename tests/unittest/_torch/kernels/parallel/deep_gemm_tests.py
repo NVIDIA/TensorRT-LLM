@@ -214,6 +214,9 @@ _SPARSE_MOE_MS = [
     pytest.param([0, 256, 0, 0, 192, 0, 320, 0] + [0] * 8 +
                  [128, 0, 256, 0, 160, 224, 0, 0, 0, 288, 0, 0, 480, 0, 0, 0],
                  id="32g-normal-path-h20"),
+    # 13 groups leave a partial last batch for the eight-group scan; expected
+    # M = 64 takes the non-swapAB scheduler on H100/H200 and on H20.
+    pytest.param([0] * 12 + [832], id="13g-normal-path-partial-batch"),
 ]
 
 
