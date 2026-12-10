@@ -509,7 +509,9 @@ def test_queued_includes_pre_admission_queue_once(enable_attention_dp):
     assert stats.num_queued_requests == 3
 
 
-def test_queued_counts_admitted_prefill_remaining_tokens():
+def test_queued_counts_admitted_prefill_and_disagg_decode_backlog():
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+
     scheduled = _StubRequest(is_context_init_state=True, context_remaining_length=900)
     waiting = _StubRequest(
         is_context_init_state=True,
@@ -530,9 +532,23 @@ def test_queued_counts_admitted_prefill_remaining_tokens():
     canceled = _StubRequest(is_context_init_state=True, context_remaining_length=999)
     inflight = _StubRequest(is_context_init_state=True, context_remaining_length=999)
     decode = _StubRequest(num_tokens=1000)
-    transferring = _StubRequest(num_tokens=500, is_disagg_generation_init_state=True)
+    awaiting_kv = _StubRequest(num_tokens=500, is_disagg_generation_init_state=True)
+    receiving_kv = _StubRequest(
+        num_tokens=600, state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    )
+    ready_for_decode = _StubRequest(
+        num_tokens=700, state=LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+    )
+    scheduled_gen = _StubRequest(
+        num_tokens=800, state=LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+    )
+    current_gen = _StubRequest(
+        num_tokens=900, state=LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+    )
     stats = _invoke_update_iter_stats(
-        _StubScheduledBatch(context_reqs=[scheduled], paused_reqs=[paused]),
+        _StubScheduledBatch(
+            context_reqs=[scheduled], gen_reqs=[scheduled_gen], paused_reqs=[paused]
+        ),
         [],
         num_ctx_tokens=100,
         active_requests=[
@@ -544,18 +560,23 @@ def test_queued_counts_admitted_prefill_remaining_tokens():
             canceled,
             inflight,
             decode,
-            transferring,
+            awaiting_kv,
+            receiving_kv,
+            ready_for_decode,
+            scheduled_gen,
+            current_gen,
         ],
         canceled_ids=[canceled.py_request_id],
         inflight_ids=[inflight.py_request_id],
+        current_batch=_StubScheduledBatch(gen_reqs=[current_gen]),
     )
     ifb = stats.inflight_batching_stats
     assert ifb.num_queued_context_requests == 1
     assert ifb.num_queued_ctx_tokens == 300
-    assert ifb.num_queued_gen_requests == 1
-    assert ifb.num_queued_gen_kv_tokens == 500
+    assert ifb.num_queued_gen_requests == 3
+    assert ifb.num_queued_gen_kv_tokens == 1800
     assert ifb.num_paused_requests == 1
-    assert stats.num_queued_requests == 2
+    assert stats.num_queued_requests == 4
 
 
 def test_attention_dp_local_backlog_excludes_replicated_waiting_queue():
