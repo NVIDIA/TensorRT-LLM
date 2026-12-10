@@ -18386,6 +18386,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     if a_path == "tma" and cluster_shape_mn[1] > 1:
                         continue
 
+                    if k % mma_tiler_k != 0:
+                        continue
+
                     mma_tiler = (mma_tiler_m, mma_n, mma_tiler_k)
                     mma_inst_shape = (mma_inst_m, mma_n, mma_inst_k)
 
@@ -18596,6 +18599,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     a_path = "cpasync"
                 assert mma_tiler[
                     0] >= self.tile_size, f"Tactic ({tactic}) is incompatible with tile size ({self.tile_size})"
+                if n % (mma_tiler[1] * cluster_shape_mn[1]) != 0:
+                    raise ValueError(
+                        f"Tactic ({tactic}) is incompatible with N={n}: "
+                        f"mma_n={mma_tiler[1]} and cluster_n={cluster_shape_mn[1]} "
+                        "require N to be divisible by their product.")
+                if k % mma_tiler[2] != 0:
+                    raise ValueError(
+                        f"Tactic ({tactic}) is incompatible with K={k}: "
+                        f"Rubin FC1 requires K to be divisible by mma_k={mma_tiler[2]}."
+                    )
 
                 # c_stride_m for locality domain strided output (0 = default contiguous)
                 c_stride_m_val = cutlass.Int64(
