@@ -867,6 +867,30 @@ class TestEdgePolicyReferenceInput:
 
 
 class TestEdgeDefaults:
+    UNSET_REQUEST_FIELDS = dict.fromkeys(
+        (
+            "image",
+            "height",
+            "width",
+            "num_frames",
+            "num_inference_steps",
+            "guidance_scale",
+            "max_sequence_length",
+            "frame_rate",
+            "use_system_prompt",
+            "video",
+            "flow_shift",
+            "domain_id",
+            "raw_action_dim",
+            "action_chunk_size",
+            "use_state",
+            "action_resolution",
+            "action_fps",
+            "transfer_config",
+        )
+    )
+    """The ``_resolve_request`` arguments a request left unset."""
+
     def test_generation_defaults_matrix(self):
         edge_video = COSMOS3_DEFAULTS[NEMOTRON_DENSE_RECIPE.name]["video"]
         assert edge_video is EDGE_VIDEO_DEFAULTS
@@ -977,28 +1001,11 @@ class TestEdgeDefaults:
         monkeypatch.setattr(pipeline_module, "action_reference_size", lambda **kwargs: (480, 640))
 
         request = pipeline._resolve_request(
-            image=None,
-            height=None,
-            width=None,
-            num_frames=None,
-            num_inference_steps=None,
-            guidance_scale=None,
-            max_sequence_length=None,
-            frame_rate=None,
-            use_system_prompt=None,
+            **self.UNSET_REQUEST_FIELDS,
             enable_audio=False,
             output_type="video",
-            video=None,
-            flow_shift=None,
             action_mode=ACTION_MODE_POLICY,
             domain_name="bridge_orig_lerobot",
-            domain_id=None,
-            raw_action_dim=None,
-            action_chunk_size=None,
-            use_state=None,
-            action_resolution=None,
-            action_fps=None,
-            transfer_config=None,
         )
 
         assert request.num_inference_steps == ACTION_GENERATION_DEFAULTS["num_inference_steps"]
@@ -1011,10 +1018,8 @@ class TestEdgeDefaults:
     @pytest.mark.parametrize(
         "length,expected",
         [
-            ({}, (6, 5)),  # the rows sent
-            ({"num_frames": 4}, (4, 3)),
-            ({"action_chunk_size": 8}, (9, 8)),
-            ({"num_frames": 4, "action_chunk_size": 60}, (4, 3)),
+            ({}, (9, 8)),  # the rows sent
+            ({"num_frames": 5}, (5, 4)),
         ],
     )
     def test_action_length_and_size_come_from_the_request(self, monkeypatch, length, expected):
@@ -1024,36 +1029,13 @@ class TestEdgeDefaults:
         pipeline.action_gen = True
         monkeypatch.setattr(pipeline, "_scheduler_for", lambda *args, **kwargs: object())
         monkeypatch.setattr(pipeline_module, "action_reference_size", lambda **kwargs: (1080, 1920))
-        unset = dict.fromkeys(
-            (
-                "image",
-                "height",
-                "width",
-                "num_frames",
-                "num_inference_steps",
-                "guidance_scale",
-                "max_sequence_length",
-                "frame_rate",
-                "use_system_prompt",
-                "video",
-                "flow_shift",
-                "domain_id",
-                "raw_action_dim",
-                "action_chunk_size",
-                "use_state",
-                "action_resolution",
-                "action_fps",
-                "transfer_config",
-            )
-        )
-
         request = pipeline._resolve_request(
-            **{**unset, **length},
+            **{**self.UNSET_REQUEST_FIELDS, **length},
             enable_audio=False,
             output_type="video",
             action_mode=ACTION_MODE_FORWARD_DYNAMICS,
             domain_name="av",
-            action=[[0.0] * 9 for _ in range(5)],
+            action=[[0.0] * 9 for _ in range(8)],
         )
 
         assert (request.num_frames, request.action_chunk_size) == expected

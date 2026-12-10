@@ -23,6 +23,7 @@ from typing import Any, Dict, Iterable, TypedDict
 
 from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema
 from tensorrt_llm.inputs.media_io import sniff_media_kind
+from tensorrt_llm.visual_gen.params import MAX_NUM_FRAMES
 
 # ---------------------------------------------------------------------------
 # Constant tables
@@ -534,6 +535,11 @@ def _validate_non_negative_frames(value: Any) -> None:
         raise ValueError(f"must be a non-negative frame count, got {value}.")
 
 
+def _validate_action_chunk_size(value: Any) -> None:
+    if not 0 < int(value) <= MAX_NUM_FRAMES:
+        raise ValueError(f"must be between 1 and {MAX_NUM_FRAMES} action rows, got {value}.")
+
+
 # Model-card validated envelope for Edge; advisory only (the reference
 # runtime accepts a wider range), surfaced as a log line per request.
 COSMOS3_EDGE_ENVELOPE = {
@@ -786,12 +792,11 @@ COSMOS3_EXTRA_SPECS: Dict[str, ExtraParamSchema] = {
         description=(
             "Action generation mode: policy, forward_dynamics, or inverse_dynamics. "
             "The predicted trajectory is not representable in a video container, so "
-            "an action request is served as a tensor payload. Its frame rate is the "
-            "embodiment's, so its length is given in frames (num_frames or "
-            "action_chunk_size), not seconds."
+            "an action request is served as a tensor payload. Its length is given in "
+            "frames (num_frames or action_chunk_size); seconds is not accepted."
         ),
         requires_tensor_output=True,
-        requires_num_frames=True,
+        rejects_seconds=True,
     ),
     "domain_name": ExtraParamSchema(
         type="str",
@@ -821,12 +826,15 @@ COSMOS3_EXTRA_SPECS: Dict[str, ExtraParamSchema] = {
         default=None,
         description=(
             "Number of action rows: generated in policy and inverse_dynamics, read from "
-            "action in forward_dynamics (16 for most robots, 60 for av/camera_pose). The "
-            "request is action_chunk_size + 1 frames long. When omitted: num_frames - 1 if "
+            "action in forward_dynamics. Without num_frames the request is "
+            "action_chunk_size + 1 frames long. With num_frames set it must be "
+            "num_frames - 1, or num_frames when use_state is false; any other value is "
+            "replaced by num_frames - 1 with a warning. When omitted: num_frames - 1 if "
             "num_frames is set, else the rows of action in forward_dynamics, else the "
-            "domain_name preset. With num_frames set it must be num_frames - 1 or "
-            "num_frames; any other value is replaced by num_frames - 1 with a warning."
+            "checkpoint's policy default in policy mode, else the domain_name default "
+            "(16 for most robots, 60 for av/camera_pose)."
         ),
+        validator=_validate_action_chunk_size,
     ),
     "action": ExtraParamSchema(
         type="list",

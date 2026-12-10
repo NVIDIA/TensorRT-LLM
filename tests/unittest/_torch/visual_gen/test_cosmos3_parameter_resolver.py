@@ -424,8 +424,10 @@ class TestRequest:
         assert (by_frames.num_frames, by_frames.action_chunk_size) == (9, 8)
         assert (by_rows.num_frames, by_rows.action_chunk_size) == (9, 8)
         assert (origins["num_frames"], origins["action_chunk_size"]) == (REQUEST, REQUEST)
+        # The caller never sent ``action_chunk_size``: the warning names what it sent.
         assert warnings == [
-            "Cosmos3 action_chunk_size=8 differs from recommended 60 for domain 'av'."
+            "Cosmos3 num_frames=9 gives 8 action rows; 60 are recommended for domain "
+            "'av' (num_frames=61)."
         ]
 
     @pytest.mark.parametrize("rows", [8, 9])
@@ -447,7 +449,7 @@ class TestRequest:
                 domain_name="av",
                 num_frames=5,
                 action_chunk_size=60,
-                action_rows=300,
+                trajectory_rows=300,
             )
         )
         assert (r.num_frames, r.action_chunk_size) == (5, 4)
@@ -472,13 +474,12 @@ class TestRequest:
 
     def test_action_length_follows_the_rows_sent(self):
         r, warnings, origins = _resolver()._resolve(
-            RequestParameters(action_mode="forward_dynamics", domain_name="av", action_rows=300)
+            RequestParameters(action_mode="forward_dynamics", domain_name="av", trajectory_rows=300)
         )
         assert (r.num_frames, r.action_chunk_size) == (301, 300)
         assert origins["action_chunk_size"] == REQUEST
-        assert warnings == [
-            "Cosmos3 action_chunk_size=300 differs from recommended 60 for domain 'av'."
-        ]
+        # The length follows the trajectory by design: nothing to warn about.
+        assert warnings == []
 
     def test_action_chunk_size_beats_the_rows_sent(self):
         r = _resolver().request(
@@ -486,7 +487,7 @@ class TestRequest:
                 action_mode="forward_dynamics",
                 domain_name="av",
                 action_chunk_size=16,
-                action_rows=300,
+                trajectory_rows=300,
             )
         )
         assert (r.num_frames, r.action_chunk_size) == (17, 16)
@@ -498,21 +499,52 @@ class TestRequest:
             )
 
     @pytest.mark.parametrize(
-        "length",
+        "length, source",
         [
-            {"num_frames": MAX_NUM_FRAMES + 1},
-            {"action_chunk_size": MAX_NUM_FRAMES},
-            {"action_rows": MAX_NUM_FRAMES},
+            ({"num_frames": MAX_NUM_FRAMES + 1}, ""),
+            (
+                {"action_chunk_size": MAX_NUM_FRAMES},
+                rf" \(action_chunk_size={MAX_NUM_FRAMES} \+ 1\)",
+            ),
+            (
+                {"trajectory_rows": MAX_NUM_FRAMES},
+                rf" \(the {MAX_NUM_FRAMES} rows of the action trajectory \+ 1; .*\)",
+            ),
         ],
     )
-    def test_action_length_is_capped_however_it_is_stated(self, length):
+    def test_action_length_is_capped_however_it_is_stated(self, length, source):
+        """The error names the input a derived length came from."""
         request = RequestParameters(action_mode="forward_dynamics", domain_name="av", **length)
-        with pytest.raises(ValueError, match=f"resolves to {MAX_NUM_FRAMES + 1} frames"):
+        with pytest.raises(
+            ValueError, match=f"resolves to {MAX_NUM_FRAMES + 1} frames{source}; at most"
+        ):
             _resolver().request(request)
+
+    @pytest.mark.parametrize("rows", [0, -5])
+    @pytest.mark.parametrize("length", [{}, {"num_frames": 9}])
+    def test_rows_sent_must_be_positive_with_or_without_num_frames(self, rows, length):
+        with pytest.raises(ValueError, match=f"action_chunk_size must be positive, got {rows}"):
+            _resolver().request(
+                RequestParameters(
+                    action_mode="policy", domain_name="av", action_chunk_size=rows, **length
+                )
+            )
+
+    def test_a_state_row_is_for_policy_only(self):
+        with pytest.raises(ValueError, match="use_state is supported only for policy"):
+            _resolver().request(
+                RequestParameters(
+                    action_mode="forward_dynamics",
+                    domain_name="av",
+                    use_state=True,
+                    num_frames=17,
+                    action_chunk_size=17,
+                )
+            )
 
     def test_the_longest_request_is_accepted(self):
         action = RequestParameters(
-            action_mode="forward_dynamics", domain_name="av", action_rows=MAX_NUM_FRAMES - 1
+            action_mode="forward_dynamics", domain_name="av", trajectory_rows=MAX_NUM_FRAMES - 1
         )
         assert _resolver().request(action).num_frames == MAX_NUM_FRAMES
         video = RequestParameters(num_frames=MAX_NUM_FRAMES)

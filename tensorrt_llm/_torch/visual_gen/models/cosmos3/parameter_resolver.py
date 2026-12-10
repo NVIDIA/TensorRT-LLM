@@ -401,8 +401,8 @@ class RequestParameters:
       a state row) ``num_frames``; any other ``action_chunk_size`` is replaced by
       ``num_frames - 1`` with a warning;
     * ``action_chunk_size`` alone: ``action_chunk_size + 1`` frames;
-    * neither: the rows are ``action_rows`` when set, else the policy block's, else the
-      embodiment preset's, and the frames one more.
+    * neither: the rows are ``trajectory_rows`` when set, else the policy block's, else
+      the embodiment preset's, and the frames one more.
 
     A resolved ``num_frames`` above ``MAX_NUM_FRAMES`` is an error in every mode."""
 
@@ -418,10 +418,11 @@ class RequestParameters:
     domain_id: Optional[int] = None
 
     height: Optional[int] = None
+    """Frame height; resolved together with ``width``."""
     width: Optional[int] = None
-    """The frame size. An action request with a ``reference_size`` comes back with the
-    request's own value where set, else the size of the ``action_resolution`` bucket
-    closest in aspect ratio to the reference; without one both stay as given."""
+    """Frame width. An action request with a ``reference_size`` comes back with the
+    request's own height and width where set, else those of the ``action_resolution``
+    bucket closest in aspect ratio to the reference; without one both stay as given."""
     num_frames: Optional[int] = None
     frame_rate: Optional[float] = None
     num_inference_steps: Optional[int] = None
@@ -438,14 +439,15 @@ class RequestParameters:
 
     reference_size: Optional[tuple[int, int]] = None
     """``(height, width)`` in pixels of an action request's first frame or reference clip."""
-    action_rows: Optional[int] = None
+    trajectory_rows: Optional[int] = None
     """Rows of the action trajectory a forward-dynamics request sent."""
 
     action_content_height: Optional[int] = None
+    """Set by the resolver together with ``action_content_width``."""
     action_content_width: Optional[int] = None
-    """Set by the resolver for an action request with a ``reference_size``: the size of
-    the reference once scaled down to fit ``height`` x ``width`` (never up, aspect ratio
-    kept), before it is padded to that size."""
+    """Set by the resolver for an action request with a ``reference_size``: the height
+    and width of the reference once scaled down to fit ``height`` x ``width`` (never up,
+    aspect ratio kept), before it is padded to that size."""
     policy_active: bool = False
     """Set by the resolver: the checkpoint's policy block applied to this request."""
     preset_key: Optional[str] = None
@@ -692,6 +694,8 @@ class ParameterResolver:
                 p.max_sequence_length, fallback=tables("max_sequence_length")
             ),
         }
+        # The request input the action rows come from; ``None`` for the tables.
+        rows_from: Optional[str] = None
         if in_action:
             known_width = resolve_raw_action_dim(domain_name=p.domain_name, domain_id=p.domain_id)
             candidates["raw_action_dim"] = Candidates(
@@ -700,7 +704,16 @@ class ParameterResolver:
             candidates["use_state"] = Candidates(
                 p.use_state, policy.get("use_state"), fallback=False
             )
+            use_state = bool(candidates["use_state"].pick().value)
+            if use_state and p.action_mode != ACTION_MODE_POLICY:
+                raise ValueError("Cosmos3 use_state is supported only for policy action mode.")
             requested_rows = p.action_chunk_size
+            if requested_rows is not None and int(requested_rows) <= 0:
+                raise ValueError(
+                    f"Cosmos3 action_chunk_size must be positive, got {requested_rows}."
+                )
+            if requested_rows is not None:
+                rows_from = "action_chunk_size"
             if p.num_frames is not None and p.num_frames < 2:
                 raise ValueError(
                     f"Cosmos3 action request needs num_frames >= 2, got {p.num_frames}: "
@@ -710,7 +723,7 @@ class ParameterResolver:
             if p.num_frames is not None:
                 # A state row sits on frame 0, so the action rows cannot start there.
                 fits = {p.num_frames - 1}
-                if not candidates["use_state"].pick().value:
+                if not use_state:
                     fits.add(p.num_frames)
                 if requested_rows is not None and requested_rows not in fits:
                     warnings.append(
@@ -722,8 +735,10 @@ class ParameterResolver:
                     requested_rows = None
                 if requested_rows is None:
                     requested_rows = p.num_frames - 1
-            elif requested_rows is None:
-                requested_rows = p.action_rows
+                    rows_from = "num_frames"
+            elif requested_rows is None and p.trajectory_rows is not None:
+                requested_rows = p.trajectory_rows
+                rows_from = "trajectory"
             candidates["action_chunk_size"] = Candidates(
                 requested_rows,
                 policy.get("action_chunk_size"),
@@ -767,17 +782,19 @@ class ParameterResolver:
             p.use_system_prompt, checkpoint_prompt, override=override, where=where
         )
         if in_action:
-            unused: tuple[str, ...] = CANVAS_FIELDS
-            picked.update({name: select(getattr(p, name)) for name in unused})
+            # The frame size needs the reference: it is filled below when the request
+            # has a ``reference_size`` and stays as given otherwise.
+            may_stay_unset: tuple[str, ...] = CANVAS_FIELDS
+            picked.update({name: select(getattr(p, name)) for name in CANVAS_FIELDS})
         else:
-            unused = ACTION_FIELDS
-            picked.update({name: None for name in unused})
+            may_stay_unset = ACTION_FIELDS
+            picked.update({name: None for name in ACTION_FIELDS})
 
         values: dict[str, Any] = {}
         origins: dict[str, str] = {}
         for name, item in picked.items():
             if item is None:
-                if name in OPTIONAL_FIELDS or name in unused:
+                if name in OPTIONAL_FIELDS or name in may_stay_unset:
                     values[name] = None
                     origins[name] = UNSET
                     continue
@@ -790,14 +807,18 @@ class ParameterResolver:
             # caller's value that differs from them is worth a warning.
             for name, c in candidates.items():
                 suggestion = c.checkpoint if c.checkpoint is not None else c.recommended
-                if (
-                    suggestion is not None
-                    and origins[name] == REQUEST
-                    and values[name] != suggestion
-                ):
+                if suggestion is None or origins[name] != REQUEST or values[name] == suggestion:
+                    continue
+                if name != "action_chunk_size" or rows_from == "action_chunk_size":
                     warnings.append(
                         f"Cosmos3 {name}={values[name]} differs from recommended "
                         f"{suggestion} for domain {label}."
+                    )
+                elif rows_from == "num_frames":
+                    warnings.append(
+                        f"Cosmos3 num_frames={p.num_frames} gives {values[name]} action "
+                        f"rows; {suggestion} are recommended for domain {label} "
+                        f"(num_frames={int(suggestion) + 1})."
                     )
             domain_requested = normalize_domain_name(p.domain_name) is not None or (
                 p.domain_id is not None and str(p.domain_id).strip() not in {"", "0"}
@@ -837,9 +858,17 @@ class ParameterResolver:
                     )
                 )
         if int(values["num_frames"]) > MAX_NUM_FRAMES:
+            length_from = ""
+            if in_action and p.num_frames is None and rows_from == "action_chunk_size":
+                length_from = f" (action_chunk_size={values['action_chunk_size']} + 1)"
+            elif in_action and rows_from == "trajectory":
+                length_from = (
+                    f" (the {values['action_chunk_size']} rows of the action trajectory + 1; "
+                    "send fewer rows or set num_frames)"
+                )
             raise ValueError(
-                f"Cosmos3 request resolves to {values['num_frames']} frames; at most "
-                f"{MAX_NUM_FRAMES} are generated per request."
+                f"Cosmos3 request resolves to {values['num_frames']} frames{length_from}; "
+                f"at most {MAX_NUM_FRAMES} are generated per request."
             )
         resolved = replace(p, policy_active=policy_active, preset_key=preset_key, **values)
         return resolved, warnings, origins

@@ -1683,7 +1683,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         is_v2v = video is not None and not is_t2i and not do_action
 
         action_reference: Optional[tuple[int, int]] = None
-        action_rows: Optional[int] = None
+        trajectory_rows: Optional[int] = None
         if do_action:
             probe_error: Optional[Exception] = None
             try:
@@ -1698,7 +1698,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 probe_error = exc
             synchronize_media_prepare_status(probe_error)
             if normalized_action_mode == ACTION_MODE_FORWARD_DYNAMICS and action is not None:
-                action_rows = action_row_count(action)
+                trajectory_rows = action_row_count(action)
 
         params = self.resolver.request(
             RequestParameters(
@@ -1723,7 +1723,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 action_fps=action_fps,
                 use_state=use_state,
                 reference_size=action_reference,
-                action_rows=action_rows,
+                trajectory_rows=trajectory_rows,
             )
         )
         num_inference_steps = params.num_inference_steps
@@ -1778,8 +1778,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 "A Cosmos3 transfer request takes its flow_shift from the transfer "
                 "config; set Cosmos3TransferConfig.flow_shift instead."
             )
-        # Resolved here so an unsupported selection is rejected before any input is
-        # decoded; _forward_transfer builds its scheduler from this schedule.
+        # Resolved here so an unsupported selection is rejected before any latent is
+        # prepared; _forward_transfer builds its scheduler from this schedule.
         schedule = self._schedule(
             sigma_grid=sigma_grid,
             flow_shift=requested_flow_shift,

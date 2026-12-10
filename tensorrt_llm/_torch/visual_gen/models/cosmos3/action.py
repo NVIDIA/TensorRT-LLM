@@ -151,6 +151,20 @@ def pad_action_to_dim(action: torch.Tensor, action_dim: int) -> torch.Tensor:
     return torch.cat([action, padding], dim=-1)
 
 
+def action_row_count(action: Any) -> int:
+    """Rows ``T`` of an action trajectory of shape ``[T, D]`` or ``[1, T, D]``."""
+    shape = tuple(action.shape) if isinstance(action, torch.Tensor) else np.shape(action)
+    if len(shape) == 3 and shape[0] == 1:
+        shape = shape[1:]
+    if len(shape) != 2:
+        raise ValueError(f"Cosmos3 action must have shape [T, D], got {tuple(shape)}.")
+    if shape[0] == 0:
+        raise ValueError(
+            f"Cosmos3 action trajectory must have at least one timestep, got shape {tuple(shape)}."
+        )
+    return int(shape[0])
+
+
 def load_action_tensor(action: Any = None) -> torch.Tensor:
     if action is None:
         raise ValueError(
@@ -160,31 +174,8 @@ def load_action_tensor(action: Any = None) -> torch.Tensor:
         tensor = action.detach().to(dtype=torch.float32)
     else:
         tensor = torch.as_tensor(np.asarray(action), dtype=torch.float32)
-    if tensor.ndim == 3 and tensor.shape[0] == 1:
-        tensor = tensor.squeeze(0)
-    if tensor.ndim != 2:
-        raise ValueError(f"Cosmos3 action must have shape [T, D], got {tuple(tensor.shape)}.")
-    if tensor.shape[0] == 0:
-        raise ValueError(
-            f"Cosmos3 action trajectory must have at least one timestep, got shape "
-            f"{tuple(tensor.shape)}."
-        )
-    return tensor
-
-
-def action_row_count(action: Any) -> int:
-    """Rows ``T`` of an action trajectory of shape ``[T, D]`` or ``[1, T, D]``."""
-    if isinstance(action, torch.Tensor):
-        shape = tuple(action.shape)
-    else:
-        shape = np.shape(action)
-    if len(shape) == 3 and shape[0] == 1:
-        shape = shape[1:]
-    if len(shape) != 2 or shape[0] == 0:
-        raise ValueError(
-            f"Cosmos3 action must have shape [T, D] with at least one row, got {tuple(shape)}."
-        )
-    return int(shape[0])
+    action_row_count(tensor)
+    return tensor.squeeze(0) if tensor.ndim == 3 else tensor
 
 
 def load_action_state(action: Any = None) -> torch.Tensor:
