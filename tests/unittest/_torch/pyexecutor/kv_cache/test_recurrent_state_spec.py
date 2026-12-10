@@ -966,6 +966,31 @@ def test_v2_constructor_requires_exactly_one_of_state_layout_or_mamba_params():
             **{**common_kwargs, "mapping": tp2_adp},
         )
 
+    # Non-int8 encoded SSM storage is also rejected with speculative decoding or disagg.
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    gdn_config = _text_config("gdn")
+    gdn_spec = resolve_recurrent_state_spec(gdn_config, quant_config=QuantConfig())
+    bf16_encoded_spec = _encoded_ssm_target(
+        shape=(16, 8), encoding="packed_bf16", dtype=torch.bfloat16
+    ).transform_recurrent_state_spec(gdn_spec, gdn_config)
+    gdn_mamba_mask, gdn_attn_mask = resolve_mamba_layer_masks(bf16_encoded_spec)
+    bf16_encoded_layout = resolve_mamba_state_layout(
+        bf16_encoded_spec,
+        mapping,
+        mamba_layer_mask=gdn_mamba_mask,
+        full_attention_layer_mask=gdn_attn_mask,
+        max_batch_size=4,
+    )
+    with pytest.raises(NotImplementedError, match="Encoded SSM state storage"):
+        MambaHybridCacheManagerV2(
+            state_layout=bf16_encoded_layout,
+            conv_state_layout="q_k_v",
+            spec_config=MTPDecodingConfig(num_nextn_predict_layers=1),
+            is_disagg=False,
+            **{**common_kwargs, "layer_mask": gdn_attn_mask},
+        )
+
 
 def test_v2_resolver_rejects_nonstandard_ssm_sharding():
     tp2 = Mapping(world_size=2, tp_size=2)
@@ -1475,12 +1500,15 @@ def test_resolve_base_geometry_from_source_honors_default_ssm_dtype():
 
 
 def test_replay_estimators_skip_encoded_ssm_storage(monkeypatch):
+    import tensorrt_llm._torch.modules.fla.cache_manager as fla_cm_mod
     import tensorrt_llm._torch.modules.mamba.cache_manager as mamba_cm_mod
     from tensorrt_llm._torch.modules.fla.cache_manager import _estimated_gdn_replay_state
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAReplayState
     from tensorrt_llm._torch.modules.mamba.cache_manager import NemotronHybridCacheManager
     from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
 
+    monkeypatch.setenv("TRTLLM_USE_GDN_REPLAY", "1")
+    monkeypatch.setattr(fla_cm_mod, "get_sm_version", lambda: 90)
     monkeypatch.setenv("TRTLLM_USE_MAMBA_REPLAY", "1")
     monkeypatch.setattr(mamba_cm_mod, "get_sm_version", lambda: 90)
 
