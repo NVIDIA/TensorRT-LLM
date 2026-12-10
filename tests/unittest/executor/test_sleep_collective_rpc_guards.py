@@ -952,6 +952,49 @@ class TestMnnvlSleepWakeupCoordination:
         resources[1].checkpoint_prepare.assert_not_called()
         assert not executor._has_mnnvl_checkpoint_resources([ExecutorMemoryType.KV_CACHE])
 
+    def test_allreduce_sleep_uses_fabric_workspaces_and_their_tp_comm(self, monkeypatch):
+        import torch
+
+        from tensorrt_llm._torch.distributed import ops
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _SleepWakeupAction
+        from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+        fabric, captured, ipc = (
+            {"handle": Mock(), "comm": Mock(), "use_fabric_handle": fabric_handle}
+            for fabric_handle in (True, True, False)
+        )
+        mapping = object()
+        monkeypatch.setattr(ops.MNNVLAllReduce, "allreduce_mnnvl_workspaces", {mapping: fabric})
+        monkeypatch.setattr(
+            ops.MNNVLAllReduce, "allreduce_mnnvl_retired_workspaces", {mapping: [captured, ipc]}
+        )
+        monkeypatch.setattr(ops, "mpi_disabled", lambda: False)
+        reset = Mock()
+        monkeypatch.setattr(ops, "_initialize_allreduce_mnnvl_protocol", reset)
+
+        layers = torch.nn.ModuleList()
+        for _ in range(2):
+            layer = object.__new__(ops.MNNVLAllReduce)
+            torch.nn.Module.__init__(layer)
+            layer.mapping = mapping
+            layers.append(layer)
+        executor = object.__new__(PyExecutor)
+        executor.model_engine = SimpleNamespace(model=layers)
+        executor.draft_model_engine = None
+        tags = [ExecutorMemoryType.MODEL_ENGINE_MAIN]
+        assert not executor._has_mnnvl_checkpoint_resources([ExecutorMemoryType.KV_CACHE])
+        executor._run_mnnvl_checkpoint_resources(_SleepWakeupAction.SLEEP, tags)
+        executor._run_mnnvl_checkpoint_resources(_SleepWakeupAction.WAKEUP, tags)
+        for workspace in (captured, fabric):
+            handle, comm = workspace["handle"], workspace["comm"]
+            handle.checkpoint_prepare.assert_called_once_with()
+            handle.checkpoint_restore.assert_called_once_with(comm.py2f.return_value)
+            reset.assert_any_call(workspace, converge_errors=False)
+            handle.checkpoint_restore_complete.assert_called_once_with(True)
+            comm.Free.assert_not_called()
+            comm.Dup.assert_not_called()
+        assert ipc["handle"].mock_calls == []
+
     def test_mnnvl_commit_reaches_peer_before_rank_zero_hook(self):
         from unittest.mock import patch
 
