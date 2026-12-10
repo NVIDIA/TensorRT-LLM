@@ -275,6 +275,26 @@ class ZmqControlClient:
                 completion_thread.join(timeout=0.05)
 
 
+def _read_native_kv_dropped_count(worker: object) -> int | None:
+    """Return monotonic dropped KV-event count when exposed by the native event manager."""
+    engine = getattr(worker, "engine", None)
+    kv_mgr = getattr(engine, "kv_cache_manager", None)
+    event_mgr = getattr(kv_mgr, "event_manager", None)
+    for owner in (worker, engine, kv_mgr, event_mgr):
+        if owner is None:
+            continue
+        getter = getattr(owner, "get_dropped_kv_events_count", None)
+        if callable(getter):
+            val = getter()
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                return val
+        for attr in ("dropped_kv_events_count", "dropped_event_count"):
+            val = getattr(owner, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                return val
+    return None
+
+
 class ZmqControlServer:
     """Rank-zero ControlService adapter and its ROUTER socket owner."""
 
@@ -322,6 +342,8 @@ class ZmqControlServer:
         self._ipc_path: Path | None = None
         self._kv_events: deque[tuple[stats_pb2.KvEvent, bool]] = deque()
         self._kv_event_next_id: dict[int | None, int] = {}
+        self._last_kv_dropped_count = _read_native_kv_dropped_count(worker) or 0
+        self._kv_overflow_pending = False
 
     def start(self) -> None:
         self._thread.start()
@@ -482,17 +504,32 @@ class ZmqControlServer:
         caps.kv.tokens_per_block = capacity.tokens_per_block
         caps.kv.total_blocks = capacity.max_blocks
         caps.kv.host_blocks = capacity.host_blocks
+        mapping = getattr(worker, "mapping", None)
+        parallel = getattr(args, "parallel_config", None)
+        adp_enabled = bool(
+            getattr(mapping, "enable_attention_dp", False)
+            or getattr(parallel, "enable_attention_dp", False)
+            or getattr(engine, "enable_attention_dp", False)
+        )
+        tp_size = getattr(mapping, "tp_size", None) or getattr(parallel, "tp_size", 0) or 0
         kv_cache_manager = getattr(engine, "kv_cache_manager", None)
         streaming_events = capacity.kv_events_enabled or getattr(
             kv_cache_manager, "streaming_kv_events_enabled", False
         )
-        if getattr(engine, "enable_kv_cache_events", False) and not streaming_events:
+        # Buffered attention-DP shares one FIFO across ranks, where cross-rank
+        # eviction is undetectable by per-rank event_id gaps if the evicted rank
+        # stays idle. Only advertise PULL under multi-rank ADP when a native
+        # dropped-event counter is exposed so KvEventBatch.truncated stays exact.
+        adp_shared_fifo = adp_enabled and tp_size > 1
+        if (
+            getattr(engine, "enable_kv_cache_events", False)
+            and not streaming_events
+            and (not adp_shared_fifo or _read_native_kv_dropped_count(worker) is not None)
+        ):
             caps.kv.events.mode = capabilities_pb2.KV_EVENTS_MODE_PULL
         caps.metrics.iteration_stats = bool(getattr(engine, "enable_iter_perf_stats", False))
         caps.metrics.iteration_stats_max = self._stats.maxlen or 0
-        mapping = getattr(worker, "mapping", None)
-        parallel = getattr(args, "parallel_config", None)
-        caps.parallel.tp = getattr(mapping, "tp_size", None) or getattr(parallel, "tp_size", 0) or 0
+        caps.parallel.tp = tp_size
         caps.parallel.pp = getattr(mapping, "pp_size", None) or getattr(parallel, "pp_size", 0) or 0
         caps.parallel.cp = getattr(mapping, "cp_size", None) or getattr(parallel, "cp_size", 0) or 0
         caps.parallel.ep = (
@@ -553,6 +590,14 @@ class ZmqControlServer:
             intake.get_request_queue_size() if intake is not None else 0
         )
         running = sum(_number(rank, "runningRequests", "running_requests") for rank in ranks)
+        if (
+            running == 0
+            and "running_requests" not in row
+            and not getattr(engine, "enable_attention_dp", False)
+        ):
+            active = getattr(engine, "active_requests", None)
+            if active is not None:
+                running = len(active)
         used = _number(row, "usedKvBlocks", "kv_blocks_used")
         total = _number(row, "totalKvBlocks", "kv_blocks_total")
         response = control_pb2.LoadInfo(
@@ -586,27 +631,13 @@ class ZmqControlServer:
     def _trim_unread_stats(self, latest_batch: list[stats_pb2.IterationStats]) -> None:
         if not latest_batch or self._stats_maxlen is None:
             return
-        # Mirror native shared attention-DP capacity (max_stats_len * tp_size)
-        # while preferring to evict oldest rows from over-represented ranks so a
-        # busier rank does not evict a quieter rank's unread rows on overflow.
+        # Mirror native shared attention-DP FIFO capacity (max_stats_len * dp_ranks)
+        # so intermediate history reads retain the exact same rows as a single consume.
         rank_count = max(self._stats_min_ranks, len(self._stats_ranks))
         cap = max(self._stats_maxlen * rank_count, len(latest_batch))
-        if len(self._unread_stats) <= cap:
-            return
         overflow = len(self._unread_stats) - cap
-        counts_by_rank: dict[int, int] = {}
-        for row in self._unread_stats:
-            counts_by_rank[row.rank] = counts_by_rank.get(row.rank, 0) + 1
-        kept: list[stats_pb2.IterationStats] = []
-        for row in self._unread_stats:
-            if overflow > 0 and counts_by_rank[row.rank] > self._stats_maxlen:
-                counts_by_rank[row.rank] -= 1
-                overflow -= 1
-                continue
-            kept.append(row)
-        if overflow > 0:
-            kept = kept[overflow:]
-        self._unread_stats = deque(kept)
+        for _ in range(max(0, overflow)):
+            self._unread_stats.popleft()
 
     def _get_iteration_stats(
         self, request: control_pb2.GetIterationStatsRequest
@@ -647,8 +678,8 @@ class ZmqControlServer:
                 self._stats_ranks.add(row.rank)
             self._stats.extend(stats)
             self._unread_stats.extend(stats)
-        if not request.consume:
             self._trim_unread_stats(stats)
+        if not request.consume:
             selected = [row for row in self._stats if _eligible(row)]
             return control_pb2.GetIterationStatsResponse(
                 stats=selected[: request.max_count or None]
@@ -675,7 +706,12 @@ class ZmqControlServer:
     def _get_kv_events(self, request: control_pb2.GetKvEventsRequest) -> stats_pb2.KvEventBatch:
         worker = self._worker
         if not request.max_count or len(self._kv_events) < request.max_count:
-            for raw_event in worker.fetch_kv_cache_events():
+            raw_events = list(worker.fetch_kv_cache_events())
+            dropped = _read_native_kv_dropped_count(worker)
+            if dropped is not None and dropped > self._last_kv_dropped_count:
+                self._kv_overflow_pending = True
+                self._last_kv_dropped_count = dropped
+            for raw_event in raw_events:
                 ev = kv_event_from_native(
                     _as_dict(raw_event, worker._kv_cache_events_serializer),
                     native_event=raw_event,
@@ -689,9 +725,12 @@ class ZmqControlServer:
                 self._kv_events.append((ev, gap))
         count = min(request.max_count or len(self._kv_events), len(self._kv_events))
         popped = [self._kv_events.popleft() for _ in range(count)]
+        truncated = any(gap for _, gap in popped) or self._kv_overflow_pending
+        if truncated:
+            self._kv_overflow_pending = False
         return stats_pb2.KvEventBatch(
             events=[ev for ev, _ in popped],
-            truncated=any(gap for _, gap in popped),
+            truncated=truncated,
         )
 
     def _admin(self, request: control_pb2.AdminRequest) -> control_pb2.AdminResponse:

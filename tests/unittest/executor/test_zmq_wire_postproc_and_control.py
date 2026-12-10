@@ -353,28 +353,27 @@ def test_control_unread_stats_preserve_attention_dp_siblings() -> None:
 
     worker3 = _Worker()
     worker3.engine.max_stats_len = 2
+    worker3.engine.enable_attention_dp = True
+    worker3.mapping = SimpleNamespace(enable_attention_dp=True, tp_size=2)
     server3 = ZmqControlServer(worker3, get_unique_ipc_addr(), os.urandom(32))
-    # Shared attention-DP budget is max_stats_len * 2 = 4: feeding 4 uneven rows across
-    # history polls retains all 4 (matching a single fetch); a 5th row evicts oldest from
-    # the over-represented rank while preserving the quieter rank.
+    # Shared attention-DP FIFO budget is max_stats_len * 2 = 4: intermediate history
+    # polls retain the exact same rows as native FIFO on overflow.
     for batch in (
-        [{"iter": 1, "attentionDpRank": 1}, {"iter": 1, "attentionDpRank": 0}],
-        [{"iter": 2, "attentionDpRank": 0}],
-        [{"iter": 3, "attentionDpRank": 0}],
+        [{"iter": 1, "attentionDpRank": 0}],
+        [{"iter": 2, "attentionDpRank": 0}, {"iter": 2, "attentionDpRank": 1}],
+        [{"iter": 3, "attentionDpRank": 1}],
     ):
         worker3.stats = batch
         server3._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
-    assert [(row.iter, row.rank) for row in server3._unread_stats] == [
-        (1, 1),
-        (1, 0),
+    # Final consume fetching iter 4 also applies native FIFO trim at capacity 4.
+    worker3.stats = [{"iter": 4, "attentionDpRank": 1}]
+    fifo_overflow = server3._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [(row.iter, row.rank) for row in fifo_overflow.stats] == [
         (2, 0),
-        (3, 0),
+        (2, 1),
+        (3, 1),
+        (4, 1),
     ]
-    worker3.stats = [{"iter": 4, "attentionDpRank": 0}]
-    server3._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
-    worker3.stats = []
-    uneven = server3._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
-    assert [(row.iter, row.rank) for row in uneven.stats] == [(1, 1), (2, 0), (3, 0), (4, 0)]
 
     # 2. Repeated partial consumes drain buffered rows before fetching fresh pairs;
     # exclusive since_iter is honored on consume=True; interleaved history polls stay bounded.
@@ -471,6 +470,65 @@ def test_control_preserves_large_native_kv_event_batch(max_count: int) -> None:
         lg_batch = lg_server._get_kv_events(control_pb2.GetKvEventsRequest())
         assert [e.event_id for e in lg_batch.events] == [0, 1, 2]
         assert not lg_batch.truncated
+
+        # Multi-rank buffered ADP restricts advertised PULL unless native dropped-event
+        # counter is exposed; with counter, cross-rank eviction sets truncated=True even
+        # when the evicted rank stays idle, while no-loss multi-rank stays False.
+        adp_worker = _Worker()
+        adp_worker.engine.enable_kv_cache_events = True
+        adp_worker.get_kv_cache_capacity = lambda: {"maxNumBlocks": 18, "tokensPerBlock": 32}
+        adp_worker.mapping = SimpleNamespace(enable_attention_dp=True, tp_size=2)
+        adp_server = ZmqControlServer(adp_worker, get_unique_ipc_addr(), os.urandom(32))
+        assert (
+            adp_server._get_info().capabilities.kv.events.mode
+            == capabilities_pb2.KV_EVENTS_MODE_NONE
+        )
+        adp_worker.dropped_event_count = 0
+        assert (
+            adp_server._get_info().capabilities.kv.events.mode
+            == capabilities_pb2.KV_EVENTS_MODE_PULL
+        )
+        # No-loss multi-rank batch -> truncated=False.
+        adp_worker.events = [
+            {
+                "event_id": 0,
+                "window_size": 0,
+                "attention_dp_rank": 0,
+                "data": {"type": "created", "num_blocks_per_cache_level": [1]},
+            },
+            {
+                "event_id": 0,
+                "window_size": 0,
+                "attention_dp_rank": 1,
+                "data": {"type": "created", "num_blocks_per_cache_level": [1]},
+            },
+        ]
+        no_loss = adp_server._get_kv_events(control_pb2.GetKvEventsRequest())
+        assert len(no_loss.events) == 2 and not no_loss.truncated
+        # Cross-rank eviction: rank-1 removal evicted by rank-0 events 1 & 2, rank 1 idle.
+        adp_worker.dropped_event_count = 1
+        adp_worker.events = [
+            {
+                "event_id": 1,
+                "window_size": 0,
+                "attention_dp_rank": 0,
+                "data": {"type": "created", "num_blocks_per_cache_level": [1]},
+            },
+            {
+                "event_id": 2,
+                "window_size": 0,
+                "attention_dp_rank": 0,
+                "data": {"type": "created", "num_blocks_per_cache_level": [1]},
+            },
+        ]
+        cross_rank_loss = adp_server._get_kv_events(control_pb2.GetKvEventsRequest())
+        assert [e.event_id for e in cross_rank_loss.events] == [1, 2]
+        assert cross_rank_loss.truncated is True
+        # Empty fetch observing dropped_event_count increase must still report truncated=True.
+        adp_worker.dropped_event_count = 2
+        adp_worker.events = []
+        empty_loss = adp_server._get_kv_events(control_pb2.GetKvEventsRequest())
+        assert empty_loss.events == [] and empty_loss.truncated is True
         return
     rest = server._get_kv_events(control_pb2.GetKvEventsRequest())
     assert len(first.events) == count
@@ -1172,8 +1230,10 @@ def test_frontend_preserves_prompt_echo_for_pickled_response_batch(
 def test_frontend_snapshots_streaming_formatter_containers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from collections import OrderedDict, defaultdict
+    from collections import OrderedDict, defaultdict, namedtuple
     from types import MappingProxyType
+
+    ChunkRow = namedtuple("ChunkRow", ["ids"])
 
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
     proxy = _proxy("strict", os.urandom(32))
@@ -1204,7 +1264,17 @@ def test_frontend_snapshots_streaming_formatter_containers(
             post_processor=lambda record, _: {
                 "nested": defaultdict(list, ids=record.outputs[0].token_ids),
                 "proxy": MappingProxyType({"ids": record.outputs[0].token_ids}),
+                "row": ChunkRow(ids=record.outputs[0].token_ids),
             },
+            postproc_args=PostprocArgs(num_prompt_tokens=1),
+        ),
+    )
+    namedtuple_request = GenerationRequest(
+        [1],
+        SamplingParams(max_tokens=8, detokenize=False),
+        streaming=True,
+        postproc_params=PostprocParams(
+            post_processor=lambda record, _: ChunkRow(ids=record.outputs[0].token_ids),
             postproc_args=PostprocArgs(num_prompt_tokens=1),
         ),
     )
@@ -1212,12 +1282,15 @@ def test_frontend_snapshots_streaming_formatter_containers(
         dict_result = proxy.submit(dict_request)
         ordered_result = proxy.submit(ordered_request)
         dd_result = proxy.submit(defaultdict_request)
+        nt_result = proxy.submit(namedtuple_request)
         _dispatch(proxy, dict_request.id, "a")
         _dispatch(proxy, dict_request.id, "b", final=True)
         _dispatch(proxy, ordered_request.id, "a")
         _dispatch(proxy, ordered_request.id, "b", final=True)
         _dispatch(proxy, defaultdict_request.id, "a")
         _dispatch(proxy, defaultdict_request.id, "b", final=True)
+        _dispatch(proxy, namedtuple_request.id, "a")
+        _dispatch(proxy, namedtuple_request.id, "b", final=True)
         proxy._frontend_postproc_pool.shutdown()
         assert dict_result.queue.get(timeout=2).res == {"ids": [97]}
         assert dict_result.queue.get(timeout=2).res == {"ids": [97, 98]}
@@ -1238,6 +1311,12 @@ def test_frontend_snapshots_streaming_formatter_containers(
         assert isinstance(second_wrap["proxy"], MappingProxyType) and second_wrap["proxy"][
             "ids"
         ] == [97, 98]
+        assert type(first_wrap["row"]) is ChunkRow and first_wrap["row"].ids == [97]
+        assert type(second_wrap["row"]) is ChunkRow and second_wrap["row"].ids == [97, 98]
+        first_nt = nt_result.queue.get(timeout=2).res
+        second_nt = nt_result.queue.get(timeout=2).res
+        assert type(first_nt) is ChunkRow and first_nt.ids == [97]
+        assert type(second_nt) is ChunkRow and second_nt.ids == [97, 98]
     finally:
         proxy.shutdown()
 
@@ -2238,6 +2317,7 @@ def test_control_stats_mm_key_roundtrip_preserves_non_digest_hashes() -> None:
     native_block = SimpleNamespace(
         block_hash=9,
         tokens=[],
+        lora_id=7,
         cache_salt=None,
         cache_level=0,
         priority=0,
@@ -2247,15 +2327,26 @@ def test_control_stats_mm_key_roundtrip_preserves_non_digest_hashes() -> None:
             (list(digest32), 2, None),  # digest only
         ],
     )
+    base_block = SimpleNamespace(
+        block_hash=10,
+        tokens=[],
+        lora_id=None,
+        cache_salt=None,
+        cache_level=0,
+        priority=0,
+        mm_keys=[],
+    )
     native_event = SimpleNamespace(
         event_id=0,
         window_size=0,
         attention_dp_rank=None,
-        data=KVCacheStoredData([native_block]),
+        data=KVCacheStoredData([native_block, base_block]),
     )
     pb_ev = kv_event_from_native(
         KVCacheEventSerializer.to_json_str(native_event), native_event=native_event
     )
+    assert pb_ev.stored.blocks[0].HasField("lora_id") and pb_ev.stored.blocks[0].lora_id == 7
+    assert not pb_ev.stored.blocks[1].HasField("lora_id")
     pb_keys = pb_ev.stored.blocks[0].mm_keys
     assert pb_keys[0].hash == b"" and pb_keys[0].HasField("uuid") and pb_keys[0].uuid == lower_uuid
     assert pb_keys[1].hash == digest32 and pb_keys[1].uuid == lower_uuid
@@ -2467,3 +2558,24 @@ def test_proxy_submit_resets_wire_generated_only_on_early_exit() -> None:
         assert plain._wire_generated_only is True
     finally:
         proxy.shutdown()
+
+
+def test_control_get_load_reports_single_worker_active_requests() -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache_load import KvLoadTracker
+
+    class _Manager:
+        def get_primary_block_counts(self):
+            return 4, 16
+
+    tracker = KvLoadTracker(_Manager(), rank=0, enabled=True)
+    tracker.begin_step([object()], attention_dp=False, capacity={"maxNumBlocks": 16})
+    worker = _Worker()
+    worker.engine.waiting_queue = []
+    worker.engine.executor_request_queue = None
+    worker.get_kv_cache_load = lambda: tracker.snapshot
+    server = ZmqControlServer(worker, get_unique_ipc_addr(), os.urandom(32))
+    load = server._get_load()
+    assert load.running_requests == 1
+    assert load.queued_requests == 0
+    assert load.per_dp_rank[0].running_requests == 1
+    assert load.kv_blocks_used == 4 and load.kv_blocks_total == 16

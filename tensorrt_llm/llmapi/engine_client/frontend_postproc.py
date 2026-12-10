@@ -48,7 +48,7 @@ def _snapshot_formatter_output(value: object) -> object:
                 proxies.append(item)
             pending.extend(item.keys())
             pending.extend(item.values())
-        elif type(item) is list or type(item) is tuple or type(item) is set:
+        elif isinstance(item, tuple) or type(item) in (list, set):
             pending.extend(item)
         elif type(item) is not bytearray:
             memo[id(item)] = item

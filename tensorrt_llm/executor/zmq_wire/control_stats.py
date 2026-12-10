@@ -267,6 +267,9 @@ def kv_event_from_native(row: dict, *, native_event: object = None) -> stats_pb2
                 block_msg = _encode_stored_block(block, skip_mm_keys=True)
                 if not _encode_native_mm_keys(native_block, block_msg):
                     block_msg = _encode_stored_block(block)
+                native_lora_id = getattr(native_block, "lora_id", None)
+                if native_lora_id is not None and not block_msg.HasField("lora_id"):
+                    block_msg.lora_id = int(native_lora_id)
             else:
                 block_msg = _encode_stored_block(block)
             msg.stored.blocks.append(block_msg)
