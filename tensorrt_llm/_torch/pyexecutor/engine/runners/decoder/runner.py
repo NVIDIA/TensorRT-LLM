@@ -80,6 +80,7 @@ from tensorrt_llm.llmapi.llm_args import (
     PrefillCudaGraphBackend,
     SeqLenAwareSparseAttentionConfig,
 )
+from tensorrt_llm.llmapi.thinking_budget import RequestStatefulLogitsProcessor
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -1271,6 +1272,12 @@ class DecoderRunner(ScheduledModelRunner):
                         logits_row_offset += row_stride
                         continue
 
+                    if is_context_request:
+                        # A context step's token_ids hold every token the request kept, so a
+                        # processor that keeps per-request state across steps rebuilds it there.
+                        for lp in logits_processors:
+                            if isinstance(lp, RequestStatefulLogitsProcessor):
+                                lp.reset_request(request.py_request_id)
                     self._apply_logits_processors(
                         request,
                         logits_processors,

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from abc import abstractmethod
 from typing import Any, List, Optional
 
 import torch
@@ -12,7 +13,25 @@ from tensorrt_llm.sampling_params import (
 )
 
 
-class ThinkingBudgetLogitsProcessor(LogitsProcessor):
+class RequestStatefulLogitsProcessor(LogitsProcessor):
+    """A logits processor that keeps per-request state across steps.
+
+    The PyTorch backend calls ``reset_request`` before each context step of a request. That
+    step's ``token_ids`` hold every token the request kept, so the processor derives its state
+    from them again. Recorded state can outlive the tokens it describes: a context chunk before
+    the last one keeps no sampled token, and a step that a peer rank's failure cuts short is
+    discarded before the request is recomputed.
+
+    The backend calls ``reset_request`` only on instances of this class, so a processor that
+    has an unrelated method of that name is left alone.
+    """
+
+    @abstractmethod
+    def reset_request(self, req_id: int) -> None:
+        """Drop the state recorded for request ``req_id``."""
+
+
+class ThinkingBudgetLogitsProcessor(RequestStatefulLogitsProcessor):
     """Force the reasoning end token sequence once a thinking budget is spent."""
 
     def __init__(
@@ -40,11 +59,14 @@ class ThinkingBudgetLogitsProcessor(LogitsProcessor):
         # We keep this instead of re-deriving from `token_ids` because the overlap
         # scheduler runs the processor one step behind the sampled tokens: a stale
         # view would not show the just-forced end sequence, so re-derivation would
-        # force it again and leak a duplicate end tag (e.g. `</think>`).
+        # force it again and leak a duplicate end tag (e.g. `</think>`). A context
+        # step's view is complete, so the progress is derived again there (see
+        # `reset_request`).
         #
-        # Keys are reclaimed only when a block is seen to close, so entries for
-        # blocks that never close persist for the processor's lifetime -- bounded
-        # per request, but a slow drip if one SamplingParams is shared across many.
+        # Apart from `reset_request`, keys are reclaimed only when a block is seen
+        # to close, so entries for blocks that never close persist for the
+        # processor's lifetime -- bounded per request, but a slow drip if one
+        # SamplingParams is shared across many.
         self._end_progress: dict = {}
 
     def __call__(
@@ -61,6 +83,18 @@ class ThinkingBudgetLogitsProcessor(LogitsProcessor):
             return
         with torch.cuda.stream(torch.cuda.ExternalStream(stream_ptr)):
             self._apply(req_id, token_ids, logits)
+
+    def reset_request(self, req_id: int) -> None:
+        """Drop the end-sequence progress recorded for the beams of request ``req_id``.
+
+        The PyTorch backend calls this before each context step of the request, whose
+        ``token_ids`` hold every token the request kept, so the progress is derived from them
+        again. The tokens this processor forced may be gone: a context chunk before the last
+        one keeps no sampled token, and a step that a peer rank's failure cuts short is
+        discarded before the request is recomputed.
+        """
+        for key in [key for key in self._end_progress if key[0] == req_id]:
+            del self._end_progress[key]
 
     def _apply(self, req_id: int, token_ids: List[List[int]], logits: torch.Tensor) -> None:
         for beam_idx, beam_token_ids in enumerate(token_ids):
@@ -120,7 +154,7 @@ class ThinkingBudgetLogitsProcessor(LogitsProcessor):
         target[..., token_id] = 0
 
 
-class _ChainedLogitsProcessor(LogitsProcessor):
+class _ChainedLogitsProcessor(RequestStatefulLogitsProcessor):
     def __init__(self, processors: List[Any]) -> None:
         self.processors = processors
 
@@ -134,6 +168,11 @@ class _ChainedLogitsProcessor(LogitsProcessor):
     ) -> None:
         for processor in self.processors:
             processor(req_id, logits, token_ids, stream_ptr, client_id)
+
+    def reset_request(self, req_id: int) -> None:
+        for processor in self.processors:
+            if isinstance(processor, RequestStatefulLogitsProcessor):
+                processor.reset_request(req_id)
 
 
 def add_thinking_budget_logits_processor(
