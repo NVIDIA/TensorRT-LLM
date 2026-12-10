@@ -307,13 +307,14 @@ def test_control_stats_retention(configured_limit: int | None) -> None:
                     control_pb2.GetIterationStatsRequest(consume=False),
                 )
                 assert len(history.stats) == 1001
-            assert len(server._unread_stats) == 1001
+            # Single-rank PyExecutor retains max_stats_len + 1 rows (checks len > max before append).
+            assert len(server._unread_stats) == 1002
             worker.stats = []
             drained = client.call(
                 ControlMethod.GET_ITERATION_STATS,
                 control_pb2.GetIterationStatsRequest(consume=True),
             )
-            assert [stat.iter for stat in drained.stats] == list(range(2499, 3500))
+            assert [stat.iter for stat in drained.stats] == list(range(2498, 3500))
     finally:
         client.close()
         server.close()
@@ -416,6 +417,17 @@ def test_control_unread_stats_preserve_attention_dp_siblings() -> None:
     worker5.stats = []
     early_adp = server5._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
     assert [row.iter for row in early_adp.stats] == [1, 2, 3]
+
+    # Single-rank PyExecutor with max_stats_len=1 retains 2 rows (checks len > 1 before append):
+    # a history poll after row 1 followed by a consume after row 2 must return both rows.
+    worker6 = _Worker()
+    worker6.engine.max_stats_len = 1
+    server6 = ZmqControlServer(worker6, get_unique_ipc_addr(), os.urandom(32))
+    worker6.stats = [{"iter": 1}]
+    server6._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    worker6.stats = [{"iter": 2}]
+    both = server6._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [row.iter for row in both.stats] == [1, 2]
 
 
 @pytest.mark.parametrize("max_count", [0, 1])

@@ -631,10 +631,12 @@ class ZmqControlServer:
     def _trim_unread_stats(self, latest_batch: list[stats_pb2.IterationStats]) -> None:
         if not latest_batch or self._stats_maxlen is None:
             return
-        # Mirror native shared attention-DP FIFO capacity (max_stats_len * dp_ranks)
-        # so intermediate history reads retain the exact same rows as a single consume.
+        # Mirror native PyExecutor FIFO capacity: single-rank checks len > max_stats_len
+        # before appending (retaining max_stats_len + 1 rows), while multi-rank
+        # attention-DP caps the shared buffer at max_stats_len * dp_ranks.
         rank_count = max(self._stats_min_ranks, len(self._stats_ranks))
-        cap = max(self._stats_maxlen * rank_count, len(latest_batch))
+        native_cap = self._stats_maxlen + 1 if rank_count == 1 else self._stats_maxlen * rank_count
+        cap = max(native_cap, len(latest_batch))
         overflow = len(self._unread_stats) - cap
         for _ in range(max(0, overflow)):
             self._unread_stats.popleft()
