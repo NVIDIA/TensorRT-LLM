@@ -112,6 +112,7 @@ llm_perf_multinode:
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_kimi-k3-nvfp4-dspark_8k1k_con8_ctx16_dwdp16_gen1_helix8_moeep8_eplb0_dspark7_ccb-NIXL]
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_kimi-k3-nvfp4-dspark_8k1k_con4_ctx12_dwdp12_gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL]
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_ctx16_dwdp16_gen1_dep16_eplb0_dspark5_ccb-NIXL]
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_ctx12_dwdp12_gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL]
   # VR200 MiniMax-M3
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_minimax-m3-fp4_8k1k_con256_ctx4_tp4_gen1_dep16_eplb0_eagle3_ccb-NIXL]
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_minimax-m3-fp4_8k1k_con256_ctx4_tp4_gen1_dep8_eplb0_eagle3_ccb-NIXL]
