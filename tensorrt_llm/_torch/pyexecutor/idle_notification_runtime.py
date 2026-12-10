@@ -746,7 +746,7 @@ def _own_endpoint(
         card, or describes it with another address than the channel's.
     """
     try:
-        endpoint = remote_wake.describe(gpu_pci, device)
+        endpoint = remote_wake.describe(gpu_pci, device, local_ip=address)
     except (OSError, ValueError) as error:
         return None, f"no descriptor ({error})"
     if endpoint.address != address:
