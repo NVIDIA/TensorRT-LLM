@@ -262,6 +262,39 @@ def test_uuid_count_is_checked_before_processing(mocker):
     assert extra["multimodal_input"].multimodal_uuids == ["first"]
 
 
+@pytest.mark.parametrize(
+    "modality,batch",
+    [
+        ("video", np.arange(96, dtype=np.uint8).reshape(2, 2, 2, 4, 3)),
+        ("audio", np.linspace(-1, 1, 16, dtype=np.float32).reshape(2, 8)),
+    ],
+)
+def test_batch_array_of_clips_is_keyed_per_clip(modality: str, batch: np.ndarray) -> None:
+    class Processor(_KwargsHashFakeProcessor):
+        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
+            # Processors read the payload clip by clip.
+            refs = [(modality, i) for i, _ in enumerate(inputs["multi_modal_data"][modality])]
+            metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[1] * len(refs))
+            return [10, 101, 20, 102, 30], {
+                "multimodal_data": {modality: {}, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: metadata}
+            }
+
+    process = create_input_processor_with_hash(Processor())
+
+    def identity(clips: object) -> tuple:
+        inputs = {
+            "prompt": "unused",
+            "multi_modal_data": {modality: clips},
+            "multi_modal_uuids": {modality: ["first", "second"]},
+        }
+        items = process(inputs, None)[1]["multimodal_input"]
+        return items.multimodal_hashes, items.multimodal_uuids, items.multimodal_positions
+
+    hashes, uuids, positions = identity(batch)
+    assert (hashes, uuids, positions) == identity(list(batch))
+    assert hashes[0] != hashes[1] and uuids == ["first", "second"] and positions == [1, 3]
+
+
 def test_whisper_request_returns_encoder_features_without_decoder_identity(mocker):
     from tensorrt_llm._torch.models.modeling_whisper import WhisperInputProcessor
     from tensorrt_llm.llmapi.llm import BaseLLM

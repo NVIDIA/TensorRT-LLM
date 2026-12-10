@@ -1726,6 +1726,48 @@ def test_qwen3vl_image_strings_match_the_decoded_image() -> None:
 
 
 @pytest.mark.cpu_only
+def test_qwen3vl_image_batch_array_is_keyed_per_image() -> None:
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor("qwen3")
+    processor._dtype = torch.bfloat16
+    for field, token in (
+        ("image_token_id", "<|image_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+    process = create_input_processor_with_hash(processor)
+    batch = torch.from_numpy(
+        np.random.default_rng(3).integers(0, 256, (2, 3, 64, 96), dtype=np.uint8)
+    )
+
+    def tokens_and_items(images, count=2):
+        ids, extra = process(
+            {
+                "prompt": "<|vision_start|><|image_pad|><|vision_end|>" * count,
+                "multi_modal_data": {"image": images},
+                "mm_processor_kwargs": {"do_rescale": True},
+            },
+            SamplingParams(),
+        )
+        items = extra["multimodal_input"]
+        return (
+            torch.as_tensor(ids).tolist(),
+            items.multimodal_hashes,
+            items.multimodal_positions,
+            items.multimodal_lengths,
+        )
+
+    expected = tokens_and_items(list(batch))
+    digests = [tokens_and_items([image], count=1)[1][0] for image in batch]
+    assert expected[1] == digests and digests[0] != digests[1]
+    # Hugging Face reads a 4-D array as a batch of images, alone or in a list.
+    for images in (batch, [batch]):
+        assert tokens_and_items(images) == expected
+
+
+@pytest.mark.cpu_only
 def test_qwen3vl_video_digest_includes_resolved_rescale() -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash
