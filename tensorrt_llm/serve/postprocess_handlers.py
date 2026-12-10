@@ -16,8 +16,8 @@ import json
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import (Any, Awaitable, Callable, List, Literal, Optional, Tuple,
-                    Union)
+from typing import (Any, Awaitable, Callable, List, Literal, Optional, Set,
+                    Tuple, Union)
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.responses_utils import ResponsesStreamingProcessor
@@ -32,7 +32,8 @@ from ..llmapi import SamplingParams
 from ..llmapi.disagg_utils import (get_usage_tokens_from_ctx,
                                    rewrite_usage_info_from_ctx,
                                    rewrite_usage_response_from_ctx)
-from ..llmapi.engine_client.result import Logprob, TokenLogprobs
+from ..llmapi.engine_client.result import (CompletionOutput, Logprob,
+                                           TokenLogprobs)
 from ..llmapi.reasoning_parser import (BaseReasoningParser,
                                        ReasoningParserFactory,
                                        ReasoningParserResult)
@@ -893,6 +894,16 @@ class CompletionPostprocArgs(PostprocArgs):
     detokenize: bool = True
     prompt: Optional[str] = None
     return_logprobs: bool = False
+    # The prompt's token ids, set when an echoed prompt reports logprobs: the
+    # echoed logprobs start with one entry per prompt token.
+    prompt_token_ids: Optional[List[int]] = None
+    # Per choice, the text offset of its next streamed logprob token: the
+    # running length of the token strings it has reported, the echoed prompt's
+    # included, so that streamed offsets match the non-streamed response.
+    logprob_text_offsets: dict[int, int] = field(default_factory=dict)
+    # Indices of the choices whose streamed logprobs already start with the
+    # echoed prompt's entries.
+    echoed_prompt_logprobs: Set[int] = field(default_factory=set)
     stream_options: Optional[StreamOptions] = None
     ctx_usage: Optional[UsageInfo] = None
     # Cache per-request stream metadata so every chunk reuses the same response
@@ -925,6 +936,8 @@ def create_completion_logprobs(token_ids: List[int],
     token_logprobs = []
     top_logprobs_list = []
     tokens = []
+    # A token's offset is where it starts: the length of the text before it.
+    offset = initial_offset
     for token_id, logprob in zip(token_ids, logprobs):
         if isinstance(logprob, dict):
             token_logprobs.append(max(logprob[token_id].logprob, -9999.0))
@@ -937,15 +950,87 @@ def create_completion_logprobs(token_ids: List[int],
             token_logprobs.append(max(logprob, -9999.0))
 
         token = tokenizer.decode(token_id)
-        if len(text_offset) == 0:
-            text_offset.append(initial_offset)
-        else:
-            text_offset.append(text_offset[-1] + len(token))
+        text_offset.append(offset)
+        offset += len(token)
         tokens.append(token)
     return CompletionLogProbs(text_offset=text_offset,
                               token_logprobs=token_logprobs,
                               tokens=tokens,
                               top_logprobs=top_logprobs_list)
+
+
+def create_echo_prompt_logprobs(
+        prompt_token_ids: List[int], tokenizer: TransformersTokenizer,
+        prompt_logprobs: List[float] | TokenLogprobs) -> CompletionLogProbs:
+    """Logprobs of an echoed prompt, one entry per prompt token.
+
+    The first prompt token has no context, so its logprob is None, as in the
+    OpenAI completions API. Entry ``t`` of ``prompt_logprobs`` scores prompt
+    token ``t + 1``; an entry past the prompt scores the first generated token,
+    which the generated logprobs report.
+    """
+    if not prompt_token_ids:
+        raise ValueError("prompt_token_ids must be non-empty")
+    first_token = tokenizer.decode(prompt_token_ids[0])
+    scored_ids = prompt_token_ids[1:]
+    if len(prompt_logprobs) < len(scored_ids):
+        raise ValueError(
+            f"prompt_logprobs length ({len(prompt_logprobs)}) is shorter than "
+            f"scored prompt tokens ({len(scored_ids)})")
+    scored = create_completion_logprobs(scored_ids,
+                                        tokenizer,
+                                        prompt_logprobs[:len(scored_ids)],
+                                        initial_offset=len(first_token))
+    top_logprobs = ([None] + scored.top_logprobs if prompt_logprobs
+                    and isinstance(prompt_logprobs[0], dict) else [])
+    return CompletionLogProbs(text_offset=[0] + scored.text_offset,
+                              token_logprobs=[None] + scored.token_logprobs,
+                              tokens=[first_token] + scored.tokens,
+                              top_logprobs=top_logprobs)
+
+
+def _echo_prompt_logprobs(
+        args: CompletionPostprocArgs, output: CompletionOutput,
+        outputs: List[CompletionOutput]) -> Optional[CompletionLogProbs]:
+    """Logprobs of the echoed prompt, or None if there are none to report.
+
+    Every choice shares the prompt. With n > 1 each choice is its own
+    sequence, and its output gets the prompt logprobs only with its own
+    first response, which can come after another choice's; until then the
+    choice takes them from another output.
+    """
+    if not (args.echo and args.prompt_token_ids):
+        return None
+    prompt_logprobs = output.prompt_logprobs or next(
+        (other.prompt_logprobs
+         for other in outputs if other.prompt_logprobs), None)
+    if not prompt_logprobs:
+        return None
+    return create_echo_prompt_logprobs(args.prompt_token_ids, args.tokenizer,
+                                       prompt_logprobs)
+
+
+def _token_text_length(logprobs: CompletionLogProbs) -> int:
+    """Characters taken by the token strings of ``logprobs``."""
+    return sum(len(token) for token in logprobs.tokens)
+
+
+def _echoed_text_length(args: CompletionPostprocArgs) -> int:
+    """Where generated tokens start when the echoed prompt reports no logprobs.
+
+    The response text still starts with the prompt text (on the TensorRT
+    backend, for example), so generated offsets start after it.
+    """
+    return len(args.prompt) if args.echo and isinstance(args.prompt, str) else 0
+
+
+def _join_completion_logprobs(first: CompletionLogProbs,
+                              second: CompletionLogProbs) -> CompletionLogProbs:
+    return CompletionLogProbs(
+        text_offset=first.text_offset + second.text_offset,
+        token_logprobs=first.token_logprobs + second.token_logprobs,
+        tokens=first.tokens + second.tokens,
+        top_logprobs=first.top_logprobs + second.top_logprobs)
 
 
 @nvtx_range_debug("completion_stream_post_processor")
@@ -977,7 +1062,6 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
         delta_text = output.text_diff if ranks_stable else output.text
         token_ids = output.token_ids_diff if ranks_stable else output.token_ids
         logprobs = output.logprobs_diff if ranks_stable else output.logprobs
-        text_offset = output._last_text_len if ranks_stable else 0
         if args.echo and args.first_iteration:
             delta_text = args.prompt + delta_text
         choice = CompletionResponseStreamChoice(
@@ -996,8 +1080,29 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
         if emit_finish:
             finish_reason_sent[i] = True
         if args.return_logprobs:
+            # Each choice's logprobs start with the prompt's entries once, in
+            # its first chunk that has them.
+            prompt_logprobs = None
+            if output.index not in args.echoed_prompt_logprobs:
+                prompt_logprobs = _echo_prompt_logprobs(args, output,
+                                                        rsp.outputs)
+            if prompt_logprobs is not None:
+                args.echoed_prompt_logprobs.add(output.index)
+                offset = _token_text_length(prompt_logprobs)
+            else:
+                # Offsets run on over the token strings already reported, as
+                # in the non-streamed response. The detokenized text can be
+                # shorter: it leaves out skipped special tokens and the bytes
+                # of an unfinished character.
+                offset = args.logprob_text_offsets.get(
+                    i, _echoed_text_length(args))
             choice.logprobs = create_completion_logprobs(
-                token_ids, args.tokenizer, logprobs, text_offset)
+                token_ids, args.tokenizer, logprobs, offset)
+            args.logprob_text_offsets[i] = offset + _token_text_length(
+                choice.logprobs)
+            if prompt_logprobs is not None:
+                choice.logprobs = _join_completion_logprobs(
+                    prompt_logprobs, choice.logprobs)
 
         chunk = CompletionStreamResponse(model=args.model,
                                          choices=[choice],
@@ -1067,8 +1172,15 @@ def completion_response_post_processor(
         if args.return_logprobs:
             logprobs = output.logprobs
             token_ids = output.token_ids
+            prompt_logprobs = _echo_prompt_logprobs(args, output, rsp.outputs)
+            generated_offset = (_echoed_text_length(args)
+                                if prompt_logprobs is None else
+                                _token_text_length(prompt_logprobs))
             choice.logprobs = create_completion_logprobs(
-                token_ids, args.tokenizer, logprobs)
+                token_ids, args.tokenizer, logprobs, generated_offset)
+            if prompt_logprobs is not None:
+                choice.logprobs = _join_completion_logprobs(
+                    prompt_logprobs, choice.logprobs)
 
         completion_tokens += output.length
         choices.append(choice)
