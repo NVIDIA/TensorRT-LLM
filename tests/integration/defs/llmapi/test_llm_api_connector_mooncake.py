@@ -723,13 +723,19 @@ def test_mooncake_e2e_speculative_prefill_reuse(
 
     # Distinct from their first token, so no prompt reuses another's blocks.
     prompts = [f"{index}. {PROMPT}" for index in range(3)]
-    sampling_params = SamplingParams(max_tokens=16, ignore_eos=True)
+    generation_tokens = 16
 
     def serve(context, generation):
-        """Prefill on `context`, continue on `generation`, and return what each produced."""
+        """Prefill on `context`, continue on `generation`, and return what each produced.
+
+        Each pass gets sampling parameters of its own: `LLM.generate_async`
+        sets a context-only request's `max_tokens` to one in place, and a GEN
+        request sharing that object would finish on its transferred first
+        token without decoding past the restored KV.
+        """
         context_outputs = context.generate(
             prompts,
-            sampling_params,
+            SamplingParams(max_tokens=1, ignore_eos=True),
             disaggregated_params=[
                 DisaggregatedParams(request_type="context_only") for _ in prompts
             ],
@@ -747,10 +753,16 @@ def test_mooncake_e2e_speculative_prefill_reuse(
             params.request_type = "generation_only"
         generation_outputs = generation.generate(
             prompts,
-            sampling_params,
+            SamplingParams(max_tokens=generation_tokens, ignore_eos=True),
             disaggregated_params=[output.disaggregated_params for output in context_outputs],
         )
-        return handoffs, [list(output.outputs[0].token_ids) for output in generation_outputs]
+        generations = [list(output.outputs[0].token_ids) for output in generation_outputs]
+        for index, tokens in enumerate(generations):
+            assert len(tokens) == generation_tokens, (
+                f"Prompt {index}: the generation server produced {len(tokens)} tokens, "
+                f"not {generation_tokens}, so it did not decode past the restored KV."
+            )
+        return handoffs, generations
 
     generation = LLM(**engine(context=False))
     try:
