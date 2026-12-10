@@ -232,6 +232,13 @@ def test_fp8_block_scaling_moe_gemm_sparse_groups(ms, k, n):
                                                       y_scale, offset)
     diff = calc_diff(out, ref_out)
     assert diff < 1e-3
+    # With up to 2304 rows, one zeroed or misrouted row moves the aggregate
+    # diff by less than 1e-3, and the outputs (|x| < 1e-4) are below atol, so
+    # check every row. A wrong row has a diff near 1.
+    out_f, ref_f = out.double(), ref_out.double()
+    row_diff = 1 - 2 * (out_f * ref_f).sum(-1) / (out_f * out_f +
+                                                  ref_f * ref_f).sum(-1)
+    assert row_diff.max().item() < 1e-2
     torch.testing.assert_close(out, ref_out, atol=1e-3, rtol=1e-3)
 
 
