@@ -343,17 +343,28 @@ TEST(CacheFormatterValidationTest, CacheSenderRecoversAfterInvalidPeerRequestInf
     ScriptedConnectionManager connManager;
     tbm::CacheSender sender(&connManager, /*selfIndex=*/0, std::move(transferLayer));
 
+    auto inputTokens = std::make_shared<std::vector<tensorrt_llm::runtime::TokenIdType>>(16, 1);
+    tensorrt_llm::executor::SamplingConfig samplingConfig{1};
+    auto registeredRequest = std::make_shared<tbm::LlmRequest>(
+        /*requestId=*/100, /*maxNewTokens=*/1, inputTokens, samplingConfig, /*isStreaming=*/false);
+    auto registeredFuture = sender.sendAsync(registeredRequest);
+
     auto const invalidPeerState = makeMlaCacheState(1, 1, 1, true, 0, 0);
     connManager.pushSerializedRequest(100, serializeRequestInfo(100, invalidPeerState, true));
     ASSERT_TRUE(connManager.events().waitForConsumed(100, std::chrono::seconds(5)));
+    EXPECT_EQ(registeredFuture.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+
+    connManager.pushSerializedRequest(102, std::string(12, '\0'));
+    ASSERT_TRUE(connManager.events().waitForConsumed(102, std::chrono::seconds(5)));
 
     auto const validPeerState = makeMlaCacheState(1, 1, 1, true, 0, 1);
     connManager.pushSerializedRequest(101, serializeRequestInfo(101, validPeerState, true));
     ASSERT_TRUE(connManager.events().waitForReady(101, std::chrono::seconds(5)));
+    EXPECT_EQ(registeredFuture.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
 
     {
         std::lock_guard<std::mutex> lock(connManager.events().mutex);
-        EXPECT_EQ(connManager.events().consumedIds, (std::vector<uint64_t>{100, 101}));
+        EXPECT_EQ(connManager.events().consumedIds, (std::vector<uint64_t>{100, 102, 101}));
         EXPECT_EQ(connManager.events().readySignals, (std::vector<std::pair<uint64_t, bool>>{{101, false}}));
     }
     connManager.stop();

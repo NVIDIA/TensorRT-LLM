@@ -1568,6 +1568,17 @@ TEST(SerializeUtilsTest, CacheStateParallelConfigValidation)
     std::istringstream truncatedCacheState(std::string(4, '\0'));
     expectTruncatedCacheState([&]() { (void) texec::Serialization::deserializeCacheState(truncatedCacheState); });
 
+    std::istringstream truncatedRequestInfo(std::string(12, '\0'));
+    try
+    {
+        (void) tensorrt_llm::batch_manager::RequestInfo::deserialize(truncatedRequestInfo);
+        FAIL() << "Expected Truncated RequestInfo exception";
+    }
+    catch (std::exception const& err)
+    {
+        EXPECT_NE(std::string(err.what()).find("Truncated RequestInfo"), std::string::npos) << err.what();
+    }
+
     std::ostringstream validWithRnnPrefix;
     texec::Serialization::serialize(defaultDpOff, validWithRnnPrefix);
     std::string truncatedRnnPayload = validWithRnnPrefix.str();
