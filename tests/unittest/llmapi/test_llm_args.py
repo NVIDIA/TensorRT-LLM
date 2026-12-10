@@ -292,10 +292,10 @@ class TestMoeConfigPerLayerDynamicEplb:
     def _per_layer_dynamic() -> dict[str, object]:
         return {"mode": "per_layer_dynamic", "num_slots": 72}
 
-    @pytest.mark.parametrize("backend", ["CUTLASS", "DEEPGEMM"])
+    @pytest.mark.parametrize("backend", ["CUTLASS", "DEEPGEMM", "TRTLLM"])
     def test_rejects_explicit_incompatible_backend(self, backend: str) -> None:
         with pytest.raises(ValidationError,
-                           match=r"EPLB requires backend='MEGAMOE_CUTEDSL'"):
+                           match=r"EPLB requires a compatible MoE backend"):
             MoeConfig(backend=backend, load_balancer=self._per_layer_dynamic())
 
     @pytest.mark.parametrize(
@@ -322,7 +322,8 @@ class TestMoeConfigPerLayerDynamicEplb:
             config.load_balancer) == backend
         assert config.backend == backend
 
-    @pytest.mark.parametrize("backend", [None, "AUTO", "MEGAMOE_CUTEDSL"])
+    @pytest.mark.parametrize(
+        "backend", [None, "AUTO", "MEGAMOE_CUTEDSL", "CUTEDSL"])
     def test_resolves_auto_and_accepts_compatible_backend(
             self, backend: str | None) -> None:
         kwargs = {} if backend is None else {"backend": backend}
@@ -331,7 +332,8 @@ class TestMoeConfigPerLayerDynamicEplb:
 
         assert isinstance(config.load_balancer,
                           MoePerLayerDynamicLoadBalancerConfig)
-        assert config.backend == "MEGAMOE_CUTEDSL"
+        assert config.backend == (backend if backend not in (None, "AUTO") else
+                                  "MEGAMOE_CUTEDSL")
         assert config.load_balancer.auxiliary_sms == 4
         assert config.load_balancer.helper_slot_mode == "shared_banks"
 

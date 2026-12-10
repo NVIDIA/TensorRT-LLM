@@ -1165,8 +1165,17 @@ moe_model_arch_list = [
     'Qwen3_5MoeForConditionalGeneration',
 ]
 
+#: Architectures enabled only for per-layer dynamic EPLB (not standard/warmup EPLB).
+_PER_LAYER_DYNAMIC_ONLY_ARCH_LIST = frozenset({"KimiK31ForConditionalGeneration"})
+
 #: The EPLB modes ``moe_load_balancer_mode`` reports.
 MOE_LOAD_BALANCER_MODES = frozenset({"static", "online", "per_layer_dynamic"})
+
+
+def _is_supported_moe_arch(model_arch: Optional[str], mode: str) -> bool:
+    if model_arch in moe_model_arch_list:
+        return True
+    return mode == "per_layer_dynamic" and model_arch in _PER_LAYER_DYNAMIC_ONLY_ARCH_LIST
 
 
 def moe_load_balancer_mode(model_config,
@@ -1193,13 +1202,15 @@ def moe_load_balancer_mode(model_config,
     config = model_config.moe_load_balancer
     if config is None or mapping is None:
         return None
+    mode = getattr(config, "mode", "standard")
     architectures = getattr(model_config.pretrained_config, "architectures",
                             None) or [None]
-    if architectures[0] not in moe_model_arch_list:
+    if not _is_supported_moe_arch(architectures[0], mode):
         return None
     if mapping.moe_ep_size <= 1 or mapping.moe_cluster_size > 1:
         return None
-    mode = getattr(config, "mode", "standard")
+    if mode == "per_layer_dynamic" and mapping.moe_tp_size != 1:
+        return None
     if mode == "standard":
         return "online" if config.layer_updates_per_iter > 0 else "static"
     return mode
@@ -1219,7 +1230,7 @@ def maybe_create_moe_load_balancer(
     config = model_config.moe_load_balancer
     mode = getattr(config, "mode", "standard")
     if config is not None and mode == "per_layer_dynamic":
-        if not in_supported_model_arch:
+        if not _is_supported_moe_arch(model_arch, "per_layer_dynamic"):
             raise ValueError(
                 "per-layer dynamic EPLB does not support model architecture "
                 f"{model_arch!r}")
@@ -1230,6 +1241,10 @@ def maybe_create_moe_load_balancer(
             raise ValueError(
                 "per-layer dynamic EPLB is incompatible with smart routing "
                 "(moe_cluster_size > 1)")
+        if mapping is not None and mapping.moe_tp_size != 1:
+            # Each EP group plans its helper slots alone, but the combine reduces across MoE TP.
+            raise ValueError("per-layer dynamic EPLB requires moe_tp_size 1, "
+                             f"got {mapping.moe_tp_size}")
     if getattr(config, "warmup_placement", None) is not None:
         if not in_supported_model_arch:
             raise ValueError(

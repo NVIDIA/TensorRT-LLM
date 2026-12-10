@@ -5466,6 +5466,24 @@
     "MoeConfig": {
       "additionalProperties": false,
       "description": "Configuration for MoE.",
+      "if": {
+        "properties": {
+          "load_balancer": {
+            "properties": {
+              "mode": {
+                "const": "per_layer_dynamic"
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "load_balancer"
+        ]
+      },
       "not": {
         "properties": {
           "backend": {
@@ -5570,6 +5588,17 @@
           "description": "Use low precision combine in MoE operations (only for NVFP4 quantization). When enabled, uses lower precision for combining expert outputs to improve performance.",
           "title": "Use Low Precision Moe Combine",
           "type": "boolean"
+        }
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "enum": [
+              "AUTO",
+              "MEGAMOE_CUTEDSL",
+              "CUTEDSL"
+            ]
+          }
         }
       },
       "title": "MoeConfig",

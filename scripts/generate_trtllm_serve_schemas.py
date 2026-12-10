@@ -452,6 +452,7 @@ def _serve_schema() -> dict:
         _HALO_R_DEFAULT_HELPER_SLOT_MODE,
         _HALO_R_MIN_AUXILIARY_SMS,
         _NVFP4_COLD_PAGE_OPTIONS,
+        _PER_LAYER_DYNAMIC_EPLB_BACKENDS,
         _TURBOQUANT_COLD_PAGE_OPTIONS,
         SERVE_CONFIG_ALIASES,
         MoeLoadBalancerConfig,
@@ -503,6 +504,19 @@ def _serve_schema() -> dict:
             "else": {"properties": {"auxiliary_sms": {"maximum": _HALO_Q_MAX_AUXILIARY_SMS}}},
         }
     )
+    moe = schema["$defs"]["MoeConfig"]
+    moe["if"] = {
+        "required": ["load_balancer"],
+        "properties": {
+            "load_balancer": {
+                "type": "object",
+                "required": ["mode"],
+                "properties": {"mode": {"const": "per_layer_dynamic"}},
+            }
+        },
+    }
+    moe["then"] = {"properties": {"backend": {"enum": ["AUTO", *_PER_LAYER_DYNAMIC_EPLB_BACKENDS]}}}
+
     # The model validator allows at most one non-null preemption bound.
     schema["$defs"]["GenPreemptionConfig"]["anyOf"] = [
         {"properties": {name: {"type": "null"}}} for name in ("tpot_budget", "target_output_tps")

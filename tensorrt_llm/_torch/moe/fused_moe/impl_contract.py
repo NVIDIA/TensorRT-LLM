@@ -814,6 +814,9 @@ class MoEReplicaPlan:
     reserved_sms: int
     _wait_for_routes: Callable[[], None] = field(repr=False, compare=False)
     ready_generation_tensor: Optional[torch.Tensor] = field(default=None, repr=False, compare=False)
+    _wait_for_helper_weights: Optional[Callable[[], None]] = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         resident = int(self.resident_experts_per_rank)
@@ -838,6 +841,15 @@ class MoEReplicaPlan:
     def wait_for_routes(self) -> None:
         """Order the first route consumer after the plan producer on device."""
         self._wait_for_routes()
+
+    def wait_for_helper_weights(self) -> None:
+        """Order the first helper-slot reader after every rank's READY."""
+        if self._wait_for_helper_weights is None:
+            raise RuntimeError(
+                "this replica plan has no stream-ordered READY wait; its consumer "
+                "must gate helper reads on ready_flags itself"
+            )
+        self._wait_for_helper_weights()
 
 
 @dataclass(frozen=True)

@@ -3,7 +3,7 @@
 
 """External single-bank MegaMoE weight arena consumed directly by SAMI.
 
-The production arena is plane-major.  Each of the seven tensors has local
+The production arena is plane-major.  Each tensor in the bundle has local
 physical slots ``[0, H)`` for canonical experts and ``[H, H + S)`` for live
 helpers.  A plane exposes every rank's unicast mapping plus the multicast
 mapping of the same backing allocation.  This is the shape naturally exposed
@@ -189,7 +189,7 @@ class BoundLiveWeightArena:
 
 @dataclass(frozen=True)
 class LiveWeightArena:
-    """Seven plane-major live weight views plus one terminal allocation."""
+    """A bundle's plane-major live weight views plus one terminal allocation."""
 
     planes: tuple[LivePlaneView, ...]
     terminals: LiveTerminalView
@@ -218,8 +218,8 @@ class LiveWeightArena:
             raise ValueError(
                 f"live arena plane order mismatch: {observed_names} != {expected_names}"
             )
-        if len(self.planes) != 7:
-            raise ValueError("live arena must contain exactly seven planes")
+        if not 1 <= len(self.planes) <= 32:
+            raise ValueError("live arena must contain between 1 and 32 planes")
 
         slot_count = home_count + helper_count
         local_planes: list[object] = []

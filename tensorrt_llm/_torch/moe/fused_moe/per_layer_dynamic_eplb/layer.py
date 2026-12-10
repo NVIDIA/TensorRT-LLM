@@ -268,7 +268,7 @@ class PerLayerDynamicMoeLayerLoadBalancer:
             arena=arena,
             manager=self.manager,
             mapping=backend.mapping,
-            ep_process_group=backend.ep_process_group,
+            ep_process_group=getattr(backend, "ep_process_group", None),
             home_experts=self.resident_experts_per_rank,
             helper_slots=self.helper_slots_per_rank,
             topk=self.top_k,
@@ -364,14 +364,16 @@ class PerLayerDynamicMoeLayerLoadBalancer:
             if self._graph_generation is not None:
                 self._scheduler_group.publish_graph_generation(generation)
 
+        group = self._scheduler_group
         plan = MoEReplicaPlan(
             resident_experts_per_rank=self.resident_experts_per_rank,
             compute_slots_per_rank=self.compute_slots_per_rank,
             ready_flags=self._ready_flags,
             ready_generation=generation,
             reserved_sms=self.manager.auxiliary_sms,
-            _wait_for_routes=self._scheduler_group.wait_for_routes,
+            _wait_for_routes=group.wait_for_routes,
             ready_generation_tensor=self._graph_generation,
+            _wait_for_helper_weights=lambda: group.wait_for_helper_weights(generation),
         )
         self._pending_replica_plan = plan
         return physical
