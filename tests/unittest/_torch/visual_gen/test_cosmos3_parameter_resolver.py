@@ -46,7 +46,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
     resolve_checkpoint,
     select,
 )
-from tensorrt_llm.visual_gen.params import MAX_NUM_FRAMES
+from tensorrt_llm.visual_gen.params import _MAX_NUM_FRAMES
 
 pytestmark = pytest.mark.cpu_only
 
@@ -492,6 +492,29 @@ class TestRequest:
         )
         assert (r.num_frames, r.action_chunk_size) == (17, 16)
 
+    @pytest.mark.parametrize(
+        "length, expected",
+        [
+            # (num_frames, action_chunk_size, generated_frames)
+            ({"num_frames": 17}, (17, 16, 17)),
+            ({"num_frames": 11}, (11, 10, 13)),
+            ({"num_frames": 2}, (2, 1, 5)),
+            ({"action_chunk_size": 10}, (11, 10, 13)),
+            ({"trajectory_rows": 10}, (11, 10, 13)),
+            ({"num_frames": 10, "action_chunk_size": 10}, (10, 10, 13)),
+            ({}, (61, 60, 61)),
+        ],
+    )
+    def test_action_is_generated_at_a_length_the_vae_produces(self, length, expected):
+        """Any length is returned as asked; only the generated length is rounded up."""
+        r = _resolver().request(
+            RequestParameters(action_mode="forward_dynamics", domain_name="av", **length)
+        )
+        assert (r.num_frames, r.action_chunk_size, r.generated_frames) == expected
+
+    def test_video_has_no_generated_length(self):
+        assert _resolver().request(RequestParameters(num_frames=11)).generated_frames is None
+
     def test_action_request_needs_a_frame_after_the_reference(self):
         with pytest.raises(ValueError, match="needs num_frames >= 2, got 1"):
             _resolver().request(
@@ -501,14 +524,14 @@ class TestRequest:
     @pytest.mark.parametrize(
         "length, source",
         [
-            ({"num_frames": MAX_NUM_FRAMES + 1}, ""),
+            ({"num_frames": _MAX_NUM_FRAMES + 1}, ""),
             (
-                {"action_chunk_size": MAX_NUM_FRAMES},
-                rf" \(action_chunk_size={MAX_NUM_FRAMES} \+ 1\)",
+                {"action_chunk_size": _MAX_NUM_FRAMES},
+                rf" \(action_chunk_size={_MAX_NUM_FRAMES} \+ 1\)",
             ),
             (
-                {"trajectory_rows": MAX_NUM_FRAMES},
-                rf" \(the {MAX_NUM_FRAMES} rows of the action trajectory \+ 1; .*\)",
+                {"trajectory_rows": _MAX_NUM_FRAMES},
+                rf" \(the {_MAX_NUM_FRAMES} rows of the action trajectory \+ 1; .*\)",
             ),
         ],
     )
@@ -516,7 +539,7 @@ class TestRequest:
         """The error names the input a derived length came from."""
         request = RequestParameters(action_mode="forward_dynamics", domain_name="av", **length)
         with pytest.raises(
-            ValueError, match=f"resolves to {MAX_NUM_FRAMES + 1} frames{source}; at most"
+            ValueError, match=f"resolves to {_MAX_NUM_FRAMES + 1} frames{source}; at most"
         ):
             _resolver().request(request)
 
@@ -544,15 +567,15 @@ class TestRequest:
 
     def test_the_longest_request_is_accepted(self):
         action = RequestParameters(
-            action_mode="forward_dynamics", domain_name="av", trajectory_rows=MAX_NUM_FRAMES - 1
+            action_mode="forward_dynamics", domain_name="av", trajectory_rows=_MAX_NUM_FRAMES - 1
         )
-        assert _resolver().request(action).num_frames == MAX_NUM_FRAMES
-        video = RequestParameters(num_frames=MAX_NUM_FRAMES)
-        assert _resolver().request(video).num_frames == MAX_NUM_FRAMES
+        assert _resolver().request(action).num_frames == _MAX_NUM_FRAMES
+        video = RequestParameters(num_frames=_MAX_NUM_FRAMES)
+        assert _resolver().request(video).num_frames == _MAX_NUM_FRAMES
 
     def test_video_length_is_capped(self):
-        with pytest.raises(ValueError, match=f"at most {MAX_NUM_FRAMES} are generated"):
-            _resolver().request(RequestParameters(num_frames=MAX_NUM_FRAMES + 1))
+        with pytest.raises(ValueError, match=f"at most {_MAX_NUM_FRAMES} frames are returned"):
+            _resolver().request(RequestParameters(num_frames=_MAX_NUM_FRAMES + 1))
 
     def test_action_frame_size_follows_the_reference(self):
         """The bucket closest in shape to the reference, which is scaled down to fit it

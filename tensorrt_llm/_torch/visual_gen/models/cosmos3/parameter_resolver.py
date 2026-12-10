@@ -45,9 +45,14 @@ from enum import Enum
 from typing import Any, Literal, NamedTuple, Optional, TypeVar
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.visual_gen.params import MAX_NUM_FRAMES
+from tensorrt_llm.visual_gen.params import _MAX_NUM_FRAMES
 
-from .action import ACTION_MODE_POLICY, resolve_action_content_size, resolve_action_size
+from .action import (
+    ACTION_MODE_POLICY,
+    action_generated_frames,
+    resolve_action_content_size,
+    resolve_action_size,
+)
 from .defaults import (
     COSMOS3_DEFAULTS,
     EMBODIMENT_TO_DOMAIN_ID,
@@ -404,7 +409,11 @@ class RequestParameters:
     * neither: the rows are ``trajectory_rows`` when set, else the policy block's, else
       the embodiment preset's, and the frames one more.
 
-    A resolved ``num_frames`` above ``MAX_NUM_FRAMES`` is an error in every mode."""
+    Any length of two frames or more is accepted: ``generated_frames`` is the length the
+    request is generated at, and the output is cut back to ``num_frames`` frames and
+    ``action_chunk_size`` rows.
+
+    A resolved ``num_frames`` above ``_MAX_NUM_FRAMES`` is an error in every mode."""
 
     mode: OutputMode = "video"
     """``"video"`` or ``"image"``; the action table is used instead when ``action_mode`` is set."""
@@ -442,6 +451,10 @@ class RequestParameters:
     trajectory_rows: Optional[int] = None
     """Rows of the action trajectory a forward-dynamics request sent."""
 
+    generated_frames: Optional[int] = None
+    """Set by the resolver for an action request: ``num_frames`` raised to the next
+    length the video VAE produces, one frame plus a multiple of its temporal
+    compression. The frames past ``num_frames`` each take one more action row."""
     action_content_height: Optional[int] = None
     """Set by the resolver together with ``action_content_width``."""
     action_content_width: Optional[int] = None
@@ -844,6 +857,9 @@ class ParameterResolver:
             for name in ("action_chunk_size", "frame_rate", "action_fps"):
                 if float(values[name]) <= 0.0:
                     raise ValueError(f"Cosmos3 {name} must be positive, got {values[name]}.")
+            values["generated_frames"] = action_generated_frames(
+                int(values["num_frames"]), self._config.vae.temporal_compression
+            )
             if p.reference_size is not None:
                 source_h, source_w = p.reference_size
                 values["height"], values["width"] = resolve_action_size(
@@ -857,7 +873,7 @@ class ParameterResolver:
                         source_h, source_w, values["height"], values["width"]
                     )
                 )
-        if int(values["num_frames"]) > MAX_NUM_FRAMES:
+        if int(values["num_frames"]) > _MAX_NUM_FRAMES:
             length_from = ""
             if in_action and p.num_frames is None and rows_from == "action_chunk_size":
                 length_from = f" (action_chunk_size={values['action_chunk_size']} + 1)"
@@ -868,7 +884,7 @@ class ParameterResolver:
                 )
             raise ValueError(
                 f"Cosmos3 request resolves to {values['num_frames']} frames{length_from}; "
-                f"at most {MAX_NUM_FRAMES} are generated per request."
+                f"at most {_MAX_NUM_FRAMES} frames are returned per request."
             )
         resolved = replace(p, policy_active=policy_active, preset_key=preset_key, **values)
         return resolved, warnings, origins

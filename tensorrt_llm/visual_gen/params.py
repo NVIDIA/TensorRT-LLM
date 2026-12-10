@@ -29,10 +29,10 @@ from tensorrt_llm.llmapi.utils import StrictBaseModel, set_api_status
 
 MediaRole = Literal["reference", "first_frame", "last_frame"]
 
-MAX_NUM_FRAMES = 7200
-"""The most frames one request may ask for where a bound is enforced: a minute of
-video at 120 fps. Enforced on the ``num_frames`` field of an HTTP video request and
-on the resolved length of every Cosmos3 request."""
+# The most frames one request may ask for where a bound is enforced (a minute of video
+# at 120 fps): the ``num_frames`` field of an HTTP video request and the resolved
+# length of every Cosmos3 request.
+_MAX_NUM_FRAMES = 7200
 
 
 @set_api_status("prototype")

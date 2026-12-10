@@ -23,7 +23,7 @@ from typing import Any, Dict, Iterable, TypedDict
 
 from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema
 from tensorrt_llm.inputs.media_io import sniff_media_kind
-from tensorrt_llm.visual_gen.params import MAX_NUM_FRAMES
+from tensorrt_llm.visual_gen.params import _MAX_NUM_FRAMES
 
 # ---------------------------------------------------------------------------
 # Constant tables
@@ -536,8 +536,8 @@ def _validate_non_negative_frames(value: Any) -> None:
 
 
 def _validate_action_chunk_size(value: Any) -> None:
-    if not 0 < int(value) <= MAX_NUM_FRAMES:
-        raise ValueError(f"must be between 1 and {MAX_NUM_FRAMES} action rows, got {value}.")
+    if not 0 < int(value) <= _MAX_NUM_FRAMES:
+        raise ValueError(f"must be between 1 and {_MAX_NUM_FRAMES} action rows, got {value}.")
 
 
 # Model-card validated envelope for Edge; advisory only (the reference
@@ -832,7 +832,10 @@ COSMOS3_EXTRA_SPECS: Dict[str, ExtraParamSchema] = {
             "replaced by num_frames - 1 with a warning. When omitted: num_frames - 1 if "
             "num_frames is set, else the rows of action in forward_dynamics, else the "
             "checkpoint's policy default in policy mode, else the domain_name default "
-            "(16 for most robots, 60 for av/camera_pose)."
+            "(16 for most robots, 60 for av/camera_pose). Every length from 2 frames is "
+            "returned as requested: the video VAE produces one frame plus a multiple of "
+            "its temporal compression, so a request of another length is generated at "
+            "the next such length and cut back to the frames and rows requested."
         ),
         validator=_validate_action_chunk_size,
     ),

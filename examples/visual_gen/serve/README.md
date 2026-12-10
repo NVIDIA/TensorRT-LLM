@@ -401,8 +401,8 @@ it the length is one frame more than `extra_params.action_chunk_size`, else one
 more than the rows of the `action` trajectory in forward dynamics, else the
 default of the checkpoint or the embodiment. The `action_chunk_size` entry of
 [`VisualGen.extra_param_specs`](#model-specific-extra_params) states the full
-rule, including the action rows a given `num_frames` takes. A request longer than
-7200 frames is rejected.
+rule, including the action rows a given `num_frames` takes. Every length from 2
+frames up is returned as requested; a request longer than 7200 frames is rejected.
 
 Policy predicts an action trajectory and rollout from the first frame plus an
 instruction:

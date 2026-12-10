@@ -67,6 +67,7 @@ from .action import (
     prepare_action_latents,
     resize_and_pad_action_image,
     resolve_domain_id,
+    vision_condition_indexes,
 )
 from .defaults import (
     COSMOS3_ASPECT_RATIO_BUCKETS,
@@ -359,6 +360,9 @@ class _ResolvedRequest:
     action_content_height: Optional[int]
     action_content_width: Optional[int]
     schedule: SamplingSchedule
+    action_extra_frames: int = 0
+    """Frames an action request generates past ``num_frames`` to reach a length the
+    video VAE produces, each with one more action row; cut from the output."""
 
 
 @dataclass
@@ -1376,17 +1380,29 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         """
         return self.audio_tokenizer.decode(latent).float()  # [B, audio_channels, N_samples]
 
-    def _condition_frames_to_video_tensor(self, frames: torch.Tensor) -> torch.Tensor:
-        """Normalize uint8 ``[T, H, W, C]`` device frames to ``[1, 3, T, H, W]``.
+    def _condition_frames_to_video_tensor(
+        self, frames: torch.Tensor, extra_frames: int = 0
+    ) -> torch.Tensor:
+        """Normalize uint8 ``[T, H, W, C]`` device frames to ``[1, 3, T + extra_frames, H, W]``.
 
         Same value mapping as ``VideoProcessor.preprocess`` (``[0, 255]`` →
         ``[-1, 1]``), applied to the target-resolution frames the worker
-        decode (``decode_video_reference_window``) retains.
+        decode (``decode_video_reference_window``) retains. The ``extra_frames``
+        after the clip repeat its last frame.
         """
-        if frames.shape[0] < 1:
+        num_frames = frames.shape[0]
+        if num_frames < 1:
             raise ValueError("Cosmos3 condition video must contain at least one frame.")
         x = frames.to(torch.float32).div_(255.0).mul_(2.0).sub_(1.0)
-        return x.permute(3, 0, 1, 2).unsqueeze(0).contiguous()
+        x = x.permute(3, 0, 1, 2).unsqueeze(0)
+        if extra_frames == 0:
+            return x.contiguous()
+        # The output is allocated once at its final length, so extending the clip
+        # costs the extra frames and no second copy of the clip.
+        video = x.new_empty((1, 3, num_frames + extra_frames, *x.shape[-2:]))
+        video[:, :, :num_frames] = x
+        video[:, :, num_frames:] = video[:, :, num_frames - 1 : num_frames]
+        return video
 
     def _encode_video_tensor(self, video_tensor: torch.Tensor) -> torch.Tensor:
         """VAE-encode a preprocessed pixel video [1, 3, T, H, W]."""
@@ -1547,13 +1563,16 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         T_lat = (num_frames - 1) // self.vae_scale_factor_temporal + 1
         H_lat = video_tensor.shape[-2] // self.vae_scale_factor_spatial
         W_lat = video_tensor.shape[-1] // self.vae_scale_factor_spatial
+        condition_frames = 1 + max(
+            vision_condition_indexes(mode, num_frames, self.vae_scale_factor_temporal)
+        )
 
         cond_latent = self._encode_video_tensor(video_tensor)
-        if cond_latent.shape[2:] != (T_lat, H_lat, W_lat):
+        if cond_latent.shape[2:] != (condition_frames, H_lat, W_lat):
             raise ValueError(
                 "Cosmos3 action video latent shape mismatch: "
                 f"encoded={tuple(cond_latent.shape)}, "
-                f"expected spatial-temporal shape={(T_lat, H_lat, W_lat)}."
+                f"expected spatial-temporal shape={(condition_frames, H_lat, W_lat)}."
             )
         cond_latent = crop_action_latent(
             cond_latent,
@@ -1587,6 +1606,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         generator: torch.Generator,
         action_input: Any = None,
         use_state: bool = False,
+        extra_rows: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         return prepare_action_latents(
             mode=mode,
@@ -1598,6 +1618,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             dtype=self.dtype,
             action_input=action_input,
             use_state=use_state,
+            extra_rows=extra_rows,
         )
 
     # =========================================================================
@@ -1749,11 +1770,13 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             )
 
         resolved_action_fps: Optional[float] = None
+        action_extra_frames = 0
         if is_t2i:
             num_frames = 1
             enable_audio = False
 
         if do_action:
+            action_extra_frames = params.generated_frames - num_frames
             if self.rank == 0 and params.preset_key is not None:
                 logger.info(
                     f"Cosmos3 action domain preset {params.preset_key!r}: "
@@ -1812,6 +1835,12 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                     f"source={action_source_w}x{action_source_h} "
                     f"(aspect {action_source_w / action_source_h:.3f})"
                 )
+                if action_extra_frames:
+                    logger.info(
+                        f"Cosmos3 action request is generated at {params.generated_frames} "
+                        f"frames, a length the video VAE produces, and returned at "
+                        f"{num_frames}."
+                    )
 
         return _ResolvedRequest(
             output_type=output_type,
@@ -1837,6 +1866,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             use_state=bool(use_state),
             action_content_height=params.action_content_height,
             action_content_width=params.action_content_width,
+            action_extra_frames=action_extra_frames,
             schedule=schedule,
         )
 
@@ -2007,23 +2037,19 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                             f"({(request.num_frames - 1) * frame_step + 1} source frames "
                             "needed)."
                         )
-                    video_tensor = self._condition_frames_to_video_tensor(frames_u8)
+                    video_tensor = self._condition_frames_to_video_tensor(
+                        frames_u8, request.action_extra_frames
+                    )
                     del frames_u8
                 else:
-                    image_tensor = self._preprocess_action_first_frame(
+                    # Only latent frame 0 conditions these modes, and the VAE encodes
+                    # it from the first frame alone.
+                    video_tensor = self._preprocess_action_first_frame(
                         request.image,
                         video,
                         request.height,
                         request.width,
-                    )
-                    if image_tensor.ndim == 4:
-                        video_tensor = (
-                            image_tensor.unsqueeze(2)
-                            .expand(-1, -1, request.num_frames, -1, -1)
-                            .contiguous()
-                        )
-                    else:
-                        video_tensor = image_tensor
+                    ).unsqueeze(2)
 
                 (
                     prepared.video_latents,
@@ -2032,7 +2058,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 ) = self._prepare_latents_action_video(
                     video_tensor,
                     request.action_mode,
-                    request.num_frames,
+                    request.num_frames + request.action_extra_frames,
                     generator,
                     content_h=request.action_content_height,
                     content_w=request.action_content_width,
@@ -2054,6 +2080,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 generator=generator,
                 action_input=action,
                 use_state=request.use_state,
+                extra_rows=request.action_extra_frames,
             )
             return prepared
 
@@ -2387,6 +2414,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             latents[:, :, 0:1] = prepared.image_latent
 
         video = self.decode_latents(latents, self._decode_latents)
+        if request.action_extra_frames and video is not None:
+            video = video[:, : request.num_frames]
         waveform = None
         if do_audio and audio_latents is not None:
             logger.info("Decoding audio...")
@@ -2415,7 +2444,12 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                     else None
                 ),
                 action=(
-                    action_latents[:, prepared.action_state_rows :, : prepared.raw_action_dim]
+                    action_latents[
+                        :,
+                        prepared.action_state_rows : prepared.action_state_rows
+                        + request.action_chunk_size,
+                        : prepared.raw_action_dim,
+                    ]
                     .float()
                     .cpu()
                     if request.do_action and action_latents is not None

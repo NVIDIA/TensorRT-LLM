@@ -48,7 +48,7 @@ from tensorrt_llm.serve.visual_gen_metrics import SERVER_TIMING_HEADER
 from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE
 from tensorrt_llm.visual_gen.output import VisualGenMetrics, VisualGenOutput
 from tensorrt_llm.visual_gen.params import (
-    MAX_NUM_FRAMES,
+    _MAX_NUM_FRAMES,
     VisualGenParams,
     prepare_reference_slots,
     validate_visual_gen_params,
@@ -3566,8 +3566,8 @@ class TestVideoFrameBudgetCap:
     @pytest.mark.parametrize(
         "field,value,boundary",
         [
-            ("num_frames", MAX_NUM_FRAMES, "accepted"),
-            ("num_frames", MAX_NUM_FRAMES + 1, "rejected"),
+            ("num_frames", _MAX_NUM_FRAMES, "accepted"),
+            ("num_frames", _MAX_NUM_FRAMES + 1, "rejected"),
             ("num_frames", 1_000_000, "rejected"),
             ("seconds", 60.0, "accepted"),
             ("seconds", 60.1, "rejected"),
