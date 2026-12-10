@@ -865,3 +865,59 @@ def test_a_ring_that_fails_leaves_the_governor_put_done(error):
     governor.put("truncate")
     governor.put("again")
     assert governor.drain() == ["truncate", "again"]
+
+
+@pytest.mark.parametrize(
+    "attention_dp, item_id, held",
+    [
+        (False, 7, True),
+        # A cancellation of a submit behind the control stays with that submit.
+        (False, 8, False),
+        # Another rank's request may be the one cancelled: only the drain fetch's allgather shows.
+        (True, 8, True),
+    ],
+    ids=["cancels_retained", "cancels_a_later_submit", "attention_dp"],
+)
+def test_a_cancellation_held_behind_a_drain_is_work_only_polling_advances(
+    attention_dp, item_id, held
+):
+    """Rank 0's cancellation fetched with or after a drain control waits behind it, and nothing
+    rings for it: the drain's next fetch takes it if it cancels work already on this side of the
+    control. The registry reports it, and the coordinator counts it as work that only polling
+    advances, so a single rank's pace keeps the fixed sleep and a group's vote rules the park out.
+    Fail-before: neither saw it, so a single rank parked until unrelated progress or a deadline."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
+    from tensorrt_llm._torch.pyexecutor.disagg_adapter import PyExecutorRequestRegistry
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    retained = SimpleNamespace(
+        py_request_id=7,
+        is_child=False,
+        py_client_id=70,
+        py_kv_transfer_timed_out=False,
+        py_kv_transfer_start_time=None,
+    )
+    transfers = SimpleNamespace(requests_in_transfer=lambda: {7: retained})
+    executor = object.__new__(PyExecutor)
+    executor.dist = SimpleNamespace(rank=0, world_size=1)
+    executor.enable_attention_dp = attention_dp
+    executor.kv_connector_manager = None
+    executor.kv_cache_transceiver = SimpleNamespace(supports_idle_request_cancellation=lambda: True)
+    executor.async_transfer_manager = transfers
+    executor.active_requests = []
+    executor.waiting_queue = []
+    executor.control_requests = [SimpleNamespace(control_requires_drain=True)]
+    executor.request_accumulated = [
+        SimpleNamespace(is_canceled_request=True, id=item_id, cancel_context_client_id=None)
+    ]
+    c = object.__new__(coordinator_module.DisaggTransferCoordinator)
+    c._registry = PyExecutorRequestRegistry(executor)
+    c._transfers = transfers
+    c._transceiver = SimpleNamespace(
+        kv_transfer_timeout_ms=None, next_progress_deadline=lambda: None
+    )
+    c._legacy_retire_retry = False
+    c._deferred_gen_receives = c._pending_gen_cancellation_intents = {}
+    c._peer_failed_gen_cancellations = {}
+    assert c._idle_wait_timeout() == ((True, None) if held else (False, None))
+    assert c._polled_only() is held

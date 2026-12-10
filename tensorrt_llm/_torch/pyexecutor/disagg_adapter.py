@@ -82,3 +82,6 @@ class PyExecutorRequestRegistry(ActiveRequestRegistry):
         # Read on every idle pass, so without the queue's lock: a put that races
         # the read shows on the next pass.
         return self._executor.executor_request_queue.request_queue_size_snapshot() > 0
+
+    def holds_drain_cancellations(self) -> bool:
+        return self._executor._holds_drain_cancellations()

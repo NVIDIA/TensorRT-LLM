@@ -77,6 +77,7 @@ class FakeRequestRegistry(ActiveRequestRegistry):
         self.active = active_requests
         self.canceled = list(canceled_request_ids)
         self.queued = queued
+        self.held_drain_cancellations = False
         self.removed: List[LlmRequest] = []
 
     def active_requests(self) -> Sequence[LlmRequest]:
@@ -94,3 +95,6 @@ class FakeRequestRegistry(ActiveRequestRegistry):
 
     def has_queued_requests(self) -> bool:
         return self.queued
+
+    def holds_drain_cancellations(self) -> bool:
+        return self.held_drain_cancellations

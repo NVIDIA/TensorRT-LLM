@@ -2408,6 +2408,15 @@ class DisaggTransferCoordinator:
                 own if self._pace_world_rings is None else self._pace_world_rings, quiet, paced
             )
 
+    def _holds_drain_cancellations(self) -> bool:
+        """Whether the registry holds a cancellation that a pending drain's next fetch may take.
+
+        A registry without the check holds none, as a transceiver without agent recovery
+        recovers none.
+        """
+        holds = getattr(self._registry, "holds_drain_cancellations", None)
+        return holds is not None and holds() is True
+
     def _polled_only(self) -> bool:
         """Whether some pending work advances only when polled (see _idle_wait_timeout)."""
         return bool(
@@ -2416,6 +2425,7 @@ class DisaggTransferCoordinator:
             or self._pending_gen_cancellation_intents
             or self._peer_failed_gen_cancellations
             or getattr(self._transceiver, "has_pending_agent_recovery", False) is True
+            or self._holds_drain_cancellations()
             or any(
                 req.py_kv_transfer_timed_out
                 for req in self._transfers.requests_in_transfer().values()
@@ -2433,9 +2443,11 @@ class DisaggTransferCoordinator:
         poll count), a deferred receive (its admission work rings nothing), a
         GEN cancellation that is handed off or follows a peer's failure (each
         poll retries it until its fence and the transceiver take it), a
-        timed-out transfer (its cancellation is retried each poll) and a NIXL
+        timed-out transfer (its cancellation is retried each poll), a NIXL
         agent recovery (admission reopens at a poll that finds the rebuilt
-        agent, which rings nothing). Otherwise the
+        agent, which rings nothing) and a cancellation held behind a drain
+        control (the drain's next fetch takes it, and nothing rings for it).
+        Otherwise the
         wait lasts until the transceiver's next deadline or the first transfer
         timeout, or for a ring alone without either. Mirrors
         ``check_transfer_timeouts``: a context send that still waits for its peer
@@ -2448,6 +2460,7 @@ class DisaggTransferCoordinator:
             or self._pending_gen_cancellation_intents
             or self._peer_failed_gen_cancellations
             or getattr(self._transceiver, "has_pending_agent_recovery", False) is True
+            or self._holds_drain_cancellations()
         ):
             return True, None
         timeout_ms = self._transceiver.kv_transfer_timeout_ms
