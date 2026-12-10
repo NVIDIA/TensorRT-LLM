@@ -16,7 +16,7 @@ from tensorrt_llm._torch.pyexecutor.context_logits_plan import (
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import PreparedInputs
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, PyResult, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.py_executor import _UNBOUNDED_PAUSE_MAX_INPUT_LEN
-from tensorrt_llm.executor.result import compute_prompt_logprobs
+from tensorrt_llm.llmapi.engine_client.result import compute_prompt_logprobs
 
 
 def make_head(

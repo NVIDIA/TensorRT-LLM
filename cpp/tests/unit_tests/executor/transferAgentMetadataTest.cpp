@@ -204,6 +204,98 @@ TEST(AgentDescTest, DeserializeTruncatedData)
     EXPECT_THROW(static_cast<void>(AgentDesc::deserialize(truncated)), std::exception);
 }
 
+TEST(AgentDescTest, SerializeDeserializeWithDramRegions)
+{
+    std::string const nixlBlob = "nixl_blob_dram";
+    std::vector<VramRegionMeta> const vramRegions{{0x7f0000000000UL, 67108864, 2097152}};
+    std::vector<VramRegionMeta> const dramRegions{
+        {0x550000000000UL, 1073741824, 0},
+        {0x550040000000UL, 536870912, 0},
+    };
+    AgentDesc const original{nixlBlob, vramRegions, /*bounceHandshake=*/"", dramRegions};
+    auto const serialized = original.serialize();
+
+    auto const decoded = AgentDesc::deserialize(serialized);
+    EXPECT_EQ(decoded.getBackendAgentDesc(), nixlBlob);
+    ASSERT_EQ(decoded.getVramRegions().size(), 1);
+    ASSERT_EQ(decoded.getDramRegions().size(), 2);
+    EXPECT_EQ(decoded.getDramRegions()[0].baseAddr, 0x550000000000UL);
+    EXPECT_EQ(decoded.getDramRegions()[0].totalLen, 1073741824U);
+    EXPECT_EQ(decoded.getDramRegions()[0].chunkSize, 0U);
+    EXPECT_EQ(decoded.getDramRegions()[1].baseAddr, 0x550040000000UL);
+    EXPECT_EQ(decoded.getDramRegions()[1].totalLen, 536870912U);
+
+    // Empty DRAM regions must keep the legacy wire representation byte-for-byte unchanged
+    // (no trailing tag or count), while non-empty DRAM regions are prefixed by the 8-byte tag.
+    AgentDesc const noDram{nixlBlob, vramRegions};
+    std::string legacyWithoutDram;
+    appendSize(legacyWithoutDram, nixlBlob.size());
+    legacyWithoutDram += nixlBlob;
+    appendSize(legacyWithoutDram, vramRegions.size());
+    for (auto const& r : vramRegions)
+    {
+        legacyWithoutDram.append(reinterpret_cast<char const*>(&r.baseAddr), sizeof(r.baseAddr));
+        appendSize(legacyWithoutDram, r.totalLen);
+        appendSize(legacyWithoutDram, r.chunkSize);
+    }
+    appendSize(legacyWithoutDram, 0); // empty bounce handshake
+    EXPECT_EQ(noDram.serialize(), legacyWithoutDram);
+    EXPECT_TRUE(AgentDesc::deserialize(noDram.serialize()).getDramRegions().empty());
+
+    // Optional DRAM tail parsing is lenient: unknown tags, truncated tails, or malformed DRAM
+    // entries degrade gracefully to an empty DRAM table while preserving backend blob, VRAM table,
+    // and bounce handshake intact.
+    std::string const baseWithHandshake = AgentDesc{nixlBlob, vramRegions, "bounce_hs"}.serialize();
+    auto const expectLenientEmptyDram = [&](std::string const& wire)
+    {
+        auto const res = AgentDesc::deserialize(wire);
+        EXPECT_EQ(res.getBackendAgentDesc(), nixlBlob);
+        ASSERT_EQ(res.getVramRegions().size(), 1U);
+        EXPECT_EQ(res.getVramRegions()[0].baseAddr, vramRegions[0].baseAddr);
+        EXPECT_EQ(res.getBounceHandshake(), "bounce_hs");
+        EXPECT_TRUE(res.getDramRegions().empty());
+    };
+
+    constexpr std::uint64_t kDramTag = 0x4452414D52454731ULL;
+    auto const appendTag
+        = [](std::string& wire, std::uint64_t tag) { wire.append(reinterpret_cast<char const*>(&tag), sizeof(tag)); };
+
+    // 1. Short truncated tail (< 8-byte tag).
+    expectLenientEmptyDram(baseWithHandshake + std::string("\x01\x02\x03", 3));
+
+    // 2. Unknown future tail tag.
+    std::string unknownTag = baseWithHandshake;
+    appendTag(unknownTag, 0x4655545552453939ULL);
+    appendSize(unknownTag, 42);
+    expectLenientEmptyDram(unknownTag);
+
+    // 3. Valid DRAM tag with truncated count (< sizeof(size_t)).
+    std::string truncatedCount = baseWithHandshake;
+    appendTag(truncatedCount, kDramTag);
+    truncatedCount.append("\x01\x02", 2);
+    expectLenientEmptyDram(truncatedCount);
+
+    // 4. Valid DRAM tag with huge declared region count (must refuse before allocation).
+    std::string hugeDram = baseWithHandshake;
+    appendTag(hugeDram, kDramTag);
+    appendSize(hugeDram, std::size_t{1} << 61);
+    expectLenientEmptyDram(hugeDram);
+
+    // 5. Valid DRAM tag with address-wrapping region.
+    AgentDesc const wrappingDram{
+        nixlBlob, vramRegions, "bounce_hs", {{std::numeric_limits<uintptr_t>::max() - 16, 32, 0}}};
+    expectLenientEmptyDram(wrappingDram.serialize());
+
+    // 6. Valid DRAM tag with nonzero DRAM chunkSize.
+    AgentDesc const chunkedDram{nixlBlob, vramRegions, "bounce_hs", {{0x550000000000UL, 65536, 4096}}};
+    expectLenientEmptyDram(chunkedDram.serialize());
+
+    // 7. Valid first DRAM entry followed by a bad second entry discards the whole DRAM table.
+    AgentDesc const laterBadDram{
+        nixlBlob, vramRegions, "bounce_hs", {{0x550000000000UL, 65536, 0}, {0x550010000000UL, 65536, 4096}}};
+    expectLenientEmptyDram(laterBadDram.serialize());
+}
+
 // ── VmmDescSplitter tests (backend-agnostic, no NIXL dependency) ──
 
 TEST(VmmDescSplitterTest, LookupChunkInfoHit)

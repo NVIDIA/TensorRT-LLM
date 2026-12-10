@@ -32,16 +32,16 @@ from strenum import StrEnum
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.llmapi.utils import enable_llm_debug, logger_debug
 
-from ..llmapi.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
-                                  RemoteMpiCommSessionClient)
 from ..llmapi.utils import logger_debug
 from ..logger import logger
 from ..metrics.enums import RequestEventTiming
+from .mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
+                          RemoteMpiCommSessionClient)
 
 if TYPE_CHECKING:
     from ..bindings import executor as tllm
+    from ..llmapi.engine_client.postproc_worker import PostprocWorker
     from .logprobs import LogProbsResult
-    from .postproc_worker import PostprocWorker
 
 
 class LlmLauncherEnvs(StrEnum):
@@ -265,7 +265,9 @@ class ProcessPoolExecutorSession(MpiSession):
 
 class ErrorResponse(NamedTuple):
     client_id: int
-    error_msg: str
+    # A RequestError subclass carries structured error fields (for example an
+    # engine error code) to the caller; GenerationResult re-raises it as is.
+    error_msg: str | RequestError
     request_id: int
 
 
