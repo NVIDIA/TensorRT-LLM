@@ -16,7 +16,7 @@ import urllib.parse
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from . import remote_wake
 from .cpu_wake import NodeWakeGroup, WakeTier, node_wake_supported
@@ -24,6 +24,8 @@ from .idle_notification import IdleRequestNotification, Notice
 
 if TYPE_CHECKING:
     from mpi4py import MPI
+
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, MTPDecodingConfig
 
     from .py_executor import PyExecutor
 
@@ -52,21 +54,22 @@ def _validate_speculative_progress(executor: PyExecutor) -> None:
         return
 
     # The engine does not import the frontend's config classes: each config's decoding_type
-    # names its kind, as for the engine's other dispatches. The worker, drafter and metadata
-    # types below stay exact.
+    # names its kind, as for the engine's other dispatches, and a cast names its class for the
+    # type checker only. The worker, drafter and metadata types below stay exact.
     decoding = getattr(config, "decoding_type", None)
     if config is not None and decoding == "MTP":
         from ..speculative.eagle3 import Eagle3OneModelSpecMetadata, MTPEagleWorker
         from ..speculative.mtp import MTPSpecMetadata, MTPWorker
         from ..speculative.mtp_dynamic_tree import MTPEagleDynamicTreeWorker
 
+        mtp = cast("MTPDecodingConfig", config)
         worker = _one_engine_spec_worker(executor)
         metadata = executor.model_engine.spec_metadata
         if config.spec_dec_mode.is_mtp_vanilla():
             worker_type = MTPWorker
             metadata_type = MTPSpecMetadata
         else:
-            worker_type = MTPEagleDynamicTreeWorker if config.use_dynamic_tree else MTPEagleWorker
+            worker_type = MTPEagleDynamicTreeWorker if mtp.use_dynamic_tree else MTPEagleWorker
             metadata_type = Eagle3OneModelSpecMetadata
         # These built-in workers draft and commit state inside the selected
         # model forward. Retained hidden states/SA caches are not independent
@@ -91,10 +94,11 @@ def _validate_speculative_progress(executor: PyExecutor) -> None:
         from ..speculative.dspark import DSparkSpecMetadata, DSparkWorker, DSv4DSparkWorker
         from .resource_manager import ResourceManagerType
 
+        dspark = cast("DSparkDecodingConfig", config)
         worker = _one_engine_spec_worker(executor)
         metadata = executor.model_engine.spec_metadata
         # The checkpoint's form selects the worker and metadata, as in their factories.
-        if config.draft_is_embedded_in_target:
+        if dspark.draft_is_embedded_in_target:
             worker_type, metadata_type = DSv4DSparkWorker, DSparkSpecMetadata
         else:
             worker_type, metadata_type = DSparkWorker, DFlashSpecMetadata
@@ -116,7 +120,7 @@ def _validate_speculative_progress(executor: PyExecutor) -> None:
             or type(metadata) is not metadata_type
             or metadata.spec_dec_mode != config.spec_dec_mode
             or manager is not None
-            or config.enable_confidence_scheduling
+            or dspark.enable_confidence_scheduling
             or executor._dspark_cost_profiler is not None
         ):
             raise ValueError(
