@@ -1,0 +1,40 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# High-throughput serving of the Qwen4-35B-A3B FP8 (block-scaled) checkpoint on one GB300 GPU for long
+# multi-turn agentic traffic (conversations of ~100k tokens that resend their prefix every turn, about
+# 144-160 concurrent conversations a GPU): MTP speculative decoding with draft length 3, chunked prefill,
+# an NVFP4 KV cache with a 128 GiB host tier, and prefix reuse kept per conversation. modeling_v2 serves
+# it with the ModelCore qwen4_35b_a3b_fp8__sm_103__default.
+# The host tier is pinned host memory: a server takes about 175 GiB of host memory (the 128 GiB tier,
+# the recurrent-state tier and the process), so four servers fit a GB300 node's ~900 GiB.
+trust_remote_code: true
+max_batch_size: 160
+max_seq_len: 262144
+enable_chunked_prefill: true
+cuda_graph_config:
+  enable_padding: true
+  max_batch_size: 160
+kv_cache_config:
+  dtype: nvfp4
+  free_gpu_memory_fraction: 0.85
+  host_cache_size: 137438953472
+  # Pages and recurrent-state slots are split for this average sequence length.
+  avg_seq_len: 65536
+  mamba_ssm_cache_dtype: bfloat16
+  # Prefix caching. The architecture defaults to no block reuse; reuse needs recurrent-state
+  # snapshots: one two tokens before each prompt's end, kept for the conversation's last 3 turns.
+  enable_block_reuse: true
+  block_reuse_config:
+    policy: per_conversation
+    max_num_turns: 3
+  mamba_state_config:
+    additional_snapshot_offsets_from_end: [2]
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3
+sparse_attention_config:
+  algorithm: qsa
+  index_share_for_mtp_iteration: true
+prefill_cuda_graph_backend: breakable
+prefill_capture_num_tokens: [128, 256, 512, 1024, 2048, 4096, 8192]

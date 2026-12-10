@@ -1,0 +1,34 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Low-latency serving of the Qwen4-35B-A3B FP8 (block-scaled) checkpoint on four GB300 GPUs (TP4) for
+# one to four requests at a time: text and image input, MTP speculative decoding with draft length 3,
+# chunked prefill and prefix caching. modeling_v2 serves it with the ModelCore
+# qwen4_35b_a3b_fp8__sm_103__default.
+# Four requests of four rows (three drafts and one target token) make each decode step small enough that
+# the ModelCore builds its block-major decode MoE: a decode step of up to 8 rows runs each MoE layer's
+# routed experts (and, from 4 rows, its shared expert) in one launch over a second, block-major copy of
+# the routed experts, about 7.75 GiB a GPU. The KV cache here is sized by the tokens the requests can hold
+# (max_batch_size and max_seq_len), not by free memory, so the copy does not make it smaller.
+trust_remote_code: true
+tensor_parallel_size: 4
+moe_tensor_parallel_size: 4
+moe_expert_parallel_size: 1
+max_batch_size: 4
+enable_chunked_prefill: true
+# The vision encoder runs on a separate budget from the decoder.
+encoder_max_batch_size: 8
+encoder_max_num_tokens: 65536
+cuda_graph_config:
+  enable_padding: true
+  max_batch_size: 4
+kv_cache_config:
+  free_gpu_memory_fraction: 0.5
+  # Prefix caching. The architecture defaults to no block reuse; reuse needs recurrent-state
+  # snapshots, without an interval the engine turns it off again.
+  enable_block_reuse: true
+  mamba_state_config:
+    periodic_snapshot_interval: 256
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3
