@@ -33,6 +33,15 @@ import threading
 import time
 from typing import Callable, List, Optional, Set
 
+# poll(2) takes its timeout as a C int of milliseconds, and CPython refuses a longer one with
+# OverflowError. A wait for a deadline further away polls this long at most, and the loop's next
+# pace waits again.
+_POLL_MAX_MS = 2**31 - 1
+
+# The fixed idle pacing's sleep, which a wait takes instead of parking while another thread of
+# this process parks on the doorbell.
+_FIXED_PACE_S = 0.001
+
 
 class TransferProgress:
     """A ring count and an eventfd for the executor's idle pacing, with deadlines it wakes up by."""
@@ -41,6 +50,9 @@ class TransferProgress:
         self._fd: Optional[int] = None
         self._poller = None
         self._lock = threading.Lock()
+        # Held by the one thread parked in wait(): the poll set and the armed flag are one per
+        # process, and two executors of one process may pace at once.
+        self._park = threading.Lock()
         self._deadlines: List[float] = []
         self._rings = 0
         self._armed = False
@@ -172,14 +184,17 @@ class TransferProgress:
         with self._lock:
             fences = self._fences
             if fences is None:  # set and cleared with the thread
-                fences = self._fences = queue.SimpleQueue()
-                self._fence_thread = threading.Thread(
+                fences = queue.SimpleQueue()
+                thread = threading.Thread(
                     target=self._ring_after_fences,
                     args=(fences,),
                     name="kv-transfer-fences",
                     daemon=True,
                 )
-                self._fence_thread.start()
+                # Published only once it runs: a start that fails (no thread left to start) leaves
+                # no queue that nothing reads, and the next fence tries again.
+                thread.start()
+                self._fences, self._fence_thread = fences, thread
                 # At exit, end the thread at its next fence: it is then never writing while the
                 # interpreter finalizes.
                 atexit.register(self.stop)
@@ -252,7 +267,9 @@ class TransferProgress:
         """Park until a ring after ``since``, for at most ``timeout`` seconds.
 
         Arms the doorbell, then re-checks the count: a ring after ``since`` either shows in the
-        count or writes the eventfd that the parked wait polls, so none is lost.
+        count or writes the eventfd that the parked wait polls, so none is lost. One thread of the
+        process parks at a time; another that waits meanwhile (a second executor's loop) sleeps
+        the fixed pacing's 1 ms instead, within ``timeout``.
 
         Args:
             since: The count (:meth:`rings`) the caller's polls have seen.
@@ -279,32 +296,42 @@ class TransferProgress:
                     due = self._deadlines[0] - now
             if due is not None:
                 timeout = due if timeout is None else min(timeout, due)
-        self._armed = True
+        if not self._park.acquire(blocking=False):
+            # Another thread of this process is parked on the doorbell (a second executor): it holds
+            # the poll set and the armed flag, so this one paces as the fixed sleep does.
+            time.sleep(_FIXED_PACE_S if timeout is None else min(max(timeout, 0.0), _FIXED_PACE_S))
+            return self._rings != since
         try:
-            if self._rings != since:
-                return True
-            if poller is None:
-                poller = self._poller
-            assert poller is not None, "wait() needs a poller or a started doorbell"
-            events = poller.poll(-1 if timeout is None else max(timeout, 0.0) * 1000.0)
+            self._armed = True
+            try:
+                if self._rings != since:
+                    return True
+                if poller is None:
+                    poller = self._poller
+                assert poller is not None, "wait() needs a poller or a started doorbell"
+                events = poller.poll(
+                    -1 if timeout is None else min(max(timeout, 0.0) * 1000.0, _POLL_MAX_MS)
+                )
+            finally:
+                self._armed = False
+            written = False
+            for fd, event in events:
+                if fd == self._fd:
+                    try:
+                        written = os.eventfd_read(self._fd) > 0
+                    except BlockingIOError:
+                        pass
+                elif fd in self._watched:
+                    if event & select.POLLNVAL:
+                        # Closed while watched: it can never turn readable again.
+                        self.unwatch(fd)
+                    else:
+                        self._rings += 1
+                elif ready is not None:
+                    ready.append(fd)
+            return self._rings != since or written
         finally:
-            self._armed = False
-        written = False
-        for fd, event in events:
-            if fd == self._fd:
-                try:
-                    written = os.eventfd_read(self._fd) > 0
-                except BlockingIOError:
-                    pass
-            elif fd in self._watched:
-                if event & select.POLLNVAL:
-                    # Closed while watched: it can never turn readable again.
-                    self.unwatch(fd)
-                else:
-                    self._rings += 1
-            elif ready is not None:
-                ready.append(fd)
-        return self._rings != since or written
+            self._park.release()
 
     def _forget(self) -> None:
         # A forked child must not share its parent's doorbell, streams or helper thread. The child's
@@ -318,6 +345,7 @@ class TransferProgress:
                 pass
         self._poller = None
         self._lock = threading.Lock()
+        self._park = threading.Lock()
         self._deadlines = []
         self._rings = 0
         self._armed = False
