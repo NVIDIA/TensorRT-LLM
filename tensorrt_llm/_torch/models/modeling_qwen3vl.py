@@ -71,6 +71,12 @@ from .modeling_multimodal_mixin import (
 from .modeling_qwen2vl import (
     Qwen2_5_VLVisionAttention,
     Qwen2VLInputProcessorBase,
+    _as_float_tuple,
+    _as_int_tuple,
+    _as_positive_float,
+    _attached_length,
+    _AttachedItem,
+    _check_prompt_mrope_positions_fit_table,
     _pad_qwen_vl_mrope_deltas,
     _prepare_qwen_vl_mrope_config,
     _qwen_processor_for_media,
@@ -83,6 +89,7 @@ from .modeling_utils import (
     QuantConfig,
     _load_weights_impl,
     filter_weights,
+    prompt_embeds_unsupported_reason,
     register_auto_model,
     register_vision_encoder,
 )
@@ -95,6 +102,7 @@ from .multimodal_encoder_graph import (
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import MultimodalEncoderCudaGraphConfig
+    from ..pyexecutor.llm_request import LlmRequest
 
 
 def _expand_prompt_token_ids_for_mm_handoff(
@@ -348,6 +356,86 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         cfg = self.config.vision_config
         merge_unit = cfg.spatial_merge_size * cfg.spatial_merge_size
         return {"attention": max(1, max_num_tokens // merge_unit)}
+
+    def _external_embedding_width(self) -> int:
+        """Row width of an attached embedding: hidden size times (1 + deepstack levels).
+
+        Deepstack features are concatenated after the main embedding along the
+        last dim, the layout the TRT-LLM vision encoder emits. Checkpoints
+        without deepstack levels (Qwen3.5, Cosmos3-Edge) take plain hidden-size rows.
+        """
+        levels = getattr(self.config.vision_config, "deepstack_visual_indexes", None)
+        return self.config.text_config.hidden_size * (1 + len(levels or []))
+
+    # Video timing: one timestamp per temporal patch, or the sampled frame
+    # indices with the source frame rate.
+    _VIDEO_TIMING_KEYS = frozenset({"video_timestamps", "fps", "frames_indices"})
+
+    def _resolve_external_video_timing(
+        self, name: str, grid: Tuple[int, int, int], metadata: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Validate and return the per-temporal-patch timestamps of a video.
+
+        Qwen3-VL prints one ``<t seconds>`` marker per temporal patch. Callers
+        pass the timestamps directly or the sampled ``frames_indices`` with
+        the source ``fps``, from which they are computed like the HF processor.
+        """
+        grid_t = grid[0]
+        temporal_patch_size = self.config.vision_config.temporal_patch_size
+        # Bound the lists by the grid before converting them: one timestamp
+        # per temporal patch, at most temporal_patch_size frames per patch.
+        for key, per_patch in (("video_timestamps", 1), ("frames_indices", temporal_patch_size)):
+            length = _attached_length(metadata.get(key))
+            if length is not None and length > grid_t * per_patch:
+                raise ValueError(
+                    f"{name}: {key} has {length} entries for {grid_t} temporal patches"
+                )
+        if "video_timestamps" in metadata:
+            if "fps" in metadata or "frames_indices" in metadata:
+                raise ValueError(
+                    f"{name}: pass either 'video_timestamps' or 'fps' + 'frames_indices', not both"
+                )
+            timestamps = list(_as_float_tuple(metadata["video_timestamps"], "video_timestamps"))
+        elif "fps" in metadata and "frames_indices" in metadata:
+            fps = _as_positive_float(metadata["fps"], "fps")
+            indices = list(_as_int_tuple(metadata["frames_indices"], "frames_indices"))
+            if not indices or any(index < 0 for index in indices):
+                raise ValueError(f"{name}: frames_indices must be non-empty and non-negative")
+            padded = math.ceil(len(indices) / temporal_patch_size) * temporal_patch_size
+            indices.extend([indices[-1]] * (padded - len(indices)))
+            seconds = [index / fps for index in indices]
+            timestamps = [
+                (seconds[i] + seconds[i + temporal_patch_size - 1]) / 2
+                for i in range(0, len(seconds), temporal_patch_size)
+            ]
+        else:
+            raise ValueError(
+                f"{name}: Qwen3-VL video embeddings require 'video_timestamps' "
+                "(one per temporal patch) or 'fps' + 'frames_indices'"
+            )
+        if len(timestamps) != grid_t:
+            raise ValueError(
+                f"{name}: expected {grid_t} timestamps (one per temporal patch), "
+                f"got {len(timestamps)}"
+            )
+        if any(not (math.isfinite(timestamp) and timestamp >= 0) for timestamp in timestamps):
+            raise ValueError(f"{name}: timestamps must be finite and non-negative seconds")
+        return {"timestamps": timestamps}
+
+    def _expand_external_video_placeholder(
+        self,
+        item: _AttachedItem,
+        framed: bool,
+    ) -> Tuple[str, List[int]]:
+        """Per-frame timestamped prompt text, as HF's Qwen3-VL processor builds it.
+
+        Each frame holds one pad; the returned run lengths give its rows.
+        """
+        frame_rows = item.num_rows // item.grid_thw[0]
+        frame = self._VISION_START + self._VIDEO_PAD + self._VISION_END
+        timestamps = item.timing["timestamps"]
+        text = "".join(f"<{timestamp:.1f} seconds>" + frame for timestamp in timestamps)
+        return text, [frame_rows] * len(timestamps)
 
     @classmethod
     def get_rope_index(
@@ -618,12 +706,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         if not isinstance(mm_handles, list):
             raise TypeError("mm_handles must be a list")
 
-        # Edge has no deepstack indexes. A missing field is zero levels.
-        deepstack_indexes = getattr(self.config.vision_config, "deepstack_visual_indexes", None)
-        num_deepstack_levels = len(deepstack_indexes or [])
-        # This is because, unlike previous Qwen VL models, the embeddings are concatenated with
-        # feature maps from deepstack layers.
-        expected_size = self.config.text_config.hidden_size * (1 + num_deepstack_levels)
+        expected_size = self._external_embedding_width()
         for i, mm_handle in enumerate(mm_handles):
             if len(mm_handle["tensor_size"]) != 2:
                 raise ValueError(f"Multimodal embedding {i} must be rank 2")
@@ -1547,6 +1630,13 @@ class Qwen3VisionModelBase(nn.Module):
 
 
 class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
+    # mRoPE positions of prompt-embedding rows are text positions.
+    supports_prompt_embeds = True
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        """Refuse what the language model refuses."""
+        return prompt_embeds_unsupported_reason(self.llm)
+
     supported_encoder_attention_backends = {
         "vision": frozenset({"VANILLA", "TRTLLM", "FLASHINFER"})
     }
@@ -1591,6 +1681,31 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         manages expert implementations independently, so skip the check.
         """
         return None
+
+    def validate_request(self, request: "LlmRequest") -> None:
+        """Bound prompt mRoPE positions by the engine's rotary table."""
+        _check_prompt_mrope_positions_fit_table(
+            request, getattr(self.config, "text_config", self.config)
+        )
+
+    def validate_multimodal_request_data(self, mm_data: dict) -> None:
+        """Reject attached embeddings a model without encoder handoff cannot splice.
+
+        Without a local encoder, select_multimodal_params treats an
+        embedding-only payload as an encoder handoff and raises inside the
+        forward step, which fails the whole batch.
+        """
+        super().validate_multimodal_request_data(mm_data)
+        if (
+            mm_data.get("multimodal_embedding") is not None
+            and self.mm_encoder is None
+            and not getattr(self, "support_mm_disagg", False)
+        ):
+            raise ValueError(
+                f"{type(self).__name__} with disable_mm_encoder cannot take "
+                "precomputed multimodal embeddings; send the image/video pixels "
+                "to a worker that runs the vision encoder"
+            )
 
     def __init__(
         self,

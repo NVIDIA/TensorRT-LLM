@@ -24,9 +24,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from tensorrt_llm import LLM
-from tensorrt_llm._torch.async_llm import AsyncLLM
 from tensorrt_llm.executor.utils import EngineDeadError
 from tensorrt_llm.llmapi import RuntimeMemoryStatus, SleepConfig
+from tensorrt_llm.llmapi.async_llm import AsyncLLM
 from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.runtime_control_auth import (
     RUNTIME_CONTROL_NONCE_HEADER,
@@ -195,7 +195,7 @@ def test_memory_status_signs_empty_body():
         response = client.get("/memory_status", headers=headers)
 
     assert response.status_code == 200
-    assert response.json() == {"state": "running", "parked_tags": []}
+    assert response.json() == {"state": "running", "parked_tags": [], "failure_reason": None}
 
 
 def test_invalid_worker_status_is_an_internal_error():
@@ -495,7 +495,9 @@ def test_legacy_and_generic_controls_are_mutually_exclusive():
 @pytest.mark.parametrize("generator_cls", [LLM, AsyncLLM])
 def test_runtime_control_rejects_multiple_frontends(generator_cls):
     generator = object.__new__(generator_cls)
-    generator.args = SimpleNamespace(sleep_config=SleepConfig(), num_serve_frontends=2)
+    generator.args = SimpleNamespace(
+        sleep_config=SleepConfig(), num_serve_frontends=2, env_overrides=None
+    )
 
     with pytest.raises(ValueError, match="require num_serve_frontends=1"):
         OpenAIServer(

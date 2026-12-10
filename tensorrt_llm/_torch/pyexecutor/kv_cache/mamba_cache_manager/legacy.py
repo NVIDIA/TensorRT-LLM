@@ -305,6 +305,10 @@ class PythonMambaCacheManager(BaseResourceManager):
         kda_replay_num_spec: Optional[int] = None,
     ) -> None:
         warn_legacy_mamba_cache_manager("python", type(self).__name__)
+        if ssm_cache_dtype == torch.int8:
+            raise NotImplementedError(
+                "mamba_ssm_cache_dtype=int8 is implemented only by the V2 Mamba cache manager"
+            )
         self.mamba_ssm_cache_dtype = ssm_cache_dtype
         self.speculative_num_draft_tokens = speculative_num_draft_tokens
         self.spec_state_size = spec_state_size
@@ -986,6 +990,8 @@ class MambaCacheManager(BaseResourceManager, BaseMambaCacheManager):
     Delegates to PythonMambaCacheManager.
     """
 
+    keeps_recurrent_state = True
+
     def __init__(
         self,
         d_state: int,
@@ -1392,10 +1398,6 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
     Does not support block reuse / prefix caching for mamba states.
     """
 
-    # Recurrent (conv/SSM) state summarizes the whole matched prefix, so the
-    # cache manager __init__ coerces a positive spec recompute tail to a full
-    # re-prefill (see _has_recurrent_state on the attention-only base classes).
-    _has_recurrent_state = True
     # The GDN layers it serves verify drafts without the fused kernels.
     gdn_fused_verify = False
 
@@ -1618,11 +1620,6 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
 
     """
 
-    # Recurrent (conv/SSM) state summarizes the whole matched prefix, so the
-    # cache manager __init__ coerces a positive spec recompute tail to a full
-    # re-prefill (see _has_recurrent_state on the attention-only base classes).
-    _has_recurrent_state = True
-
     def __init__(
         self,
         # mamba cache parameters
@@ -1779,6 +1776,10 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
         conv_dim = conv_dim // tp_size
         nheads = nheads // tp_size
         self.conv_state_shape = [conv_dim, mamba_d_conv - 1]
+        if self.ssm_state_dtype == torch.int8:
+            raise NotImplementedError(
+                "mamba_ssm_cache_dtype=int8 is implemented only by the V2 Mamba cache manager"
+            )
         self.ssm_state_shape = [nheads, mamba_head_dim, mamba_d_state]
         self.conv_state_dtype = mamba_cache_dtype
 

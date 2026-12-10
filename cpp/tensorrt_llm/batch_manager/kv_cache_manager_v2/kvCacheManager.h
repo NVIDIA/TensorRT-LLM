@@ -814,6 +814,9 @@ private:
 
     // Fill the sparse cache shape tables from the configured buffers. Called once at construction.
     void _computeSparseCacheShape();
+    // With copy-based rebalancing, reject a layout whose kernel page indices could pass INT32_MAX. Called once at
+    // construction: the arena's slot-id bounds are fixed for the life of the manager.
+    void _checkPageIndexRange() const;
     void _updateIterationPeakNumBlocks();
 
     // Current per-pool-group utilization ratios for the hot and cold representations.

@@ -40,12 +40,18 @@ from tensorrt_llm._torch.configs.glm5_next import (
     Glm5NextTextConfig,
     Glm5NextVisionConfig,
 )
+from tensorrt_llm._torch.configs.inkling2 import (
+    Inkling2Config,
+    Inkling2TextConfig,
+    Inkling2VisionConfig,
+)
 from tensorrt_llm._torch.configs.k3_dspark import K3DsparkConfig
 from tensorrt_llm._torch.configs.kimi_k3 import KimiK3Config, KimiK3VisionConfig
 from tensorrt_llm._torch.configs.kimi_k31 import KimiK31Config
 from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
 from tensorrt_llm._torch.configs.laguna import LagunaConfig
 from tensorrt_llm._torch.configs.minicpmv4_6 import MiniCPMV4_6Config, MiniCPMV4_6VisionConfig
+from tensorrt_llm._torch.configs.mistral_large4 import MistralLarge4Config
 from tensorrt_llm._torch.configs.musespark_open import MuseSparkOpenConfig
 from tensorrt_llm._torch.configs.nemotron_h import NemotronHConfig
 from tensorrt_llm._torch.configs.qwen4_exp import (
@@ -98,6 +104,11 @@ def _register_custom_configs_with_transformers() -> None:
         "glm5_next_text": Glm5NextTextConfig,
         "glm5_next_vision": Glm5NextVisionConfig,
         "gemma4_assistant": Gemma4AssistantConfig,
+        # Inkling 2 composite config and its sub-configs. The checkpoint ships no
+        # auto_map, so AutoConfig cannot resolve model_type "inkling2" on its own.
+        "inkling2": Inkling2Config,
+        "inkling2_text": Inkling2TextConfig,
+        "inkling2_vision": Inkling2VisionConfig,
         # Kimi K3 composite multimodal config ("kimi_k3") and its text config
         # ("kimi_linear"). pyexecutor.config_utils.load_pretrained_config keeps
         # the composite KimiK3Config when the checkpoint ships text+vision
@@ -122,6 +133,9 @@ def _register_custom_configs_with_transformers() -> None:
         "qwen4_exp_text": Qwen4ExpTextConfig,
         "qwen4_exp": Qwen4ExpConfig,
         "qwen4_exp_vision": Qwen4ExpVisionConfig,
+        "qwen4_moe_text": Qwen4ExpTextConfig,
+        "qwen4_moe": Qwen4ExpConfig,
+        "qwen4_moe_vision": Qwen4ExpVisionConfig,
     }
     # Cosmos3Config resolves vision sub-configs via ``qwen3_vl_vision``; that
     # alias is only present in newer transformers releases.
@@ -172,6 +186,9 @@ __all__ = [
     "Gemma4UnifiedConfig",
     "Gemma4UnifiedTextConfig",
     "Gemma4UnifiedVisionConfig",
+    "Inkling2Config",
+    "Inkling2TextConfig",
+    "Inkling2VisionConfig",
     "K3DsparkConfig",
     "KimiK3Config",
     "KimiK3VisionConfig",
@@ -180,6 +197,7 @@ __all__ = [
     "LagunaConfig",
     "MiniCPMV4_6Config",
     "MiniCPMV4_6VisionConfig",
+    "MistralLarge4Config",
     "MuseSparkOpenConfig",
     "NemotronHConfig",
     "Qwen4ExpConfig",

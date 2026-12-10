@@ -10,9 +10,18 @@ import torch
 from torch.nn import functional as F
 
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.visual_gen.args import AttentionConfig
-from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    BaseQuantAttentionConfig,
+    SageQuantAttentionConfig,
+)
+from tensorrt_llm.visual_gen.sparse_attention import (
+    SkipSoftmaxAttentionConfig,
+    SolAttentionConfig,
+    VideoSparseAttentionConfig,
+)
 
+from ....catalog.attention import KeyPadding
 from ....catalog.attention.prims_routed_attention import PrimsRoutes
 from ....catalog.attention.trtllm_context_attention import (
     TrtllmContextWorkspace,
@@ -36,6 +45,20 @@ class H3TrtllmAttention:
     """Full self-attention on NHD activations with one host prefix length per batch."""
 
     heads_first = False
+
+    @staticmethod
+    def key_padding(
+        recipe: BaseQuantAttentionConfig | None,
+        sparse_config: SkipSoftmaxAttentionConfig
+        | SolAttentionConfig
+        | VideoSparseAttentionConfig
+        | None,
+    ) -> KeyPadding:
+        """Dense and SOL calls trim padding to one prefix length shared by the batch; quantized
+        and skip-softmax calls take no padding."""
+        if recipe is not None or isinstance(sparse_config, SkipSoftmaxAttentionConfig):
+            return KeyPadding.NONE
+        return KeyPadding.PREFIX
 
     def __init__(
         self,
@@ -127,11 +150,11 @@ class H3TrtllmAttention:
             layer_idx=self.layer_idx,
             quant_mode=self.quant_mode,
             skip_threshold=threshold,
-            sage_block_sizes=(recipe.q_block_size, recipe.k_block_size, recipe.v_block_size)
-            if recipe
+            sage_block_sizes=(recipe.q_block_size, recipe.k_block_size, 1)
+            if isinstance(recipe, SageQuantAttentionConfig)
             else (0, 0, 0),
-            sage_qk_int8=recipe is not None and recipe.qk_dtype == "int8",
-            sage_smooth_k=recipe is not None and recipe.smooth_k,
+            sage_qk_int8=isinstance(recipe, SageQuantAttentionConfig) and recipe.qk_dtype == "int8",
+            sage_smooth_k=isinstance(recipe, SageQuantAttentionConfig) and recipe.smooth_k,
         )
         if self.print_stats:
             total, skipped = self.skip_stats.tolist()
