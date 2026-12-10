@@ -3,6 +3,8 @@
 """A Reindex layer's decode candidate logits and mapped Top-K in one launch (``reindex_select.py``) select
 exactly what DeepGEMM's paged sparse MQA logits followed by ``select_mapped_consumer_topk_`` select."""
 
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -61,6 +63,26 @@ def test_cluster_limit_is_cached_per_device(monkeypatch: pytest.MonkeyPatch) -> 
         assert queried == [0, 1]
     finally:
         cache.cache_clear()
+
+
+@skip_pre_blackwell
+def test_cluster_limit_query_without_prior_cuda_context() -> None:
+    """Cluster-limit discovery via ``HardwareInfo._get_device_function`` must succeed in a
+    fresh process before any CUDA tensor initializes a thread-local CUDA context."""
+    pytest.importorskip("cutlass")
+    script = """
+from tensorrt_llm._torch.kernels.blackwell.top_k import single_pass_multi_cta_radix_topk_cluster
+
+limit = single_pass_multi_cta_radix_topk_cluster._query_max_cluster_size()
+assert limit > 0, limit
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
 
 
 @skip_pre_blackwell
