@@ -2194,15 +2194,29 @@ class DeepseekV41Attention(nn.Module):
             self._prefetch_events = (torch.cuda.Event(), torch.cuda.Event())
         rotated_back = direct and self._o_a_takes_rotated_back(q, positions)
         direct_h8_mxfp8 = None
-        h8_dims = (self.num_heads_tp, self.n_local_groups, self.qk_head_dim, self.qk_nope_head_dim)
-        h8_proj = (self.qk_rope_head_dim, *self.o_a_proj.shape[::2], self.layout.window_size)
-        h8_ok = direct and not rotated_back and attn_metadata.num_ctx_tokens == 0
-        h8_ok = h8_ok and q.dtype == torch.bfloat16 and extra_width in (0, 512)
-        h8_ok = h8_ok and h8_dims == (8, 1, 512, 448) and h8_proj == (64, 1, 4096, 128)
-        h8_ok = h8_ok and getattr(self, "_o_a_mxfp8_scale", None) is not None
-        h8_ok = h8_ok and not self.inverse_rotary_emb.is_neox and self._rope_tables_match()
-        h8_ok = h8_ok and positions.dtype == torch.int32 and positions.reshape(-1).is_contiguous()
-        if h8_ok and not self._small_m_o_a_fits(q, positions):
+        if (
+            direct
+            and not rotated_back
+            and attn_metadata.num_ctx_tokens == 0
+            and q.dtype == torch.bfloat16
+            and extra_width in (0, 512)
+            and getattr(self, "_o_a_mxfp8_scale", None) is not None
+            and (
+                self.num_heads_tp,
+                self.n_local_groups,
+                self.qk_head_dim,
+                self.qk_nope_head_dim,
+                self.qk_rope_head_dim,
+                *self.o_a_proj.shape[::2],
+                self.layout.window_size,
+            )
+            == (8, 1, 512, 448, 64, 1, 4096, 128)
+            and not self.inverse_rotary_emb.is_neox
+            and self._rope_tables_match()
+            and positions.dtype == torch.int32
+            and positions.reshape(-1).is_contiguous()
+            and not self._small_m_o_a_fits(q, positions)
+        ):
             from .direct_decode import h8_sm103_supported
             from .projection import grouped_output_mxfp8_ready
 
