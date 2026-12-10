@@ -65,6 +65,7 @@ from tensorrt_llm.llmapi.llm_args import (
     DeepSeekV4SparseAttentionConfig,
     DraftTargetDecodingConfig,
     KvCacheConfig,
+    KvPoolRebalanceConfig,
     MTPDecodingConfig,
     SparseKvCacheOffloadConfig,
 )
@@ -4218,6 +4219,55 @@ def test_sparse_offload_settings_reach_the_base_manager_check() -> None:
     kwargs = initialize_cache.call_args.kwargs
     assert kwargs["sparse_kv_offload_config"] == sparse_config.get_kv_cache_offload_config()
     assert kwargs["spec_config"] is spec_config
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "dtype, enable_rebalance, copy_based",
+    [
+        (DataType.NVFP4, True, True),
+        (DataType.NVFP4, True, False),
+        (DataType.NVFP4, False, True),
+        (DataType.FP8, True, True),
+    ],
+)
+def test_nvfp4_refuses_copy_based_rebalancing(dtype, enable_rebalance, copy_based) -> None:
+    """NVFP4 COMPRESS reads data and scales with one page index; copy-based rebalancing gives the
+    scale pools ids of their own, so the pair is refused before the base manager builds anything.
+    VMM rebalancing, a copy-based setting left unused, and FP8 reach the base manager."""
+    sparse_config = DeepSeekV4SparseAttentionConfig()
+    kv_cache_config = KvCacheConfig(
+        enable_block_reuse=False,
+        enable_kv_pool_rebalance=enable_rebalance,
+        kv_pool_rebalance_config=KvPoolRebalanceConfig(copy_based_rebalancing=copy_based),
+    )
+    refused = dtype == DataType.NVFP4 and enable_rebalance and copy_based
+
+    class StopAtBaseInit(Exception):
+        pass
+
+    with (
+        patch.object(deepseek_v4_cache, "get_sm_version", return_value=100),
+        patch.object(
+            deepseek_v4_cache.KVCacheManagerV2, "__init__", side_effect=StopAtBaseInit
+        ) as initialize_cache,
+        pytest.raises(ValueError, match="NVFP4 KV cache does not support")
+        if refused
+        else pytest.raises(StopAtBaseInit),
+    ):
+        DeepseekV4CacheManager(
+            kv_cache_config=kv_cache_config,
+            kv_cache_type=CacheTypeCpp.SELFKONLY,
+            num_layers=len(sparse_config.compress_ratios),
+            max_batch_size=1,
+            tokens_per_block=128,
+            max_seq_len=256,
+            vocab_size=128,
+            mapping=Mapping(),
+            dtype=dtype,
+            sparse_attn_config=sparse_config,
+        )
+    assert initialize_cache.called != refused
 
 
 @pytest.mark.cpu_only
