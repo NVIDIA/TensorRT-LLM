@@ -4444,11 +4444,15 @@ class OpenAIServer(_VideoRoutesMixin):
             request = StartProfileRequest()
 
         def _start_profile(profile_request: StartProfileRequest) -> None:
+            start_profile = getattr(self.generator, "start_profile", None)
+            if start_profile is None:
+                raise RuntimeError(
+                    "start_profile is not supported on this generator.")
             output_dir = profile_request.output_dir
             if output_dir is not None and not getattr(
                     self, "_runtime_control_api_key", None):
                 output_dir = _resolve_unsigned_profile_output_dir(output_dir)
-            self.generator.start_profile(
+            start_profile(
                 output_dir=output_dir,
                 num_steps=profile_request.num_steps,
                 start_step=profile_request.start_step,

@@ -903,7 +903,7 @@ class ProfileController:
                         completion = self._env_completion if is_env else self._runtime_completion
                     failure = None
                     try:
-                        self._stop_window(sync_ranks=False)
+                        self._stop_window(sync_ranks=False, abort_calibrator=True)
                     except Exception as error:
                         failure = error
                         raise
@@ -1016,7 +1016,7 @@ class ProfileController:
                         env_completion = self._env_completion
                     env_failure = None
                     try:
-                        self._stop_window(sync_ranks=False)
+                        self._stop_window(sync_ranks=False, abort_calibrator=True)
                     except Exception as error:
                         env_failure = error
                         logger.error(
@@ -1152,7 +1152,7 @@ class ProfileController:
 
         self._calibrator.pre_step(self._step)
 
-    def _stop_window(self, *, sync_ranks: bool = False) -> None:
+    def _stop_window(self, *, sync_ranks: bool = False, abort_calibrator: bool = False) -> None:
         with self._profile_state_lock:
             output_error = None if self._active_env_trace else self._runtime_profile_output_error
         failure: Exception | None = (
@@ -1206,7 +1206,9 @@ class ProfileController:
                                 )
 
                         stops.append(_stop_cuda_profiler)
-                    stops.append(self._calibrator.stop)
+                    stops.append(
+                        self._calibrator.abort if abort_calibrator else self._calibrator.stop
+                    )
                     for stop in stops:
                         try:
                             stop()

@@ -583,13 +583,19 @@ class Calibrator:
     def stop(self):
         """Stop calibration and save data. Call after the profiling loop."""
         assert self._started
+        try:
+            if self.mode == Mode.COLLECT:
+                self._save_collected_data()
 
-        if self.mode == Mode.COLLECT:
-            self._save_collected_data()
+            if self.mode == Mode.REPLAY and self._replay_verify_metadata:
+                self._verify_replay_metadata()
+        finally:
+            self._started = False
 
-        if self.mode == Mode.REPLAY and self._replay_verify_metadata:
-            self._verify_replay_metadata()
-
+    def abort(self):
+        """Stop calibration without running collectives or saving data."""
+        if not self._started:
+            return
         self._started = False
 
     def _save_collected_data(self):

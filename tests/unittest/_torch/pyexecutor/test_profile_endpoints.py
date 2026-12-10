@@ -1584,6 +1584,61 @@ def test_nonzero_cuda_profiler_start_exports_trace_without_cuda_stop(monkeypatch
 
 
 @pytest.mark.cpu_only
+def test_env_preemption_aborts_calibrator_without_collective(
+    monkeypatch, tmp_path, mock_runtime_profiler
+):
+    calibrator = Mock()
+    monkeypatch.setattr(profiling, "get_calibrator", Mock(return_value=calibrator))
+    monkeypatch.setenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, "1-10")
+    monkeypatch.delenv("TLLM_TORCH_PROFILE_TRACE", raising=False)
+    profiling.load_iteration_indexes.cache_clear()
+    try:
+        controller, loop = _controller(rank=1)
+        with controller.iterations():
+            loop.iter_counter = 1
+            controller.begin_iteration()
+            assert calibrator.start.call_count == 1
+            controller.apply_start_config(
+                {
+                    "output_dir": str(tmp_path),
+                    "num_steps": 1,
+                    "start_step": 0,
+                    "activities": ["CPU"],
+                }
+            )
+            loop.iter_counter = 2
+            controller.begin_iteration()
+            calibrator.abort.assert_called_once()
+            calibrator.stop.assert_not_called()
+            assert calibrator.start.call_count == 2
+            loop.iter_counter = 3
+            controller.end_iteration()
+            calibrator.stop.assert_called_once()
+    finally:
+        profiling.load_iteration_indexes.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_calibrator_stop_resets_started_on_write_failure(monkeypatch):
+    from tensorrt_llm.tools.layer_wise_benchmarks.calibrator import Calibrator, Mode
+
+    calibrator = Calibrator()
+    calibrator.mode = Mode.COLLECT
+    calibrator._started = True
+    monkeypatch.setattr(calibrator, "_save_collected_data", Mock(side_effect=OSError("disk full")))
+
+    with pytest.raises(OSError, match="disk full"):
+        calibrator.stop()
+
+    assert not calibrator._started
+    calibrator.mode = Mode.NONE
+    calibrator.start()
+    assert calibrator._started
+    calibrator.abort()
+    assert not calibrator._started
+
+
+@pytest.mark.cpu_only
 def test_nonzero_cuda_profiler_start_warns_for_env_window_without_torch_trace(
     monkeypatch, mock_runtime_profiler
 ) -> None:
