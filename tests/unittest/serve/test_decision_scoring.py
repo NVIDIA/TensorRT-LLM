@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -26,6 +27,7 @@ from tensorrt_llm.serve.encode_batcher import InputTooLongError
 from tensorrt_llm.serve.render import chat, pplx_decision
 from tensorrt_llm.serve.render import decisions as render_decisions_mod
 from tensorrt_llm.serve.render.decisions import (
+    LargePromptEncodeGate,
     RenderedDecision,
     _read_labels,
     render_generation_decisions,
@@ -411,15 +413,56 @@ async def test_generate_read_rejects_control_token_argmax(serve_env):
     with pytest.raises(scoring.DecisionControlTokenError, match="<think>"):
         await scoring._generate_read(server, row, control_markers=markers)
 
-    # Generation-config EOS IDs (such as Gemma-3 <end_of_turn>) are excluded from control markers,
+    # Generation-config and config.json EOS IDs are excluded from control markers, non-special
+    # template-named openers (such as <seed:think>) are included while unused markup (<b>) is not,
     # and bool/malformed scalar values do not crash or strip unrelated token IDs.
     tokenizer.add_tokens(["<end_of_turn>"], special_tokens=True)
+    tokenizer.add_tokens(["<cfg_eos>", "<custom:think>", "<seed:think>", "<b>"])
     eot_id = tokenizer.convert_tokens_to_ids("<end_of_turn>")
+    cfg_eos_id = tokenizer.convert_tokens_to_ids("<cfg_eos>")
+    custom_think_id = tokenizer.convert_tokens_to_ids("<custom:think>")
+    seed_think_id = tokenizer.convert_tokens_to_ids("<seed:think>")
+    bold_id = tokenizer.convert_tokens_to_ids("<b>")
+    tokenizer.chat_template = (
+        "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] }}"
+        "{% if m['role'] == 'assistant' %}<cfg_eos>{% endif %}{% endfor %}"
+        "{% if add_generation_prompt %}<|assistant|>"
+        "{% if false %}<custom:think>{% endif %}{% endif %}"
+    )
     server.generator._generation_config = SimpleNamespace(eos_token_id=True)
-    assert scoring._generation_config_eos_ids(server.generator) == frozenset()
+    server.generator._config_eos_token_id = False
+    assert scoring._generator_eos_ids(server.generator) == frozenset()
     server.generator._generation_config = SimpleNamespace(eos_token_id=2.0)
-    assert scoring._generation_config_eos_ids(server.generator) == frozenset()
+    server.generator._config_eos_token_id = None
+    assert scoring._generator_eos_ids(server.generator) == frozenset()
+    server.generator._generation_config = None
+    server.generator._config_eos_token_id = cfg_eos_id
+    cfg_reader = scoring.decision_reader(server)
+    assert isinstance(cfg_reader, GenerationLogitsReadout)
+    assert cfg_reader.control_markers is not None
+    assert cfg_eos_id not in cfg_reader.control_markers
+    assert custom_think_id in cfg_reader.control_markers
+    assert seed_think_id in cfg_reader.control_markers
+    assert bold_id not in cfg_reader.control_markers
+
+    # Driving a non-special template-named opener to argmax raises DecisionControlTokenError via read().
+    custom_logits = torch.full((1, len(tokenizer)), -10.0)
+    custom_logits[0, custom_think_id] = 12.0
+    custom_logits[0, yes_id] = 0.0
+    custom_logits[0, no_id] = 0.0
+    server.generator.script(ScriptedOutput())
+
+    def custom_generate(*args):
+        req = orig_generate(*args)
+        req.outputs[0].generation_logits = custom_logits
+        return req
+
+    server.generator.generate_async = custom_generate
+    with pytest.raises(scoring.DecisionControlTokenError, match="<custom:think>"):
+        await cfg_reader.read(server, row)
+
     server.generator._generation_config = SimpleNamespace(eos_token_id=[eot_id])
+    server.generator._config_eos_token_id = None
     reader = scoring.decision_reader(server)
     assert isinstance(reader, GenerationLogitsReadout)
     assert reader.control_markers is not None
@@ -830,3 +873,49 @@ async def test_prompt_token_limit_short_circuits_before_label_discovery(serve_en
     assert pplx_err.value.context_length is True
     assert pplx_err.value.index == 0
     assert encode_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_large_prompt_encode_gate_releases_on_worker_exit():
+    gate = LargePromptEncodeGate(max_concurrent=2, min_chars=10)
+    small = await gate.run("short", lambda x: x + "!", "ok")
+    assert small == "ok!"
+
+    large_text = "x" * 11
+    entered_1 = threading.Event()
+    entered_2 = threading.Event()
+    entered_3 = threading.Event()
+    release_1 = threading.Event()
+    release_2 = threading.Event()
+
+    def block_worker(entered: threading.Event, release: threading.Event, tag: str) -> str:
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return tag
+
+    t1 = asyncio.create_task(gate.run(large_text, block_worker, entered_1, release_1, "w1"))
+    t2 = asyncio.create_task(gate.run(large_text, block_worker, entered_2, release_2, "w2"))
+    await asyncio.to_thread(entered_1.wait, 5.0)
+    await asyncio.to_thread(entered_2.wait, 5.0)
+    assert entered_1.is_set() and entered_2.is_set()
+
+    # A third large prompt waits while both slots are held.
+    t3 = asyncio.create_task(gate.run(large_text, lambda: (entered_3.set(), "w3")[1]))
+    await asyncio.sleep(0)
+    assert not entered_3.is_set()
+
+    # Cancelling t1 propagates CancelledError immediately, but the slot remains held until w1 exits.
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not entered_3.is_set()
+
+    # Once w1 finishes, its slot is released and t3 runs to completion.
+    release_1.set()
+    assert await asyncio.wait_for(t3, timeout=5.0) == "w3"
+    assert entered_3.is_set()
+
+    release_2.set()
+    assert await asyncio.wait_for(t2, timeout=5.0) == "w2"

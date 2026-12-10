@@ -15,6 +15,7 @@ from typing import Any
 
 from .decisions import (
     DecisionRequestError,
+    LargePromptEncodeGate,
     ReadQuestion,
     RenderedDecision,
     _control_pattern,
@@ -165,6 +166,7 @@ async def render_pplx_decisions(
     controls_ready: bool = False,
     added_ids: frozenset[int] | None = None,
     max_input_tokens: int | None = None,
+    large_encode_gate: LargePromptEncodeGate | None = None,
 ) -> AsyncGenerator[RenderedDecision, None]:
     """Render decision questions into PPLX-Decider prompt token IDs and answer-code indices.
 
@@ -177,6 +179,7 @@ async def render_pplx_decisions(
         controls_ready: Whether ``controls`` was already precomputed for this server.
         added_ids: Optional precomputed set of added-vocabulary token IDs.
         max_input_tokens: Optional EncodeBatcher input limit enforced before label discovery.
+        large_encode_gate: Optional per-frontend concurrency gate for prompts over 1 MiB.
 
     Yields:
         A :class:`RenderedDecision` for each question in request order.
@@ -219,14 +222,15 @@ async def render_pplx_decisions(
             err.index = index
             raise err from exc
         try:
-            ids, label_ids = await asyncio.to_thread(
-                _read_labels,
-                tokenizer,
-                text,
-                labels,
-                added_ids=added_ids,
-                max_prompt_tokens=max_input_tokens,
-                max_context=max_input_tokens,
+            label_kwargs: dict[str, Any] = {
+                "added_ids": added_ids,
+                "max_prompt_tokens": max_input_tokens,
+                "max_context": max_input_tokens,
+            }
+            ids, label_ids = await (
+                large_encode_gate.run(text, _read_labels, tokenizer, text, labels, **label_kwargs)
+                if large_encode_gate is not None
+                else asyncio.to_thread(_read_labels, tokenizer, text, labels, **label_kwargs)
             )
         except DecisionRequestError as exc:
             exc.index = index

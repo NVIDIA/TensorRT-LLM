@@ -29,6 +29,7 @@ from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.encode_batcher import InputTooLongError
 from tensorrt_llm.serve.render.decisions import (
     DecisionRequestError,
+    LargePromptEncodeGate,
     ReadQuestion,
     RenderedDecision,
     _control_pattern,
@@ -96,14 +97,19 @@ def _grouped_distribution(logits: torch.Tensor, groups: list[list[int]]) -> list
     return torch.softmax(scores - scores.max(), dim=0).tolist()
 
 
-def _generation_config_eos_ids(generator: Any) -> frozenset[int]:
-    gen_config = getattr(generator, "_generation_config", None)
-    eos = getattr(gen_config, "eos_token_id", None)
+def _normalize_eos_ids(eos: Any) -> frozenset[int]:
     if isinstance(eos, int) and not isinstance(eos, bool):
         return frozenset({eos})
     if isinstance(eos, (list, tuple, set, frozenset)):
         return frozenset(tid for tid in eos if isinstance(tid, int) and not isinstance(tid, bool))
     return frozenset()
+
+
+def _generator_eos_ids(generator: Any) -> frozenset[int]:
+    gen_config = getattr(generator, "_generation_config", None)
+    return _normalize_eos_ids(getattr(gen_config, "eos_token_id", None)) | _normalize_eos_ids(
+        getattr(generator, "_config_eos_token_id", None)
+    )
 
 
 def _is_prompt_limit_error(message: str) -> bool:
@@ -241,6 +247,9 @@ class GenerationLogitsReadout(DecisionReadout):
     control_pattern_ready: bool = field(default=False, compare=False, repr=False)
     control_markers: dict[int, str] | None = field(default=None, compare=False, repr=False)
     added_token_ids: frozenset[int] | None = field(default=None, compare=False, repr=False)
+    large_encode_gate: LargePromptEncodeGate = field(
+        default_factory=LargePromptEncodeGate, compare=False, repr=False
+    )
     max_choices: int = 255
 
     @classmethod
@@ -296,6 +305,7 @@ class GenerationLogitsReadout(DecisionReadout):
             added_ids=self.added_token_ids,
             max_prompt_tokens=self._effective_prompt_limit(),
             max_context=self.max_context,
+            large_encode_gate=self.large_encode_gate,
         )
 
     async def read(
@@ -313,18 +323,6 @@ class GenerationLogitsReadout(DecisionReadout):
                 context_length=True,
             )
         markers = self.control_markers
-        if markers is None:
-            tokenizer = getattr(server, "tokenizer", None)
-            inner_tokenizer = (
-                getattr(tokenizer, "tokenizer", tokenizer) if tokenizer is not None else None
-            )
-            if inner_tokenizer is not None and callable(
-                getattr(inner_tokenizer, "get_added_vocab", None)
-            ):
-                markers = control_marker_token_ids(
-                    inner_tokenizer,
-                    extra_eos_ids=_generation_config_eos_ids(getattr(server, "generator", None)),
-                )
         try:
             if raw_request is not None or markers:
                 return await _generate_read(
@@ -346,6 +344,9 @@ class PplxHeadReadout(DecisionReadout):
     control_pattern: re.Pattern[str] | None = field(default=None, compare=False, repr=False)
     control_pattern_ready: bool = field(default=False, compare=False, repr=False)
     added_token_ids: frozenset[int] | None = field(default=None, compare=False, repr=False)
+    large_encode_gate: LargePromptEncodeGate = field(
+        default_factory=LargePromptEncodeGate, compare=False, repr=False
+    )
     max_choices: int = PPLX_DECIDER_NUM_LABELS
 
     @classmethod
@@ -404,6 +405,7 @@ class PplxHeadReadout(DecisionReadout):
             controls_ready=self.control_pattern_ready,
             added_ids=self.added_token_ids,
             max_input_tokens=self.max_input_tokens,
+            large_encode_gate=self.large_encode_gate,
         )
 
     async def read(
@@ -449,7 +451,8 @@ def decision_reader(server: OpenAIServer) -> DecisionReadout | None:
         control_pattern_ready=True,
         control_markers=control_marker_token_ids(
             inner_tokenizer,
-            extra_eos_ids=_generation_config_eos_ids(server.generator),
+            template_source=template_source,
+            extra_eos_ids=_generator_eos_ids(server.generator),
             added_tokens=added_tokens,
         ),
         added_token_ids=added_vocab_ids(inner_tokenizer, added_tokens=added_tokens),

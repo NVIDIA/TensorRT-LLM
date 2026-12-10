@@ -6,13 +6,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import re
 import string
-from collections.abc import AsyncGenerator, Iterable, Mapping
+import threading
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from itertools import product
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 import jinja2
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -39,10 +41,78 @@ _PROBE_ASSISTANT = "decision answer 9c4e"
 _OPEN_REASONING_TAGS = (
     ("<think>", "</think>"),
     ("<mm:think>", "</mm:think>"),
+    ("<seed:think>", "</seed:think>"),
     ("<|open|>think<|sep|>", "<|close|>think<|sep|>"),
 )
-_OPEN_REASONING_OPENERS = frozenset(open_tag for open_tag, _ in _OPEN_REASONING_TAGS)
 _OPEN_REASONING_SET = frozenset(tag for pair in _OPEN_REASONING_TAGS for tag in pair)
+_LARGE_PROMPT_ENCODE_CHARS = 1024 * 1024
+_MAX_CONCURRENT_LARGE_ENCODES = 2
+_T = TypeVar("_T")
+
+
+class LargePromptEncodeGate:
+    """Cap concurrent large-prompt worker encodes per frontend, releasing on worker exit."""
+
+    def __init__(
+        self,
+        *,
+        max_concurrent: int = _MAX_CONCURRENT_LARGE_ENCODES,
+        min_chars: int = _LARGE_PROMPT_ENCODE_CHARS,
+    ) -> None:
+        self._max_concurrent = max_concurrent
+        self._min_chars = min_chars
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._sem: asyncio.Semaphore | None = None
+
+    def _semaphore(self, loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
+        if self._sem is None or self._loop is not loop:
+            self._loop = loop
+            self._sem = asyncio.Semaphore(self._max_concurrent)
+        return self._sem
+
+    async def run(self, text: str, fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+        """Run ``fn(*args, **kwargs)`` on the executor, gating prompts over ``min_chars``."""
+        if len(text) <= self._min_chars:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        loop = asyncio.get_running_loop()
+        sem = self._semaphore(loop)
+        await sem.acquire()
+        cancelled = threading.Event()
+        ctx = contextvars.copy_context()
+
+        def _worker() -> _T:
+            if cancelled.is_set():
+                raise asyncio.CancelledError
+            return fn(*args, **kwargs)
+
+        def _run_in_context() -> _T:
+            return ctx.run(_worker)
+
+        try:
+            fut: asyncio.Future[_T] = loop.run_in_executor(None, _run_in_context)
+        except BaseException:
+            sem.release()
+            raise
+
+        def _on_done(done_fut: asyncio.Future[_T]) -> None:
+            sem.release()
+            if cancelled.is_set() and not done_fut.cancelled():
+                try:
+                    done_fut.exception()
+                except asyncio.CancelledError:
+                    pass
+
+        fut.add_done_callback(_on_done)
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            cancelled.set()
+            if fut.done() and not fut.cancelled():
+                try:
+                    fut.exception()
+                except asyncio.CancelledError:
+                    pass
+            raise
 
 
 class DecisionRequestError(ValueError):
@@ -217,10 +287,11 @@ def _control_pattern(
 def control_marker_token_ids(
     tokenizer: Any,
     *,
+    template_source: str | None = None,
     extra_eos_ids: Iterable[int] = (),
     added_tokens: Mapping[str, tuple[int, bool]] | None = None,
 ) -> dict[int, str]:
-    """Return special control-marker and reasoning-opener token IDs, excluding BOS/EOS/PAD/UNK."""
+    """Return escaped control-marker token IDs, excluding BOS/EOS/PAD/UNK and ``extra_eos_ids``."""
     tokens = read_added_tokens(tokenizer) if added_tokens is None else added_tokens
     standard_specials = {
         tid
@@ -231,8 +302,7 @@ def control_marker_token_ids(
     return {
         tid: token
         for token, (tid, is_special) in tokens.items()
-        if _is_control_marker(token)
-        and (is_special or token in _OPEN_REASONING_OPENERS)
+        if _should_escape_marker(token, is_special, template_source)
         and tid not in standard_specials
     }
 
@@ -815,6 +885,7 @@ async def render_generation_decisions(
     added_ids: frozenset[int] | None = None,
     max_prompt_tokens: int | None = None,
     max_context: int | None = None,
+    large_encode_gate: LargePromptEncodeGate | None = None,
 ) -> AsyncGenerator[RenderedDecision, None]:
     """Render decision questions for first-token generation-logit readout.
 
@@ -828,6 +899,7 @@ async def render_generation_decisions(
         added_ids: Optional precomputed set of added-vocabulary token IDs.
         max_prompt_tokens: Optional prompt token budget enforced before label discovery.
         max_context: Optional context length reported in context-length errors.
+        large_encode_gate: Optional per-frontend concurrency gate for prompts over 1 MiB.
 
     Yields:
         A :class:`RenderedDecision` for each question in request order.
@@ -930,15 +1002,17 @@ async def render_generation_decisions(
 
         try:
             if q.kind == "noul":
-                ids, label_ids, label_groups = await asyncio.to_thread(
-                    _read_noul_groups,
-                    tokenizer,
-                    text,
-                    leading_ids=probed.leading_ids,
-                    rendered_labels=probed.rendered,
-                    added_ids=added_ids,
-                    max_prompt_tokens=max_prompt_tokens,
-                    max_context=max_context,
+                noul_kwargs: dict[str, Any] = {
+                    "leading_ids": probed.leading_ids,
+                    "rendered_labels": probed.rendered,
+                    "added_ids": added_ids,
+                    "max_prompt_tokens": max_prompt_tokens,
+                    "max_context": max_context,
+                }
+                ids, label_ids, label_groups = await (
+                    large_encode_gate.run(text, _read_noul_groups, tokenizer, text, **noul_kwargs)
+                    if large_encode_gate is not None
+                    else asyncio.to_thread(_read_noul_groups, tokenizer, text, **noul_kwargs)
                 )
                 yield RenderedDecision(ids, label_ids, None, label_groups=label_groups)
             else:
@@ -948,16 +1022,19 @@ async def render_generation_decisions(
                     if wide_choice
                     else probed.rendered
                 )
-                ids, label_ids = await asyncio.to_thread(
-                    _read_labels,
-                    tokenizer,
-                    text,
-                    labels,
-                    leading_ids=probed.leading_ids,
-                    rendered_labels=rendered_map,
-                    added_ids=added_ids,
-                    max_prompt_tokens=max_prompt_tokens,
-                    max_context=max_context,
+                label_kwargs: dict[str, Any] = {
+                    "leading_ids": probed.leading_ids,
+                    "rendered_labels": rendered_map,
+                    "added_ids": added_ids,
+                    "max_prompt_tokens": max_prompt_tokens,
+                    "max_context": max_context,
+                }
+                ids, label_ids = await (
+                    large_encode_gate.run(
+                        text, _read_labels, tokenizer, text, labels, **label_kwargs
+                    )
+                    if large_encode_gate is not None
+                    else asyncio.to_thread(_read_labels, tokenizer, text, labels, **label_kwargs)
                 )
                 yield RenderedDecision(ids, label_ids, None)
         except ValueError as exc:
