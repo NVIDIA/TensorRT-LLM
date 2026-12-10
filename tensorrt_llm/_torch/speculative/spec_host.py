@@ -12,47 +12,69 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Opt-in native C++17 host loops for speculative sampling and PyExecutor bookkeeping."""
+"""Opt-in native C++ host loops for speculative sampling and spec-stats bookkeeping."""
 
 from __future__ import annotations
 
 import os
-from typing import Any
+from types import ModuleType
 
 from tensorrt_llm.logger import logger
 
-ABI_VERSION, ABI_TAG = 1, "trtllm-spec-host-v1"
+ABI_VERSION = 1
+ABI_TAG = "trtllm-spec-host-v1"
 SPEC_HOST_ACCEL_ENV_VAR = "TLLM_SPEC_HOST_ACCEL"
 SPEC_HOST_FUSED_UPDATE_ENV_VAR = "TLLM_SPEC_HOST_FUSED_UPDATE"
 SPEC_HOST_SCAN_SAMPLE_ENV_VAR = "TLLM_SPEC_HOST_SCAN_SAMPLE"
 SPEC_HOST_ACCUMULATE_STATS_ENV_VAR = "TLLM_SPEC_HOST_ACCUMULATE_STATS"
-SPEC_HOST_FILTER_RESPONSES_ENV_VAR = "TLLM_SPEC_HOST_FILTER_RESPONSES"
 
-_OS_ENVIRON, _ENV_DATA = os.environ, getattr(os.environ, "_data", None)
-_MASTER_B, _SITE_B = SPEC_HOST_ACCEL_ENV_VAR.encode(), {}
-_TRUTHY_B = frozenset((b"1", b"true", b"yes", b"on"))
-_module: Any = None
+_TRUTHY = frozenset(("1", "true", "yes", "on"))
+_FALSY = frozenset(("0", "false", "no", "off"))
+_module: ModuleType | None = None
 _available: bool | None = None
-_engaged, _declined = set(), set()
+
+
+def _parse_bool_env(env_var: str) -> bool | None:
+    """Parse an optional boolean environment variable.
+
+    Returns ``True``/``False`` for recognized values, ``None`` when unset or
+    empty, and warns once before returning ``None`` for unrecognized values.
+    """
+    raw = os.environ.get(env_var)
+    if raw is None:
+        return None
+    norm = raw.strip().lower()
+    if not norm:
+        return None
+    if norm in _TRUTHY:
+        return True
+    if norm in _FALSY:
+        return False
+    logger.warning_once(
+        f"[spec_host] Ignoring unrecognized {env_var}={raw!r}; expected one of 1/true/yes/on or 0/false/no/off",
+        key=("spec_host", "bad_env", env_var, raw),
+    )
+    return None
 
 
 def enabled(site_env: str) -> bool:
-    """Return whether native acceleration for ``site_env`` is opted in (default OFF)."""
-    if isinstance(_ENV_DATA, dict) and os.environ is _OS_ENVIRON:
-        key_b = _SITE_B.get(site_env) or _SITE_B.setdefault(site_env, site_env.encode())
-        raw_b = _ENV_DATA.get(key_b)
-        raw_b = _ENV_DATA.get(_MASTER_B) if raw_b is None else raw_b
-        return raw_b is not None and (raw_b == b"1" or raw_b.strip().lower() in _TRUTHY_B)
-    raw = os.environ.get(site_env)
-    raw = os.environ.get(SPEC_HOST_ACCEL_ENV_VAR) if raw is None else raw
-    return raw is not None and raw.strip().lower() in ("1", "true", "yes", "on")
+    """Return whether native acceleration for ``site_env`` is opted in (default OFF).
+
+    Args:
+        site_env: Per-loop environment variable name overriding ``TLLM_SPEC_HOST_ACCEL``.
+    """
+    site_val = _parse_bool_env(site_env)
+    if site_val is not None:
+        return site_val
+    return bool(_parse_bool_env(SPEC_HOST_ACCEL_ENV_VAR))
 
 
 def available() -> bool:
     """Return whether ``bindings.internal.spec_host`` is loaded with the expected ABI."""
     global _module, _available
     if _available is None:
-        reason, module = None, None
+        reason: str | None = None
+        module: ModuleType | None = None
         try:
             from tensorrt_llm.bindings.internal import spec_host as loaded
         except ImportError as error:
@@ -63,31 +85,57 @@ def available() -> bool:
             reason = None if module is not None else f"ABI {tag!r}/{ver}"
         _module, _available = module, module is not None
         if not _available:
-            logger.warning(
-                f"Native speculative host bindings unavailable ({reason}); using Python."
+            logger.warning_once(
+                f"Native speculative host bindings unavailable ({reason}); using Python.",
+                key=("spec_host", "unavailable", reason),
             )
     return _available
 
 
-def get(site_env: str) -> Any:
+def get(site_env: str) -> ModuleType | None:
+    """Return the native ``spec_host`` submodule when ``site_env`` is enabled and ABI-compatible.
+
+    Args:
+        site_env: Per-loop environment variable controlling the calling site.
+    """
     return _module if enabled(site_env) and available() else None
 
 
 def log_engaged(item: str, site: str) -> None:
-    if item not in _engaged:
-        _engaged.add(item)
-        logger.info(f"[spec_host] {item} engaged: {site} ({ABI_TAG})")
+    """Log once at INFO when a native loop first engages.
+
+    Args:
+        item: Native helper name (e.g. ``fused_update``).
+        site: Python call site label.
+    """
+    logger.info_once(
+        f"[spec_host] {item} engaged: {site} ({ABI_TAG})",
+        key=("spec_host", "engaged", item),
+    )
 
 
 def log_declined(item: str, reason: str) -> None:
-    if (item, reason) not in _declined:
-        _declined.add((item, reason))
-        logger.warning(f"[spec_host] {item} declined: {reason}; falling back to Python")
+    """Log once at WARNING when a native loop declines and falls back to Python.
+
+    Args:
+        item: Native helper name (e.g. ``fused_update``).
+        reason: Specific gate failure or fallback reason.
+    """
+    logger.warning_once(
+        f"[spec_host] {item} declined: {reason}; falling back to Python",
+        key=("spec_host", "declined", item, reason),
+    )
 
 
 def counters() -> dict[str, int]:
+    """Return native invocation, decline, generic-type, and cache-hit counters."""
     return _module.counters() if available() else {}
 
 
 def type_check(tp: type) -> tuple[bool, str]:
+    """Check whether ``tp`` satisfies the plain-``__dict__`` invariant for ``fused_update``.
+
+    Args:
+        tp: Python request class to inspect.
+    """
     return _module.type_check(tp) if available() else (False, "native spec_host unavailable")
