@@ -961,7 +961,7 @@ def _run_fc2(
             gemm1_output_scale.view(torch.uint8),
             args.gemm2_weights.view(torch.uint8),
             args.gemm2_weights_scale.view(torch.uint8),
-            None if mx else args.output2_scale_scalar,
+            None if mx else getattr(args, "output2_scale_scalar", None),
             cta_batch,
             cta_limit,
             num_ctas.view(-1),
