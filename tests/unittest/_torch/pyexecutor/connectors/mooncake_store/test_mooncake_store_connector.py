@@ -373,7 +373,7 @@ class IdentityLookup:
 
 def resolved_save(worker, transfers):
     """What `wait_for_save` resolves on the executor thread, for `_put`."""
-    return worker._resolve(transfers, for_load=False)
+    return worker._resolve_save(transfers)
 
 
 def make_request(
@@ -1827,17 +1827,20 @@ def test_codec_save_encodes_only_the_pages_the_pool_lacks(store_config, fake_sto
         stored, fresh, later = b"\x01" * 16, b"\x02" * 16, b"\x03" * 16
         fake_store.objects.add(worker._namespaces[0].key(stored))
         worker._put(
-            [
-                RequestTransfers(
-                    1,
-                    [
-                        PageTransfer(stored, 0, 1),
-                        PageTransfer(fresh, 0, 3),
-                        PageTransfer(fresh, 1, 5),
-                        PageTransfer(later, 0, 2),
-                    ],
-                )
-            ]
+            resolved_save(
+                worker,
+                [
+                    RequestTransfers(
+                        1,
+                        [
+                            PageTransfer(stored, 0, 1),
+                            PageTransfer(fresh, 0, 3),
+                            PageTransfer(fresh, 1, 5),
+                            PageTransfer(later, 0, 2),
+                        ],
+                    )
+                ],
+            )
         )
         arena = worker._save_arena.base
         expected_keys = [
@@ -1863,7 +1866,7 @@ def test_codec_save_of_pages_already_stored_encodes_nothing(store_config, fake_s
     with make_worker(fake_store, layout=codec_layout(codec)) as worker:
         block_hash = b"\x04" * 16
         fake_store.objects.add(worker._namespaces[0].key(block_hash))
-        worker._put([RequestTransfers(1, [PageTransfer(block_hash, 0, 1)])])
+        worker._put(resolved_save(worker, [RequestTransfers(1, [PageTransfer(block_hash, 0, 1)])]))
     assert codec.calls == []
     assert fake_store.put_calls == []
 
@@ -1920,8 +1923,10 @@ def test_codec_refuses_a_page_index_outside_the_layer_group(store_config, fake_s
     """The codec addresses pages unchecked, so a bad index must not reach it."""
     codec = FakeCodec({0: 24})
     with make_worker(fake_store, layout=codec_layout(codec, num_slots=8)) as worker:
+        # Block 0 resolves to slot 8 of a layer group that has 8.
+        worker.bind_page_index_lookup(lambda request_id: [[8]])
         with pytest.raises(IndexError, match="out of range"):
-            worker._put([RequestTransfers(1, [PageTransfer(b"\x08" * 16, 0, 8)])])
+            resolved_save(worker, [RequestTransfers(1, [PageTransfer(b"\x08" * 16, 0, 0)])])
     assert codec.calls == []
     assert fake_store.exist_calls == []
 
@@ -1965,7 +1970,14 @@ def test_codec_save_alternates_arena_halves(store_config, fake_store):
     with make_worker(fake_store, layout=codec_layout(codec)) as worker:
         hashes = [bytes([index + 1]) * 16 for index in range(3)]
         worker._put(
-            [RequestTransfers(1, [PageTransfer(h, 0, page) for h, page in zip(hashes, [4, 5, 6])])]
+            resolved_save(
+                worker,
+                [
+                    RequestTransfers(
+                        1, [PageTransfer(h, 0, page) for h, page in zip(hashes, [4, 5, 6])]
+                    )
+                ],
+            )
         )
         arena, half = worker._save_arena.base, worker._save_arena.capacity // 2
         expected_keys = [[worker._namespaces[0].key(h)] for h in hashes]
@@ -2096,7 +2108,14 @@ def test_codec_save_writes_every_page_when_the_probe_answers_short(
         monkeypatch.setattr(fake_store, "batch_is_exist", lambda keys: [1])
         hashes = [bytes([index + 12]) * 16 for index in range(2)]
         worker._put(
-            [RequestTransfers(1, [PageTransfer(h, 0, page) for h, page in zip(hashes, [4, 5])])]
+            resolved_save(
+                worker,
+                [
+                    RequestTransfers(
+                        1, [PageTransfer(h, 0, page) for h, page in zip(hashes, [4, 5])]
+                    )
+                ],
+            )
         )
         expected = [worker._namespaces[0].key(h) for h in hashes]
     assert fake_store.put_calls[0][0] == expected
@@ -2148,7 +2167,9 @@ def test_codec_save_drains_save_stream_when_store_put_raises(store_config, fake_
         transfer = RequestTransfers(1, [PageTransfer(h, 0, p) for h, p in zip(hashes, [4, 5])])
         with worker._save_lock:
             worker._outstanding_saves[1] += 1
-        worker._save_queue.put((SimpleNamespace(synchronize=lambda: None), [transfer]))
+        worker._save_queue.put(
+            (SimpleNamespace(synchronize=lambda: None), [1], resolved_save(worker, [transfer]))
+        )
 
         try:
             assert sync_entered.wait(timeout=5.0), "failed put did not reach save-stream sync"
@@ -2395,7 +2416,7 @@ def test_codec_transfers_use_host_base_for_store_and_device_base_for_codec(
         assert load_host != load_dev and save_host != save_dev
         assert [addr for addr, _ in fake_store.registered] == [load_host, save_host]
 
-        worker._put([RequestTransfers(1, [PageTransfer(block_hash, 0, 3)])])
+        worker._put(resolved_save(worker, [RequestTransfers(1, [PageTransfer(block_hash, 0, 3)])]))
         assert fake_store.put_calls[-1][1] == [[save_host]]
         assert codec.calls[-1][0] == "encode" and codec.calls[-1][2] == save_dev
 
