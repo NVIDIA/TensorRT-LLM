@@ -6696,6 +6696,98 @@ class TestContextChunkCap:
         assert ids(out.context_requests) == [0]
         assert req.context_chunk_size == 1000
 
+    def test_cap_between_snapshot_and_prompt_end_keeps_snapshot_boundary(self):
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        mgr.inforward_snapshot_max_tail = 512
+        mgr.inforward_snapshot_min_main = 1
+        mgr.inforward_snapshot_rows = 1
+        cap = ContextChunkCapConfig(max_tokens_per_request=4352, min_waiting_requests=0)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=8192,
+            ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 256),
+            context_chunk_cap=cap,
+        )
+        req = make_ctx_request(0, context_remaining_length=4400, prompt_len=4400)
+        req.expect_snapshot_points = [4096]
+        req.py_mamba_inforward_snapshot_point = None
+        out = sched.schedule_request([req], set())
+        assert ids(out.context_requests) == [0]
+        assert req.context_chunk_size == 4096
+        assert req.py_mamba_inforward_snapshot_point is None
+
+        # When the cap covers the entire prompt, in-forward snapshot fusion proceeds.
+        wide_cap = ContextChunkCapConfig(max_tokens_per_request=4608, min_waiting_requests=0)
+        sched_wide = make_scheduler(
+            mgr,
+            max_num_tokens=8192,
+            ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 256),
+            context_chunk_cap=wide_cap,
+        )
+        req2 = make_ctx_request(1, context_remaining_length=4400, prompt_len=4400)
+        req2.expect_snapshot_points = [4096]
+        req2.py_mamba_inforward_snapshot_point = None
+        out2 = sched_wide.schedule_request([req2], set())
+        assert ids(out2.context_requests) == [1]
+        assert req2.context_chunk_size == 4400
+        assert req2.py_mamba_inforward_snapshot_point == 4096
+
+    def test_cap_mm_block_snaps_down_when_valid_and_overflows_only_at_left_edge(self):
+        import torch
+
+        def _mm_req(request_id, prompt_len, start, end):
+            req = make_ctx_request(
+                request_id, context_remaining_length=prompt_len, prompt_len=prompt_len
+            )
+            mask = torch.zeros(prompt_len, dtype=torch.int64)
+            mask[start:end] = 1
+            req.py_multimodal_data = {
+                "mm_bidirectional_blocks": True,
+                "multimodal_embed_mask_cumsum": mask.cumsum(0),
+            }
+            return req
+
+        # Block [192, 320): snap-down to 192 is valid, so cap=256 is respected.
+        sched = self._make(max_tokens_per_request=256, min_waiting_requests=0, max_num_tokens=1024)
+        req_down = _mm_req(0, 1024, 192, 320)
+        out = sched.schedule_request([req_down], set())
+        assert ids(out.context_requests) == [0]
+        assert req_down.context_chunk_size == 192
+
+        # Block [8, 317): snap-down rounds to 0 <= lo, so overflow past cap to 320 is permitted.
+        req_up = _mm_req(1, 1024, 8, 317)
+        out = sched.schedule_request([req_up], set())
+        assert ids(out.context_requests) == [1]
+        assert req_up.context_chunk_size == 320
+
+        # Block [8, 317) when remaining budget is only 300 (fits max_context_length) is deferred.
+        tight = self._make(max_tokens_per_request=256, min_waiting_requests=0, max_num_tokens=556)
+        filler = make_ctx_request(2, context_remaining_length=256, prompt_len=256)
+        req_skip = _mm_req(3, 1024, 8, 317)
+        out = tight.schedule_request([filler, req_skip], set())
+        assert ids(out.context_requests) == [2]
+
+    def test_cap_exempts_atomic_remote_destination_replay(self):
+        sched = self._make(max_tokens_per_request=256, min_waiting_requests=0, max_num_tokens=1024)
+        req = make_ctx_request(0, context_remaining_length=512, prompt_len=512)
+        req.py_csa2_remote_tail_mode = "destination"
+        out = sched.schedule_request([req], set())
+        assert ids(out.context_requests) == [0]
+        assert req.context_chunk_size == 512
+
+    def test_cap_does_not_count_encoder_requests_toward_min_waiting(self):
+        sched = self._make(max_tokens_per_request=256, min_waiting_requests=2, max_num_tokens=2048)
+        enc1 = make_ctx_request(0, context_remaining_length=128)
+        enc1.state_value = sched._encoder_init_state_value
+        enc1.encoder_output_len = 128
+        enc2 = make_ctx_request(1, context_remaining_length=128)
+        enc2.state_value = sched._encoder_init_state_value
+        enc2.encoder_output_len = 128
+        ctx = make_ctx_request(2, context_remaining_length=1000)
+        out = sched.schedule_request([enc1, enc2, ctx], set())
+        assert ids(out.context_requests) == [2]
+        assert ctx.context_chunk_size == 1000
+
 
 class TestLongContextDemotionProbe:
     """context_demotion_probe: unrouted context servers probe uncached prefill once."""

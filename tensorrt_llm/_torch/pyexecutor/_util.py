@@ -5881,8 +5881,7 @@ def create_py_executor_resources(
             # Non-ADP disaggregated context servers probe prefix reuse directly.
             context_demotion_probe=(is_disagg
                                     and _disagg_role(llm_args) == "context"
-                                    and not mapping.enable_attention_dp
-                                    and mapping.has_cp_ulysses()),
+                                    and not mapping.enable_attention_dp),
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):

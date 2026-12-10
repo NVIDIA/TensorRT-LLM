@@ -982,8 +982,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         # requests_list: phase 1 walks that list by index, pending_ctx is this
         # loop's own.
         arrival_ctx = pending_ctx
+        waiting_ctx_count = sum(
+            1 for req in pending_ctx if req.state_value == self._context_init_state_value
+        )
         self._ctx_req_chunk_cap_active = (
-            self._ctx_req_chunk_cap > 0 and len(pending_ctx) >= self._ctx_req_chunk_cap_min_waiting
+            self._ctx_req_chunk_cap > 0 and waiting_ctx_count >= self._ctx_req_chunk_cap_min_waiting
         )
         demoted_ids: set[int] = set()
         if self._ctx_demote_uncached_tokens:
@@ -1980,6 +1983,20 @@ class KVCacheV2Scheduler(RequestScheduler):
             remaining_budget -= replay_tokens
             if remaining_budget <= 0:
                 return ScheduleAction.SKIP, 0, False
+        hard_budget = remaining_budget
+        if self.max_context_length is not None:
+            max_new = self.max_context_length - replay_tokens
+            hard_budget = max_new if hard_budget is None else min(hard_budget, max_new)
+        # Run exactly the pre-grown chunk, or wait for a pass with enough budget;
+        # a longer chunk would grow the capacity again before the history catches up.
+        pregrown = self._pregrown_context_tokens(req)
+        destination = req.py_csa2_remote_tail_mode == "destination"
+        limit = None if pregrown > 0 or destination else self._context_chunk_limit()
+        sizing_budget = (
+            hard_budget
+            if limit is None
+            else (limit if hard_budget is None else min(hard_budget, limit))
+        )
         if force_chunk:
             # Snapshot boundaries can be shorter than chunk_unit_size.
             assert isinstance(req.expect_snapshot_points, list)
@@ -1987,7 +2004,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             chunk_size = _get_forced_context_chunk_size(req)
             budget_context_remaining = context_remaining
             if self._inforward_snapshot_rows_left > 0 and not has_recovery:
-                inforward_point = self._inforward_snapshot_point(req, chunk_size, remaining_budget)
+                inforward_point = self._inforward_snapshot_point(req, chunk_size, sizing_budget)
                 if inforward_point is not None:
                     chunk_size = context_remaining
         else:
@@ -1996,26 +2013,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if self.enable_prefix_aware_scheduling or has_recovery
                 else pre_prepare_context_remaining
             )
-            chunk_size = (
-                min(remaining_budget, budget_context_remaining)
-                if remaining_budget is not None
-                else budget_context_remaining
-            )
+            chunk_size = budget_context_remaining
 
-        if self.max_context_length is not None:
-            chunk_size = min(chunk_size, self.max_context_length - replay_tokens)
-
-        chunk_size = min(
-            chunk_size, remaining_budget if remaining_budget is not None else chunk_size
-        )
-
-        # Run exactly the pre-grown chunk, or wait for a pass with enough budget;
-        # a longer chunk would grow the capacity again before the history catches up.
-        pregrown = self._pregrown_context_tokens(req)
-        # Apply per-request cap unless replaying a pre-grown chunk.
-        limit = self._context_chunk_limit()
-        if limit is not None and pregrown == 0:
-            chunk_size = min(chunk_size, limit)
+        if sizing_budget is not None:
+            chunk_size = min(chunk_size, sizing_budget)
 
         # Round down to chunk_unit_size boundary only when not hitting the end
         # or a checkpoint.
@@ -2039,7 +2040,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # first sized, and either snap direction would break the exact replay.
         if pregrown == 0:
             chunk_size = self._align_chunk_to_mm_block(
-                req, chunk_size, remaining_budget, context_remaining
+                req, chunk_size, hard_budget, context_remaining, limit=limit
             )
         # Alignment returns 0 when neither snap-up nor snap-down can preserve
         # bidirectional MM attention this iteration — defer the request rather
@@ -2262,6 +2263,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         chunk_size: int,
         remaining_budget: Optional[int],
         context_remaining: int,
+        limit: Optional[int] = None,
     ) -> int:
         """Adjust *chunk_size* so a boundary never lands inside a multimodal
         soft-token run that requires intact bidirectional attention.
@@ -2389,15 +2391,23 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         up_fits_remaining = up_chunk_size <= context_remaining
 
-        if up_fits_budget and up_fits_max_ctx and up_fits_remaining and up_chunk_size > chunk_size:
-            return up_chunk_size
-
         # --- snap-down fallback ---
         # Round down to unit_size so the next chunk starts on a kv-block boundary.
         if unit_size > 0:
             down_block_start = (block_start_abs // unit_size) * unit_size
         else:
             down_block_start = block_start_abs
+
+        # Allow snap-up past a per-request cap only when snap-down would zero the chunk.
+        up_fits_limit = limit is None or up_chunk_size <= limit or down_block_start <= lo
+        if (
+            up_fits_budget
+            and up_fits_max_ctx
+            and up_fits_remaining
+            and up_fits_limit
+            and up_chunk_size > chunk_size
+        ):
+            return up_chunk_size
 
         if down_block_start <= lo:
             logger.warning(
