@@ -1918,6 +1918,40 @@ def test_kill_switch_must_agree_across_ranks(monkeypatch):
     assert splits == [1, 1] and started == []
 
 
+def test_failed_donor_launch_starts_no_worker(monkeypatch):
+    # A delayed donor thread that cannot launch fails construction before the
+    # executor loop starts, so a retry in the same process does not inherit a
+    # running worker that nothing can shut down.
+    creator = _creator()
+    timer = SimpleNamespace(phase=lambda *args, **kwargs: contextlib.nullcontext())
+    order = []
+    executor = SimpleNamespace(start_worker=lambda: order.append("worker"))
+    donor = make_donor([shd.DonorShare(0, 8 * GIB, 2 * GIB)], late_delay_seconds=5)
+    donor.start_startup()
+    donor.wait_startup()
+
+    def no_thread(self):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shd.threading.Thread, "start", no_thread)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            creator._start_worker(executor, donor, timer, {})
+    assert order == []
+    assert donor.close()
+
+    # The retry launches the donor thread, then starts exactly one worker.
+    retry = make_donor([shd.DonorShare(0, 8 * GIB, 2 * GIB)], late_delay_seconds=5)
+    retry.start_startup()
+    retry.wait_startup()
+    creator._start_worker(executor, retry, timer, {})
+    assert order == ["worker"] and retry._late_thread.is_alive()
+    assert retry.close()
+    # Without a delay the late share was registered before the loop starts.
+    creator._start_worker(executor, None, timer, {})
+    assert order == ["worker", "worker"]
+
+
 def test_failed_construction_keeps_another_executors_donor(monkeypatch):
     creator = _construction_creator(monkeypatch)
     existing = SimpleNamespace(close=lambda: True)

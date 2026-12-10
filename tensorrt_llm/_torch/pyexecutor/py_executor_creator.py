@@ -1957,13 +1957,8 @@ def _create_py_executor(
                 _register_store_host_donor_late(py_executor, store_host_donor,
                                                 dist)
         if start_worker:
-            with _startup_timer.phase("executor_start_worker",
-                                      metrics=creation_metrics,
-                                      metric_name="worker_start_seconds"):
-                py_executor.start_worker()
-            if (store_host_donor is not None
-                    and store_host_donor.late_delay_seconds > 0):
-                store_host_donor.schedule_late()
+            _start_worker(py_executor, store_host_donor, _startup_timer,
+                          creation_metrics)
     except BaseException:
         if getattr(py_executor, "_openengine_node_server", None) is not None:
             py_executor._openengine_node_server.close()
@@ -2109,6 +2104,23 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
     _fleet_vote(dist, donor.wait_startup)
     if donor.late_delay_seconds == 0:
         _fleet_vote(dist, donor.register_late)
+
+
+def _start_worker(py_executor: PyExecutor, donor: Optional[StoreHostDonor],
+                  startup_timer: _StartupTimer, metrics: dict[str,
+                                                              float]) -> None:
+    """Start the executor loop, launching a delayed donor thread first.
+
+    A donor thread that cannot start then fails construction before any
+    executor loop runs, so the caller is not left with a running worker it
+    has no executor to shut down.
+    """
+    if donor is not None and donor.late_delay_seconds > 0:
+        donor.schedule_late()
+    with startup_timer.phase("executor_start_worker",
+                             metrics=metrics,
+                             metric_name="worker_start_seconds"):
+        py_executor.start_worker()
 
 
 @functools.wraps(_create_py_executor_impl)
