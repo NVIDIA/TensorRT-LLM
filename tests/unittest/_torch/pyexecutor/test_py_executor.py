@@ -60,11 +60,13 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.py_executor import (
+    _GPU_MEM_USAGE_REFRESH_INTERVAL_S,
     ATTENTION_DP_DUMMY_REQUEST_ID,
     BatchState,
     EncoderStepResult,
     PyExecutor,
     _ADPForwardIntent,
+    _GpuMemUsageSampler,
 )
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
@@ -616,6 +618,7 @@ def test_context_model_capacity_profile_uses_real_dummy_requests(
     is_warmup: bool, has_transceiver: bool
 ) -> None:
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
 
     model_engine = types.SimpleNamespace(
@@ -658,7 +661,7 @@ def test_context_model_capacity_profile_uses_real_dummy_requests(
     if not has_transceiver:
         executor.kv_cache_transceiver = None
     executor.max_beam_width = 1
-    executor.kv_cache_manager = None
+    executor.kv_cache_manager = Mock(spec=KVCacheManagerV2)
     executor.sampler = Mock()
     executor._configure_csa2_remote_tail = types.MethodType(
         PyExecutor._configure_csa2_remote_tail, executor
@@ -832,6 +835,7 @@ def test_context_model_without_decoder_requires_replay_configuration(
         ("py_beam_width", 2, "requires beam_width == 1"),
         ("py_return_context_logits", True, "does not support context logits"),
         ("py_multimodal_data", {"image": object()}, "supports text prompts only"),
+        ("py_prompt_embeds", object(), "does not support prompt_embeds"),
     ],
 )
 def test_remote_tail_short_prompt_rejects_unsupported_requests(
@@ -841,6 +845,19 @@ def test_remote_tail_short_prompt_rejects_unsupported_requests(
     setattr(request, field, value)
 
     with pytest.raises(ValueError, match=message):
+        PyExecutor._configure_csa2_remote_tail(executor, request)
+
+
+def test_remote_tail_destination_rejects_prompt_embeds_identity() -> None:
+    # A generation-only request carries the rows' identity but no rows to replay.
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    executor, request = _make_remote_tail_executor_and_request(64, context_only=False)
+    request.py_llm_request_type = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+    request.py_disaggregated_params.remote_tail_start = 0
+    request.py_prompt_embeds = build_prompt_embeds([0] * 64, torch.ones(64, 4))[1].identity_only()
+
+    with pytest.raises(ValueError, match="does not support prompt_embeds"):
         PyExecutor._configure_csa2_remote_tail(executor, request)
 
 
@@ -1290,6 +1307,7 @@ def test_free_request_resources_releases_target_and_draft_model_state() -> None:
     executor.model_engine = types.SimpleNamespace(model=target)
     executor.draft_model_engine = types.SimpleNamespace(model=draft)
     executor.resource_manager = Mock()
+    executor.kv_connector_manager = None
     executor._prefetched_request_ids = {41}
     executor.enable_attention_dp = False
     executor._disagg_coordinator = Mock()
@@ -2161,6 +2179,7 @@ def test_getter_methods(mock_executor):
 
 def _make_executor_with_kv_cache_manager(kv_cache_manager: object | None) -> PyExecutor:
     executor = PyExecutor.__new__(PyExecutor)
+    executor.kv_cache_transceiver = None
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
     executor.resource_manager = Mock()
@@ -3449,6 +3468,7 @@ class _ResponseStub:
         self._response_channel = ResponseChannel()
         self.is_shutdown = False
         self._event_loop_error = None
+        self._fatal_error = None
         # Set when the stashed error is handed to a caller: that is what tells
         # the rank-crash kill the crash was already reported and the world does
         # not need tearing down.
@@ -3456,6 +3476,9 @@ class _ResponseStub:
 
     # Bind the real production method so the test exercises real code.
     _await_single_response = PyExecutor._await_single_response
+    # And the members it reads: the terminal error and the delivery mark.
+    execution_error = PyExecutor.execution_error
+    _mark_loop_error_delivered = PyExecutor._mark_loop_error_delivered
 
 
 class TestAwaitSingleResponseShutdown:
@@ -3672,6 +3695,9 @@ def _make_adp_executor(
     tp_size: int = 2,
 ) -> PyExecutor:
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor._num_skipped_forward_ctx_chunks = 0
+    executor._num_reverted_ctx_tokens = 0
     executor.enable_attention_dp = enable_attention_dp
     executor.kv_cache_transceiver = kv_cache_transceiver
     executor.is_warmup = is_warmup
@@ -4093,9 +4119,7 @@ def _run_non_adp_fetch(active_requests, *, exclude_retiring_requests, max_num_ac
         _num_embeddings=1234,
     )
     seen = {}
-    stub._cancel_queued_context_requests = types.MethodType(
-        PyExecutor._cancel_queued_context_requests, stub
-    )
+    stub._cancel_queued_requests = types.MethodType(PyExecutor._cancel_queued_requests, stub)
     stub._fetch_and_enqueue_requests = lambda waiting_queue, live, **kw: seen.update(live=live)
 
     def _pop(waiting_queue, total_num_active_requests, all_ranks_num_active_requests):
@@ -4188,7 +4212,7 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
     for name in (
         "_get_request_admission_capacity",
         "_pop_from_waiting_queue",
-        "_cancel_queued_context_requests",
+        "_cancel_queued_requests",
     ):
         setattr(stub, name, types.MethodType(getattr(PyExecutor, name), stub))
     live = []
@@ -4925,7 +4949,7 @@ def test_pad_empty_batch_dummy_is_excluded_from_gen_alloc_revert():
     assert reverted == [real_gen_request]
 
 
-def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse():
+def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse() -> None:
     # The V2 scheduler grows both pools together, so a skipped batch hands both
     # back. Attention DP keeps one unified pool and never reaches this pairing.
     stub = object.__new__(PyExecutor)
@@ -4946,6 +4970,40 @@ def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse():
 
     stub.kv_cache_manager.revert_allocate_generation.assert_called_once_with(gen_request)
     stub.draft_kv_cache_manager.revert_allocate_generation.assert_called_once_with(gen_request)
+
+
+@pytest.mark.parametrize("capacity_only", [False, True])
+@pytest.mark.parametrize("reported", [False, True])
+def test_skipped_context_chunk_keeps_pages_a_moving_connector_was_told_about(
+    monkeypatch: pytest.MonkeyPatch, reported: bool, capacity_only: bool
+) -> None:
+    # Shrinking a reported context allocation frees pages the connector still
+    # addresses, and a same-length retry would not report their replacements.
+    stub = object.__new__(PyExecutor)
+    stub.kv_connector_manager = Mock(capacity_only=capacity_only)
+    stub._is_kv_manager_v2 = True
+    stub.kv_cache_manager = Mock()
+    stub.enable_joint_kv_cache_reuse = False
+    context_request = _make_adp_request(LlmRequestState.CONTEXT_INIT, request_id=5)
+    context_request.py_connector_allocation_reported = reported
+    context_request.is_dummy = False
+    context_request.context_chunk_size = 4
+    scheduled_batch = ScheduledRequests()
+    scheduled_batch.append_context_request(context_request)
+    assert scheduled_batch.context_requests == [context_request]
+    # A KV-moving connector finishes the skipped forward's loads on the current stream.
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock)
+
+    PyExecutor._revert_unexecuted_alloc(stub, scheduled_batch)
+
+    if reported and not capacity_only:
+        stub.kv_cache_manager.keep_context_allocation.assert_called_once_with(context_request)
+        stub.kv_cache_manager.revert_unexecuted_context_chunk.assert_not_called()
+    else:
+        stub.kv_cache_manager.revert_unexecuted_context_chunk.assert_called_once_with(
+            context_request
+        )
+        stub.kv_cache_manager.keep_context_allocation.assert_not_called()
 
 
 def test_reset_prefix_cache_clears_target_and_draft_reuse_trees():
@@ -5382,7 +5440,7 @@ def test_sleep_rebuild_waits_for_all_tagged_dependencies(
 
 
 class TestPendingTransferResponseFlush:
-    def test_rank_local_fatal_error_does_not_issue_adp_response_gather(self):
+    def test_rank_local_fatal_error_does_not_issue_adp_response_gather(self) -> None:
         """A lone fatal rank must fail locally rather than desynchronize TP."""
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
@@ -5412,7 +5470,7 @@ class TestPendingTransferResponseFlush:
         executor._enqueue_responses.assert_not_called()
         executor.executor_request_queue.enqueue_shutdown_request.assert_called_once_with()
 
-    def test_adp_flush_participates_with_an_empty_response_list(self):
+    def test_adp_flush_participates_with_an_empty_response_list(self) -> None:
         """Ranks without an error still join the synchronized response gather."""
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
@@ -5426,7 +5484,7 @@ class TestPendingTransferResponseFlush:
 
         executor._enqueue_responses.assert_called_once_with([])
 
-    def test_flush_delivers_and_clears_buffered_responses(self):
+    def test_flush_delivers_and_clears_buffered_responses(self) -> None:
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
         executor.dense_dwdp_manager = None
@@ -5441,7 +5499,7 @@ class TestPendingTransferResponseFlush:
         executor._enqueue_responses.assert_called_once_with(responses)
         assert executor._pending_transfer_responses == []
 
-    def test_rank_zero_keeps_result_queue_until_buffered_error_flushes(self):
+    def test_rank_zero_keeps_result_queue_until_buffered_error_flushes(self) -> None:
         """A queued client receives a rank-0 ADP error before cleanup."""
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
@@ -6198,3 +6256,95 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor._handle_responses(emit_first_iter=False)
     assert len(executor._response_channel.responses[42]) == 2
     assert executor._terminate_request.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("kv_is_v2", "draft_kind", "cross_kind", "transceiver_reads", "expected"),
+    [
+        (True, None, None, None, False),
+        (True, "v2", "v2", False, False),
+        (False, None, None, None, True),
+        (True, "v1", None, False, True),
+        (True, None, "v1", False, True),
+        (True, None, None, True, True),
+    ],
+)
+def test_track_unique_tokens_contract(
+    kv_is_v2: bool,
+    draft_kind: str | None,
+    cross_kind: str | None,
+    transceiver_reads: bool | None,
+    expected: bool,
+) -> None:
+    """Pure V2 KV managers (even with block reuse) skip C++ UniqueToken tracking,
+    while V1 managers and unique-token-reading transceivers keep it enabled."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    def _make_v2():
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.enable_block_reuse = True
+        return mgr
+
+    def _make_optional(kind: str | None):
+        if kind == "v2":
+            return _make_v2()
+        if kind == "v1":
+            return types.SimpleNamespace(enable_block_reuse=False)
+        return None
+
+    kv_mgr = _make_v2() if kv_is_v2 else types.SimpleNamespace(enable_block_reuse=False)
+    draft_mgr = _make_optional(draft_kind)
+    cross_mgr = _make_optional(cross_kind)
+    transceiver = (
+        None
+        if transceiver_reads is None
+        else types.SimpleNamespace(reads_unique_tokens=transceiver_reads)
+    )
+    assert (
+        PyExecutor._should_track_unique_tokens(kv_mgr, draft_mgr, cross_mgr, transceiver)
+        is expected
+    )
+
+
+def test_gpu_mem_usage_sampler_throttles_within_interval_and_refreshes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First query reads mem_get_info; calls inside the interval reuse cache; expiry refreshes."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+
+    now = [100.0]
+    samples = iter([(300, 1000), (200, 1000), (100, 1000)])
+    calls = 0
+
+    def fake_mem_get_info() -> tuple[int, int]:
+        nonlocal calls
+        calls += 1
+        return next(samples)
+
+    monkeypatch.setattr(py_executor_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "mem_get_info", fake_mem_get_info)
+
+    sampler = _GpuMemUsageSampler()
+    interval = _GPU_MEM_USAGE_REFRESH_INTERVAL_S
+
+    assert sampler.get() == 700
+    assert calls == 1
+
+    # Still within the refresh interval: returns cached value without querying CUDA.
+    now[0] = 100.0 + interval - 1e-3
+    assert sampler.get() == 700
+    assert calls == 1
+
+    # Exact expiry triggers a fresh query and advances the next refresh deadline.
+    now[0] = 100.0 + interval
+    assert sampler.get() == 800
+    assert calls == 2
+
+    now[0] = 100.0 + 2.0 * interval - 0.5
+    assert sampler.get() == 800
+    assert calls == 2
+
+    # Past the refreshed interval triggers another update.
+    now[0] = 100.0 + 3.0 * interval
+    assert sampler.get() == 900
+    assert calls == 3

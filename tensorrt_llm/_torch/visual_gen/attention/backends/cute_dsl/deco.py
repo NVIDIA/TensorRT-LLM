@@ -12,39 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DeCo-Attention CuTe DSL backend for visual generation models.
+"""DeCo-Attention for VisualGen diffusion self-attention.
 
-Self-attention on the DeCo-Attention kernels (``cute_dsl_kernels.blackwell.deco_attention``):
-NVFP4 Q/K with compensation channels for the quantization error of the scores, and V smoothed
-over blocks of keys and quantized to FP8 or NVFP4 (``v_dtype``; ``supported_v_dtypes()`` lists
-the formats of the current GPU). The backend is a complete attention layer: a model builds it
-like any other backend.
+The CuTe DSL kernels take BF16 Q/K/V in [B, S, H, 128] layout. VisualGen routes
+cross-attention layers to VANILLA. Self-attention interprets a key padding mask as
+one valid prefix per sample, including GQA layers that delegate to VANILLA.
 
-* Kernel calls: one sequence attending itself, bfloat16 q, k and v of one shape
-  ``[B, S, H, 128]`` on a CUDA device, at least ``MIN_SEQ_LEN`` rows, no mask other than padding.
-  The backend runs the kernel package's default compensation rank of 32.
-  ``QuantAttentionConfig`` does not offer a rank field yet.
-* VANILLA calls (unquantized): every other call, that is cross-attention, a causal
-  ``attention_mask``, other dtypes or devices, shorter sequences, and every call of a layer whose
-  head dimension or K/V head count the kernels do not take.
-* Padding: ``key_padding_mask`` (``[B, S]``, True for a token) is read as one valid prefix per
-  sample, its count of tokens, on the kernels and on VANILLA alike
-  (``requires_trailing_padding``): the model puts the tokens of every sample first. Padded rows
-  get no attention weight and come back zero.
-* One sequence: a call whose q, k and v have one shape, on the kernels and on VANILLA alike. Its
-  padded rows are excluded as keys and come back zero as queries. The Attention module builds
-  its cross-attention layers on VANILLA, so such a call is self-attention; a direct caller
-  whose cross-attention has as many queries as keys must not use this backend.
-* Token tags: with ``token_tags``, half of the tokens that the kernels sample for the
-  compensation channels are text and audio tokens of a packed sequence, for every sample from
-  its own tokens.
-* Device only: the token counts and the sampled tokens of a call are computed on the device and
-  nothing is read back to the host. The layers of a forward share one draw: the kernel package
-  keeps the last one while the model passes the same mask and tags tensors.
-* CUDA graphs: first use (a kernel variant, the inputs of a sequence length) runs eagerly, as
-  in the warm-up of a graph runner, and raises ``RuntimeError`` under capture. A captured call
-  computes its token counts and sampled tokens inside the graph: a replay follows the content
-  of the captured mask and tags tensors.
+Tagged Q/K Grams weight the mean outer products of sampled visual rows by 0.7
+and those of all valid text/audio rows by the remaining weight. A single valid group gets
+full weight. Untagged inputs use uniform sampling. Warm up each kernel configuration before
+CUDA graph capture.
 """
 
 from typing import Any
@@ -52,7 +29,7 @@ from typing import Any
 import torch
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 from .....attention.backends.interface import PredefinedAttentionMask
 from ..interface import AttentionBackend, AttentionTensorLayout
@@ -70,22 +47,27 @@ MIN_SEQ_LEN = 8192
 
 
 def supported_v_dtypes() -> tuple[str, ...]:
-    """Return the ``v_dtype`` values with a DeCo-Attention kernel on the current GPU; empty when
-    the kernel package does not import or the GPU has no kernels."""
+    """Return the PV formats available on the current GPU."""
     if deco_attention is None:
         return ()
     try:
-        return tuple(deco_attention.pv_formats())
+        return deco_attention.pv_formats()
     except NotImplementedError:
         return ()
 
 
-class DeCoAttention(AttentionBackend):
-    """DeCo-Attention backend for diffusion self-attention (see the module docstring).
+def _as_kernel_input(x: torch.Tensor) -> torch.Tensor:
+    """Keep aligned contiguous tensors and strided views into fused QKV projections."""
+    assert deco_attention is not None
+    aligned = x.data_ptr() % deco_attention.TENSOR_ALIGNMENT == 0
+    if aligned and (x.is_contiguous() or deco_attention.token_rows(x)):
+        return x
+    # contiguous() would keep an already-contiguous view with a misaligned address.
+    return x.clone(memory_format=torch.contiguous_format)
 
-    A layer keeps nothing between calls. The workspace of a call comes from the caching
-    allocator and lives for the call, as the other temporaries of a forward do.
-    """
+
+class DeCoAttention(AttentionBackend):
+    """Run supported self-attention calls on DeCo and delegate other calls to VANILLA."""
 
     def __init__(
         self,
@@ -94,38 +76,40 @@ class DeCoAttention(AttentionBackend):
         head_dim: int = 128,
         num_kv_heads: int | None = None,
         dtype: torch.dtype | None = None,
-        quant_attention_config: QuantAttentionConfig | None = None,
+        quant_attention_config: DeCoQuantAttentionConfig | None = None,
         **kwargs,
     ):
-        if _deco_import_error is not None:
+        if deco_attention is None:
             raise ImportError(
                 f"DeCo-Attention kernels are not available. Import error: {_deco_import_error}"
             ) from _deco_import_error
-        if quant_attention_config is None or not quant_attention_config.deco_attention:
+        if not isinstance(quant_attention_config, DeCoQuantAttentionConfig):
             raise ValueError(
-                "DeCoAttention needs a quant_attention_config with deco_attention=True."
+                "DeCoAttention needs a DeCoQuantAttentionConfig (algorithm='deco_attention') as "
+                "quant_attention_config."
             )
         num_kv_heads = num_kv_heads or num_heads
-        # The V format of the recipe names the PV format of the kernel; Q/K are always NVFP4.
         v_dtypes = supported_v_dtypes()
         if not v_dtypes:
             raise ValueError(
                 "DeCo-Attention has kernels for SM100, SM103, SM107 and SM120 GPUs only."
             )
-        qk_dtype, v_dtype = quant_attention_config.qk_dtype, quant_attention_config.v_dtype
-        if qk_dtype != "nvfp4" or v_dtype not in v_dtypes:
+        v_dtype = quant_attention_config.v_dtype
+        if v_dtype not in v_dtypes:
             raise ValueError(
-                f"DeCo-Attention has no kernel for qk_dtype={qk_dtype!r}, v_dtype={v_dtype!r} on "
-                f"this GPU, whose kernels take qk_dtype='nvfp4' with v_dtype in {v_dtypes}."
+                f"DeCo-Attention has no kernel for v_dtype={v_dtype!r} on this GPU, whose "
+                f"kernels take v_dtype in {v_dtypes}."
             )
-
         self.layer_idx = layer_idx
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.num_kv_heads = num_kv_heads
         self.dtype = dtype
         self.quant_attention_config = quant_attention_config
-        # A layer of another head dimension or K/V head count runs all its calls on VANILLA.
+        self._rank = deco_attention.rank_pair(
+            (quant_attention_config.q_channels, quant_attention_config.k_channels)
+        )
+
         kernel_head_dim = deco_attention.constants.HEAD_DIM
         self._has_kernel_geometry = head_dim == kernel_head_dim and num_kv_heads == num_heads
         if not self._has_kernel_geometry:
@@ -137,7 +121,6 @@ class DeCoAttention(AttentionBackend):
                 key=f"deco_attention_geometry_{head_dim}_{num_heads}_{num_kv_heads}",
             )
         self._noted_unquantized = False
-        self._preferred_layout = AttentionTensorLayout.NHD
         self._vanilla = VanillaAttention(
             layer_idx=layer_idx,
             num_heads=num_heads,
@@ -146,11 +129,41 @@ class DeCoAttention(AttentionBackend):
             dtype=dtype,
         )
 
-    def _delegation_reason(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Return attention over Q/K/V in [B, S, H, D] layout."""
+        key_padding_mask = kwargs.get("key_padding_mask")
+        if key_padding_mask is not None and key_padding_mask.shape != k.shape[:2]:
+            raise ValueError(
+                f"key_padding_mask must have shape {tuple(k.shape[:2])}, got "
+                f"{tuple(key_padding_mask.shape)}."
+            )
+
+        if self._has_kernel_geometry:
+            attention_mask = kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
+            reason = self._fallback_reason(q, k, v, attention_mask)
+            if reason is None:
+                return self._launch(q, k, v, key_padding_mask, kwargs.get("token_tags"))
+            if not self._noted_unquantized:
+                self._note_unquantized(reason)
+        if q.is_cuda and not torch.compiler.is_compiling():
+            assert deco_attention is not None
+            deco_attention.capture_graph(q.device)
+        if key_padding_mask is not None:
+            kwargs["key_padding_mask"] = key_padding_mask.to(device=q.device, dtype=torch.bool)
+        return self._delegate(q, k, v, **kwargs)
+
+    @staticmethod
+    def _fallback_reason(
+        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attention_mask: Any
     ) -> str | None:
-        """Return why a self-attention call of the kernels' geometry runs on VANILLA, None when
-        the kernels take it."""
+        if not (q.shape == k.shape == v.shape):
+            return "cross-attention (q and k of different shapes)"
         if not q.is_cuda:
             return "inputs that are not on a CUDA device"
         if q.numel() == 0:
@@ -160,44 +173,29 @@ class DeCoAttention(AttentionBackend):
         if not q.dtype == k.dtype == v.dtype == torch.bfloat16:
             dtypes = sorted({str(x.dtype) for x in (q, k, v)} - {"torch.bfloat16"})
             return f"{' and '.join(dtypes)} inputs"
-        if kwargs.get("attention_mask", PredefinedAttentionMask.FULL) != (
-            PredefinedAttentionMask.FULL
-        ):
+        if attention_mask != PredefinedAttentionMask.FULL:
             return "an attention mask"
         return None
 
     def _delegate(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, one_sequence: bool, **kwargs: Any
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
     ) -> torch.Tensor:
-        """Run a call on VANILLA. For one sequence, ``key_padding_mask`` is read as a prefix, as
-        the kernels read it, and the rows it excludes come back zero, as from the kernels; what
-        they hold has no influence: a padded V row enters SDPA with weight zero, which spreads a
-        NaN in it over the valid rows, so the padded K and V rows are zeroed first."""
-        key_padding_mask = kwargs.get("key_padding_mask")
+        """Run VANILLA in its native HND layout and zero padded self-attention outputs."""
+        mask = kwargs.get("key_padding_mask")
         padded = None
-        if key_padding_mask is not None and one_sequence:
-            # the mask as a prefix of its count of tokens, as _launch reads it
-            token_counts = key_padding_mask.sum(dim=1, dtype=torch.int32)
+        if mask is not None and q.shape[1] == k.shape[1] == v.shape[1]:
+            lengths = mask.sum(dim=1, dtype=torch.int32)
             positions = torch.arange(q.shape[1], dtype=torch.int32, device=q.device)
-            key_padding_mask = kwargs["key_padding_mask"] = positions[None] < token_counts[:, None]
-            padded = ~key_padding_mask[:, :, None, None]
+            valid = positions < lengths[:, None]
+            kwargs["key_padding_mask"] = valid
+            padded = ~valid[:, :, None, None]
+            # A NaN in a padded key or value can propagate through SDPA even at zero weight.
             k = k.masked_fill(padded, 0)
             v = v.masked_fill(padded, 0)
-        # VANILLA works in HND ([B, H, S, D]).
         out = self._vanilla.forward(
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), **kwargs
         ).transpose(1, 2)
-        if padded is not None:
-            out = out.masked_fill(padded, 0)
-        return out
-
-    @staticmethod
-    def _kernel_input(x: torch.Tensor) -> bool:
-        """Whether the kernels read x in place: contiguous or a view of a fused projection, at an
-        aligned address."""
-        return (
-            x.is_contiguous() or deco_attention.token_rows(x)
-        ) and x.data_ptr() % deco_attention.TENSOR_ALIGNMENT == 0
+        return out if padded is None else out.masked_fill(padded, 0)
 
     @torch.compiler.disable
     def _launch(
@@ -208,61 +206,55 @@ class DeCoAttention(AttentionBackend):
         key_padding_mask: torch.Tensor | None,
         token_tags: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Run the preparation and the attention kernel. Everything that reads a tensor address
-        or launches a kernel is here, outside compiled code.
-
-        What the padding and the tags give the kernels is computed on the device:
-
-        * token_counts: Tokens per sample, int32 ``[B]`` (the kernels' ``valid_seq_lens``); None
-          without a mask.
-        * rows: Tokens that estimate the compensation basis, drawn by modality from the tokens
-          of every sample (the kernels' ``sample_rows``, which keeps the last draw); None, the
-          kernels' own draw, without tags.
-        """
-        # The kernels read the slices of a fused projection in place; a tensor of another
-        # layout, or at an address that is not aligned, is copied.
-        q, k, v = (
-            x if self._kernel_input(x) else x.clone(memory_format=torch.contiguous_format)
-            for x in (q, k, v)
-        )
+        """Prepare operands and launch attention outside the compiled caller."""
+        kernels = deco_attention
+        assert kernels is not None
+        kernels.capture_graph(q.device)
         batch_size, seq_len, num_heads, _ = q.shape
-        if key_padding_mask is not None and key_padding_mask.shape != (batch_size, seq_len):
-            raise ValueError(
-                f"key_padding_mask must have shape {(batch_size, seq_len)}, got "
-                f"{tuple(key_padding_mask.shape)}."
-            )
         if token_tags is not None and token_tags.numel() != seq_len:
             raise ValueError(
                 f"DeCo-Attention got {token_tags.numel()} token tags for a sequence of "
                 f"{seq_len} tokens."
             )
-        token_counts, rows = None, None
+        valid_lengths = None
         if key_padding_mask is not None:
-            key_padding_mask = key_padding_mask.to(q.device)
-            token_counts = key_padding_mask.sum(dim=1, dtype=torch.int32)
-        if token_tags is not None:
-            rows = deco_attention.sample_rows(
-                seq_len, q.device, token_tags, tokens=key_padding_mask
+            valid_lengths = key_padding_mask.to(device=q.device, dtype=torch.bool).sum(
+                dim=1, dtype=torch.int32
             )
-        pv = self.quant_attention_config.v_dtype
-        num_bytes = deco_attention.workspace_size(batch_size, seq_len, num_heads, q.device, pv)
-        # The kernels compile and launch on the current device, which is the device of q here.
+
+        q, k, v = map(_as_kernel_input, (q, k, v))
+        config = self.quant_attention_config
+        rows, grams = kernels.basis_inputs(
+            q,
+            k,
+            self._rank,
+            key_padding_mask,
+            valid_lengths,
+            token_tags,
+            q_rate=config.q_sample_rate,
+            k_rate=config.k_sample_rate,
+            min_rows=config.min_sample_rows,
+        )
         with torch.cuda.device(q.device):
-            operands = deco_attention.prepare(
+            num_bytes = kernels.workspace_size(
+                batch_size, seq_len, num_heads, q.device, config.v_dtype, self._rank
+            )
+            workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
+            operands = kernels.prepare(
                 q,
                 k,
                 v,
-                torch.empty(num_bytes, dtype=torch.uint8, device=q.device),
-                pv,
+                workspace,
+                config.v_dtype,
+                self._rank,
                 rows=rows,
-                valid_seq_lens=token_counts,
+                grams=grams,
+                valid_seq_lens=valid_lengths,
             )
-            return deco_attention.attention(operands, torch.empty_like(q))
+            return kernels.attention(operands, torch.empty_like(q))
 
     @torch.compiler.disable
     def _note_unquantized(self, reason: str) -> None:
-        """Note that the layer delegates a call: a layer notes it once, and the process logs each
-        reason once."""
         self._noted_unquantized = True
         logger.warning_once(
             f"DeCo-Attention runs attention unquantized on VANILLA because of {reason} (first "
@@ -271,38 +263,9 @@ class DeCoAttention(AttentionBackend):
             key=f"deco_attention_unquantized_{reason}",
         )
 
-    def forward(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        **kwargs,
-    ) -> torch.Tensor:
-        """Attention over q, k, v ``[B, S, H, D]``; returns ``[B, S, H, D]`` in q's dtype.
-
-        The module docstring says how the backend reads the keywords ``key_padding_mask`` and
-        ``token_tags``.
-        """
-        key_padding_mask = kwargs.get("key_padding_mask")
-        if key_padding_mask is not None and key_padding_mask.dtype != torch.bool:
-            key_padding_mask = kwargs["key_padding_mask"] = key_padding_mask.bool()
-        # The kernels attend one sequence to itself at their head geometry; another geometry
-        # (noted when the layer is built) and cross-attention are delegated on every call.
-        one_sequence = q.shape == k.shape == v.shape
-        if not (self._has_kernel_geometry and one_sequence):
-            if self._has_kernel_geometry and not self._noted_unquantized:
-                self._note_unquantized("cross-attention (q and k of different shapes)")
-            return self._delegate(q, k, v, one_sequence, **kwargs)
-        reason = self._delegation_reason(q, k, v, **kwargs)
-        if reason is not None:
-            if not self._noted_unquantized:
-                self._note_unquantized(reason)
-            return self._delegate(q, k, v, one_sequence, **kwargs)
-        return self._launch(q, k, v, key_padding_mask, kwargs.get("token_tags"))
-
     @property
     def preferred_layout(self) -> AttentionTensorLayout:
-        return self._preferred_layout
+        return AttentionTensorLayout.NHD
 
     @classmethod
     def support_fused_qkv(cls) -> bool:
