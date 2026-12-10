@@ -575,9 +575,11 @@ def _resize_executor(adjust):
         is_request_active=lambda rid: True,
         suspended=[],
         resumed=[],
+        invalidations=[],
     )
     mgr.suspend_request = mgr.suspended.append
     mgr.resume_request = mgr.resumed.append
+    mgr.invalidate_batch_block_table_keys = lambda: mgr.invalidations.append("block_table_keys")
     s = types.SimpleNamespace(
         kv_cache_manager=mgr,
         active_requests=[req],
@@ -599,10 +601,12 @@ def _raise(exc):
 
 
 def test_resize_ends_after_out_of_pages():
-    """adjust() failing after begin must still re-register (end) and resume."""
+    """adjust() failing after begin must still re-register (end), invalidate the block-table keys and resume."""
     s, req = _resize_executor(_raise(OutOfPagesError("no pages")))
     PE._rebalance_kv_pools_now(s)
     assert s.kv_cache_transceiver.calls == ["begin", "end"]
+    # A failed adjust() may have moved some blocks.
+    assert s.kv_cache_manager.invalidations == ["block_table_keys"]
     assert s.kv_cache_manager.resumed == [req]
 
 
@@ -611,6 +615,7 @@ def test_resize_ends_before_other_errors_propagate():
     with pytest.raises(RuntimeError, match="boom"):
         PE._rebalance_kv_pools_now(s)
     assert s.kv_cache_transceiver.calls == ["begin", "end"]
+    assert s.kv_cache_manager.invalidations == ["block_table_keys"]
 
 
 @pytest.mark.parametrize("agent_available", [True, False])
