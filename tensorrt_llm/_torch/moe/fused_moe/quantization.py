@@ -30,7 +30,7 @@ from tensorrt_llm._torch.mmap_utils import advise_tensor_pageout
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import (TensorParallelMode,
                                                 load_weight_shard)
-from tensorrt_llm._torch.moe.core.trtllm_gen import nvfp4
+from tensorrt_llm._torch.moe.core.trtllm_gen import nvfp4 as trtllm_gen_nvfp4
 from tensorrt_llm._torch.moe.core.trtllm_gen.row_permutation import (
     trtllmgen_maybe_get_cached_w2_permute_indices,
     trtllmgen_maybe_get_cached_w3_w1_permute_indices)
@@ -5852,7 +5852,7 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
         dst_on_gpu = dst_w3_w1_weight.device.type == "cuda"
         dst_w3_w1_weight_gpu = dst_w3_w1_weight if dst_on_gpu else dst_w3_w1_weight.cuda(
         )
-        nvfp4.transform_trtllm_gen_nvfp4_fc1_weight_inplace(
+        trtllm_gen_nvfp4.transform_trtllm_gen_nvfp4_fc1_weight_inplace(
             dst_w3_w1_weight_gpu,
             is_gated=True,
             cache=self._cache_permute_indices)
@@ -5885,7 +5885,7 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
         dst_on_gpu = dst_w2_weight.device.type == "cuda"
         dst_w2_weight_gpu = dst_w2_weight if dst_on_gpu else dst_w2_weight.cuda(
         )
-        nvfp4.transform_trtllm_gen_nvfp4_fc2_weight_inplace(
+        trtllm_gen_nvfp4.transform_trtllm_gen_nvfp4_fc2_weight_inplace(
             dst_w2_weight_gpu, cache=self._cache_permute_indices)
         if not dst_on_gpu:
             dst_w2_weight.copy_(dst_w2_weight_gpu)
@@ -5963,7 +5963,7 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
 
         # Group-16 NVFP4 uses the shared MoE core; W4A8 NVFP4 FP8 uses group-32 below.
         if num_elts_per_sf == 16:
-            nvfp4.transform_trtllm_gen_nvfp4_fc1_scale_inplace(
+            trtllm_gen_nvfp4.transform_trtllm_gen_nvfp4_fc1_scale_inplace(
                 dst_w3_w1_weight_scale_gpu,
                 is_gated=is_gated_act_gemm,
                 cache=self._cache_permute_indices)
@@ -6020,7 +6020,7 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
 
         # Group-16 NVFP4 uses the shared MoE core; W4A8 NVFP4 FP8 uses group-32 below.
         if num_elts_per_sf == 16:
-            nvfp4.transform_trtllm_gen_nvfp4_fc2_scale_inplace(
+            trtllm_gen_nvfp4.transform_trtllm_gen_nvfp4_fc2_scale_inplace(
                 dst_w2_weight_scale_gpu, cache=self._cache_permute_indices)
             if not dst_on_gpu:
                 dst_w2_weight_scale.copy_(dst_w2_weight_scale_gpu)
@@ -6435,7 +6435,7 @@ class NVFP4TRTLLMGenFusedMoEMethod(NVFP4TRTLLMGenFusedMoEBaseMethod):
     def _shuffle_w3_w1_weight(self, module: torch.nn.Module,
                               dst_w3_w1_weight_gpu: torch.Tensor):
         """Apply trtllm-gen specific shuffle to the w3_w1 weight buffer (with gated act support)."""
-        nvfp4.transform_trtllm_gen_nvfp4_fc1_weight_inplace(
+        trtllm_gen_nvfp4.transform_trtllm_gen_nvfp4_fc1_weight_inplace(
             dst_w3_w1_weight_gpu,
             is_gated=module.is_gated_activation,
             cache=self._cache_permute_indices)
