@@ -733,7 +733,12 @@ def test_buffers_hardening_shared_pool_device_and_oom_eviction(
 
     orig_empty = torch.empty
 
-    def _cpu_empty(shape, *, device=None, dtype=torch.uint8):
+    def _cpu_empty(
+        shape: tuple[int, ...],
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.uint8,
+    ) -> torch.Tensor:
         return orig_empty(shape, dtype=dtype)
 
     use_pool_calls: list[object] = []
@@ -742,26 +747,28 @@ def test_buffers_hardening_shared_pool_device_and_oom_eviction(
         "use_mem_pool",
         lambda pool: use_pool_calls.append(pool) or contextlib.nullcontext(),
     )
-    monkeypatch.setattr(mbu, "_current_cuda_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(mbu, "_current_cuda_device_index", lambda: -1)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch, "empty", _cpu_empty)
 
     # 1. None or tuple graph-pool handles must not enter torch.cuda.memory.use_mem_pool.
     bufs = Buffers()
+    with mbu.with_shared_pool(None):
+        assert bufs.get_buffer([4], torch.int32, "a", reserve_buffer=False).shape == (4,)
     with mbu.with_shared_pool((0, 1)):
         view = bufs.get_buffer([4], torch.int32, "a", reserve_buffer=False)
     assert view.shape == (4,)
     assert use_pool_calls == []
 
     # 2. Blocks on another device are neither reused nor evicted for this device.
-    other_dev_tensor = SimpleNamespace(numel=lambda: 64, device=torch.device("meta"))
+    other_dev_tensor = SimpleNamespace(numel=lambda: 64, get_device=lambda: 1)
     bufs.buffers["dev_buf"] = [BufferBlock(buffer=other_dev_tensor, is_reserved=False)]
     view_dev = bufs.get_buffer([4], torch.int32, "dev_buf", reserve_buffer=False)
     assert view_dev.numel() == 4
     assert any(b.buffer is other_dev_tensor for b in bufs.buffers["dev_buf"])
 
-    # 3. OOM on allocation evicts unreserved blocks from OTHER buffer names, flushes cache,
-    #    and preserves reserved blocks.
+    # 3. OOM on allocation evicts unreserved blocks from OTHER buffer names, preserves
+    #    reserved and foreign-device blocks, and retries once without empty_cache().
     bufs.buffers["idle_other"] = [
         BufferBlock(buffer=orig_empty((32,), dtype=torch.uint8), is_reserved=False)
     ]
@@ -772,7 +779,12 @@ def test_buffers_hardening_shared_pool_device_and_oom_eviction(
 
     attempts = {"count": 0}
 
-    def _oom_once(shape, *, device=None, dtype=torch.uint8):
+    def _oom_once(
+        shape: tuple[int, ...],
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.uint8,
+    ) -> torch.Tensor:
         attempts["count"] += 1
         if attempts["count"] == 1:
             raise torch.OutOfMemoryError("simulated OOM")
@@ -782,26 +794,38 @@ def test_buffers_hardening_shared_pool_device_and_oom_eviction(
     recovered = bufs.get_buffer([8], torch.int32, "new_buf", reserve_buffer=False)
     assert recovered.shape == (8,)
     assert attempts["count"] == 2
-    assert empty_cache_calls == [1]
+    assert empty_cache_calls == []
     assert "idle_other" not in bufs.buffers
     assert bufs.buffers["reserved_other"][0].buffer is reserved_other
     assert any(b.buffer is other_dev_tensor for b in bufs.buffers["dev_buf"])
 
-    # 4. During stream capture, OOM must propagate without calling empty_cache() or evicting.
+    # 4. When only reserved or other-device blocks remain, OOM propagates without retry.
+    bufs.buffers["new_buf"][0].is_reserved = True
+    oom_calls = {"count": 0}
+
+    def _always_oom(
+        shape: tuple[int, ...],
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.uint8,
+    ) -> torch.Tensor:
+        oom_calls["count"] += 1
+        raise torch.OutOfMemoryError("unrecoverable OOM")
+
+    monkeypatch.setattr(torch, "empty", _always_oom)
+    with pytest.raises(torch.OutOfMemoryError, match="unrecoverable OOM"):
+        bufs.get_buffer([4], torch.int32, "no_evict_buf", reserve_buffer=False)
+    assert oom_calls["count"] == 1
+    assert empty_cache_calls == []
+
+    # 5. During stream capture, OOM must propagate without calling empty_cache() or evicting.
     bufs.buffers["idle_capture"] = [
         BufferBlock(buffer=orig_empty((16,), dtype=torch.uint8), is_reserved=False)
     ]
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    monkeypatch.setattr(
-        torch,
-        "empty",
-        lambda shape, *, device=None, dtype=torch.uint8: (_ for _ in ()).throw(
-            torch.OutOfMemoryError("capture OOM")
-        ),
-    )
-    with pytest.raises(torch.OutOfMemoryError, match="capture OOM"):
+    with pytest.raises(torch.OutOfMemoryError, match="unrecoverable OOM"):
         bufs.get_buffer([4], torch.int32, "capture_buf", reserve_buffer=True)
-    assert empty_cache_calls == [1]
+    assert empty_cache_calls == []
     assert "idle_capture" in bufs.buffers
 
 
