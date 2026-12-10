@@ -195,7 +195,6 @@ class ZeroMqQueue:
         with self._setup_lock:
             if self._setup_done:
                 return
-            self._setup_done = True
 
             if not self.is_server:
                 logger_debug(
@@ -205,6 +204,9 @@ class ZeroMqQueue:
 
             self.poller = zmq.Poller()
             self.poller.register(self.socket, zmq.POLLIN)
+            # Done only once the connect and the poller are: a setup that raised runs again at
+            # the next use, which never gets a socket left half set up.
+            self._setup_done = True
 
     def _check_thread_safety(self):
         """Check if the current thread is the same as the thread that first used the socket."""
