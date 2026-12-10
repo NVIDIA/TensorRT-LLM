@@ -3671,7 +3671,10 @@ class OpenAIServer(_VideoRoutesMixin):
                 gather_generation_logits=self.generator.args.
                 gather_generation_logits,
                 backend=self.generator.args.backend,
-                materialize_logit_bias=not self._takes_request_data())
+                materialize_logit_bias=not self._takes_request_data(),
+                # The generator that takes request data is the external-engine
+                # facade (ServeEngineLLM).
+                external_engine=self._takes_request_data())
             if not self._takes_request_data():
                 add_thinking_budget_logits_processor(
                     sampling_params,
@@ -3716,6 +3719,10 @@ class OpenAIServer(_VideoRoutesMixin):
                         prompt_token_ids=prompt_token_ids)
                 else:
                     tokens_prompt = prompt
+                if (postproc_args.echo
+                        and sampling_params.prompt_logprobs is not None):
+                    postproc_args.prompt_token_ids = list(
+                        tokens_prompt["prompt_token_ids"])
 
                 promise = self.generator.generate_async(
                     inputs=tokens_prompt,

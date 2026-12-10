@@ -62,6 +62,7 @@ from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import DisaggScheduleStyle, GuidedDecodingParams
 from tensorrt_llm.llmapi.reasoning_parser import (IdentityReasoningParser,
                                                   ReasoningParserFactory)
+from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import (EmbeddingBias, SamplingParams,
                                           check_logprobs_limit,
                                           validate_thinking_token_budget)
@@ -907,12 +908,12 @@ class CompletionRequest(OpenAIBaseModel):
 
     # doc: end-completion-extra-params
 
-    def to_sampling_params(
-            self,
-            vocab_size: Optional[int] = None,
-            gather_generation_logits: bool = False,
-            backend: Optional[str] = None,
-            materialize_logit_bias: bool = True) -> SamplingParams:
+    def to_sampling_params(self,
+                           vocab_size: Optional[int] = None,
+                           gather_generation_logits: bool = False,
+                           backend: Optional[str] = None,
+                           materialize_logit_bias: bool = True,
+                           external_engine: bool = False) -> SamplingParams:
         sampling_logprobs = None
         if self.logprobs:
             if backend == "pytorch" or gather_generation_logits:
@@ -922,10 +923,40 @@ class CompletionRequest(OpenAIBaseModel):
                     "`logprobs` must be 1 or `gather_generation_logits` must be `True` to use `logprobs` > 1"
                 )
 
+        # As in the OpenAI API, an echoed prompt reports its logprobs too, on
+        # PyTorch, where context logits are available on demand.
+        echo_prompt_logprobs = (self.echo and backend == "pytorch"
+                                and sampling_logprobs is not None)
+        # Not on disaggregated workers: a generation-only worker runs no
+        # prefill, and a context-only worker's logprobs are dropped when its
+        # response is handed to the generation worker, so computing them would
+        # only cost it its KV cache reuse.
+        is_disagg_worker = (self.disaggregated_params is not None
+                            and self.disaggregated_params.request_type
+                            in ("context_only", "generation_only"))
+        if echo_prompt_logprobs and is_disagg_worker:
+            logger.warning_once(
+                "Echoed /v1/completions prompts get no prompt logprobs in "
+                "disaggregated serving; only the generated tokens' logprobs "
+                "are returned.",
+                key="completion_echo_prompt_logprobs_disaggregated")
+            echo_prompt_logprobs = False
+        # Nor from an external engine (trtllm.engine.v1): whether it returns
+        # prompt logprobs, and for the whole prompt, depends on the
+        # capabilities it declares, and a request beyond them fails.
+        if echo_prompt_logprobs and external_engine:
+            logger.warning_once(
+                "Echoed /v1/completions prompts get no prompt logprobs from an "
+                "external engine; only the generated tokens' logprobs are "
+                "returned.",
+                key="completion_echo_prompt_logprobs_external_engine")
+            echo_prompt_logprobs = False
         sampling_params = SamplingParams(
             best_of=self.best_of,
             frequency_penalty=self.frequency_penalty,
             logprobs=sampling_logprobs,
+            prompt_logprobs=(sampling_logprobs
+                             if echo_prompt_logprobs else None),
             max_tokens=self.max_tokens,
             n=self.n,
             presence_penalty=self.presence_penalty,
