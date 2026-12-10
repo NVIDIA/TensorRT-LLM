@@ -22,11 +22,13 @@ from typing import cast
 import pytest
 import torch
 
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.py_executor import _UNBOUNDED_PAUSE_MAX_INPUT_LEN
 from tensorrt_llm._torch.pyexecutor.sampler.token_ban import (
     OverlappedTokenBanHandler,
     SynchronousTokenBanHandler,
 )
+from tensorrt_llm.sampling_params import SamplingParams
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -446,7 +448,7 @@ class TestAddMinLengthBans:
         def __init__(self, num_tokens, *, min_length=None, prompt_len=0, end_id=5, stop_words=None):
             self._num_tokens = num_tokens  # total tokens (prompt + generated)
             self.py_min_length = min_length
-            self.py_orig_prompt_len = prompt_len
+            self.orig_prompt_len = prompt_len
             self.py_original_end_id = end_id
             self.py_end_id = end_id
             self.py_stop_words_list = stop_words
@@ -498,6 +500,33 @@ class TestAddMinLengthBans:
         req = self.MockLlmRequest(num_tokens=7, min_length=5, prompt_len=4)
         logits = self._run([req])
         assert self._banned_cols(logits[0]) == {self.END_ID}
+
+    @pytest.mark.parametrize(
+        "generated_before, generated_after, eos_banned",
+        [(3, 0, False), (2, 0, True), (2, 1, False)],
+        ids=["met_before_recompute", "short_after_recompute", "met_after_recompute"],
+    )
+    def test_recompute_counts_from_original_prompt(
+        self, generated_before, generated_after, eos_banned
+    ):
+        # A recompute moves the generated tokens into the prompt it replays.
+        # min_length 3 still counts them from the 4-token prompt of the request.
+        request = LlmRequest(
+            request_id=1,
+            max_new_tokens=8,
+            input_tokens=[1, 2, 3, 4],
+            sampling_config=SamplingConfig(SamplingParams(min_tokens=3)._get_sampling_config()),
+            is_streaming=False,
+            end_id=self.END_ID,
+        )
+        for _ in range(generated_before):
+            request.add_new_token(7, 0)
+        request.reset_for_recompute(_UNBOUNDED_PAUSE_MAX_INPUT_LEN)
+        assert request.py_orig_prompt_len == 4 + generated_before
+        for _ in range(generated_after):
+            request.add_new_token(7, 0)
+        logits = self._run([request])
+        assert self._banned_cols(logits[0]) == ({self.END_ID} if eos_banned else set())
 
     def test_no_min_length_untouched(self):
         active = self.MockLlmRequest(num_tokens=1, min_length=5)
