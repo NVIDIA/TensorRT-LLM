@@ -29,7 +29,7 @@ namespace kernels::csa2Sm103
 
 constexpr int kHeadDim = 512, kSwaRowBytes = 528, kMainRowBytes = 288, kPrefixDescWidth = 5;
 
-struct PrefixGatherV4Params
+struct PrefixGatherParams
 {
     uint32_t const* pages;
     int32_t const *table, *descriptors;
@@ -42,7 +42,7 @@ struct PrefixGatherV4Params
     bool visibleInt32;
 };
 
-struct SharedCompactWlV3Params
+struct SharedCompactWorklistParams
 {
     uint8_t const* mainPool;
     void const* mainLogical;
@@ -55,7 +55,7 @@ struct SharedCompactWlV3Params
     bool reuseMain, premapped, logicalInt64;
 };
 
-struct SharedDecodeWlV3Params
+struct SharedDecodeWorklistParams
 {
     uint8_t const *swaPool, *mainPool;
     int32_t const *swaPages, *mainPages, *selected, *wlRows, *wlSlots;
@@ -71,9 +71,9 @@ struct SharedDecodeWlV3Params
 };
 
 bool isSupported();
-void runPrefixGatherV4(PrefixGatherV4Params const& params, cudaStream_t stream);
-void runSharedCompactWlV3(SharedCompactWlV3Params const& params, cudaStream_t stream);
-void runSharedDecodeWlV3(SharedDecodeWlV3Params const& params, cudaStream_t stream);
+void runPrefixGather(PrefixGatherParams const& params, cudaStream_t stream);
+void runSharedCompactWorklist(SharedCompactWorklistParams const& params, cudaStream_t stream);
+void runSharedDecodeWorklist(SharedDecodeWorklistParams const& params, cudaStream_t stream);
 void runGatherRmsNormBf16D512(void const* src, void const* indices, bool indicesInt64, void const* weight, void* out,
     int64_t outRows, int64_t srcRows, int64_t srcRowStride, float eps, cudaStream_t stream);
 

@@ -15,7 +15,8 @@
  * limitations under the License.
  */
 
-// SM103 (sm_103a) lossless CSA2 auxiliary kernels: PrefixGatherV4, DecBank20 V3, GatherRmsNormBf16D512.
+// SM103 (sm_103a) lossless CSA2 auxiliary kernels: prefix gather, worklist shared staging, and BF16 D=512
+// gather-RMSNorm.
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
@@ -220,7 +221,7 @@ __device__ __forceinline__ int32_t emitBallot(bool ok, i64 br, int32_t tot, uint
 
 #endif
 
-__launch_bounds__(256) __global__ void prefixGatherFusedV4Kernel(PrefixGatherV4Params const p, int32_t sh, int32_t kb)
+__launch_bounds__(256) __global__ void prefixGatherSm103Kernel(PrefixGatherParams const p, int32_t sh, int32_t kb)
 {
 #if defined(CSA2_SM103_AUX_ARCH_SUPPORTED)
     int const tid = threadIdx.x, block = blockIdx.x;
@@ -265,7 +266,8 @@ __launch_bounds__(256) __global__ void prefixGatherFusedV4Kernel(PrefixGatherV4P
 #endif
 }
 
-__launch_bounds__(128) __global__ void sharedCompactWlV3Kernel(SharedCompactWlV3Params const p, int32_t pageShift)
+__launch_bounds__(128) __global__
+    void sharedCompactWorklistKernel(SharedCompactWorklistParams const p, int32_t pageShift)
 {
 #if defined(CSA2_SM103_AUX_ARCH_SUPPORTED)
     int const tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -372,7 +374,7 @@ __launch_bounds__(128) __global__ void sharedCompactWlV3Kernel(SharedCompactWlV3
 }
 
 __launch_bounds__(256) __global__
-    void sharedDecodeWlV3Kernel(SharedDecodeWlV3Params const p, int32_t swSh, int32_t mnSh)
+    void sharedDecodeWorklistKernel(SharedDecodeWorklistParams const p, int32_t swSh, int32_t mnSh)
 {
 #if defined(CSA2_SM103_AUX_ARCH_SUPPORTED)
     int const tid = threadIdx.x, hw = tid >> 4, slane = tid & 15, hwBase = (tid & 31) & 16, firstCh = slane * 32;
@@ -541,7 +543,7 @@ bool isSupported()
             return known == 1;
     cudaFuncAttributes attr{};
     bool ok = common::getSMVersion() == 103;
-    if (ok && cudaFuncGetAttributes(&attr, prefixGatherFusedV4Kernel) != cudaSuccess)
+    if (ok && cudaFuncGetAttributes(&attr, prefixGatherSm103Kernel) != cudaSuccess)
         static_cast<void>(cudaGetLastError()), ok = false;
     if (dev >= 0 && dev < 64)
         cached[dev].store(ok ? 1 : 2, std::memory_order_release);
@@ -549,18 +551,18 @@ bool isSupported()
 #endif
 }
 
-void runPrefixGatherV4(PrefixGatherV4Params const& p, cudaStream_t stream)
+void runPrefixGather(PrefixGatherParams const& p, cudaStream_t stream)
 {
     if (p.pieces <= 0 || (p.totalKeys <= 0 && p.rows <= 0))
         return;
     TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 requires SM103");
     i64 const kb = (p.totalKeys + 63) / 64, tb = kb + (i64(p.rows) + 255) / 256;
-    TLLM_CHECK_WITH_INFO(tb <= kI32Max, "PrefixGatherV4 grid overflow");
-    prefixGatherFusedV4Kernel<<<int32_t(tb), 256, 0, stream>>>(p, pow2Shift(p.pageSize), int32_t(kb));
+    TLLM_CHECK_WITH_INFO(tb <= kI32Max, "prefixGatherSm103 grid overflow");
+    prefixGatherSm103Kernel<<<int32_t(tb), 256, 0, stream>>>(p, pow2Shift(p.pageSize), int32_t(kb));
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 
-void runSharedCompactWlV3(SharedCompactWlV3Params const& p, cudaStream_t stream)
+void runSharedCompactWorklist(SharedCompactWorklistParams const& p, cudaStream_t stream)
 {
     TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 requires SM103");
     i64 const n = p.reuseMain ? p.d[1] : p.d[0];
@@ -569,18 +571,18 @@ void runSharedCompactWlV3(SharedCompactWlV3Params const& p, cudaStream_t stream)
     TLLM_CUDA_CHECK(cudaGetLastError());
     if (p.count > 0)
     {
-        sharedCompactWlV3Kernel<<<int32_t((i64(p.count) + 3) / 4), 128, 0, stream>>>(p, pow2Shift(p.d[3]));
+        sharedCompactWorklistKernel<<<int32_t((i64(p.count) + 3) / 4), 128, 0, stream>>>(p, pow2Shift(p.d[3]));
         TLLM_CUDA_CHECK(cudaGetLastError());
     }
 }
 
-void runSharedDecodeWlV3(SharedDecodeWlV3Params const& p, cudaStream_t stream)
+void runSharedDecodeWorklist(SharedDecodeWorklistParams const& p, cudaStream_t stream)
 {
     if (p.rows <= 0)
         return;
     TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 requires SM103");
     i64 const cap = std::max<i64>(152, i64(common::getMultiProcessorCount()) * 8);
-    sharedDecodeWlV3Kernel<<<int32_t(std::min<i64>((i64(p.rows) + 15) / 16, cap)), 256, 0, stream>>>(
+    sharedDecodeWorklistKernel<<<int32_t(std::min<i64>((i64(p.rows) + 15) / 16, cap)), 256, 0, stream>>>(
         p, pow2Shift(p.d[1]), pow2Shift(p.d[2]));
     TLLM_CUDA_CHECK(cudaGetLastError());
 }

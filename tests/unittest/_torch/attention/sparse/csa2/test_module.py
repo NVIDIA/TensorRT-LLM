@@ -4230,7 +4230,7 @@ def test_csa2_mxfp8_splitk_opt_in_controls_all_projections():
 )
 @torch.inference_mode()
 def test_sm103_ratio1_replay_uses_gather_rmsnorm(monkeypatch):
-    """Ratio-1 CSA2 owner in bounded replay engages gather_rmsnorm_bf16_d512 for >64 rows."""
+    """Ratio-1 CSA2 owner in bounded replay engages gather_rmsnorm_bf16_d512_sm103."""
     from types import SimpleNamespace
 
     torch.manual_seed(1032)
@@ -4256,7 +4256,7 @@ def test_sm103_ratio1_replay_uses_gather_rmsnorm(monkeypatch):
             kv_cache_manager=mgr,
         )
 
-    op = "csa2_gather_rmsnorm_bf16_d512"
+    op = "csa2_gather_rmsnorm_bf16_d512_sm103"
     orig = getattr(torch.ops.trtllm, op)
     monkeypatch.setattr(torch.ops.trtllm, op, lambda *a: (calls.append(1), orig(*a))[1])
     attn.prepare_global_cache(hidden, mk(128, 112))
@@ -4266,8 +4266,21 @@ def test_sm103_ratio1_replay_uses_gather_rmsnorm(monkeypatch):
         mp.setattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)
         attn.prepare_global_cache(hidden, mk(128, 112))
     assert len(calls) == 1
-    for a, b, thr in ((sm_mkv, cap["mkv"], 0.99999), (sm_ik, cap["ik"], 0.9999)):
+    for a, b, thr, atol, rtol in (
+        (sm_mkv, cap["mkv"], 0.99999, 5e-2, 2e-2),
+        (sm_ik, cap["ik"], 0.9999, 5e-2, 2e-2),
+    ):
+        torch.testing.assert_close(a, b, atol=atol, rtol=rtol)
         cos = torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), 0)
         assert cos > thr
+    # <=64 selected rows preserve decode-sized fused _compress_project.
     attn.prepare_global_cache(hidden[:80], mk(80, 56))
     assert len(calls) == 1
+    # >64 rows but below 65% fraction (80/128 = 62.5%) stays on fallback.
+    attn.prepare_global_cache(hidden, mk(128, 80))
+    assert len(calls) == 1
+    fb_mkv, fb_ik = cap["mkv"].clone(), cap["ik"].clone()
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)
+        attn.prepare_global_cache(hidden, mk(128, 80))
+    assert torch.equal(fb_mkv, cap["mkv"]) and torch.equal(fb_ik, cap["ik"])

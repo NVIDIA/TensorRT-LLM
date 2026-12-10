@@ -1237,7 +1237,7 @@ class DeepseekV41Attention(nn.Module):
                 ok = proj.is_cuda and proj.dtype == torch.bfloat16
                 ok = ok and proj.shape == (hidden_states.shape[0], 512) and proj.stride(1) == 1
                 if ok and proj.stride(0) % 16 == 0 and proj.data_ptr() % 32 == 0:
-                    op = torch.ops.trtllm.csa2_gather_rmsnorm_bf16_d512
+                    op = torch.ops.trtllm.csa2_gather_rmsnorm_bf16_d512_sm103
                     main_kv = op(proj, global_source_indices, w, eps)
                 else:
                     main_kv = self.compressor.norm(proj.index_select(0, global_source_indices))

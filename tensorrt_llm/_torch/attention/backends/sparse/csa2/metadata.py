@@ -1257,7 +1257,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 or main_logical.device != inputs.topk_indices.device
             ):
                 raise ValueError("CSA2 shared MAIN logical indices must match selected indices")
-            from .kernel import can_use_dec_bank_v3, stage_shared_rows
+            from .kernel import can_use_sm103_shared_stage, stage_shared_rows
 
             # Layers sharing a KV owner and an index source select the same bank
             # rows, so only the group's first layer of a forward compacts. Every
@@ -1274,13 +1274,18 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     owner_serial = (sg[0], sg[2], idx_id, ep, count, mp.data_ptr(), mr)
             compact = serial is None or serial != getattr(self, "_csa2_shared_serial", None)
             plan, sp = self.shared_plan, self.shared_pool
-            dec_bank_v3 = can_use_dec_bank_v3(
+            use_sm103 = can_use_sm103_shared_stage(
                 sp, inputs.swa_pool, inputs.main_pool, plan, self, count
             )
             prev_fmt = getattr(self, "_csa2_shared_format", None)
             prev_own = getattr(self, "_csa2_shared_owner_serial", None)
-            reuse_main = compact and dec_bank_v3 and prev_fmt == "v3" and owner_serial == prev_own
-            reuse_main = reuse_main and owner_serial is not None
+            reuse_main = (
+                compact
+                and use_sm103
+                and prev_fmt == "sm103_worklist"
+                and owner_serial == prev_own
+                and owner_serial is not None
+            )
             prev_p = getattr(self, "_csa2_shared_parity", 0)
             next_p = 0 if (compact and not reuse_main) else 1 - prev_p
             self._csa2_shared_serial = self._csa2_shared_owner_serial = None
@@ -1301,7 +1306,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 compact=compact,
                 parity=next_p,
                 reuse_main=reuse_main,
-                dec_bank_v3=dec_bank_v3,
+                use_sm103_worklist=use_sm103,
             )
             self._csa2_shared_serial, self._csa2_shared_owner_serial = serial, owner_serial
             self._csa2_shared_parity = next_p
@@ -3879,10 +3884,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
     @staticmethod
     def context_workspace_bytes_per_token(model_config) -> int:
-        """Context bytes per attended raw source token beyond the profiling step: the staged rows and
-        selection words of one KV owner's shared bank at a time, and one indexer group's gathered
-        compressed prefixes (E2M1 data, scale word and validity byte per key; 512 bytes per key on the
-        decoded fallback)."""
+        """Context bytes per attended raw source token beyond the profiling step: the staged rows,
+        selection words (plus SM103 FP8 worklist entries) of one KV owner's shared bank at a time,
+        and one indexer group's gathered compressed prefixes (E2M1 data, scale word and validity
+        byte per key; 512 bytes per key on the decoded fallback)."""
         from tensorrt_llm._utils import get_sm_version
 
         from .params import CSA2Layout
@@ -3899,10 +3904,12 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         )
         if getattr(sparse, "use_fp8_staging", None) is False:
             fp8 = False
-        staged = _HEAD_DIM * (1 if fp8 else 2) + 4
+        # SM103 FP8 worklist allocates at most 8 bytes/row (wl_rows + wl_slots) plus 16-byte meta.
+        sm = get_sm_version()
+        staged = _HEAD_DIM * (1 if fp8 else 2) + 4 + (8 if fp8 and sm == 103 else 0)
         key = (
             512
-            if layout.index_head_dim != 128 or get_sm_version() < 100
+            if layout.index_head_dim != 128 or sm < 100
             else INDEX_DATA_BYTES + INDEX_SCALE_BYTES + 1
         )
         bank = max(-(-staged // layout.compress_ratios[o]) for o in layout.kv_source_layer_ids)

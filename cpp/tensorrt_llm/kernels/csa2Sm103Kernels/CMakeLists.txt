@@ -17,8 +17,8 @@
 
 add_library(csa2_sm103_kernels_src OBJECT csa2AuxSm103.cu)
 
-# SM103-specific CSA2 auxiliary gather and norm kernels (PrefixGatherV4,
-# DecBank20 V3, gather_rmsnorm_bf16_d512). Without sm_103a in the build targets,
+# SM103-specific CSA2 auxiliary kernels (prefix gather, worklist shared-bank
+# staging, and BF16 D=512 gather-RMSNorm). Without sm_103a in the build targets,
 # this compiles trapping placeholders and isSupported() returns false.
 set_cuda_architectures(csa2_sm103_kernels_src 103)
 

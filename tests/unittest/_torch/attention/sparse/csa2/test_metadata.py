@@ -3071,3 +3071,102 @@ def test_selected_decode_prepare_controls_indexer_dispatch(
     metadata.on_update_kv_lens()
     metadata.prepare_indexer(1)
     assert calls == [True, False, False]
+
+
+@pytest.mark.cpu_only
+def test_shared_stage_reuse_parity_failure_and_workspace_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host-side shared-stage reuse/parity state machine and SM103 worklist workspace rate."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel as csa2_kernel
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import quantization as csa2_quant
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2BackendForwardArgs
+
+    class _Pool:
+        def __init__(self, cols: int, ptr: int):
+            self.ndim, self.dtype, self.shape = 2, torch.uint8, (4, cols)
+            self.device, self.is_cuda, self._ptr = torch.device("cpu"), True, ptr
+
+        def stride(self, dim: int) -> int:
+            return self.shape[1] if dim == 0 else 1
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+    md = object.__new__(CSA2TrtllmMetadata)
+    md._num_tokens, md.num_sparse_topk = 2, 256
+    md.swa_pool = torch.empty((1, 512), dtype=torch.bfloat16)
+    md.shared_pool = torch.empty((16, 512), dtype=torch.float8_e4m3fn)
+    md.shared_plan = SimpleNamespace(main_rows=65536)
+    swa_idx = torch.zeros((2, 2), dtype=torch.int64)
+    topk_idx = torch.zeros((2, 2), dtype=torch.int64)
+    logical = torch.zeros((2, 2), dtype=torch.int32)
+    swa_pool, main_a, main_b = _Pool(528, 0x1000), _Pool(288, 0x2000), _Pool(288, 0x3000)
+    src = SimpleNamespace(csa2_indices=torch.zeros(2), _csa2_stage_epoch=0)
+    state = SimpleNamespace(metadata=src)
+    calls, fail = [], [False]
+
+    def fake_stage(*_a, **kw):
+        calls.append((kw["compact"], kw["reuse_main"], kw["parity"], kw["use_sm103_worklist"]))
+        if fail[0]:
+            raise RuntimeError("injected staging failure")
+        md._csa2_shared_format = "sm103_worklist"
+
+    monkeypatch.setattr(csa2_quant, "_fused_gather_supported", lambda _: False)
+    monkeypatch.setattr(csa2_kernel, "can_use_sm103_shared_stage", lambda *a: True)
+    monkeypatch.setattr(csa2_kernel, "stage_shared_rows", fake_stage)
+
+    def run(group, pool=main_a):
+        args = CSA2BackendForwardArgs(
+            swa_pool=swa_pool,
+            swa_indices=swa_idx,
+            main_pool=pool,
+            topk_indices=topk_idx,
+            stage_group=group,
+            state=state,
+        )
+        md.stage_selected(args, main_logical=logical)
+
+    # Initial group -> repeated group -> changed index source (same owner) -> epoch & pool changes.
+    run((0, 0, 0))
+    run((0, 0, 0))
+    run((0, 1, 0))
+    src._csa2_stage_epoch = 1
+    run((0, 1, 0))
+    run((0, 2, 0), pool=main_b)
+    assert calls == [
+        (True, False, 0, True),
+        (False, False, 1, True),
+        (True, True, 0, True),
+        (True, False, 0, True),
+        (True, False, 0, True),
+    ]
+    assert md._csa2_shared_parity == 0 and md._csa2_shared_owner_serial is not None
+    # Failure clears published serials before staging so retry compacts fresh and commits on success.
+    fail[0] = True
+    with pytest.raises(RuntimeError, match="injected staging failure"):
+        run((0, 2, 0), pool=main_b)
+    assert md._csa2_shared_serial is None and md._csa2_shared_owner_serial is None
+    fail[0] = False
+    run((0, 2, 0), pool=main_b)
+    assert calls[-1] == (True, False, 0, True)
+    assert md._csa2_shared_serial is not None and md._csa2_shared_owner_serial is not None
+
+    layout = SimpleNamespace(
+        kv_source_layer_ids=(0,),
+        index_source_layer_ids=(0,),
+        compress_ratios={0: 1},
+        index_head_dim=128,
+    )
+    cfg = SimpleNamespace(
+        pretrained_config=None,
+        quant_config=None,
+        sparse_attention_config=None,
+        extra_attrs={"kv_cache_dtype": "fp8"},
+    )
+    monkeypatch.setattr(CSA2Layout, "from_hf_config", lambda _: layout)
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 100)
+    sm100_rate = CSA2TrtllmMetadata.context_workspace_bytes_per_token(cfg)
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 103)
+    sm103_rate = CSA2TrtllmMetadata.context_workspace_bytes_per_token(cfg)
+    assert sm103_rate - sm100_rate == 8

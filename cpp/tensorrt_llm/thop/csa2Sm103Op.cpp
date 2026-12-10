@@ -78,15 +78,18 @@ int64_t chkTbl(at::Tensor const& t, at::Device d, int64_t minR, char const* c)
     return t.size(0) > 1 ? t.stride(0) : t.size(1);
 }
 
-void csa2PrefixGatherV4(at::Tensor const& pages, at::Tensor const& tbl, at::Tensor const& vis, at::Tensor const& desc,
-    at::Tensor& kOut, at::Tensor& sOut, at::Tensor& vOut, at::Tensor& rOut, int64_t ps, int64_t maxPos)
+void csa2PrefixGatherSm103(at::Tensor const& pages, at::Tensor const& tbl, at::Tensor const& vis,
+    at::Tensor const& desc, at::Tensor& kOut, at::Tensor& sOut, at::Tensor& vOut, at::Tensor& rOut, int64_t ps,
+    int64_t maxPos)
 {
-    constexpr char const* k = "csa2_prefix_gather_v4";
+    constexpr char const* k = "csa2_prefix_gather_sm103";
     auto const dev = pages.device();
     TORCH_CHECK(kOut.is_cuda() && kOut.device() == dev && kOut.is_contiguous() && kOut.dim() == 2 && kOut.size(1) == 64
             && (kOut.scalar_type() == at::kChar || kOut.scalar_type() == at::kByte) && desc.dim() == 2
-            && desc.size(1) == 5 && rOut.dim() == 2 && rOut.size(0) == 5 && ps > 0 && aln(pages, 16) && aln(kOut, 16)
-            && vis.is_cuda() && vis.device() == dev && vis.is_contiguous() && (rOut.size(1) == 0 || vis.numel() > 0)
+            && desc.size(1) == 5 && rOut.dim() == 2 && rOut.size(0) == 5
+            && (desc.size(0) > 0 || (kOut.size(0) == 0 && rOut.size(1) == 0)) && ps > 0 && aln(pages, 16)
+            && aln(kOut, 16) && vis.is_cuda() && vis.device() == dev && vis.is_contiguous()
+            && (rOut.size(1) == 0 || vis.numel() > 0)
             && (vis.scalar_type() == at::kInt || vis.scalar_type() == at::kLong) && vOut.is_cuda()
             && vOut.device() == dev && vOut.is_contiguous() && vOut.numel() >= kOut.size(0)
             && (vOut.scalar_type() == at::kBool || vOut.scalar_type() == at::kByte),
@@ -95,7 +98,7 @@ void csa2PrefixGatherV4(at::Tensor const& pages, at::Tensor const& tbl, at::Tens
     chkC(dev, k, {{&pages, at::kByte, 0}, {&desc, at::kInt, 0}, {&sOut, at::kInt, tk}, {&rOut, at::kInt, 0}});
     c10::cuda::CUDAGuard const guard(dev);
     int64_t const cap = (static_cast<int64_t>(pages.numel()) * pages.element_size()) / (4LL * 64LL * 17LL) * 64LL;
-    csa2::runPrefixGatherV4(
+    csa2::runPrefixGather(
         {ptr<uint32_t const>(pages), ptr<int32_t const>(tbl), ptr<int32_t const>(desc), vis.data_ptr(),
             ptr<uint32_t>(kOut), ptr<int32_t>(sOut), ptr<int32_t>(rOut), ptr<uint8_t>(vOut), i32(desc.size(0), k),
             i32(tbl.size(0), k), i32(tbl.size(1), k), i32(ps, k), i32(rOut.size(1), k), tStr, maxPos, cap, tk,
@@ -104,10 +107,11 @@ void csa2PrefixGatherV4(at::Tensor const& pages, at::Tensor const& tbl, at::Tens
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void csa2SharedCompactWlV3(std::vector<at::Tensor> const& ro, at::Tensor& swaS, at::Tensor& sel, at::Tensor& idx,
-    at::Tensor& lens, at::Tensor& wlR, at::Tensor& wlS, at::Tensor& wlM, c10::IntArrayRef d, bool reuse, bool pre)
+void csa2SharedCompactWorklistSm103(std::vector<at::Tensor> const& ro, at::Tensor& swaS, at::Tensor& sel,
+    at::Tensor& idx, at::Tensor& lens, at::Tensor& wlR, at::Tensor& wlS, at::Tensor& wlM, c10::IntArrayRef d,
+    bool reuse, bool pre)
 {
-    constexpr char const* k = "csa2_shared_compact_wl_v3";
+    constexpr char const* k = "csa2_shared_compact_worklist_sm103";
     TORCH_CHECK(ro.size() == 12 && d.size() == 8, k, ": bad arity");
     auto const &mp = ro[0], &sw = ro[1], &ml = ro[2], &ms = ro[3], &pos = ro[4], &tbl = ro[5];
     auto const dev = mp.device();
@@ -128,7 +132,7 @@ void csa2SharedCompactWlV3(std::vector<at::Tensor> const& ro, at::Tensor& swaS, 
             {&wlS, at::kInt, wlR.numel()}, {&wlM, at::kInt, 4}});
     c10::cuda::CUDAGuard const guard(dev);
     int32_t const swW = i32(sw.size(1), k), mlW = i32(ml.size(1), k);
-    csa2::SharedCompactWlV3Params p{ptr<uint8_t const>(mp), ml.data_ptr(), ptr<int64_t const>(sw),
+    csa2::SharedCompactWorklistParams p{ptr<uint8_t const>(mp), ml.data_ptr(), ptr<int64_t const>(sw),
         pre ? ptr<int64_t const>(ms) : nullptr,
         {ptr<int64_t const>(ro[6]), ptr<int64_t const>(ro[7]), ptr<int64_t const>(ro[8]), ptr<int64_t const>(ro[9]),
             ptr<int64_t const>(ro[10]), ptr<int64_t const>(ro[11])},
@@ -138,14 +142,14 @@ void csa2SharedCompactWlV3(std::vector<at::Tensor> const& ro, at::Tensor& swaS, 
         mlW > 0 ? ml.stride(0) : 0, mlW > 0 ? ml.stride(1) : 1, (pre && ms.size(1) > 0) ? ms.stride(0) : 0,
         (pre && ms.size(1) > 0) ? ms.stride(1) : 1, mp.size(0), mp.stride(0), tStr, i32(wlR.numel(), k), i32(cnt, k),
         swW, mlW, i32(tbl.size(0), k), i32(tbl.size(1), k), reuse, pre, ml.scalar_type() == at::kLong};
-    csa2::runSharedCompactWlV3(p, at::cuda::getCurrentCUDAStream(dev.index()));
+    csa2::runSharedCompactWorklist(p, at::cuda::getCurrentCUDAStream(dev.index()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void csa2SharedDecodeWlV3(std::vector<at::Tensor> const& ro, at::Tensor& wlM, at::Tensor& bank, at::Tensor& bmm1,
-    at::Tensor& bmm2, at::Tensor& cnt, at::Tensor& mSc, c10::IntArrayRef d, double smScale)
+void csa2SharedDecodeWorklistSm103(std::vector<at::Tensor> const& ro, at::Tensor& wlM, at::Tensor& bank,
+    at::Tensor& bmm1, at::Tensor& bmm2, at::Tensor& cnt, at::Tensor& mSc, c10::IntArrayRef d, double smScale)
 {
-    constexpr char const* k = "csa2_shared_decode_wl_v3";
+    constexpr char const* k = "csa2_shared_decode_worklist_sm103";
     TORCH_CHECK(ro.size() == 13 && d.size() == 6, k, ": bad arity");
     auto const &sp = ro[0], &mp = ro[1], &swp = ro[2], &mnp = ro[3];
     auto const dev = bank.device();
@@ -161,20 +165,20 @@ void csa2SharedDecodeWlV3(std::vector<at::Tensor> const& ro, at::Tensor& wlM, at
             {&ro[10], at::kFloat, 1}, {&ro[11], at::kFloat, 1}, {&ro[12], at::kFloat, 1}, {&bmm1, at::kFloat, 2},
             {&bmm2, at::kFloat, 1}, {&cnt, at::kUInt32, 1}, {&mSc, at::kInt, 2}});
     c10::cuda::CUDAGuard const guard(dev);
-    csa2::SharedDecodeWlV3Params p{ptr<uint8_t const>(sp), ptr<uint8_t const>(mp), ptr<int32_t const>(swp),
+    csa2::SharedDecodeWorklistParams p{ptr<uint8_t const>(sp), ptr<uint8_t const>(mp), ptr<int32_t const>(swp),
         ptr<int32_t const>(mnp), ptr<int32_t const>(ro[7]), ptr<int32_t const>(ro[8]), ptr<int32_t const>(ro[9]),
         {ptr<int64_t const>(ro[4]), ptr<int64_t const>(ro[5]), ptr<int64_t const>(ro[6])},
         {ptr<float const>(ro[10]), ptr<float const>(ro[11]), ptr<float const>(ro[12])}, ptr<int32_t>(wlM),
         ptr<int32_t>(mSc), ptr<uint8_t>(bank), ptr<float>(bmm1), ptr<float>(bmm2), ptr<uint32_t>(cnt),
         {d[0], d[1], d[2], d[3], d[4], d[5]}, sp.size(0), sp.stride(0), mp.size(0), mp.stride(0), swStr, mnStr,
         i32(rows, k), i32(swp.size(1), k), i32(mnp.size(1), k), i32(ro[8].numel(), k), static_cast<float>(smScale)};
-    csa2::runSharedDecodeWlV3(p, at::cuda::getCurrentCUDAStream(dev.index()));
+    csa2::runSharedDecodeWorklist(p, at::cuda::getCurrentCUDAStream(dev.index()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-at::Tensor csa2GatherRmsNormBf16D512(at::Tensor const& src, at::Tensor const& idx, at::Tensor const& w, double eps)
+at::Tensor csa2GatherRmsNormBf16D512Sm103(at::Tensor const& src, at::Tensor const& idx, at::Tensor const& w, double eps)
 {
-    constexpr char const* k = "csa2_gather_rmsnorm_bf16_d512";
+    constexpr char const* k = "csa2_gather_rmsnorm_bf16_d512_sm103";
     auto const dev = src.device();
     int64_t const n = idx.numel();
     chk2d(src, dev, at::kBFloat16, n > 0 ? 1 : 0, csa2::kHeadDim, false, 32, 16, k);
@@ -204,22 +208,22 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def("csa2_aux_sm103_supported() -> bool", &tensorrt_llm::kernels::csa2Sm103::isSupported);
     m.def(
-        "csa2_prefix_gather_v4(Tensor pages, Tensor table, Tensor visible, Tensor descriptors, Tensor(a!) keys_out, "
+        "csa2_prefix_gather_sm103(Tensor pages, Tensor table, Tensor visible, Tensor descriptors, Tensor(a!) keys_out, "
         "Tensor(b!) scales_out, Tensor(c!) valid_out, Tensor(d!) rows_out, int page_size, int max_positions) -> ()");
     m.def(
-        "csa2_shared_compact_wl_v3(Tensor[] ro, Tensor(a!) swa_starts, Tensor(b!) selected, Tensor(c!) indices, "
-        "Tensor(d!) lengths, Tensor(e!) wl_rows, Tensor(f!) wl_slots, Tensor(g!) wl_meta, int[] dims, "
+        "csa2_shared_compact_worklist_sm103(Tensor[] ro, Tensor(a!) swa_starts, Tensor(b!) selected, Tensor(c!) "
+        "indices, Tensor(d!) lengths, Tensor(e!) wl_rows, Tensor(f!) wl_slots, Tensor(g!) wl_meta, int[] dims, "
         "bool reuse_main, bool premapped) -> ()");
     m.def(
-        "csa2_shared_decode_wl_v3(Tensor[] ro, Tensor(a!) wl_meta, Tensor(b!) bank, Tensor(c!) bmm1_scale, "
+        "csa2_shared_decode_worklist_sm103(Tensor[] ro, Tensor(a!) wl_meta, Tensor(b!) bank, Tensor(c!) bmm1_scale, "
         "Tensor(d!) bmm2_scale, Tensor(e!) counter, Tensor(f!) main_scales, int[] dims, float softmax_scale) -> ()");
-    m.def("csa2_gather_rmsnorm_bf16_d512(Tensor src, Tensor indices, Tensor weight, float eps) -> Tensor");
+    m.def("csa2_gather_rmsnorm_bf16_d512_sm103(Tensor src, Tensor indices, Tensor weight, float eps) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
 {
-    m.impl("csa2_prefix_gather_v4", &tensorrt_llm::torch_ext::csa2PrefixGatherV4);
-    m.impl("csa2_shared_compact_wl_v3", &tensorrt_llm::torch_ext::csa2SharedCompactWlV3);
-    m.impl("csa2_shared_decode_wl_v3", &tensorrt_llm::torch_ext::csa2SharedDecodeWlV3);
-    m.impl("csa2_gather_rmsnorm_bf16_d512", &tensorrt_llm::torch_ext::csa2GatherRmsNormBf16D512);
+    m.impl("csa2_prefix_gather_sm103", &tensorrt_llm::torch_ext::csa2PrefixGatherSm103);
+    m.impl("csa2_shared_compact_worklist_sm103", &tensorrt_llm::torch_ext::csa2SharedCompactWorklistSm103);
+    m.impl("csa2_shared_decode_worklist_sm103", &tensorrt_llm::torch_ext::csa2SharedDecodeWorklistSm103);
+    m.impl("csa2_gather_rmsnorm_bf16_d512_sm103", &tensorrt_llm::torch_ext::csa2GatherRmsNormBf16D512Sm103);
 }
