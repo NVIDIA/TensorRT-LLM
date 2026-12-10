@@ -9911,6 +9911,8 @@ class KVCacheManagerV2(BaseResourceManager):
         reserve without changing the ``max_num_draft_tokens`` proposal length.
         ``materialize_history=True`` also backs the declared generation history
         with blocks instead of using the committed-history capacity hint.
+        Under Helix, these lengths and capacities are global; generation requests
+        expose rank-local prompt histories and a shared global token position.
 
         Returns:
             Requests in ``request_ids`` order, or ``None`` when cache creation,
@@ -9971,8 +9973,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # during warmup.
             token_num = token_nums[i] if token_nums is not None else 1 + max_num_draft_tokens
             if self._has_cp_helix and is_gen:
-                # Keep the frozen dummy fields self-consistent (the active
-                # rank's past_seen = seqlen - 1 must stay >= 1).
+                # Keep one global history token before the generation input.
                 token_num = max(token_num, 2)
             # token_num - 1 is the past history length in generation.
             history_hint = max(0, token_num - 1) if is_gen and not materialize_history else None
@@ -9981,7 +9982,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 [1] * encoder_output_len if encoder_output_len is not None else None
             )
             # Using 1 instead of 0 prevents NaN during warmup in e.g. Deepseek
-            input_tokens = [1 for _ in range(token_num)]
+            request_token_num = token_num
+            if is_gen and self._has_cp_helix:
+                # The ledger reserves global tokens; the decoder's token list
+                # contains this rank's prompt history plus the generation input.
+                request_token_num = self._helix_local_len(token_num - 1) + 1
+            input_tokens = [1 for _ in range(request_token_num)]
             request_locality_domain_id = None
             if locality_domain_ids is not None:
                 request_locality_domain_id = locality_domain_ids[i]
@@ -10070,18 +10076,14 @@ class KVCacheManagerV2(BaseResourceManager):
                 req.py_prompt_len = req.prompt_len
                 req.py_draft_tokens = [1] * max_num_draft_tokens
                 if self._has_cp_helix:
-                    # Frozen fields (V1 parity): dummies never pass the
-                    # per-step derivation — last CP rank active, shared
-                    # synthetic global length.
-                    if self._helix_cp_rank == self._helix_cp_size - 1:
-                        req.py_helix_is_inactive_rank = False
-                        req.prompt_len = token_num - 1
-                    else:
-                        req.py_helix_is_inactive_rank = True
-                        req.prompt_len = token_num
+                    # Match real Helix requests: every rank carries one
+                    # generation input, but only its owner appends that input
+                    # to the rank-local cache. Speculative packing derives the
+                    # shared global position from these prompt/token counts.
+                    req.total_input_len_cp = token_num - 1
+                    req.prompt_len = request_token_num - 1
                     req.py_prompt_len = req.prompt_len
-                    req.seqlen_this_rank_cp = req.prompt_len
-                    req.total_input_len_cp = token_num * self._helix_cp_size - 1
+                    self._set_helix_rank_fields(req)
                     req.py_decoding_iter = 1
                 if not self._ensure_generation_beam_width(req, kv_cache):
                     release_resources(req, free_draft_resources=draft_kv_cache is not None)

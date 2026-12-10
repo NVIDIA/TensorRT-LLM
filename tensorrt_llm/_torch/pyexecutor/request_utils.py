@@ -390,7 +390,7 @@ def merge_requests(
             return merge_requests_to_llm_requests(
                 new_requests, exclude_last_generation_logits, vocab_size=vocab_size
             )
-        elif cp_size > 1:
+        elif cp_size > 1 and cp_type != CpType.ULYSSES:
             raise NotImplementedError(f"Unsupported cp type {cp_type.name}.")
 
     return merge_requests_to_llm_requests(

@@ -596,13 +596,20 @@ def mamba_effective_tp_size(mapping) -> int:
     (mamba_cache_manager) or the budget split withholds unsharded-state bytes
     the allocator never uses (observed: 27.2 GiB/rank mis-withheld on a
     helix16 gen worker whose real pool is 1/16-sharded).
+    With helix + attention-DP, group-local TP also shards the state across
+    the CP group when tp_size > 1. Ulysses CP shards it over its TP x CP ranks.
     """
     if mapping.has_cp_helix():
         if mapping.enable_attention_dp:
-            return mapping.cp_size if mapping.tp_size == 1 else 1
+            if mapping.tp_size == 1 or getattr(mapping, "helix_adp_local_tp",
+                                               False):
+                return mapping.cp_size
+            return 1
         return mapping.tp_size * mapping.cp_size
     if mapping.enable_attention_dp:
         return 1
+    if mapping.cp_size > 1 and mapping.has_cp_ulysses():
+        return mapping.tp_size * mapping.cp_size
     return mapping.tp_size
 
 

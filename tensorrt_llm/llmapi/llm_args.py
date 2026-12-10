@@ -10051,7 +10051,7 @@ class TorchLlmArgs(BaseLlmArgs):
         Mirrors the config-time-knowable conditions of
         ``KvCacheCreator.try_prepare_estimation``: the
         ``TRTLLM_SKIP_KV_CACHE_ESTIMATION`` env var, a VANILLA target
-        attention backend, and context parallelism other than aggregated
+        attention backend, and context parallelism other than Ulysses or aggregated
         Helix all skip estimation.
         Encoder-decoder targets also skip it but are only known from the
         model config at load time; they are treated as estimating here,
@@ -10062,6 +10062,8 @@ class TorchLlmArgs(BaseLlmArgs):
         if self.attn_backend == "VANILLA":
             return False
         if self.context_parallel_size > 1 and self.cp_config is not None:
+            if self.cp_config.cp_type == CpType.ULYSSES:
+                return True
             # Estimation profiles aggregated Helix only; disaggregated Helix
             # sizes the pool by fraction.
             is_disagg = (self.cache_transceiver_config is not None
@@ -10800,24 +10802,15 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode='after')
     def validate_cp_type_with_context_parallelism(self) -> 'TorchLlmArgs':
-        """Require a HELIX cp_config when context parallelism is on.
-
-        The PyTorch executor implements context parallelism only with HELIX:
-        with context_parallel_size > 1, the attention modules and the request
-        path reject any other cp_type, and a missing cp_config.
-        """
+        """Check the CP layout. Model selection determines which models implement Ulysses."""
         if self.context_parallel_size <= 1:
             return self
-        if self.cp_config is None:
-            got = "no cp_config"
-        elif self.cp_config.cp_type != CpType.HELIX:
-            got = f"cp_config.cp_type {self.cp_config.cp_type.name}"
-        else:
-            return self
-        raise ValueError(
-            f"context_parallel_size {self.context_parallel_size} requires "
-            f"cp_config.cp_type HELIX, got {got}: the PyTorch backend "
-            "supports context parallelism only with cp_type HELIX.")
+        cp_type = self.cp_config.cp_type if self.cp_config is not None else None
+        if cp_type not in (CpType.HELIX, CpType.ULYSSES):
+            raise ValueError(
+                f"context_parallel_size {self.context_parallel_size} requires "
+                f"cp_config.cp_type HELIX or ULYSSES, got {cp_type!r}.")
+        return self
 
     def warn_on_unstable_feature_usage(self) -> 'TorchLlmArgs':
         """Warn on unstable feature usage."""

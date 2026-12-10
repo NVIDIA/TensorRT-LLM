@@ -470,38 +470,64 @@ def test_helix_dummy_min_tokens_applies_to_generation_only() -> None:
         manager.shutdown()
 
 
-def test_estimation_prepare_promotes_skip_est_for_v2() -> None:
+@pytest.mark.parametrize(
+    "cp_type, use_v2, estimates, skip_est",
+    [
+        ("HELIX", True, False, True),
+        ("HELIX", False, False, False),
+        ("RING", True, False, False),
+        ("ULYSSES", True, True, False),
+    ],
+)
+def test_estimation_prepare_promotes_skip_est_for_v2(
+    monkeypatch: pytest.MonkeyPatch, cp_type: str, use_v2: bool, estimates: bool, skip_est: bool
+) -> None:
     """Disaggregated helix disables estimation; with a V2 manager it must also
     promote _skip_est so build_managers() calls configure_kv_cache_capacity().
     Other CP types must NOT be promoted: configure_kv_cache_capacity has no
-    sizing path for them."""
+    sizing path for Ring, and Ulysses profiles the TP layout."""
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
-    from tensorrt_llm.mapping import CpType
+    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
 
-    def creator(is_v2, cp_type=CpType.HELIX):
-        return SimpleNamespace(
-            release_encoder_profile_output=lambda: None,
-            _skip_est=False,
-            _is_disagg=True,
-            _is_agg_helix=False,
-            _mapping=SimpleNamespace(cp_config={"cp_type": cp_type}),
-            _is_kv_cache_manager_v2=is_v2,
-            _model_engine=SimpleNamespace(
-                model=SimpleNamespace(
-                    model_config=SimpleNamespace(attn_backend="TRTLLM", is_encoder_decoder=False)
-                )
-            ),
-        )
-
-    c = creator(is_v2=True)
-    assert KvCacheCreator.try_prepare_estimation(c) is False
-    assert c._skip_est is True
-    c = creator(is_v2=False)
-    assert KvCacheCreator.try_prepare_estimation(c) is False
-    assert c._skip_est is False
-    c = creator(is_v2=True, cp_type=CpType.ULYSSES)
-    assert KvCacheCreator.try_prepare_estimation(c) is False
-    assert c._skip_est is False
+    free_bytes = 1 << 30
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free_bytes, free_bytes))
+    manager_cls = KVCacheManagerV2 if use_v2 else KVCacheManager
+    monkeypatch.setattr(KvCacheCreator, "_get_model_kv_cache_manager_cls", lambda self: manager_cls)
+    config = KvCacheConfig(free_gpu_memory_fraction=0.5)
+    model_config = SimpleNamespace(
+        attn_backend="TRTLLM", pretrained_config=SimpleNamespace(vocab_size=128)
+    )
+    creator = KvCacheCreator(
+        model_engine=SimpleNamespace(
+            model=SimpleNamespace(model_config=model_config),
+            batch_size=1,
+            max_cuda_graph_batch_size=1,
+            max_seq_len=127,
+        ),
+        mapping=Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": cp_type}),
+        net_max_seq_len=127,
+        kv_connector_manager=None,
+        max_num_tokens=63,
+        max_beam_width=1,
+        tokens_per_block=32,
+        max_seq_len=127,
+        max_batch_size=1,
+        kv_cache_config=config,
+        llm_args=SimpleNamespace(cache_transceiver_config=None, disable_overlap_scheduler=True),
+        speculative_config=None,
+        sparse_attention_config=None,
+        profiling_stage_data=None,
+        is_disagg=True,
+    )
+    assert creator.try_prepare_estimation() is estimates
+    assert creator._skip_est is skip_est
+    if skip_est:
+        creator.configure_kv_cache_capacity()
+    assert config.max_gpu_total_bytes == (free_bytes // 2 if estimates or skip_est else 0)
+    # The Ulysses warmup needs four 32-token pages to cover the 127-token sequence plus one generation token.
+    assert config.max_tokens == (128 if estimates else None)
 
 
 def _failing_gen_scheduler(

@@ -200,8 +200,8 @@ def test_create_kv_cache_swa_endpoint_priority(
         assert kwargs["custom_priority_callback"](255, AttnLifeCycle(4096, 0)) == 70
 
 
-@pytest.mark.parametrize("rewind", [0, 1024])
-def test_create_kv_cache_forwards_custom_priority_callback(rewind: int) -> None:
+@pytest.mark.parametrize(("is_dummy", "rewind"), [(False, 0), (False, 1024), (True, 1024)])
+def test_create_kv_cache_forwards_custom_priority_callback(is_dummy: bool, rewind: int) -> None:
     """A caller's priority callback (a subclass's _context_priority_callback) reaches the backend.
 
     With SWA endpoint priorities on, attention pages keep them and every other
@@ -229,13 +229,15 @@ def test_create_kv_cache_forwards_custom_priority_callback(rewind: int) -> None:
         0,
         None,
         None,
-        is_dummy=False,
+        is_dummy=is_dummy,
         expected_prompt_length=8192,
         custom_priority_callback=callback,
     )
 
     kwargs = manager.impl.create_kv_cache.call_args.kwargs
-    if rewind == 0:
+    if is_dummy:
+        assert "custom_priority_callback" not in kwargs
+    elif rewind == 0:
         assert kwargs["custom_priority_callback"] is callback
     else:
         priority = kwargs["custom_priority_callback"]
@@ -2762,6 +2764,7 @@ def test_record_branch_snapshot_point(
     request.expect_snapshot_points = points
     kv_cache = Mock(num_committed_tokens=0)
     kv_cache._get_num_reusable_tokens_before_pruning.return_value = 512
+    kv_cache._get_num_reusable_tokens_before_hybrid_pruning.return_value = 512
 
     manager._record_branch_snapshot_point(
         request,
@@ -9711,3 +9714,63 @@ class TestVetoedContextChunk:
         assert cache.capacity == cache.history_length == long_turn.context_current_position
         for request in (long_turn, short_turn):
             manager.free_resources(request)
+
+
+@pytest.mark.parametrize("rank", range(8))
+@pytest.mark.parametrize("dtype", [DataType.FP8, DataType.NVFP4])
+def test_helix_generation_dummy_cache_covers_speculative_positions(
+    monkeypatch: pytest.MonkeyPatch, rank: int, dtype: DataType
+) -> None:
+    """Every warmup token addresses history backed by the global cache ledger."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    dist = SimpleNamespace(allreduce=lambda value, op: value, local_world_size=1)
+    monkeypatch.setattr(Distributed, "get", lambda mapping: dist)
+    cp_size, page_size, draft_len = 8, 64, 7
+    token_counts = [8, 64, 385, 513]
+    manager = KVCacheManagerV2(
+        KvCacheConfig(enable_block_reuse=False, max_gpu_total_bytes=4 << 20),
+        CacheType.SELFKONLY,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=576,
+        tokens_per_block=page_size,
+        max_seq_len=1024,
+        max_batch_size=len(token_counts),
+        max_num_tokens=len(token_counts) * (draft_len + 1),
+        mapping=Mapping(
+            world_size=cp_size,
+            cp_size=cp_size,
+            tp_size=1,
+            rank=rank,
+            cp_config={"cp_type": "HELIX"},
+        ),
+        dtype=dtype,
+    )
+    requests = None
+    try:
+        requests = manager.add_dummy_requests(
+            list(range(len(token_counts))),
+            token_nums=token_counts,
+            is_gen=True,
+            max_num_draft_tokens=draft_len,
+        )
+        assert requests is not None
+        for request, token_count in zip(requests, token_counts):
+            generated_len = request.max_beam_num_tokens - request.py_prompt_len
+            base = request.total_input_len_cp + generated_len - 1
+            assert base == token_count - 1
+            assert generated_len == 1
+            local_history = sum(
+                (position // page_size) % cp_size == rank for position in range(base)
+            )
+            assert request.py_prompt_len == local_history
+            active = (base // page_size) % cp_size == rank
+            assert request.py_helix_is_inactive_rank == (not active)
+            assert request.seqlen_this_rank_cp == local_history + int(active)
+            cache = manager.kv_cache_map[request.py_request_id]
+            assert cache.capacity >= base + draft_len + 1
+    finally:
+        for request in requests or []:
+            manager.free_resources(request)
+        manager.shutdown()
