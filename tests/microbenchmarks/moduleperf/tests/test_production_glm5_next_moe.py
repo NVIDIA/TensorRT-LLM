@@ -421,3 +421,14 @@ def test_config_path_override_and_missing(monkeypatch, tmp_path):
     monkeypatch.setenv(recipe.CONFIG_ENV, str(tmp_path / "missing.json"))
     with pytest.raises(FileNotFoundError, match=recipe.CONFIG_ENV):
         recipe.resolve_config_path()
+
+
+def test_text_config_reads_release_text_config_fields(tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text(
+        '{"architectures": ["Glm5NextForConditionalGeneration"], "text_config": '
+        '{"hidden_size": 4096, "layer_types": ["linear_attention", "deepseek_sparse_attention"]}}'
+    )
+    text = recipe.load_text_config(str(config))
+    assert text.hidden_size == 4096
+    assert text.layer_types == ["linear_attention", "deepseek_sparse_attention"]

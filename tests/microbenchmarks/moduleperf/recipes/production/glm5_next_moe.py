@@ -251,12 +251,15 @@ def resolve_config_path() -> str:
     )
 
 
-def load_text_config(path: str) -> Any:
-    from transformers import PretrainedConfig
+def load_text_config(path: str) -> types.SimpleNamespace:
+    """The release's ``text_config`` as attributes, the fields ``Dims.from_config`` reads.
 
+    ``PretrainedConfig.from_dict`` rejects GLM5-Next's ``layer_types`` kinds
+    (``deepseek_sparse_attention``) on current transformers, so the fields are read raw.
+    """
     with open(path) as handle:
         raw = json.load(handle)
-    return PretrainedConfig.from_dict(raw.get("text_config", raw))
+    return types.SimpleNamespace(**raw.get("text_config", raw))
 
 
 def check_dims(dims: Any, geometry: Glm5NextMoeGeometry, inter_local: int) -> None:
