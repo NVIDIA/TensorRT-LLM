@@ -2985,20 +2985,14 @@ def test_rubin_vector_output_gpu(monkeypatch):
     assert compiler.call_args.kwargs["stage_output"] and compiler.call_args.kwargs["vector_output"]
 
 
-def _main_boundary_call(x, lengths, out, **options):
+def _main_boundary_call(x, lengths, out, *, template=(512, 4, 2, 256, 8, False, False), **options):
     """Compile a real unsplit main specialization independent of routing heuristics."""
     device = gvr._device()
     dtype = "bf16" if x.dtype is torch.bfloat16 else "f16"
     import cutlass
 
     config = device.GvrMainKernel(
-        512,
-        4,
-        2,
-        256,
-        8,
-        False,
-        False,
+        *template,
         varlen=True,
         hint_free=True,
         dtype=cutlass.BFloat16 if dtype == "bf16" else cutlass.Float16,
@@ -3007,7 +3001,7 @@ def _main_boundary_call(x, lengths, out, **options):
         **options,
     )
     kernel = device.get_compiled(
-        (512, 4, 2, 256, 8, False, False, 1, 0, 1),
+        (*template, 1, 0, 1),
         hint_free=True,
         dtype=dtype,
         dense=True,
@@ -3046,6 +3040,25 @@ def test_rubin_dense_bounds_end_bin_gpu(end_bin):
     # No sampling: the hint-free threshold is SENT_LO. All n survivors occupy
     # the asserted end bin, so need=k<n=mc<=CMPB and P6 takes mc>96 refinement.
     assert n <= config.sample_scpb and 96 < k < n <= config.cmpb
+    _check_replay(run, x, lengths, out, n)
+
+
+@pytest.mark.parametrize("n,can_borrow", [(1025, True), (2048, True), (2049, False)])
+@_rubin_gpu
+def test_rubin_bf16_crossing_buffer_borrows_unused_survivor_slots(n, can_borrow):
+    k = 512
+    pad = (n + 7) // 8 * 8
+    x = torch.empty((1, pad), dtype=torch.bfloat16, device="cuda")
+    # With no sampling, every positive score lands in the upper end bin.
+    x[0] = 1 + torch.arange(pad, device="cuda") % 7
+    lengths = torch.full((1,), n, dtype=torch.int32, device="cuda")
+    out = torch.empty((1, k), dtype=torch.int32, device="cuda")
+    run, config = _main_boundary_call(
+        x, lengths, out, template=(256, 4, 2, 256, 4, False, False), dense_bounds=True
+    )
+    assert not config.vstg and k < config.cmpb < n <= config.scpb
+    extra = (n - config.cmpb + 1) // 2 * 2
+    assert (2 * extra <= config.scpb - n) == can_borrow
     _check_replay(run, x, lengths, out, n)
 
 

@@ -3844,10 +3844,6 @@ class GvrMainKernel:
                     cute.make_ordered_layout((NW * NBS,), order=(0,)),
                     byte_alignment=16,
                 )
-        s_ck64 = cute.make_tensor(
-            cute.make_ptr(cutlass.Uint64, ck_addr, cute.AddressSpace.smem, assumed_align=16),
-            cute.make_layout((CMPB + 1,)),
-        )
 
         # emission smem bases pinned ONCE, outside the attempt/tile loops
         # (asm identity mov) — LLVM otherwise refolds the shared-window
@@ -6215,7 +6211,21 @@ class GvrMainKernel:
             degen = cutlass.Int32(0)
             if valid == cutlass.Int32(0):
                 degen = cutlass.Int32(1)
-            if m > cutlass.Int32(CMPB):
+            cross_limit = Int32(CMPB)
+            if cutlass.const_expr(self.dense_bounds and not self.vstg):
+                if (
+                    valid != Int32(0)
+                    and complete != Int32(0)
+                    and whole == Int32(0)
+                    and m > cross_limit
+                ):
+                    # The survivor list no longer grows. Borrow its unused tail for crossing keys.
+                    # Round to two 64-bit slots to preserve the 16-byte vector-load alignment.
+                    extra = (m - cross_limit + Int32(1)) & ~Int32(1)
+                    if extra * Int32(2) <= Int32(SCPB) - listN:
+                        ck_addr = ck_addr - extra * Int32(8)
+                        cross_limit = m
+            if m > cross_limit:
                 if cutlass.const_expr(self.dense):
                     if whole == cutlass.Int32(0):
                         degen = cutlass.Int32(1)
@@ -6236,6 +6246,15 @@ class GvrMainKernel:
                 mc = m
 
             if degen == cutlass.Int32(0):
+                cross_extent = CMPB + 1
+                if cutlass.const_expr(self.dense_bounds and not self.vstg):
+                    cross_extent = cross_limit + Int32(1)
+                s_ck64 = cute.make_tensor(
+                    cute.make_ptr(
+                        cutlass.Uint64, ck_addr, cute.AddressSpace.smem, assumed_align=16
+                    ),
+                    cute.make_layout((cross_extent,)),
+                )
                 # ---- P5 cursor emit ----
                 if complete != cutlass.Int32(0):
                     if cutlass.const_expr(self.det):
@@ -6284,7 +6303,7 @@ class GvrMainKernel:
                                     else:
                                         if whole == cutlass.Int32(0):
                                             q2 = p - above
-                                            if q2 < cutlass.Int32(CMPB):
+                                            if q2 < cross_limit:
                                                 if cutlass.const_expr(self.vstg):
                                                     kk = C.fkey(xv)
                                                 else:
@@ -6354,7 +6373,7 @@ class GvrMainKernel:
                                         else:
                                             if whole == cutlass.Int32(0):
                                                 q2 = p - above
-                                                if q2 < cutlass.Int32(CMPB):
+                                                if q2 < cross_limit:
                                                     if cutlass.const_expr(self.vstg):
                                                         kk = C.fkey(xv)
                                                     else:
@@ -6821,7 +6840,7 @@ class GvrMainKernel:
                                                             & cutlass.Int32(cute.arch.lanemask_lt())
                                                         )
                                                     )
-                                                    if q2 < cutlass.Int32(CMPB):
+                                                    if q2 < cross_limit:
                                                         if cutlass.const_expr(self.vstg):
                                                             kk = C.fkey(xv)
                                                         else:
@@ -6896,7 +6915,7 @@ class GvrMainKernel:
                                 else:
                                     if whole == cutlass.Int32(0):
                                         q2 = p - above
-                                        if q2 < cutlass.Int32(CMPB):
+                                        if q2 < cross_limit:
                                             if cutlass.const_expr(self.vstg or self.v16):
                                                 kk = C.fkey(xv)
                                             else:
@@ -6951,7 +6970,7 @@ class GvrMainKernel:
                                     else:
                                         if whole == cutlass.Int32(0):
                                             q2 = p - above
-                                            if q2 < cutlass.Int32(CMPB):
+                                            if q2 < cross_limit:
                                                 s_ck64[q2] = (
                                                     cutlass.Uint64(C.fkey(x)) << cutlass.Uint64(32)
                                                 ) | cutlass.Uint64(cutlass.Uint32(i_))
