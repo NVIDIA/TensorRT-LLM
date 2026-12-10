@@ -78,6 +78,18 @@ class MsaDecodeFmha(PhasedFmha):
         # alone: a mixed step belongs to the two together through CombinedFmha.
         return phase is FmhaPhase.GENERATION
 
+    def _workspace_prepare_key(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: "AttentionForwardArgs",
+    ) -> Optional[tuple]:
+        if forward_args.sparse_runtime_params.sparse_attn_indices is not None:
+            return None
+        return (q.device, q.dtype, int(metadata.max_num_requests), id(metadata.kv_cache_manager))
+
     def prepare_workspace(
         self,
         q: torch.Tensor,

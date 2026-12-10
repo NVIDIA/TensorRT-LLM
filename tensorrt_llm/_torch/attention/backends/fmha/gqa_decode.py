@@ -478,6 +478,19 @@ class GqaDecodeFmha(FlashInferTrtllmGenFmha):
             self._segment_stats_bytes_cache[max_num_requests] = nbytes
         return nbytes
 
+    def _workspace_prepare_key(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: AttentionForwardArgs,
+    ) -> Optional[tuple]:
+        base = super()._workspace_prepare_key(q, k, v, metadata, forward_args)
+        if base is None:
+            return None
+        return (base, metadata.max_num_requests, metadata.num_generations > 0)
+
     def prepare_workspace(
         self,
         q: torch.Tensor,

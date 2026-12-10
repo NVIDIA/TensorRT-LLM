@@ -178,6 +178,53 @@ class TestQuantMode(unittest.TestCase):
         # Expect failure if per token and per channel quantization, but weights and activations are not quantized.
         self.assertRaises(ValueError, lambda: QuantMode.from_description(False, False, True, True))
 
+    def test_compound_predicates(self):
+        none = QuantMode(0)
+        self.assertFalse(none.has_any_quant())
+        self.assertFalse(none.has_any_quant(exclude_kv_cache=True))
+        self.assertFalse(none.has_kv_cache_quant())
+        self.assertFalse(none.has_mxfp4())
+        self.assertFalse(none.has_weight_quant())
+        self.assertFalse(none.has_act_or_weight_quant())
+        self.assertFalse(none.has_act_and_weight_quant())
+
+        for kv_flag in (QuantMode.INT8_KV_CACHE, QuantMode.FP8_KV_CACHE, QuantMode.NVFP4_KV_CACHE):
+            self.assertTrue(kv_flag.has_kv_cache_quant())
+            self.assertTrue(kv_flag.has_any_quant())
+            self.assertFalse(kv_flag.has_any_quant(exclude_kv_cache=True))
+
+        for non_kv_flag in (
+            QuantMode.INT4_WEIGHTS,
+            QuantMode.INT8_WEIGHTS,
+            QuantMode.ACTIVATIONS,
+            QuantMode.FP8_QDQ,
+            QuantMode.FP8_ROWWISE,
+            QuantMode.W4A8_QSERVE,
+            QuantMode.FP8_1x128_128x128,
+            QuantMode.NVFP4,
+            QuantMode.W4A8_NVFP4_FP8,
+            QuantMode.W4A8_MXFP4_FP8,
+            QuantMode.W4A16_MXFP4,
+            QuantMode.W4A8_MXFP4_MXFP8,
+            QuantMode.MXFP8,
+            QuantMode.NVFP4_PLUS,
+        ):
+            self.assertTrue(non_kv_flag.has_any_quant())
+            self.assertTrue(non_kv_flag.has_any_quant(exclude_kv_cache=True))
+
+        for mxfp4_flag in (
+            QuantMode.W4A8_MXFP4_FP8,
+            QuantMode.W4A8_MXFP4_MXFP8,
+            QuantMode.W4A16_MXFP4,
+        ):
+            self.assertTrue(mxfp4_flag.has_mxfp4())
+
+        self.assertTrue((QuantMode.INT8_WEIGHTS | QuantMode.ACTIVATIONS).has_act_and_weight_quant())
+        self.assertFalse(QuantMode.INT8_WEIGHTS.has_act_and_weight_quant())
+        self.assertTrue(QuantMode.INT4_WEIGHTS.has_weight_quant())
+        self.assertTrue(QuantMode.ACTIVATIONS.has_act_or_weight_quant())
+        self.assertFalse(QuantMode.PER_TOKEN.has_any_quant())
+
 
 if __name__ == "__main__":
     unittest.main()

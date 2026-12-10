@@ -13,18 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
+import weakref
 from contextlib import nullcontext
-from types import MethodType
-from typing import cast
+from types import MethodType, SimpleNamespace
+from typing import Optional, cast
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
 from fmha_test_utils import FakeAttention, native_batch, native_forward_args
 
+from tensorrt_llm._torch.attention.backends.fmha import phased
 from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS, FallbackFmha
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaPhase
-from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha
+from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams, PhasedFmha
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
@@ -35,7 +38,11 @@ from tensorrt_llm._torch.attention.backends.sparse.params import (
     BlockSparseForwardInputs,
     SparseRuntimeParams,
 )
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.backends.trtllm import (
+    TokenMajorGenView,
+    TrtllmAttention,
+    TrtllmAttentionMetadata,
+)
 
 
 class _MinimalFmha(Fmha):
@@ -183,7 +190,6 @@ def test_mla_forward_clears_fused_qkv_before_fmha_selection(
     attn.qk_nope_head_dim = 4
     attn.qk_rope_head_dim = 2
     attn.print_skip_softmax_stat = False
-    attn.cache_context_plan = False
     attn.kv_scale_orig_quant = None
     attn.kv_scale_quant_orig = None
     attn.get_local_layer_idx.return_value = 0
@@ -391,3 +397,207 @@ def test_native_libraries_filter_static_sm_availability(monkeypatch: pytest.Monk
     assert not trtllm_gen.TrtllmGenFmha.is_available(cast(TrtllmAttention, attn))
     assert fmha_v2.FmhaV2Fmha.is_available(cast(TrtllmAttention, attn))
     assert xqa.XqaFmha.is_available(cast(TrtllmAttention, attn))
+
+
+@pytest.mark.cpu_only
+def test_metadata_host_len_caches_reuse_and_invalidate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Host max-length reductions are cached across layers and invalidated on updates or view swaps."""
+    from tensorrt_llm._torch.attention.backends import trtllm as trtllm_backend
+
+    host_max = Mock(wraps=phased._host_max)
+    monkeypatch.setattr(trtllm_backend, "_host_max", host_max)
+
+    metadata = TrtllmAttentionMetadata.__new__(TrtllmAttentionMetadata)
+    metadata._num_contexts = 2
+    metadata._num_generations = 2
+    metadata.enable_flash_mla = False
+    metadata.fp4_mla_state = None
+    metadata.mixed_precision_staging = None
+    metadata.enable_ragged_verification = False
+    metadata.locality_domain_enabled = False
+    metadata.locality_domain_cute_dsl_mla_split_plans = None
+    metadata.max_num_requests = 4
+    metadata.max_num_sequences = 4
+    metadata.kv_cache_block_offsets = None
+    prompt = torch.tensor([3, 5, 1, 1], dtype=torch.int32)
+    kv = torch.tensor([3, 6, 9, 12], dtype=torch.int32)
+    metadata._bind_runtime_views(
+        kv_lens_cuda=kv,
+        kv_lens=kv,
+        prompt_lens_cuda=prompt,
+        prompt_lens_cpu=prompt,
+        host_request_types=torch.tensor([0, 0, 1, 1], dtype=torch.int32),
+    )
+
+    assert metadata.context_max_lens() == (5, 6)
+    assert metadata.context_max_lens() == (5, 6)
+    assert host_max.call_count == 2
+
+    assert metadata.generation_max_kv_len() == 12
+    assert metadata.generation_max_kv_len() == 12
+    assert host_max.call_count == 3
+
+    # In-place update followed by lifecycle invalidation recomputes the maxima.
+    kv[1] = 8
+    kv[3] = 15
+    metadata.on_update_kv_lens()
+    assert metadata.context_max_lens() == (5, 8)
+    assert metadata.generation_max_kv_len() == 15
+    assert host_max.call_count == 6
+
+    # Temporary token-major view swaps must not reuse the outer lengths.
+    tm_kv = torch.tensor([3, 8, 20], dtype=torch.int32)
+    tm_prompt = torch.tensor([3, 5, 1], dtype=torch.int32)
+    view = TokenMajorGenView(
+        sequence_length=tm_kv,
+        host_past_key_value_lengths=tm_kv,
+        host_context_lengths=tm_prompt,
+        kv_cache_block_offsets=None,
+        prompt_lens_cuda=tm_prompt,
+        host_request_types=torch.tensor([0, 0, 1], dtype=torch.int32),
+        num_rows=3,
+        max_num_rows=4,
+    )
+    with metadata.presented_token_major(view):
+        assert metadata.generation_max_kv_len() == 20
+    assert metadata.generation_max_kv_len() == 15
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("separate_kv", [False, True], ids=["fused_qkv", "separate_kv"])
+def test_context_params_skips_host_sum_for_fused_qkv(
+    monkeypatch: pytest.MonkeyPatch, separate_kv: bool
+) -> None:
+    """Fused QKV calls do not run the separate-KV host length sum."""
+    attn = FakeAttention()
+    attn.num_heads = 2
+    fmha = PhasedFmha(cast(TrtllmAttention, attn))
+    host_sum = Mock(wraps=phased._host_sum)
+    monkeypatch.setattr(phased, "_host_sum", host_sum)
+    metadata = Mock(spec=TrtllmAttentionMetadata)
+    metadata.num_contexts = 2
+    metadata.num_ctx_tokens = 8
+    metadata.kv_lens_runtime = torch.tensor([3, 6], dtype=torch.int32)
+    metadata.kv_lens_cuda_runtime = metadata.kv_lens_runtime.clone()
+    metadata.prompt_lens_cuda_runtime = torch.tensor([3, 5], dtype=torch.int32)
+    metadata.cache_indirection = None
+    metadata.beam_width = 1
+    metadata.tokens_per_block = 32
+    metadata.is_cross = False
+    q_heads = attn.num_heads if separate_kv else attn.num_heads + 2 * attn.num_kv_heads
+    q = torch.randn(metadata.num_ctx_tokens, q_heads * attn.head_dim)
+    k, v = (
+        (torch.randn(9, attn.num_kv_heads * attn.head_dim) for _ in range(2))
+        if separate_kv
+        else (None, None)
+    )
+    forward_args = AttentionForwardArgs(
+        output=torch.empty(metadata.num_ctx_tokens, attn.num_heads * attn.head_dim),
+        is_fused_qkv=not separate_kv,
+        attention_window_size=64,
+    )
+
+    params = fmha.context_params(
+        q, k, v, metadata, forward_args, torch.empty(0, dtype=torch.int8), 0, 5, 6
+    )
+
+    if separate_kv:
+        host_sum.assert_called_once_with(metadata.kv_lens_runtime, 0, 2)
+        assert params.key_input is k and params.value_input is v
+    else:
+        host_sum.assert_not_called()
+        assert params.key_input is None and params.value_input is None
+
+
+@pytest.mark.cpu_only
+def test_phased_fmha_prepare_workspace_watermark() -> None:
+    """Workspace watermark skips redundant prepare_workspace calls without pinning reclaimed buffers."""
+
+    class _WatermarkedFmha(PhasedFmha):
+        REQUIRES_PAGED_KV = False
+        NEEDS_BLOCK_EXTENT = False
+
+        def __init__(self, attn: TrtllmAttention) -> None:
+            super().__init__(attn)
+            self.prepare_calls = 0
+
+        def _workspace_prepare_key(
+            self,
+            q: torch.Tensor,
+            k: Optional[torch.Tensor],
+            v: Optional[torch.Tensor],
+            metadata: TrtllmAttentionMetadata,
+            forward_args: AttentionForwardArgs,
+        ) -> Optional[tuple]:
+            return (q.dtype, metadata.max_num_requests)
+
+        def prepare_workspace(
+            self,
+            q: torch.Tensor,
+            k: Optional[torch.Tensor],
+            v: Optional[torch.Tensor],
+            metadata: TrtllmAttentionMetadata,
+            forward_args: AttentionForwardArgs,
+            workspace: torch.Tensor,
+        ) -> None:
+            self.prepare_calls += 1
+            if workspace.numel() < 128:
+                workspace.resize_((128,))
+
+        def run_context(self, params: FmhaParams) -> None:
+            pass
+
+    attn = FakeAttention()
+    fmha = _WatermarkedFmha(cast(TrtllmAttention, attn))
+    workspace = torch.empty(0, dtype=torch.int8)
+    metadata = SimpleNamespace(
+        effective_workspace=workspace,
+        kv_cache_block_offsets=None,
+        num_contexts=1,
+        num_ctx_tokens=2,
+        num_generations=0,
+        max_num_requests=4,
+        kv_lens_runtime=torch.tensor([2], dtype=torch.int32),
+        kv_lens_cuda_runtime=torch.tensor([2], dtype=torch.int32),
+        prompt_lens_cpu_runtime=torch.tensor([2], dtype=torch.int32),
+        prompt_lens_cuda_runtime=torch.tensor([2], dtype=torch.int32),
+        cache_indirection=None,
+        beam_width=1,
+        tokens_per_block=32,
+        is_cross=False,
+    )
+    q = torch.empty((2, (attn.num_heads + 2 * attn.num_kv_heads) * attn.head_dim))
+    fwd = AttentionForwardArgs(
+        output=torch.empty((2, attn.num_heads * attn.head_dim)),
+        is_fused_qkv=True,
+        attention_window_size=64,
+        attention_input_type=AttentionInputType.context_only,
+    )
+
+    fmha.forward(q, None, None, cast(TrtllmAttentionMetadata, metadata), fwd)
+    assert fmha.prepare_calls == 1
+    assert workspace.numel() == 128
+
+    # Repeated forward with the same workspace and key hits the watermark.
+    fmha.forward(q, None, None, cast(TrtllmAttentionMetadata, metadata), fwd)
+    assert fmha.prepare_calls == 1
+
+    # EagerWorkspaceReclaimer demand collection shrinks workspace to 0 in place; must re-run.
+    workspace.resize_(0)
+    fmha.forward(q, None, None, cast(TrtllmAttentionMetadata, metadata), fwd)
+    assert fmha.prepare_calls == 2
+    assert workspace.numel() == 128
+
+    # Key change must re-run.
+    metadata.max_num_requests = 8
+    fmha.forward(q, None, None, cast(TrtllmAttentionMetadata, metadata), fwd)
+    assert fmha.prepare_calls == 3
+
+    # Replacing the workspace must not be pinned by the watermark and must re-run.
+    old_ws_ref = weakref.ref(workspace)
+    workspace = torch.empty(128, dtype=torch.int8)
+    metadata.effective_workspace = workspace
+    gc.collect()
+    assert old_ws_ref() is None
+    fmha.forward(q, None, None, cast(TrtllmAttentionMetadata, metadata), fwd)
+    assert fmha.prepare_calls == 4
