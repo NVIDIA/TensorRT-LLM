@@ -581,7 +581,8 @@ with `@MoeLoadBalancer.supported(when=...)`.
     each pass, not only of the forward's last pass: the dispatch of the pass
     that completes `repeat_count` carries the histogram, and a forward that
     stops early carries none, so `release` completes an empty one on every
-    rank.
+    rank. A forward that raised between that dispatch and `gathered()` is
+    refused rather than handed back.
 
 **Grep.** `MoeLoadBalancer.supported`, `moe_eplb_mode`, `eplb_slots`, `EplbLayer`,
 `EplbLayers`, `forward_scope`, `eplb_call`, `TokenView`, `eplb_route`,

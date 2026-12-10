@@ -235,7 +235,7 @@ def route(
             "dep8, dep16, dep32 and dep36"
         )
     if eplb is not None:
-        num_slots = getattr(model_config.moe_load_balancer, "num_slots", None) or experts
+        num_slots = model_config.moe_load_balancer.num_slots or experts
         if num_slots % ep:
             raise NoTarget(
                 f"{eplb} EPLB with {num_slots} slots at parallel layout {split}; each EP "
