@@ -31,8 +31,7 @@ from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.inputs.utils import (NATIVE_MISTRAL_MODEL_TYPES,
                                        apply_mm_placeholders,
-                                       close_pending_loads,
-                                       renders_from_loaded_media)
+                                       close_pending_loads)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.prompt_embeds import (PROMPT_EMBEDS_PART_TYPE,
                                               ChatPromptEmbedsPart,
@@ -287,10 +286,8 @@ def parse_chat_message_content_part(
         image_io = _make_media_io("image",
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs)
-        if isinstance(image_io, ImageMediaIO) and not renders_from_loaded_media(
-                mm_data_tracker._model_type):
-            # The image is identified by its encoded bytes. A renderer that
-            # reads the loaded image keeps the plain loader.
+        if isinstance(image_io, ImageMediaIO):
+            # The image is identified by its encoded bytes.
             image_io = image_io.sourced()
         return MultimodalData(modality="image",
                               data=_load_request_media(image_io, str_content),

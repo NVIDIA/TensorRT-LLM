@@ -195,7 +195,10 @@ def test_a_served_chat_keeps_roles_image_order_and_control_tokens(native_process
     """
     from tensorrt_llm.inputs.content_format import ContentFormat
     from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
-    from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
+    from tensorrt_llm.inputs.registry import (
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        create_input_processor_with_hash,
+    )
     from tensorrt_llm.inputs.utils import async_apply_chat_template_with_mm
     from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
 
@@ -233,8 +236,10 @@ def test_a_served_chat_keeps_roles_image_order_and_control_tokens(native_process
         )
     )
     assert ids == expected
-    assert all(isinstance(image, Image.Image) for image in mm_data["image"])
-    actual_ids, extra = native_processor(
+    # The chat loader hands over each image with the digest of its bytes. The
+    # engine's wrapper identifies the image by it and gives the processor the image.
+    assert all(isinstance(image.image, Image.Image) for image in mm_data["image"])
+    actual_ids, extra = create_input_processor_with_hash(native_processor)(
         {"prompt_token_ids": ids, "multi_modal_data": mm_data}, None
     )
     assert actual_ids == expected

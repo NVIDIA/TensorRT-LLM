@@ -226,6 +226,7 @@ def _image_url(image):
 
 @pytest.mark.parametrize("multi_turn", [False, True])
 def test_native_chat_keeps_roles_image_order_and_control_tokens(native_processor, multi_turn):
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
     from tensorrt_llm.inputs.utils import async_apply_chat_template_with_mm
     from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
 
@@ -273,7 +274,9 @@ def test_native_chat_keeps_roles_image_order_and_control_tokens(native_processor
         )
     )
     assert ids == expected
-    actual_ids, extra = native_processor(
+    # The chat loader hands over each image with the digest of its bytes; the
+    # engine's wrapper gives the processor the image.
+    actual_ids, extra = create_input_processor_with_hash(native_processor)(
         {"prompt_token_ids": ids, "multi_modal_data": mm_data}, None
     )
     assert actual_ids == expected
