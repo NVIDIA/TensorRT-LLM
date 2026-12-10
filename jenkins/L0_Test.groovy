@@ -6048,7 +6048,11 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         // setup HF_HOME to cache model and datasets
         // init the huggingface cache from nfs, since the nfs is read-only, and HF_HOME needs to be writable, otherwise it will fail at creating file lock
         sh "mkdir -p ${HF_HOME} && ls -alh ${HF_HOME}"
-        trtllm_utils.llmExecStepWithRetry(pipeline, script: "rsync -r ${MODEL_CACHE_DIR}/hugging-face-cache/ ${HF_HOME}/ && ls -lh ${HF_HOME}")
+        // The package sanity tests load their models from LLM_MODELS_ROOT and read nothing
+        // from the Hugging Face cache, which holds datasets.
+        if (!stageName.contains("PackageSanityCheck")) {
+            trtllm_utils.llmExecStepWithRetry(pipeline, script: "rsync -r ${MODEL_CACHE_DIR}/hugging-face-cache/ ${HF_HOME}/ && ls -lh ${HF_HOME}")
+        }
         sh "df -h"
 
         // install package
@@ -6514,6 +6518,17 @@ def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG
 }
 
 
+// Checks out the commit under test into dir without its Git LFS objects, which hold C++ kernels
+// and media. GIT_LFS_SKIP_SMUDGE keeps an LFS filter installed in the image from downloading them
+// during the checkout.
+def checkoutSourceWithoutLfs(String dir)
+{
+    withEnv(["GIT_LFS_SKIP_SMUDGE=1"]) {
+        trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, dir, true, false)
+    }
+}
+
+
 // Checks the wheel in wheelFile, a file on this node: check_pip_install.py installs it and runs the
 // quickstart from it, and downloads no wheel.
 def checkPipInstall(pipeline, String wheelFile)
@@ -6796,10 +6811,10 @@ def runLLMBuild(
     // unoptimized. Must run BEFORE the upload below, and before the local
     // pip install / DLFW repack, so every consumer sees the same bytes.
     //
-    // Gated on the pipeline's BOLT switch, not on the run mode: the wheel the
-    // release job publishes is the same artifact whether the run is nightly,
-    // weekly or GA, so the trigger has to be "is BOLT on", not "is this a
-    // nightly". aarch64 only -- x86_64 has no promoted bundle.
+    // The caller turns it on in every pipeline that can release this wheel while
+    // BOLT is on: the wheel the release job publishes is the same artifact
+    // whether the run is nightly, weekly or GA. aarch64 only -- x86_64 has no
+    // promoted bundle.
     //
     // Scoped to the wheel published at the root of <arch>/, which is the one the
     // release job picks up. An imageTest/ build is a throwaway wheel compiled
@@ -7933,16 +7948,19 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             def wheelPath = ""
             def cpver = cpverFromSanityCheckKey(key)
 
+            def kitmakerDryRun = testFilter[(IS_POST_MERGE)] ?: false
             // Same switch the build helpers use for the tarball, so the released
-            // wheel and the released tarball are never optimized differently.
-            def boltConsume = globalVars[BOLT_CONSUME_BUILD]?.toString() == "true"
+            // wheel and the released tarball are never optimized differently. Only
+            // post-merge (whose Kitmaker dry run checks the wheel) and nightly
+            // (which publishes it) can release this wheel; pre-merge never does.
+            def releasesWheel = kitmakerDryRun || globalVars[RUN_MODE] == "nightly_release"
+            def boltConsume = releasesWheel && globalVars[BOLT_CONSUME_BUILD]?.toString() == "true"
             // The bundle this pipeline pinned, so the released wheel is optimized
             // with the same profiles the tested build was. Empty means unpinned:
             // apply_latest.sh then takes whatever `latest` is, i.e. today's
             // behaviour.
             def boltProfileRef = globalVars[BOLT_PROFILE_REF]?.toString() ?: ""
             def boltProfileBranch = globalVars[BOLT_PROFILE_BRANCH]?.toString() ?: ""
-            def kitmakerDryRun = testFilter[(IS_POST_MERGE)] ?: false
 
             buildRunner("[${toStageName(values[1], key)}] Build") {
                 wheelPath = runLLMBuild(
@@ -7984,7 +8002,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                             trtllm_utils.llmExecStepWithRetry(pipeline, script: 'rm -rf $(python3 -c "import site; print(site.getsitepackages()[0])")/nvidia_cutlass_dsl*')
                         }
                         trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y python3-pip python3-dev git rsync curl wget")
-                        trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+                        checkoutSourceWithoutLfs(LLM_ROOT)
                         trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
                         trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install 'requests>=2.32.4,<3'")
                         trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 uninstall -y tensorrt")
