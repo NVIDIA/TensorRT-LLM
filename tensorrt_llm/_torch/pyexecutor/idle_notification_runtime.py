@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import ipaddress
 import json
 import os
+import pickle  # nosec B403
 import socket
 import threading
 import time
@@ -16,7 +18,7 @@ import urllib.parse
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from . import remote_wake
 from .cpu_wake import NodeWakeGroup, WakeTier, node_wake_supported
@@ -355,6 +357,8 @@ _REMOTE_HELLO_S = 2.0
 # ZeroMqQueue's setup hello: the leader puts it on each remote follower's queue,
 # and the follower must take it within _REMOTE_HELLO_S before the group commits.
 _ZMQ_HELLO = "trtllm-idle-notification-hello"
+# ZeroMqQueue's error for a frame that fails its HMAC check, raised before the frame is parsed.
+_ZMQ_HMAC_FAILURE = "HMAC verification failed"
 # The measure's bound beyond its probe gaps (remote_wake.MEASURE_STEPS of them): the round trips,
 # 20-30 ms at NIQL's defaults, and the ranks' skew.
 _REMOTE_MEASURE_S = 2.0
@@ -388,6 +392,33 @@ class IdleNotificationUndelivered(RuntimeError):
     whose kill does not stand down once a client has the error, so the world
     ends instead of leaving the follower parked.
     """
+
+
+def _zmq_queue_limits() -> dict[int, int]:
+    """The notification queues' ZeroMQ limits, set before each queue binds or connects.
+
+    A follower's bound queue accepts a new peer whenever the leader's
+    connection is down, and ZeroMqQueue checks a frame's HMAC only when it is
+    read, so the limits bound what any peer can queue there. The leader puts
+    one frame at a time on a follower's queue: the setup hello, then one notice
+    per idle epoch, each fenced by the next idle vote's allgather. One queued
+    frame therefore holds every legitimate backlog. The largest legitimate
+    frame is the hello or a notice with a count of at most
+    NODE_NOTICE_MAX_COUNT and an epoch within 64 bits (it advances once per
+    notice), pickled and signed as ZeroMqQueue does. ZeroMQ disconnects a peer
+    whose frame is larger before buffering it. The leader never reads its own
+    queues, so there the same limits bound what a peer at a follower's address
+    could queue.
+    """
+    import zmq
+
+    from tensorrt_llm.executor.ipc import _PICKLE_PROTOCOL
+
+    largest = max(
+        len(pickle.dumps(frame, _PICKLE_PROTOCOL))
+        for frame in (_ZMQ_HELLO, (2**64 - 1, True, NODE_NOTICE_MAX_COUNT))
+    )
+    return {zmq.RCVHWM: 1, zmq.MAXMSGSIZE: largest + hashlib.sha256().digest_size}
 
 
 def _error_name(error: OSError) -> str:
@@ -1929,6 +1960,8 @@ class IdleNotificationRuntime:
         fanout: remote_wake.NoticeFanout | None = None
         notification: IdleRequestNotification | None = None
         last_value = 0
+        # The frames this follower's queue dropped because they failed its HMAC check.
+        rejected = 0
         # Whether a completed loop's ranks meet before any closes: in a group
         # with RDMA or ZeroMqQueue followers, which every rank knows from the
         # agreed setups.
@@ -1964,6 +1997,32 @@ class IdleNotificationRuntime:
                     [remote_wake.notice_record(epoch, True, count) for count in _PRESEALED_COUNTS]
                 )
 
+        def take(queue: ZeroMqQueue, timeout: float | None) -> Any:
+            """The next frame on this follower's queue that passes its HMAC check.
+
+            A frame that fails the check is dropped before it is parsed, and the
+            wait goes on, so a peer without the key cannot end the follower's
+            loop. Raises ``queue.Empty`` once ``timeout`` seconds have passed.
+            """
+            nonlocal rejected
+            until = None if timeout is None else time.monotonic() + timeout
+            while True:
+                try:
+                    return queue.get(
+                        timeout=None if until is None else max(0.0, until - time.monotonic())
+                    )
+                except RuntimeError as error:
+                    if str(error) != _ZMQ_HMAC_FAILURE:
+                        raise
+                rejected += 1
+                if rejected & (rejected - 1) == 0:  # the first drop, then at each power of two
+                    from tensorrt_llm.logger import logger
+
+                    logger.warning(
+                        f"MPI idle notification: remote follower {rank} dropped {rejected} "
+                        "frame(s) that failed its ZeroMqQueue's HMAC check"
+                    )
+
         def receive() -> Notice:
             nonlocal last_value
             check_owner()
@@ -1975,7 +2034,7 @@ class IdleNotificationRuntime:
                 return remote_wake.open_notice(key, channel.receive(), notification.epoch)
             if receiver is None:
                 raise RuntimeError("The leader has no follower notification receiver")
-            return receiver.get()
+            return take(receiver, None)
 
         try:
             # Remote followers' transports (:meth:`_connect_followers`): RDMA on
@@ -2060,6 +2119,7 @@ class IdleNotificationRuntime:
                 # anywhere keeps every rank on the existing wait.
                 from queue import Empty
 
+                limits = _zmq_queue_limits()
                 zmq_failure = None
                 if rank != 0 and not node_follower:
                     try:
@@ -2067,6 +2127,7 @@ class IdleNotificationRuntime:
                             address=(f"tcp://{self._address}:*", None),
                             is_server=True,
                             name="idle-request-notification",
+                            socket_options=limits,
                         )
                     except zmq.ZMQError as error:
                         zmq_failure = (
@@ -2095,7 +2156,10 @@ class IdleNotificationRuntime:
                             continue
                         try:
                             queue = ZeroMqQueue(
-                                address=endpoint, is_server=False, name="idle-request-notification"
+                                address=endpoint,
+                                is_server=False,
+                                name="idle-request-notification",
+                                socket_options=limits,
                             )
                         except zmq.ZMQError as error:
                             # Into the vote below, where the followers already wait.
@@ -2115,16 +2179,19 @@ class IdleNotificationRuntime:
                             )
                 elif receiver is not None:
                     try:
-                        hello = receiver.get(timeout=_REMOTE_HELLO_S)
+                        hello = take(receiver, _REMOTE_HELLO_S)
                     except Empty:
                         hello = None
-                    except RuntimeError as error:  # the queue's HMAC check
-                        hello = error
                     if hello != _ZMQ_HELLO:
                         zmq_failure = (
                             f"remote follower {rank} got no ZeroMqQueue hello within "
                             f"{_REMOTE_HELLO_S:g} s"
                             + ("" if hello is None else f" ({hello!r} came instead)")
+                            + (
+                                f"; it dropped {rejected} frame(s) that failed the HMAC check"
+                                if rejected
+                                else ""
+                            )
                         )
                 if followers is None or followers:
                     inactive = next((why for why in self._comm.allgather(zmq_failure) if why), None)
