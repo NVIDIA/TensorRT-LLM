@@ -1884,6 +1884,13 @@ def test_qwen3vl_video_digest_includes_sampled_frames() -> None:
     _, solo_pixels, solo_digest = first_clip([video], num_frames=20)
     _, pixels, digest = first_clip([video, short], num_frames=20)
     assert torch.equal(pixels, solo_pixels) and digest == solo_digest
+    # Targets that the sampler rejects are left to the processor, which
+    # ignores them next to a nested videos_kwargs in some HF versions.
+    rejected = {"num_frames": 4, "fps": 2, "videos_kwargs": {"do_rescale": True}}
+    settings = processor.get_mm_item_hash_inputs(
+        "video", [video], {"mm_processor_kwargs": rejected}
+    )
+    assert "sampled_frames" not in settings[0]
 
 
 @pytest.mark.cpu_only

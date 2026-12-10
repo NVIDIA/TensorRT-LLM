@@ -573,11 +573,16 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             count = len(video.frames)
             # The call that `_preprocess` causes: the decoded frame count, the
             # source rate and the sampler's default for a target it did not pass.
-            picks = sampler.sample_frames(
-                metadata=VideoMetadata(count, (video.metadata or {}).get("fps")),
-                num_frames=target.get("num_frames", getattr(sampler, "num_frames", None)),
-                fps=target.get("fps", getattr(sampler, "fps", None)),
-            ).tolist()
+            try:
+                picks = sampler.sample_frames(
+                    metadata=VideoMetadata(count, (video.metadata or {}).get("fps")),
+                    num_frames=target.get("num_frames", getattr(sampler, "num_frames", None)),
+                    fps=target.get("fps", getattr(sampler, "fps", None)),
+                ).tolist()
+            except ValueError:
+                # The processor decides whether the request is valid. Where it
+                # ignores these targets, they select no frames.
+                continue
             if picks != list(range(count)):
                 # Another clip of the request can turn sampling on, and
                 # padding can hide the new selection behind the same grid.
