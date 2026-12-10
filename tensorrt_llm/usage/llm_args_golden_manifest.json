@@ -2169,6 +2169,11 @@
     {
       "capture_policy": "int|none",
       "kind": "value",
+      "path": "speculative_config.draft_sliding_window"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
       "path": "speculative_config.dynamic_tree_max_topK"
     },
     {

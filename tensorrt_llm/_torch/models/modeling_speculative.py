@@ -597,6 +597,22 @@ class DSparkConfidenceHead(nn.Module):
                     f"expected {tuple(param.shape)}")
 
 
+def _draft_attention_window(model_config) -> Optional[int]:
+    """Returns the draft layer's sliding-window size, or None for full attention.
+
+    The window comes from ``draft_sliding_window`` on the Eagle3 speculative
+    config and is off unless that field is set.
+
+    Args:
+        model_config: The draft model's ModelConfig.
+
+    Returns:
+        The window size in tokens, or None if the layer attends the full context.
+    """
+    window = getattr(model_config.spec_config, "draft_sliding_window", None)
+    return int(window) if window else None
+
+
 class Eagle3Attention(Attention):
 
     def __init__(
@@ -607,6 +623,7 @@ class Eagle3Attention(Attention):
     ):
         config = model_config.pretrained_config
         self._next_layer_regular = next_layer_regular
+        self._attention_window = _draft_attention_window(model_config)
         super().__init__(
             hidden_size=config.hidden_size,
             num_attention_heads=config.num_attention_heads,
@@ -647,6 +664,13 @@ class Eagle3Attention(Attention):
                 skip_create_weights_in_init,
                 fused_weight_shard_indices_mapping=qkv_shard_indices_mapping,
             )
+
+    def forward(self, *args, **kwargs):
+        # Apply the draft layer's window unless the caller sets one.
+        if (self._attention_window is not None
+                and kwargs.get("attention_window_size") is None):
+            kwargs["attention_window_size"] = self._attention_window
+        return super().forward(*args, **kwargs)
 
 
 class Eagle3MLAttention(MLA):

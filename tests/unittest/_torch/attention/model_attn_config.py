@@ -401,6 +401,15 @@ _STANDARD = [
         sliding_window=32768,
     ),
     ModelAttnConfig(
+        "eagle3_draft_mha_swa2048",
+        "Epic Curiosity-4B EAGLE-3 draft layer (sliding attention)",
+        num_heads=20,
+        num_kv_heads=20,
+        head_dim=128,
+        mask="sliding",
+        sliding_window=2048,
+    ),
+    ModelAttnConfig(
         "cohere2_gqa_gptj_swa4096",
         "Cohere2 / Command-R (gptj RoPE, per-layer PE)",
         num_heads=32,
