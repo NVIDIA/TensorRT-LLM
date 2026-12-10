@@ -541,15 +541,14 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     def dtype(self) -> torch.dtype:
         return self._dtype
 
-    def get_cache_item_settings(
+    def get_mm_item_hash_inputs(
         self,
         modality: str,
         items: Sequence[Any],
-        processed: Mapping[str, Any],
-        mm_processor_kwargs: Mapping[str, Any],
+        inputs: Mapping[str, Any],
     ) -> list[dict[str, Any]]:
-        settings = super().get_cache_item_settings(modality, items, processed,
-                                                   mm_processor_kwargs)
+        settings = super().get_mm_item_hash_inputs(modality, items, inputs)
+        mm_processor_kwargs = inputs.get("mm_processor_kwargs") or {}
         # Without a request value, the scale of an item can depend on the
         # other items of its modality.
         if "do_rescale" not in mm_processor_kwargs and "do_rescale" not in (

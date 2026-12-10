@@ -125,15 +125,22 @@ under the same directory name. A processor with a fixed setting outside these
 files that changes the encoder output or the item layout overrides it and adds
 the setting to the digest, as Nemotron-H does for `video_pruning_rate`.
 
-`get_cache_item_settings(modality, items, processed, mm_processor_kwargs)`
-returns one mapping per image or video item with the preprocessing results
-that the item, the fingerprint and the request kwargs do not determine, such
-as a size or a scale chosen from the other items of the request. It is not
-called for audio. The default returns each item's processed geometry from
-`image_sizes`, the modality's `*_grid_thw`, and `video_size`. Qwen-VL adds the
-resolved `do_rescale`, and Qwen3-VL and Gemma 4 add whether the device
-normalized the pixels. Item digests read processor settings only through these
-two hooks and `mm_processor_kwargs`.
+`get_mm_item_hash_inputs(modality, items, inputs)` returns one mapping per
+image or video item with the request-decided values that change what the
+encoder gets for the item and that the item, its format, the fingerprint and
+the request kwargs do not determine, such as a scale chosen from the other
+items of the request. The values are added to the item's hash. `inputs` is
+the request as the hashing wrapper holds it before the processor call: the
+prompt or prompt token IDs, `mm_processor_kwargs` and the decoded media. The
+hook reads the request inputs only, not the processed output. It is not
+called for audio. The default adds nothing. Qwen-VL adds the
+resolved `do_rescale`, Qwen3-VL the frames that its sampler selects from a
+clip, and Cosmos3-Edge the resize bounds that `per_image_kwargs` gives an
+image slot.
+Device normalization is not part of the digest: the device applies the
+processor's own normalization, so the encoder input is the same. Item digests
+read processor settings only through these two hooks and
+`mm_processor_kwargs`.
 
 `get_mm_framing_token_ids()` returns the token ID sequences that open and that
 close one item of each modality, as `{modality: (openings, closings)}`. The

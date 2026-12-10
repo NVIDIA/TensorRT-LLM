@@ -215,7 +215,7 @@ def _decide_do_sample_frames(
     video needing resampling pulls the rest along. With a `num_frames`
     target that is an identity `np.linspace`. With an `fps` target HF
     samples by the decoded frame count and can select other frames, which
-    `get_cache_item_settings` records in the item key.
+    `get_mm_item_hash_inputs` records in the item key.
     """
     if "do_sample_frames" in mm_processor_kwargs:
         return bool(mm_processor_kwargs["do_sample_frames"])
@@ -551,17 +551,14 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             processed["vision_normalization"] = normalization
         return processed
 
-    def get_cache_item_settings(
+    def get_mm_item_hash_inputs(
         self,
         modality: str,
         items: Sequence[Any],
-        processed: TypingMapping[str, Any],
-        mm_processor_kwargs: TypingMapping[str, Any],
+        inputs: TypingMapping[str, Any],
     ) -> list[dict[str, Any]]:
-        settings = super().get_cache_item_settings(modality, items, processed, mm_processor_kwargs)
-        for entry in settings:
-            # A request can fall back to host normalization.
-            entry["device_normalize"] = "vision_normalization" in processed
+        settings = super().get_mm_item_hash_inputs(modality, items, inputs)
+        mm_processor_kwargs = inputs.get("mm_processor_kwargs") or {}
         if modality != "video" or "videos_kwargs" in mm_processor_kwargs:
             # HF reads a nested `videos_kwargs` in place of the flat sampling
             # keys, so no clip then changes the frames of another one.

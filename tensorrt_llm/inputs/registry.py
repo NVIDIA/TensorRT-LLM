@@ -329,37 +329,34 @@ class BaseMultimodalInputProcessor(ABC):
         self._processor_fingerprint = digest.digest()
         return self._processor_fingerprint
 
-    def get_cache_item_settings(
+    def get_mm_item_hash_inputs(
         self,
         modality: str,
         items: Sequence[Any],
-        processed: Mapping[str, Any],
-        mm_processor_kwargs: Mapping[str, Any],
+        inputs: Mapping[str, Any],
     ) -> list[dict[str, Any]]:
-        """Return the preprocessing results that each item's cache key includes.
+        """Request-decided values that change what the encoder gets for an item.
 
-        A result belongs here when the item, the fingerprint and the request
-        kwargs do not determine it, such as a size or a scale chosen from the
-        other items of the request. The default returns the processed geometry
-        of each item. A processor that resolves more per item extends it. The
+        They are added to the item's hash. Read the request inputs only.
+
+        A value belongs here when the item, its format, the fingerprint and
+        the request kwargs do not determine it, such as a scale chosen from
+        the other items of the request or a size that depends on the length
+        of its text. The processed output is not available: an item's hash
+        is known before the processor runs. The default adds nothing. The
         hook is called for image and video items, not for audio.
 
         Args:
             modality: Modality of the items, "image" or "video".
             items: Decoded media of this modality, in modality-local order.
-            processed: Processed data of this modality.
-            mm_processor_kwargs: Processor kwargs of the request.
+            inputs: The request as the hashing wrapper holds it before the
+                processor call: the prompt or prompt token IDs,
+                `mm_processor_kwargs` and the decoded media.
 
         Returns:
             One mapping of serializable values per item.
         """
-        settings: list[dict[str, Any]] = [{} for _ in items]
-        for name in ("image_sizes", f"{modality}_grid_thw", "video_size"):
-            sizes = processed.get(name)
-            if sizes is not None and len(sizes) == len(items):
-                for entry, size in zip(settings, sizes):
-                    entry[name] = size
-        return settings
+        return [{} for _ in items]
 
     def get_disagg_prefill_inputs(
         self,
@@ -2083,8 +2080,7 @@ def create_input_processor_with_hash(
                     f"was not decoded by {type(input_processor).__name__}")
         try:
             item_scopes = MultimodalHasher.item_scopes(input_processor, inputs,
-                                                       processed, refs,
-                                                       settings)
+                                                       refs, settings)
             for index, source in encoded_videos.items():
                 videos = settings.media["video"]
                 video = videos[index] if isinstance(videos, list) else videos

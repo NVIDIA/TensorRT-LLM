@@ -1637,7 +1637,7 @@ def test_qwen_uint8_tensor_is_rescaled_like_pil() -> None:
 
 
 @pytest.mark.cpu_only
-def test_qwen3vl_image_digest_includes_device_normalization() -> None:
+def test_qwen3vl_image_digest_is_the_same_on_device_and_host() -> None:
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash
 
     processor = _make_qwen_media_processor("qwen3")
@@ -1665,15 +1665,18 @@ def test_qwen3vl_image_digest_includes_device_normalization() -> None:
         _, extra = process(host_request, SamplingParams())
         assert "vision_normalization" not in extra["multimodal_data"]["image"]
         host_digests[device_normalize] = extra["multimodal_input"].multimodal_hashes
-    assert digests[False] != digests[True]
-    # Host-normalized pixels have one key, whatever the server flag is.
+    # The device applies the processor's own normalization, so the encoder
+    # input and the key are the same wherever the pixels are normalized.
+    assert digests[False] == digests[True]
     assert host_digests[False] == host_digests[True]
+    # The request kwargs are part of the key.
+    assert host_digests[True] != digests[True]
     # An empty list of another modality has no item settings to read.
     from tensorrt_llm.inputs.multimodal_data import MultimodalHasher
 
     media = {**request["multi_modal_data"], "video": []}
     scopes = MultimodalHasher.item_scopes(
-        processor, {"multi_modal_data": media}, {}, (("image", 0),), None
+        processor, {"multi_modal_data": media}, (("image", 0),), None
     )
     assert list(scopes) == [("image", 0)]
 

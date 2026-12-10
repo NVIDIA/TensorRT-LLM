@@ -62,7 +62,7 @@ All published functionality in the Release Notes has been fully tested and verif
 - **Note for multimodal model developers: item metadata replaces the processor token-count hooks.**
   Input processors that used `find_mm_token_lengths`, `get_num_multimodal_tokens`, `get_num_tokens_per_image`, `get_num_tokens_per_video`, or `get_num_tokens_per_audio` use `find_mm_item_positions` for expanded prompt runs and `get_mm_item_metadata` for per-item lengths and order.
   With item identity on, a request whose media items cannot be placed in the prompt is rejected with a `ValueError` that names the processor. A `BaseMultimodalInputProcessor` that returns no multimodal data for the image, video or audio items of a request is rejected too.
-  `get_cache_fingerprint` and `get_cache_item_settings` supply the processor settings that each item's cache key includes.
+  `get_cache_fingerprint` and `get_mm_item_hash_inputs` supply the processor settings and the request-decided values that each item's cache key includes.
   A processor can declare the tokens that open and close its items in `get_mm_framing_token_ids`; for a prompt with such tokens the item search then bounds each item of a declared modality by them, unless the processor gave run counts. The guide lists the conditions and the requests that run without item identity. See the
   [multimodal developer guide](developer-guide/multimodal.md).
 - **Multimodal requests whose items do not match the prompt are rejected.**
