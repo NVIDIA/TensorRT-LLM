@@ -50,6 +50,7 @@ class Projection:
         if self.algorithm == "BF16":
             weights[self.name] = P(*self.shape)
             return
+        self.check_shape()
         *bank, rows, cols = self.shape
         scalars = bank or [1]
         if self.algorithm == "FP8":
@@ -57,17 +58,21 @@ class Projection:
             weights[self.name + "_input_scale"] = P(*scalars, dtype=torch.float32)
             weights[self.name + "_weight_scale"] = P(1, dtype=torch.float32)
             return
-        self.check_shape()
         # Keep packed E2M1 weights and E4M3 block scales in linear layout for W4A16 dequant.
         weights[self.name] = P(*bank, rows, cols // 2, dtype=torch.uint8)
         weights[self.name + "_weight_scale"] = P(*bank, rows, cols // 16, dtype=torch.uint8)
         weights[self.name + "_weight_scale_2"] = P(*scalars, dtype=torch.float32)
 
     def check_shape(self) -> None:
-        """Validate packing dimensions before any parameter allocation."""
+        """Validate packing and GEMM alignment dimensions before any parameter allocation."""
         if self.algorithm == "NVFP4" and self.shape[-1] % 16:
             raise ValueError(
                 f"{self.source}: local NVFP4 K={self.shape[-1]} must divide into 16-value blocks"
+            )
+        if self.algorithm == "FP8" and (self.shape[-2] % 16 or self.shape[-1] % 16):
+            raise ValueError(
+                f"{self.source}: local FP8 shape {self.shape[-2:]} must have rows and cols "
+                "divisible by 16"
             )
 
     def view(self, w: Mapping[str, torch.nn.Parameter]) -> Any:
