@@ -104,7 +104,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import inspect
 import json
 import math
 import os
@@ -414,10 +413,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
 )
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scoped_module
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-    MambaHybridCacheManager,
-    MambaHybridCacheManagerV2,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.resource_manager import BaseResourceManager
 from tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer import resolve_advanced_sampling_filters
 from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
@@ -662,6 +658,16 @@ class K31KdaLayer(nn.Module):
         if extra_attrs is not None:
             self.layer_idx_str = register_kda_layer(extra_attrs, self, layer_idx)
             self.register_to_config = True
+
+    def validate_breakable_cuda_graph(self) -> None:
+        """Check, before the breakable CUDA graph captures, what its KDA core break needs (ModelEngine calls it on
+        every registered KDA layer). The constructor admits only the layer shape the break runs, so the fused decode
+        weights of ``finalize_decode_weights`` are what remains."""
+        if self._qkvg_proj_weight is None or self._bfa_proj_weight is None:
+            raise ValueError(
+                "the Kimi K3.1 KDA layer's breakable CUDA graph needs its fused decode weights "
+                "(finalize_decode_weights, after the weight load)"
+            )
 
     # ---------------------------------------------------------------------------------------------------------------
     # Weights
@@ -8784,21 +8790,26 @@ class K31TepHybridCacheManager(KimiK3DSAHybridCacheManager):
     slice of an evicted MLA latent or index-key page in the host and disk tiers.
     """
 
-    def __init__(self, *args, cold_page_codec_provider=None, **kwargs) -> None:
+    def __init__(
+        self,
+        *,
+        kv_cache_config,
+        mapping,
+        cold_page_codec_provider=None,
+        **pool_args,
+    ) -> None:
         self._shard_cold_page_provider = None
         if cold_page_codec_provider is None:
             from .ops.common.shard_cold_page_codec import create_shard_cold_page_provider
 
-            # The engine passes kv_cache_config by position (MambaHybridCacheManagerV2's signature).
-            positional = list(inspect.signature(MambaHybridCacheManagerV2.__init__).parameters)[1:]
-            kv_cache_config = dict(zip(positional, args)).get(
-                "kv_cache_config", kwargs.get("kv_cache_config")
-            )
-            cold_page_codec_provider = create_shard_cold_page_provider(
-                kwargs["mapping"], kv_cache_config
-            )
+            cold_page_codec_provider = create_shard_cold_page_provider(mapping, kv_cache_config)
             self._shard_cold_page_provider = cold_page_codec_provider
-        super().__init__(*args, cold_page_codec_provider=cold_page_codec_provider, **kwargs)
+        super().__init__(
+            kv_cache_config=kv_cache_config,
+            mapping=mapping,
+            cold_page_codec_provider=cold_page_codec_provider,
+            **pool_args,
+        )
 
     def shutdown(self):
         try:

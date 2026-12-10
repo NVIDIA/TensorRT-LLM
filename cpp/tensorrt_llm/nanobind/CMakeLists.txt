@@ -1,7 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved. SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not
+# use this file except in compliance with the License. You may obtain a copy of
+# the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations under
+# the License.
 set(TRTLLM_NB_MODULE bindings)
 set(TRTLLM_NB_MODULE
     ${TRTLLM_NB_MODULE}
     PARENT_SCOPE)
+
+# Native codec of the trtllm.engine.v1 wire, built from its own directory
+add_subdirectory(${TRT_LLM_ROOT_DIR}/tensorrt_llm/executor/native engine_wire)
 
 set(SRCS
     batch_manager/algorithms.cpp
@@ -12,6 +29,8 @@ set(SRCS
     batch_manager/kvCacheManagerV2Utils.cpp
     batch_manager/kvCacheManagerV2.cpp
     common/tllmExceptions.cpp
+    csa2HostPrep/csa2HostPrep.cpp
+    ${ENGINE_WIRE_SOURCES}
     executor/bindings.cpp
     executor/executorConfig.cpp
     executor/request.cpp
@@ -45,13 +64,18 @@ else()
   nanobind_add_module(${TRTLLM_NB_MODULE} ${SRCS})
 endif()
 
-# SHA-256 symbols are provided by tensorrt_llm_batch_manager_static (via the
-# shared lib). Only add the include directory so headers resolve during
-# compilation of kvCacheManagerV2.cpp.
+# SHA-256 symbols are provided by tllm_kv_cache through the shared library. Its
+# headers are needed when compiling kvCacheManagerV2.cpp.
 target_include_directories(
   ${TRTLLM_NB_MODULE} PRIVATE ${PROJECT_SOURCE_DIR}/tensorrt_llm/common/sha256)
 target_include_directories(${TRTLLM_NB_MODULE}
                            PRIVATE ${TRTLLM_FMHA_PARAMS_GENERATED_INCLUDE_DIR})
+target_include_directories(${TRTLLM_NB_MODULE}
+                           PRIVATE ${ENGINE_WIRE_INCLUDE_DIRS})
+add_dependencies(${TRTLLM_NB_MODULE} engine_wire_proto)
+# protobuf's own target: PyTorch's CMake package can define
+# protobuf::libprotobuf
+target_link_libraries(${TRTLLM_NB_MODULE} PRIVATE libprotobuf)
 set_property(TARGET ${TRTLLM_NB_MODULE} PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 target_link_directories(${TRTLLM_NB_MODULE} PUBLIC
@@ -73,8 +97,9 @@ target_link_libraries(
          th_common
          pg_utils)
 target_compile_definitions(
-  ${TRTLLM_NB_MODULE} PUBLIC TRTLLM_NB_MODULE=${TRTLLM_NB_MODULE}
-                             PYBIND11_DETAILED_ERROR_MESSAGES=1)
+  ${TRTLLM_NB_MODULE}
+  PUBLIC TRTLLM_NB_MODULE=${TRTLLM_NB_MODULE} PYBIND11_DETAILED_ERROR_MESSAGES=1
+  PRIVATE TRTLLM_ENABLE_NCCL_PROFILING=$<BOOL:${ENABLE_NCCL_PROFILING}>)
 
 if(NOT WIN32)
   set(TRTLLM_NB_MODULE_RPATH_LIST

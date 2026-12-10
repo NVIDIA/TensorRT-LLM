@@ -390,6 +390,8 @@ def _streaming_raw_request(disconnected: asyncio.Event | None = None) -> Request
         return {"type": "http.disconnect"}
 
     request = Request({"type": "http", "headers": []}, receive=receive)
+    # FastAPI reads the body before the endpoint runs; receive() is left for disconnects.
+    request._body = b"{}"
     request.state.server_arrival_time = 0.0
     return request
 
@@ -656,11 +658,13 @@ async def test_responses_stream_failing_before_first_frame_ends_with_error_event
         async for frame in response.body_iterator:
             frames.append(frame)
     assert len(frames) == 2
-    assert frames[0].startswith(b"event: error")
-    assert frames[1].startswith(b"event: response.failed")
-    assert [
-        json.loads(frame.decode().split("data: ", 1)[1])["sequence_number"] for frame in frames
-    ] == [0, 1]
+    decoded = [frame.decode() if isinstance(frame, bytes) else frame for frame in frames]
+    assert decoded[0].startswith("event: error")
+    assert decoded[1].startswith("event: response.failed")
+    assert [json.loads(text.split("data: ", 1)[1])["sequence_number"] for text in decoded] == [
+        0,
+        1,
+    ]
 
 
 @pytest.mark.asyncio
@@ -819,3 +823,46 @@ async def test_anthropic_stream_pings_while_the_first_chunk_is_pending(
 
     assert first.startswith("event: ping")
     assert rest[-1].startswith("event: error")
+
+
+def _json_raw_request(body: dict) -> Request:
+    """A raw request whose body is ``body`` as JSON."""
+    payload = json.dumps(body).encode()
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    request = Request({"type": "http", "method": "POST", "headers": []}, receive=receive)
+    request.state.server_arrival_time = 0.0
+    return request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["user", "tool"])
+async def test_chat_prompt_embeds_part_is_refused(
+    streaming_server: OpenAIDisaggServer, role: str
+) -> None:
+    """No disaggregated worker serves chat prompt_embeds parts, so the proxy refuses them.
+
+    A tool message with tool_call_id validates its content lazily, so only the
+    raw body shows its part.
+    """
+    part = {"type": "prompt_embeds", "prompt_embeds": {"data": "AAAA"}}
+    call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    messages = [{"role": "user", "content": [part]}]
+    if role == "tool":
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c1", "content": [part]},
+        ]
+    body = {"model": "m", "messages": messages}
+    entry_point = AsyncMock()
+    wrapper = streaming_server._wrap_entry_point(entry_point, ChatCompletionRequest)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await wrapper(ChatCompletionRequest.model_validate(body), _json_raw_request(body))
+
+    assert exc_info.value.status_code == 400
+    assert "prompt_embeds" in exc_info.value.detail
+    entry_point.assert_not_awaited()

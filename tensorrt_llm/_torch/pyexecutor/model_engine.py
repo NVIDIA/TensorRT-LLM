@@ -4,11 +4,12 @@
 import functools
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
 
+from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm._torch.peft.lora.manager import LoraModelConfig
 from tensorrt_llm._torch.peft.lora.ownership import DecoderLoraOwner
@@ -31,13 +32,17 @@ from ..compilation.backend import Backend
 from ..distributed import Distributed
 from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 from ..models.modeling_multimodal_mixin import MultimodalModelMixin
-from ..models.modeling_utils import DecoderModelForCausalLM, _is_builtin_model_class, timing_metric
+from ..models.modeling_utils import (
+    DecoderModelForCausalLM,
+    _is_builtin_model_class,
+    declares_recurrent_state,
+    timing_metric,
+)
 from ..moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
 from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
 from ..route_capture import ROUTE_CAPTURE_ATTR, RouteCapture
 from ..speculative import SpecMetadata, update_spec_config_from_loaded_model
 from ..tensor_lru_cache import TensorLRUCache
-from .config_utils import is_hybrid_linear
 from .cuda_graph_runner import CUDAGraphRunner
 from .engine.cuda_graph import plan_cuda_graphs
 from .engine.lora import resolve_lora_owner
@@ -64,7 +69,11 @@ from .engine.multimodal import (
     use_mrope,
 )
 from .engine.runners import resolve_runner_type
-from .engine.runners.common import make_scheduled_inputs, resolve_mrope_position_deltas_cache
+from .engine.runners.common import (
+    get_speculative_model,
+    make_scheduled_inputs,
+    resolve_mrope_position_deltas_cache,
+)
 from .engine.runners.decoder import DecoderRunner, DecoderRunnerConfig
 from .engine.runners.encoder import EncoderConfig
 from .engine.runners.encoder_decoder import EncoderDecoderRunner, EncoderDecoderRunnerConfig
@@ -139,6 +148,7 @@ class ModelEngine:
         checkpoint_loader: BaseCheckpointLoader | None = None,
         model_weights_memory_tag: str | None = None,
         model_weights_restore_mode=None,
+        startup_timer: _StartupTimer | None = None,
     ):
         # cleanup() also runs on an engine whose construction failed part-way.
         self._cleanup_done = False
@@ -159,6 +169,7 @@ class ModelEngine:
             checkpoint_loader=checkpoint_loader,
             model_weights_memory_tag=model_weights_memory_tag,
             model_weights_restore_mode=model_weights_restore_mode,
+            startup_timer=startup_timer,
         )
         if not self.model.model_config.is_generation:
             raise ValueError(
@@ -277,6 +288,7 @@ class ModelEngine:
         checkpoint_loader: BaseCheckpointLoader | None,
         model_weights_memory_tag: str | None,
         model_weights_restore_mode,
+        startup_timer: _StartupTimer | None = None,
     ) -> None:
         """Load the model, or take the given one, at the requested capacity."""
         self.moe_load_balancer: BaseMoeLoadBalancer | None = None
@@ -292,9 +304,15 @@ class ModelEngine:
                 model_weights_restore_mode=model_weights_restore_mode,
             )
             # Open checkpoint and load the LLM module object.
-            self.model, moe_load_balancer = self.model_loader.load(
-                checkpoint_dir=model_path, checkpoint_loader=checkpoint_loader
+            load_phase = (
+                startup_timer.phase("model_weight_loading", completion_rank=self.mapping.rank)
+                if startup_timer is not None
+                else nullcontext()
             )
+            with load_phase:
+                self.model, moe_load_balancer = self.model_loader.load(
+                    checkpoint_dir=model_path, checkpoint_loader=checkpoint_loader
+                )
             if isinstance(moe_load_balancer, BaseMoeLoadBalancer):
                 self.moe_load_balancer = moe_load_balancer
         else:
@@ -333,9 +351,8 @@ class ModelEngine:
             kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
                 self.llm_args.kv_cache_config,
                 self.max_beam_width,
-                enable_sleep=self.llm_args.sleep_config is not None,
             ),
-            is_hybrid=is_hybrid_linear(pretrained_config),
+            is_hybrid=declares_recurrent_state(pretrained_config),
             has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
         )
         from .scheduler.gen_preemption import headroom_for_args
@@ -374,6 +391,10 @@ class ModelEngine:
         self._mm_item_scheduler = mm_item_scheduler
         # Read by py_executor.py and _util.py.
         self.mm_encoder_item_scheduling_enabled = mm_item_scheduler is not None
+        # Read by py_executor.py: ranks with no MM items still enter the encoder step.
+        self.mm_encoder_collective_required = getattr(mm_item_scheduler, "collective", False)
+        if self.mm_encoder_collective_required:
+            mm_item_scheduler.encoder_batch_size = self.encoder_batch_size
         self.mm_encoder_output_budget_bytes: int | None = None
         self.bytes_per_mm_encoder_embedding: int | None = None
         if mm_item_scheduler is not None:
@@ -399,6 +420,7 @@ class ModelEngine:
             mm_item_scheduler.attention_metadata_capacity
             if mm_item_scheduler is not None
             else None,
+            encoder_batch_size=self.encoder_batch_size,
         )
         self.enable_attention_dp = self.model.model_config.mapping.enable_attention_dp
         self._init_model_capacity()
@@ -672,6 +694,10 @@ class ModelEngine:
         return isinstance(self._runner, DecoderRunner) and self._runner.steady_mtp_reads_output_rows
 
     @property
+    def _dspark_context_worker(self) -> bool:
+        return isinstance(self._runner, DecoderRunner) and self._runner._dspark_context_worker
+
+    @property
     def _dspark_confidence_enabled(self) -> bool:
         return isinstance(self._runner, DecoderRunner) and self._runner._dspark_confidence_enabled
 
@@ -916,6 +942,14 @@ class ModelEngine:
         if self.llm_args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.BREAKABLE:
             return
 
+        # Mixed batches require decode support even when capture uses only prefill.
+        model_config = getattr(self.model, "model_config", None)
+        if model_config is not None:
+            for layer_ref in model_config.extra_attrs.get("kda_layers", {}).values():
+                layer = layer_ref()
+                if layer is not None:
+                    layer.validate_breakable_cuda_graph()
+
         if keeps_text_prefill_body(self.model, self.llm_args.disable_mm_encoder):
             return
         decoder_model = getattr(self.model, "llm", None)
@@ -966,7 +1000,7 @@ class ModelEngine:
         scheduled_items: dict[int, list[int]],
     ) -> None:
         """Forward selected MM encoder items into the unified output cache."""
-        if not scheduled_items:
+        if not scheduled_items and not self.mm_encoder_collective_required:
             return
         if self._mm_item_scheduler is None:
             raise TypeError("Item-level MM scheduling requires MultimodalModelMixin")
@@ -1149,8 +1183,24 @@ class ModelEngine:
         The piecewise captures are deliberately NOT cleared. Refit moves no
         tensor (0 of 1405 parameters, buffers and tensor attributes change
         address), so the captures stay valid; clearing them only forces PWCG
-        cold and replay-less until something recaptures.
+        cold and replay-less until something recaptures. DSpark's stage-0
+        token table is derived from the embedding. Retire captures that can
+        use it before refit, keeping the other captures and their padding.
         """
+        draft = getattr(get_speculative_model(self.model), "draft_model", None)
+        dspark = getattr(draft, "dspark_model", None)
+        disable_table = getattr(dspark, "disable_stage0_table_for_refit", None)
+        if disable_table is not None:
+            runner = self.cuda_graph_runner
+            retire_graphs = (
+                None
+                if runner is None
+                else functools.partial(
+                    runner.retire_graphs,
+                    lambda key: key.batch_size - key.num_contexts == 1 and key.draft_len > 0,
+                )
+            )
+            disable_table(retire_graphs)
         if self._torch_compile_backend is None:
             return
         # Barrier before refit overwrites weights, so prior GPU work cannot still

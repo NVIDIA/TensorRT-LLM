@@ -8,24 +8,6 @@ run, based on what the PR changed. New rules are added in Python only.
 
 ---
 
-## Groovy CPS regression test
-
-Run the stage-sharding regression from the repository root with Java and a
-test-only classpath containing `groovy-all:2.4.21`, `groovy-cps:1.31`, and
-`guava:11.0.1` (Maven groups `org.codehaus.groovy`, `com.cloudbees`, and
-`com.google.guava`, respectively):
-
-```bash
-java -cp '/path/to/test-jars/*' groovy.ui.GroovyMain \
-    jenkins/scripts/cbts/tests/test_stage_sharding.groovy
-```
-
-The test extracts the production CBTS stage functions and runs them through
-`CpsTransformer` and `Continuable`, including numeric shard ordering, split
-resizing, scope preservation, explicit selectors, and fallback. Ordinary Groovy
-execution does not reproduce CPS closure/sort failures. Pass an optional path to
-an older `L0_Test.groovy` to verify that the same test fails before the fix.
-
 ## Selection tiers
 
 | Tier | Where | Basis |
@@ -166,31 +148,16 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 
 ## Lookup algorithms
 
-`YAMLIndex.find_match_for_waive` (waive ids): walks the pytest tree from
-the waive id toward the root; the first level whose YAML has a matching
-entry becomes the filter prefix for that block. Prefixes remember their
-originating waive id(s) so `write_filtered_test_db` can apply the `-k`
-keyword guard.
+`YAMLIndex.find_matches_for_waive` walks the pytest tree from the test ID
+through its parents. For a waiver change, the first matching level in each
+test-db context becomes the filter prefix for that context's matching blocks.
+Test-list additions use the first matching level across the entire index.
+An ID is recorded as a miss when no level matches.
 
-```
-waive id (raw)
-   ↓ normalize     strip SKIP/TIMEOUT/full:gpu/comments
-   ↓ strip [params] if present
-target_lookup     (function/class/file/dir level)
-   ↓ try YAML at this level
-       hit  → filter prefix = level (with originating waive ids)
-       miss → strip one level up and retry
-   ↓ all levels miss → recorded as miss; rule decides noop or partial-narrow
-```
-
-An entry matches a level when its canonical target (with `SKIP`/`TIMEOUT`/
-`full:gpu`/`-k`/`-m`/`[params]` stripped) equals the level AND any `-k`
-keyword filter on the entry contains an identifier from the waive id. `-m`
-markers always pass (unverifiable from string).
-
-The `-k` keyword guard runs twice: once at lookup, once when writing
-`cbts_test_db/` (drops sibling entries whose `-k` doesn't match the waived
-test).
+The lookup strips annotations, pytest options, and parameter suffixes to
+compare targets. The original test IDs are retained so the lookup and
+`write_filtered_test_db` can apply the `--ignore` path and `-k` keyword
+checks. `-m` markers depend on runtime metadata.
 
 `YAMLIndex.find_match_for_path` (testdef anchors): bidirectional pytest-
 tree lineage. For an anchor `path::Class::method`, matches YAML entries

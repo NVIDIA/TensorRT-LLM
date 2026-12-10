@@ -3,7 +3,7 @@
 
 # Modeling V2
 
-Modeling V2 is an experimental way to write models in TensorRT-LLM, where each
+Modeling V2 is now the recommended way to write models in TensorRT-LLM, where each
 model family and each deployment-specific ModelCore owns its own code. With coding agents,
 writing specialized model code and kernels is cheap. Reviewing and maintaining
 changes to code that every model shares is the expensive part. Modeling V2
@@ -13,6 +13,10 @@ operators for everything else. The trade-off is some duplicated code between
 models. For example, the DeepSeek R1 ModelCore loads its own weights and calls its
 MLA projections, normalization, RoPE and attention operations directly in its
 forward pass, so it can be optimized without affecting any other model.
+
+The [code rules](CODE_RULES.md) say what Modeling V2 code has to satisfy when it
+merges. They apply when a pull request is cleaned up for merging, not while the
+code is being written and its performance explored.
 
 ## Using it
 
@@ -45,7 +49,8 @@ modeling_v2: require
 ```
 
 To opt out and always use Modeling V1, set `modeling_v2="off"` in the Python
-API or `modeling_v2: off` in the configuration file.
+API or `modeling_v2: "off"` in the configuration file. Quote it there: YAML
+reads a bare `off` as `false`, which the configuration rejects.
 
 Use `require` when you validate or benchmark a ModelCore, so the run cannot fall
 back to Modeling V1 without you noticing. A ModelCore can also read the mode with
@@ -155,8 +160,9 @@ Put code at the narrowest scope that uses it:
 | Catalog | Operations used by more than one family | `catalog/<category>/` |
 
 If two ModelCores need the same code, move it to the family instead of importing
-it from a sibling ModelCore. Duplicating code between ModelCores is fine. Whether to
-merge it is the family owners' decision.
+it from a sibling ModelCore. Duplicating code between ModelCores is fine. At merge,
+identical kernel and op files follow the [code rules](CODE_RULES.md#kernel).
+Whether to merge other code is the family owners' decision.
 
 ## Modeling V1 code
 
@@ -166,10 +172,17 @@ it uses only runtime interfaces, for example:
 
 * `DecoderModel`, `DecoderModelForCausalLM`, `ModelConfig` and `Mapping`.
 * Attention and speculative metadata, and the KV cache managers.
+* Types, sampling and logits processing.
+* The multimodal base and utilities in `_torch/models/`: `MultimodalModelMixin`
+  and `modeling_multimodal_utils`.
+* Kernels, wherever they are in TensorRT-LLM. A kernel that `forward` runs is
+  called through an operation.
 
 A ModelCore does not import, subclass or call Modeling V1 model code: the model
 classes in `_torch/models/`, the layers in `_torch/modules/`, MLA and the
-attention backends in `_torch/attention/`, and fused MoE in `_torch/moe/`.
+attention backends in `_torch/attention/`, and the fused MoE modules in
+`_torch/moe/fused_moe/`: `ConfigurableMoE`, `create_moe`, `MoEScheduler` and the
+`MoEImplBase` subclasses.
 This applies to every part of the ModelCore: each of its Targets, the shapes a
 fast path does not cover, and weight loading. The
 [DeepSeek R1 ModelCore](models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/) is an
@@ -189,9 +202,12 @@ example that uses no Modeling V1 model code.
    until it is validated, decorate its class with `@disable_v2_by_default`
    (from `tensorrt_llm._torch.modeling_v2`). Deployments then use
    it only when they set `modeling_v2` to `auto` or `require` explicitly.
-   A ModelCore with MoE layers also declares the MoE tactics it honors, and a
-   ModelCore that implements expert load balancing lists its modes in
-   `EPLB_MODES`. See [Routing](#routing).
+   A ModelCore with MoE layers also declares the MoE tactics it honors, a
+   ModelCore that implements expert load balancing declares its modes with
+   `@MoeLoadBalancer.supported`, and a ModelCore whose core dispatches steps to
+   separate prefill and decode step targets lists `(PrefillTarget, DecodeTarget)`
+   in `step_targets` and declares engine features such as `@PrefillCudaGraph.supported`
+   on each step target. See [Routing](#routing) and [Engine features](FEATURES.md).
 4. Use catalog operations where they fit. Add new operations as `OpWrapper`s
    with tests. See [Writing operations](#writing-operations).
 5. For C++/CUDA code, follow the [native code guide](../../../cpp/tensorrt_llm/modeling_v2/README.md).
@@ -210,6 +226,10 @@ a Modeling V1 model class, and can override any of these steps:
 * **Constructor:** builds the model structure and parameters.
 * **`load_weights`:** loads checkpoint weights into the model. Put weight
   mapping, transformation and sharding in `weights.py`.
+* **`load_checkpoint`** (optional): reads the checkpoint directory itself. When
+  a target defines it, the engine calls it in place of `load_weights` and opens
+  no checkpoint file of its own. Use it for a checkpoint the target streams
+  from its files, in its on-disk tensor names.
 * **`post_load_weights`:** prepares the loaded weights, for example by
   transforming them or precomputing derived state. The default implementation
   in `DecoderModelForCausalLM` runs alias setup, weight transforms and derived
@@ -247,11 +267,23 @@ runs EPLB (`moe_config.load_balancer` is set, the architecture is in
 `moe_model_arch_list` and the experts are split over more than one EP rank),
 the loader creates the load balancer whichever class it builds, but only a
 ModelCore that registers its MoE layers with it balances anything. After `route`
-returns a ModelCore, the resolver compares the deployment's EPLB mode (`static`,
-`online` or `per_layer_dynamic`) with the ModelCore class's `EPLB_MODES` and
-treats a ModelCore that does not list it as `NoTarget`: `auto` keeps Modeling V1
-for that deployment and `require` raises with the reason. `EPLB_MODES` is empty
-unless the ModelCore sets it.
+returns a ModelCore, the resolver checks the deployment's EPLB mode (`static`,
+`online` or `per_layer_dynamic`) via the `MoeLoadBalancer` `AdvancedFeature`
+(see [Engine features](FEATURES.md)): an innermost step target that does not
+declare the mode with `@MoeLoadBalancer.supported(when=...)` is declined with
+`NoTarget` (falling back to a built-in implementation under `auto` if one
+exists, or raising under `require` and for V2-only architectures).
+
+A family whose checkpoint has no Modeling V1 model also declares its input
+processor in `routing.py` with `@input_processor_for(...)`. The function
+takes the checkpoint config and returns a processor class, or `None` for
+the default tokenizer.
+When its layers carry recurrent state, a function decorated with
+`@recurrent_state_specs(...)` declares that state as
+`get_recurrent_state_spec` does for a Modeling V1 model class.
+A function decorated with `@recurrent_kv_cache_managers(...)` returns the
+family's recurrent KV cache manager class.
+[Nemotron Shortcut routing](models/nemotron_shortcut/routing.py) is an example.
 
 `route` reads no MoE tactic (`moe_config.tactic`, `speculative_config.moe_tactic`),
 so a ModelCore with MoE layers declares the MoE implementation ids it runs.
@@ -261,8 +293,20 @@ ModelCore's experts, and `draft_moe_impls_honored` those a
 `ANY_MOE_IMPL` from `_router_index.py` when `create_moe` builds the experts and
 only that module runs them, and only the id whose buffers they read when the
 ModelCore's own kernels run the experts. A ModelCore that declares neither honors no
-tactic: under one, `modeling_v2="auto"` builds the built-in model instead and
+tactic: under one, `modeling_v2="auto"` falls back when a built-in model exists and
 `"require"` fails. The [Kimi K3 ModelCores](models/kimi_k3_vl/) declare both.
+
+Innermost step targets also declare the engine features they serve, such as
+`PrefillCudaGraph` (`@PrefillCudaGraph.supported(when=...)`), `MoeLoadBalancer`,
+and any unsupported basic feature (`@KvCacheBlockReuse.unsupported(when=...)`).
+A ModelCore whose core dispatches steps to separate prefill and decode classes
+lists them in `step_targets = (PrefillTarget, DecodeTarget)` and places all
+feature decorators on those innermost step targets (never on the outer ModelCore
+class itself, which raises `TypeError`), so each step target declares only the
+conditions that hold for its own steps; a class without `step_targets` is its own
+single step target. See [Engine features](FEATURES.md) for the two feature kinds
+(`BasicFeature` and `AdvancedFeature`), `warning_if_not_support`, how each is
+checked once `route` returns, and what every target declares today.
 
 How the model loader resolves a ModelCore:
 
@@ -422,8 +466,8 @@ MoE layers into it:
 |---|---|
 | Model loader | Creates the balancer around the model when the deployment runs EPLB (`moe_load_balancer_mode`), and registers weight slots and finalizes it after the weights load. |
 | Executor | Wraps every forward in a balancer iteration, turns statistics and updates off during warmup, and shuts the balancer down. |
-| Resolver | Builds a ModelCore for an EPLB deployment only if the ModelCore class lists the deployment's mode in `EPLB_MODES` (see [Routing](#routing)). |
-| Target | Registers its MoE layers, loads its experts by slot, routes expert ids to slot ids, and declines in `route` the layouts it has not measured EPLB at. |
+| Resolver | Builds a ModelCore for an EPLB deployment only if its innermost step target(s) declare the deployment's mode with `@MoeLoadBalancer.supported` (see [Routing](#routing)). |
+| Target | Registers its MoE layers, loads its experts by slot, routes expert ids to slot ids, and declines in `route` the layouts it has not measured EPLB at. Under online EPLB it also hands the balancer host copies of its experts, binds its slot weights to it, and runs every forward in its layers' forward scope. |
 
 A ModelCore reaches the balancer only through
 [`catalog/moe/eplb.py`](catalog/moe/eplb.py). The balancer
@@ -443,12 +487,12 @@ the example.
    slot holds. The placement can differ by layer. Without EPLB every expert
    has one slot and a rank's slots are its contiguous expert window, so one
    code path serves both.
-2. **Registration.** At construction, call
-   `EplbLayer.register(slots, top_k, repeat_count)` for every routed MoE
-   layer, in the order the layers run. That includes a draft layer from the
-   ModelCore's checkpoint, with `repeat_count` the number of times one forward
-   runs it (`max_draft_len` for one-model MTP). The loader builds the model
-   inside the balancer's context, so the registration reaches it.
+2. **Registration.** At construction, make one `EplbLayers` and call its
+   `register(slots, top_k, repeat_count)` for every routed MoE layer, in the
+   order the layers run. That includes a draft layer from the ModelCore's
+   checkpoint, with `repeat_count` the number of times one forward runs it
+   (`max_draft_len` for one-model MTP). The loader builds the model inside
+   the balancer's context, so the registration reaches it.
 3. **Weights.** Size every expert weight and per-expert scale by
    `local_slots`, and fill slot `j` from checkpoint expert `slot_experts[j]`.
    An expert in two slots is loaded twice, and a rank reads only the experts
@@ -459,12 +503,74 @@ the example.
    count and `[slot_offset, slot_offset + local_slots)` as this rank's
    window. Pass `None` for `eplb` without EPLB, and the slot ids are the
    expert ids. Every rank that routes the same tokens gets the same slots, so
-   a ModelCore that gathers its tokens before routing stays consistent. Static
-   EPLB's plan is None; the routing is a context so that a mode that places
-   replicas per call can keep its plan until the kernels are enqueued.
+   a ModelCore that gathers its tokens before routing stays consistent; a
+   ModelCore whose ranks each route their own tokens can pass
+   `offset_by_ep_rank=True`, which spreads the ranks' tokens over an
+   expert's replicas. Static EPLB's plan is None; the routing is a context so
+   that a mode that places replicas per call can keep its plan until the
+   kernels are enqueued.
 
-Then list the mode in the ModelCore class, `EPLB_MODES = frozenset({"static"})`,
-and gate the layouts in `route` on `moe_eplb_mode(model_config)`.
+Then declare the mode on the innermost step target(s) (`PrefillTarget` and
+`DecodeTarget` when `step_targets` is set, or the ModelCore class itself when
+`step_targets` is unset),
+`@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "static")`, and
+gate the layouts in `route` on `moe_eplb_mode(model_config)`.
+
+### Online EPLB in a ModelCore
+
+Online EPLB (`layer_updates_per_iter > 0`) moves experts between slots while
+the engine serves. Each forward, every routed layer's statistic records which
+experts the tokens chose. Between forwards the balancer recomputes the
+placement of a few layers, copies the moved experts' weights from host memory
+into their new slots and reroutes to them. On top of the four static steps a
+ModelCore does three more, and its innermost step target(s) declare
+`"online"` as well, e.g.
+`@MoeLoadBalancer.supported(when=lambda feature: feature.mode in ("static", "online"))`:
+
+5. **Host copies.** While loading, call
+   `EplbLayer.share_experts(slot_weights, expert_weight)` once per routed
+   layer. `slot_weights` names every per-slot weight -- the operands, their
+   block scales and any per-slot scalar the expert kernel takes -- and
+   `expert_weight(name, expert)` reads one expert's weight in the slot layout,
+   through the same cut and transform as a slot. It is called for the experts
+   in `EplbLayer.host_experts`, this rank's share of its node, so the node
+   holds every expert once. Those experts' checkpoint tensors are then read,
+   which the ModelCore's coverage accounting has to expect.
+6. **Binding.** After loading, call `EplbLayer.bind_slots(slot_weights)`
+   before taking any view of those weights. Binding moves them to memory the
+   balancer can write and registers every slot, and a view taken earlier
+   keeps reading the old storage. Binding the same weights again does
+   nothing, as when the model loader runs a post-load hook twice. Every
+   per-slot value the expert kernel reads has to be a bound slot weight: a
+   value derived once from the slot's expert, such as an output scale
+   computed while taking the views, keeps the old expert's value after a
+   move. The balancer needs host-accessible device memory, which Grace
+   systems have and x86 systems get from GDRCopy.
+7. **The forward.** The balancer hands the layers to the GPU in their
+   registration order every forward and turns to a layer only once the one
+   before it is back, so a layer left open stalls the next forward. Run
+   every forward inside `EplbLayers.forward_scope()`: a layer's first call
+   hands back the earlier layers the forward has not, and leaving the scope
+   hands back every layer still open, in order, also when the forward
+   raised. Scopes nest, so a ModelCore opens one in its core's forward and
+   one around the draft steps that follow in the same engine step; a layer
+   that runs once per draft step then goes back when the outer scope ends,
+   also when the worker drafts nothing. Within that, place the two ends of
+   each layer's hand-over around its own work:
+   * `EplbLayer.prepare()` before the layer's router starts waiting for the
+     hand-over on the balancer's stream, which the layers share, so the
+     router's work hides the wait.
+   * `eplb_call(eplb, ids, rows=..., last=...)` finishes the wait on its first
+     call of a forward and records the router's expert ids; its plan stays
+     None, since the slots change only between forwards. `rows` names the
+     rows that are tokens when the rest are padding, such as the rows an
+     attention-DP gather pads, and `last` marks the last call of a pass over
+     the layer: the forward's last call of a layer that runs once. Without
+     `last`, `release` completes the statistic.
+   * `EplbLayer.release()` after the layer's last expert kernel of the
+     forward hands it back, and no call of the layer may follow in that
+     forward. The forward's stream joins the balancer's when the scope ends,
+     so the hand-back runs beside the rest of the forward.
 
 ### Testing EPLB
 
@@ -472,18 +578,22 @@ A ModelCore that implements EPLB adds:
 
 * **CPU:** its slots and weight manifest under a placement unlike the default
   one, with copies of an expert on several ranks and twice on one rank, and
-  its routing decisions for each EPLB mode and layout.
+  its routing decisions for each EPLB mode and layout. Under online EPLB,
+  also the host copies its load hands over, against what a slot holding the
+  same expert loads.
 * **GPU:** the cells of the catalog EPLB entry and of its expert kernel at
-  the shapes and slot windows the ModelCore calls them with (`TARGET_CELLS`).
+  the shapes and slot windows the ModelCore calls them with (`TARGET_CELLS`),
+  and its registrations against a real balancer in each mode it implements.
 * **Accuracy:** its benchmark with EPLB at every layout it admits, with
   `modeling_v2="require"`. A slot loaded with the wrong expert still produces
   fluent text, so use a placement that differs from the default one in every
-  layer.
+  layer. Under online EPLB, a run long enough for the balancer to move
+  experts in every layer, the draft layer included.
 
 ## Writing operations
 
-Wrap each kernel call in a thin, stateless operation class that makes its
-contract explicit. Put the operation in the narrowest
+Wrap each kernel call that `forward` runs in a thin, stateless operation class
+that makes its contract explicit. Put the operation in the narrowest
 [scope](#code-layout) that uses it: the ModelCore's `ops/`, the family's `ops/`,
 or `catalog/` when more than one family uses it. The
 [`OpWrapper` base class](catalog/_op.py) defines:
@@ -517,6 +627,9 @@ Put tests under `tests/`, in a directory that mirrors the code they test. CI
 picks tests by that mirror, so a test outside it may not run. Inside a ModelCore's
 test directory, the layout is up to the ModelCore.
 
+For MoE-specific tests and shared helpers, follow the
+[ModelingV2 MoE test rules](../moe/fused_moe/MOE_DEVELOPER_GUIDE.md#modelingv2-moe-test-rules).
+
 | Tests | Location |
 |---|---|
 | Routing, loader and CI selection | `tests/unittest/_torch/modeling_v2/test_modeling_v2_*.py` |
@@ -526,24 +639,6 @@ test directory, the layout is up to the ModelCore.
 | ModelCore code | `tests/unittest/_torch/modeling_v2/models/<family>/<model_core>/` |
 | Whole-model accuracy | `tests/integration/defs/accuracy/modeling_v2/<family>/<model_core>/` |
 | Accuracy references | `tests/integration/defs/accuracy/references/` |
-
-MoE-specific tests follow the modeling code's layout within their family or
-ModelCore. Tests that exercise a ModelCore configuration can stay with that ModelCore even
-when the op implementation is shared by the family. Shared MoE op contracts live
-in `moe/ops/`; shared MoE test helpers and their CPU guards live in `moe/`. These
-are test categories, rather than an extra `ops/` level in the production catalog.
-
-ModelCore component layouts can currently mix `<category>/` and `ops/<category>/`:
-the MoE reorganization does not move unrelated component tests. Resolve existing
-tests by their collected entry file. New MoE op tests use the model's source-mirrored
-directory or shared `moe/ops/`, even when only a category-only test directory exists.
-Register a new test directory in CI with the required hardware, rank count and
-execution mode; path resolution alone does not register it. Other components can
-continue placing new entries in their existing component directories.
-Any later consolidation of a whole component must update its imports and CI lists
-together, preserving the existing hardware and rank requirements. Multi-rank
-collective tests belong with the ModelCore's communication tests so single-GPU MoE
-directory entries can collect all ordinary MoE tests.
 
 CI selects tests by the scope of the change:
 
