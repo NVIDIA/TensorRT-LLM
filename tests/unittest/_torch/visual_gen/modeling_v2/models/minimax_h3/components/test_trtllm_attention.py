@@ -25,12 +25,19 @@ from tensorrt_llm.visual_gen.args import (
     VCQuantAttentionConfig,
 )
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="H3 TRTLLM attention uses SM100 or SM103",
+_CAPABILITY = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+# Dense and SageAttention calls reach the native context kernels, which also cover SM90.
+requires_h3_trtllm = pytest.mark.skipif(
+    _CAPABILITY not in ((9, 0), (10, 0), (10, 3)),
+    reason="H3 TRTLLM attention uses SM90, SM100 or SM103",
+)
+requires_blackwell = pytest.mark.skipif(
+    _CAPABILITY not in ((10, 0), (10, 3)),
+    reason="PrimTS, skip-softmax and SOL attention use SM100 or SM103",
 )
 
 
+@requires_h3_trtllm
 def test_h3_uneven_padded_prefix():
     torch.manual_seed(42)
     seq, valid, heads = 65, 37, 4
@@ -51,18 +58,22 @@ def test_h3_uneven_padded_prefix():
     assert torch.count_nonzero(actual[:, valid:]) == 0
 
 
+@requires_h3_trtllm
 def test_h3_sage_key_smoothing():
     torch.manual_seed(42)
-    batch, seq, heads, dim = 1, 257, 4, 128
+    # SM90 takes one recipe: int8 Q/K with two query rows per scale, paired as (r, r + 8) within
+    # 64-row tiles. 258 rows end in a partial tile.
+    hopper = _CAPABILITY == (9, 0)
+    batch, seq, heads, dim = 1, 258 if hopper else 257, 4, 128
     q, k, v = [
         torch.randn(batch, seq, heads, dim, device="cuda", dtype=torch.bfloat16) for _ in range(3)
     ]
     # A common offset changes quantization error while preserving the ideal attention weights.
     k += 32 * torch.randn((1, 1, heads, dim), device=k.device, dtype=k.dtype)
     cfg = SageQuantAttentionConfig(
-        qk_dtype="fp8",
+        qk_dtype="int8" if hopper else "fp8",
         v_dtype="fp8",
-        q_block_size=1,
+        q_block_size=2 if hopper else 1,
         k_block_size=16,
         smooth_k=True,
     )
@@ -107,6 +118,7 @@ def _attention_pair(config, num_heads=1, *, v1_sparse=None, v2_sparse=None):
     return v1, v2
 
 
+@requires_blackwell
 def test_h3_primts_unavailable_rejects_sage_smooth_v(monkeypatch):
     from tensorrt_llm._torch.attention.backends.fmha.prims_ts import PrimsTSFmha
     from tensorrt_llm._torch.attention.backends.sparse.params import (
@@ -160,6 +172,7 @@ def test_h3_primts_unavailable_rejects_sage_smooth_v(monkeypatch):
         v2.forward(q, k, v, **inputs, routes=routes)
 
 
+@requires_blackwell
 @pytest.mark.parametrize("qk_dtype", ["bf16", "fp8"])
 def test_h3_per_tensor_fp8_dense_and_routed(monkeypatch, qk_dtype):
     from tensorrt_llm._torch.attention.backends.sparse.params import (
@@ -200,6 +213,7 @@ def test_h3_per_tensor_fp8_dense_and_routed(monkeypatch, qk_dtype):
     assert not torch.equal(routed, expected)
 
 
+@requires_blackwell
 @pytest.mark.parametrize("qk_dtype", ["bf16", "fp8"])
 def test_h3_vc_repair_matches_v1(monkeypatch, qk_dtype):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
@@ -214,6 +228,7 @@ def test_h3_vc_repair_matches_v1(monkeypatch, qk_dtype):
         torch.testing.assert_close(actual, v.flatten(2), rtol=0, atol=0)
 
 
+@requires_blackwell
 @pytest.mark.parametrize("skip_first", [False, True])
 def test_h3_sage_smoothing_with_skip_softmax_phases(monkeypatch, skip_first):
     from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
@@ -253,6 +268,7 @@ def test_h3_sage_smoothing_with_skip_softmax_phases(monkeypatch, skip_first):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+@requires_blackwell
 def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
     from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
     from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.sol_predictor import (
