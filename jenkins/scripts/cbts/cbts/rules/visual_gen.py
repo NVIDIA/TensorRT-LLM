@@ -91,7 +91,6 @@ _VG_CE_SOURCE_TESTS = {
     }
     for source, tests in _VG_CE_SOURCE_EXTRA_TESTS.items()
 }
-_VG_CE_DEPENDENCY_TEST = f"{_VG_UNIT}/models/minimax_h3/test_dependencies.py"
 _VG_CE_GENERIC_SOURCES = {
     "tensorrt_llm/_torch/visual_gen/parallel/_wait_many.py",
     "tensorrt_llm/_torch/visual_gen/parallel/ce_transport.py",
@@ -389,6 +388,7 @@ class VisualGenRule(Rule):
     def apply(self, pr: PRInputs) -> Optional[RuleResult]:
         claimed: set[str] = set()
         selected: set[str] = set()
+        ce_catalog_consumers: set[str] = set()
         all_vg = False
         shared: set[str] = set()
         for path in pr.changed_files:
@@ -439,13 +439,15 @@ class VisualGenRule(Rule):
             elif path in _VG_CE_SOURCE_TESTS:
                 claimed.add(path)
                 selected |= _VG_CE_SOURCE_TESTS[path]
-                selected.add(_VG_CE_DEPENDENCY_TEST)
                 if self.root is None:
                     all_vg = True
                 else:
                     selected |= self._catalog_tests(_VG_CE_CATALOG_ENTRY)
-                    for scope in self.families.values():
-                        selected |= scope.select(_VG_CE_CATALOG_ENTRY)
+                    for prefix, scope in self.families.items():
+                        consumers = scope.select(_VG_CE_CATALOG_ENTRY)
+                        selected |= consumers
+                        if consumers:
+                            ce_catalog_consumers.add(prefix)
             elif _is_vg_claim(path):
                 claimed.add(path)
                 family = next(
@@ -464,8 +466,12 @@ class VisualGenRule(Rule):
         outward = {f for f in claimed if f.startswith(_VG_OUTWARD_PREFIXES)}
 
         for prefix, family in self.families.items():
-            if (family.unit_root / "test_dependencies.py").is_file() and any(
-                path.endswith(".py") and path.startswith((_VG_CATALOG, prefix)) for path in claimed
+            if (family.unit_root / "test_dependencies.py").is_file() and (
+                prefix in ce_catalog_consumers
+                or any(
+                    path.endswith(".py") and path.startswith((_VG_CATALOG, prefix))
+                    for path in claimed
+                )
             ):
                 selected.add(f"{family.unit}/test_dependencies.py")
 

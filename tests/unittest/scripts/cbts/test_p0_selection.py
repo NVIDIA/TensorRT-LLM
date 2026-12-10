@@ -695,6 +695,48 @@ def test_shared_ulysses_ce_source_selects_legacy_and_catalog_consumers(source, l
     assert unit + "modeling_v2/catalog/attention/test_cute_fmha.py" not in selected
 
 
+def test_shared_ulysses_ce_source_selects_only_importing_family_dependency_checks(tmp_path):
+    source_root = "tensorrt_llm/_torch/visual_gen/modeling_v2/models"
+    unit_root = "unittest/_torch/visual_gen/modeling_v2/models"
+    ce_import = (
+        "from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.comm."
+        "ulysses_ce_exchange import ulysses_ce_exchange\n"
+    )
+    entries = []
+    for family, imports in (("future_ce", ce_import), ("unrelated", "")):
+        files = {
+            f"{source_root}/{family}/pipeline_registry.py": (
+                "from .target.pipeline import Pipeline\n"
+                "def route(config):\n    return Pipeline\n"
+            ),
+            f"{source_root}/{family}/target/pipeline.py": f"{imports}class Pipeline: pass\n",
+            f"tests/{unit_root}/{family}/test_dependencies.py": "",
+        }
+        for name, content in files.items():
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        entries.append(f"{unit_root}/{family}/test_dependencies.py")
+
+    contract = "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py"
+    index = YAMLIndex()
+    index.blocks = [
+        Block("l0_b200", 0, {}, entries),
+        Block("l0_cpu", 0, {}, [contract]),
+    ]
+    stages = {
+        "B200-PyTorch-1": Stage("B200-PyTorch-1", "l0_b200", "x86_64", 1, 1),
+        "CPU-Generic-x86-1": Stage("CPU-Generic-x86-1", "l0_cpu", "x86_64", 1, 1),
+    }
+    result = VisualGenRule(index, stages, tmp_path).apply(
+        PRInputs(["tensorrt_llm/_torch/visual_gen/parallel/ulysses_ce_exchange.py"], {})
+    )
+    assert result is not None and result.scope == "visualgenonly"
+    selected = {entry for block in result.block_filters.values() for entry in block}
+    assert f"{unit_root}/future_ce/test_dependencies.py" in selected
+    assert f"{unit_root}/unrelated/test_dependencies.py" not in selected
+
+
 @pytest.mark.parametrize("source", ["_wait_many.py", "ce_transport.py", "symm_mem_pool.py"])
 def test_generic_ce_source_keeps_broad_visualgen_selection(source):
     selected = _visualgen_selection(f"tensorrt_llm/_torch/visual_gen/parallel/{source}")
