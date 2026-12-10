@@ -3729,11 +3729,14 @@ class _FakeNiql:
 
     A blob names a channel; a send lands in the peer's box at once, or is held
     until a flush when ``hold`` is set (a NIC that has not finished it yet).
-    RDMA: a follower receives on ``devices[rank]`` (``mlx5_0`` by default);
+    RDMA: a follower receives on ``devices[rank]`` (``mlx5_0`` by default),
+    at port ``ports[rank]`` (1 by default);
     the leader opens the device it names unless the device has no GID for its
     address (``no_gid``) or it fails (``fail_devices``), and ``mlx5_0`` when
-    it names none. Every rank's topology lists each of these devices as a
-    fabric card, but the leader's cannot be read with ``no_leader_topology``.
+    it names none, at the port it names, else the first (1), as NIQL takes a
+    device's first active port. Every rank's topology lists each of these
+    devices as a fabric card on port 1, or is ``cards`` when given, but the
+    leader's cannot be read with ``no_leader_topology``.
     Each device name is a rail: a send reaches only a peer on the same one,
     unless ``one_fabric``. TCP: a domain opens on any address but those in
     ``tcp_refused`` (mapped to the error), a follower in ``tcp_unreached``
@@ -3760,7 +3763,11 @@ class _FakeNiql:
         tcp_unreached=(),
         pins=None,
         no_ports=(),
+        ports=None,
+        cards=None,
     ) -> None:
+        self.ports = ports or {}
+        self.cards = cards
         self.tcp_refused = tcp_refused or {}
         self.tcp_unreached = tcp_unreached
         self.pins = pins or {}
@@ -3805,6 +3812,7 @@ class _FakeNiql:
             address=address,
             receiver=receiver,
             device=name,
+            port=self.ports.get(rank, 1) if receiver else options.get("port") or 1,
             closed=False,
             options=options,
             tier=self.tiers.get(rank, 0) if receiver else 0,
@@ -3823,7 +3831,7 @@ class _FakeNiql:
         if self.no_leader_topology and getattr(_RANK, "value", None) == 0:
             raise OSError("the leader's cards cannot be read")
         names = sorted({"mlx5_0", *self.devices.values(), *self.fail_devices, *self.no_gid})
-        cards = tuple(_card(name) for name in names)
+        cards = self.cards if self.cards is not None else tuple(_card(name) for name in names)
         return remote_wake.Topology(numa=0, gpu=None, cards=cards, choice=None, why="ok", line="")
 
     def tcp_domain(self, address):
@@ -3957,6 +3965,7 @@ class _FakeChannel:
         return {
             "transport": "verbs",
             "device": self.domain.device,
+            "port": self.domain.port,
             "park_cpu": 3,
             "irq_cpu": 3,
             "affine": True,
@@ -4588,6 +4597,63 @@ def test_rdma_leader_sends_to_each_follower_from_its_rail(monkeypatch) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "first_port",
+    [
+        {"why": "lnet"},
+        {"link": "roce", "vrf": "vrf_s", "why": "storage", "address": "10.1.0.5"},
+    ],
+    ids=["same_link_layer", "other_link_layer"],
+)
+def test_rdma_ends_open_the_port_their_card_names(monkeypatch, first_port) -> None:
+    # mlx5_0's first port serves LNet or a file system's server, and its second is the fabric
+    # card. The follower receives on port 2 (NIQL's fabric pick), and its offer describes that
+    # port's card, not the first one of its device's name. The leader checks port 2 and opens
+    # port 2: by device name alone, NIQL would open the first active port, the excluded one.
+    cards = (
+        _card("mlx5_0", port=1, fabric=False, tier=0, **first_port),
+        _card("mlx5_0", port=2),
+    )
+    fabric = _FakeNiql(devices={1: "mlx5_0"}, ports={1: 2}, cards=cards)
+    results, _ = _run_rdma_world(monkeypatch, fabric, 2)
+    assert [transport for transport, _, _ in results] == ["rdma"] * 2
+    assert results[1][1]["port"] == 2
+    assert [(d.device, d.options.get("port")) for d in fabric.domains if not d.receiver] == [
+        ("mlx5_0", 2)
+    ]
+
+
+def test_rdma_domain_opens_the_port_it_names(monkeypatch) -> None:
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    opened = []
+    results = iter([0, 0, -errno.ENOTSUP, 0])
+
+    def domain_open(options, handle):
+        opened.append((options._obj.device, options._obj.port))
+        return next(results)
+
+    helper = SimpleNamespace(
+        domain_open=domain_open,
+        domain_info=lambda handle, info: 0,
+        reason_name=lambda reason: b"ok",
+        domain_close=lambda handle: None,
+    )
+    monkeypatch.setattr(remote_wake, "remote_library", lambda: helper)
+    remote_wake.RdmaDomain(None, receiver=False, device="mlx5_0", port=2)
+    # No port: NIQL's 0, the device's first active port.
+    remote_wake.RdmaDomain(None, receiver=False, device="mlx5_0")
+    # The open that only reads why VERBS is unavailable names the same port.
+    with pytest.raises(remote_wake.RdmaUnavailable):
+        remote_wake.RdmaDomain(None, receiver=False, device="mlx5_0", port=2)
+    assert opened == [(b"mlx5_0", 2), (b"mlx5_0", 0), (b"mlx5_0", 2), (b"mlx5_0", 2)]
+    # A port means nothing without its device, and ports count from 1: refused before NIQL.
+    for options in ({"port": 2}, {"device": "mlx5_0", "port": 0}):
+        with pytest.raises(ValueError, match="needs its device and a number from 1"):
+            remote_wake.RdmaDomain(None, receiver=False, **options)
+    assert len(opened) == 4
+
+
 def test_rdma_leader_that_cannot_read_its_cards_sends_from_none(monkeypatch) -> None:
     # The leader cannot read its cards, so it cannot tell a fabric card from a storage or
     # front-end card of the same name. It opens none for RDMA, not even mlx5_0, which
@@ -4608,7 +4674,7 @@ def test_rdma_leader_failure_on_one_card_moves_only_its_followers(monkeypatch) -
     fabric = _FakeNiql(devices={1: "mlx5_0", 2: "mlx5_11"}, fail_devices={"mlx5_11": "memlock"})
     results, message = _run_rdma_world(monkeypatch, fabric, 3)
     assert [transport for transport, _, _ in results] == ["rdma+tcp", "rdma", "tcp"]
-    assert message.endswith("; rank 2: tcp (rdma: the leader's mlx5_11: memlock)")
+    assert message.endswith("; rank 2: tcp (rdma: the leader's mlx5_11 port 1: memlock)")
     # Follower 2's receiving domain closed with its failed path; the rest at the end.
     assert len(fabric.domains) == 3 and all(domain.closed for domain in fabric.domains)
 
@@ -4634,6 +4700,7 @@ def test_rdma_followers_receive_on_their_fabric_card_and_the_summary_counts_tier
 def _card(
     device,
     *,
+    port=1,
     link="ib",
     vrf="",
     fabric=True,
@@ -4647,7 +4714,7 @@ def _card(
 
     return remote_wake.Card(
         device=device,
-        port=1,
+        port=port,
         pci="",
         link=link,
         rate_gbps=400,
@@ -4719,26 +4786,32 @@ def test_the_leader_sends_from_its_card_on_the_followers_rail() -> None:
         _card("mlx5_6", tier=0, why="not-job-listed"),
         # More network device names than NIQL can check against the never rules.
         _card("mlx5_12", tier=0, why="names-full"),
+        # Each port of a device is its own card: mlx5_2's first port serves LNet.
+        _card("mlx5_2", port=1, fabric=False, tier=0, why="lnet"),
+        _card("mlx5_2", port=2),
     )
     # The card of the same name and link layer, wherever it is on the leader's host.
-    assert runtime._leader_card(rails, "mlx5_11", "ib", "") == "mlx5_11"
+    assert runtime._leader_card(rails, "mlx5_11", "ib", "") == ("mlx5_11", 1)
     # Never a storage or front-end card, even of the same name.
     assert runtime._leader_card(rails, "mlx5_4", "roce", "") is None
     # A follower's card the leader lacks: a fabric card of its link layer in its VRF.
-    assert runtime._leader_card(rails, "roce_vf1_r2", "roce", "vrf_p1") == "roce_vf1_r3"
+    assert runtime._leader_card(rails, "roce_vf1_r2", "roce", "vrf_p1") == ("roce_vf1_r3", 1)
     assert runtime._leader_card(rails, "eth_x", "roce", "vrf_p9") is None
     # Never a card that is down or has no address: the leader's mlx5_9 is down, so a
     # fabric card of its link layer in its VRF (the hello then proves the path).
-    assert runtime._leader_card(rails, "mlx5_9", "ib", "") == "mlx5_0"
+    assert runtime._leader_card(rails, "mlx5_9", "ib", "") == ("mlx5_0", 1)
     # Never a card a never rule excludes (a default route, a file system's server, LNet),
     # even of the follower's card's name, and no other card of its link layer and VRF is one.
     assert runtime._leader_card(rails, "mlx5_3", "roce", "") is None
     assert runtime._leader_card(rails, "mlx5_10", "roce", "") is None
     assert runtime._leader_card(rails, "mlx5_8", "roce", "") is None
     # Not a card the job's list leaves out, though it is a fabric card: the rail's other one.
-    assert runtime._leader_card(rails, "mlx5_6", "ib", "") == "mlx5_0"
+    assert runtime._leader_card(rails, "mlx5_6", "ib", "") == ("mlx5_0", 1)
     # Nor one whose device names NIQL could not all check, even of the follower's card's name.
-    assert runtime._leader_card(rails, "mlx5_12", "ib", "") == "mlx5_0"
+    assert runtime._leader_card(rails, "mlx5_12", "ib", "") == ("mlx5_0", 1)
+    # A device whose first port a never rule excludes: its other port, by number, since the
+    # device's first active port is the excluded one.
+    assert runtime._leader_card(rails, "mlx5_2", "ib", "") == ("mlx5_2", 2)
     # Without the leader's topology (it could not be read): no card, since none is checked.
     assert runtime._leader_card(None, "mlx5_7", "ib", "") is None
 
