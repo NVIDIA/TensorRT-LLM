@@ -230,6 +230,43 @@ def test_the_glm_stop_is_the_one_token_that_ends_each_call(model_name, tool_pars
     assert ids.count(stop_ids[0]) == 2
 
 
+def test_the_kimi_k3_stop_is_the_three_token_call_close_sequence():
+    """`<|close|>call<|sep|>` encodes to the exact 3-token sequence Kimi K3 emits per call."""
+    root = llm_models_root()
+    model_dir = None if root is None else root / "Kimi-K3"
+    if model_dir is None or not model_dir.is_dir():
+        pytest.skip("Kimi-K3 is not under LLM_MODELS_ROOT")
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+    (stop,) = _single_tool_call_stops("kimi_k3")
+    sampling_params = SamplingParams(stop=[stop])
+    sampling_params._setup(tokenizer, None, None)
+    (stop_ids,) = sampling_params._get_stop_words()
+
+    calls = [
+        {
+            "id": f"call_{index}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }
+        for index, (name, arguments) in enumerate([("exec", {"cmd": "ls"}), ("wait", {"s": 2})])
+    ]
+    messages = [
+        {"role": "user", "content": "List the files, then wait."},
+        {"role": "assistant", "content": "", "tool_calls": calls},
+    ]
+    prompt = tokenizer.apply_chat_template(messages, tokenize=False)
+    ids = tokenizer.apply_chat_template(messages, tokenize=True)
+    if not isinstance(ids, list):
+        ids = list(ids["input_ids"])
+
+    matches = sum(ids[i : i + len(stop_ids)] == stop_ids for i in range(len(ids)))
+    assert len(stop_ids) == 3
+    assert prompt.count(stop) == 2
+    assert matches == 2
+
+
 # ---------------------------------------------------------------------------
 # Chat Completions and Anthropic Messages
 # ---------------------------------------------------------------------------

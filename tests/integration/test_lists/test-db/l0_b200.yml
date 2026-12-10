@@ -110,6 +110,9 @@ l0_b200:
   - unittest/_torch/debugger
   - unittest/_torch/peft/test_fp8_lora_grouped_gemm_regressions.py
   - unittest/_torch/kv_cache_compression
+  - unittest/_torch/pyexecutor/connectors/mooncake_store/test_mooncake_store_codec_gpu.py
+  - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_cross_engine_prefix_reuse_with_compressed_cold_pages[nvfp4]
+  - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_cross_engine_prefix_reuse_with_compressed_cold_pages[turboquant]
   - unittest/disaggregated/test_nixl_vmm_preflight.py
   # Blackwell KV page layout (auto dtype) across TP/PP/attention-DP layouts; H100 runs the
   # fp8_ds_mla layout. The native sparse host transfer case sets its own layout.
@@ -143,6 +146,8 @@ l0_b200:
   # DSpark draft step, acceptance, argmax chain and sampling buffers vs. their eager paths.
   - unittest/_torch/speculative/test_dspark_fused_accept.py
   - unittest/_torch/speculative/test_dspark_compact_argmax.py
+  - unittest/_torch/speculative/test_dspark_stage0_table.py
+  - unittest/_torch/moe/test_dspark_draft_moe_tables.py
   - unittest/_torch/speculative/test_spec_sampling_param_cache.py
   - unittest/_torch/speculative/test_spec_store_scatter.py
   - unittest/_torch/speculative/test_verify_logits_dtype.py
@@ -169,6 +174,8 @@ l0_b200:
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_mla_rope_generation.py
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_mla_rope_append_paged_kv_assign_q.py
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_load_paged_kv_cache_for_mla.py
+  # The family entry also covers its NVFP4 QSA operations.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut
   - unittest/_torch/modeling_v2/graph/test_modeling_v2_eager_on_graph.py
   # Kimi K3 MLA tests that run on sm_100 only (the MLA kernels the generic path picks there).
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/attention/test_modeling_v2_k3_cute_dsl_mla_decode.py
@@ -287,13 +294,6 @@ l0_b200:
   # only, via fp8_block_scales_moe_config); dense bf16 variants are covered on Hopper.
   # The other 5 multimodal files are HW-agnostic Python plumbing and run on Hopper only.
   - unittest/_torch/multimodal/test_mm_encoder_standalone.py -k "qwen3_30b_a3b_fp8"
-  # test_speculative_d2h_parity_real_predictor (both no_stop_token and
-  # stop_token_15) is a HW-agnostic sampler D2H-parity invariant (plain CUDA
-  # stream/event, no SM gating), covered on A30 pre-merge; drop that whole
-  # function's leaves on Blackwell, keep the rest of the sampler dir. The real-model end-to-end
-  # feature tests (watermark, penalties, best-of-n) check sampling logic rather than kernels and run
-  # on DGX H100 with the whole directory.
-  - unittest/_torch/sampler --ignore=unittest/_torch/sampler/test_beam_search.py --ignore=unittest/_torch/sampler/test_watermark_qwen35.py --ignore=unittest/_torch/sampler/test_penalties_e2e.py --ignore=unittest/_torch/sampler/test_best_of_n.py -k "not test_speculative_d2h_parity_real_predictor"
   - unittest/_torch/speculative/test_eagle3.py
   - unittest/_torch/speculative/test_watermark_spec.py
   - unittest/_torch/speculative/test_lilicorr_loading.py
@@ -464,6 +464,7 @@ l0_b200:
   - unittest/_torch/kernels/parallel_hw_agnostic/test_copy_kv_slots.py
   - unittest/_torch/kernels/parallel_hw_agnostic/test_rotate_rows.py
   - unittest/_torch/kernels/parallel_hw_agnostic/test_scatter_kv_slots.py
+  - unittest/_torch/visual_gen/test_session_result.py
   - unittest/_torch/visual_gen/test_attention_integration.py
   - unittest/_torch/visual_gen/test_wino_vae.py
   - unittest/_torch/visual_gen/test_wino_vae_kernels.py

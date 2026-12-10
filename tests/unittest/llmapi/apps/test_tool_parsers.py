@@ -122,6 +122,7 @@ def trtllm_log(monkeypatch):
 
     handler = Capture(level=logging.DEBUG)
     monkeypatch.setattr(logger, "_min_severity", "debug")
+    monkeypatch.setattr(logger, "_module_levels", {})
     previous_level = logger._logger.level
     logger._logger.setLevel(logging.DEBUG)
     logger._logger.addHandler(handler)
@@ -5084,6 +5085,25 @@ class TestPoolsideV1ToolParserFactory:
 
 
 # ============================================================================
+# Nemotron Shortcut Parser Tests
+# ============================================================================
+
+
+class TestNemotronShortcutToolParserFactory:
+    """Test automatic parser selection for Nemotron shortcut checkpoints."""
+
+    @pytest.mark.parametrize("model_type", ["nemotron4", "nemotron4_text"])
+    def test_auto_detect_nemotron_shortcut(self, tmp_path, model_type):
+        """Both Shortcut checkpoint types select the same parser."""
+        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+            resolve_auto_tool_parser
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": model_type}))
+
+        assert resolve_auto_tool_parser(str(tmp_path)) == "qwen3_coder"
+
+
+# ============================================================================
 # Integration Tests
 # ============================================================================
 
@@ -7050,16 +7070,35 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         assert [call.name for call in result.calls] == ["a<b", "get_weather"]
         assert json.loads(result.calls[1].parameters) == {"k<ey": "v"}
 
-    # What a generation stopped after its first call leaves
-    # (parallel_tool_calls=false): the call, closed by the kept stop, in a
-    # tools section the stop left open.
-    _PREFIX = ("Need the weather.<|close|>think<|sep|>"
-               "<|open|>response<|sep|>Checking.<|close|>response<|sep|>")
-    _WEATHER = '<|open|>call tool="get_weather" index="1"<|sep|>'
-    _LOCATION = '<|open|>argument key="location" type="string"<|sep|>'
-    _LOCATION_LA = _LOCATION + "LA<|close|>argument<|sep|>"
-    STOPPED_CALL = _WEATHER + _LOCATION_LA + "<|close|>call<|sep|>"
+    # Pieces of a generation with a call whose close tags the model left out,
+    # and a generation stopped after its first call (parallel_tool_calls=false).
+    # The generation prompt ends inside `<|open|>think<|sep|>`.
+    PREFIX = ("Need the weather.<|close|>think<|sep|>"
+              "<|open|>response<|sep|>Checking.<|close|>response<|sep|>")
+    WEATHER = '<|open|>call tool="get_weather" index="1"<|sep|>'
+    LOCATION = '<|open|>argument key="location" type="string"<|sep|>'
+    LOCATION_LA = LOCATION + "LA<|close|>argument<|sep|>"
+    STOPPED_CALL = WEATHER + LOCATION_LA + "<|close|>call<|sep|>"
+    SEARCH = ('<|open|>call tool="search_web" index="2"<|sep|>'
+              '<|open|>argument key="query" type="string"<|sep|>AI'
+              "<|close|>argument<|sep|><|close|>call<|sep|>")
+    MESSAGE_END = "<|close|>message<|sep|><|end_of_msg|>"
+    LA_AND_AI = [(0, "get_weather", {
+        "location": "LA"
+    }), (1, "search_web", {
+        "query": "AI"
+    })]
     _SPECIAL_TOKEN = re.compile(r"(<\|open\|>|<\|close\|>|<\|sep\|>)")
+
+    @staticmethod
+    def _chunkings(text):
+        """Every way these tests split a generation into stream deltas."""
+        yield [text]
+        yield list(text)
+        for size in (2, 3, 5, 7, 11):
+            yield [text[i:i + size] for i in range(0, len(text), size)]
+        for cut in range(1, len(text)):
+            yield [text[:cut], text[cut:]]
 
     def _token_chunkings(self, text):
         """Splits of ``text`` at its special tokens, which the model writes whole.
@@ -7083,7 +7122,11 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
                  for call in result.calls])
 
     def _read_chained(self, generation, tools):
-        """Read a generation as serving does: the K3 reasoning parser feeds this one."""
+        """Read a generation as serving does: the K3 reasoning parser feeds this one.
+
+        Asserts that the stream, split every way, reads like the whole text, and
+        returns the whole-text reading: (text, [(tool_index, name, arguments)]).
+        """
         from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
 
         def reading(text, calls):
@@ -7094,7 +7137,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
             "kimi_k3").parse(generation).content
         whole = self.make_parser().detect_and_parse(content, tools)
         expected = reading(whole.normal_text, whole.calls)
-        for chunks in self._token_chunkings(generation):
+        for chunks in self._chunkings(generation):
             reasoning = ReasoningParserFactory.create_reasoning_parser(
                 "kimi_k3")
             deltas = [reasoning.parse_delta(chunk).content for chunk in chunks]
@@ -7147,7 +7190,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         """With the reasoning parser in front, as served: the reasoning, then the one call."""
         from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
 
-        generation = self._PREFIX + self.BOT + self.STOPPED_CALL
+        generation = self.PREFIX + self.BOT + self.STOPPED_CALL
 
         reasoning = ReasoningParserFactory.create_reasoning_parser("kimi_k3")
         assert reasoning.parse(
@@ -7162,7 +7205,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         pytest.param(" and then I", id="prose_after_the_call"),
         pytest.param('<|open|>call tool="search_web"', id="next_call_cut_off"),
         pytest.param('<|open|>call tool="search_web" index="2"<|sep|>' +
-                     _LOCATION + "New",
+                     LOCATION + "New",
                      id="next_call_value_cut_off"),
     ])
     def test_a_section_left_open_any_other_way_still_warns(
@@ -7175,6 +7218,182 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         assert calls[:1] == [("get_weather", {"location": "LA"})]
         assert any("stream ended before" in message
                    for message in _logged(trtllm_log, logging.WARNING))
+
+    @pytest.mark.parametrize(
+        "left_open, ending, calls",
+        [
+            # A value followed straight by the call's close tag.
+            pytest.param(WEATHER + LOCATION + "LA",
+                         "<|close|>call<|sep|>" + SEARCH + EOT + MESSAGE_END,
+                         LA_AND_AI,
+                         id="value-call_close-next_call"),
+            pytest.param(WEATHER + LOCATION + "LA",
+                         "<|close|>call<|sep|>",
+                         LA_AND_AI[:1],
+                         id="value-call_close-end"),
+            # A call whose argument is complete, followed by the next call or
+            # the end of the section.
+            pytest.param(WEATHER + LOCATION_LA,
+                         SEARCH + EOT + MESSAGE_END,
+                         LA_AND_AI,
+                         id="call-next_call"),
+            pytest.param(WEATHER + LOCATION_LA,
+                         EOT + MESSAGE_END,
+                         LA_AND_AI[:1],
+                         id="call-section_close"),
+            # A call or a value left open by the response's close tag and the
+            # message framing.
+            pytest.param(WEATHER + LOCATION_LA,
+                         "<|close|>response<|sep|>" + MESSAGE_END,
+                         LA_AND_AI[:1],
+                         id="call-response_close"),
+            pytest.param(WEATHER + LOCATION + "LA",
+                         "<|close|>response<|sep|>" + MESSAGE_END,
+                         LA_AND_AI[:1],
+                         id="value-response_close"),
+        ])
+    def test_call_with_missing_close_tags_is_read(self, sample_tools, left_open,
+                                                  ending, calls):
+        """Read a call whose close tags the model left out where it ends.
+
+        ``left_open`` is the call up to where the model ended it without its
+        close tags, and ``ending`` what it wrote instead. A generation that
+        stops at ``left_open`` may have cut the call off, so it is not read.
+        """
+        generation = self.PREFIX + self.BOT + left_open
+
+        assert self._read_chained(generation + ending,
+                                  sample_tools) == ("Checking.", calls)
+        assert self._read_chained(generation, sample_tools) == ("Checking.", [])
+
+    def test_value_without_close_tag_is_read_only_where_the_call_ends(
+            self, sample_tools):
+        """Read a value without its close tag only up to tags that end the call.
+
+        The call's close tag ends it where a call can end, not before prose.
+        The section's close tag alone does not: a value may quote it, and the
+        section ends at the first one.
+        """
+        value = (self.PREFIX + self.BOT + self.WEATHER + self.LOCATION +
+                 "New York")
+
+        _, calls = self._read_chained(value + "<|close|>call<|sep|>",
+                                      sample_tools)
+        assert calls == [(0, "get_weather", {"location": "New York"})]
+        for tail in ("<|close|>call<|sep|> and Boston",
+                     self.EOT + self.MESSAGE_END):
+            _, calls = self._read_chained(value + tail, sample_tools)
+            assert all("location" not in arguments
+                       for _, _, arguments in calls), tail
+
+    @pytest.mark.parametrize("left_open, next_call, expected_calls", [
+        pytest.param(
+            WEATHER + LOCATION + "LA",
+            SEARCH,
+            [(0, "search_web", {
+                "query": "AI"
+            })],
+            id="unclosed-value-before-next-call",
+        ),
+        pytest.param(
+            WEATHER + LOCATION_LA + LOCATION + "NYC",
+            SEARCH,
+            [(0, "search_web", {
+                "query": "AI"
+            })],
+            id="complete-then-unclosed-value-before-next-call",
+        ),
+        pytest.param(
+            WEATHER + LOCATION + "LA",
+            '<|open|>call tool="search_web" index="2"<|sep|>'
+            "<|close|>call<|sep|>",
+            [(0, "search_web", {})],
+            id="unclosed-value-before-empty-next-call",
+        ),
+    ])
+    def test_unclosed_value_before_next_call_does_not_swallow_next_call(
+            self, sample_tools, left_open, next_call, expected_calls):
+        """A call left open inside a value is skipped without swallowing the next call."""
+        generation = (self.PREFIX + self.BOT + left_open + next_call +
+                      self.EOT + self.MESSAGE_END)
+        assert self._read_chained(generation,
+                                  sample_tools) == ("Checking.", expected_calls)
+
+    @pytest.mark.parametrize("quoted_value", [
+        pytest.param("print <|open|>call here", id="literal-call-opener"),
+        pytest.param(
+            'print <|open|>call tool="search_web"<|sep|>',
+            id="quoted-call-header",
+        ),
+        pytest.param(
+            'print <|open|>call tool="search_web"<|sep|><|open|>json<|sep|>',
+            id="quoted-call-header-with-mismatched-element",
+        ),
+        pytest.param(
+            "print <|open|>callback<|sep|><|open|>argument<|sep|> here",
+            id="quoted-callback-tag-prefix",
+        ),
+        pytest.param(
+            "print <|open|>call<|sep|><|open|>argument<|sep|> here",
+            id="quoted-call-without-tool-attr",
+        ),
+        pytest.param(
+            'print <|open|>call tool="search_web"<|sep|>'
+            "<|open|>argument<|sep|> here",
+            id="quoted-call-with-keyless-argument",
+        ),
+        pytest.param(
+            'print <|open|>call_foo tool="search_web"<|sep|>'
+            '<|open|>argument key="query"<|sep|> here',
+            id="quoted-call-underscore-tag-prefix",
+        ),
+        pytest.param(
+            'print <|open|>call tool="search_web"<|sep|>'
+            '<|open|>argument2 key="query"<|sep|> here',
+            id="quoted-argument-digit-tag-prefix",
+        ),
+    ])
+    def test_closed_value_quoting_call_opener_is_preserved(
+            self, sample_tools, quoted_value):
+        """A normally closed argument value quoting `<|open|>call` stays intact."""
+        generation = (self.PREFIX + self.BOT + self.WEATHER + self.LOCATION +
+                      quoted_value + "<|close|>argument<|sep|>" +
+                      "<|close|>call<|sep|>" + self.EOT + self.MESSAGE_END)
+        assert self._read_chained(generation, sample_tools) == (
+            "Checking.",
+            [(0, "get_weather", {
+                "location": quoted_value
+            })],
+        )
+
+    def test_unclosed_value_quoting_call_header_with_prose_is_preserved(
+            self, sample_tools):
+        """An unclosed value quoting a call header followed by prose is not a blank next call."""
+        quoted = 'print <|open|>call tool="search_web"<|sep|> here'
+        generation = (self.PREFIX + self.BOT + self.WEATHER + self.LOCATION +
+                      quoted + "<|close|>call<|sep|>" + self.EOT +
+                      self.MESSAGE_END)
+        assert self._read_chained(generation, sample_tools) == (
+            "Checking.",
+            [(0, "get_weather", {
+                "location": quoted
+            })],
+        )
+
+    def test_call_read_without_close_tags_is_logged(self, sample_tools, parser,
+                                                    monkeypatch):
+        """A call read without its close tags is logged with the tags it lacks."""
+        log = Mock()
+        monkeypatch.setattr(
+            "tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser.logger", log)
+
+        result = parser.detect_and_parse(
+            self.BOT + self.WEATHER + self.LOCATION_LA + self.EOT, sample_tools)
+
+        assert [call.name for call in result.calls] == ["get_weather"]
+        warnings = [str(call.args[0]) for call in log.warning.call_args_list]
+        assert any("'get_weather' read without <|close|>call<|sep|>" in warning
+                   for warning in warnings)
 
 
 class TestForcedToolChoicePostprocessing:

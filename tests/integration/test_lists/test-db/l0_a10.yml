@@ -43,6 +43,12 @@ l0_a10:
   - unittest/_torch/modeling/test_multimodal_encoder_mixin.py
   - unittest/_torch/sampler/test_token_ban.py
   - unittest/_torch/sampler/test_in_graph_sampling.py
+  - unittest/_torch/sampler/test_beam_search_speculative_d2h.py
+  - unittest/_torch/sampler/test_best_of_n.py
+  - unittest/_torch/sampler/test_greedy_tokens.py
+  - unittest/_torch/sampler/test_logits_logprobs.py
+  - unittest/_torch/sampler/test_penalties_e2e.py
+  - unittest/_torch/sampler/test_watermark.py
   - unittest/_torch/disaggregation/test_disagg_index_mapper_early_release.py
   - unittest/_torch/pyexecutor/kv_cache/sharing
   - unittest/_torch/pyexecutor/kv_cache/test_kv_cache_v2_branch_snapshot.py
@@ -242,6 +248,7 @@ l0_a10:
   - llmapi/test_llm_api_connector.py::test_connector_transfers_only_in_window_blocks_to_the_sliding_group[gemma3_interleaved]
   - llmapi/test_llm_api_connector.py::test_connector_transfers_only_in_window_blocks_to_the_sliding_group[qwen3_forced_windows]
   - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_cross_engine_prefix_reuse
+  - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_cross_engine_prefix_reuse_through_the_page_codec
   - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_chunked_prefill_survives_a_small_cache
   # third-party policy checks CPU-only
   - thirdparty/test_cmake_third_party.py::test_cmake_listfiles

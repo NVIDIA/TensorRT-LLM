@@ -452,6 +452,7 @@ Metrics Endpoint
    Enabling ``enable_iter_perf_stats`` in the PyTorch backend can slightly impact performance, depending on the serving configuration. Setting ``iter_perf_stats_interval: N`` builds the statistics only every N iterations, which reduces this overhead.
 
 The ``/metrics`` endpoint provides runtime iteration statistics such as GPU memory usage and KV cache details.
+``gpuMemUsage`` reports device-wide GPU memory in use (total minus free), refreshed at most once every 2 seconds, so it can lag the row's iteration by up to 2 seconds and may miss brief memory spikes that start and end between reads.
 
 For the default PyTorch backend, iteration statistics logging is enabled by setting the ``enable_iter_perf_stats`` field in a YAML file:
 
