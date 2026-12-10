@@ -15,7 +15,7 @@
 
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional, Tuple, Union, overload
+from typing import Callable, Dict, List, Literal, Optional, Tuple, Union, overload
 
 import numpy as np
 
@@ -91,9 +91,13 @@ class PeerRegistrar:
         self_extractor: KVRegionExtractorV1,
         *,
         requires_embedded_dspark_kv_match: bool = False,
+        pool_role_mismatch_hint: Optional[Callable[[List[int]], Optional[str]]] = None,
     ) -> None:
         self._ri = self_rank_info
         self._requires_embedded_dspark_kv_match = requires_embedded_dspark_kv_match
+        # The KV cache manager's advice for a peer that holds some of its
+        # layers under other roles (global layer ids -> text, or None).
+        self._pool_role_mismatch_hint = pool_role_mismatch_hint
         self._policies: Dict[CacheKind, Union[AttentionPolicy, MambaPolicy]] = {}
         self._peer_ri_cache: Dict[str, RankInfo] = {}
         self._kv_map_cache: Dict[
@@ -531,11 +535,16 @@ class PeerRegistrar:
                         if self_layer_set & set(get_pool_view_global_layer_ids(peer_pv, peer_lg))
                     ]
                     if unmatched:
+                        hint = (
+                            self._pool_role_mismatch_hint(pv_global_ids)
+                            if self._pool_role_mismatch_hint is not None
+                            else None
+                        )
                         raise ValueError(
                             "PeerRegistrar.get_pool_mapping: pool view "
                             f"(lg={self_lg_idx}, pool={self_pi}, role={sorted(self_pv.pool_role)}) "
                             f"has no peer view with the same roles; the peer holds those layers "
-                            f"as {unmatched}"
+                            f"as {unmatched}" + (f". {hint}" if hint else "")
                         )
                     continue
                 # The pairing must be exact: one view per side carrying the

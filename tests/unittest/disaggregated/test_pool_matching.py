@@ -177,9 +177,11 @@ def _rank_info(
     )
 
 
-def _registrar(self_pt, **kwargs):
+def _registrar(self_pt, pool_role_mismatch_hint=None, **kwargs):
     self_ri = _rank_info(name="self", page_table=self_pt, **kwargs)
-    return PeerRegistrar(self_ri, KVRegionExtractorV1(self_pt))
+    return PeerRegistrar(
+        self_ri, KVRegionExtractorV1(self_pt), pool_role_mismatch_hint=pool_role_mismatch_hint
+    )
 
 
 def _kv_pool_view(pool_idx, local_layer_ids):
@@ -319,6 +321,36 @@ def test_mismatched_view_kinds_raise():
 
     with pytest.raises(ValueError, match="incompatible mapper"):
         reg.get_pool_mapping(peer_ri)
+
+
+def test_role_mismatch_refusal_ends_with_the_cache_managers_hint():
+    """A role-mismatch refusal ends with the KV cache manager's hint for those layers.
+
+    Self holds the layers as key-only rows, the peer as key + value planes. Without a hint
+    (no callable, or one that returns None) the message is unchanged.
+    """
+    self_lg = _attn_lg(0, [(0, 10), (1, 11)], [_key_only_pool_view(0, [0, 1])])
+    peer_lg = _attn_lg(0, [(0, 10), (1, 11)], [_kv_pool_view(0, [0, 1])])
+    peer_ri = _rank_info(name="peer", rank=1, page_table=_page_table([peer_lg]))
+    refusal = (
+        r"pool view \(lg=0, pool=0, role=\['key'\]\) has no peer view with the same roles; "
+        r"the peer holds those layers as \[\['key', 'value'\]\]"
+    )
+    asked = []
+
+    def hint(global_layer_ids):
+        asked.append(sorted(global_layer_ids))
+        return "Set DRAFT_ROWS=1 on the context server"
+
+    reg = _registrar(_page_table([self_lg]), pool_role_mismatch_hint=hint)
+    with pytest.raises(ValueError, match=refusal + r"\. Set DRAFT_ROWS=1 on the context server$"):
+        reg.get_pool_mapping(peer_ri)
+    assert asked == [[10, 11]]
+
+    for silent in (None, lambda global_layer_ids: None):
+        reg = _registrar(_page_table([self_lg]), pool_role_mismatch_hint=silent)
+        with pytest.raises(ValueError, match=refusal + "$"):
+            reg.get_pool_mapping(peer_ri)
 
 
 def test_pp_partial_layer_overlap():

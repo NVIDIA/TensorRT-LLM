@@ -7367,6 +7367,7 @@ class TransferWorker:
             requires_embedded_dspark_kv_match=getattr(
                 type(kvm), "requires_embedded_dspark_kv_match", False
             ),
+            pool_role_mismatch_hint=getattr(kvm, "pool_role_mismatch_hint", None),
         )
 
     def _new_agent(self):

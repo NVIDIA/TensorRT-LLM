@@ -214,6 +214,9 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_params im
     K31DSAParams,
     k31_dsa_params,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_prefill_share import (
+    disagg_role,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix import (
     K31HelixDSABackend,
     setup_helix_mappings,
@@ -351,6 +354,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_window_row
     dflash2_window_rows as k31_dflash2_window_rows,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
+    DSPARK_GENERATION_CONTEXT_NOTE,
     dspark_checkpoint_config,
     dspark_sliding_window,
     is_standalone_dspark,
@@ -4879,6 +4883,9 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             f"K3.1 DSpark: drafter {type(draft_model).__name__} (block {draft_model.block_size}) and worker "
             f"{type(spec_worker).__name__}"
         )
+        if disagg_role() == "generation":
+            # A context server that keeps the engine's GQA drafter's K / V planes is refused at registration.
+            logger.info(DSPARK_GENERATION_CONTEXT_NOTE)
 
     def forward(
         self,
