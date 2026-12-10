@@ -332,6 +332,17 @@ def test_fail_unittests_prioritizes_and_deduplicates_in_flight_culprits(
             "unittest/_torch/attention",
         ),
         (
+            "unittest/_torch/attention/sparse"
+            " --ignore=unittest/_torch/attention/sparse/dsa"
+            " --ignore=unittest/_torch/attention/sparse/deepseek_v4"
+            " --ignore=unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_decode.py"
+            " --ignore=unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_tiers.py"
+            " --ignore=unittest/_torch/attention/sparse/msa/test_minimax_m3_sparse_attn_decode.py"
+            " --ignore=unittest/_torch/attention/sparse/msa/test_msa_proxy_split.py"
+            " --ignore=unittest/_torch/attention/sparse/csa2",
+            "unittest/_torch/attention/sparse",
+        ),
+        (
             "unittest/_torch/modeling_v2 --ignore=unittest/_torch/modeling_v2/comm -k gpu",
             "unittest/_torch/modeling_v2 -k gpu",
         ),
