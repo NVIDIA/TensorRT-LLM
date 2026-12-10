@@ -300,3 +300,330 @@ def test_one_cluster_route_matches_the_cute_kernel(scope, num_tokens, monkeypatc
     _assert_same_tables(
         captured_tables, want_tables, captured[0], TOP_K, local_start, ROUTING_TABLE_TILES
     )
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,top_k,hidden,splits,weights_dtype",
+    [
+        (1, 384, 6, 5120, 10, torch.bfloat16),
+        (24, 384, 6, 5120, 8, torch.float32),
+        (48, 384, 6, 5120, 8, torch.bfloat16),
+        (256, 384, 6, 5120, 4, torch.float32),
+        (16, 256, 8, 4096, 8, torch.bfloat16),
+        (12, 128, 4, 2048, 2, torch.float32),
+    ],
+)
+@torch.inference_mode()
+def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
+    num_tokens, num_experts, top_k, hidden, splits, weights_dtype, monkeypatch
+):
+    """SM103 M-way parallel Split-K Route+Quant is bitwise identical to the CuTe DSL kernel
+    across splits, parameterized (E, H, K), staged tail clearing, live_row_word drops, counters,
+    and CUDA graph replay."""
+    from tensorrt_llm._torch.custom_ops import router_logit_partials as rlp
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
+    from tensorrt_llm._utils import get_sm_version
+
+    if get_sm_version() != 103 or not decode_moe.sm103_lowm_moe_supported():
+        pytest.skip("Requires SM103 (GB300) GPU with native low-M MoE kernels built")
+
+    orig_rq = torch.ops.trtllm.sm103_lowm_route_quant
+    native_calls = 0
+
+    def _spy_rq(*op_args, **op_kwargs):
+        nonlocal native_calls
+        native_calls += 1
+        return orig_rq(*op_args, **op_kwargs)
+
+    monkeypatch.setattr(torch.ops.trtllm, "sm103_lowm_route_quant", _spy_rq)
+
+    gen = torch.Generator(device="cuda").manual_seed(42 + num_tokens + num_experts + splits)
+    parts = torch.randn(splits, num_tokens, num_experts, device="cuda", generator=gen) * 1.5
+    if num_tokens >= 6:
+        parts[0, 0] = 0.5
+        parts[0, 1, 3] = float("nan")
+        parts[0, 2, : top_k + 2] = float("inf")
+    bias = torch.randn(num_experts, device="cuda", generator=gen) * 0.5
+    x = (torch.randn(num_tokens, hidden, device="cuda", generator=gen) * 3).bfloat16()
+    if num_tokens >= 6:
+        x[3, :32] = 0
+        x[4, 16:32] = 1e-40
+        x[5, 32:48] = float("nan")
+    global_scale = torch.tensor([448.0 * 6.0 / 20.0], device="cuda")
+
+    bucket = num_tokens + 17
+    staged_ids_sm103 = torch.full((bucket, top_k), 99, dtype=torch.int32, device="cuda")
+    staged_w_sm103 = torch.full((bucket, top_k), 7.0, dtype=weights_dtype, device="cuda")
+    staged_fp4_sm103 = torch.empty((bucket, hidden // 2), dtype=torch.uint8, device="cuda")
+    staged_sf_sm103 = torch.empty((bucket, hidden // 16), dtype=torch.uint8, device="cuda")
+    hist_sm103 = torch.zeros(num_experts, dtype=torch.int32, device="cuda")
+    flag = torch.ones(1, dtype=torch.int32, device="cuda")
+    bound = torch.tensor([num_tokens], dtype=torch.int32, device="cuda")
+    slot = torch.randperm(num_experts, dtype=torch.int32, device="cuda", generator=gen)
+
+    staged_ids_ref = staged_ids_sm103.clone()
+    staged_w_ref = staged_w_sm103.clone()
+    staged_fp4_ref = torch.empty_like(staged_fp4_sm103)
+    staged_sf_ref = torch.empty_like(staged_sf_sm103)
+    hist_ref = torch.zeros_like(hist_sm103)
+
+    partials = rlp.RouterLogitPartials(parts)
+    got = dsv4_route_nvfp4_quant(
+        partials,
+        bias,
+        x,
+        global_scale,
+        top_k,
+        SCALING,
+        weights_dtype,
+        staged=(staged_ids_sm103, staged_w_sm103, staged_fp4_sm103, staged_sf_sm103),
+        slot_of_expert=slot,
+        counters=(hist_sm103, flag, bound, None, 0),
+        native_sm103=True,
+    )
+    assert native_calls == 1
+    # Default native_sm103=False stays strictly on the stock CuTe DSL kernel.
+    want = dsv4_route_nvfp4_quant(
+        partials,
+        bias,
+        x,
+        global_scale,
+        top_k,
+        SCALING,
+        weights_dtype,
+        staged=(staged_ids_ref, staged_w_ref, staged_fp4_ref, staged_sf_ref),
+        slot_of_expert=slot,
+        counters=(hist_ref, flag, bound, None, 0),
+    )
+    assert native_calls == 1
+    _assert_equal(got[:4], want[:4])
+    _assert_equal(
+        (staged_ids_sm103, staged_w_sm103, hist_sm103), (staged_ids_ref, staged_w_ref, hist_ref)
+    )
+    int_view = torch.int16 if weights_dtype == torch.bfloat16 else torch.int32
+    assert torch.equal(got[1].view(int_view), want[1].view(int_view))
+    assert torch.equal(staged_w_sm103.view(int_view), staged_w_ref.view(int_view))
+
+    # CUDA Graph capture & replay on two representative sizes.
+    if num_tokens in (1, 48):
+        prev_calls = native_calls
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            cg_got = dsv4_route_nvfp4_quant(
+                rlp.RouterLogitPartials(parts),
+                bias,
+                x,
+                global_scale,
+                top_k,
+                SCALING,
+                weights_dtype,
+                native_sm103=True,
+            )
+        assert native_calls == prev_calls + 1
+        parts.copy_(torch.randn(parts.shape, device="cuda", generator=gen) * 1.5)
+        x.copy_((torch.randn(x.shape, device="cuda", generator=gen) * 3).bfloat16())
+        graph.replay()
+        cg_want = dsv4_route_nvfp4_quant(
+            rlp.RouterLogitPartials(parts), bias, x, global_scale, top_k, SCALING, weights_dtype
+        )
+        assert native_calls == prev_calls + 1
+        _assert_equal(cg_got[:4], cg_want[:4])
+        assert torch.equal(cg_got[1].view(int_view), cg_want[1].view(int_view))
+        # Also verify native_sm103=True fails closed to CuTe when SM103 support is false.
+        with monkeypatch.context() as mp:
+            mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: False)
+            fb_want = dsv4_route_nvfp4_quant(
+                rlp.RouterLogitPartials(parts),
+                bias,
+                x,
+                global_scale,
+                top_k,
+                SCALING,
+                weights_dtype,
+                native_sm103=True,
+            )
+        assert native_calls == prev_calls + 1
+        _assert_equal(fb_want[:4], cg_want[:4])
+
+    if num_tokens == 24 and num_experts == 384:
+        # Cover int64 staged_ids, 2-replica mapping, count_flag/count_bound/count_rows, and live_row_word.
+        meta = []
+        slots = []
+        for e in range(num_experts):
+            off = len(slots)
+            meta.append((2 << 16) | off)
+            slots.extend([e, num_experts + e])
+        replica_table = torch.tensor(meta + slots, dtype=torch.int32, device="cuda")
+        row_offset = 5
+        count_rows = torch.zeros(row_offset + num_tokens + 4, dtype=torch.int8, device="cuda")
+        count_rows[row_offset : row_offset + num_tokens : 2] = 1
+        bound_half = torch.tensor([row_offset + num_tokens // 2], dtype=torch.int32, device="cuda")
+        flag_off = torch.zeros(1, dtype=torch.int32, device="cuda")
+        for use_flag, use_bound in ((flag, bound_half), (flag_off, bound_half)):
+            s_ids_64_got = torch.full((bucket, top_k), 99, dtype=torch.int64, device="cuda")
+            s_w_got = torch.full((bucket, top_k), 7.0, dtype=weights_dtype, device="cuda")
+            s_fp4_got = torch.empty((bucket, hidden // 2), dtype=torch.uint8, device="cuda")
+            s_sf_got = torch.empty((bucket, hidden // 16), dtype=torch.uint8, device="cuda")
+            h_got = torch.zeros(num_experts, dtype=torch.int32, device="cuda")
+            s_ids_64_ref = s_ids_64_got.clone()
+            s_w_ref = s_w_got.clone()
+            s_fp4_ref = torch.empty_like(s_fp4_got)
+            s_sf_ref = torch.empty_like(s_sf_got)
+            h_ref = torch.zeros_like(h_got)
+
+            prev_calls = native_calls
+            rep_got = dsv4_route_nvfp4_quant(
+                partials,
+                bias,
+                x,
+                global_scale,
+                top_k,
+                SCALING,
+                weights_dtype,
+                staged=(s_ids_64_got, s_w_got, s_fp4_got, s_sf_got),
+                slot_of_expert=replica_table,
+                replicas=True,
+                counters=(h_got, use_flag, use_bound, count_rows, row_offset),
+                native_sm103=True,
+            )
+            assert native_calls == prev_calls + 1
+            rep_want = dsv4_route_nvfp4_quant(
+                partials,
+                bias,
+                x,
+                global_scale,
+                top_k,
+                SCALING,
+                weights_dtype,
+                staged=(s_ids_64_ref, s_w_ref, s_fp4_ref, s_sf_ref),
+                slot_of_expert=replica_table,
+                replicas=True,
+                counters=(h_ref, use_flag, use_bound, count_rows, row_offset),
+            )
+            assert native_calls == prev_calls + 1
+            _assert_equal(rep_got[:4], rep_want[:4])
+            _assert_equal(
+                (s_ids_64_got, s_w_got, s_fp4_got[:num_tokens], s_sf_got[:num_tokens], h_got),
+                (s_ids_64_ref, s_w_ref, s_fp4_ref[:num_tokens], s_sf_ref[:num_tokens], h_ref),
+            )
+            assert int(s_ids_64_got[0, 0].item()) == int(rep_got[0][0, 0].item())
+            assert int(s_ids_64_got[1, 0].item()) == int(rep_got[0][1, 0].item()) + num_experts
+
+        # Live-row word drop (all, partial, none) in a captured staged CUDA graph.
+        lw_word = torch.tensor([(8 << 16) | 8], dtype=torch.int32, device="cuda")
+        lw_ids_got = torch.full((bucket, top_k), 99, dtype=torch.int32, device="cuda")
+        lw_w_got = torch.full((bucket, top_k), 7.0, dtype=weights_dtype, device="cuda")
+        lw_fp4_got = torch.empty((bucket, hidden // 2), dtype=torch.uint8, device="cuda")
+        lw_sf_got = torch.empty((bucket, hidden // 16), dtype=torch.uint8, device="cuda")
+        lw_hist_got = torch.zeros(num_experts, dtype=torch.int32, device="cuda")
+        lw_graph = torch.cuda.CUDAGraph()
+        prev_calls = native_calls
+        with torch.cuda.graph(lw_graph):
+            lw_ret_got = dsv4_route_nvfp4_quant(
+                partials,
+                bias,
+                x,
+                global_scale,
+                top_k,
+                SCALING,
+                weights_dtype,
+                staged=(lw_ids_got, lw_w_got, lw_fp4_got, lw_sf_got),
+                slot_of_expert=slot,
+                counters=(lw_hist_got, flag, bound, None, 0),
+                live_row_word=lw_word,
+                native_sm103=True,
+            )
+        assert native_calls == prev_calls + 1
+        for real_reqs, total_reqs, expected_live in ((8, 8, 24), (5, 8, 15), (0, 8, 0)):
+            lw_word.fill_((total_reqs << 16) | real_reqs)
+            lw_ids_got.fill_(99)
+            lw_w_got.fill_(7.0)
+            lw_hist_got.zero_()
+            lw_graph.replay()
+            lw_ids_ref = torch.full_like(lw_ids_got, 99)
+            lw_w_ref = torch.full_like(lw_w_got, 7.0)
+            lw_fp4_ref = torch.empty_like(lw_fp4_got)
+            lw_sf_ref = torch.empty_like(lw_sf_got)
+            lw_hist_ref = torch.zeros_like(lw_hist_got)
+            lw_ret_ref = dsv4_route_nvfp4_quant(
+                partials,
+                bias,
+                x,
+                global_scale,
+                top_k,
+                SCALING,
+                weights_dtype,
+                staged=(lw_ids_ref, lw_w_ref, lw_fp4_ref, lw_sf_ref),
+                slot_of_expert=slot,
+                counters=(lw_hist_ref, flag, bound, None, 0),
+                live_row_word=lw_word,
+            )
+            _assert_equal(lw_ret_got[:4], lw_ret_ref[:4])
+            _assert_equal(
+                (
+                    lw_ids_got,
+                    lw_w_got,
+                    lw_fp4_got[:num_tokens],
+                    lw_sf_got[:num_tokens],
+                    lw_hist_got,
+                ),
+                (
+                    lw_ids_ref,
+                    lw_w_ref,
+                    lw_fp4_ref[:num_tokens],
+                    lw_sf_ref[:num_tokens],
+                    lw_hist_ref,
+                ),
+            )
+            if expected_live < num_tokens:
+                assert torch.all(lw_ids_got[expected_live:] == -1)
+                assert torch.all(lw_w_got[expected_live:].view(int_view) == 0)
+
+        # Exercise real router_logit_partials(x, router_weight) producer end-to-end.
+        router_w = (torch.randn(num_experts, hidden, device="cuda", generator=gen) * 0.1).bfloat16()
+        for m_real in (24, 48):
+            x_real = (torch.randn(m_real, hidden, device="cuda", generator=gen) * 0.5).bfloat16()
+            assert rlp.applies(x_real, router_w, small_m=True)
+            real_partials = rlp.router_logit_partials(x_real, router_w)
+            assert real_partials.parts.shape[0] == rlp.num_splits(m_real, num_experts)
+            prev_calls = native_calls
+            e2e_got = dsv4_route_nvfp4_quant(
+                real_partials,
+                bias,
+                x_real,
+                global_scale,
+                top_k,
+                SCALING,
+                weights_dtype,
+                native_sm103=True,
+            )
+            assert native_calls == prev_calls + 1
+            e2e_want = dsv4_route_nvfp4_quant(
+                real_partials, bias, x_real, global_scale, top_k, SCALING, weights_dtype
+            )
+            _assert_equal(e2e_got[:4], e2e_want[:4])
+            if m_real == 48:
+                # Sliced partials keep the parent's 48-row split stride (scheduler chunking).
+                prev_calls = native_calls
+                sl_got = dsv4_route_nvfp4_quant(
+                    real_partials[24:48],
+                    bias,
+                    x_real[24:48],
+                    global_scale,
+                    top_k,
+                    SCALING,
+                    weights_dtype,
+                    native_sm103=True,
+                )
+                assert native_calls == prev_calls + 1
+                sl_want = dsv4_route_nvfp4_quant(
+                    real_partials[24:48],
+                    bias,
+                    x_real[24:48],
+                    global_scale,
+                    top_k,
+                    SCALING,
+                    weights_dtype,
+                )
+                _assert_equal(sl_got[:4], sl_want[:4])

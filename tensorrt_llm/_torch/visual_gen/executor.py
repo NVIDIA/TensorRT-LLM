@@ -13,7 +13,7 @@ import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -566,20 +566,21 @@ class DiffusionExecutor:
             if self.rank == 0:
                 logger.info(f"Worker {self.device_id}: Sending READY")
                 self.response_queue.put(
-                    DiffusionResponse(
-                        request_id=-1,
-                        output={
-                            "status": "READY",
-                            "default_generation_params": self.pipeline.default_generation_params,
-                            "extra_param_specs": self.pipeline.extra_param_specs,
-                            "supports_image_edit": self.pipeline.supports_image_edit,
-                            "ref_slot_specs": self.pipeline.ref_slot_specs,
-                        },
-                    )
+                    DiffusionResponse(request_id=-1, output=self._ready_payload())
                 )
         except BaseException:
             self.memory_monitor.release()
             raise
+
+    def _ready_payload(self) -> Dict[str, Any]:
+        """What the READY signal tells the client about the loaded pipeline."""
+        return {
+            "status": "READY",
+            "default_generation_params": self.pipeline.default_generation_params,
+            "extra_param_specs": self.pipeline.extra_param_specs,
+            "supports_image_edit": self.pipeline.supports_image_edit,
+            "ref_slot_specs": self.pipeline.ref_slot_specs,
+        }
 
     def _broadcast_request(self, req: Optional[DiffusionRequest]) -> Optional[DiffusionRequest]:
         """Send one request from rank0 to every rank.
@@ -839,6 +840,7 @@ def run_diffusion_worker(
     use_client_store: bool = False,
     report_addr: Optional[str] = None,
     report_hmac_key: Optional[bytes] = None,
+    executor_factory: Optional[Callable[..., DiffusionExecutor]] = None,
 ):
     """Entry point for worker process.
 
@@ -853,6 +855,9 @@ def run_diffusion_worker(
     32-byte HMAC key for on-demand GPU memory reports. Rank 0 receives them from
     ``DiffusionRemoteClient`` and broadcasts them to non-zero ranks when
     ``world_size > 1``.
+
+    ``executor_factory``: Builds the executor this worker runs; called with
+    ``DiffusionExecutor``'s arguments. ``None`` builds a ``DiffusionExecutor``.
     """
     # This native watchdog starts before CUDA, distributed, or model
     # initialization and does not depend on the Python GIL. It follows the
@@ -916,7 +921,9 @@ def run_diffusion_worker(
             device_id=torch.device(f"cuda:{device_id}") if torch.cuda.is_available() else None,
         )
 
-        executor = DiffusionExecutor(
+        if executor_factory is None:
+            executor_factory = DiffusionExecutor
+        executor = executor_factory(
             request_queue_addr=request_queue_addr,
             response_queue_addr=response_queue_addr,
             device_id=device_id,
@@ -1121,6 +1128,7 @@ class DiffusionRemoteClient:
                             "local_rank": rank,
                             "parent_pid": parent_pid,
                             "use_client_store": True,
+                            "executor_factory": self._executor_factory(),
                         },
                     )
                     self.worker_processes.append(p)
@@ -1155,6 +1163,7 @@ class DiffusionRemoteClient:
                         "log_level": logger.level,
                         "local_rank": local_rank,
                         "in_client_process": True,
+                        "executor_factory": self._executor_factory(),
                     },
                     daemon=True,
                 )
@@ -1165,6 +1174,14 @@ class DiffusionRemoteClient:
         except BaseException:
             self.shutdown()
             raise
+
+    # The executor a worker of this client runs.
+    executor_class = DiffusionExecutor
+
+    def _executor_factory(self) -> Callable[..., DiffusionExecutor]:
+        """What a worker calls, with ``DiffusionExecutor``'s arguments, to build
+        its executor. Picklable: it crosses to a spawned worker process."""
+        return self.executor_class
 
     @staticmethod
     def _atexit_shutdown(

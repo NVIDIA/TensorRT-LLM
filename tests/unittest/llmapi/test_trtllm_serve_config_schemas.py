@@ -314,6 +314,70 @@ _COLD_PAGE_FORMAT_CASES = [
         ),
         (generator.DISAGG_SCHEMA, {"backend": "pytorch"}, True),
         (generator.DISAGG_SCHEMA, {"backend": "_autodeploy"}, False),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "cache_transceiver_config": {
+                    "nixl_progress_thread_delay_us": None,
+                    "nixl_num_workers": None,
+                    "enable_nixl_numa_affinity": False,
+                }
+            },
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "cache_transceiver_config": {
+                    "nixl_progress_thread_delay_us": 0,
+                    "nixl_num_workers": 2,
+                    "enable_nixl_numa_affinity": False,
+                }
+            },
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_progress_thread_delay_us": -1}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_progress_thread_delay_us": 2_147_483_648}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_num_workers": 0}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_num_workers": 257}},
+            False,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "context_servers": {
+                    "cache_transceiver_config": {
+                        "nixl_progress_thread_delay_us": 2000,
+                        "nixl_num_workers": 4,
+                        "enable_nixl_numa_affinity": True,
+                    }
+                }
+            },
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "cache_transceiver_config": {"nixl_num_workers": 0},
+                }
+            },
+            False,
+        ),
         (generator.DISAGG_SCHEMA, {"context_servers": {"urls": ["ctx:8001"]}}, True),
         (generator.DISAGG_SCHEMA, {"context_servers": {"num_instnces": 1}}, False),
         (generator.DISAGG_SCHEMA, {"context_servers": {"router": {"type": 42}}}, False),

@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 # Bump when the bytes hashed by ``_digest`` change; the version is part of every
 # digest so old and new identities never compare equal.
 PROMPT_EMBEDS_IDENTITY_VERSION = 1
+# Token id scheduled at embedding positions unless the caller gives prompt_token_ids.
+PLACEHOLDER_TOKEN_ID = 0
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -166,7 +168,7 @@ def build_prompt_embeds(
     prompt_token_ids: list[int] | None,
     prompt_embeds: torch.Tensor,
     prompt_embeds_mask: Sequence[bool] | torch.Tensor | None = None,
-    placeholder_token_id: int = 0,
+    placeholder_token_id: int = PLACEHOLDER_TOKEN_ID,
 ) -> tuple[list[int], PromptEmbeds]:
     """Validate a ``TokensPrompt``/``EmbedsPrompt`` request and snapshot its rows.
 

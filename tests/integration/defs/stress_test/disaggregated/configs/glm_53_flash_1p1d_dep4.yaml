@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+model: GLM-5.3-Flash
+
+timeouts:
+  case: 10800
+  cleanup: 600
+  coordination: 300
+  worker_startup: 7200
+  frontend_startup: 300
+  stress: 10200
+  accuracy: 1200
+  warmup: 600
+  post_stress_warmup: 30
+  peer_completion: 300
+
+# Attention-DP overrides of the GLM-5.3-Flash FP8 accuracy recipe.
+worker_config:
+  scheduler_config:
+    capacity_scheduler_policy: MAX_UTILIZATION
+  tensor_parallel_size: 4
+  moe_expert_parallel_size: 4
+  enable_attention_dp: true
+  max_batch_size: 64
+  max_num_tokens: 4096
+  max_seq_len: 10240
+  enable_chunked_prefill: true
+  enable_iter_perf_stats: true
+  print_iter_log: true
+  cache_transceiver_config:
+    backend: NIXL
+    transceiver_runtime: PYTHON
+  kv_cache_config:
+    dtype: fp8
+  cuda_graph_config:
+    enable_padding: true
+    max_batch_size: 64
+
+context_config:
+  cuda_graph_config: null
+  disable_overlap_scheduler: true
+
+generation_config: {}
+
+env:
+  OMPI_ALLOW_RUN_AS_ROOT: "1"
+  OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: "1"
+  TRTLLM_NIXL_KVCACHE_BACKEND: UCX
+
+stress:
+  request_count: 50000
+  concurrency: 512
+  input_len_mean: 8192
+  input_len_std: 0
+  output_len_mean: 1024
+  output_len_std: 102
+  max_error_rate: 0.01
+  min_cancelled_requests: 2500
+  min_successful_requests: 40000
+  extra_args:
+    - --tokenizer-trust-remote-code
+    - --extra-inputs
+    - ignore_eos:true
+    - --request-cancellation-rate
+    - "10"
+    - --request-cancellation-delay
+    - "0.5"
+
+accuracy:
+  model_name: zai-org/GLM-5.3-Flash
+  quant_algo: FP8_BLOCK_SCALES

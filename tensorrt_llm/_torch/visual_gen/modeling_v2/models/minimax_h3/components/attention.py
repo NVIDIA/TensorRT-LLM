@@ -22,11 +22,13 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
 
 from ..ops.qkv_qk_rope import h3_qkv_qk_norm_rope
 from ..ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
 from ..ops.vsa import H3VSAMetadata, h3_vsa_attention
-from .dense_attention import create_h3_attention
+from .attention_adapters.base import filter_adapter_inputs
+from .attention_adapters.dispatch import create_h3_attention
 from .linear import Linear, shard_bounds
 from .norm import PerHeadRMSNorm
 from .ulysses_attention import wrap_parallel_attention
@@ -48,9 +50,8 @@ def _head_bounds(num_kv_heads: int, tp_size: int, rank: int, ulysses_size: int) 
 
 def _dense_attention_model_config(model_config: DiffusionModelConfig) -> DiffusionModelConfig:
     """Return a shallow config copy with VSA disabled for non-video attention."""
-
-    sparse_config = getattr(model_config.attention, "sparse_attention_config", None)
-    if sparse_config is None or getattr(sparse_config, "algorithm", None) != "vsa":
+    sparse_config = model_config.attention.sparse_attention_config
+    if not isinstance(sparse_config, VideoSparseAttentionConfig):
         return model_config
 
     dense_config = model_config.model_copy(deep=False)
@@ -183,9 +184,8 @@ class MiniMaxH3Attention(nn.Module):
                 )
             ]
         )
-        dense = _dense_attention_model_config(model_config)
         inner = create_h3_attention(
-            dense,
+            self._inner_attention_config(model_config),
             num_heads=self.local_num_attention_heads // u,
             head_dim=attention_head_dim,
             layer_idx=layer_idx,
@@ -194,6 +194,9 @@ class MiniMaxH3Attention(nn.Module):
         self.attn = wrap_parallel_attention(
             inner, visual_gen_mapping=vgm, async_ulysses=self.use_async_ulysses, config=model_config
         )
+
+    def _inner_attention_config(self, model_config: DiffusionModelConfig) -> DiffusionModelConfig:
+        return _dense_attention_model_config(model_config)
 
     def get_qkv(self, x):
         if self.use_async_ulysses:
@@ -207,8 +210,9 @@ class MiniMaxH3Attention(nn.Module):
         heads_first = self.attn.heads_first
         if heads_first:
             q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        filtered = filter_adapter_inputs(getattr(self.attn, "inner", self.attn), kwargs)
         out = self.attn.forward(
-            q=q, k=k, v=v, batch_size=batch, seq_len=seq, seq_len_kv=seq, **kwargs
+            q=q, k=k, v=v, batch_size=batch, seq_len=seq, seq_len_kv=seq, **filtered
         )
         if heads_first:
             out = out.transpose(1, 2)
@@ -360,15 +364,21 @@ class MiniMaxH3Attention(nn.Module):
                 batch_size, sequence_length, self.local_num_key_value_heads, head_dim
             )
 
+        filtered = filter_adapter_inputs(
+            getattr(self.attn, "inner", self.attn),
+            {
+                "key_padding_mask": key_padding_mask,
+                "discard_padded_queries": True,
+                "valid_seq_len": valid_seq_len,
+                "timestep": timestep,
+                "token_tags": token_tags,
+            },
+        )
         out_4d = self.attn.forward_async(
             compute_q,
             compute_k,
             compute_v,
-            key_padding_mask=key_padding_mask,
-            discard_padded_queries=True,
-            valid_seq_len=valid_seq_len,
-            timestep=timestep,
-            token_tags=token_tags,
+            **filtered,
         )
         batch_size, local_seq_len = out_4d.shape[:2]
         return self.to_out[0](out_4d.reshape(batch_size, local_seq_len, -1))
@@ -390,9 +400,6 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
             attention_head_dim=attention_head_dim,
             **kwargs,
         )
-        self._vsa_backend = model_config.attention.backend
-        if self._vsa_backend not in ("TRTLLM", "CUTEDSL"):
-            raise ValueError("MiniMax-H3 VSA requires the TRTLLM or CUTEDSL backend.")
         self.to_gate_compress = Linear(
             hidden_size,
             num_attention_heads * attention_head_dim,
@@ -400,6 +407,18 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
             dtype=model_config.torch_dtype,
             mapping=model_config.mapping,
             skip_create_weights_in_init=model_config.skip_create_weights_in_init,
+        )
+
+    def _inner_attention_config(self, model_config: DiffusionModelConfig) -> DiffusionModelConfig:
+        if isinstance(model_config.attention.sparse_attention_config, VideoSparseAttentionConfig):
+            return model_config
+        return model_config.model_copy(
+            deep=False,
+            update={
+                "attention": model_config.attention.model_copy(
+                    update={"sparse_attention_config": VideoSparseAttentionConfig()}
+                )
+            },
         )
 
     def forward(
@@ -424,6 +443,5 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
             gate,
             vsa_metadata,
             self._attn_impl,
-            backend=self._vsa_backend,
         )
         return self.to_out[0](out.flatten(2))

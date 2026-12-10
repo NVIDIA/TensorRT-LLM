@@ -2340,6 +2340,21 @@ class CUDAGraphRunner:
                 scheduled_requests.generation_requests = scheduled_requests.generation_requests[:
                                                                                                 -padding_size]
 
+    def retire_graphs(self, matches: Callable[[KeyType], bool]) -> None:
+        """Retire selected captures after their last replay has completed."""
+        for key in tuple(self.graphs):
+            if not matches(key):
+                continue
+            self.graphs[key].reset()
+            del self.graphs[key]
+            self.graph_outputs.pop(key, None)
+            self.graph_metadata.pop(key, None)
+            self._step_input_prologue_keys.pop(key, None)
+            self._prologue_copiers.pop(key, None)
+            self._hostfunc_graph_keys.discard(key)
+            if self._adp_replay_key == key:
+                self._adp_replay_key = None
+
     def clear(self, *, release_nccl_window_owners: bool = True):
         """Releases all captured graphs and the associated memory pool."""
         graph_pool = self.memory_pool

@@ -45,7 +45,7 @@ from .attention import (
     MiniMaxH3VSAAttention,
     _dense_attention_model_config,
 )
-from .dense_attention import key_padding, uses_deco_attention
+from .attention_adapters import H3PaddingDelivery, key_padding, padding_delivery, takes_token_tags
 from .linear import Linear
 from .mlp import GatedMLP
 from .norm import RMSNorm
@@ -441,8 +441,9 @@ class MiniMaxH3TokenRefiner(nn.Module):
         fuse_bf16_gate_up_swiglu: bool = False,
     ) -> None:
         super().__init__()
-        self._attn_backend = model_config.attention.backend.upper()
-        self._supports_key_padding_mask = takes_key_padding_mask(model_config.attention)
+        self._padding_delivery = padding_delivery(
+            _dense_attention_model_config(model_config).attention
+        )
         self.sharder = H3SequenceSharder(
             model_config.visual_gen_mapping,
             num_attention_heads=num_attention_heads,
@@ -470,10 +471,14 @@ class MiniMaxH3TokenRefiner(nn.Module):
             has_weights=True,
         )
 
+    @property
+    def _supports_key_padding_mask(self) -> bool:
+        return self._padding_delivery is not H3PaddingDelivery.NONE
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         seq_len = hidden_states.shape[1]
         hidden_states, key_padding_mask, valid_seq_len = shard_refiner_inputs(
-            hidden_states, self.sharder, self._attn_backend, self._supports_key_padding_mask
+            hidden_states, self.sharder, self._padding_delivery
         )
         for block in self.refiner_blocks:
             hidden_states = block(
@@ -704,6 +709,10 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
 
     map_runtime_lora_names = staticmethod(map_runtime_lora_names)
 
+    @property
+    def _supports_key_padding_mask(self) -> bool:
+        return self._padding_delivery is not H3PaddingDelivery.NONE
+
     def __init__(
         self,
         model_config: DiffusionModelConfig,
@@ -711,11 +720,10 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         attention_cls: type[MiniMaxH3Attention] | None = None,
     ) -> None:
         super().__init__(model_config)
-        self._attn_backend = getattr(model_config.attention, "backend", "VANILLA")
         padding = key_padding(model_config.attention)
-        self._supports_key_padding_mask = padding is not KeyPadding.NONE
+        self._padding_delivery = padding_delivery(model_config.attention)
         self._requires_trailing_padding = padding is KeyPadding.PREFIX
-        self._uses_deco = uses_deco_attention(model_config.attention)
+        self._takes_token_tags = takes_token_tags(model_config.attention)
         quant_algo = model_config.quant_config.quant_algo
         dynamic_weights = model_config.dynamic_weight_quant
         dynamic_supported = (
@@ -1339,8 +1347,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             token_tags,
             rotary_emb,
             self.sharder,
-            self._attn_backend,
-            self._supports_key_padding_mask,
+            self._padding_delivery,
             self._requires_trailing_padding,
             has_existing_padding=(
                 layout_info.has_existing_padding if layout_info is not None else None
@@ -1354,7 +1361,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         )
 
         attention_inputs = {} if vsa_metadata is None else {"vsa_metadata": vsa_metadata}
-        if self._uses_deco:
+        if self._takes_token_tags:
             attention_inputs["token_tags"] = padded_token_tags
         can_defer = (
             packed_hidden_states.dtype == torch.bfloat16
