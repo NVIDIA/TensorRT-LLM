@@ -12,13 +12,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Opt-in 4-slot consumer-ack async 1-way NVLink P2P channel for CSA2 peer offload.
+"""Auto-enabled 4-slot consumer-ack async 1-way NVLink P2P channel for CSA2 peer offload.
 
 Built on ``PeerBuffers`` (CUDA IPC / unicast MNNVL) and pure-Python TVM-FFI CuTe DSL kernels
 with cache-line-isolated footer metadata at ``base + 4 * slot_bytes``: CL0 (``+0..+15``) holds
 ``uint32 ready[4]`` and CL1 (``+128``) holds ``uint32 ack``. All waits execute on a single CTA
 bounded by ``%globaltimer`` and latch sticky device + zero-copy host fault flags without
-publishing partial or corrupted slots.
+publishing partial or corrupted slots. Automatically activates on eligible SM100+ TP=2
+attention-DP CSA2 context workers (``max_num_tokens >= 4096``); set
+``TRTLLM_CSA2_PEER_OFFLOAD_V2=0`` to disable.
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ PEER_OFFLOAD_V2_OWN_FIRST_ENV = "TRTLLM_CSA2_PEER_OFFLOAD_OWN_FIRST"
 _FOOTER_BYTES, _ACK_OFF_BYTES, _DEFAULT_CTAS = 256, 128, 128
 _IPC_ALIGN = 1 << 21
 _SAFETY_HEADROOM_BYTES = 64 << 20
+_MIN_AUTO_MAX_NUM_TOKENS = 4096
 _DESC_RING, _DESC_WORDS, _CHAN_WORDS = 512, 32, 8
 _CHAN_CACHE: dict[tuple[Any, ...], Optional["PeerOffloadV2Channel"]] = {}
 _KERNEL_CACHE: dict[tuple[bool, bool, int], tuple[Any, Any, Any]] = {}
@@ -74,6 +77,8 @@ def peer_offload_v2_mapping_eligible(mapping: Any) -> bool:
         mapping
         and getattr(mapping, "tp_size", 1) == 2
         and getattr(mapping, "enable_attention_dp", False)
+        and getattr(mapping, "pp_size", 1) == 1
+        and getattr(mapping, "cp_size", 1) == 1
     )
 
 
@@ -82,13 +87,13 @@ def _ckey(m: Any, name: str, sb: int) -> tuple[Any, ...]:
 
 
 def peer_offload_v2_min_gap_us() -> int:
-    if os.environ.get(PEER_OFFLOAD_V2_ENV, "0").strip() != "1":
+    if os.environ.get(PEER_OFFLOAD_V2_ENV, "1").strip() == "0":
         return 0
     return _env_int(PEER_OFFLOAD_V2_MIN_GAP_ENV, 500, 0)
 
 
 def peer_offload_v2_enabled() -> bool:
-    """Whether opt-in 4-slot PeerOffload V2 is active (default OFF)."""
+    """Whether 4-slot PeerOffload V2 is permitted (auto-enabled; set env to ``0`` to disable)."""
     return peer_offload_v2_min_gap_us() > 0
 
 
@@ -126,9 +131,38 @@ def peer_offload_v2_available(mapping: Any) -> bool:
     return True
 
 
-def peer_offload_v2_reserved_bytes(mapping: Any) -> int:
-    """Per-rank PeerBuffers bytes (2 MiB IPC-aligned) needed if available, else 0."""
+def peer_offload_v2_scenario_eligible(
+    mapping: Any,
+    *,
+    sparse_attention_config: Any = None,
+    max_num_tokens: int | None = None,
+) -> bool:
+    """Whether this CSA2 context worker scenario auto-enables PeerOffload V2."""
     if not peer_offload_v2_available(mapping):
+        return False
+    if sparse_attention_config is not None:
+        if getattr(sparse_attention_config, "algorithm", None) != "csa2":
+            return False
+        get_offload = getattr(sparse_attention_config, "get_kv_cache_offload_config", None)
+        if callable(get_offload) and get_offload() is not None:
+            return False
+    if max_num_tokens is not None and int(max_num_tokens) < _MIN_AUTO_MAX_NUM_TOKENS:
+        return False
+    return True
+
+
+def peer_offload_v2_reserved_bytes(
+    mapping: Any,
+    *,
+    sparse_attention_config: Any = None,
+    max_num_tokens: int | None = None,
+) -> int:
+    """Per-rank PeerBuffers bytes (2 MiB IPC-aligned) needed if eligible, else 0."""
+    if not peer_offload_v2_scenario_eligible(
+        mapping,
+        sparse_attention_config=sparse_attention_config,
+        max_num_tokens=max_num_tokens,
+    ):
         return 0
     pay, res = peer_offload_v2_slot_bytes()
     return _ipc_aligned(4 * pay + _FOOTER_BYTES) + _ipc_aligned(4 * res + _FOOTER_BYTES)
@@ -136,6 +170,15 @@ def peer_offload_v2_reserved_bytes(mapping: Any) -> int:
 
 def peer_offload_v2_safety_headroom_bytes() -> int:
     return _SAFETY_HEADROOM_BYTES
+
+
+def peer_offload_v2_is_allocated(mapping: Any) -> bool:
+    """Whether both 4-slot channels are allocated for ``mapping`` (ignores sticky fault state)."""
+    if not peer_offload_v2_mapping_eligible(mapping):
+        return False
+    pay, res = peer_offload_v2_slot_bytes()
+    chs = (_CHAN_CACHE.get(_ckey(mapping, "pay", pay)), _CHAN_CACHE.get(_ckey(mapping, "res", res)))
+    return all(ch is not None and not ch._closed for ch in chs)
 
 
 def peer_offload_v2_is_ready(mapping: Any) -> bool:

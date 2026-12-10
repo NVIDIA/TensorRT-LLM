@@ -414,6 +414,20 @@ fresh prompts, reused prefixes, chunk boundaries and speculative verification;
 component tests of cache bytes and graph replay do not establish whole-model
 accuracy or end-to-end disaggregated-serving support.
 
+On SM100-family `TP=2` attention-DP context workers (`PP=1`, `CP=1`,
+non-decode-only CSA2, `max_num_tokens >= 4096`), 4-slot **PeerOffload V2**
+activates automatically over `PeerBuffers` (CUDA IPC or unicast MNNVL) to
+offload imbalanced ratio-2 `FULL` indexer scoring to the lighter rank with
+100% bitwise-exact results, single-CTA `%globaltimer`-bounded waits (default
+`30000 ms`), sticky fault latching, and unanimous step-boundary fallback to
+NCCL `allgather`. Set `TRTLLM_CSA2_PEER_OFFLOAD_V2=0` (or
+`TRTLLM_CSA2_PEER_OFFLOAD_MIN_GAP_US=0`) to disable it and skip pre-KV buffer
+reservation. Optional overrides: `TRTLLM_CSA2_PEER_OFFLOAD_MIN_GAP_US`
+(default `500`), `TRTLLM_CSA2_PEER_OFFLOAD_PAY_MB` (default `160`),
+`TRTLLM_CSA2_PEER_OFFLOAD_RES_MB` (default `64`),
+`TRTLLM_CSA2_PEER_OFFLOAD_TIMEOUT_MS` (default `30000`), and
+`TRTLLM_CSA2_PEER_OFFLOAD_OWN_FIRST` (default `1`).
+
 ##### ModelingV2 targets on GB300
 
 On SM103 (GB300), DeepSeek-V4.1-Flash-NVFP4 checkpoints (NVFP4 routed experts,
