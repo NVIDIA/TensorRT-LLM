@@ -106,6 +106,27 @@ python -m tensorrt_llm.commands.standby_launch --coordinator "$ADMIN" --group de
 
 For an MPI or Slurm step, pass the full launcher command after `--` with the literal `'{rank_exec}'` immediately before the rank executable. The wrapper sets each node's CUDA visibility and launch token. When a failed step needs explicit exit confirmation, use a step created by wrapping `srun`, supply its `exit_step` in the report, and run `--member NAME --confirm-exit OPERATION_ID --report allocation.json`. The supervisor checks Slurm accounting before releasing the recorded instance.
 
+## Run a manual switch
+
+After both launch receipts, the example group is at revision 2 with `fast` active. Save this plan as `switch.json`. Use the current group revision, a unique operation ID, the whole active set and the desired replacement set.
+
+```json
+{
+  "group": "decode",
+  "expected_revision": 2,
+  "operation_id": "decode-to-large-001",
+  "sources": ["fast"],
+  "targets": ["large"]
+}
+```
+
+```bash
+python -m tensorrt_llm.commands.standby_launch --coordinator "$ADMIN" --group decode \
+  --switch switch.json --report allocation.json
+```
+
+The supervisor signs the plan, waits for every source to acknowledge parking, then immediately measures free HBM on the UUIDs in the allocation report and submits the capacity confirmation in the same process. It prints the committed group state. Include every target GPU in `nodes`. The plan's `expected_revision` fences the switch, so the allocation inventory can be reused across switches. Rerun the same plan after a lost reply. To switch back, use the committed revision, a fresh operation ID and reverse the source and target sets. A long-running supervisor can use the same HTTP session for successive plans by constructing one `Control(session, coordinator_url, api_key)` and calling `await switch_and_confirm(control, plan, allocation)` with a `SwitchPlan` and a `LaunchReport`.
+
 ## Run the policy observer
 
 Enable `enable_iter_perf_stats: true` for every monitored worker and `TLLM_METRICS_ALL_RANKS=1` for attention DP. Use UTC with synchronized clocks and dedicate the workers' destructive-read `/metrics` endpoint to the observer. Scrape the disaggregated streaming frontend's `/prometheus/metrics` endpoint with Prometheus at an interval below `scrape_max_age_s`. The example expects the scrape job label `decode-frontend` to select this deployment. The frontend histograms measure the generation client's first streaming chunk and subsequent chunk intervals. Calibrate the policy's latency objectives against these measurements for the deployed streaming configuration.
@@ -134,4 +155,4 @@ Each evaluation reads a complete, recent worker iteration, sums scheduled, pause
 
 The observer submits a signed sample to `POST /topology/decode/observe`. Sustained pressure starts the same transaction as signed `POST /switch`. During `CHECK_CAPACITY`, the supervisor report lets the observer measure real HBM and resume the transaction. A standalone supervisor can supply the same confirmation with `standby_launch --capacity` and the current report revision.
 
-Run the observer as one process per group. Stopping it suspends automatic switching. An in-progress switch remains recorded at the coordinator. The signed `GET /switch/status/decode` reports its revision, operation and phase. Its `command_timings` records the first successful acknowledgement observed for each job and command, including RPC duration in seconds. Compare the last target activation timestamp with `committed_at` to measure the time to publish the complete placement. To run with manual switching only, omit the optional `policy` section and operate the capacity supervisor separately.
+Run the observer as one process per group. Stopping it suspends automatic switching. An in-progress switch remains recorded at the coordinator. The signed `GET /switch/status/decode` reports its revision, operation and phase. Its `command_timings` records the first successful acknowledgement observed for each job and command, including RPC duration in seconds. Compare the last target activation timestamp with `committed_at` to measure the time to publish the complete placement. A manually operated group can omit the optional `policy` section.

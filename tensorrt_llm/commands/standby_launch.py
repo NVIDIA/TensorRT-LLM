@@ -40,7 +40,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import (
     scan_donors,
 )
 from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
-from tensorrt_llm.serve.switch_transaction import InstanceClient, InstanceControlError
+from tensorrt_llm.serve.switch_transaction import InstanceClient, InstanceControlError, SwitchPlan
 
 
 class _Model(BaseModel):
@@ -549,11 +549,54 @@ async def confirm_capacity(
     raise AssertionError("Unreachable capacity reconciliation state")
 
 
+async def switch_and_confirm(coordinator: Control, plan: SwitchPlan, report: LaunchReport) -> dict:
+    """Drive one fenced manual switch, sampling the allocation after the source sleep ACKs."""
+    payload = plan.model_dump(mode="json")
+    revision = plan.expected_revision + 1
+    path = f"/switch/status/{quote(plan.group, safe='')}"
+    for attempt in range(2):
+        state = await coordinator.call(path)
+        phase_timeout = state.get("timeout_seconds", 60)
+        if state["revision"] == revision and state["plan"] == payload:
+            if state["phase"] in {"CHECK_CAPACITY", "COMMITTED", "ABORTED"}:
+                break
+        elif state["revision"] != plan.expected_revision:
+            raise RuntimeError("Switch plan no longer owns the reported group revision")
+        # A retry can join an existing soft drain before the instance commands execute.
+        timeout = max(0, state.get("soft_until", 0) - time.time()) + 4 * phase_timeout + 20
+        try:
+            state = await coordinator.call("/switch", payload, timeout=timeout)
+            break
+        except (aiohttp.ClientError, TimeoutError, ControlError) as error:
+            if attempt or (isinstance(error, ControlError) and error.status < 500):
+                raise
+            # After a lost reply the next iteration reads the durable phase before any replay.
+
+    if state["revision"] != revision or state["plan"] != payload:
+        raise RuntimeError("Coordinator returned a different switch operation")
+    if state["phase"] == "CHECK_CAPACITY":
+        state = await confirm_capacity(
+            coordinator, plan.group, {**state, "timeout_seconds": phase_timeout}, report
+        )
+    if state["phase"] != "COMMITTED" or state["revision"] != revision or state["plan"] != payload:
+        raise RuntimeError(
+            f"Switch {plan.operation_id} did not commit: {state.get('last_error') or state['phase']}"
+        )
+    return state
+
+
 async def _run(args: argparse.Namespace) -> int:
     report = LaunchReport.model_validate_json(args.report.read_bytes())
     key = os.environ["TRTLLM_RUNTIME_CONTROL_API_KEY"]
     async with aiohttp.ClientSession() as session:
         coordinator = Control(session, args.coordinator, key)
+        if args.switch:
+            plan = SwitchPlan.model_validate_json(args.switch.read_bytes())
+            if plan.group != args.group:
+                raise ValueError("Switch plan names a different resource group")
+            state = await switch_and_confirm(coordinator, plan, report)
+            print(json.dumps(state), flush=True)
+            return 0
         if args.confirm_exit:
             if report.exit_step is None:
                 raise ValueError("Confirming exit requires the named launch's Slurm exit_step")
@@ -599,6 +642,9 @@ def main() -> None:
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--member")
     action.add_argument(
+        "--switch", type=Path, metavar="PLAN", help="run a manual switch and confirm its capacity"
+    )
+    action.add_argument(
         "--capacity", action="store_true", help="confirm fresh HBM after source sleep"
     )
     parser.add_argument(
@@ -617,14 +663,15 @@ def main() -> None:
     if args.command[:1] == ["--"]:
         args.command.pop(0)
     if (
-        args.capacity
-        and args.confirm_exit
-        or bool(args.command) == bool(args.capacity or args.confirm_exit)
+        args.confirm_exit
+        and not args.member
+        or bool(args.command) == bool(args.capacity or args.switch or args.confirm_exit)
         or not math.isfinite(args.ready_timeout)
         or args.ready_timeout <= 0
     ):
         parser.error(
-            "supply a worker command, --capacity, or --member with --confirm-exit; ready timeout must be positive"
+            "supply a worker command, --switch PLAN, --capacity, or --member with --confirm-exit; "
+            "ready timeout must be positive"
         )
     raise SystemExit(asyncio.run(_run(args)))
 

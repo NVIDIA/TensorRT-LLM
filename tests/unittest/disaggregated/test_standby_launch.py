@@ -434,3 +434,103 @@ def test_capacity_reply_lost_during_wake_replays_fenced_plan(monkeypatch):
     assert read.args == ("/switch/status/G",)
     assert retry.args == ("/switch", plan)
     observe.assert_awaited_once()
+
+
+@pytest.mark.parametrize("lose_sleep_ack", [False, True])
+def test_manual_switch_cli_samples_after_park_and_reuses_plan(
+    monkeypatch, tmp_path, capsys, lose_sleep_ack
+):
+    plan = dict(group="G", expected_revision=2, operation_id="op", sources=["old"], targets=["new"])
+    initial = dict(revision=2, plan=None, phase="IDLE", timeout_seconds=120)
+    parked = dict(revision=3, plan=plan, phase="CHECK_CAPACITY")
+    complete = {**parked, "phase": "COMMITTED"}
+    state = initial
+    order = []
+
+    async def call(path, payload=None, **kwargs):
+        nonlocal state
+        order.append(path)
+        if path == "/switch/status/G":
+            return {**state, "timeout_seconds": 120}
+        if path == "/switch":
+            assert payload == plan
+            state = parked
+            if lose_sleep_ack:
+                raise aiohttp.ServerDisconnectedError()
+            return state
+        assert path == "/switch/capacity"
+        assert payload == dict(group="G", revision=3, operation_id="op", free={"GPU": 4096})
+        assert kwargs["timeout"] > 120
+        state = complete
+        return state
+
+    async def observe(allocation):
+        order.append("observe")
+        assert state == parked
+        assert allocation.nodes["localhost"].gpu_uuids == ["GPU"]
+        return {"GPU": 4096}
+
+    config = tmp_path / "switch.json"
+    config.write_text(json.dumps(plan))
+    report = tmp_path / "allocation.json"
+    report.write_text(json.dumps({"revision": 0, "nodes": {"localhost": {"gpu_uuids": ["GPU"]}}}))
+    control = SimpleNamespace(call=call)
+    monkeypatch.setattr(launcher, "Control", lambda *a: control)
+    monkeypatch.setattr(launcher, "_observe", observe)
+    monkeypatch.setenv("TRTLLM_RUNTIME_CONTROL_API_KEY", _KEY)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "standby_launch",
+            "--coordinator",
+            "http://localhost",
+            "--group",
+            "G",
+            "--switch",
+            str(config),
+            "--report",
+            str(report),
+        ],
+    )
+    with pytest.raises(SystemExit) as exit_code:
+        launcher.main()
+    assert exit_code.value.code == 0
+    assert json.loads(capsys.readouterr().out) == complete
+    assert order == ["/switch/status/G", "/switch"] + (
+        ["/switch/status/G"] if lose_sleep_ack else []
+    ) + ["observe", "/switch/capacity"]
+    order.clear()
+    with pytest.raises(SystemExit) as exit_code:
+        launcher.main()
+    assert exit_code.value.code == 0
+    assert order == ["/switch/status/G"]
+
+
+def test_manual_switch_lost_reply_fences_new_owner(monkeypatch):
+    plan = launcher.SwitchPlan(
+        group="G", expected_revision=2, operation_id="op", sources=("old",), targets=("new",)
+    )
+    control = AsyncMock()
+    control.call.side_effect = [
+        dict(revision=2, plan=None, phase="IDLE"),
+        aiohttp.ServerDisconnectedError(),
+        dict(
+            revision=3,
+            plan={**plan.model_dump(mode="json"), "operation_id": "other"},
+            phase="CHECK_CAPACITY",
+        ),
+    ]
+    observe = AsyncMock()
+    monkeypatch.setattr(launcher, "_observe", observe)
+    report = launcher.LaunchReport(
+        revision=2, nodes={"localhost": launcher.Node(gpu_uuids=["GPU"])}
+    )
+    with pytest.raises(RuntimeError, match="group revision"):
+        asyncio.run(launcher.switch_and_confirm(control, plan, report))
+    observe.assert_not_awaited()
+    assert [c.args[0] for c in control.call.await_args_list] == [
+        "/switch/status/G",
+        "/switch",
+        "/switch/status/G",
+    ]
