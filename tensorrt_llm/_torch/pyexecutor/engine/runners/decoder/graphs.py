@@ -1009,9 +1009,11 @@ class DecoderCudaGraphs:
             and self._config.spec_config.draft_len_schedule is not None
             and self._config.spec_config.spec_dec_mode.support_dynamic_draft_len()
         ):
+            capture_sizes = set(cuda_graph_batch_sizes)
             graphs = [
                 (graph_bs, draft_len)
                 for graph_bs, draft_len in self._dynamic_draft_len_mapping.items()
+                if graph_bs in capture_sizes
             ]
             logger.info(
                 f"Dynamic draft length enabled for one-model path. "

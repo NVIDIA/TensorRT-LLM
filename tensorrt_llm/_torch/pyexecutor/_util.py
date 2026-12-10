@@ -2823,6 +2823,16 @@ class KvCacheCreator:
             remote_donor=remote_donor,
             **self._unified_draft_cache_kwargs,
         )
+        model_config = self._model_engine.model.model_config
+        if (estimating_kv_cache and kv_cache_manager is not None
+                and not _has_variable_kv_cache_geometry(model_config)
+                and _derive_v2_layer_type_attention_windows(
+                    kv_cache_config.model_copy(
+                        update={
+                            "pool_ratio": getattr(self, "_pool_ratio_in", None)
+                        }), kv_cache_manager_cls, model_config,
+                    self._max_seq_len) is not None):
+            kv_cache_manager.final_derives_attention_windows = True
 
         if not self._skip_est:
             # When SWA is enabled, max_seq_len is updated inside kv_cache_manager.
