@@ -506,19 +506,20 @@ def _close_unagreed(
         domain.release()
 
 
-def _leader_rdma_domain(address: str | None, device: str) -> remote_wake.RdmaDomain:
-    """The leader's sending domain on its card ``device`` (:func:`_leader_card`).
+def _leader_rdma_domain(address: str | None, card: tuple[str, int]) -> remote_wake.RdmaDomain:
+    """The leader's sending domain on its ``card``: the device and port :func:`_leader_card` named.
 
     A RoCE card without a v2 GID for ``address`` takes its first RoCE v2 IPv4
     GID. There is no other fallback: the leader never sends from a card other
-    than the one its rail match named.
+    than the one its rail match named, nor from another port of its device.
     """
+    device, port = card
     try:
-        return remote_wake.RdmaDomain(address, receiver=False, device=device)
+        return remote_wake.RdmaDomain(address, receiver=False, device=device, port=port)
     except remote_wake.RdmaUnavailable as error:
         if error.reason != "no-gid" or address is None:
             raise
-    return remote_wake.RdmaDomain(None, receiver=False, device=device)
+    return remote_wake.RdmaDomain(None, receiver=False, device=device, port=port)
 
 
 # Cards the leader never sends from: down or without an address, excluded by a never rule (a default
@@ -568,9 +569,11 @@ def _leader_rail_card(
 
 def _leader_card(
     topology: remote_wake.Topology | None, device: str, link: str | None, vrf: str | None
-) -> str | None:
-    """The name of the leader's card on a follower's rail (:func:`_leader_rail_card`).
+) -> tuple[str, int] | None:
+    """The device and port of the leader's card on a follower's rail (:func:`_leader_rail_card`).
 
+    Each port of a device is its own card, with its own never rules, so the
+    leader opens the port it checked, not the device's first active one.
     ``None`` also without the leader's topology (it could not be read): then no
     card of the leader's is known to pass the never rules, and NIQL checks a
     named device only for an active port and a GID.
@@ -578,7 +581,7 @@ def _leader_card(
     if topology is None:
         return None
     card = _leader_rail_card(topology, device, link, vrf)
-    return None if card is None else card.device
+    return None if card is None else (card.device, card.port)
 
 
 # Why the leader sends no RDMA when its topology cannot be read (:func:`_leader_card`).
@@ -1404,7 +1407,16 @@ class IdleNotificationRuntime:
                     info = channel.info()
                     card = None
                     if topology is not None:
-                        card = next((c for c in topology.cards if c.device == info["device"]), None)
+                        # The card is the port the channel opened: a device's ports can sit on
+                        # different link layers and VRFs.
+                        card = next(
+                            (
+                                c
+                                for c in topology.cards
+                                if c.device == info["device"] and c.port == info["port"]
+                            ),
+                            None,
+                        )
                     offer = (
                         channel.blob(),
                         key,
@@ -1418,15 +1430,15 @@ class IdleNotificationRuntime:
             peers: dict[int, bytes] = {}
             if rank == 0:
                 blobs = [None] * size
-                on_device: dict[str, remote_wake.RdmaDomain] = {}
+                on_card: dict[tuple[str, int], remote_wake.RdmaDomain] = {}
                 for follower in followers:
                     if offers[follower] is None:
                         continue  # its own failure arrives in the allgather
                     blob, key, device, link, vrf, tier = offers[follower]
                     self._rdma_tiers[follower] = tier
                     self._rdma_cards[follower] = device
-                    name = _leader_card(topology, device, link, vrf)
-                    if name is None:
+                    card = _leader_card(topology, device, link, vrf)
+                    if card is None:
                         led[follower] = (
                             _NO_LEADER_CARDS
                             if topology is None
@@ -1434,12 +1446,14 @@ class IdleNotificationRuntime:
                         )
                         continue
                     try:
-                        if name not in on_device:
-                            on_device[name] = _leader_rdma_domain(self._address, name)
-                            domains.append(on_device[name])
-                        channel = remote_wake.Channel(on_device[name], receive=False)
+                        if card not in on_card:
+                            on_card[card] = _leader_rdma_domain(self._address, card)
+                            domains.append(on_card[card])
+                        channel = remote_wake.Channel(on_card[card], receive=False)
                     except OSError as error:
-                        led[follower] = f"the leader's {name}: {_setup_failure(error)}"
+                        led[follower] = (
+                            f"the leader's {card[0]} port {card[1]}: {_setup_failure(error)}"
+                        )
                         continue
                     links.append((follower, channel, key))
                     peers[follower] = blob
