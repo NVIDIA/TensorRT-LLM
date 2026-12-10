@@ -781,8 +781,18 @@ def computeFatSqshPath(String fatSqshDir, String llmTarArtifactPath, String fatB
     return [name: name, path: "${fatSqshDir}/${name}.sqsh"]
 }
 
+def escapeShellDoubleQuoted(def value) {
+    return (value?.toString() ?: '')
+        .replace('\\', '\\\\')    // Backslash
+        .replace('"', '\\"')      // Double quote
+        .replace('$', '\\$')      // Dollar sign (prevent variable expansion)
+        .replace('`', '\\`')      // Backtick (prevent command substitution)
+}
+
 // Shared by the SLURM agent and sbatch flows.
 def generateFatBuildSbatchScript(Map args) {
+    def pipIndexUrl = escapeShellDoubleQuoted(args.pipIndexUrl)
+    def pipIndexExport = pipIndexUrl ? "export PIP_INDEX_URL=\"${pipIndexUrl}\"\n" : ""
     return """\
 #!/bin/bash
 #SBATCH --output=${args.fatBuildLogPath}
@@ -796,7 +806,7 @@ export FAT_TAR_NAME="${args.tarName}"
 export FAT_FETCH_HELPER_PATH="${args.fetchHelperPathNode}"
 export ARTIFACTORY_NETRC="${args.artifactoryNetrcPathNode}"
 export ARTIFACTORY_CREDENTIAL_ID="${LLM_ARTIFACTS_CREDENTIALS_ID}"
-bash "${args.fatBuildBodyPathNode}"
+${pipIndexExport}bash "${args.fatBuildBodyPathNode}"
 """.stripIndent()
 }
 
@@ -1346,7 +1356,8 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         tarName: tarName,
                         fetchHelperPathNode: scriptFetchHelperPathNode,
                         artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
-                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode
+                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode,
+                        pipIndexUrl: env.PIP_INDEX_URL
                     )
                     pipeline.writeFile(file: scriptFatBuildSbatchPathLocal, text: scriptFatBuildSbatchContent)
                     Utils.exec(pipeline, script: "echo 'Fat builder sbatch script:' && cat ${scriptFatBuildSbatchPathLocal}")
@@ -2474,7 +2485,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         tarName: tarName,
                         fetchHelperPathNode: scriptFetchHelperPathNode,
                         artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
-                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode
+                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode,
+                        pipIndexUrl: env.PIP_INDEX_URL
                     )
                     pipeline.writeFile(file: scriptFatBuildSbatchPathLocal, text: scriptFatBuildSbatchContent)
                     // Prepare Container script: submits the CPU fat-sqsh builder job (if needed)
@@ -2746,6 +2758,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Define environment variables to export
                 def envVarNames = [
+                    'PIP_INDEX_URL',
                     'OPEN_SEARCH_DB_BASE_URL',
                     'OPEN_SEARCH_DB_CREDENTIALS_USR',
                     'OPEN_SEARCH_DB_CREDENTIALS_PSW',
@@ -2783,13 +2796,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def envExportStatements = envVarNames.collect { varName ->
                     // Original OCI/base reference; derived .sqsh identity is not captured.
                     def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? LLM_DOCKER_IMAGE : env."${varName}"
-                    def escapedValue = value?.toString() ?: ''
-                    escapedValue = escapedValue
-                        .replace('\\', '\\\\')    // Backslash
-                        .replace('"', '\\"')      // Double quote
-                        .replace('$', '\\$')      // Dollar sign (prevent variable expansion)
-                        .replace('`', '\\`')      // Backtick (prevent command substitution)
-                    "export ${varName}=\"${escapedValue}\""
+                    "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
                 }.join('\n')
 
                 def scriptLaunchPrefix = """#!/bin/bash

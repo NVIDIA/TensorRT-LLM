@@ -1588,3 +1588,86 @@ def test_build_artifacts_are_read_with_the_publishing_credential(pipeline: Path)
     named = _helper_credential_ids(code)
     assert named
     assert set(named) == {publishing}
+
+
+@pytest.mark.parametrize("pip_index_url", ["https://mirror.example/simple", ""])
+def test_fat_build_inline_forwards_pip_index_url_to_enroot_start(
+    tmp_path: Path, pip_index_url: str
+) -> None:
+    fat_build_inline = REPO_ROOT / "jenkins" / "scripts" / "fat_build_inline.sh"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_path = tmp_path / "enroot_start.log"
+
+    _write_executable(
+        bin_dir / "enroot",
+        textwrap.dedent(
+            f"""\
+            #!/bin/bash
+            set -euo pipefail
+            subcmd="$1"
+            shift
+            case "$subcmd" in
+                create|remove)
+                    exit 0
+                    ;;
+                start)
+                    printf '%s\\n' "$@" > "{log_path}"
+                    exit 0
+                    ;;
+                export)
+                    while [ "$#" -gt 0 ]; do
+                        if [ "$1" = "--output" ]; then
+                            touch "$2"
+                            exit 0
+                        fi
+                        shift
+                    done
+                    exit 1
+                    ;;
+                *)
+                    exit 1
+                    ;;
+            esac
+            """
+        ),
+    )
+
+    fake_fetch = tmp_path / "fetch_build_artifact.sh"
+    _write_executable(fake_fetch, '#!/bin/bash\ntouch "$2"\n')
+
+    fat_sqsh = tmp_path / "fat.sqsh"
+    base_sqsh = tmp_path / "base.sqsh"
+    base_sqsh.write_text("", encoding="utf-8")
+
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    env["FAT_FETCH_HELPER_PATH"] = str(fake_fetch)
+    env.pop("ARTIFACTORY_NETRC", None)
+    if pip_index_url:
+        env["PIP_INDEX_URL"] = pip_index_url
+    else:
+        env.pop("PIP_INDEX_URL", None)
+
+    subprocess.run(
+        [
+            "bash",
+            str(fat_build_inline),
+            str(fat_sqsh),
+            str(base_sqsh),
+            "example/builds/1/TensorRT-LLM.tar.gz",
+            "TensorRT-LLM.tar.gz",
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert fat_sqsh.exists()
+    start_args = log_path.read_text(encoding="utf-8").splitlines()
+    if pip_index_url:
+        assert "--env" in start_args
+        assert start_args[start_args.index("--env") + 1] == "PIP_INDEX_URL"
+    else:
+        assert "--env" not in start_args
