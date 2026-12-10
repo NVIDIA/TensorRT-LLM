@@ -3104,15 +3104,18 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
             if self.has_fp8_kv_cache:
                 assert kv_cache.dtype == torch.float8_e4m3fn, (
                     f"KV cache should have fp8 dtype, but get {kv_cache.dtype}")
-                k = k.to(torch.float8_e4m3fn)
-                v = v.to(torch.float8_e4m3fn)
-            assert k.dtype == v.dtype == kv_cache.dtype, (
-                f"KV cache dtype {kv_cache.dtype} does not match k/v dtype {k.dtype}/{v.dtype}"
+                append_k = k.to(torch.float8_e4m3fn)
+                append_v = v.to(torch.float8_e4m3fn)
+            else:
+                append_k = k
+                append_v = v
+            assert append_k.dtype == append_v.dtype == kv_cache.dtype, (
+                f"KV cache dtype {kv_cache.dtype} does not match k/v dtype {append_k.dtype}/{append_v.dtype}"
             )
 
             _append_paged_kv_cache(
-                append_key=k,
-                append_value=v,
+                append_key=append_k,
+                append_value=append_v,
                 batch_indices=metadata.batch_indices,
                 positions=metadata.positions,
                 paged_kv_cache=kv_cache,
@@ -3122,13 +3125,33 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 kv_last_page_len=metadata.paged_kv_last_page_len,
                 kv_layout=metadata.kv_layout)
 
+        # Triton prefill fallback: trtllm-gen cannot handle custom
+        # (bidirectional) attention masks for head_dim>256 layers.  Use a
+        # Triton prefill kernel for those layers during multimodal prefill,
+        # while keeping FlashInfer for decode and all other cases.
+        # Per-query variable windows also use Triton to avoid dense mask materialization.
+        # KV-shared layers (k is None) keep the causal fallback below.
+        use_triton_prefill = (has_variable_window
+                              or (self.flashinfer_backend == "trtllm-gen"
+                                  and attention_mask_data is not None
+                                  and num_contexts > 0 and k is not None))
+        assert not (use_triton_prefill and xqa_target_decode)
+
         # For trtllm-gen + FP8 KV cache: cast Q to FP8 so context cubins
         # (QkvE4m3OBfloat16) can be used.  trtllm-gen context cubins
-        # require same Q/KV dtype; only decode cubins support mixed dtypes.
-        # Guard on flashinfer_backend to avoid affecting fa2/fa3 paths.
+        # require same Q/KV dtype; decode cubins support mixed dtypes, but we
+        # still cast decode rows to FP8 here so decode keeps using the same
+        # FP8-Q kernels it used before.  Guard on flashinfer_backend to avoid
+        # affecting fa2/fa3 paths, and preserve compute-dtype Q for Triton
+        # prefill (which expects compute-dtype Q/K/V and casts only cached FP8
+        # prefix tiles).
+        q_decode = None
         if (self.flashinfer_backend == "trtllm-gen" and self.has_fp8_kv_cache
                 and q.dtype != kv_cache.dtype):
-            q = q.to(kv_cache.dtype)
+            if not use_triton_prefill:
+                q = q.to(kv_cache.dtype)
+            elif num_generations > 0:
+                q_decode = q[num_ctx_tokens:].to(kv_cache.dtype)
 
         def prefill_forward(plan_params: PlanParams, out: torch.Tensor):
             wrapper = metadata.get_prefill_wrapper(plan_params)
@@ -3156,20 +3179,10 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
 
         def decode_forward(plan_params: PlanParams, out: torch.Tensor):
             wrapper = metadata.get_decode_wrapper(plan_params)
-            wrapper.run(q[num_ctx_tokens:],
-                        kv_cache,
-                        out=out.view(-1, self.num_heads, self.head_dim))
-
-        # Triton prefill fallback: trtllm-gen cannot handle custom
-        # (bidirectional) attention masks for head_dim>256 layers.  Use a
-        # Triton prefill kernel for those layers during multimodal prefill,
-        # while keeping FlashInfer for decode and all other cases.
-        # Per-query variable windows also use Triton to avoid dense mask materialization.
-        # KV-shared layers (k is None) keep the causal fallback below.
-        use_triton_prefill = (has_variable_window
-                              or (self.flashinfer_backend == "trtllm-gen"
-                                  and attention_mask_data is not None
-                                  and num_contexts > 0 and k is not None))
+            wrapper.run(
+                q_decode if q_decode is not None else q[num_ctx_tokens:],
+                kv_cache,
+                out=out.view(-1, self.num_heads, self.head_dim))
 
         if use_triton_prefill:
             from .triton_prefill import triton_prefill_with_custom_mask
@@ -3211,11 +3224,13 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
             if num_generations > 0:
                 # Custom masks and per-query bounds apply only to prefill.
                 # Generation tokens use the layer's causal sliding window.
+                decode_q_dtype = (q_decode.dtype
+                                  if q_decode is not None else q.dtype)
                 decode_plan_params = metadata.plan(
                     self.num_heads,
                     self.num_kv_heads,
                     self.head_dim,
-                    q_dtype=q.dtype,
+                    q_dtype=decode_q_dtype,
                     kv_dtype=kv_cache.dtype,
                     q_scaling=self.q_scaling,
                     attention_window_size=attention_window_size,

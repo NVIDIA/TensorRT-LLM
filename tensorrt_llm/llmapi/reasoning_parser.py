@@ -503,6 +503,33 @@ class GlmReasoningParser(BaseReasoningParser):
         return ReasoningParserResult(content=remaining)
 
 
+@register_reasoning_parser("qwen4", reasoning_at_start=True)
+class Qwen4ReasoningParser(GlmReasoningParser):
+    """Reasoning parser for Qwen4 (prefills ``<think>``, or ``<think></think>`` when off)."""
+
+    needs_raw_special_tokens = True
+
+    def __init__(
+        self,
+        *,
+        reasoning_at_start: bool = False,
+        chat_template_kwargs: Optional[dict[str, Any]] = None,
+    ) -> None:
+        if chat_template_kwargs:
+            from tensorrt_llm.inputs.qwen4_thinking import \
+                resolve_qwen4_thinking_enabled
+
+            chat_template_kwargs = {
+                **chat_template_kwargs,
+                "enable_thinking":
+                resolve_qwen4_thinking_enabled(chat_template_kwargs),
+            }
+        super().__init__(
+            reasoning_at_start=reasoning_at_start,
+            chat_template_kwargs=chat_template_kwargs,
+        )
+
+
 @register_reasoning_parser("deepseek_v4")
 class DeepSeekV4ReasoningParser(BaseReasoningParser):
     """DeepSeek-V4 parser selected by thinking-mode chat template kwargs."""
@@ -739,6 +766,7 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "minimax_m3_vl": "minimax_m3",
     "mistral_large_4": "mistral_large_4",
     "muse_spark": "musespark",
+    "qwen4_moe": "qwen4",
 }
 
 _QWEN3_MODEL_TYPES = frozenset({

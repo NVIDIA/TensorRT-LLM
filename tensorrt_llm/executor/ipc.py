@@ -36,6 +36,8 @@ from ..llmapi.utils import (ManagedThread, enable_llm_debug, logger_debug,
 # Linger applied by ZeroMqQueue.close() to a socket still at zmq's infinite
 # default, so closing never waits forever for a peer that has exited.
 CLOSE_LINGER_MS = 1000
+# Protocol 5 writes large buffers (PickleBuffer) into the payload without an extra copy.
+_PICKLE_PROTOCOL = pickle.HIGHEST_PROTOCOL
 
 # serve_engine.v1 frames (tensorrt_llm/executor/zmq_wire/transport.py) start with this
 # magic byte and one of these channel tags; pickled messages start with 0x80.
@@ -76,7 +78,8 @@ class ZeroMqQueue:
                  use_hmac_encryption: bool = True,
                  recv_timeout: Optional[float] = None,
                  serve_engine_wire_enabled: bool = False,
-                 serve_engine_wire_strict: bool = False):
+                 serve_engine_wire_strict: bool = False,
+                 socket_options: Optional[dict[int, int]] = None):
         '''
         Parameters:
             address (tuple[str, Optional[bytes]], optional): The address (tcp-ip_port, hmac_auth_key) for the IPC. Defaults to None. If hmac_auth_key is None and use_hmac_encryption is False, the queue will not use HMAC encryption.
@@ -92,6 +95,7 @@ class ZeroMqQueue:
                 frames (magic 0x53) as RawServeEngineFrame instead of unpickling them. Defaults to False.
             serve_engine_wire_strict (bool): Whether get() rejects every message that is not a
                 serve_engine.v1 frame before unpickling it. Defaults to False.
+            socket_options (dict[int, int], optional): ZMQ socket options to apply before bind or connect. Defaults to None.
         '''
 
         if not use_hmac_encryption:
@@ -111,6 +115,9 @@ class ZeroMqQueue:
         self.name = name
         self.socket = self.context.socket(socket_type)
         self.socket.set_hwm(0)
+        if socket_options:
+            for option, value in socket_options.items():
+                self.socket.setsockopt(option, value)
         if recv_timeout is not None:
             if recv_timeout < 0:
                 raise ValueError("recv_timeout must be non-negative")
@@ -261,7 +268,7 @@ class ZeroMqQueue:
                 self._send_data(data, routing_id=routing_id)
             else:
                 # Standard socket without encryption - use pyobj directly
-                self.socket.send_pyobj(obj)
+                self.socket.send_pyobj(obj, protocol=_PICKLE_PROTOCOL)
 
     def put_nowait(self, obj: Any, routing_id: Optional[bytes] = None):
         """Send an object without waiting for a writable peer.
@@ -276,7 +283,9 @@ class ZeroMqQueue:
                 data = self._prepare_data(obj)
                 self._send_data(data, flags=zmq.NOBLOCK, routing_id=routing_id)
             else:
-                self.socket.send_pyobj(obj, flags=zmq.NOBLOCK)
+                self.socket.send_pyobj(obj,
+                                       flags=zmq.NOBLOCK,
+                                       protocol=_PICKLE_PROTOCOL)
 
     def put_noblock(self,
                     obj: Any,
@@ -319,7 +328,7 @@ class ZeroMqQueue:
                 await self._send_data_async(data, routing_id=routing_id)
             else:
                 # Standard socket without encryption
-                await self.socket.send_pyobj(obj)
+                await self.socket.send_pyobj(obj, protocol=_PICKLE_PROTOCOL)
         except TypeError as e:
             logger.error(f"Cannot pickle {obj}")
             raise e
@@ -335,11 +344,13 @@ class ZeroMqQueue:
         self._check_thread_safety()
         try:
             if self.use_hmac_encryption:
-                data = pickle.dumps(obj)  # nosec B301
+                data = pickle.dumps(obj, _PICKLE_PROTOCOL)  # nosec B301
                 signed_data = self._sign_data(data)
                 await self.socket.send(signed_data, flags=zmq.NOBLOCK)
             else:
-                await self.socket.send_pyobj(obj, flags=zmq.NOBLOCK)
+                await self.socket.send_pyobj(obj,
+                                             flags=zmq.NOBLOCK,
+                                             protocol=_PICKLE_PROTOCOL)
         except Exception as e:
             logger.error(f"Error sending object: {e}")
             logger.error(traceback.format_exc())
@@ -501,7 +512,7 @@ class ZeroMqQueue:
 
     def _prepare_data(self, obj: Any) -> bytes:
         """Serialize object and optionally add HMAC signature."""
-        data = pickle.dumps(obj)  # nosec B301
+        data = pickle.dumps(obj, _PICKLE_PROTOCOL)  # nosec B301
         if self.use_hmac_encryption:
             return self._sign_data(data)
         return data
