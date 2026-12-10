@@ -12,13 +12,10 @@ can arrive at divergent quotas; ``TestSyncHostTierQuota`` covers the
 cross-rank ``allreduce(MIN)`` that reconciles them to the fleet minimum.
 """
 
-from types import SimpleNamespace
-
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _compute_auto_host_tier_quota,
-    _skips_auto_host_tier,
     _sync_host_tier_quota,
 )
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
@@ -26,23 +23,6 @@ from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 pytestmark = pytest.mark.cpu_only
 
 GiB = 1 << 30
-
-
-@pytest.mark.parametrize(
-    ("has_cp_helix", "is_disagg", "decoding_type", "skips"),
-    [
-        (True, False, "DSpark", True),
-        (True, False, "MTP", False),
-        (True, False, None, False),
-        (True, True, "DSpark", False),
-        (False, False, "DSpark", False),
-    ],
-)
-def test_auto_host_tier_is_skipped_only_for_agg_helix_with_dspark(
-    has_cp_helix, is_disagg, decoding_type, skips
-):
-    spec_config = None if decoding_type is None else SimpleNamespace(decoding_type=decoding_type)
-    assert _skips_auto_host_tier(has_cp_helix, is_disagg, spec_config) == skips
 
 
 class TestComputeAutoHostTierQuota:
@@ -230,7 +210,7 @@ class TestSyncHostTierQuota:
         ``allreduce(MIN)`` in ``_sync_host_tier_quota`` makes the
         most-constrained rank set the fleet value.
         """
-        from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+        from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
         world_size = 2
         # rank 0 sees ~440 GiB available (-> 220 GiB local quota), rank 1 sees

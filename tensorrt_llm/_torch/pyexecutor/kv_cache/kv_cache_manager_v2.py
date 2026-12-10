@@ -71,6 +71,7 @@ from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils impo
     copy_per_layer_block_offsets_to_device,
     gather_base_page_rows,
 )
+from tensorrt_llm.inputs.prompt_embeds import prompt_embeds_block_key
 from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     KVEventsConfig,
@@ -106,6 +107,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheEventManager,
     KVCacheIterationStatsDelta,
     LayerId,
+    MmItemContext,
     OutOfMemoryError,
     OutOfPagesError,
     PageIndexMode,
@@ -181,6 +183,7 @@ from .sparse_offload_memory import (
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+    from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
     from .remote_donor import RemoteMemDonor
@@ -806,18 +809,6 @@ def get_host_memory_limits(mapping: Mapping) -> HostMemoryLimits:
     return HostMemoryLimits(local_ranks, mem_available, memlock_limit)
 
 
-def _skips_auto_host_tier(has_cp_helix: bool, is_disagg: bool, spec_config) -> bool:
-    """Whether to leave out the automatic host tier.
-
-    Suspending a DSpark request under aggregated helix is not validated yet, so
-    that combination keeps a GPU-only pool, where recompute-pause reclaims
-    pages. An explicit ``host_cache_size`` still provisions a tier.
-    """
-    return (
-        has_cp_helix and not is_disagg and getattr(spec_config, "decoding_type", None) == "DSpark"
-    )
-
-
 def _compute_auto_host_tier_quota(
     quota: int,
     local_ranks: int,
@@ -1039,8 +1030,10 @@ def _host_tier_numa_node(quota: int, mapping: Mapping) -> int:
         if available < quota * ranks_on_node:
             problem = (
                 f"kv_cache_config.host_cache_bind_to_gpu_numa_node: NUMA node {node} of "
-                f"{placement[0]} has {available} bytes available, but {ranks_on_node} rank(s) "
-                f"bind {quota}-byte host cache tiers to it ({quota * ranks_on_node} bytes). "
+                f"{placement[0]} has {available} bytes available (after any memory already taken "
+                f"on the node, such as a remote cache donation via remote_cache_config.donor.size), "
+                f"but {ranks_on_node} rank(s) bind {quota}-byte host cache tiers to it "
+                f"({quota * ranks_on_node} bytes). "
                 "Lower kv_cache_config.host_cache_size or turn the field off."
             )
     failed = int(problem is not None)
@@ -1671,6 +1664,94 @@ def _augment_tokens_with_mm_run_metadata(
     return result
 
 
+def _augment_multimodal_tokens(
+    vocab_size: Optional[int], tokens: Sequence[int], req: LlmRequest, start: int, end: int
+) -> Sequence[TokenIdExt]:
+    """Return ``tokens[start:end]`` with multimodal regions keyed by content."""
+    chunk_start = start
+    chunk_end = end
+    is_sliced = chunk_start != 0 or chunk_end != len(tokens)
+
+    if (
+        req.multimodal_hashes is None
+        or req.multimodal_positions is None
+        or req.multimodal_lengths is None
+    ):
+        return tokens[chunk_start:chunk_end] if is_sliced else tokens
+
+    # Reached only with block reuse on, since every caller gates on it, and
+    # only for a multimodal request. Both augment helpers below mint synthetic
+    # ids above vocab_size, so a None here becomes a TypeError inside the key
+    # generator; name the fix instead.
+    if vocab_size is None:
+        raise ValueError(
+            "Block reuse needs vocab_size to build multimodal cache keys, but "
+            "it could not be resolved from the model config. Add this model's "
+            "text-config attribute name to resolve_vocab_size() in "
+            "tensorrt_llm/_torch/pyexecutor/config_utils.py, or disable block "
+            "reuse."
+        )
+
+    # Multimodal path: materialize a Python-int list (digest bytes get spliced in below),
+    # which flows through the per-element binding fallback. tokens may be a zero-copy numpy
+    # int32 view (get_tokens_view) — use tolist() so elements are Python ints, not np.int32.
+    chunk = tokens[chunk_start:chunk_end]
+    result: list[TokenIdExt] = chunk.tolist() if hasattr(chunk, "tolist") else list(chunk)
+    run_metadata = _resolve_multimodal_run_metadata(req)
+    if run_metadata is not None:
+        return _augment_tokens_with_mm_run_metadata(
+            vocab_size,
+            result,
+            req.multimodal_hashes,
+            req.multimodal_uuids,
+            run_metadata,
+            chunk_start,
+            chunk_end,
+        )
+
+    return _augment_tokens_with_contiguous_mm_metadata(
+        vocab_size,
+        result,
+        req.multimodal_hashes,
+        req.multimodal_uuids,
+        req.multimodal_positions,
+        req.multimodal_lengths,
+        chunk_start,
+        chunk_end,
+    )
+
+
+def _augment_tokens_with_prompt_embeds(
+    result: list[TokenIdExt],
+    prompt_embeds: "PromptEmbeds",
+    chunk_start: int,
+    rows: tuple[int, int],
+    memo: Optional[tuple[list[int], list[Optional[MmItemContext]]]] = None,
+) -> list[TokenIdExt]:
+    """Key the embedding positions of ``result`` (the prompt slice from ``chunk_start``).
+
+    ``rows``: the ``[lo, hi)`` supplied rows inside that slice (``PromptEmbeds.chunk_rows``).
+    The placeholder id stays in the key because some models still read it. ``prompt_embed``
+    marks the key as a row, so KV cache events do not report it as a multimodal item.
+    ``memo``: the request's row positions and the keys computed so far, filled in place.
+    """
+    if memo is None:
+        memo = (prompt_embeds.positions.tolist(), [None] * prompt_embeds.num_rows)
+    positions, keys = memo
+    lo, hi = rows
+    for row in range(lo, hi):
+        offset = positions[row] - chunk_start
+        key = keys[row]
+        if key is None:
+            key = keys[row] = MmItemContext(
+                prompt_embeds_block_key(prompt_embeds.row_digest(row), int(result[offset])),
+                None,
+                prompt_embed=True,
+            )
+        result[offset] = key
+    return result
+
+
 def _augment_tokens_with_contiguous_mm_metadata(
     vocab_size: int,
     result: list[TokenIdExt],
@@ -1952,6 +2033,18 @@ def _settle_context_cursor(req: LlmRequest, reuse: int, tokens_per_block: int) -
     req.context_chunk_size = req.prompt_len - reuse
     req.set_prepopulated_prompt_len(reuse, tokens_per_block)
     req.context_chunk_size = req.context_remaining_length
+
+
+def _requests_prompt_logprobs(req: LlmRequest) -> bool:
+    """Whether ``req`` requests prompt logprobs (requiring full prompt forward).
+
+    Accepts non-negative ``int`` values (including ``bool``, which
+    ``SamplingParams`` and ``context_logits_plan`` also accept as enabled)
+    while ignoring ``None``, negative sentinels, and unset test ``Mock``
+    attributes.
+    """
+    prompt_logprobs = getattr(req, "py_prompt_logprobs", None)
+    return isinstance(prompt_logprobs, int) and prompt_logprobs >= 0
 
 
 def _spec_recompute_claim_limit(
@@ -2382,8 +2475,12 @@ def resolve_fork_join_attn(
 
 class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
+    # Block keys carry prompt_embeds rows (_augment_tokens_for_block_reuse); managers
+    # without this flag get the embedding identity through the cache salt instead.
+    keys_prompt_embeds_rows: bool = True
     # Host memory this rank donates to remote cache levels (remote_cache_config.donor); closed by shutdown().
     _remote_donor: Optional["RemoteMemDonor"] = None
+    _donation_prefers_gpu_node: bool = True
     # The remote config of a donation this manager owns, started or not; a failure leaves its marker.
     _planned_donation: Optional[RemoteCacheConfig] = None
     # True while a __init__ wrapped by _withdraws_remote_donation_on_error runs.
@@ -2398,9 +2495,6 @@ class KVCacheManagerV2(BaseResourceManager):
     # connector-reservation cap read it on instances tests build without
     # running __init__. Zero disables the spec recompute tail.
     _spec_recompute_tail: int = 0
-    # True on hybrid Mamba/GDN managers; __init__ then coerces a positive
-    # recompute tail to a full re-prefill.
-    _has_recurrent_state: bool = False
     # Staging rows per batch for recurrent-state snapshots taken inside the
     # forward (the GDN cache manager's in-forward snapshots); 0 = none.
     inforward_snapshot_rows: int = 0
@@ -2426,6 +2520,13 @@ class KVCacheManagerV2(BaseResourceManager):
         until they override this to hold the drafter's on their terms.
         """
         return cls is KVCacheManagerV2
+
+    # Whether the manager lays out its target layers itself, so that
+    # ``layer_specs`` carries only a drafter's layers appended after them.
+    describes_own_target_layers: bool = False
+    # Whether a drafter's appended layers are paged with the target's
+    # ``kv_factor`` instead of the one in their own layer spec.
+    appended_draft_layers_use_target_kv_factor: bool = False
 
     @property
     def spec_recompute_tail(self) -> int:
@@ -2650,6 +2751,12 @@ class KVCacheManagerV2(BaseResourceManager):
         self._has_lossy_cold_page_codec = (
             getattr(codec_config, "algorithm", None) == "quantization_for_cold_page"
         )
+        # The method whose codec this manager's cold pages go through; see cold_page_encoding_fingerprint.
+        self._cold_page_codec_provider = (
+            cold_page_codec_provider
+            if getattr(cold_page_codec_provider, "provides_cold_page_codec", False)
+            else None
+        )
         # Filled on first use; the layer grouping does not change after init.
         self._layer_group_life_cycles: Optional[List[AttnLifeCycle]] = None
 
@@ -2751,7 +2858,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 "tail."
             )
             tail = 0
-        if tail > 0 and self._has_recurrent_state:
+        if tail > 0 and self.keeps_recurrent_state:
             # Conservative: a capped claim is equivalent to a shorter match,
             # but the hybrid snapshot/commit protocol is unvalidated with a
             # partial tail, so take the full re-prefill.
@@ -3268,12 +3375,6 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         elif kv_cache_config.host_cache_size is not None and kv_cache_config.host_cache_size >= 0:
             host_quota = kv_cache_config.host_cache_size
-        elif _skips_auto_host_tier(self._has_cp_helix, is_disagg, spec_config):
-            host_quota = 0
-            logger.info(
-                "KV cache manager v2 automatic host tier disabled under aggregated "
-                "helix with DSpark; set kv_cache_config.host_cache_size to enable one."
-            )
         else:
             # The V2 MAX_UTILIZATION scheduler relies on suspend/resume to
             # evict and later restore KV cache pages. Without a secondary
@@ -3371,6 +3472,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if kv_cache_config.host_cache_bind_to_gpu_numa_node:
                 host_tier_numa_node = _host_tier_numa_node(int(host_quota), mapping)
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
+        self._donation_prefers_gpu_node = host_tier_numa_node is None
         disk_cache_size = kv_cache_config.disk_cache_size
         if disk_cache_size is not None and disk_cache_size > 0:
             disk_cache_path = kv_cache_config.disk_cache_path
@@ -7639,20 +7741,30 @@ class KVCacheManagerV2(BaseResourceManager):
         return None
 
     def context_reuse_claim_limit(self, req: LlmRequest) -> int | None:
-        """Reuse-claim cap that leaves ``req`` its spec recompute tail, or None.
+        """Reuse-claim cap for ``req``, or None when uncapped.
 
-        The claim is capped rather than the cursor rewound afterwards: a capped
-        claim is a shorter match, so the core materializes every page the
-        recompute needs (SWA life cycles onboard only the sink and live-window
-        pages at the matched endpoint). The tail check runs first: partially
-        constructed managers carry only the class-level zero tail.
+        A request that asks for prompt logprobs must score every prompt token
+        in a forward pass so the returned rows align with the prompt, so its
+        lookup claim is capped to 0 while newly computed blocks remain
+        committable for later requests. Plain ``return_context_logits``
+        requests without ``prompt_logprobs`` keep normal prefix reuse.
 
-        A context-only (disaggregated) request is not capped unless the
-        drafter's layers share this manager: only then are its draft pages
-        transferred with the target's; otherwise the generation worker's
-        drafter starts from an empty context whatever the context server
-        recomputes.
+        Otherwise, the cap leaves ``req`` its spec recompute tail. The claim is
+        capped rather than the cursor rewound afterwards: a capped claim is a
+        shorter match, so the core materializes every page the recompute needs
+        (SWA life cycles onboard only the sink and live-window pages at the
+        matched endpoint). The spec-tail check short-circuits before reading
+        any other manager fields so partially constructed managers carrying
+        only the class-level zero tail still work.
+
+        A context-only (disaggregated) request is not capped for the spec
+        recompute tail unless the drafter's layers share this manager: only
+        then are its draft pages transferred with the target's; otherwise the
+        generation worker's drafter starts from an empty context whatever the
+        context server recomputes.
         """
+        if _requests_prompt_logprobs(req) and getattr(req, "is_dummy", False) is not True:
+            return 0
         if not self._spec_recompute_tail:
             return None
         if req.is_context_only_request and not self._shared_draft_block_width:
@@ -7956,6 +8068,19 @@ class KVCacheManagerV2(BaseResourceManager):
     def any_remote_level_failed(self) -> bool:
         """Whether any remote cache level of this manager failed on this rank (a transfer or its donor did)."""
         return self.impl.any_remote_level_failed
+
+    def has_evictable_gpu_pages(self) -> bool:
+        """True when some GPU page can still be evicted to make room.
+
+        Counts, across all pool groups, suspended pages still on GPU when a
+        tier below exists, and reusable cached blocks. A failed allocation
+        evicts nothing, so this can stay True with too few evictable pages to
+        help. With a live tier below GPU, False means no suspended request has
+        pages left on GPU. Every CP rank gets the same answer under aggregated
+        Helix, since one ledger block is one page per rank and quotas are
+        MIN-synced.
+        """
+        return any(stats.evictable > 0 for stats in self._get_storage_statistics(GPU_LEVEL))
 
     def has_pending_preemption(self) -> bool:
         """True while a deferred preemption is still waiting on a connector."""
@@ -8318,6 +8443,10 @@ class KVCacheManagerV2(BaseResourceManager):
         if req.is_generation_only_request:
             # The connector API rejects these outright; a disagg generation
             # server gets its prompt KV from the context worker.
+            return False
+        if _requests_prompt_logprobs(req):
+            # A request asking for prompt logprobs must run the full prompt
+            # forward rather than skipping over a connector-served prefix.
             return False
         return not req.is_disagg_generation_init_state
 
@@ -8786,61 +8915,27 @@ class KVCacheManagerV2(BaseResourceManager):
         `tokens[start:end]` is materialized and returned. This avoids
         re-augmenting the full prompt on every chunk during chunked prefill.
 
+        Prompt-embedding positions are keyed by their row and placeholder id.
+
         For text-only requests this is a no-op.
         """
         if end is None:
             end = len(tokens)
-        chunk_start = start
-        chunk_end = end
-        is_sliced = chunk_start != 0 or chunk_end != len(tokens)
-
-        if (
-            req.multimodal_hashes is None
-            or req.multimodal_positions is None
-            or req.multimodal_lengths is None
-        ):
-            return tokens[chunk_start:chunk_end] if is_sliced else tokens
-
-        # Reached only with block reuse on, since every caller gates on it, and
-        # only for a multimodal request. Both augment helpers below mint synthetic
-        # ids above vocab_size, so a None here becomes a TypeError inside the key
-        # generator; name the fix instead.
-        if self.vocab_size is None:
-            raise ValueError(
-                "Block reuse needs vocab_size to build multimodal cache keys, but "
-                "it could not be resolved from the model config. Add this model's "
-                "text-config attribute name to resolve_vocab_size() in "
-                "tensorrt_llm/_torch/pyexecutor/config_utils.py, or disable block "
-                "reuse."
-            )
-
-        # Multimodal path: materialize a Python-int list (digest bytes get spliced in below),
-        # which flows through the per-element binding fallback. tokens may be a zero-copy numpy
-        # int32 view (get_tokens_view) — use tolist() so elements are Python ints, not np.int32.
-        chunk = tokens[chunk_start:chunk_end]
-        result: list[TokenIdExt] = chunk.tolist() if hasattr(chunk, "tolist") else list(chunk)
-        run_metadata = _resolve_multimodal_run_metadata(req)
-        if run_metadata is not None:
-            return _augment_tokens_with_mm_run_metadata(
-                self.vocab_size,
-                result,
-                req.multimodal_hashes,
-                req.multimodal_uuids,
-                run_metadata,
-                chunk_start,
-                chunk_end,
-            )
-
-        return _augment_tokens_with_contiguous_mm_metadata(
-            self.vocab_size,
-            result,
-            req.multimodal_hashes,
-            req.multimodal_uuids,
-            req.multimodal_positions,
-            req.multimodal_lengths,
-            chunk_start,
-            chunk_end,
-        )
+        prompt_embeds = getattr(req, "py_prompt_embeds", None)
+        tokens = _augment_multimodal_tokens(self.vocab_size, tokens, req, start, end)
+        if prompt_embeds is None:
+            return tokens
+        lo, hi = prompt_embeds.chunk_rows(start, end)
+        if lo == hi:
+            # No supplied row in this slice.
+            return tokens
+        result = tokens.tolist() if hasattr(tokens, "tolist") else list(tokens)
+        # A request's keys never change, and the scheduler probes the full prompt every pass.
+        memo = getattr(req, "py_prompt_embeds_key_memo", None)
+        if memo is None:
+            memo = (prompt_embeds.positions.tolist(), [None] * prompt_embeds.num_rows)
+            req.py_prompt_embeds_key_memo = memo
+        return _augment_tokens_with_prompt_embeds(result, prompt_embeds, start, (lo, hi), memo)
 
     def _stats_window_size(self, window_size: Optional[int]) -> int:
         return self.max_seq_len if window_size is None else int(window_size)
@@ -10185,7 +10280,11 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         if remote_config.donor is not None and self._remote_donor is None:
             # This rank's memory joins the pool before its own cache exists: clients wait for donors.
-            self._remote_donor = start_donation(remote_config, torch.cuda.current_device())
+            self._remote_donor = start_donation(
+                remote_config,
+                torch.cuda.current_device(),
+                prefer_gpu_numa_node=self._donation_prefers_gpu_node,
+            )
         level = remote_config.level
         if level is not None:
             if level.expected is not None:
@@ -10738,6 +10837,34 @@ class KVCacheManagerV2(BaseResourceManager):
                 "kv cache dtype, related checks are skipped"
             )
         return bool(has_invalid_values)
+
+    @property
+    def cold_page_encoding_fingerprint(self) -> Optional[str]:
+        """Fingerprint of the encoding a `kv_cache_compression_config` codec gives cold pages.
+
+        None when the manager keeps the lossless default codec, or when it is the estimation build,
+        which builds no codec. A KV connector that stores pages outside the manager encodes them
+        through `impl.encode_cold_pages` when this is set, and keys them by it.
+
+        Also None, with a warning, for a codec that cannot fingerprint its encoding (no
+        `cold_page_format_version`): such a store then holds raw pages, which every server reads
+        the same way, rather than encoded pages a later release might decode differently.
+        """
+        provider = getattr(self, "_cold_page_codec_provider", None)
+        if provider is None or self.is_estimating_kv_cache:
+            return None
+        fingerprint = getattr(provider, "cold_page_encoding_fingerprint", None)
+        reason = f"{type(provider).__name__} provides no cold_page_encoding_fingerprint"
+        if fingerprint is not None:
+            try:
+                return fingerprint()
+            except NotImplementedError as exc:
+                reason = str(exc)
+        logger.warning_once(
+            f"Pages a KV connector stores outside the cache stay unencoded: {reason}",
+            key=f"cold-page-codec-unnamed-{type(provider).__name__}",
+        )
+        return None
 
     def shutdown(self):
         try:

@@ -1364,6 +1364,10 @@ class DeepseekV4MTPHead(nn.Module):
 
 
 class DeepseekV4LogitsProcessor(nn.Module):
+    # Calls ``lm_head(x)`` once on a 2-D ``[rows, hidden]`` tensor and returns the result
+    # untouched when ``keep_lm_head_dtype=True``, so fused target-head closures are safe.
+    supports_fused_target_head: bool = True
+
     def __init__(
         self,
         model_config: ModelConfig[PretrainedConfig],
@@ -2223,29 +2227,93 @@ class DeepseekV4MoE(nn.Module):
         do_finalize: Optional[bool] = True,
         image_mask: Optional[torch.Tensor] = None,
         unrouted_rows: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """``unrouted_rows`` (bool ``[rows, 1]``) marks filler rows the routed experts may skip."""
+        defer_moe_fold: bool = False,
+    ) -> Any:
+        """``unrouted_rows`` (bool ``[rows, 1]``) marks filler rows the routed experts may skip.
+        ``defer_moe_fold`` lets a downstream split mHC boundary fold either an unreduced BF16
+        MegaMoE combine plane (:class:`MoeCombinePlane`) or ``shared + routed``
+        (:class:`MoeSharedAdd`) directly into its post-update launch."""
         if not do_finalize:
             assert not self.use_dp
+
+        fold_eligible = bool(
+            defer_moe_fold
+            and do_finalize
+            and (self.use_dp or self.mapping.tp_size == 1)
+            and hidden_states.shape[0] > 0
+        )
+        backend = getattr(self.experts, "backend", None)
+        max_chunk_tokens = (
+            max(all_rank_num_tokens) if all_rank_num_tokens else int(hidden_states.shape[0])
+        )
+        defer_backend = (
+            backend
+            if (
+                fold_eligible
+                and backend is not None
+                and hasattr(backend, "supports_deferred_bf16_topk_reduce")
+                and backend.supports_deferred_bf16_topk_reduce(max_chunk_tokens)
+            )
+            else None
+        )
 
         if self.shared_experts is None:
             # The routed experts' fused kernel also ran the shared expert and added its output.
             if not do_finalize:
                 raise ValueError("A fused shared expert requires do_finalize.")
-            final_hidden_states = self.compute_routed_output(
-                hidden_states,
-                hidden_states_fp4,
-                input_ids,
-                all_rank_num_tokens,
-                do_finalize,
-                image_mask=image_mask,
-                unrouted_rows=unrouted_rows,
-            )
+            if defer_backend is not None:
+                with defer_backend.defer_bf16_topk_reduce() as slot:
+                    final_hidden_states = self.compute_routed_output(
+                        hidden_states,
+                        hidden_states_fp4,
+                        input_ids,
+                        all_rank_num_tokens,
+                        do_finalize,
+                        image_mask=image_mask,
+                        unrouted_rows=unrouted_rows,
+                    )
+                unreduced_fused = slot[0]
+                if unreduced_fused is not None:
+                    from ..modules.mhc.mhc_lowm import MoeCombinePlane
+
+                    if unreduced_fused.shared_output is not None:
+                        return MoeCombinePlane(
+                            shared=unreduced_fused.shared_output,
+                            combine_plane=unreduced_fused.combine_plane,
+                            topk_idx=unreduced_fused.topk_idx,
+                            num_experts=unreduced_fused.num_experts,
+                            topk_score=unreduced_fused.topk_score,
+                            single_round=True,
+                            is_live=unreduced_fused.is_live,
+                            shared_live_row_word=unreduced_fused.shared_live_row_word,
+                            shared_live_rows=unreduced_fused.shared_live_rows,
+                        )
+                    final_hidden_states = MoeCombinePlane(
+                        shared=torch.zeros_like(final_hidden_states),
+                        combine_plane=unreduced_fused.combine_plane,
+                        topk_idx=unreduced_fused.topk_idx,
+                        num_experts=unreduced_fused.num_experts,
+                        topk_score=unreduced_fused.topk_score,
+                        single_round=True,
+                        is_live=unreduced_fused.is_live,
+                    ).finalize()
+            else:
+                final_hidden_states = self.compute_routed_output(
+                    hidden_states,
+                    hidden_states_fp4,
+                    input_ids,
+                    all_rank_num_tokens,
+                    do_finalize,
+                    image_mask=image_mask,
+                    unrouted_rows=unrouted_rows,
+                )
             if not self.use_dp and self.mapping.tp_size > 1:
                 final_hidden_states = self.allreduce(
                     final_hidden_states, all_reduce_params=final_all_reduce_params
                 )
             return final_hidden_states
+
+        unreduced_plane: list[Any] = [None]
 
         def _compute_shared_output():
             if hidden_states.shape[0] == 0:
@@ -2266,30 +2334,65 @@ class DeepseekV4MoE(nn.Module):
             return shared_output
 
         def _compute_routed_output(moe_hooks=None):
-            routed_output = self.compute_routed_output(
-                hidden_states,
-                hidden_states_fp4,
-                input_ids,
-                all_rank_num_tokens,
-                do_finalize,
-                image_mask=image_mask,
-                moe_hooks=moe_hooks,
-                unrouted_rows=unrouted_rows,
-            )
+            if defer_backend is not None:
+                with defer_backend.defer_bf16_topk_reduce() as slot:
+                    routed_output = self.compute_routed_output(
+                        hidden_states,
+                        hidden_states_fp4,
+                        input_ids,
+                        all_rank_num_tokens,
+                        do_finalize,
+                        image_mask=image_mask,
+                        moe_hooks=moe_hooks,
+                        unrouted_rows=unrouted_rows,
+                    )
+                unreduced_plane[0] = slot[0]
+            else:
+                routed_output = self.compute_routed_output(
+                    hidden_states,
+                    hidden_states_fp4,
+                    input_ids,
+                    all_rank_num_tokens,
+                    do_finalize,
+                    image_mask=image_mask,
+                    moe_hooks=moe_hooks,
+                    unrouted_rows=unrouted_rows,
+                )
             return routed_output
 
         # NOTE: define compiled helpers at module scope to avoid defining decorators inside compiled frames
 
-        def _add_shared_output(
-            routed_output: torch.Tensor, shared_output: torch.Tensor
-        ) -> torch.Tensor:
-            # Must return a new tensor: the shared output may be in the aux stream's pool.
+        def _add_shared_output(routed_output: torch.Tensor, shared_output: torch.Tensor) -> Any:
+            # When called from maybe_execute_in_parallel_and_combine (not fold_eligible), must
+            # return a new tensor: the shared output may be in the aux stream's pool.
             if routed_output.dim() == 3:
                 assert shared_output.numel() * self.top_k == routed_output.numel(), (
                     "unmatched tensor shape"
                 )
                 return moe_reduce_add_shared_output(routed_output, shared_output)
             assert shared_output.size() == routed_output.size(), "unmatched tensor shape"
+            if unreduced_plane[0] is not None:
+                from ..modules.mhc.mhc_lowm import MoeCombinePlane
+
+                u = unreduced_plane[0]
+                return MoeCombinePlane(
+                    shared=shared_output,
+                    combine_plane=u.combine_plane,
+                    topk_idx=u.topk_idx,
+                    num_experts=u.num_experts,
+                    topk_score=u.topk_score,
+                    single_round=False,
+                    is_live=u.is_live,
+                )
+            if (
+                fold_eligible
+                and routed_output.dim() == 2
+                and routed_output.dtype == torch.bfloat16
+                and shared_output.dtype == torch.bfloat16
+            ):
+                from ..modules.mhc.mhc_lowm import MoeSharedAdd
+
+                return MoeSharedAdd(shared=shared_output, routed=routed_output)
             return shared_output + routed_output
 
         # With per-layer dynamic EPLB, the route runs the shared experts after
@@ -2351,21 +2454,35 @@ class DeepseekV4MoE(nn.Module):
                     self.aux_stream is not None and forks_now(fork_in_eager),
                 )
             routed_fn, shared_fn = _compute_routed_output, _compute_shared_output
-            if (
+            will_fork = (
                 self.aux_stream is not None
                 and not torch.compiler.is_compiling()
-                and forks_now(fork_in_eager)
-            ):
-                routed_fn, shared_fn = self._fork_after_routing(routed_fn, shared_fn)
-            final_hidden_states = maybe_execute_in_parallel_and_combine(
-                routed_fn,
-                shared_fn,
-                _add_shared_output,
-                self.event_dict[EventType.Main],
-                self.event_dict[EventType.MoeShared],
-                self.aux_stream,
-                fork_in_eager=fork_in_eager,
+                and (do_multi_stream() if fold_eligible else forks_now(fork_in_eager))
             )
+            if will_fork:
+                routed_fn, shared_fn = self._fork_after_routing(routed_fn, shared_fn)
+            if fold_eligible:
+                # Deferred wrappers return shared_output directly for the downstream mHC boundary
+                # to consume, so use maybe_execute_in_parallel() (which records shared_output on
+                # the calling stream outside capture/compile and omits the eager aux-stream wait).
+                routed_output, shared_output = maybe_execute_in_parallel(
+                    routed_fn,
+                    shared_fn,
+                    self.event_dict[EventType.Main],
+                    self.event_dict[EventType.MoeShared],
+                    self.aux_stream,
+                )
+                final_hidden_states = _add_shared_output(routed_output, shared_output)
+            else:
+                final_hidden_states = maybe_execute_in_parallel_and_combine(
+                    routed_fn,
+                    shared_fn,
+                    _add_shared_output,
+                    self.event_dict[EventType.Main],
+                    self.event_dict[EventType.MoeShared],
+                    self.aux_stream,
+                    fork_in_eager=fork_in_eager,
+                )
 
             if not self.use_dp and self.mapping.tp_size > 1:
                 final_hidden_states = self.allreduce(
@@ -2838,9 +2955,11 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         skip_allreduce: bool = False,
         trigger_allreduce_at_end: bool = True,
         unfinalized: bool = False,
-    ) -> torch.Tensor:
+        defer_moe_fold: bool = False,
+    ) -> Any:
         """``skip_allreduce`` / ``unfinalized``: the next mHC boundary all-reduces the partial
-        output, or also combines the un-finalized expert rows, itself."""
+        output, or also combines the un-finalized expert rows, itself. ``defer_moe_fold`` lets
+        the next split mHC boundary fold an unreduced BF16 combine plane or ``shared + routed``."""
         if hidden_states_normalized and self.fusion_config.PRE_MOE_FUSION:
             raise ValueError("Pre-normalized MoE input cannot use pre-MoE allreduce fusion")
         # A normalized input may also come quantized for the routed experts.
@@ -2867,6 +2986,11 @@ class DeepseekV4DecoderLayer(DecoderLayer):
                 input_ids=input_ids,
                 image_mask=image_mask,
                 unrouted_rows=unrouted_rows,
+                **(
+                    {"defer_moe_fold": True}
+                    if defer_moe_fold and not self.fusion_config.POST_MOE_FUSION
+                    else {}
+                ),
             )
 
         if self.fusion_config.PRE_MOE_FUSION:
@@ -3424,6 +3548,7 @@ class DeepseekV4Model(DecoderModel):
             request_ids=attn_metadata.request_ids,
             seq_lens_host=attn_metadata.seq_lens,
             max_seq_len=getattr(attn_metadata.kv_cache_manager, "max_seq_len", None),
+            graph_shape=getattr(attn_metadata, "is_cuda_graph", False),
             **({"token_mask": token_mask} if token_mask is not None else {}),
         )
 

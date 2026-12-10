@@ -35,7 +35,8 @@ from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
 from tensorrt_llm.llmapi.llm_args import (
-    CacheTransceiverConfig, CapacitySchedulerPolicy, ContextSchedulingPolicy,
+    CacheTransceiverConfig, CapacitySchedulerPolicy,
+    ColdPageQuantizationCompressionConfig, ContextSchedulingPolicy,
     KVEventsConfig, KvCacheCompressionConfig, KvCacheConfig,
     MultimodalEncoderSchedulingPolicy, PeftCacheConfig, SchedulerConfig,
     SparseAttentionConfig, SpeculativeConfig, TorchLlmArgs, WaitingQueuePolicy)
@@ -97,9 +98,7 @@ from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from .kv_cache.kv_cache_manager_v2 import (KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
                                            _resolve_v2_max_attention_window_vec)
-from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
-                                           CppMambaHybridCacheManager,
-                                           MambaHybridCacheManager,
+from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
                                            MambaHybridCacheManagerV2,
                                            MixedMambaHybridCacheManager,
                                            use_py_mamba_cache_manager)
@@ -293,6 +292,16 @@ def is_disagg_enabled(
             and cache_transceiver_config.backend is not None)
 
 
+def _require_python_nixl(model: str,
+                         config: Optional[CacheTransceiverConfig]) -> None:
+    backend, runtime = _resolve_disagg_transceiver_route(config)
+    if (backend, runtime) != ("NIXL", "PYTHON"):
+        raise ValueError(
+            f"{model} disaggregated serving requires cache_transceiver_config "
+            "backend='NIXL' with transceiver_runtime='PYTHON' "
+            f"(got backend={backend!r}, transceiver_runtime={runtime!r}).")
+
+
 def is_agg_helix(
         mapping: Mapping,
         cache_transceiver_config: Optional[CacheTransceiverConfig]) -> bool:
@@ -337,11 +346,10 @@ def get_kv_cache_manager_cls(
       * ``TLLM_MAMBA_MANAGER_PREFERENCE`` — explicit manager preference.
     """
     config = model_config.pretrained_config
-    family_cls = None
-    if is_hybrid_linear(config):
+    family_cls = resolve_recurrent_kv_cache_manager_cls(config)
+    if family_cls is not None or is_hybrid_linear(config):
         # The model class declares the layer kinds that the selection counts
         # and the V2 manager of its family.
-        family_cls = resolve_recurrent_kv_cache_manager_cls(config)
         architectures = getattr(config, 'architectures', None)
         if family_cls is None:
             model_cls = resolve_model_class(config)
@@ -384,14 +392,7 @@ def get_kv_cache_manager_cls(
             raise ValueError("FP4 MLA requires the TRTLLM attention backend.")
         if is_disagg:
             # Only the Python NIXL transceiver moves the V2 FP4 MLA roles.
-            backend, runtime = _resolve_disagg_transceiver_route(
-                cache_transceiver_config)
-            if runtime != "PYTHON" or backend != "NIXL":
-                raise ValueError(
-                    "FP4 MLA disaggregated serving requires "
-                    "cache_transceiver_config backend='NIXL' with "
-                    "transceiver_runtime='PYTHON' (got "
-                    f"backend={backend!r}, transceiver_runtime={runtime!r}).")
+            _require_python_nixl("FP4 MLA", cache_transceiver_config)
         if family_cls is not None and model_config.get_num_mamba_layers() > 0:
             # A family manager that runs the FP4 MLA layout hooks keeps the
             # layout with the recurrent-state lifecycle and its replay caches,
@@ -459,11 +460,12 @@ def get_kv_cache_manager_cls(
         model_cls = resolve_model_class(config)
         get_requires_v2 = getattr(model_cls, "requires_kv_cache_manager_v2",
                                   None)
-        if (model_cls is not None and get_requires_v2 is not None
-                and get_requires_v2(config)):
-            # The model has no V1 route: reject any knob that would select a
-            # non-V2 manager.
-            model_name = model_cls.__name__
+        if (model_cls is None
+                or (get_requires_v2 is not None and get_requires_v2(config))):
+            # A family declared only through Modeling V2 has no V1 model.
+            # Reject settings that would select a non-V2 manager.
+            model_name = (model_cls.__name__
+                          if model_cls is not None else family_cls.__name__)
             if use_py_mamba_cache_manager() or os.environ.get(
                     'TLLM_MAMBA_MANAGER_PREFERENCE'):
                 raise ValueError(
@@ -471,20 +473,15 @@ def get_kv_cache_manager_cls(
                     "TRTLLM_USE_PY_MAMBA / TLLM_MAMBA_MANAGER_PREFERENCE.")
             if is_disagg:
                 # Only the Python NIXL transceiver moves the V2 state.
-                backend, runtime = _resolve_disagg_transceiver_route(
-                    cache_transceiver_config)
-                if runtime != "PYTHON" or backend != "NIXL":
-                    raise ValueError(
-                        f"{model_name} supports only KV cache manager V2, "
-                        "which disaggregated serving keeps only on "
-                        "backend='NIXL' with transceiver_runtime='PYTHON' (got "
-                        f"backend={backend!r}, transceiver_runtime={runtime!r})."
-                    )
+                _require_python_nixl(f"{model_name} with KV cache manager V2",
+                                     cache_transceiver_config)
             if not use_v2:
                 raise ValueError(
                     f"{model_name} requires KV cache manager V2. Leave "
                     "kv_cache_config.use_kv_cache_manager_v2='auto' or set it "
                     "to True.")
+            # V2-only families also enforce the shared hybrid cache constraints.
+            _validate_v2_mamba_block_reuse_without_rebalance(kv_cache_config)
             return family_cls
 
         # Helix x speculation bookkeeping (per-token verify groups on the
@@ -2112,8 +2109,8 @@ class KvCacheCreator:
         if self._is_kv_cache_manager_v2:
             unified_layer_specs = self._build_unified_dflash_layer_specs(
                 self._kv_cache_config)
-            if unified_layer_specs and not issubclass(
-                    self._kv_cache_manager_cls, MambaHybridCacheManagerV2):
+            if (unified_layer_specs
+                    and not self._kv_cache_manager_describes_target_layers()):
                 # Target and draft layers can differ in page size and life
                 # cycle, so the group count comes from the combined layout. In a
                 # manager hosting draft layers the dummy workload is the
@@ -2133,7 +2130,7 @@ class KvCacheCreator:
                     self._kv_cache_config,
                 )
                 if unified_layer_specs:
-                    # A hybrid manager's appended draft layers.
+                    # Appended draft layers for a manager that describes its own target layers.
                     num_pool_groups += _get_num_storage_pool_groups(
                         unified_layer_specs, self._tokens_per_block)
                 if self._unified_draft_cache_kwargs:
@@ -3008,12 +3005,20 @@ class KvCacheCreator:
         return not (self._is_disagg and os.environ.get(
             "TRTLLM_DISAGG_SHARED_DRAFT_KV", default) not in ("1", "auto"))
 
-    def _kv_cache_manager_hosts_draft_layers(self) -> bool:
-        """Whether the target's specialized manager accepts explicit draft layer specs."""
+    def _kv_cache_manager_v2_flag(self, attr: str) -> bool:
+        """Read a boolean class declaration on the selected V2 KV cache manager class."""
         manager_cls = getattr(self, "_kv_cache_manager_cls", None)
         return (isinstance(manager_cls, type)
                 and issubclass(manager_cls, KVCacheManagerV2)
-                and manager_cls.hosts_unified_draft_layers)
+                and getattr(manager_cls, attr))
+
+    def _kv_cache_manager_hosts_draft_layers(self) -> bool:
+        """Whether the target's specialized manager accepts explicit draft layer specs."""
+        return self._kv_cache_manager_v2_flag("hosts_unified_draft_layers")
+
+    def _kv_cache_manager_describes_target_layers(self) -> bool:
+        """Whether the target's manager lays out its target layers itself."""
+        return self._kv_cache_manager_v2_flag("describes_own_target_layers")
 
     def _unified_drafter_reads_page_size(self, tokens_per_block: int) -> bool:
         """Whether the drafter's TRTLLM ops can read the target's pages."""
@@ -3130,12 +3135,13 @@ class KvCacheCreator:
                 "target and draft KV cache; keeping a separate draft KV cache.",
                 key="dflash_per_layer_kv_heads_fallback")
             return "the target or drafter has variable per-layer KV geometry"
-        # Only the hybrid managers' appended draft layers take the target's
-        # kv_factor: the plain manager pages each layer through that layer's
-        # own factor, so a K-only target there also holds a drafter's K and V.
-        # A hybrid target cannot, so the mismatch keeps a separate pool.
-        if target_layout[3] != draft_layout[3] and issubclass(
-                self._kv_cache_manager_cls, MambaHybridCacheManagerV2):
+        # A manager whose appended draft layers inherit the target's kv_factor
+        # cannot mix a K-only target with K-and-V draft layers (or vice versa),
+        # so keep a separate pool; managers that page each layer through its
+        # own factor can share one.
+        if (target_layout[3] != draft_layout[3]
+                and self._kv_cache_manager_v2_flag(
+                    "appended_draft_layers_use_target_kv_factor")):
             reason = ("the target stores a "
                       f"{'K-only' if target_layout[3] else 'K and V'} KV cache "
                       "while the drafter stores a "
@@ -3349,13 +3355,13 @@ class KvCacheCreator:
             kv_cache_config: KvCacheConfig) -> tuple[KVCacheLayerSpec, ...]:
         """Build the rank-local target+DFlash storage layout used by cost and allocation.
 
-        A hybrid target manager describes its own layers, so it gets only the
+        A target manager that describes its own target layers gets only the
         drafter's.
         """
         if not self._should_unify_dflash_kv_cache():
             return ()
         draft_specs = self._build_unified_draft_layer_specs(kv_cache_config)
-        if issubclass(self._kv_cache_manager_cls, MambaHybridCacheManagerV2):
+        if self._kv_cache_manager_describes_target_layers():
             return draft_specs
 
         target_model_config = self._model_engine.model.model_config
@@ -4733,8 +4739,14 @@ class KvCacheCreator:
                 or self._remote_donor is not None):
             return
         from .kv_cache.remote_donor import start_donation
-        self._remote_donor = start_donation(remote_config,
-                                            torch.cuda.current_device())
+        kv_config = self._kv_cache_config
+        strict_host_tier = (kv_config.host_cache_bind_to_gpu_numa_node
+                            and kv_config.host_cache_size != 0)
+        self._remote_donor = start_donation(
+            remote_config,
+            torch.cuda.current_device(),
+            prefer_gpu_numa_node=not strict_host_tier,
+        )
         # Placed before the estimation probe and its warmup take host memory, which would leave the donation short.
         self._remote_donor.wait_started()
 
@@ -4845,7 +4857,8 @@ def _validate_recurrent_manager_cls(
         raise ValueError(
             "A hybrid Mamba / linear-attention model without a recurrent "
             f"layer is not supported (architectures={architectures!r}).")
-    if not issubclass(kv_cache_manager_cls, MambaHybridCacheManager):
+    if not (issubclass(kv_cache_manager_cls, BaseResourceManager)
+            and kv_cache_manager_cls.keeps_recurrent_state):
         raise ValueError(
             f"{kv_cache_manager_cls.__name__} holds no recurrent state, but "
             f"the model declares recurrent layers (architectures={architectures!r})."
@@ -5328,6 +5341,33 @@ def validate_kv_cache_compression_compatibility(
             f"mode {mode.name}; use {guidance}")
 
 
+def _validate_fractional_turboquant_kv_layout(bits: float,
+                                              model_config: ModelConfig,
+                                              active_kv_is_fp8: bool) -> None:
+    """Reject fractional TurboQuant bits for a token-major main K/V cache.
+
+    Fractional bits choose a channel split per KV head and code each head's
+    rows of a Page together, so they need head-major Pages
+    ([heads, tokens, dim]).
+    """
+    layout = None
+    if model_config.attn_backend.upper() == "VANILLA":
+        layout = "attn_backend='VANILLA'"
+    sparse = model_config.sparse_attention_config
+    if getattr(sparse, "algorithm", None) == "minimax_m3":
+        from ..attention.backends.sparse.minimax_m3 import \
+            MiniMaxM3KVCacheManagerV2
+        dtype = tensorrt_llm.bindings.DataType.FP8 if active_kv_is_fp8 else None
+        if not MiniMaxM3KVCacheManagerV2.main_kv_is_head_major(sparse, dtype):
+            layout = ("MiniMax-M3 sparse attention with the triton "
+                      "implementation and an FP8 KV cache")
+    if layout is not None:
+        raise ValueError(
+            f"turboquant_bits={bits:g} needs a head-major KV "
+            f"cache, but {layout} stores K and V token-major. Set "
+            "kv_cache_compression_config.turboquant_bits to 2, 3, or 4.")
+
+
 def create_kv_cache_compression_manager(
     config: Optional[KvCacheCompressionConfig],
     *,
@@ -5368,11 +5408,15 @@ def create_kv_cache_compression_manager(
                     "TurboQuant cold pages of an FP8 KV cache require a device "
                     "with compute capability 8.9 or newer; use an FP16 or BF16 "
                     "KV cache on this device.")
+            model_config = model_engine.model.model_config
+            if (isinstance(config, ColdPageQuantizationCompressionConfig)
+                    and config.turboquant_bits % 1):
+                _validate_fractional_turboquant_kv_layout(
+                    config.turboquant_bits, model_config, active_kv_is_fp8)
             # The TurboQuant codec imports Triton; keep executor startup lazy.
             from ..kv_cache_compression.quantization_for_cold_page.turboquant_quantization import \
                 TurboQuantColdPageQuantizationCompression
 
-            model_config = model_engine.model.model_config
             return TurboQuantColdPageQuantizationCompression(
                 config, pretrained_config=model_config.pretrained_config)
         if active_kv_is_nvfp4:
@@ -5594,6 +5638,8 @@ def create_py_executor_resources(
     peft_cache_manager = None
     if lora_config is not None:
         lora_owner = model_engine.initialize_lora_owner()
+        # Meta initialization copies the model config; PEFT must configure the executor's copy.
+        lora_owner.configure_hf_targets(lora_config)
         # TODO: Refactor dimension resolution into a LoraModuleDimensions
         # dataclass to avoid ad-hoc getattr + TP-division blocks per model type.
         from tensorrt_llm.bindings import LoraModule
@@ -5954,7 +6000,7 @@ def create_py_executor_resources(
 
     # For hybrid models, this has both impl and mamba_impl
     mamba_cache_manager = None
-    if isinstance(kv_cache_manager, BaseMambaCacheManager):
+    if kv_cache_manager is not None and kv_cache_manager.keeps_recurrent_state:
         mamba_cache_manager = kv_cache_manager
 
     # Disaggregated serving's KV transfer buffers are allocated in C++ with
