@@ -51,6 +51,12 @@ public:
     }
 
     virtual void addStoredBlock(Block const& block) = 0;
+    //! A page of `lifeCycle` became part of an already announced block: the cache installed it, or a
+    //! withdrawn page of the target life cycle came back. For recurrent-state life cycles this is
+    //! called once per installed snapshot page, so a sink may count per-snapshot statistics here.
+    //! addStoredBlock() is not an install: a block announced with pages already attached (adopted
+    //! from a partial block, re-attached after being orphaned, restored after a target-page
+    //! withdrawal) carries pages that were counted when they were installed.
     virtual void addStoredLifeCycle(Block const& block, LifeCycleId lifeCycle) = 0;
     virtual void addRemovedBlock(Digest const& blockKey) = 0;
     virtual void addRemovedLifeCycle(Digest const& blockKey, LifeCycleId lifeCycle) = 0;

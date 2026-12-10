@@ -1648,18 +1648,20 @@ void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, 
             attachedLcs.push_back(lcIdx);
         }
     }
+    // Recurrent-state snapshots this call installed, reported to a sink that opted in. A snapshot
+    // on a partial block is a resume point only at that token depth, which the stored-event
+    // payload (the block's whole token list) cannot express, so no sink publishes it; the
+    // streaming sink counts it as suppressed, once, when the install is reported.
+    std::vector<LifeCycleId> installedSsmLcs;
     if (commitSsm)
     {
-        // A snapshot on a partial block is a resume point only at that token depth, which the
-        // stored-event payload (the block's whole token list) cannot express, so no sink publishes
-        // it. It is still reported to a sink that opted in, which counts it as suppressed.
         bool const reportSsm = treeBlock->eventSink && treeBlock->eventSink->publishesRecurrentCheckpoints();
         for (auto lcId : mManager->lifeCycles().ssmLifeCycleIds())
         {
             if (_snapshotSsmToTreeBlock(treeBlock, lcId, start + numTokens, /*move=*/false, ssmFromPending)
                 && reportSsm)
             {
-                attachedLcs.push_back(lcId);
+                installedSsmLcs.push_back(lcId);
             }
         }
     }
@@ -1667,18 +1669,24 @@ void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, 
     {
         if (isNew)
         {
+            // The new block's attention pages are part of its announcement; the snapshots are
+            // reported as installs right after it, since the announcement does not count them.
             treeBlock->eventSink->addStoredBlock(*treeBlock);
         }
         else
         {
-            // The block was already announced, so report just the life cycles this snapshot
-            // added. The event manager itself drops the ones whose page does not span the
+            // The block was already announced, so report just the attention life cycles this
+            // snapshot added. The event manager itself drops the ones whose page does not span the
             // whole block: the payload carries the block's full token list and cannot
             // express a shorter valid prefix.
             for (auto lcIdx : attachedLcs)
             {
                 treeBlock->eventSink->addStoredLifeCycle(*treeBlock, lcIdx);
             }
+        }
+        for (auto lcId : installedSsmLcs)
+        {
+            treeBlock->eventSink->addStoredLifeCycle(*treeBlock, lcId);
         }
     }
 }

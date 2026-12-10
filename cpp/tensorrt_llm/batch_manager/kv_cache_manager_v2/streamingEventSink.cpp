@@ -136,9 +136,10 @@ void StreamingEventSink::addStoredBlock(Block const& block)
 {
     std::lock_guard<std::mutex> lock(mMutex);
     addStoredBlockUnlocked(block);
-    // A block announced with snapshots already attached (a partial final block, an orphan
-    // re-attached after its snapshot was taken, or a block whose snapshot survived a target-page
-    // eviction) carries its checkpoints in the same announcement, or counts them as suppressed.
+    // A block announced with snapshots already attached (pages adopted from a partial block, an
+    // orphan re-attached after its snapshot was taken, or a block whose snapshot survived a
+    // target-page eviction) carries its full-block checkpoints in the same announcement. Those
+    // pages were counted when they were installed, so a short one is not counted here again.
     addResidentCheckpointsUnlocked(block);
 }
 
@@ -153,13 +154,27 @@ void StreamingEventSink::addStoredLifeCycle(Block const& block, LifeCycleId life
     {
         addStoredBlockUnlocked(block);
         // Re-storing the attention page republishes the block; its surviving snapshots must
-        // come back with it, since the whole-block removal withdrew them.
+        // come back with it, since the whole-block removal withdrew them (already counted).
         addResidentCheckpointsUnlocked(block);
+        // The children's checkpoints that were skipped because this block was withdrawn (see
+        // addRecurrentCheckpointUnlocked) come back with it. Only when the re-store really
+        // published the block, so a failed re-store does not drop one event per child.
+        if (publishesRecurrentCheckpointsUnlocked() && mStoredBlocks.count(block.key) != 0)
+        {
+            for (auto const& [childKey, child] : block.next)
+            {
+                if (child && mStoredBlocks.count(child->key) != 0)
+                {
+                    addResidentCheckpointsUnlocked(*child);
+                }
+            }
+        }
         return;
     }
     if (isRecurrentLifeCycle(lifeCycle))
     {
-        addRecurrentCheckpointUnlocked(block, lifeCycle);
+        // The cache installed a snapshot page: a short one is counted here, once per install.
+        addRecurrentCheckpointUnlocked(block, lifeCycle, /*installed=*/true);
         return;
     }
     ++mStats.nonTargetLifeCyclesIgnored;
@@ -212,7 +227,6 @@ void StreamingEventSink::addAllBlocksCleared()
     // events in order and discard all residency remembered before the reset.
     mPendingEvents.emplace_back(StreamingAllBlocksClearedData{});
     mStoredBlocks.clear();
-    mSuppressedCheckpoints.clear();
 }
 
 void StreamingEventSink::addCacheLevelUpdated(Digest const&, CacheLevel, CacheLevel, LifeCycleId)
@@ -305,12 +319,12 @@ void StreamingEventSink::addResidentCheckpointsUnlocked(Block const& block)
     {
         if (lifeCycle < block.storage.size() && block.getPage(lifeCycle) != nullptr)
         {
-            addRecurrentCheckpointUnlocked(block, lifeCycle);
+            addRecurrentCheckpointUnlocked(block, lifeCycle, /*installed=*/false);
         }
     }
 }
 
-void StreamingEventSink::addRecurrentCheckpointUnlocked(Block const& block, LifeCycleId lifeCycle)
+void StreamingEventSink::addRecurrentCheckpointUnlocked(Block const& block, LifeCycleId lifeCycle, bool installed)
 {
     if (lifeCycle >= block.storage.size())
     {
@@ -324,14 +338,13 @@ void StreamingEventSink::addRecurrentCheckpointUnlocked(Block const& block, Life
     int const groupIdx = lifeCycle.value();
     // A snapshot taken inside the block (unaligned snapshot point, prompt end on a partial block)
     // is a valid resume point only at that token depth, which the wire format cannot express:
-    // publish full-block snapshots only. Each snapshot that coverage keeps unpublished is counted
-    // once, whether or not its block was published, so the statistic matches the startup warning.
+    // publish full-block snapshots only. A withheld snapshot is counted where it is installed
+    // (once per page, whether or not its block was published), so a page that moves with its
+    // block (adoption, orphan re-attach, target restore) is not counted again.
     if (!block.isFull() || page->numTokensInBlock < static_cast<int>(block.tokens.size()))
     {
-        auto& counted = mSuppressedCheckpoints[block.key];
-        if (std::find(counted.begin(), counted.end(), groupIdx) == counted.end())
+        if (installed)
         {
-            counted.push_back(groupIdx);
             ++mStats.recurrentCheckpointsSuppressed;
         }
         return;
@@ -356,6 +369,9 @@ void StreamingEventSink::addRecurrentCheckpointUnlocked(Block const& block, Life
         auto const storedParent = mStoredBlocks.find(parent.key);
         if (storedParent == mStoredBlocks.end())
         {
+            // Recorded like the attention path does. The checkpoint comes back when the parent is
+            // re-published (see addStoredLifeCycle for the target life cycle).
+            recordDroppedEventUnlocked("parent block has not been published");
             return;
         }
         parentHash = storedParent->second.blockHash;
@@ -386,7 +402,6 @@ void StreamingEventSink::addRecurrentCheckpointUnlocked(Block const& block, Life
 
 void StreamingEventSink::addRemovedBlockUnlocked(Digest const& blockKey)
 {
-    mSuppressedCheckpoints.erase(blockKey);
     auto const stored = mStoredBlocks.find(blockKey);
     if (stored == mStoredBlocks.end())
     {

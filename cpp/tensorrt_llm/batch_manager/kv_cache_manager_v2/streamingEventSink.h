@@ -77,8 +77,10 @@ struct StreamingEventStats
     int64_t recurrentCheckpointsStored = 0;
     int64_t recurrentCheckpointsRemoved = 0;
     //! Snapshots that cover only part of their block (unaligned snapshot points, prompt ends on
-    //! a partial block) and were therefore not published as checkpoints; each snapshot counts
-    //! once, whether or not its block was published.
+    //! a partial block) and were therefore not published as checkpoints. Counted once per
+    //! installed snapshot page, when the cache reports the install through addStoredLifeCycle(),
+    //! whether or not its block was published; an adopted, re-attached or restored page is not
+    //! counted again.
     int64_t recurrentCheckpointsSuppressed = 0;
 };
 
@@ -128,7 +130,9 @@ private:
 
     void addStoredBlockUnlocked(Block const& block);
     void addResidentCheckpointsUnlocked(Block const& block);
-    void addRecurrentCheckpointUnlocked(Block const& block, LifeCycleId lifeCycle);
+    //! `installed`: the call reports a newly installed snapshot page, so a short page is counted
+    //! as suppressed; otherwise a short page is only skipped.
+    void addRecurrentCheckpointUnlocked(Block const& block, LifeCycleId lifeCycle, bool installed);
     void addRemovedBlockUnlocked(Digest const& blockKey);
     void addRemovedHashUnlocked(int64_t blockHash, std::optional<int> groupIdx = std::nullopt);
     [[nodiscard]] bool isRecurrentLifeCycle(LifeCycleId lifeCycle) const;
@@ -145,8 +149,6 @@ private:
     bool mPublishRecurrentCheckpoints = false;
     int mPendingEntries = 0;
     std::unordered_map<Digest, StoredBlock> mStoredBlocks;
-    //! Recurrent life cycle ids already counted as suppressed per block key.
-    std::unordered_map<Digest, std::vector<int>> mSuppressedCheckpoints;
     std::vector<StreamingEventData> mPendingEvents;
     StreamingEventStats mStats;
     mutable std::mutex mMutex;

@@ -363,6 +363,38 @@ TEST_F(ReplayCacheTest, RecurrentCheckpointsStayUnpublishedWithoutTheOptIn)
     manager->shutdown();
 }
 
+// A snapshot withheld because it covers only part of its block is counted once, where the cache
+// installs it. The next chunk completes the block, whose creation adopts the short snapshot page
+// of the partial block it replaces; that adoption moves a counted page and must not count it again,
+// while the full snapshot installed on the completed block is published.
+TEST_F(ReplayCacheTest, SuppressedRecurrentSnapshotsAreCountedOncePerInstall)
+{
+    auto const config = makeHybridEventConfig();
+    auto const streaming = std::make_shared<StreamingEventSink>(64);
+    streaming->setPublishRecurrentCheckpoints(true);
+    auto manager = std::make_shared<KvCacheManager>(config, streaming);
+    streaming->setTargetLifeCycle(manager->getLayerGroupId(LayerId{0}));
+
+    auto const tokens = makeTokens(8);
+    auto cache = manager->createKvCache({}, {}, 1);
+    ASSERT_TRUE(cache->resume(mStream));
+    ASSERT_TRUE(cache->resize(8));
+
+    // The first chunk ends two tokens into the second block: the snapshot lands on a partial block.
+    cache->commit(TokenSpan{tokens.data(), 6}, /*isEnd=*/false);
+    EXPECT_EQ(streaming->getStats().recurrentCheckpointsSuppressed, 1);
+    EXPECT_EQ(streaming->getStats().recurrentCheckpointsStored, 0);
+
+    // The second chunk completes the block: the full block adopts the short page (not counted
+    // again) and the full snapshot installed on it is published as a checkpoint.
+    cache->commit(TokenSpan{tokens.data() + 6, 2}, /*isEnd=*/false);
+    auto const stats = streaming->getStats();
+    EXPECT_EQ(stats.recurrentCheckpointsSuppressed, 1);
+    EXPECT_EQ(stats.recurrentCheckpointsStored, 1);
+    cache->close();
+    manager->shutdown();
+}
+
 TEST_F(ReplayCacheTest, BufferedEventsAnnounceTheRecurrentLifeCycleOnlyWithTheOptIn)
 {
     auto const config = makeHybridEventConfig();

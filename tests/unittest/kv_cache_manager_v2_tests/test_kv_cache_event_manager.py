@@ -405,11 +405,15 @@ def test_native_streaming_sink_tags_recurrent_checkpoints(
         _add_streaming_stored_block(event_sink, partial)  # partial block: nothing published
         assert manager.stored_blocks == 3
         assert manager.recurrent_checkpoints_stored == 1
-        # Both the short snapshot on the full block and the snapshot on the partial block are
-        # suppressed, each counted once; re-announcing them does not count them again.
-        assert manager.recurrent_checkpoints_suppressed == 2
-        _add_streaming_stored_block(event_sink, short_snapshot)
+        # Announcing a block does not count its withheld snapshots; an install does, once.
+        assert manager.recurrent_checkpoints_suppressed == 0
+        # A short snapshot page on a full block, then a snapshot on a partial block.
         _add_streaming_stored_life_cycle(event_sink, short_snapshot, 1)
+        _add_streaming_stored_life_cycle(event_sink, partial, 1)
+        assert manager.recurrent_checkpoints_suppressed == 2
+        # Re-announcing the blocks (page adoption, orphan re-attach, target restore) moves the
+        # same pages and is not an install: no double count.
+        _add_streaming_stored_block(event_sink, short_snapshot)
         _add_streaming_stored_block(event_sink, partial)
         assert manager.recurrent_checkpoints_suppressed == 2
         assert manager.non_target_life_cycles_ignored == 0
@@ -468,8 +472,10 @@ def test_native_streaming_sink_tags_recurrent_checkpoints(
         assert manager.removed_blocks == 1
 
         # A checkpoint whose attention parent is no longer published is not published either
-        # (it would read as a root block): withdraw the parent's target page, withdraw and
-        # re-announce the child's snapshot, expect only the parent's attention removal.
+        # (it would read as a root block). Withdraw the parent's target page, withdraw and
+        # re-announce the child's snapshot: only the removals are published, and the skip is
+        # recorded as a dropped event like the attention path does.
+        assert manager.dropped_events == 0
         _add_streaming_removed_life_cycle(event_sink, first, 0)
         _add_streaming_removed_life_cycle(event_sink, second, 1)
         _add_streaming_stored_life_cycle(event_sink, second, 1)
@@ -482,6 +488,29 @@ def test_native_streaming_sink_tags_recurrent_checkpoints(
         assert manager.recurrent_checkpoints_stored == 3
         assert manager.recurrent_checkpoints_removed == 3
         assert manager.removed_blocks == 2
+        assert manager.dropped_events == 1
+
+        # Re-storing the parent's target page brings the child's checkpoint back with it.
+        _add_streaming_stored_life_cycle(event_sink, first, 0)
+        manager.flush_iteration_events()
+        events = published[-1].events
+        assert [type(e).__name__ for e in events] == ["BlockStored", "BlockStored"]
+        assert [e.group_idx for e in events] == [None, 1]
+        assert events[0].block_hashes == [first_hash]
+        assert events[1].block_hashes == [second_hash]
+        assert events[1].parent_block_hash == first_hash
+        assert events[1].kv_cache_spec_kind == "mamba"
+        assert manager.recurrent_checkpoints_stored == 4
+        assert manager.dropped_events == 1
+
+        # Withdrawing and restoring only a target page keeps the snapshot page it carries: the
+        # restore moves a counted page and counts nothing.
+        assert manager.recurrent_checkpoints_suppressed == 2
+        _add_streaming_removed_life_cycle(event_sink, short_snapshot, 0)
+        _add_streaming_stored_life_cycle(event_sink, short_snapshot, 0)
+        assert manager.recurrent_checkpoints_suppressed == 2
+        assert manager.recurrent_checkpoints_stored == 4
+        assert manager.dropped_events == 1
     finally:
         manager.shutdown()
 
