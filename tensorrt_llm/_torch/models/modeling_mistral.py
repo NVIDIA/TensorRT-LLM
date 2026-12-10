@@ -56,6 +56,7 @@ from tensorrt_llm.inputs.media_io import convert_image_mode
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalItemPartition, MultimodalParams)
+from tensorrt_llm.inputs.multimodal_data import ImageData
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.logger import logger
@@ -347,7 +348,10 @@ class MistralCommonImageProcessor:
 
     @staticmethod
     def pil_image_size(image: Any) -> Tuple[int, int]:
-        """The ``(width, height)`` of an image in any form ``to_pil_image`` takes."""
+        """The ``(width, height)`` of an image in any form ``to_pil_image`` takes,
+        or of one that the chat loader handed over with the digest of its bytes."""
+        if isinstance(image, ImageData):
+            image = image.image
         if isinstance(image, Image.Image):
             return image.size
         if isinstance(image, torch.Tensor) and image.ndim == 3:

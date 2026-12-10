@@ -45,11 +45,12 @@ from tensorrt_llm.grpc.openengine.servicer import OpenEngineInferenceServicer  #
 from tensorrt_llm.inputs import media_io  # noqa: E402
 from tensorrt_llm.inputs.media_io import MediaFetchError  # noqa: E402
 from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams  # noqa: E402
-from tensorrt_llm.inputs.multimodal_data import AudioData, VideoData  # noqa: E402
+from tensorrt_llm.inputs.multimodal_data import AudioData, ImageData, VideoData  # noqa: E402
 from tensorrt_llm.inputs.registry import (  # noqa: E402
     MULTIMODAL_PLACEHOLDER_REGISTRY,
     BaseMultimodalInputProcessor,
     DefaultInputProcessor,
+    create_input_processor_with_hash,
 )
 from tensorrt_llm.llmapi.llm import PreprocessedInputs  # noqa: E402
 
@@ -86,6 +87,13 @@ def _set_video_runtime_available(monkeypatch, available: bool) -> None:
             handler.reserves_decoded_bytes,
         ),
     )
+
+
+class _ImageLoader:
+    """Base of the image loader doubles. OpenEngine asks its loader for sourced images."""
+
+    def sourced(self):
+        return self
 
 
 class _ImageConfig:
@@ -481,7 +489,7 @@ async def test_prompt_validation_token_ids_are_reused_only_on_compatible_paths(
     llm = _ImageLlm(capability_llm.input_processor, capability_llm._hf_model_config)
     monkeypatch.setattr(llm.input_processor, "supports_token_id_mm_expansion", compatible)
 
-    class ImageIo:
+    class ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             return cls()
@@ -1352,7 +1360,7 @@ async def test_image_sources_preserve_order_and_uuid(image_llm, monkeypatch):
     llm, _ = image_llm
     created_with = []
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             created_with.append((defaults, runtime))
@@ -1410,11 +1418,73 @@ async def test_image_sources_preserve_order_and_uuid(image_llm, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_image_sources_share_the_digest_of_python_input(image_llm, monkeypatch):
+    """One file is one item as raw bytes, a data URI, a URL and Python input."""
+    from PIL import Image
+
+    class _Processor(_ImageInputProcessor):
+        def call_with_text_prompt(self, inputs, sampling_params):
+            # Token 101 is outside the vocabulary: the run of the image.
+            return [10, 101, 20], {"multimodal_data": {"image": {}}}
+
+        def get_vocab_size(self):
+            return 100
+
+        def get_mm_token_ids(self):
+            return None
+
+    def encode(**options):
+        buffer = BytesIO()
+        Image.new("RGB", (4, 2), (10, 30, 50)).save(buffer, "PNG", **options)
+        return buffer.getvalue()
+
+    png, recoded = encode(), encode(compress_level=0)
+    assert png != recoded
+    assert Image.open(BytesIO(png)).tobytes() == Image.open(BytesIO(recoded)).tobytes()
+
+    async def no_session():
+        return None
+
+    async def fetch(url, session=None):
+        return png
+
+    monkeypatch.setattr(media_io, "_get_aiohttp_session", no_session)
+    monkeypatch.setattr(media_io, "_safe_aiohttp_get", fetch)
+    llm, _ = image_llm
+    llm.input_processor = _Processor(llm._hf_model_config)
+    process = create_input_processor_with_hash(llm.input_processor)
+
+    def digests(inputs):
+        return process(inputs, None)[1]["multimodal_input"].multimodal_hashes
+
+    async def served(**source):
+        item = generation_pb2.MediaItem(
+            modality=generation_pb2.MODALITY_IMAGE, uuid="item", **source
+        )
+        request = generation_pb2.GenerateRequest(prompt="<image_1> describe", media=[item])
+        return digests(await request_mapping._input_from_request(request, llm))
+
+    direct = digests(
+        {
+            "prompt": "<image_1> describe",
+            "multi_modal_data": {"image": [png]},
+            "multi_modal_uuids": {"image": ["item"]},
+        }
+    )
+    data_uri = "data:image/png;base64," + base64.b64encode(png).decode()
+    assert await served(raw_bytes=png) == direct
+    assert await served(data_uri=data_uri) == direct
+    assert await served(url="https://example.com/image.png") == direct
+    # The same pixels in another encoding are another item.
+    assert await served(raw_bytes=recoded) != direct
+
+
+@pytest.mark.asyncio
 async def test_media_sources_preserve_global_order(image_video_audio_llm, monkeypatch):
     created_with = []
     audio_sources = []
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             created_with.append(("image", defaults, runtime))
@@ -1656,7 +1726,7 @@ def test_media_description_validation_accepts_supported_sources(image_llm, sourc
 async def test_image_loading_has_a_bounded_concurrency(image_llm, monkeypatch):
     llm, _ = image_llm
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         active = 0
         maximum_active = 0
 
@@ -1700,7 +1770,7 @@ async def test_image_loading_cancels_siblings_after_a_failure(image_llm, monkeyp
     slow_started = asyncio.Event()
     slow_cancelled = asyncio.Event()
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             return cls()
@@ -1779,13 +1849,14 @@ async def test_model_capability_is_checked_before_media_count_limit():
 async def test_total_decoded_image_bytes_are_bounded(image_llm, monkeypatch):
     llm, _ = image_llm
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             return cls()
 
         async def async_load_bytes(self, data):
-            return np.zeros((2, 2, 3), dtype=np.uint8)
+            # As the sourced loader returns it: the image inside is charged.
+            return ImageData(np.zeros((2, 2, 3), dtype=np.uint8), "00")
 
     monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     monkeypatch.setattr(request_mapping, "_MAX_TOTAL_DECODED_MEDIA_BYTES", 20)
@@ -1847,7 +1918,7 @@ async def test_concurrent_video_loads_share_budget_before_allocation(image_video
 async def test_image_mapping_supports_token_ids(image_llm, monkeypatch):
     llm, _ = image_llm
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             return cls()
@@ -1882,7 +1953,7 @@ async def test_generate_submits_image_and_reports_expanded_prompt_usage(image_ll
         capability_llm._hf_model_config,
     )
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             return cls()
@@ -1953,7 +2024,7 @@ async def test_placeholder_mismatch_does_not_poison_hashing(
     }
     decoder_creations = 0
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             nonlocal decoder_creations
@@ -2033,7 +2104,7 @@ async def test_media_preprocessing_is_offloaded_and_abort_aware(
     preprocess_calls = []
     submitted = []
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             return cls()
@@ -2187,7 +2258,7 @@ async def test_preprocessing_errors_are_classified(image_llm, monkeypatch, error
     capability_llm, _ = image_llm
     llm = _ImageLlm(capability_llm.input_processor, capability_llm._hf_model_config)
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             return cls()
@@ -2238,7 +2309,7 @@ async def test_duplicate_request_id_is_reserved_while_media_loads(image_llm, mon
     load_count = 0
     block_load = True
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             return cls()
@@ -2310,7 +2381,7 @@ async def test_media_loading_stops_for_coordinator_abort_or_rpc_cancellation(
     load_cancelled = asyncio.Event()
     block_load = True
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             return cls()
@@ -2383,7 +2454,7 @@ async def test_coordinator_abort_before_reservation_binding_prevents_media_loadi
     )
     decoder_creations = 0
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             nonlocal decoder_creations
@@ -2487,7 +2558,7 @@ async def test_generate_maps_transient_media_fetch_to_failed_precondition(
         capability_llm._hf_model_config,
     )
 
-    class _ImageIo:
+    class _ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             return cls()
@@ -2647,7 +2718,7 @@ async def test_image_e_pd_over_grpc_uses_encoder_cache_without_downstream_fetch(
     monkeypatch.setenv("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR", str(tmp_path))
     calls = []
 
-    class ImageIo:
+    class ImageIo(_ImageLoader):
         @classmethod
         def create(cls, defaults, runtime):
             return cls()
@@ -2989,7 +3060,9 @@ async def test_openengine_generate_accepts_kimi_media_pad_token_ids(monkeypatch)
         request_mapping,
         "ImageMediaIO",
         SimpleNamespace(
-            create=lambda *_a: SimpleNamespace(async_load_bytes=lambda d: load_img(None, d))
+            create=lambda *_a: SimpleNamespace(
+                sourced=lambda: SimpleNamespace(async_load_bytes=lambda d: load_img(None, d))
+            )
         ),
     )
     llm = _ImageLlm(processor, config)
