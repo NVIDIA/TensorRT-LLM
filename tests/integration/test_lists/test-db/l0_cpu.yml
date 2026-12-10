@@ -15,6 +15,7 @@ l0_cpu:
       orchestrator: mpi
   tests:
   - unittest/_torch/sampler/test_beam_search.py
+  - unittest/_torch/sampler/test_logits_logprobs.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_collective_launcher_cleanup.py
   # MiniMax-M3.1-Flash Rubin tp2ctx target: its device-free (cpu_only) tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx
@@ -88,6 +89,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default
   - unittest/_torch/pyexecutor
   - unittest/_torch/executor/test_handle_responses_fast_path.py
+  - unittest/_torch/sampler/test_greedy_tokens.py
   - unittest/_torch/sampler/test_stop_criteria.py
   - unittest/test_startup.py
   - unittest/test_unified_cache.py
@@ -172,6 +174,7 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_dynamic_batching.py
   - unittest/_torch/visual_gen/test_cuda_graph_cache.py
   - unittest/_torch/visual_gen/test_executor_lifecycle.py
+  - unittest/_torch/visual_gen/test_executor_memory_monitor.py
   - unittest/_torch/visual_gen/test_fastwan_dmd_math.py
   - unittest/_torch/visual_gen/test_flux2_load_weights.py
   - unittest/_torch/visual_gen/test_flux3_bfl_keys.py
@@ -314,6 +317,7 @@ l0_cpu:
   - unittest/llmapi/apps/test_musespark_serve_extensions.py
   - unittest/llmapi/apps/test_qwen4_serve_extensions.py
   - unittest/llmapi/apps/test_musespark_tool_parser.py
+  - unittest/llmapi/apps/test_qwen3_8_serve_extensions.py
   - unittest/llmapi/apps/test_openai_chat_disagg_multimodal.py
   - unittest/llmapi/apps/test_openai_chat_multimodal_prompt.py
   - unittest/llmapi/apps/test_openai_input_metrics.py
@@ -582,8 +586,9 @@ l0_cpu:
   # The Kimi K3 SM107 targets' cpu_only cases: CuTe DSL hint tables, the FP4 MLA
   # decode plan geometry, each target's constants and model defaults, the routing
   # of the recipes' mappings, the context MLA split-K dispatch gates, the
-  # drafter's binding to the unified draft KV layers and the targets' cache
-  # manager (KDA mid-chunk snapshots, on stubs).
+  # drafter's binding to the unified draft KV layers, the targets' cache
+  # manager (KDA mid-chunk snapshots, on stubs) and the engine's breakable CUDA
+  # graph check on the targets' KDA layers.
   # Its GPU tests are in l0_gr100.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/attention/test_k3_fp4_mla_decode.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/attention/test_k3_fp4_mla_plan_splits.py
@@ -593,6 +598,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix16_moetp16ep1
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__tp1
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/test_k3_sm107_routing.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/test_k3_sm107_kda_breakable_cuda_graph.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/dspark/test_k3_unified_draft_binding.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/dspark/test_k3_target_head_rows.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/cache/test_k3_sm107_cache_manager.py
@@ -613,6 +619,7 @@ l0_cpu:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_routing.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_minimax_h3_vsa.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_skip_softmax_threshold.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_prims_selection.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels/test_minimax_h3_fused_adaln.py

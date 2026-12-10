@@ -763,14 +763,14 @@ files = [
 
 [[package]]
 name = "filelock"
-version = "4.4.0"
+version = "4.4.2"
 description = "A platform independent file lock."
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "filelock-4.4.0-py3-none-any.whl", hash = "sha256:3f358d2245d3f320aded769a649944f75dfa20471b071d2f3ae2702b7c5f1029"},
-    {file = "filelock-4.4.0.tar.gz", hash = "sha256:231bf6e3e9e5802ef2f37bc67e03d0d8e9f2464090f31799f209bd49a9932aff"},
+    {file = "filelock-4.4.2-py3-none-any.whl", hash = "sha256:6387bd4d45630542a034e393a66e014c9b65a31c5f384b8bdbe383084d9ff55d"},
+    {file = "filelock-4.4.2.tar.gz", hash = "sha256:e7b6e583ddc6ed5c6989122d4d01ce7b3f7a7fbcf1399397cb6a35b0bec849ce"},
 ]
 
 [[package]]

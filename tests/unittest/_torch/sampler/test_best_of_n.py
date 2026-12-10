@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import os
 
 import pytest
@@ -45,9 +48,7 @@ def llm():
 @force_ampere  # Save H100 resource
 @pytest.mark.parametrize("n", [1, 2, 3])
 def test_create_child_request(n: int):
-    sampling_config = SamplingConfig()
-    setattr(sampling_config, 'top_p', [0.9])
-    setattr(sampling_config, 'num_return_sequences', n)
+    sampling_config = SamplingConfig(top_p=0.9, num_return_sequences=n)
 
     parent = LlmRequest(
         request_id=1,
