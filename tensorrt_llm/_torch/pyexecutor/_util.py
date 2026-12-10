@@ -6168,6 +6168,10 @@ def create_torch_sampler_args(
                      speculative_config.max_draft_len)
     max_total_draft_tokens = (0 if speculative_config is None else
                               speculative_config.tokens_per_gen_step - 1)
+    has_speculative_draft_tokens = (
+        speculative_config is not None
+        and speculative_config.spec_dec_mode.has_spec_drafter()
+        and max_total_draft_tokens > 0)
 
     return TorchSampler.Args(
         max_seq_len=max_seq_len,
@@ -6179,6 +6183,7 @@ def create_torch_sampler_args(
         enable_async_worker=enable_async_worker,
         enable_speculative_beam_history_d2h=enable_speculative_beam_history_d2h,
         watermark_config=watermark_config,
+        has_speculative_draft_tokens=has_speculative_draft_tokens,
     )
 
 
