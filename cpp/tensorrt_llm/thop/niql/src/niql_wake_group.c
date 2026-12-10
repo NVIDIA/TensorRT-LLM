@@ -41,7 +41,8 @@
 #include <sys/socket.h>
 
 #if !defined(MSG_NOSIGNAL)
-#define MSG_NOSIGNAL 0 /* Darwin: callers set SO_NOSIGPIPE on their sockets */
+/* Darwin: callers set SO_NOSIGPIPE on their sockets */
+#define MSG_NOSIGNAL 0
 #endif
 
 struct niql_wake_group {
@@ -80,7 +81,7 @@ niql_wake_group_create(const niql_wake_group_opts *o, niql_wake_group **out) {
         if (!ep->connected) {
             return -ENOTCONN;
         }
-        if (!(ep->role & NIQL_REMOTE_ROLE_SEND) ||
+        if (!niqlr_sends(ep) ||
             (ep->transport != NIQL_REMOTE_VERBS && ep->transport != NIQL_REMOTE_TCP)) {
             return -EOPNOTSUPP;
         }

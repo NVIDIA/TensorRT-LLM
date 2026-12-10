@@ -41,6 +41,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 /* ------------------------------------------------------------ the slice policy */
 int32_t
@@ -98,6 +99,26 @@ idle_value(const char *root, int cpu, int state, const char *name) {
     return end == buf || v < 0 ? -1 : v;
 }
 
+/* A state a CPU may enter: its disable reads 0, or it has none (a kernel without the attribute
+ * cannot disable one state). One whose disable exists but can't be read or parsed is unknown, and
+ * not counted, so the deepest state is never one that CPU may have disabled. */
+static int
+idle_enabled(const char *root, int cpu, int state) {
+    char path[512];
+    if (snprintf(path,
+                 sizeof path,
+                 "%s/sys/devices/system/cpu/cpu%d/cpuidle/state%d/disable",
+                 root,
+                 cpu,
+                 state) >= (int)sizeof path) {
+        return 0;
+    }
+    if (access(path, F_OK) != 0 && errno == ENOENT) {
+        return 1;
+    }
+    return idle_value(root, cpu, state, "disable") == 0;
+}
+
 int32_t
 niql_idle_deepest(const char *sys_root,
                   const uint64_t *cpus,
@@ -128,8 +149,8 @@ niql_idle_deepest(const char *sys_root,
                 if (rk < 0 || xk < 0) {
                     break;
                 }
-                if (idle_value(root, cpu, k, "disable") > 0) {
-                    continue; /* a disabled state is never entered */
+                if (!idle_enabled(root, cpu, k)) {
+                    continue; /* a disabled state is never entered; an unknown one may not be */
                 }
                 on |= 1u << k;
                 r_min[k] = (uint32_t)rk < r_min[k] ? (uint32_t)rk : r_min[k];

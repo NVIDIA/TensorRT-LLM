@@ -1059,33 +1059,53 @@ route_of(const topo_route *r, int n, uint32_t ip) {
     return best >= 0 ? r[best].ifname : NULL;
 }
 
+/* The storage scan's room: distinct file-system server addresses, and the mount table it reads. */
+#define STORAGE_IPS 256
+#define STORAGE_MOUNTINFO_MAX (8u << 20)
+/* Why every card or path it didn't mark is unchecked when the scan could not read every mount. */
+#define STORAGE_SCAN_FULL "the mounts name more than 256 file-system servers"
+#define STORAGE_SCAN_LONG "the mount table is longer than 8 MiB"
+
+/* One server address, once: a server many mounts name takes one place. With max held, another one
+ * sets *full (the scan is incomplete). */
 static void
-storage_ip(const char *text, size_t len, uint32_t *ips, int *n, int max) {
+storage_ip(const char *text, size_t len, uint32_t *ips, int *n, int max, int *full) {
     char a[64];
     struct in_addr in;
-    if (!len || len >= sizeof a || *n == max) {
+    if (!len || len >= sizeof a) {
         return;
     }
     memcpy(a, text, len);
     a[len] = 0;
-    if (inet_pton(AF_INET, a, &in) == 1) {
-        ips[(*n)++] = in.s_addr;
+    if (inet_pton(AF_INET, a, &in) != 1) {
+        return;
     }
+    for (int k = 0; k < *n; ++k) {
+        if (ips[k] == in.s_addr) {
+            return;
+        }
+    }
+    if (*n == max) {
+        *full = 1;
+        return;
+    }
+    ips[(*n)++] = in.s_addr;
 }
 
 /* The netdevs that reach a mounted network file system's server (/proc/self/mountinfo): each Lustre
  * NID's address and each NFS, CIFS or Ceph mount's addr= or monitor address, through the main
- * table's longest matching route. Names are not looked up. */
-static void
+ * table's longest matching route. Names are not looked up. NULL when the scan read every mount;
+ * else why it is incomplete (more servers than STORAGE_IPS, or a mount table past
+ * STORAGE_MOUNTINFO_MAX), so a caller says unchecked, never clean, for what it didn't mark. */
+static const char *
 topo_storage(const char *root, const topo_route *r, int nr, topo_nds *storage) {
-    char *text = read_all(root, "/proc/self/mountinfo", 8u << 20);
+    char *text = read_all(root, "/proc/self/mountinfo", STORAGE_MOUNTINFO_MAX);
     if (!text) {
-        return;
+        return NULL;
     }
-
-    enum { MAX_IPS = 256 };
-
-    uint32_t ips[MAX_IPS];
+    const int long_ = strlen(text) >= STORAGE_MOUNTINFO_MAX; /* read_all stops there: more follow */
+    int full = 0;
+    uint32_t ips[STORAGE_IPS];
     int n = 0;
     char *save = NULL;
     for (char *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
@@ -1101,19 +1121,19 @@ topo_storage(const char *root, const topo_route *r, int nr, topo_nds *storage) {
                 while (q > source && (isdigit((unsigned char)q[-1]) || q[-1] == '.')) {
                     --q;
                 }
-                storage_ip(q, (size_t)(at - q), ips, &n, MAX_IPS);
+                storage_ip(q, (size_t)(at - q), ips, &n, STORAGE_IPS, &full);
             }
         } else if (!strncmp(fstype, "nfs", 3) || !strcmp(fstype, "cifs") ||
                    !strcmp(fstype, "smb3")) {
             for (char *a = strstr(opts, "addr="); a; a = strstr(a + 5, "addr=")) {
                 if (a == opts || a[-1] == ',') { /* addr=, not clientaddr= */
-                    storage_ip(a + 5, strcspn(a + 5, ","), ips, &n, MAX_IPS);
+                    storage_ip(a + 5, strcspn(a + 5, ","), ips, &n, STORAGE_IPS, &full);
                 }
             }
         } else if (!strcmp(fstype, "ceph")) {
             char *end = strstr(source, ":/");
             for (char *q = source; q && (!end || q < end);) {
-                storage_ip(q, strcspn(q, ",:"), ips, &n, MAX_IPS);
+                storage_ip(q, strcspn(q, ",:"), ips, &n, STORAGE_IPS, &full);
                 char *c = strchr(q, ',');
                 q = c ? c + 1 : NULL;
             }
@@ -1126,6 +1146,7 @@ topo_storage(const char *root, const topo_route *r, int nr, topo_nds *storage) {
             nds_add(storage, ifn, strlen(ifn));
         }
     }
+    return long_ ? STORAGE_SCAN_LONG : full ? STORAGE_SCAN_FULL : NULL;
 }
 
 /* The netdevs LNet's networks name (/sys/module/lnet/parameters/networks and ip2nets), as in
@@ -1356,6 +1377,14 @@ stor_cpy(char *dst, size_t cap, const char *src, size_t len) {
 static stor_mark *
 stor_add(stor_host *h, const char *netdev, const char *device, int port, uint32_t flag) {
     if (h->nmarks == STOR_MARKS) {
+        /* rc8.26.3: a signal past the room is not dropped silently: the scan is incomplete, so
+         * every card is unchecked, never clean */
+        if (!h->inconclusive[0]) {
+            stor_fmt(h->inconclusive,
+                     sizeof h->inconclusive,
+                     "more storage signals than the scan holds (%d)",
+                     STOR_MARKS);
+        }
         return NULL;
     }
     stor_mark *m = &h->marks[h->nmarks++];
@@ -1665,9 +1694,13 @@ ip_of(const char *text, size_t len, uint32_t *ip) {
  * the RDMA-capable file systems mounted. As topo_storage reads them: no name lookups. */
 static void
 stor_mounts(const char *root, const topo_route *r, int nr, stor_host *h) {
-    char *text = read_all(root, "/proc/self/mountinfo", 8u << 20);
+    char *text = read_all(root, "/proc/self/mountinfo", STORAGE_MOUNTINFO_MAX);
     if (!text) {
         return;
+    }
+    if (strlen(text) >= STORAGE_MOUNTINFO_MAX && !h->inconclusive[0]) { /* more mounts follow */
+        stor_cpy(
+            h->inconclusive, sizeof h->inconclusive, STORAGE_SCAN_LONG, strlen(STORAGE_SCAN_LONG));
     }
 
     static const struct {
@@ -1727,20 +1760,24 @@ stor_mounts(const char *root, const topo_route *r, int nr, stor_host *h) {
             if (!ifn) {
                 continue;
             }
-            char a[INET_ADDRSTRLEN];
+            char a[INET_ADDRSTRLEN], detail[sizeof h->marks[0].detail];
             inet_ntop(AF_INET, &ips[k], a, sizeof a);
-            stor_mark *m = stor_add(h,
-                                    ifn,
-                                    NULL,
-                                    0,
-                                    rdma ? NIQL_REMOTE_CF_STORAGE | NIQL_REMOTE_CF_NFS_RDMA :
-                                           NIQL_REMOTE_CF_STORAGE);
+            const uint32_t flag =
+                rdma ? NIQL_REMOTE_CF_STORAGE | NIQL_REMOTE_CF_NFS_RDMA : NIQL_REMOTE_CF_STORAGE;
+            if (rdma) {
+                stor_fmt(detail, sizeof detail, "nfs-rdma %s", a);
+            } else {
+                stor_fmt(detail, sizeof detail, "fs-server %s (%.24s)", a, fstype);
+            }
+            /* rc8.26.3: a server many mounts name takes one mark, leaving room for every other */
+            int seen = 0;
+            for (int q = 0; q < h->nmarks && !seen; ++q) {
+                seen = h->marks[q].flag == flag && !strcmp(h->marks[q].netdev, ifn) &&
+                    !strcmp(h->marks[q].detail, detail);
+            }
+            stor_mark *m = seen ? NULL : stor_add(h, ifn, NULL, 0, flag);
             if (m) {
-                if (rdma) {
-                    stor_fmt(m->detail, sizeof m->detail, "nfs-rdma %s", a);
-                } else {
-                    stor_fmt(m->detail, sizeof m->detail, "fs-server %s (%.24s)", a, fstype);
-                }
+                stor_cpy(m->detail, sizeof m->detail, detail, strlen(detail));
             }
         }
     }
@@ -3340,7 +3377,7 @@ topo_run(const char *root,
     }
     int nroutes = topo_routes(root, routes, 512, defaults);
     topo_defaults6(root, defaults);
-    topo_storage(root, routes, nroutes, storage);
+    const char *sfull = topo_storage(root, routes, nroutes, storage);
     topo_lnet(root, lnet);
     /* Each card's evidence and never signals (and under the storage rule, its storage use), then
      * the caller's tier or reason. */
@@ -3350,9 +3387,11 @@ topo_run(const char *root,
     const uint32_t evidence = NIQL_REMOTE_CF_IB | NIQL_REMOTE_CF_L3MASTER |
         NIQL_REMOTE_CF_JOB_LISTED | NIQL_REMOTE_CF_PAIRED;
     const int srule = rule == NIQL_REMOTE_RULE_STORAGE;
+    /* An incomplete storage scan: each card it didn't mark is unchecked, under either rule */
     const uint32_t stored = srule ? NIQL_REMOTE_CF_STORAGE_USE | NIQL_REMOTE_CF_STORAGE_NET |
             NIQL_REMOTE_CF_UNCHECKED | NIQL_REMOTE_CF_NOT_RULED_OUT :
-                                    0;
+        sfull ? NIQL_REMOTE_CF_UNCHECKED :
+                0;
     for (int c = 0; c < t->ncards; ++c) {
         niql_remote_card *C = &t->cards[c];
         C->dist = mine ? topo_dist(&gpci[t->gpu], mine->numa, &cpci[c], C->numa) : 0;
@@ -3360,6 +3399,12 @@ topo_run(const char *root,
         C->flags |= job->set && job_listed(job, C->device, C->port) ? NIQL_REMOTE_CF_JOB_LISTED : 0;
         C->flags |= devices && list_pos(devices, C->device) >= 0 ? NIQL_REMOTE_CF_LISTED : 0;
         C->flags |= card_never(&cnds[c], defaults, storage, lnet);
+        if (sfull && !(C->flags & NIQL_REMOTE_CF_STORAGE)) {
+            C->flags |= NIQL_REMOTE_CF_UNCHECKED;
+        }
+    }
+    if (sfull && !srule) {
+        stor_cpy(t->inconclusive, sizeof t->inconclusive, sfull, strlen(sfull));
     }
     stor_host *h = NULL;
     stor_text *tx = NULL;
@@ -3370,6 +3415,9 @@ topo_run(const char *root,
             free(h), free(tx), free(routes), free(defaults), free(storage), free(lnet), free(job);
             free(gpci), free(cpci), free(cnds);
             return -ENOMEM;
+        }
+        if (sfull && !h->inconclusive[0]) { /* every card unchecked, with the reason */
+            stor_cpy(h->inconclusive, sizeof h->inconclusive, sfull, strlen(sfull));
         }
         stor_apply(h, t, cnds, tx);
     }
@@ -3645,6 +3693,11 @@ path_storage(const char *root, const char *dev, niql_remote_path *out) {
         free(cnds);
         return;
     }
+    /* A check that could not run concerns every netdev, as it does every card: unchecked, never
+     * clean, whether a card lists dev or not. */
+    if (h->inconclusive[0]) {
+        out->flags |= NIQL_REMOTE_CF_UNCHECKED;
+    }
     char found[160] = "", net[96] = "";
     for (int k = 0; k < h->nmarks; ++k) {
         if (!strcmp(h->marks[k].netdev, dev)) {
@@ -3701,6 +3754,10 @@ path_storage(const char *root, const char *dev, niql_remote_path *out) {
         }
         if (net[0]) {
             P("%sstorage-network (%s)", sep, net);
+            sep = "; ";
+        }
+        if (out->flags & NIQL_REMOTE_CF_UNCHECKED) {
+            P("%sstorage-unchecked (%.100s)", sep, h->inconclusive);
         }
 #undef P
     }
@@ -3747,24 +3804,44 @@ niqlr_sys_path_check(const char *root, uint32_t ip, uint32_t rule, niql_remote_p
         r = -ENOSPC;
         goto out;
     }
-    topo_storage(root, routes, nroutes, storage);
+    const char *sfull = topo_storage(root, routes, nroutes, storage);
     topo_lnet(root, lnet);
     out->flags = (nds_has(defaults, dev, len) ? NIQL_REMOTE_CF_DEFAULT_ROUTE : 0) |
         (nds_has(storage, dev, len) ? NIQL_REMOTE_CF_STORAGE : 0) |
         (nds_has(lnet, dev, len) ? NIQL_REMOTE_CF_LNET : 0);
+    /* An incomplete storage scan: a path it didn't mark may reach a server it dropped */
+    if (sfull && !(out->flags & NIQL_REMOTE_CF_STORAGE)) {
+        out->flags |= NIQL_REMOTE_CF_UNCHECKED;
+    }
     memcpy(out->netdev, dev, len + 1);
     if (rule == NIQL_REMOTE_RULE_STORAGE) {
         path_storage(root, out->netdev, out);
     } else {
-        stor_fmt(out->reason,
-                 sizeof out->reason,
-                 "%s%s%s%s%s",
-                 out->flags & NIQL_REMOTE_CF_DEFAULT_ROUTE ? "default-route" : "",
-                 out->flags & NIQL_REMOTE_CF_DEFAULT_ROUTE && out->flags & ~0x10u ? ", " : "",
-                 out->flags & NIQL_REMOTE_CF_STORAGE ? "storage" : "",
-                 out->flags & NIQL_REMOTE_CF_STORAGE && out->flags & NIQL_REMOTE_CF_LNET ? ", " :
-                                                                                           "",
-                 out->flags & NIQL_REMOTE_CF_LNET ? "lnet" : "");
+        /* The never rules that hold, in order: "default-route, storage, lnet", then an incomplete
+         * storage scan's "storage-unchecked (why)" */
+        static const struct {
+            uint32_t flag;
+            const char *word;
+        } words[] = {{NIQL_REMOTE_CF_DEFAULT_ROUTE, "default-route"},
+                     {NIQL_REMOTE_CF_STORAGE, "storage"},
+                     {NIQL_REMOTE_CF_LNET, "lnet"}};
+
+        out->reason[0] = 0;
+        for (size_t k = 0; k < sizeof words / sizeof words[0]; ++k) {
+            const size_t l = strlen(out->reason);
+            if (out->flags & words[k].flag) {
+                stor_fmt(
+                    out->reason + l, sizeof out->reason - l, "%s%s", l ? ", " : "", words[k].word);
+            }
+        }
+        if ((out->flags & NIQL_REMOTE_CF_UNCHECKED) && sfull) {
+            const size_t l = strlen(out->reason);
+            stor_fmt(out->reason + l,
+                     sizeof out->reason - l,
+                     "%sstorage-unchecked (%.100s)",
+                     l ? ", " : "",
+                     sfull);
+        }
     }
     const uint32_t f = out->flags;
     out->why = f & NIQL_REMOTE_CF_DEFAULT_ROUTE ? NIQL_REMOTE_X_DEFAULT_ROUTE :

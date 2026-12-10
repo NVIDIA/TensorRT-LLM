@@ -445,6 +445,9 @@ class _Info(ctypes.Structure):
         ("tcp_pin", ctypes.c_int32),
         ("tcp_pin_why", ctypes.c_int32),
         ("tcp_dev", ctypes.c_char * 32),
+        # NIQL rc8.26.3 (appended): a receiving TCP endpoint's listener ports, 0 for none.
+        ("tcp_port", ctypes.c_uint32),
+        ("tcp_pin_port", ctypes.c_uint32),
     ]
 
 
@@ -1593,7 +1596,8 @@ class Channel:
         ``tcp_pin`` (1 pinned, 0 not asked, -1 asked but on the plain path),
         its reason when a pin was asked (``tcp_pin_why``: NIQL's name, or its
         number when this helper's pair library is refused; else ``""``) and
-        device (``tcp_dev``).
+        device (``tcp_dev``); a receiving TCP channel's listener ports
+        (``tcp_port`` and ``tcp_pin_port``, 0 for none).
         """
         info = _Info(size=ctypes.sizeof(_Info))
         self._lib.info_get(self._ep, ctypes.byref(info))
@@ -1619,6 +1623,8 @@ class Channel:
             "tcp_pin": info.tcp_pin,
             "tcp_pin_why": why,
             "tcp_dev": info.tcp_dev.decode(),
+            "tcp_port": info.tcp_port,
+            "tcp_pin_port": info.tcp_pin_port,
         }
 
     def stats(self) -> dict[str, int]:

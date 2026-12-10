@@ -150,7 +150,15 @@ struct niql_remote {
     int pin_vrf, pin_on_plain;
     int32_t tcp_pin, tcp_pin_why;
     char tcp_dev[32];
+    int pin_strict; /* NIQL_REMOTE_EP_PIN_STRICT: never dial the plain listener (rc8.26.3) */
 };
+
+/* An end that may send data: the SEND role here, and a peer that posts receives. A SEND-only peer
+ * has none, so on VERBS a post would retry receiver-not-ready without end (rc8.26.3). */
+static inline int
+niqlr_sends(const niql_remote *ep) {
+    return (ep->role & NIQL_REMOTE_ROLE_SEND) && (ep->peer_role & NIQL_REMOTE_ROLE_RECV);
+}
 
 /* ------------------------------------------------------- sysfs and procfs */
 /* All paths are prefixed with the domain's sys_root (tests: a fake tree). */
