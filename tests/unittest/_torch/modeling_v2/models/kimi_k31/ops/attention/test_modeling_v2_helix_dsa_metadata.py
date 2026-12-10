@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Helix CP on the engine's DSA metadata: ``HelixDSAMetadataMixin`` (``dsa_metadata.py``) and the general target's
-Helix pieces (``helix.py``: ``K31HelixDSAMetadata``, the decode Top-K).
+Helix pieces (``helix.py``: ``K31HelixDSAMetadata``, the decode Top-K, the attention call).
 
 CPU: the rank-local lengths under Helix, in the indexer K-cache table and in every length-taking preparation step;
 the token-sparse view; the decode Top-K's Helix bounds and CP merge; which deployments and steps the key-sharded
-decode Top-K serves.
+decode Top-K serves; the attention call that takes a sparse prediction made ahead of it.
 """
 
 from types import SimpleNamespace
@@ -16,6 +16,7 @@ import torch
 __extra_import_path__ = ["."]
 from _rubin_dsa_metadata_util import bare  # noqa: E402
 
+from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import helix
@@ -351,3 +352,110 @@ def test_key_shard_leaves_other_steps_to_the_all_gather_merge(change):
     assert md._helix_key_shard_served and md.helix_key_shard_next_n == 0
     # The engine's decode branch then fills the rows; the hook touches nothing.
     assert helix._helix_key_shard_top_k(None, 8, md, None, None, None, 3, 30) is False
+
+
+# --- the attention call and a prediction made ahead of it ---
+
+
+class _PredictingBackend:
+    """The engine backend's two calls the Helix attention makes: ``forward`` asks ``sparse_attn_predict`` for the
+    call's sparse indices, as the engine's ``prepare_sparse_runtime_params`` does."""
+
+    def __init__(self) -> None:
+        self.own = []
+        self.attended = []
+        self.fail = False
+
+    def sparse_attn_predict(self, q, k, metadata, forward_args):
+        self.own.append(
+            (
+                metadata._token_sparse_call,
+                forward_args.attention_input_type,
+                forward_args.sparse_backend_args,
+            )
+        )
+        return (torch.full((q.shape[0], 2), len(self.own)), None)
+
+    def forward(self, q, k, v, metadata, forward_args=None):
+        assert k is None and v is None and metadata._token_sparse_call
+        if self.fail:
+            raise RuntimeError("the attention failed")
+        self.attended.append(self.sparse_attn_predict(q, k, metadata, forward_args))
+        return q
+
+
+def _predicting_mla(monkeypatch):
+    backend = _PredictingBackend()
+    helix._take_predicted_top_k(backend)
+    # The CP combine is the exchange test's (test_modeling_v2_helix): this rank's partial passes through.
+    monkeypatch.setattr(helix, "helix_target_combine", lambda partial, *args: partial)
+    mla = SimpleNamespace(
+        mqa=backend,
+        num_heads_attn=4,
+        num_heads_tp=3,
+        kv_lora_rank=8,
+        mapping=None,
+        aux_stream=None,
+        ln_events=None,
+    )
+    return mla, backend, bare(K31HelixDSAMetadata)
+
+
+_GENERATION = dict(attention_input_type=AttentionInputType.generation_only)
+
+
+@cpu_only
+def test_attention_call_predicts_without_a_prediction_made_ahead(monkeypatch):
+    mla, backend, md = _predicting_mla(monkeypatch)
+    q = torch.zeros(5, 6)
+    assert backend._k31_predicted_topk is None
+    assert helix.helix_mla_attention(mla, q, md, sparse_backend_args="args", **_GENERATION) is q
+    # One prediction, inside the call, with the call's forward arguments.
+    assert backend.own == [(True, AttentionInputType.generation_only, "args")]
+    assert torch.equal(backend.attended[0][0], torch.full((5, 2), 1))
+
+
+@cpu_only
+def test_attention_call_takes_the_prediction_made_ahead(monkeypatch):
+    mla, backend, md = _predicting_mla(monkeypatch)
+    q = torch.zeros(5, 6)
+    predicted = helix.helix_mla_predict(mla, q, md, sparse_backend_args="args", **_GENERATION)
+    # The backend's own prediction, as a token-sparse call of the step makes it; the mark does not outlive it.
+    assert backend.own == [(True, AttentionInputType.generation_only, "args")]
+    assert not md._token_sparse_call and backend._k31_predicted_topk is None
+
+    out = helix.helix_mla_attention(
+        mla, q, md, predicted=predicted, sparse_backend_args="args", **_GENERATION
+    )
+    assert out is q
+    # The call attended over the prediction made ahead: the same object, and no second prediction.
+    assert backend.attended[0] is predicted and len(backend.own) == 1
+    # The prediction served that call only: the next one predicts.
+    assert backend._k31_predicted_topk is None
+    helix.helix_mla_attention(mla, q, md, sparse_backend_args="args", **_GENERATION)
+    assert len(backend.own) == 2 and torch.equal(backend.attended[1][0], torch.full((5, 2), 2))
+
+
+@cpu_only
+def test_the_partials_take_the_prediction_made_ahead(monkeypatch):
+    # The call of a target that combines the partials itself (helix_mla_partials, then its own combine).
+    mla, backend, md = _predicting_mla(monkeypatch)
+    q = torch.zeros(5, 6)
+    predicted = helix.helix_mla_predict(mla, q, md, sparse_backend_args="args", **_GENERATION)
+    partial, stats = helix.helix_mla_partials(
+        mla, q, md, predicted=predicted, sparse_backend_args="args", **_GENERATION
+    )
+    assert partial is q and tuple(stats.shape) == (5, 4, 2)
+    assert backend.attended[0] is predicted and len(backend.own) == 1
+    assert backend._k31_predicted_topk is None and not md._token_sparse_call
+
+
+@cpu_only
+def test_a_failed_attention_call_drops_the_prediction_made_ahead(monkeypatch):
+    mla, backend, md = _predicting_mla(monkeypatch)
+    q = torch.zeros(5, 6)
+    predicted = helix.helix_mla_predict(mla, q, md, sparse_backend_args="args", **_GENERATION)
+    backend.fail = True
+    with pytest.raises(RuntimeError, match="the attention failed"):
+        helix.helix_mla_attention(mla, q, md, predicted=predicted, **_GENERATION)
+    assert backend._k31_predicted_topk is None and not md._token_sparse_call

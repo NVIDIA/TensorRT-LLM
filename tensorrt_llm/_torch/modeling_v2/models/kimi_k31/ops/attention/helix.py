@@ -4,7 +4,8 @@
 
 The general target's Helix context parallelism follows the engine's Helix support for Kimi K3, functional only: the
 causal LM's mapping swap (:func:`setup_helix_mappings`), the engine attention backend of each MLA layer
-(:func:`create_helix_attention`, :func:`helix_mla_attention`) and the CP combines below. The mapping swap, the target
+(:func:`create_helix_attention`, :func:`helix_mla_attention`, with :func:`helix_mla_predict` for a caller that
+predicts a call's Top-K ahead of it) and the CP combines below. The mapping swap, the target
 combine and its zero-KV masks are the engine's Kimi K3 / MLA code, copied here; the attention backend is the engine's.
 The engine's DSA metadata runs Helix through ``HelixDSAMetadataMixin`` (:class:`K31HelixDSAMetadata`, declared by
 :class:`K31HelixDSABackend`), and the engine indexer's decode Top-K takes the Helix merge of the CP ranks' selections
@@ -787,7 +788,8 @@ def create_helix_attention(
     when it grows (``_ensure_rope_table_size``, also bound as ``ensure_rope_table_size``, the name the MLA's generation
     RoPE calls). Its indexer takes the rotated channels and key-norm epsilon of the family DSA parameters
     (:func:`_take_family_indexer_settings`), the family DSA ops' calls (:func:`_take_family_indexer_calls`) and the
-    Helix decode Top-K (:func:`_take_helix_decode_top_k`).
+    Helix decode Top-K (:func:`_take_helix_decode_top_k`). A call of the backend takes a sparse prediction made ahead
+    of it (:func:`_take_predicted_top_k`).
     """
     backend = create_attention(backend_name, layer_idx, num_heads, head_dim, **kwargs)
     _install_identity_rope_table(backend)
@@ -795,7 +797,29 @@ def create_helix_attention(
         _take_family_indexer_settings(backend.indexer, kwargs.get("sparse_params"))
         _take_family_indexer_calls(backend.indexer)
         _take_helix_decode_top_k(backend.indexer)
+    _take_predicted_top_k(backend)
     return backend
+
+
+def _take_predicted_top_k(backend) -> None:
+    """Let ``backend``'s attention call take a sparse prediction made ahead of it.
+
+    The engine backend predicts a call's sparse attention indices inside the call (``sparse_attn_predict``: the
+    indexer's Top-K, under Helix this rank's share of the merged one, remapped to the latent pool). A caller with other
+    work to launch beside the indexer predicts ahead instead (:func:`helix_mla_predict`) and hands the result to the
+    call (:func:`helix_mla_partials`), which sets ``_k31_predicted_topk`` around it: the backend returns that where it
+    would predict (the family attention's ``_k31_predicted_topk``, here on the engine backend).
+    """
+    predict = backend.sparse_attn_predict
+
+    def sparse_attn_predict(q, k, metadata, forward_args):
+        predicted = backend._k31_predicted_topk
+        if predicted is not None:
+            return predicted
+        return predict(q, k, metadata, forward_args)
+
+    backend._k31_predicted_topk = None
+    backend.sparse_attn_predict = sparse_attn_predict
 
 
 def _install_identity_rope_table(backend) -> None:
@@ -1142,27 +1166,46 @@ def _helix_key_shard_top_k(
     return True
 
 
+def helix_mla_predict(mla, q: torch.Tensor, metadata, **kwargs):
+    """The sparse prediction of ``mla``'s next :func:`helix_mla_partials` call, made ahead of it: what the engine
+    backend's ``sparse_attn_predict`` returns for the call (this rank's share of each row's Top-K, in latent-pool
+    indices). Pass it to that call as ``predicted``.
+
+    ``q`` carries only the row count; ``kwargs`` are the call's ``attention_input_type`` and ``sparse_backend_args``.
+    For a call whose prediction reads nothing else of its forward arguments: an FP8 or BF16 latent pool without KV
+    offload (over an NVFP4 pool, and with offload, the prediction also fills the call's runtime parameters).
+    """
+    with metadata.token_sparse_call():
+        return mla.mqa.sparse_attn_predict(q, None, metadata, merge_attention_forward_args(None, kwargs))
+
+
 def helix_mla_partials(
-    mla, q: torch.Tensor, metadata, **kwargs
+    mla, q: torch.Tensor, metadata, *, predicted=None, **kwargs
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """``mla``'s absorbed attention over this Helix rank's CP-owned pages, before the CP combine: the partials
     ``[rows, num_heads_attn * kv_lora_rank]`` and their softmax statistics ``[rows, num_heads_attn, 2]``.
 
     The engine backend (``mla.mqa``, :func:`create_helix_attention`) attends and returns the statistics. ``kwargs``
-    are the backend's forward arguments, including the MLA scale keywords.
+    are the backend's forward arguments, including the MLA scale keywords. ``predicted`` is the call's sparse
+    prediction where the caller made it ahead (:func:`helix_mla_predict`); None: the call predicts.
     """
+    backend = mla.mqa
     stats = torch.empty((q.shape[0], mla.num_heads_attn, 2), device=q.device, dtype=torch.float32)
     kwargs["softmax_stats_tensor"] = stats
-    # A token-sparse MLA call: under Helix the backend attends one row per generation token, each as long as this
-    # rank's kept Top-K entries (``K31HelixDSAMetadata.token_major_gen_view``).
-    with metadata.token_sparse_call():
-        partial = mla.mqa.forward(
-            q,
-            None,
-            None,
-            metadata,
-            forward_args=merge_attention_forward_args(None, kwargs),
-        )
+    backend._k31_predicted_topk = predicted
+    try:
+        # A token-sparse MLA call: under Helix the backend attends one row per generation token, each as long as
+        # this rank's kept Top-K entries (``K31HelixDSAMetadata.token_major_gen_view``).
+        with metadata.token_sparse_call():
+            partial = backend.forward(
+                q,
+                None,
+                None,
+                metadata,
+                forward_args=merge_attention_forward_args(None, kwargs),
+            )
+    finally:
+        backend._k31_predicted_topk = None
     return partial, stats
 
 
@@ -1181,11 +1224,14 @@ def helix_mla_combine(mla, partial: torch.Tensor, stats: torch.Tensor, metadata)
     )
 
 
-def helix_mla_attention(mla, q: torch.Tensor, metadata, **kwargs) -> torch.Tensor:
+def helix_mla_attention(
+    mla, q: torch.Tensor, metadata, *, predicted=None, **kwargs
+) -> torch.Tensor:
     """``mla``'s absorbed attention on a Helix rank: ``[rows, num_heads_tp_cp * kv_lora_rank]``.
 
-    :func:`helix_mla_partials` attends over this rank's CP-owned pages; :func:`helix_mla_combine` exchanges the CP
-    partials and returns this rank's head shard.
+    :func:`helix_mla_partials` attends over this rank's CP-owned pages, with ``predicted`` where the caller made the
+    call's sparse prediction ahead; :func:`helix_mla_combine` exchanges the CP partials and returns this rank's head
+    shard.
     """
-    partial, stats = helix_mla_partials(mla, q, metadata, **kwargs)
+    partial, stats = helix_mla_partials(mla, q, metadata, predicted=predicted, **kwargs)
     return helix_mla_combine(mla, partial, stats, metadata)
