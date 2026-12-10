@@ -270,7 +270,7 @@ def test_sender_late_done_reports_physical_failure_only(
         receiver_slice_id=3,
         is_last_slice=False,
         meta_type=transfer_mod.WriteMetaType.AUX if auxiliary else transfer_mod.WriteMetaType.KV,
-        kv_result_report_token=b"t" * 32,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
     assert task.begin_physical_operation(7)
     if auxiliary:
@@ -298,7 +298,7 @@ def test_sender_late_done_reports_physical_failure_only(
     assert dealer.send.call_count == 2
     messages = [call.args[0] for call in dealer.send.call_args_list]
     # Both reports echo the writer's token, or the receiver drops them.
-    assert [bytes(message[-1]) for message in messages] == [b"t" * 32] * 2
+    assert [bytes(message[-1]) for message in messages] == [_KV_RESULT_REPORT_TOKEN] * 2
     if auxiliary:
         assert [message[3].decode() for message in messages] == ["IN_DOUBT", "FAILED_QUIESCED"]
         assert task._transfer_count == 1
