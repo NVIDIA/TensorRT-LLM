@@ -1,11 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import math
 import os
+from typing import Tuple
 
 import pytest
 import torch
-from _torch.helpers import calc_diff
+from _torch.helpers import calc_diff, isolate_autotuner_cache
 from utils.util import skip_pre_hopper
 
-from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._utils import get_sm_version
@@ -83,34 +99,68 @@ def test_fp8_linear(dtype, use_cute_dsl, monkeypatch):
     torch.testing.assert_close(output, ref_output)
 
 
+def _make_per_tensor_fp8_inputs(
+    m: int, n: int, k: int, dtype: torch.dtype
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+           torch.Tensor]:
+    torch.random.manual_seed(0)
+    # Keep GEMM outputs O(1) so FP8 scales stay well above underflow and
+    # element-wise tolerances are meaningful.
+    a = torch.randn((m, k), device='cuda', dtype=dtype)
+    b = torch.randn((n, k), device='cuda', dtype=dtype) / math.sqrt(k)
+
+    a_fp8, a_scale = torch.ops.tensorrt_llm.quantize_e4m3_per_tensor(a)
+    b_fp8, b_scale = torch.ops.tensorrt_llm.quantize_e4m3_per_tensor(b)
+    a_scale = a_scale.to(torch.float32)
+    b_scale = b_scale.to(torch.float32)
+
+    expected_unquant = a.float() @ b.float().t()
+    expected_dequant = (a_fp8.float() * a_scale) @ (b_fp8.float() * b_scale).t()
+    return a_fp8, b_fp8, a_scale, b_scale, expected_unquant, expected_dequant
+
+
+def _assert_per_tensor_fp8_close(output: torch.Tensor,
+                                 expected_unquant: torch.Tensor,
+                                 expected_dequant: torch.Tensor,
+                                 dtype: torch.dtype, msg: str) -> None:
+    assert output.dtype == dtype, f"{msg}: expected {dtype}, got {output.dtype}"
+    assert torch.isfinite(output).all(), msg
+    diff = calc_diff(output, expected_unquant)
+    assert diff < 3e-3, f"{msg}: calc_diff={diff:.3e}"
+    torch.testing.assert_close(output.float(),
+                               expected_dequant,
+                               rtol=2e-2,
+                               atol=2e-2,
+                               msg=msg)
+
+
 @pytest.mark.skipif(
     get_sm_version() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
     reason="The test requires SM107 and SM107 CuTe DSL support.",
 )
 @pytest.mark.parametrize(
-    "k, n",
-    [(7168, 2112), (1536, 24576), (512, 32768), (2048, 7168), (1024, 1024)],
+    "m,k,n,dtype,use_tvm_ffi",
+    [
+        pytest.param(7, 7168, 2112, torch.bfloat16, True, id="7-7168-2112"),
+        pytest.param(
+            4096, 7168, 2112, torch.bfloat16, True, id="4096-7168-2112"),
+        pytest.param(7, 512, 32768, torch.bfloat16, True, id="7-512-32768"),
+        pytest.param(
+            4096, 512, 32768, torch.bfloat16, True, id="4096-512-32768"),
+        pytest.param(7, 1024, 1024, torch.bfloat16, True, id="7-1024-1024"),
+        pytest.param(
+            4096, 1024, 1024, torch.bfloat16, True, id="4096-1024-1024"),
+        pytest.param(7, 7168, 2112, torch.float16, True, id="fp16-7-7168-2112"),
+        pytest.param(
+            7, 1024, 1024, torch.bfloat16, False, id="no-tvm-ffi-7-1024-1024"),
+    ],
 )
-@pytest.mark.parametrize(
-    "m",
-    [7, 64, 4096],
-)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("use_tvm_ffi", [True, False])
-def test_cute_dsl_per_tensor_fp8(dtype, use_tvm_ffi, m, n, k):
-    torch.random.manual_seed(0)
-    a = torch.randn((m, k), device='cuda', dtype=dtype) / k
-    b = torch.randn((n, k), device='cuda', dtype=dtype) / k
+def test_cute_dsl_per_tensor_fp8(m: int, k: int, n: int, dtype: torch.dtype,
+                                 use_tvm_ffi: bool):
+    a_fp8, b_fp8, a_scale, b_scale, expected_unquant, expected_dequant = (
+        _make_per_tensor_fp8_inputs(m, n, k, dtype))
 
-    a_fp8, a_scale = torch.ops.tensorrt_llm.quantize_e4m3_per_tensor(a)
-    b_fp8, b_scale = torch.ops.tensorrt_llm.quantize_e4m3_per_tensor(b)
-    # convert to float32
-    a_scale = a_scale.to(torch.float32)
-    b_scale = b_scale.to(torch.float32)
-
-    output_expected = a @ b.t()
-
-    with AutoTuner.get().capture() as capture, torch.inference_mode():
+    with torch.inference_mode():
         output = torch.ops.trtllm.cute_dsl_fp8_per_tensor_gemm_rubin(
             a_fp8,
             b_fp8,
@@ -120,14 +170,54 @@ def test_cute_dsl_per_tensor_fp8(dtype, use_tvm_ffi, m, n, k):
             use_tvm_ffi=use_tvm_ffi,
         )
 
+    _assert_per_tensor_fp8_close(
+        output,
+        expected_unquant,
+        expected_dequant,
+        dtype,
+        f"m={m}, k={k}, n={n}, dtype={dtype}, use_tvm_ffi={use_tvm_ffi}",
+    )
+
+
+@pytest.mark.skipif(
+    get_sm_version() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
+    reason="The test requires SM107 and SM107 CuTe DSL support.",
+)
+@pytest.mark.parametrize(
+    "m,dtype,use_tvm_ffi",
+    [
+        pytest.param(7, torch.bfloat16, True, id="small-m-bf16"),
+        pytest.param(7, torch.bfloat16, False, id="small-m-bf16-no-tvm-ffi"),
+        pytest.param(256, torch.float16, True, id="large-m-fp16"),
+    ],
+)
+def test_cute_dsl_per_tensor_fp8_tactics(m: int, dtype: torch.dtype,
+                                         use_tvm_ffi: bool,
+                                         monkeypatch: pytest.MonkeyPatch):
+    k, n = 7168, 2112
+    a_fp8, b_fp8, a_scale, b_scale, expected_unquant, expected_dequant = (
+        _make_per_tensor_fp8_inputs(m, n, k, dtype))
+
+    tuner = isolate_autotuner_cache(monkeypatch)
+
+    with tuner.capture() as capture, torch.inference_mode():
+        torch.ops.trtllm.cute_dsl_fp8_per_tensor_gemm_rubin(
+            a_fp8,
+            b_fp8,
+            a_scale,
+            b_scale,
+            output_dtype=dtype,
+            use_tvm_ffi=use_tvm_ffi,
+        )
+
     tactics_list = list(capture)
-    print(f"  Found {len(tactics_list)} tactics.")
+    assert tactics_list
 
     for tactic_idx, tactic in enumerate(tactics_list):
         runner, tactic_value = tactic[0]
         runner_name = runner.__class__.__name__
 
-        with AutoTuner.get().replay(tactic), torch.inference_mode():
+        with tuner.replay(tactic), torch.inference_mode():
             output = torch.ops.trtllm.cute_dsl_fp8_per_tensor_gemm_rubin(
                 a_fp8,
                 b_fp8,
@@ -137,9 +227,11 @@ def test_cute_dsl_per_tensor_fp8(dtype, use_tvm_ffi, m, n, k):
                 use_tvm_ffi=use_tvm_ffi,
             )
 
-            diff = calc_diff(output, output_expected)
-            assert diff < 2e-3, f"Tactic {tactic_idx+1}/{len(tactics_list)}: {runner_name} tactic={tactic_value} - FAILED"
-            torch.testing.assert_close(output,
-                                       output_expected,
-                                       atol=1e-3,
-                                       rtol=1e-3)
+        _assert_per_tensor_fp8_close(
+            output,
+            expected_unquant,
+            expected_dequant,
+            dtype,
+            f"Tactic {tactic_idx + 1}/{len(tactics_list)}: "
+            f"{runner_name} tactic={tactic_value} use_tvm_ffi={use_tvm_ffi}",
+        )

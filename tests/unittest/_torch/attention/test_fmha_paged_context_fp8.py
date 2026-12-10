@@ -15,11 +15,15 @@
 """trtllm::fmha_paged_context_fp8: causal FP8 paged-KV context attention through the trtllm-gen runner."""
 
 import math
+import os
+import pathlib
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
-from utils.util import skip_pre_blackwell
+from utils.util import skip_pre_blackwell, stage_headerless_trtllm_package
 
 import tensorrt_llm  # noqa: F401  (loads the trtllm ops)
 
@@ -397,6 +401,68 @@ def test_fmha_paged_context_fp8_stage256_runs_precompiled_kernel():
     torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="stage-256 cubins exist for SM100 / SM103",
 )
+def test_fmha_paged_context_fp8_precompiled_without_jit_headers(tmp_path):
+    """Precompiled FMHA runs without JIT headers or pip when JIT disk cache is off."""
+    shadow_site, shadow_pkg, check_env = stage_headerless_trtllm_package(tmp_path)
+    tests_unittest_dir = pathlib.Path(__file__).resolve().parents[2]
+
+    expected_missing = str(shadow_pkg / "include" / "trtllm_gen_kernels" / "fmha")
+    check_code = (
+        "import pathlib, sys, torch, tensorrt_llm\n"
+        "shadow_pkg = pathlib.Path(sys.argv[1]).resolve()\n"
+        "expected_missing = sys.argv[2]\n"
+        "assert pathlib.Path(tensorrt_llm.__file__).parent.resolve() == shadow_pkg\n"
+        "from _torch.attention.test_fmha_paged_context_fp8 import _HEAD_DIM, _make_case\n"
+        "q_lens, kv_lens = [300, 77], [428, 77]\n"
+        "num_heads_q, num_heads_kv = 16, 1\n"
+        "q, pool, block_tables, seq_lens, cu_q, cu_kv, scale_bmm1, _ = _make_case(\n"
+        "    q_lens, kv_lens, num_heads_q, num_heads_kv\n"
+        ")\n"
+        "scale_out = torch.ones(1, dtype=torch.float32, device='cuda')\n"
+        "out = torch.full(\n"
+        "    (q.shape[0], num_heads_q * _HEAD_DIM), 7.0, dtype=torch.bfloat16, device='cuda'\n"
+        ")\n"
+        "assert torch.ops.trtllm.fmha_paged_context_fp8(\n"
+        "    q, pool, block_tables, seq_lens, cu_q, cu_kv, out, scale_bmm1, scale_out,\n"
+        "    max(q_lens), max(kv_lens), _HEAD_DIM,\n"
+        ")\n"
+        "torch.cuda.synchronize()\n"
+        "assert torch.isfinite(out).all() and not (out == 7.0).all()\n"
+        "try:\n"
+        "    torch.ops.trtllm.fmha_paged_context_fp8(\n"
+        "        q, pool, block_tables, seq_lens, cu_q, cu_kv, out, scale_bmm1, scale_out,\n"
+        "        max(q_lens), max(kv_lens), 128, True,\n"
+        "    )\n"
+        "except RuntimeError as exc:\n"
+        "    msg = str(exc)\n"
+        "    assert 'FMHA NVRTC kernel headers (KernelParams.h, KernelParamsDecl.h) not found' in msg, msg\n"
+        "    assert expected_missing in msg, msg\n"
+        "else:\n"
+        "    raise AssertionError('Expected RuntimeError on NVRTC path when FMHA headers are absent')\n"
+    )
+    py_paths = [str(shadow_site), str(tests_unittest_dir)]
+    existing_py_path = check_env.get("PYTHONPATH", "")
+    if existing_py_path:
+        py_paths.extend(
+            entry for entry in existing_py_path.split(os.pathsep) if entry and entry not in py_paths
+        )
+    check_env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    check_env["TRTLLM_TG_JIT_CACHE_ENABLE"] = "0"
+    check_res = subprocess.run(
+        [sys.executable, "-c", check_code, str(shadow_pkg), expected_missing],
+        capture_output=True,
+        text=True,
+        cwd=str(shadow_site),
+        env=check_env,
+        timeout=300,
+    )
+    assert check_res.returncode == 0, check_res.stdout + check_res.stderr
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="stage-256 cubins exist for SM100 / SM103",
+)
 @pytest.mark.parametrize(
     "tokens_per_page,head_dim_per_stage_kv,ran",
     [(_TOKENS_PER_PAGE, _HEAD_DIM, True), (32, _HEAD_DIM, False), (_TOKENS_PER_PAGE, 128, False)],
@@ -461,101 +527,6 @@ def test_fmha_paged_context_fp8_needs_a_fixed_stage():
             130,
             0,
         )
-
-
-def _stage_kv_generator():
-    """scripts/trtllm_gen_fmha_stage_kv/gen_stage_kv_cubins.py as a module (stdlib imports only at module level)."""
-    import importlib.util
-    from pathlib import Path
-
-    path = (
-        Path(__file__).resolve().parents[4]
-        / "scripts/trtllm_gen_fmha_stage_kv/gen_stage_kv_cubins.py"
-    )
-    if not path.is_file():
-        pytest.skip("needs the repository sources")
-    spec = importlib.util.spec_from_file_location("gen_stage_kv_cubins", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_stage_kv_cubins_match_the_kernel_inputs_they_were_built_against():
-    """The stage-KV cubins are compiled against the trtllm-gen kernel headers and launched with parameters the
-    runner sets up from KernelParams / KernelTraits / FmhaOptions: a change to any of them needs a regeneration
-    (scripts/trtllm_gen_fmha_stage_kv/gen_stage_kv_cubins.py), which records their hash in every header block."""
-    import re
-
-    gen = _stage_kv_generator()
-    names = {p.relative_to(gen.EXPORT_DIR).as_posix() for p in gen.kernel_input_files()}
-    assert {"KernelParams.h", "KernelParamsDecl.h", "KernelTraits.h", "FmhaOptions.h"} <= names
-    assert any(name.startswith("trtllm/dev/") for name in names)
-    recorded = re.findall(r"// Kernel inputs sha256: ([0-9a-f]{64})", gen.META_HEADER.read_text())
-    assert recorded and set(recorded) == {gen.kernel_inputs_sha256()}
-
-
-@pytest.mark.parametrize("touched", ["KernelTraits.h", "FmhaOptions.h", "trtllm/dev/Utils.h"])
-def test_stage_kv_kernel_inputs_hash_covers_the_parameter_setup(tmp_path, touched):
-    """Editing KernelTraits.h, FmhaOptions.h or a device header changes the recorded hash (not only KernelParams)."""
-    import shutil
-
-    gen = _stage_kv_generator()
-    export = tmp_path / "export"
-    for path in gen.kernel_input_files():
-        dst = export / path.relative_to(gen.EXPORT_DIR)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, dst)
-    before = gen.kernel_inputs_sha256(export)
-    assert before == gen.kernel_inputs_sha256()
-    with open(export / touched, "a") as f:
-        f.write("\n")
-    assert gen.kernel_inputs_sha256(export) != before
-
-
-def test_stage_kv_regeneration_keeps_other_page_sizes_and_drops_stale_archives(
-    tmp_path, monkeypatch
-):
-    """A regeneration for one page size replaces only that configuration's header blocks of its SM, and deletes
-    the SM's archives no entry references any more (CMake links every archive in cubin/)."""
-    gen = _stage_kv_generator()
-    cubin = tmp_path / "cubin"
-    cubin.mkdir()
-    monkeypatch.setattr(gen, "CUBIN_DIR", cubin)
-    monkeypatch.setattr(gen, "META_HEADER", cubin / "kernelMetaInfoStageKv.h")
-    monkeypatch.setattr(gen, "kernel_inputs_sha256", lambda: "0" * 64)
-
-    def kernel(sm, page, sched):
-        stem = (
-            f"FmhaSm{sm}aKernel_QkvE4m3OBfloat16H256PagedKvCausalP{page}{sched}ContextStageKv256E4"
-        )
-        (cubin / f"{stem}.cubin.tar.zst").write_bytes(b"x")
-        decl = f"extern unsigned char const {stem}_cubin[];\nextern unsigned int const {stem}_cubin_len;\n"
-        return stem, decl, f"{{ 256, {{ /* {stem} */ }} }},\n"
-
-    p64 = gen.config_key(256, 64, 256)
-    p32 = gen.config_key(256, 32, 256)
-    persistent64, d1, e1 = kernel(103, 64, "Persistent")
-    static64, d2, e2 = kernel(103, 64, "Static")
-    gen.write_header(103, p64, d1 + d2, e1 + e2)
-    other_sm, d3, e3 = kernel(100, 64, "Static")
-    gen.write_header(100, p64, d3, e3)
-    static32, d4, e4 = kernel(103, 32, "Static")
-    keep = gen.write_header(103, p32, d4, e4)
-    assert keep == {persistent64, static64, static32}
-    assert gen.remove_stale_archives(103, keep) == []
-    text = gen.META_HEADER.read_text()
-    for stem in (persistent64, static64, static32, other_sm):
-        assert f"{stem}_cubin[]" in text and f"/* {stem} */" in text
-
-    # Regenerate page size 64 on SM103: only the persistent kernel is selected now.
-    keep = gen.write_header(103, p64, d1, e1)
-    assert keep == {persistent64, static32}
-    assert gen.remove_stale_archives(103, keep) == [cubin / f"{static64}.cubin.tar.zst"]
-    text = gen.META_HEADER.read_text()
-    assert static64 not in text and static32 in text and other_sm in text
-    assert sorted(p.name for p in cubin.glob("*.tar.zst")) == sorted(
-        f"{s}.cubin.tar.zst" for s in (persistent64, static32, other_sm)
-    )
 
 
 def test_fmha_paged_context_fp8_rejects_a_pool_without_kv_heads():

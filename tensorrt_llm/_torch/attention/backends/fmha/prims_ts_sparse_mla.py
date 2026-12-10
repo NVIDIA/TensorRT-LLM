@@ -68,6 +68,7 @@ from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_sm_v
 from tensorrt_llm.logger import logger
 
 from .interface import Fmha
+from .registry import fmha_lib
 from .utils import (
     MAX_KV_POOL_INDEX,
     get_current_kv_pool_growth_bound_bytes,
@@ -191,6 +192,7 @@ class _SparsePlan:
     wrapper: "BatchSparseMLADecodePagedTSWrapper"
 
 
+@fmha_lib("prims_ts_sparse_mla")
 class PrimsTSSparseMlaFmha(Fmha):
     """DeepSeek-V4 generation-phase sparse MLA on the PrimTS Blackwell kernels."""
 

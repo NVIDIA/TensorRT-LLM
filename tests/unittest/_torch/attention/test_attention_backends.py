@@ -22,6 +22,7 @@ cannot serve a case (dtype/layout/feature) are skipped via the capability matrix
 (``unsupported_reason``), which also gates sm-dependent dtypes.
 """
 
+import json
 import os
 import threading
 import warnings
@@ -48,6 +49,8 @@ from utils.util import getSMVersion
 
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm._utils import get_sm_version, is_sm_120f
+
+pytest_plugins = ["pytester"]
 
 # Precision variants as (dtype, kv_dtype): bf16/fp16 are compute-only; fp8 is an
 # fp8 KV cache with bf16 compute.
@@ -296,9 +299,14 @@ def _flashinfer_jit_specs() -> list:
     module. MLA generation loads the MLA decode module, KV-cache appends load
     the page module, the sparse cases' indexer loads the RoPE module, and the
     TRTLLM backend loads the trtllm-gen FMHA module.
+
+    Missing FMHA manifest/header assertions become RuntimeError so optional
+    prewarm can warn and yield. Other assertions and consumer first-use errors
+    are not translated here.
     """
     from flashinfer import jit
     from flashinfer.aot import gen_fa2
+    from flashinfer.artifacts import ArtifactPath
     from flashinfer.jit.page import gen_page_module
     from flashinfer.jit.rope import gen_rope_module
 
@@ -360,8 +368,16 @@ def _flashinfer_jit_specs() -> list:
         ),
         gen_page_module(),
         gen_rope_module(),
-        jit.gen_trtllm_gen_fmha_module(),
     ]
+    try:
+        specs.append(jit.gen_trtllm_gen_fmha_module())
+    except AssertionError as error:
+        if str(error) not in (
+            f"Failed to get checksums.txt from {ArtifactPath.TRTLLM_GEN_FMHA}/checksums.txt",
+            "flashInferMetaInfo.h not found",
+        ):
+            raise
+        raise RuntimeError(str(error)) from error
     return specs
 
 
@@ -447,8 +463,8 @@ def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
     rebuilt.
 
     pytest-xdist workers share the JIT cache, so one process at a time runs
-    the prewarm: the first builds the modules, and the others wait for it and
-    then find every module up to date.
+    the prewarm: the first downloads the artifacts and builds the modules, and
+    the others wait for it and then find everything up to date.
 
     On teardown, warns about any JIT module the tests loaded that this fixture
     did not build, so that _flashinfer_jit_specs keeps up with the tests.
@@ -467,16 +483,19 @@ def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
 
     registered_before = set(jit.jit_spec_registry.get_all_specs())
     try:
-        specs = _flashinfer_jit_specs()
-        jit_specs = [spec for spec in specs if not spec.is_aot]
-        if jit_specs:
-            prewarm_lock = get_tmpdir() / "test_attention_backends_prewarm.lock"
-            with FileLock(prewarm_lock, thread_local=False):
+        prewarm_lock = get_tmpdir() / "test_attention_backends_prewarm.lock"
+        # Creating the specs downloads FlashInfer artifacts, and FlashInfer
+        # waits only 30 s for another process's download of the same file, so
+        # the specs are created under the prewarm lock too.
+        with FileLock(prewarm_lock, thread_local=False):
+            specs = _flashinfer_jit_specs()
+            jit_specs = [spec for spec in specs if not spec.is_aot]
+            if jit_specs:
                 _build_flashinfer_modules(jit_specs, _flashinfer_prewarm_job_budget())
     except RuntimeError as error:
-        # FlashInfer raises RuntimeError for a failed build and for an artifact
-        # it may not download. The tests that load the module hit the same
-        # error, so only they fail.
+        # Build failures and disabled artifact downloads already raise RuntimeError.
+        # _flashinfer_jit_specs adapts missing FMHA artifact assertions to it.
+        # Consumers that still lack an artifact see FlashInfer's original error.
         summary = str(error).partition("\n")[0]
         warnings.warn(
             "FlashInfer prewarm failed; the tests compile the modules it did not "
@@ -712,3 +731,97 @@ def test_split_consistency(backend):
         atol=1e-2,
         rtol=1e-3,
     )
+
+
+@pytest.mark.parametrize(
+    "failure", ["checksums.txt", "flashInferMetaInfo.h", "unrelated_assertion"]
+)
+def test_flashinfer_prewarm_artifact_failure(pytester: pytest.Pytester, failure: str) -> None:
+    if not IS_FLASHINFER_AVAILABLE or get_sm_version() not in (100, 103):
+        pytest.skip("FlashInfer prewarm requires SM100 or SM103")
+    if os.environ.get("FLASHINFER_DISABLE_JIT"):
+        pytest.skip("FlashInfer JIT is disabled")
+
+    from flashinfer.artifacts import ArtifactPath
+
+    expected_message = {
+        "checksums.txt": (
+            f"Failed to get checksums.txt from {ArtifactPath.TRTLLM_GEN_FMHA}/checksums.txt"
+        ),
+        "flashInferMetaInfo.h": "flashInferMetaInfo.h not found",
+        "unrelated_assertion": "unrelated FMHA assertion",
+    }[failure]
+    consumer_name = "test_split_consistency[TRTLLM]"
+    witness_name = (
+        "test_split_consistency[VANILLA]" if failure == "unrelated_assertion" else consumer_name
+    )
+    witness_phase = "setup" if failure == "unrelated_assertion" else "call"
+    pytester.makepyfile(
+        prewarm_artifact_plugin=f"""
+        import json
+        import os
+        from collections.abc import Iterator
+        from pathlib import Path
+
+        import pytest
+        from flashinfer.artifacts import ArtifactPath
+        from flashinfer.jit.attention import modules
+
+        FAILURE = {failure!r}
+        REPORT_PATH = Path(__file__).resolve().with_name("probe-exception.json")
+        original_get_artifact = modules.get_artifact
+
+        def get_artifact(path: str, *args, **kwargs) -> bytes:
+            if not path.startswith(ArtifactPath.TRTLLM_GEN_FMHA):
+                return original_get_artifact(path, *args, **kwargs)
+            if FAILURE == "unrelated_assertion":
+                raise AssertionError({expected_message!r})
+            if path.endswith("checksums.txt") and FAILURE == "flashInferMetaInfo.h":
+                return b"0" * 64 + b" include/flashInferMetaInfo.h\\n"
+            return b""
+
+        def pytest_configure(config: pytest.Config) -> None:
+            os.environ["TLLM_FMHA_LIBS"] = "flashinfer_trtllm_gen"
+            modules.get_artifact = get_artifact
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_runtestloop(session: pytest.Session) -> bool:
+            vanilla, consumer = (
+                next(item for item in session.items if item.name == name)
+                for name in ("test_split_consistency[VANILLA]", {consumer_name!r})
+            )
+            assert vanilla.module._selects_model_sweep(session)
+            session.config.hook.pytest_runtest_protocol(item=vanilla, nextitem=consumer)
+            session.config.hook.pytest_runtest_protocol(item=consumer, nextitem=None)
+            return True
+
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_makereport(
+            item: pytest.Item, call: pytest.CallInfo
+        ) -> Iterator[None]:
+            yield
+            if item.name == {witness_name!r} and call.when == {witness_phase!r}:
+                error = call.excinfo
+                REPORT_PATH.write_text(json.dumps(dict(
+                    exception_type=error.type.__name__ if error is not None else None,
+                    message=str(error.value) if error is not None else None,
+                )))
+        """
+    )
+    result = pytester.runpytest_subprocess(
+        "-p",
+        "prewarm_artifact_plugin",
+        str(Path(__file__).resolve()),
+        "-v",
+        "--tb=short",
+        timeout=300,
+    )
+    if failure == "unrelated_assertion":
+        result.assert_outcomes(errors=2)
+    else:
+        result.assert_outcomes(passed=1, failed=1)
+    assert result.ret == pytest.ExitCode.TESTS_FAILED
+    assert json.loads((pytester.path / "probe-exception.json").read_text()) == {
+        "exception_type": "AssertionError",
+        "message": expected_message,
+    }

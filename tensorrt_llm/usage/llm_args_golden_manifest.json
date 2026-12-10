@@ -165,6 +165,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "cache_transceiver_config.enable_nixl_numa_affinity"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "cache_transceiver_config.enable_pipelined_transfer"
     },
     {
@@ -191,6 +196,16 @@
       "capture_policy": "int|none",
       "kind": "value",
       "path": "cache_transceiver_config.max_tokens_in_buffer"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "cache_transceiver_config.nixl_num_workers"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "cache_transceiver_config.nixl_progress_thread_delay_us"
     },
     {
       "allowed_values": [
@@ -611,6 +626,11 @@
       "path": "guided_decoding_backend"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "guided_decoding_rank_split"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "iter_perf_stats_interval"
@@ -924,7 +944,8 @@
         "auto",
         "float16",
         "bfloat16",
-        "float32"
+        "float32",
+        "int8"
       ],
       "capture_policy": "literal",
       "kind": "categorical",
@@ -1330,6 +1351,15 @@
       "path": "moe_config.load_balancer.num_slots"
     },
     {
+      "allowed_values": [
+        "halo_q",
+        "halo_r"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "moe_config.load_balancer.planner"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "moe_config.load_balancer.warmup_placement.count_every_steps"
@@ -1343,6 +1373,11 @@
       "capture_policy": "float",
       "kind": "value",
       "path": "moe_config.load_balancer.warmup_placement.decay"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "moe_config.load_balancer.warmup_placement.drift_alpha"
     },
     {
       "capture_policy": "int",
@@ -1392,6 +1427,11 @@
       "capture_policy": "int",
       "kind": "value",
       "path": "moe_config.load_balancer.warmup_placement.start_step"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "moe_config.load_balancer.warmup_placement.step_ema"
     },
     {
       "capture_policy": "int|none",
@@ -1836,6 +1876,11 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "sparse_attention_config.enable_kv_cache_offload"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "sparse_attention_config.enable_mxfp8_splitk"
     },
     {
       "capture_policy": "bool",
