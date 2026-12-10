@@ -44,7 +44,9 @@ def _greedy(logits):
 
 def _sampled(logits, noise):
     gumbel = -torch.log(-torch.log(noise))
-    return (logits + gumbel).argmax(dim=-1), torch.full((BATCH,), 2, dtype=torch.int32, device="cuda")
+    return (logits + gumbel).argmax(dim=-1), torch.full(
+        (BATCH,), 2, dtype=torch.int32, device="cuda"
+    )
 
 
 def _capture(pred, if_fn, else_fn, host_pred=True):
@@ -163,7 +165,5 @@ def test_variant_override_restores_the_flags():
     ],
 )
 def test_sampling_variant_key_with_merged_graphs(flags, merged, expected):
-    metadata = SimpleNamespace(
-        is_all_temperature_only=False, merged_sampling_graph=merged, **flags
-    )
+    metadata = SimpleNamespace(is_all_temperature_only=False, merged_sampling_graph=merged, **flags)
     assert sampling_variant(metadata) == expected
