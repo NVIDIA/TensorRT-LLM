@@ -3844,14 +3844,19 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         base_hooks = super().runtime_hooks
         safety_margin = base_hooks.torch_mem_safety_margin
         from ..distributed.peer_offload_v2 import (
-            peer_offload_v2_is_ready,
+            peer_offload_v2_is_allocated,
             peer_offload_v2_reserved_bytes,
             peer_offload_v2_safety_headroom_bytes,
         )
 
-        mapping = getattr(getattr(self, "model_config", None), "mapping", None)
-        if not peer_offload_v2_is_ready(mapping):
-            extra = peer_offload_v2_reserved_bytes(mapping)
+        mc = getattr(self, "model_config", None)
+        mapping = getattr(mc, "mapping", None)
+        if not peer_offload_v2_is_allocated(mapping):
+            extra = peer_offload_v2_reserved_bytes(
+                mapping,
+                sparse_attention_config=getattr(mc, "sparse_attention_config", None),
+                max_num_tokens=getattr(mc, "max_num_tokens", None),
+            )
             if extra > 0:
                 base_margin = safety_margin if safety_margin is not None else 1024**3
                 safety_margin = base_margin + extra + peer_offload_v2_safety_headroom_bytes()

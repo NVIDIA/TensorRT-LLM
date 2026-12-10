@@ -191,15 +191,16 @@ def _run_2gpu_roundtrip_and_timeout(_worker_idx: int) -> bool:
         po.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV,
     )
     saved_env = {k: os.environ.get(k) for k in env_keys}
-    os.environ[po.PEER_OFFLOAD_V2_ENV] = "1"
+    os.environ.pop(po.PEER_OFFLOAD_V2_ENV, None)
     os.environ[po.PEER_OFFLOAD_V2_PAY_MB_ENV] = "16"
     os.environ[po.PEER_OFFLOAD_V2_RES_MB_ENV] = "8"
     os.environ[po.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV] = "5000"
     t_ch = None
     try:
         po.close_peer_offload_v2_channels(m)
+        assert po.peer_offload_v2_enabled() and not po.peer_offload_v2_is_allocated(m)
         assert po.peer_offload_v2_prealloc(m) and po.peer_offload_v2_is_ready(m)
-        assert po.peer_offload_v2_available(m)
+        assert po.peer_offload_v2_is_allocated(m) and po.peer_offload_v2_available(m)
         # 2 MiB IPC-aligned: (64 MiB + 256 B -> 66 MiB) + (32 MiB + 256 B -> 34 MiB) = 100 MiB.
         assert po.peer_offload_v2_reserved_bytes(m) == (66 + 34) << 20
         chs = po.peer_offload_v2_channels(m)
@@ -262,7 +263,7 @@ def _run_2gpu_roundtrip_and_timeout(_worker_idx: int) -> bool:
         if t_ch is not None:
             t_ch.close()
         po.close_peer_offload_v2_channels(m)
-        assert not po.peer_offload_v2_is_ready(m)
+        assert not po.peer_offload_v2_is_ready(m) and not po.peer_offload_v2_is_allocated(m)
         for k, v in saved_env.items():
             if v is None:
                 os.environ.pop(k, None)
