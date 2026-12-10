@@ -66,7 +66,8 @@ std::tuple<at::Tensor, int64_t, int64_t> allocateOutputWithNcclWindowOp(at::Tens
             groupSet.insert(static_cast<int>(rank));
         try
         {
-            auto commPtr = getComm(groupSet);
+            auto commPtr
+                = common::nccl_util::getExecutionComm(getComm(groupSet), groupSet, at::cuda::getCurrentCUDAStream());
             if (commPtr && *commPtr != nullptr)
             {
                 auto [tensor, buffer]

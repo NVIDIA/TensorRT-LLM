@@ -16,6 +16,7 @@
  */
 
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/ncclUtils.h"
 #include "tensorrt_llm/common/opUtils.h"
 #include "tensorrt_llm/kernels/helixAllToAll.h"
 #include "tensorrt_llm/runtime/torchUtils.h"
@@ -68,6 +69,8 @@ public:
         }
         std::vector<torch::Tensor> output_list(static_cast<size_t>(num_lists_));
         auto stream = at::cuda::getCurrentCUDAStream(input_list[0].get_device());
+        auto const streamForComm = at::cuda::getCurrentCUDAStream(input_list[0].get_device());
+        auto const comm = common::nccl_util::getExecutionComm(mNcclComm, mGroup, streamForComm);
         ncclGroupStart();
         for (int il = 0; il < num_lists_; ++il)
         {
@@ -81,8 +84,8 @@ public:
             for (int r = 0; r < num_ranks; ++r)
             {
                 auto const& input = input_list[off + r];
-                ncclSend(input.data_ptr(), input.numel(), nccl_type, r, *mNcclComm, stream);
-                ncclRecv(output[r].mutable_data_ptr(), output[r].numel(), nccl_type, r, *mNcclComm, stream);
+                ncclSend(input.data_ptr(), input.numel(), nccl_type, r, *comm, stream);
+                ncclRecv(output[r].mutable_data_ptr(), output[r].numel(), nccl_type, r, *comm, stream);
             }
         }
         NCCLCHECK_THROW(ncclGroupEnd());
@@ -150,7 +153,7 @@ torch::Tensor alltoallvTokens(
     auto const localRows = counts[rank];
     auto output = torch::empty({groupSize, localRows, input.size(1)}, input.options());
     auto const stream = at::cuda::getCurrentCUDAStream(input.get_device());
-    auto const communicator = getComm(group);
+    auto const communicator = common::nccl_util::getExecutionComm(getComm(group), group, stream);
     auto const rowBytes = static_cast<size_t>(input.size(1)) * input.element_size();
     auto const localBytes = static_cast<size_t>(localRows) * rowBytes;
     auto const* source = static_cast<uint8_t const*>(input.data_ptr());

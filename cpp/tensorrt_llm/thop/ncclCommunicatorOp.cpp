@@ -117,4 +117,9 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def("nccl_graph_transition_sync_enabled() -> bool",
         []() { return tensorrt_llm::common::getEnvNcclGraphPolicy() == tensorrt_llm::common::NcclGraphPolicy::kSync; });
+    m.def("nccl_graph_comm_isolation_enabled() -> bool", []()
+        {
+            return tensorrt_llm::common::getEnvNcclGraphPolicy()
+                == tensorrt_llm::common::NcclGraphPolicy::kSplit;
+        });
 }

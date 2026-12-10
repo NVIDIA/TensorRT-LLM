@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "tensorrt_llm/common/ncclUtils.h"
 #include "tensorrt_llm/common/opUtils.h"
 #include "tensorrt_llm/runtime/torchUtils.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
@@ -81,6 +82,8 @@ public:
         }
         std::vector<torch::Tensor> output_list;
         output_list.reserve(input_list.size());
+        auto const streamForComm = at::cuda::getCurrentCUDAStream(input_list[0].get_device());
+        auto const comm = common::nccl_util::getExecutionComm(mNcclComm, mGroup, streamForComm);
         ncclGroupStart();
         for (auto const& input : input_list)
         {
@@ -99,7 +102,7 @@ public:
             if (use_nccl_reducescatter)
             {
                 ncclReduceScatter(input.data_ptr(), output.mutable_data_ptr(), output.numel(), (*getDtypeMap())[type],
-                    ncclSum, *mNcclComm, stream);
+                    ncclSum, *comm, stream);
             }
             else
             {
@@ -111,7 +114,7 @@ public:
                     auto split_size = sizes.value()[root];
                     ncclReduce(input.index({torch::indexing::Slice(split_offset, torch::indexing::None)}).data_ptr(),
                         output.mutable_data_ptr(), numel_base * split_size, (*getDtypeMap())[type], ncclSum, root,
-                        *mNcclComm, stream);
+                        *comm, stream);
                     split_offset += split_size;
                 }
             }
