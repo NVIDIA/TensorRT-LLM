@@ -39,7 +39,7 @@ from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.llmapi.llm_args import NGramDecodingConfig
 from tensorrt_llm.sampling_params import EmbeddingBias, SamplingParams
 
-from .llm_test_utils import (MyLogitsProcessor, global_kvcache_config,
+from .llm_test_utils import (check_logits_processor, global_kvcache_config,
                              llm_check_output, prompts, run_llm_abort_request,
                              sampling_params_for_aborting_request,
                              tinyllama_logits_processor_test_harness)
@@ -220,18 +220,8 @@ class TestSharedLlm:
             yield llm
 
     @force_ampere
-    def test_logits_processor(self, llm: LLM):
-        tokenizer = AutoTokenizer.from_pretrained(llama_model_path)
-        biased_word_id = _biased_word_id(tokenizer)
-        max_tokens = 6
-        sampling_params = SamplingParams(
-            max_tokens=max_tokens,
-            logits_processor=MyLogitsProcessor(biased_word_id))
-        # The biased token's decoded text is tokenizer-specific, so derive the
-        # expected repeated-token output instead of hardcoding it.
-        expected_output = tokenizer.decode([biased_word_id] * max_tokens)
-        llm_check_output(llm, ["A B C"], [expected_output],
-                         sampling_params=sampling_params)
+    def test_logits_processor(self, llm: LLM) -> None:
+        check_logits_processor(llm)
 
     @staticmethod
     @contextmanager
