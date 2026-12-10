@@ -1102,6 +1102,14 @@ def test_startup_allocation_phases(monkeypatch, estimate):
             events.append(("teardown", None))
             resources.pop(ResourceManagerType.KV_CACHE_MANAGER)
 
+    def configure_standby(executor, role):
+        assert not executor.started
+        assert role == "standby"
+        assert executor.model_engine.warmup_purpose == "final_executor"
+        events.append(("standby", role))
+
+    monkeypatch.setenv("TRTLLM_STANDBY_ROLE", "standby")
+    monkeypatch.setattr(_DummyPyExecutor, "configure_standby", configure_standby, raising=False)
     monkeypatch.setattr(py_executor_creator, "_StartupTimer", RecordingTimer)
     _run_create_py_executor(
         monkeypatch,
@@ -1109,6 +1117,7 @@ def test_startup_allocation_phases(monkeypatch, estimate):
         kv_cache_quant_algo=QuantAlgo.NO_QUANT,
         kv_cache_creator_cls=EstimatingCacheCreator,
     )
+    assert events.pop() == ("standby", "standby")
     assert len(timers) == 1
     phases = list(timers[0].timings)
     allocation_phases = [

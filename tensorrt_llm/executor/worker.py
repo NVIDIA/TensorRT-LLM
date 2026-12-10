@@ -134,7 +134,9 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
     def start_thread(self, thread: ManagedThread):
         if not (self.engine.can_enqueue_requests()
                 or self._is_checkpoint_leader()):
-            return
+            queue = getattr(self.engine, "executor_request_queue", None)
+            if self.rank != 0 or getattr(queue, "standby", None) is None:
+                return
         if thread.is_alive():
             return
         if thread.ident is not None:

@@ -425,3 +425,54 @@ def test_runtime_memory_api_requires_sleep_config():
         llm.resume()
     with pytest.raises(ValueError, match="not enabled"):
         llm.get_memory_status()
+
+
+def test_standby_private_probe_uses_submitted_generation(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+    from tensorrt_llm.executor.base_worker import BaseWorker
+    from tensorrt_llm.executor.standby import StandbyConflictError, StandbyInstance
+
+    monkeypatch.setenv(
+        "TRTLLM_STANDBY_PROBE", '{"prompt_token_ids":[1],"expected_token_ids":[2,3]}'
+    )
+    queue = ExecutorRequestQueue(SimpleNamespace(rank=0), 2, False, 0)
+    group = queue.standby = StandbyInstance(queue, "standby")
+    worker = SimpleNamespace(engine=SimpleNamespace(executor_request_queue=queue))
+    llm = _make_llm()
+    llm._collective_rpc.side_effect = lambda name, args: [BaseWorker.standby_control(worker, *args)]
+    llm._prepare_sampling_params = lambda params: params
+
+    def submit(request):
+        assert request.prompt_token_ids == [1]
+        with queue.enqueue_lock:
+            group.admit(
+                [
+                    SimpleNamespace(
+                        py_checkpoint_validation_token=request._checkpoint_validation_token
+                    )
+                ]
+            )
+        return SimpleNamespace(
+            result=lambda timeout: None, outputs=[SimpleNamespace(token_ids=[2, 3])]
+        )
+
+    llm._executor.submit = MagicMock(side_effect=submit)
+    command = {"expected_instance_id": group.instance_id, "group_revision": 1, "operation_id": "tx"}
+    llm.standby_control("bind", {**command, "command_id": "bind"})
+    with pytest.raises(StandbyConflictError):
+        llm.standby_control("activate", {**command, "command_id": "early"})
+    probe = llm.standby_control("probe", {**command, "command_id": "probe"})
+    assert probe["probe_passed"] and not probe["admission_open"]
+    assert not set(probe) & {"_probe_token", "_validation"}
+    assert llm.standby_control("probe", {**command, "command_id": "probe"}) == probe
+    llm._executor.submit.assert_called_once()
+
+
+def test_legacy_memory_controls_report_standby_owner_conflict():
+    from tensorrt_llm.executor.rpc.rpc_common import RPCError
+    from tensorrt_llm.executor.standby import StandbyConflictError
+    from tensorrt_llm.serve.openai_server import OpenAIServer
+
+    conflict = StandbyConflictError("Standby owns the runtime memory control boundary.")
+    for error in (conflict, RPCError(str(conflict), cause=conflict)):
+        assert OpenAIServer._runtime_control_error_response(error).status_code == 409

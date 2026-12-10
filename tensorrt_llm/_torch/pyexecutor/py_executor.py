@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -126,6 +127,7 @@ from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
 from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
+                                     STANDBY_DRAIN_REQUEST_ID,
                                      ExecutorRequestQueue,
                                      RequestAdmissionState, RequestQueueItem)
 from .gpu_keepalive import GpuKeepalive
@@ -6033,6 +6035,7 @@ class PyExecutor:
                 action = msg.get("action", "<unknown>")
                 op_id = msg.get("op_id")
                 error_msg = None
+                backup = None
                 abort_acknowledged = False
                 release_control_request = True
                 has_mnnvl_resources = False
@@ -6125,6 +6128,11 @@ class PyExecutor:
                                 torch.cuda.synchronize()
                                 gc.collect()
                                 torch.cuda.empty_cache()
+                                if msg.get("collect_backup"):
+                                    from tensorrt_llm._torch.virtual_memory import \
+                                        backup_bytes
+                                    backup = backup_bytes(
+                                        [tag.value for tag in tags])
                             elif action == _SleepWakeupAction.REGISTER_TRANSPORT:
                                 release_control_request = False
                                 if op_id is None or op_id != materialized_op_id:
@@ -6211,6 +6219,8 @@ class PyExecutor:
                         ack["rebuild_transport"] = True
                     if transport_endpoint is not None:
                         ack["transport_endpoint"] = transport_endpoint
+                    if backup is not None:
+                        ack["backup"] = backup
                     if rebuilding_v2_kv:
                         ack["rebuilding_v2_kv"] = True
                     self._sleep_wakeup_comm.send(
@@ -11941,6 +11951,71 @@ class PyExecutor:
             for req_id in handled_ids:
                 self._response_channel.release(req_id)
 
+    def configure_standby(self, role: str) -> None:
+        """Bind the public gate to the final queue after warmup and KV sizing."""
+        from tensorrt_llm.executor.standby import StandbyInstance
+
+        if self.llm_args.sleep_config is None or self.llm_args.orchestrator_type == "ray":
+            raise ValueError(
+                "Standby requires an MPI executor with sleep_config.")
+        self.executor_request_queue.standby = StandbyInstance(
+            self.executor_request_queue, role)
+        self._standby_drain_condition = threading.Condition()
+        self._standby_drain_response: tuple[str | None,
+                                            int | None] = (None, None)
+
+    def wait_standby_drain(self, instance, timeout: float) -> None:
+        """Query work after previously accepted requests have reached each scheduler."""
+        deadline = time.monotonic() + timeout
+        query_id = uuid.uuid4().hex
+        drain = getattr(instance.thread, "drain", None)
+        with self._standby_drain_condition:
+            while True:
+                with self.executor_request_queue.enqueue_lock:
+                    if drain is not None and drain.done():
+                        return
+                    self._standby_drain_response = (None, None)
+                    self.executor_request_queue.request_queue.put(
+                        RequestQueueItem(id=STANDBY_DRAIN_REQUEST_ID,
+                                         control_id=query_id))
+                while self._standby_drain_response[0] != query_id:
+                    if drain is not None and drain.done():
+                        return
+                    delay = min(0.1, deadline - time.monotonic())
+                    if delay <= 0:
+                        raise TimeoutError(
+                            "Timed out obtaining the all-rank drain vote.")
+                    self._standby_drain_condition.wait(delay)
+                remaining = self._standby_drain_response[1]
+                with self.executor_request_queue.enqueue_lock:
+                    if drain is not None and drain.done():
+                        return
+                    instance.remaining = remaining
+                if remaining == 0:
+                    return
+                delay = min(0.1, deadline - time.monotonic())
+                if delay <= 0:
+                    raise TimeoutError(
+                        f"Drain timed out with {remaining} requests or transfers."
+                    )
+                self._standby_drain_condition.wait(delay)
+
+    def _vote_standby_drain(self, query_id: str, accepted_count: int) -> None:
+        pending_batch = (not self._pp_ring_is_drained() if self.dist.pp_size > 1
+                         else self.previous_batch is not None)
+        remaining = (accepted_count + int(pending_batch) +
+                     len(self.active_requests) + len(self.waiting_queue) +
+                     self._num_inflight_kv_transfers() +
+                     int(self._has_pending_connector_transfers()) +
+                     int(self.disagg.has_retiring_gen_receives) +
+                     int(self._has_pending_context_retirement()))
+        if self.dist.world_size > 1:
+            remaining = max(self.dist.allgather(remaining))
+        if self.dist.rank == 0:
+            with self._standby_drain_condition:
+                self._standby_drain_response = (query_id, remaining)
+                self._standby_drain_condition.notify_all()
+
     def _handle_special_queue_items(
             self,
             new_requests: List[RequestQueueItem]) -> List[RequestQueueItem]:
@@ -11972,6 +12047,9 @@ class PyExecutor:
                                 self.canceled_req_ids.append(
                                     req.parent_request_id if req.
                                     is_child else req.py_request_id)
+            elif req_item.id == STANDBY_DRAIN_REQUEST_ID:
+                self._vote_standby_drain(req_item.control_id,
+                                         len(accepted_new_requests))
             elif req_item.is_control_request:
                 self.control_requests.append(req_item)
                 if self.dist.rank == 0:

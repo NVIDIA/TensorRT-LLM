@@ -634,6 +634,44 @@ class TestMultiRankAckErrorPropagation:
     Covers both single-peer and multi-peer error aggregation.
     """
 
+    @pytest.mark.parametrize(
+        "peer_backup", [{"host_backup_bytes": 4, "disk_backup_bytes": 8}, None]
+    )
+    def test_managed_sleep_requires_backup_counts_from_every_rank(self, peer_backup, monkeypatch):
+        import torch
+
+        from tensorrt_llm._torch import virtual_memory
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+        from tensorrt_llm.executor.standby import StandbyInstance
+        from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+        worker, _ = _make_proto_worker(
+            [{"status": "ok"}, {"status": "ok", "backup": peer_backup}], world_size=2
+        )
+        queue = worker.engine.executor_request_queue = ExecutorRequestQueue(
+            SimpleNamespace(rank=0), 2, False, 0
+        )
+        owner = queue.standby = StandbyInstance(queue, "active")
+        owner.thread.authorized = True
+
+        worker._fail_stop_divergent_sleep_wakeup = Mock()
+        monkeypatch.setattr(virtual_memory, "release_with_tag", Mock())
+        monkeypatch.setattr(
+            virtual_memory,
+            "backup_bytes",
+            lambda tags: {"host_backup_bytes": 10, "disk_backup_bytes": 20},
+            raising=False,
+        )
+        monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+        monkeypatch.setattr(torch.cuda, "empty_cache", Mock())
+        if peer_backup is None:
+            with pytest.raises(RuntimeError, match="invalid backup counts"):
+                worker._multi_rank_sleep_wakeup("sleep", [ExecutorMemoryType.MODEL_ENGINE_MAIN])
+            worker._fail_stop_divergent_sleep_wakeup.assert_called_once()
+        else:
+            worker._multi_rank_sleep_wakeup("sleep", [ExecutorMemoryType.MODEL_ENGINE_MAIN])
+            assert owner.backup == {"host_backup_bytes": 14, "disk_backup_bytes": 28}
+
     def test_kv_wakeup_publishes_all_ranks_after_registration(self):
         from tensorrt_llm._torch.pyexecutor.py_executor import _SleepWakeupAction as Action
         from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType

@@ -1986,6 +1986,9 @@ def _create_py_executor(
             with _startup_timer.phase("store_host_donor_late"):
                 _register_store_host_donor_late(py_executor, store_host_donor,
                                                 dist)
+        standby_role = os.getenv("TRTLLM_STANDBY_ROLE")
+        if standby_role is not None:
+            py_executor.configure_standby(standby_role)
         if start_worker:
             _start_worker(py_executor, store_host_donor, _startup_timer,
                           creation_metrics)
