@@ -20,6 +20,7 @@ import struct
 import threading
 from collections.abc import Mapping, Sequence
 from copy import copy
+from dataclasses import fields, is_dataclass
 
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
@@ -82,6 +83,53 @@ _PROXY_PENDING_SHM: dict[int | tuple[object, int], dict[int, list[ProtoMessage]]
 _AUTO_FALLBACK_LOGGED: set[tuple[str, str]] = set()
 
 
+def _is_plain_aggregated_disagg(dp: object) -> bool:
+    if dp is None:
+        return True
+    if getattr(dp, "request_type", None) not in (None, "aggregated", "context_and_generation"):
+        return False
+    if is_dataclass(dp):
+        return all(getattr(dp, f.name) is None for f in fields(dp) if f.name != "request_type")
+    return True
+
+
+def _match_synthesized_stop(
+    sp: object,
+    prompt_token_ids: Sequence[int],
+    generated_before_suffix: list[int],
+    suffix: list[int],
+    finish_cls: type,
+    *,
+    prefix_len: int = 0,
+    available_tokens: int | None = None,
+) -> tuple[list[int], object | None]:
+    end_id = None if getattr(sp, "ignore_eos", False) else getattr(sp, "end_id", None)
+    stop_words: list[list[int]] = []
+    if getattr(sp, "stop_token_ids", None):
+        stop_words.extend([[int(t)] for t in sp.stop_token_ids])
+    stop_word_ids = getattr(sp, "_stop_word_ids", None)
+    if stop_word_ids:
+        stop_words.extend([list(seq) for seq in stop_word_ids if seq])
+    min_tokens = getattr(sp, "min_tokens", None) or 0
+    max_stop_len = max((len(seq) for seq in stop_words), default=1)
+    prompt_tail = list(prompt_token_ids[-(max_stop_len - 1) :]) if max_stop_len > 1 else []
+    history = prompt_tail + list(generated_before_suffix)
+    base_generated = prefix_len + len(generated_before_suffix)
+    for idx, tok in enumerate(suffix):
+        history.append(tok)
+        allow_single_stop = (base_generated + idx) >= min_tokens
+        if allow_single_stop and end_id is not None and tok == end_id:
+            return suffix[: idx + 1], finish_cls.END_ID
+        if available_tokens is not None and (idx + 1) >= available_tokens:
+            return suffix[: idx + 1], finish_cls.LENGTH
+        for stop_seq in stop_words:
+            if len(stop_seq) == 1 and not allow_single_stop:
+                continue
+            if len(history) >= len(stop_seq) and history[-len(stop_seq) :] == stop_seq:
+                return suffix[: idx + 1], finish_cls.STOP_WORDS
+    return suffix, None
+
+
 class ProxyThinkingBudget:
     """Continue the classic proxy's wire requests under a stable GenerationResult."""
 
@@ -98,7 +146,7 @@ class ProxyThinkingBudget:
             )
         dp = request.disaggregated_params
         if (
-            (dp is not None and dp.request_type != "aggregated")
+            not _is_plain_aggregated_disagg(dp)
             or (sp.best_of or 1) != 1
             or sp.beam_width_array
             or request.multimodal_params is not None
@@ -159,6 +207,10 @@ class ProxyThinkingBudget:
         sp.max_tokens = remaining
         if sp.min_tokens is not None:
             sp.min_tokens = max(0, sp.min_tokens - self._phase_offset - self._prefix_len)
+        if sp.prompt_ignore_length is not None and sp.prompt_ignore_length > 0:
+            sp.prompt_ignore_length = min(
+                sp.prompt_ignore_length, len(self.request.prompt_token_ids)
+            )
         sp._decoder_output_token_prefix = ()
         sp.prompt_logprobs = None
         sp.return_context_logits = False
@@ -206,14 +258,26 @@ class ProxyThinkingBudget:
 
         cutoff = bool(suffix)
         remaining = None
+        stop_finish = None
         if cutoff:
             limit = self._max_tokens
             if self._phase_max_tokens is not None:
                 phase_limit = self._phase_offset + self._phase_max_tokens
                 limit = phase_limit if limit is None else min(limit, phase_limit)
+            available: int | None = None
             if limit is not None:
-                available = limit - len(self._generated) - keep
-                suffix = suffix[: max(0, available)]
+                available = max(0, limit - len(self._generated) - keep)
+                suffix = suffix[:available]
+            suffix, stop_finish = _match_synthesized_stop(
+                self.request.sampling_params,
+                self.request.prompt_token_ids,
+                self._generated + tokens[:keep],
+                suffix,
+                type(finish),
+                prefix_len=self._prefix_len,
+                available_tokens=available,
+            )
+            if available is not None:
                 remaining = available - len(suffix)
 
         self._pending_tokens = [] if cutoff else tokens[keep:]
@@ -243,9 +307,12 @@ class ProxyThinkingBudget:
             return response, False, None
 
         was_done = step.is_request_done
-        finished = remaining is not None and remaining <= 0
+        finished = stop_finish is not None or (remaining is not None and remaining <= 0)
         step.is_final = step.is_request_done = finished
-        step.finish_reasons = [type(finish).LENGTH if finished else type(finish).NOT_FINISHED]
+        if stop_finish is not None:
+            step.finish_reasons = [stop_finish]
+        else:
+            step.finish_reasons = [type(finish).LENGTH if finished else type(finish).NOT_FINISHED]
         if was_done:
             return response, False, self._continue(response, remaining)
         self._cutoff = (response, remaining)

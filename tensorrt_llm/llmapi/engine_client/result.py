@@ -565,13 +565,28 @@ class GenerationResultBase:
                 output.finish_reason = 'stop'
             elif finish_reasons[src_idx] == tllm.FinishReason.STOP_WORDS:
                 output.finish_reason = 'stop'
+                prompt_ids = getattr(self, "prompt_token_ids", None)
                 for stop_reason, stop_ids in self.sampling_params._get_stop_reasons_and_words(
                 ):
+                    if not stop_ids:
+                        continue
+                    trim_len = 0
                     if output.length >= len(stop_ids) and output.token_ids[
                             -len(stop_ids):] == stop_ids:
+                        trim_len = len(stop_ids)
+                    elif (prompt_ids and 0 < output.length < len(stop_ids)
+                          and len(prompt_ids) + output.length >= len(stop_ids)):
+                        prompt_part = len(stop_ids) - output.length
+                        gen_part = output.length
+                        if (list(prompt_ids[-prompt_part:])
+                                == stop_ids[:prompt_part]
+                                and output.token_ids[-gen_part:]
+                                == stop_ids[prompt_part:]):
+                            trim_len = gen_part
+                    if trim_len:
                         output.stop_reason = stop_reason
                         if not self.sampling_params.include_stop_str_in_output:
-                            self._trim_stop_word_outputs(output, len(stop_ids))
+                            self._trim_stop_word_outputs(output, trim_len)
                         break
             elif finish_reasons[src_idx] == tllm.FinishReason.LENGTH:
                 output.finish_reason = 'length'

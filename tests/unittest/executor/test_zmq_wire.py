@@ -1815,6 +1815,200 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
     assert not proxy._results and not proxy._thinking_requests
 
 
+@pytest.mark.parametrize("include_stop", [False, True])
+def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
+    include_stop: bool,
+) -> None:
+    import threading
+    from queue import Queue
+
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.thinking_budget import (
+        ThinkingBudgetLogitsProcessor as BuiltinThinkingBudgetLogitsProcessor,
+    )
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    class _Proxy:
+        _serve_engine_wire_mode = "strict"
+        _prompt_tail = None
+        _engine_dead = False
+        _fatal_error = None
+        doing_shutdown = False
+        _frontend_id = 0
+        _wire_session_key = object()
+        _wire_decode_logged_handles = None
+        submit = GenerationExecutorProxy.submit
+        dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
+        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
+
+        def __init__(self) -> None:
+            self._engine_max_seq_len = None
+            self._get_next_client_id = iter(range(201, 220)).__next__
+            self._results = {}
+            self._thinking_requests = {}
+            self._thinking_lock = threading.Lock()
+            self.result_queue = Queue()
+            self.requests = []
+
+        def _send_request(self, request: object) -> None:
+            worker_request = _send_real_request(request, mode="strict")
+            self.requests.append(worker_request)
+
+        def _start_dispatch_threads(self) -> None:
+            pass
+
+        def _handle_background_error(self) -> None:
+            pass
+
+        def _get_logprob_params(self, request: GenerationRequest) -> None:
+            return None
+
+        def respond(self, cid: int, tokens: list[int], finish: FinishReason) -> None:
+            final = finish != FinishReason.NOT_FINISHED
+            self.result_queue.put(
+                ZmqStepResponse(
+                    client_id=cid,
+                    request_id=cid,
+                    result=ZmqStepResult(
+                        output_token_ids=[tokens],
+                        is_final=final,
+                        is_request_done=final,
+                        finish_reasons=[finish],
+                    ),
+                )
+            )
+            assert self.dispatch_result_task()
+
+    proxy = _Proxy()
+    # 1. Synthesized closing token 12 matches stop_token_ids=[12] -> stop immediately,
+    # honor include_stop_str_in_output, and submit zero phase-two requests.
+    req = GenerationRequest(
+        [1, 28],
+        sampling_params=SamplingParams(
+            end_id=2,
+            max_tokens=5,
+            stop_token_ids=[12],
+            include_stop_str_in_output=include_stop,
+            logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [12, 13]),
+        ),
+        disaggregated_params=DisaggregatedParams(request_type="context_and_generation"),
+    )
+    res = proxy.submit(req)
+    proxy.respond(201, [11, 99], FinishReason.NOT_FINISHED)
+    assert len(proxy.requests) == 2 and isinstance(proxy.requests[1], CancellingRequest)
+    proxy.respond(201, [99], FinishReason.CANCELLED)
+    # Zero phase-two submissions (only phase-1 submit + cancel).
+    assert len(proxy.requests) == 2
+    done = res.result(timeout=2)
+    assert done.outputs[0].finish_reason == "stop"
+    assert done.outputs[0].stop_reason == 12
+    assert done.outputs[0].token_ids == ([11, 12] if include_stop else [11])
+    assert not proxy._results and not proxy._thinking_requests
+
+    if not include_stop:
+        # 2. prompt_ignore_length > original prompt length clamps to original prompt length on
+        # phase-two continuation; non-empty handoff DisaggregatedParams is still rejected.
+        with pytest.raises(StrictProtoWireError, match="aggregated decoder-only"):
+            proxy.submit(
+                GenerationRequest(
+                    [1, 28],
+                    sampling_params=SamplingParams(
+                        end_id=2,
+                        max_tokens=5,
+                        logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [30]),
+                    ),
+                    disaggregated_params=DisaggregatedParams(
+                        request_type="context_and_generation", ctx_request_id=7
+                    ),
+                )
+            )
+        prompt = [1, 2, 3, 28]
+        p_req = GenerationRequest(
+            prompt,
+            sampling_params=SamplingParams(
+                end_id=2,
+                max_tokens=5,
+                frequency_penalty=0.5,
+                prompt_ignore_length=100,
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [30]),
+            ),
+            disaggregated_params=DisaggregatedParams(request_type="context_and_generation"),
+        )
+        p_res = proxy.submit(p_req)
+        proxy.respond(p_req.id, [10, 12], FinishReason.NOT_FINISHED)
+        proxy.respond(p_req.id, [12], FinishReason.CANCELLED)
+        phase_two = proxy.requests[-1]
+        assert isinstance(phase_two, GenerationRequest)
+        assert phase_two.prompt_token_ids == [*prompt, 10, 30]
+        assert phase_two.sampling_params.prompt_ignore_length == len(prompt)
+        proxy.respond(phase_two.id, [20], FinishReason.END_ID)
+        assert p_res.result(timeout=2).outputs[0].token_ids == [10, 30, 20]
+
+        # 3. LENGTH outranks STOP_WORDS at exact max_tokens boundary (token 12 preserved),
+        # and min_tokens suppresses single-token stops before the floor.
+        len_req = GenerationRequest(
+            [1, 28],
+            sampling_params=SamplingParams(
+                end_id=2,
+                max_tokens=2,
+                stop_token_ids=[12],
+                include_stop_str_in_output=False,
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [12, 13]),
+            ),
+        )
+        len_res = proxy.submit(len_req)
+        proxy.respond(len_req.id, [11, 99], FinishReason.NOT_FINISHED)
+        proxy.respond(len_req.id, [99], FinishReason.CANCELLED)
+        len_done = len_res.result(timeout=2)
+        assert len_done.outputs[0].finish_reason == "length"
+        assert len_done.outputs[0].token_ids == [11, 12]
+
+        min_req = GenerationRequest(
+            [1, 28],
+            sampling_params=SamplingParams(
+                end_id=2,
+                max_tokens=5,
+                min_tokens=4,
+                stop_token_ids=[12],
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [12, 13]),
+            ),
+        )
+        min_res = proxy.submit(min_req)
+        proxy.respond(min_req.id, [11, 99], FinishReason.NOT_FINISHED)
+        proxy.respond(min_req.id, [99], FinishReason.CANCELLED)
+        min_phase_two = proxy.requests[-1]
+        assert isinstance(min_phase_two, GenerationRequest)
+        assert min_phase_two.prompt_token_ids == [1, 28, 11, 12, 13]
+        proxy.respond(min_phase_two.id, [20], FinishReason.END_ID)
+        assert min_res.result(timeout=2).outputs[0].token_ids == [11, 12, 13, 20]
+
+        # 4. Multi-token stop sequence spanning prompt boundary matches on synthesized token
+        # for both include_stop_str_in_output=False and True.
+        for span_include_stop in (False, True):
+            span_sp = SamplingParams(
+                end_id=2,
+                max_tokens=5,
+                include_stop_str_in_output=span_include_stop,
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(0, [28], [12, 13]),
+            )
+            span_sp._stop_word_ids = [[28, 12]]
+            span_sp.stop = ["prompt_span"]
+            span_req = GenerationRequest([1, 28], sampling_params=span_sp)
+            span_res = proxy.submit(span_req)
+            before_count = len(proxy.requests)
+            proxy.respond(span_req.id, [99], FinishReason.NOT_FINISHED)
+            proxy.respond(span_req.id, [99], FinishReason.CANCELLED)
+            assert len(proxy.requests) == before_count + 1  # only cancel, no phase 2
+            span_done = span_res.result(timeout=2)
+            assert span_done.outputs[0].finish_reason == "stop"
+            assert span_done.outputs[0].stop_reason == "prompt_span"
+            assert span_done.outputs[0].token_ids == ([12] if span_include_stop else [])
+
+
 @pytest.mark.parametrize("watermarking", [None, True, False])
 def test_watermarking_and_decoder_prefix_round_trip(watermarking: bool | None) -> None:
     from tensorrt_llm.executor.request import GenerationRequest
