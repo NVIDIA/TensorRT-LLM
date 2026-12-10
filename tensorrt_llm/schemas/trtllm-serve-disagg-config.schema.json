@@ -579,6 +579,13 @@
           "title": "Enable Heuristic Topk",
           "type": "boolean"
         },
+        "enable_mxfp8_splitk": {
+          "default": false,
+          "description": "Opt in to non-deterministic hardware TMA BF16-reduce Split-K MXFP8 GEMM tactics in the CSA2 AutoTuner for low-M decode projections (wq_a, wkv, o_b_proj) on SM100/SM103. Disabled by default so all CSA2 MXFP8 projections remain deterministic and FP32-accumulated; also overridden to off when FORCE_DETERMINISTIC=1.",
+          "status": "prototype",
+          "title": "Enable Mxfp8 Splitk",
+          "type": "boolean"
+        },
         "indexer_max_chunk_size": {
           "anyOf": [
             {
