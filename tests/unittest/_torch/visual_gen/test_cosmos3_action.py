@@ -24,6 +24,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.action import (
     action_reference_size,
     action_row_count,
     crop_action_latent,
+    load_action_tensor,
     prepare_action_latents,
     resize_and_pad_action_image,
     resolve_action_content_size,
@@ -49,6 +50,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     compute_mrope_position_ids_action,
     compute_mrope_position_ids_vision,
 )
+from tensorrt_llm.visual_gen.params import MAX_NUM_FRAMES
 
 pytestmark = pytest.mark.cosmos3
 
@@ -738,10 +740,32 @@ class TestActionRowCount:
     def test_counts_the_trajectory_rows(self, action):
         assert action_row_count(action) == 5
 
-    @pytest.mark.parametrize("action", [[0.0] * 9, torch.zeros(0, 9), torch.zeros(2, 5, 9)])
-    def test_rejects_what_is_not_a_trajectory(self, action):
-        with pytest.raises(ValueError, match=r"must have shape \[T, D\]"):
+    @pytest.mark.parametrize(
+        "action, message",
+        [
+            ([0.0] * 9, r"must have shape \[T, D\]"),
+            (torch.zeros(2, 5, 9), r"must have shape \[T, D\]"),
+            (torch.zeros(0, 9), "at least one timestep"),
+        ],
+    )
+    def test_rejects_what_the_loader_rejects(self, action, message):
+        with pytest.raises(ValueError, match=message):
             action_row_count(action)
+        with pytest.raises(ValueError, match=message):
+            load_action_tensor(action)
+
+
+class TestActionChunkSizeSpec:
+    """The row count is bounded where a request is validated, before it is dispatched."""
+
+    @pytest.mark.parametrize("rows", [1, 60, MAX_NUM_FRAMES])
+    def test_accepts_the_rows_a_request_may_have(self, rows):
+        COSMOS3_EXTRA_SPECS["action_chunk_size"].validator(rows)
+
+    @pytest.mark.parametrize("rows", [0, -5, MAX_NUM_FRAMES + 1])
+    def test_rejects_the_rest(self, rows):
+        with pytest.raises(ValueError, match=f"between 1 and {MAX_NUM_FRAMES} action rows"):
+            COSMOS3_EXTRA_SPECS["action_chunk_size"].validator(rows)
 
 
 class TestResizeAndPadActionImage:
