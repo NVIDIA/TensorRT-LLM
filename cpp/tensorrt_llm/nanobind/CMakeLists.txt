@@ -29,6 +29,7 @@ set(SRCS
     batch_manager/kvCacheManagerV2Utils.cpp
     batch_manager/kvCacheManagerV2.cpp
     common/tllmExceptions.cpp
+    csa2HostPrep/csa2HostPrep.cpp
     ${ENGINE_WIRE_SOURCES}
     executor/bindings.cpp
     executor/executorConfig.cpp

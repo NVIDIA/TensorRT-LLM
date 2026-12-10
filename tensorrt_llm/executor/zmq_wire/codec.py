@@ -1829,6 +1829,10 @@ def uncarried_field_reason(req: object) -> Optional[str]:
             elif value is default or value == default:
                 continue
             return f"its {owner}.{name}={value!r} has no serve_engine.v1 field"
+    # Rows or identity-only (a generation-only disagg request): the frame would carry
+    # only the placeholder ids.
+    if getattr(req, "prompt_embeds", None) is not None:
+        return "its prompt_embeds has no serve_engine.v1 field"
     if sp is not None:
         emb_bias = getattr(sp, "embedding_bias", None)
         if _is_dense_embedding_bias(emb_bias):
