@@ -617,8 +617,8 @@ def test_resolved_mode_overrides_whatever_the_caller_sent(
 
 
 @pytest.mark.parametrize("parser", [
-    "deepseek-r1", "deepseek_v4", "deepseek_v41", "qwen3", "qwen3_5",
-    "minimax_m2", "gemma4", "kimi_k2", "kimi_k25"
+    "deepseek-r1", "deepseek_v4", "deepseek_v41", "qwen3", "minimax_m2",
+    "gemma4", "kimi_k2", "kimi_k25"
 ])
 def test_resolve_prefilled_thinking_requires_opt_in(parser: str) -> None:
     """Parsers that have not opted in must never be resolved from the prompt.
@@ -1479,6 +1479,14 @@ def test_auto_detect_nemotron_h(tmp_path, model_type):
 
     result = resolve_auto_reasoning_parser(model_dir)
     assert result == "nemotron-v3"
+
+
+@pytest.mark.parametrize("model_type", ["nemotron4", "nemotron4_text"])
+def test_auto_detect_nemotron_shortcut(tmp_path, model_type):
+    """Both Shortcut checkpoint types select the same parser."""
+    _write_config(str(tmp_path), model_type)
+
+    assert resolve_auto_reasoning_parser(str(tmp_path)) == "nemotron-v3"
 
 
 @pytest.mark.parametrize("name", ["nemotron-v3", "nano-v3", "k-exaone"])

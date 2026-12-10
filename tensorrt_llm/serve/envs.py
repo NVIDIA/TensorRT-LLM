@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     TLLM_ENGINE_CONTROL_TIMEOUT: Optional[str]
     TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG: bool
     TRTLLM_MM_EMBEDS_MAX_BYTES: Optional[str]
+    TRTLLM_PROMPT_EMBEDS_MAX_BYTES: Optional[str]
     # Launcher-internal variables.
     TRTLLM_DISAGG_CONFIG_FILE: str
     TRTLLM_DISAGG_COORDINATOR_URL: str
@@ -619,6 +620,16 @@ _DEPLOY: tuple[EnvVar, ...] = (
         description=(
             "Per-request byte limit on decoded image/video embedding payloads in chat and "
             "Responses requests."
+        ),
+    ),
+    EnvVar(
+        "TRTLLM_PROMPT_EMBEDS_MAX_BYTES",
+        "deploy",
+        _raw("TRTLLM_PROMPT_EMBEDS_MAX_BYTES"),
+        default="unset (16 MiB)",
+        description=(
+            "Per-request byte limit on decoded prompt_embeds payloads in completions and chat "
+            "requests."
         ),
     ),
 )
