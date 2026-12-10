@@ -41,6 +41,10 @@ from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import (
     _modulation_kernel_applies,
     load_cross_attention_q_amax,
 )
+from tensorrt_llm._torch.visual_gen.modules.residual_norm_quant import (
+    ResidualNormMode,
+    residual_norm_quant,
+)
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger as trtllm_logger
@@ -786,6 +790,69 @@ def test_static_fp8_cross_attention(heads, calibrated):
     assert attn._fp8_q_descale.device.type == attn._fp8_q_norm_weight.device.type == "cpu"
 
 
+@_SM107_ONLY
+def test_static_fp8_cross_attention_edge_cases():
+    """A masked call takes the unquantized fallback; an all-zero norm_q weight keeps a finite
+    scale, zero Q and a finite output; unusable calibrated maxima are rejected."""
+    heads, width = 24, 24 * HEAD_DIM
+    attn = _wan_cross_attention("TRTLLM", heads)
+    g = torch.Generator(device="cuda").manual_seed(4)
+    x = torch.randn(2, 1560, width, device="cuda", generator=g).bfloat16()
+    text = torch.randn(2, 64, width, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(2, 64, dtype=torch.bool, device="cuda")
+    mask[:, 48:] = False
+
+    for bad in (float("inf"), float("nan"), 0.0, -1.0, 1e-38):
+        with pytest.raises(ValueError, match="calibrated Q amax"):
+            attn.enable_fp8_cross_attention(bad)
+        assert not attn.static_fp8_cross_attention
+
+    assert attn.enable_fp8_cross_attention()
+    with torch.no_grad():
+        q, k, v = attn.get_qkv(x, text)
+        masked = attn.fp8_cross_attention(q, k, v, key_padding_mask=mask)
+        qn, kn = attn.apply_qk_norm(q, k)
+        torch.testing.assert_close(masked, attn._attn_impl(qn, kn, v, key_padding_mask=mask))
+    assert masked.dtype == torch.bfloat16
+
+    with torch.no_grad():
+        attn.norm_q.weight.zero_()
+    assert attn.enable_fp8_cross_attention()
+    assert torch.isfinite(attn._fp8_q_inv_scale).all() and attn._fp8_q_descale.item() > 0
+    with torch.no_grad():
+        q, k, v = attn.get_qkv(x, text)
+        _, q8 = residual_norm_quant(
+            q,
+            ResidualNormMode.RMS_NORM,
+            q.shape[1],
+            weight=attn._fp8_q_norm_weight,
+            eps=float(attn.norm_q.variance_epsilon),
+            inv_out_scale=attn._fp8_q_inv_scale,
+        )
+        assert (q8.float() == 0).all(), "zero Q must stay zero, not NaN"
+        static = attn.fp8_cross_attention(q, k, v)
+        qn, kn = attn.apply_qk_norm(q, k)
+        dynamic = attn._attn_impl(qn, kn, v)
+    out = static.float() * attn.to_out[0].input_scale if static.dtype == E4M3 else static.float()
+    assert torch.isfinite(out).all()
+    assert _cosine(out, dynamic) > 0.995
+
+
+@_SM107_ONLY
+def test_failed_plan_leaves_no_fusion_enabled():
+    """A calibrated maximum that enable_fp8_cross_attention rejects fails the plan with the block
+    back in its unfused state."""
+    block = _block(_config("TRTLLM", _TRTLLM_FP8))
+    with pytest.raises(ValueError, match="calibrated Q amax"):
+        block.plan_fp8_fusions(lossy_attention=True, cross_attention_q_amax=float("inf"))
+    assert not block._fp8_block
+    assert not block.ffn._use_fp8_gelu_fusion
+    assert not block.attn1._fp8_output
+    assert not block.attn2.static_fp8_cross_attention
+    for linear in (getattr(block.attn1, "qkv_proj", None), getattr(block.attn2, "to_q", None)):
+        assert linear is None or not linear._fp8_fuse_bias
+
+
 @pytest.mark.parametrize(
     "backend,quant",
     [
@@ -862,6 +929,13 @@ def test_pipeline_config_keys(wan_checkpoint: str) -> None:
     with pytest.raises(ValueError, match="Unknown pipeline_config keys"):
         PipelineLoader(args, device="cpu")._resolve_pipeline_config(wan_checkpoint)
 
+    # A quoted "false" is rejected instead of being read as true.
+    args = VisualGenArgs(
+        model=wan_checkpoint, pipeline_config={"enable_fp8_lossy_attention": "false"}
+    )
+    with pytest.raises(ValueError, match="must be true or false"):
+        PipelineLoader(args, device="cpu")._resolve_pipeline_config(wan_checkpoint)
+
 
 def _tiny_model(num_layers: int = 2, lossy_attention: bool = False) -> WanTransformer3DModel:
     """A small BF16 Wan transformer on CPU with the lossy-attention key set."""
@@ -908,7 +982,8 @@ def test_post_load_weights_always_plans_block_fusions(monkeypatch, fuses, lossy_
     model = _tiny_model(lossy_attention=lossy_attention)
     with patch.object(trtllm_logger, "warning") as warning:
         model.post_load_weights()
-    assert planned == [lossy_attention] * 2
+    # With the lossy key, a first pass without it finds out whether any block can fuse.
+    assert planned[-2:] == [lossy_attention] * 2
     ignored = [
         call
         for call in warning.call_args_list
@@ -975,16 +1050,51 @@ def test_ffn_residual_handoff_plan(monkeypatch) -> None:
 
 
 @pytest.mark.cpu_only
+def test_transformer_loop_routes_the_ffn_residual(monkeypatch) -> None:
+    """The block loop passes each deferred FFN residual to the next block and defers nothing from
+    a block whose successor is off the static-FP8 path or from the last block."""
+    model = _tiny_model(num_layers=3)
+    blocks = list(model.blocks)
+    _plan(monkeypatch, model, {blocks[0], blocks[1]})  # fused, fused, unfused
+    hidden = model.config.hidden_size
+    calls = []
+    residuals = {}
+
+    def forward(
+        self, x, text, temb, cos, sin, timestep=None, ffn_residual=None, defer_ffn_residual=False
+    ):
+        idx = blocks.index(self)
+        calls.append((idx, ffn_residual, defer_ffn_residual))
+        if defer_ffn_residual:
+            residuals[idx] = WanFfnResidual(x, None, None)
+            return x, residuals[idx]
+        return x
+
+    monkeypatch.setattr(WanBlock, "forward", forward)
+    with torch.no_grad():
+        model(
+            torch.zeros(1, 16, 1, 4, 4, dtype=torch.bfloat16),
+            torch.tensor([0.5]),
+            torch.zeros(1, 8, 256, dtype=torch.bfloat16),
+        )
+    assert [(idx, defer) for idx, _, defer in calls] == [(0, True), (1, False), (2, False)]
+    assert calls[0][1] is None and calls[2][1] is None
+    assert calls[1][1] is residuals[0], "block 1 must receive block 0's deferred residual"
+    assert model._ffn_residual_handoff(torch.zeros(1, 6, hidden), 1) == [True, False, False]
+
+
+@pytest.mark.cpu_only
 def test_cross_attention_q_amax_file(tmp_path, monkeypatch) -> None:
     """The calibrated Q maxima (times their margin) reach each planned block by module name; a
     missing layer and an empty path leave the bound-derived scale; without
     enable_fp8_lossy_attention the file is unused."""
     assert load_cross_attention_q_amax("") == {}
     seen = {}
+    fuses = {"blocks": True}
 
     def plan(self, log=False, cross_attention_q_amax=None, lossy_attention=False):
         seen[self.attn2.module_name] = cross_attention_q_amax
-        return False
+        return fuses["blocks"]
 
     monkeypatch.setattr(WanBlock, "plan_fp8_fusions", plan)
 
@@ -1024,9 +1134,18 @@ def test_cross_attention_q_amax_file(tmp_path, monkeypatch) -> None:
         path.write_text(json.dumps(bad))
         with pytest.raises(ValueError, match="number"):
             load_cross_attention_q_amax(str(path))
-    path.write_text(json.dumps({"amax": {"blocks.0.attn2": -4.0}}))
-    with pytest.raises(ValueError, match="positive"):
-        load_cross_attention_q_amax(str(path))
+    # Maxima (times the margin) outside the range that keeps the e4m3 scale and its reciprocal
+    # finite: non-positive, too small, or overflowing with the margin.
+    for bad in (
+        {"amax": {"blocks.0.attn2": -4.0}},
+        {"amax": {"blocks.0.attn2": 1e-38}},
+        {"margin": 10.0, "amax": {"blocks.0.attn2": 1e308}},
+    ):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(ValueError, match="between"):
+            load_cross_attention_q_amax(str(path))
+    path.write_text(json.dumps({"amax": {"blocks.0.attn2": 16.0}}))
+    assert load_cross_attention_q_amax(str(path)) == {"blocks.0.attn2": 16.0}
 
     # A name of this transformer that is none of its layers fails the load.
     path.write_text(json.dumps({"amax": {"blocks.0.attn2": 4.0, "blocks.7.attn2": 4.0}}))
@@ -1041,3 +1160,13 @@ def test_cross_attention_q_amax_file(tmp_path, monkeypatch) -> None:
         model.post_load_weights()
     assert seen == {"blocks.0.attn2": None, "blocks.1.attn2": None}
     assert any("match" in str(call.args[0]) for call in warning.call_args_list)
+
+    # The calibration is read only when a block can use it: a missing file is an error for a
+    # fusable checkpoint and ignored for one without fusable blocks.
+    model = _tiny_model(lossy_attention=True)
+    model.model_config.extra_attrs["fp8_cross_attention_q_amax"] = str(tmp_path / "missing.json")
+    fuses["blocks"] = False
+    model.post_load_weights()
+    fuses["blocks"] = True
+    with pytest.raises(FileNotFoundError):
+        model.post_load_weights()

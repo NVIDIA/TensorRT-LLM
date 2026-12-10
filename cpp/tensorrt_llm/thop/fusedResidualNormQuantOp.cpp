@@ -23,6 +23,7 @@
 #include <torch/extension.h>
 
 #include <cstdint>
+#include <limits>
 #include <tuple>
 
 TRTLLM_NAMESPACE_BEGIN
@@ -79,7 +80,8 @@ std::tuple<torch::Tensor, torch::Tensor> fused_residual_norm_quant(torch::Tensor
     TORCH_CHECK(x.dim() >= 1 && x.size(-1) > 0, "fused_residual_norm_quant: x must have a non-empty last dimension");
     int64_t const hidden = x.size(-1);
     int64_t const rows = x.numel() / hidden;
-    TORCH_CHECK(tk::residualNormQuantSupportsHidden(static_cast<int>(hidden)),
+    TORCH_CHECK(hidden <= std::numeric_limits<int>::max()
+            && tk::residualNormQuantSupportsHidden(static_cast<int>(hidden)),
         "fused_residual_norm_quant: unsupported hidden size ", hidden);
     TORCH_CHECK(rows_per_batch > 0 && rows % rows_per_batch == 0, "rows_per_batch (", rows_per_batch,
         ") must evenly divide the rows (", rows, ")");
@@ -138,7 +140,8 @@ std::tuple<torch::Tensor, torch::Tensor> fused_residual_norm_quant(torch::Tensor
 
 bool fused_residual_norm_quant_supported(int64_t hidden)
 {
-    return tk::residualNormQuantSupportsHidden(static_cast<int>(hidden));
+    return hidden > 0 && hidden <= std::numeric_limits<int>::max()
+        && tk::residualNormQuantSupportsHidden(static_cast<int>(hidden));
 }
 
 // AdaLN modulation of x [rows, hidden] (bf16) with scale / shift [batch, hidden] (fp32):
@@ -152,12 +155,9 @@ torch::Tensor dit_ada_modulate(
     TORCH_CHECK(x.dim() >= 1, "dit_ada_modulate: x must have a hidden dimension");
     checkContiguousAligned(x, "x", x.device());
     int64_t const hidden = x.size(-1);
-    TORCH_CHECK(hidden > 0 && hidden % 8 == 0, "dit_ada_modulate: hidden (", hidden, ") must be a multiple of 8");
+    TORCH_CHECK(hidden > 0 && hidden % 8 == 0 && hidden <= std::numeric_limits<int>::max(),
+        "dit_ada_modulate: hidden (", hidden, ") must be a multiple of 8 that fits in int");
     int64_t const rows = x.numel() / hidden;
-    if (rows == 0)
-    {
-        return torch::empty_like(x);
-    }
     TORCH_CHECK(rows_per_batch > 0 && rows % rows_per_batch == 0, "rows_per_batch (", rows_per_batch,
         ") must evenly divide the rows (", rows, ")");
     int64_t const batch = rows / rows_per_batch;
