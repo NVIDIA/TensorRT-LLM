@@ -1157,6 +1157,11 @@ class NemotronHMultimodalInputProcessor(
 ):
     supports_token_id_mm_expansion: ClassVar[bool] = True
 
+    # A digest and the length of the last request's text without its image
+    # markers, and its token count. The text itself is not kept. A concurrent
+    # request can replace the entry, which costs a tokenization.
+    _text_length_memo: Optional[Tuple[bytes, int, int]] = None
+
     @property
     def supported_modalities(self) -> frozenset[str]:
         modalities = super().supported_modalities
@@ -2026,6 +2031,58 @@ class NemotronHMultimodalInputProcessor(
 
         return processed_images, processed_query
 
+    def _plan_dynamic_images(
+        self,
+        images: Sequence[Image.Image | torch.Tensor],
+        prompt: str | Sequence[int],
+    ) -> Tuple[List[Tuple[int, int]], List[int]]:
+        """Return the target (height, width) and the token count of each image.
+
+        The text of the request and its other images decide the size of an
+        image. The plan reads the image dimensions only, so the item key and
+        the processor get one plan from the request's inputs. `prompt` is the
+        text of the request with its image markers, or its token IDs.
+        """
+        if isinstance(prompt, str):
+            sans_images = prompt.replace(self.img_context_token, "")
+            # The item key and the processor plan the same text: tokenize it once.
+            text_key = (
+                blake3(sans_images.encode("utf-8", "surrogatepass")).digest(),
+                len(sans_images),
+            )
+            memo = self._text_length_memo
+            if memo is None or memo[:2] != text_key:
+                length = len(self.tokenizer.encode(sans_images, add_special_tokens=False))
+                self._text_length_memo = memo = (*text_key, length)
+            text_prompt_length = memo[2]
+        else:
+            text_prompt_length = len(prompt) - len(images)
+        tiler = self.dynamic_tiler
+        budget = tiler.max_num_tokens_available(text_prompt_length)
+        pixels = tiler.patch_pixel_size
+        params_list = tiler.compute_params(images, budget)
+        return (
+            [(p.patch_size[1] * pixels, p.patch_size[0] * pixels) for p in params_list],
+            [p.num_embeddings for p in params_list],
+        )
+
+    def get_mm_item_hash_inputs(
+        self,
+        modality: str,
+        items: Sequence[Any],
+        inputs: Mapping[str, Any],
+    ) -> List[Dict[str, Any]]:
+        settings = super().get_mm_item_hash_inputs(modality, items, inputs)
+        # The processor plans from the token IDs when the request carries them.
+        prompt = inputs.get("prompt_token_ids")
+        if prompt is None:
+            prompt = inputs.get("prompt")
+        if modality == "image" and self.dynamic_tiler is not None and prompt is not None:
+            # The encoder gets raw pixels and this size, which the request decides.
+            for entry, size in zip(settings, self._plan_dynamic_images(items, prompt)[0]):
+                entry["image_sizes"] = size
+        return settings
+
     def _process_images_dynamic(
         self,
         images: List[Image.Image | torch.Tensor],
@@ -2037,29 +2094,10 @@ class NemotronHMultimodalInputProcessor(
         Converts images to raw tensors and computes target sizes; resize,
         normalize, and patch rearrangement are deferred to the vision encoder.
         """
-        tiler = self.dynamic_tiler
-
-        images = [_media_to_raw_chw(img) for img in images]
-
-        # Compute text-only length for token budgeting.
-        if prompt_token_ids is None:
-            sans_images = text_prompt.replace(self.img_context_token, "")
-            text_prompt_length = len(self.tokenizer.encode(sans_images, add_special_tokens=False))
-        else:
-            text_prompt_length = len(prompt_token_ids) - len(images)
-
-        budget = tiler.max_num_tokens_available(text_prompt_length)
-        params_list = tiler.compute_params(images, budget)
-
-        raw_tensors = []
-        image_sizes = []
-        num_tokens_per_image = []
-        for params in params_list:
-            target_w = params.patch_size[0] * tiler.patch_pixel_size
-            target_h = params.patch_size[1] * tiler.patch_pixel_size
-            raw_tensors.append(params.media)
-            image_sizes.append((target_h, target_w))
-            num_tokens_per_image.append(params.num_embeddings)
+        raw_tensors = [_media_to_raw_chw(img) for img in images]
+        image_sizes, num_tokens_per_image = self._plan_dynamic_images(
+            raw_tensors, text_prompt if prompt_token_ids is None else prompt_token_ids
+        )
 
         # Build text prompt with per-image token counts.
         parts = text_prompt.split(self.img_context_token)
