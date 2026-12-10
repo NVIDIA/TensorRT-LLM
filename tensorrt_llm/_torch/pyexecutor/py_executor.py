@@ -2280,8 +2280,11 @@ class PyExecutor:
                     "KV connector attention data parallelism requires KVCacheManagerV2. "
                     "Set kv_cache_config.use_kv_cache_manager_v2=True.")
 
-            context_only = getattr(self.kv_connector_manager, "context_only",
-                                   False) is True
+            spec_config = self.model_engine.spec_config
+            context_only_dspark = (getattr(self.kv_connector_manager,
+                                           "context_only", False) is True
+                                   and spec_config is not None
+                                   and spec_config.spec_dec_mode.is_dspark())
             if (self._kv_connector_reports_failed_loads
                     and not is_kv_cache_manager_v2):
                 raise NotImplementedError(
@@ -2291,7 +2294,7 @@ class PyExecutor:
 
             if (is_kv_cache_manager_v2 and self.max_draft_len > 0
                     and not capacity_only and not speculative_prefill_only
-                    and not context_only):
+                    and not context_only_dspark):
                 raise NotImplementedError(
                     "KV Cache Connector is not supported with speculative "
                     "decoding. Rejected draft tokens "
@@ -2301,7 +2304,9 @@ class PyExecutor:
                     "would keep addressing a slot another request now owns. "
                     "One-model MTP or EAGLE3 is supported on a disaggregated "
                     "context server when the connector scheduler and worker "
-                    "both declare supports_speculative_prefill=True. Otherwise "
+                    "both declare supports_speculative_prefill=True, and DSpark "
+                    "on a server with kv_connector_config.context_only=True. "
+                    "Otherwise "
                     "disable speculative decoding to run a connector.")
 
             scheduler_config = getattr(self.llm_args, 'scheduler_config', None)

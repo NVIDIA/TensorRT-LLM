@@ -3703,9 +3703,9 @@ class KvCacheConnectorConfig(StrictBaseModel):
         default=False,
         description="Declares a server that only runs context phases, i.e. a "
         "disaggregated context server. A connector that transfers KV is then "
-        "allowed with speculative decoding: drafts are verified, and rejected, "
-        "only on the generation server, so the page lists this connector "
-        "tracks never shrink. Admission rejects, with a per-request error, any "
+        "allowed with DSpark speculative decoding: drafts are verified, and "
+        "rejected, only on the generation server, so the page lists this "
+        "connector tracks never shrink. Admission rejects, with a per-request error, any "
         "request that needs decode; context-only requests and beam-width-one "
         "requests with max_tokens=1 are accepted.")
 
