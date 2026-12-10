@@ -1,0 +1,89 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""cuDNN SDPA adapter for MiniMax-H3 backed by ``catalog/attention/cudnn_sdpa.py``."""
+
+from __future__ import annotations
+
+import torch
+
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
+
+from .....catalog.attention import KeyPadding
+from .base import H3AdapterBase
+
+
+class H3CudnnAttention(H3AdapterBase):
+    """cuDNN dense SDPA adapter backed by ``cudnn_sdpa``."""
+
+    @staticmethod
+    def claims(attention_config: AttentionConfig) -> bool:
+        recipe = getattr(attention_config, "quant_attention_config", None)
+        return (
+            attention_config.backend == "CUDNN"
+            and getattr(attention_config, "sparse_attention_config", None) is None
+            and (recipe is None or isinstance(recipe, QuantAttentionConfig))
+        )
+
+    @staticmethod
+    def key_padding(attention_config: AttentionConfig) -> KeyPadding:
+        del attention_config
+        from .....catalog.attention.cudnn_sdpa import cudnn_sdpa
+
+        return cudnn_sdpa.key_padding()
+
+    @classmethod
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ) -> H3CudnnAttention:
+        """Construct ``H3CudnnAttention`` from a model config."""
+        del layer_idx, module_name
+        return cls(config, num_heads=num_heads, head_dim=head_dim)
+
+    def __init__(self, config: DiffusionModelConfig, *, num_heads: int, head_dim: int) -> None:
+        """Initialize cuDNN dense SDPA attention and its model-scoped graph cache."""
+        from .....catalog.attention.cudnn_sdpa import CudnnSdpaRunner
+
+        super().__init__(num_heads=num_heads, head_dim=head_dim)
+        self.recipe = config.attention.quant_attention_config
+        if config.attention_metadata_state is None:
+            config.attention_metadata_state = {}
+        self.runner = CudnnSdpaRunner(
+            num_heads=num_heads,
+            head_dim=head_dim,
+            dtype=(
+                config.torch_dtype
+                if config.torch_dtype in (torch.float16, torch.bfloat16)
+                else torch.bfloat16
+            ),
+            sm_scale=self.scale,
+            qk_dtype=self.recipe.qk_dtype if self.recipe else None,
+            v_dtype=self.recipe.v_dtype if self.recipe else None,
+            graphs=config.attention_metadata_state.setdefault("h3_cudnn_graphs", {}),
+            scales=config.attention_metadata_state.setdefault("h3_cudnn_softmax_scales", {}),
+        )
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        batch_size: int | None = None,
+        seq_len: int | None = None,
+        seq_len_kv: int | None = None,
+        key_padding_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        del batch_size, seq_len, seq_len_kv
+        if key_padding_mask is not None:
+            raise NotImplementedError("CUDNN requires an unpadded H3 sequence")
+        from .....catalog.attention.cudnn_sdpa import cudnn_sdpa
+
+        return cudnn_sdpa(q, k, v, runner=self.runner)

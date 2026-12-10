@@ -297,3 +297,20 @@ def test_python_builds_passes_a_wheel_url_as_the_precompiled_location(
     environment = kwargs["env"]
     assert isinstance(environment, dict)
     assert environment["TRTLLM_PRECOMPILED_LOCATION"] == WHEEL_URL
+
+
+def test_install_system_libs_installs_python3_dev(
+    check_script: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded = _Commands()
+    monkeypatch.setattr(check_script.subprocess, "check_call", recorded.check_call)
+    monkeypatch.setattr(check_script.os.path, "exists", lambda _path: False)
+
+    check_script.install_system_libs()
+
+    apt_packages: set[str] = set()
+    for line in recorded.lines:
+        tokens = shlex.split(line)
+        if tokens[:3] == ["apt-get", "-y", "install"]:
+            apt_packages.update(tokens[3:])
+    assert {"libopenmpi-dev", "libzmq3-dev", "python3-pip", "python3-dev"} <= apt_packages
