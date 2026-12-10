@@ -350,6 +350,24 @@ reviews:
         Do NOT require or suggest adding a copyright, SPDX, or license header
         to files under this directory.
 
+        For an added, modified, or moved YAML test list, compare its schema
+        with the YAML files in the destination directory, including unchanged
+        siblings. Keep each directory's YAML lists compatible with the same
+        reader and schema version.
+
+        The pinned trt-test-db reads every top-level *.yml in its input
+        directory before selecting a context. Keep the legacy trt-test-db
+        schema (version 0.0.1) in test-db/ and at the top level of qa/ for
+        existing L0, core, and Spark lists. Keep functional launch YAML
+        (defaults and tests[].case) under qa/functional/ and multinode
+        performance YAML (version 1, read by trtllm-ci) under
+        qa/perf_multinode/.
+
+        If a change mixes incompatible list schemas in one directory, leave
+        an inline correctness finding on the changed list. Identify the
+        affected reader and suggest a dedicated directory for the new format
+        and the corresponding runner path update.
+
 knowledge_base:
   code_guidelines:
     enabled: true
