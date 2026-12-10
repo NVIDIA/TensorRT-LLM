@@ -29,12 +29,15 @@ from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
     create_attention_metadata_state,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import KeyPadding
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
     deco_attention as deco_catalog,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     attention as attention_module,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+    linear,
+    projection_weights,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     mlp as gated_mlp_module,
@@ -45,8 +48,14 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components imp
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
     QKVMode,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
-    H3DenseAttention,
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+    H3BlockSparseAttention,
+    H3DeCoAttention,
+    H3PaddingDelivery,
+    H3PrimsRoutedAttention,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
+    ffn_swiglu as ffn_swiglu_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.weights import (
     remap_feed_forward_weights,
@@ -60,6 +69,7 @@ from tensorrt_llm.visual_gen.args import (
     DeCoQuantAttentionConfig,
     ParallelConfig,
     QuantAttentionConfig,
+    SageQuantAttentionConfig,
 )
 from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig, SolAttentionConfig
 
@@ -242,17 +252,16 @@ def test_adaln_modulation_keeps_dynamic_fp8_input_high_precision() -> None:
 @pytest.mark.parametrize(
     ("quant_algo", "dynamic_weight_quant"),
     [
-        (QuantAlgo.FP8, False),
         (QuantAlgo.FP8_BLOCK_SCALES, False),
-        (QuantAlgo.NVFP4, False),
         (QuantAlgo.W4A8_AWQ, True),
+        (QuantAlgo.W4A8_AWQ, False),
     ],
 )
 def test_transformer_rejects_unvalidated_quantization_modes(
     quant_algo: QuantAlgo,
     dynamic_weight_quant: bool,
 ) -> None:
-    with pytest.raises(NotImplementedError, match="dynamically quantized"):
+    with pytest.raises(NotImplementedError, match="pre-quantized NVFP4 / FP8 checkpoint"):
         h3.MiniMaxH3Transformer3DModel(
             _make_model_config(
                 quant_config=QuantConfig(quant_algo=quant_algo),
@@ -307,12 +316,99 @@ def test_vsa_gate_loads_bf16_weights_with_dynamic_quantization(algo: QuantAlgo) 
         layer_idx=0,
         module_name="transformer_blocks.0.attn",
     )
+    assert isinstance(attention.attn, H3PrimsRoutedAttention)
     gate = attention.to_gate_compress
     gate.create_weights()
     name = "transformer_blocks.0.attn.to_gate_compress"
     weight = torch.linspace(-0.25, 0.25, 128 * 128, dtype=torch.bfloat16).reshape(128, 128)
     assert gate.load_checkpoint(name, {f"{name}.weight": weight}, config) == []
     torch.testing.assert_close(gate.weight, weight, rtol=0, atol=0)
+
+
+def test_vsa_direct_construction_validates_quant_exclusions() -> None:
+    sage = SageQuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16)
+    config = _make_model_config()
+    config.skip_create_weights_in_init = True
+    config.attention = AttentionConfig.model_construct(
+        backend="TRTLLM", quant_attention_config=sage
+    )
+    config.attention_metadata_state = create_attention_metadata_state()
+    attention = attention_module.MiniMaxH3VSAAttention(
+        model_config=config,
+        hidden_size=128,
+        num_attention_heads=1,
+        attention_head_dim=128,
+        qk_norm_eps=1e-5,
+        layer_idx=0,
+        module_name="transformer_blocks.0.attn",
+    )
+    assert isinstance(attention.attn, H3PrimsRoutedAttention)
+
+    cute_vsa_config = _make_model_config()
+    cute_vsa_config.skip_create_weights_in_init = True
+    cute_vsa_config.attention = AttentionConfig(backend="CUTEDSL")
+    cute_vsa = attention_module.MiniMaxH3VSAAttention(
+        model_config=cute_vsa_config,
+        hidden_size=128,
+        num_attention_heads=1,
+        attention_head_dim=128,
+        qk_norm_eps=1e-5,
+        layer_idx=0,
+        module_name="transformer_blocks.0.attn",
+    )
+    assert isinstance(cute_vsa.attn, H3BlockSparseAttention)
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3ScheduledQuantAttention,
+    )
+
+    ignore_config = _make_model_config()
+    ignore_config.skip_create_weights_in_init = True
+    ignore_config.attention = AttentionConfig.model_construct(
+        backend="TRTLLM",
+        quant_attention_config=sage.model_copy(update={"ignore": ["transformer_blocks.0.attn"]}),
+    )
+    ignore_config.attention_metadata_state = create_attention_metadata_state()
+    ignored_vsa = attention_module.MiniMaxH3VSAAttention(
+        model_config=ignore_config,
+        hidden_size=128,
+        num_attention_heads=1,
+        attention_head_dim=128,
+        qk_norm_eps=1e-5,
+        layer_idx=0,
+        module_name="transformer_blocks.0.attn",
+    )
+    assert isinstance(ignored_vsa.attn, H3PrimsRoutedAttention)
+    assert ignored_vsa.attn.recipe is None
+    assert (
+        ignored_vsa.attn.metadata_state
+        is ignore_config.attention_metadata_state["bf16_attention_metadata_state"]
+    )
+
+    step_config = _make_model_config()
+    step_config.skip_create_weights_in_init = True
+    step_config.attention = AttentionConfig.model_construct(
+        backend="TRTLLM", quant_attention_config=sage.model_copy(update={"ignore_steps": [0]})
+    )
+    step_config.attention_metadata_state = create_attention_metadata_state()
+    step_vsa = attention_module.MiniMaxH3VSAAttention(
+        model_config=step_config,
+        hidden_size=128,
+        num_attention_heads=1,
+        attention_head_dim=128,
+        qk_norm_eps=1e-5,
+        layer_idx=0,
+        module_name="transformer_blocks.0.attn",
+    )
+    assert isinstance(step_vsa.attn, H3ScheduledQuantAttention)
+    assert isinstance(step_vsa.attn.quantized, H3PrimsRoutedAttention)
+    assert isinstance(step_vsa.attn.unquantized, H3PrimsRoutedAttention)
+    assert step_vsa.attn.quantized.recipe is not None
+    assert step_vsa.attn.unquantized.recipe is None
+    assert (
+        step_vsa.attn.unquantized.metadata_state
+        is step_config.attention_metadata_state["bf16_attention_metadata_state"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -402,6 +498,8 @@ def test_post_load_preserves_dynamic_fp8_projection_weights() -> None:
 @requires_cuda
 def test_transformer_keeps_dynamic_fp8_linear_inputs_high_precision() -> None:
     class _RecordingFP8Linear(nn.Module):
+        has_nvfp4 = False
+
         def __init__(self, out_features: int, output_dtype: torch.dtype) -> None:
             super().__init__()
             self.weight = nn.Parameter(
@@ -411,6 +509,7 @@ def test_transformer_keeps_dynamic_fp8_linear_inputs_high_precision() -> None:
             self.dtype = output_dtype
             self.out_features = out_features
             self.output_dtype = output_dtype
+            self.has_any_quant = True
             self.input_dtypes: list[torch.dtype] = []
 
         def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -439,6 +538,7 @@ def test_transformer_keeps_dynamic_fp8_linear_inputs_high_precision() -> None:
 
     model(**_model_inputs("cuda"))
 
+    assert all(spy.input_dtypes for spy in spies.values())
     assert all(
         input_dtype != torch.float8_e4m3fn
         for spy in spies.values()
@@ -907,7 +1007,8 @@ def test_forward_builds_timestep_modality_adaln_indices() -> None:
 
     # row = timestep_index * 3 + modality_tag
     torch.testing.assert_close(
-        capture_block.adaln_indices, torch.tensor([1, 3, 5, 0], device="cuda")
+        capture_block.adaln_indices,
+        torch.tensor([1, 3, 5, 0], dtype=torch.int32, device="cuda"),
     )
     torch.testing.assert_close(capture_block.attention_timestep, torch.tensor([1.0], device="cuda"))
 
@@ -1064,32 +1165,31 @@ def _attention_config(backend: str) -> AttentionConfig:
 
 
 @pytest.mark.parametrize(
-    ("backend", "expected_padding"),
+    ("backend", "mask", "trailing"),
     [
-        ("VANILLA", KeyPadding.MASK),
-        ("FA4", KeyPadding.PREFIX),
-        ("TRTLLM", KeyPadding.HOST_PREFIX),
-        ("FLASHINFER", KeyPadding.MASK),
-        ("CUTEDSL", KeyPadding.NONE),
-        ("CUDNN", KeyPadding.NONE),
-        ("DECO", KeyPadding.PREFIX),
-        ("FLASHINFER+NVFP4", KeyPadding.NONE),
-        ("TRTLLM+FP8", KeyPadding.NONE),
-        ("TRTLLM+SKIP", KeyPadding.NONE),
-        ("TRTLLM+SOL", KeyPadding.HOST_PREFIX),
-        ("CUTEDSL+SOL", KeyPadding.NONE),
+        ("VANILLA", True, False),
+        ("FA4", True, True),
+        ("TRTLLM", True, True),
+        ("FLASHINFER", True, False),
+        ("CUTEDSL", False, False),
+        ("CUDNN", False, False),
+        ("DECO", True, True),
+        ("FLASHINFER+NVFP4", False, False),
+        ("TRTLLM+FP8", False, False),
+        ("TRTLLM+SKIP", False, False),
+        ("TRTLLM+SOL", True, True),
+        ("CUTEDSL+SOL", False, False),
     ],
 )
-def test_padding_support_tracks_attention_backend(
-    backend: str, expected_padding: KeyPadding
-) -> None:
+def test_padding_support_tracks_attention_backend(backend: str, mask: bool, trailing: bool) -> None:
     config = _make_model_config()
     config.attention = _attention_config(backend)
     model = h3.MiniMaxH3Transformer3DModel(config)
 
-    assert model._key_padding is expected_padding
-    assert model.token_refiner._key_padding is expected_padding
-    assert model._uses_deco is (backend == "DECO")
+    assert model._supports_key_padding_mask is mask
+    assert model.token_refiner._supports_key_padding_mask is mask
+    assert model._requires_trailing_padding is trailing
+    assert model._takes_token_tags is (backend == "DECO")
 
 
 @requires_cuda
@@ -1138,7 +1238,7 @@ def test_deco_recipe_selects_deco_in_every_attention_layer(require_deco_kernels)
     assert len(blocks) == 2
     for block in blocks:
         assert isinstance(block, (h3.MiniMaxH3TransformerBlock, h3.MiniMaxH3TokenRefinerBlock))
-        assert isinstance(block.attn.attn, H3DenseAttention) and block.attn.attn.deco
+        assert isinstance(block.attn.attn, H3DeCoAttention)
 
 
 @requires_cuda
@@ -1151,11 +1251,12 @@ def test_deco_blocks_share_the_token_tags_and_the_padding_mask(monkeypatch) -> N
     _initialize_weights(model)
     calls = []
 
-    def record(self, q, k, v, key_padding_mask, token_tags):
+    def record(self, q, k, v, *, key_padding_mask=None, token_tags=None, **kwargs):
+        del k, v, kwargs
         calls.append((key_padding_mask, token_tags))
         return q
 
-    monkeypatch.setattr(H3DenseAttention, "_deco_forward", record)
+    monkeypatch.setattr(H3DeCoAttention, "forward", record)
     # A trailing padded row gives the joint blocks a key padding mask.
     inputs = _model_inputs("cuda") | {
         "timestep_indices": torch.tensor([0, 1, 1, 0, 0], device="cuda"),
@@ -1185,8 +1286,7 @@ def test_forward_rejects_padded_rows_on_backend_that_ignores_the_mask() -> None:
     # The VANILLA model honours the mask, so it runs.
     model(**inputs)
 
-    model._key_padding = KeyPadding.NONE
-    model._attn_backend = "CUTEDSL"
+    model._padding_delivery = H3PaddingDelivery.NONE
     with pytest.raises(NotImplementedError, match="key_padding_mask"):
         model(**inputs)
 
@@ -1509,8 +1609,8 @@ def test_provider_failure_preserves_unfused_result(monkeypatch):
         calls.append(1)
         raise RuntimeError("test JIT failure")
 
-    monkeypatch.setattr(gated_mlp_module, "quack_gate_up_swiglu", fail)
-    monkeypatch.setattr(gated_mlp_module, "_quack_failed", False)
+    monkeypatch.setattr(ffn_swiglu_module, "quack_gate_up_swiglu", fail)
+    monkeypatch.setattr(ffn_swiglu_module, "_quack_failed", False)
     gen = torch.Generator(device="cuda").manual_seed(7)
     x = torch.randn((3, 32), dtype=torch.bfloat16, device="cuda", generator=gen)
     weight = torch.randn((32, 32), dtype=torch.bfloat16, device="cuda", generator=gen)
@@ -1518,7 +1618,7 @@ def test_provider_failure_preserves_unfused_result(monkeypatch):
     expected = torch.nn.functional.silu(gate) * up
     for _ in range(2):
         torch.testing.assert_close(
-            gated_mlp_module.gate_up_swiglu_quack_bf16(x, weight), expected, atol=0, rtol=0
+            ffn_swiglu_module.gate_up_swiglu_quack_bf16(x, weight), expected, atol=0, rtol=0
         )
     assert len(calls) == 1
 
@@ -1533,7 +1633,7 @@ def test_bf16_configuration_opts_into_the_fused_swiglu_epilogue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The model decides once: on for BF16 on every block, off for quantized configurations."""
-    monkeypatch.setattr(gated_mlp_module, "gate_up_swiglu_quack_available", lambda: True)
+    monkeypatch.setattr(ffn_swiglu_module, "gate_up_swiglu_quack_available", lambda: True)
     bf16 = h3.MiniMaxH3Transformer3DModel(_make_model_config(num_layers=2, num_refiner_layers=1))
     assert len(_ff_modules(bf16)) == 3
     assert all(ff.fuse_bf16_gate_up_swiglu for ff in _ff_modules(bf16))
@@ -1553,13 +1653,13 @@ def test_bf16_configuration_opts_into_the_fused_swiglu_epilogue(
 )
 def test_bf16_blocks_run_the_fused_swiglu_epilogue(monkeypatch: pytest.MonkeyPatch) -> None:
     """With eligible shapes every refiner and transformer block's FFN takes the fused op once."""
-    monkeypatch.setattr(gated_mlp_module, "_quack_failed", False)
-    assert gated_mlp_module.gate_up_swiglu_quack_available(), "QuACK gemm_act is required"
+    monkeypatch.setattr(ffn_swiglu_module, "_quack_failed", False)
+    assert ffn_swiglu_module.gate_up_swiglu_quack_available(), "QuACK gemm_act is required"
     model = h3.MiniMaxH3Transformer3DModel(
         _make_model_config(num_layers=2, num_refiner_layers=1, **_NVFP4_SHAPES)
     ).to("cuda")
     _initialize_weights(model, scale=0.1)
-    provider = gated_mlp_module.quack_gate_up_swiglu
+    provider = ffn_swiglu_module.quack_gate_up_swiglu
     completed_calls = 0
 
     def tracked(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -1568,7 +1668,7 @@ def test_bf16_blocks_run_the_fused_swiglu_epilogue(monkeypatch: pytest.MonkeyPat
         completed_calls += 1
         return result
 
-    monkeypatch.setattr(gated_mlp_module, "quack_gate_up_swiglu", tracked)
+    monkeypatch.setattr(ffn_swiglu_module, "quack_gate_up_swiglu", tracked)
     hidden_states = torch.randn(7, 32, dtype=torch.bfloat16, device="cuda")
     blocks = _ff_modules(model)
     assert len(blocks) == 3
@@ -1614,23 +1714,26 @@ def test_ulysses_refiner_masks_padding_and_restores_sequence(
 
         class MaskedBlock(nn.Module):
             def forward(self, tensor, key_padding_mask, valid_seq_len):
-                assert valid_seq_len == (
-                    sequence_length
-                    if backend == "TRTLLM" and padded_length != sequence_length
-                    else None
-                )
-                if backend == "TRTLLM" or padded_length == sequence_length:
+                if backend == "TRTLLM":
+                    assert valid_seq_len == (
+                        sequence_length if padded_length != sequence_length else None
+                    )
                     assert key_padding_mask is None
                 else:
-                    torch.testing.assert_close(key_padding_mask, expected_mask)
-                    assert not key_padding_mask.is_inference()
-                    assert key_padding_mask._version >= 0
+                    assert valid_seq_len is None
+                    if padded_length == sequence_length:
+                        assert key_padding_mask is None
+                    else:
+                        torch.testing.assert_close(key_padding_mask, expected_mask)
+                        assert not key_padding_mask.is_inference()
+                        assert key_padding_mask._version >= 0
                 return tensor + 1
 
         refiner = h3.MiniMaxH3TokenRefiner.__new__(h3.MiniMaxH3TokenRefiner)
         nn.Module.__init__(refiner)
-        refiner._attn_backend = backend
-        refiner._key_padding = KeyPadding.HOST_PREFIX if backend == "TRTLLM" else KeyPadding.MASK
+        refiner._padding_delivery = (
+            H3PaddingDelivery.HOST_PREFIX if backend == "TRTLLM" else H3PaddingDelivery.MASK
+        )
         refiner.sharder = RankSharder()
         refiner.refiner_blocks = nn.ModuleList([MaskedBlock()])
         refiner.final_norm = nn.Identity()
@@ -1667,7 +1770,8 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
     padded_length = ((sequence_length + world_size - 1) // world_size) * world_size
     pad = padded_length - sequence_length
     full_indices = F.pad(
-        inputs["timestep_indices"] * 3 + inputs["token_tags"].clamp(min=0), (0, pad)
+        (inputs["timestep_indices"] * 3 + inputs["token_tags"].clamp(min=0)).to(torch.int32),
+        (0, pad),
     )
     full_timesteps = F.pad(inputs["timestep_indices"], (0, pad))
     full_mask = F.pad(inputs["token_tags"] >= 0, (0, pad), value=False).unsqueeze(0)
@@ -1729,8 +1833,9 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
         def check_norm_indices(module, args):
             torch.testing.assert_close(args[2], full_timesteps.chunk(world_size)[rank])
 
-        model._attn_backend = backend
-        model._key_padding = KeyPadding.HOST_PREFIX if backend == "TRTLLM" else KeyPadding.MASK
+        model._padding_delivery = (
+            H3PaddingDelivery.HOST_PREFIX if backend == "TRTLLM" else H3PaddingDelivery.MASK
+        )
         model.sharder = RankSharder()
         model.transformer_blocks = nn.ModuleList([CaptureBlock()])
         handle = model.norm_out.register_forward_pre_hook(check_norm_indices)
@@ -1744,8 +1849,7 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
 def test_refiner_rejects_padding_without_mask_support() -> None:
     refiner = h3.MiniMaxH3TokenRefiner.__new__(h3.MiniMaxH3TokenRefiner)
     nn.Module.__init__(refiner)
-    refiner._attn_backend = "CUTEDSL"
-    refiner._key_padding = KeyPadding.NONE
+    refiner._padding_delivery = H3PaddingDelivery.NONE
     refiner.sharder = SimpleNamespace(size=2)
     with pytest.raises(NotImplementedError, match="key_padding_mask"):
         refiner(torch.zeros(1, 3, 4))
@@ -1904,130 +2008,269 @@ def test_load_weights_accepts_diffusers_layout_with_async_ulysses(
         torch.testing.assert_close(parameter, expected[name].to(parameter.dtype), rtol=0, atol=0)
 
 
-@requires_cuda
-@pytest.mark.parametrize(
-    "padding",
-    [KeyPadding.MASK, KeyPadding.PREFIX, KeyPadding.HOST_PREFIX],
-    ids=["mask", "prefix", "host_prefix"],
-)
-@pytest.mark.parametrize("tags", [[1, 0, 2, 0], [1, 0, 2, -1]], ids=["unpadded", "trailing"])
-def test_shard_dit_inputs_with_host_token_padding_avoids_device_sync(
-    padding: KeyPadding, tags: list[int]
+def _make_static_model_config(
+    quant_algo: QuantAlgo = QuantAlgo.NVFP4,
+    exclude_modules: list[str] | None = None,
+    **overrides: object,
+) -> DiffusionModelConfig:
+    """A pre-quantized checkpoint: neither weights nor activations are quantized at load."""
+    return _make_model_config(
+        quant_config=QuantConfig(quant_algo=quant_algo, exclude_modules=exclude_modules),
+        dynamic_weight_quant=False,
+        **(_NVFP4_SHAPES | {"num_layers": 1, "num_refiner_layers": 1} | overrides),
+    )
+
+
+def _checkpoint_linear_names(model: h3.MiniMaxH3Transformer3DModel) -> list[str]:
+    """Checkpoint names of every quantized family Linear, in module order."""
+    return [
+        member
+        for name, module in model.named_modules()
+        if isinstance(module, h3.Linear) and module.has_any_quant
+        for member in model._checkpoint_linear_names(name)
+    ]
+
+
+@pytest.mark.parametrize("quant_algo", [QuantAlgo.NVFP4, QuantAlgo.FP8])
+def test_transformer_accepts_pre_quantized_checkpoints(quant_algo: QuantAlgo) -> None:
+    model = h3.MiniMaxH3Transformer3DModel(_make_static_model_config(quant_algo))
+
+    linears = [m for m in model.modules() if isinstance(m, h3.Linear)]
+    assert linears and all(m.quant_algo == quant_algo for m in linears)
+
+
+def test_static_nvfp4_projection_uses_checkpoint_activation_scale(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Host-derived token_padding avoids device syncs in shard_dit_inputs while matching fallback."""
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.sequence_sharder import (
-        H3SequenceSharder,
-        describe_token_tags,
-        shard_dit_inputs,
+    """A calibrated input_scale selects the static activation path; its absence does not."""
+    monkeypatch.setattr(
+        projection_weights,
+        "pack_nvfp4_weight_scales",
+        lambda scales: torch.zeros(128 * 4, dtype=torch.uint8),
     )
-
-    cpu_tags = torch.tensor(tags, dtype=torch.long)
-    summary = describe_token_tags(cpu_tags)
-    device_tags = cpu_tags.to("cuda")
-    hidden = torch.randn(1, len(tags), 8, device="cuda", dtype=torch.bfloat16)
-    adaln_idx = torch.zeros(len(tags), dtype=torch.long, device="cuda")
-    ts_idx = torch.zeros(len(tags), dtype=torch.long, device="cuda")
-    rope = (
-        torch.ones(len(tags), 8, device="cuda"),
-        torch.zeros(len(tags), 8, device="cuda"),
+    config = _make_static_model_config()
+    name = "proj"
+    weights = {
+        f"{name}.weight": torch.zeros(32, 16, dtype=torch.uint8),
+        f"{name}.weight_scale": torch.ones(32, 2, dtype=torch.float32),
+        f"{name}.weight_scale_2": torch.tensor(0.5),
+    }
+    projection = h3.Linear(
+        32, 32, bias=False, dtype=torch.bfloat16, quant_config=config.quant_config
     )
-    sharder = H3SequenceSharder(None, num_attention_heads=2)
+    assert not projection.has_static_input_scale
 
-    expected = shard_dit_inputs(
-        hidden, adaln_idx, ts_idx, device_tags, rope, sharder, padding, backend="TEST"
+    assert projection.load_checkpoint(name, weights, config) == []
+    assert not projection.has_static_input_scale
+
+    weights[f"{name}.input_scale"] = torch.tensor(0.25)
+    assert projection.load_checkpoint(name, weights, config) == []
+    assert projection.has_static_input_scale
+    torch.testing.assert_close(projection.input_scale, torch.tensor([4.0]))
+    torch.testing.assert_close(projection.alpha, torch.tensor([0.125]))
+
+    projection.disable_quantization()
+    assert not projection.has_static_input_scale
+
+
+@pytest.mark.parametrize(
+    ("with_input_scale", "force_dynamic", "static"),
+    [(True, False, True), (False, False, False), (True, True, False)],
+    ids=["calibrated", "no_checkpoint_scale", "forced_dynamic"],
+)
+def test_static_nvfp4_forward_passes_the_checkpoint_activation_scale(
+    monkeypatch: pytest.MonkeyPatch, with_input_scale: bool, force_dynamic: bool, static: bool
+) -> None:
+    """The GEMM gets the calibrated scale and alpha only when the checkpoint has one."""
+    monkeypatch.setattr(
+        projection_weights,
+        "pack_nvfp4_weight_scales",
+        lambda scales: torch.zeros(128 * 4, dtype=torch.uint8),
     )
-    prev_mode = torch.cuda.get_sync_debug_mode()
-    torch.cuda.set_sync_debug_mode("error")
-    try:
-        actual = shard_dit_inputs(
-            hidden,
-            adaln_idx,
-            ts_idx,
-            device_tags,
-            rope,
-            sharder,
-            padding,
-            backend="TEST",
-            token_padding=summary,
-        )
-    finally:
-        torch.cuda.set_sync_debug_mode(prev_mode)
+    calls = {}
 
-    assert actual[5] == expected[5]
-    if expected[4] is None:
-        assert actual[4] is None
+    def quantize(x, scale, block):
+        calls["scale"] = torch.as_tensor(scale).float().reshape(())
+        return x, None
+
+    def gemm(q, weight, sf, weight_scale, alpha, dtype, *rest):
+        calls["alpha"] = torch.as_tensor(alpha).float().reshape(())
+        return torch.zeros(q.shape[0], 32, dtype=dtype)
+
+    monkeypatch.setattr(linear, "tunable_fp4_quantize", quantize)
+    monkeypatch.setattr(linear, "nvfp4_gemm", gemm)
+    config = _make_static_model_config()
+    name = "proj"
+    weights = {
+        f"{name}.weight": torch.zeros(32, 16, dtype=torch.uint8),
+        f"{name}.weight_scale": torch.ones(32, 2, dtype=torch.float32),
+        f"{name}.weight_scale_2": torch.tensor(0.5),
+    }
+    if with_input_scale:
+        weights[f"{name}.input_scale"] = torch.tensor(0.25)
+    projection = h3.Linear(
+        32,
+        32,
+        bias=False,
+        dtype=torch.bfloat16,
+        quant_config=config.quant_config,
+        force_dynamic_quantization=force_dynamic,
+    )
+    assert projection.load_checkpoint(name, weights, config) == []
+
+    hidden_states = torch.full((2, 32), 2.0, dtype=torch.bfloat16)
+    hidden_states[0, 0] = -8.0
+    assert projection(hidden_states).shape == (2, 32)
+
+    if static:
+        expected_scale, expected_alpha = 4.0, 0.125
     else:
-        assert torch.equal(actual[4], expected[4])
-    assert torch.equal(actual[6], expected[6])
-
-    if padding in (KeyPadding.PREFIX, KeyPadding.HOST_PREFIX):
-        interior_cpu = torch.tensor([1, -1, 2, 0], dtype=torch.long)
-        with pytest.raises(NotImplementedError, match="trailing"):
-            shard_dit_inputs(
-                hidden,
-                adaln_idx,
-                ts_idx,
-                interior_cpu.to("cuda"),
-                rope,
-                sharder,
-                padding,
-                backend="TEST",
-                token_padding=describe_token_tags(interior_cpu),
-            )
+        expected_scale = 448.0 * 6.0 / 8.0
+        expected_alpha = 8.0 / (448.0 * 6.0) * 0.5
+    torch.testing.assert_close(calls["scale"], torch.tensor(expected_scale))
+    torch.testing.assert_close(calls["alpha"], torch.tensor(expected_alpha))
 
 
-def test_h3_attention_quant_ignore_layer_and_step_switching(monkeypatch) -> None:
-    """Layer ignore, step ignore with isolated BF16 state, and DeCo padded BF16 fallback."""
-    monkeypatch.setattr(deco_catalog, "deco_unavailable_reason", lambda *_: None)
-
-    # Layer ignore builds an unquantized backend for excluded layers only, matching both relative
-    # and component-qualified module paths.
-    ignore_recipe = DeCoQuantAttentionConfig(
-        qk_dtype="nvfp4",
-        v_dtype="fp8",
-        ignore=["transformer_blocks.0.attn", "transformer.token_refiner.refiner_blocks.0.attn"],
+@pytest.mark.parametrize("quant_algo", [QuantAlgo.NVFP4, QuantAlgo.FP8])
+def test_static_projection_rejects_a_high_precision_checkpoint(quant_algo: QuantAlgo) -> None:
+    """A pre-quantized serving config never casts BF16 weights into a quantized layout."""
+    config = _make_static_model_config(quant_algo)
+    projection = h3.Linear(
+        32, 32, bias=False, dtype=torch.bfloat16, quant_config=config.quant_config
     )
-    config = _make_model_config(num_layers=2, num_refiner_layers=1, attention_head_dim=128)
-    config.component_name = "transformer"
-    config.attention = AttentionConfig(backend="CUTEDSL", quant_attention_config=ignore_recipe)
+    weights = {"proj.weight": torch.zeros(32, 32, dtype=torch.bfloat16)}
+
+    with pytest.raises(ValueError, match="holds no quantized weight for proj"):
+        projection.load_checkpoint("proj", weights, config)
+
+
+def test_feed_forward_remap_shares_per_module_scales() -> None:
+    """Row tensors split into up and gate; per-module scalars go to both halves."""
+    prefix = "transformer_blocks.0.ff."
+    remapped = remap_feed_forward_weights(
+        {
+            f"{prefix}net.0.proj.weight": torch.arange(8.0).reshape(4, 2),
+            f"{prefix}net.0.proj.weight_scale": torch.arange(4.0).reshape(4, 1),
+            f"{prefix}net.0.proj.weight_scale_2": torch.tensor(3.0),
+            f"{prefix}net.0.proj.input_scale": torch.tensor([2.0]),
+            f"{prefix}net.2.input_scale": torch.tensor(5.0),
+        }
+    )
+
+    torch.testing.assert_close(remapped[f"{prefix}up.weight"], torch.arange(4.0).reshape(2, 2))
+    torch.testing.assert_close(
+        remapped[f"{prefix}gate.weight"], torch.arange(4.0, 8.0).reshape(2, 2)
+    )
+    torch.testing.assert_close(remapped[f"{prefix}gate.weight_scale"], torch.tensor([[2.0], [3.0]]))
+    for half in ("gate", "up"):
+        torch.testing.assert_close(remapped[f"{prefix}{half}.weight_scale_2"], torch.tensor(3.0))
+        torch.testing.assert_close(remapped[f"{prefix}{half}.input_scale"], torch.tensor([2.0]))
+    torch.testing.assert_close(remapped[f"{prefix}down_proj.input_scale"], torch.tensor(5.0))
+
+
+def test_partial_exclusion_of_a_fused_linear_is_rejected() -> None:
+    config = _make_model_config(
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.NVFP4,
+            exclude_modules=["transformer_blocks.0.attn.to_q"],
+        ),
+        dynamic_weight_quant=False,
+        **(_NVFP4_SHAPES | {"num_layers": 1, "num_refiner_layers": 1}),
+    )
+
+    with pytest.raises(ValueError, match="only part of the fused Linear"):
+        h3.MiniMaxH3Transformer3DModel(config)
+
+
+@pytest.mark.parametrize("quant_algo", [QuantAlgo.NVFP4, QuantAlgo.FP8])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_static_load_weights_preserves_checkpoint_layouts(
+    monkeypatch: pytest.MonkeyPatch, deferred: bool, quant_algo: QuantAlgo
+) -> None:
+    """Load a complete Diffusers checkpoint, including fused weights and calibrated scales."""
+    pack_scales = projection_weights.pack_nvfp4_weight_scales.reference
+    monkeypatch.setattr(projection_weights, "pack_nvfp4_weight_scales", pack_scales)
+    names = _checkpoint_linear_names(h3.MiniMaxH3Transformer3DModel(_make_static_model_config()))
+    # The checkpoint's ignore list: top-level projections and the feed-forward Linears.
+    ignore = [name for name in names if "." not in name or ".ff." in name]
+    assert any("." not in name for name in ignore) and any(".ff." in name for name in ignore)
+    config = _make_static_model_config(quant_algo, exclude_modules=ignore)
+    config.skip_create_weights_in_init = deferred
     model = h3.MiniMaxH3Transformer3DModel(config)
+    checkpoint: dict[str, torch.Tensor] = {}
+    expected_weights: dict[str, torch.Tensor] = {}
+    expected_biases: dict[str, torch.Tensor] = {}
+    precisions = set()
+    for name, module in model.named_modules():
+        if not isinstance(module, h3.Linear):
+            for key, param in module.named_parameters(recurse=False):
+                checkpoint[f"{name}.{key}"] = torch.full_like(param, 0.125)
+            continue
+        precisions.add(module.quant_algo)
+        members = model._checkpoint_linear_names(name)
+        rows = module.out_features // len(members)
+        cols = module.in_features // 2 if module.has_nvfp4 else module.in_features
+        dtype = (
+            torch.uint8
+            if module.has_nvfp4
+            else torch.float8_e4m3fn
+            if module.has_fp8_qdq
+            else module.dtype
+        )
+        weights, biases = [], []
+        for index, member in enumerate(members):
+            value = (
+                (torch.arange(rows).unsqueeze(1) + torch.arange(cols).unsqueeze(0) + index) % 7
+            ).to(dtype)
+            checkpoint[f"{member}.weight"] = value
+            weights.append(value)
+            if module.has_bias:
+                bias = (torch.arange(rows) % 7).to(module.dtype)
+                checkpoint[f"{member}.bias"] = bias
+                biases.append(bias)
+            if module.has_nvfp4:
+                checkpoint[f"{member}.weight_scale"] = torch.ones(
+                    rows, module.in_features // 16, dtype=torch.float8_e4m3fn
+                )
+                checkpoint[f"{member}.weight_scale_2"] = torch.tensor(0.5)
+                checkpoint[f"{member}.input_scale"] = torch.tensor(0.25)
+            elif module.has_fp8_qdq:
+                checkpoint[f"{member}.weight_scale"] = torch.tensor(0.5)
+                checkpoint[f"{member}.input_scale"] = torch.tensor(0.25)
+        expected = torch.cat(weights)
+        if name.endswith(".gate_up_proj"):
+            up, gate = expected.chunk(2)
+            expected = torch.cat((gate, up))
+        expected_weights[name] = expected
+        if biases:
+            expected_bias = torch.cat(biases)
+            if name.endswith(".gate_up_proj"):
+                up, gate = expected_bias.chunk(2)
+                expected_bias = torch.cat((gate, up))
+            expected_biases[name] = expected_bias
 
-    assert model.transformer_blocks[0].attn._quantization_excluded is True
-    assert model.transformer_blocks[0].attn.attn.recipe is None
-    assert model.transformer_blocks[0].attn.attn._mask_fallback is True
-    assert model.transformer_blocks[0].attn._bf16_attn is None
-    assert model.token_refiner.refiner_blocks[0].attn._quantization_excluded is True
-    assert model.token_refiner.refiner_blocks[0].attn.attn.recipe is None
-    assert model.transformer_blocks[1].attn._quantization_excluded is False
-    assert model.transformer_blocks[1].attn.attn.deco is True
+    assert precisions == {None, quant_algo}
+    model.load_weights(checkpoint)
 
-    # Excluded DeCo layer handles padded sequences (e.g. under Ulysses) via masked BF16 SDPA.
-    q = torch.randn(1, 6, 2, 128, dtype=torch.bfloat16)
-    k = torch.randn_like(q)
-    v = torch.randn_like(q)
-    mask = torch.tensor([[True, True, True, True, False, False]])
-    k[~mask] = float("nan")
-    v[~mask] = float("nan")
-    out = model.transformer_blocks[0].attn.attn.forward(q, k, v, key_padding_mask=mask)
-    ref = deco_catalog.deco_attention.reference(q, k, v, v_dtype="fp8", key_padding_mask=mask)
-    assert torch.equal(out[~mask], torch.zeros_like(out[~mask]))
-    torch.testing.assert_close(out[mask].float(), ref[mask].float(), rtol=0.02, atol=0.02)
-
-    # Step ignore builds an isolated BF16 metadata state and switches per step on the flag.
-    step_recipe = DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8", ignore_steps=[0, 2])
-    step_state = create_attention_metadata_state()
-    step_config = _make_model_config(num_layers=1, num_refiner_layers=0, attention_head_dim=128)
-    step_config.attention = AttentionConfig(backend="CUTEDSL", quant_attention_config=step_recipe)
-    step_config.attention_metadata_state = step_state
-    step_model = h3.MiniMaxH3Transformer3DModel(step_config)
-    attn = step_model.transformer_blocks[0].attn
-    assert attn._bf16_attn is not None and attn._bf16_attn._mask_fallback is True
-    assert "bf16_attention_metadata_state" in step_state
-    assert step_state["bf16_attention_metadata_state"] is not step_state
-
-    step_state["attention_quant_ignored"] = True
-    assert not attn.attention_quantization_enabled and attn.attn is attn._bf16_attn
-    padded_out = attn.attn.forward(q, k, v, key_padding_mask=mask)
-    torch.testing.assert_close(padded_out[mask].float(), ref[mask].float(), rtol=0.02, atol=0.02)
-    step_state["attention_quant_ignored"] = False
-    assert attn.attention_quantization_enabled and attn.attn is attn._attn
+    for name, module in model.named_modules():
+        if not isinstance(module, h3.Linear):
+            for key, param in module.named_parameters(recurse=False):
+                torch.testing.assert_close(param, checkpoint[f"{name}.{key}"], rtol=0, atol=0)
+            continue
+        assert module.weight.dtype == expected_weights[name].dtype
+        torch.testing.assert_close(
+            module.weight.float(), expected_weights[name].float(), rtol=0, atol=0
+        )
+        if module.has_bias:
+            torch.testing.assert_close(module.bias, expected_biases[name], rtol=0, atol=0)
+        if module.has_nvfp4:
+            assert module.has_static_input_scale
+            torch.testing.assert_close(module.input_scale, torch.tensor([4.0]))
+            torch.testing.assert_close(module.alpha, torch.tensor([0.125]))
+            scales = torch.ones(
+                module.out_features, module.in_features // 16, dtype=torch.float8_e4m3fn
+            )
+            torch.testing.assert_close(module.weight_scale, pack_scales(scales), rtol=0, atol=0)
+        elif module.has_fp8_qdq:
+            torch.testing.assert_close(module.weight_scale, torch.tensor(0.5))
+            torch.testing.assert_close(module.input_scale, torch.tensor(0.25))

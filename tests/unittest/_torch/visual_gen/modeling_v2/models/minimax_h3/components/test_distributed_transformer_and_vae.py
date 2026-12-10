@@ -6,6 +6,7 @@
 import os
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -65,12 +66,18 @@ def _make_model_config(
     parallel = (
         ParallelConfig(ulysses_size=2, async_ulysses=True) if async_ulysses else ParallelConfig()
     )
-    # DECO is CUTEDSL under a DeCo-Attention recipe.
+    # DECO is CUTEDSL under a DeCo-Attention recipe. The recipe uses non-default channels and sampling.
     head_dim = 128 if backend in ("FA4", "TRTLLM", "FLASHINFER", "DECO") else 16
     attention = (
         AttentionConfig(
             backend="CUTEDSL",
-            quant_attention_config=DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8"),
+            quant_attention_config=DeCoQuantAttentionConfig(
+                qk_dtype="nvfp4",
+                v_dtype="fp8",
+                q_channels=16,
+                k_sample_rate=1 / 32,
+                min_sample_rows=192,
+            ),
         )
         if backend == "DECO"
         else AttentionConfig(backend=backend)
@@ -218,8 +225,8 @@ def _logic_h3_ulysses_and_parallel_vae(
         )
     # Five packed rows and one text row both require padding for two ranks. DeCo-Attention takes
     # sequences of at least 8192 rows, so its sequence has 8193. The ranks see the padded row in
-    # the mask and draw the basis rows from the padded tags, which the one-rank reference does
-    # not; the outputs then differ within the error of the quantized attention.
+    # the mask and build the tagged Q/K Grams over the padded tags, which the one-rank reference
+    # does not; the outputs then differ within the error of the quantized attention.
     inputs = _inputs(device, 8191 if backend == "DECO" else 3)
     tolerance = {"rtol": 0.0, "atol": 1e-2} if backend == "DECO" else {"rtol": 2e-3, "atol": 2e-3}
     with torch.inference_mode():
@@ -228,22 +235,31 @@ def _logic_h3_ulysses_and_parallel_vae(
             from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention
 
             prepare, calls = deco_attention.prepare, []
+            local_heads = 4 // ulysses_size
 
             def recording(q, *args, **kwargs):
-                calls.append((tuple(q.shape), kwargs["valid_seq_lens"], kwargs["rows"]))
+                assert q.shape == (1, 8194, local_heads, 128) and kwargs["rows"] is None
+                assert args[4] == (16, deco_attention.default_rank())
+                grams = kwargs["grams"]
+                assert grams.shape == (2, 1, local_heads, 128, 128) and grams.dtype == torch.float32
+                calls.append((kwargs["valid_seq_lens"], torch.isfinite(grams).all()))
                 return prepare(q, *args, **kwargs)
 
-            deco_attention.prepare = recording
-            try:
+            with (
+                patch.object(deco_attention, "prepare", recording),
+                patch.object(
+                    deco_attention.inputs, "modality_grams", wraps=deco_attention.modality_grams
+                ) as build_grams,
+            ):
                 actual = candidate(**inputs)
-            finally:
-                deco_attention.prepare = prepare
             # Every joint block sees the whole padded sequence for its head shard; only the
-            # padded row is excluded, and the basis rows come from the tags.
-            assert len(calls) == len(candidate.transformer_blocks)
-            for shape, lens, rows in calls:
-                assert shape == (1, 8194, 4 // ulysses_size, 128)
-                assert lens.tolist() == [8193] and rows is not None and rows.numel() > 0
+            # padded row is excluded, and the bases come from the tagged Grams.
+            assert len(calls) == len(candidate.transformer_blocks) == build_grams.call_count
+            # At S=8194 the floor raises Q to 192 rows, while K takes 1/32 of the sequence.
+            for call in build_grams.call_args_list:
+                assert (call.kwargs["q_rows"], call.kwargs["k_rows"]) == (192, 256)
+            for lens, finite_grams in calls:
+                assert lens.tolist() == [8193] and finite_grams
         else:
             actual = candidate(**inputs)
     torch.testing.assert_close(actual.sample, expected.sample, **tolerance)
@@ -279,6 +295,110 @@ def test_h3_ulysses_and_parallel_vae(
     if torch.cuda.device_count() < 2:
         pytest.skip(f"Test requires 2 GPUs, only {torch.cuda.device_count()} available")
     run_h3_ranks(2, _logic_h3_ulysses_and_parallel_vae, backend, async_ulysses)
+
+
+def _logic_h3_deco_ulysses_quant_exclusions(
+    rank: int,
+    world_size: int,
+    mode: str,
+    async_ulysses: bool,
+) -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3DeCoAttention,
+        H3DeCoUnquantizedAttention,
+        H3ScheduledQuantAttention,
+    )
+
+    device = torch.device("cuda", rank)
+
+    def _build_config(distributed: bool) -> DiffusionModelConfig:
+        cfg = _make_model_config("DECO", async_ulysses=distributed and async_ulysses)
+        cfg.pretrained_config.num_attention_heads = 4
+        recipe = cfg.attention.quant_attention_config
+        assert isinstance(recipe, DeCoQuantAttentionConfig)
+        if mode == "ignore":
+            recipe = recipe.model_copy(update={"ignore": ["transformer_blocks.0.attn"]})
+        else:
+            recipe = recipe.model_copy(update={"ignore_steps": [0]})
+        cfg.attention = AttentionConfig(backend="CUTEDSL", quant_attention_config=recipe)
+        if distributed:
+            vgm = VisualGenMapping(
+                world_size=world_size,
+                rank=rank,
+                tp_size=1,
+                ulysses_size=world_size,
+                parallel_vae_size=1,
+            )
+            cfg.visual_gen_mapping = vgm
+            cfg.mapping = vgm.to_llm_mapping()
+        return cfg
+
+    torch.manual_seed(42)
+    ref_cfg = _build_config(distributed=False)
+    reference = MiniMaxH3Transformer3DModel(ref_cfg).to(device).eval()
+    with torch.no_grad():
+        for name, parameter in reference.named_parameters():
+            if "norm" in name and name.endswith("weight"):
+                parameter.fill_(1)
+            else:
+                parameter.normal_(0, 0.02)
+
+    cand_cfg = _build_config(distributed=True)
+    candidate = MiniMaxH3Transformer3DModel(cand_cfg).to(device).eval()
+    if async_ulysses:
+        candidate.load_state_dict(_split_fused_qkv(reference.state_dict(), candidate.state_dict()))
+    else:
+        candidate.load_state_dict(reference.state_dict())
+
+    b0_inner = candidate.transformer_blocks[0].attn.attn.inner
+    b1_inner = candidate.transformer_blocks[1].attn.attn.inner
+    if mode == "ignore":
+        assert isinstance(b0_inner, H3DeCoUnquantizedAttention)
+        assert isinstance(b1_inner, H3DeCoAttention)
+    else:
+        assert isinstance(b0_inner, H3ScheduledQuantAttention)
+        assert isinstance(b1_inner, H3ScheduledQuantAttention)
+        assert isinstance(b0_inner.quantized, H3DeCoAttention)
+        assert isinstance(b0_inner.unquantized, H3DeCoUnquantizedAttention)
+
+    # Odd packed length (1 text + 1 audio + 11 video = 13 -> padded to 14 across 2 Ulysses ranks).
+    inputs = _inputs(device, 11)
+    with torch.inference_mode():
+        if mode == "ignore":
+            expected = reference(**inputs)
+            actual = candidate(**inputs)
+            torch.testing.assert_close(actual.sample, expected.sample, rtol=2e-3, atol=2e-3)
+            torch.testing.assert_close(
+                actual.audio_sample, expected.audio_sample, rtol=2e-3, atol=2e-3
+            )
+        else:
+            for ignored in (True, False):
+                ref_cfg.attention_metadata_state["attention_quant_ignored"] = ignored
+                cand_cfg.attention_metadata_state["attention_quant_ignored"] = ignored
+                assert b0_inner.active_adapter is (
+                    b0_inner.unquantized if ignored else b0_inner.quantized
+                )
+                expected = reference(**inputs)
+                actual = candidate(**inputs)
+                torch.testing.assert_close(actual.sample, expected.sample, rtol=2e-3, atol=2e-3)
+                torch.testing.assert_close(
+                    actual.audio_sample, expected.audio_sample, rtol=2e-3, atol=2e-3
+                )
+    dist.barrier()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two CUDA GPUs")
+@pytest.mark.parametrize("async_ulysses", [False, True], ids=["nccl", "async"])
+@pytest.mark.parametrize("mode", ["ignore", "ignore_steps"])
+def test_h3_deco_ulysses_quant_exclusions(
+    mode: str, async_ulysses: bool, run_h3_ranks, require_deco_kernels
+) -> None:
+    require_deco_kernels()
+    if torch.cuda.device_count() < 2:
+        pytest.skip(f"Test requires 2 GPUs, only {torch.cuda.device_count()} available")
+    if torch.cuda.get_device_capability(1) != torch.cuda.get_device_capability(0):
+        pytest.skip("DeCo-Attention on two GPUs needs two GPUs of one model")
+    run_h3_ranks(2, _logic_h3_deco_ulysses_quant_exclusions, mode, async_ulysses)
 
 
 def _logic_h3_partial_vae_groups(rank: int, world_size: int) -> None:

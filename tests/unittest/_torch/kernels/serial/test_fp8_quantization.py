@@ -95,7 +95,10 @@ class TestDynamicFP8QuantDequant(unittest.TestCase):
             B_tunable, s_tunable = torch.ops.trtllm.quantize_e4m3_per_tensor(A)
 
         assert s_tunable.dtype == torch.float32
-        torch.testing.assert_close(s_tunable, s_ref.float(), rtol=1e-2, atol=0)
+        if dtype == torch.float32:
+            torch.testing.assert_close(s_tunable, s_ref.float())
+        else:
+            torch.testing.assert_close(s_tunable, s_ref.float(), rtol=1e-2, atol=0)
         torch.testing.assert_close(B_tunable.float(), B_ref.float(), rtol=0.125, atol=0)
 
     @parameterized.expand(
@@ -209,7 +212,10 @@ class TestDynamicFP8QuantDequant(unittest.TestCase):
         assert s_tunable.dtype == torch.float32
 
         s_ref_tunable = (A.flatten().float().abs().max().view(1, 1) / FP8_E4M3_MAX).float()
-        torch.testing.assert_close(s_ref_tunable, s_tunable, rtol=1e-2, atol=0)
+        if dtype == torch.float32:
+            torch.testing.assert_close(s_ref_tunable, s_tunable)
+        else:
+            torch.testing.assert_close(s_ref_tunable, s_tunable, rtol=1e-2, atol=0)
 
         B_tunable = torch.ops.tensorrt_llm.dequantize_e4m3_per_tensor(qA_tunable, s_tunable)
 

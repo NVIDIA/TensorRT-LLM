@@ -10,19 +10,18 @@ class KeyPadding(enum.Enum):
     """The padded key rows an attention op can exclude.
 
     ``NONE``: the op attends every key row. ``PREFIX``: each sample's tokens come first and its
-    padding follows them, passed via a device ``key_padding_mask``. ``HOST_PREFIX``: every sample
-    shares one trailing-padding boundary passed as a host ``valid_seq_len`` integer. ``MASK``: any
-    boolean ``key_padding_mask``.
+    padding follows them. ``MASK``: any boolean key mask.
     """
 
     NONE = "none"
     PREFIX = "prefix"
-    HOST_PREFIX = "host_prefix"
     MASK = "mask"
 
 
 class AttentionOpWrapper(OpWrapper):
     """Catalog attention op declaring its key-padding contract."""
+
+    KEY_PADDING: KeyPadding = KeyPadding.NONE
 
     def key_padding(
         self,
@@ -32,4 +31,4 @@ class AttentionOpWrapper(OpWrapper):
         is_causal: bool = False,
     ) -> KeyPadding:
         del qk_dtype, v_dtype, is_causal
-        return KeyPadding.NONE
+        return self.KEY_PADDING

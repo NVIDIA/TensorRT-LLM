@@ -70,9 +70,10 @@ def test_tuned_fp8_preserves_scale_between_bf16_values(tactic, monkeypatch):
         _cute_fmha_launcher,
     )
 
-    # 450 is exact in BF16; 450 / 448 = 1.0044643 lies midway between BF16 1.0 and 1.0078125.
+    # 450 is exact in BF16; 450 / 448 = 1.0044643 lies strictly between BF16 1.0 and 1.0078125.
     x = torch.full((1, 4, 2, 16), 450.0, device="cuda", dtype=torch.bfloat16)
     x[0, 0, 0, 0] = -225.0
+    expected_te_scale: torch.Tensor | None = None
     if tactic == "te":
         quantizer = fp8_quantize._te_quantizer()
         if quantizer is None:
@@ -90,6 +91,7 @@ def test_tuned_fp8_preserves_scale_between_bf16_values(tactic, monkeypatch):
     assert torch.equal(v2_codes.view(torch.uint8), shared_codes.view(torch.uint8))
     torch.testing.assert_close(v2_scale, shared_scale, rtol=0, atol=0)
     if tactic == "te":
+        assert expected_te_scale is not None
         torch.testing.assert_close(v2_scale, expected_te_scale, rtol=0, atol=0)
         assert not torch.equal(v2_scale, v2_scale.to(torch.bfloat16).float())
         torch.testing.assert_close(v2_codes.float() * v2_scale, x.float(), rtol=1e-2, atol=1e-2)

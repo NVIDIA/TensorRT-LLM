@@ -61,14 +61,40 @@ def test_entry_discovery_covers_shared_and_owned_ops(tmp_path, monkeypatch):
 
 def _catalog_entries() -> list[tuple[Path, ast.ClassDef]]:
     """Every OpWrapper subclass, shared or owned, as (path, class node)."""
+    op_wrapper_bases = {"OpWrapper"}
+    parsed = [(path, ast.parse(path.read_text())) for path in _entry_files()]
+    changed = True
+    while changed:
+        changed = False
+        for _, tree in parsed:
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.ClassDef)
+                    and node.name not in op_wrapper_bases
+                    and any(
+                        isinstance(b, ast.Name) and b.id in op_wrapper_bases for b in node.bases
+                    )
+                ):
+                    op_wrapper_bases.add(node.name)
+                    changed = True
     found = []
-    for path in _entry_files():
-        for node in ast.walk(ast.parse(path.read_text())):
+    for path, tree in parsed:
+        if path.name.startswith("_"):
+            continue
+        for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and any(
-                isinstance(b, ast.Name) and b.id == "OpWrapper" for b in node.bases
+                isinstance(b, ast.Name) and b.id in op_wrapper_bases for b in node.bases
             ):
                 found.append((path, node))
     return found
+
+
+def test_catalog_entries_include_attention_op_wrapper_subclasses():
+    names = {cls.name for _, cls in _catalog_entries()}
+    assert "DeCoAttention" in names
+    assert "FlashAttention4" in names
+    assert "FlashInferPrefill" in names
+    assert "AttentionOpWrapper" not in names
 
 
 def test_call_reads_no_instance_state():

@@ -116,7 +116,7 @@ def _tuned_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 @_tuned_quantize.register_fake
-def _(x):
+def _(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return x.new_empty(x.shape, dtype=torch.float8_e4m3fn), x.new_empty(
         [1] * x.ndim, dtype=torch.float32
     )
@@ -128,7 +128,7 @@ class TunedFp8PerTensorQuantize(NativeFp8PerTensorQuantize):
     def __call__(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return _tuned_quantize(x)
 
-    def reference(self, x):
+    def reference(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         codes, scale = super().reference(x)
         return codes, scale.to(torch.float32)
 

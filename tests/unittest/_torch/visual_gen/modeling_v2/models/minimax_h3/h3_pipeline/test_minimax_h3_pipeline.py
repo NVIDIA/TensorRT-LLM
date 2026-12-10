@@ -1865,17 +1865,25 @@ def test_pipeline_rejects_unvalidated_ulysses_attention(
                 qk_dtype="nvfp4",
                 v_dtype="fp8",
                 ignore=["transformer_blocks.0.attn"],
+            ),
+        ),
+        (
+            "CUTEDSL",
+            2,
+            DeCoQuantAttentionConfig(
+                qk_dtype="nvfp4",
+                v_dtype="fp8",
                 ignore_steps=[0],
             ),
         ),
     ],
-    ids=["ignore", "ignore_steps", "deco-ulysses-ignore"],
+    ids=["ignore", "ignore_steps", "deco-ulysses-ignore", "deco-ulysses-ignore-steps"],
 )
 def test_pipeline_accepts_attention_quant_exclusions(
     monkeypatch: pytest.MonkeyPatch,
     backend: str,
     world_size: int,
-    recipe: BaseQuantAttentionConfig,
+    recipe: QuantAttentionConfig | DeCoQuantAttentionConfig,
 ) -> None:
     initialized = []
     monkeypatch.setattr(
@@ -1888,6 +1896,61 @@ def test_pipeline_accepts_attention_quant_exclusions(
     config.attention.quant_attention_config = recipe
     MiniMaxH3Pipeline(config)
     assert initialized == [config]
+
+
+def test_h3_forward_prepares_unquantized_static_context_for_ignore_steps() -> None:
+    """When attention ignore_steps is active, refiner static_context tracks attention_quant_ignored."""
+    from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3ScheduledQuantAttention,
+        H3VanillaAttention,
+    )
+    from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
+        TransformerQuantSchedule,
+    )
+
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    state = create_attention_metadata_state()
+    assert "attention_quant_ignored" not in state
+    pipeline.transformer.model_config = SimpleNamespace(attention_metadata_state=state)
+    pipeline._transformer_quant_schedules = {
+        "transformer": TransformerQuantSchedule(attention=frozenset({0}))
+    }
+    quant_child = H3VanillaAttention(num_heads=2, head_dim=16)
+    unquant_child = H3VanillaAttention(num_heads=2, head_dim=16)
+    scheduled = H3ScheduledQuantAttention(
+        quantized=quant_child, unquantized=unquant_child, state=state
+    )
+    observed_active: list[object] = []
+    orig_forward = pipeline.transformer.forward
+
+    def _recording_forward(**kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
+        observed_active.append(scheduled.active_adapter)
+        return orig_forward(**kwargs)
+
+    pipeline.transformer.forward = _recording_forward  # type: ignore[method-assign]
+
+    pipeline.forward(
+        prompt="a sunny park",
+        seed=0,
+        height=32,
+        width=32,
+        num_frames=124,
+        frame_rate=24.0,
+        num_inference_steps=3,
+    )
+    # Static context was prepared once quantized (False) and once unquantized (True), and the
+    # absent key was restored after preparation.
+    assert pipeline.transformer.static_context_calls == 2
+    assert pipeline.transformer.static_context_ignored_flags == [False, True]
+    assert len(pipeline.transformer.seen_static_contexts) >= 2
+    assert (
+        pipeline.transformer.seen_static_contexts[0]
+        is not pipeline.transformer.seen_static_contexts[1]
+    )
+    assert observed_active[0] is unquant_child
+    assert observed_active[1] is quant_child
+    assert state["attention_quant_ignored"] is False
 
 
 @pytest.mark.parametrize("size", [0, 9])
@@ -1986,8 +2049,6 @@ def test_h3_forward_decodes_only_on_vae_ranks(
     assert calls == (["video", "audio"] if rank < size else [])
     assert (output.video is not None) == (rank < size)
     assert (output.audio is not None) == (rank < size)
-    assert pipeline.transformer.static_context_token_tags is not None
-    assert pipeline.transformer.static_context_token_tags.device.type == "cpu"
 
 
 def test_pipeline_accepts_fa4_ulysses(monkeypatch: pytest.MonkeyPatch) -> None:

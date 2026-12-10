@@ -17,51 +17,15 @@
 
 """H3 packed-row partitioning for the text refiner and audio-video DiT."""
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 
-from ....catalog.attention import KeyPadding
-from .dense_attention import PADDED_ATTENTION
+from .attention_adapters import PADDED_ATTENTION, H3PaddingDelivery
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
-
-
-@dataclass(frozen=True)
-class H3TokenPadding:
-    """Host-side padding summary derived once from unpadded request token tags."""
-
-    has_padding: bool
-    valid_seq_len: int
-    has_interior_padding: bool
-
-
-def describe_token_tags(token_tags: torch.Tensor) -> H3TokenPadding:
-    """Summarize padding presence, valid length and interior-padding layout from token tags."""
-    sequence_length = token_tags.shape[0]
-    if sequence_length == 0:
-        return H3TokenPadding(has_padding=False, valid_seq_len=0, has_interior_padding=False)
-    has_padding = bool((token_tags < 0).any().item())
-    if not has_padding:
-        return H3TokenPadding(
-            has_padding=False,
-            valid_seq_len=sequence_length,
-            has_interior_padding=False,
-        )
-    valid_seq_len = int((token_tags >= 0).sum().item())
-    has_interior_padding = (
-        bool(((token_tags[:-1] < 0) & (token_tags[1:] >= 0)).any().item())
-        if sequence_length > 1
-        else False
-    )
-    return H3TokenPadding(
-        has_padding=True,
-        valid_seq_len=valid_seq_len,
-        has_interior_padding=has_interior_padding,
-    )
 
 
 class H3SequenceSharder:
@@ -142,22 +106,19 @@ def _pad_rotary_emb(
 def shard_refiner_inputs(
     hidden_states: torch.Tensor,
     sharder: H3SequenceSharder,
-    padding: KeyPadding,
-    *,
-    backend: str = "",
+    padding_delivery: H3PaddingDelivery,
 ) -> tuple[torch.Tensor, torch.Tensor | None, int | None]:
-    del backend
     seq_len = hidden_states.shape[1]
     pad = _padding_to_multiple(seq_len, sharder.size)
     key_padding_mask = None
     valid_seq_len = None
     if pad:
-        if padding is KeyPadding.NONE:
+        if padding_delivery is H3PaddingDelivery.NONE:
             raise NotImplementedError(
                 "Padded token-refiner sequences require key_padding_mask support; "
                 f"use {PADDED_ATTENTION}."
             )
-        if padding is KeyPadding.HOST_PREFIX:
+        if padding_delivery is H3PaddingDelivery.HOST_PREFIX:
             valid_seq_len = seq_len
         else:
             # Attention caches use the mask version to detect changes.
@@ -176,10 +137,12 @@ def shard_dit_inputs(
     token_tags: torch.Tensor,
     rotary_emb: tuple[torch.Tensor, torch.Tensor],
     sharder: H3SequenceSharder,
-    padding: KeyPadding,
+    padding_delivery: H3PaddingDelivery,
+    requires_trailing_padding: bool,
     *,
-    backend: str = "",
-    token_padding: H3TokenPadding | None = None,
+    has_existing_padding: bool | None = None,
+    valid_seq_len_if_padded: int | None = None,
+    has_interior_padding: bool | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -193,11 +156,17 @@ def shard_dit_inputs(
     which each attention call sees."""
     sequence_length = token_tags.shape[0]
     pad = _padding_to_multiple(sequence_length, sharder.size)
-    summary = token_padding if token_padding is not None else describe_token_tags(token_tags)
-    has_existing_padding = summary.has_padding
+    if has_existing_padding is None:
+        has_existing_padding = bool((token_tags < 0).any())
     valid_seq_len = None
-    if padding is KeyPadding.HOST_PREFIX and (pad or has_existing_padding):
-        valid_seq_len = summary.valid_seq_len if has_existing_padding else sequence_length
+    if padding_delivery is H3PaddingDelivery.HOST_PREFIX and (pad or has_existing_padding):
+        valid_seq_len = sequence_length
+        if has_existing_padding:
+            valid_seq_len = (
+                valid_seq_len_if_padded
+                if valid_seq_len_if_padded is not None
+                else int((token_tags >= 0).sum().item())
+            )
     token_tags_for_mask = token_tags
     if pad:
         packed_hidden_states = _pad_tensor_dim(packed_hidden_states, 1, pad)
@@ -208,20 +177,25 @@ def shard_dit_inputs(
 
     key_padding_mask = None
     if pad or has_existing_padding:
-        if padding is KeyPadding.NONE:
+        if padding_delivery is H3PaddingDelivery.NONE:
             raise NotImplementedError(
                 "Padded packed sequences (negative token_tags) need an attention "
-                "backend that honours key_padding_mask; the "
-                f"{backend} backend cannot express it under this configuration. Use "
+                "configuration that honours key_padding_mask. Use "
                 f"{PADDED_ATTENTION}."
             )
         # Ulysses appends trailing padding only, so interior padding depends only on the unpadded tags.
-        if padding in (KeyPadding.PREFIX, KeyPadding.HOST_PREFIX) and summary.has_interior_padding:
-            raise NotImplementedError(
-                f"{backend} requires trailing packed-row padding; use VANILLA or unquantized "
-                "FLASHINFER for interior padding."
+        if requires_trailing_padding:
+            interior = (
+                has_interior_padding
+                if has_interior_padding is not None
+                else bool(((token_tags_for_mask[:-1] < 0) & (token_tags_for_mask[1:] >= 0)).any())
             )
-        if padding is not KeyPadding.HOST_PREFIX:
+            if interior:
+                raise NotImplementedError(
+                    "This attention configuration requires trailing packed-row padding; "
+                    "use VANILLA or unquantized FLASHINFER for interior padding."
+                )
+        if padding_delivery is H3PaddingDelivery.MASK:
             # Attention caches use the mask version to detect changes.
             with torch.inference_mode(False):
                 key_padding_mask = (

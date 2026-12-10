@@ -25,33 +25,44 @@ Workspace:
 
 Kernels:
     * Family of the current GPU (target.kernel_family()): "tcgen05" on B200, GB300 and Rubin, "sm120" on RTX PRO 6000.
-    * pv, one of pv_formats(): "fp8" (NVFP4 QK, FP8 PV) or "nvfp4" (NVFP4 QK, NVFP4 PV; on sm120, where it is the
-      default); None is the family's default.
-    * rank, one of ranks(): the rank of the QK compensation; 32 (the default) on every target, 64 where listed.
+    * pv: None or "fp8" selects NVFP4 QK and FP8 PV on all supported families.
+      On sm120, "nvfp4" selects NVFP4 for both products.
     * Sequences of at least min_seq_len(pv) tokens: one token, or one key tile of 128 for "fp8" on sm120.
-    * A family package deco_attention/<family> exports pv_formats, ranks, min_seq_len, workspace_size, prepare and
-      attention; the functions here check the caller's arguments (ValueError) and forward to it.
+    * A family package deco_attention/<family> exports DEFAULT_PV, pv_formats, max_comp_channels, min_seq_len,
+      workspace_size, prepare, attention and basis; the functions here check the caller's arguments (ValueError),
+      resolve the defaults and forward resolved values to it: the compensation of a call as inputs.Compensation, a
+      basis as the tuple of its tensors (runtime.Basis).
+
+Compensation (the switches of prepare; workspace_size takes rank and bases):
+    * rank: the channels (r_q, r_k) of the two compensation terms, multiples of 16 with r_q + r_k at most
+      max_comp_channels(): 64, or 128 on a target with the 256-channel QK. An int r is (r, r); None is half of
+      max_comp_channels() each. The Q-residual term compensates the rounding residual of Q on r_q directions, the
+      K-residual term that of K on r_k directions; 0 drops a term.
+    * bases: "shared" uses the leading eigenvectors of the sum of the trace-normalized Q and K Gram matrices.
+      "separate" projects the Q residual onto the leading eigenvectors of Gk and the K residual onto those of Gq.
+      With a single separate term only the other operand supplies its basis.
+    * rows: the tokens the Gram matrices are estimated on, one tensor for both or a pair (rows of Q, rows of K).
+    * grams: the Q and K Gram matrices computed by modality_grams for a packed multimodal sequence.
+    * basis: Operands.basis of an earlier call of the same rank and bases, in place of the eigensolver.
+    * attention takes rescale_threshold, one of rescale_thresholds(pv).
+    * A pair (rank, rows, basis) is a tuple or a list of two.
 
 CUDA graphs:
     * prepare and attention can be captured: every scale stays on the device, nothing is read back or allocated.
-    * The first call of a shape compiles its kernels and the first call on a device builds the rotation and the
-      default rows: make it outside a capture.
+    * A capture follows one eager call with the same shape and arguments. That call compiles the kernels of the
+      call, each logged with its key, and builds the rotation and the default rows; a first use of any of them under
+      capture raises RuntimeError. A family lists what a kernel compiles for beside its key.
 """
 
-import functools
-import importlib
-import sys
 from types import ModuleType
 from typing import NamedTuple
 
 import torch
 
 from . import target
-from .constants import DEFAULT_RANK, HEAD_DIM
-from .inputs import sample_rows
-
-# Diffusion self-attention over fewer rows runs unquantized.
-SELF_ATTENTION_MIN_SEQ_LEN = 8192
+from .constants import BASES, HEAD_DIM, RESCALE_THRESHOLDS
+from .inputs import Compensation, rank_pair, sample_rows
+from .runtime import Basis
 
 
 class Operands(NamedTuple):
@@ -59,49 +70,61 @@ class Operands(NamedTuple):
     and the buffers of the call, name -> view into the workspace (the operands and the scratch of the attention)."""
 
     pv: str
-    rank: int
+    rank: tuple[int, int]
     shape: tuple[int, int, int]
     buffers: dict[str, torch.Tensor]
     # the caller's valid prefix lengths (int32 [B], read in place by the attention), or None
     valid_seq_lens: torch.Tensor | None = None
-
-
-@functools.cache
-def _family() -> ModuleType:
-    return importlib.import_module(f".{target.kernel_family()}", __spec__.parent)
+    # the compensation basis of the call: FP32 [B, H, directions, 128] in the rotated frame, the leading direction
+    # last; a pair (basis of the Q-residual term, basis of the K-residual term) with two terms on bases "separate";
+    # None without compensation channels. The basis the caller passed, or views into the workspace (prepare: basis)
+    basis: torch.Tensor | Basis | None = None
 
 
 def pv_formats() -> tuple[str, ...]:
     """Return the PV formats of the kernels of the current target, among "fp8" and "nvfp4" (module docstring)."""
-    return _family().pv_formats()
+    return target.family().pv_formats()
 
 
-def ranks() -> tuple[int, ...]:
-    """Return the compensation ranks of the current target: among constants.RANKS, always with the default rank."""
-    return _family().ranks()
+def max_comp_channels() -> int:
+    """Return the most compensation channels r_q + r_k of the current target: 64, or 128 with the 256-channel QK."""
+    return target.family().max_comp_channels()
 
 
-def _kernel(pv: str | None, rank: int) -> tuple[ModuleType, str]:
-    """Check pv and rank; return the target's family and the PV format of its kernel (pv, or the family's default)."""
-    family = _family()
+def rescale_thresholds(pv: str | None = None) -> tuple[float, ...]:
+    """Return the rescale thresholds that the attention of the kernel of PV format pv (None: the family's default)
+    offers, the default first."""
+    return RESCALE_THRESHOLDS[_family(pv)[1]]
+
+
+def _family(pv: str | None) -> tuple[ModuleType, str]:
+    """Check pv; return the target's family and the PV format of its kernel: pv, or the family's default."""
+    family = target.family()
     if pv is None:
-        pv = family.DEFAULT_PV
-    elif pv not in family.pv_formats():
+        return family, family.DEFAULT_PV
+    if pv not in family.pv_formats():
         raise ValueError(
             f"pv {pv!r} is not offered on {target.arch()}: the PV formats of this target are "
             f"{family.pv_formats()}"
         )
-    if rank not in family.ranks():
-        raise ValueError(
-            f"rank {rank!r} is not offered on {target.arch()}: the ranks of this target are "
-            f"{family.ranks()}"
-        )
     return family, pv
+
+
+def _terms(
+    rank: int | tuple[int, int] | list[int] | None, bases: str
+) -> tuple[tuple[int, int], str, float]:
+    """Resolve the rank, eigensolver variant and Q contribution for shared and single-operand bases."""
+    if bases not in BASES:
+        raise ValueError(f"bases {bases!r} is not one of {BASES}")
+    rank = rank_pair(rank)
+    if bases == "separate" and not all(rank):
+        return rank, "shared", 0.0 if rank[1] == 0 else 1.0
+    return rank, bases, 0.5
 
 
 def min_seq_len(pv: str | None = None) -> int:
     """Return the shortest sequence that the kernel of PV format pv (None: the family's default) takes."""
-    family, pv = _kernel(pv, DEFAULT_RANK)
+    family, pv = _family(pv)
     return family.min_seq_len(pv)
 
 
@@ -116,6 +139,40 @@ def _check_seq_len(family: ModuleType, pv: str, seq_len: int) -> None:
 # The kernels move q, k, v and out through TMA descriptors and vector stores built on 256-byte aligned base addresses,
 # the alignment of every allocation and of the workspace.
 TENSOR_ALIGNMENT = 256
+
+# Minimum sequence length where VisualGen diffusion self-attention routes to quantized DeCo kernels.
+SELF_ATTENTION_MIN_SEQ_LEN = 8192
+
+
+def ineligible_reason(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    quantize_min_seq_len: int = SELF_ATTENTION_MIN_SEQ_LEN,
+) -> str | None:
+    """Return why ``(q, k, v)`` cannot run quantized DeCo self-attention, or ``None`` if eligible.
+
+    Args:
+        q, k, v: Query, key, and value tensors in ``[B, S, H, D]`` layout.
+        quantize_min_seq_len: Minimum sequence length threshold for routing to quantized kernels.
+    """
+    if q.ndim != 4:
+        return f"{q.ndim}-D inputs, while DeCo-Attention takes 4-D [B, S, H, {HEAD_DIM}]"
+    if not (q.shape == k.shape == v.shape):
+        return "cross-attention (q and k of different shapes)"
+    if q.shape[-1] != HEAD_DIM:
+        return f"head_dim {q.shape[-1]}, while the kernels take {HEAD_DIM}"
+    if not q.is_cuda:
+        return "inputs that are not on a CUDA device"
+    if q.numel() == 0:
+        return "empty inputs"
+    if q.shape[1] < quantize_min_seq_len:
+        return f"a sequence under the {quantize_min_seq_len}-row quantization threshold"
+    if not (q.dtype == k.dtype == v.dtype == torch.bfloat16):
+        dtypes = sorted({str(x.dtype) for x in (q, k, v)} - {"torch.bfloat16"})
+        return f"{' and '.join(dtypes)} inputs"
+    return None
 
 
 def token_rows(x: torch.Tensor) -> bool:
@@ -170,19 +227,79 @@ def _check(
     return shape, device
 
 
+def _read_in_place(x: object, dtype: torch.dtype, device: torch.device) -> bool:
+    """Whether x is what the kernels read in place besides q, k and v: a contiguous tensor of a dtype on the device
+    at a 16-byte aligned address."""
+    return (
+        torch.is_tensor(x)
+        and x.dtype == dtype
+        and x.device == device
+        and x.is_contiguous()
+        and x.data_ptr() % 16 == 0
+    )
+
+
+def _check_rows(
+    name: str, rows: torch.Tensor, shape: tuple[int, ...], device: torch.device, per_sample: bool
+) -> None:
+    """Check a caller's rows: an int32 tensor that the kernels read in place (_read_in_place), not empty, [m] or,
+    where per_sample allows it (a call with valid_seq_lens), [B, m]."""
+    if not _read_in_place(rows, torch.int32, device) or not (
+        rows.dim() == 1 or (per_sample and rows.dim() == 2 and rows.shape[0] == shape[0])
+    ):
+        raise ValueError(
+            f"{name} must be a contiguous int32 tensor on {device} at a 16-byte aligned address, one-dimensional "
+            f"or, with valid_seq_lens, [{shape[0]}, m]"
+        )
+    if rows.numel() == 0:
+        raise ValueError(f"{name} must hold at least one token: the basis is estimated on them")
+
+
+def _basis_tensors(
+    basis: torch.Tensor | Basis | list[torch.Tensor],
+    bases: str,
+    shape: tuple[int, ...],
+    device: torch.device,
+) -> Basis:
+    """Check a caller's basis and return the tuple of its tensors: for bases "shared" one FP32 tensor
+    [B, H, directions, HEAD_DIM] that the kernels read in place (_read_in_place), for "separate" a pair of them (the
+    family checks the directions and the place of a basis that overlaps the workspace)."""
+    parts = (basis,) if bases == "shared" else basis
+    if (
+        not isinstance(parts, (tuple, list))
+        or len(parts) != (1 if bases == "shared" else 2)
+        or not all(
+            _read_in_place(u, torch.float32, device)
+            and u.dim() == 4
+            and (u.shape[0], u.shape[1], u.shape[3]) == (shape[0], shape[2], HEAD_DIM)
+            for u in parts
+        )
+    ):
+        raise ValueError(
+            f"basis must be Operands.basis of a call of this batch and heads with bases {bases!r}: "
+            + ("one tensor" if bases == "shared" else "a pair of tensors")
+            + f", contiguous FP32 [{shape[0]}, {shape[2]}, directions, {HEAD_DIM}] on {device} at a 16-byte "
+            "aligned address"
+        )
+    return tuple(parts)
+
+
 def workspace_size(
     batch: int,
     seq_len: int,
     heads: int,
     device: torch.device | str = "cuda",
     pv: str | None = None,
-    rank: int = DEFAULT_RANK,
+    rank: int | tuple[int, int] | None = None,
+    *,
+    bases: str = "shared",
 ) -> int:
-    """Return the bytes of workspace that one call of this shape needs on `device`, whose SM count sets the launch
-    plans: the operands, the scratch of the preparation and the scratch of the attention."""
-    family, pv = _kernel(pv, rank)
+    """Return the bytes of workspace that one call of this shape, rank and bases needs on `device`, whose SM count
+    sets the launch plans: the operands, the scratch of the preparation and the scratch of the attention."""
+    family, pv = _family(pv)
+    rank, bases, _ = _terms(rank, bases)
     _check_seq_len(family, pv, seq_len)
-    return family.workspace_size(batch, seq_len, heads, device, pv, rank)
+    return family.workspace_size(batch, seq_len, heads, device, pv, rank, bases)
 
 
 def prepare(
@@ -191,9 +308,13 @@ def prepare(
     v: torch.Tensor,
     workspace: torch.Tensor,
     pv: str | None = None,
-    rank: int = DEFAULT_RANK,
-    rows: torch.Tensor | None = None,
+    rank: int | tuple[int, int] | list[int] | None = None,
+    rows: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
     valid_seq_lens: torch.Tensor | None = None,
+    *,
+    bases: str = "shared",
+    grams: torch.Tensor | None = None,
+    basis: torch.Tensor | Basis | None = None,
 ) -> Operands:
     """Run the preparation: write the operands of the attention into the workspace and return them (views into it).
 
@@ -201,12 +322,25 @@ def prepare(
         q, k, v: BF16 [B, S, H, 128] on one device, at 256-byte aligned addresses (as every allocation and every view
             at an offset of a multiple of 128 elements is): contiguous, or the slices of a fused projection
             [B, S, Hq + 2 Hkv, 128], whose tokens the kernels read in place at the projection's pitch.
-        workspace: uint8 [>= workspace_size(B, S, H, device, pv, rank)] on that device, 256-byte aligned, any content.
-        rows: int32 [m] on that device at a 16-byte aligned address, not empty: the tokens the basis is estimated on.
-            * None is the default draw, sample_rows(seq_len, device, rank=rank); a packed multimodal sequence passes
-              sample_rows(seq_len, device, token_tags, rank), drawn on the device.
-            * A caller's draw should hold at least 2 * rank tokens where the sequence has that many, the floor of the
-              default draw; the kernels clamp a row outside [0, S) to the sequence.
+        workspace: uint8 [>= workspace_size(B, S, H, device, pv, rank, bases=bases)] on that device, 256-byte aligned,
+            any content.
+        rank, bases: the compensation channels and their bases (module docstring).
+        rows: int32 [m] on that device at a 16-byte aligned address, not empty: the tokens the Gram matrices of Q and
+            of K are estimated on; a pair (rows of Q, rows of K) gives each operand its own.
+            * None selects the default draw, sample_rows(seq_len, device, rank=rank), when grams and basis are absent.
+            * A caller's draw should hold at least twice the channels of the larger term where the sequence has that
+              many tokens, as the default draw does; the kernels clamp a row outside [0, S) to the sequence.
+        grams: FP32 [2, B, H, 128, 128] on the input device. The matrices of Q and K, in that order, are read in
+            place before trace normalization and must lie outside the workspace. A packed sequence can pass
+            modality_grams(...). Mutually exclusive with rows and basis.
+        basis: None, or Operands.basis of an earlier call of this batch, heads, rank and bases: the preparation then
+            runs no eigensolver and reads the tensors in place, and rows is not used.
+            * Operands.basis of a call that computed its basis is a view into the workspace. A later call on that
+              workspace keeps it only if it has the same shape, rank and bases and passes a basis itself: a call
+              that computes its basis writes it to the same place, and any other call lays the workspace out anew.
+              Nothing detects an overwritten view, so a basis that is to outlive other calls is cloned first.
+            * A basis that overlaps the bytes of this call in the workspace must be the view of such a call
+              (ValueError otherwise); a clone lies anywhere else.
         valid_seq_lens: None (every batch element is full), or int32 [B] on that device at a 16-byte aligned address.
             * Batch element b has valid tokens on its first n = clamp(valid_seq_lens[b], 0, S) positions: it attends
               only its valid keys, its output rows from n on are zero, and q, k and v from n on have no influence.
@@ -214,8 +348,13 @@ def prepare(
               on the host.
             * The default draw is mapped into each valid prefix (row r stands for token floor(r n / S)); rows of the
               caller, [m] or [B, m] per batch element, are taken as given, and a row from n on stands for token n - 1.
+              A caller's draw is therefore made within the valid tokens:
+              sample_rows(seq_len, device, rank=rank, tokens=mask, rate=..., min_rows=...) with the bool mask
+              [B, seq_len] of the valid prefixes, arange(seq_len) < valid_seq_lens[:, None]. Eager calls can reuse
+              the draw for the same mask while its version counter matches. Inference tensors are sampled each time.
     """
-    family, pv = _kernel(pv, rank)
+    family, pv = _family(pv)
+    rank, bases, q_weight = _terms(rank, bases)
     shape, device = _check(None, None, token_views=True, q=q, k=k, v=v)
     _check_seq_len(family, pv, shape[1])
     if (
@@ -227,125 +366,88 @@ def prepare(
     ):
         raise ValueError(f"workspace must be a contiguous one-dimensional uint8 tensor on {device}")
     lens = valid_seq_lens
-    if lens is not None:
-        if (
-            not torch.is_tensor(lens)
-            or lens.dtype != torch.int32
-            or tuple(lens.shape) != shape[:1]
-            or lens.device != device
-            or not lens.is_contiguous()
-            or lens.data_ptr() % 16
-        ):
-            raise ValueError(
-                f"valid_seq_lens must be a contiguous int32 tensor [{shape[0]}] on {device} at a 16-byte aligned "
-                "address"
-            )
-    map_rows = rows is None and lens is not None
-    if rows is None:
-        rows = sample_rows(shape[1], device, rank=rank)
-    elif (
-        not torch.is_tensor(rows)
-        or rows.dtype != torch.int32
-        or rows.device != device
-        or not rows.is_contiguous()
-        or rows.data_ptr() % 16
-        or not (
-            rows.dim() == 1 or (lens is not None and rows.dim() == 2 and rows.shape[0] == shape[0])
-        )
+    if lens is not None and not (
+        _read_in_place(lens, torch.int32, device) and tuple(lens.shape) == shape[:1]
     ):
         raise ValueError(
-            f"rows must be a contiguous int32 tensor on {device} at a 16-byte aligned address, one-dimensional "
-            f"or, with valid_seq_lens, [{shape[0]}, m]"
+            f"valid_seq_lens must be a contiguous int32 tensor [{shape[0]}] on {device} at a 16-byte aligned "
+            "address"
         )
-    elif rows.numel() == 0:
-        raise ValueError("rows must hold at least one token: the basis is estimated on them")
-    buffers = family.prepare(q, k, v, workspace, pv, rank, rows, lens, map_rows)
-    return Operands(pv, rank, shape[:3], buffers, lens)
+    rows_q = rows_k = None
+    compensated = rank != (0, 0)
+    if grams is not None:
+        if not compensated or rows is not None or basis is not None:
+            raise ValueError(
+                "grams requires compensation channels and cannot be combined with rows or basis"
+            )
+        gram_shape = (2, shape[0], shape[2], HEAD_DIM, HEAD_DIM)
+        if not _read_in_place(grams, torch.float32, device) or tuple(grams.shape) != gram_shape:
+            raise ValueError(
+                f"grams must be a contiguous FP32 tensor {gram_shape} on {device} at a "
+                "16-byte aligned address"
+            )
+        gram_start, workspace_start = grams.data_ptr(), workspace.data_ptr()
+        if (
+            gram_start < workspace_start + workspace.numel()
+            and workspace_start < gram_start + grams.nbytes
+        ):
+            raise ValueError("grams overlaps the preparation workspace")
+    elif basis is not None:
+        if not compensated:
+            raise ValueError(f"rank {rank} has no compensation channels and takes no basis")
+        basis = _basis_tensors(basis, bases, shape, device)
+    elif compensated:
+        if rows is None:
+            rows_q = rows_k = sample_rows(shape[1], device, rank=rank)
+        elif isinstance(rows, (tuple, list)):
+            if len(rows) != 2:
+                raise ValueError("rows must be one tensor or a pair (rows of Q, rows of K)")
+            rows_q, rows_k = rows
+            _check_rows("rows of Q", rows_q, shape, device, lens is not None)
+            _check_rows("rows of K", rows_k, shape, device, lens is not None)
+            if rows_q.dim() != rows_k.dim():
+                raise ValueError(
+                    "the rows of Q and of K must both be one-dimensional or both [B, m]"
+                )
+        else:
+            _check_rows("rows", rows, shape, device, lens is not None)
+            rows_q = rows_k = rows
+    elif rows is not None:
+        raise ValueError(f"rank {rank} has no compensation channels and takes no rows")
+    map_rows = rows_q is not None and rows is None and lens is not None
+    comp = Compensation(rank, bases, q_weight, rows_q, rows_k, map_rows, basis, grams)
+    buffers = family.prepare(q, k, v, workspace, pv, lens, comp)
+    if compensated and basis is None:
+        basis = family.basis(buffers, pv, bases)
+    if basis is not None and len(basis) == 1:
+        basis = basis[0]
+    return Operands(pv, rank, shape[:3], buffers, lens, basis)
 
 
-def attention(operands: Operands, out: torch.Tensor) -> torch.Tensor:
+def attention(
+    operands: Operands, out: torch.Tensor, *, rescale_threshold: float | None = None
+) -> torch.Tensor:
     """Run the attention on operands of prepare: fill and return out, contiguous BF16 [B, S, H, 128] on their device at
-    a 256-byte aligned address."""
+    a 256-byte aligned address. rescale_threshold: T of the online softmax, one of rescale_thresholds(pv) (None: the
+    first): the anchor of a row moves, and its output is rescaled, when a key tile exceeds it by more than T binades."""
     if not isinstance(operands, Operands):
         raise ValueError("operands is not a result of prepare")
+    offered = RESCALE_THRESHOLDS[operands.pv]
+    if rescale_threshold is None:
+        rescale_threshold = offered[0]
+    elif isinstance(rescale_threshold, bool) or rescale_threshold not in offered:
+        raise ValueError(
+            f"rescale_threshold {rescale_threshold!r} is not offered for pv {operands.pv!r}: its thresholds are "
+            f"{offered}"
+        )
     device = next(iter(operands.buffers.values())).device
     _check((*operands.shape, HEAD_DIM), device, out=out)
-    _family().attention(operands.buffers, out, operands.pv, operands.rank, operands.valid_seq_lens)
-    return out
-
-
-def ineligible_reason(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    min_seq_len: int = SELF_ATTENTION_MIN_SEQ_LEN,
-) -> str | None:
-    """Return why a self-attention call of q, k, v ``[B, S, H, D]`` cannot run on the DeCo kernels,
-    or None when the kernels accept it."""
-    if q.ndim != 4 or q.shape[-1] != HEAD_DIM:
-        return f"head_dim {q.shape[-1]}, while the kernels take {HEAD_DIM}"
-    if not q.is_cuda:
-        return "inputs that are not on a CUDA device"
-    if q.numel() == 0:
-        return "empty inputs"
-    if q.shape[1] < min_seq_len:
-        return f"a sequence of {q.shape[1]} rows, under the {min_seq_len} the kernels take"
-    if not q.dtype == k.dtype == v.dtype == torch.bfloat16:
-        dtypes = sorted({str(x.dtype) for x in (q, k, v)} - {"torch.bfloat16"})
-        return f"{' and '.join(dtypes)} inputs"
-    return None
-
-
-@torch.compiler.disable
-def run_self_attention(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    pv: str | None = None,
-    rank: int = DEFAULT_RANK,
-    key_padding_mask: torch.Tensor | None = None,
-    token_tags: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Prepare aligned operands, compute device-side lengths/rows, and launch DeCo self-attention."""
-    pkg = sys.modules[__package__]
-    q, k, v = (
-        x
-        if (x.is_contiguous() or pkg.token_rows(x)) and x.data_ptr() % TENSOR_ALIGNMENT == 0
-        else x.clone(memory_format=torch.contiguous_format)
-        for x in (q, k, v)
+    target.family().attention(
+        operands.buffers,
+        out,
+        operands.pv,
+        operands.rank,
+        operands.valid_seq_lens,
+        float(rescale_threshold),
     )
-    batch_size, seq_len, num_heads, _ = q.shape
-    if key_padding_mask is not None and key_padding_mask.shape != (batch_size, seq_len):
-        raise ValueError(
-            f"key_padding_mask must have shape {(batch_size, seq_len)}, got "
-            f"{tuple(key_padding_mask.shape)}."
-        )
-    if token_tags is not None and token_tags.numel() != seq_len:
-        raise ValueError(
-            f"DeCo-Attention got {token_tags.numel()} token tags for a sequence of "
-            f"{seq_len} tokens."
-        )
-    token_counts, rows = None, None
-    if key_padding_mask is not None:
-        if key_padding_mask.dtype != torch.bool:
-            key_padding_mask = key_padding_mask.bool()
-        if key_padding_mask.device != q.device:
-            key_padding_mask = key_padding_mask.to(q.device)
-        token_counts = key_padding_mask.sum(dim=1, dtype=torch.int32)
-    if token_tags is not None:
-        rows = pkg.sample_rows(seq_len, q.device, token_tags, rank=rank, tokens=key_padding_mask)
-    num_bytes = pkg.workspace_size(batch_size, seq_len, num_heads, q.device, pv, rank)
-    with torch.cuda.device(q.device):
-        operands = pkg.prepare(
-            q,
-            k,
-            v,
-            torch.empty(num_bytes, dtype=torch.uint8, device=q.device),
-            pv,
-            rank=rank,
-            rows=rows,
-            valid_seq_lens=token_counts,
-        )
-        return pkg.attention(operands, torch.empty_like(q))
+    return out

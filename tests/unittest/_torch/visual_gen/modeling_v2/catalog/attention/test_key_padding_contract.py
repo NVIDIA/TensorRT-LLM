@@ -14,11 +14,6 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
     AttentionOpWrapper,
     KeyPadding,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_attention import (
-    H3TrtllmAttention,
-)
-from tensorrt_llm.visual_gen.args import QuantAttentionConfig
-from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig, SolAttentionConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -70,23 +65,3 @@ def test_every_catalog_attention_op_declares_keyword_only_key_padding() -> None:
             instance.key_padding(qk_dtype=None, v_dtype=None, is_causal=False),
             KeyPadding,
         )
-
-
-def test_h3_trtllm_attention_key_padding_contract() -> None:
-    sig = inspect.signature(H3TrtllmAttention.key_padding)
-    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in sig.parameters.values())
-    assert H3TrtllmAttention.key_padding() is KeyPadding.HOST_PREFIX
-    assert (
-        H3TrtllmAttention.key_padding(sparse_config=SolAttentionConfig(tau=0.5))
-        is KeyPadding.HOST_PREFIX
-    )
-    assert (
-        H3TrtllmAttention.key_padding(recipe=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"))
-        is KeyPadding.NONE
-    )
-    assert (
-        H3TrtllmAttention.key_padding(
-            sparse_config=SkipSoftmaxAttentionConfig(threshold_scale_factor=8.0)
-        )
-        is KeyPadding.NONE
-    )

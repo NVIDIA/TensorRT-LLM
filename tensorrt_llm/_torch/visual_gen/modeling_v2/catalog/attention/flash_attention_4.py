@@ -94,6 +94,7 @@ class FlashAttention4(AttentionOpWrapper):
     """
 
     ARCHS = frozenset({Arch.SM_100})
+    KEY_PADDING = KeyPadding.PREFIX
     CELLS = (
         Cell(
             "BF16 self-attention with padded keys",
@@ -119,16 +120,6 @@ class FlashAttention4(AttentionOpWrapper):
             ),
         ),
     )
-
-    def key_padding(
-        self,
-        *,
-        qk_dtype: str | None = None,
-        v_dtype: str | None = None,
-        is_causal: bool = False,
-    ) -> KeyPadding:
-        del qk_dtype, v_dtype, is_causal
-        return KeyPadding.PREFIX
 
     def __call__(
         self,

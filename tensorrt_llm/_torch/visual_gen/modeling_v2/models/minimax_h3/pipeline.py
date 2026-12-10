@@ -39,7 +39,12 @@ from tensorrt_llm.logger import logger
 
 from .components.text_encoder import encode_text_tokens
 from .components.tiled_vae import TiledAutoencoderKLMiniMaxH3
-from .components.vae import _prepare_vae_decoder, decode_audio, decode_video
+from .components.vae import (
+    _prepare_audio_vae_decoder,
+    _prepare_vae_decoder,
+    decode_audio,
+    decode_video,
+)
 from .ops.vsa import build_h3_vsa_metadata
 from .packing import (
     MINIMAX_H3_AUDIO_CHANNELS,
@@ -139,6 +144,7 @@ class H3PipelineBase(BasePipeline):
         self.audio_scheduler = None
         self.processor = None
         self._sleep_manager: Optional["PipelineSleepManager"] = None
+        self._sleep_loading: bool = False
         super().__init__(pipeline_config)
 
     def default_offload_stages(self) -> tuple[tuple[str, ...], ...]:
@@ -192,9 +198,13 @@ class H3PipelineBase(BasePipeline):
         manager = PipelineSleepManager(
             restore_mode, device, release_host_backup=release_host_backup
         )
-        with manager.loading():
-            yield
-        self._sleep_manager = manager
+        self._sleep_loading = True
+        try:
+            with manager.loading():
+                yield
+            self._sleep_manager = manager
+        finally:
+            self._sleep_loading = False
 
     def sleep(self) -> None:
         """Reject new generation and wait for the active call before releasing GPU memory."""
@@ -353,7 +363,21 @@ class H3PipelineBase(BasePipeline):
         super().post_load_weights()
         self._configure_scheduler_shifts()
         if self.vae is not None and self.device.type == "cuda":
-            _prepare_vae_decoder(self.vae)
+            offloaded = (
+                self.offloader.requested_components() if hasattr(self, "offloader") else set()
+            )
+            managed_vae = (
+                getattr(self, "_sleep_loading", False)
+                or getattr(self, "_sleep_manager", None) is not None
+                or "vae" in offloaded
+            )
+            _prepare_vae_decoder(self.vae, cache_rope=not managed_vae)
+        if self.audio_vae is not None:
+            removed = _prepare_audio_vae_decoder(self.audio_vae)
+            if removed:
+                logger.info(
+                    f"MiniMax-H3 audio VAE: folded {removed} weight_norm modules into static weights"
+                )
 
     def _configure_scheduler_shifts(self):
         pass
@@ -716,6 +740,114 @@ class H3PipelineBase(BasePipeline):
     ) -> torch.Tensor:
         return decode_audio(self.audio_vae, self.offloader, self.device, rows, num_audio_latents)
 
+    def _get_audio_decode_stream(self, device: torch.device) -> torch.cuda.Stream:
+        stream = getattr(self, "_audio_decode_stream", None)
+        if stream is None or stream.device != device:
+            stream = torch.cuda.Stream(device=device)
+            self._audio_decode_stream = stream
+        return stream
+
+    def cleanup(self) -> None:
+        self._audio_decode_stream = None
+        vae = getattr(self, "vae", None)
+        decoder = getattr(vae, "decoder", None) if vae is not None else None
+        if decoder is not None:
+            for attr in ("_cached_rope_tables", "_cached_rope_tables_2d"):
+                cache = getattr(decoder, attr, None)
+                if isinstance(cache, dict):
+                    cache.clear()
+        super().cleanup()
+
+    def decode_latents(
+        self,
+        latents: torch.Tensor,
+        decode_fn,
+        extra_latents=None,
+    ):
+        """Overlap Audio VAE decoding on a secondary CUDA stream behind Video VAE decoding."""
+        if self._parallel_vae_enabled:
+            vgm = self.pipeline_config.visual_gen_mapping
+            decode_ranks = set(vgm.vae_ranks)
+        else:
+            decode_ranks = {0}
+
+        if self.rank not in decode_ranks:
+            n_results = 1 + (len(extra_latents) if extra_latents else 0)
+            return (None,) * n_results if n_results > 1 else None
+
+        offloaded = self.offloader.requested_components() if hasattr(self, "offloader") else set()
+        device = getattr(self, "_device", None)
+        can_overlap = (
+            extra_latents is not None
+            and len(extra_latents) == 1
+            and "audio" in extra_latents
+            and device is not None
+            and device.type == "cuda"
+            and torch.cuda.is_available()
+            and not self._parallel_vae_enabled
+            and "vae" not in offloaded
+            and "audio_vae" not in offloaded
+        )
+        if not can_overlap:
+            return super().decode_latents(latents, decode_fn, extra_latents)
+
+        audio_latents, audio_fn = extra_latents["audio"]
+        primary_stream = torch.cuda.current_stream(device)
+        audio_stream = self._get_audio_decode_stream(primary_stream.device)
+
+        denoise_done = torch.cuda.Event()
+        denoise_done.record(primary_stream)
+        audio_stream.wait_event(denoise_done)
+        if isinstance(audio_latents, torch.Tensor) and audio_latents.is_cuda:
+            audio_latents.record_stream(audio_stream)
+
+        try:
+            with torch.cuda.stream(audio_stream):
+                audio_result = audio_fn(audio_latents)
+            if isinstance(audio_result, torch.Tensor) and audio_result.is_cuda:
+                audio_result.record_stream(primary_stream)
+            video_result = decode_fn(latents)
+        finally:
+            primary_stream.wait_stream(audio_stream)
+        return video_result, audio_result
+
+    def _has_attention_ignore_steps(self) -> bool:
+        schedule = getattr(self, "_transformer_quant_schedules", {}).get("transformer")
+        return bool(schedule is not None and schedule.attention)
+
+    def _prepare_static_context_for_attention_ignore(
+        self,
+        ignored: bool,
+        *,
+        encoder_hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+    ) -> object:
+        dispatchers = getattr(self, "_transformer_quant_dispatchers", {})
+        models = (
+            tuple(dispatchers["transformer"].variants.values())
+            if "transformer" in dispatchers
+            else (self.transformer,)
+        )
+        saved: list[tuple[dict, bool, object]] = []
+        for model in models:
+            state = getattr(getattr(model, "model_config", None), "attention_metadata_state", None)
+            if state is not None:
+                had_key = "attention_quant_ignored" in state
+                saved.append((state, had_key, state.get("attention_quant_ignored")))
+                state["attention_quant_ignored"] = ignored
+        try:
+            return self.prepare_transformer_inputs(
+                "prepare_static_context",
+                encoder_hidden_states=encoder_hidden_states,
+                position_ids=position_ids,
+            )
+        finally:
+            for state, had_key, prev in saved:
+                if had_key:
+                    state["attention_quant_ignored"] = prev
+                else:
+                    state.pop("attention_quant_ignored", None)
+
     @torch.inference_mode()
     def forward(
         self,
@@ -842,29 +974,76 @@ class H3PipelineBase(BasePipeline):
                 f"{len(self.scheduler.timesteps)} vs "
                 f"{len(self.audio_scheduler.timesteps)} steps."
             )
-        row_timestep_plan = [
-            tuple(
-                tensor.to(self.device)
-                for tensor in build_row_timesteps(
-                    layout,
-                    float(video_timestep),
-                    float(audio_timestep),
-                    max(float(video_timestep), MINIMAX_H3_KEYFRAME_NOISE_AUG),
-                    1.0,
-                )
+        row_timestep_plan_cpu = [
+            build_row_timesteps(
+                layout,
+                float(video_timestep),
+                float(audio_timestep),
+                max(float(video_timestep), MINIMAX_H3_KEYFRAME_NOISE_AUG),
+                1.0,
             )
             for video_timestep, audio_timestep in zip(
                 self.scheduler.timesteps,
                 self.audio_scheduler.timesteps,
             )
         ]
+        row_timestep_plan = [
+            (unique_ts.to(self.device), ts_idx.to(self.device))
+            for unique_ts, ts_idx in row_timestep_plan_cpu
+        ]
+        attach_layout_info = getattr(self.transformer, "attach_layout_info", None)
+        adaln_plan = None
+        prepare_adaln_plan = getattr(self.transformer, "prepare_adaln_plan", None)
+        static_contexts: dict[bool, object] | None = None
+        static_context: object = None
+        layout_attach_kwargs = dict(
+            token_tags=token_tags,
+            video_indices=video_indices,
+            audio_indices=audio_indices,
+            text_indices=text_indices,
+            cpu_token_tags=layout.token_tags,
+            cpu_video_indices=layout.video_indices,
+            cpu_audio_indices=layout.audio_indices,
+            cpu_text_indices=layout.text_indices,
+            num_condition_video_rows=layout.num_condition_video_rows,
+            timestep_plan=row_timestep_plan,
+            cpu_timestep_plan=row_timestep_plan_cpu,
+        )
+
+        def _attach_layout_to_bundle(bundle: object) -> None:
+            if attach_layout_info is None or bundle is None:
+                return
+            variant_map = getattr(bundle, "models", None)
+            if isinstance(variant_map, dict):
+                for ctx in variant_map.values():
+                    if ctx is not None:
+                        attach_layout_info(ctx, **layout_attach_kwargs)
+            else:
+                attach_layout_info(bundle, **layout_attach_kwargs)
+
         with self.offloader.context_if_requested("transformer"):
-            static_context = self.prepare_transformer_inputs(
-                "prepare_static_context",
-                encoder_hidden_states=prompt_embeds,
-                position_ids=position_ids,
-                token_tags=layout.token_tags,
-            )
+            if self._has_attention_ignore_steps():
+                static_contexts = {
+                    ignored: self._prepare_static_context_for_attention_ignore(
+                        ignored,
+                        encoder_hidden_states=prompt_embeds,
+                        position_ids=position_ids,
+                    )
+                    for ignored in (False, True)
+                }
+                for bundle in static_contexts.values():
+                    _attach_layout_to_bundle(bundle)
+            else:
+                static_context = self.prepare_transformer_inputs(
+                    "prepare_static_context",
+                    encoder_hidden_states=prompt_embeds,
+                    position_ids=position_ids,
+                )
+                _attach_layout_to_bundle(static_context)
+            if prepare_adaln_plan is not None:
+                adaln_plan = prepare_adaln_plan(
+                    [unique_timesteps for unique_timesteps, _ in row_timestep_plan]
+                )
         condition_rows = layout.num_condition_video_rows
         condition_prefix = latents[:condition_rows][None]
         audio_condition_rows = layout.num_condition_audio_rows
@@ -894,6 +1073,8 @@ class H3PipelineBase(BasePipeline):
                 self.device,
             )
 
+        step_check_tensors: list[tuple[int, torch.Tensor]] = []
+
         def forward_fn(
             video_latents: torch.Tensor,
             extra_stream_latents: dict[str, torch.Tensor],
@@ -904,10 +1085,30 @@ class H3PipelineBase(BasePipeline):
         ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
             del timestep, encoder_hidden_states, extra_tensors
             unique_timesteps, timestep_indices = row_timestep_plan[index]
+            if static_contexts is not None:
+                state = getattr(
+                    getattr(self.transformer, "model_config", None),
+                    "attention_metadata_state",
+                    None,
+                )
+                attn_ignored = (
+                    bool(state.get("attention_quant_ignored", False))
+                    if state is not None
+                    else False
+                )
+                step_static_context = self.resolve_transformer_inputs(static_contexts[attn_ignored])
+            else:
+                step_static_context = self.resolve_transformer_inputs(static_context)
             transformer_kwargs = dict(
-                hidden_states=torch.cat((condition_prefix, video_latents), dim=1),
-                audio_hidden_states=torch.cat(
-                    (audio_condition_prefix, extra_stream_latents["audio"]), dim=1
+                hidden_states=(
+                    video_latents
+                    if condition_rows == 0
+                    else torch.cat((condition_prefix, video_latents), dim=1)
+                ),
+                audio_hidden_states=(
+                    extra_stream_latents["audio"]
+                    if audio_condition_rows == 0
+                    else torch.cat((audio_condition_prefix, extra_stream_latents["audio"]), dim=1)
                 ),
                 encoder_hidden_states=None,
                 timestep=attention_timesteps[index : index + 1],
@@ -919,28 +1120,85 @@ class H3PipelineBase(BasePipeline):
                 audio_indices=audio_indices,
                 text_indices=text_indices,
                 return_dict=False,
-                static_context=self.resolve_transformer_inputs(static_context),
+                static_context=step_static_context,
             )
             if vsa_metadata is not None:
                 transformer_kwargs["vsa_metadata"] = vsa_metadata
+            if adaln_plan is not None:
+                transformer_kwargs["precomputed_adaln"] = adaln_plan[index]
             video_velocity, audio_velocity = self.transformer(**transformer_kwargs)
-            _check_denoise_step(video_velocity[:, condition_rows:], "video", index)
-            audio_velocity = audio_velocity[:, audio_condition_rows:]
-            _check_denoise_step(audio_velocity, "audio", index)
-            return video_velocity[:, condition_rows:].float(), {"audio": audio_velocity.float()}
+            video_gen = (
+                video_velocity if condition_rows == 0 else video_velocity[:, condition_rows:]
+            )
+            audio_gen = (
+                audio_velocity
+                if audio_condition_rows == 0
+                else audio_velocity[:, audio_condition_rows:]
+            )
+            if self.device.type == "cuda":
+                step_check_tensors.append(
+                    (
+                        index,
+                        torch.stack(
+                            [
+                                torch.isfinite(video_gen).all(),
+                                video_gen.any(),
+                                torch.isfinite(audio_gen).all(),
+                                audio_gen.any(),
+                            ]
+                        ),
+                    )
+                )
+            else:
+                _check_denoise_step(video_gen, "video", index)
+                _check_denoise_step(audio_gen, "audio", index)
+            return video_gen.float(), {"audio": audio_gen.float()}
 
         timer.mark_denoise_start()
-        with self.offloader.context_if_requested("transformer"):
-            generated_latents, extra_latents = self.denoise(
-                latents=latents[condition_rows:][None],
-                scheduler=self.scheduler,
-                prompt_embeds=prompt_embeds,
-                guidance_scale=1.0,
-                forward_fn=forward_fn,
-                extra_streams={"audio": (audio_latents[None], self.audio_scheduler)},
-                extra_stream_timesteps={"audio": self.audio_scheduler.timesteps},
-            )
-        latents = torch.cat((condition_prefix, generated_latents), dim=1)[0]
+        try:
+            with self.offloader.context_if_requested("transformer"):
+                generated_latents, extra_latents = self.denoise(
+                    latents=latents[condition_rows:][None],
+                    scheduler=self.scheduler,
+                    prompt_embeds=prompt_embeds,
+                    guidance_scale=1.0,
+                    forward_fn=forward_fn,
+                    extra_streams={"audio": (audio_latents[None], self.audio_scheduler)},
+                    extra_stream_timesteps={"audio": self.audio_scheduler.timesteps},
+                )
+        finally:
+            adaln_plan = None
+            static_context = None
+        if step_check_tensors:
+            check_results = torch.stack([flags for _, flags in step_check_tensors]).tolist()
+            for (step_idx, _), (v_fin, v_nz, a_fin, a_nz) in zip(
+                step_check_tensors, check_results, strict=True
+            ):
+                if not v_fin:
+                    raise RuntimeError(
+                        f"MiniMax-H3 video velocity is not finite at denoising step {step_idx}; "
+                        "refusing to emit a corrupt result."
+                    )
+                if not v_nz:
+                    raise RuntimeError(
+                        f"MiniMax-H3 video velocity is all zeros at denoising step {step_idx}; "
+                        "this decodes to a blank output, so the result is rejected."
+                    )
+                if not a_fin:
+                    raise RuntimeError(
+                        f"MiniMax-H3 audio velocity is not finite at denoising step {step_idx}; "
+                        "refusing to emit a corrupt result."
+                    )
+                if not a_nz:
+                    raise RuntimeError(
+                        f"MiniMax-H3 audio velocity is all zeros at denoising step {step_idx}; "
+                        "this decodes to a blank output, so the result is rejected."
+                    )
+        latents = (
+            generated_latents[0]
+            if condition_rows == 0
+            else torch.cat((condition_prefix, generated_latents), dim=1)[0]
+        )
         audio_latents = extra_latents["audio"][0]
         timer.mark_post_start()
         video, audio = self.decode_latents(
