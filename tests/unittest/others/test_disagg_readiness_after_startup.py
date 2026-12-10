@@ -230,8 +230,8 @@ class _StubMetadataServer:
 class TestMonitorDrivesReadiness:
     """A real Router through ``_monitor_servers()``.
 
-    The point brnguyen2 raised: the stub-router tests above can only confirm
-    the predicate. These assert the state it depends on is actually reachable.
+    The stub-router tests above can only confirm the predicate. These assert
+    the state it depends on is actually reachable.
     """
 
     @staticmethod

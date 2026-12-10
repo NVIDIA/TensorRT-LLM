@@ -6044,7 +6044,7 @@ class KvCacheCompressionConfig(StrictBaseModel):
         return False
 
 
-_TURBOQUANT_BITS = (2, 3, 4)
+_TURBOQUANT_BITS = (2, 2.5, 3, 3.5, 4)
 _NVFP4_COLD_PAGE_OPTIONS = frozenset(
     {"nvfp4_residual_dim", "scale_checkpoint_path"})
 _TURBOQUANT_COLD_PAGE_OPTIONS = frozenset(
@@ -6107,8 +6107,13 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         default=4.0,
         status="prototype",
         json_schema_extra={"enum": list(_TURBOQUANT_BITS)},
-        description="TurboQuant bits per quantized value (codebook indices), "
-        "excluding per-vector scales: one of 2, 3, or 4. TurboQuant "
+        description=
+        "TurboQuant bits per quantized value: one of 2, 2.5, 3, 3.5, or 4. "
+        "2, 3, and 4 are codebook bits per value, plus one BF16 scale per vector. "
+        "2.5 and 3.5 follow the paper: a quarter of the channels, those with the "
+        "largest energy, take one bit more than the rest, so that with two BF16 "
+        "scales a 128-value vector takes 2.5 or 3.5 bits per value; they need "
+        "quantized widths divisible by 64 and a head-major KV cache. TurboQuant "
         "minimizes the reconstruction error (the paper's TurboQuant-mse).")
     turboquant_seed: NonNegativeInt = Field(
         default=5,
@@ -6134,8 +6139,8 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         # bool is an int subclass: reject it rather than read True as 1 bit.
         if (isinstance(value, bool) or not isinstance(value, numbers.Real)
                 or value not in _TURBOQUANT_BITS):
-            raise ValueError("turboquant_bits must be one of 2, 3, or 4, "
-                             f"got {value!r}")
+            raise ValueError("turboquant_bits must be one of 2, 2.5, 3, 3.5, "
+                             f"or 4, got {value!r}")
         return float(value)
 
     @model_validator(mode="after")
@@ -8006,7 +8011,7 @@ class BaseLlmArgs(StrictBaseModel):
         "detokenization and before the per-endpoint response formatter (e.g. "
         "'my_pkg.guardrail.MyPostProcessorHook'). The class must be importable and "
         "picklable, take no constructor arguments, and be callable as "
-        "'__call__(chunk) -> verdict' (see tensorrt_llm.executor.postprocessor_hook). "
+        "'__call__(chunk) -> verdict' (see tensorrt_llm.llmapi.engine_client.postprocessor_hook). "
         "It runs once per output, per streaming chunk, and may rewrite, "
         "suppress, or terminate the output; it owns its own per-request state.",
         status="prototype")
@@ -8119,6 +8124,19 @@ class BaseLlmArgs(StrictBaseModel):
         description=
         "Guided decoding backend. llguidance is supported in PyTorch backend only."
     )
+
+    guided_decoding_rank_split: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Split the guided decoding bitmask build across the tensor parallel ranks of one node: each rank fills "
+        "its share of the rows and the ranks exchange them through shared host memory, instead of every rank "
+        "building all rows. Needs guided_decoding_backend, tensor_parallel_size > 1, one node, no attention data "
+        "parallelism, no pipeline or context parallelism, and DSpark speculative decoding. "
+        "Useful when the grammars are complex (for example JSON schemas with many properties or bounded strings) "
+        "and many guided requests run together, so that building the mask takes longer than the target forward "
+        "step. With simple grammars (enum, regular expression, small schemas) or fast targets it brings no "
+        "benefit.")
 
     batched_logits_processor: Optional[object] = Field(
         default=None,
@@ -9808,6 +9826,28 @@ class TorchLlmArgs(BaseLlmArgs):
         return self
 
     @model_validator(mode="after")
+    def _validate_guided_decoding_rank_split(self) -> 'TorchLlmArgs':
+        if not self.guided_decoding_rank_split:
+            return self
+        unmet = [
+            reason for ok, reason in (
+                (self.guided_decoding_backend is not None,
+                 "guided_decoding_backend to be set"),
+                (isinstance(self.speculative_config, DSparkDecodingConfig),
+                 "speculative_config to be DSpark"),
+                (self.tensor_parallel_size > 1, "tensor_parallel_size > 1"),
+                (not self.enable_attention_dp, "enable_attention_dp to be off"),
+                (self.pipeline_parallel_size == 1
+                 and self.context_parallel_size == 1,
+                 "pipeline_parallel_size == 1 and context_parallel_size == 1"),
+            ) if not ok
+        ]
+        if unmet:
+            raise ValueError("guided_decoding_rank_split requires " +
+                             ", ".join(unmet) + ".")
+        return self
+
+    @model_validator(mode="after")
     def validate_encode_only_torch_compile_config(self) -> 'TorchLlmArgs':
         if (self.encode_only and self.torch_compile_config is not None
                 and self.torch_compile_config.enable_piecewise_cuda_graph):
@@ -10267,7 +10307,17 @@ class TorchLlmArgs(BaseLlmArgs):
                         self.speculative_config.speculative_model)
                     defer_helix = draft is None or _is_mla_dflash_drafter(draft)
                 rs_parallel_active = self.context_parallel_size > 1 and not defer_helix
-                rs_guided_active = self.guided_decoding_backend is not None
+                # Guided decoding is allowed with rejection sampling for DSpark
+                # only. Its verification runs against the grammar-masked target,
+                # which keeps rejection sampling lossless for any draft
+                # distribution q, and its workers sample the draft block
+                # unmasked and roll the grammar matcher back after
+                # verification; unit tests cover both workers. PARD, DFlash
+                # and the other methods stay gated: nothing covers their
+                # guided path with rejection sampling yet, and lifting the
+                # gate for them is a follow-up.
+                rs_guided_active = (self.guided_decoding_backend is not None
+                                    and not spec_mode.is_dspark())
                 rs_sa_active = getattr(self.speculative_config, "sa_config",
                                        None) is not None
                 rs_relaxed_active = getattr(
@@ -10301,7 +10351,7 @@ class TorchLlmArgs(BaseLlmArgs):
                             reasons.append(
                                 f"spec mode {spec_mode.name} is not a supported "
                                 "rejection-sampling path (supported: the Eagle3 "
-                                "one-model path, vanilla MTP, PARD, DFlash, and "
+                                "one-model path, vanilla MTP, PARD, DFlash, DSpark, and "
                                 "DraftTarget one-model)")
                         if rs_sa_active:
                             reasons.append("SA (sa_config) is active")
