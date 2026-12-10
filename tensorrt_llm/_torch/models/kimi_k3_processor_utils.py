@@ -23,8 +23,8 @@ import torch
 from PIL import Image
 
 from tensorrt_llm.inputs import ExtraProcessedInputs, TextPrompt
-from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
 from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.tokenizer import TransformersTokenizer
 
 _DEFAULT_IMAGE_PLACEHOLDER = "<|kimi_image_placeholder|>"
 

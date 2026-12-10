@@ -1,0 +1,133 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""MiniMax-H3 fused BF16 gate_up projection + SwiGLU op wrapper with SM100 backend dispatch."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm.logger import logger
+
+from ....catalog.gemm.gate_up_swiglu_quack import (
+    gate_up_swiglu_quack_available as _catalog_quack_available,
+)
+from ....catalog.gemm.gate_up_swiglu_quack import gate_up_swiglu_quack_bf16 as quack_gate_up_swiglu
+from ....catalog.gemm.gate_up_swiglu_quack import gate_up_swiglu_quack_shape_ok
+from ..kernels.ffn_swiglu_cute import (
+    I_DIM,
+    K_DIM,
+    ffn_swiglu_cute,
+    ffn_swiglu_cute_available,
+    ffn_swiglu_cute_shape_ok,
+)
+
+_quack_failed = False
+
+
+def gate_up_swiglu_quack_available() -> bool:
+    return not _quack_failed and _catalog_quack_available()
+
+
+# Keep the BF16 fallback inside the compiled op boundary.
+@torch.library.custom_op(
+    "trtllm::minimax_h3_v2_gate_up_swiglu", mutates_args=(), device_types="cuda"
+)
+def gate_up_swiglu_quack_bf16(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    global _quack_failed
+    if not _quack_failed:
+        try:
+            return quack_gate_up_swiglu(x, weight)
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except Exception as exc:
+            _quack_failed = True
+            logger.warning(f"QuACK gemm_act failed. Using unfused BF16 SwiGLU: {exc}")
+    gate, up = F.linear(x, weight).chunk(2, dim=-1)
+    return F.silu(gate) * up
+
+
+@gate_up_swiglu_quack_bf16.register_fake
+def _(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0] // 2))
+
+
+class H3GateUpSwiGLU(OpWrapper):
+    """Fused BF16 ``gate_up_proj + SwiGLU`` dispatching SM100 H3 CuTe-DSL with QuACK fallback."""
+
+    ARCHS = frozenset({Arch.SM_100})
+    CELLS = (
+        Cell(
+            "Released MiniMax-H3 FFN shape (SM100 CuTe-DSL cluster=(4,1) kernel)",
+            dict(tokens=257, hidden=K_DIM, intermediate=I_DIM),
+        ),
+        Cell(
+            "Non-H3 BF16 shape (catalog QuACK SwiGLU fallback)",
+            dict(tokens=133, hidden=256, intermediate=200),
+        ),
+    )
+
+    def available(self, device: torch.device | None = None) -> bool:
+        return ffn_swiglu_cute_available(device) or gate_up_swiglu_quack_available()
+
+    def supports_projection(self, proj) -> bool:
+        """Check load-invariant projection preconditions once at load time."""
+        has_bias = (
+            proj.has_bias if hasattr(proj, "has_bias") else getattr(proj, "bias", None) is not None
+        )
+        if proj.has_any_quant or proj.tp_size != 1 or has_bias:
+            return False
+        if hasattr(proj, "in_features") and hasattr(proj, "out_features"):
+            in_features, out_features = proj.in_features, proj.out_features
+        else:
+            out_features, in_features = proj.weight.shape
+        if out_features % 2 != 0:
+            return False
+        return ffn_swiglu_cute_shape_ok(
+            (out_features, in_features), in_features
+        ) or gate_up_swiglu_quack_shape_ok(in_features, out_features // 2)
+
+    def can_use(self, *, enabled: bool, weight: torch.Tensor, x: torch.Tensor) -> bool:
+        """Check dynamic per-step tensor preconditions for fused BF16 gate_up + SwiGLU."""
+        if (
+            not enabled
+            or not x.is_cuda
+            or x.dtype != torch.bfloat16
+            or x.ndim < 2
+            or torch.is_grad_enabled()
+            or weight.dtype != torch.bfloat16
+            or weight.device != x.device
+        ):
+            return False
+        if ffn_swiglu_cute_available(x.device) and ffn_swiglu_cute_shape_ok(
+            weight.shape, x.shape[-1]
+        ):
+            return True
+        return gate_up_swiglu_quack_available() and gate_up_swiglu_quack_shape_ok(
+            x.shape[-1], weight.shape[0] // 2
+        )
+
+    def __call__(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        if ffn_swiglu_cute_available(x.device) and ffn_swiglu_cute_shape_ok(
+            weight.shape, x.shape[-1]
+        ):
+            return ffn_swiglu_cute(x, weight)
+        return gate_up_swiglu_quack_bf16(x, weight)
+
+    def reference(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        gate_w, up_w = weight.float().chunk(2, dim=0)
+        with true_fp32_matmul():
+            gate = F.linear(x.float(), gate_w)
+            up = F.linear(x.float(), up_w)
+        return (F.silu(gate) * up).to(x.dtype)
+
+    def is_valid(self, x: torch.Tensor, weight: torch.Tensor) -> None:
+        assert x.is_cuda and weight.device == x.device
+        assert x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16
+        assert x.ndim == 2 and weight.ndim == 2 and weight.shape[1] == x.shape[1]
+        assert weight.shape[0] % 2 == 0
+        assert gate_up_swiglu_quack_shape_ok(x.shape[1], weight.shape[0] // 2)
+
+
+h3_gate_up_swiglu = H3GateUpSwiGLU()

@@ -16,8 +16,8 @@ The following is a table of supported models for the PyTorch backend:
 | `DeepseekV3ForCausalLM`              | DeepSeek-V3, Kimi-K2               | `deepseek-ai/DeepSeek-V3`                    |
 | `DeepseekV32ForCausalLM`             | DeepSeek-V3.2                      | `deepseek-ai/DeepSeek-V3.2`                  |
 | `DeepseekV4ForCausalLM` [^11]        | DeepSeek-V4                        | `deepseek-ai/DeepSeek-V4-Pro`                |
-| `DeepseekV41ForCausalLM` [^24]      | DeepSeek-V4.1 (text decoder)       | —                                          |
-| `DeepseekV41ForConditionalGeneration` [^24] | DeepSeek-V4.1              | —                                          |
+| `DeepseekV41ForCausalLM` [^24]      | DeepSeek-V4.1 text decoder (Flash requires SM100-family GPUs) | —                          |
+| `DeepseekV41ForConditionalGeneration` [^24] | DeepSeek-V4.1 (Flash requires SM100-family GPUs) | —                          |
 | `Exaone4ForCausalLM`                 | EXAONE 4.0                         | `LGAI-EXAONE/EXAONE-4.0-32B`                 |
 | `ExaoneMoeForCausalLM`               | K-EXAONE, K-EXAONE 2.0             | `LGAI-EXAONE/K-EXAONE-236B-A23B`, `LGAI-EXAONE/K-EXAONE-2.0-750B-A37B` |
 | `Gemma3ForCausalLM`                  | Gemma 3                            | `google/gemma-3-1b-it`                       |
@@ -40,11 +40,14 @@ The following is a table of supported models for the PyTorch backend:
 | `MiniCPMV4_6ForConditionalGeneration` [^14]| MiniCPM-V 4.6                    | `openbmb/MiniCPM-V-4.6`                      |
 | `MiniMaxM3SparseForConditionalGeneration` [^12]| MiniMax-M3                       | `MiniMaxAI/MiniMax-M3`                      |
 | `MistralForCausalLM`                 | Mistral                            | `mistralai/Mistral-7B-v0.1`                  |
+| `MistralLarge4ForCausalLM` [^32]     | Mistral Large 4                    | `mistralai/Mistral-Large-4-1T-A52B-NVFP4`    |
 | `MixtralForCausalLM`                 | Mixtral                            | `mistralai/Mixtral-8x7B-v0.1`                |
 | `MllamaForConditionalGeneration`     | Llama 3.2                          | `meta-llama/Llama-3.2-11B-Vision`            |
 | `MuseSparkForConditionalGeneration` [^25] | Muse Spark Open                 | `meta-models/Muse-Spark-Open-816B-A42B-NVFP4`        |
 | `NemotronForCausalLM`                | Nemotron-3, Nemotron-4, Minitron   | `nvidia/Minitron-8B-Base`                    |
-| `NemotronHForCausalLM`               | Nemotron-3-Nano, Nemotron-3-Super, Nemotron-3-Ultra | `nvidia/nvidia-nemotron-v3`                  |
+| `NemotronHForCausalLM`               | Nemotron-3-Nano, Nemotron-3-Super, Nemotron-3-Ultra, Nemotron-3.5-Lightning | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4`, `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4` |
+| `NemotronH_Nano_Omni_Reasoning_V3`  | Nemotron-3-Nano-Omni               | `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16` |
+| `NemotronH_Omni_Reasoning_V3` [^34] | Nemotron-3.5-Super-VL              | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16`, `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` |
 | `NemotronNASForCausalLM`             | NemotronNAS                        | `nvidia/Llama-3_3-Nemotron-Super-49B-v1`     |
 | `Phi3ForCausalLM` [^26]              | Phi-4                              | `microsoft/Phi-4`                            |
 | `PplxDeciderForDecision` [^23]       | pplx-decider                       | `perplexity-ai/pplx-decider-v1.1-27b`        |
@@ -117,6 +120,7 @@ statuses for the same architecture in the two matrices.
 | `Gemma4UnifiedForConditionalGeneration` | Yes                | Yes        | Yes                        | No                    | Yes             | No                         | Yes           | No             | Yes                      | Yes                   | Yes             |
 | `Step3p7ForConditionalGeneration`| Yes               | Yes        | Yes                        | Untested              | Untested        | MTP                        | Yes           | No             | Yes                      | Yes                   | Yes             |
 | `MiniMaxM3SparseForConditionalGeneration` [^12] | Yes               | Yes        | Yes                        | Untested              | Untested        | EAGLE-3 (Linear), DSpark [^21] | Yes           | Yes [^27]      | N/A                      | Yes                   | Yes             |
+| `MistralLarge4ForCausalLM` [^32] | Yes               | Yes        | Yes                        | Yes [^33]             | Yes             | DSpark                     | Yes           | Yes            | N/A                      | Untested              | Yes             |
 
 [^1]: Chunked Prefill for MLA can only be enabled on SM90/SM100/SM103/SM107/SM120.
 [^2]: KV cache reuse for MLA can only be enabled on SM90/SM100/SM103/SM107/SM120/SM121 and in BF16/FP8 KV cache dtype.
@@ -143,6 +147,9 @@ statuses for the same architecture in the two matrices.
 [^27]: Reuse covers received prompt blocks on MSA generation workers of a text-only disaggregated deployment with KV cache manager V2, including with sparse KV cache offload; an offloading worker does not publish its generated history. Keep generation-side reuse disabled when serving image or video inputs. See the [MiniMax-M3 deployment guide](../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.md#feature-support-notes).
 [^28]: Kimi K3.1 Pro runs only through modeling_v2 (`modeling_v2: auto` or `require`); it has no built-in implementation to fall back to. It is supported on NVIDIA Blackwell `SM103` (GB300, B300) and `SM107` GPUs. `moonshotai/Kimi-K3.1-Pro` ships the routed experts in MXFP4 (attention, shared experts and vision tower in BF16). `nvidia/Kimi-K3.1-Pro-NVFP4` ships them in NVFP4, with MXFP8 shared experts and KDA projections; it serves aggregated, disaggregated and Helix context-parallel deployments on `SM103` and `SM107`, with the `CUTEDSL` MoE backend, an FP8 KV cache and FP8 index keys, and the DFlash2 drafter's context in BF16. Neither checkpoint needs an additional quantization step. See the [Kimi K3.1 Pro deployment guide](../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.md).
 [^29]: Validated with `guided_decoding_backend: xgrammar` for tool calls constrained with structural tags (`tool_choice` `required`, named, or `auto` with `strict` tools) and for `response_format` JSON output (`json_object`, and `json_schema` strict or not).
+[^32]: Mistral Large 4 runs only on NVIDIA GB300 (`SM103`) from the NVFP4 checkpoint in the Mistral format (`checkpoint_format: mistral`); the FP8 checkpoint and the Hugging Face format are not supported. The architecture name is the one TensorRT LLM assigns when it reads the checkpoint's `params.json`. It is served by three modeling_v2 targets, tensor-parallel attention with expert-parallel experts, attention data parallelism with expert-parallel experts, and tensor parallelism, each on 4 GPUs or on 8 GPUs over two nodes, with contexts of up to 1,048,576 tokens. Speculative decoding uses the DSpark draft in the checkpoint (3 draft tokens). See the [Mistral Large 4 deployment guide](../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.md).
+[^33]: Validated for one TEP4 context server and one TEP4 generation server at a 32K-token context, without speculative decoding.
+[^34]: Nemotron 3.5 Super VL accepts text, images, and video and generates text. It does not accept audio despite the `Omni` architecture name. See the [TensorRT-LLM deployment cookbook](https://github.com/NVIDIA-NeMo/Nemotron/blob/main/usage-cookbook/Nemotron-3.5-Super-VL/trtllm_cookbook.ipynb) for configuration and inference examples.
 
 # Encoder-Decoder Feature Support Matrix (PyTorch Backend)
 
@@ -194,6 +201,7 @@ not used to mark a feature as supported here.
 | `Qwen3_5MoeForConditionalGeneration` | Yes               | Yes        | Untested        | Yes           | No             | Untested              | Yes                       | Untested | Untested | L + I + V |
 | `Qwen4ExpForConditionalGeneration`   | Untested          | Untested   | Untested        | Yes           | Untested       | Yes                   | No                        | Untested | Untested | L + I     |
 | `KimiK31ForConditionalGeneration`    | Yes               | Yes        | Yes             | Yes           | Untested       | Yes                   | No                        | No | No | L + I     |
+| `MistralLarge4ForCausalLM` [^32]     | Yes               | Yes        | Yes             | Yes           | Yes            | Untested              | Untested                  | No | No | L + I     |
 
 [^30]: The encoder TP and DP columns apply when `multimodal_config.encoder_data_parallel_size` is set. `No` means the model does not support the option. `Untested` marks integrated modes that still need a GPU check with multimodal requests. Qwen2.5-VL-7B, Qwen3-VL-8B, and Gemma4-E4B were checked with four images on TP4. Qwen2.5-VL checkpoint coverage used LLM attention DP off. Both two and four encoder replicas produced the same four greedy output tokens as the default. See [multimodal encoder parallelism](../features/parallel-strategy.md#multimodal-encoders) for configuration and restrictions.
 [^31]: Gemma4 vision shards weights within each replica. Gemma4 audio, Gemma4 Unified front ends, and the Hugging Face Qwen2-VL vision tower run replicated within a replica, including when the replica has multiple TP ranks.
@@ -306,6 +314,8 @@ For full documentation, see the [Visual Generation](./visual-generation.md) page
 |---|---|
 | `black-forest-labs/FLUX.1-dev` | Text-to-Image |
 | `black-forest-labs/FLUX.2-dev` | Text-to-Image |
+| `black-forest-labs/flux-3-image-klein-base` | Text-to-Image, Image-to-Image |
+| `black-forest-labs/flux-3-image-klein` | Text-to-Image, Image-to-Image |
 | `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | Text-to-Video |
 | `Wan-AI/Wan2.1-T2V-14B-Diffusers` | Text-to-Video |
 | `Wan-AI/Wan2.1-I2V-14B-480P-Diffusers` | Image-to-Video |
@@ -334,6 +344,8 @@ For full documentation, see the [Visual Generation](./visual-generation.md) page
 |---|---|---|---|---|---|---|---|---|---|--|--|--|---|
 | **FLUX.1** | Yes | Yes | Yes | No | Yes | No | Yes | Yes | Yes | Yes | Yes | Yes | No |
 | **FLUX.2** | Yes | Yes | Yes | No | Yes | No | Yes | Yes | Yes | Yes | Yes | Yes | No |
+| **FLUX 3 Klein Base** | Yes | Yes | No | Yes | Yes | No | Yes | Yes | Yes | No | No | Yes | No |
+| **FLUX 3 Klein** | Yes | Yes | No | No | Yes | No | Yes | Yes | Yes | No | No | Yes | No |
 | **Wan 2.1** | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No |
 | **Wan 2.2** | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No |
 | **LTX-2** | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No |

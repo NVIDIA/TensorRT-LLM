@@ -42,6 +42,21 @@ _GENERATION_CONFIG_SAMPLING_FIELDS = frozenset(
         "top_p",
     }
 )
+# The request-supplied fields recorded on SamplingParams: those the generation
+# config can fill in, plus fields an external serving engine request carries.
+_RECORDED_REQUEST_FIELDS = _GENERATION_CONFIG_SAMPLING_FIELDS | frozenset(
+    {
+        "beam_search_diversity_rate",
+        "frequency_penalty",
+        "logprobs_mode",
+        "presence_penalty",
+        "prompt_ignore_length",
+        "seed",
+        "top_p_decay",
+        "top_p_min",
+        "top_p_reset_ids",
+    }
+)
 
 
 def validate_thinking_token_budget(value: Optional[Union[int, float, bool]]) -> Optional[int]:
@@ -187,6 +202,15 @@ class BatchedLogitsProcessor(ABC):
 
 
 EmbeddingBias: TypeAlias = tuple[tuple[int, float], ...]
+
+
+def _declares_eos(generation_config) -> bool:
+    """Whether generation_config.json names EOS token ids, which then take the model config's place.
+
+    Hugging Face derives a generation config from the model config only when the checkpoint ships
+    none.
+    """
+    return generation_config is not None and generation_config.eos_token_id is not None
 
 
 @dataclass(slots=True, kw_only=True)
@@ -485,8 +509,8 @@ class SamplingParams:
             raise ValueError("logprobs_simple_format is not supported with beam search")
 
     def _set_request_provided_fields(self, field_names: Iterable[str]) -> None:
-        """Record sampler fields explicitly supplied by a serving request."""
-        self._request_provided_fields = frozenset(field_names) & _GENERATION_CONFIG_SAMPLING_FIELDS
+        """Record which sampler fields a serving request explicitly supplied."""
+        self._request_provided_fields = frozenset(field_names) & _RECORDED_REQUEST_FIELDS
 
     def _apply_generation_config_defaults(self, generation_config: Mapping[str, Any]) -> None:
         """Apply compatible model defaults without overriding request values."""
@@ -597,11 +621,23 @@ class SamplingParams:
         )
 
     def _setup(
-        self, tokenizer, hf_model_config, generation_config, add_special_tokens: bool = False
+        self,
+        tokenizer,
+        config_eos_token_id: Optional[Union[int, list[int]]],
+        generation_config,
+        add_special_tokens: bool = False,
     ) -> "SamplingParams":
+        """Fill in the end-of-generation defaults and tokenize the stop and bad strings.
+
+        `config_eos_token_id` is the EOS token id or ids the checkpoint's config.json names. It
+        applies only when neither the tokenizer nor `generation_config` declares an EOS.
+        """
         if self.end_id is None:
             self.end_id = tokenizer.eos_token_id
             self.pad_id = tokenizer.pad_token_id
+
+            if self.end_id is None and not _declares_eos(generation_config):
+                self._set_end_id_from_config(config_eos_token_id)
 
             if self.pad_id is None:
                 self.pad_id = self.end_id
@@ -614,16 +650,42 @@ class SamplingParams:
             if isinstance(generation_config.eos_token_id, int):
                 generation_config.eos_token_id = [generation_config.eos_token_id]
             # else is always List[int]
+            self._add_stop_token_ids(generation_config.eos_token_id)
 
-            if not self.stop_token_ids:
-                self.stop_token_ids = []
-            for stop_token in generation_config.eos_token_id:
-                if stop_token != self.end_id and stop_token not in self.stop_token_ids:
-                    self.stop_token_ids.append(stop_token)
-            if not self.stop_token_ids:
-                self.stop_token_ids = None
+        if self.end_id is None and not self.stop_token_ids and not self.ignore_eos:
+            # Not fatal: max_tokens or a stop condition of the request still ends it.
+            logger.warning_once(
+                "Could not resolve an end-of-generation token: neither the tokenizer, the model "
+                "config nor generation_config.json declares an EOS token id, so requests stop only "
+                "at max_tokens or a stop condition they set. Declare the EOS token in the "
+                "checkpoint, or set end_id in the LLM API's SamplingParams.",
+                key="sampling_params_no_eos",
+            )
 
         return self
+
+    def _set_end_id_from_config(self, eos_token_id: Optional[Union[int, list[int]]]) -> None:
+        """Take end_id from the EOS token id or ids the checkpoint's config.json names.
+
+        Checkpoints with multi-part chat formats may have no single terminator: their tokenizer
+        lists its control tokens as additional special tokens and declares no EOS token, and they
+        may ship no generation_config.json, while their config.json still names the EOS token id.
+        A list's first entry becomes end_id and the others stop tokens.
+        """
+        if isinstance(eos_token_id, list):
+            if eos_token_id:
+                self.end_id = eos_token_id[0]
+                self._add_stop_token_ids(eos_token_id[1:])
+        elif eos_token_id is not None:
+            self.end_id = eos_token_id
+
+    def _add_stop_token_ids(self, token_ids) -> None:
+        """Append the ids that are neither end_id nor stop tokens yet, to a copy of the list."""
+        stop_token_ids = list(self.stop_token_ids or [])
+        for token_id in token_ids:
+            if token_id != self.end_id and token_id not in stop_token_ids:
+                stop_token_ids.append(token_id)
+        self.stop_token_ids = stop_token_ids or None
 
     def _setup_word_ids(self, tokenizer, add_special_tokens: bool = False) -> None:
         """Tokenize the ``stop`` and ``bad`` strings into the token sequences the engine matches.
@@ -728,10 +790,14 @@ class SamplingParams:
 
         config_kwargs["return_log_probs"] = self.logprobs is not None
         if self.prompt_logprobs is not None and not self.return_context_logits:
-            logger.info(
+            # Once per process: the serve route sets prompt_logprobs on every
+            # echoed completion request with logprobs (lm-eval sends tens of
+            # thousands).
+            logger.info_once(
                 "Since prompt_logprobs is requested but return_context_logits is False, "
                 "internally enabling context logits for prompt logprobs computation. "
-                "context logits will be dropped after computation as the user didn't explicitly request them."
+                "context logits will be dropped after computation as the user didn't explicitly request them.",
+                key="prompt_logprobs_internal_context_logits",
             )
             # The context-output flag requests per-position predictions.
             # Python workers carry prompt-logprob options separately to

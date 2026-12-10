@@ -18,6 +18,8 @@ l0_gb300:
       stage: pre_merge
       backend: pytorch
   tests:
+  # Exercise the sparse index and quantized weights on the target GPU.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/activation
@@ -42,6 +44,7 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_dispatch.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_prebuild.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_rank_agreement.py
+  - unittest/disaggregated/test_mistral_large4_kv_transfer.py
   # ------------- PyTorch tests ---------------
   # EPLB host-accessible memory takes the GPU NUMA path on Grace Blackwell; checks its memory-monitor records.
   - unittest/_torch/memory/test_memory_monitor_native.py::test_eplb_host_accessible_memory_is_recorded
@@ -67,8 +70,13 @@ l0_gb300:
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_megamoe_cutedsl_ple_offload
   - accuracy/test_disaggregated_serving.py::TestQwen3_8_Flash_Next::test_fp8_nixl_python[prefix_cache]
   - unittest/kv_cache_manager_v2_tests/test_kv_cache_manager_v2.py::TestSparseResolve::test_colliding_selections_preserve_slots_and_eviction
-  # moe/kernels/parallel runs on B300 (l0_b300), the same SM103 kernels.
-  - unittest/_torch/kernels/parallel TIMEOUT (90)
+  # kernels/parallel (the indexer Top-K kernel tests included) and moe/kernels/parallel run on
+  # B300 (l0_b300), the same SM103 kernels; the full Top-K grids run post-merge on GB300
+  # (l0_gb300_multi_gpus). Two cases stay here: GB300's larger SM count makes the low-M GEMM
+  # serve two more prequantized shapes, which B300 skips, and the allocator race needs at least
+  # two GPUs, which the single-GPU B300 list does not have.
+  - unittest/_torch/kernels/parallel/test_fp8_block_scale_low_m_gemm.py::test_prequantized_matches_bf16_kernel
+  - unittest/_torch/kernels/parallel/test_locality_domain_utils.py::TestLocalityDomainInitialization::test_initialize_allocators_concurrent_across_devices
   - unittest/_torch/misc/test_autotuner.py::test_nvmmh_tactics_compute_the_product
   - unittest/_torch/visual_gen/kernels/parallel
   - unittest/_torch/visual_gen/test_attention_deco.py
@@ -80,8 +88,6 @@ l0_gb300:
   - unittest/_torch/moe/test_moe_decode_front.py
   - unittest/_torch/moe/test_draft_experts_nvfp4.py
   - unittest/_torch/modules/test_embedding_lookup.py
-  # GQA decode FMHA libraries (SM100 runs them with unittest/_torch/attention in l0_b200).
-  - unittest/_torch/attention/test_gqa_decode_fmha.py
   # One-model speculative decoding: step copies, MXFP8 draft head, MTP fc input, steady prepare.
   - unittest/_torch/kernels/test_spec_step_copies.py
   - unittest/_torch/pyexecutor/engine/runners/decoder/test_inputs.py -k "test_spec_decode_graph_step_gather_kernel"
@@ -135,6 +141,8 @@ l0_gb300:
   # Two-rank cases include uneven/empty attention-DP batches and bounded CSA2 replay.
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world2-row-sharded]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_bounded_replay[world2]
+  # SM103 mHC / quantizer multi-GPU CUDAGuard regression (device-1 tensors while device 0 is active).
+  - unittest/_torch/modules/test_mhc.py::test_sm103_ops_non_current_cuda_device
   # DSpark Markov chain and forked draft prep over IPC and MNNVL.
   - unittest/_torch/speculative/test_dspark_markov_chain.py
   - unittest/_torch/multi_gpu/test_dspark_draft_prep.py
@@ -143,6 +151,8 @@ l0_gb300:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV41::test_gsm8k_dspark[nvfp4-tp4] TIMEOUT (120)
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV41::test_gsm8k_dspark[nvfp4-1017-dp4] TIMEOUT (120)
   - accuracy/test_glm53_flash.py::TestGLM53FlashFP8::test_mtp[tp_size=4-ep_size=4] TIMEOUT (60)
+  # GLM-5.3-Flash 1P1D on one tray: TEP2 context and DEP2 generation workers, MTP3, NIXL.
+  - accuracy/test_disaggregated_serving.py::TestGLM53FlashFP8::test_tep2_dep2_mtp
   # Exact LongBench v2 offload parity: TP2/EP2 context and generation workers. Pre-merge
   # keeps GLM with an NVFP4 latent and V4 with block reuse; the FP8 variants run post-merge
   # (l0_gb300_multi_gpus).
@@ -165,9 +175,18 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/comm
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextFp8Sm10xDefault::test_mtp3_gsm8k[tep4_fp8_kv_breakable] TIMEOUT (60)
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextFp8Sm10xDefault::test_mtp3_long_context TIMEOUT (60)
+  - accuracy/test_glm53_flash.py::TestGLM53FlashFP8::test_attention_dp_mtp_and_fp8_kv[adp-mtp3-fp8-kv]
   # Kimi K3 truncated-model (first 4 layers: KDA + first MLA + MoE + SA spec-dec) e2e logits
   # parity on 4xGB300; fails if <LLM_MODELS_ROOT>/Kimi-K3 is not staged.
   - test_kimi_k3_specdec.py::test_kimi_k3_sa_specdec_logits_parity TIMEOUT (40)
+  # modeling_v2 Mistral-Large-4-1T-A52B-NVFP4 sm_103 pre-merge e2e gate: tep4-quick runs
+  # native DSpark (GSM8K + AL), MMMU, and multimodal panel with block reuse on one engine
+  # (~12-15m on 4xGB300). dep4/tp4/llguidance run post-merge (l0_gb300_multi_gpus).
+  - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tep::test_accuracy[tep4-quick]
+  # DeepSeek-V4.1-Flash modeling_v2, pre-merge: dep2 (context role, two of the four GPUs), full GSM8K; the
+  # smallest whole-model gate of the deepseek_v41 targets (about 10-12 min on GB300). The 8-rank gates run
+  # post-merge (l0_gb300_multi_nodes_node2_gpu8).
+  - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep2::test_gsm8k TIMEOUT (60)
 
 # K3 collectives, decode-path exchanges and the dep16 MegaMoE at EP4, four ranks in one
 # NVLink domain.
