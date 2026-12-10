@@ -43,13 +43,19 @@ bool engramSm103Supported()
 void engramAdpHashExchange(at::Tensor const& h0, at::Tensor const& h1, int64_t stride0, int64_t stride1,
     at::Tensor& counts, at::Tensor& state, at::Tensor& ticket, at::Tensor const& peers, int64_t flagsByteBase,
     int64_t count, int64_t rank, int64_t grid, int64_t nranks, int64_t numLayers, int64_t capacity, int64_t heads,
-    int64_t sleepNs)
+    int64_t sleepNs, std::optional<at::Tensor> const& gathered, int64_t maxCount)
 {
     TORCH_CHECK(
         h0.is_cuda() && h1.is_cuda() && counts.is_cuda() && state.is_cuda() && ticket.is_cuda() && peers.is_cuda(),
         "engram_adp_hash_exchange: all tensor arguments must be on CUDA");
+    auto const dev = h0.device();
+    TORCH_CHECK(h1.device() == dev && counts.device() == dev && state.device() == dev && ticket.device() == dev
+            && peers.device() == dev,
+        "engram_adp_hash_exchange: all tensor arguments must be on the same CUDA device");
     TORCH_CHECK(h0.scalar_type() == at::kLong && h1.scalar_type() == at::kLong,
         "engram_adp_hash_exchange: hash tensors must be int64");
+    TORCH_CHECK(h0.dim() == 2 && h1.dim() == 2 && h0.stride(1) == 1 && h1.stride(1) == 1,
+        "engram_adp_hash_exchange: hash tensors must be 2D int64 with unit column stride");
     TORCH_CHECK(counts.scalar_type() == at::kInt && state.scalar_type() == at::kInt && ticket.scalar_type() == at::kInt
             && peers.scalar_type() == at::kLong,
         "engram_adp_hash_exchange: invalid metadata tensor dtypes");
@@ -59,13 +65,32 @@ void engramAdpHashExchange(at::Tensor const& h0, at::Tensor const& h1, int64_t s
         nranks > 0 && nranks <= 32 && rank >= 0 && rank < nranks && peers.numel() >= nranks && counts.numel() >= nranks,
         "engram_adp_hash_exchange: invalid rank/nranks geometry");
     TORCH_CHECK(numLayers == 1 || numLayers == 2, "engram_adp_hash_exchange: num_layers must be 1 or 2");
+    TORCH_CHECK(capacity > 0 && heads > 0 && count >= 0 && count <= capacity,
+        "engram_adp_hash_exchange: invalid capacity/heads/count bounds");
+    TORCH_CHECK(h0.size(0) == count && h0.size(1) == heads && h0.stride(0) == stride0,
+        "engram_adp_hash_exchange: h0 shape or row stride does not match arguments");
+    if (numLayers == 2)
+    {
+        TORCH_CHECK(h1.size(0) == count && h1.size(1) == heads && h1.stride(0) == stride1,
+            "engram_adp_hash_exchange: h1 shape or row stride does not match arguments");
+    }
+    if (gathered.has_value())
+    {
+        TORCH_CHECK(gathered->is_cuda() && gathered->device() == dev && gathered->scalar_type() == at::kLong
+                && gathered->is_contiguous() && gathered->dim() == 4 && maxCount >= 0 && maxCount <= capacity
+                && gathered->size(0) == nranks && gathered->size(1) == numLayers && gathered->size(2) == maxCount
+                && gathered->size(3) == heads,
+            "engram_adp_hash_exchange: gathered must be contiguous CUDA int64 [nranks, num_layers, max_count, heads]");
+    }
 
-    c10::cuda::CUDAGuard const deviceGuard(h0.device());
+    c10::cuda::CUDAGuard const deviceGuard(dev);
     ek::AdpHashExchangeParams params{};
     params.h0 = h0.data_ptr<int64_t>();
     params.h1 = h1.data_ptr<int64_t>();
     params.stride0 = stride0;
     params.stride1 = stride1;
+    params.gathered = (gathered.has_value() && maxCount > 0) ? gathered->data_ptr<int64_t>() : nullptr;
+    params.maxCount = static_cast<int32_t>(maxCount);
     params.counts = counts.data_ptr<int32_t>();
     params.state = state.data_ptr<int32_t>();
     params.ticket = ticket.data_ptr<int32_t>();
@@ -177,6 +202,9 @@ void engramFusedGateCollapseNorm(std::optional<at::Tensor> const& xPrev, at::Ten
     {
         return;
     }
+    auto const dev = hiddenIn.device();
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(hiddenIn.data_ptr()) & 15U) == 0U,
+        "engram_fused_gate_collapse_norm: hidden_in must be 16-byte aligned");
     int64_t const effValidRows = (validRows < 0) ? batchSize : validRows;
     TORCH_CHECK(effValidRows >= 0 && effValidRows <= batchSize,
         "engram_fused_gate_collapse_norm: valid_rows must satisfy 0 <= valid_rows <= B");
@@ -186,44 +214,56 @@ void engramFusedGateCollapseNorm(std::optional<at::Tensor> const& xPrev, at::Ten
         "engram_fused_gate_collapse_norm: x_prev, post_mix, and comb_mix must be supplied together");
     if (hasPost)
     {
-        TORCH_CHECK(xPrev->is_cuda() && xPrev->scalar_type() == at::kBFloat16 && xPrev->is_contiguous()
-                && xPrev->numel() == batchSize * ek::kEngramHiddenSize,
-            "engram_fused_gate_collapse_norm: x_prev must be contiguous CUDA BF16 [B, 5120]");
-        TORCH_CHECK(postMix->is_cuda() && postMix->scalar_type() == at::kFloat && postMix->is_contiguous()
-                && postMix->numel() == batchSize * ek::kEngramHcMult,
-            "engram_fused_gate_collapse_norm: post_mix must be contiguous CUDA FP32 [B, 4]");
-        TORCH_CHECK(combMix->is_cuda() && combMix->scalar_type() == at::kFloat && combMix->is_contiguous()
-                && combMix->numel() == batchSize * ek::kEngramHcMult * ek::kEngramHcMult,
-            "engram_fused_gate_collapse_norm: comb_mix must be contiguous CUDA FP32 [B, 16]");
+        TORCH_CHECK(xPrev->is_cuda() && xPrev->device() == dev && xPrev->scalar_type() == at::kBFloat16
+                && xPrev->is_contiguous() && xPrev->numel() == batchSize * ek::kEngramHiddenSize
+                && (reinterpret_cast<uintptr_t>(xPrev->data_ptr()) & 15U) == 0U,
+            "engram_fused_gate_collapse_norm: x_prev must be 16B-aligned contiguous CUDA BF16 [B, 5120] on hidden_in "
+            "device");
+        TORCH_CHECK(postMix->is_cuda() && postMix->device() == dev && postMix->scalar_type() == at::kFloat
+                && postMix->is_contiguous() && postMix->numel() == batchSize * ek::kEngramHcMult,
+            "engram_fused_gate_collapse_norm: post_mix must be contiguous CUDA FP32 [B, 4] on hidden_in device");
+        TORCH_CHECK(combMix->is_cuda() && combMix->device() == dev && combMix->scalar_type() == at::kFloat
+                && combMix->is_contiguous() && combMix->numel() == batchSize * ek::kEngramHcMult * ek::kEngramHcMult,
+            "engram_fused_gate_collapse_norm: comb_mix must be contiguous CUDA FP32 [B, 16] on hidden_in device");
     }
 
     bool const hasKv = kv.has_value() && effValidRows > 0;
     if (hasKv)
     {
-        TORCH_CHECK(kv->is_cuda() && kv->scalar_type() == at::kBFloat16 && kv->is_contiguous() && kv->dim() == 2
-                && kv->size(0) >= effValidRows && kv->size(1) == (ek::kEngramHcMult + 1) * ek::kEngramHiddenSize,
-            "engram_fused_gate_collapse_norm: kv must be contiguous CUDA BF16 [>=valid_rows, 25600]");
+        TORCH_CHECK(kv->is_cuda() && kv->device() == dev && kv->scalar_type() == at::kBFloat16 && kv->is_contiguous()
+                && kv->dim() == 2 && kv->size(0) >= effValidRows
+                && kv->size(1) == (ek::kEngramHcMult + 1) * ek::kEngramHiddenSize
+                && (reinterpret_cast<uintptr_t>(kv->data_ptr()) & 15U) == 0U,
+            "engram_fused_gate_collapse_norm: kv must be 16B-aligned contiguous CUDA BF16 [>=valid_rows, 25600] on "
+            "hidden_in device");
     }
     if (tokenMask.has_value())
     {
-        TORCH_CHECK(tokenMask->is_cuda()
+        TORCH_CHECK(tokenMask->is_cuda() && tokenMask->device() == dev
                 && (tokenMask->scalar_type() == at::kByte || tokenMask->scalar_type() == at::kBool)
                 && tokenMask->is_contiguous() && tokenMask->numel() >= effValidRows,
-            "engram_fused_gate_collapse_norm: token_mask must be contiguous CUDA uint8/bool [>=valid_rows]");
+            "engram_fused_gate_collapse_norm: token_mask must be contiguous CUDA uint8/bool [>=valid_rows] on "
+            "hidden_in device");
     }
 
-    TORCH_CHECK(gateNormProd.is_cuda() && gateNormProd.scalar_type() == at::kFloat && gateNormProd.is_contiguous()
-            && gateNormProd.numel() == ek::kEngramHcMult * ek::kEngramHiddenSize,
-        "engram_fused_gate_collapse_norm: gate_norm_prod must be contiguous CUDA FP32 [4, 5120]");
-    TORCH_CHECK(preMix.is_cuda() && preMix.scalar_type() == at::kFloat && preMix.is_contiguous()
-            && preMix.numel() == batchSize * ek::kEngramHcMult,
-        "engram_fused_gate_collapse_norm: pre_mix must be contiguous CUDA FP32 [B, 4]");
-    TORCH_CHECK(normWeight.is_cuda() && normWeight.scalar_type() == at::kBFloat16 && normWeight.is_contiguous()
-            && normWeight.numel() == ek::kEngramHiddenSize,
-        "engram_fused_gate_collapse_norm: norm_weight must be contiguous CUDA BF16 [5120]");
-    TORCH_CHECK(residualOut.is_cuda() && residualOut.scalar_type() == at::kBFloat16 && residualOut.is_contiguous()
-            && residualOut.sizes() == hiddenIn.sizes(),
-        "engram_fused_gate_collapse_norm: residual_out must be contiguous CUDA BF16 [B, 4, 5120]");
+    TORCH_CHECK(gateNormProd.is_cuda() && gateNormProd.device() == dev && gateNormProd.scalar_type() == at::kFloat
+            && gateNormProd.is_contiguous() && gateNormProd.numel() == ek::kEngramHcMult * ek::kEngramHiddenSize
+            && (reinterpret_cast<uintptr_t>(gateNormProd.data_ptr()) & 15U) == 0U,
+        "engram_fused_gate_collapse_norm: gate_norm_prod must be 16B-aligned contiguous CUDA FP32 [4, 5120] on "
+        "hidden_in device");
+    TORCH_CHECK(preMix.is_cuda() && preMix.device() == dev && preMix.scalar_type() == at::kFloat
+            && preMix.is_contiguous() && preMix.numel() == batchSize * ek::kEngramHcMult,
+        "engram_fused_gate_collapse_norm: pre_mix must be contiguous CUDA FP32 [B, 4] on hidden_in device");
+    TORCH_CHECK(normWeight.is_cuda() && normWeight.device() == dev && normWeight.scalar_type() == at::kBFloat16
+            && normWeight.is_contiguous() && normWeight.numel() == ek::kEngramHiddenSize
+            && (reinterpret_cast<uintptr_t>(normWeight.data_ptr()) & 15U) == 0U,
+        "engram_fused_gate_collapse_norm: norm_weight must be 16B-aligned contiguous CUDA BF16 [5120] on hidden_in "
+        "device");
+    TORCH_CHECK(residualOut.is_cuda() && residualOut.device() == dev && residualOut.scalar_type() == at::kBFloat16
+            && residualOut.is_contiguous() && residualOut.sizes() == hiddenIn.sizes()
+            && (reinterpret_cast<uintptr_t>(residualOut.data_ptr()) & 15U) == 0U,
+        "engram_fused_gate_collapse_norm: residual_out must be 16B-aligned contiguous CUDA BF16 [B, 4, 5120] on "
+        "hidden_in device");
     auto const hiddenStart = reinterpret_cast<uintptr_t>(hiddenIn.data_ptr());
     auto const hiddenEnd = hiddenStart + static_cast<uintptr_t>(hiddenIn.nbytes());
     auto const residualStart = reinterpret_cast<uintptr_t>(residualOut.data_ptr());
@@ -233,19 +273,26 @@ void engramFusedGateCollapseNorm(std::optional<at::Tensor> const& xPrev, at::Ten
 
     if (yBf16.has_value())
     {
-        TORCH_CHECK(yBf16->is_cuda() && yBf16->scalar_type() == at::kBFloat16 && yBf16->is_contiguous()
-                && yBf16->numel() == batchSize * ek::kEngramHiddenSize,
-            "engram_fused_gate_collapse_norm: y_bf16 must be contiguous CUDA BF16 [B, 5120]");
+        TORCH_CHECK(yBf16->is_cuda() && yBf16->device() == dev && yBf16->scalar_type() == at::kBFloat16
+                && yBf16->is_contiguous() && yBf16->numel() == batchSize * ek::kEngramHiddenSize
+                && (reinterpret_cast<uintptr_t>(yBf16->data_ptr()) & 15U) == 0U,
+            "engram_fused_gate_collapse_norm: y_bf16 must be 16B-aligned contiguous CUDA BF16 [B, 5120] on hidden_in "
+            "device");
     }
     if (yFp8.has_value())
     {
         int64_t const paddedRows = ((batchSize + 127) / 128) * 128;
-        TORCH_CHECK(yFp8->is_cuda() && (yFp8->scalar_type() == at::kFloat8_e4m3fn || yFp8->scalar_type() == at::kByte)
-                && yFp8->is_contiguous() && yFp8->numel() == batchSize * ek::kEngramHiddenSize,
-            "engram_fused_gate_collapse_norm: y_fp8 must be contiguous CUDA float8_e4m3fn/uint8 [B, 5120]");
-        TORCH_CHECK(ySf.has_value() && ySf->is_cuda() && ySf->scalar_type() == at::kByte && ySf->is_contiguous()
-                && ySf->numel() >= paddedRows * ek::kEngramSfCols,
-            "engram_fused_gate_collapse_norm: y_sf must be contiguous CUDA uint8 [>=ceil128(B)*160]");
+        TORCH_CHECK(yFp8->is_cuda() && yFp8->device() == dev
+                && (yFp8->scalar_type() == at::kFloat8_e4m3fn || yFp8->scalar_type() == at::kByte)
+                && yFp8->is_contiguous() && yFp8->numel() == batchSize * ek::kEngramHiddenSize
+                && (reinterpret_cast<uintptr_t>(yFp8->data_ptr()) & 7U) == 0U,
+            "engram_fused_gate_collapse_norm: y_fp8 must be 8B-aligned contiguous CUDA float8_e4m3fn/uint8 [B, 5120] "
+            "on hidden_in device");
+        TORCH_CHECK(ySf.has_value() && ySf->is_cuda() && ySf->device() == dev && ySf->scalar_type() == at::kByte
+                && ySf->is_contiguous() && ySf->numel() >= paddedRows * ek::kEngramSfCols
+                && (reinterpret_cast<uintptr_t>(ySf->data_ptr()) & 3U) == 0U,
+            "engram_fused_gate_collapse_norm: y_sf must be 4B-aligned contiguous CUDA uint8 [>=ceil128(B)*160] on "
+            "hidden_in device");
     }
 
     c10::cuda::CUDAGuard const deviceGuard(hiddenIn.device());
@@ -281,24 +328,28 @@ void engramGateSm103(at::Tensor const& hidden, at::Tensor const& kv, at::Tensor 
     int64_t const numTokens = hidden.size(0);
     int64_t const hcMult = hidden.size(1);
     TORCH_CHECK(hcMult > 0, "engram_gate_sm103: hc_mult must be positive");
-    TORCH_CHECK(kv.is_cuda() && kv.scalar_type() == at::kBFloat16 && kv.is_contiguous() && kv.dim() == 2
-            && kv.size(0) == numTokens && kv.size(1) == (hcMult + 1) * ek::kEngramHiddenSize,
-        "engram_gate_sm103: kv must be contiguous CUDA BF16 [T, (HC+1)*5120]");
-    TORCH_CHECK(weightProd.is_cuda() && weightProd.scalar_type() == at::kFloat && weightProd.is_contiguous()
-            && weightProd.dim() == 2 && weightProd.size(0) == hcMult && weightProd.size(1) == ek::kEngramHiddenSize,
-        "engram_gate_sm103: weight_prod must be contiguous CUDA FP32 [HC, 5120]");
-    TORCH_CHECK(output.is_cuda() && output.scalar_type() == at::kBFloat16 && output.is_contiguous()
-            && output.sizes() == hidden.sizes(),
-        "engram_gate_sm103: output must be contiguous CUDA BF16 [T, HC, 5120]");
+    auto const dev = hidden.device();
+    TORCH_CHECK(kv.is_cuda() && kv.device() == dev && kv.scalar_type() == at::kBFloat16 && kv.is_contiguous()
+            && kv.dim() == 2 && kv.size(0) == numTokens && kv.size(1) == (hcMult + 1) * ek::kEngramHiddenSize,
+        "engram_gate_sm103: kv must be contiguous CUDA BF16 [T, (HC+1)*5120] on hidden device");
+    TORCH_CHECK(weightProd.is_cuda() && weightProd.device() == dev && weightProd.scalar_type() == at::kFloat
+            && weightProd.is_contiguous() && weightProd.dim() == 2 && weightProd.size(0) == hcMult
+            && weightProd.size(1) == ek::kEngramHiddenSize,
+        "engram_gate_sm103: weight_prod must be contiguous CUDA FP32 [HC, 5120] on hidden device");
+    TORCH_CHECK(output.is_cuda() && output.device() == dev && output.scalar_type() == at::kBFloat16
+            && output.is_contiguous() && output.sizes() == hidden.sizes(),
+        "engram_gate_sm103: output must be contiguous CUDA BF16 [T, HC, 5120] on hidden device");
+    if (numTokens == 0)
+    {
+        return;
+    }
     TORCH_CHECK(((reinterpret_cast<uintptr_t>(hidden.data_ptr()) | reinterpret_cast<uintptr_t>(kv.data_ptr())
                      | reinterpret_cast<uintptr_t>(output.data_ptr()))
                     & 31U)
             == 0U,
         "engram_gate_sm103: hidden, kv, and output must be 32-byte aligned");
-    if (numTokens == 0)
-    {
-        return;
-    }
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(weightProd.data_ptr()) & 15U) == 0U,
+        "engram_gate_sm103: weight_prod must be 16-byte aligned");
 
     c10::cuda::CUDAGuard const deviceGuard(hidden.device());
     ek::EngramGateParams params{};
@@ -455,7 +506,8 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "Tensor h0, Tensor h1, int stride0, int stride1, "
         "Tensor(a!) counts, Tensor(b!) state, Tensor(c!) ticket, Tensor peers, "
         "int flags_byte_base, int count, int rank, int grid, "
-        "int nranks, int num_layers, int capacity, int heads, int sleep_ns=128) -> ()");
+        "int nranks, int num_layers, int capacity, int heads, int sleep_ns=128, "
+        "Tensor(d!)? gathered=None, int max_count=0) -> ()");
     m.def(
         "engram_adp_owner_push("
         "Tensor weight, Tensor scale, Tensor offsets, Tensor counts, "

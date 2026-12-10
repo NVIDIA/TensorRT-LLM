@@ -41,6 +41,8 @@ struct AdpHashExchangeParams
     int64_t const* h1 = nullptr;
     int64_t stride0 = 0;
     int64_t stride1 = 0;
+    int64_t* gathered = nullptr;
+    int32_t maxCount = 0;
     int32_t* counts = nullptr;
     int32_t* state = nullptr;
     int32_t* ticket = nullptr;
@@ -199,15 +201,55 @@ struct Ep2P2pExchangeParams
 //! Whether the SM103 Engram & EP=2 P2P kernels were compiled for and can run on the current device.
 [[nodiscard]] bool isSm103Supported();
 
+//! @brief Launch SM103 raw-int64 ADP hash exchange on @p stream.
+//! @param params Peer buffer pointers, row/flag byte offsets, counts/state/ticket, and optional owned gathered
+//! snapshot.
+//! @param stream CUDA stream ordered before subsequent @ref runAdpOwnerPush calls in the same epoch.
 void runAdpHashExchange(AdpHashExchangeParams const& params, cudaStream_t stream);
+
+//! @brief Launch SM103 256-bit Grace C2C UVA Engram owner push on @p stream.
+//! @param params Sharded FP8/MXFP4 table pointers, byte offsets into peer receive buffers, and epoch state.
+//! @param stream CUDA stream ordered after @ref runAdpHashExchange for the same epoch.
 void runAdpOwnerPush(AdpOwnerPushParams const& params, cudaStream_t stream);
+
+//! @brief Launch SM103 single-CTA ADP receive wait on @p stream.
+//! @param params Epoch state, peer pointers, layer flag byte base, and spin sleep interval in nanoseconds.
+//! @param stream CUDA stream ordered before downstream consumers of the borrowed receive rows.
 void runAdpReceiveWait(AdpReceiveWaitParams const& params, cudaStream_t stream);
+
+//! @brief Launch SM103 1-ahead L2-prefetch fused Engram gate + mHC collapse + RMSNorm (+ optional MXFP8) on @p stream.
+//! @param params 16B-aligned BF16/FP32 operands, optional 8B-aligned FP8 / 4B-aligned swizzled SF outputs, and valid
+//! row count.
+//! @param stream CUDA stream for execution.
 void runFusedEngramGateCollapseNorm(FusedEngramGateCollapseNormParams const& params, cudaStream_t stream);
+
+//! @brief Launch SM103 256-bit vectorized standalone Engram gate on @p stream.
+//! @param params 32B-aligned BF16 hidden/kv/output pointers and 16B-aligned FP32 norm-weight product.
+//! @param stream CUDA stream for execution.
 void runEngramGate(EngramGateParams const& params, cudaStream_t stream);
 
+//! @brief Launch SM103 fused packed lookup + direct EP=2 NVLink-5 peer write on @p stream.
+//! @param params Table pointers, symmetric 2-slot peer bases (byte-sized), and epoch state; borrowed slot stays live
+//! until @ref runEp2P2pRelease.
+//! @param stream CUDA stream ordered before @ref runEp2P2pWait on the consumer stream.
 void runEp2EngramLookupDirectP2p(Ep2EngramLookupDirectP2pParams const& params, cudaStream_t stream);
+
+//! @brief Launch SM103 single-CTA decoupled-epoch EP=2 P2P wait on @p stream.
+//! @param params Symmetric peer bases, slot byte stride, spin interval in nanoseconds, auto-ack flag, and optional
+//! expected epoch.
+//! @param stream CUDA stream ordered before reading borrowed peer slot bytes.
 void runEp2P2pWait(Ep2P2pWaitParams const& params, cudaStream_t stream);
+
+//! @brief Launch SM103 single-CTA decoupled-epoch EP=2 P2P slot release on @p stream.
+//! @param params Symmetric peer bases, slot byte stride, and optional expected release epoch.
+//! @param stream CUDA stream ordered after the final read of the borrowed peer slot.
 void runEp2P2pRelease(Ep2P2pReleaseParams const& params, cudaStream_t stream);
+
+//! @brief Launch SM103 lock-free 256-bit EP=2 NVLink-5 P2P exchange (copies remote bytes into owned @p recvDst) on @p
+//! stream.
+//! @param params Local/remote source and destination pointers, byte counts (<= slotBytes), symmetric peer bases, and
+//! epoch state.
+//! @param stream CUDA stream for execution.
 void runEp2P2pExchangeV256(Ep2P2pExchangeParams const& params, cudaStream_t stream);
 
 } // namespace kernels::engram
