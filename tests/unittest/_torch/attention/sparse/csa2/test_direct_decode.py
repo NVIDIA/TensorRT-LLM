@@ -520,3 +520,31 @@ def test_exported_main_rows_replace_the_decode_bitwise():
         mi.copy_(mi.flip(1))
         graph.replay()
         check()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "heads,main_keys,swa_keys,cluster",
+    [(16, 16, 16, 1), (16, 16, 0, 1), (16, 16, 16, 8), (64, 48, 16, 4), (16, 64, 16, 8)],
+)
+def test_fp8_pre_main_early_pv_layout_covers_rounded_tile(heads, main_keys, swa_keys, cluster):
+    """FP8 early MAIN PV rounds up to 32-row MMA tiles; layout tracks and fits that extent."""
+    layout = direct_decode.smem_layout(heads, main_keys, swa_keys, cluster, fp8=True)
+    expected_early = ((main_keys + 31) // 32) * 32
+    assert layout["early_main_rows"] == expected_early
+    assert layout["k_rows"] >= expected_early
+
+
+@pytest.mark.parametrize("swa_width,main_width", [(16, 16), (128, 128)])
+@torch.inference_mode()
+def test_fp8_pre_main_non_32_aligned_main_keys_initializes_tail(swa_width, main_width):
+    """Early MAIN PV on head-as-M FP8 with main_keys % 32 != 0 initializes the full 32-row tile
+    before PV runs (even when those tail rows overlap SWA storage prior to SWA decode)."""
+    case = _case(
+        4, 16, swa_width, main_width, mapped=False, swa_format="swa_fp8", seed=61 + swa_width
+    )
+    out = _run(case, inputs_ready=True, main_ready=True, saturate=True)
+    ref = _reference(case)
+    assert torch.isfinite(out).all()
+    rel = (out.float() - ref.float()).norm() / ref.float().norm().clamp(min=1e-6)
+    assert rel.item() < 0.08

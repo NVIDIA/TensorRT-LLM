@@ -4343,11 +4343,19 @@ def test_context_index_q_reads_mxfp8_latent(monkeypatch, fused_context_cache):
 
 
 @skip_no_fused_context
-@pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
+@pytest.mark.parametrize(
+    "fused_context_cache,kv_cache_dtype",
+    [((2, "fp8_ds_mla"), "fp8_ds_mla"), ((2, "fp8"), "fp8")],
+    indirect=["fused_context_cache"],
+)
 @torch.inference_mode()
-def test_sm103_context_prefill_fused_swa_publication(monkeypatch, fused_context_cache):
-    """On SM103 with q_lora_rank=1280 and latent_mxfp8, SWA/REUSE prefill runs fused SWA
-    publication, enters each layer once, skips backend republication, and matches fallback."""
+def test_sm103_context_prefill_fused_swa_publication(
+    monkeypatch, fused_context_cache, kv_cache_dtype: str
+):
+    """On SM103 with q_lora_rank=1280 and latent_mxfp8, SWA/REUSE prefill runs fused 528-byte
+    SWA publication for ``fp8_ds_mla`` and routes 512-byte ``fp8`` (``swa_fp8``) rows to the
+    regular format-aware writer while keeping Q fusion; every layer enters once and matches
+    fallback."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 
@@ -4364,7 +4372,7 @@ def test_sm103_context_prefill_fused_swa_publication(monkeypatch, fused_context_
             attention_heads=64,
             num_groups=8,
             grouped_block=128,
-            kv_cache_dtype="fp8",
+            kv_cache_dtype=kv_cache_dtype,
             max_positions=4096,
             hidden_size=256,
             q_lora_rank=1280,
@@ -4400,10 +4408,10 @@ def test_sm103_context_prefill_fused_swa_publication(monkeypatch, fused_context_
     fused_swa_caches = {idx: manager.get_swa_buffer(idx).clone() for idx in range(len(layers))}
     for idx in (0, 2):
         assert (fused_swa_caches[idx] != 0xA5).any()
-    # Layer 0 (SWA-only) and layer 2 (REUSE) publish via fused SM103 scatter; layer 1 (FULL)
-    # publishes via the backend. Every layer must be entered exactly once.
+    # Every layer must be entered exactly once. Layer 0 (SWA-only) and layer 2 (REUSE) publish via
+    # fused SM103 scatter only for 528-byte fp8_ds_mla; 512-byte fp8 uses the regular writer once.
     assert entered_layers == [0, 1, 2]
-    assert backend_published == [1]
+    assert backend_published == ([1] if kv_cache_dtype == "fp8_ds_mla" else [0, 1, 2])
 
     entered_layers.clear()
     backend_published.clear()
@@ -5077,3 +5085,55 @@ def test_inverse_rope_mxfp8_rows_past_int32_offsets():
         full = unswizzle(scales.view(groups, sf_rows, depth // 32)[group])[rows - 2 : rows]
         alone = unswizzle(tail_scales.view(groups, 128, depth // 32)[group])[:2]
         assert torch.equal(full, alone)
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_ds_mla"])
+@torch.inference_mode()
+def test_sm103_fused_qnorm_swa_scatter_dispatches_by_pool_encoding(
+    monkeypatch: pytest.MonkeyPatch, kv_cache_dtype: str
+) -> None:
+    """SM103 fused Q-Norm+MXFP8+SWA scatter requires 528-byte ``swa`` rows and returns ``None``
+    for 512-byte ``swa_fp8`` pools without invoking the 528-byte C++ op."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.formats import resolve_swa_cache_format
+
+    swa_format = resolve_swa_cache_format(kv_cache_dtype)
+    expected_width = 512 if swa_format == "swa_fp8" else 528
+    rows = 128
+    combined = torch.randn(rows, 1792, device="cuda", dtype=torch.bfloat16)
+    q_norm_w = torch.ones(1280, device="cuda", dtype=torch.bfloat16)
+    kv_norm_w = torch.ones(512, device="cuda", dtype=torch.bfloat16)
+    positions = torch.arange(rows, device="cuda", dtype=torch.int32)
+    cos_sin = torch.zeros(rows, 64, device="cuda", dtype=torch.float32)
+    cos_sin[:, :32] = 1.0
+    pool_direct = torch.zeros(rows, expected_width, device="cuda", dtype=torch.uint8)
+    slots_direct = torch.arange(rows, device="cuda", dtype=torch.int64)
+    cpp_calls = []
+
+    def fake_cpp(*args):
+        cpp_calls.append(args[7].shape[1])
+
+    with monkeypatch.context() as mp:
+        mp.setattr(projection, "_sm103_norm_quant_supported", lambda: True)
+        mp.setattr(
+            torch.ops.trtllm, "mhc_fused_qnorm_mxfp8_swa_scatter_sm103", fake_cpp, raising=False
+        )
+        res = projection.fused_qnorm_mxfp8_swa_scatter(
+            combined,
+            q_norm_w,
+            1e-6,
+            kv_norm_w,
+            1e-6,
+            positions,
+            cos_sin,
+            pool_direct,
+            slots_direct,
+        )
+    if swa_format == "swa_fp8":
+        assert res is None
+        assert cpp_calls == []
+    else:
+        assert res is not None
+        assert cpp_calls == [528]

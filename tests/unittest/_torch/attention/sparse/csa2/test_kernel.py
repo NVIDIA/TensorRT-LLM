@@ -4167,3 +4167,130 @@ def test_sm103_stage_block8_pow2_overflow_and_extent_validation(monkeypatch):
         q_fix_target,
         ok_fix_scale,
     )
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("swa_cache_format", ["swa", "swa_fp8"])
+@torch.inference_mode()
+def test_sm103_stage_selected_rows_gates_native_reader_by_swa_format(
+    monkeypatch: pytest.MonkeyPatch, swa_cache_format: str
+) -> None:
+    """SM103 native staging requires 528-byte ``swa`` pools; 512-byte ``swa_fp8`` pools must
+    bypass the native dequant op and route to the format-aware staging path with matching
+    staged bytes and scales."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import sm103_support
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import (
+        derive_stage_kv_scales,
+        stage_selected_rows,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
+        pack_rows,
+        unpack_rows,
+    )
+
+    torch.manual_seed(202606)
+    device = torch.device("cuda")
+    count, swa_width, main_width, capacity = 2, 128, 512, 640
+    page_size, pages_per_req, num_pages = 128, 6, 12
+    swa_rows = 300
+    main_rows = num_pages * page_size
+
+    swa_bf16 = torch.randn(swa_rows, 512, device=device, dtype=torch.bfloat16) * 1.5
+    main_bf16 = torch.randn(main_rows, 512, device=device, dtype=torch.bfloat16) * 1.5
+    swa_pool = pack_rows(swa_bf16, swa_cache_format)
+    main_pool = pack_rows(main_bf16, "main")
+
+    swa_slots = (
+        torch.arange(swa_width, device=device, dtype=torch.int64)[None, :]
+        .expand(count, swa_width)
+        .contiguous()
+    )
+    main_logical = (
+        torch.arange(main_width, device=device, dtype=torch.int32)[None, :]
+        .expand(count, main_width)
+        .contiguous()
+    )
+    page_table = torch.arange(num_pages, device=device, dtype=torch.int32).view(2, pages_per_req)
+    requests = torch.tensor([0, 1], device=device, dtype=torch.int64)
+    visible = torch.tensor([main_width, main_width], device=device, dtype=torch.int64)
+    main_mapping = (page_table, page_size, pages_per_req * page_size, requests, visible)
+
+    q = torch.randn(count, 16, 512, device=device, dtype=torch.bfloat16)
+    meta = CSA2TrtllmMetadata.for_query_tile(q, main_width, staging_dtype=torch.float8_e4m3fn)
+    meta._csa2_staged_scales = torch.zeros(2, dtype=torch.float32, device=device)
+    meta.mla_bmm1_scale = torch.zeros(2, dtype=torch.float32, device=device)
+    meta.mla_bmm2_scale = torch.zeros(1, dtype=torch.float32, device=device)
+    scratch = {
+        "serial": 1,
+        "tags": torch.empty((count, capacity), dtype=torch.int32, device=device),
+        "counts": torch.empty(count, dtype=torch.int32, device=device),
+        "row_slots": torch.empty((count, capacity), dtype=torch.int32, device=device),
+        "refs": torch.empty((count, capacity), dtype=torch.int32, device=device),
+        "own_blocks": torch.empty(count, dtype=torch.int32, device=device),
+        "main_slots": torch.empty((count, main_width), dtype=torch.int64, device=device),
+    }
+
+    bitmap = torch.zeros(17, device=device, dtype=torch.int32)
+    kv_deq = torch.ones(1, device=device, dtype=torch.float32)
+    kv_q = torch.ones(1, device=device, dtype=torch.float32)
+    q_deq = torch.ones(1, device=device, dtype=torch.float32)
+    derive_stage_kv_scales(
+        [(swa_pool, swa_slots, swa_cache_format), (main_pool, main_logical, "main")],
+        bitmap,
+        kv_deq,
+        kv_q,
+        main_mapping=main_mapping,
+        q=q,
+    )
+
+    if swa_cache_format == "swa_fp8":
+        # Even when SM103 support is advertised, 512-byte swa_fp8 must not enter the 528-byte C++ op.
+        monkeypatch.setattr(sm103_support, "sm103_indexer_supported", lambda _dev: True)
+        monkeypatch.setattr(
+            torch.ops.trtllm,
+            "csa2_stage_dequant_sm103",
+            lambda *a, **kw: pytest.fail("SM103 528-byte staging op called on 512-byte swa_fp8"),
+            raising=False,
+        )
+
+    stage_selected_rows(
+        swa_pool,
+        swa_slots,
+        main_pool,
+        scratch["main_slots"],
+        meta,
+        scratch,
+        swa_cache_format=swa_cache_format,
+        main_logical=main_logical,
+        main_mapping=main_mapping,
+        kv_scale_orig_quant=kv_q,
+        kv_scale_quant_orig=kv_deq,
+        q_scale_quant_orig=q_deq,
+        dedup=True,
+    )
+    torch.cuda.synchronize()
+
+    # Verify staged SWA and MAIN rows match the unpacked pool rows quantized by kv_q.
+    scale_inv = kv_q.item()
+    scale_val = kv_deq.item()
+    assert scale_val > 0 and scale_inv > 0
+    assert torch.equal(
+        meta.prepared_lens[:count],
+        torch.tensor([swa_width + main_width] * count, dtype=torch.int32, device=device),
+    )
+    swa_unpacked = unpack_rows(swa_pool, 512, swa_cache_format).float()
+    main_unpacked = unpack_rows(main_pool, 512, "main").float()
+    staged_swa = meta.swa_pool.reshape(-1, 512)[: count * swa_width].float() * scale_val
+    ref_swa = (swa_unpacked[swa_slots.reshape(-1)] * scale_inv).to(
+        torch.float8_e4m3fn
+    ).float() * scale_val
+    torch.testing.assert_close(staged_swa, ref_swa, atol=0.0, rtol=0.0)
+    # Check first staged MAIN row of request 0 via the published prepared_indices.
+    main_slot0 = int(page_table[0, 0].item()) * page_size + 0
+    ref_main0 = (main_unpacked[main_slot0] * scale_inv).to(torch.float8_e4m3fn).float() * scale_val
+    idx0 = int(meta.prepared_indices[0, swa_width].item())
+    assert idx0 >= 0
+    staged_main0 = meta.extra_pool.reshape(-1, 512)[idx0].float() * scale_val
+    torch.testing.assert_close(staged_main0, ref_main0, atol=0.0, rtol=0.0)

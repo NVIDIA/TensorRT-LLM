@@ -2100,6 +2100,7 @@ class DeepseekV41Attention(nn.Module):
             if (
                 latent_mxfp8
                 and not self.rotary_emb.is_neox
+                and self.backend.swa_cache_format == "swa"
                 and self.layer.mode in (CSA2Mode.SWA, CSA2Mode.REUSE)
                 and attn_metadata.num_ctx_tokens == shape[0]
                 and callable(has_swa_fn)

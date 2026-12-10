@@ -132,10 +132,11 @@ def smem_layout(
     ``recv``, completing on the owner's barrier at ``mbar``."""
     keys = main_keys + swa_keys
     key_row = _KEY_ROW_FP8 if fp8 else _KEY_ROW
+    early_main_rows = pad_up(main_keys, 32) if (fp8 and main_keys > 0) else main_keys
     k_rows = (
         max(
             pad_up(keys, 32),
-            pad_up(main_keys, 32) if main_keys > 0 else 0,
+            early_main_rows,
             main_keys + pad_up(swa_keys, 32) if swa_keys > 0 else 0,
         )
         if fp8
@@ -167,6 +168,7 @@ def smem_layout(
         total_bytes = recv + recv_bytes if dedicated else pad_up(max(work, recv_bytes), 16)
     return {
         "k_rows": k_rows,
+        "early_main_rows": early_main_rows,
         "key_row": key_row,
         "sp": sp,
         "q": q,
@@ -2337,13 +2339,16 @@ def _kernel_type():
                     main_keys,
                     6,
                 )
-                if const_expr(self.fp8_mma and lay["k_rows"] > keys):
-                    pad_chunks: cutlass.Constexpr = (lay["k_rows"] - keys) * 32
+                if const_expr(self.fp8_mma and lay["early_main_rows"] > main_keys):
+                    # Early MAIN PV reads full 32-row FP8 tiles before SWA rows are written;
+                    # zero the tail rows [main_keys, pad_up(main_keys, 32)) so no V lane is
+                    # uninitialized (SWA decode later overwrites any rows overlapping SWA).
+                    pad_chunks: cutlass.Constexpr = (lay["early_main_rows"] - main_keys) * 32
                     for i in cutlass.range_constexpr(ceil_div(pad_chunks, _THREADS)):
                         c = tidx + _THREADS * i
                         if c < pad_chunks:
                             st_shared_v4(
-                                k_addr + (keys + c // 32) * _KEY_ROW_FP8 + (c % 32) * 16,
+                                k_addr + (main_keys + c // 32) * _KEY_ROW_FP8 + (c % 32) * 16,
                                 Int32(0),
                                 Int32(0),
                                 Int32(0),

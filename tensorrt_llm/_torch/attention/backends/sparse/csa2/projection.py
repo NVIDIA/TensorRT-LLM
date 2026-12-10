@@ -325,7 +325,9 @@ def fused_qnorm_mxfp8_swa_scatter(
         or positions.numel() != rows
         or cos_sin.dtype != torch.float32
         or cos_sin.shape[-1] != 64
+        or swa_pool.ndim != 2
         or swa_pool.dtype != torch.uint8
+        or swa_pool.shape[1] < 528
         or swa_pool.stride(1) != 1
         or swa_pool.data_ptr() % 16 != 0
         or swa_pool.stride(0) % 16 != 0

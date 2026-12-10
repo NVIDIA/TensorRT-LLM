@@ -8546,6 +8546,8 @@ def stage_selected_rows(
         and has_main
         and dedup
         and not premapped
+        and swa_cache_format == "swa"
+        and swa_pool.shape[1] >= 528
         and swa_pool.is_cuda
         and sm103_indexer_supported(device)
         and count_i > 0
