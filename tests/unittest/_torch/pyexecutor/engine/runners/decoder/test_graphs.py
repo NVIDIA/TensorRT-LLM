@@ -834,6 +834,7 @@ def lora_graph_warmup(
         cache_pp_recv=lambda: events.append("cache_pp_recv"),
         cache_pp_send=lambda: events.append("cache_pp_send"),
         clean_pp_flag=lambda: events.append("clean_pp_flag"),
+        tuning_pass=lambda name: contextlib.nullcontext(),
     )
     module = "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs"
     monkeypatch.delenv("TLLM_AUTOTUNER_CACHE_PATH", raising=False)
@@ -919,6 +920,7 @@ def test_lora_graph_warmup_failed_handoff_is_not_retried(
         cache_pp_recv=receive,
         cache_pp_send=send,
         clean_pp_flag=lambda: events.append("clean_pp_flag"),
+        tuning_pass=lambda name: contextlib.nullcontext(),
     )
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs.AutoTuner.get",
@@ -1001,6 +1003,7 @@ class TestWarmupCleanup(unittest.TestCase):
             cache_pp_recv=lambda: events.append(("lora", "cache_pp_recv")),
             cache_pp_send=lambda: events.append(("lora", "cache_pp_send")),
             clean_pp_flag=lambda: events.append(("lora", "clean_pp_flag")),
+            tuning_pass=lambda name: contextlib.nullcontext(),
         )
         lora_cleanup_events = [
             ("lora", "cache_pp_recv"),

@@ -12,6 +12,9 @@ parameters:
   (`checkpoint_name_plan()`), checks that no key is missing, then loads the
   non-expert ("trunk") parameters, the FP8 attention projections and the
   routed-expert slices of this rank, and ends with `_finalize_weight_load()`.
+- `KimiK3WeightLoaderMixin.initialize_dummy_state()` gives the dummy weights
+  of a dummy load the layout `load_weights()` gives a checkpoint's, and also
+  ends with `_finalize_weight_load()`.
 - The module functions convert checkpoint layouts during the load, for
   example FP8 block-scale pairs (`_checkpoint_fp8_pair()`), head-major
   tensor-parallel shards (`_shard_head_major_param()`) and the fused gate/up
@@ -816,7 +819,10 @@ class KimiK3WeightLoaderMixin:
         num_params = self._load_trunk_params(weights, params, name_map)
         num_params += self._load_attention_fp8(weights, prefix)
         self._load_expert_slices(weights, expert_jobs)
-        self._finalize_weight_load(num_params, len(expert_jobs))
+        self._finalize_weight_load()
+        logger.info(
+            f"Kimi K3: loaded {num_params} parameters and expert slices of {len(expert_jobs)} layers"
+        )
         device = next(self.parameters()).device
         if device.type == "cuda":
             # Lazy source mappings are load-scoped; finish nonblocking H2D
@@ -1332,8 +1338,35 @@ class KimiK3WeightLoaderMixin:
                 )
             backend._weights_transformed = False
 
-    def _finalize_weight_load(self, num_params: int, num_moe_layers: int) -> None:
-        """Finalize checkpoint-loaded attention and optional BF16 MLP conversion."""
+    def initialize_dummy_state(self, low: float, high: float, seed: int) -> None:
+        """Lay out and finalize dummy weights as ``load_weights`` does a checkpoint's.
+
+        A forward on dummy weights then runs the modules a forward on the checkpoint runs.
+        """
+        del low, high, seed  # The dummy values are already in place.
+        for name, _, attention in self._attention_fp8_linears():
+            if name.endswith(".self_attn.mixer.kv_b_proj"):
+                self._take_mla_fp8_v_b(attention)
+        self._finalize_weight_load()
+
+    @staticmethod
+    def _take_mla_fp8_v_b(attention: nn.Module) -> None:
+        """Make ``v_b_proj`` the FP8 codes of the KV-B value rows, as ``_load_mla_fp8_kv_b`` does."""
+        h, n, v, k = (
+            attention.num_heads_tp,
+            attention.qk_nope_head_dim,
+            attention.v_head_dim,
+            attention.kv_lora_rank,
+        )
+        value_weight = _helix_cp_v_b_shard(
+            attention.kv_b_proj.weight[h * n :].view(h, v, k),
+            num_heads_tp_cp=attention.num_heads_tp_cp,
+            cp_rank=attention.mapping.cp_rank,
+        )
+        attention.v_b_proj = nn.Parameter(value_weight.clone().contiguous(), requires_grad=False)
+
+    def _finalize_weight_load(self) -> None:
+        """Finalize the loaded attention weights and the optional BF16 MLP conversion."""
         for layer in self.model.layers:
             if not _has_weights(layer):
                 continue
@@ -1359,9 +1392,6 @@ class KimiK3WeightLoaderMixin:
                     # its fused copy, ~22.6 GiB at peak across K3's 69 KDA
                     # layers, which overflows a DEP8 context rank.
                     projection.transform_weights()
-        logger.info(
-            f"Kimi K3: loaded {num_params} parameters and expert slices of {num_moe_layers} layers"
-        )
         if self._mxfp8_shared_expert:
             if fp8_block_scale_weight_read_linear._rubin_mxfp8_is_available():
                 converted, kept = _convert_shared_experts_to_mxfp8(self.model)

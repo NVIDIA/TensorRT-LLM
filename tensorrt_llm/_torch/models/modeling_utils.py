@@ -677,6 +677,17 @@ class DecoderModelForCausalLM(nn.Module,
     # The model-specific TorchLlmArgs fields this model implements; the loader
     # rejects a set one that is not listed.
     model_specific_llm_args: ClassVar[frozenset[str]] = frozenset()
+    # Whether dummy weights (LoadFormat.DUMMY) give this model the modules and
+    # tensors a checkpoint load gives it (initialize_dummy_state), so that a
+    # forward on them runs the kernels a forward on the checkpoint runs, and the
+    # checkpoint can load after such a forward. Only such a model runs the
+    # KernelBuilder rehearsal (ModelLoader.load).
+    rehearses_on_dummy_weights: ClassVar[bool] = False
+    # A model that does not rehearse: the FlashInfer JIT modules its warmup
+    # builds, by name (flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES). Their
+    # builds need no forward, so the rank's worker processes make them while
+    # the checkpoint loads (ModelLoader.load). Empty: the warmup builds them.
+    flashinfer_modules_to_prebuild: ClassVar[tuple[str, ...]] = ()
     # Opt in once ``forward`` computes the same output from ``inputs_embeds`` as
     # from ids and every layer that reads ids after the input embedding treats an
     # embedding row like an image row (``prompt_embeds_model_inputs``).

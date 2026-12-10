@@ -17,6 +17,13 @@ are built: its lookups load them. The plan, split-KV reduction and sparse top-k 
 k2q CSR extension the sparse prefill loads, need nothing from a call: they build with the
 variants of the first run in build mode. A variant, module or extension the package loads built
 ahead of time (``BUILD_MSA_AOT``, its ``_prebuilt``) is not built.
+
+In a KernelBuilder rehearsal the builds are queued and the run is itself such a replay: it
+compiles and launches nothing, and its outputs hold what a run over no keys gives, zeros and a
+maximum score of -inf. The sparse prefill over an NVFP4 cache, which a rehearsal skips, queues
+the build of its CuTe DSL kernels there too (:func:`queue_sparse_nvfp4_prefill_build`): a worker
+runs one call like it, which compiles them into the package's cache of compiled kernels, where
+the calls after the rehearsal load them.
 """
 
 from __future__ import annotations
@@ -68,10 +75,30 @@ def _k2q_csr_scope() -> str:
     return f"{os.uname().nodename}:{os.path.realpath(_k2q_csr_directory())}"
 
 
+def _aot_cache() -> types.ModuleType:
+    """fmha_sm100's cache of compiled CuTe DSL kernels (``MM_SPARSE_ATTN_AOT_CACHE``): a call that
+    finds a kernel's object file there loads it instead of compiling the kernel."""
+    from .msa_utils import require_msa_module
+
+    require_msa_module()
+    from fmha_sm100.cute.src.common import aot_cache
+
+    return aot_cache
+
+
+def _aot_cache_scope() -> str:
+    """Where the CuTe DSL kernels land: the ranks that read the same cache directory on this host
+    split their builds."""
+    return f"{os.uname().nodename}:{os.path.realpath(_aot_cache()._AOT_CACHE_DIR)}"
+
+
 _QUERY_LEN = DynamicSpec("qo_len", _query_len_buckets)
 # A variant or module takes 35-60 s to compile on GB300, which repays a worker.
 _SHARED = dict(
-    strategy=BuildStrategy.SHARED, share_scope=_cache_scope, use_build_pool_in_warmup=True
+    strategy=BuildStrategy.SHARED,
+    share_scope=_cache_scope,
+    use_build_pool_in_warmup=True,
+    use_build_pool_in_rehearsal=True,
 )
 # A call's query segment lengths.
 _CONFIG = BuildConfig((_QUERY_LEN,), **_SHARED)
@@ -81,7 +108,17 @@ _PROXY_CONFIG = BuildConfig((_QUERY_LEN, DynamicSpec("num_kv_splits", (1, 2))), 
 # The k2q CSR extension builds into PyTorch's extension directory: the ranks that share it
 # split the build.
 _K2Q_CONFIG = BuildConfig(
-    strategy=BuildStrategy.SHARED, share_scope=_k2q_csr_scope, use_build_pool_in_warmup=True
+    strategy=BuildStrategy.SHARED,
+    share_scope=_k2q_csr_scope,
+    use_build_pool_in_warmup=True,
+    use_build_pool_in_rehearsal=True,
+)
+# The CuTe DSL kernels of the sparse prefill over an NVFP4 cache build into fmha_sm100's own cache.
+# In a rehearsal only: there they would otherwise compile at the first call after it.
+_SPARSE_NVFP4_CONFIG = BuildConfig(
+    strategy=BuildStrategy.SHARED,
+    share_scope=_aot_cache_scope,
+    use_build_pool_in_rehearsal=True,
 )
 # Plan options a replay does not pass through: it plans its own lengths and offsets, and a
 # swept split count.
@@ -219,7 +256,28 @@ class _Package:
                         self._list, q, k, v, plan_args, plan_options, num_kv_splits, run_options
                     ),
                 )
+        if builder.rehearsing():
+            return self._rehearse(q, k, v, plan_info, *args, **kwargs)
         return self.run_fn(q, k, v, plan_info, *args, **kwargs)
+
+    def _rehearse(self, q, k, v, plan_info, *args, **kwargs):
+        """The package's run with its variant and split-KV reduction stubbed; its outputs are set
+        to what a run over no keys gives: zeros and a maximum score of -inf."""
+        _replay.found = {}
+        try:
+            result = self.run_fn(q, k, v, plan_info, *args, **kwargs)
+        finally:
+            _replay.found = None
+        out, max_score = result if isinstance(result, tuple) else (result, None)
+        for tensor, value in (
+            (out, 0.0),
+            (kwargs.get("out"), 0.0),
+            (max_score, float("-inf")),
+            (kwargs.get("max_score"), float("-inf")),
+        ):
+            if isinstance(tensor, torch.Tensor):
+                tensor.fill_(value)
+        return result
 
     def _list(
         self, q, k, v, plan_args, plan_options, num_kv_splits, run_options, shapes
@@ -353,6 +411,62 @@ def import_k2q_csr() -> bool:
     before = _file_state(library)
     importlib.import_module(_K2Q_CSR_MODULE)
     return _file_state(library) != before
+
+
+def queue_sparse_nvfp4_prefill_build(
+    q: torch.Tensor, k_paged: torch.Tensor, sm_scale: float
+) -> None:
+    """In a KernelBuilder rehearsal, queue the build of the CuTe DSL kernels the sparse prefill
+    over an NVFP4 cache compiles for a call of ``q`` ([tokens, heads, head dim]) over
+    ``k_paged`` ([pages, KV heads, page size, packed head dim]), on the rank's worker processes
+    (:func:`build_sparse_nvfp4_prefill`); elsewhere, or with fmha_sm100's cache off, nothing."""
+    builder = KernelBuilder.get()
+    if not builder.rehearsing() or _aot_cache()._AOT_DISABLE:
+        return
+    params = (
+        str(q.dtype).removeprefix("torch."),
+        int(q.shape[1]),
+        int(k_paged.shape[1]),
+        int(q.shape[2]),
+        int(k_paged.shape[2]),
+        int(k_paged.shape[3]),
+        float(sm_scale),
+    )
+    task = BuildTask(f"{_HERE}:build_sparse_nvfp4_prefill", params)
+    builder.build(_OP, [(("sparse_nvfp4_prefill",) + params, task, _SPARSE_NVFP4_CONFIG)])
+
+
+def build_sparse_nvfp4_prefill(
+    q_dtype: str,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    packed_dim: int,
+    sm_scale: float,
+) -> bool:
+    """In a worker process: compile the CuTe DSL kernels of the sparse prefill over an NVFP4 cache
+    for calls of these properties, the sparse forward and its combine, into fmha_sm100's cache,
+    by running one such call (``compile_msa_nvfp4_sparse_kernels``); False when the cache had
+    them already."""
+    from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import (
+        compile_msa_nvfp4_sparse_kernels,
+    )
+
+    cache_dir = _aot_cache()._AOT_CACHE_DIR
+    before = _object_files(cache_dir)
+    compile_msa_nvfp4_sparse_kernels(
+        getattr(torch, q_dtype), num_heads, num_kv_heads, head_dim, page_size, packed_dim, sm_scale
+    )
+    return bool(_object_files(cache_dir) - before)
+
+
+def _object_files(directory: str) -> set:
+    """The compiled kernels' object files in ``directory``."""
+    try:
+        return {name for name in os.listdir(directory) if name.endswith(".o")}
+    except FileNotFoundError:
+        return set()
 
 
 def _file_state(path: str) -> Optional[Tuple[int, int]]:

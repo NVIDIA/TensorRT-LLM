@@ -15,6 +15,7 @@ import inspect
 import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import MagicMock, Mock, patch
@@ -46,6 +47,12 @@ from tensorrt_llm._torch.pyexecutor._util import (
     get_mla_context_workspace_reserve,
 )
 from tensorrt_llm._torch.pyexecutor.config_utils import get_layer_attention_window
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import DummyRequestFactory
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import (
+    AutotunerWarmupMode,
+    _autotuner_warmup_configs,
+    _rehearsal_configs,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheManagerV2,
@@ -58,7 +65,11 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerSpec as KVCacheStorageLayerSpec,
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
-from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.resource_manager import (
+    KVCacheManager,
+    ResourceManager,
+    ResourceManagerType,
+)
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.inputs.multimodal import MultimodalParams
@@ -738,6 +749,149 @@ def test_max_beam_width_scales_estimation_blocks():
     c._is_kv_cache_manager_v2 = False
 
     assert c._get_token_num_for_estimation() == 3 * beam_width * tpb
+
+
+def _make_rehearsal_creator(
+    batch_size,
+    max_num_tokens,
+    max_seq_len,
+    max_beam_width=1,
+    max_total_draft_tokens=0,
+    max_draft_loop_tokens=0,
+):
+    """Build a minimal V1 KvCacheCreator (bypasses __init__) wired up for
+    prepare_rehearsal, with the capacity estimation off."""
+    c = object.__new__(KvCacheCreator)
+    c._tokens_per_block = 32
+    c._speculative_config = None
+    c._max_seq_len = max_seq_len
+    c._skip_est = True
+    c._is_kv_cache_manager_v2 = False
+    c._kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.9)
+    c._model_engine = SimpleNamespace(
+        batch_size=batch_size,
+        max_num_tokens=max_num_tokens,
+        max_seq_len=max_seq_len,
+        max_beam_width=max_beam_width,
+        max_total_draft_tokens=max_total_draft_tokens,
+        max_draft_loop_tokens=max_draft_loop_tokens,
+    )
+    return c
+
+
+@pytest.mark.parametrize(
+    "engine, mode",
+    [
+        (
+            dict(batch_size=8, max_num_tokens=8192, max_seq_len=1025),
+            AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION,
+        ),
+        (
+            dict(batch_size=4, max_num_tokens=8192, max_seq_len=4097, max_beam_width=4),
+            AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION,
+        ),
+        (
+            dict(
+                batch_size=16,
+                max_num_tokens=4096,
+                max_seq_len=8192,
+                max_total_draft_tokens=7,
+                max_draft_loop_tokens=24,
+            ),
+            AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION,
+        ),
+        (
+            dict(
+                batch_size=256,
+                max_num_tokens=2048,
+                max_seq_len=8192,
+                max_total_draft_tokens=3,
+                max_draft_loop_tokens=3,
+            ),
+            AutotunerWarmupMode.GENERATION_ONLY,
+        ),
+    ],
+    ids=[
+        "multi_sequence_context",
+        "beam_search",
+        "draft_loop",
+        "generation_only",
+    ],
+)
+@pytest.mark.parametrize("extra_kv_tokens", [0, 3])
+def test_rehearsal_kv_cache_holds_the_warmup_batches(engine, mode, extra_kv_tokens):
+    """The rehearsal's own KV cache admits its batches at their full size
+    without the capacity estimation: the autotuner warmup's and, beside a
+    context batch, the mixed one."""
+    creator = _make_rehearsal_creator(**engine)
+    with (
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_num_extra_kv_tokens",
+            return_value=extra_kv_tokens,
+        ),
+        patch.object(KvCacheCreator, "try_prepare_estimation", side_effect=AssertionError),
+    ):
+        creator.prepare_rehearsal()
+    # build_managers then builds the throwaway managers from the sized config.
+    assert creator._skip_est is False
+
+    # A V1 manager of that capacity: the request factory counts its blocks.
+    tpb = creator._tokens_per_block
+    kv_cache_manager = Mock(spec=KVCacheManager)
+    kv_cache_manager.tokens_per_block = tpb
+    kv_cache_manager.num_extra_kv_tokens = extra_kv_tokens
+    kv_cache_manager.context_swa_layer_limit = None
+    kv_cache_manager.get_num_free_blocks.return_value = creator._kv_cache_config.max_tokens // tpb
+    kv_cache_manager.get_num_available_tokens.side_effect = partial(
+        KVCacheManager.get_num_available_tokens, kv_cache_manager
+    )
+    kv_cache_manager.add_dummy_requests.side_effect = lambda ids, **_: [
+        SimpleNamespace(
+            is_last_context_chunk=True, py_draft_tokens=[], py_needs_onehot_draft_probs=False
+        )
+        for _ in ids
+    ]
+    resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager})
+
+    model_engine = creator._model_engine
+    config = SimpleNamespace(
+        max_batch_size=model_engine.batch_size,
+        max_num_tokens=model_engine.max_num_tokens,
+        max_seq_len=model_engine.max_seq_len,
+        max_beam_width=model_engine.max_beam_width,
+        max_total_draft_tokens=model_engine.max_total_draft_tokens,
+        max_draft_loop_tokens=model_engine.max_draft_loop_tokens,
+        max_draft_len=0,
+        original_max_draft_len=model_engine.max_total_draft_tokens,
+        spec_config=None,
+        use_mrope=False,
+    )
+    warmup = SimpleNamespace(
+        _config=config, guided_decoder=None, mapping=Mock(**{"has_pp.return_value": False})
+    )
+    warmup_configs, max_num_tokens = _autotuner_warmup_configs(warmup, resource_manager, mode)
+    if mode is not AutotunerWarmupMode.GENERATION_ONLY:
+        assert max_num_tokens == min(
+            config.max_num_tokens, config.max_batch_size * (config.max_seq_len - 1)
+        )
+    requests = DummyRequestFactory(
+        config=config,
+        model=None,
+        get_runtime_tokens_per_gen_step=lambda draft_len: 1 + draft_len,
+        release_request_state=None,
+    )
+    tokens_per_gen = 1 + config.max_total_draft_tokens
+    rehearsal_configs = _rehearsal_configs(warmup, warmup_configs)
+    if mode is AutotunerWarmupMode.GENERATION_ONLY:
+        assert rehearsal_configs == warmup_configs
+    else:
+        assert rehearsal_configs[:-1] == warmup_configs and rehearsal_configs[-1][1] == 1
+    for num_tokens, num_gen_requests in rehearsal_configs:
+        batch = requests.create_warmup_request(resource_manager, num_tokens, num_gen_requests)
+        assert batch is not None
+        # Each batch holds the rows it asks for: the mixed one both kinds.
+        assert len(batch.generation_requests) == num_gen_requests
+        assert bool(batch.context_requests) == (num_tokens > num_gen_requests * tokens_per_gen)
 
 
 @pytest.mark.parametrize("tp_size", [2, 4, 8])

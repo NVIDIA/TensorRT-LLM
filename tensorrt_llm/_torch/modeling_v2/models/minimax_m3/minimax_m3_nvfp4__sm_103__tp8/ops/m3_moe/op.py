@@ -249,6 +249,12 @@ def _pretiled(gu8, gusf8, dn8, dnsf8) -> torch.Tensor:
     return hit[1]
 
 
+def forget_pretiled() -> None:
+    """Drop every pre-tiled copy, so that the next ``M3MoeState.layer`` tiles its shared weights again from the values
+    they hold then: weights loaded into the same buffers keep the addresses the copies are keyed by."""
+    _PRETILED.clear()
+
+
 def _fine_ranges(weights, total: int):
     """Contiguous FC1 item ranges [s_c, e_c) over the CTAs, sized as close to ``weights`` (ideal real-valued item
     counts summing to ``total``) as the split-unit protocol allows: every unit (S1 items) has at most one CTA boundary

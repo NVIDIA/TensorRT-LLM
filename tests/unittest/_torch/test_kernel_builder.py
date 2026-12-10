@@ -54,6 +54,19 @@ def builder(monkeypatch, tmp_path):
     rank.stop()
 
 
+@pytest.fixture
+def cpu_autotuner(monkeypatch):
+    """A fresh AutoTuner for the Rehearsal to join the builds of. Its profiling cache records
+    the device, which a CPU-only run has none of."""
+    import torch
+
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *args, **kwargs: "cpu")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (0, 0))
+    monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
+
+
 def _lister(tmp_path, calls):
     """A list_builds that records the shapes it is asked for and builds one file per shape."""
 
@@ -67,7 +80,11 @@ def _lister(tmp_path, calls):
     return list_builds
 
 
-_CONFIG = BuildConfig((DynamicSpec("m", lambda m: range(1, m + 1)),), use_build_pool_in_warmup=True)
+_CONFIG = BuildConfig(
+    (DynamicSpec("m", lambda m: range(1, m + 1)),),
+    use_build_pool_in_warmup=True,
+    use_build_pool_in_rehearsal=True,
+)
 
 
 def _record(path, value, config=_CONFIG):
@@ -223,6 +240,145 @@ def test_a_listed_function_that_is_not_process_built_is_called(builder, cute):
     assert cute(4).pid != os.getpid()
 
 
+_HOLD = f"{targets.__name__}:hold"
+
+
+def test_a_rehearsal_queues_its_builds_and_join_waits_for_them(builder, tmp_path):
+    started, release = tmp_path / "started", tmp_path / "release"
+    hold = BuildTask(_HOLD, (str(started), str(release), 60.0))
+    with BuildPool.get().pass_scope(overlapped=True):
+        with builder.rehearsal():
+            assert builder.rehearsing() and builder.active()
+            # The call goes on while its build runs: it waits for the file created below.
+            builder.build("op", [("k", hold, _CONFIG)])
+        assert not builder.rehearsing()
+        release.write_text("")
+        builder.join()
+    assert started.exists()
+    assert builder.stats("op").built == 1
+
+
+def test_in_a_rehearsal_listed_kernels_build_in_workers_and_none_compiles_here(builder, cute):
+    with BuildPool.get().pass_scope(overlapped=True):
+        with builder.rehearsal():
+            assert builder.build_kernels(_kernels((60,), (61,))) == 2
+            assert cute.cache_info().currsize == 0
+        builder.join()
+    assert all(cute(value).pid != os.getpid() for value in (60, 61))
+    assert builder.stats(targets.NAME).built == 2
+
+
+def test_in_a_rehearsal_a_thread_safe_op_builds_on_the_threads(builder, tmp_path):
+    safe = BuildConfig(_CONFIG.dynamic_specs, use_build_pool_in_rehearsal=True, thread_safe=True)
+    unsafe = BuildConfig(_CONFIG.dynamic_specs, use_build_pool_in_rehearsal=True)
+    pool = BuildPool.get()
+    with pool.pass_scope(overlapped=True):
+        with builder.rehearsal():
+            builder.build("safe", [("k", *_record(tmp_path / "safe", 1, safe))])
+            builder.build("unsafe", [("k", *_record(tmp_path / "unsafe", 2, unsafe))])
+        builder.join()
+        assert pool.threads.join() == {"built": 1}
+    # A build the threads cannot take goes to a worker.
+    assert int((tmp_path / "safe").read_text().split()[1]) == os.getpid()
+    assert int((tmp_path / "unsafe").read_text().split()[1]) != os.getpid()
+    assert (builder.stats("safe").threads, builder.stats("unsafe").built) == (1, 1)
+
+
+def test_each_mode_builds_only_the_ops_that_use_the_build_pool_in_it(builder, tmp_path):
+    warmup = BuildConfig(_CONFIG.dynamic_specs, use_build_pool_in_warmup=True)
+    rehearsal = BuildConfig(_CONFIG.dynamic_specs, use_build_pool_in_rehearsal=True)
+    with builder.build_pass("warmup"):
+        builder.build("op", [("w1", *_record(tmp_path / "w1", 1, warmup))])
+        builder.build("op", [("r1", *_record(tmp_path / "r1", 2, rehearsal))])
+    with BuildPool.get().pass_scope(overlapped=True):
+        with builder.rehearsal():
+            builder.build("op", [("w2", *_record(tmp_path / "w2", 3, warmup))])
+            builder.build("op", [("r2", *_record(tmp_path / "r2", 4, rehearsal))])
+        builder.join()
+    built = [(tmp_path / name).exists() for name in ("w1", "r1", "w2", "r2")]
+    assert built == [True, False, False, True]
+    assert builder.stats("op").inline == 2
+
+
+def test_in_a_rehearsal_a_function_off_the_build_pool_compiles_in_its_calls(builder, cute):
+    in_rank = targets.compile_kernel_in_rank
+    in_rank.cache_clear()
+    with BuildPool.get().pass_scope(overlapped=True):
+        with builder.rehearsal():
+            assert builder.build_kernels([(in_rank, (70,))]) == 1
+            assert in_rank.cache_info().currsize == 1
+        builder.join()
+    assert in_rank(70).pid == os.getpid()
+
+
+@pytest.mark.usefixtures("cpu_autotuner")
+def test_a_rehearsal_that_fails_ends_its_builds_and_forgets_them(builder, tmp_path):
+    from tensorrt_llm._torch.pyexecutor.rehearsal import Rehearsal
+
+    # The build runs until it times out: nothing creates its release file.
+    hold = BuildTask(_HOLD, (str(tmp_path / "started"), str(tmp_path / "release"), 3.0))
+    with pytest.raises(RuntimeError, match="the load failed"):
+        with Rehearsal():
+            with builder.rehearsal():
+                builder.build("op", [("k", hold, _CONFIG)])
+            raise RuntimeError("the load failed")
+    pool = BuildPool.get()
+    assert pool._pool is None and not pool.accepting()
+    assert builder._pending == [] and builder.stats("op").built == 0
+
+
+@pytest.mark.usefixtures("cpu_autotuner")
+def test_rehearsal_join_refuses_builds_when_free_memory_stays_below_margin(
+    builder, monkeypatch, tmp_path
+):
+    from tensorrt_llm._torch.pyexecutor.rehearsal import Rehearsal
+
+    # Free memory stays below _MIN_FREE_GPU_BYTES (8 GiB) after the checkpoint load:
+    # Rehearsal.join() must end overlapped patience before waiting so builds that still do
+    # not fit are refused instead of hanging startup, while zero-byte thread builds still run.
+    monkeypatch.setattr(build_pool, "_gpu_has_room", lambda reserved=0: True)
+    monkeypatch.setattr(build_pool, "_free_gpu_bytes", lambda device: 4 << 30)
+    thread_done = threading.Event()
+    safe = BuildConfig(_CONFIG.dynamic_specs, use_build_pool_in_rehearsal=True, thread_safe=True)
+    with Rehearsal() as rehearsal:
+        pool = BuildPool.get()
+        with builder.rehearsal():
+            builder.build("op", [("k", *_record(tmp_path / "worker", 1))])
+            builder.build("triton", [("t", *_record(tmp_path / "thread", 2, safe))])
+            pool.threads.submit(thread_done.set, "triton", need_bytes=0)
+            nonzero = pool.threads.submit(lambda: None, "gpu_thread", need_bytes=1 << 30)
+        # Zero-byte thread builds finish even while overlapped with free memory below margin.
+        assert thread_done.wait(timeout=10.0)
+        assert pool.overlapping()
+        error = []
+
+        def run_join():
+            try:
+                rehearsal.join()
+            except BaseException as exc:  # noqa: BLE001
+                error.append(exc)
+
+        joiner = threading.Thread(target=run_join, daemon=True)
+        joiner.start()
+        joiner.join(timeout=30.0)
+        assert not joiner.is_alive(), "Rehearsal.join() hung with free GPU memory below margin"
+        assert not error, error[0]
+    assert not pool.overlapping() and not pool.accepting()
+    assert builder.stats("op").inline == 1 and not (tmp_path / "worker").exists()
+    assert builder.stats("triton").threads == 1 and (tmp_path / "thread").exists()
+    assert nonzero.status == "refused"
+
+
+def test_with_the_rehearsal_off_a_rehearsal_lists_and_builds_nothing(monkeypatch, tmp_path):
+    monkeypatch.setenv(kernel_builder.REHEARSAL_ENV, "0")
+    kb = KernelBuilder(enabled=True)
+    assert not kb.rehearse
+    with kb.rehearsal():
+        assert not kb.rehearsing() and not kb.active()
+        kb.build("op", [("k", *_record(tmp_path / "x", 0))])
+    assert not (tmp_path / "x").exists()
+
+
 @pytest.fixture
 def shared(monkeypatch, tmp_path):
     """Ranks that share their JIT builds through a directory."""
@@ -235,7 +391,10 @@ def shared(monkeypatch, tmp_path):
 
 def _shared_config(scope="here"):
     return BuildConfig(
-        strategy=BuildStrategy.SHARED, share_scope=lambda: scope, use_build_pool_in_warmup=True
+        strategy=BuildStrategy.SHARED,
+        share_scope=lambda: scope,
+        use_build_pool_in_warmup=True,
+        use_build_pool_in_rehearsal=True,
     )
 
 
@@ -305,16 +464,17 @@ def _ends_elsewhere(monkeypatch, path):
     """Once this rank's workers found its builds claimed, the other rank's build creates
     ``path`` (its done or failed mark)."""
     pool = BuildPool.get()
-    build = pool.build
+    submit = pool.submit
     timers = []
 
-    def build_then_end_elsewhere(builds, on_done=None):
-        results = build(builds, on_done)
+    def submit_then_end_elsewhere(builds, on_done=None):
+        batch = submit(builds, on_done)
+        batch.wait()
         timers.append(threading.Timer(0.5, lambda: open(path, "w").close()))
         timers[-1].start()
-        return results
+        return batch
 
-    monkeypatch.setattr(pool, "build", build_then_end_elsewhere)
+    monkeypatch.setattr(pool, "submit", submit_then_end_elsewhere)
     return timers
 
 
@@ -345,3 +505,35 @@ def test_a_rank_stops_waiting_for_a_build_that_failed_elsewhere(
         timer.join()
     # The op builds it on first use.
     assert not (tmp_path / "x").exists()
+
+
+def test_in_a_rehearsal_the_threads_split_shared_builds_with_the_other_ranks(
+    builder, shared, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TLLM_JIT_SHARE_WAIT_S", "60")
+    pool = BuildPool.get()
+    config = BuildConfig(
+        strategy=BuildStrategy.SHARED,
+        share_scope=lambda: "here",
+        use_build_pool_in_rehearsal=True,
+        thread_safe=True,
+    )
+    made = _claimed_elsewhere("made")
+    open(made.done, "w").close()  # Another rank made it.
+    theirs = _claimed_elsewhere("theirs")  # Another rank is making it.
+    builds = [(key, *_record(tmp_path / key, 1, config)) for key in ("mine", "made", "theirs")]
+    with pool.pass_scope(overlapped=True):
+        with builder.rehearsal():
+            builder.build("op", builds)
+        # The threads made only the build no other rank had claimed.
+        assert pool.threads.join() == {"built": 1, "present": 1, "claimed": 1}
+        timer = threading.Timer(0.5, lambda: open(theirs.done, "w").close())
+        timer.start()
+        builder.join()
+        # The join went on once the other rank's build had ended.
+        assert os.path.exists(theirs.done)
+    timer.join()
+    assert int((tmp_path / "mine").read_text().split()[1]) == os.getpid()
+    assert not (tmp_path / "made").exists() and not (tmp_path / "theirs").exists()
+    assert os.path.exists(kernel_builder._claim_files("op", "mine", "here").done)
+    assert (builder.stats("op").threads, builder.stats("op").elsewhere) == (1, 2)

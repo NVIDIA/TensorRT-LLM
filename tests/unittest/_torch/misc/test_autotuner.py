@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import weakref
+from collections import Counter
 from types import SimpleNamespace
 from typing import Any, List, Optional
 
@@ -46,7 +47,6 @@ from tensorrt_llm._torch.autotuner import (AutoTuner, DistributedTuningStrategy,
                                            OptimizationProfile, StaticDim,
                                            TunableRunner, TuningConfig,
                                            autotune)
-from tensorrt_llm._torch.build_pool import BuildStrategy
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.utils import (deep_gemm_jit_warmup_buckets,
                                        get_power_of_2_num_tokens_buckets,
@@ -1078,7 +1078,7 @@ def _distributed_worker_function(world_size, strategy):
     w = torch.randn(32, 64, device='cuda')
     inputs = [x, w]
 
-    if strategy == DistributedTuningStrategy.PARALLEL:
+    if strategy.tunes_in_parallel:
         # All ranks get the same set of tactics
         prefer_tactics = [0, 1, 2, 3]
     else:
@@ -1146,8 +1146,9 @@ def _distributed_worker_function(world_size, strategy):
     assert has_op_in_section(cache_data[f'rank_{rank}'], 'test_distributed_normal_gemm'), \
         f"rank {rank} should have test_distributed_normal_gemm"
 
-    if strategy == DistributedTuningStrategy.INDEPENDENT:
-        # Both ops use INDEPENDENT strategy, so no shared section
+    if strategy.tunes_independently:
+        # Both ops tune independently (INDEPENDENT_SHARED shares only its builds), so no shared
+        # section
         assert 'shared' not in cache_data or len(cache_data.get('shared', {})) == 0, \
             "shared should not be present or be empty for INDEPENDENT strategy"
         # Each rank should have 2 entries (the parameterized op + normal_gemm)
@@ -1179,13 +1180,13 @@ def _distributed_worker_function(world_size, strategy):
     if strategy == DistributedTuningStrategy.BROADCAST:
         # All ranks should select tactic 0
         assert best_tactic == 0, f"Rank {rank} with {strategy} should select tactic 0, got {best_tactic}"
-    elif strategy == DistributedTuningStrategy.INDEPENDENT:
+    elif strategy.tunes_independently:
         # Each rank should select the tactic it prefers
         assert best_tactic == rank, f"Rank {rank} with {strategy} should select tactic {rank}, got {best_tactic}"
     elif strategy == DistributedTuningStrategy.MERGE:
         # Because tactic 0 is slower, two ranks should always select tactic 1
         assert best_tactic == 1, f"Rank {rank} with {strategy} should select tactic 1, got {best_tactic}"
-    elif strategy == DistributedTuningStrategy.PARALLEL:
+    elif strategy.tunes_in_parallel:
         # Tactic 1 or 3 should be selected since they are faster.
         # TODO: This might not cover the case that rank1 tunes nothing
         assert best_tactic % 2 == 1, f"Rank {rank} with {strategy} should select tactic 1, got {best_tactic}"
@@ -1203,8 +1204,10 @@ def _distributed_worker_function(world_size, strategy):
     [
         DistributedTuningStrategy.BROADCAST,
         DistributedTuningStrategy.INDEPENDENT,
+        DistributedTuningStrategy.INDEPENDENT_SHARED,
         DistributedTuningStrategy.MERGE,
         DistributedTuningStrategy.PARALLEL,
+        DistributedTuningStrategy.PARALLEL_SHARED,
     ],
 )
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
@@ -2578,6 +2581,7 @@ def test_parallel_tactics_split_across_helix_cp_ranks(tp_size, cp_size):
 
     world_size = tp_size * cp_size
     tactics = list(range(11))
+    listed = {"profile": ([tactics], [[None] * len(tactics)])}
     shares = []
     for rank in range(world_size):
         tuner = autotuner.AutoTuner()
@@ -2589,18 +2593,15 @@ def test_parallel_tactics_split_across_helix_cp_ranks(tp_size, cp_size):
         tuner.setup_distributed_state(mapping, dist=object())
         assert tuner._is_distributed()
         assert tuner._tuning_group() == (world_size, rank)
-        shares.append(
-            tuner._maybe_parallelize_tactics(
-                tactics, DistributedTuningStrategy.PARALLEL))
-        assert tuner._maybe_parallelize_tactics(
-            tactics, DistributedTuningStrategy.MERGE) == tactics
+        plan, _, _ = tuner._plan_shares("op", listed, {"profile": 1})
+        shares.append(plan["profile"][0][1])
 
     # Every tactic is tuned on exactly one rank.
     assert sorted(t for share in shares for t in share) == tactics
 
 
 def test_parallel_tactics_split_skips_non_helix_cp_ranks():
-    """Non-Helix CP keeps the TP-only tuning group."""
+    """Non-Helix CP keeps the TP-only tuning group: a rank alone, which plans every tactic."""
     from tensorrt_llm.mapping import CpType
 
     tuner = autotuner.AutoTuner()
@@ -2613,27 +2614,9 @@ def test_parallel_tactics_split_skips_non_helix_cp_ranks():
     assert tuner._tuning_group() == (1, 0)
     assert not tuner._is_distributed()
     tactics = list(range(5))
-    assert tuner._maybe_parallelize_tactics(
-        tactics, DistributedTuningStrategy.PARALLEL) == tactics
-
-
-@pytest.mark.parametrize("num_tactics", [0, 1, 3, 15, 16, 17])
-@pytest.mark.parametrize("offset", [0, 1, 7, 15])
-def test_parallel_tactics_short_list_partitions_without_duplicates(
-        num_tactics: int, offset: int) -> None:
-    from types import SimpleNamespace
-
-    tactics = list(range(num_tactics))
-    shards = []
-    for rank in range(16):
-        tuner = SimpleNamespace(_is_distributed=lambda: True,
-                                _tuning_group=lambda: (16, rank))
-        selected = autotuner.AutoTuner._maybe_parallelize_tactics(
-            tuner, tactics, DistributedTuningStrategy.PARALLEL, offset=offset)
-        shards.append(selected)
-    assert sorted(tactic for shard in shards for tactic in shard) == tactics
-    assert max(map(len, shards)) - min(map(len, shards)) <= 1
-    assert sum(not shard for shard in shards) == max(0, 16 - num_tactics)
+    plan, _, _ = tuner._plan_shares("op", {"p": ([tactics], [[None] * 5])},
+                                    {"p": 1})
+    assert plan["p"][0][1] == tactics
 
 
 def test_profiling_cache_enum_tactic_roundtrip(tmp_path):
@@ -2882,15 +2865,43 @@ def test_failed_profiling_capture_moves_to_a_fresh_graph_pool(monkeypatch):
     assert tuner._profile_graph_pool is None
 
 
-def test_parallel_split_deals_pairs_across_runners(monkeypatch):
+class _SequentialDist:
+    """``tp_cp_allgather`` for fake ranks run one after another: a rank's n-th call returns the
+    n-th objects of the ranks run so far, in rank order, so the last rank's calls see every
+    rank's."""
+
+    def __init__(self, gathered: dict, rank: int):
+        self.gathered, self.rank = gathered, rank
+
+    def tp_cp_allgather(self, obj):
+        calls = self.gathered.setdefault(self.rank, [])
+        calls.append(obj)
+        n = len(calls) - 1
+        return [
+            self.gathered[r][n] for r in sorted(self.gathered)
+            if len(self.gathered[r]) > n
+        ]
+
+
+def _parallel_rank(gathered: dict, rank: int, group_size: int) -> AutoTuner:
+    """A tune-mode AutoTuner for ``rank`` of a tensor-parallel group of fake ranks."""
+    tuner = autotuner.AutoTuner()
+    tuner.setup_distributed_state(Mapping(world_size=group_size,
+                                          rank=rank,
+                                          tp_size=group_size),
+                                  dist=_SequentialDist(gathered, rank))
+    tuner.is_tuning_mode = True
+    return tuner
+
+
+def test_parallel_plan_shares_pairs_across_runners(monkeypatch):
     """PARALLEL shares the (runner, tactic) pairs of all runners evenly.
 
     Each rank of the group profiles only its share of a profile's pairs.
     Splitting each runner's tactics on its own would put the first tactic of
-    every runner on group rank 0, so ranks with low indices would build and
-    time most of the candidates while the others wait at the merge. With fewer
-    pairs than ranks, a rank dealt none logs no warning: the merge brings it
-    the winner.
+    every runner on the same rank, so some ranks would build and time most of
+    the candidates while the others wait at the merge. With fewer pairs than
+    ranks, a rank planned none logs no warning: the merge brings it the winner.
     """
 
     class ListedTacticsRunner(TunableRunner):
@@ -2919,51 +2930,40 @@ def test_parallel_split_deals_pairs_across_runners(monkeypatch):
     monkeypatch.setattr(autotuner.logger, "warning_once",
                         lambda *args, **kwargs: warnings.append(args))
     group_size = 4
-    op = "autotuner_test::parallel_deal"
     config = TuningConfig(
         distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL)
-    profile = OptimizationProfile([[StaticDim(8), StaticDim(64)]])
     x = torch.zeros(8, 64)
 
-    def deal(runners):
+    def share(op, runners):
         timed.clear()
+        gathered = {}
         for rank in range(group_size):
-            tuner = autotuner.AutoTuner()
-            tuner.setup_distributed_state(Mapping(world_size=group_size,
-                                                  rank=rank,
-                                                  tp_size=group_size),
-                                          dist=object())
-            # choose_one sets these up before it profiles.
-            tuner.stats.tuned_op_profiled_configs[op] = 0
-            tuner.stats.failed_profiling_count[op] = set()
-            tuner._profile_runners_impl(op, runners, [x], profile, config)
-        return tuner, [timed.get(rank, []) for rank in range(group_size)]
+            _parallel_rank(gathered, rank,
+                           group_size).choose_one(op, runners, config, [x])
+        return [timed.get(rank, []) for rank in range(group_size)]
 
     runners = [
         ListedTacticsRunner("cublas", 1),
         ListedTacticsRunner("direct", 7),
         ListedTacticsRunner("splitk", 3)
     ]
-    tuner, shares = deal(runners)
+    shares = share("autotuner_test::parallel_runners", runners)
     # Every pair is timed on exactly one rank, and the shares differ by at most one.
     assert sorted(pair for share in shares for pair in share) == sorted(
         (r.name, t) for r in runners for t in range(r.num_tactics))
     assert max(map(len, shares)) - min(map(len, shares)) <= 1, shares
-    # The deal starts at the profile's start rank.
-    start = tuner._parallel_deal_start(op, profile,
-                                       DistributedTuningStrategy.PARALLEL)
-    assert shares[start][0] == ("cublas", 0), (start, shares)
-    # Two pairs on four ranks: two ranks are dealt none and do not warn.
-    _, shares = deal([ListedTacticsRunner("direct", 2)])
+    # Two pairs on four ranks: two ranks are planned none and do not warn.
+    shares = share("autotuner_test::parallel_two_pairs",
+                   [ListedTacticsRunner("direct", 2)])
     assert sorted(map(len, shares)) == [0, 0, 1, 1], shares
     assert warnings == [], warnings
 
 
 @pytest.mark.parametrize("group_size", [2, 4, 16])
-def test_parallel_rank_dealt_no_pair_runs_the_merged_winner(
+def test_parallel_rank_planned_no_pair_runs_the_merged_winner(
         monkeypatch: pytest.MonkeyPatch, group_size: int) -> None:
     """choose_one on a PARALLEL rank that profiles nothing returns the winner
-    the group found: with one (runner, tactic) pair, all ranks the deal skips
+    the group found: with one (runner, tactic) pair, all ranks the plan skips
     get it from the merge without warning."""
 
     class SingleTacticRunner(TunableRunner):
@@ -2985,21 +2985,6 @@ def test_parallel_rank_dealt_no_pair_runs_the_merged_winner(
     monkeypatch.setattr(autotuner.logger, "warning_once",
                         lambda *args, **kwargs: warnings.append(args))
     gathered = {}
-
-    class _AllgatherDist:
-        """tp_cp_allgather of the ranks run so far, in rank order, matched call by call."""
-
-        def __init__(self, rank):
-            self.rank = rank
-
-        def tp_cp_allgather(self, obj):
-            calls = gathered.setdefault(self.rank, [])
-            calls.append(obj)
-            n = len(calls) - 1
-            return [
-                gathered[r][n] for r in sorted(gathered) if len(gathered[r]) > n
-            ]
-
     op = "autotuner_test::parallel_rank_without_pairs"
     config = TuningConfig(
         distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL)
@@ -3007,17 +2992,18 @@ def test_parallel_rank_dealt_no_pair_runs_the_merged_winner(
     inputs = [torch.zeros(8, 64), torch.zeros(64, 32)]
 
     def tuner_for(rank):
-        tuner = autotuner.AutoTuner()
-        tuner.setup_distributed_state(Mapping(world_size=group_size,
-                                              rank=rank,
-                                              tp_size=group_size),
-                                      dist=_AllgatherDist(rank))
-        tuner.is_tuning_mode = True
-        return tuner
+        return _parallel_rank(gathered, rank, group_size)
 
     profile = tuner_for(0)._optimization_profiles(config, inputs)[0]
-    profiling_rank = tuner_for(0)._parallel_deal_start(
-        op, profile, DistributedTuningStrategy.PARALLEL)
+
+    def planned_share(rank):
+        plan = tuner_for(rank)._plan_parallel_call(op, [runner], [profile],
+                                                   inputs, config,
+                                                   lambda p: True, set())
+        return plan[profile.get_opt_shapes()][0][1]
+
+    profiling_rank = next(rank for rank in range(group_size)
+                          if planned_share(rank))
     results = {}
     ranks = [profiling_rank
              ] + [rank for rank in range(group_size) if rank != profiling_rank]
@@ -3028,14 +3014,328 @@ def test_parallel_rank_dealt_no_pair_runs_the_merged_winner(
     assert warnings == [], warnings
 
 
+def _call_items(profiles):
+    """The items of a PARALLEL plan of a call's ``profiles`` (opt shapes, tactics per runner),
+    each costing 1 + its size over the largest, with no kernel to build."""
+    sizes = {
+        shapes: sum(math.prod(shape) for shape in shapes)
+        for shapes, _ in profiles
+    }
+    largest = max(sizes.values())
+    return [((shapes, r, t), 1.0 + sizes[shapes] / largest, None)
+            for shapes, counts in profiles for r, count in enumerate(counts)
+            for t in range(count)]
+
+
+@pytest.mark.parametrize("group_size", [1, 2, 3, 8])
+def test_parallel_plan_times_each_item_once_and_balances_its_cost(
+        group_size: int) -> None:
+    """A PARALLEL plan gives every (profile, runner, tactic) item one rank, the same for any
+    order of the items; the busiest rank ends within one item of an even share, and the largest
+    items go to different ranks."""
+    profiles = [(((m, 64), (64, 32)), [3, 2]) for m in (1, 8, 64, 512, 4096)]
+    items = _call_items(profiles)
+    owners, loads = autotuner.plan_parallel_items("op", items, group_size)
+    assert set(owners) == {item_id for item_id, _, _ in items}
+    assert set(owners.values()) <= set(range(group_size))
+    assert autotuner.plan_parallel_items("op", items[::-1],
+                                         group_size) == (owners, loads)
+    # An item costs at most 2: 1 for timing it and 1 for the largest kernel.
+    assert max(loads) <= sum(loads) / group_size + 2.0 + 1e-9, loads
+    largest, counts = profiles[-1]
+    largest_owners = [
+        owners[(largest, r, t)] for r, count in enumerate(counts)
+        for t in range(count)
+    ]
+    assert len(set(largest_owners)) == min(group_size, len(largest_owners))
+
+
+@pytest.mark.parametrize("num_items, group_size", [(0, 16), (1, 16), (3, 8),
+                                                   (8, 8), (13, 4), (15, 16),
+                                                   (16, 16), (17, 16)])
+def test_parallel_plan_deals_items_of_one_cost_evenly(num_items: int,
+                                                      group_size: int) -> None:
+    """Items of one cost are dealt evenly: each to one rank, the ranks' counts differing by at
+    most one, and ranks are left without items only when there are fewer items than ranks."""
+    owners, _ = autotuner.plan_parallel_items("op", [(t, 1.0, None)
+                                                     for t in range(num_items)],
+                                              group_size)
+    counts = Counter(owners.values())
+    per_rank = [counts[rank] for rank in range(group_size)]
+    assert sorted(owners) == list(range(num_items))
+    assert max(per_rank) - min(per_rank) <= 1, per_rank
+    assert per_rank.count(0) == max(0, group_size - num_items), per_rank
+
+
+def test_parallel_plans_of_single_profiles_start_on_different_ranks() -> None:
+    """The plans of single items (a GEMM tuned at one exact shape per call) do not all start on
+    the same rank."""
+    first = {
+        autotuner.plan_parallel_items(f"op:{m}", [("item", 1.0, None)],
+                                      8)[0]["item"]
+        for m in range(1, 65)
+    }
+    assert len(first) > 1, first
+
+
+def test_parallel_plan_keeps_the_items_of_a_kernel_on_one_rank() -> None:
+    """The items of one kernel go to one rank, which builds it once, and items that build nothing
+    fill in around them. A kernel of more items than an even share is split into parts that
+    balance the ranks, each part building it."""
+    build = autotuner._PLAN_BUILD_COST
+    items = ([((k, m), 1.0, f"tile{k}") for k in range(6)
+              for m in range(16)] + [(("cutlass", m), 1.0, None)
+                                     for m in range(64)])
+    owners, loads = autotuner.plan_parallel_items("pass", items, 4)
+    for k in range(6):
+        assert len({owners[(k, m)] for m in range(16)}) == 1, k
+    assert sum(loads) == pytest.approx(len(items) + 6 * build)
+    assert max(loads) <= sum(loads) / 4 + 16 + build, loads
+    owners, loads = autotuner.plan_parallel_items("pass", [(m, 1.0, "tile")
+                                                           for m in range(400)],
+                                                  4)
+    assert sorted(Counter(owners.values()).values()) == [100] * 4
+    assert loads == [100 + build] * 4
+
+
+def test_parallel_plan_of_a_call_times_each_pair_once_and_merges_the_fastest(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under PARALLEL the ranks of the group time the pairs one plan of the whole call gives
+    them, together every pair of every profile once, and the merge keeps each profile's fastest
+    pair."""
+    group_size, num_tactics = 4, 5
+
+    class FiveTacticRunner(TunableRunner):
+
+        def get_valid_tactics(self, inputs, profile, **kwargs) -> List[int]:
+            return list(range(num_tactics))
+
+        def forward(self, /, inputs, *, tactic: int = -1, **kwargs):
+            return inputs[0]
+
+    def seconds(rows: int, tactic: int) -> float:
+        return 1.0 + (3 * tactic + rows) % num_tactics
+
+    timed = []
+
+    def record_pair(self, runner, inputs, tactic, **kwargs):
+        timed.append((self._tuning_group()[1], inputs[0].shape[0], tactic))
+        return seconds(inputs[0].shape[0], tactic)
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", record_pair)
+    op = "autotuner_test::parallel_call_plan"
+    config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (1, 2, 4, 8)), ),
+        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL)
+    runner = FiveTacticRunner()
+    inputs = [torch.zeros(8, 64), torch.zeros(64, 32)]
+    gathered, tuners = {}, []
+    for rank in range(group_size):
+        tuner = _parallel_rank(gathered, rank, group_size)
+        tuner.choose_one(op, [runner], config, inputs)
+        tuners.append(tuner)
+    profiles = tuners[0]._optimization_profiles(config, inputs)
+    # Each rank timed what its plan of the call gives it: together, every pair once.
+    for rank, tuner in enumerate(tuners):
+        plan = tuner._plan_parallel_call(op, [runner], profiles, inputs, config,
+                                         lambda p: True, set())
+        assert sorted((m, t) for r, m, t in timed if r == rank) == sorted(
+            (shapes[0][0], t) for shapes, per_runner in plan.items()
+            for t in per_runner[0][1]), rank
+    assert sorted((m, t) for _, m, t in timed) == sorted(
+        (p.get_opt_shapes()[0][0], t) for p in profiles
+        for t in range(num_tactics))
+    # The last rank's merge sees every rank's entries.
+    for p in profiles:
+        rows = p.get_opt_shapes()[0][0]
+        _, _, tactic, _ = tuners[-1].profiling_cache.search_cache(
+            op, [runner],
+            p.get_opt_shapes(),
+            config,
+            apply_map_to_tuning_buckets=False)
+        assert tactic == min(range(num_tactics),
+                             key=lambda t: seconds(rows, t)), (rows, tactic)
+
+
+class _PassRunner(TunableRunner):
+    """Five tactics whose times (``_pass_seconds``) depend on the row count. Its forward runs
+    only to prime a cached winner (the tests replace the timing), and records it."""
+
+    primes_cached_tactics = True
+
+    def __init__(self):
+        self.primed = []
+
+    def unique_id(self):
+        # The same on every rank, whatever it primed.
+        return ()
+
+    def get_valid_tactics(self, inputs, profile, **kwargs) -> List[int]:
+        return list(range(5))
+
+    def forward(self, /, inputs, *, tactic: int = -1, **kwargs):
+        self.primed.append((inputs[0].shape[0], tactic))
+        return inputs[0]
+
+
+def _pass_seconds(rows: int, tactic: int) -> float:
+    return 1.0 + (3 * tactic + rows) % 5
+
+
+def _pass_fastest(rows: int) -> int:
+    return min(range(5), key=lambda tactic: _pass_seconds(rows, tactic))
+
+
+def _record_pass_timings(monkeypatch: pytest.MonkeyPatch) -> list:
+    """The (rank, rows, tactic) items the AutoTuners time, as ``_pass_seconds`` gives them."""
+    timed = []
+
+    def record_pair(self, runner, inputs, tactic, **kwargs):
+        timed.append((self._tuning_group()[1], inputs[0].shape[0], tactic))
+        return _pass_seconds(inputs[0].shape[0], tactic)
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", record_pair)
+    return timed
+
+
+_PASS_CONFIG = TuningConfig(
+    distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL)
+
+
+def _pass_inputs(rows: int, weight: torch.Tensor) -> List[torch.Tensor]:
+    return [torch.zeros(rows, 64), weight]
+
+
+def _pass_entry(tuner: AutoTuner, op: str, runner: TunableRunner, rows: int,
+                weight: torch.Tensor) -> tuple:
+    """(hit, tactic) of ``tuner``'s cache for a call of ``rows`` rows."""
+    shapes = tuner._optimization_profiles(
+        _PASS_CONFIG, _pass_inputs(rows, weight))[0].get_opt_shapes()
+    hit, _, tactic, _ = tuner.profiling_cache.search_cache(
+        op, [runner], shapes, _PASS_CONFIG, apply_map_to_tuning_buckets=False)
+    return hit, tactic
+
+
+@pytest.mark.parametrize("group_size", [2, 4])
+def test_a_tuning_pass_plans_the_parallel_calls_of_every_shape_at_its_end(
+        monkeypatch: pytest.MonkeyPatch, group_size: int) -> None:
+    """In a tuning pass, a PARALLEL call times nothing and makes no collective call: it returns
+    the fallback tactic. At the pass's end one all-gather and one plan give each rank its share
+    of every shape the pass called, each (shape, tactic) is timed once across the group, one
+    merge keeps each shape's fastest, and the winners are primed."""
+    timed = _record_pass_timings(monkeypatch)
+    op = "autotuner_test::tuning_pass"
+    weight = torch.nn.Parameter(torch.zeros(64, 32), requires_grad=False)
+    rows = (1, 2, 3, 5, 8)
+    gathered, tuners, runners = {}, [], []
+    for rank in range(group_size):
+        tuner, runner = _parallel_rank(gathered, rank,
+                                       group_size), _PassRunner()
+        timed_before = len(timed)
+        with tuner.tuning_pass("test"):
+            # A later call of a shape (another layer's) adds nothing.
+            for m in rows * 2:
+                assert tuner.choose_one(op, [runner], _PASS_CONFIG,
+                                        _pass_inputs(m, weight)) == (runner, -1)
+            assert rank not in gathered and len(timed) == timed_before
+            assert not runner.primed
+        # The agreement and the merge.
+        assert len(gathered[rank]) == 2, gathered[rank]
+        tuners.append(tuner)
+        runners.append(runner)
+    assert Counter((m, t) for _, m, t in timed) == Counter(
+        (m, t) for m in rows for t in range(5))
+    for m in rows:
+        assert _pass_entry(tuners[-1], op, runners[-1], m,
+                           weight) == (True, _pass_fastest(m)), m
+    assert {t
+            for _, t in runners[-1].primed} == {_pass_fastest(m)
+                                                for m in rows}
+    # The calls that follow the pass find their tactics.
+    tuners[-1].is_tuning_mode = False
+    assert tuners[-1].choose_one(op, [runners[-1]], _PASS_CONFIG,
+                                 _pass_inputs(3, weight))[1] == _pass_fastest(3)
+
+
+def test_a_tuning_pass_tunes_what_any_rank_missed_and_a_rank_alone_in_full(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The end of a pass tunes every shape some rank of the group missed, also on a rank that had
+    it cached; a shape only some ranks called (attention DP) is timed in full on those ranks."""
+    timed = _record_pass_timings(monkeypatch)
+    op = "autotuner_test::tuning_pass_agreement"
+    weight = torch.nn.Parameter(torch.zeros(64, 32), requires_grad=False)
+    gathered = {}
+    # Rank 1 misses 4 rows; rank 0 has them cached and also calls 6 rows, which rank 1 never does.
+    # Fake ranks run in turn, so the rank that misses runs first.
+    rank1 = _parallel_rank(gathered, 1, 2)
+    with rank1.tuning_pass("test"):
+        rank1.choose_one(op, [_PassRunner()], _PASS_CONFIG,
+                         _pass_inputs(4, weight))
+    rank0, runner = _parallel_rank(gathered, 0, 2), _PassRunner()
+    shapes = rank0._optimization_profiles(_PASS_CONFIG, _pass_inputs(
+        4, weight))[0].get_opt_shapes()
+    rank0.profiling_cache[rank0.profiling_cache.get_cache_key(
+        op, runner, shapes, _PASS_CONFIG,
+        apply_map_to_tuning_buckets=False)] = (0, 2, 9.0)
+    with rank0.tuning_pass("test"):
+        assert rank0.choose_one(op, [runner], _PASS_CONFIG,
+                                _pass_inputs(4, weight)) == (runner, 2)
+        rank0.choose_one(op, [runner], _PASS_CONFIG, _pass_inputs(6, weight))
+    assert Counter((m, t) for _, m, t in timed if m == 4) == Counter(
+        (4, t) for t in range(5))
+    assert sorted(
+        (r, t) for r, m, t in timed if m == 6) == [(0, t) for t in range(5)]
+    for m in (4, 6):
+        assert _pass_entry(rank0, op, runner, m,
+                           weight) == (True, _pass_fastest(m)), m
+
+
+def test_a_tuning_pass_leaves_other_calls_as_they_are(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pass defers only the PARALLEL calls of a group: an INDEPENDENT call, a call made while
+    profiling and a call on a rank alone tune at once. A pass inside another joins it, and a pass
+    that raises tunes nothing at its end."""
+    timed = _record_pass_timings(monkeypatch)
+    weight = torch.nn.Parameter(torch.zeros(64, 32), requires_grad=False)
+    gathered = {}
+    tuner = _parallel_rank(gathered, 0, 2)
+    with tuner.tuning_pass("outer"), tuner.tuning_pass("inner"):
+        tuner.choose_one("autotuner_test::pass_independent", [_PassRunner()],
+                         TuningConfig(), _pass_inputs(4, weight))
+        assert len(timed) == 5 and 0 not in gathered
+        tuner._profiling_depth = 1
+        tuner.choose_one("autotuner_test::pass_nested", [_PassRunner()],
+                         _PASS_CONFIG, _pass_inputs(4, weight))
+        tuner._profiling_depth = 0
+        # Its planned share, then the merge.
+        assert len(timed) > 5 and len(gathered[0]) == 1
+    # The outer pass's end alone: an agreement that finds nothing to tune.
+    assert len(gathered[0]) == 2
+    alone = autotuner.AutoTuner()
+    alone.is_tuning_mode = True
+    timed_before = len(timed)
+    with alone.tuning_pass("alone"):
+        alone.choose_one("autotuner_test::pass_alone", [_PassRunner()],
+                         _PASS_CONFIG, _pass_inputs(4, weight))
+        assert len(timed) == timed_before + 5
+    gathered.clear()
+    failing = _parallel_rank(gathered, 0, 2)
+    with pytest.raises(RuntimeError, match="pass failed"):
+        with failing.tuning_pass("failing"):
+            failing.choose_one("autotuner_test::pass_failing", [_PassRunner()],
+                               _PASS_CONFIG, _pass_inputs(4, weight))
+            raise RuntimeError("pass failed")
+    assert gathered == {} and failing._tuning_pass is None
+
+
 def _parallel_rank1_timings(
         monkeypatch: pytest.MonkeyPatch, op: str, config: TuningConfig,
         rows: int,
         peer_rows: int) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
     """What rank 1 of a PARALLEL group of two times in a tune-mode ``choose_one`` of ``rows``
     rows while rank 0 tunes a call of ``peer_rows`` rows and has nothing cached: the tactics
-    it times for each profile (by row count), and the share of them a deal of that profile
-    gives it."""
+    it times for each profile (by row count), and its share of the profiles both ranks tune,
+    from one plan of them."""
 
     class FourTacticRunner(TunableRunner):
 
@@ -3054,66 +3354,78 @@ def _parallel_rank1_timings(
 
     monkeypatch.setattr(AutoTuner, "_profile_single_kernel", record_pair)
     tuner = autotuner.AutoTuner()
+    peer = [
+        p.get_opt_shapes() for p in tuner._optimization_profiles(
+            config, [torch.zeros(peer_rows, 64)])
+    ]
 
     class PeerDist:
 
         def tp_cp_allgather(self, obj: Any) -> list:
             # A tuple: the profiles each rank tunes and their cache hits.
             if isinstance(obj, tuple):
-                keys = [
-                    p.get_opt_shapes() for p in tuner._optimization_profiles(
-                        config, [torch.zeros(peer_rows, 64)])
-                ]
-                return [(keys, [False] * len(keys)), obj]
+                return [(peer, [False] * len(peer)), obj]
             return [obj, obj]
 
     tuner.setup_distributed_state(Mapping(world_size=2, rank=1, tp_size=2),
                                   dist=PeerDist())
     tuner.is_tuning_mode = True
     inputs = [torch.zeros(rows, 64)]
-    tuner.choose_one(op, [FourTacticRunner()], config, inputs)
+    runner = FourTacticRunner()
+    tuner.choose_one(op, [runner], config, inputs)
+    both = [
+        p for p in tuner._optimization_profiles(config, inputs)
+        if p.get_opt_shapes() in peer
+    ]
+    plan = tuner._plan_parallel_call(op, [runner], both, inputs, config,
+                                     lambda p: True, set())
     shares = {
-        p.get_opt_shapes()[0][0]:
-        tuner._maybe_parallelize_tactics(
-            [0, 1, 2, 3],
-            DistributedTuningStrategy.PARALLEL,
-            offset=tuner._parallel_deal_start(
-                op, p, DistributedTuningStrategy.PARALLEL))
-        for p in tuner._optimization_profiles(config, inputs)
+        shapes[0][0]: per_runner[0][1]
+        for shapes, per_runner in plan.items()
     }
     return timed, shares
 
 
 @pytest.mark.parametrize("rows,peer_rows", [(8, 8), (16, 24)])
-def test_parallel_deals_only_profiles_every_rank_profiles(
+def test_parallel_plans_only_profiles_every_rank_profiles(
         monkeypatch: pytest.MonkeyPatch, rows: int, peer_rows: int) -> None:
-    """Under PARALLEL a rank times its share of a profile's (runner, tactic) pairs only when
-    every rank of the group profiles it. With attention DP the ranks profile their own row
+    """Under PARALLEL a rank times its planned share of a profile's (runner, tactic) pairs only
+    when every rank of the group profiles it. With attention DP the ranks profile their own row
     counts: a profile another rank does not profile is timed in full here."""
     config = TuningConfig(
         distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL)
     timed, shares = _parallel_rank1_timings(
-        monkeypatch, "autotuner_test::parallel_deal_shared_profiles", config,
+        monkeypatch, "autotuner_test::parallel_plan_shared_profiles", config,
         rows, peer_rows)
-    assert len(shares[rows]) == 2, shares
-    expected = shares[rows] if rows == peer_rows else [0, 1, 2, 3]
-    assert timed == {rows: expected}, timed
+    if rows == peer_rows:
+        # Four pairs of one cost on two ranks: two each.
+        assert len(shares[rows]) == 2, shares
+        assert timed == {rows: shares[rows]}, timed
+    else:
+        assert shares == {}, shares
+        assert timed == {rows: [0, 1, 2, 3]}, timed
 
 
-def test_parallel_deals_each_bucket_profile_on_its_own(
+def test_parallel_plans_the_bucket_profiles_every_rank_tunes(
         monkeypatch: pytest.MonkeyPatch) -> None:
-    """A call with dynamic buckets tunes one profile per bucket, and each is dealt or timed in
-    full on its own: the buckets both ranks tune are dealt, and the row count only this rank
-    has (attention DP) is timed in full."""
+    """A call with dynamic buckets tunes one profile per bucket: one plan of the buckets both
+    ranks tune gives this rank its share of each, and the row count only this rank has
+    (attention DP) is timed in full."""
     config = TuningConfig(
         dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (8, 16)), ),
         distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL)
     timed, shares = _parallel_rank1_timings(
-        monkeypatch, "autotuner_test::parallel_deal_bucket_profiles", config,
+        monkeypatch, "autotuner_test::parallel_plan_bucket_profiles", config,
         24, 40)
-    assert sorted(shares) == [8, 16, 24], shares
-    assert len(shares[8]) == len(shares[16]) == 2, shares
-    assert timed == {8: shares[8], 16: shares[16], 24: [0, 1, 2, 3]}, timed
+    assert sorted(shares) == [8, 16], shares
+    # Eight pairs on two ranks, balanced by their cost: four each.
+    assert sum(map(len, shares.values())) == 4, shares
+    assert timed == {
+        **{
+            m: tactics
+            for m, tactics in shares.items() if tactics
+        }, 24: [0, 1, 2, 3]
+    }, timed
 
 
 def test_parallel_search_cache_picks_fastest_runner():
@@ -3127,8 +3439,11 @@ def test_parallel_search_cache_picks_fastest_runner():
         GemmRunnerWithAttributes(block_size=128, num_warps=4)
     ]
     shapes = (torch.Size([M, 64]), torch.Size([64, 128]))
-    for strategy, expected in ((DistributedTuningStrategy.PARALLEL, 1),
-                               (DistributedTuningStrategy.INDEPENDENT, 0)):
+    for strategy, expected in (
+        (DistributedTuningStrategy.PARALLEL, 1),
+        (DistributedTuningStrategy.PARALLEL_SHARED, 1),
+        (DistributedTuningStrategy.INDEPENDENT, 0),
+    ):
         config = TuningConfig(distributed_tuning_strategy=strategy)
         cache = autotuner.AutoTunerProfilingCache()
         for runner, tactic, ms in ((runners[0], 0, 2.0), (runners[1], 1, 1.0)):
@@ -3137,33 +3452,6 @@ def test_parallel_search_cache_picks_fastest_runner():
         hit, runner_id, tactic, _ = cache.search_cache(
             "autotuner_test::parallel_lookup", runners, shapes, config)
         assert hit and runner_id == expected, (strategy, runner_id)
-
-
-def test_parallel_deal_start_is_stable_and_spread():
-    """Each profile's PARALLEL deal starts at a rank derived from the op and
-    the shapes: the same on every rank and in every process, and spread over
-    the group so a runner's costly tactics do not land on the same ranks."""
-    group_size = 16
-    starts = []
-    for m in range(1, 129):
-        profile = autotuner.OptimizationProfile(
-            [[autotuner.StaticDim(m),
-              autotuner.StaticDim(7168)],
-             [autotuner.StaticDim(7168),
-              autotuner.StaticDim(2048)]])
-        per_rank = set()
-        for rank in range(group_size):
-            tuner = autotuner.AutoTuner()
-            tuner.setup_distributed_state(Mapping(world_size=group_size,
-                                                  rank=rank,
-                                                  tp_size=group_size),
-                                          dist=object())
-            per_rank.add(
-                tuner._parallel_deal_start("autotuner_test::deal", profile,
-                                           DistributedTuningStrategy.PARALLEL))
-        assert len(per_rank) == 1, (m, per_rank)
-        starts.append(per_rank.pop())
-    assert set(starts) == set(range(group_size)), sorted(set(starts))
 
 
 def test_shared_builds_set_aside_profiles_built_elsewhere(
@@ -3206,7 +3494,8 @@ def test_shared_builds_set_aside_profiles_built_elsewhere(
     op = "autotuner_test::shared_builds"
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, (1, 2, 4, 8)), ),
-                          build_strategy=BuildStrategy.SHARED)
+                          distributed_tuning_strategy=DistributedTuningStrategy.
+                          INDEPENDENT_SHARED)
     real_claim = jit_share.SharedSweep.claim
     # Another rank holds the claim on the last profile (M = 8) and has run it.
     monkeypatch.setattr(jit_share.SharedSweep, "claim",
@@ -3265,7 +3554,8 @@ def test_shared_builds_set_aside_a_timed_profile_whose_kernel_is_busy(
     op = "autotuner_test::shared_builds_timed_busy"
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, (1, 2, 4)), ),
-                          build_strategy=BuildStrategy.SHARED)
+                          distributed_tuning_strategy=DistributedTuningStrategy.
+                          INDEPENDENT_SHARED)
     runners = [MixedTacticsRunner()]
     with autotune():
         tuner.choose_one(op, runners, config,
@@ -3651,14 +3941,16 @@ def test_tuning_in_a_build_pass_shares_through_the_pool_store_not_a_refused_dir(
     assert not (tmp_path / "refused").exists()
 
 
+@pytest.mark.parametrize("shared_kernel", [False, True],
+                         ids=["kernel_per_profile", "kernel_of_all_profiles"])
 @pytest.mark.parametrize("workers_on", [False, True])
-def test_build_across_ranks_runs_only_claimed_items(monkeypatch, tmp_path,
-                                                    tune_mode_workers,
-                                                    workers_on):
-    """With several tactics under INDEPENDENT tuning, a build pass runs each
-    (profile, runner, tactic) this process claims once, before profiling, and
-    leaves the items other processes claimed to them; profiling then times
-    every pair. A runner that cannot go to the worker processes (a local class)
+def test_build_across_ranks_runs_only_claimed_builds(monkeypatch, tmp_path,
+                                                     tune_mode_workers,
+                                                     workers_on, shared_kernel):
+    """With several tactics under INDEPENDENT_SHARED tuning, a build pass runs each distinct build
+    (``TunableRunner.build_key``) this process claims once, before profiling, on the first
+    profile that needs it, and leaves the builds other processes claimed to them; profiling
+    then times every pair. A runner that cannot go to the worker processes (a local class)
     takes the same pass with them on."""
     tune_mode_workers.enabled = workers_on
     ran: List[tuple] = []
@@ -3673,6 +3965,11 @@ def test_build_across_ranks_runs_only_claimed_items(monkeypatch, tmp_path,
                               profile: OptimizationProfile,
                               **kwargs) -> List[int]:
             return [0, 1]
+
+        def build_key(self, inputs, profile, tactic, **kwargs):
+            if shared_kernel:
+                return ("kernel", tactic)
+            return super().build_key(inputs, profile, tactic, **kwargs)
 
         def forward(self,
                     /,
@@ -3691,23 +3988,92 @@ def test_build_across_ranks_runs_only_claimed_items(monkeypatch, tmp_path,
     monkeypatch.setattr(jit_share, "enabled", lambda: True)
     monkeypatch.setattr(jit_share, "start_fraction", lambda: 0.0)
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
-    real_claim = jit_share.SharedSweep.claim
-    # Other processes hold the odd items.
-    monkeypatch.setattr(jit_share.SharedSweep, "claim",
-                        lambda self, k: k % 2 == 0 and real_claim(self, k))
+    op = "autotuner_test::build_across_ranks"
+    runner = TwoTacticRunner()
+    # Other processes hold the builds of tactic 1.
+    for m in (2, 4):
+        profile = OptimizationProfile([[StaticDim(m), StaticDim(64)]])
+        [claim] = autotuner._tune_build_claims(
+            [repr((op, runner.build_key(None, profile, 1)))])
+        open(claim.claim, "w").close()
     tuner = AutoTuner.get()
     tuner.clear_cache()
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(0, 0,
                                                                   (2, 4)), ),
-                          build_strategy=BuildStrategy.SHARED,
+                          distributed_tuning_strategy=DistributedTuningStrategy.
+                          INDEPENDENT_SHARED,
                           use_build_pool_in_warmup=workers_on)
     with tune_mode_workers.pass_scope(), autotune():
-        tuner.choose_one("autotuner_test::build_across_ranks",
-                         [TwoTacticRunner()], config,
+        tuner.choose_one(op, [runner], config,
                          [torch.zeros(4, 64, device="cuda")])
-    # Items: (2, 0), (2, 1), (4, 0), (4, 1); this process holds 0 and 2.
-    assert ran == [(2, 0), (4, 0)], ran
+    # Profiles M = 2, 4: tactic 0's builds run here, on M = 2 alone when the profiles share
+    # its kernel.
+    assert ran == ([(2, 0)] if shared_kernel else [(2, 0), (4, 0)]), ran
     assert sorted(timed) == [(2, 0), (2, 1), (4, 0), (4, 1)], timed
+
+
+def test_build_across_ranks_splits_the_builds_of_profiles_ranks_share(
+        monkeypatch, tmp_path):
+    """Ranks that tune different profiles (attention DP) split the builds of the profiles they
+    share: a rank leaves a build another rank claimed to it, whatever profiles that rank
+    tunes."""
+    ran: List[tuple] = []
+
+    class TwoTacticRunner(TunableRunner):
+
+        def unique_id(self):
+            return ()
+
+        def get_valid_tactics(self, inputs, profile, **kwargs):
+            return [0, 1]
+
+        def forward(self, /, inputs, *, tactic=-1, **kwargs):
+            ran.append((inputs[0].shape[0], tactic))
+            return inputs[0]
+
+    monkeypatch.setattr(jit_share, "enabled", lambda: True)
+    monkeypatch.setattr(jit_share, "start_fraction", lambda: 0.0)
+    monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
+    tuner = AutoTuner.get()
+    runner = TwoTacticRunner()
+    # One rank tunes M = 2, 4, the next M = 4, 8 (each also tunes its input's rows).
+    for buckets in ((2, 4), (4, 8)):
+        x = torch.zeros(buckets[-1], 64, device="cuda")
+        config = TuningConfig(
+            dynamic_tensor_specs=(DynamicTensorSpec(0, 0, buckets), ),
+            distributed_tuning_strategy=DistributedTuningStrategy.
+            INDEPENDENT_SHARED)
+        tuner._build_across_ranks("autotuner_test::ranks_share_profiles",
+                                  [runner],
+                                  tuner._optimization_profiles(config, [x]),
+                                  [x], config, lambda p: True)
+    assert ran == [(2, 0), (2, 1), (4, 0), (4, 1), (8, 0), (8, 1)], ran
+
+
+def test_cached_kernel_build_key_names_the_class_that_holds_the_cache():
+    """A runner's ``cached_kernel_build_key`` names the class whose ``kernel_cache`` it uses:
+    a subclass that keeps its kernels in its parent's cache builds the parent's kernels, one
+    with a cache of its own builds its own."""
+
+    class Base(TunableRunner):
+        kernel_cache = {}
+
+        def get_valid_tactics(self, inputs, profile, **kwargs):
+            return [0]
+
+        def forward(self, /, inputs, *, tactic=-1, **kwargs):
+            return inputs[0]
+
+    class SameCache(Base):
+        pass
+
+    class OwnCache(Base):
+        kernel_cache = {}
+
+    base, same, own = (cls().cached_kernel_build_key("key")
+                       for cls in (Base, SameCache, OwnCache))
+    assert base == same != own
+    assert own[1] == "key"
 
 
 def test_jit_share_salt_ignores_file_times(tmp_path):
@@ -3932,7 +4298,7 @@ def test_default_parallel_jit_warmup_threads(monkeypatch, host_cpus, affinity,
 @pytest.mark.parametrize("sharing", [False, True])
 def test_the_warmup_pool_runs_the_profiles_this_process_claims(
         monkeypatch, tmp_path, sharing):
-    """An op with both parallel_jit_warmup and the SHARED build strategy runs
+    """An op with both parallel_jit_warmup and INDEPENDENT_SHARED tuning runs
     its sweep on the warmup pool. When the processes share their JIT builds,
     the pool runs only the profiles this process claims; the profiling then
     runs every profile on the calling thread, a profile another process claimed
@@ -3953,7 +4319,8 @@ def test_the_warmup_pool_runs_the_profiles_this_process_claims(
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, buckets), ),
                           parallel_jit_warmup=4,
-                          build_strategy=BuildStrategy.SHARED)
+                          distributed_tuning_strategy=DistributedTuningStrategy.
+                          INDEPENDENT_SHARED)
     x = torch.randn(128, 64, device="cuda")
     w = torch.randn(64, 128, device="cuda")
     caller = threading.get_ident()
@@ -4043,6 +4410,41 @@ def test_tune_mode_builds_every_tactic_in_worker_processes_before_profiling(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_tune_mode_builds_each_kernel_once_and_leaves_claimed_ones_to_their_ranks(
+        tune_mode_workers, tmp_path, monkeypatch):
+    """With shared JIT builds, tune mode has the rank's workers build each distinct build once
+    (a ``SharedKernelRunner``'s tactics compile one kernel for every profile), on the first
+    profile that needs it; a build another rank claimed takes no worker here."""
+    import autotuner_worker_targets as targets
+
+    builds = tmp_path / "builds"
+    builds.mkdir()
+    monkeypatch.setattr(jit_share, "enabled", lambda: True)
+    monkeypatch.setattr(jit_share, "start_fraction", lambda: 0.0)
+    monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path / "share"))
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    runner = targets.SharedKernelRunner(str(builds))
+    op = "test::builds_each_kernel_once"
+    [theirs] = autotuner._tune_build_claims(
+        [repr((op, runner.build_key(None, None, 1)))])
+    open(theirs.claim, "w").close()
+    config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (1, 2, 4)), ),
+        distributed_tuning_strategy=DistributedTuningStrategy.
+        INDEPENDENT_SHARED,
+        use_build_pool_in_warmup=True,
+    )
+    with tune_mode_workers.pass_scope(), autotune():
+        tuner.choose_one(op, [runner], config,
+                         [torch.randn(4, 8, device="cuda")])
+    assert os.listdir(builds) == ["m1-t0"]
+    assert int((builds / "m1-t0").read_text()) != os.getpid()
+    assert tune_mode_workers.counts() == {"built": 1, "claimed": 1}
+    tuner.clear_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_a_worker_frees_the_gpu_memory_of_a_build_once_it_ends(
         tune_mode_workers, tmp_path):
     """A build that runs a kernel to compile it allocates on the rank's GPU in the worker: the
@@ -4093,6 +4495,69 @@ def test_small_inputs_of_any_dtype_reach_a_worker_with_their_values(
     assert result.status == "built", result.error
     assert path.read_bytes() == b"".join(
         t.view(torch.uint8).cpu().numpy().tobytes() for t in tensors)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_the_build_state_queues_every_tactic_on_the_workers_and_times_none(
+        tune_mode_workers, tmp_path, monkeypatch):
+    """In the build state (a rehearsal's, beside the checkpoint load), choose_one queues the
+    builds of every (profile, tactic) the op's tuning would time on the worker processes, times
+    none, and returns the tactic the op runs now; join_builds waits for the builds."""
+    import autotuner_worker_targets as targets
+
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    runner = targets.RecordingRunner(str(tmp_path))
+    config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (1, 2, 4)), ),
+        use_build_pool_in_rehearsal=True,
+    )
+    x = torch.randn(4, 8, device="cuda")
+    timed = []
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel",
+                        lambda self, *args, **kwargs: timed.append(args))
+    with (tune_mode_workers.pass_scope(overlapped=True),
+          autotuner.build_kernels()):
+        best_runner, tactic = tuner.choose_one("test::build_state", [runner],
+                                               config, [x])
+        assert (best_runner, tactic) == (runner, -1)
+        assert tuner.join_builds() == {"built": 6}
+    built = sorted(os.listdir(tmp_path))
+    assert built == sorted(f"m{m}-t{t}" for m in (1, 2, 4) for t in (0, 1))
+    assert all(
+        int((tmp_path / name).read_text()) != os.getpid() for name in built)
+    assert timed == []
+    tuner.clear_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_the_build_state_keeps_no_input_of_the_call_alive(
+        tune_mode_workers, tmp_path):
+    """The queued builds hold specs of the call's inputs, not the inputs: a dummy weight that
+    the checkpoint load replaces is freed while the builds go on."""
+    import gc
+    import weakref
+
+    import autotuner_worker_targets as targets
+
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    runner = targets.RecordingRunner(str(tmp_path), build_s=0.5)
+    config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (1, 2, 4)), ),
+        use_build_pool_in_rehearsal=True,
+    )
+    x = torch.randn(4, 8, device="cuda")
+    weight = torch.randn(1 << 21, device="cuda")
+    alive = weakref.ref(weight)
+    with (tune_mode_workers.pass_scope(overlapped=True),
+          autotuner.build_kernels()):
+        tuner.choose_one("test::no_inputs_kept", [runner], config, [x, weight])
+        del weight
+        gc.collect()
+        assert alive() is None
+        assert tuner.join_builds() == {"built": 6}
+    tuner.clear_cache()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

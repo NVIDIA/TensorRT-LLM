@@ -7,6 +7,7 @@ The kernels are build_pool_targets.py's picklable stand-ins, so no GPU is needed
 """
 
 import errno
+import functools
 import importlib.util
 import os
 import signal
@@ -293,6 +294,144 @@ def test_a_kind_of_build_not_measured_yet_builds_one_at_a_time(pool, gpu, tmp_pa
     assert pool.peak_bytes("new") == 0
 
 
+def test_a_submit_returns_before_its_builds_end_and_its_batch_waits_for_them(pool, tmp_path):
+    started, release = tmp_path / "started", tmp_path / "release"
+    with pool.pass_scope():
+        batch = pool.submit([Build(_HOLD, (str(started), str(release), 60.0))])
+        assert not batch.done() and batch.wait(timeout=0.2) is None
+        release.write_text("")
+        results = batch.wait()
+    assert [result.status for result in results] == ["built"] and started.exists()
+
+
+def test_in_an_overlapped_pass_a_build_waits_for_memory_until_the_pass_ends(pool, gpu, tmp_path):
+    gpu["free"] = 10 << 30
+    pool.record_peak("large", 4 << 30)
+    pool.record_peak("huge", 64 << 30)
+    with pool.pass_scope(overlapped=True):
+        batch = pool.submit([Build(_SPAN, (str(tmp_path / "large"), 0.0), "large")])
+        # It does not fit, with no other build running: it waits rather than being refused.
+        assert batch.wait(timeout=2.5) is None
+        gpu["free"] = 20 << 30
+        assert [result.status for result in batch.wait(timeout=60)] == ["built"]
+        waiting = pool.submit([Build(_SPAN, (str(tmp_path / "huge"), 0.0), "huge")])
+        assert waiting.wait(timeout=1.5) is None
+    assert [result.status for result in waiting.wait(timeout=60)] == ["refused"]
+    assert not (tmp_path / "huge").exists()
+
+
+def test_overlap_scope_exit_refuses_builds_that_still_do_not_fit(pool, gpu, tmp_path):
+    gpu["free"] = 4 << 30
+    with pool.pass_scope():
+        with pool.overlap_scope():
+            waiting = pool.submit([Build(_SPAN, (str(tmp_path / "worker"), 0.0), "worker")])
+            thread_waiting = pool.threads.submit(
+                functools.partial(targets.span, str(tmp_path / "thread"), 0.0),
+                "thread",
+                1 << 30,
+            )
+            assert waiting.wait(timeout=1.5) is None
+        # Leaving overlap_scope ends admission patience while the pass is still open.
+        assert [result.status for result in waiting.wait(timeout=30)] == ["refused"]
+        assert pool.join_threads() == {"refused": 1}
+        assert thread_waiting.status == "refused"
+    assert not (tmp_path / "worker").exists() and not (tmp_path / "thread").exists()
+
+
+def test_zero_byte_thread_builds_skip_gpu_admission(pool, gpu, tmp_path):
+    # Free memory stays below _MIN_FREE_GPU_BYTES (8 GiB), yet need_bytes=0 thread builds
+    # allocate no GPU memory and must run without waiting on admission.
+    gpu["free"] = 1 << 30
+
+    def claim(name):
+        base = str(tmp_path / name)
+        return Claim(base + ".claim", base + ".done", base + ".failed")
+
+    made, theirs = claim("made"), claim("theirs")
+    open(made.done, "w").close()
+    open(theirs.claim, "w").close()
+    ran = []
+    with pool.pass_scope(overlapped=True):
+        lane = pool.threads
+        b_run = lane.submit(functools.partial(ran.append, "ran"), "triton", need_bytes=0)
+        b_made = lane.submit(functools.partial(ran.append, "made"), "triton", 0, claim=made)
+        b_theirs = lane.submit(functools.partial(ran.append, "theirs"), "triton", 0, claim=theirs)
+        assert lane.join() == {"built": 1, "present": 1, "claimed": 1}
+    assert ran == ["ran"]
+    assert [b.status for b in (b_run, b_made, b_theirs)] == ["built", "present", "claimed"]
+
+
+def test_the_threads_take_builds_beside_the_caller_and_join_waits_for_them(pool):
+    ran = []
+    with pool.pass_scope():
+        lane = pool.threads
+        for value in range(4):
+            assert lane.submit(lambda value=value: ran.append((value, threading.get_ident())), "f")
+        assert lane.join() == {"built": 4}
+    assert sorted(value for value, _ in ran) == [0, 1, 2, 3]
+    assert threading.get_ident() not in {ident for _, ident in ran}
+    # Outside a pass there are no threads: the caller builds where it is.
+    assert pool.threads is None
+
+
+def test_the_threads_make_a_claimed_build_only_when_no_other_rank_claimed_it(pool, tmp_path):
+    def claim(name):
+        base = str(tmp_path / name)
+        return Claim(base + ".claim", base + ".done", base + ".failed")
+
+    mine, made, theirs, fails = (claim(name) for name in ("mine", "made", "theirs", "fails"))
+    open(made.done, "w").close()  # Another rank made it.
+    open(theirs.claim, "w").close()  # Another rank is making it.
+    ran = []
+    with pool.pass_scope():
+        lane = pool.threads
+        builds = [
+            lane.submit(functools.partial(ran.append, c), "f", claim=c)
+            for c in (mine, made, theirs)
+        ]
+        builds.append(lane.submit(targets.fail, "f", claim=fails))
+        assert lane.join() == {"built": 1, "present": 1, "claimed": 1, "failed": 1}
+    assert ran == [mine]
+    assert [build.status for build in builds] == ["built", "present", "claimed", "failed"]
+    # The ranks waiting for the builds this rank claimed learn how they ended.
+    assert os.path.exists(mine.done) and not os.path.exists(mine.failed)
+    assert os.path.exists(fails.failed) and not os.path.exists(fails.done)
+
+
+def test_thread_builds_that_do_not_fit_together_run_one_at_a_time(pool, gpu, tmp_path):
+    gpu["free"] = 20 << 30
+    paths = [tmp_path / f"s{i}" for i in range(2)]
+    with pool.pass_scope():
+        lane = pool.threads
+        for path in paths:
+            lane.submit(functools.partial(targets.span, str(path), 0.5), "large", 7 << 30)
+        assert lane.join() == {"built": 2}
+    assert not _overlap(_spans(paths))
+
+
+def test_a_thread_build_that_does_not_fit_alone_is_left_to_the_caller(pool, gpu, tmp_path):
+    gpu["free"] = 10 << 30
+    with pool.pass_scope():
+        lane = pool.threads
+        lane.submit(functools.partial(targets.span, str(tmp_path / "s"), 0.0), "huge", 4 << 30)
+        assert lane.join() == {"refused": 1}
+    assert not (tmp_path / "s").exists()
+
+
+def test_the_workers_and_the_threads_share_the_gpu_memory(pool, gpu, tmp_path):
+    # Room beside the 8 GiB kept free for one 7 GiB build, in a worker or on a thread, not for two.
+    gpu["free"] = 20 << 30
+    pool.record_peak("worker", 7 << 30)
+    paths = [tmp_path / "worker", tmp_path / "thread"]
+    with pool.pass_scope():
+        batch = pool.submit([Build(_SPAN, (str(paths[0]), 0.5), "worker")])
+        lane = pool.threads
+        lane.submit(functools.partial(targets.span, str(paths[1]), 0.5), "thread", 7 << 30)
+        assert lane.join() == {"built": 1}
+        assert [result.status for result in batch.wait()] == ["built"]
+    assert not _overlap(_spans(paths))
+
+
 def test_a_workers_first_build_also_needs_room_for_its_cuda_context(
     pool: BuildPool, gpu: dict, tmp_path: Path
 ) -> None:
@@ -444,6 +583,55 @@ def test_a_stopped_worker_marks_its_claim_failed_and_leaves_others_alone(
 
 def _claim_paths(tmp_path: Path, who: str) -> Claim:
     return Claim(*(str(tmp_path / f"{who}.{end}") for end in ("claim", "done", "failed")))
+
+
+def test_builds_another_process_claimed_or_made_take_no_worker(
+    pool: BuildPool, tmp_path: Path
+) -> None:
+    """A build whose claim another process holds ends claimed, and one it made ends present,
+    at once: no worker starts for them, and neither runs here."""
+    claimed, made = _claim_paths(tmp_path, "claimed"), _claim_paths(tmp_path, "made")
+    for path in (claimed.claim, made.claim, made.done):
+        open(path, "w").close()
+    with pool.pass_scope():
+        results = pool.build(
+            [
+                Build(_RECORD, (str(tmp_path / "a"), 1), None, claimed),
+                Build(_RECORD, (str(tmp_path / "b"), 2), None, made),
+            ]
+        )
+    assert [result.status for result in results] == ["claimed", "present"]
+    assert pool._workers_started == 0
+    assert not (tmp_path / "a").exists() and not (tmp_path / "b").exists()
+
+
+def test_a_build_claimed_elsewhere_while_it_waits_takes_no_worker(
+    pool: BuildPool, tmp_path: Path
+) -> None:
+    """A build queued behind busy workers, whose claim another process takes meanwhile, ends
+    claimed when a worker frees, without running."""
+    started = [str(tmp_path / f"started{i}") for i in range(pool.max_workers)]
+    release = str(tmp_path / "release")
+    theirs = _claim_paths(tmp_path, "theirs")
+    queued = tmp_path / "queued"
+    builds = [Build(_HOLD, (path, release, 60.0)) for path in started]
+    builds.append(Build(_RECORD, (str(queued), 3), None, theirs))
+    results = []
+    with pool.pass_scope():
+        caller = threading.Thread(target=lambda: results.extend(pool.build(builds)))
+        caller.start()
+        try:
+            deadline = time.monotonic() + 60.0
+            while not all(os.path.exists(path) for path in started):
+                assert time.monotonic() < deadline, "the workers did not start their builds"
+                time.sleep(0.05)
+            open(theirs.claim, "w").close()
+        finally:
+            open(release, "w").close()
+            caller.join(120.0)
+    assert not caller.is_alive()
+    assert [result.status for result in results] == ["built"] * len(started) + ["claimed"]
+    assert not queued.exists()
 
 
 def _running(pid: int) -> bool:
@@ -663,19 +851,20 @@ def test_a_rank_loads_a_kernel_another_rank_claimed_once_it_is_built(share_dir, 
     monkeypatch.setattr(BuildPool, "_instance", rank)
     paths = _claimed_elsewhere(rank, (31,))
     other = targets.Kernel(31, -1, ())
-    build = rank.build
+    submit_kernels = rank.submit_kernels
     timers = []
 
-    def build_then_built_elsewhere(builds, on_done=None):
-        results = build(builds, on_done)
+    def submit_then_built_elsewhere(kernels):
+        batch = submit_kernels(kernels)
+        batch.wait()
         # The other rank's build ends once this rank's worker found it claimed.
         timers.append(
             threading.Timer(0.5, targets.export_kernel, (other, paths.obj, "", paths.meta))
         )
         timers[-1].start()
-        return results
+        return batch
 
-    monkeypatch.setattr(rank, "build", build_then_built_elsewhere)
+    monkeypatch.setattr(rank, "submit_kernels", submit_then_built_elsewhere)
     try:
         with rank.pass_scope():
             _build_kernels((31,))

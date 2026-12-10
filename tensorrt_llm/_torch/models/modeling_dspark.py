@@ -4568,6 +4568,9 @@ class _DSparkHeadMixin:
     them (:meth:`draft_confidence_logits`) for the verification scheduler.
     """
 
+    # The drafter's pretrained config, which the drafter class sets.
+    config: PretrainedConfig
+
     def _init_dspark_heads(
         self,
         cfg,
@@ -4620,6 +4623,21 @@ class _DSparkHeadMixin:
                 "DSpark drafter sets causal=true; the block decode only "
                 "supports the non-causal DSpark convention."
             )
+
+    def initialize_dummy_state(self, low: float, high: float, seed: int) -> None:
+        """Build the Markov head ``load_weights`` takes from the checkpoint, on dummy values,
+        then the DFlash modules (``DFlashForCausalLM.initialize_dummy_state``)."""
+        if self._dspark_markov_rank > 0 and self.markov_w1 is None:
+            generator = torch.Generator(device="cuda")
+            generator.manual_seed(seed)
+            shape = (self.config.vocab_size, self._dspark_markov_rank)
+            self.markov_w1, self.markov_w2 = (
+                torch.empty(shape, dtype=self.config.torch_dtype, device="cuda").uniform_(
+                    low, high, generator=generator
+                )
+                for _ in range(2)
+            )
+        super().initialize_dummy_state(low, high, seed)
 
     @property
     def has_markov_head(self) -> bool:
