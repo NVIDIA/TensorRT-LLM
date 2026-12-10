@@ -182,7 +182,6 @@ def test_serving_extension_precedence_and_guards() -> None:
 
     for res, extra in [
         (None, {}),
-        (_resources(_OtherTokenizer()), {}),
         (_resources(default_chat_template="{{ messages }}"), {}),
         (_resources(processor=SimpleNamespace(chat_template="{{ messages }}")), {}),
         (_resources(), {"chat_template": "{{ messages }}"}),
@@ -195,6 +194,16 @@ def test_serving_extension_precedence_and_guards() -> None:
         )
         assert req.chat_template_kwargs == {"custom_flag": 1}
         assert req.injected_chat_template_kwargs is None
+
+    # A non-Qwen4Tokenizer on qwen4_exp (e.g. Qwen3.8-Flash-Next) delegates to Qwen3.8
+    # effort forwarding without stripping custom Jinja kwargs.
+    jinja_req = _extended(
+        resources=_resources(_OtherTokenizer()),
+        reasoning_effort="medium",
+        chat_template_kwargs={"custom_flag": 1},
+    )
+    assert jinja_req.chat_template_kwargs == {"custom_flag": 1, "reasoning_effort": "medium"}
+    assert jinja_req.injected_chat_template_kwargs == ["reasoning_effort"]
 
     wrapped = _extended(
         resources=_resources(SimpleNamespace(tokenizer=Qwen4Tokenizer())),
@@ -239,10 +248,13 @@ def test_governor_and_native_apply_chat_template() -> None:
 
 
 def test_qwen4_parsers(tmp_path) -> None:
-    for model_type, expected in [("qwen4_moe", "qwen4"), ("qwen4_exp", None)]:
+    for model_type, expected_reasoning, expected_tool in [
+        ("qwen4_moe", "qwen4", "qwen4"),
+        ("qwen4_exp", "qwen3_5", "qwen3_coder"),
+    ]:
         (tmp_path / "config.json").write_text(f'{{"model_type": "{model_type}"}}')
-        assert detect_auto_reasoning_parser(str(tmp_path)).parser == expected
-        assert resolve_auto_tool_parser(str(tmp_path)) == expected
+        assert detect_auto_reasoning_parser(str(tmp_path)).parser == expected_reasoning
+        assert resolve_auto_tool_parser(str(tmp_path)) == expected_tool
 
     assert Qwen4ReasoningParser.needs_raw_special_tokens is True
     assert ReasoningParserFactory.needs_raw_special_tokens("qwen4") is True

@@ -59,6 +59,8 @@ MODEL_TYPE_TO_TOOL_PARSER: dict[str, str] = {
     # This chat template emits the same Qwen3-Coder XML shape.
     "nemotron4": "qwen3_coder",
     "nemotron4_text": "qwen3_coder",
+    "qwen3_5_moe_text": "qwen3_coder",
+    "qwen4_exp": "qwen3_coder",
     "qwen4_moe": "qwen4",
 }
 
