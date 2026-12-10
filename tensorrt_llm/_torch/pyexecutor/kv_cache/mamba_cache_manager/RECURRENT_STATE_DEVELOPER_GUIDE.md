@@ -41,7 +41,7 @@ it for these questions:
 
 | Question | Reader |
 |---|---|
-| Cached declaration on a `ModelConfig` | `ModelConfig.get_recurrent_state_spec` / `get_model_config_recurrent_state_spec` (`models/modeling_utils.py`); prefers `modeling_v2_target.get_recurrent_state_spec` when it returns a declaration, otherwise falls back to the architecture class registered for `pretrained_config` (applying `modeling_v2_target.transform_recurrent_state_spec` if defined), and invalidates automatically when `pretrained_config`, `quant_config`, `modeling_v2_target`, or any field tracked by `_recurrent_spec_cache_fingerprint` changes |
+| Cached declaration on a `ModelConfig` | `ModelConfig.get_recurrent_state_spec` / `get_model_config_recurrent_state_spec` (`models/modeling_utils.py`); prefers `modeling_v2_target.get_recurrent_state_spec` when it returns a declaration, otherwise falls back to the architecture class registered for `pretrained_config` or the Modeling V2 `@recurrent_state_specs` routing registry when no built-in class is registered (applying `modeling_v2_target.transform_recurrent_state_spec` if defined), and invalidates automatically when `pretrained_config`, `quant_config`, `modeling_v2_target`, the resolved architecture class, or any field tracked by `_recurrent_spec_cache_fingerprint` changes |
 | Single-rank V2 base geometry and pre-allocation layout | `resolve_mamba_base_geometry`, `resolve_mamba_layer_masks`, and `resolve_mamba_state_layout` (`mamba_cache_manager/common.py`) |
 | Legacy cache parameters (V1 managers, compatibility) | `extract_mamba_kv_cache_params` (`pyexecutor/config_utils.py`), which reuses `ModelConfig.get_recurrent_state_spec()` when given a `ModelConfig`; see "Single-rank geometry and cache parameters of a declaration" below |
 | Number of attention layers and of recurrent layers | `ModelConfig.get_num_attention_layers` and `ModelConfig.get_num_mamba_layers` |
@@ -137,13 +137,15 @@ well.
 
 `resolve_model_class(pretrained_config)` returns the class registered for
 `pretrained_config.architectures[0]`, or `None`. `resolve_recurrent_state_spec(pretrained_config,
-...)` asks that class for its declaration. When a reader holds a `ModelConfig` (or config stub)
+...)` asks that class for its declaration, or the Modeling V2 `@recurrent_state_specs` routing
+registry when no built-in class is registered. When a reader holds a `ModelConfig` (or config stub)
 and asks through `ModelConfig.get_recurrent_state_spec()` /
 `get_model_config_recurrent_state_spec()`, a `modeling_v2_target` that overrides
 `get_recurrent_state_spec` to return a non-`None` declaration wins; if the target leaves the hook
-unimplemented (inheriting `DecoderModelForCausalLM`'s `None`), resolution falls back to the
-registered architecture class. An architecture that exists only as a `modeling_v2` target with no
-registered class in `MODEL_CLASS_MAPPING` and no `get_recurrent_state_spec` override stays outside
+unimplemented (inheriting `DecoderModelForCausalLM`'s `None`), resolution falls back to
+`resolve_recurrent_state_spec(...)` (the registered architecture class, or the Modeling V2
+`@recurrent_state_specs` registry when no built-in class is registered). Only when neither the
+target hook nor that fallback provides a declaration does an architecture stay outside
 `RecurrentStateSpec`: its pre-construction readers see `None` / `False`, and the target provides
 its cache manager class through `RuntimeHooks.kv_cache_manager_cls`.
 

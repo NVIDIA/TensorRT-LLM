@@ -444,6 +444,7 @@ def _extract_standard_base_planes(
     ssm_logical = ssm.effective_logical_shape
     if (
         len(conv.shape) != 2
+        or conv.encoding is not None
         or len(ssm.shape) != 3
         or len(ssm_logical) != 3
         or conv.shard.axis != 0

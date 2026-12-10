@@ -906,6 +906,26 @@ def test_model_config_caches_none_spec_for_non_recurrent_model(monkeypatch):
     assert calls == 1
 
 
+def test_model_config_invalidates_cached_none_after_register_auto_model(monkeypatch):
+    import tensorrt_llm._torch.models.modeling_utils as modeling_utils_mod
+
+    arch = "LateRegisteredRecurrentForCausalLM"
+    assert arch not in MODEL_CLASS_MAPPING
+
+    config = _text_config("nemotron", architecture=arch)
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    assert model_config.get_recurrent_state_spec() is None
+    assert model_config.get_num_mamba_layers() == 0
+
+    nemotron_cls = modeling_utils_mod.get_registered_model_class("NemotronHForCausalLM")
+    assert nemotron_cls is not None
+
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, arch, nemotron_cls)
+    spec = model_config.get_recurrent_state_spec()
+    assert spec is not None
+    assert model_config.get_num_mamba_layers() == 2
+
+
 @pytest.mark.parametrize("family", sorted(_MANAGER_LAYOUT))
 @pytest.mark.parametrize(
     "mapping",
@@ -1083,9 +1103,24 @@ def test_v2_resolver_rejects_nonstandard_ssm_sharding():
             LayerStateSpec(LayerKind.ATTENTION),
         )
     )
+    encoded_conv = StatePlaneSpec(
+        role=MambaRole.CONV_STATE,
+        shape=(48 * 128 + 2 * 16 * 128, 3),
+        dtype=torch.bfloat16,
+        shard=PlaneShard(axis=0, sections=(16 * 128, 16 * 128, 48 * 128)),
+        encoding="conv_q8",
+    )
+    encoded_conv_spec = RecurrentStateSpec(
+        layers=(
+            LayerStateSpec(LayerKind.RECURRENT, (encoded_conv, std_ssm)),
+            LayerStateSpec(LayerKind.ATTENTION),
+        )
+    )
     assert resolve_mamba_base_geometry(std_spec, tp2).ssm_state_shape == (24, 128, 128)
     with pytest.raises(ValueError, match="cannot express the base state"):
         resolve_mamba_base_geometry(unsharded_spec, tp2)
+    with pytest.raises(ValueError, match="cannot express the base state"):
+        resolve_mamba_base_geometry(encoded_conv_spec, tp2)
 
 
 @skip_no_cuda
@@ -1149,6 +1184,68 @@ def test_v2_constructor_state_layout_matches_mamba_params(family):
         assert isinstance(mgr_from_layout.conv_state_shape, list)
         assert isinstance(mgr_from_layout.ssm_state_shape, list)
         assert isinstance(mgr_from_layout.conv_section_dims, list)
+        assert mgr_from_layout._min_reserved_dummy_slots == 3
+        assert mgr_from_params._min_reserved_dummy_slots == 3
+
+
+@pytest.mark.parametrize("explicit", [0, 3])
+def test_state_layout_keeps_explicit_reservation_apart_from_padding_dummies(explicit):
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    # At max_batch_size=2 the schedule reaches draft lengths {4, 2}: two padding dummies.
+    spec_config = MTPDecodingConfig(max_draft_len=4, draft_len_schedule={1: 4, 2: 2})
+    spec = resolve_recurrent_state_spec(_text_config("nemotron"), quant_config=QuantConfig())
+    mamba_mask, attn_mask = resolve_mamba_layer_masks(spec)
+    layout = resolve_mamba_state_layout(
+        spec,
+        Mapping(),
+        mamba_layer_mask=mamba_mask,
+        full_attention_layer_mask=attn_mask,
+        max_batch_size=2,
+        spec_config=spec_config,
+        num_reserved_index_slots=explicit,
+    )
+    assert layout.state_index_capacity == 2 + max(2, explicit)
+    assert layout.num_reserved_index_slots == explicit
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("explicit", [0, 3])
+def test_v2_manager_floors_quota_search_at_explicit_reservation_only(explicit):
+    config = _text_config("nemotron")
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    spec = model_config.get_recurrent_state_spec()
+    mapping = Mapping()
+    mamba_mask, attn_mask = resolve_mamba_layer_masks(spec)
+    layout = resolve_mamba_state_layout(
+        spec,
+        mapping,
+        mamba_layer_mask=mamba_mask,
+        full_attention_layer_mask=attn_mask,
+        max_batch_size=4,
+        num_reserved_index_slots=explicit,
+    )
+    manager = NemotronHybridCacheManager(
+        state_layout=layout,
+        kv_cache_config=_kv_cache_config(),
+        kv_cache_type=CacheTypeCpp.SELF,
+        num_kv_heads=4,
+        head_dim=16,
+        tokens_per_block=64,
+        max_seq_len=2048,
+        max_batch_size=4,
+        mapping=mapping,
+        dtype=DataType.BF16,
+        layer_mask=attn_mask,
+        model_config=model_config,
+    )
+    try:
+        # Without a speculative config the manager pads with one dummy slot of its own.
+        assert manager._num_reserved_dummy_slots == max(1, explicit)
+        assert manager._min_reserved_dummy_slots == explicit
+        assert manager._state_layout.num_reserved_index_slots == explicit
+    finally:
+        manager.shutdown()
 
 
 @skip_no_cuda
@@ -1374,9 +1471,9 @@ def test_validate_and_set_mamba_ssm_cache_dtype_auto_across_families(family, exp
 
     spec = model_config.get_recurrent_state_spec()
     assert spec is not None
-    assert all(
-        plane.dtype == expected_auto_dtype for plane in spec.planes_for_role(MambaRole.SSM_STATE)
-    )
+    ssm_planes = spec.planes_for_role(MambaRole.SSM_STATE)
+    assert len(ssm_planes) == 2
+    assert all(plane.dtype == expected_auto_dtype for plane in ssm_planes)
 
 
 def test_glm5_next_rejects_non_float32_ssm_cache_dtype():

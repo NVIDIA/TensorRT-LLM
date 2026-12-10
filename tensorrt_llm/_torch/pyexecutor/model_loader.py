@@ -2064,17 +2064,6 @@ class ModelLoader:
                 f"{type(config.pretrained_config).__name__}: {e}. "
                 f"AllReduce pre-allocation will be skipped.")
 
-        validate_encoder_decoder_tp_scope(config)
-        validate_encoder_decoder_kv_cache_config(config,
-                                                 self.llm_args.kv_cache_config)
-        validate_and_set_kv_cache_quant(config,
-                                        self.llm_args.kv_cache_config.dtype)
-        validate_fp4_mla_config(config, self.llm_args)
-        validate_and_set_mamba_ssm_cache_dtype(
-            config, self.llm_args.kv_cache_config.mamba_ssm_cache_dtype,
-            self.llm_args.kv_cache_config.mamba_ssm_stochastic_rounding,
-            self.llm_args.kv_cache_config.mamba_ssm_philox_rounds)
-
         # Allow overriding the number of layers via environment variable
         # Note: This is kept for backward compatibility, but model_kwargs is preferred
         num_layers_override = int(os.environ.get("TLLM_OVERRIDE_LAYER_NUM",
@@ -2088,6 +2077,17 @@ class ModelLoader:
                 if hasattr(config.pretrained_config, sub_config):
                     getattr(config.pretrained_config,
                             sub_config).num_hidden_layers = num_layers_override
+
+        validate_encoder_decoder_tp_scope(config)
+        validate_encoder_decoder_kv_cache_config(config,
+                                                 self.llm_args.kv_cache_config)
+        validate_and_set_kv_cache_quant(config,
+                                        self.llm_args.kv_cache_config.dtype)
+        validate_fp4_mla_config(config, self.llm_args)
+        validate_and_set_mamba_ssm_cache_dtype(
+            config, self.llm_args.kv_cache_config.mamba_ssm_cache_dtype,
+            self.llm_args.kv_cache_config.mamba_ssm_stochastic_rounding,
+            self.llm_args.kv_cache_config.mamba_ssm_philox_rounds)
 
         # Shared-weights vanilla MTP: build extra MTP layer instances beyond
         # what the checkpoint provides (one ckpt MTP layer, multiple draft

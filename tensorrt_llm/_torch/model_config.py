@@ -2732,21 +2732,24 @@ class ModelConfig(Generic[TConfig]):
 
         Resolved lazily with ``self.quant_config`` and ``self.modeling_v2_target``,
         and invalidated whenever ``pretrained_config``, ``quant_config``,
-        ``modeling_v2_target``, or any field tracked by
-        ``_recurrent_spec_cache_fingerprint`` changes.
+        ``modeling_v2_target``, the resolved architecture class, or any field
+        tracked by ``_recurrent_spec_cache_fingerprint`` changes.
         """
+        # Imported lazily: the model registry imports this module.
+        from tensorrt_llm._torch.models.modeling_utils import (
+            _resolve_model_config_recurrent_state_spec, resolve_model_class)
+
         pretrained = self.pretrained_config
         quant = self.quant_config
         target = getattr(self, "modeling_v2_target", None)
+        model_cls = (resolve_model_class(pretrained)
+                     if pretrained is not None else None)
         fingerprint = _recurrent_spec_cache_fingerprint(pretrained, quant,
-                                                        target)
+                                                        target, model_cls)
         cached = getattr(self, "_recurrent_state_spec_cache", None)
         if (cached is not None and cached[0] is pretrained
                 and cached[1] is quant and cached[2] == fingerprint):
             return cached[3]
-        # Imported lazily: the model registry imports this module.
-        from tensorrt_llm._torch.models.modeling_utils import \
-            _resolve_model_config_recurrent_state_spec
         spec = _resolve_model_config_recurrent_state_spec(
             pretrained, quant, target)
         object.__setattr__(self, "_recurrent_state_spec_cache",
@@ -2810,10 +2813,11 @@ def _recurrent_spec_cache_fingerprint(
     pretrained_config: Any,
     quant_config: Optional[QuantConfig],
     modeling_v2_target: Optional[type] = None,
+    resolved_model_cls: Optional[type] = None,
 ) -> tuple:
     """Value fingerprint for in-place mutations on the same config objects."""
     if pretrained_config is None:
-        return (None, None, None, modeling_v2_target)
+        return (None, None, None, modeling_v2_target, resolved_model_cls)
     text_cfg = getattr(pretrained_config, "text_config", None)
     llm_cfg = getattr(pretrained_config, "llm_config", None)
     inner = text_cfg if text_cfg is not None else llm_cfg
@@ -2831,6 +2835,7 @@ def _recurrent_spec_cache_fingerprint(
         _config_fields(pretrained_config),
         _config_fields(inner),
         modeling_v2_target,
+        resolved_model_cls,
     )
 
 

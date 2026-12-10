@@ -133,6 +133,7 @@ class MambaBaseGeometry:
         mapping: "Mapping",
         max_batch_size: int = 0,
         state_index_capacity: int = 0,
+        num_reserved_index_slots: int = 0,
         spec_config: object | None = None,
         conv_state_layout: Literal["x_b_c", "q_k_v"] | None = None,
         attention_layer_mask: Sequence[bool] | None = None,
@@ -164,6 +165,7 @@ class MambaBaseGeometry:
             ),
             global_n_groups=self.global_n_groups,
             ssm_state_encoding=self.ssm_state_encoding,
+            num_reserved_index_slots=num_reserved_index_slots,
         )
 
     def to_estimation_layout(
@@ -208,6 +210,9 @@ class MambaStateLayout:
     conv_state_layout: Literal["x_b_c", "q_k_v"] | None = "x_b_c"
     global_n_groups: int | None = None
     ssm_state_encoding: str | None = None
+    # The caller's explicit reservation, kept apart from the padding dummies that
+    # ``state_index_capacity`` also counts and that depend on ``max_batch_size``.
+    num_reserved_index_slots: int = 0
 
     @property
     def conv_bytes(self) -> int:
@@ -878,6 +883,7 @@ def _resolve_layout_from_base_planes(
         mapping=mapping,
         max_batch_size=max_batch_size,
         state_index_capacity=max_batch_size + num_reserved_dummy_slots,
+        num_reserved_index_slots=num_reserved_index_slots,
         spec_config=spec_config,
     )
 

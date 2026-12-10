@@ -364,6 +364,12 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             mapping,
             max(num_reserved_index_slots, layout_reserved_slots),
         )
+        # Only the explicit counts hold at every batch size; the padding dummies
+        # the layout capacity also covers are recomputed per batch size.
+        self._min_reserved_dummy_slots = max(
+            num_reserved_index_slots,
+            state_layout.num_reserved_index_slots if state_layout is not None else 0,
+        )
 
         self.pp_layers, _ = get_pp_layers(
             num_combined_layers,
@@ -442,6 +448,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 pp_layers=tuple(self.pp_layers),
                 mamba_pp_layers=tuple(self.mamba_pp_layers),
                 state_index_capacity=(max_batch_size + self._num_reserved_dummy_slots),
+                num_reserved_index_slots=self._min_reserved_dummy_slots,
                 slot_capacity=None,
                 spec_config=spec_config,
                 conv_section_dims=resolved_section_dims,
@@ -1155,7 +1162,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 mid = (low + high) // 2
                 self.max_batch_size = mid
                 self._num_reserved_dummy_slots = _num_reserved_dummy_slots(
-                    self.spec_config, mid, self.mapping
+                    self.spec_config, mid, self.mapping, self._min_reserved_dummy_slots
                 )
                 if self._minimum_live_gpu_quota() <= gpu_quota:
                     low = mid

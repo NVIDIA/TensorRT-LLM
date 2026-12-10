@@ -1211,26 +1211,29 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
         """
         params = get_gdn_cache_params(pretrained_config, quant_config=quant_config)
         ple = extract_qwen4_exp_ple_cache_params(pretrained_config)
-        ple_planes = (
-            StatePlaneSpec(
-                role=PLE_CONV_STATE,
-                shape=(ple.short_conv_channels, ple.short_conv_state_len),
-                dtype=ple.conv_state_dtype,
-            ),
-            StatePlaneSpec(
-                role=PLE_NGRAM_CONTEXT,
-                shape=(ple.ngram_context_len,),
-                dtype=torch.int64,
-            ),
-        )
-        return recurrent_state_spec_from_mamba_params(
-            params,
-            conv_sections="q_k_v",
-            extra_planes={
+        extra_planes: dict[int, tuple[StatePlaneSpec, ...]] = {}
+        if any(ple.ple_layer_mask):
+            ple_planes = (
+                StatePlaneSpec(
+                    role=PLE_CONV_STATE,
+                    shape=(ple.short_conv_channels, ple.short_conv_state_len),
+                    dtype=ple.conv_state_dtype,
+                ),
+                StatePlaneSpec(
+                    role=PLE_NGRAM_CONTEXT,
+                    shape=(ple.ngram_context_len,),
+                    dtype=torch.int64,
+                ),
+            )
+            extra_planes = {
                 layer_idx: ple_planes
                 for layer_idx, has_ple in enumerate(ple.ple_layer_mask)
                 if has_ple
-            },
+            }
+        return recurrent_state_spec_from_mamba_params(
+            params,
+            conv_sections="q_k_v",
+            extra_planes=extra_planes,
         )
 
     @staticmethod

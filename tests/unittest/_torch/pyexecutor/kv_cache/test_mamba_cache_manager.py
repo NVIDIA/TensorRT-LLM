@@ -3769,6 +3769,7 @@ def _live_quota_floor_stub(
     pp_size: int = 1,
     gen_preemption_headroom: int = 0,
     spec_config: MTPDecodingConfig | None = None,
+    min_reserved_dummy_slots: int = 0,
 ) -> MambaHybridCacheManagerV2:
     """A V2 hybrid manager stub for live GPU-quota checks. No CUDA."""
     mgr = object.__new__(MambaHybridCacheManagerV2)
@@ -3785,8 +3786,10 @@ def _live_quota_floor_stub(
     mgr.ssm_bytes = 64
     mgr.conv_bytes = 32
     mgr.spec_config = spec_config
-    mgr._num_reserved_dummy_slots = _get_num_cuda_graph_padding_dummy_slots(
-        spec_config, max_batch_size
+    mgr._min_reserved_dummy_slots = min_reserved_dummy_slots
+    mgr._num_reserved_dummy_slots = max(
+        _get_num_cuda_graph_padding_dummy_slots(spec_config, max_batch_size),
+        min_reserved_dummy_slots,
     )
     mgr.tokens_per_block = 32
     mgr.num_local_layers = 2
@@ -3899,6 +3902,16 @@ def test_v2_hybrid_quota_search_recomputes_dummy_slots_per_batch_size():
     # The search must not leave the configured state mutated.
     assert mgr.max_batch_size == 2
     assert mgr._num_reserved_dummy_slots == 2
+
+    # Explicit reservation above the default padding count stays as a floor during search.
+    reserved_mgr = _live_quota_floor_stub(max_batch_size=4, min_reserved_dummy_slots=3)
+    reserved_one = _live_quota_floor_stub(max_batch_size=1, min_reserved_dummy_slots=3)
+    assert reserved_mgr._num_reserved_dummy_slots == 3
+    assert reserved_one._num_reserved_dummy_slots == 3
+    reserved_quota = reserved_one._minimum_live_gpu_quota()
+    assert reserved_mgr._largest_max_batch_size_for_gpu_quota(reserved_quota) == 1
+    assert reserved_mgr.max_batch_size == 4
+    assert reserved_mgr._num_reserved_dummy_slots == 3
 
 
 @skip_no_cuda
@@ -6599,6 +6612,7 @@ def _v2_kda_draft_record_manager(kda_draft_records, enable_block_reuse):
     mgr.num_local_layers = 2
     mgr.local_num_mamba_layers = 1
     mgr._num_reserved_dummy_slots = 1
+    mgr._min_reserved_dummy_slots = 0
     # No speculative config: one CUDA-graph padding dummy slot, as set above. The
     # quota error's max_batch_size search recomputes the slots from it.
     mgr.spec_config = None
