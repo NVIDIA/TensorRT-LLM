@@ -147,10 +147,10 @@ cannot detach an observer, so it stays attached and is made inert.
 
 ## Asking for a report
 
-`LLM.get_memory_report()` (also on `AsyncLLM`) returns one JSON-compatible dictionary per rank,
+`LLM.get_memory_report()` (also on `AsyncLLM` and `VisualGen`) returns one JSON-compatible dictionary per rank,
 rank 0 first, in every mode. Under the default MPI executor the other ranks
 send their reports only in full mode; otherwise their entries say that they
-were not gathered.
+were not gathered. VisualGen gathers every worker rank in every mode.
 
 ```python
 from tensorrt_llm import LLM
@@ -223,7 +223,8 @@ TLLM_MEM_MONITOR=1 trtllm-serve <model>
 ```
 
 The route also needs `memory_monitor_config.mode: full` (or
-`TLLM_MEM_MONITOR=1`) and a single serving frontend. Requests must be signed
+`TLLM_MEM_MONITOR=1`; VisualGen servers read only `TLLM_MEM_MONITOR=1`) and a
+single serving frontend. Requests must be signed
 with that key like the runtime-control routes; see
 [Control-plane HTTP endpoints](sleep-wakeup.md#control-plane-http-endpoints)
 for the headers and the signature. A report shows process IDs, other
@@ -242,10 +243,14 @@ Reports come from the processes that run a model:
   `LLM.get_memory_report()` and `GET /memory_report`.
 * **VisualGen (`VisualGen`, `trtllm-serve --visual_gen_args`):** each
   diffusion worker. Out-of-memory reports for failed requests in `oom` and
-  `full` mode; in full mode also a startup report, with the pipeline load and
-  warmup as the `model` step, and periodic reports. VisualGen has no
-  on-demand report. Configure it with the `TLLM_MEM_MONITOR*` environment
-  variables; `memory_monitor_config` is an LLM API setting.
+  `full` mode; on-demand reports through `VisualGen.get_memory_report()` in
+  every mode (each worker keeps one background ZMQ listener thread connected to
+  the coordinator's report port, including in `oom` and `off` mode; and
+  `GET /memory_report` in full mode with `TLLM_MEM_MONITOR=1` and
+  `TRTLLM_RUNTIME_CONTROL_API_KEY` set); in full mode also a startup report,
+  with the pipeline load and warmup as the `model` step, and periodic reports.
+  Configure it with the `TLLM_MEM_MONITOR*` environment variables;
+  `memory_monitor_config` is an LLM API setting.
 
 Reports are logged by the process that builds them and, with `report_dir`
 (`TLLM_MEM_MONITOR_DIR`), also written there.
@@ -442,8 +447,11 @@ failure, while unmatched startup OOMs produce no monitor report in default mode
 ## Cost
 
 In the default `oom` mode, only a failed PyTorch allocation triggers the OOM
-observer. At the end of startup, the monitor classifies the process's memory
-pools once. This walks the Python heap (about 100 ms per million objects)
+observer. VisualGen also binds one coordinator report port (on `0.0.0.0:*`
+under `torchrun`/`srun`) and runs one idle ZMQ listener thread per worker in
+every mode (including `off`) so `VisualGen.get_memory_report()` can query every
+rank at any time. At the end of startup, the monitor classifies the process's
+memory pools once. This walks the Python heap (about 100 ms per million objects)
 so later reports can reuse the classification. With `TLLM_MEM_MONITOR=1`,
 allocation history and live-block Python stacks are recorded during startup
 only and stop after warmup; this adds Python stack capture overhead to startup

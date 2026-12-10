@@ -167,6 +167,19 @@ def test_an_executor_error_releases_the_request_in_the_hook():
     assert batches[0][0].client_id == 7
 
 
+def test_an_error_of_a_request_without_a_record_passes_through():
+    """The error of a request the worker never saw, such as one the executor's submit rejected."""
+    hook = _Hook()
+    worker = _worker(hook, [[PostprocWorker.Input(rsp=ErrorResponse(7, "rejected", 7))]])
+
+    batches = asyncio.run(_drain(worker))
+
+    assert worker._records == {}
+    assert hook.ended == []
+    assert isinstance(batches[0][0], ErrorResponse)
+    assert batches[0][0].client_id == 7
+
+
 def test_a_postprocessing_exception_releases_the_request_in_the_hook():
     hook = _Hook()
     worker = _worker(hook, [[PostprocWorker.Input(rsp=_BrokenResponse(8))]])
