@@ -589,18 +589,18 @@ def test_constructor_binds_v2_factory_kwargs(monkeypatch) -> None:
     assert not received
 
 
-@pytest.mark.parametrize("folded", [True, False])
-def test_block_offset_copy_goes_to_the_open_commit(monkeypatch, folded: bool) -> None:
+@pytest.mark.parametrize("triton_ok", [True, False])
+def test_block_offset_copy_uses_triton_kernel_when_eligible(monkeypatch, triton_ok: bool) -> None:
     calls = []
 
-    def fold(*args):
-        calls.append(("fold", args))
-        return folded
+    def triton_copy(*args):
+        calls.append(("triton", args))
+        return triton_ok
 
     def base_copy(self, *args):
         calls.append(("base", args))
 
-    monkeypatch.setattr(cache, "fold_block_offsets_copy", fold)
+    monkeypatch.setattr(cache, "copy_batch_block_offsets_from_host", triton_copy)
     monkeypatch.setattr(MambaHybridCacheManagerV2, "copy_batch_block_offsets", base_copy)
     manager = object.__new__(cache.K3UllCacheManager)
     copy_idx = torch.tensor([3, 5])
@@ -616,8 +616,8 @@ def test_block_offset_copy_goes_to_the_open_commit(monkeypatch, folded: bool) ->
 
     manager.copy_batch_block_offsets(dst, [7, 9], 1, 0, 2)
 
-    assert calls[0] == ("fold", ("host", dst, copy_idx, "scales", "offset", "stream"))
-    assert [c[0] for c in calls] == (["fold"] if folded else ["fold", "base"])
+    assert calls[0] == ("triton", ("host", dst, copy_idx, "scales", "offset", "stream"))
+    assert [c[0] for c in calls] == (["triton"] if triton_ok else ["triton", "base"])
 
     # Beam search, per-layer page tables and device expansion keep the base class's copy.
     calls.clear()

@@ -112,7 +112,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 
-from ..common.k3_ull_runtime import fold_block_offsets_copy
+from ...kernels.k3r_step.step_upload_kernels import copy_batch_block_offsets_from_host
 from .k3_ull_kda_checkpoints import (
     KDA_CHECKPOINT_COUNT_BYTES,
     KDA_CHECKPOINT_ROLE,
@@ -599,8 +599,8 @@ class K3UllCacheManager(KimiK3HybridCacheManager):
         num_seqs: int,
         max_blocks: int | None = None,
     ) -> None:
-        """The step's block-offset copy, done by the open input commit's kernel when it takes it
-        (:func:`.runtime.fold_block_offsets_copy`); otherwise the base class's copy."""
+        """The step's block-offset copy via the single-launch Triton kernel when its layout fits,
+        otherwise the base class's copy."""
         if (
             beam_width == 1
             and not self._use_per_layer_page_tables
@@ -610,7 +610,7 @@ class K3UllCacheManager(KimiK3HybridCacheManager):
                 request_ids, num_contexts, beam_width, self.kv_cache_type == CacheTypeCpp.CROSS
             )
             assert copy_idx.shape[0] == num_seqs
-            if fold_block_offsets_copy(
+            if copy_batch_block_offsets_from_host(
                 self.host_kv_cache_block_offsets,
                 dst_tensor,
                 copy_idx,

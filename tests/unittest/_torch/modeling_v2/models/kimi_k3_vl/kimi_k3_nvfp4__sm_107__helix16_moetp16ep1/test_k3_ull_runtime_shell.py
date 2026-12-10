@@ -5,7 +5,7 @@
 Covered without a GPU: ``make_runtime_hooks`` declares the served shell; the executor selects the
 expected core on synthetic topologies, and the pin and the GIL switch interval are applied.
 The engine hook points are tested in ``tests/unittest/_torch/pyexecutor/``
-(``test_runtime_hooks.py``, ``test_step_inputs.py``)."""
+(``test_runtime_hooks.py``, ``test_device_copy.py``)."""
 
 import ast
 import hashlib
@@ -17,9 +17,14 @@ import types
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3r_step.copy_plan_prologue import (
+    copy_plan_prologue,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.common import (  # noqa: E501
     k3_ull_runtime as runtime,
 )
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, InGraph
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import check_one_copy_path
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import DEFAULT_RUNTIME_HOOKS, RuntimeHooks
 
 pytestmark = pytest.mark.cpu_only
@@ -29,42 +34,60 @@ _FAM_DIR = _REPO / "tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl"
 _RUNTIME_SOURCE = _FAM_DIR / "ops/common/k3_ull_runtime.py"
 
 
-def test_make_runtime_hooks_declares_the_served_shell():
+def test_make_runtime_hooks_and_copy_plan_declare_the_served_shell():
     base = RuntimeHooks(skip_greedy_rng_upload=True)
     hooks = runtime.make_runtime_hooks(base)
-    assert hooks.pack_step_inputs and hooks.pack_spec_rng_uploads
-    assert callable(hooks.step_input_pack_factory)
-    assert isinstance(hooks.spec_step_fold, runtime.OverlapFixupFold)
+    plan = runtime.make_copy_plan()
+    assert isinstance(plan, CopyPlan) and bool(plan)
+    assert plan.parallel_scatter is True
+    assert plan.final_flush == InGraph(early_copy=True, prologue_op=copy_plan_prologue)
+    for site in (
+        CopySite.GRAPH_INPUT_IDS,
+        CopySite.GRAPH_POSITION_IDS,
+        CopySite.INPUT_IDS,
+        CopySite.INPUT_DRAFT_TOKENS,
+        CopySite.INPUT_POSITION_IDS,
+        CopySite.ATTN_KV_LENS,
+        CopySite.ATTN_PROMPT_LENS,
+        CopySite.ATTN_HELIX_POSITION_OFFSETS,
+        CopySite.ATTN_HELIX_IS_INACTIVE_RANK,
+        CopySite.ATTN_HELIX_GLOBAL_KV_LENS,
+        CopySite.SPEC_RNG_REQUEST_SEEDS,
+        CopySite.SPEC_RNG_REQUEST_OFFSETS,
+        CopySite.SPEC_RNG_SEEDS,
+        CopySite.SPEC_RNG_OFFSETS,
+        CopySite.SPEC_BATCH_SLOT_IDS,
+        runtime.KimiK3UllCopySite.MAMBA_STATE_INDICES,
+    ):
+        assert site in plan.merge, site
+    # Legacy step-input pack hooks stay off so check_one_copy_path accepts the CopyPlan.
+    assert not hooks.pack_step_inputs
+    assert not hooks.pack_spec_rng_uploads
+    assert not hooks.skip_unchanged_h2d
+    assert hooks.step_input_pack_factory is None
+    assert hooks.spec_step_fold is None
+    check_one_copy_path(object(), plan, hooks)
     assert isinstance(hooks.executor_events, runtime.StepShellEvents)
     assert callable(getattr(hooks.executor_events, "on_iteration", None))
     assert hooks.skip_greedy_rng_upload is base.skip_greedy_rng_upload
-    # Nothing else of the measured run's engine changes.
     for name in (
         "pack_parallel_scatter",
         "pack_in_graph",
         "loop_on_execution_stream",
-        "skip_unchanged_h2d",
     ):
         assert getattr(hooks, name) == getattr(DEFAULT_RUNTIME_HOOKS, name), name
     assert runtime.GIL_SWITCH_US == 200
-    assert runtime.InputCommitPack.issue_after_prepare
-
-
-def test_fold_declines_without_an_open_commit():
-    fold = runtime.OverlapFixupFold()
-    assert fold.begin_step([0], 1) is False
-    assert fold.sampler_rows_stored({}, 0, [0]) is False
-    assert fold.scatter(*([None] * 5)) is False
-    t = torch.zeros(1, dtype=torch.int32)
-    assert fold.gather(t, t, t, t, t, 1, 8, 7, 0, 0, 0) is False
-    assert runtime.fold_block_offsets_copy(t, t, t, t, t) is False
-
-
-def test_commit_pack_declines_host_destinations():
-    pack = object.__new__(runtime.InputCommitPack)
-    pack._dtypes = frozenset({torch.int32})
-    pack.commit = None  # a declined copy never reaches the commit
-    assert pack.stage(torch.zeros(2, dtype=torch.int32), torch.ones(2, dtype=torch.int32)) is False
+    # copy_plan_prologue must stay importable on CPU-only hosts without CuTe DSL installed.
+    prologue_tree = ast.parse((_FAM_DIR / "kernels/k3r_step/copy_plan_prologue.py").read_text())
+    top_imports = {
+        alias.name
+        for node in prologue_tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in (
+            node.names if isinstance(node, ast.Import) else [ast.alias(name=node.module or "")]
+        )
+    }
+    assert not any(m.startswith(("cutlass", "cuda.")) for m in top_imports), top_imports
 
 
 def _topology(siblings_of):
@@ -183,7 +206,7 @@ def test_overlap_loops_restore_the_switch_interval_after_the_last_exit(monkeypat
         assert pin_calls == [True]
         # CPython keeps the interval in whole microseconds (200e-6 reads back as 199e-6).
         assert round(sys.getswitchinterval() * 1e6) in (199, 200)
-        events.on_iteration(runtime.PIN_REFRESH_ITERS)  # no pin: only the fold counters
+        events.on_iteration(runtime.PIN_REFRESH_ITERS)  # no pin: on_iteration is a no-op
         events.after_warmup()
         events.at_shutdown()
         assert round(sys.getswitchinterval() * 1e6) in (199, 200)
@@ -209,12 +232,12 @@ def test_the_only_environment_read_is_the_gpu_index():
 
 def test_ull_step_kernels_match_the_source_manifest():
     files = json.loads((_FAM_DIR / "kernels" / "SOURCE.json").read_text())["files"]
-    for name in ("kernels/k3r_step/input_commit.py", "kernels/k3r_step/step_upload_kernels.py"):
-        entry = files[name]
-        assert entry["source"] == f"tensorrt_llm/_torch/pyexecutor/{pathlib.Path(name).name}"
-        assert hashlib.sha256((_FAM_DIR / name).read_bytes()).hexdigest() == entry["sha256"]
-        assert entry["local_edits"]
-    text = (_FAM_DIR / "kernels/k3r_step/step_upload_kernels.py").read_text()
+    name = "kernels/k3r_step/step_upload_kernels.py"
+    entry = files[name]
+    assert entry["source"] == f"tensorrt_llm/_torch/pyexecutor/{pathlib.Path(name).name}"
+    assert hashlib.sha256((_FAM_DIR / name).read_bytes()).hexdigest() == entry["sha256"]
+    assert entry["local_edits"]
+    text = (_FAM_DIR / name).read_text()
     assert "os.environ" not in text.split("def _cdiv")[0]
 
 

@@ -64,7 +64,8 @@ The recipe:
 - The ultra-low-latency target (`helix16_moetp16ep1`) has the same three files. Its constants
   are its feature profile (`ops/common/k3_ull_features.py`, `K3Features`). Its kernels and
   OpWrappers are in the family directories, named `*_ull.py` where a family file of the same name
-  differs; its runtime pieces are `ops/common/k3_ull_runtime.py` (the step shell),
+  differs; its runtime pieces are `ops/common/k3_ull_runtime.py` (the step shell and `device_copy.CopyPlan`
+  with one-launch `kernels/k3r_step/copy_plan_prologue.py`),
   `ops/cache/k3_ull_cache_manager.py` and `ops/cache/k3_ull_kda_checkpoints.py` (its KV cache
   manager and KDA checkpoints) and `ops/attention/k3_ull_helix_tail_workspace.py`; its specialized
   decode kernels live under `kernels/k3r_*/ull/` and `kernels/k3r_comm/`, with
@@ -109,9 +110,11 @@ Kimi K3 SM107 constants: kimi_k3_nvfp4__sm_107__<layout> (<n>): <field>=<value>,
   `tp1`, generation on `dep16`, `helix8_moetp2ep4`, `helix8_moeep8`, or `helix16_moetp16ep1`),
   listed in `tests/integration/test_lists/qa/llm_perf_multinode.yml`. These perf deployments set
   `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`, so their output is not an accuracy signal.
-  GSM8K accuracy of the DEP16 deployment is covered by
+  GSM8K accuracy of the DEP16 and Helix16 ULL deployments is covered by
   `vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_ctx16_dwdp16_gen1_dep16_eplb0_dspark5_ccb-NIXL.yaml`
-  in the same list: it drops that variable, runs only lm_eval (`only_run_accuracy: true`), and QA
+  and
+  `vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_ctx12_dwdp12_gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL.yaml`
+  in the same list: both drop that variable, run only lm_eval (`only_run_accuracy: true`), and QA
   grades the score against `metadata.accuracy.datasets`. The five SM107 targets stay in
   `_WAIVED_ACCURACY_TARGETS` in `test_modeling_v2_ci_selection.py` because no CI stage runs their
   standalone ModelingV2 accuracy tests.

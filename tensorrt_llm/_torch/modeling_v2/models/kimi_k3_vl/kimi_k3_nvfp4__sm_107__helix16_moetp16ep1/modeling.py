@@ -131,9 +131,10 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KimiK3HybridCacheManager,
 )
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
-from tensorrt_llm._torch.pyexecutor import step_inputs
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 from tensorrt_llm._torch.pyexecutor.config_utils import is_mla
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
@@ -221,7 +222,7 @@ from ..ops.chain.k3_ull_decode_chain import ull_chain_moe, ull_chained_layer, ul
 from ..ops.comm.k3_attn_res_lamport_ull import k3_attn_res_lamport
 from ..ops.common.k3_ull_features import PROFILE, K3Features
 from ..ops.common.k3_ull_features import active as _features
-from ..ops.common.k3_ull_runtime import make_runtime_hooks
+from ..ops.common.k3_ull_runtime import KimiK3UllCopySite, make_copy_plan, make_runtime_hooks
 from ..ops.common.sm107_launch import USE_PDL, log_constants
 from ..ops.gemm.k3_fp8w_lowm_gemm_push import k3_fp8w_lowm_gemm_push as k3_fp8w_lowm_gemm_push_op
 from ..ops.gemm.k3_fp8w_lowm_gemm_ull import k3_fp8w_lowm_gemm as k3_fp8w_lowm_gemm_op
@@ -2359,21 +2360,25 @@ def forward_absorption_generation(
         [layer.qk_nope_head_dim, rope], dim=-1
     )
     num_seqs = md.num_seqs
-    # The RoPE kernel writes seqQOffset[batch + 1] and scans total / per-sequence lengths over the
-    # presented rows: one per token under the ragged (token-major) verify presentation.
-    cu_rows = (
-        max(num_seqs, num_tokens) + 1 if getattr(md, "is_ragged_verify", False) else num_seqs + 1
-    )
-    cu_q_seqlens = torch.empty(cu_rows, dtype=torch.int32, device=device)
-    cu_kv_seqlens = torch.empty(cu_rows, dtype=torch.int32, device=device)
-    fmha_scheduler_counter = torch.empty(1, dtype=torch.uint32, device=device)
+    cu_q_seqlens = cu_kv_seqlens = fmha_scheduler_counter = None
     mla_bmm1_scale = mla_bmm2_scale = quant_q_buffer = None
-    if layer.quantized_kv:
-        mla_bmm1_scale = torch.empty(2, dtype=torch.float32, device=device)
-        mla_bmm2_scale = torch.empty(1, dtype=torch.float32, device=device)
-        quant_q_buffer = torch.empty(
-            num_tokens, heads, lora + rope, dtype=torch.uint8, device=device
+    if not layer.fp4_kv:
+        # The RoPE kernel writes seqQOffset[batch + 1] and scans total / per-sequence lengths over
+        # the presented rows: one per token under the ragged (token-major) verify presentation.
+        cu_rows = (
+            max(num_seqs, num_tokens) + 1
+            if getattr(md, "is_ragged_verify", False)
+            else num_seqs + 1
         )
+        cu_q_seqlens = torch.empty(cu_rows, dtype=torch.int32, device=device)
+        cu_kv_seqlens = torch.empty(cu_rows, dtype=torch.int32, device=device)
+        fmha_scheduler_counter = torch.empty(1, dtype=torch.uint32, device=device)
+        if layer.quantized_kv:
+            mla_bmm1_scale = torch.empty(2, dtype=torch.float32, device=device)
+            mla_bmm2_scale = torch.empty(1, dtype=torch.float32, device=device)
+            quant_q_buffer = torch.empty(
+                num_tokens, heads, lora + rope, dtype=torch.uint8, device=device
+            )
     # [T, H, kv_lora_rank | rope]: the W_UK output and the rotated q_pe the RoPE kernel writes.
     fused_q = torch.empty([num_tokens, heads, lora + rope], dtype=q.dtype, device=device)
 
@@ -4731,8 +4736,15 @@ class K3UllMambaMetadata(Mamba2Metadata):
             aligned = self._generation_state_indices[: indices.shape[0]]
             if self._state_indices_aliased_ptr is None:
                 # The indices came from the host (``state_indices_cpu``): upload the same values,
-                # in the step's input pack when one is open (it lands at the graph replay).
-                step_inputs.copy_(aligned, self.state_indices_cpu[lo:batch_size])
+                # staged into the step's copy plan when active (it lands at the graph replay).
+                if device_copy.current() is not None:
+                    device_copy.copy(
+                        KimiK3UllCopySite.MAMBA_STATE_INDICES,
+                        aligned,
+                        self.state_indices_cpu[lo:batch_size],
+                    )
+                else:
+                    aligned.copy_(self.state_indices_cpu[lo:batch_size], non_blocking=True)
             else:
                 aligned.copy_(indices)
             indices = aligned
@@ -9888,14 +9900,21 @@ class KimiK3Helix16UllForCausalLM(
     mamba_metadata_cls = K3UllMambaMetadata
 
     @property
+    def copy_plan(self) -> CopyPlan:
+        """Per-step host/device copy plan declared to ``DecoderRunner``."""
+        plan = getattr(self, "_copy_plan", None)
+        if plan is None:
+            plan = make_copy_plan() if _features().pack_step_inputs else CopyPlan()
+            self._copy_plan = plan
+        return plan
+
+    @property
     def runtime_hooks(self) -> Optional[RuntimeHooks]:
         """The base hooks plus the ones the target's profile turns on: the speculative decode
-        step's head in one kernel (``embedding_gather``, ``decode_prologue``) and the served
-        decode-step shell (``pack_step_inputs``; ``runtime.make_runtime_hooks``: the input
-        commit, the folded overlap gathers, the pinned executor thread and the GIL switch
+        step's head in one kernel (``embedding_gather``, ``decode_prologue``), the step-shell
+        executor events (``runtime.make_runtime_hooks``: pinned executor thread and GIL switch
         interval), and the KV cache manager with KDA checkpoints (``kv_cache_manager_cls``:
-        ``cache.K3UllCacheManager``). Built once: the engine binds its buffers to the hooks'
-        objects."""
+        ``cache.K3UllCacheManager``)."""
         hooks = getattr(self, "_step_shell_hooks", None)
         if hooks is None:
             features = _features()
@@ -9905,8 +9924,7 @@ class KimiK3Helix16UllForCausalLM(
             )
             if features.embedding_gather:
                 hooks = replace(hooks, decode_prologue=spec_decode_head)
-            if features.pack_step_inputs:
-                hooks = make_runtime_hooks(hooks, pin_executor=self._pin_executor)
+            hooks = make_runtime_hooks(hooks, pin_executor=self._pin_executor)
             self._step_shell_hooks = hooks
         return hooks
 
@@ -10336,6 +10354,11 @@ class ModelingV2KimiK3Nvfp4Sm107Helix16Moetp16ep1(KimiK3Helix16UllWeights, PreTr
     @property
     def vocab_size_padded(self) -> int:
         return self.llm.vocab_size_padded
+
+    @property
+    def copy_plan(self) -> CopyPlan:
+        """The text model's per-step copy plan: the engine reads it off the outer model."""
+        return self.llm.copy_plan
 
     @property
     def runtime_hooks(self) -> Optional[RuntimeHooks]:

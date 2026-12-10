@@ -974,54 +974,56 @@ class DecoderRunner(ScheduledModelRunner):
                 and not self.cuda_graph_runner.needs_capture(key)
             ):
                 device_copy.begin()
-            with self._cuda_graph_metadata_prepare_scope(
-                attn_metadata,
-                key,
-                execution_requests,
-                execution_promoted_context_ids,
-                enable_spec_decode=enable_spec_decode,
-            ):
-                prepared = self._inputs.prepare_inputs(
-                    execution_requests,
-                    kv_cache_manager,
-                    attn_metadata,
-                    spec_metadata,
-                    new_tensors_device,
-                    cache_indirection_buffer,
-                    resource_manager,
-                    can_run_graph,
-                    execution_promoted_context_ids,
-                    use_lora_graph=use_lora_graph,
-                    enable_spec_decode=enable_spec_decode,
-                    runtime_draft_len=runtime_draft_len,
-                    is_dummy=is_dummy,
-                    gather_context_logits=gather_context_logits,
-                )
-            if self._step_pack is not None and self._step_pack.issue_after_prepare:
-                # The model's pack is issued here, before the input-copy event below (no-op when it is not open).
-                step_inputs.flush()
-            inputs = prepared.kwargs
-            runtime_draft_len = prepared.runtime_draft_len
-            if moe_warmup_placement.active() and not torch.cuda.is_current_stream_capturing():
-                # The warmup expert placement counts only the live rows (no attention-DP
-                # dummies or graph padding) and, with min_pos, rows far into their response.
-                moe_warmup_placement.set_live_rows(execution_requests, runtime_draft_len)
-            # A drafter that keeps its context KV in the target's KV cache manager binds this step's
-            # requests to their draft pages from host state, so outside CUDA graphs.
             spec_worker = None
-            if spec_metadata is not None:
-                speculative_model = get_speculative_model(self._model)
-                spec_worker = getattr(speculative_model, "spec_worker", None)
-                if spec_worker is not None:
-                    spec_worker.prepare_managed_draft_cache(
-                        getattr(speculative_model, "draft_model", None),
-                        spec_metadata,
+            try:
+                with self._cuda_graph_metadata_prepare_scope(
+                    attn_metadata,
+                    key,
+                    execution_requests,
+                    execution_promoted_context_ids,
+                    enable_spec_decode=enable_spec_decode,
+                ):
+                    prepared = self._inputs.prepare_inputs(
+                        execution_requests,
+                        kv_cache_manager,
                         attn_metadata,
+                        spec_metadata,
+                        new_tensors_device,
+                        cache_indirection_buffer,
                         resource_manager,
+                        can_run_graph,
+                        execution_promoted_context_ids,
+                        use_lora_graph=use_lora_graph,
+                        enable_spec_decode=enable_spec_decode,
+                        runtime_draft_len=runtime_draft_len,
+                        is_dummy=is_dummy,
+                        gather_context_logits=gather_context_logits,
                     )
-            if execution_promoted_context_ids:
-                self._inputs.record_promoted_iter_states(scheduled_requests)
-            self._inputs.record_input_copy()
+                if self._step_pack is not None and self._step_pack.issue_after_prepare:
+                    # The model's pack is issued here, before the input-copy event below (no-op when it is not open).
+                    step_inputs.flush()
+                inputs = prepared.kwargs
+                runtime_draft_len = prepared.runtime_draft_len
+                if moe_warmup_placement.active() and not torch.cuda.is_current_stream_capturing():
+                    # The warmup expert placement counts only the live rows (no attention-DP
+                    # dummies or graph padding) and, with min_pos, rows far into their response.
+                    moe_warmup_placement.set_live_rows(execution_requests, runtime_draft_len)
+                # A drafter that keeps its context KV in the target's KV cache manager binds this step's
+                # requests to their draft pages from host state, so outside CUDA graphs.
+                if spec_metadata is not None:
+                    speculative_model = get_speculative_model(self._model)
+                    spec_worker = getattr(speculative_model, "spec_worker", None)
+                    if spec_worker is not None:
+                        spec_worker.prepare_managed_draft_cache(
+                            getattr(speculative_model, "draft_model", None),
+                            spec_metadata,
+                            attn_metadata,
+                            resource_manager,
+                        )
+                if execution_promoted_context_ids:
+                    self._inputs.record_promoted_iter_states(scheduled_requests)
+            finally:
+                self._inputs.record_input_copy()
 
             if (
                 can_run_graph

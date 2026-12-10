@@ -113,7 +113,9 @@ class CopySite(CopySiteEnum):
     # CUDAGraphRunner.replay: the step's input ids / position ids into the graph's static inputs.
     GRAPH_INPUT_IDS = ("graph.input_ids", Direction.D2D)
     GRAPH_POSITION_IDS = ("graph.position_ids", Direction.D2D)
-    # Decoder inputs: host position ids.
+    # Decoder inputs: host input ids, draft tokens, and position ids.
+    INPUT_IDS = ("inputs.input_ids", Direction.H2D)
+    INPUT_DRAFT_TOKENS = ("inputs.draft_tokens", Direction.H2D)
     INPUT_POSITION_IDS = ("inputs.position_ids", Direction.H2D)
     # Decoder inputs: a context pass's prompt-embedding rows and the input rows they overwrite.
     PROMPT_EMBEDS_DST_ROWS = ("inputs.prompt_embeds_dst_rows", Direction.H2D)
@@ -121,12 +123,16 @@ class CopySite(CopySiteEnum):
     # TrtllmAttentionMetadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
+    ATTN_HELIX_POSITION_OFFSETS = ("attn.helix_position_offsets", Direction.H2D)
+    ATTN_HELIX_IS_INACTIVE_RANK = ("attn.helix_is_inactive_rank", Direction.H2D)
+    ATTN_HELIX_GLOBAL_KV_LENS = ("attn.helix_global_kv_lens", Direction.H2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
-    # SpecMetadata: the one-model speculative sampler's per-step Philox seeds and offsets (first read by the forward).
+    # SpecMetadata: the one-model speculative sampler's per-step Philox seeds/offsets and slot table.
     SPEC_RNG_REQUEST_SEEDS = ("spec.rng_request_seeds", Direction.H2D)
     SPEC_RNG_REQUEST_OFFSETS = ("spec.rng_request_offsets", Direction.H2D)
     SPEC_RNG_SEEDS = ("spec.rng_seeds", Direction.H2D)
     SPEC_RNG_OFFSETS = ("spec.rng_offsets", Direction.H2D)
+    SPEC_BATCH_SLOT_IDS = ("spec.batch_slot_ids", Direction.H2D)
 
 
 class PrologueOp(Protocol):
@@ -778,7 +784,10 @@ class DeviceCopier:
         return self._pack is not None and self._pack.open
 
     def merges_now(self, site: CopySiteEnum) -> bool:
-        """Whether a copy through ``site`` would be staged into the open pack now."""
+        """Eligibility hint: whether ``site`` is in the open pack and not capturing.
+
+        ``copy()`` can still fall back to an eager copy if size, contiguity, or alias checks decline staging.
+        """
         return (
             self._pack is not None
             and self._pack.open
@@ -1018,6 +1027,15 @@ def begin() -> None:
 def is_open() -> bool:
     copier = _active.get()
     return copier is not None and copier.is_open
+
+
+def merges_now(site: CopySiteEnum) -> bool:
+    """Eligibility hint: whether ``site`` is in the active open pack and not capturing.
+
+    See :meth:`DeviceCopier.merges_now`.
+    """
+    copier = _active.get()
+    return copier is not None and copier.merges_now(site)
 
 
 def stages_changed_span(site: CopySiteEnum) -> bool:
