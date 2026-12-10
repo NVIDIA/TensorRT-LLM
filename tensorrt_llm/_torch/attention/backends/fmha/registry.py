@@ -20,6 +20,8 @@ import os
 from collections.abc import Callable, Sequence
 from typing import TypeAlias, TypeVar
 
+from tensorrt_llm.logger import logger
+
 from .interface import Fmha
 
 FmhaCls: TypeAlias = type[Fmha]
@@ -85,6 +87,12 @@ def _parse_fmha_libs_env() -> tuple[tuple[str, str], ...]:
 def _parse_fmha_libs_value(value: str) -> tuple[tuple[str, str], ...]:
     """Cache the syntax of environment overrides independently of registration."""
     tokens = [token.strip() for token in value.split(",") if token.strip()]
+    if tokens:
+        logger.warning_once(
+            "TLLM_FMHA_LIBS will be deprecated in a future release. "
+            "Use the per-layer fmha_libs argument to select and order FMHA libraries.",
+            key="tllm_fmha_libs_deprecation",
+        )
     has_delta = any(token[0] in "+-" for token in tokens)
     if has_delta and not all(token[0] in "+-" for token in tokens):
         raise ValueError(
