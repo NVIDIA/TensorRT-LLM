@@ -288,3 +288,25 @@ def test_quant_config_names_the_layer_nvfp4(tmp_path):
 
 def test_case_is_not_a_subgraph_case():
     assert isinstance(MoeV2ModuleAdapter().validate_row(_row()), CaseSpec)
+
+
+_INKLING2_MODELING = "tensorrt_llm/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/modeling.py"
+
+
+def test_production_moe_runs_the_calls_stages_recompose(production_source):
+    recipe.check_composition(production_source(_INKLING2_MODELING, "Inkling2SmallCore._moe"))
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("inkling2_router(", "inkling2_router_v2("),
+        ("m = self._all_reduce(m)", "m = self._fused_all_reduce(m)"),
+        ("return self._conv(", "return self._mlp_conv("),
+    ],
+)
+def test_check_composition_fails_when_production_changes(production_source, old, new):
+    source = production_source(_INKLING2_MODELING, "Inkling2SmallCore._moe")
+    assert old in source
+    with pytest.raises(RuntimeError, match="production Inkling2SmallCore._moe calls"):
+        recipe.check_composition(source.replace(old, new, 1))

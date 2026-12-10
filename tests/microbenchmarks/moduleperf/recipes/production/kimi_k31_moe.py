@@ -29,12 +29,16 @@ case runs on 8 ranks (2 HECATE nodes).
 
 Stages call the production sub-steps on prestaged intermediates: ``router`` (``_moe_router``),
 ``experts`` (latent-down, routing, quantization, ``_moe_cutedsl``), ``shared`` (``_moe_shared`` and
-its all-reduce) and ``latent`` (latent all-reduce + norm, latent-up).
+its all-reduce) and ``latent`` (latent all-reduce + norm, latent-up).  ``build`` checks with an
+AST guard that ``latent_moe`` still dispatches context steps to ``_moe_tep_ctx`` and that
+``_moe_tep_ctx`` still makes, in order, the calls the stages re-compose
+(``check_composition``), so a production change fails the build instead of drifting the stages.
 """
 
 from __future__ import annotations
 
 import importlib
+import inspect
 import os
 from dataclasses import replace
 from typing import Any, Callable, Mapping, Sequence
@@ -47,6 +51,7 @@ from moduleperf.adapters.moe_op import (
     _stable_seed,
     _tokens_for_rank,
 )
+from moduleperf.recipes import production as _composition
 from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
 
 RECIPE_NAME = "kimi_k31_moe_module"
@@ -72,6 +77,19 @@ LAYOUT_VERSION = f"{_TARGET_NAME}/weights.py"
 
 #: K3.1's MLA (DSA) layers, numbered from 1 as linear_attn_config lists them; KDA on the rest.
 _MLA_LAYERS = (*range(4, 93, 4), 93)
+
+#: ``_moe_tep_ctx``'s production calls in source order; ``stages()`` re-composes exactly these.
+COMPOSITION = (
+    "_moe_router",
+    "_moe_latent_gemm",
+    "noaux_tc_op",
+    "_moe_quantize",
+    "_moe_cutedsl",
+    "allreduce_module",
+    "_moe_shared",
+    "allreduce_module",
+    "_moe_latent_gemm",
+)
 
 #: The case geometry the CPU lookup reports; ``build`` checks it against modeling.py ``_K31``.
 GEOMETRY = {
@@ -339,6 +357,12 @@ def _check_geometry(modeling: Any) -> dict[str, Any]:
     return {**k31, "kda": dict(modeling._K31_KDA), "dsa": dict(modeling._K31_DSA)}
 
 
+def check_composition(latent_moe_source: str, tep_ctx_source: str) -> None:
+    """Raise when production ``latent_moe``/``_moe_tep_ctx`` no longer run what ``stages()`` re-compose."""
+    _composition.check_composition(RECIPE_NAME, "latent_moe", latent_moe_source, ("_moe_tep_ctx",))
+    _composition.check_composition(RECIPE_NAME, "_moe_tep_ctx", tep_ctx_source, COMPOSITION)
+
+
 def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     import torch
     from torch import nn
@@ -350,6 +374,9 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     modeling = importlib.import_module(_MODELING)
     weights = importlib.import_module(_WEIGHTS)
     geometry = _check_geometry(modeling)
+    check_composition(
+        inspect.getsource(modeling.latent_moe), inspect.getsource(modeling._moe_tep_ctx)
+    )
     ep_rank, tp_rank = _rank_parallel(config, ctx.rank, ctx.world_size)
     mapping = _mapping(ctx)
     cfg = KimiLinearConfig(**text_config_kwargs(geometry, NUM_LAYERS))

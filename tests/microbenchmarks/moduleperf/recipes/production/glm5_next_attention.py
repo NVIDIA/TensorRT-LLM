@@ -39,12 +39,11 @@ layer module's own op bindings with the layer's constants: ``prologue`` (input G
 
 from __future__ import annotations
 
-import ast
 import importlib
 import inspect
-import textwrap
 from typing import Any, Mapping
 
+from .. import production as _composition
 from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
 
 MODEL = "glm_5_3_flash_fp8__sm_10x__tp4"
@@ -199,23 +198,14 @@ def step_plan(case: Any) -> dict[str, Any]:
 
 def production_calls(source: str) -> tuple[str, ...]:
     """The calls of ``source`` named in ``PRODUCTION_CALLS``, in source order (CPU-only)."""
-    names = set(PRODUCTION_CALLS)
-    calls = [
-        (node.lineno, node.col_offset, node.func.id)
-        for node in ast.walk(ast.parse(textwrap.dedent(source)))
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in names
-    ]
-    return tuple(name for _line, _col, name in sorted(calls))
+    return _composition.production_calls(source, PRODUCTION_CALLS)
 
 
 def check_composition(source: str) -> None:
     """Raise when ``generation_partial`` no longer runs the calls ``stages()`` re-composes."""
-    found = production_calls(source)
-    if found != PRODUCTION_CALLS:
-        raise RuntimeError(
-            f"{RECIPE.name}: production MlaLayer.generation_partial calls {found}, "
-            f"stages() re-compose {PRODUCTION_CALLS}"
-        )
+    _composition.check_composition(
+        RECIPE.name, "MlaLayer.generation_partial", source, PRODUCTION_CALLS
+    )
 
 
 def _target(name: str) -> Any:

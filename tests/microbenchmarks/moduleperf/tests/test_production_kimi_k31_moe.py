@@ -378,6 +378,10 @@ def test_build_fills_production_rows_and_builds_the_runtime(monkeypatch):
     weights.fill_table = fill_table
 
     modeling = types.ModuleType("fake_k31_modeling_build")
+    modeling.latent_moe = modeling._moe_tep_ctx = lambda *a: None
+    monkeypatch.setattr(
+        kimi_k31_moe, "check_composition", lambda *sources: calls.setdefault("composition", sources)
+    )
     modeling._K31 = {
         "hidden_size": 7168,
         "routed_expert_hidden_size": 3584,
@@ -434,6 +438,7 @@ def test_build_fills_production_rows_and_builds_the_runtime(monkeypatch):
         "gpus_per_node": 4,
     }
     assert calls["mesh"] is True
+    assert len(calls["composition"]) == 2  # build guards the production composition
     assert calls["rows"] == ["moe_router", "moe_fc1_w"]  # only the MoE rows of the table
     assert calls["params"] == ["w.l1_moe_fc1_w", "w.l1_moe_router"]
     assert calls["keys"] == sorted(
@@ -449,3 +454,32 @@ def test_build_fills_production_rows_and_builds_the_runtime(monkeypatch):
     assert handle.module is modeling
     assert handle.introspection["op_name"] == kimi_k31_moe.RECIPE_NAME
     assert handle.introspection["parallel_mapping"]["local_expert_offset"] == 112
+
+
+_K31_MODELING = (
+    "tensorrt_llm/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_107__tep8/modeling.py"
+)
+
+
+def test_production_moe_runs_the_calls_stages_recompose(production_source):
+    kimi_k31_moe.check_composition(
+        production_source(_K31_MODELING, "latent_moe"),
+        production_source(_K31_MODELING, "_moe_tep_ctx"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("function", "old", "new"),
+    [
+        ("_moe_tep_ctx", "_moe_quantize(", "_moe_quantize_v2("),
+        ("_moe_tep_ctx", "_moe_shared(", "_moe_shared_fused("),
+        ("_moe_tep_ctx", "routed = _moe_cutedsl(", "routed = _moe_trtllm("),
+        ("latent_moe", "return _moe_tep_ctx(", "return _moe_tep_ctx_v2("),
+    ],
+)
+def test_check_composition_fails_when_production_changes(production_source, function, old, new):
+    sources = {f: production_source(_K31_MODELING, f) for f in ("latent_moe", "_moe_tep_ctx")}
+    assert old in sources[function]
+    sources[function] = sources[function].replace(old, new, 1)
+    with pytest.raises(RuntimeError, match=f"production {function} calls"):
+        kimi_k31_moe.check_composition(sources["latent_moe"], sources["_moe_tep_ctx"])

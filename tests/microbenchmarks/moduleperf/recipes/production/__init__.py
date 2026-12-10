@@ -21,3 +21,34 @@ it) and calling its production forward, instead of re-chaining its ops.
 Modules are discovered by :func:`moduleperf.recipes.subgraph.recipes`; adding a
 family adds only its own file.
 """
+
+from __future__ import annotations
+
+import ast
+import textwrap
+from typing import Iterable, Sequence
+
+
+def production_calls(source: str, names: Iterable[str]) -> tuple[str, ...]:
+    """The calls of ``source`` to ``names`` (``f(...)`` or ``obj.f(...)``), in source order (CPU-only)."""
+    wanted = set(names)
+    calls = []
+    for node in ast.walk(ast.parse(textwrap.dedent(source))):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+            if name in wanted:
+                calls.append((node.lineno, node.col_offset, name))
+    return tuple(name for _line, _col, name in sorted(calls))
+
+
+def check_composition(
+    recipe_name: str, qualname: str, source: str, expected: Sequence[str]
+) -> None:
+    """Raise when production ``qualname`` no longer makes, in order, the calls ``stages()`` re-composes."""
+    found = production_calls(source, expected)
+    if found != tuple(expected):
+        raise RuntimeError(
+            f"{recipe_name}: production {qualname} calls {found}, "
+            f"stages() re-compose {tuple(expected)}"
+        )
