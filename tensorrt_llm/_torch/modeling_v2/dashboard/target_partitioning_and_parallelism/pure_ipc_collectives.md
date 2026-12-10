@@ -12,8 +12,13 @@ Replaces NCCL collectives on two-rank MPI workers lacking a `torch.distributed` 
 - **Models**: 1/13 (7.7%)
 - **Targets**: 2/49 (4.1%)
 - **Score**: 0.118
-- **Adopted by**:
-  - `minimax_m3` (2): `minimax_m3_1_flash_nvfp4__sm_107__tp2`, `minimax_m3_1_flash_nvfp4__sm_107__tp2ctx`
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| `minimax_m3` | `minimax_m3_1_flash_nvfp4__sm_107__tp2` | SM107 MiniMax-M3.1-Flash TP2 server (uses `Tp2ctxIpcWorkspace` for sequence-parallel eager prefill & router buffers, standalone DSpark) | `sm_107`, M3.1 (`rope_theta=1e7`, MXFP8+NVFP4), `world=tp=moe_tp=2, moe_ep=1, adp=False`, DSpark or `spec=None` |
+| `minimax_m3` | `minimax_m3_1_flash_nvfp4__sm_107__tp2ctx` | SM107 MiniMax-M3.1-Flash disaggregated TP2 context server (pure-IPC sequence parallelism & zero-copy pre-MoE routing) | `sm_107`, M3.1, `world=tp=2, moe_tp=1, moe_ep=2, adp=False`, disaggregated context role |
 
 ## Implementation Differences
 

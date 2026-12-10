@@ -12,8 +12,12 @@ Uses CUDA driver Green Context APIs (`cuGreenCtxCreate` / `cuDevSmResourceSplitB
 - **Models**: 1/13 (7.7%)
 - **Targets**: 1/49 (2.0%)
 - **Score**: 0.097
-- **Adopted by**:
-  - `minimax_m3` (1): `minimax_m3_1_flash_nvfp4__sm_107__dep` (`ops/green_partition.py` + `se_side.py`)
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| `minimax_m3` | `minimax_m3_1_flash_nvfp4__sm_107__dep` | SM107 M3.1-Flash DEP4/8/16 gen server (MegaMoE + 184/28 Green Context SM split for parallel shared expert) | `sm_107`, M3.1 (`rope_theta=1e7`, MXFP8+NVFP4), `adp=True, world=tp=moe_ep in (4, 8, 16), moe_tp=1`, standalone DSpark or `spec=None` |
 
 ## Implementation Differences
 

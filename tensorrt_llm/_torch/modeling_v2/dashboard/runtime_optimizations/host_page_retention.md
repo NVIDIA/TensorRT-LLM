@@ -12,8 +12,12 @@ Locks CPU heap pages (`mallopt` trim/mmap thresholds via `host_page_retention`) 
 - **Models**: 1/13 (7.7%)
 - **Targets**: 1/49 (2.0%)
 - **Score**: 0.097
-- **Adopted by**:
-  - `glm_moe_dsa` (1): `glm_5_2_nvfp4__sm_103__tp8` (`kernels/host_page_retention/__init__.py` + `runtime.py`)
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| `glm_moe_dsa` | `glm_5_2_nvfp4__sm_103__tp8` | SM103 TP8 server (`install_host_policy()` invoked via `ExecutorEvents.after_warmup`) | `sm_103`, `tp8` (`world=tp=moe_tp=8, ep=1, adp=False`), `_TP8_PATTERN`, BF16 MTP layer, FP8 KV, linear MTP-Eagle `draft_len=5` |
 
 ## Implementation Differences
 

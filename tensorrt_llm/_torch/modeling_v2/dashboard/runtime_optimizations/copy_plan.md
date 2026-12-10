@@ -12,7 +12,12 @@ Replaces legacy `StepInputPack` and `skip_unchanged_h2d` hooks with a declarativ
 - **Models**: 0/13 (0.0%)
 - **Targets**: 0/49 (0.0%)
 - **Score**: 0.000
-- **Adopted by**: none yet under `modeling_v2/models/`.
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| — | — | Not yet adopted by any `modeling_v2/models/` target (shared infrastructure ready in `pyexecutor/device_copy.py`, `DecoderRunner`, and `modules/dwdp/`) | Future / migrated ModelCores declaring `copy_plan = CopyPlan(...)` |
 
 ## Implementation Differences
 

@@ -10,9 +10,24 @@ Fuses MoE routing logits, Top-K selection/renormalization, and input activation 
 ## Adoption Statistics
 
 - **Models**: 4/13 (30.8%)
-- **Targets**: 9/49 (18.4%)
-- **Score**: 0.491
-- **Adopted by**: `deepseek_v41` (`dep`), `glm_moe_dsa` (`high_throughput`, `low_latency`), `kimi_k3_vl` (`sm_100` x2, `dep16`, `helix8` x2, `tp1`—note `helix16` uses separate route/quant), `minimax_m3` (`m3_1/dep2ctx`).
+- **Targets**: 11/49 (22.4%)
+- **Score**: 0.532
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| `deepseek_v41` | `flash_nvfp4__sm_103__dep` | DEP8/DEP32 gen server (`dsv4_route_nvfp4_quant`, `megamoe_stage_inputs`) | `sm_103`, NVFP4 experts, FP8 KV, `csa2`, `adp=True, world=8/32` |
+| `glm_moe_dsa` | `glm_5_2_nvfp4__sm_107__high_throughput` | SM107 DEP4/DEP16 server (`glmNoAuxTcFp4Quant`) | `sm_107`, `adp=True, world=4/16`, NVFP4 KV, `MEGAMOE_CUTEDSL` |
+| `glm_moe_dsa` | `glm_5_2_nvfp4__sm_107__low_latency` | SM107 pure-TP low-latency server (`glmMoeFusedRouter`) | `sm_107`, `pure_tp` (4/8/16), FP8 KV, MTP-Eagle or `None` |
+| `kimi_k3_vl` | `kimi_k3_mxfp4__sm_100__tp16_moetp16ep1` | SM100 MXFP4 TP16 MoE TP16 server (`k3_route_quant_ag`) | `sm_100`, MXFP4, `tp=16, moe=(16,1), spec=None` |
+| `kimi_k3_vl` | `kimi_k3_mxfp4__sm_100__tp16_moetp4ep4` | SM100 MXFP4 TP16 MoE TP4xEP4 server (`k3_route_quant_ag`) | `sm_100`, MXFP4, `tp=16, moe=(4,4)` |
+| `kimi_k3_vl` | `kimi_k3_nvfp4__sm_107__tp1` | SM107 DWDP context server (`k3_route_quant_ag`) | `sm_107`, `world=1, CUTEDSL`, `dwdp_config` set |
+| `kimi_k3_vl` | `kimi_k3_nvfp4__sm_107__dep16` | SM107 DEP16 gen server (`k3_route_quant_ag`) | `sm_107`, `dep16`, `MEGAMOE_CUTEDSL` |
+| `kimi_k3_vl` | `kimi_k3_nvfp4__sm_107__helix8_moeep8` | SM107 Helix CP8 EP8 gen server (`k3_route_quant_ag`) | `sm_107`, `helix, cp=8, moe=(1,8), CUTEDSL_FC12` |
+| `kimi_k3_vl` | `kimi_k3_nvfp4__sm_107__helix8_moetp2ep4` | SM107 Helix CP8 TP2xEP4 gen server (`k3_route_quant_ag`) | `sm_107`, `helix, cp=8, moe=(2,4), CUTEDSL_FC12` |
+| `kimi_k3_vl` | `kimi_k3_nvfp4__sm_107__helix16_moetp16ep1` | SM107 ULL Helix CP16 gen server (`k3_route_quant_ag`) | `sm_107`, `helix, cp=16, moe=(16,1), fifo_version==2` |
+| `minimax_m3` | `minimax_m3_1_flash_nvfp4__sm_107__dep2ctx` | SM107 M3.1-Flash DEP2 context server (`routeStageOp`) | `sm_107`, M3.1, `dep2ctx` |
 
 ## Implementation Differences
 

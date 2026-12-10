@@ -12,8 +12,18 @@ Pre-stages the H2D copy window asynchronously on a side copy stream (`pack_early
 - **Models**: 1/13 (7.7%)
 - **Targets**: 7/49 (14.3%)
 - **Score**: 0.220
-- **Adopted by**:
-  - `minimax_m3` (7): `m3_1` `dep`, `tp2`, `tp4`, `tp8`; `m3` `sm_107__tp2`, `tp4`, `tp8`
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| `minimax_m3` | `minimax_m3_nvfp4__sm_107__tp2` | SM107 MiniMax-M3 TP2 server (`pack_in_graph`, `pack_early_copy`, `pack_prologue_op`) | `sm_107`, M3 `MIXED_PRECISION`, `tp=2` |
+| `minimax_m3` | `minimax_m3_nvfp4__sm_107__tp4` | SM107 MiniMax-M3 TP4 server (+ `pack_step_epoch`) | `sm_107`, M3 `MIXED_PRECISION`, `tp=4` |
+| `minimax_m3` | `minimax_m3_nvfp4__sm_107__tp8` | SM107 MiniMax-M3 TP8 server (+ `pack_step_epoch`) | `sm_107`, M3 `MIXED_PRECISION`, `tp=8` |
+| `minimax_m3` | `minimax_m3_1_flash_nvfp4__sm_107__tp2` | SM107 M3.1-Flash TP2 server (+ `pack_step_epoch`) | `sm_107`, M3.1, `tp=2` |
+| `minimax_m3` | `minimax_m3_1_flash_nvfp4__sm_107__tp4` | SM107 M3.1-Flash TP4 server (+ `pack_step_epoch`) | `sm_107`, M3.1, `tp=4` |
+| `minimax_m3` | `minimax_m3_1_flash_nvfp4__sm_107__tp8` | SM107 M3.1-Flash TP8 server (+ `pack_step_epoch`) | `sm_107`, M3.1, `tp=8` |
+| `minimax_m3` | `minimax_m3_1_flash_nvfp4__sm_107__dep` | SM107 M3.1-Flash DEP4/8/16 gen server (+ `pack_step_epoch`) | `sm_107`, M3.1, `dep` (4/8/16) |
 
 ## Implementation Differences
 

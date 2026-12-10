@@ -12,8 +12,13 @@ Disables external `SpecWorker` orchestration (`self.spec_worker = None`) and exe
 - **Models**: 1/13 (7.7%)
 - **Targets**: 2/49 (4.1%)
 - **Score**: 0.118
-- **Adopted by**:
-  - `glm5_next` (2): `glm_5_3_flash_nvfp4__sm_100__default_mtp_fused`, `glm_5_3_flash_nvfp4__sm_10x__tp4`
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| `glm5_next` | `glm_5_3_flash_nvfp4__sm_10x__tp4` | NVFP4 TP4 C++ `StepProgram` server running verify, Gumbel-max sampling, and 3-token MTP-Eagle chain in C++ | `sm_100`/`sm_103`, NVFP4, `world=tp=4, adp=False`, BF16 KV, `tokens_per_block=64`, `spec=None` or linear 3-draft MTP-Eagle without guided decoding (`_tp4_refused` clear) |
+| `glm5_next` | `glm_5_3_flash_nvfp4__sm_100__default_mtp_fused` | NVFP4 server running verify, `strict_accept`, KDA commit, and 1-layer MTP-Eagle loop in PyTorch `forward` | `sm_100`, NVFP4, `pp=cp=1`, when `tp4` declines, linear MTP-Eagle `spec_config` is set, and `_fused_refused` is clear (no guided decoding, DWDP, or split LM head) |
 
 ## Implementation Differences
 

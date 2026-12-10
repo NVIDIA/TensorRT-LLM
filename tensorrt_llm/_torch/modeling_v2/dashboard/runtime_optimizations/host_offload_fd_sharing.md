@@ -12,8 +12,13 @@ Offloads huge read-only embedding/lookup tables to pinned host memory for zero-c
 - **Models**: 1/13 (7.7%)
 - **Targets**: 2/49 (4.1%)
 - **Score**: 0.118
-- **Adopted by**:
-  - `qwen4_exp` (2): `qwen3_8_flash_next_fp8__sm_10x__default`, `qwen3_8_flash_next_nvfp4__sm_10x__default` (`chunk_broker.py`)
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| `qwen4_exp` | `qwen3_8_flash_next_fp8__sm_10x__default` | Block-FP8 Qwen3.8-Flash-Next server (host-resident shared chunk table via `chunk_broker.py`) | `sm_10x` in `archs.SERVED`, `FP8_BLOCK_SCALES`, single-node `_LAYOUTS` or multi-node `dep8`, MTP-Eagle or `None` |
+| `qwen4_exp` | `qwen3_8_flash_next_nvfp4__sm_10x__default` | NVFP4 Qwen3.8-Flash-Next server (host-resident shared chunk table via `chunk_broker.py`) | `sm_10x` in `archs.SERVED`, NVFP4, single-node `_LAYOUTS` or multi-node `dep8`, MTP-Eagle or `None` |
 
 ## Implementation Differences
 

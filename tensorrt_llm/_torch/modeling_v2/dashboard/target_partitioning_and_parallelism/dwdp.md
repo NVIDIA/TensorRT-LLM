@@ -12,8 +12,12 @@ Serves context workers with one rank per process (`tp=1`) while fetching expert 
 - **Models**: 1/13 (7.7%)
 - **Targets**: 1/49 (2.0%)
 - **Score**: 0.097
-- **Adopted by**:
-  - `kimi_k3_vl` (1): `kimi_k3_nvfp4__sm_107__tp1`
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| `kimi_k3_vl` | `kimi_k3_nvfp4__sm_107__tp1` | SM107 1-GPU DWDP disaggregated context server (`CUTEDSL` MoE, KDA midchunk snapshots, `exact_context_demotion`, DSpark context-KV drafter, eager/breakable prefill CG) | `sm_107`, `world_size=1, cp=1, moe=(1, 1)`, `moe_backend='CUTEDSL'`, `dwdp_config` is set |
 
 ## Implementation Differences
 

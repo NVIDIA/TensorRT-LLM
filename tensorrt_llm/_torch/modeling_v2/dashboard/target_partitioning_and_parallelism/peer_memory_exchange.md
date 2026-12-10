@@ -12,8 +12,12 @@ Replaces attention-DP all-gather + local lookup + reduce-scatter for head-sharde
 - **Models**: 1/13 (7.7%)
 - **Targets**: 1/49 (2.0%)
 - **Score**: 0.097
-- **Adopted by**:
-  - `deepseek_v41` (1): `flash_nvfp4__sm_103__dep`
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| `deepseek_v41` | `flash_nvfp4__sm_103__dep` | DEP8/DEP32 disaggregated generation (or aggregated) server with MegaMoE, DSpark, static EPLB, and `EngramAdpExchange` | `sm_103`, NVFP4 experts, FP8 KV, `csa2`, `adp=True`, `world_size=tp=moe_ep in (8, 32)`, `moe_tp=1`, `dep_refused` clear |
 
 ## Implementation Differences
 

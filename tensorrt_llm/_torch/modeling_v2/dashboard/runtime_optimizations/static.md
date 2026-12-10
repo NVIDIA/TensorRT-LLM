@@ -10,7 +10,7 @@ Ranked by $\text{Score} = \frac{\text{Models}}{13} + \frac{\text{Targets}}{49}$.
 | 1 | Decode CUDA Graph (static capture + padding) | 11/13 (84.6%) | 44/49 (89.8%) | 1.744 | [decode_cuda_graph.md](decode_cuda_graph.md) |
 | 2 | `RuntimeHooks` step-loop adoption (incl. `loop_on_execution_stream`) | 9/13 (69.2%) | 37/49 (75.5%) | 1.447 | [runtime_hooks.md](runtime_hooks.md) |
 | 3 | Custom KV cache format & layout | 8/13 (61.5%) | 27/49 (55.1%) | 1.166 | [custom_kv_cache_layout.md](custom_kv_cache_layout.md) |
-| 4 | Custom `SpecWorker` / worker-side draft pipeline | 5/13 (38.5%) | 31/49 (63.3%) | 1.017 | [custom_spec_worker.md](custom_spec_worker.md) |
+| 4 | Custom `SpecWorker` / worker-side draft pipeline | 5/13 (38.5%) | 33/49 (67.3%) | 1.058 | [custom_spec_worker.md](custom_spec_worker.md) |
 | 5 | Breakable / Piecewise Prefill CUDA Graph | 5/13 (38.5%) | 20/49 (40.8%) | 0.793 | [prefill_cuda_graph.md](prefill_cuda_graph.md) |
 | 6 | Warmup / build-time kernel prewarming | 4/13 (30.8%) | 11/49 (22.4%) | 0.532 | [warmup_kernel_prewarm.md](warmup_kernel_prewarm.md) |
 | 7 | Custom H2D — Legacy `StepInputPack` / `stage_decode_inputs` | 3/13 (23.1%) | 13/49 (26.5%) | 0.496 | [legacy_h2d_step_pack.md](legacy_h2d_step_pack.md) |

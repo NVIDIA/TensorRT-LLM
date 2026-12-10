@@ -12,12 +12,19 @@ Uses a single ModelCore implementation whose weight shapes, head slices, expert 
 - **Models**: 5/13 (38.5%)
 - **Targets**: 8/49 (16.3%)
 - **Score**: 0.548
-- **Adopted by**:
-  - `deepseek_v3` (1): `r1_0528_nvfp4__sm_10x__default`
-  - `glm5_next` (2): `glm_5_3_flash_nvfp4__sm_100__default`, `glm_5_3_flash_nvfp4__sm_100__default_mtp_fused`
-  - `gpt_oss` (1): `gpt_oss_120b__sm_10x__default`
-  - `kimi_k31` (2): `kimi_k31_pro_mxfp4__sm_10x__default`, `kimi_k31_pro_nvfp4__sm_10x__default`
-  - `qwen4_exp` (2): `qwen3_8_flash_next_fp8__sm_10x__default`, `qwen3_8_flash_next_nvfp4__sm_10x__default`
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| `deepseek_v3` | `r1_0528_nvfp4__sm_10x__default` | Adaptive DeepSeek-R1-0528 NVFP4 server supporting TP/TEP/DEP, one-model MTP-Eagle, and static/online EPLB | `sm_100`/`sm_103`, `shape=(61, 7168, 256, 1536)`, FP8 KV, `pp=cp=1`, and layout in `_DEFAULT_LAYOUTS` (2/4/8/16 ranks) |
+| `glm5_next` | `glm_5_3_flash_nvfp4__sm_100__default` | General NVFP4 split-worker fallback server (supports DWDP, suffix-automaton/vanilla MTP, and guided decoding) | `sm_100`, NVFP4, `pp=cp=1`, when `tp4` and `default_mtp_fused` decline and `_split_refused` is clear |
+| `glm5_next` | `glm_5_3_flash_nvfp4__sm_100__default_mtp_fused` | General NVFP4 server with in-forward Python MTP-Eagle verify+accept+draft loop | `sm_100`, NVFP4, `pp=cp=1`, when `tp4` declines, linear MTP-Eagle `spec_config` is set, and `_fused_refused` is clear (no guided decoding, DWDP, or split LM head) |
+| `gpt_oss` | `gpt_oss_120b__sm_10x__default` | Adaptive GPT-OSS-120B server (MXFP4 MoE, custom sink attention) | `sm_100`/`sm_103`, `shape=(36, 2880, 128)`, `spec=None`, full attn TP, no split LM head, measured TP/TEP/DEP layouts (2/4/8 ranks) |
+| `kimi_k31` | `kimi_k31_pro_mxfp4__sm_10x__default` | General MXFP4 adaptive server (TP 1..32, ADP 2..32, Helix CP 2..32, BF16-latent `auto` KV, DFlash2) | `sm_103`/`sm_107` MXFP4 when SM103 `dep` / `tep` perf targets do not apply (or `bf16_latents` is used) |
+| `kimi_k31` | `kimi_k31_pro_nvfp4__sm_10x__default` | General ModelOpt-NVFP4 adaptive fallback (`CUTEDSL` MoE, DFlash2 `1..7`) | `sm_103`/`sm_107` NVFP4 when SM107 specialized targets decline and `_nvfp4_default_mismatch` passes |
+| `qwen4_exp` | `qwen3_8_flash_next_fp8__sm_10x__default` | Block-FP8 adaptive Qwen3.8-Flash-Next server (with `chunk_broker`, `SpecStepMetadataPrologue`, breakable prefill CG) | `sm_10x` in `archs.SERVED`, `FP8_BLOCK_SCALES`, single-node `_LAYOUTS` or multi-node `dep8`, MTP-Eagle or `None` |
+| `qwen4_exp` | `qwen3_8_flash_next_nvfp4__sm_10x__default` | NVFP4 adaptive Qwen3.8-Flash-Next server (with `chunk_broker`, `moe_fold` on TP1, breakable prefill CG) | `sm_10x` in `archs.SERVED`, NVFP4, single-node `_LAYOUTS` or multi-node `dep8`, MTP-Eagle or `None` |
 
 ## Implementation Differences
 

@@ -12,9 +12,13 @@ Balances routed MoE expert load across EP ranks by allocating replicated expert 
 - **Models**: 2/13 (15.4%)
 - **Targets**: 2/49 (4.1%)
 - **Score**: 0.195
-- **Adopted by**:
-  - `deepseek_v3` (1): `r1_0528_nvfp4__sm_10x__default` (`static` and `online`)
-  - `deepseek_v41` (1): `flash_nvfp4__sm_103__dep` (`static` only, MegaMoE path)
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| `deepseek_v3` | `r1_0528_nvfp4__sm_10x__default` | Adaptive DeepSeek-R1-0528 NVFP4 server supporting `static` and `online` EPLB (with `EplbLayer` & MTP layer `repeat_count`) | `sm_100`/`sm_103`, `shape=(61, 7168, 256, 1536)`, FP8 KV, `pp=cp=1`, layout in `_DEFAULT_LAYOUTS` (with `moe_config.load_balancer` static or online) |
+| `deepseek_v41` | `flash_nvfp4__sm_103__dep` | DEP8/DEP32 generation server supporting `static` EPLB exclusively on its `MEGAMOE_CUTEDSL` path | `sm_103`, NVFP4 experts, FP8 KV, `csa2`, `adp=True, world=8/32`, `moe_backend='MEGAMOE_CUTEDSL'` when EPLB is enabled (`TRTLLM` runner MoE declines EPLB in `routing.py`) |
 
 ## Implementation Differences
 

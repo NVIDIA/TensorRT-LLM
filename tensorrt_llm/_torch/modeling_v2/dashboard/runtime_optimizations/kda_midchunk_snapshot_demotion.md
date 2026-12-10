@@ -12,8 +12,12 @@ Improves KV prefix cache hit rates and retention on context workers running line
 - **Models**: 1/13 (7.7%)
 - **Targets**: 1/49 (2.0%)
 - **Score**: 0.097
-- **Adopted by**:
-  - `kimi_k3_vl` (1): `kimi_k3_nvfp4__sm_107__tp1` (`KimiK3Sm107Tp1CacheManager`, `exact_context_demotion=True`)
+
+### Adopted By
+
+| Family | Target | Target Role | Routed When |
+|---|---|---|---|
+| `kimi_k3_vl` | `kimi_k3_nvfp4__sm_107__tp1` | SM107 1-GPU DWDP disaggregated context server (`KimiK3Sm107Tp1CacheManager`, `exact_context_demotion=True`, KDA midchunk snapshots) | `sm_107`, `world_size=1, cp=1, moe=(1, 1)`, `moe_backend='CUTEDSL'`, `dwdp_config` is set |
 
 ## Implementation Differences
 
