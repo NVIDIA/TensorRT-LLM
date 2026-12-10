@@ -332,6 +332,14 @@ def test_generation_first_decides_from_carried_media(llm):
     media = PreprocessedInputs([1, 91, 2], MultimodalParams(multimodal_data=data))
     with pytest.raises(ValueError, match="which this worker could not compute"):
         submit(llm, media, gen_first)
+    # Prepared decode inputs carry only the mRoPE state of their media.
+    state = {
+        "mrope_position_ids": torch.arange(3).expand(3, 1, 3),
+        "mrope_position_deltas": torch.tensor([[0]], dtype=torch.int32),
+    }
+    prepared = MultimodalParams(multimodal_data={"mrope_config": state})
+    with pytest.raises(ValueError, match="KV reuse requires cache identity"):
+        submit(llm, PreprocessedInputs([1, 91, 2], prepared), gen_first)
 
 
 def test_text_request_with_empty_media_needs_no_cache_identity(llm, monkeypatch):

@@ -1429,12 +1429,14 @@ class BaseLLM:
         if (has_mrope or not needs_mrope) and not needs_identity:
             return
 
-        # Metadata alone is not media: a processor can return an all-zero
-        # embedding mask for a text prompt.
+        # Other metadata is not media: a processor can return an all-zero
+        # embedding mask for a text prompt. Prepared decode inputs carry
+        # only the mRoPE state of their media; a processor can also return
+        # mRoPE state for a raw prompt without media.
         has_media = bool((multimodal_params is not None and
                           (multimodal_params.multimodal_input is not None
                            or self._carries_media(multimodal_params)))
-                         or has_handles
+                         or (mrope_config and not raw_text) or has_handles
                          or disaggregated_params.multimodal_input is not None
                          or disaggregated_params.multimodal_positions)
         if not has_media:
