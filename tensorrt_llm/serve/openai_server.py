@@ -11,6 +11,7 @@ import os
 import re
 import signal
 import socket
+import stat
 import sys
 import tempfile
 import time
@@ -573,40 +574,88 @@ def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
 
 _MAX_PROFILE_OUTPUT_DIR_LEN = 4096
 _MAX_PROFILE_PATH_COMPONENT_BYTES = 255
+_MAX_PROFILE_SYMLINK_HOPS = 40
+_MAX_PROFILE_PATH_STEPS = 4096
 _PROFILE_OUTSIDE_ROOT_ERROR = (
     "output_dir must stay within TLLM_TORCH_PROFILER_DIR "
     "when request signing is disabled")
 
 
-def _realpath_reject_loops(path: str) -> str:
-    """Resolve ``path`` strictly, tolerating missing leaf directories while rejecting symlink loops."""
-    tail: list[str] = []
-    cur = path
-    while True:
+def _resolve_dir_path(path: str,
+                      *,
+                      base: Optional[str] = None,
+                      confinement_root: Optional[str] = None) -> str:
+    """Resolve ``path`` in a single O(N) forward pass, rejecting loops, dangling links, and non-dirs."""
+    if "\x00" in path:
+        raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+    if os.path.isabs(path):
+        cur = os.sep
+    elif base is not None:
+        cur = base
+    else:
         try:
-            base = os.path.realpath(cur, strict=True)
-            os.stat(cur)
-            if not os.path.isdir(base):
-                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
-            break
-        except FileNotFoundError:
-            stripped = cur.rstrip(os.sep)
-            if stripped and os.path.islink(stripped):
-                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from None
-            parent, name = os.path.split(cur)
-            if parent == cur:
-                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from None
-            if name and name != ".":
-                if (name == ".." or len(os.fsencode(name))
-                        > _MAX_PROFILE_PATH_COMPONENT_BYTES):
-                    raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from None
-                tail.append(name)
-            cur = parent or "."
+            cur = os.path.realpath(os.getcwd(), strict=True)
         except OSError as exc:
             raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from exc
-    if not tail:
-        return base
-    return os.path.join(base, *reversed(tail))
+
+    queue: deque[str] = deque(path.split(os.sep))
+    seen_links = 0
+    steps = 0
+    missing = False
+
+    while queue:
+        steps += 1
+        if steps > _MAX_PROFILE_PATH_STEPS:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+        part = queue.popleft()
+        if not part or part == ".":
+            continue
+        if len(os.fsencode(part)) > _MAX_PROFILE_PATH_COMPONENT_BYTES:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+        if part == "..":
+            if missing:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+            if confinement_root is not None and cur == confinement_root:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+            cur = os.path.dirname(cur)
+            continue
+
+        nxt = os.path.join(cur, part)
+        if missing:
+            cur = nxt
+            continue
+
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            missing = True
+            cur = nxt
+            continue
+        except OSError as exc:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from exc
+
+        if stat.S_ISLNK(st.st_mode):
+            seen_links += 1
+            if seen_links > _MAX_PROFILE_SYMLINK_HOPS:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+            try:
+                target_st = os.stat(nxt)
+                if not stat.S_ISDIR(target_st.st_mode):
+                    raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+                link_target = os.readlink(nxt)
+            except OSError as exc:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from exc
+            if os.path.isabs(link_target):
+                cur = os.sep
+            for link_part in reversed(link_target.split(os.sep)):
+                if link_part:
+                    queue.appendleft(link_part)
+        elif not stat.S_ISDIR(st.st_mode):
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+        else:
+            cur = nxt
+
+    return cur
 
 
 def _resolve_unsigned_profile_output_dir(output_dir: str) -> str:
@@ -619,20 +668,27 @@ def _resolve_unsigned_profile_output_dir(output_dir: str) -> str:
             f"output_dir must be at most {_MAX_PROFILE_OUTPUT_DIR_LEN} characters"
         )
 
-    root_abs = os.path.commonpath([os.path.abspath(root_env)])
-    resolved_root = _realpath_reject_loops(root_env)
+    resolved_root = _resolve_dir_path(root_env)
     if os.path.isabs(output_dir):
-        abs_target = os.path.abspath(output_dir)
-        in_configured = os.path.commonpath([root_abs, abs_target]) == root_abs
-        in_resolved = (os.path.commonpath([resolved_root,
-                                           abs_target]) == resolved_root)
-        if not in_configured and not in_resolved:
+        out_parts = [p for p in output_dir.split(os.sep) if p and p != "."]
+        rel_parts: Optional[List[str]] = None
+        raw_abs = (root_env if os.path.isabs(root_env) else os.path.join(
+            os.getcwd(), root_env))
+        for prefix in (raw_abs, resolved_root):
+            pre_parts = [p for p in prefix.split(os.sep) if p and p != "."]
+            if out_parts[:len(pre_parts)] == pre_parts:
+                rel_parts = out_parts[len(pre_parts):]
+                break
+        if rel_parts is None:
             raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
-        candidate = output_dir
+        resolved = _resolve_dir_path(os.sep.join(rel_parts),
+                                     base=resolved_root,
+                                     confinement_root=resolved_root)
     else:
-        candidate = os.path.join(resolved_root, output_dir)
+        resolved = _resolve_dir_path(output_dir,
+                                     base=resolved_root,
+                                     confinement_root=resolved_root)
 
-    resolved = _realpath_reject_loops(candidate)
     if os.path.commonpath([resolved_root, resolved]) != resolved_root:
         raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
     rel = os.path.relpath(resolved, resolved_root)

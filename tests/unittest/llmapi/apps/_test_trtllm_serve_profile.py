@@ -206,6 +206,35 @@ def test_resolve_unsigned_profile_output_dir_rejects_overlong_path(tmp_path, mon
         _resolve_unsigned_profile_output_dir("a" * 4097)
 
 
+def test_resolve_unsigned_profile_output_dir_bounds_metadata_ops(tmp_path, monkeypatch):
+    import os
+
+    from tensorrt_llm.serve.openai_server import _resolve_unsigned_profile_output_dir
+
+    root = tmp_path / "traces"
+    existing = root
+    for _ in range(10):
+        existing = existing / "a"
+    existing.mkdir(parents=True)
+    monkeypatch.setenv("TLLM_TORCH_PROFILER_DIR", str(root))
+
+    real_lstat = os.lstat
+    lstat_calls = 0
+
+    def counting_lstat(path, *args, **kwargs):
+        nonlocal lstat_calls
+        lstat_calls += 1
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", counting_lstat)
+    deep_missing = "a/" * 10 + "b/" * 200
+    resolved = _resolve_unsigned_profile_output_dir(deep_missing)
+
+    assert resolved == str(root / Path(*(["a"] * 10 + ["b"] * 200)))
+    # Resolving root + 10 existing dirs + 1 missing dir must not re-stat prefixes per missing leaf.
+    assert lstat_calls <= len(root.parts) + 15
+
+
 @pytest.mark.parametrize("root", [None, ""], ids=["unset", "empty"])
 def test_unsigned_start_profile_requires_root(server_with_mock_generator, monkeypatch, root):
     server = server_with_mock_generator
