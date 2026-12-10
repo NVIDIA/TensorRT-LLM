@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-@Library(['bloom-jenkins-shared-lib@main', 'trtllm-jenkins-shared-lib@main']) _
+@Library(['bloom-jenkins-shared-lib@dev-yuanjingx-method_to_list_all_aihub_clusters', 'trtllm-jenkins-shared-lib@main']) _
 
 import com.nvidia.bloom.SlurmConfig
 
@@ -34,7 +34,7 @@ GENERAL_DURATION_FILE_PATH = "${TEST_DURATIONS_DIR}/.general"
 // duration files are in use and verified stable.
 DURATION_FILE_PATH = "tests/integration/defs/.test_durations"
 // Target repository the updated duration file is committed straight back into.
-TARGET_REPO = "NVIDIA/TensorRT-LLM"
+TARGET_REPO = "yuanjingx87/TensorRT-LLM"
 
 // Returns true when newPath is safe to adopt. On a failed check it warns and marks
 // the build UNSTABLE instead of failing the pipeline, and returns false so the
