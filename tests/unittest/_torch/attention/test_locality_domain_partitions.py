@@ -260,6 +260,75 @@ def test_scoped_metadata_slices_generation_indexed_spec_inputs():
     assert metadata.spec_decoding_bl_tree_mask is not domain1_mask
 
 
+def test_trtllm_metadata_spec_offsets_for_cpp_and_token_major_gen_view(monkeypatch):
+    """Real ``TrtllmAttentionMetadata`` exposes ``spec_decoding_position_offsets_for_cpp``,
+    slices cleanly under ``_locality_domain_metadata`` without a pre-set ``_cpp`` attribute,
+    and accepts ``token_sparse`` on ``token_major_gen_view``."""
+    from tensorrt_llm._torch.attention.backends.fmha import phased as phased_mod
+
+    num_ctx, num_gen = 1, 6
+    max_num_requests = 10
+    md = object.__new__(trtllm_backend.TrtllmAttentionMetadata)
+    md.max_num_requests = max_num_requests
+    md._num_contexts = num_ctx
+    md._num_generations = num_gen
+    md._num_ctx_tokens = 2
+    md._num_tokens = 2 + num_gen * 3
+    md._seq_lens = torch.tensor([2] + [3] * num_gen, dtype=torch.int32)
+    md._seq_lens_cuda = md._seq_lens.clone()
+    md.kv_lens_runtime = torch.tensor([2] + [8] * num_gen, dtype=torch.int32)
+    md.kv_lens_cuda_runtime = md.kv_lens_runtime.clone()
+    md.prompt_lens_cpu_runtime = torch.tensor([2] + [5] * num_gen, dtype=torch.int32)
+    md.prompt_lens_cuda_runtime = md.prompt_lens_cpu_runtime.clone()
+    md.host_request_types_runtime = torch.tensor([0] + [1] * num_gen, dtype=torch.int32)
+    md.host_total_kv_lens = torch.tensor([2, 48], dtype=torch.int64)
+    md.kv_cache_block_offsets = torch.arange(14).view(1, 7, 2)
+    md.block_ids_per_seq = None
+    md.is_spec_decoding_enabled = True
+    md.use_spec_decoding = True
+    md.is_spec_dec_dynamic_tree = True
+    md.spec_decoding_query_len = 3
+    md.spec_decoding_generation_lengths = torch.arange(num_gen)
+    md.spec_decoding_packed_mask = torch.arange(num_gen * 6).view(num_gen, 3, 2)
+    md.spec_decoding_bl_tree_mask_offset = torch.arange(num_gen) * 10
+    md.spec_bl_tree_first_sparse_mask_offset_kv = torch.arange(num_gen) * 100
+    md.spec_decoding_bl_tree_mask = torch.zeros(16, dtype=torch.int)
+    # Allocate oversized 1-D dynamic-tree capacity (max_num_requests=10 > num_gen=6,
+    # buf_dim=5 > query_len=3) with tail sentinels (-999) so reshaping by allocated
+    # capacity would mis-index domain 1.
+    buf_dim = 5
+    raw_offsets = torch.full((max_num_requests * buf_dim,), -999, dtype=torch.int32)
+    raw_offsets[: num_gen * 3] = torch.arange(num_gen * 3, dtype=torch.int32)
+    md.spec_decoding_position_offsets = raw_offsets
+    md.locality_domain_spec_decoding_bl_tree_masks = [None, torch.ones(16, dtype=torch.int)]
+    md.locality_domain_workspaces = None
+    md.locality_domain_cuda_graph_workspaces = None
+    md.locality_domain_cute_dsl_mla_split_plans = None
+    md.ragged_verify_lens = None
+    md._attn_num_rows = 0
+
+    monkeypatch.setattr(phased_mod, "get_sm_version", lambda: 107)
+    assert not hasattr(md, "spec_decoding_position_offsets_cpp")
+    offsets_2d = md.spec_decoding_position_offsets_for_cpp
+    assert offsets_2d is not None and offsets_2d.shape == (max_num_requests, buf_dim)
+
+    # token_major_gen_view accepts optional token_sparse kwarg cleanly on the base class.
+    assert md.token_major_gen_view() is None
+    assert md.token_major_gen_view(token_sparse=False) is None
+    assert md.token_major_gen_view(token_sparse=True) is None
+
+    # Domain 1 owns generation requests 2..5 (batch rows 3..6) and must read compact rows 6..17,
+    # never striding by buf_dim=5 into the -999 tail.
+    ld_slice = _slice(ctx_req=(1, 1), gen_req=(3, 7), gen_tok=(6, 18), n=4)
+    with trtllm_backend._locality_domain_metadata(md, ld_slice, 1):
+        torch.testing.assert_close(
+            md.spec_decoding_position_offsets, torch.arange(6, 18, dtype=torch.int32).view(4, 3)
+        )
+        assert md.spec_decoding_position_offsets_cpp is md.spec_decoding_position_offsets
+    assert md.spec_decoding_position_offsets.dim() == 1
+    assert not hasattr(md, "spec_decoding_position_offsets_cpp")
+
+
 def test_scoped_metadata_gives_each_domain_its_own_cute_dsl_mla_split_plan():
     metadata = _Metadata(num_ctx=0, num_gen=4, gen_tokens=(1,) * 4)
     full_plan = torch.zeros(4, dtype=torch.int32)

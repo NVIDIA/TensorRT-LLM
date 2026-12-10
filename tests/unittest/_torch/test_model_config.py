@@ -23,6 +23,7 @@ from tensorrt_llm._torch.pyexecutor.model_loader import (
 )
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
+    DeepSeekV4SparseAttentionConfig,
     MiniMaxM3SparseAttentionConfig,
 )
 from tensorrt_llm.logger import logger
@@ -1604,6 +1605,79 @@ def test_deepseek_v32_dsa_derivation_ignores_mistral_large4_keys(tmp_path):
     )
     assert model_config.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
     assert model_config.quant_config.kv_cache_quant_algo is None
+
+
+def test_dsa_indexer_config_property_derives_sparse_attention_config(tmp_path, monkeypatch):
+    """Any config exposing ``dsa_indexer_config`` derives ``DeepSeekSparseAttentionConfig``."""
+    import transformers
+
+    sub_cfg = types.SimpleNamespace(
+        index_n_heads=32,
+        index_head_dim=128,
+        index_topk=2048,
+        indexer_rope_interleave=True,
+    )
+    composite_cfg = types.SimpleNamespace(
+        architectures=["CustomDsaForCausalLM"],
+        model_type="custom_dsa",
+        num_hidden_layers=4,
+        dsa_indexer_config=sub_cfg,
+    )
+    monkeypatch.setattr(
+        transformers.AutoConfig, "from_pretrained", lambda *args, **kwargs: composite_cfg
+    )
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["CustomDsaForCausalLM"]}))
+
+    mc = ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+    assert type(mc.sparse_attention_config) is DeepSeekSparseAttentionConfig
+    assert mc.sparse_attention_config.index_n_heads == 32
+    assert mc.sparse_attention_config.index_head_dim == 128
+    assert mc.sparse_attention_config.index_topk == 2048
+    assert mc.sparse_attention_config.indexer_rope_interleave is True
+
+    # Explicitly passing index_topk=None falls back to dsa_config.index_topk,
+    # while explicitly overriding indexer_rope_interleave=False is preserved.
+    override = DeepSeekSparseAttentionConfig(index_topk=None, indexer_rope_interleave=False)
+    mc2 = ModelConfig.from_pretrained(
+        str(tmp_path), moe_backend="CUTLASS", sparse_attention_config=override
+    )
+    assert mc2.sparse_attention_config.index_topk == 2048
+    assert mc2.sparse_attention_config.indexer_rope_interleave is False
+
+
+@pytest.mark.parametrize(
+    "sparse_override, expected_topk",
+    [
+        (DeepSeekV4SparseAttentionConfig(), 1024),
+        (DeepSeekV4SparseAttentionConfig(index_topk=None), 1024),
+        (DeepSeekV4SparseAttentionConfig(index_topk=256), 256),
+    ],
+)
+def test_deepseek_v4_index_topk_unset_none_and_explicit_int(
+    tmp_path, monkeypatch, sparse_override, expected_topk
+):
+    """DeepSeek-V4 keeps checkpoint ``index_topk`` when unset or ``None`` and honors explicit ints."""
+    import transformers
+
+    v4_cfg = types.SimpleNamespace(
+        architectures=["DeepseekV4ForCausalLM"],
+        model_type="deepseek_v4",
+        num_hidden_layers=4,
+        index_n_heads=32,
+        index_head_dim=128,
+        index_topk=1024,
+        window_size=128,
+        sliding_window=128,
+        compress_ratios=[1, 1, 1, 1],
+    )
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *args, **kwargs: v4_cfg)
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["DeepseekV4ForCausalLM"]}))
+
+    mc = ModelConfig.from_pretrained(
+        str(tmp_path), moe_backend="CUTLASS", sparse_attention_config=sparse_override
+    )
+    assert isinstance(mc.sparse_attention_config, DeepSeekV4SparseAttentionConfig)
+    assert mc.sparse_attention_config.index_topk == expected_topk
 
 
 @pytest.fixture

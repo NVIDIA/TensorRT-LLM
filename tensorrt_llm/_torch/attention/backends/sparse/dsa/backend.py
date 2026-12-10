@@ -213,7 +213,7 @@ class DSATrtllmAttention(TrtllmAttention):
         local_layer_idx = self.get_local_layer_idx(metadata)
         kv_cache_dtype = getattr(metadata.kv_cache_manager, "dtype", None)
         if kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4 and not is_generation:
-            metadata._ensure_pool_view_cached()
+            metadata._ensure_pool_view_cached(local_layer_idx=local_layer_idx)
             page_index_scale, layer_offset = (
                 metadata.kv_cache_manager.get_primary_pool_page_index_params(local_layer_idx)
             )

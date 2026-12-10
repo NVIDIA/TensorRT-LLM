@@ -338,7 +338,7 @@ def transform_local_topk_and_prepare_pool_view(
     """
     assert topk_indices.dtype == torch.int32
 
-    attn_metadata._ensure_pool_view_cached()
+    attn_metadata._ensure_pool_view_cached(local_layer_idx=layer_idx)
     page_index_scale, layer_offset = (
         attn_metadata.kv_cache_manager.get_primary_pool_page_index_params(layer_idx)
     )
@@ -1310,12 +1310,36 @@ class Indexer(nn.Module):
         metadata.host_slot_mapping_fp8[:total_new_kv_tokens] = fp8_flat_indices
         metadata.host_slot_mapping_scale[:total_new_kv_tokens] = scale_flat_indices
 
-        metadata.slot_mapping_fp8[:total_new_kv_tokens].copy_(
-            metadata.host_slot_mapping_fp8[:total_new_kv_tokens], non_blocking=True
-        )
-        metadata.slot_mapping_scale[:total_new_kv_tokens].copy_(
-            metadata.host_slot_mapping_scale[:total_new_kv_tokens], non_blocking=True
-        )
+        # Under Helix a metadata subclass may rewrite generation rows on the
+        # host first via ``helix_host_gen_slot_rows``; overlapping ranges are
+        # coalesced so each row is uploaded once with its final value. Non-Helix
+        # steps stay on the direct two-copy fast path.
+        gen_rows = None
+        if metadata.enable_helix and metadata.num_generations > 0:
+            host_gen_slot_rows = getattr(metadata, "helix_host_gen_slot_rows", None)
+            if callable(host_gen_slot_rows):
+                gen_rows = host_gen_slot_rows(indexer_params)
+        if gen_rows is None:
+            metadata.slot_mapping_fp8[:total_new_kv_tokens].copy_(
+                metadata.host_slot_mapping_fp8[:total_new_kv_tokens], non_blocking=True
+            )
+            metadata.slot_mapping_scale[:total_new_kv_tokens].copy_(
+                metadata.host_slot_mapping_scale[:total_new_kv_tokens], non_blocking=True
+            )
+        else:
+            row_cap = metadata.host_slot_mapping_fp8.shape[0]
+            g_start, g_stop, g_step = gen_rows.indices(row_cap)
+            if g_step == 1 and g_start <= total_new_kv_tokens:
+                uploads = (slice(0, max(total_new_kv_tokens, g_stop)),)
+            else:
+                uploads = (slice(0, total_new_kv_tokens), slice(g_start, g_stop, g_step))
+            for rows in uploads:
+                metadata.slot_mapping_fp8[rows].copy_(
+                    metadata.host_slot_mapping_fp8[rows], non_blocking=True
+                )
+                metadata.slot_mapping_scale[rows].copy_(
+                    metadata.host_slot_mapping_scale[rows], non_blocking=True
+                )
 
     @staticmethod
     def recompute_context_kv_gather_mappings(

@@ -541,6 +541,13 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         return self.cuda_graph_workspace if self.is_cuda_graph else self.workspace
 
     @property
+    def spec_decoding_position_offsets_for_cpp(self) -> Optional[torch.Tensor]:
+        """``spec_decoding_position_offsets`` reshaped to the 2D layout C++ kernels expect."""
+        from .fmha.phased import get_spec_decoding_position_offsets
+
+        return get_spec_decoding_position_offsets(self)
+
+    @property
     def max_context_length(self) -> int:
         """
         Upper bound for a single context window.
@@ -1824,11 +1831,15 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             attn_row_start:attn_row_end] = kv_correction
         self.refresh_token_major_block_table()
 
-    def token_major_gen_view(self) -> Optional[TokenMajorGenView]:
+    def token_major_gen_view(self,
+                             token_sparse: bool = False
+                             ) -> Optional[TokenMajorGenView]:
         """The token-major generation presentation, or None.
 
-        None unless this step verifies a ragged batch.
+        None unless this step verifies a ragged batch (or DSA overrides it for
+        a token-sparse Helix generation call).
         """
+        del token_sparse
         num_rows = self._attn_num_rows
         if not self.is_ragged_verify or num_rows <= 0:
             return None
@@ -3795,12 +3806,23 @@ def _locality_domain_metadata(metadata, ld_slice, locality_domain_id):
             # max_total_draft_tokens + 1, into a buffer whose allocation width
             # may be larger; slice the compact view so later domains start at
             # the right row.
-            offsets = metadata.spec_decoding_position_offsets_cpp
+            offsets = getattr(metadata, "spec_decoding_position_offsets_cpp",
+                              None)
             if offsets is None or offsets.dim() != 2:
-                offsets = metadata.spec_decoding_position_offsets_for_cpp
-            offsets = offsets[gen_start:gen_end]
-            overrides["spec_decoding_position_offsets"] = offsets
-            overrides["spec_decoding_position_offsets_cpp"] = offsets
+                raw_offsets = metadata.spec_decoding_position_offsets
+                query_len = getattr(metadata, "spec_decoding_query_len", 0)
+                if (raw_offsets.dim() == 1
+                        and getattr(metadata, "is_spec_dec_dynamic_tree", False)
+                        and query_len > 0):
+                    num_gens = metadata.num_generations
+                    offsets = raw_offsets[:num_gens * query_len].view(
+                        num_gens, query_len)
+                else:
+                    offsets = metadata.spec_decoding_position_offsets_for_cpp
+            if offsets is not None:
+                offsets = offsets[gen_start:gen_end]
+                overrides["spec_decoding_position_offsets"] = offsets
+                overrides["spec_decoding_position_offsets_cpp"] = offsets
         # prepareCustomMask writes the trtllm-gen tree mask from offset 0 on
         # every call, so concurrent domains cannot share one mask buffer.
         masks = metadata.locality_domain_spec_decoding_bl_tree_masks
@@ -3823,7 +3845,8 @@ def _locality_domain_metadata(metadata, ld_slice, locality_domain_id):
     if has_plan:
         (overrides["_cute_dsl_mla_split_plan"],
          overrides["_cute_dsl_mla_split_plan_key"]) = plans[locality_domain_id]
-    saved = {k: getattr(metadata, k) for k in overrides}
+    missing = object()
+    saved = {k: getattr(metadata, k, missing) for k in overrides}
     try:
         for name, value in overrides.items():
             setattr(metadata, name, value)
@@ -3833,7 +3856,10 @@ def _locality_domain_metadata(metadata, ld_slice, locality_domain_id):
             plans[locality_domain_id] = (metadata._cute_dsl_mla_split_plan,
                                          metadata._cute_dsl_mla_split_plan_key)
         for name, value in saved.items():
-            setattr(metadata, name, value)
+            if value is missing:
+                delattr(metadata, name)
+            else:
+                setattr(metadata, name, value)
 
 
 def _locality_domain_cat_slices(t, ctx_token_start, ctx_token_end,
