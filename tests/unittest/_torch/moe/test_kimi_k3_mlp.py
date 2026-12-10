@@ -644,20 +644,32 @@ def test_kimi_k3_latent_down_projection_overlaps_routing(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "num_tokens,cap,has_comm,multi_stream,expected",
+    "num_tokens,all_rank_num_tokens,cap,has_comm,multi_stream,expected",
     [
-        (2, 32, True, True, True),
-        (0, 32, True, True, True),
-        (33, 32, True, True, False),
-        (0, 0, True, True, False),
-        (2, 32, False, True, False),
-        (2, 32, True, False, False),
+        (2, None, 32, True, True, True),
+        (0, None, 32, True, True, True),
+        (33, None, 32, True, True, False),
+        (0, None, 0, True, True, False),
+        (2, None, 32, False, True, False),
+        (2, None, 32, True, False, False),
+        (2, [2, 32], 32, True, True, True),
+        (2, [2, 33], 32, True, True, False),
     ],
-    ids=["small_batch", "empty_rank", "above_token_cap", "cap_zero", "fused_comm", "serial"],
+    ids=[
+        "small_batch",
+        "empty_rank",
+        "above_token_cap",
+        "cap_zero",
+        "fused_comm",
+        "serial",
+        "peers_within_cap",
+        "peer_above_cap",
+    ],
 )
 def test_kimi_k3_shared_expert_waits_for_routed_dispatch(
     monkeypatch: pytest.MonkeyPatch,
     num_tokens: int,
+    all_rank_num_tokens: list[int] | None,
     cap: int,
     has_comm: bool,
     multi_stream: bool,
@@ -754,7 +766,7 @@ def test_kimi_k3_shared_expert_waits_for_routed_dispatch(
     monkeypatch.setattr(AutoTuner, "get", lambda: SimpleNamespace(is_tuning_mode=False))
 
     with with_multi_stream(multi_stream):
-        output = runtime(torch.zeros(num_tokens, 4))
+        output = runtime(torch.zeros(num_tokens, 4), all_rank_num_tokens=all_rank_num_tokens)
 
     # down (+1), norm (+1), up (+1); the shared branch contributes zero.
     torch.testing.assert_close(output, torch.full((num_tokens, 4), 3.0))

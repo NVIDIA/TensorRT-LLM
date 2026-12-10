@@ -482,12 +482,13 @@ _PERSISTENT_ATTN_RES_ENABLED = _read_persistent_attn_res()
 _FUSED_ATTN_RES_MAX_TOKENS = _read_fused_attn_res_max_tokens()
 
 KIMI_K3_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS_ENV = "KIMI_K3_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS"
-"""Largest per-rank token count at which the shared expert is held back until
-the routed MoE issues its expert-parallel dispatch, so its GEMMs fill the
-low-occupancy dispatch/routing window instead of contending with the router
-and latent-down GEMMs. Above it (default 32) the shared expert starts right
-after the router as before, because at larger batches its GEMMs would then
-contend with the expert GEMMs instead. ``0`` disables the hold.
+"""Largest token count, over all ranks when ``all_rank_num_tokens`` is given,
+at which the shared expert is held back until the routed MoE issues its
+expert-parallel dispatch, so its GEMMs fill the low-occupancy dispatch/routing
+window instead of contending with the router and latent-down GEMMs. Above it
+(default 32) the shared expert starts right after the router as before,
+because at larger batches its GEMMs would then contend with the expert GEMMs
+instead. ``0`` disables the hold.
 
 Read at import, so CUDA-graph capture and replay cannot disagree about it.
 """
@@ -1746,11 +1747,15 @@ class KimiK3MoERuntime(nn.Module):
         # Only meaningful with an external dispatch to overlap (fused-comm
         # backends have no ``comm``) and when the shared GEMMs were not already
         # issued ahead of the routed experts (``_MoEFrontPlan.shared_first``).
+        # The dispatch is sized by the largest rank, so every rank gates on it.
+        max_rank_num_tokens = (
+            max(all_rank_num_tokens) if all_rank_num_tokens else hidden_states.shape[0]
+        )
         hold_shared_until_dispatch = (
             shared_partial is None
             and self.routed_experts.comm is not None
             and _SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS > 0
-            and hidden_states.shape[0] <= _SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS
+            and max_rank_num_tokens <= _SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS
             and do_multi_stream()
             and self.shared_expert_stream is not None
             and not torch.compiler.is_compiling()
