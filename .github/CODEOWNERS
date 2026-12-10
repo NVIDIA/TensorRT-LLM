@@ -564,5 +564,10 @@
 /tests/unittest/_torch/modeling_v2/models/mistral_large4 @yizhang-nv @yt0428 @NVIDIA/trt-llm-modeling-fallback
 /tests/integration/defs/accuracy/modeling_v2/mistral_large4 @yizhang-nv @yt0428 @NVIDIA/trt-llm-modeling-fallback
 
+# DeepSeek-V4.1
+/tensorrt_llm/_torch/modeling_v2/models/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
+
 # Uncomment only on release branches (e.g. release/0.19):
 # * @NVIDIA/trt-llm-release-branch-approval

@@ -37,6 +37,7 @@ HEAD_DIM = 512
 SWA_ROW, MAIN_ROW = 528, 288
 _BACKENDS: dict = {}
 _SOURCES: dict = {}  # per device: the request metadata whose query tiles the steps reuse (`_tile`)
+_GEN_SOURCES: dict = {}  # per device: the same for generation tiles (`_generation_tile`)
 
 
 def _backend(heads: int, device):
@@ -58,6 +59,15 @@ def _backend(heads: int, device):
             )  # fmt: skip
         assert attn.native_fp8 and not attn.fused_context, "a native FP8, unfused context backend"
     return attn
+
+
+def csa2_staged_context_supported(heads: int, device) -> bool:
+    """Whether stock serves a context/generation tile of `heads` heads on this path here (native FP8 staging)."""
+    try:
+        from tensorrt_llm._utils import is_sm_100f
+    except ImportError:
+        return False
+    return heads < 64 and torch.cuda.is_available() and is_sm_100f()
 
 
 def csa2_main_mapping(
@@ -270,3 +280,157 @@ class Csa2StagedContext(OpWrapper):
 
 
 csa2_staged_context = Csa2StagedContext()
+
+
+def _generation_tile(q, extra_width, graph: bool):
+    """The generation query tile stock's module asks for (`get_query_tile_metadata` of a step without context tokens:
+    independent queries, no request grouping). `graph`: the step is a CUDA-graph step (its warm-up or its capture),
+    whose tile storage stock's metadata reserves for the graph."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+
+    n = q.shape[0]
+    index = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    source = _GEN_SOURCES.get(index)
+    if source is None:
+        source = _GEN_SOURCES[index] = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=1)
+    source._num_contexts = 0
+    source._num_ctx_tokens = 0
+    source._num_tokens = n
+    source.csa2_num_context_requests = 0
+    source.csa2_request_query_ranges = ()
+    source.csa2_request_start_positions = ()
+    source.csa2_request_lengths = ()
+    source.is_cuda_graph = bool(graph)
+    return source.get_query_tile_metadata(
+        q, extra_width, query_start=0, staging_dtype=torch.float8_e4m3fn
+    )
+
+
+class Csa2StagedGeneration(OpWrapper):
+    """CSA2 generation attention of a < 64-head rank past the direct decode's rows, on stock's native FP8 path: E4M3
+    staging of each query's window and selected rows, then the trtllm-gen MLA generation FMHA (`thop.attention`)."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS = (
+        Cell(
+            why="tp8 decode (8 heads): 16 requests x 4 tokens of a window-only layer",
+            spec=dict(heads=8, rows=(4,) * 16, topk=0),
+        ),
+        Cell(
+            why="tp8 decode: 16 requests x 4 tokens, 512 selected compressed rows",
+            spec=dict(heads=8, rows=(4,) * 16, topk=512, hist=(3000,) * 16),
+        ),
+        Cell(
+            why="tp4 decode (16 heads): 8 requests x 4 tokens with history, 512 selections",
+            spec=dict(heads=16, rows=(4,) * 8, topk=512, hist=(700,) * 8),
+        ),
+    )
+    note = (
+        "As `csa2_staged_context`: Q, the staged rows and the FMHA's probabilities are E4M3 at the forward's staging "
+        "scale, so the agreement with the plain-torch attention over the dequantized rows is FP8-level."
+    )
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        sink: torch.Tensor,
+        swa_pool: torch.Tensor,
+        swa_rows: torch.Tensor,
+        main_pool: Optional[torch.Tensor],
+        main_logical: Optional[torch.Tensor],
+        main_mapping: Optional[tuple],
+        extra_width: int,
+        graph: bool = False,
+    ) -> torch.Tensor:
+        from tensorrt_llm._torch.attention.backends.interface import (
+            AttentionForwardArgs,
+            AttentionInputType,
+        )
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2BackendForwardArgs
+
+        n, heads, _ = q.shape
+        out = torch.empty(n, heads * HEAD_DIM, dtype=torch.bfloat16, device=q.device)
+        if n == 0:
+            return out.view(n, heads, HEAD_DIM)
+        attn = _backend(heads, q.device)
+        query = q.reshape(n, heads, HEAD_DIM).contiguous()
+        metadata = _generation_tile(query, extra_width, graph)
+        args = AttentionForwardArgs(
+            attention_input_type=AttentionInputType.generation_only,
+            attention_sinks=sink,
+            output=out,
+            sparse_backend_args=CSA2BackendForwardArgs(
+                swa_pool=swa_pool.view(-1, SWA_ROW),
+                swa_indices=swa_rows,
+                main_pool=None if main_logical is None else main_pool.view(-1, MAIN_ROW),
+                topk_indices=main_logical,
+                main_logical_indices=main_logical,
+                main_mapping=main_mapping,
+            ),
+        )
+        res = attn.forward(query.flatten(1), None, None, metadata, forward_args=args)
+        res = res[0] if isinstance(res, (tuple, list)) else res
+        return res.view(n, heads, HEAD_DIM)
+
+    def reference(
+        self,
+        q: torch.Tensor,
+        sink: torch.Tensor,
+        swa_pool: torch.Tensor,
+        swa_rows: torch.Tensor,
+        main_pool: Optional[torch.Tensor],
+        main_logical: Optional[torch.Tensor],
+        main_mapping: Optional[tuple],
+        extra_width: int,
+        graph: bool = False,
+    ) -> torch.Tensor:
+        """`csa2_staged_context.reference` (each query attends its own rows; the request structure does not enter)."""
+        n = q.shape[0]
+        return csa2_staged_context.reference(
+            q,
+            sink,
+            swa_pool,
+            swa_rows,
+            main_pool,
+            main_logical,
+            main_mapping,
+            [n],
+            [0],
+            extra_width,
+        )
+
+    def is_valid(
+        self,
+        q: torch.Tensor,
+        sink: torch.Tensor,
+        swa_pool: torch.Tensor,
+        swa_rows: torch.Tensor,
+        main_pool: Optional[torch.Tensor],
+        main_logical: Optional[torch.Tensor],
+        main_mapping: Optional[tuple],
+        extra_width: int,
+        graph: bool = False,
+    ) -> None:
+        assert (
+            q.dim() == 3
+            and q.dtype == torch.bfloat16
+            and q.shape[2] == HEAD_DIM
+            and q.shape[1] < 64
+        ), "q is bf16 [n, heads < 64, 512] (64-head ranks take the fused decode kernel)"
+        assert q.shape[0] > 16 or q.shape[0] == 0, "up to 16 rows stock takes the direct decode"
+        n = q.shape[0]
+        csa2_staged_context.is_valid(
+            q,
+            sink,
+            swa_pool,
+            swa_rows,
+            main_pool,
+            main_logical,
+            main_mapping,
+            [n] if n else [],
+            [0] if n else [],
+            extra_width,
+        )
+
+
+csa2_staged_generation = Csa2StagedGeneration()
