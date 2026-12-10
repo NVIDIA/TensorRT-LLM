@@ -897,9 +897,10 @@ class ConfigurableMoE(MoE):
         whose MoE-output all-reduce polls them (``MoERunContext``).
 
         ``dispatch_start_event``: recorded on the current stream right before
-        the external ``Communication.dispatch`` is issued (at entry on paths
-        without one), so a caller can hold independent side-stream work until
-        the dispatch window.
+        a single-chunk forward issues the external ``Communication.dispatch``,
+        so a caller can hold independent side-stream work until the dispatch
+        window. Chunked and fused-comm forwards record it at entry instead; a
+        single-chunk forward without communication records it after routing.
         """
         input_ids = kwargs.get("input_ids")
         routing_aux = kwargs.get("routing_aux")

@@ -644,18 +644,21 @@ def test_kimi_k3_latent_down_projection_overlaps_routing(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "num_tokens,has_comm,multi_stream,expected",
+    "num_tokens,cap,has_comm,multi_stream,expected",
     [
-        (2, True, True, True),
-        (33, True, True, False),
-        (2, False, True, False),
-        (2, True, False, False),
+        (2, 32, True, True, True),
+        (0, 32, True, True, True),
+        (33, 32, True, True, False),
+        (0, 0, True, True, False),
+        (2, 32, False, True, False),
+        (2, 32, True, False, False),
     ],
-    ids=["small_batch", "above_token_cap", "fused_comm", "serial"],
+    ids=["small_batch", "empty_rank", "above_token_cap", "cap_zero", "fused_comm", "serial"],
 )
 def test_kimi_k3_shared_expert_waits_for_routed_dispatch(
     monkeypatch: pytest.MonkeyPatch,
     num_tokens: int,
+    cap: int,
     has_comm: bool,
     multi_stream: bool,
     expected: bool,
@@ -668,7 +671,7 @@ def test_kimi_k3_shared_expert_waits_for_routed_dispatch(
     from tensorrt_llm._torch.models import modeling_kimi_linear
     from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 
-    monkeypatch.setattr(modeling_kimi_linear, "_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS", 32)
+    monkeypatch.setattr(modeling_kimi_linear, "_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS", cap)
 
     calls = []
     current_stream = "main"
@@ -763,6 +766,24 @@ def test_kimi_k3_shared_expert_waits_for_routed_dispatch(
         )
     else:
         assert not any(name.startswith("dispatch_start") for name, _ in calls)
+
+
+@pytest.mark.cpu_only
+def test_kimi_k3_shared_expert_at_dispatch_max_tokens_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``KIMI_K3_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS``: a non-negative integer, default 32, ``0``
+    disabling the hold; anything else fails loudly."""
+    from tensorrt_llm._torch.models import modeling_kimi_linear as mkl
+
+    env = mkl.KIMI_K3_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS_ENV
+    monkeypatch.delenv(env, raising=False)
+    assert mkl._read_shared_expert_at_dispatch_max_tokens() == 32
+    for raw, value in (("0", 0), ("16", 16)):
+        monkeypatch.setenv(env, raw)
+        assert mkl._read_shared_expert_at_dispatch_max_tokens() == value
+    for bad in ("-1", "32tok", "1.5"):
+        monkeypatch.setenv(env, bad)
+        with pytest.raises(ValueError, match=env):
+            mkl._read_shared_expert_at_dispatch_max_tokens()
 
 
 def _make_kimi_k3_moe_weights(config):

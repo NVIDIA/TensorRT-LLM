@@ -492,9 +492,26 @@ contend with the expert GEMMs instead. ``0`` disables the hold.
 Read at import, so CUDA-graph capture and replay cannot disagree about it.
 """
 
-_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS = int(
-    os.environ.get(KIMI_K3_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS_ENV, "32")
-)
+
+def _read_shared_expert_at_dispatch_max_tokens() -> int:
+    raw = os.environ.get(KIMI_K3_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS_ENV, "32")
+    try:
+        value = int(raw)
+    except ValueError:
+        # Loudly, like the attention-residual knobs above.
+        raise ValueError(
+            f"{KIMI_K3_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS_ENV} must be a non-negative integer, "
+            f"got {raw!r}"
+        ) from None
+    if value < 0:
+        raise ValueError(
+            f"{KIMI_K3_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS_ENV} must be >= 0 (0 disables the "
+            f"hold), got {value}"
+        )
+    return value
+
+
+_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS = _read_shared_expert_at_dispatch_max_tokens()
 
 
 class _AttnResKernel(enum.Enum):
@@ -1732,6 +1749,7 @@ class KimiK3MoERuntime(nn.Module):
         hold_shared_until_dispatch = (
             shared_partial is None
             and self.routed_experts.comm is not None
+            and _SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS > 0
             and hidden_states.shape[0] <= _SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS
             and do_multi_stream()
             and self.shared_expert_stream is not None

@@ -25,7 +25,7 @@ import os
 import socket
 import sys
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List, Literal, NamedTuple, Optional, Tuple
@@ -691,6 +691,103 @@ def test_dummy_allreduce_uses_nccl_whatever_the_model_strategy(
     assert dummy.shape == (4,) and dummy.dtype == torch.float32
     if not attention_dp:
         assert moe.all_reduce.inputs == []
+
+
+class _DispatchIssued(Exception):
+    pass
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "post_quant,num_chunks,expected",
+    [
+        (True, 1, ["route", "quantize", "record", "dispatch"]),
+        (False, 1, ["route", "record", "dispatch", "quantize"]),
+        (True, 2, ["record", "chunks"]),
+    ],
+    ids=["quantize_then_dispatch", "dispatch_then_quantize", "chunked"],
+)
+def test_external_comm_scheduler_records_dispatch_start_event(
+    post_quant: bool, num_chunks: int, expected: List[str]
+):
+    """``dispatch_start_event`` is recorded once: right before ``comm.dispatch`` on the
+    single-chunk path in either quantize/dispatch order, and at entry on the chunked path."""
+    num_tokens, top_k = 2, 2
+    calls = []
+
+    def route(router_logits, input_ids):
+        calls.append("route")
+        return (
+            torch.zeros(num_tokens, top_k, dtype=torch.int32),
+            torch.ones(num_tokens, top_k),
+        )
+
+    def quantize_input(x, post_quant_comm=True):
+        calls.append("quantize")
+        return x, None
+
+    def dispatch(*, hidden_states, hidden_states_sf, token_selected_slots, token_final_scales, **_):
+        calls.append("dispatch")
+        return hidden_states, hidden_states_sf, token_selected_slots, token_final_scales
+
+    moe = SimpleNamespace(
+        comm=SimpleNamespace(
+            supports_post_quant_dispatch=lambda: post_quant,
+            uses_internal_dispatch_quantization=lambda: False,
+            dispatch=dispatch,
+        ),
+        use_dp=False,
+        repeat_idx=0,
+        repeat_count=1,
+        layer_idx=0,
+        num_slots=4,
+        apply_router_weight_on_input=False,
+        sort_routing_applies=False,
+        layer_load_balancer=None,
+        enable_dummy_allreduce=False,
+        calculate_num_chunks=lambda all_rank_num_tokens: num_chunks,
+        determine_communication_method=lambda all_rank_num_tokens, num_chunks: None,
+        _load_balancer_start_wait_gpu_stage=lambda is_first_call: None,
+        _using_dynamic_load_balancer=lambda: False,
+        _warmup_placement_route_counters=lambda row_offset: None,
+        _maybe_get_perfect_router_expert_ids=lambda ids: ids,
+        routing_method=SimpleNamespace(
+            requires_separated_routing=False, experts_per_token=top_k, apply=route
+        ),
+        backend=SimpleNamespace(
+            capabilities=SimpleNamespace(supports_moe_lora=False),
+            input_requirement=SimpleNamespace(
+                requires_run_moe_workspace=False,
+                requires_sanitized_expert_ids=False,
+                routing_scales_dtype=None,
+            ),
+            fused_route_quant_enabled=False,
+            _supports_load_balancer=lambda: False,
+            quantize_input=quantize_input,
+        ),
+    )
+    scheduler = ExternalCommMoEScheduler(moe)
+
+    def stop_after_dispatch(**_):
+        raise _DispatchIssued
+
+    def forward_multiple_chunks(x, *_, **__):
+        calls.append("chunks")
+        return x
+
+    scheduler._build_run_context = stop_after_dispatch
+    scheduler._forward_multiple_chunks = forward_multiple_chunks
+    with suppress(_DispatchIssued):
+        scheduler.forward(
+            torch.zeros(num_tokens, 8),
+            torch.zeros(num_tokens, 4),
+            do_finalize=True,
+            output_dtype=torch.bfloat16,
+            all_rank_num_tokens=None,
+            use_dp_padding=False,
+            dispatch_start_event=SimpleNamespace(record=lambda: calls.append("record")),
+        )
+    assert calls == expected
 
 
 @pytest.mark.cpu_only

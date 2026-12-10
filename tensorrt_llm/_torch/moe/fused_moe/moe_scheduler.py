@@ -331,7 +331,8 @@ class ExternalCommMoEScheduler(MoEScheduler):
         ``prerouted``: the routing of ``x`` (single chunk, no communication).
         ``lamport_fc2_out``: see ``MoERunContext`` (single chunk).
         ``dispatch_start_event``: recorded right before ``comm.dispatch`` on the
-        single-chunk path; the chunked path records it at entry.
+        single-chunk path (after routing without ``comm``); the chunked path
+        records it at entry.
         """
         moe = self.moe
 
