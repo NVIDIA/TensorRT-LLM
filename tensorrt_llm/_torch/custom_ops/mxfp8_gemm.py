@@ -396,10 +396,10 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
         return self.runners[backend](inputs, tactic=sub_tactic)
 
 
-def agree_mxfp8_tactics(custom_op: str) -> None:
+def agree_mxfp8_tactics(custom_op: str) -> int:
     """Make the tuner's tensor-parallel ranks hold the tactics most of them chose for ``custom_op``,
     the MXFP8 quantizer, and the CSA2 dense projection ops tuned with it, since a step waits for
-    its slowest rank. Collective.
+    its slowest rank. Collective. Returns how many of this rank's tactics changed.
 
     The GEMM's PARALLEL tuning already left every rank of the group the fastest entry of each
     profile that all of them tuned; the vote settles the independently-tuned quantizer, CSA2
@@ -419,3 +419,4 @@ def agree_mxfp8_tactics(custom_op: str) -> None:
     )
     if changed:
         logger.info(f"[MXFP8] {changed} quantize/GEMM tactics set to the ranks' majority")
+    return changed

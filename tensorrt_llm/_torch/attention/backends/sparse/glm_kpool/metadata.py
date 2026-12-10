@@ -23,14 +23,19 @@ from tensorrt_llm._utils import prefer_pinned
 
 from .cache_manager import Glm5NextCacheManager
 
+_GLM_STAGING_RING_SIZE = 3
+
 
 class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
     def __init__(self, max_batch_size: int, chunk_size: int, max_num_tokens: int) -> None:
         super().__init__(max_batch_size, chunk_size, max_num_tokens)
         self.glm_block_tables: torch.Tensor | None = None
         self._glm_block_tables_cpu: torch.Tensor | None = None
+        self._glm_staging_ring: list[torch.Tensor] = []
+        self._glm_staging_slot: int = 0
         self.glm_cached_lens_host: list[int] = []
         self.glm_ctx_cu_seqlens: list[int] = [0]
+        self._glm_staged_num_blocks: list[int] | None = None
 
     def _glm_ensure_tables(self, width: int) -> None:
         width = max(1, int(width))
@@ -38,9 +43,18 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
             self.glm_block_tables = torch.zeros(
                 self.max_batch_size, width, dtype=torch.long, device="cuda"
             )
+            pinned = prefer_pinned()
             self._glm_block_tables_cpu = torch.zeros(
-                self.max_batch_size, width, dtype=torch.long, pin_memory=prefer_pinned()
+                self.max_batch_size, width, dtype=torch.long, pin_memory=pinned
             )
+            self._glm_staging_ring = [
+                self._glm_block_tables_cpu,
+                *(
+                    torch.zeros(self.max_batch_size, width, dtype=torch.long, pin_memory=pinned)
+                    for _ in range(_GLM_STAGING_RING_SIZE - 1)
+                ),
+            ]
+            self._glm_staging_slot = 0
         elif self.glm_block_tables.shape[1] < width:
             raise RuntimeError(
                 "glm5_next block-table buffer would need to grow from "
@@ -48,12 +62,22 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
                 "captured CUDA graphs would keep reading the old buffer"
             )
 
+    def _glm_next_staging(self) -> torch.Tensor:
+        ring = getattr(self, "_glm_staging_ring", None)
+        if not ring:
+            assert self._glm_block_tables_cpu is not None
+            return self._glm_block_tables_cpu
+        slot = getattr(self, "_glm_staging_slot", 0)
+        self._glm_staging_slot = (slot + 1) % len(ring)
+        return ring[slot]
+
     def prepare(self, attn_metadata) -> None:
         manager = attn_metadata.kv_cache_manager
         assert manager is None or isinstance(manager, Glm5NextCacheManager), (
             "glm5_next metadata requires Glm5NextCacheManager"
         )
         super().prepare(attn_metadata)
+        self._glm_staged_num_blocks = None
         kv_params = attn_metadata.kv_cache_params
         request_ids = attn_metadata.request_ids
         if (
@@ -81,10 +105,67 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
 
         width = manager.max_blocks_per_seq
         self._glm_ensure_tables(width)
-        pages = manager.get_batch_slot_tables(list(request_ids)[:batch])
-        staging = self._glm_block_tables_cpu
+        batch_request_ids = list(request_ids)[:batch]
+        pages = manager.get_batch_slot_tables(batch_request_ids)
+        staging = self._glm_next_staging()
         staging[:batch].zero_()
         for row, page_ids in enumerate(pages):
             if page_ids:
                 staging[row, : len(page_ids)].copy_(torch.as_tensor(page_ids, dtype=torch.long))
         self.glm_block_tables[:batch].copy_(staging[:batch], non_blocking=True)
+        self._glm_staged_num_blocks = self._glm_num_blocks(manager, batch_request_ids)
+
+    @staticmethod
+    def _glm_num_blocks(manager, request_ids) -> list[int]:
+        return [int(manager.kv_cache_map[request_id].num_blocks) for request_id in request_ids]
+
+    def prepare_steady_gen_step(self, attn_metadata) -> None:
+        """Advance the slot tables with the decode fast path.
+
+        ``prepare()`` stages every request's slot row; a steady decode step
+        skips it. A request that starts a cache block in such a step owns a
+        slot its staged row does not hold yet: the row still has the fill
+        value 0 there, so the latent and indexer rows of the new block would
+        be written to and read from slot 0, on top of earlier blocks and of
+        other requests. Stage the row again whenever its request has more
+        blocks than the row covers, the event on which the fast path also
+        re-stages the KV block table.
+        """
+        super().prepare_steady_gen_step(attn_metadata)
+        staged = getattr(self, "_glm_staged_num_blocks", None)
+        manager = attn_metadata.kv_cache_manager
+        request_ids = attn_metadata.request_ids
+        if (
+            not staged
+            or getattr(self, "glm_block_tables", None) is None
+            or manager is None
+            or request_ids is None
+        ):
+            return
+        kv_params = getattr(attn_metadata, "kv_cache_params", None)
+        if kv_params is not None and kv_params.num_cached_tokens_per_seq is not None:
+            cached_src = kv_params.num_cached_tokens_per_seq
+            if isinstance(cached_src, torch.Tensor):
+                self.glm_cached_lens_host = [int(x) for x in cached_src[: len(staged)]]
+            else:
+                self.glm_cached_lens_host = [int(cached_src[i]) for i in range(len(staged))]
+        batch_request_ids = list(request_ids)[: len(staged)]
+        num_blocks = self._glm_num_blocks(manager, batch_request_ids)
+        changed = [row for row, blocks in enumerate(num_blocks) if blocks != staged[row]]
+        if not changed:
+            return
+        pages = manager.get_batch_slot_tables([batch_request_ids[row] for row in changed])
+        staging = self._glm_next_staging()
+        for row, page_ids in zip(changed, pages):
+            prev_blocks = staged[row]
+            new_len = len(page_ids)
+            copy_len = max(new_len, prev_blocks)
+            if new_len:
+                staging[row, :new_len].copy_(torch.as_tensor(page_ids, dtype=torch.long))
+            if new_len < prev_blocks:
+                staging[row, new_len:prev_blocks].zero_()
+            if copy_len:
+                self.glm_block_tables[row, :copy_len].copy_(
+                    staging[row, :copy_len], non_blocking=True
+                )
+            staged[row] = num_blocks[row]

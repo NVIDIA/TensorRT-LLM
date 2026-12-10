@@ -21,6 +21,8 @@ Bands:
   (3 ulp / 0.5 ulp RMS where `h` collapses the kernel's own `residual_cur` with TF32-class mixes upstream).
 """
 
+import importlib
+
 import pytest
 import torch
 from _v41_util import DEV, gen_for
@@ -182,6 +184,26 @@ def test_mega_boundary_cells(cell, certifying):  # noqa: F811
     args = _mega_args(s["n"], s["d"], cell)
     assert hc_mega_boundary.available(s["n"], s["d"])
     _check_boundary(hc_mega_boundary(*args), hc_mega_boundary.reference(*args))
+
+
+@_SM103
+def test_mega_boundary_capture_after_eager_launches_before_any_graph(monkeypatch):
+    """A capture whose eager launches all ran before any CUDA graph existed takes the kernel: the first eager launch
+    also runs on `torch.cuda.graph`'s default capture stream, creating that stream."""
+    mega_module = importlib.import_module(hc_mega_boundary.__module__)
+    # A process before its first graph: no capture stream, and no stream holds the kernel's split barriers.
+    monkeypatch.setattr(torch.cuda.graph, "default_capture_stream", None)
+    monkeypatch.setattr(mega_module, "_WARM_STREAMS", set())
+    args = _mega_args(MIN_ROWS, 5120, hc_mega_boundary.CELLS[0])
+    expected = hc_mega_boundary(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert hc_mega_boundary.available(MIN_ROWS, 5120), "a capture would keep the composition"
+        captured = hc_mega_boundary(*args)
+    graph.replay()
+    torch.cuda.synchronize()
+    for got, want in zip(captured, expected):
+        assert torch.equal(got, want)
 
 
 def _post_collapse_args(n, d, post, cell):
