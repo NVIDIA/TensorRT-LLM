@@ -8503,9 +8503,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                                 buffer_name=buf_name,
                                                 reserve_buffer=reserve)
             row_states_storage = row_states.untyped_storage()
-            if row_states_storage not in cls._initialized_row_states_storages:
+            if reserve or row_states_storage not in cls._initialized_row_states_storages:
                 row_states.zero_()
-                cls._initialized_row_states_storages.add(row_states_storage)
+                if not reserve:
+                    cls._initialized_row_states_storages.add(row_states_storage)
 
             # Allocate outputs
             if output_indices is not None:
