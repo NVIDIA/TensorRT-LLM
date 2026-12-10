@@ -766,7 +766,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     if (!gpuReadLevels.empty())
     {
         if (auto const* hotGpu = std::get_if<GpuCacheTierConfig>(&hotTierConfig);
-            hotGpu != nullptr && hotGpu->hotWindowSlots.has_value() && *hotGpu->hotWindowSlots > 0)
+            hotGpu != nullptr && hotGpu->maxHistorySlots.has_value() && *hotGpu->maxHistorySlots > 0)
         {
             auto capped = gpuSlotCounts;
             for (PoolGroupIndex pgIdx{0}; pgIdx < slotSizeLists.size(); ++pgIdx)
@@ -774,7 +774,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                 if (readPoolGroup[pgIdx] && !mFixedSlots[pgIdx].has_value())
                 {
                     capped[pgIdx]
-                        = std::min(gpuSlotCounts[pgIdx], std::max(mHotMinSlots[pgIdx], *hotGpu->hotWindowSlots));
+                        = std::min(gpuSlotCounts[pgIdx], std::max(mHotMinSlots[pgIdx], *hotGpu->maxHistorySlots));
                 }
             }
             size_t const beforeCost = minQuotaForLevel(slotSizeLists, gpuGranularity, gpuSlotCounts, hotSecondBudget);
@@ -926,22 +926,28 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         return normalizeToRatio(weights);
     };
 
-    // When an algorithm moves the history of the layer groups read in place into that level (main's mixed dtype keeps
-    // it at level 0 in the low-precision page), main's split of the GPU budget gives the other layer groups a larger
-    // share than one of high pages does. Those pool groups grow to that share at level 0 too (main's high window pool
-    // left out: not less than main gives them), out of the read-in-place level's quota when it keeps its floors.
-    std::optional<CacheLevel> const primaryReadLevel
-        = gpuReadLevels.empty() ? std::nullopt : std::optional<CacheLevel>{gpuReadLevels.front()};
-    bool const algorithmFillsReadLevel = primaryReadLevel.has_value()
-        && std::any_of(config.transitionCells.begin(), config.transitionCells.end(),
+    // When an algorithm moves the history of the layer groups read in place into a compressed GPU level (main's mixed
+    // dtype keeps it at level 0 in the low-precision page), main's split of the GPU budget gives the other layer
+    // groups a larger share than one of native pages does. Those pool groups grow to that share at level 0 too, out
+    // of that compressed GPU level's quota when it keeps its floors.
+    std::optional<CacheLevel> algorithmReadLevel;
+    for (CacheLevel const candidate : gpuReadLevels)
+    {
+        bool const filledByAlgorithm = std::any_of(config.transitionCells.begin(), config.transitionCells.end(),
             [&](LevelTransitionCell const& cell)
             {
-                return cell.src == kHotLevel.value() && cell.dst == primaryReadLevel->value()
+                return cell.src == kHotLevel.value() && cell.dst == candidate.value()
                     && (cell.kind == TransitionKind::kAlgorithm || cell.kind == TransitionKind::kBoth);
             });
-    if (algorithmFillsReadLevel && ratioSlots.has_value())
+        if (filledByAlgorithm)
+        {
+            algorithmReadLevel = candidate;
+            break;
+        }
+    }
+    if (algorithmReadLevel.has_value() && ratioSlots.has_value())
     {
-        auto const& readLayout = coldLayout(*primaryReadLevel);
+        auto const& readLayout = coldLayout(*algorithmReadLevel);
         auto bytes = slotsToBytes(*ratioSlots, gpuGranularity, sparsePools);
         for (LifeCycleId lifeCycle{0}; lifeCycle < numLifeCycles(); ++lifeCycle)
         {
@@ -971,9 +977,9 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         size_t const grown = minQuotaForLevel(slotSizeLists, gpuGranularity, after, hotSecondBudget)
             - minQuotaForLevel(slotSizeLists, gpuGranularity, before, hotSecondBudget);
         size_t const readQuota
-            = readInPlaceQuotas[*primaryReadLevel].value_or(cacheTierQuota(config.cacheTiers[*primaryReadLevel]));
+            = readInPlaceQuotas[*algorithmReadLevel].value_or(cacheTierQuota(config.cacheTiers[*algorithmReadLevel]));
         size_t const readFloor
-            = minQuotaForLevel(readLayout.slotSizeLists, gpuGranularity, coldMinSlots(*primaryReadLevel));
+            = minQuotaForLevel(readLayout.slotSizeLists, gpuGranularity, coldMinSlots(*algorithmReadLevel));
         if (grown > 0 && grown + readFloor <= readQuota)
         {
             for (PoolGroupIndex pgIdx{0}; pgIdx < slotSizeLists.size(); ++pgIdx)
@@ -984,17 +990,17 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                     mHotMinSlots[pgIdx] = after[pgIdx];
                 }
             }
-            readInPlaceQuotas[*primaryReadLevel] = readQuota - grown;
+            readInPlaceQuotas[*algorithmReadLevel] = readQuota - grown;
             TLLM_LOG_INFO(
                 "KVCacheManagerV2: level 0 gives the layer groups never read in place at cache level %d the share of "
                 "main's mixed split: %zu bytes of that level's quota of %zu move to level 0",
-                primaryReadLevel->value(), grown, readQuota);
+                algorithmReadLevel->value(), grown, readQuota);
         }
     }
 
     for (CacheLevel level{1}; level < config.cacheTiers.size(); ++level)
     {
-        // The level's own layout: its slot descriptors, sizes and pool groups differ between HIGH and LOW.
+        // The level's own layout: its slot descriptors, sizes, and pool groups differ across formats.
         auto const& layout = coldLayout(level);
         TLLM_CHECK(appendLevelSlotDescList(layout.slotDescList) == level);
         // An explicit remote pool ratio wins, then the cold typical step, then the hot level's projection.
@@ -2913,12 +2919,6 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
 
 void StorageManager::recordMigration(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId lifeCycle, size_t numPages)
 {
-    // Virtual levels: a move between two GPU levels neither offloads nor onboards. Never counted without them.
-    if (mHasVirtualLevels && srcLevel != dstLevel && isDeviceLevel(srcLevel) && isDeviceLevel(dstLevel))
-    {
-        (srcLevel < dstLevel ? mDeviceDemotedPages : mDevicePromotedPages)
-            .fetch_add(static_cast<uint64_t>(numPages), std::memory_order_relaxed);
-    }
     if (!mEnableStats || srcLevel == dstLevel)
     {
         return;
@@ -2990,6 +2990,10 @@ void StorageManager::copySlotData(LifeCycleId lifeCycle, CacheLevel dstLevel, Ca
     if (dstLevel < srcLevel)
     {
         recordMigration(dstLevel, srcLevel, batchingLayerGroupId, 1);
+        if (mHasVirtualLevels)
+        {
+            ++mMoveCounters[moveCounterIndex(srcLevel, dstLevel, lifeCycle, MoveCause::kReturn)];
+        }
     }
 }
 

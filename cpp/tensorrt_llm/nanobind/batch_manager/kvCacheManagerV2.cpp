@@ -1938,13 +1938,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "__init__",
             [](kv::GpuCacheTierConfig* self, size_t quota, bool enableLocalityDomains,
-                std::optional<int64_t> hotWindowSlots) {
-                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains, hotWindowSlots};
+                std::optional<int64_t> maxHistorySlots) {
+                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains, maxHistorySlots};
             },
-            nb::arg("quota"), nb::arg("enable_locality_domains") = false, nb::arg("hot_window_slots") = nb::none())
+            nb::arg("quota"), nb::arg("enable_locality_domains") = false, nb::arg("max_history_slots") = nb::none())
         .def_rw("quota", &kv::GpuCacheTierConfig::quota)
         .def_rw("enable_locality_domains", &kv::GpuCacheTierConfig::enableLocalityDomains)
-        .def_rw("hot_window_slots", &kv::GpuCacheTierConfig::hotWindowSlots)
+        .def_rw("max_history_slots", &kv::GpuCacheTierConfig::maxHistorySlots)
         .def_prop_ro("tier", &kv::GpuCacheTierConfig::tier)
         .def("validate", &kv::GpuCacheTierConfig::validate) DEF_COPY(kv::GpuCacheTierConfig);
 
@@ -4875,10 +4875,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "Per layer group: read in place at the read-in-place level.")
         .def_ro("full_history", &kv::VirtualLevelLayout::fullHistory,
             "Per layer group: attention without a sliding window.")
-        .def_ro("hot_page_bytes", &kv::VirtualLevelLayout::hotPageBytes,
+        .def_ro("native_page_bytes", &kv::VirtualLevelLayout::nativePageBytes,
             "Per layer group: the bytes of one of its pages at level 0.")
-        .def_ro("high_pool_groups", &kv::VirtualLevelLayout::highPoolGroups,
-            "Per layer group: its pool group at a HIGH level below level 0.")
+        .def_ro("native_pool_groups", &kv::VirtualLevelLayout::nativePoolGroups,
+            "Per layer group: its pool group at a native-format level below level 0.")
         .def_ro("eviction_successors", &kv::VirtualLevelLayout::evictionSuccessors,
             "Per level: the level its evicted pages fall into, or None when they are dropped.")
         .def_ro("kinds", &kv::VirtualLevelLayout::kinds, "[src][dst]: the kind of the transition matrix.");

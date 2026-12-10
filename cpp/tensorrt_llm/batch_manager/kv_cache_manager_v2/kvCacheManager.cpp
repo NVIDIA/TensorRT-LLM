@@ -176,7 +176,7 @@ VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config)
 
     VirtualLevelLayout layout;
     // The pool groups of a native-format level below level 0, keyed as StorageManager::groupColdLayout keys them.
-    std::map<std::tuple<ReusePolicy, size_t, bool>, int> highGroups;
+    std::map<std::tuple<ReusePolicy, size_t, bool>, int> nativeGroups;
     for (LifeCycleId lifeCycle{0}; lifeCycle < lifeCycles.size(); ++lifeCycle)
     {
         bool const readKind = inPlace && readKinds[lifeCycle];
@@ -187,8 +187,9 @@ VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config)
         auto const key = std::make_tuple(effectivePoolReusePolicy(lifeCycles[lifeCycle]), pageBytes, readKind);
         layout.readInPlace.push_back(read);
         layout.fullHistory.push_back(!lifeCycles.isSsm(lifeCycle) && attn != nullptr && !attn->windowSize.has_value());
-        layout.hotPageBytes.push_back(pageBytes);
-        layout.highPoolGroups.push_back(highGroups.emplace(key, static_cast<int>(highGroups.size())).first->second);
+        layout.nativePageBytes.push_back(pageBytes);
+        layout.nativePoolGroups.push_back(
+            nativeGroups.emplace(key, static_cast<int>(nativeGroups.size())).first->second);
     }
 
     std::vector<CacheFormat> const labels = hasList ? formats : std::vector<CacheFormat>(tiers.size(), kNativeFormat);
@@ -685,9 +686,9 @@ void KvCacheManager::_validateMemoryRelease(bool discard, std::set<KvCache const
 {
     TLLM_CHECK_WITH_INFO(numLocalityDomains() == 1, "KV cache sleep with multiple locality domains is not supported");
     // Sleep moves the held pages of every GPU level to the first level below the GPU with room, whatever its
-    // precision; a page of the low-precision GPU level could land where it cannot be converted or taken back.
-    TLLM_CHECK_WITH_INFO(!mStorage->readInPlaceLevel().has_value(),
-        "KV cache sleep is not supported with a low-precision GPU cache level");
+    // format; a page of a compressed GPU level could land where it cannot be converted or taken back.
+    TLLM_CHECK_WITH_INFO(
+        !mStorage->hasReadInPlaceLevels(), "KV cache sleep is not supported with a compressed GPU cache level");
     std::set<Page const*> requiredPages;
 
     struct References

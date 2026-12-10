@@ -631,19 +631,44 @@ public:
     [[nodiscard]] uint64_t conversionPages(LevelConversion op) const;
     [[nodiscard]] uint64_t conversionPages(LevelConversion op, LayerGroupId batchingLayerGroupId) const;
 
-    //! Pages moved between two device levels since construction. Always zero with the level table off.
+    //! Pages moved between two device levels since construction (derived from movedPages). Always zero without virtual
+    //! levels.
     struct DeviceLevelMoves
     {
-        uint64_t demotedPages{0};  //!< to a deeper device level (GPU high -> GPU low)
-        uint64_t promotedPages{0}; //!< to a shallower device level (GPU low -> GPU high)
+        uint64_t demotedPages{0};  //!< to a deeper device level (e.g., native -> compressed GPU level)
+        uint64_t promotedPages{0}; //!< to a shallower device level (e.g., compressed -> native GPU level)
     };
 
-    [[nodiscard]] DeviceLevelMoves deviceLevelMoves() const noexcept
+    [[nodiscard]] DeviceLevelMoves deviceLevelMoves() const
     {
-        return DeviceLevelMoves{
-            .demotedPages = mDeviceDemotedPages.load(std::memory_order_relaxed),
-            .promotedPages = mDevicePromotedPages.load(std::memory_order_relaxed),
-        };
+        DeviceLevelMoves result{};
+        if (!mHasVirtualLevels)
+        {
+            return result;
+        }
+        for (CacheLevel src{0}; src < numCacheLevels(); ++src)
+        {
+            if (!isDeviceLevel(src))
+            {
+                continue;
+            }
+            for (CacheLevel dst{0}; dst < numCacheLevels(); ++dst)
+            {
+                if (src == dst || !isDeviceLevel(dst))
+                {
+                    continue;
+                }
+                uint64_t& bucket = src < dst ? result.demotedPages : result.promotedPages;
+                for (LifeCycleId lc{0}; lc < numLifeCycles(); ++lc)
+                {
+                    for (size_t c = 0; c < kNumMoveCauses; ++c)
+                    {
+                        bucket += mMoveCounters[moveCounterIndex(src, dst, lc, static_cast<MoveCause>(c))];
+                    }
+                }
+            }
+        }
+        return result;
     }
 
     //! Whether `level` holds pages of this pool group / layer group. False for the groups named in
@@ -1297,8 +1322,6 @@ private:
     // Pages moved by each conversion, by the page's own layer group (atomic for lock-free snapshot reads).
     std::array<std::unique_ptr<std::atomic<uint64_t>[]>, kNumLevelConversions> mConversionPages;
     size_t mConversionPageCount{0};
-    std::atomic<uint64_t> mDeviceDemotedPages{0};
-    std::atomic<uint64_t> mDevicePromotedPages{0};
     // Failed remote levels takeNewlyFailedRemoteLevels() has returned.
     std::vector<CacheLevel> mRetiredRemoteLevels;
 

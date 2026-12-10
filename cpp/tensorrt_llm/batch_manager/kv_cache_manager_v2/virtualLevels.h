@@ -228,38 +228,38 @@ inline void validateLevelFormats(std::vector<CacheTier> const& tiers, std::vecto
 //!
 //!   op(S, D) = conversionBetween (fixed by the two levels; a cell cannot choose it).
 //!
-//!   With a precision list (the base default = today's engine for the levels that are built; no cell of it
-//!   changes a precision):
-//!   B1  pressure: S -> the next deeper level of S's own precision (level 0 is HIGH): kPressure. Without such a
+//!   With a format list (the base default = today's engine for the levels that are built; no cell of it
+//!   changes a format):
+//!   B1  pressure: S -> the next deeper level of S's own format (level 0 is kNativeFormat): kPressure. Without such a
 //!       level S ends its chain: a page nobody holds is dropped there, a held page stays.
-//!   B2  return: a HIGH level below level 0 -> level 0 (kReturn, lossless unpack); a level -> a read-in-place
+//!   B2  return: a native-format level below level 0 -> level 0 (kReturn, lossless unpack); a level -> a read-in-place
 //!       level it reaches by a plain copy (kReturn).
-//!   B3  prefetch: a level below the GPU -> a shallower level below the GPU of the same precision (kAlgorithm).
-//!   B4  every other cell is not defined (kForbidden). Level 0 -> a LOW level (the codec encodes) and a LOW level
-//!       -> level 0 (the codec decodes) exist only as cells of a method. So a level list with a LOW level is not
-//!       valid with the base default alone (V4, V7).
-//!   The read-in-place level is the LOW level of the GPU group (readInPlaceLevelOf).
+//!   B3  prefetch: a level below the GPU -> a shallower level below the GPU of the same format (kAlgorithm).
+//!   B4  every other cell is not defined (kForbidden). Level 0 -> a compressed level (the codec encodes) and a
+//!       compressed level -> level 0 (the codec decodes) exist only as cells of a method. So a level list with a
+//!       compressed level is not valid with the base default alone (V4, V7).
+//!   The read-in-place levels are every non-hot GPU level with format != kNativeFormat (readInPlaceLevelsOf).
 //!
-//!   Without a precision list (main's tier lists; nothing configured, or main's cold-page codec) the matrix says
+//!   Without a format list (main's tier lists; nothing configured, or main's cold-page codec) the matrix says
 //!   what main's manager does, has no read-in-place level and takes no cells:
-//!   M1  pressure: S -> the next level (kPressure; kBoth when the move encodes into LOW); any other deeper pair
-//!       that has a conversion is kAlgorithm.
+//!   M1  pressure: S -> the next level (kPressure; kBoth when the move encodes into a compressed format); any other
+//!       deeper pair that has a conversion is kAlgorithm.
 //!   M2  return: every level -> level 0 (kReturn); any other shallower pair is kAlgorithm (prefetch).
 //!
-//!   The kReturn destinations of a row are ordered: the plain-copy destination first, level 0 last.
+//!   The kReturn destinations of a row are ordered: plain-copy read-in-place destinations first, level 0 last.
 //!
-//!   V1  with a precision list the level list is valid (validateLevelPrecisions).
-//!   V2  an entry that is not kForbidden has a conversion: HIGH <-> LOW between two levels below level 0 is not
-//!       implemented, and a method that declares such a cell fails with "... does not exist yet".
+//!   V1  with a format list the level list is valid (validateLevelFormats).
+//!   V2  an entry that is not kForbidden has a conversion: cross-format conversion between two levels below level 0 is
+//!       not implemented, and a method that declares such a cell fails with "... does not exist yet".
 //!   V3  a row has at most one kPressure / kBoth entry (its successor), and its destination is deeper. A row may
 //!       also hold kPagePressure entries, each to a deeper level: they need the row to have its successor, which
 //!       is where every page that names no pressure target goes.
 //!   V4  a kReturn entry ends at level 0, or at a read-in-place level by a plain copy; every level below level 0
 //!       that is not read in place has at least one kReturn entry.
 //!   V6  validateLifeCycles(): no chain ends in a level where a life cycle that can fall into it has no slots.
-//!   V7  a LOW level of the GPU group has at least one kPressure / kAlgorithm / kBoth entry into it: a low GPU
+//!   V7  every compressed GPU level has at least one kPressure / kAlgorithm / kBoth entry into it: a compressed GPU
 //!       level that no behavior fills is a configuration error.
-//!   V8  when memory pressure sends the pages of level 0 into a LOW level (the kPressure / kBoth entry of row
+//!   V8  when memory pressure sends the pages of level 0 into a compressed level (the kPressure / kBoth entry of row
 //!       0) that is NOT read in place, that level and every level on its chain has a kReturn entry to level 0:
 //!       a page a request still writes, and a page that is not read in place, fall along that chain and must
 //!       come back. (A kPagePressure entry is taken only by the pages a method marked, which are its own to

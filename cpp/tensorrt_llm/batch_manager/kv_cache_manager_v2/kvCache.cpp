@@ -796,9 +796,9 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     bool const anyResident
         = std::any_of(numSlotsNeeded.begin(), numSlotsNeeded.end(), [](SlotCount n) { return n > 0; });
     // Keep partial-reuse source pages out of the eviction queue while allocating private slots if their eviction
-    // target has no return path to level 0.
+    // target has no return path to level 0 (under plain tiers every deeper level returns to level 0).
     EvictionLock partialSourceLock(storageMgr);
-    if (mNeverResumed && hasPartial && storageMgr.hasVirtualLevels())
+    if (mNeverResumed && hasPartial)
     {
         for (LifeCycleId lc{0}; lc < numLc; ++lc)
         {
@@ -3489,7 +3489,7 @@ void KvCache::_setupForReuse(BlockRadixTree::ReuseMatch const& match, bool claim
 
     BlockOrdinal fullReusedEnd{effectiveMatch.numTokens / mTokensPerBlock};
     bool hasPartialMatch = effectiveMatch.numTokens % mTokensPerBlock != 0;
-    if (hasPartialMatch && storageMgr.hasVirtualLevels())
+    if (hasPartialMatch)
     {
         auto const& tailBlk = *effectiveMatch.blocks.at(fullReusedEnd);
         for (LifeCycleId lcId{0}; lcId < numLc; ++lcId)

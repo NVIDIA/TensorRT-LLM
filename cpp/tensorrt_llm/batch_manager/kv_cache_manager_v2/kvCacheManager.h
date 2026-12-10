@@ -145,9 +145,9 @@ struct VirtualLevelLayout
     //! Per layer group: attention without a sliding window (not recurrent state).
     std::vector<bool> fullHistory;
     //! Per layer group: the bytes of one of its pages at level 0 (every pool of its pool group).
-    std::vector<size_t> hotPageBytes;
-    //! Per layer group: its pool group at a HIGH level below level 0 (the layout of the lossless default codec).
-    std::vector<int> highPoolGroups;
+    std::vector<size_t> nativePageBytes;
+    //! Per layer group: its pool group at a native-format level below level 0 (the layout of the lossless codec).
+    std::vector<int> nativePoolGroups;
     //! Per level: the level its evicted pages fall into, or nullopt when they are dropped.
     std::vector<std::optional<int>> evictionSuccessors;
     //! Per ordered pair of levels [src][dst]: the kind of the transition matrix.
