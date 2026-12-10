@@ -541,7 +541,7 @@ def test_decoder_enables_ragged_metadata_during_construction(monkeypatch, enable
     monkeypatch.setattr(
         decoder_metadata_module, "resolve_mamba_metadata_cls", lambda _model, _manager=None: None
     )
-    kv = object()
+    kv = SimpleNamespace(keeps_recurrent_state=False)
 
     result = decoder.setup_attention(kv)
     if enabled:

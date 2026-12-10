@@ -27,7 +27,7 @@ import torch
 from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm.llmapi import DFlashDecodingConfig
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import CpType, Mapping
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="DFlash worker allocates CUDA context-cache buffers"
@@ -109,6 +109,31 @@ def test_context_cache_spans_the_full_seq_slot_pool_on_a_graph_bucket(monkeypatc
     assert worker._ctx_kv_buf.shape == (2, 15, 2, 1, 32, 64)
     assert worker._ctx_len.shape == (5,)
     assert worker._batch_to_slot_buffer.tensor.shape == (4,)
+
+
+def test_paired_reuse_fallback_raises_under_repurposed_helix_mapping(monkeypatch) -> None:
+    """A paired draft pool with no draft block offsets in the metadata falls back
+    to the private arena. Under the worker's repurposed Helix mapping the
+    initialization raises, and raises again on the next forward."""
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.speculative.dflash.validate_dflash_trtllm_gen_runtime",
+        lambda **kwargs: None,
+    )
+    mapping = Mapping(
+        world_size=8, rank=0, tp_size=4, cp_size=2, cp_config={"cp_type": CpType.HELIX}
+    ).repurpose_helix_cp_to_tp()
+    config = DFlashDecodingConfig(max_draft_len=7, attention_backend="TRTLLM")
+    worker = DFlashWorker(config, mapping)
+    draft_model = _FakeDraftModel()
+    worker.set_draft_model(draft_model)
+    paired = SimpleNamespace(enable_joint_kv_cache_reuse=True, max_seq_len=64)
+    spec_metadata = SimpleNamespace(max_num_requests=2, num_seq_slots=2)
+    attn_metadata = SimpleNamespace(kv_cache_manager=SimpleNamespace(max_seq_len=64))
+
+    for _ in range(2):
+        with pytest.raises(ValueError, match="Helix context parallelism"):
+            worker._lazy_init_ctx_buffers(draft_model, spec_metadata, attn_metadata, paired)
+    assert not worker._ctx_buf_inited
 
 
 def test_generation_step_keeps_the_dummy_slot_context_empty():
