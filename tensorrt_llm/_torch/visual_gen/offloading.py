@@ -65,6 +65,7 @@ def _release_call_traceback(error: BaseException) -> None:
         if failure is None or id(failure) in visited:
             continue
         visited.add(id(failure))
+        pending.extend((failure.__cause__, failure.__context__))
         traceback = failure.__traceback__
         while traceback is not None:
             ancestor = traceback.tb_frame
@@ -76,7 +77,6 @@ def _release_call_traceback(error: BaseException) -> None:
         if traceback is failure.__traceback__:
             continue
         failure.__traceback__ = traceback
-        pending.extend((failure.__cause__, failure.__context__))
 
 
 def _align_offset(offset: int, alignment: int = 256) -> int:
@@ -380,7 +380,8 @@ class ModuleOffloadManager:
 
     def _allocate_gpu_arena(self, num_bytes: int) -> torch.Tensor:
         try:
-            return torch.empty(num_bytes, dtype=torch.uint8, device=self.device)
+            with torch.inference_mode(False):
+                return torch.empty(num_bytes, dtype=torch.uint8, device=self.device)
         except RuntimeError as e:
             raise RuntimeError(
                 "Failed to allocate GPU arena for visual generation offload "
@@ -420,9 +421,10 @@ class ModuleOffloadManager:
                     f"Expected offload view '{spec.name}' to be an nn.Parameter, "
                     f"got {type(view).__name__}"
                 )
-            spec.owner.register_parameter(spec.name, view)
+            if spec.owner._parameters.get(spec.name) is not view:
+                spec.owner.register_parameter(spec.name, view)
             metadata = getattr(spec.owner, "rebuild_tensor_metadata", {})
-            if spec.name in metadata:
+            if spec.name in metadata and metadata[spec.name].get("param") is not view:
                 metadata[spec.name]["param"] = view
         else:
             if not isinstance(view, torch.Tensor):
@@ -430,7 +432,11 @@ class ModuleOffloadManager:
                     f"Expected offload view '{spec.name}' to be a torch.Tensor, "
                     f"got {type(view).__name__}"
                 )
-            spec.owner.register_buffer(spec.name, view, persistent=spec.persistent)
+            if (
+                spec.owner._buffers.get(spec.name) is not view
+                or (spec.name not in spec.owner._non_persistent_buffers_set) != spec.persistent
+            ):
+                spec.owner.register_buffer(spec.name, view, persistent=spec.persistent)
 
     def _component_cpu_views(self, layout: _StageLayout) -> tuple[nn.Parameter | torch.Tensor, ...]:
         """Copy and bind CPU tensors while retaining aliases and avoiding full-stage packing."""
@@ -513,6 +519,9 @@ class ModuleOffloadManager:
     def stage(self, name: str) -> None:
         """Bring one offload stage onto the GPU arena and rebind its tensors."""
         layout = self._get_layout(name)
+        if self.gpu_arena is None and self.active_stage_name is not None:
+            self._rebind_to_cpu(self.active_stage_name)
+            self.active_stage_name = None
         if self.active_stage_name == name:
             return
         if not layout.cpu_views:
@@ -541,14 +550,44 @@ class ModuleOffloadManager:
                 f"Failed to bring offload stage '{name}' ({_format_bytes(layout.nbytes)}) "
                 f"onto {self.device}"
             ) from e
-        self._rebind_to_gpu(name)
-        self.active_stage_name = name
+        try:
+            self._rebind_to_gpu(name)
+            self.active_stage_name = name
+        except BaseException:
+            self._rebind_to_cpu(name)
+            self.active_stage_name = None
+            raise
 
     def _rebind_to_cpu(self, name: str) -> None:
         layout = self._get_layout(name)
         if not layout.cpu_views:
             raise RuntimeError("ModuleOffloadManager must be initialized before staging")
-        self._bind_views(layout, layout.cpu_views)
+        try:
+            self._bind_views(layout, layout.cpu_views)
+            if self.gpu_arena is None and self.active_stage_name == name:
+                cpu_views_by_slot = {
+                    (id(spec.owner), spec.name): view
+                    for saved_layout in self.layouts.values()
+                    if saved_layout.cpu_views
+                    for spec, view in zip(saved_layout.specs, saved_layout.cpu_views, strict=True)
+                    if getattr(spec.owner, spec.name) is view
+                }
+                for saved_layout in self.layouts.values():
+                    if saved_layout is not layout and saved_layout.cpu_views:
+                        for spec, view in zip(
+                            saved_layout.specs, saved_layout.cpu_views, strict=True
+                        ):
+                            self._bind_view(
+                                spec,
+                                cpu_views_by_slot.setdefault((id(spec.owner), spec.name), view),
+                            )
+        except BaseException:
+            self.gpu_arena = None
+            for stage in self.layouts.values():
+                stage.gpu_views = ()
+            if self.active_stage_name is None:
+                self.active_stage_name = name
+            raise
 
     def _rebind_to_gpu(self, name: str) -> None:
         layout = self._get_layout(name)
@@ -654,42 +693,47 @@ class OffloadPipeline:
         replacements: dict[str, _StageLayout] = {}
         try:
             self.cleanup()
-            self.components[name] = component
-            modules = self._build_stage_modules(affected_stages)
-            for stage_name, module in modules.items():
-                layout = manager._collect_stage_layout(stage_name, module)
-                replacements[stage_name] = layout
-                layout.cpu_views = manager._component_cpu_views(layout)
-            required_capacity = max(
-                [previous_capacity, *(layout.nbytes for layout in replacements.values())]
-            )
-            manager._resize_gpu_arena(required_capacity)
-            for stage_name, layout in replacements.items():
-                layout.gpu_views = manager._make_views(layout, manager.gpu_arena)
-                manager.layouts[stage_name] = layout
-                manager.stages[stage_name] = modules[stage_name]
-            yield
-        except BaseException as error:
             try:
-                self.cleanup()
-            finally:
-                if any(layout.has_pinned_storage for layout in replacements.values()):
+                self.components[name] = component
+                modules = self._build_stage_modules(affected_stages)
+                for stage_name, module in modules.items():
+                    layout = manager._collect_stage_layout(stage_name, module)
+                    replacements[stage_name] = layout
+                    layout.cpu_views = manager._component_cpu_views(layout)
+                required_capacity = max(
+                    [previous_capacity, *(layout.nbytes for layout in replacements.values())]
+                )
+                manager._resize_gpu_arena(required_capacity)
+                for stage_name, layout in replacements.items():
+                    layout.gpu_views = manager._make_views(layout, manager.gpu_arena)
+                    previous_layouts[stage_name].gpu_views = ()
+                    manager.layouts[stage_name] = layout
+                    manager.stages[stage_name] = modules[stage_name]
+                yield
+            except BaseException:
+                try:
+                    self.cleanup()
+                finally:
+                    if any(layout.has_pinned_storage for layout in replacements.values()):
+                        self.pinned_storage_discard_generation += 1
+                    self.components[name] = previous_component
+                    manager.layouts.update(previous_layouts)
+                    manager.stages.update(previous_modules)
+                    if manager.active_stage_name in previous_layouts:
+                        manager.active_stage_name = None
+                    if manager.gpu_arena is None or manager.gpu_arena.numel() > previous_capacity:
+                        manager.gpu_arena = None
+                        for layout in manager.layouts.values():
+                            layout.gpu_views = ()
+                    for stage_name in previous_layouts:
+                        manager._rebind_to_cpu(stage_name)
+                raise
+            else:
+                if any(layout.has_pinned_storage for layout in previous_layouts.values()):
                     self.pinned_storage_discard_generation += 1
-                self.components[name] = previous_component
-                manager.layouts.update(previous_layouts)
-                manager.stages.update(previous_modules)
-                manager.active_stage_name = None
-                if manager.gpu_arena is not None and manager.gpu_arena.numel() > previous_capacity:
-                    manager.gpu_arena = None
-                    for layout in manager.layouts.values():
-                        layout.gpu_views = ()
-                for stage_name in previous_layouts:
-                    manager._rebind_to_cpu(stage_name)
-                _release_call_traceback(error)
+        except BaseException as error:
+            _release_call_traceback(error)
             raise
-        else:
-            if any(layout.has_pinned_storage for layout in previous_layouts.values()):
-                self.pinned_storage_discard_generation += 1
 
     @staticmethod
     def _stage_name(stage: Sequence[str] | str) -> str:

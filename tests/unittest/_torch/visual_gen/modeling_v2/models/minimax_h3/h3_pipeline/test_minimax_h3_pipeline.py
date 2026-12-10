@@ -36,7 +36,6 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from tensorrt_llm._torch.device_mesh import DeviceMeshTopologyImpl
 from tensorrt_llm._torch.visual_gen import offloading
 from tensorrt_llm._torch.visual_gen.config import (
-    DiffusionModelConfig,
     DiffusionPipelineConfig,
     discover_pipeline_components,
 )
@@ -63,10 +62,8 @@ from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher im
 )
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.visual_gen.args import (
-    AttentionConfig,
     BaseQuantAttentionConfig,
     CpuOffloadConfig,
-    CudaGraphConfig,
     DeCoQuantAttentionConfig,
     ParallelConfig,
     QuantAttentionConfig,
@@ -75,112 +72,14 @@ from tensorrt_llm.visual_gen.args import (
 )
 
 from .._pipeline_fixtures import SyntheticH3Pipeline as _SyntheticMiniMaxH3Pipeline
-from .._pipeline_fixtures import _FakeMiniMaxH3Transformer
+from .._pipeline_fixtures import (
+    _checkpoint_text_pipeline,
+    _CheckpointTextEncoder,
+    _FakeMiniMaxH3Transformer,
+    _InjectedInterrupt,
+)
 
 pytestmark = pytest.mark.cpu_only
-
-
-class _InjectedInterrupt(BaseException):
-    pass
-
-
-class _CheckpointTextEncoder(torch.nn.Module):
-    def __init__(self, *, fused: bool, encode_error: type[BaseException] | None = None) -> None:
-        super().__init__()
-        self.fused = fused
-        self._text_encoder_is_fused = fused
-        self.encode_error = encode_error
-        self.weight = torch.nn.Parameter(torch.full((1 if fused else 65,), 1.0 if fused else 3.0))
-        self.config = SimpleNamespace(text_config=SimpleNamespace(num_hidden_layers=51))
-
-    @property
-    def dtype(self) -> torch.dtype:
-        return self.weight.dtype
-
-    @property
-    def model(self) -> "_CheckpointTextEncoder":
-        return self
-
-    def to(self, *args: object, **kwargs: object) -> "_CheckpointTextEncoder":
-        del args, kwargs
-        return self
-
-    def encode(self, input_ids: torch.Tensor) -> torch.Tensor:
-        if self.encode_error is not None:
-            raise self.encode_error("checkpoint encoder failed")
-        return input_ids.unsqueeze(-1).float() + self.weight[:1]
-
-    def forward(self, input_ids: torch.Tensor, **kwargs: object) -> SimpleNamespace:
-        embeds = self.encode(input_ids)
-        pixel_values = kwargs.get("pixel_values")
-        if pixel_values is not None:
-            assert isinstance(pixel_values, torch.Tensor)
-            embeds = embeds + pixel_values.sum()
-        return SimpleNamespace(hidden_states=(embeds,) * 51)
-
-
-@contextmanager
-def _checkpoint_text_pipeline(
-    monkeypatch: pytest.MonkeyPatch,
-    offload_config: CpuOffloadConfig,
-    *,
-    failure: str | None = None,
-) -> Iterator[tuple[MiniMaxH3Pipeline, dict[str, torch.device]]]:
-    loaded_devices: dict[str, torch.device] = {}
-
-    def load_fused(
-        pipeline: MiniMaxH3Pipeline, checkpoint_dir: str, device: torch.device
-    ) -> _CheckpointTextEncoder:
-        del pipeline, checkpoint_dir
-        loaded_devices["fused"] = device
-        return _CheckpointTextEncoder(fused=True)
-
-    def load_hf(*args: object, **kwargs: object) -> _CheckpointTextEncoder:
-        del args, kwargs
-        if failure == "load":
-            raise RuntimeError("checkpoint loading failed")
-        encode_error = {"encode": RuntimeError, "interrupt": _InjectedInterrupt}.get(failure)
-        return _CheckpointTextEncoder(fused=False, encode_error=encode_error)
-
-    monkeypatch.setattr(
-        h3_pipeline,
-        "MiniMaxH3Transformer3DModel",
-        lambda *args, **kwargs: torch.nn.Linear(2, 2, bias=False),
-    )
-    monkeypatch.setattr(h3_pipeline, "text_causal_attention_available", lambda: True)
-    monkeypatch.setattr(MiniMaxH3Pipeline, "_load_tensor_parallel_text_encoder", load_fused)
-    monkeypatch.setattr(family_pipeline.Qwen3VLForConditionalGeneration, "from_pretrained", load_hf)
-    monkeypatch.setattr(
-        family_pipeline.Qwen3VLProcessor,
-        "from_pretrained",
-        lambda *args, **kwargs: SimpleNamespace(
-            create_mm_token_type_ids=lambda tokens: [[0] * len(tokens[0])]
-        ),
-    )
-    config = DiffusionPipelineConfig(
-        model_configs={"transformer": DiffusionModelConfig(pretrained_config=SimpleNamespace())},
-        device="cpu",
-        attention=AttentionConfig(backend="VANILLA"),
-        cuda_graph=CudaGraphConfig(enable=False),
-        cpu_offload_config=offload_config,
-    )
-    pipeline = MiniMaxH3Pipeline(config)
-    try:
-        pipeline.load_standard_components(
-            "checkpoint",
-            torch.device("cuda"),
-            skip_components=[
-                PipelineComponent.TOKENIZER,
-                PipelineComponent.VAE,
-                PipelineComponent.AUDIO_VAE,
-                PipelineComponent.SCHEDULER,
-                PipelineComponent.AUDIO_SCHEDULER,
-            ],
-        )
-        pipeline.initialize_offload_pipeline()
-        yield pipeline, loaded_devices
-    finally:
-        pipeline.offloader.cleanup()
 
 
 @contextmanager
@@ -485,13 +384,15 @@ def test_fused_text_encoder_handoff_interruption_keeps_committed_encoder(
         )
 
 
-@pytest.mark.parametrize("failure", ["embedding", "wrapped", "saved_cause", "active_replay"])
+@pytest.mark.parametrize(
+    "failure", ["embedding", "wrapped", "saved_cause", "active_replay", "saved_chain"]
+)
 def test_fused_text_encoder_forward_failure_restores_memory_budget(
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
     saved_request_error: tuple[ValueError, Iterator[ValueError | str]],
 ) -> None:
-    stages = ["transformer"] if failure == "saved_cause" else ["text_encoder"]
+    stages = ["transformer"] if failure in {"saved_cause", "saved_chain"} else ["text_encoder"]
     offload = CpuOffloadConfig(enable=True, stages=stages, pin_memory=False)
     with _checkpoint_text_pipeline(monkeypatch, offload) as (pipeline, _):
         original = pipeline.text_encoder
@@ -519,9 +420,14 @@ def test_fused_text_encoder_forward_failure_restores_memory_budget(
                         future.result()
                     torch.nn.functional.embedding(input_ids, weight)
                 except (IndexError, ValueError) as error:
-                    if failure in {"wrapped", "saved_cause"}:
+                    if failure == "saved_chain":
+                        saved_error.__cause__ = error
+                    elif failure in {"wrapped", "saved_cause"}:
                         raise RuntimeError("encoder forward failed") from error
-                    raise
+                    else:
+                        raise
+                if failure == "saved_chain":
+                    raise RuntimeError("encoder forward failed") from saved_error
                 pytest.fail("Invalid embedding index did not fail")
 
         def allocate_with_budget(num_bytes: int) -> torch.Tensor:
@@ -556,12 +462,14 @@ def test_fused_text_encoder_forward_failure_restores_memory_budget(
             "wrapped": RuntimeError,
             "saved_cause": RuntimeError,
             "active_replay": ValueError,
+            "saved_chain": RuntimeError,
         }[failure]
         message = {
             "embedding": "index out of range",
             "wrapped": "encoder forward failed",
             "saved_cause": "encoder forward failed",
             "active_replay": "earlier request failed",
+            "saved_chain": "encoder forward failed",
         }[failure]
 
         def capture_failure() -> BaseException:
@@ -578,13 +486,20 @@ def test_fused_text_encoder_forward_failure_restores_memory_budget(
                 forward_error = capture_failure()
         else:
             forward_error = capture_failure()
-        if failure in {"wrapped", "saved_cause"}:
+        if failure in {"wrapped", "saved_cause", "saved_chain"}:
             cause_type = IndexError if failure == "wrapped" else ValueError
             assert isinstance(forward_error.__cause__, cause_type)
         traceback = saved_error.__traceback__
         while traceback is not None and traceback is not original_traceback:
+            assert traceback.tb_frame.f_code is not Encoder.forward.__code__
             traceback = traceback.tb_next
         assert traceback is original_traceback
+        if failure == "saved_chain":
+            assert isinstance(saved_error.__cause__, IndexError)
+            traceback = saved_error.__cause__.__traceback__
+            while traceback is not None:
+                assert traceback.tb_frame.f_code is not Encoder.forward.__code__
+                traceback = traceback.tb_next
         assert next(stream) == "caller diagnostic"
         assert runtime.components["text_encoder"] is pipeline.text_encoder is original
         torch.testing.assert_close(

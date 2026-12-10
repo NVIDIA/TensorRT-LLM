@@ -570,10 +570,10 @@ def _prepare_audio_vae_decoder(audio_vae: object, device: torch.device | None = 
             if not legacy and not parametrized:
                 continue
             original_device = None
-            if device is not None:
-                original_device = module.weight_v.device if legacy else module.weight.device
-                module.to(device)
             try:
+                if device is not None:
+                    original_device = module.weight_v.device if legacy else module.weight.device
+                    module.to(device)
                 if legacy:
                     torch.nn.utils.remove_weight_norm(module)
                     if hasattr(module, "weight") and isinstance(module.weight, torch.nn.Parameter):

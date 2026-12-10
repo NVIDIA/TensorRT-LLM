@@ -14,10 +14,11 @@
 # limitations under the License.
 """Tests for visual generation module parameter offloading."""
 
+import sys
 from collections.abc import Iterator
 from concurrent.futures import Future
 from contextlib import nullcontext
-from types import SimpleNamespace
+from types import FrameType, SimpleNamespace
 from typing import Optional
 from unittest.mock import patch
 
@@ -97,6 +98,10 @@ def test_component_replacement_preserves_aliases_strides_and_empty_buffers(devic
                     )
                 with pipeline.context("other"):
                     torch.testing.assert_close(other.weight.cpu(), torch.full((2, 2), 11.0))
+        with pipeline.context("encoder"):
+            torch.testing.assert_close(replacement.matrix.cpu(), expected["matrix"], rtol=0, atol=0)
+        with pipeline.context("other"):
+            torch.testing.assert_close(other.weight.cpu(), torch.full((2, 2), 11.0))
     finally:
         pipeline.cleanup()
 
@@ -111,22 +116,66 @@ def test_component_replacement_preserves_aliases_strides_and_empty_buffers(devic
         "forward",
         "cleanup",
         "restage",
+        "binding",
+        "persistent_binding",
+        "commit_interrupt",
+        "entry_cleanup",
+        "unwind_restaging",
+        "unwind_restaging_budget",
+        "other_cleanup",
     ],
 )
 def test_component_replacement_failure_restores_existing_stage(
     monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    original = nn.Embedding(20, 8)
-    other = nn.Embedding(20, 8)
-    pipeline = OffloadPipeline(
-        ["encoder", "other"], {"encoder": original, "other": other}, "cpu", pin_memory=False
-    )
+    replacement_cleanup = failure in {
+        "entry_cleanup",
+        "unwind_restaging",
+        "unwind_restaging_budget",
+        "other_cleanup",
+    }
+    original = nn.Linear(8, 8) if replacement_cleanup else nn.Embedding(20, 8)
+    other = nn.Linear(8, 8) if replacement_cleanup else nn.Embedding(20, 8)
+    peer = nn.Linear(8, 8) if failure == "other_cleanup" else None
+    stage_name = "encoder"
+    stages: list[str | list[str]] = ["encoder", "other"]
+    components = {"encoder": original, "other": other}
+    if peer is not None:
+        components["peer"] = peer
+        stages[0] = ["encoder", "peer"]
+        stage_name = "encoder+peer"
+    if replacement_cleanup:
+        with torch.no_grad():
+            original.weight.fill_(1)
+            original.bias.fill_(2)
+            other.weight.fill_(3)
+            other.bias.fill_(4)
+    pipeline = OffloadPipeline(stages, components, "cpu", pin_memory=False)
     pipeline.initialize()
-    inputs = torch.tensor([1, 2])
+    inputs = torch.ones(2, 8) if replacement_cleanup else torch.tensor([1, 2])
     expected = original(inputs).detach().clone()
     other_expected = other(inputs).detach().clone()
-    replacement = nn.Embedding(16, 16)
+    peer_expected = peer(inputs).detach().clone() if peer is not None else None
+    peer_pointer = _storage_ptr(peer.weight) if peer is not None else None
+    peer_copies: list[StorageWeakRef] = []
+    retained_replacement = replacement_cleanup or failure in {
+        "cleanup",
+        "binding",
+        "persistent_binding",
+        "commit_interrupt",
+    }
+    replacement = nn.Linear(8, 8) if retained_replacement else nn.Embedding(16, 16)
+    if replacement_cleanup:
+        with torch.no_grad():
+            replacement.weight.fill_(7)
+            replacement.bias.fill_(8)
+    replacement_expected = (
+        {name: tensor.clone() for name, tensor in replacement.state_dict().items()}
+        if retained_replacement
+        else {}
+    )
     capacity = pipeline.manager.gpu_arena.numel()
+    arena_pointer = pipeline.manager.gpu_arena.untyped_storage().data_ptr()
     registration_hook = None
     allocations_available = True
     arenas = [(StorageWeakRef(pipeline.manager.gpu_arena.untyped_storage()), capacity)]
@@ -140,9 +189,10 @@ def test_component_replacement_failure_restores_existing_stage(
             nonlocal rejected_storage
             if not allocations_available:
                 raise RuntimeError("arena temporarily unavailable")
-            if failure == "restage":
+            if failure in {"restage", "entry_cleanup", "unwind_restaging_budget", "other_cleanup"}:
                 live_bytes = sum(size for storage, size in arenas if not storage.expired())
-                if live_bytes + num_bytes > 1024:
+                budget = 1024 if failure == "restage" else capacity
+                if live_bytes + num_bytes > budget:
                     raise RuntimeError("arena budget exceeded")
             if failure == "arena" and num_bytes > capacity:
                 arena = allocate(num_bytes)
@@ -157,12 +207,43 @@ def test_component_replacement_failure_restores_existing_stage(
         monkeypatch.setattr(pipeline.manager, "_allocate_gpu_arena", allocate_or_fail)
     if failure == "retry":
         allocations_available = False
-    if failure == "cleanup":
+    binding_failed = False
 
-        def reject_candidate_cleanup(module: nn.Module, name: str, parameter: nn.Parameter) -> None:
-            if module is replacement and pipeline.manager.active_stage_name == "encoder":
-                raise RuntimeError("candidate cleanup failed")
+    def reject_candidate_cleanup(module: nn.Module, name: str, parameter: nn.Parameter) -> None:
+        nonlocal binding_failed
+        if failure in {"entry_cleanup", "other_cleanup"}:
+            if name == "bias" and parameter.untyped_storage().data_ptr() != arena_pointer:
+                raise RuntimeError(
+                    "entry cleanup failed" if failure == "entry_cleanup" else "other cleanup failed"
+                )
+            return
+        if module is not replacement:
+            return
+        if failure == "persistent_binding" and binding_failed:
+            raise RuntimeError("candidate binding failed")
+        on_arena = parameter.untyped_storage().data_ptr() == arena_pointer
+        if (
+            replacement_cleanup
+            and not on_arena
+            and name == "bias"
+            and not binding_failed
+            and pipeline.manager.active_stage_name == "encoder"
+        ):
+            binding_failed = True
+            raise RuntimeError("candidate cleanup interrupted")
+        if failure in {"binding", "persistent_binding"} and on_arena and name == "bias":
+            binding_failed = True
+            raise RuntimeError("candidate binding failed")
+        if (
+            failure == "cleanup"
+            and not on_arena
+            and pipeline.manager.active_stage_name == "encoder"
+        ):
+            raise RuntimeError("candidate cleanup failed")
 
+    if failure != "other_cleanup" and (
+        replacement_cleanup or failure in {"cleanup", "binding", "persistent_binding"}
+    ):
         registration_hook = torch.nn.modules.module.register_module_parameter_registration_hook(
             reject_candidate_cleanup
         )
@@ -177,20 +258,97 @@ def test_component_replacement_failure_restores_existing_stage(
         "forward": "candidate forward failed",
         "cleanup": "candidate cleanup failed",
         "restage": "index out of range",
+        "binding": "candidate binding failed",
+        "persistent_binding": "candidate binding failed",
+        "commit_interrupt": "candidate ownership interrupted",
+        "entry_cleanup": "entry cleanup failed",
+        "unwind_restaging": "candidate cleanup interrupted",
+        "unwind_restaging_budget": "candidate cleanup interrupted",
+        "other_cleanup": "other cleanup failed",
     }[failure]
+    previous_trace = sys.gettrace()
+    interrupted = False
+    restaged_previous = False
+
+    def interrupt_commit(frame: FrameType, event: str, argument: object):
+        nonlocal interrupted
+        if (
+            event == "line"
+            and frame.f_code is pipeline.manager.stage.__func__.__code__
+            and not interrupted
+            and pipeline.manager.active_stage_name is None
+            and pipeline.components["encoder"] is replacement
+            and pipeline.manager.gpu_arena is not None
+            and all(
+                parameter.untyped_storage().data_ptr()
+                == pipeline.manager.gpu_arena.untyped_storage().data_ptr()
+                for parameter in replacement.parameters()
+            )
+        ):
+            interrupted = True
+            raise RuntimeError("candidate ownership interrupted")
+        return interrupt_commit
+
+    if failure == "commit_interrupt":
+        sys.settrace(interrupt_commit)
     try:
+        if replacement_cleanup:
+            with pipeline.context("other"):
+                torch.testing.assert_close(other(inputs), other_expected, rtol=0, atol=0)
         with (
-            pytest.raises((ValueError, RuntimeError, IndexError), match=message),
+            pytest.raises((ValueError, RuntimeError, IndexError), match=message) as raised,
             pipeline.replacing_component("encoder", replacement),
         ):
-            if failure not in {"forward", "cleanup", "restage"}:
+            if failure == "entry_cleanup":
+                pytest.fail("Replacement body ran after failed entry cleanup")
+            if failure not in {"forward", "restage"} and not retained_replacement:
                 pytest.fail("An invalid replacement reached encoding")
-            with pipeline.context("encoder"):
-                if failure == "restage":
+            if peer is not None:
+                peer_copies = [
+                    StorageWeakRef(parameter.untyped_storage()) for parameter in peer.parameters()
+                ]
+            with pipeline.context(stage_name):
+                if peer is not None:
+                    torch.testing.assert_close(peer(inputs), peer_expected, rtol=0, atol=0)
+                    with pipeline.context("other"):
+                        torch.testing.assert_close(other(inputs), other_expected, rtol=0, atol=0)
+                    registration_hook = (
+                        torch.nn.modules.module.register_module_parameter_registration_hook(
+                            reject_candidate_cleanup
+                        )
+                    )
+                    pipeline.cleanup()
+                elif replacement_cleanup:
+                    try:
+                        pipeline.cleanup()
+                    finally:
+                        registration_hook.remove()
+                        registration_hook = None
+                        with pipeline.context("other"):
+                            torch.testing.assert_close(
+                                other(inputs), other_expected, rtol=0, atol=0
+                            )
+                            restaged_previous = True
+                elif failure == "restage":
                     replacement(torch.tensor([16]))
                 else:
                     fail_forward()
         allocations_available = True
+        if failure == "commit_interrupt":
+            assert interrupted
+        if failure in {"unwind_restaging", "unwind_restaging_budget"}:
+            assert binding_failed
+            assert restaged_previous
+        if failure in {"entry_cleanup", "other_cleanup"}:
+            registration_hook.remove()
+            registration_hook = None
+            pipeline.cleanup()
+            assert arenas[0][0].expired()
+            if peer is not None:
+                assert all(storage.expired() for storage in peer_copies)
+                assert all(
+                    _storage_ptr(parameter) == peer_pointer for parameter in peer.parameters()
+                )
         assert pipeline.components["encoder"] is original
         assert pipeline.manager.active_stage_name is None
         retained_error: Future[None] = Future()
@@ -209,14 +367,34 @@ def test_component_replacement_failure_restores_existing_stage(
                 with pipeline.context("encoder"):
                     raise RuntimeError("retry control rollback")
             assert pipeline.components["encoder"] is original
+        if retained_replacement:
+            for name, expected_tensor in replacement_expected.items():
+                torch.testing.assert_close(
+                    replacement.state_dict()[name], expected_tensor, rtol=0, atol=0
+                )
+        retained_module = replacement if retained_replacement and failure != "cleanup" else None
+        if failure == "cleanup":
+            retained_error.set_exception(raised.value)
+            registration_hook.remove()
+            registration_hook = None
+            del replacement
+            assert arenas[0][0].expired()
         with pipeline.context("other"):
             torch.testing.assert_close(other(inputs), other_expected, rtol=0, atol=0)
-        with pipeline.context("encoder"):
+        with pipeline.context(stage_name):
             torch.testing.assert_close(original(inputs), expected, rtol=0, atol=0)
+            if peer is not None:
+                torch.testing.assert_close(peer(inputs), peer_expected, rtol=0, atol=0)
+        if retained_module is not None:
+            torch.testing.assert_close(
+                retained_module.state_dict(), replacement_expected, rtol=0, atol=0
+            )
         if failure == "restage":
             assert retained_error.done()
             assert str(retained_error.exception()) == "stage view interrupted"
     finally:
+        if failure == "commit_interrupt":
+            sys.settrace(previous_trace)
         if registration_hook is not None:
             registration_hook.remove()
         pipeline.cleanup()
@@ -631,27 +809,124 @@ def test_offload_rejects_overlapping_or_non_dense_tensor(stage):
         manager.initialize()
 
 
-def test_offload_pipeline_context_stages_requested_stage():
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("retry", ["none", "cleanup", "same_stage", "next_stage"])
+def test_offload_pipeline_context_stages_requested_stage(
+    monkeypatch: pytest.MonkeyPatch, retry: str
+) -> None:
     stage_a = _ToyModule(weight_value=1.0, bias_value=10.0)
     stage_b = _ToyModule(weight_value=2.0, bias_value=20.0)
+    peer = _ToyModule(weight_value=3.0, bias_value=30.0)
+    stage_b.rebuild_tensor_metadata = {"weight": {"param": stage_b.weight}}
+    peer.rebuild_tensor_metadata = {"weight": {"param": peer.weight}}
+    stage_a_name, stage_b_name = "stage_a+peer", "stage_b+peer"
     pipeline = OffloadPipeline(
-        stages=(("stage_a",), ("stage_b",)),
+        stages=(("stage_a", "peer"), ("stage_b", "peer")),
         components={
             "stage_a": stage_a,
             "stage_b": stage_b,
+            "peer": peer,
         },
         device="cpu",
         pin_memory=False,
     )
     pipeline.initialize()
 
-    assert pipeline.manager.active_stage_name is None
-    with pipeline.context("stage_a"):
-        assert pipeline.manager.active_stage_name == "stage_a"
-    assert pipeline.manager.active_stage_name == "stage_a"
+    manager = pipeline.manager
+    stage_a_cpu_ptr = _storage_ptr(stage_a.weight)
+    assert manager.gpu_arena is not None
+    retired_arena = StorageWeakRef(manager.gpu_arena.untyped_storage())
+    peer_cpu_view = next(
+        view
+        for spec, view in zip(
+            manager.layouts[stage_a_name].specs,
+            manager.layouts[stage_a_name].cpu_views,
+            strict=True,
+        )
+        if spec.owner is peer and spec.name == "weight"
+    )
+    protected_hooks = []
+    try:
+        assert manager.active_stage_name is None
+        with pipeline.context(stage_a_name):
+            assert manager.active_stage_name == stage_a_name
+        assert manager.active_stage_name == stage_a_name
 
-    with pipeline.context("stage_b"):
-        assert pipeline.manager.active_stage_name == "stage_b"
+        if retry != "none":
+            allocate = manager._allocate_gpu_arena
+
+            def allocate_with_one_arena_budget(num_bytes: int) -> torch.Tensor:
+                if not retired_arena.expired():
+                    raise RuntimeError("one-arena budget exceeded")
+                assert peer.weight is peer_cpu_view
+                assert peer.rebuild_tensor_metadata["weight"]["param"] is peer.weight
+                assert stage_b.rebuild_tensor_metadata["weight"]["param"] is stage_b.weight
+                return allocate(num_bytes)
+
+            monkeypatch.setattr(manager, "_allocate_gpu_arena", allocate_with_one_arena_budget)
+
+            def reject_bias_detach(module: nn.Module, name: str, buffer: torch.Tensor) -> None:
+                if module is stage_a and name == "bias" and _storage_ptr(buffer) == stage_a_cpu_ptr:
+                    raise RuntimeError("bias detach interrupted")
+
+            hook = torch.nn.modules.module.register_module_buffer_registration_hook(
+                reject_bias_detach
+            )
+            try:
+                with pytest.raises(RuntimeError, match="bias detach interrupted"):
+                    if retry == "next_stage":
+                        pipeline.context(stage_b_name)
+                    else:
+                        pipeline.cleanup()
+            finally:
+                hook.remove()
+            assert _storage_ptr(stage_a.weight) == stage_a_cpu_ptr
+            assert _storage_ptr(stage_a.bias) != stage_a_cpu_ptr
+            stage_b.rebuild_tensor_metadata["weight"]["param"] = None
+
+            def reject_redundant_registration(
+                module: nn.Module, name: str, tensor: torch.Tensor
+            ) -> None:
+                if module is stage_b and getattr(module, name) is tensor:
+                    raise RuntimeError("untouched stage was registered again")
+
+            protected_hooks = [
+                torch.nn.modules.module.register_module_parameter_registration_hook(
+                    reject_redundant_registration
+                ),
+                torch.nn.modules.module.register_module_buffer_registration_hook(
+                    reject_redundant_registration
+                ),
+            ]
+
+            if retry == "cleanup":
+                pipeline.cleanup()
+                assert _storage_ptr(stage_a.bias) == stage_a_cpu_ptr
+                assert retired_arena.expired()
+                assert peer.weight is peer_cpu_view
+                assert peer.rebuild_tensor_metadata["weight"]["param"] is peer.weight
+                assert stage_b.rebuild_tensor_metadata["weight"]["param"] is stage_b.weight
+            elif retry == "same_stage":
+                with pipeline.context(stage_a_name):
+                    assert manager.gpu_arena is not None
+                    assert _storage_ptr(stage_a.weight) == _storage_ptr(manager.gpu_arena)
+                    assert _storage_ptr(stage_a.bias) == _storage_ptr(manager.gpu_arena)
+                    torch.testing.assert_close(stage_a.weight, torch.full((2, 2), 1.0))
+                    torch.testing.assert_close(stage_a.bias, torch.full((2,), 10.0))
+                assert retired_arena.expired()
+
+        with pipeline.context(stage_b_name):
+            assert manager.active_stage_name == stage_b_name
+            assert _storage_ptr(stage_a.weight) == stage_a_cpu_ptr
+            assert _storage_ptr(stage_a.bias) == stage_a_cpu_ptr
+            torch.testing.assert_close(stage_b.weight, torch.full((2, 2), 2.0))
+            torch.testing.assert_close(stage_b.bias, torch.full((2,), 20.0))
+            torch.testing.assert_close(peer.weight, torch.full((2, 2), 3.0))
+            torch.testing.assert_close(peer.bias, torch.full((2,), 30.0))
+    finally:
+        for protected_hook in protected_hooks:
+            protected_hook.remove()
+        pipeline.cleanup()
 
 
 def test_inactive_stage_stays_cpu_backed_after_staging_another_stage():

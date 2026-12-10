@@ -81,6 +81,32 @@ def test_post_load_audio_offload_preserves_cuda_weight_norm(
     )
     pipeline = MiniMaxH3Pipeline(config)
     pipeline.audio_vae = audio
+    transfer = torch.Tensor.to
+    transferred = 0
+    parameters = list(audio.parameters())
+
+    def reject_later_transfer(
+        tensor: torch.Tensor, *args: object, **kwargs: object
+    ) -> torch.Tensor:
+        nonlocal transferred
+        if (
+            any(tensor is parameter for parameter in parameters)
+            and tensor.device.type == "cpu"
+            and args
+            and isinstance(args[0], torch.device)
+            and args[0].type == "cuda"
+        ):
+            transferred += 1
+            if transferred == 2:
+                raise RuntimeError("audio transfer interrupted")
+        return transfer(tensor, *args, **kwargs)
+
+    with monkeypatch.context() as partial:
+        partial.setattr(torch.Tensor, "to", reject_later_transfer)
+        with pytest.raises(RuntimeError, match="audio transfer interrupted"):
+            pipeline.post_load_weights()
+    assert transferred == 2
+    assert all(parameter.device.type == "cpu" for parameter in audio.parameters())
     pipeline.post_load_weights()
     assert not torch.nn.utils.parametrize.is_parametrized(audio, "weight")
     assert audio.weight.device.type == "cpu"
