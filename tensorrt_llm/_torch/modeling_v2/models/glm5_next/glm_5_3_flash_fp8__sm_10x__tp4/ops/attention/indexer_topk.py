@@ -83,14 +83,16 @@ class IndexerTopk(OpWrapper):
     is the order of a long row's winners: the test compares each row's selected scores as a
     sorted multiset, which every valid top-k shares, and the pool sets where no tie decides.
 
-    JIT: the first call of a compile key compiles a CuTe DSL kernel for seconds. The key is
-    the score dtype, next_power_of_2(C), select_k and, through the dispatch on the row count,
-    the occupancy band (the cluster size or the large-occupancy variant). The target's C is
-    the FP8 context scorer's width, which follows the largest visible length of a scoring call,
-    so each power-of-two bucket of it, and each row band, compiles on its first prefill step
-    unless a warmup compiled it: `warmup_cute_dsl_radix_topk_decode(top_k=select_k,
-    num_cols=C, next_n=1)` in `tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops` compiles
-    every row band of one width. Registered only where the CuTe DSL is available.
+    JIT: the first call of a compile key compiles a CuTe DSL kernel for a fraction of a second.
+    The key is the score dtype, next_power_of_2(C) (2048 at least on the single-CTA path),
+    select_k and, through the dispatch on the row count, the occupancy band (the cluster size or
+    the large-occupancy variant). The target's C is the FP8 context scorer's width, which follows
+    the largest visible length of a scoring call, so each bucket of it, and each row band,
+    compiles on its first prefill step unless a warmup compiled it:
+    `warmup_cute_dsl_radix_topk_decode_widths(top_k=select_k, max_num_cols=C_max)` in
+    `tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops` compiles every bucket and row band of
+    widths up to C_max (the target's prewarm calls it at max_seq_len // index_kpool). Registered
+    only where the CuTe DSL is available.
 
     FP32 scores only: BF16 and FP16 scores take other kernels of the dispatch.
     """

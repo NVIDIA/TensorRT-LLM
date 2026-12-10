@@ -4,6 +4,7 @@
 
 import pytest
 import torch
+import triton
 
 from tensorrt_llm._torch.pyexecutor.sampler.finish_reasons import FinishReasonsHandler
 from tensorrt_llm.bindings.executor import FinishReason
@@ -314,3 +315,89 @@ def test_compact_stop_words_storage_and_finish_precedence() -> None:
     handler.release_request(long)
     assert not handler._stop_word_allocations
     assert not handler.has_stop_word_history
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("max_tokens,max_beam_width", [(1, 1), (3, 1), (1, 3)])
+def test_prewarm_covers_every_batch(max_tokens: int, max_beam_width: int, monkeypatch) -> None:
+    """After the prewarm, which leaves the buffers alone, no batch compiles a kernel."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import reorder_compact_stop_word_history
+
+    max_num_sequences = 40
+    handler = FinishReasonsHandler(
+        max_num_sequences=max_num_sequences,
+        max_beam_width=max_beam_width,
+        max_tokens=max_tokens,
+        max_seq_len=512,
+    )
+    store = handler.store
+    buffers = (
+        store.finish_reasons_cuda,
+        store.max_lengths_cuda,
+        store.end_ids_cuda,
+        store.stop_words_metadata_cuda,
+    )
+    snapshots = [buffer.clone() for buffer in buffers]
+    handler.prewarm_kernels()
+    torch.cuda.synchronize()
+    for buffer, snapshot in zip(buffers, snapshots):
+        assert torch.equal(buffer, snapshot)
+    compiles = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "jit_post_compile_hook",
+        lambda **kwargs: compiles.append(kwargs["repr"]),
+    )
+
+    # Slots 0-16 stop on one token, slots 17-33 also on two; the remaining slots have no words.
+    admitted = torch.arange(34, dtype=torch.int32)
+    handler.setup_new_request_handling()
+    for slot in admitted.tolist():
+        handler.prepare_for_new_request(
+            SimpleNamespace(
+                py_seq_slot=slot,
+                py_stop_words_list=[[7]] if slot < 17 else [[7], [8, 9]],
+                py_orig_prompt_len=2,
+                py_max_new_tokens=64,
+                py_end_id=99,
+                is_context_only_request=False,
+                py_beam_width=max_beam_width,
+                is_finished=False,
+                get_tokens=lambda: [[5, 6] for _ in range(max_beam_width)],
+            )
+        )
+    handler.update_for_new_request(
+        seq_slots_cuda_long=admitted.cuda().long(),
+        max_lengths_cuda=torch.full((34,), 100, dtype=torch.int32, device="cuda"),
+        end_ids_cuda=torch.full((34,), 99, dtype=torch.int32, device="cuda"),
+        seq_slots_host=admitted,
+    )
+    new_tokens = torch.randint(
+        0, 10, (max_tokens, max_num_sequences + 1, max_beam_width), dtype=torch.int32, device="cuda"
+    )
+    first_finish_reasons = None
+    if max_beam_width > 1:
+        first_finish_reasons = torch.zeros(
+            (max_num_sequences, max_beam_width), dtype=torch.int32, device="cuda"
+        )
+    # Batches of 1 to 17 requests: single-token words only, a two-token word, and no words.
+    for first, count in ((0, 1), (0, 2), (0, 17), (17, 1), (16, 3), (17, 16), (34, 1), (34, 6)):
+        slots_host = torch.arange(first, first + count, dtype=torch.int32)
+        slots = slots_host.cuda().long()
+        handler.write_finish_reasons(
+            seq_slots_host=slots_host,
+            seq_slots_cuda=slots,
+            seq_lens_cuda=torch.full((count,), 4, dtype=torch.int32, device="cuda"),
+            new_tokens_cuda=new_tokens,
+            first_finish_reasons_cuda=first_finish_reasons,
+        )
+        if max_beam_width > 1:
+            # Beam search passes its predecessors as a column slice of a wider buffer.
+            predecessors = torch.zeros(
+                (count, max_beam_width + 1), dtype=torch.int32, device="cuda"
+            )[:, :max_beam_width]
+            reorder_compact_stop_word_history(store.stop_words_metadata_cuda, slots, predecessors)
+    torch.cuda.synchronize()
+    assert not compiles

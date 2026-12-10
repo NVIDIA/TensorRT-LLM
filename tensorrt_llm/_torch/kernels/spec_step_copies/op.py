@@ -17,8 +17,8 @@
 ``SlotScatter`` moves a step's per-row outputs into the sampler's slot stores (one launch for the sampler's four
 ``index_copy_``). ``StepInputGather`` performs the overlap scheduler's gathers from those stores into a decode step's
 inputs (one launch for the engine's four). Each kernel takes every size and address as a launch argument, so it is
-compiled once per process, on the first launch, which must happen outside CUDA-graph capture. The kernels are called
-through TVM-FFI: a launch costs a few microseconds of host time.
+compiled once per process: by ``prewarm()`` during the engine's warmup, else on the first launch, which must happen
+outside CUDA-graph capture. The kernels are called through TVM-FFI: a launch costs a few microseconds of host time.
 
 Callers use ``SlotScatter`` only where ``slot_scatter_supported()`` holds and ``StepInputGather`` only where
 ``is_supported()`` holds. A call whose arguments are outside what the kernel covers launches nothing and returns False;
@@ -27,6 +27,7 @@ the caller then does that work itself.
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, ClassVar
 
 import torch
@@ -64,6 +65,26 @@ def _is_i32(t: torch.Tensor) -> bool:
 def _is_i32_view(t: torch.Tensor) -> bool:
     """A CUDA int32 tensor of any strides."""
     return t.is_cuda and t.dtype == torch.int32
+
+
+def prewarm() -> None:
+    """Compile both kernels now, so that no step pays for the compile.
+
+    Every argument of either kernel is a launch argument, so one compile with placeholder values builds the kernel
+    every later launch runs. The engine's warmup calls this outside CUDA-graph capture: the overlap gather first
+    launches in the first decode step whose requests ran in the step before, which no warmup step is.
+    """
+    if SlotScatter._kernel is None and slot_scatter_supported():
+        SlotScatter._kernel = _compile("scatter", _placeholder_args("scatter"))
+    if StepInputGather._kernel is None and is_supported():
+        StepInputGather._kernel = _compile("gather", _placeholder_args("gather"))
+
+
+def _placeholder_args(name: str) -> tuple:
+    """Zeros for every launch argument of kernel ``name`` but the CUDA stream, its last parameter."""
+    from . import spec_step_copies_kernel as kernel
+
+    return (0,) * (len(inspect.signature(getattr(kernel, name)).parameters) - 1)
 
 
 def _compile(name: str, args: tuple):

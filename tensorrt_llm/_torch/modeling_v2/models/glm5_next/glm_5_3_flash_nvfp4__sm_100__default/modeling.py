@@ -871,6 +871,21 @@ class Glm5NextIndexer(nn.Module):
                 else TopKImplementation.TORCH
             ),
         )
+        # The longest visible prefix a row can score: packed context rows score its complete
+        # pools, so their score width follows the step's longest prefix up to this length.
+        self._max_seq_len = (
+            model_config.max_seq_len if model_config is not None else None
+        ) or getattr(config, "max_position_embeddings", None)
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Compile the pool Top-K for every score width a step can hand it, up to the pools of
+        the longest visible prefix, so no prefill compiles one (the decode-kernel prewarm hook
+        the engine's warmup calls on every module that defines it). Returns the number of
+        widths warmed."""
+        del max_num_tokens, verify_batches  # the widths follow the sequence length alone
+        if not self._max_seq_len:
+            return 0
+        return self.pool_top_k.prewarm_radix_decode(int(self._max_seq_len) // self.index_kpool)
 
     @property
     def cache_state_dim(self) -> int:

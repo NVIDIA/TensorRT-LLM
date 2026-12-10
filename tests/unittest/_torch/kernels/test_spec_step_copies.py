@@ -553,6 +553,21 @@ def test_scatter_token_buffer_views(rows, tokens):
 
 
 @needs_gather
+def test_prewarm(monkeypatch):
+    """``prewarm`` builds both kernels from placeholder arguments, and real launches then run those kernels, bit for
+    bit against the torch ops, without compiling again."""
+    op = _op()
+    monkeypatch.setattr(op.SlotScatter, "_kernel", None)
+    monkeypatch.setattr(op.StepInputGather, "_kernel", None)
+    op.prewarm()
+    scatter_kernel, gather_kernel = op.SlotScatter._kernel, op.StepInputGather._kernel
+    assert scatter_kernel is not None and gather_kernel is not None
+    bad = [r for r in measure_scatter(3, 4) + measure_gather(3, 4) if not r["ok"]]
+    assert not bad, bad
+    assert op.SlotScatter._kernel is scatter_kernel and op.StepInputGather._kernel is gather_kernel
+
+
+@needs_gather
 def test_contract():
     """rows == 0 launches nothing; every call the kernels do not cover returns False and launches nothing, so the
     caller keeps its torch path."""

@@ -265,8 +265,13 @@ weights and defers the checkpoint; the executor rehearses, the listed modules
 first, loads the checkpoint, and waits for the builds before the KV cache
 estimation. The
 [MiniMax-M3 sm_103 ModelCores](models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/modeling.py)
-are an example. `TLLM_KERNEL_BUILDER_REHEARSAL=0` leaves the builds to the
-warmup.
+are an example. A ModelCore whose weights are tensors of its own, not
+parameters, also declares `loads_dummy_checkpoint = True`: its `load_weights`
+reads its dummy weights from `model_loader.DummyCheckpoint`, which has the
+checkpoint's tensor names, shapes and dtypes and dummy values, and its
+`pre_reload_weights` drops what was built on them before the checkpoint loads
+([GLM-5.3-Flash FP8](models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/modeling.py)).
+`TLLM_KERNEL_BUILDER_REHEARSAL=0` leaves the builds to the warmup.
 
 ## Routing
 

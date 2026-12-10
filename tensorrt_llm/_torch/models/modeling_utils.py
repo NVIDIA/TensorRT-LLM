@@ -683,6 +683,11 @@ class DecoderModelForCausalLM(nn.Module,
     # checkpoint can load after such a forward. Only such a model runs the
     # KernelBuilder rehearsal (ModelLoader.load).
     rehearses_on_dummy_weights: ClassVar[bool] = False
+    # A model that rehearses and keeps its weights outside its parameters, in
+    # tensors its load_weights reads from the checkpoint: its dummy weights
+    # come from its load_weights reading the checkpoint's tensors with dummy
+    # values in place of the stored ones (model_loader.DummyCheckpoint).
+    loads_dummy_checkpoint: ClassVar[bool] = False
     # A model that does not rehearse: the FlashInfer JIT modules its warmup
     # builds, by name (flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES). Their
     # builds need no forward, so the rank's worker processes make them while

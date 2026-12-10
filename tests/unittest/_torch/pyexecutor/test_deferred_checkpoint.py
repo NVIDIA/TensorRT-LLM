@@ -4,6 +4,8 @@
 
 import ast
 import pathlib
+import threading
+import time
 
 import pytest
 import torch
@@ -13,9 +15,11 @@ from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckpointLoader
 from tensorrt_llm._torch.models.modeling_llama import LlamaForCausalLM
 from tensorrt_llm._torch.pyexecutor.model_loader import (
+    DummyCheckpoint,
     ModelLoader,
     _ModuleTree,
     fill_rehearsal_values,
+    loads_dummy_checkpoint,
     rehearses_on_dummy_weights,
     runner_rehearses,
 )
@@ -294,6 +298,7 @@ def test_a_modeling_v2_target_rehearses_where_its_own_class_declares_it():
 
     class V1Model:
         rehearses_on_dummy_weights = True
+        loads_dummy_checkpoint = True
 
     class Undeclared:
         pass
@@ -304,16 +309,116 @@ def test_a_modeling_v2_target_rehearses_where_its_own_class_declares_it():
     class Declaring(V1Model):
         rehearses_on_dummy_weights = True
 
+    class DeclaringBoth(V1Model):
+        rehearses_on_dummy_weights = True
+        loads_dummy_checkpoint = True
+
     def model(cls, modeling_v2_target=None):
         instance = cls()
         instance.model_config = SimpleNamespace(modeling_v2_target=modeling_v2_target)
         return instance
 
     assert rehearses_on_dummy_weights(model(V1Model))
+    assert loads_dummy_checkpoint(model(V1Model))
     assert not rehearses_on_dummy_weights(model(Undeclared))
-    # A Modeling V2 target built on a V1 model class does not take that class's declaration.
+    assert not loads_dummy_checkpoint(model(Undeclared))
+    # A Modeling V2 target built on a V1 model class does not take that class's declarations.
     assert not rehearses_on_dummy_weights(model(OnTheV1Model, OnTheV1Model))
+    assert not loads_dummy_checkpoint(model(OnTheV1Model, OnTheV1Model))
     assert rehearses_on_dummy_weights(model(Declaring, Declaring))
+    assert not loads_dummy_checkpoint(model(Declaring, Declaring))
+    assert loads_dummy_checkpoint(model(DeclaringBoth, DeclaringBoth))
+
+
+@pytest.mark.cpu_only
+def test_a_dummy_checkpoint_reads_the_headers_and_gives_rehearsal_values(tmp_path):
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    # Stored values a forward would not run on: rehearsal values must take their place.
+    safetensors_torch.save_file(
+        {
+            "w": torch.full((4, 6), 7.0, dtype=torch.bfloat16),
+            "i": torch.full((3,), -7, dtype=torch.int32),
+        },
+        str(tmp_path / "model-00001-of-00002.safetensors"),
+    )
+    safetensors_torch.save_file(
+        {"q": torch.full((4, 6), 448.0).to(torch.float8_e4m3fn)},
+        str(tmp_path / "model-00002-of-00002.safetensors"),
+    )
+    # A sharded checkpoint's consolidated copy is not among the files a load reads.
+    safetensors_torch.save_file({"all": torch.zeros(2)}, str(tmp_path / "consolidated.safetensors"))
+    checkpoint = DummyCheckpoint(str(tmp_path), torch.device("cpu"))
+    assert sorted(checkpoint) == ["i", "q", "w"] and len(checkpoint) == 3
+    assert checkpoint["w"].get_shape() == [4, 6]
+    # Indexed as a lazy SafeTensors slice: a tensor of the indexed shape.
+    rows = checkpoint["w"][1:3]
+    assert rows.shape == (2, 6) and rows.dtype == torch.bfloat16
+    assert rows.abs().max().item() <= 1e-3
+    columns = checkpoint["q"][:, 2:5]
+    assert columns.shape == (4, 3) and columns.dtype == torch.float8_e4m3fn
+    assert columns.float().abs().max().item() <= 3.0
+    assert torch.equal(checkpoint["i"][...], torch.zeros(3, dtype=torch.int32))
+    with pytest.raises(ValueError):
+        DummyCheckpoint(str(tmp_path / "missing"), torch.device("cpu"))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "world_size, admitted, read",
+    [(2, True, ["b", "d"]), (8, True, []), (2, False, [])],
+    ids=["one_node", "two_nodes", "does_not_fit"],
+)
+def test_a_rehearsal_reads_its_ranks_share_of_the_checkpoint_into_the_page_cache(
+    monkeypatch, tmp_path, world_size, admitted, read
+):
+    from tensorrt_llm._torch.pyexecutor import model_loader
+
+    # A sharded checkpoint's consolidated copy is not among the files a load reads.
+    for name in ("a", "b", "c", "consolidated", "d"):
+        (tmp_path / f"{name}.safetensors").write_bytes(b"\0" * 8)
+    populated, all_read = [], threading.Event()
+
+    def populate(file_name, window_bytes, on_window):
+        populated.append(pathlib.Path(file_name).stem)
+        if len(populated) == len(read):
+            all_read.set()
+        return 8
+
+    monkeypatch.setattr(model_loader, "populate_file_pages", populate)
+    monkeypatch.setattr(model_loader, "memory_admission", lambda size, available: (admitted, 0))
+    # Rank 1 of a model on one node of four GPUs, or on two nodes.
+    mapping = Mapping(world_size=world_size, rank=1, gpus_per_node=4, tp_size=world_size)
+    prefetch = model_loader._CheckpointPrefetch.start(str(tmp_path), mapping)
+    assert (prefetch is not None) == bool(read)
+    if prefetch is not None:
+        assert all_read.wait(timeout=60)
+        prefetch.stop()
+    assert populated == read
+
+
+@pytest.mark.cpu_only
+def test_the_checkpoint_reads_end_when_the_checkpoint_has_loaded(monkeypatch, tmp_path):
+    from tensorrt_llm._torch.pyexecutor import model_loader
+
+    (tmp_path / "model.safetensors").write_bytes(b"\0" * 8)
+    reading, windows = threading.Event(), []
+
+    def populate(file_name, window_bytes, on_window):
+        # A file that takes minutes to read; each window ends with on_window.
+        for _ in range(600_000):
+            windows.append(window_bytes)
+            reading.set()
+            on_window(window_bytes)
+            time.sleep(0.0001)
+        return len(windows) * window_bytes
+
+    monkeypatch.setattr(model_loader, "populate_file_pages", populate)
+    monkeypatch.setattr(model_loader, "memory_admission", lambda size, available: (True, 0))
+    prefetch = model_loader._CheckpointPrefetch.start(str(tmp_path), Mapping())
+    assert prefetch is not None and reading.wait(timeout=60)
+    prefetch.stop()
+    # The stop ends the read at the window in flight, not at the end of the file.
+    assert len(windows) < 600_000
 
 
 @pytest.mark.cpu_only

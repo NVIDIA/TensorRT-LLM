@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import collections.abc
 import copy
+import glob
 import os
 import sys
 import threading
@@ -16,8 +18,12 @@ import torch
 from tensorrt_llm._errors import ConfigInputError, UnsupportedError
 from tensorrt_llm._torch.models.checkpoints.base_checkpoint_loader import \
     BaseCheckpointLoader
+from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_catalog import \
+    build_safetensors_checkpoint_catalog
 from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import (
     HfCheckpointLoader, checkpoint_io_policy_metadata)
+from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import (
+    effective_available_host_memory, memory_admission)
 from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import \
     HfWeightLoader
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
@@ -46,7 +52,8 @@ from ..kernel_builder import KernelBuilder
 from ..locality_domain.policy import LocalityDomainPolicy
 from ..memory.monitor import claims as monitor_claims
 from ..memory.monitor import names as monitor_names
-from ..mmap_utils import (page_cache_bytes, release_file_page_cache,
+from ..mmap_utils import (page_cache_bytes, populate_file_pages,
+                          release_file_page_cache,
                           wait_for_page_migration_to_settle)
 from ..model_config import ModelConfig
 from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
@@ -556,6 +563,16 @@ def rehearses_on_dummy_weights(model: torch.nn.Module) -> bool:
     return getattr(model, "rehearses_on_dummy_weights", False)
 
 
+def loads_dummy_checkpoint(model: torch.nn.Module) -> bool:
+    """Whether ``model``'s ``load_weights`` loads its dummy weights from a
+    `DummyCheckpoint` (``loads_dummy_checkpoint``), declared as
+    `rehearses_on_dummy_weights` is."""
+    target = getattr(model.model_config, "modeling_v2_target", None)
+    if target is not None:
+        return vars(target).get("loads_dummy_checkpoint", False)
+    return getattr(model, "loads_dummy_checkpoint", False)
+
+
 def fill_rehearsal_values(tensors: Iterable[torch.Tensor],
                           low: float = -1e-3,
                           high: float = 1e-3,
@@ -574,6 +591,84 @@ def fill_rehearsal_values(tensors: Iterable[torch.Tensor],
             tensor.uniform_(low, high, generator=generator)
         else:
             tensor.zero_()
+
+
+# The torch dtype of each SafeTensors dtype, by its attribute name in torch.
+_SAFETENSORS_DTYPES = {
+    "BOOL": "bool",
+    "U8": "uint8",
+    "I8": "int8",
+    "I16": "int16",
+    "U16": "uint16",
+    "I32": "int32",
+    "U32": "uint32",
+    "I64": "int64",
+    "U64": "uint64",
+    "F16": "float16",
+    "BF16": "bfloat16",
+    "F32": "float32",
+    "F64": "float64",
+    "F8_E4M3": "float8_e4m3fn",
+    "F8_E5M2": "float8_e5m2",
+    "F8_E8M0": "float8_e8m0fnu",
+}
+
+
+class DummyCheckpointTensor:
+    """A checkpoint tensor's shape and dtype, read as a lazy SafeTensors slice is:
+    indexing it (``entry[...]``, ``entry[rows]``) returns a new tensor of the
+    indexed shape on ``device``, with the values `fill_rehearsal_values` gives."""
+
+    def __init__(self, shape: tuple[int, ...], dtype: torch.dtype,
+                 device: torch.device) -> None:
+        self.shape = shape
+        self.dtype = dtype
+        self.device = device
+
+    def get_shape(self) -> list[int]:
+        return list(self.shape)
+
+    def __getitem__(self, index: Any) -> torch.Tensor:
+        shape = torch.empty(self.shape, dtype=self.dtype,
+                            device="meta")[index].shape
+        tensor = torch.empty(shape, dtype=self.dtype, device=self.device)
+        fill_rehearsal_values([tensor])
+        return tensor
+
+
+class DummyCheckpoint(collections.abc.Mapping):
+    """The tensors of the SafeTensors checkpoint in ``checkpoint_dir`` by name, as
+    `DummyCheckpointTensor` entries: the checkpoint a model that keeps its weights
+    outside its parameters loads its rehearsal weights from
+    (``loads_dummy_checkpoint``). Only the files' headers are read."""
+
+    def __init__(self, checkpoint_dir: str, device: torch.device) -> None:
+        files = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors")))
+        # The files a load reads: a sharded checkpoint's consolidated copy is not.
+        files = [
+            path
+            for path in files if "consolidated" not in os.path.basename(path)
+        ] or files
+        if not files:
+            raise ValueError(f"No SafeTensors files in {checkpoint_dir}.")
+        self._tensors: dict[str, DummyCheckpointTensor] = {}
+        for tensor in build_safetensors_checkpoint_catalog(files).tensors:
+            dtype = getattr(torch, _SAFETENSORS_DTYPES.get(tensor.dtype, ""),
+                            None)
+            if not isinstance(dtype, torch.dtype):
+                raise TypeError(f"{tensor.name!r}: SafeTensors dtype "
+                                f"{tensor.dtype} has no torch dtype.")
+            self._tensors[tensor.name] = DummyCheckpointTensor(
+                tensor.shape, dtype, device)
+
+    def __getitem__(self, name: str) -> DummyCheckpointTensor:
+        return self._tensors[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._tensors)
+
+    def __len__(self) -> int:
+        return len(self._tensors)
 
 
 def _meta_tensor_slots(
@@ -1044,7 +1139,8 @@ class _ModuleTree:
 @dataclass
 class _DeferredCheckpoint:
     """A checkpoint load `ModelLoader.load` left for `load_deferred_checkpoint`:
-    the inputs of its `LoadFormat.AUTO` read and the module tree as created."""
+    the inputs of its `LoadFormat.AUTO` read, the module tree as created, and
+    the reads of the checkpoint's files into the page cache meanwhile."""
     model_config: ModelConfig
     checkpoint_dir: str
     checkpoint_loader: BaseCheckpointLoader
@@ -1052,6 +1148,7 @@ class _DeferredCheckpoint:
     source_identity: Optional[SourceIdentity]
     post_transform_qualification: PostTransformQualificationDecision
     tree: _ModuleTree
+    prefetch: Optional["_CheckpointPrefetch"] = None
 
 
 _CheckpointStartupMetadata = dict[str,
@@ -1348,6 +1445,92 @@ def captured_cuda_graph_batch_sizes(
         filter_cuda_graph_batch_sizes(list(config.batch_sizes), max_batch_size,
                                       max_num_tokens, tokens_per_request,
                                       config.enable_padding))
+
+
+# `_CheckpointPrefetch` reads in windows of this size; a stop waits for the
+# window in flight.
+_CHECKPOINT_PREFETCH_WINDOW_BYTES = 64 * 1024 * 1024
+
+
+class _PrefetchStopped(Exception):
+    """Ends a `_CheckpointPrefetch` between two windows."""
+
+
+class _CheckpointPrefetch:
+    """Reads the SafeTensors files of a checkpoint into the host's page cache
+    on a thread while the KernelBuilder rehearsal runs on dummy weights, so
+    that the checkpoint load after the rehearsal finds them there.
+
+    The ranks split the files between them. `start` returns None unless the
+    model runs on one node, where its ranks read every file of the checkpoint
+    between them, and the files fit in the host memory left after the startup
+    headroom of a rank-striped read-ahead (`memory_admission`).
+    """
+
+    def __init__(self, files: list[str]) -> None:
+        self._files = files
+        self._stopping = threading.Event()
+        self._stopped_early = False
+        self._bytes_read = 0
+        self._start = time.monotonic()
+        self._seconds = 0.0
+        self._thread = threading.Thread(target=self._read,
+                                        name="checkpoint-prefetch",
+                                        daemon=True)
+        self._thread.start()
+
+    @classmethod
+    def start(cls, checkpoint_dir: str,
+              mapping: Mapping) -> Optional["_CheckpointPrefetch"]:
+        """Start reading this rank's share of the files of ``checkpoint_dir``."""
+        if mapping.is_multi_node():
+            return None
+        files = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors")))
+        # The loaders read the sharded files where a consolidated one is too.
+        sharded = [
+            f for f in files if "consolidated" not in os.path.basename(f)
+        ]
+        files = sharded or files
+        try:
+            sizes = [os.path.getsize(f) for f in files]
+        except OSError:
+            return None
+        admitted, _ = memory_admission(sum(sizes),
+                                       effective_available_host_memory())
+        share = files[mapping.rank::mapping.world_size]
+        if not admitted or not share:
+            return None
+        share_bytes = sum(sizes[mapping.rank::mapping.world_size])
+        logger.info(f"Reading {len(share)} of the checkpoint's {len(files)} "
+                    f"files ({share_bytes / 2**30:.1f} GiB) into the page "
+                    "cache while the rehearsal runs.")
+        return cls(share)
+
+    def _read(self) -> None:
+
+        def count(num_bytes: int) -> None:
+            self._bytes_read += num_bytes
+            if self._stopping.is_set():
+                raise _PrefetchStopped
+
+        try:
+            for file_name in self._files:
+                populate_file_pages(file_name,
+                                    _CHECKPOINT_PREFETCH_WINDOW_BYTES, count)
+        except _PrefetchStopped:
+            self._stopped_early = True
+        finally:
+            self._seconds = time.monotonic() - self._start
+
+    def stop(self) -> None:
+        """End the reads, once the checkpoint has loaded, and log them."""
+        self._stopping.set()
+        self._thread.join()
+        ending = ("stopped when the checkpoint had loaded"
+                  if self._stopped_early else "done")
+        logger.info(f"Read {self._bytes_read / 2**30:.1f} GiB of the "
+                    f"checkpoint into the page cache in {self._seconds:.1f} s "
+                    f"({ending}).")
 
 
 _RELEASE_CHECKPOINT_PAGE_CACHE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
@@ -2055,6 +2238,8 @@ class ModelLoader:
     ) -> _DeferredCheckpoint:
         """What `LoadFormat.DUMMY` loads, into the tensors that hold no value
         (``rehearsal_slots``), and the post-load hooks on these dummy weights.
+        A model that keeps its weights outside its parameters reads them from
+        a `DummyCheckpoint` of its checkpoint (`loads_dummy_checkpoint`).
 
         Returns what `load_deferred_checkpoint` needs to load the checkpoint:
         the module tree as created and the inputs of the load.
@@ -2070,6 +2255,7 @@ class ModelLoader:
             source_identity=source_identity,
             post_transform_qualification=post_transform_qualification,
             tree=_ModuleTree(model),
+            prefetch=_CheckpointPrefetch.start(checkpoint_dir, self.mapping),
         )
         with timing_metric(
                 ModelLoaderMetricNames.POST_LOAD_PROCESSING_SECONDS.value,
@@ -2079,6 +2265,11 @@ class ModelLoader:
             fill_rehearsal_values(
                 getattr(module, name).detach()
                 for module, name in rehearsal_slots)
+            if loads_dummy_checkpoint(model):
+                model.load_weights(
+                    DummyCheckpoint(
+                        getattr(model, "llm_checkpoint_dir", checkpoint_dir),
+                        torch.device("cuda", torch.cuda.current_device())))
             initialize_dummy_states(model)
             if loads_draft_weights:
                 model.draft_model.load_weights_from_target_model(model)
@@ -2233,7 +2424,9 @@ class ModelLoader:
         weights in: the module tree as created, and each parameter in its
         creation layout, through `pre_reload_weights` as for a weight update
         and otherwise created again. The rest of the load then runs as `load`
-        runs it, the page-cache release of the files it reads included.
+        runs it, the page-cache release of the files it reads included. The
+        reads of the files into the page cache that started with the dummy
+        weights (`_CheckpointPrefetch`) end once the weights are read.
 
         Args:
             model: The model `load` returned.
@@ -2252,14 +2445,18 @@ class ModelLoader:
                     module.pre_reload_weights()
             deferred.tree.restore_parameters()
             model_hooks.reset_weights_transformed(model)
-            weights_preloaded = self._load_checkpoint_weights(
-                deferred.checkpoint_loader,
-                deferred.checkpoint_dir,
-                model=model,
-                model_config=deferred.model_config,
-                loads_draft_weights=deferred.loads_draft_weights,
-                source_identity=deferred.source_identity,
-                post_transform_qualification=qualification)
+            try:
+                weights_preloaded = self._load_checkpoint_weights(
+                    deferred.checkpoint_loader,
+                    deferred.checkpoint_dir,
+                    model=model,
+                    model_config=deferred.model_config,
+                    loads_draft_weights=deferred.loads_draft_weights,
+                    source_identity=deferred.source_identity,
+                    post_transform_qualification=qualification)
+            finally:
+                if deferred.prefetch is not None:
+                    deferred.prefetch.stop()
             self._post_load(deferred.checkpoint_loader,
                             model,
                             checkpoint_dir=deferred.checkpoint_dir,

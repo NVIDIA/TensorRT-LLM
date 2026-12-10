@@ -439,9 +439,11 @@ class Fusions:
             max_beam_width,
         )
 
-    # fullgraph=True is safe here: 4 cache entries per process against a default limit of 8
-    # -- the size-1 specialization of the dynamic dim, times the `prefix_seen_cuda` Optional
-    # flipping on first use. The beam parameters are per-engine constants and cost nothing.
+    # fullgraph=True is safe here: at most 6 cache entries per process against a default limit
+    # of 8. A lone request specializes the dynamic request dims to 1, with one logits row or, on
+    # speculative and beam engines, more; all other batches share one entry; each of these
+    # times the `prefix_seen_cuda` Optional. PenaltyHandler.prewarm_kernels builds them during
+    # warmup. The beam parameters are per-engine constants and cost nothing.
     @staticmethod
     @torch.compile(fullgraph=True, mode="max-autotune-no-cudagraphs")
     def _apply_occurrence_penalties_impl(

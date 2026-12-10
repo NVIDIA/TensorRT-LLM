@@ -1087,6 +1087,17 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 return False
             return self.unique_id() == other.unique_id()
 
+        def _kernel_cache_key(self, tactic) -> Tuple:
+            """The ``kernel_cache`` key of the kernel ``tactic`` compiles, the same for every
+            shape."""
+            (mma_tiler_mn, cluster_shape_mn, swap_ab, use_prefetch,
+             swizzle_size, raster_along_m,
+             split_k) = self._unpack_tactic(tactic)
+            sf_vec_size = 16
+            return (sf_vec_size, mma_tiler_mn, cluster_shape_mn, swap_ab,
+                    use_prefetch, swizzle_size, raster_along_m, split_k,
+                    self.use_tvm_ffi)
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],
@@ -1482,9 +1493,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 torch_stream = torch.cuda.current_stream()
                 stream = cuda.CUstream(torch_stream.cuda_stream)
 
-            cache_key = (sf_vec_size, mma_tiler_mn, cluster_shape_mn, swap_ab,
-                         use_prefetch, swizzle_size, raster_along_m, split_k,
-                         self.use_tvm_ffi)
+            cache_key = self._kernel_cache_key(tactic)
             if swap_ab:
                 kernel_m = n
                 kernel_n = m
@@ -5417,12 +5426,21 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         # Profile with a cold L2 like the other CuTe DSL GEMMs: a decode-sized
         # weight fits in L2 and would otherwise rank tactics by L2 bandwidth.
+        # A tactic compiles one kernel for every shape (``kernel_cache`` keys
+        # on the tactic alone, ``build_key``): a PARALLEL plan times every
+        # shape of a tactic on one rank, which compiles it once, and the ranks
+        # that share JIT builds load the kernels the others compiled. In a
+        # rehearsal, the build pool's workers compile the tactics' kernels
+        # while the checkpoint loads.
         tuning_config = TuningConfig(
             dynamic_tensor_specs=(DynamicTensorSpec(
                 0, 0, get_last_power_of_2_num_tokens_buckets,
                 last_positive_power_of_2), ),
             constraint_specs=(ConstraintSpec(2, 1, fp8_scale_infer_shape), ),
             use_cold_l2_cache=True,
+            distributed_tuning_strategy=DistributedTuningStrategy.
+            PARALLEL_SHARED,
+            use_build_pool_in_rehearsal=True,
         )
 
         def __init__(self,
@@ -5438,6 +5456,19 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         def tactic_space_key(self):
             return _nvmmh_tactic_space_key()
+
+        def _kernel_cache_key(self, tactic) -> Tuple:
+            """The ``kernel_cache`` key of the kernel ``tactic`` compiles, the same for every
+            shape."""
+            (use_2cta_instrs, mma_tiler_mn, cluster_shape_mn, raster_along,
+             swizzle_size) = _parse_sm100_tactic(tactic)
+            return (use_2cta_instrs, mma_tiler_mn,
+                    cluster_shape_mn, raster_along, swizzle_size,
+                    _sm100_tactic_split_k(tactic), self.use_tvm_ffi)
+
+        def build_key(self, inputs: List[torch.Tensor],
+                      profile: OptimizationProfile, tactic, **kwargs):
+            return self.cached_kernel_build_key(self._kernel_cache_key(tactic))
 
         def get_valid_tactics(
             self,
@@ -5589,15 +5620,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # get stream
                 stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
-            cache_key = (
-                use_2cta_instrs,
-                mma_tiler_mn,
-                cluster_shape_mn,
-                raster_along,
-                swizzle_size,
-                split_k,
-                self.use_tvm_ffi,
-            )
+            cache_key = self._kernel_cache_key(tactic)
             if cache_key not in self.__class__.kernel_cache:
                 if self.use_tvm_ffi:
                     a_ptr = make_ptr(
@@ -7248,6 +7271,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
         torch.float32: cutlass.Float32,
     }
 
+    # The single-CTA decode top-k compiles narrower inputs at this width. Up to it the kernel
+    # takes the same CTA size, vector width and index type at every width, its candidate buffer
+    # holds a whole row either way and its loops run over each row's own length, so the narrower
+    # kernels differ only in their shared-memory buffer size, and inputs whose width follows a
+    # short prompt share one compiled kernel.
+    _SINGLE_CTA_MIN_BUCKETED_COLS = 2048
+
     class CuteDSLTopKDecodeSingleCTARunner:
         """Runner for CuTE DSL Top-K decode kernel (single CTA version).
 
@@ -7389,7 +7419,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             torch_dtype = input_values.dtype
             dtype = _TORCH_TO_CUTLASS_DTYPE[torch_dtype]
             num_rows, num_cols = input_values.shape
-            bucketed_num_cols = next_positive_power_of_2(num_cols)
+            bucketed_num_cols = max(next_positive_power_of_2(num_cols),
+                                    _SINGLE_CTA_MIN_BUCKETED_COLS)
 
             num_sms = _get_num_sms()
             large_occupancy = num_rows > num_sms
@@ -9148,6 +9179,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
         dtype: torch.dtype = torch.float32,
         num_copy_bits: int = 256,
         num_sms: Optional[int] = None,
+        *,
+        wide_fp32_rows: bool = False,
+        split_long_rows: bool = False,
     ) -> None:
         """Pre-compile the radix-filter DSL decode top-k for every
         ``cluster_size`` variant the runtime dispatch can pick for this
@@ -9172,12 +9206,18 @@ if IS_CUTLASS_DSL_AVAILABLE:
         already compiled by the warmup-step forwards; this fills in the bands
         the eager (non-captured) path can still hit. Best-effort: per-band
         failures are logged and skipped so one broken bucket does not abort
-        startup.
+        startup. ``wide_fp32_rows`` and ``split_long_rows`` are the op's
+        options of the same names, for callers that pass them.
         """
         if top_k <= 0 or num_cols <= 0 or next_n <= 0:
             return
         num_sms = num_sms or _get_num_sms()
         device = torch.device("cuda")
+        options = {}
+        if wide_fp32_rows:
+            options["wide_fp32_rows"] = True
+        if split_long_rows:
+            options["split_long_rows"] = True
         # One representative num_rows per auto_cluster_size occupancy band.
         # Rounded up to a multiple of next_n (kernel shape contract:
         # num_rows % next_n == 0); identical num_rows are de-duplicated.
@@ -9202,7 +9242,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             try:
                 torch.ops.trtllm.cute_dsl_indexer_topk_decode(
                     logits, seq_lens, output_indices, top_k, next_n,
-                    num_copy_bits)
+                    num_copy_bits, **options)
             except RuntimeError as e:
                 logger.warning(
                     f"[DSL topk warmup] radix-filter prewarm failed for "
@@ -9210,6 +9250,60 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     f"next_n={next_n}); skipping band. "
                     f"{type(e).__name__}: {e}")
         torch.cuda.synchronize()
+
+    # (top_k, width, next_n, dtype, num_copy_bits, num_sms, options) of the
+    # widths warmup_cute_dsl_radix_topk_decode_widths has warmed.
+    _RADIX_TOPK_WARMED_WIDTHS = set()
+
+    def warmup_cute_dsl_radix_topk_decode_widths(
+        top_k: int,
+        max_num_cols: int,
+        next_n: int = 1,
+        dtype: torch.dtype = torch.float32,
+        num_copy_bits: int = 256,
+        num_sms: Optional[int] = None,
+        *,
+        wide_fp32_rows: bool = False,
+        split_long_rows: bool = False,
+    ) -> int:
+        """Pre-compile the radix decode top-k for inputs of any width up to
+        ``max_num_cols``.
+
+        For callers whose input width follows the step rather than a fixed
+        buffer width, e.g. scores over the KV length of the rows: the compile
+        key holds the width's power-of-two bucket (at least
+        ``_SINGLE_CTA_MIN_BUCKETED_COLS`` on the single-CTA path), so
+        ``warmup_cute_dsl_radix_topk_decode`` at every power of two up to the
+        bucket of ``max_num_cols`` compiles every key such an input can take,
+        each occupancy band included. Widths warmed by an earlier call with
+        the same arguments are skipped, so every layer of a model may call it.
+        Run it during warmup, outside CUDA-graph capture. Returns the number
+        of widths warmed by this call.
+        """
+        if top_k <= 0 or max_num_cols <= 0 or next_n <= 0:
+            return 0
+        num_sms = num_sms or _get_num_sms()
+        top = next_positive_power_of_2(max_num_cols)
+        warmed = 0
+        width = 1
+        while width <= top:
+            key = (top_k, width, next_n, dtype, num_copy_bits, num_sms,
+                   wide_fp32_rows, split_long_rows)
+            if key not in _RADIX_TOPK_WARMED_WIDTHS:
+                warmup_cute_dsl_radix_topk_decode(
+                    top_k,
+                    width,
+                    next_n,
+                    dtype,
+                    num_copy_bits,
+                    num_sms,
+                    wide_fp32_rows=wide_fp32_rows,
+                    split_long_rows=split_long_rows,
+                )
+                _RADIX_TOPK_WARMED_WIDTHS.add(key)
+                warmed += 1
+            width *= 2
+        return warmed
 
     # ------------------------------------------------------------------ #
     #  CuTe DSL GVR Top-K Decode                                         #
@@ -10128,6 +10222,34 @@ if IS_CUTLASS_DSL_AVAILABLE:
                          f" umma_stages={kernel.num_umma_stages}")
 
         @classmethod
+        def precompile(cls,
+                       phys_block_kv: int,
+                       num_heads: int,
+                       head_dim: int,
+                       next_n: int,
+                       num_next_n_atoms: int = 1,
+                       atom: Optional[int] = None,
+                       num_epi_subtiles: int = 1,
+                       epi_dtype: torch.dtype = torch.float32,
+                       acc_dtype: torch.dtype = torch.float32,
+                       output_dtype: torch.dtype = torch.float32) -> bool:
+            """Compile, without launching, the kernel ``forward`` takes for a
+            ``[B, next_n, num_heads, head_dim]`` query split into
+            ``num_next_n_atoms`` atoms over KV pages of ``phys_block_kv``
+            tokens (``forward``'s defaults for the rest). Returns whether it
+            compiled one, False when the kernel was compiled already."""
+            # The key and the atom resolution forward uses.
+            atom = validate_atom_split(next_n, num_heads, num_next_n_atoms,
+                                       atom, legal_atoms(num_heads, 256, 8))
+            key = (128, phys_block_kv, num_heads, head_dim, next_n,
+                   _get_num_sms(), num_epi_subtiles, epi_dtype, acc_dtype,
+                   output_dtype, num_next_n_atoms, atom)
+            if key in cls.kernel_cache:
+                return False
+            cls._compile(*key)
+            return True
+
+        @classmethod
         def forward(
             cls,
             q: torch.Tensor,
@@ -10579,7 +10701,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         # The output's M (inputs[2] dim 1) tracks input0's bucketed M, so the
         # profiling-cache key does not embed the raw tuning-time M (which every
-        # other runtime M would miss).
+        # other runtime M would miss). A tactic compiles one kernel for every
+        # shape (``kernel_cache`` keys on the tactic alone, ``build_key``): a
+        # PARALLEL plan times every shape of a tactic on one rank, which
+        # compiles it once, and the ranks that share JIT builds load the
+        # kernels the others compiled.
         tuning_config = TuningConfig(
             dynamic_tensor_specs=(DynamicTensorSpec(
                 0, 1, get_last_power_of_2_num_tokens_buckets,
@@ -10587,6 +10713,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             constraint_specs=(ConstraintSpec(
                 2, 1, lambda input_shapes: input_shapes[0][1]), ),
             use_cold_l2_cache=True,
+            distributed_tuning_strategy=DistributedTuningStrategy.
+            PARALLEL_SHARED,
         )
 
         def __init__(self, use_tvm_ffi: bool = True):
@@ -10595,6 +10723,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         def tactic_space_key(self):
             return _nvmmh_tactic_space_key()
+
+        def _kernel_cache_key(self, tactic) -> Tuple:
+            """The ``kernel_cache`` key of the kernel ``tactic`` compiles, the same for every
+            shape."""
+            return (*_parse_sm100_tactic(tactic), self.use_tvm_ffi)
+
+        def build_key(self, inputs: List[torch.Tensor],
+                      profile: OptimizationProfile, tactic, **kwargs):
+            return self.cached_kernel_build_key(self._kernel_cache_key(tactic))
 
         def get_valid_tactics(
             self,
@@ -10728,14 +10865,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
                 stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
-            cache_key = (
-                use_2cta_instrs,
-                mma_tiler_mn,
-                cluster_shape_mn,
-                raster_along,
-                swizzle_size,
-                self.use_tvm_ffi,
-            )
+            cache_key = self._kernel_cache_key(tactic)
             if cache_key not in self.__class__.kernel_cache:
                 if self.use_tvm_ffi:
                     a_ptr = make_ptr(
@@ -10914,8 +11044,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              assumed_align=16)
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
-            cache_key = (use_2cta_instrs, mma_tiler_mn, cluster_shape_mn,
-                         raster_along, swizzle_size)
+            cache_key = self._kernel_cache_key(tactic)
             if cache_key not in self.__class__.kernel_cache:
                 gemm = self.__class__.kernel_class(
                     cutlass.Float32,  # acc_dtype

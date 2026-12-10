@@ -151,19 +151,22 @@ def _warm(logits: torch.Tensor, out_dtype: torch.dtype) -> None:
     _WARMED.add(key)
 
 
-def eligible(logits: torch.Tensor, small_rows: bool = False) -> bool:
-    """Whether `greedy_argmax` takes the Triton kernels for `logits` (else torch.argmax):
-    from `MIN_NUMEL` elements on, or with `small_rows` at 1 to `SMALL_ROWS` rows."""
+def _kernels_take_layout(logits: torch.Tensor) -> bool:
+    """Whether the Triton kernels take the dtype and layout of `logits`, at some row count."""
     return (
         logits.is_cuda
         and logits.dim() == 2
         and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
         and logits.stride(-1) == 1
-        and (
-            logits.numel() >= MIN_NUMEL
-            or (small_rows and 0 < logits.shape[0] <= SMALL_ROWS and logits.shape[1] > 0)
-        )
-        and logits.shape[-1] < _INT32_MAX
+        and 0 < logits.shape[-1] < _INT32_MAX
+    )
+
+
+def eligible(logits: torch.Tensor, small_rows: bool = False) -> bool:
+    """Whether `greedy_argmax` takes the Triton kernels for `logits` (else torch.argmax):
+    from `MIN_NUMEL` elements on, or with `small_rows` at 1 to `SMALL_ROWS` rows."""
+    return _kernels_take_layout(logits) and (
+        logits.numel() >= MIN_NUMEL or (small_rows and 0 < logits.shape[0] <= SMALL_ROWS)
     )
 
 
@@ -173,9 +176,18 @@ def greedy_argmax(
     """`torch.argmax(logits, dim=-1).to(out_dtype)` for a 2-D `[rows, vocab]` tensor: the
     Triton kernels when `eligible(logits, small_rows)`, else torch.argmax. Graph-capturable
     (no host sync); callers pass `small_rows=True` for steps that a CUDA graph replays. The
-    first call for an input specialization compiles every split variant (`_warm`); the row
-    count then only selects among them."""
+    first call for an input specialization compiles every split variant (`_warm`), also an
+    eager call whose row count keeps torch.argmax: the engine's warmup steps sample with few
+    rows, and a served step with enough rows then compiles nothing. The row count only selects
+    among the variants."""
     if not eligible(logits, small_rows):
+        if (
+            _kernels_take_layout(logits)
+            and logits.shape[0] > 0
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            _warm(logits, out_dtype)
         return torch.argmax(logits, dim=-1).to(out_dtype)
     _warm(logits, out_dtype)
     rows, n_cols = logits.shape

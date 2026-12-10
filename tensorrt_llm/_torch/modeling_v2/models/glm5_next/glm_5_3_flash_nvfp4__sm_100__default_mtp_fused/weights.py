@@ -251,12 +251,15 @@ def _fill_module(
             # alpha; the KV scales keep their construction values.
             param_names += [
                 "input_scale",
-                "inv_input_scale",
                 "weight_scale_2",
                 "alpha",
                 "kv_scales",
                 "inv_kv_scales",
             ]
+            # It derives inv_input_scale for a single projection only; a
+            # fused gate/up projection's is zeroed with the unused scales.
+            if linear.weights_loading_config.weight_mode.name != "FUSED_GATE_UP_LINEAR":
+                param_names.append("inv_input_scale")
         for param_name in param_names:
             # mod_path is "" when the owner *is* the Linear (the LMHead).
             name = f"{mod_path}.{param_name}" if mod_path else param_name
@@ -328,9 +331,10 @@ def _fill_module(
             experts.post_load_weights()
         filled.update(n for n in params if n.startswith("mlp.experts."))
 
-    # FP8_BLOCK_SCALES' static activation scales: this checkpoint is
-    # activation_scheme='dynamic', so they are never read; zero them rather
-    # than leave uninitialized memory behind.
+    # FP8_BLOCK_SCALES' static activation scales (this checkpoint is
+    # activation_scheme='dynamic') and a fused NVFP4 gate/up projection's
+    # inv_input_scale are never read; zero them rather than leave
+    # uninitialized memory behind.
     unused = {
         n for n in params if n not in filled and n.endswith(("input_scale", "inv_input_scale"))
     }

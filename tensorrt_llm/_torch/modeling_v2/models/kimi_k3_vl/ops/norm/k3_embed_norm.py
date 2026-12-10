@@ -85,7 +85,7 @@ class K3EmbedNorm(OpWrapper):
     the native op test checks gather-plus-norm bit equality.
 
     No metadata beyond arguments and the current CUDA stream. A result-neutral
-    process compile cache keys (N,V,H,ids dtype,PDL); eps and pointers are runtime
+    process compile cache keys (V,H,ids dtype,PDL); N, eps and pointers are runtime
     arguments. Warm each key eagerly: cold CUDA-graph capture raises RuntimeError.
     TRTLLM_ENABLE_PDL defaults to 1 and is read each call. PDL releases dependents
     at entry, then waits before reading inputs; dependent kernels must wait before

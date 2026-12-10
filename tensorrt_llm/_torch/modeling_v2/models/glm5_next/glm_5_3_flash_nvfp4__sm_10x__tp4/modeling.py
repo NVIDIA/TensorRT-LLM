@@ -1081,6 +1081,10 @@ class ModelingV2Glm53FlashNvfp4Sm10xTp4(
     # slot tables built from the page-index buffers
     mamba_metadata_cls = _SlotTablesMetadata
 
+    # The FlashInfer JIT modules the warmup builds, made while the checkpoint loads
+    # (ModelLoader.load).
+    flashinfer_modules_to_prebuild = ("sampling",)
+
     def __init__(self, model_config: ModelConfig):
         model_config = _runtime_model_config(model_config)
         cfg = unwrap_glm5_next_text_config(model_config.pretrained_config)

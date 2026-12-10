@@ -843,6 +843,14 @@ class Glm5NextLinearAttention(KimiKDALinearAttention):
         self.finalize_decode_weights()
         self._build_mtp_conv_weights()
 
+    def initialize_dummy_state(self, low: float, high: float, seed: int) -> None:
+        """On dummy weights (``initialize_dummy_states``), what the checkpoint load builds
+        after reading the weights (``finalize_weights``), so that a forward on them runs the
+        kernels a forward on the checkpoint runs."""
+        del low, high, seed  # The dummy values are already in place.
+        if not getattr(self, "_weights_removed", False):
+            self.finalize_weights()
+
 
 def _glm5_linear_kwargs(
     model_config: ModelConfig | None, mapping: Mapping | None
@@ -946,6 +954,21 @@ class Glm5NextIndexer(nn.Module):
                 else TopKImplementation.TORCH
             ),
         )
+        # The longest visible prefix a row can score: packed context rows score its complete
+        # pools, so their score width follows the step's longest prefix up to this length.
+        self._max_seq_len = (
+            model_config.max_seq_len if model_config is not None else None
+        ) or getattr(config, "max_position_embeddings", None)
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Compile the pool Top-K for every score width a step can hand it, up to the pools of
+        the longest visible prefix, so no prefill compiles one (the decode-kernel prewarm hook
+        the engine's warmup calls on every module that defines it). Returns the number of
+        widths warmed."""
+        del max_num_tokens, verify_batches  # the widths follow the sequence length alone
+        if not self._max_seq_len:
+            return 0
+        return self.pool_top_k.prewarm_radix_decode(int(self._max_seq_len) // self.index_kpool)
 
     @property
     def cache_state_dim(self) -> int:
@@ -1089,6 +1112,10 @@ class Glm5NextSparseAttention(nn.Module):
                 index_head_dim=self.indexer.head_dim,
             ),
         )
+        # ``absorbed_kv_b``'s copies. None here, so that the checkpoint load after a rehearsal
+        # (ModelLoader.load_deferred_checkpoint), which loads into the same storage and keeps
+        # its pointer and version, drops the copies of the dummy weights.
+        self._absorbed_kv_b_cache: tuple | None = None
 
     def project_inputs(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``(q_resid [T, q_lora], latent [T, kv_lora])`` from the fused GEMM."""
@@ -1120,7 +1147,7 @@ class Glm5NextSparseAttention(nn.Module):
         """
         weight = self.kv_b_proj.weight
         key = (weight.data_ptr(), weight._version)
-        cached = self.__dict__.get("_absorbed_kv_b_cache")
+        cached = self._absorbed_kv_b_cache
         if cached is not None and cached[0] == key:
             return cached[1], cached[2]
         if weight.dtype != torch.bfloat16:
@@ -2473,6 +2500,17 @@ class ModelingV2Glm53FlashNvfp4Sm100DefaultMtpFused(Glm5NextForCausalLM):
     The causal LM, the decoder, the MTP layer and the speculative step are this module's; the engine hooks (model
     defaults, the V2 hybrid cache manager, the KDA metadata class) come with them.
     """
+
+    # The warmup's forwards are rehearsed on dummy weights while the checkpoint loads after them
+    # (ModelLoader.load), so that the dense NVFP4 GEMMs' CuTe DSL tactics build beside the load:
+    # the KDA layers finalize the dummy weights as the load finalizes the checkpoint's, and the
+    # reload hooks and post-load processing on the checkpoint's build the derived state again.
+    rehearses_on_dummy_weights = True
+
+    # The FlashInfer JIT modules the warmup builds, queued first in the rehearsal
+    # (Rehearsal.rehearse); where the checkpoint cannot load after one, beside the checkpoint
+    # load (ModelLoader._start_load_builds).
+    flashinfer_modules_to_prebuild = ("sampling", "trtllm_gen_fmha")
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         _check_construction(model_config)

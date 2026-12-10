@@ -15,7 +15,8 @@
 """Torch ops of the decode-size embedding gather: ``trtllm::k3_embed`` (``table[ids]`` for up to ``MAX_TOKENS`` int32
 or int64 ids and a bf16 table whose rows are whole 16-byte vectors, one vector per thread) and ``trtllm::k3_embed_norm``
 (the same rows written into a caller's buffer, plus their RMSNorm, bit-identical to ``flashinfer.norm.rmsnorm``).
-Compiled on the first call for its shape, which must happen outside CUDA-graph capture."""
+Compiled on the first call for its shape (``k3_embed_norm``: for its table, ids dtype and PDL setting, any token
+count), which must happen outside CUDA-graph capture."""
 
 from __future__ import annotations
 
@@ -105,6 +106,13 @@ def _plain_arg(t: torch.Tensor, align: int = 16):
     return from_dlpack(t.detach(), assumed_align=align)
 
 
+def _rows_arg(t: torch.Tensor, align: int = 16):
+    """A dense tensor whose leading (token) extent is a runtime value: the rest of its layout stays static."""
+    return _plain_arg(t, align).mark_compact_shape_dynamic(
+        mode=0, stride_order=tuple(range(t.dim()))
+    )
+
+
 def norm_supports_hidden(hidden: int) -> bool:
     """Row widths ``k3_embed_norm`` reproduces flashinfer's RMSNorm for."""
     from . import k3_embed_kernel as kern
@@ -152,17 +160,23 @@ def k3_embed_norm(
     vocab, hidden = table.shape
     out = torch.empty(n, hidden, dtype=torch.bfloat16, device=ids.device)
     ids = ids.contiguous()
-    args = (_plain_arg(ids, ids.element_size()),) + tuple(
-        _plain_arg(t) for t in (table, weight, raw, out)
+    # The token count is a runtime extent of ids, raw and out (and the grid): one compile serves every count.
+    args = (
+        _rows_arg(ids, ids.element_size()),
+        _plain_arg(table),
+        _plain_arg(weight),
+        _rows_arg(raw),
+        _rows_arg(out),
     )
     use_pdl = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
     stream = cuda_driver.CUstream(torch.cuda.current_stream(ids.device).cuda_stream)
-    key = ("norm", n, vocab, hidden, ids.dtype, use_pdl)
+    key = ("norm", vocab, hidden, ids.dtype, use_pdl)
     fn = _compiled.get(key)
     if fn is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
-                "trtllm::k3_embed_norm must run once per shape outside CUDA-graph capture first"
+                "trtllm::k3_embed_norm must run once per table and ids dtype outside CUDA-graph capture "
+                "first"
             )
         import cutlass.cute as cute
 
@@ -172,7 +186,7 @@ def k3_embed_norm(
                 fn = _compiled[key] = cute.compile(
                     kern.k3_embed_norm, *args, int(vocab), float(eps), n, hidden, use_pdl, stream
                 )
-    fn(*args, int(vocab), float(eps), stream)
+    fn(*args, int(vocab), float(eps), n, stream)
     return out
 
 

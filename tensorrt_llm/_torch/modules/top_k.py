@@ -117,6 +117,37 @@ class TopK(nn.Module):
             and not self.gvr_self_sampling
         )
 
+    def prewarm_radix_decode(
+        self, max_columns: int, dtype: torch.dtype = torch.float32, next_n: int = 1
+    ) -> int:
+        """Compile the CuTe DSL radix decode Top-K for ``dtype`` scores of any width up to
+        ``max_columns``, ahead of serving.
+
+        That kernel compiles per power-of-two bucket of the score width and per occupancy band
+        of the row count, so a caller whose decode-path scores are as wide as the step's KV
+        length (packed context rows scoring their visible prefix, say) compiles a new kernel at
+        each longer step unless this ran first. Run it during warmup, outside CUDA-graph capture.
+        No-op unless the decode implementation is ``CUTE_DSL_RADIX``. Returns the number of
+        power-of-two widths it warmed (those an earlier call warmed are skipped).
+        """
+        if self.decode_implementation != TopKImplementation.CUTE_DSL_RADIX or (
+            self.compress_ratio > 1 and next_n > 1
+        ):
+            return 0
+        try:
+            from ..custom_ops.cute_dsl_custom_ops import warmup_cute_dsl_radix_topk_decode_widths
+        except ImportError:  # no CuTe DSL: the decode path cannot run the kernel either
+            return 0
+
+        return warmup_cute_dsl_radix_topk_decode_widths(
+            self.top_k,
+            max_columns,
+            next_n,
+            dtype,
+            wide_fp32_rows=self.wide_fp32_rows,
+            split_long_rows=self.split_long_rows,
+        )
+
     def forward(
         self,
         scores: torch.Tensor,

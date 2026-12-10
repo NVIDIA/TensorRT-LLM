@@ -296,6 +296,69 @@ class K31Indexer(nn.Module):
     def post_load_weights(self) -> None:
         self.cache_derived_state()
 
+    def prewarm_cute_dsl_paged_mqa_logits(
+        self, metadata: K31DSAtrtllmAttentionMetadata, next_n: int, max_batch_size: int
+    ) -> int:
+        """Compiles the CuTe DSL paged MQA logits kernel of every decode launch before serving.
+
+        The metadata picks each eager step's next_n split from its batch size and longest
+        context, and the warmup forwards reach only the splits of their own shapes, so a step of
+        another shape (a mixed step, say) would compile its split inside a live request. Compiles
+        the launches of every batch up to ``max_batch_size`` and context up to the indexer's
+        maximum sequence length (``dsl_logits_launches`` of the metadata's split choice), native
+        tiles in the PDL form ``sparse_attn_indexer`` launches them in; layers share the kernels,
+        so only the first call compiles. Run it outside CUDA-graph capture.
+
+        Args:
+            metadata: The DSA attention metadata of the engine.
+            next_n: Rows per request of a verify step (1 + the draft length).
+            max_batch_size: Most requests of a step.
+
+        Returns:
+            The number of kernels compiled.
+        """
+        manager = metadata.kv_cache_manager
+        if not self.use_cute_dsl_paged_mqa_logits or manager is None:
+            return 0
+        from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import dsl_logits_launches
+        from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+            CuteDSLPagedMQALogitsRunner,
+            _get_num_sms,
+        )
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.cute_dsl_fp8_paged_mqa_logits import (  # noqa: E501
+            _PDL_KERNELS,
+            _compiled_pdl,
+        )
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_indexer_plan import (
+            _pick_dsl_split,
+        )
+
+        # The kernel atoms K31DSAtrtllmAttentionMetadata.prepare_for_spec_decode gives the split.
+        kernel_atoms = (1, 2, 3, 4, 5, 6, 7, 8) if metadata._k31_perf else (1, 2, 3, 4)
+        launches = dsl_logits_launches(
+            _pick_dsl_split,
+            kernel_atoms,
+            next_n,
+            max_batch_size,
+            metadata.get_indexer_max_seq_len(),
+            metadata.num_sms,
+        )
+        # The indexer K-cache pages hold tokens_per_block tokens; the manager has the size even
+        # where this layer owns no indexer K-cache.
+        page = manager.tokens_per_block
+        pdl = self._k31_perf and self._k31_logits_pdl
+        compiled = 0
+        for launch_next_n, num_atoms, atom, native in launches:
+            if pdl and native:
+                key = (page, self.n_heads, self.head_dim, launch_next_n, _get_num_sms())
+                compiled += key not in _PDL_KERNELS
+                _compiled_pdl(*key)
+            else:
+                compiled += CuteDSLPagedMQALogitsRunner.precompile(
+                    page, self.n_heads, self.head_dim, launch_next_n, num_atoms, atom
+                )
+        return compiled
+
     def gvr_topk(self, device: torch.device) -> bool:
         """Whether this indexer's prefill and decode Top-K are the deterministic GVR: always for the perf
         targets, and on SM 10.3 for every target; elsewhere the CUDA radix (whose picks among scores

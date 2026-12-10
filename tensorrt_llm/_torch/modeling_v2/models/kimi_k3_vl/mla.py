@@ -419,6 +419,39 @@ class K3DecodeMLA(nn.Module):
         self.a_proj_weight, self.g_proj_weight = ag[: self._a_rows], ag[self._a_rows :]
         _IdentityRope.get(ag.device, self.max_position_embeddings, self.qk_rope_head_dim)
 
+    def prewarm_norms(self) -> int:
+        """Run the generic path's q_a / kv_a RMSNorms eagerly on scratch column slices of fused ``[q_a | kv_a |
+        k_pe]`` rows, as ``_attention_core`` hands them: their strided kernels, and through ``norm/flashinfer_rmsnorm``
+        the dense ones a one-row step takes (a one-row slice is dense). Returns the number of norms run."""
+        rows = self.k3_ag_weight.new_zeros(2, self._a_rows)
+        q, compressed_kv, _ = rows.split(
+            [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], -1
+        )
+        self.q_a_layernorm(q)
+        self.kv_a_layernorm(compressed_kv)
+        return 2
+
+    def prewarm_flashinfer_decode(
+        self, max_requests: int, seq_len_q: int, max_seq_len: int, tokens_per_block: int
+    ) -> int:
+        """Run FlashInfer's TRTLLM-Gen MLA decode, the kernel of a mixed step's generation requests
+        (``_latent_attention_flashinfer``), for up to ``max_requests`` requests of ``seq_len_q`` tokens and KV
+        lengths up to ``max_seq_len`` on scratch buffers (``flashinfer_mla_decode.prewarm``), so that every kernel
+        those steps select is fetched and loaded now. Returns the number of launches (0 without the library)."""
+        if not _flashinfer.available():
+            return 0
+        return _flashinfer.prewarm(
+            self.num_heads_tp,
+            seq_len_q,
+            max_requests,
+            max_seq_len,
+            self.qk_nope_head_dim,
+            self.kv_lora_rank,
+            self.qk_rope_head_dim,
+            tokens_per_block,
+            self.k3_ag_weight.device,
+        )
+
     # ------------------------------------------------------------------------------------------------------------
     # The decode branch.
     # ------------------------------------------------------------------------------------------------------------
