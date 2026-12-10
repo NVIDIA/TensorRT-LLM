@@ -404,6 +404,15 @@ class K31DSparkDraftModel(nn.Module):
         self._helix_exchange_mapping = _helix_exchange_mapping(
             helix_mapping, helix_exchange_mapping
         )
+        if self._helix_exchange_mapping is not None:
+            exchange_cp_config = self._helix_exchange_mapping.cp_config
+            transport = (
+                "NCCL" if exchange_cp_config.get("use_nccl_for_alltoall", True) else "MNNVL FIFO"
+            )
+            logger.info(
+                f"DSpark block decode exchanges its Helix partials by head shard over CP{helix_mapping.cp_size} "
+                f"({transport} all-to-all); rank {helix_mapping.cp_rank} merges its own heads"
+            )
         model_config = replace(draft_config, spec_config=None, lm_head_gather_output=False)
         # ModelConfig.extra_attrs is init=False, so replace() does not carry the shared custom-op registries.
         model_config.extra_attrs = draft_config.extra_attrs
