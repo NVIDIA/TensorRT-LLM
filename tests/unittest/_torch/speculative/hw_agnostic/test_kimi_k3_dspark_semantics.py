@@ -376,12 +376,16 @@ def _rope(x, positions, theta=10000.0):
     return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
 
 
-def _reference_block_decode(weights, captured, noise_embed, use_swa):
+def _reference_block_decode(weights, captured, noise_embed, use_swa, causal=False):
     """Eager bf16 port of the DeepSpec dspark block decode
     (Qwen3DSparkDecoderLayer stack over [context ; draft block]).
 
     bf16 matches the drafter, so the comparison measures the algorithm rather
     than the dtype; torch keeps fp32 accumulation inside its bf16 matmuls.
+
+    ``use_swa`` windows both sides of the query (the DeepSpec convention);
+    ``causal`` with it is the speculators convention of a causal sliding
+    window: a query at position p attends the keys in (p - SWA_WINDOW, p].
     """
     bf16 = torch.bfloat16
     w = {k: v.to(bf16) for k, v in weights.items()}
@@ -417,8 +421,9 @@ def _reference_block_decode(weights, captured, noise_embed, use_swa):
         v = v.repeat_interleave(rep, dim=1)
         scores = torch.einsum("qhd,khd->hqk", q, k) / hd**0.5
         if use_swa:
-            dist = (q_pos.unsqueeze(1) - all_pos.unsqueeze(0)).abs()
-            scores = scores.masked_fill(dist.unsqueeze(0) > SWA_WINDOW - 1, float("-inf"))
+            dist = q_pos.unsqueeze(1) - all_pos.unsqueeze(0)
+            hidden_keys = (dist > SWA_WINDOW - 1) | (dist < (0 if causal else 1 - SWA_WINDOW))
+            scores = scores.masked_fill(hidden_keys.unsqueeze(0), float("-inf"))
         attn = torch.softmax(scores, dim=-1)
         o = torch.einsum("hqk,khd->qhd", attn, v).reshape(blk, nh * hd)
         hs = hs + o @ w[p + "self_attn.o_proj.weight"].T
@@ -812,6 +817,99 @@ def test_dspark_block_decode_matches_reference():
         f"negative control failed: no-window reference too close "
         f"({diff_full} vs swa {diff_swa}) — window may not be applied"
     )
+
+
+def _tiny_speculators_config():
+    """The tiny drafter in the speculators layout, stating a causal sliding window in every layer as
+    Inferact/Kimi-K3.1-Pro-DSpark does."""
+    backbone = {
+        key: TINY[key]
+        for key in (
+            "hidden_size",
+            "intermediate_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "hidden_act",
+            "rms_norm_eps",
+            "max_position_embeddings",
+            "vocab_size",
+            "attention_bias",
+        )
+    }
+    backbone.update(
+        model_type="qwen3",
+        rope_parameters={"rope_theta": TINY["rope_theta"], "rope_type": "default"},
+        layer_types=["sliding_attention"] * TINY["num_hidden_layers"],
+        sliding_window=SWA_WINDOW,
+        use_sliding_window=True,
+    )
+    return dict(
+        architectures=["DSparkDraftModel"],
+        speculators_model_type="dspark",
+        # The layers whose input is captured: target_layer_ids [0, 1].
+        aux_hidden_state_layer_ids=[1, 2],
+        block_size=TINY["block_size"],
+        dtype="bfloat16",
+        markov_rank=RANK,
+        markov_head_type="vanilla",
+        enable_confidence_head=True,
+        confidence_head_with_markov=True,
+        mask_token_id=VOCAB - 2,
+        sample_from_anchor=True,
+        sliding_window_non_causal=False,
+        full_attention_causal=True,
+        transformer_layer_config=backbone,
+    )
+
+
+@needs_gpu
+def test_speculators_causal_window_block_decode_matches_reference():
+    """A speculators drafter that states a causal sliding window (Inferact/Kimi-K3.1-Pro-DSpark) decodes its block
+    with it: a query at position p attends the keys in (p - window, p], of the context and of its own block. The
+    two-sided window of the DeepSpec drafters and full attention do NOT match."""
+    from transformers import Qwen3Config
+
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.llmapi.llm_args import translate_speculators_dspark_config
+
+    weights = _tiny_weights(published_head_keys=True)
+    pretrained_config = Qwen3Config.from_dict(
+        translate_speculators_dspark_config(_tiny_speculators_config())
+    )
+    drafter = GQADSparkForCausalLM(
+        ModelConfig(pretrained_config=pretrained_config, attn_backend="TRTLLM"),
+        dflash_attention_backend="VANILLA",
+    ).to("cuda")
+    drafter.load_weights(dict(weights))
+
+    assert drafter.has_markov_head and drafter._dspark_shift_label
+    assert drafter.target_layer_ids == [0, 1]
+    for layer_idx in range(TINY["num_hidden_layers"]):
+        assert drafter._resolve_block_attention(layer_idx) == (True, (SWA_WINDOW - 1, 0))
+
+    g = torch.Generator().manual_seed(44)
+    captured = torch.randn(CTX_LEN, TINY["hidden_size"] * NUM_CAPTURE, generator=g) * 0.5
+    noise_embed = torch.randn(TINY["block_size"], TINY["hidden_size"], generator=g) * 0.5
+
+    out = _run_block_decode(drafter, weights, captured, noise_embed)
+
+    captured_q = captured.to(torch.bfloat16)
+    noise_q = noise_embed.to(torch.bfloat16)
+    expected = _reference_block_decode(weights, captured_q, noise_q, True, causal=True)
+    two_sided = _reference_block_decode(weights, captured_q, noise_q, True)
+    full = _reference_block_decode(weights, captured_q, noise_q, False)
+
+    diff = (out - expected).abs().max().item()
+    # bf16 rounding only: one bf16 step is 0.03125 for values of size 4 to 8, and the largest difference measured
+    # over seeds 40 to 51 is 0.016 to 0.031, while the two other references are 0.57 or more away.
+    assert diff < 0.05, f"causal-window parity failed: max abs diff {diff}"
+    for name, other in (("two-sided window", two_sided), ("full attention", full)):
+        other_diff = (out - other).abs().max().item()
+        assert other_diff > 4 * max(diff, 1e-4), (
+            f"negative control failed: the {name} reference is too close ({other_diff} vs {diff})"
+        )
 
 
 @needs_gpu

@@ -3440,6 +3440,76 @@ def is_speculators_dspark_config(config_dict: dict) -> bool:
             and isinstance(config_dict.get("transformer_layer_config"), dict))
 
 
+def _speculators_dspark_declared_causal(config_dict: dict,
+                                        layer: dict) -> Optional[bool]:
+    """Whether a speculators DSpark drafter states that its block attention is causal.
+
+    ``is_causal`` wins, then ``sliding_window_non_causal`` (the speculators
+    spelling: false means the sliding-window layers are causal); each is read
+    from the top level, then from the backbone. None when neither is stated.
+    """
+    for source in (config_dict, layer):
+        if source.get("is_causal") is not None:
+            return bool(source["is_causal"])
+    for source in (config_dict, layer):
+        if source.get("sliding_window_non_causal") is not None:
+            return not bool(source["sliding_window_non_causal"])
+    return None
+
+
+def _speculators_dspark_attention_layout(config_dict: dict, layer: dict,
+                                         num_layers: int) -> dict:
+    """The attention-window fields of the translated drafter config.
+
+    A drafter that states a causal sliding window (e.g.
+    Inferact/Kimi-K3.1-Pro-DSpark: every layer a ``sliding_attention`` layer of
+    2048 positions, ``sliding_window_non_causal: false``) keeps it: a block
+    query at position p attends the keys in (p - window, p], which is what the
+    drafter block decode runs for a sliding layer. Any other drafter keeps no
+    window, because the drafter attention backends reject non-causal windows.
+
+    Raises:
+        ValueError: the drafter states causal attention for a full-attention
+            layer, which the GQA DSpark block decode runs non-causally.
+    """
+    window = layer.get("sliding_window")
+    layer_types = layer.get("layer_types") or []
+    sliding_layers = [
+        "sliding" in str(layer_type).lower() for layer_type in layer_types
+    ]
+    has_window = (layer.get("use_sliding_window") is not False
+                  and type(window) is int and window > 0
+                  and any(sliding_layers))
+    causal = _speculators_dspark_declared_causal(config_dict, layer)
+    full_layers_causal = (config_dict.get("is_causal") is True
+                          or layer.get("is_causal") is True
+                          or config_dict.get("full_attention_causal") is True)
+    if full_layers_causal and not (has_window and all(sliding_layers)):
+        raise ValueError(
+            "this speculators DSpark drafter states causal attention for its "
+            "full-attention layers (is_causal or full_attention_causal); the "
+            "GQA DSpark drafter decodes a causal block only on sliding-window "
+            f"layers. Got layer_types={layer_types!r}, sliding_window={window!r}, "
+            f"use_sliding_window={layer.get('use_sliding_window')!r}")
+    if not has_window or causal is not True:
+        return dict(
+            use_sliding_window=False,
+            sliding_window=None,
+            max_window_layers=num_layers,
+            layer_types=["full_attention"] * num_layers,
+        )
+    layout = dict(
+        use_sliding_window=True,
+        sliding_window=window,
+        layer_types=list(layer_types),
+        # The statement itself, for readers of the flat config.
+        sliding_window_non_causal=False,
+    )
+    if layer.get("max_window_layers") is not None:
+        layout["max_window_layers"] = layer["max_window_layers"]
+    return layout
+
+
 def translate_speculators_dspark_config(config_dict: dict) -> dict:
     """Translate a speculators-format DSpark ``config.json`` for TRT-LLM.
 
@@ -3450,9 +3520,8 @@ def translate_speculators_dspark_config(config_dict: dict) -> dict:
     - ``aux_hidden_state_layer_ids`` name the layer whose input is captured;
       ``target_layer_ids`` name the 0-indexed layer whose output is, so each id
       is one less.
-    - The sliding window is dropped, because the drafter attention backends
-      reject non-causal windows. That is exact while the context fits in the
-      trained window (2048 tokens for the Kimi K3 drafter).
+    - A causal sliding window the drafter states is kept; any other window is
+      dropped (see ``_speculators_dspark_attention_layout``).
     - The checkpoint's ``block_size`` is not carried over: the runtime block
       follows ``max_draft_len``.
 
@@ -3492,11 +3561,8 @@ def translate_speculators_dspark_config(config_dict: dict) -> dict:
         tie_word_embeddings=bool(config_dict.get("tie_word_embeddings", False)),
         torch_dtype=(config_dict.get("dtype") or config_dict.get("torch_dtype")
                      or "bfloat16"),
-        use_sliding_window=False,
-        sliding_window=None,
-        max_window_layers=num_layers,
-        layer_types=["full_attention"] * num_layers,
         dflash_config=dflash_config,
+        **_speculators_dspark_attention_layout(config_dict, layer, num_layers),
     )
     rope_theta = (layer.get("rope_parameters") or {}).get("rope_theta")
     if rope_theta is not None:
