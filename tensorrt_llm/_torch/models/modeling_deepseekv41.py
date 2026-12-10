@@ -3251,6 +3251,16 @@ class _V41ForwardedWeights(dict):
         return set(self.forwarded_keys) | self.synthesized_keys
 
 
+def _v41_split_compressor_target(structural: str, targets: set) -> str:
+    """A lone wkv/wgate half of a pooling compressor feeds its fused wkv_gate."""
+    for half in (".wkv.weight", ".wgate.weight"):
+        if structural.endswith(".compressor" + half):
+            fused = structural[: -len(half)] + ".wkv_gate.weight"
+            if fused in targets:
+                return fused
+    return structural
+
+
 def _v41_load_coverage(
     model: nn.Module, keys, *, skip_modules: Sequence[str] = ()
 ) -> Tuple[List[str], List[str]]:
@@ -3290,16 +3300,18 @@ def _v41_load_coverage(
 
     unexpected: List[str] = []
     fed: set = set()
+    structural_keys: set = set()
     for key in keys:
         missing_target = False
         for structural in _v41_structural_targets(key):
+            structural = _v41_split_compressor_target(structural, targets)
+            structural_keys.add(structural)
             owners = enclosing(structural)
             fed.update(owners)
             missing_target |= structural not in targets and not owners
         if missing_target:
             unexpected.append(key)
 
-    structural_keys = {target for key in keys for target in _v41_structural_targets(key)}
     unfed = [
         name
         for name in parameters

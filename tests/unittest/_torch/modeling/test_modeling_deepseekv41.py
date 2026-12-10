@@ -3994,17 +3994,18 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
         forwarded_keys={"model.norm.weight"},
         synthesized_keys=set(),
     )
-    monkeypatch.setattr(
-        v41, "_v41_load_coverage", lambda *args, **kwargs: ([], ["model.untouched.weight"])
-    )
-    loader.assert_load_complete(allow_partial_loading=True)
-    monkeypatch.setattr(
-        v41,
-        "_v41_load_coverage",
-        lambda *args, **kwargs: (["model.typo.weight"], ["model.untouched.weight"]),
-    )
-    with pytest.raises(ValueError, match="no module would load"):
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            v41, "_v41_load_coverage", lambda *args, **kwargs: ([], ["model.untouched.weight"])
+        )
         loader.assert_load_complete(allow_partial_loading=True)
+        mp.setattr(
+            v41,
+            "_v41_load_coverage",
+            lambda *args, **kwargs: (["model.typo.weight"], ["model.untouched.weight"]),
+        )
+        with pytest.raises(ValueError, match="no module would load"):
+            loader.assert_load_complete(allow_partial_loading=True)
 
     # 7. V4.1 multimodal wrapper copies partial vision & separator tensors in place (same data_ptr).
     vlm = DeepseekV41ForConditionalGeneration.__new__(DeepseekV41ForConditionalGeneration)
@@ -4043,48 +4044,60 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
             allow_partial_loading=True,
         )
 
-    # 8. Split CSA2 subtree stages across buckets and commits once complete.
+    # 8. Split raw CSA2 subtree (including ratio-2 compressor wkv/wgate halves) passes the real
+    #    assert_load_complete audit, fuses wkv_gate once complete, and rejects wgate on ratio-1.
     class _MiniCSA2(v41.DeepseekV41Attention):
-        def __init__(self):
+        def __init__(self, *, ratio1: bool = False):
             nn.Module.__init__(self)
             self.projection_quantization = "bf16"
             self.q_norm = _FakeNorm(0.0)
             self.kv_norm = _FakeNorm(0.0)
+            self.compressor = nn.Module()
+            if ratio1:
+                self.compressor.wkv = nn.Module()
+                self.compressor.wkv.weight = nn.Parameter(torch.zeros(2, 4, dtype=torch.bfloat16))
+            else:
+                self.compressor.wkv_gate = nn.Module()
+                self.compressor.wkv_gate.weight = nn.Parameter(
+                    torch.zeros(4, 4, dtype=torch.bfloat16)
+                )
             self.loaded_calls: list[dict[str, torch.Tensor]] = []
 
         def load_hf_weights(self, renamed: dict[str, torch.Tensor], prefix: str = "") -> None:
             self.loaded_calls.append(renamed)
+            if "compressor.wkv_gate.weight" in renamed:
+                self.compressor.wkv_gate.weight.data.copy_(renamed["compressor.wkv_gate.weight"])
 
     csa2_model = _FakeModel()
-    csa2_attn = _MiniCSA2()
+    csa2_attn = _MiniCSA2(ratio1=False)
     csa2_model.model.layers[0].self_attn = csa2_attn
     csa2_model.pre_reload_weights()
-    model_hooks.call_load_weights(
-        csa2_model.load_weights,
-        {
-            "model.layers.0.self_attn.q_a_layernorm.weight": torch.full(
-                (4,), 2.0, dtype=torch.bfloat16
-            )
-        },
-        None,
-        allow_partial_loading=True,
+    raw_wkv = torch.full((2, 4), 2.0, dtype=torch.bfloat16)
+    raw_wgate = torch.full((2, 4), 5.0, dtype=torch.bfloat16)
+    v41.DeepseekV41WeightLoader(csa2_model).load_weights(
+        {"layers.0.attn.compressor.wkv.weight": raw_wkv}, allow_partial_loading=True
     )
     assert csa2_attn.loaded_calls == []
-    model_hooks.call_load_weights(
-        csa2_model.load_weights,
+    v41.DeepseekV41WeightLoader(csa2_model).load_weights(
         {
-            "model.layers.0.self_attn.kv_a_layernorm.weight": torch.full(
-                (4,), 3.0, dtype=torch.bfloat16
-            )
+            "layers.0.attn.compressor.wgate.weight": raw_wgate,
+            "layers.0.attn.q_norm.weight": torch.full((4,), 2.0, dtype=torch.bfloat16),
+            "layers.0.attn.kv_norm.weight": torch.full((4,), 3.0, dtype=torch.bfloat16),
         },
-        None,
         allow_partial_loading=True,
     )
     assert len(csa2_attn.loaded_calls) == 1
-    assert set(csa2_attn.loaded_calls[0]) == {"q_norm.weight", "kv_norm.weight"}
+    assert torch.equal(csa2_attn.compressor.wkv_gate.weight.data, torch.cat((raw_wkv, raw_wgate)))
 
-    # 9. Engram table refuses weight-only write before touching rows; MegaMoE DeepGEMM rejected
-    #    through both ModelLoader.begin_update_weights() and ModelLoader.reload(partial=True).
+    ratio1_model = _FakeModel()
+    ratio1_model.model.layers[0].self_attn = _MiniCSA2(ratio1=True)
+    with pytest.raises(ValueError, match="no module would load"):
+        v41.DeepseekV41WeightLoader(ratio1_model).load_weights(
+            {"layers.0.attn.compressor.wgate.weight": raw_wgate}, allow_partial_loading=True
+        )
+
+    # 9. Engram table refuses weight-only write before touching rows; MegaMoE DeepGEMM and
+    #    node-shared Engram tables are rejected through both ModelLoader entrypoints.
     emb = ShardedFp8MultiHeadEmbedding.__new__(ShardedFp8MultiHeadEmbedding)
     with pytest.raises(KeyError, match="scale"):
         emb._load_rows({"weight": torch.zeros(2, 2)})
@@ -4102,3 +4115,141 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     ml.weight_mapper.begin_update_weights.assert_not_called()
     with pytest.raises(RuntimeError, match="W4A8MXFP4MXFP8MegaMoEDeepGemmMethod"):
         ml.reload(mega_holder, {}, allow_partial_loading=True)
+
+    shared_emb = ShardedFp8MultiHeadEmbedding.__new__(ShardedFp8MultiHeadEmbedding)
+    nn.Module.__init__(shared_emb)
+    shared_emb._share_name = "trtllm-engram-test-share"
+    engram_holder = nn.Module()
+    engram_holder.table = shared_emb
+    ml_engram = ModelLoader.__new__(ModelLoader)
+    ml_engram.weight_mapper = SimpleNamespace(model=engram_holder, begin_update_weights=Mock())
+    with pytest.raises(RuntimeError, match="TRTLLM_ENGRAM_DISABLE_NODE_SHARE"):
+        ml_engram.begin_update_weights()
+    ml_engram.weight_mapper.begin_update_weights.assert_not_called()
+    with pytest.raises(RuntimeError, match="TRTLLM_ENGRAM_DISABLE_NODE_SHARE"):
+        ml_engram.reload(engram_holder, {}, allow_partial_loading=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_private_engram_table_refit_preserves_storage_and_lookups(monkeypatch):
+    """Private Engram tables (via TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1) refit in place across
+    both single-bucket and split raw weight/scale buckets with unchanged storage() pointers."""
+    from tensorrt_llm._torch.modules.engram.engram import ShardedFp8MultiHeadEmbedding
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setenv("TRTLLM_ENGRAM_DISABLE_NODE_SHARE", "1")
+    buckets = [17, 19, 23, 29]
+    rows = sum(buckets)
+    with torch.device("cuda"):
+        table = ShardedFp8MultiHeadEmbedding(
+            list_of_N=buckets,
+            D=128,
+            block_size=32,
+            dtype=torch.bfloat16,
+            tp_size=1,
+            tp_rank=0,
+            share_key="ignored-when-disabled",
+        )
+    assert table._share_name is None
+
+    class _MiniEngramModel(v41.DeepseekV41ForCausalLM):
+        def __post_init__(self):
+            pass
+
+        def __pp_init__(self):
+            pass
+
+        def __init__(self, tbl):
+            nn.Module.__init__(self)
+            self.spec_config = None
+            self.draft_model = None
+            self.spec_worker = None
+            cfg = SimpleNamespace(
+                num_hidden_layers=1,
+                kv_lora_rank=128,
+                q_lora_rank=128,
+                num_nextn_predict_layers=0,
+                num_attention_heads=16,
+                qk_nope_head_dim=128,
+                v_head_dim=128,
+            )
+            self.model_config = SimpleNamespace(
+                pretrained_config=cfg,
+                mapping=Mapping(),
+                quant_config=None,
+                quant_config_dict={},
+                extra_attrs={},
+            )
+            layer0 = nn.Module()
+            layer0.engram = nn.Module()
+            layer0.engram.multi_head_embedding = tbl
+            self.model = nn.Module()
+            self.model.disagg_context_only = False
+            self.model.layers = nn.ModuleList([layer0])
+
+    def _raw_table(seed: int) -> dict[str, torch.Tensor]:
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        w = torch.randn(rows, 128, generator=gen).to(torch.float8_e4m3fn)
+        s = torch.randint(120, 134, (rows, 4), generator=gen, dtype=torch.uint8).view(
+            torch.float8_e8m0fnu
+        )
+        return {"layers.0.engram.embed.weight": w, "layers.0.engram.embed.scale": s}
+
+    model = _MiniEngramModel(table)
+    indices = torch.stack(
+        [
+            torch.randint(0, n, (32,), generator=torch.Generator().manual_seed(i))
+            for i, n in enumerate(buckets)
+        ],
+        dim=1,
+    ).cuda()
+
+    # Initial load -> capture UVA storage pointers.
+    v41.DeepseekV41WeightLoader(model).load_weights(_raw_table(1), allow_partial_loading=True)
+    ptrs = tuple(t.data_ptr() for t in table.storage())
+
+    # 1. Single-bucket raw refit preserves storage() pointers and matches a fresh load.
+    raw2 = _raw_table(2)
+    v41.DeepseekV41WeightLoader(model).load_weights(raw2, allow_partial_loading=True)
+    assert tuple(t.data_ptr() for t in table.storage()) == ptrs
+    with torch.device("cuda"):
+        ref2 = ShardedFp8MultiHeadEmbedding(
+            list_of_N=buckets, D=128, block_size=32, dtype=torch.bfloat16, tp_size=1, tp_rank=0
+        )
+    ref2.load_weights(
+        [
+            {
+                "weight": raw2["layers.0.engram.embed.weight"],
+                "scale": raw2["layers.0.engram.embed.scale"],
+            }
+        ]
+    )
+    with torch.no_grad():
+        assert torch.equal(table(indices), ref2(indices))
+
+    # 2. Split two-bucket raw refit (weight bucket then scale bucket) preserves storage() pointers.
+    raw3 = _raw_table(3)
+    model.pre_reload_weights()
+    v41.DeepseekV41WeightLoader(model).load_weights(
+        {"layers.0.engram.embed.weight": raw3["layers.0.engram.embed.weight"]},
+        allow_partial_loading=True,
+    )
+    v41.DeepseekV41WeightLoader(model).load_weights(
+        {"layers.0.engram.embed.scale": raw3["layers.0.engram.embed.scale"]},
+        allow_partial_loading=True,
+    )
+    assert tuple(t.data_ptr() for t in table.storage()) == ptrs
+    with torch.device("cuda"):
+        ref3 = ShardedFp8MultiHeadEmbedding(
+            list_of_N=buckets, D=128, block_size=32, dtype=torch.bfloat16, tp_size=1, tp_rank=0
+        )
+    ref3.load_weights(
+        [
+            {
+                "weight": raw3["layers.0.engram.embed.weight"],
+                "scale": raw3["layers.0.engram.embed.scale"],
+            }
+        ]
+    )
+    with torch.no_grad():
+        assert torch.equal(table(indices), ref3(indices))

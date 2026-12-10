@@ -919,6 +919,24 @@ def _reject_megamoe_deepgemm_update(model: torch.nn.Module,
                 "updates under captured CUDA graphs.")
 
 
+def _reject_node_shared_engram_update(model: torch.nn.Module,
+                                      action: str) -> None:
+    """Refuse in-place refit on node-shared host-NUMA Engram tables."""
+    from ..modules.engram.engram import ShardedFp8MultiHeadEmbedding
+
+    for name, module in model.named_modules():
+        if (isinstance(module, ShardedFp8MultiHeadEmbedding)
+                and getattr(module, "_share_name", None) is not None):
+            raise RuntimeError(
+                f"Cannot {action}: node-shared Engram table {name!r} cannot be "
+                "refit in place because importers map the host-NUMA table "
+                "read-only and every process on the node shares it (reloading "
+                "would remap its UVA pointer under captured CUDA graphs). "
+                "Launch with TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1 to allocate "
+                "private refittable tables (adds one pinned host copy per "
+                "process, ~98 GB per FP8 table).")
+
+
 _CheckpointStartupMetadata = dict[str,
                                   str | dict[str, str | bool | None] | None]
 
@@ -1879,6 +1897,7 @@ class ModelLoader:
                 weight mapper was not initialized.
         """
         _reject_dense_dwdp_update(model, "reload weights")
+        _reject_node_shared_engram_update(model, "reload weights")
         if allow_partial_loading:
             _reject_megamoe_deepgemm_update(model, "reload weights")
         if self.weight_mapper is None:
@@ -1909,6 +1928,8 @@ class ModelLoader:
             raise RuntimeError(
                 "Cannot update weights: weight_mapper was not initialized")
         _reject_dense_dwdp_update(self.weight_mapper.model, "update weights")
+        _reject_node_shared_engram_update(self.weight_mapper.model,
+                                          "update weights")
         _reject_megamoe_deepgemm_update(self.weight_mapper.model,
                                         "update weights")
         self.weight_mapper.begin_update_weights()
