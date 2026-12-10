@@ -100,3 +100,21 @@ def check_lamport_topology(buffer: torch.Tensor, world: int) -> None:
     for rank, detail in enumerate(_gather(error, world)):
         if detail:
             raise RuntimeError(f"{_REQUIREMENT}. Rank {rank} on {hosts[rank]}: {detail}")
+
+
+def probe_worker_lamport_placement() -> tuple[str, str, bool]:
+    """Return this MPI worker's ``(hostname, device_name, fabric_supported)``."""
+    from mpi4py import MPI
+
+    # Match the executor's binding even when each host exposes more GPUs than it runs ranks.
+    count = torch.cuda.device_count()
+    if count <= 0:
+        raise RuntimeError(f"no CUDA devices visible on {socket.gethostname()}")
+    ordinal = MPI.COMM_WORLD.Get_rank() % count
+    (device,) = CUASSERT(cuda.cuDeviceGet(ordinal))
+    (fabric,) = CUASSERT(
+        cuda.cuDeviceGetAttribute(
+            cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device
+        )
+    )
+    return socket.gethostname(), torch.cuda.get_device_name(ordinal), bool(fabric)

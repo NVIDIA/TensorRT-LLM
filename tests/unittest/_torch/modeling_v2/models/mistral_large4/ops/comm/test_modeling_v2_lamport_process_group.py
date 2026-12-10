@@ -4,6 +4,7 @@
 
 import ctypes
 import os
+import pickle
 import socket
 import sys
 from contextlib import nullcontext
@@ -13,6 +14,8 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 import torch.distributed as dist
+
+__extra_import_path__ = ["~/tests/integration"]
 
 from tensorrt_llm._torch.disaggregation.native import utils as native_utils
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
@@ -174,26 +177,134 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert tuple(ws_odd.flags.shape) == (3, 2, 3)
 
 
+def test_build_workspace_aborts_before_buffer_allocation_and_rendezvous(monkeypatch):
+    import torch.distributed._symmetric_memory as symm_mem
+
+    allocations = []
+
+    def fake_empty(shape, *, dtype, device):
+        allocations.append((tuple(shape), dtype))
+        return torch.empty(shape, dtype=dtype, device="cpu")
+
+    rendezvous = Mock(
+        side_effect=AssertionError("Rendezvous must not run after topology rejection")
+    )
+    monkeypatch.setattr(_lamport, "ensure_process_group", lambda rank, world: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(symm_mem, "empty", fake_empty)
+    monkeypatch.setattr(symm_mem, "rendezvous", rendezvous)
+    monkeypatch.setattr(
+        _lamport,
+        "check_lamport_topology",
+        Mock(side_effect=RuntimeError("cross-host peer memory rejected")),
+    )
+
+    with pytest.raises(RuntimeError, match="cross-host peer memory rejected"):
+        _lamport.build_workspace(hidden=8, eps=1e-5, max_rows=32768, rank=0, world=8)
+
+    assert allocations == [((3, 2, 8192), torch.int32)]
+    rendezvous.assert_not_called()
+
+
 @pytest.mark.parametrize(
-    ("remote_domain", "remote_error", "import_denied", "expected"),
+    ("export_ok", "payload"),
     [
-        ((b"rack-a", 0), None, False, None),
-        ((b"rack-b", 0), None, False, "NVLink domain"),
-        ((b"rack-a", 1), None, False, "NVLink domain"),
-        (None, "NVLink fabric is not ready", False, "Rank 4 on tray-b"),
-        ((b"rack-a", 0), "cannot export CUDA fabric memory", False, "Rank 4 on tray-b"),
-        ((b"rack-a", 0), None, True, "could not import rank 4"),
+        (True, SimpleNamespace(data=b"fabric-bytes")),
+        (True, b"raw-fabric-bytes"),
+        (False, b"unused"),
+    ],
+)
+def test_export_fabric_handle_checks_status_and_releases_retained_handle(
+    monkeypatch, export_ok, payload
+):
+    topology = _lamport_topology
+    ok = topology.cuda.CUresult.CUDA_SUCCESS
+    status = ok if export_ok else topology.cuda.CUresult.CUDA_ERROR_NOT_PERMITTED
+    buffer = torch.empty(1)
+    retained = Mock(return_value=(ok, 77))
+    exported = Mock(return_value=(status, payload))
+    released = Mock(return_value=(ok,))
+    monkeypatch.setattr(topology.cuda, "cuMemRetainAllocationHandle", retained)
+    monkeypatch.setattr(topology.cuda, "cuMemExportToShareableHandle", exported)
+    monkeypatch.setattr(topology.cuda, "cuMemRelease", released)
+
+    if export_ok:
+        expected = getattr(payload, "data", payload)
+        assert topology._export_fabric_handle(buffer) == expected
+    else:
+        with pytest.raises(
+            RuntimeError,
+            match=r"cannot export symmetric memory as a CUDA fabric handle \(CUDA_ERROR_NOT_PERMITTED\)",
+        ):
+            topology._export_fabric_handle(buffer)
+
+    retained.assert_called_once_with(buffer.data_ptr())
+    exported.assert_called_once_with(77, topology._FABRIC, 0)
+    released.assert_called_once_with(77)
+
+
+@pytest.mark.parametrize(
+    (
+        "local_export_ok",
+        "remote_domain",
+        "remote_error",
+        "import_denied",
+        "remote_import_error",
+        "expected",
+    ),
+    [
+        (True, (b"rack-a", 0), None, False, None, None),
+        (True, (b"rack-b", 0), None, False, None, "NVLink domain"),
+        (True, (b"rack-a", 1), None, False, None, "NVLink domain"),
+        (True, None, "NVLink fabric is not ready", False, None, "Rank 4 on tray-b"),
+        (
+            False,
+            (b"rack-a", 0),
+            None,
+            False,
+            None,
+            "Rank 0 on tray-a: cannot export symmetric memory as a CUDA fabric handle",
+        ),
+        (
+            True,
+            (b"rack-a", 0),
+            "cannot export symmetric memory as a CUDA fabric handle (CUDA_ERROR_NOT_SUPPORTED)",
+            False,
+            None,
+            "Rank 4 on tray-b: cannot export symmetric memory as a CUDA fabric handle",
+        ),
+        (True, (b"rack-a", 0), None, True, None, "could not import rank 4"),
+        (
+            True,
+            (b"rack-a", 0),
+            None,
+            False,
+            "could not import rank 0's fabric handle: CUDA_ERROR_NOT_PERMITTED",
+            "Rank 4 on tray-b: could not import rank 0's fabric handle",
+        ),
     ],
 )
 def test_cross_host_lamport_requires_shared_fabric(
-    monkeypatch, remote_domain, remote_error, import_denied, expected
+    monkeypatch,
+    local_export_ok,
+    remote_domain,
+    remote_error,
+    import_denied,
+    remote_import_error,
+    expected,
 ):
     topology = _lamport_topology
     monkeypatch.setattr(socket, "gethostname", lambda: "tray-a")
     monkeypatch.setattr(topology.symm_mem, "get_backend", lambda device: "CUDA")
     monkeypatch.setattr(topology, "_fabric_domain", lambda device: (b"rack-a", 0))
-    monkeypatch.setattr(topology, "_export_fabric_handle", lambda buf: b"local")
     ok = topology.cuda.CUresult.CUDA_SUCCESS
+    export_status = ok if local_export_ok else topology.cuda.CUresult.CUDA_ERROR_NOT_SUPPORTED
+    monkeypatch.setattr(topology.cuda, "cuMemRetainAllocationHandle", Mock(return_value=(ok, 55)))
+    monkeypatch.setattr(
+        topology.cuda,
+        "cuMemExportToShareableHandle",
+        Mock(return_value=(export_status, SimpleNamespace(data=b"local"))),
+    )
     imported = Mock(
         return_value=(topology.cuda.CUresult.CUDA_ERROR_NOT_PERMITTED, 0)
         if import_denied
@@ -209,17 +320,19 @@ def test_cross_host_lamport_requires_shared_fabric(
         elif isinstance(local, tuple):
             peers[:] = [local] * 4 + [(remote_domain, "CUDA", b"remote", remote_error)] * 4
         else:
-            peers[:] = [local] + [None] * 7
+            peers[:] = [local] * 4 + [remote_import_error] * 4
 
     monkeypatch.setattr(dist, "all_gather_object", all_gather)
     buffer = torch.empty(1)
     if expected:
         with pytest.raises(RuntimeError, match=expected):
             topology.check_lamport_topology(buffer, 8)
-        released.assert_not_called()
+        expected_releases = [55] + ([123] * 4 if remote_import_error else [])
+        assert [call.args[0] for call in released.call_args_list] == expected_releases
     else:
         topology.check_lamport_topology(buffer, 8)
-        assert imported.call_count == released.call_count == 4
+        assert imported.call_count == 4
+        assert [call.args[0] for call in released.call_args_list] == [55, 123, 123, 123, 123]
         imported.assert_called_with(bytearray(b"remote"), topology._FABRIC)
 
 
@@ -263,3 +376,143 @@ def test_fabric_domain_uses_bound_gpu_and_requires_completed_registration(
             topology._fabric_domain(3)
     device_uuid.assert_called_once_with(3)
     lookup.assert_called_once_with("GPU-remapped")
+
+
+def test_probe_worker_lamport_placement_uses_installed_module_and_rank_ordinal(monkeypatch):
+    topology = _lamport_topology
+    probe = topology.probe_worker_lamport_placement
+    assert probe.__module__.startswith("tensorrt_llm.")
+
+    payload = pickle.dumps(probe)
+    unpickled = pickle.loads(payload)
+    assert unpickled is probe
+
+    _mpi_comm(monkeypatch, rank=5)
+    monkeypatch.setattr(socket, "gethostname", lambda: "hgx-b300-02")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda ordinal: f"NVIDIA B300 #{ordinal}")
+    ok = topology.cuda.CUresult.CUDA_SUCCESS
+    get_device = Mock(return_value=(ok, 50))
+    get_attr = Mock(return_value=(ok, 0))
+    monkeypatch.setattr(topology.cuda, "cuDeviceGet", get_device)
+    monkeypatch.setattr(topology.cuda, "cuDeviceGetAttribute", get_attr)
+
+    assert unpickled() == ("hgx-b300-02", "NVIDIA B300 #5", False)
+    get_device.assert_called_once_with(5)
+    get_attr.assert_called_once_with(
+        topology.cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 50
+    )
+
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    with pytest.raises(RuntimeError, match="no CUDA devices visible"):
+        unpickled()
+
+
+@pytest.mark.parametrize(
+    ("target_name", "deployment", "spawn_proxy", "world_size", "placement", "outcome"),
+    [
+        (
+            "_TepTarget",
+            "tep8",
+            True,
+            8,
+            [("hgx-a", "NVIDIA B300 SXM6 AC", False)] * 4
+            + [("hgx-b", "NVIDIA B300 SXM6 AC", False)] * 4,
+            "skip",
+        ),
+        (
+            "_TpTarget",
+            "tp8_1m",
+            True,
+            8,
+            [("hgx-a", "NVIDIA B300 SXM6 AC", False)] * 4
+            + [("hgx-b", "NVIDIA B300 SXM6 AC", False)] * 4,
+            "skip",
+        ),
+        (
+            "_TepTarget",
+            "tep8",
+            True,
+            8,
+            [("hgx-a", "NVIDIA B300 SXM6 AC", False)] * 8,
+            "run",
+        ),
+        (
+            "_TepTarget",
+            "tep8",
+            True,
+            8,
+            [("tray-a", "NVIDIA GB300", True)] * 4 + [("tray-b", "NVIDIA GB300", True)] * 4,
+            "run",
+        ),
+        (
+            "_TepTarget",
+            "tep8",
+            True,
+            8,
+            [("tray-a", "NVIDIA GB300", False)] * 4 + [("tray-b", "NVIDIA GB300", False)] * 4,
+            "run",
+        ),
+        (
+            "_TepTarget",
+            "tep8",
+            True,
+            8,
+            [("hgx-a", "NVIDIA B300 SXM6 AC", True)] * 4
+            + [("hgx-b", "NVIDIA B300 SXM6 AC", True)] * 4,
+            "run",
+        ),
+        ("_TpTarget", "tp4", True, 8, None, "bypass"),
+        ("_DepTarget", "dep8", True, 8, None, "bypass"),
+        ("_TepTarget", "tep8", False, 8, None, "bypass"),
+        ("_TepTarget", "tep8", True, 4, None, "bypass"),
+        (
+            "_TepTarget",
+            "tep8",
+            True,
+            8,
+            RuntimeError("worker CUDA query failed"),
+            "error",
+        ),
+    ],
+)
+def test_mistral_large4_accuracy_placement_skip_policy(
+    monkeypatch, target_name, deployment, spawn_proxy, world_size, placement, outcome
+):
+    from defs.accuracy.modeling_v2.mistral_large4 import _common as ml4_common
+
+    from tensorrt_llm.executor import mpi_session, utils
+
+    submitted = []
+
+    class _FakeSession:
+        def submit_sync(self, fn):
+            # RemoteMpiCommSessionServer unpickles the task before client sys.path injection.
+            unpickled = pickle.loads(pickle.dumps(fn))
+            assert unpickled.__module__.startswith("tensorrt_llm.")
+            submitted.append(unpickled)
+            return placement
+
+    create_session = Mock(return_value=_FakeSession())
+    monkeypatch.setattr(utils, "get_spawn_proxy_process_env", lambda: spawn_proxy)
+    monkeypatch.setattr(mpi_session, "get_mpi_world_size", lambda: world_size)
+    monkeypatch.setattr(utils, "create_mpi_comm_session", create_session)
+
+    target = getattr(ml4_common, target_name)
+    if outcome == "skip":
+        with pytest.raises(pytest.skip.Exception, match="Cross-host HGX B300"):
+            target.serving(deployment)
+    elif outcome == "error":
+        with pytest.raises(RuntimeError, match="worker CUDA query failed"):
+            target.serving(deployment)
+    else:
+        layout, bounds = target.serving(deployment)
+        assert layout["tensor_parallel_size"] == (4 if deployment == "tp4" else 8)
+        assert bounds["max_seq_len"] == (1048576 if deployment.endswith("_1m") else 32768)
+
+    if outcome == "bypass":
+        create_session.assert_not_called()
+        assert submitted == []
+    else:
+        create_session.assert_called_once_with(8)
+        assert submitted == [_lamport_topology.probe_worker_lamport_placement]
