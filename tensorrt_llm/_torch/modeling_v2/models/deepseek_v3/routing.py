@@ -305,6 +305,11 @@ def route(
                 f"speculative decoding {spec} at parallel layout {split}; the default "
                 "target implements one-model MTP-Eagle or no speculative decoding"
             )
+        if getattr(spec_config, "use_dynamic_tree", False):
+            raise NoTarget(
+                f"speculative decoding {spec} with use_dynamic_tree at parallel layout "
+                f"{split}; the default target verifies a linear chain of draft tokens"
+            )
         if layout not in _MTP_LAYOUTS:
             raise NoTarget(
                 f"speculative decoding {spec} at parallel layout {split}; MTP is gated "

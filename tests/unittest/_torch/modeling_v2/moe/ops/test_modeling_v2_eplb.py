@@ -358,13 +358,17 @@ def test_release_hands_back_without_joining_and_close_joins(no_route):
 
 @pytest.mark.cpu_only
 def test_a_call_routes_with_the_replica_rule_it_asks_for(no_route):
-    """Gathered rows keep the replica choice rank-independent by default; a call that routes
-    this rank's own tokens can offset it by the rank. Without EPLB nothing is routed."""
-    eplb, _ = _online()
-    _route(eplb, _ids([0, 1]))
-    _route(eplb, _ids([2, 3]), offset_by_ep_rank=True)
+    """Gathered rows keep the replica choice rank-independent; a layer whose ranks route their
+    own tokens can offset it by the rank, which a gathered layer refuses. Without EPLB
+    nothing is routed."""
+    gathered, _ = _online()
+    alltoall, _ = _online(view=TokenView.ALLTOALL)
+    _route(gathered, _ids([0, 1]))
+    _route(alltoall, _ids([2, 3]), offset_by_ep_rank=True)
     _route(None, _ids([4, 5]), offset_by_ep_rank=True)
     assert no_route == [False, True]
+    with pytest.raises(ValueError, match="offset_by_ep_rank"):
+        _route(gathered, _ids([6, 7]), offset_by_ep_rank=True)
 
 
 def _layers(*online: bool) -> tuple[EplbLayers, list]:
