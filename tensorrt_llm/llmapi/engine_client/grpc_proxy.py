@@ -423,9 +423,11 @@ class _FragmentAssemblyState:
         total_count = max(
             len(self.plp_ids) + len(frag_ids), len(self.plp_entries) + len(frag_entries)
         )
-        if total_count > _MAX_CONTINUATION_ENTRIES:
+        # The merged span is padded with ``plp_start`` leading entries, so bound the sum.
+        if self.plp_start + total_count > _MAX_CONTINUATION_ENTRIES:
             raise EngineProtocolError(
-                f"PromptLogprobs entries {total_count} exceed limit {_MAX_CONTINUATION_ENTRIES}"
+                f"PromptLogprobs span start={self.plp_start} count={total_count} exceeds limit "
+                f"{_MAX_CONTINUATION_ENTRIES}"
             )
         self.plp_entries.extend(frag_entries)
         self.plp_ids.extend(frag_ids)
@@ -633,6 +635,39 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         on_engine_lost: Callable[[GenerationExecutorGrpcProxy], None] | None = None,
         max_queued_responses: int = _DEFAULT_MAX_QUEUED_RESPONSES,
     ) -> None:
+        """Connect to a ``trtllm.engine.v1`` engine and start the background session.
+
+        Args:
+            endpoint: gRPC target of the engine (``host:port``, ``dns:///``, ``ipv4:``,
+                ``ipv6:``, ``unix:`` or ``unix-abstract:``); validated by
+                ``validate_engine_endpoint``.
+            tokenizer: Frontend tokenizer used for stop strings and the CAP-02
+                fingerprint check.
+            llm_args: The ``LLM`` arguments the requests are mapped from.
+            hf_model_dir: Local model directory, used for metadata and the fingerprint.
+            tokenizer_dir: Local tokenizer directory when it differs from the model's.
+            postproc_worker_config: Must not enable postprocess workers; detokenization
+                runs inline.
+            is_llm_executor: Forwarded to ``GenerationExecutor``.
+            ready_timeout: Seconds to wait for the engine to become ready; defaults to
+                ``TLLM_ENGINE_READY_TIMEOUT`` or 1800.
+            control_timeout: Deadline in seconds for control RPCs; defaults to
+                ``TLLM_ENGINE_CONTROL_TIMEOUT`` or 5.
+            engine_lost_timeout: Seconds of failed health checks before the engine is
+                declared lost.
+            health_poll_interval: Seconds between health checks.
+            want_iteration_stats: Ask the engine to stream iteration stats on the session.
+            check_tokenizer_fingerprint: Compare the frontend tokenizer with the engine's
+                CAP-02 fingerprint at startup and after each reconnect.
+            verify_tokenizer_files: Include tokenizer file hashes in that comparison; when
+                False only vocab size and the EOS and BOS ids are compared.
+            grpc_options: Extra ``grpc.aio`` channel options.
+            wait_ready: Block until the engine is ready before returning.
+            start_health_watcher: Start the background health watch.
+            on_engine_lost: Called once when the engine is declared lost.
+            max_queued_responses: Unread responses a request may queue before it is
+                cancelled as a slow consumer.
+        """
         # Initialize minimal teardown attributes before validation so __del__ -> shutdown()
         # is safe even when __init__ raises early.
         self._closing = False
@@ -900,14 +935,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if self._session is not None:
                 try:
                     await self._session.close(cancel_inflight=True)
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    logger.debug(f"Startup cleanup: session close failed: {close_exc!r}")
                 self._session = None
             if self._channel is not None:
                 try:
                     await self._channel.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    logger.debug(f"Startup cleanup: channel close failed: {close_exc!r}")
                 self._channel = None
             self._control = None
             self._verified_ready = False
@@ -1204,8 +1239,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         if self._closing:
                             try:
                                 await self._session.close(cancel_inflight=True)
-                            except Exception:
-                                pass
+                            except Exception as close_exc:
+                                logger.debug(f"Session close on shutdown failed: {close_exc!r}")
                             return
                     verified_state = self._session.state
                     await self._on_session_reconnected()
@@ -1225,8 +1260,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     if reconnected_new_session or exc.fatal:
                         try:
                             await self._session.close(cancel_inflight=True)
-                        except Exception:
-                            pass
+                        except Exception as close_exc:
+                            logger.debug(f"Session close failed: {close_exc!r}")
                     if self._closing:
                         return
                     if exc.fatal:
@@ -1242,8 +1277,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     if reconnected_new_session and self._session is not None:
                         try:
                             await self._session.close(cancel_inflight=True)
-                        except Exception:
-                            pass
+                        except Exception as close_exc:
+                            logger.debug(f"Session close failed: {close_exc!r}")
                     if self._closing:
                         return
                     ok = False
@@ -1528,6 +1563,23 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     self._frag_states[key] = st
                 if st is not None:
                     res.time_breakdown_metrics = st.feed_time_breakdown(res.time_breakdown_metrics)
+        if step_res.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+            # REQUEST_DONE ends every sequence of the request, so no sibling sequence may
+            # still be waiting for continuation rows.
+            sibling_keys = [k for k in list(self._frag_states) if k[0] == key[0] and k != key]
+            incomplete = [
+                k
+                for k in sibling_keys
+                if self._frag_states[k].plp_active or self._frag_states[k].tb_active
+            ]
+            for sibling_key in sibling_keys:
+                self._frag_states.pop(sibling_key, None)
+            if incomplete and not is_cancelled_row:
+                self._frag_states.pop(key, None)
+                raise EngineProtocolError(
+                    f"Incomplete continuation on sequence {incomplete[0][1]} at REQUEST_DONE "
+                    f"(client_id={step_rsp.client_id})"
+                )
         if st is not None:
             if is_terminal_row and (st.plp_active or st.tb_active):
                 self._frag_states.pop(key, None)

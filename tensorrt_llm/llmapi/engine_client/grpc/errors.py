@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copyreg
 import dataclasses
 import re
 from http import HTTPStatus
@@ -215,6 +216,11 @@ class EngineRequestError(EngineClientError, _BaseRequestError):
         if field:
             prefix = f"[{code_name} field={field}]"
         super().__init__(f"{prefix} {message}" if message else prefix)
+
+    def __reduce__(self) -> tuple[object, ...]:
+        # Rebuild without __init__: ``args`` already holds the formatted message, and
+        # ``__dict__`` holds the structured fields that BaseException.__setstate__ restores.
+        return (copyreg.__newobj__, (type(self), *self.args), self.__dict__.copy())
 
     @property
     def status_code(self) -> HTTPStatus:

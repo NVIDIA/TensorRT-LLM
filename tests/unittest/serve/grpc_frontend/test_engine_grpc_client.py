@@ -1661,6 +1661,32 @@ def test_grpc_proxy_edge_cases_and_contracts(
     )
     assert captured_proxy_kwargs["tokenizer_dir"] is None
     assert captured_proxy_kwargs["verify_tokenizer_files"] is False
+    assert captured_proxy_kwargs["want_iteration_stats"] is False
+
+    # enable_iter_perf_stats on the LLM args opens the session with iteration stats.
+    captured_proxy_kwargs.clear()
+    GenerationExecutor.create(
+        hf_model_dir=tmp_path,
+        model_world_size=8,
+        tokenizer=None,
+        llm_args=SimpleNamespace(tokenizer=None, enable_iter_perf_stats=True),
+        tokenizer_dir=tok_dir,
+    )
+    assert captured_proxy_kwargs["want_iteration_stats"] is True
+
+    # A malformed endpoint fails before any tokenizer download is attempted.
+    def _forbid_hub(tokenizer_spec: str, *, llm_args: object = None) -> Path | None:
+        raise AssertionError("tokenizer download must not run for a malformed endpoint")
+
+    monkeypatch.setattr(_DummyProxy, "_resolve_hub_tokenizer_dir", staticmethod(_forbid_hub))
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "bad host:1")
+    with pytest.raises(ValueError, match="TLLM_ENGINE_ENDPOINT"):
+        GenerationExecutor.create(
+            hf_model_dir=tmp_path,
+            model_world_size=8,
+            tokenizer=None,
+            llm_args=SimpleNamespace(tokenizer="org/other-tokenizer", model="org/model"),
+        )
     monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
 
     # Helper to construct a lightweight proxy instance without starting a real gRPC channel.
@@ -2922,3 +2948,70 @@ def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
     assert finished.wait(timeout=30.0), "shutdown() deadlocked while holding _results_lock"
     with pytest.raises(EngineDeadError):
         pending.result(timeout=10.0)
+
+
+def test_grpc_proxy_review_followups_end_id_pickle_and_fragments() -> None:
+    """Pin end_id stop handling, picklable engine errors, and fragment bounds."""
+    import copy
+    import pickle
+
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import (
+        _MAX_CONTINUATION_ENTRIES,
+        GenerationExecutorGrpcProxy,
+        _FragmentAssemblyState,
+    )
+
+    # Callers that pass every EOS id in stop_token_ids must not send end_id as a stop sequence.
+    tok = _DummyTokenizer()
+    mapper = RequestMapper(CapabilityCache(_make_caps()), tokenizer=tok)
+    sp = SimpleNamespace(end_id=2, stop_token_ids=[2, 7], max_tokens=4)
+    req = mapper.prepare_request(
+        handle=11, prompt_token_ids=[1, 3], sampling_params=sp, validate=True
+    ).request
+    assert req.stop.end_id == 2
+    assert [list(seq.tokens) for seq in req.stop.sequences] == [[7]]
+
+    # Engine errors that reach LLM callers survive pickle and copy with their fields.
+    err = EngineRequestError(
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        "bad value",
+        retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+        field="sampling.top_k",
+        engine_fatal=True,
+    )
+    for clone in (pickle.loads(pickle.dumps(err)), copy.copy(err), copy.deepcopy(err)):
+        assert type(clone) is EngineRequestError
+        assert str(clone) == str(err)
+        assert clone.args == err.args
+        assert clone.code == err.code
+        assert clone.field == err.field
+        assert clone.retry_scope == err.retry_scope
+        assert clone.engine_fatal is True
+        assert clone.status_code == err.status_code
+
+    # A continuation's leading padding counts toward the entry limit.
+    state = _FragmentAssemblyState()
+    first = {
+        "start": _MAX_CONTINUATION_ENTRIES - 1,
+        "ids": [1],
+        "entries": [None],
+        "has_more": True,
+    }
+    assert state.feed_prompt_logprobs(first) is None
+    last = {"start": _MAX_CONTINUATION_ENTRIES, "ids": [2], "entries": [None], "has_more": False}
+    with pytest.raises(EngineProtocolError, match="exceeds limit"):
+        state.feed_prompt_logprobs(last)
+
+    # REQUEST_DONE rejects a sibling sequence that is still waiting for continuation rows.
+    proxy = object.__new__(GenerationExecutorGrpcProxy)
+    pending = _FragmentAssemblyState()
+    pending.plp_active = True
+    proxy._frag_states = {(5, 1): pending}
+    done_flags = wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE
+    step = SimpleNamespace(
+        client_id=5,
+        result=SimpleNamespace(sequence_index=0, row_flags=done_flags, finish_reasons=[]),
+    )
+    with pytest.raises(EngineProtocolError, match="sequence 1 at REQUEST_DONE"):
+        proxy._reassemble_step_fragments(step)
+    assert proxy._frag_states == {}

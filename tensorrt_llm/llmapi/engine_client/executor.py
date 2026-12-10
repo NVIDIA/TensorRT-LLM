@@ -640,7 +640,11 @@ class GenerationExecutor(ABC):
                 raise ValueError(
                     "TLLM_ENGINE_ENDPOINT runs inline detokenization and does "
                     "not support num_postprocess_workers > 0")
-            from .grpc_proxy import GenerationExecutorGrpcProxy
+            from .grpc_proxy import (GenerationExecutorGrpcProxy,
+                                     validate_engine_endpoint)
+
+            # Reject a malformed endpoint before any tokenizer download.
+            validate_engine_endpoint(engine_endpoint)
             raw_tok_dir = args.get("tokenizer_dir")
             if raw_tok_dir is None and llm_args is not None:
                 cand_tok = getattr(llm_args, "tokenizer", None)
@@ -699,6 +703,8 @@ class GenerationExecutor(ABC):
                 hf_model_dir=hf_model_dir,
                 tokenizer_dir=resolved_tok_dir,
                 verify_tokenizer_files=verify_tokenizer_files,
+                want_iteration_stats=bool(
+                    getattr(llm_args, "enable_iter_perf_stats", False)),
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor)
 

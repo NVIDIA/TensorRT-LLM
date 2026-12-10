@@ -474,7 +474,16 @@ class BaseLLM:
                 attach_env) or self._is_remote_engine_frontend
             if self._is_remote_engine_frontend and kwargs.get(
                     "gpus_per_node") is None:
-                kwargs["gpus_per_node"] = max(1, int(tensor_parallel_size))
+                # Cover the whole parallel world so validation never probes GPUs.
+                parallel_sizes = (tensor_parallel_size,
+                                  kwargs.get("pipeline_parallel_size") or 1,
+                                  kwargs.get("context_parallel_size") or 1)
+                if all(
+                        isinstance(size, int) and not isinstance(size, bool)
+                        and size > 0 for size in parallel_sizes):
+                    kwargs["gpus_per_node"] = (parallel_sizes[0] *
+                                               parallel_sizes[1] *
+                                               parallel_sizes[2])
             if kwargs.get("backend") == "pytorch":
                 # This must precede TorchLlmArgs validators and GPU probes.
                 moe_config = kwargs.get("moe_config")

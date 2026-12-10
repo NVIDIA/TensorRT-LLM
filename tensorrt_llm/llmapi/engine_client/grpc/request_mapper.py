@@ -675,6 +675,11 @@ class RequestMapper:
                 user_stop_ids = []
                 for tid in raw_stop_ids:
                     tid_int = int(tid)
+                    if tid_int == end_id:
+                        # end_id already goes out as stop.end_id; also listing it in
+                        # stop.sequences could report STOP_SEQUENCE where the native
+                        # executor reports END_ID.
+                        continue
                     if tid_int in model_eos_set:
                         sp_model_extra_eos.append(tid_int)
                     else:
