@@ -1474,6 +1474,15 @@ class DeepseekV4WeightLoader:
                             "gate_proj": "w1",
                         },
                     )
+                    if allow_partial_loading and _is_forced_full_moe_method(module):
+                        local_ids = set(getattr(module, "initial_local_expert_ids", ()))
+                        if local_ids and not any(
+                            k.split(".", 1)[0].isdigit() and int(k.split(".", 1)[0]) in local_ids
+                            for k in module_weights
+                        ):
+                            if mark_consumed:
+                                weights.mark_consumed(name)
+                            continue
                     _call_child_load_weights(
                         module, [module_weights], allow_partial_loading=allow_partial_loading
                     )
@@ -1498,6 +1507,15 @@ class DeepseekV4WeightLoader:
                             "gate_proj": "w1",
                         },
                     )
+                    if allow_partial_loading and _is_forced_full_moe_method(module):
+                        local_ids = set(getattr(module, "initial_local_expert_ids", ()))
+                        if local_ids and not any(
+                            k.split(".", 1)[0].isdigit() and int(k.split(".", 1)[0]) in local_ids
+                            for k in module_weights
+                        ):
+                            if mark_consumed:
+                                weights.mark_consumed(parent_name)
+                            continue
                     _call_child_load_weights(
                         module, [module_weights], allow_partial_loading=allow_partial_loading
                     )
@@ -1860,14 +1878,19 @@ class DeepseekV4Attention(MLA):
             reduce_output=reduce_output,
             enable_locality_domain_bf16_linear=True,
         )
-        # Pre-allocate the per-head sink buffer before CUDA graph capture so
+        # Pre-allocate the local per-head sink buffer before CUDA graph capture so
         # refit updates it in place without changing its device pointer. Full
         # loads clear mqa.attn_sink back to None when a layer has no sink key.
+        local_heads = (
+            self.num_heads
+            if model_config.mapping.enable_attention_dp
+            else self.num_heads // model_config.mapping.tp_size
+        )
         self.attn_sink = nn.Parameter(
-            torch.zeros(self.num_heads, dtype=torch.float32), requires_grad=False
+            torch.zeros(local_heads, dtype=torch.float32), requires_grad=False
         )
         if getattr(self, "mqa", None) is not None:
-            self.mqa.attn_sink = self.attn_sink
+            setattr(self.mqa, "attn_sink", self.attn_sink)
 
 
 class DeepseekV4Gate(nn.Module):

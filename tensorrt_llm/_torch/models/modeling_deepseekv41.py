@@ -3640,11 +3640,36 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
         return forwarded
 
     def _stage_partial_raw_pairs(self, weights: Dict) -> Dict:
-        """Stage lone halves of V4.1 requant / engram.wkv stems across partial buckets."""
+        """Stage lone halves of V4.1 requant / Engram stems across partial buckets."""
+        pretrained = self.model_config.pretrained_config
+        text = getattr(pretrained, "text_config", pretrained)
+        built = len(getattr(getattr(self.model, "model", None), "layers", ()))
+        keep_mtp_layers = min(1, max(0, built - int(self.config.num_hidden_layers)))
+        load_vision_bias = bool(getattr(text, "use_vision_bias", False))
+        context_only_split = (
+            self.model.model.decoder_replay_split
+            if getattr(getattr(self.model, "model", None), "disagg_context_only", False)
+            else None
+        )
+        context_only_precompute = getattr(
+            getattr(self.model, "model", None), "ced_kv_precompute", False
+        )
         staged = self.model.__dict__.setdefault("_v41_partial_raw_staging", {})
-        paired_tails = (*_V41_REQUANT_STEM_TAILS, ".engram.wkv")
+        paired_tails = (*_V41_REQUANT_STEM_TAILS, ".engram.wkv", ".engram.embed")
         merged: Dict[str, Any] = {}
         for key, value in weights.items():
+            if (
+                _v41_ignore_reason(
+                    key,
+                    keep_mtp_layers=keep_mtp_layers,
+                    load_vision_bias=load_vision_bias,
+                    context_only_split=context_only_split,
+                    context_only_precompute=context_only_precompute,
+                )
+                is not None
+            ):
+                merged[key] = value
+                continue
             suffix = (
                 ".weight"
                 if key.endswith(".weight")
@@ -3734,6 +3759,14 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
                 for sub_key, val in selected.items():
                     t = val if isinstance(val, torch.Tensor) else val[:]
                     bucket[sub_key] = t.detach().cpu().clone()
+                # If a pooling compressor's wkv/wgate halves arrived in separate raw buckets,
+                # fuse them into wkv_gate.weight once both halves are present in staging.
+                for comp_prefix in ("compressor", "indexer.compressor"):
+                    wkv_k, wgate_k = f"{comp_prefix}.wkv.weight", f"{comp_prefix}.wgate.weight"
+                    if wkv_k in bucket and wgate_k in bucket:
+                        bucket[f"{comp_prefix}.wkv_gate.weight"] = torch.cat(
+                            [bucket.pop(wkv_k), bucket.pop(wgate_k)], dim=0
+                        )
                 if isinstance(weights, ConsumableWeightsDict):
                     weights.mark_consumed(name)
                 if not module.missing_checkpoint_keys(bucket):
@@ -4056,10 +4089,8 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         leftover: list[str] = []
         if raw_staged:
             leftover.extend(f"raw:{k}" for k in sorted(raw_staged))
-            raw_staged.clear()
         if attn_staged:
             leftover.extend(f"attn:{k}" for k in sorted(attn_staged))
-            attn_staged.clear()
         if leftover:
             raise ValueError(
                 "DeepSeek-V4.1 partial weight update finished with incomplete staged "

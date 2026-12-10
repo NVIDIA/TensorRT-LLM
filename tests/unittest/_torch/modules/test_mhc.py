@@ -1813,6 +1813,11 @@ def test_mhc_pre_mapping_force_deterministic_dispatch(
         2,
         1,
     ]
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    monkeypatch.setattr(mhc_lowm, "_device_supported", lambda: True)
+    monkeypatch.setattr(mhc_lowm, "split_max_tokens", lambda mega_mhc=True: 16)
+    assert not mhc_lowm.mhc_split_enabled(1, 4096, 4)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

@@ -200,9 +200,20 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
                 return value.to(device=device, dtype=dtype)
 
             for prefix, module in (("vision", self.vision), ("aligner", self.aligner)):
+                sd = module.state_dict()
+                if allow_partial_loading:
+                    unknown = sorted(
+                        key
+                        for key in weights
+                        if key.startswith(f"{prefix}.") and key[len(prefix) + 1 :] not in sd
+                    )
+                    if unknown:
+                        raise ValueError(
+                            f"Unknown DeepSeek-V4.1 {prefix} checkpoint keys: {unknown[:8]}"
+                        )
                 state = {
                     name: load_image_weight(f"{prefix}.{name}", target.shape, target.dtype)
-                    for name, target in module.state_dict().items()
+                    for name, target in sd.items()
                     if not allow_partial_loading or f"{prefix}.{name}" in weights
                 }
                 if state:

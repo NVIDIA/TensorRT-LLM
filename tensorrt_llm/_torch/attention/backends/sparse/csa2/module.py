@@ -530,7 +530,7 @@ class DeepseekV41Attention(nn.Module):
             )
             expected_s_shape = (
                 self.wq_a.weight_scale.shape[0] + self.wkv.weight_scale.shape[0],
-                self.wq_a.weight_scale.shape[1],
+                *self.wq_a.weight_scale.shape[1:],
             )
             # On reload, wq_a and wkv are already row views into the fused buffers so
             # load_attention_weights copied the new bytes in place; preserve storage for CUDA graphs.

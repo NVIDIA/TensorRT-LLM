@@ -3779,7 +3779,6 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
         DeepseekV41ForConditionalGeneration,
     )
     from tensorrt_llm._torch.modules.engram.engram import ShardedFp8MultiHeadEmbedding
-    from tensorrt_llm._torch.pyexecutor.model_loader import _reject_megamoe_deepgemm_update
     from tensorrt_llm.mapping import Mapping
 
     class _FakeNorm(nn.Module):
@@ -4036,16 +4035,70 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     assert torch.equal(vlm.image_start.data, torch.full((4,), 9.0, dtype=torch.bfloat16))
     assert torch.equal(vlm.image_end.data, torch.ones(4, dtype=torch.bfloat16))
     vlm.llm.load_weights.assert_called_once_with(partial_vis, allow_partial_loading=True)
+    with pytest.raises(ValueError, match="Unknown DeepSeek-V4.1 vision checkpoint keys"):
+        model_hooks.call_load_weights(
+            vlm.load_weights,
+            {"vision.unknown_param": torch.zeros(4, dtype=torch.bfloat16)},
+            None,
+            allow_partial_loading=True,
+        )
 
-    # 8. Engram table refuses weight-only write before touching rows; MegaMoE DeepGEMM refit rejected.
+    # 8. Split CSA2 subtree stages across buckets and commits once complete.
+    class _MiniCSA2(v41.DeepseekV41Attention):
+        def __init__(self):
+            nn.Module.__init__(self)
+            self.projection_quantization = "bf16"
+            self.q_norm = _FakeNorm(0.0)
+            self.kv_norm = _FakeNorm(0.0)
+            self.loaded_calls: list[dict[str, torch.Tensor]] = []
+
+        def load_hf_weights(self, renamed: dict[str, torch.Tensor], prefix: str = "") -> None:
+            self.loaded_calls.append(renamed)
+
+    csa2_model = _FakeModel()
+    csa2_attn = _MiniCSA2()
+    csa2_model.model.layers[0].self_attn = csa2_attn
+    csa2_model.pre_reload_weights()
+    model_hooks.call_load_weights(
+        csa2_model.load_weights,
+        {
+            "model.layers.0.self_attn.q_a_layernorm.weight": torch.full(
+                (4,), 2.0, dtype=torch.bfloat16
+            )
+        },
+        None,
+        allow_partial_loading=True,
+    )
+    assert csa2_attn.loaded_calls == []
+    model_hooks.call_load_weights(
+        csa2_model.load_weights,
+        {
+            "model.layers.0.self_attn.kv_a_layernorm.weight": torch.full(
+                (4,), 3.0, dtype=torch.bfloat16
+            )
+        },
+        None,
+        allow_partial_loading=True,
+    )
+    assert len(csa2_attn.loaded_calls) == 1
+    assert set(csa2_attn.loaded_calls[0]) == {"q_norm.weight", "kv_norm.weight"}
+
+    # 9. Engram table refuses weight-only write before touching rows; MegaMoE DeepGEMM rejected
+    #    through both ModelLoader.begin_update_weights() and ModelLoader.reload(partial=True).
     emb = ShardedFp8MultiHeadEmbedding.__new__(ShardedFp8MultiHeadEmbedding)
     with pytest.raises(KeyError, match="scale"):
         emb._load_rows({"weight": torch.zeros(2, 2)})
     from tensorrt_llm._torch.moe.fused_moe.quantization import W4A8MXFP4MXFP8MegaMoEDeepGemmMethod
+    from tensorrt_llm._torch.pyexecutor.model_loader import ModelLoader
 
     mega_holder = nn.Module()
     mega_holder.quant_method = W4A8MXFP4MXFP8MegaMoEDeepGemmMethod.__new__(
         W4A8MXFP4MXFP8MegaMoEDeepGemmMethod
     )
+    ml = ModelLoader.__new__(ModelLoader)
+    ml.weight_mapper = SimpleNamespace(model=mega_holder, begin_update_weights=Mock())
     with pytest.raises(RuntimeError, match="W4A8MXFP4MXFP8MegaMoEDeepGemmMethod"):
-        _reject_megamoe_deepgemm_update(mega_holder, "update weights")
+        ml.begin_update_weights()
+    ml.weight_mapper.begin_update_weights.assert_not_called()
+    with pytest.raises(RuntimeError, match="W4A8MXFP4MXFP8MegaMoEDeepGemmMethod"):
+        ml.reload(mega_holder, {}, allow_partial_loading=True)
