@@ -4595,12 +4595,13 @@ class KvCacheCreator:
                                       and self._joint_reuse_supported())
 
         # Estimation managers are throwaway probes whose pools only hold dummy
-        # requests, so an explicit offload tier would reserve capacity the probe
-        # cannot fill. Encoder-decoder runs skip estimation, so dropping the
-        # cross budgets is defensive.
+        # requests, so an offload tier would reserve capacity the probe cannot
+        # fill. They get no host tier either, whose host memory would otherwise
+        # stay resident after the probe. Encoder-decoder runs skip estimation,
+        # so dropping the cross budgets is defensive.
         if estimating_kv_cache:
             self_kv_cache_config = self._drop_explicit_offload_tier_budgets(
-                self_kv_cache_config)
+                self_kv_cache_config).model_copy(update={"host_cache_size": 0})
             cross_kv_cache_config = self._drop_explicit_offload_tier_budgets(
                 cross_kv_cache_config)
             if not self._skip_est:

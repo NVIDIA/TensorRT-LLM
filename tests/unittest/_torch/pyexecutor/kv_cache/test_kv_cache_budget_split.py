@@ -1141,16 +1141,23 @@ class TestBuildManagersBudgetGates:
         assert target_share + draft_share == total_offload
         assert draft_share < total_offload
 
-    @pytest.mark.parametrize("budget_attr", OFFLOAD_TIER_BUDGET_ATTRS)
-    def test_estimation_managers_drop_explicit_offload_tiers(self, budget_attr, tmp_path):
-        """An explicit offload tier would reserve capacity a probe cannot fill."""
+    @pytest.mark.parametrize("host_cache_size", [20 * GB, None])
+    def test_estimation_managers_drop_their_offload_tiers(self, host_cache_size, tmp_path):
+        """An offload tier would reserve capacity a probe cannot fill, and a host tier, explicit or automatic,
+        would hold host memory past the probe."""
         c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
+        c._kv_cache_config = c._kv_cache_config.model_copy(
+            update={"host_cache_size": host_cache_size}
+        )
 
         c.build_managers({}, estimating_kv_cache=True)
 
         target_config, draft_config = self._configs_passed_to_managers(c)
-        assert getattr(target_config, budget_attr) is None
-        assert getattr(draft_config, budget_attr) is None
+        for config in (target_config, draft_config):
+            assert config.host_cache_size == 0
+            assert config.disk_cache_size is None
+        # The user's config is untouched.
+        assert c._kv_cache_config.host_cache_size == host_cache_size
 
     @pytest.mark.parametrize("estimating_kv_cache", [False, True])
     def test_only_final_managers_get_the_remote_config(
