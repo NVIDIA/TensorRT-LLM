@@ -639,6 +639,5 @@ Neither this job nor full GSM8K runs in L0. Full GSM8K is excluded from all CI l
 See the [nightly staging layout and environment overrides](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/llm-api/gsm8k_eval/README.md#optimized-aggregated-recipe-test).
 Nightly reads the scale file from the recipe unless QA stages a `kv_cache_scales.json`
 beside the checkpoints or sets `TRTLLM_TEST_KV_SCALES_RELATIVE_PATH`.
-On a designated nightly worker, set `TRTLLM_RUN_NVFP4_SERVING_GSM8K100=1` so missing
-assets fail the run. Unconfigured workers skip the optimized recipe; an explicit `0`
-always skips it.
+On a four-GB300 worker, the selected QA test uses the staged checkpoints by default and
+fails if required assets are missing. Set `TRTLLM_RUN_NVFP4_SERVING_GSM8K100=0` to skip it explicitly.

@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 `examples/llm-api/eval_gsm8k.py` evaluates the first N questions (1 to 1,319) of the GSM8K test
 split through an OpenAI-compatible `/v1/chat/completions` endpoint. One implementation of the
 question selection, prompt and request construction, answer extraction and scoring serves both
-manual use and the [Beam baseline accuracy gate](#beam-baseline-accuracy-gate).
+manual use and the [optimized Beam QA test](#optimized-aggregated-recipe-test).
 
 lm-eval schedules chat requests and limits concurrency. The evaluator records each raw reply
 so the gate can check the finish reason, token usage and final-answer channel before scoring.
@@ -209,31 +209,11 @@ restart only when you can establish that the model and evaluation-relevant setti
 are unchanged. Managed mode records its launch settings, but also cannot detect
 weights or a server installation replaced in place.
 
-## Beam baseline accuracy gate
-
-`TestModelingV2BeamFullModelNvfp4Sm103Tp4::test_gsm8k_first100` in
-`tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_accuracy.py`
-uses this evaluator through a managed `trtllm-serve` launch. It requires exactly four visible
-GB300 GPUs and selects the NVFP4 Beam target with `modeling_v2: require`, TP4, BF16 KV cache,
-no speculative decoding, CUDA graphs disabled and overlap scheduling disabled. Batch size and
-request concurrency are both 1.
-
-Stage an authorized target below `LLM_MODELS_ROOT` and set `TRTLLM_TEST_TARGET_RELATIVE_PATH`
-to its relative directory. Stage the pinned dataset at `LLM_MODELS_ROOT/datasets/openai/gsm8k`.
-A selected run fails if required inputs are missing. The gate evaluates the first 100 questions,
-requires at least 95 correct answers and rejects execution errors, timeouts and truncations.
-Its 45-minute test timeout reserves five minutes for cleanup, leaving at most 40 minutes for
-server startup and evaluation. The generated `beam-baseline.yaml` and evaluator outputs are
-written to the test's temporary output directory.
-
-QA selects this gate through `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
-Full 1,319-question GSM8K evaluation remains manual-only.
-
 ## Optimized aggregated recipe test
 
-The separate `tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_nvfp4_serving_gsm8k.py` test uses
+The `tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_nvfp4_serving_gsm8k.py` test uses
 `examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml` with DFlash2 and FP8 KV cache
-on four GB300 GPUs. QA selects it separately in
+on four GB300 GPUs. QA selects it in
 `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
 
 For nightly evaluation, stage the [target and matching drafter](../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md#prerequisites) in
@@ -242,9 +222,8 @@ bundled FP8 scales by default. A staged `kv_cache_scales.json` beside those dire
 The public dataset belongs at `datasets/openai/gsm8k`. QA can override the three
 asset paths with `TRTLLM_TEST_TARGET_RELATIVE_PATH`, `TRTLLM_TEST_DRAFTER_RELATIVE_PATH`
 and `TRTLLM_TEST_KV_SCALES_RELATIVE_PATH`. Relative paths are resolved below the models root.
-The staging directory or a drafter/scale override enables the test. Set
-`TRTLLM_RUN_NVFP4_SERVING_GSM8K100=1` on a designated worker to fail if staging
-is missing, or `0` to skip. An unconfigured worker skips the optimized test.
+When selected on four GB300s, the test uses the staged paths by default and fails if required
+inputs are missing. Set `TRTLLM_RUN_NVFP4_SERVING_GSM8K100=0` to skip it explicitly.
 
 The test renders the recipe and runs the same evaluator with 100 questions and the recipe's `max_batch_size`
 as concurrency. The 45-minute timeout includes a cleanup reserve. Its criterion is at least
