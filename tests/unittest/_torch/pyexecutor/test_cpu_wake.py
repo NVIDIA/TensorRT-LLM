@@ -10,6 +10,7 @@ without it.
 """
 
 import ctypes
+import errno
 import multiprocessing
 import os
 import platform
@@ -389,6 +390,44 @@ def test_close_wakes_and_releases_even_when_the_name_cannot_be_removed(
         assert not os.path.exists(path)
     finally:
         _close_after(waiter, follower)
+        group.unlink()
+
+
+@needs_node_wake
+@pytest.mark.parametrize("unlink_fails", [False, True], ids=["wake", "unlink-and-wake"])
+def test_close_releases_the_mapping_when_the_closing_wake_fails(
+    make_group, monkeypatch, unlink_fails
+) -> None:
+    # The closing FUTEX_WAKE fails after the closed bit is stored. close() still releases the
+    # mapping and raises: the wake's error, or the removal's when that failed too, with the
+    # failed wake noted on it. A second close() is harmless. Fail-before: the failed wake raised
+    # before the mapping was released, and replaced the removal's error.
+    group = make_group("python")
+    futex = cpu_wake._futex
+
+    def failing_wake(address, op, value, timeout):
+        if op == cpu_wake._FUTEX_WAKE:
+            return -errno.EIO
+        return futex(address, op, value, timeout)
+
+    def refuse(name: str) -> None:
+        raise PermissionError(f"cannot remove {name}")
+
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(cpu_wake, "_futex", failing_wake)
+            if unlink_fails:
+                patched.setattr(os, "unlink", refuse)
+            with pytest.raises(OSError) as raised:
+                group.close()
+        if unlink_fails:
+            assert isinstance(raised.value, PermissionError)
+            assert any("closing wake also failed" in note for note in raised.value.__notes__)
+        else:
+            assert raised.value.errno == errno.EIO
+        assert group._memory.closed
+        group.close()
+    finally:
         group.unlink()
 
 
