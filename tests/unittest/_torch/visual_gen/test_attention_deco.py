@@ -1890,19 +1890,25 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
         visual_weight=0.7,
     )
     k_mean_alias = ws_sm[: 2 * num_heads * 128 * 4].view(torch.float32).view(2, num_heads, 128)
-    with pytest.raises(ValueError, match="k_mean overlaps the preparation workspace"):
-        deco_attention.prepare(
-            q,
-            k,
-            v,
-            ws_sm,
-            "fp8",
-            (16, 16),
-            grams=grams_tmp,
-            qk="mxfp8",
-            qk_smoothing=True,
-            k_mean=k_mean_alias,
-        )
+    for bad_k_mean, match in (
+        (None, "qk_smoothing with grams requires k_mean"),
+        (torch.zeros((2, num_heads, 128), dtype=torch.bfloat16, device=device), "qk_smoothing with grams requires k_mean"),
+        (torch.zeros((2, num_heads + 1, 128), dtype=torch.float32, device=device), "qk_smoothing with grams requires k_mean"),
+        (k_mean_alias, "k_mean overlaps the preparation workspace"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            deco_attention.prepare(
+                q,
+                k,
+                v,
+                ws_sm,
+                "fp8",
+                (16, 16),
+                grams=grams_tmp,
+                qk="mxfp8",
+                qk_smoothing=True,
+                k_mean=bad_k_mean,
+            )
 
     # 3. Monotonic compensation accuracy across both batch elements with NaN-filled padded tails.
     lens = (800, 960)
@@ -1941,8 +1947,19 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
         )
         out = _backend(num_heads, recipe).forward(q, k_nan, v_nan, key_padding_mask=mask)
         errs_by_cfg[(qk_dtype, rank)] = _rel_errs(out)
-    # Every compensated MXFP8 rank beats uncompensated MXFP8 (0, 0), and NVFP4 (64, 64) beats (32, 32).
+    # Every compensated MXFP8 rank beats uncompensated MXFP8 (0, 0), NVFP4 (64, 64) beats (32, 32),
+    # and every configuration stays within a tight absolute tolerance against FP32 SDPA on both samples.
+    abs_limits = {
+        ("nvfp4", (32, 32)): 0.14,
+        ("nvfp4", (64, 64)): 0.12,
+        ("mxfp8", (0, 0)): 0.06,
+        ("mxfp8", (16, 16)): 0.05,
+        ("mxfp8", (32, 32)): 0.05,
+        ("mxfp8", (16, 32)): 0.05,
+    }
     for b in range(2):
+        for cfg, limit in abs_limits.items():
+            assert errs_by_cfg[cfg][b] < limit, f"b={b} {cfg}: {errs_by_cfg[cfg][b]} >= {limit}"
         assert errs_by_cfg[("nvfp4", (64, 64))][b] < errs_by_cfg[("nvfp4", (32, 32))][b]
         for rank in ((16, 16), (32, 32), (16, 32)):
             assert errs_by_cfg[("mxfp8", rank)][b] < errs_by_cfg[("mxfp8", (0, 0))][b]
@@ -1970,8 +1987,8 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
 
     # 4. Main-launch + cluster_m=2 multicast for MXFP8 (16, 16) and NVFP4 (64, 64).
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-    mc_b, mc_s, mc_h = 1, 512, max(2, ((sm_count // 2) // 2) * 2)
-    n_full, n_tail, _ = fp8pv_launch.split_plan(mc_b, mc_s, mc_h, sm_count)
+    mc_b, mc_s, mc_h = 1, 512, max(2, ((sm_count + 3) // 4) * 2)
+    _, n_full, _ = fp8pv_launch.split_plan(mc_s, mc_h, mc_b, sm_count)
     assert n_full > 0 and n_full % 2 == 0 and min(sm_count, n_full) % 2 == 0
     assert ((mc_s + 255) // 256) % 2 == 0
     q_mc, k_mc, v_mc = _random_qkv(mc_b, mc_s, mc_h, device, q_scale=4.0, seed=3)
