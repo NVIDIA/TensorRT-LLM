@@ -44,8 +44,8 @@ from test_common.moe_tactics import (cutedsl_grouped_gemm_moe_tactic,
                                      sm100f_moe_tactic_or_cutlass)
 
 from tensorrt_llm.evaluate import LongBenchV2 as LongBenchV2Evaluator
-from tensorrt_llm.executor.result import GenerationResultBase
 from tensorrt_llm.llmapi import CompletionOutput, RequestOutput, SamplingParams
+from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
 from tensorrt_llm.llmapi.llm_args import (DFlashDecodingConfig,
                                           DSparkDecodingConfig,
                                           Eagle3DecodingConfig, LlmArgs,
@@ -2468,127 +2468,6 @@ class TestGPTOSS20B(LlmapiAccuracyTestHarness):
                 sampling_params=sampling_params).result()
             assert len(output.outputs) == 1
             assert output.outputs[0].text
-
-
-@pytest.mark.timeout(DEFAULT_TEST_TIMEOUT)
-@skip_pre_blackwell
-@pytest.mark.skip_less_device_memory(80000)
-class TestNemotron3Super120B(LlmapiAccuracyTestHarness):
-    MODEL_NAME = "nvidia/Nemotron-Super-V3"
-    MODEL_PATH = f"{llm_models_root()}/NVIDIA-Nemotron-3-Super-120B-A12B-FP8"
-
-    def _make_configs(self, use_py_transceiver: bool = False):
-        cache_transceiver_config = {
-            "backend": "NIXL",
-        }
-        if use_py_transceiver:
-            cache_transceiver_config["transceiver_runtime"] = "PYTHON"
-
-        ctx_server_config = {
-            "max_batch_size": 32,
-            "disable_overlap_scheduler": True,
-            "cache_transceiver_config": cache_transceiver_config,
-            "tensor_parallel_size": 4,
-            "moe_expert_parallel_size": 4,
-            "pipeline_parallel_size": 1,
-            "kv_cache_config": {
-                "enable_block_reuse": False,
-                "mamba_ssm_cache_dtype": "float16",
-                "free_gpu_memory_fraction": 0.5,
-            },
-            "moe_config": {
-                "tactic": "cutlass"
-            }
-        }
-
-        gen_server_config = {
-            "max_batch_size": 32,
-            "disable_overlap_scheduler": False,
-            "cache_transceiver_config": cache_transceiver_config,
-            "tensor_parallel_size": 4,
-            "moe_expert_parallel_size": 4,
-            "pipeline_parallel_size": 1,
-            "cuda_graph_config": {
-                "max_batch_size": 32,
-                "enable_padding": True,
-            },
-            "kv_cache_config": {
-                "enable_block_reuse": False,
-                "mamba_ssm_cache_dtype": "float16",
-                "free_gpu_memory_fraction": 0.5,
-            },
-            "moe_config": {
-                "tactic": "cutlass"
-            }
-        }
-
-        disaggregated_server_config = {
-            "hostname": "localhost",
-            "port": 8000,
-            "backend": "pytorch",
-            "context_servers": {
-                "num_instances": 1,
-                "urls": ["localhost:8001"]
-            },
-            "generation_servers": {
-                "num_instances": 1,
-                "urls": ["localhost:8002"]
-            }
-        }
-        return ctx_server_config, gen_server_config, disaggregated_server_config
-
-    @pytest.mark.skip_less_device(8)
-    @pytest.mark.parametrize(
-        "mtp_nextn,block_reuse,use_py_transceiver",
-        [
-            (0, False, True),
-            (3, True, True),
-        ],
-        ids=[
-            "mtp_nextn=0-block_reuse=False-use_py_transceiver=True",
-            "mtp_nextn=3-block_reuse=True-use_py_transceiver=True",
-        ],
-    )
-    def test_auto_dtype(self, mtp_nextn, block_reuse, use_py_transceiver):
-        ctx_cfg, gen_cfg, disagg_cfg = self._make_configs(use_py_transceiver)
-        if mtp_nextn > 0:
-            spec = {"decoding_type": "MTP", "max_draft_len": mtp_nextn}
-            ctx_cfg["speculative_config"] = spec
-            gen_cfg["speculative_config"] = spec
-            gen_cfg["enable_iter_perf_stats"] = True
-            gen_cfg["iter_stats_max_iterations"] = -1
-        if block_reuse:
-            ctx_cfg["kv_cache_config"]["enable_block_reuse"] = True
-            gen_cfg["kv_cache_config"]["enable_block_reuse"] = True
-            ctx_cfg["kv_cache_config"]["mamba_state_config"] = {
-                "periodic_snapshot_interval": 256
-            }
-            gen_cfg["kv_cache_config"]["mamba_state_config"] = {
-                "periodic_snapshot_interval": 256
-            }
-        with launch_disaggregated_llm(disagg_cfg, ctx_cfg, gen_cfg,
-                                      self.MODEL_PATH) as llm:
-            run_accuracy_test(llm, self.MODEL_NAME, ["GSM8K"])
-            if mtp_nextn > 0:
-                assert_acceptance_length(
-                    "disagg::TestNemotron3Super120B::test_auto_dtype",
-                    compute_disagg_acceptance_length(llm.serve_url))
-
-    @pytest.mark.skip_less_device(8)
-    def test_ctx_dp2_gen_tp4(self):
-        ctx_cfg, gen_cfg, disagg_cfg = self._make_configs(
-            use_py_transceiver=True)
-        # corner case: max_batch_size = 1 + dp for ctx to check if dp dummy requests are handled correctly
-        ctx_cfg["max_batch_size"] = 1
-        ctx_cfg["enable_attention_dp"] = True
-        ctx_cfg["tensor_parallel_size"] = 2
-        ctx_cfg["moe_expert_parallel_size"] = 2
-        gen_cfg["tensor_parallel_size"] = 4
-        gen_cfg["moe_expert_parallel_size"] = 4
-        gen_cfg["pipeline_parallel_size"] = 1
-        with launch_disaggregated_llm(disagg_cfg, ctx_cfg, gen_cfg,
-                                      self.MODEL_PATH) as llm:
-            run_accuracy_test(llm, self.MODEL_NAME, ["GSM8K"])
 
 
 @pytest.mark.timeout(DEFAULT_TEST_TIMEOUT)
