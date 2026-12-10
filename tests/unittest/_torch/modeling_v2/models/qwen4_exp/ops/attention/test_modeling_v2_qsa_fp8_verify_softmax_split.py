@@ -109,6 +109,6 @@ def test_split_is_deterministic_and_replays() -> None:
 def test_switch_default_off() -> None:
     assert _verify_module.SOFTMAX_SPLIT_ENV == "TRTLLM_QWEN4_EXP_DP_GQA_SOFTMAX_SPLIT"
     if os.environ.get(_verify_module.SOFTMAX_SPLIT_ENV) is None:
-        assert _verify_module.SOFTMAX_SPLIT
+        assert not _verify_module.SOFTMAX_SPLIT
     assert not _verify_module._softmax_split_fits(5, 12)
     assert not _verify_module._softmax_split_fits(4, 17)

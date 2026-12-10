@@ -27,23 +27,6 @@ _VEC = _cf._VEC
 
 
 @_du
-def _ld_bf16_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        _lv.inline_asm(
-            _TT.f32(),
-            [addr.ir_value(loc=loc, ip=ip)],
-            "{ .reg .b16 h; ld.global.nc.u16 h, [$1]; cvt.f32.bf16 $0, h; }",
-            "=f,l",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=_lv.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@_du
 def _ld_bf16_f32_coh(addr: Int64, *, loc=None, ip=None) -> Float32:
     """Coherent (non-.nc) load with side effects so ptxas/LLVM cannot hoist above griddepcontrol_wait()."""
     return Float32(
@@ -176,13 +159,14 @@ def _hc_inj_spp1_k(
     pb = cutlass.Array(Float32, 2 * n_b, space=cutlass.AddressSpace.smem, alignment=16)
     red = cutlass.Array(Float32, _RED_W, space=cutlass.AddressSpace.smem, alignment=16)
 
-    # Load hc, norm weight & inject BEFORE PDL wait (all ready before producer!)
-    xw = _hn._ldg_v4(hc_b + (row64 * Int64(s_hc) + Int64(s_idx) * Int64(N) + col) * 2, one)
+    # Only static norm weights may be loaded before PDL wait; hc and inject can be written by the
+    # immediate predecessor (e.g. MTP `fc_h` writing `x_h`) and must be read coherently after wait.
     ww = _hn._ldg_v4(w_b + (Int64(s_idx) * Int64(N) + col) * 2, one)
-    g = _ld_bf16_f32(inj_b + (row64 * Int64(s_inj) + Int64(s_idx)) * 2)
     if cutlass.const_expr(PDL):
         cute.arch.griddepcontrol_wait()
 
+    xw = _hn._ldg_v4(hc_b + (row64 * Int64(s_hc) + Int64(s_idx) * Int64(N) + col) * 2, one)
+    g = _ld_bf16_f32_coh(inj_b + (row64 * Int64(s_inj) + Int64(s_idx)) * 2)
     bv = _hn._vals(_hn._ldg_v4(blk_b + (row64 * Int64(s_blk) + col) * 2, one))
     if cutlass.const_expr(WITH_SHARED):
         sg = _hn._sigmoid(_ld_bf16_f32_coh(gate_b + row64 * Int64(s_gate) * 2))
@@ -325,9 +309,7 @@ def _hc_inj_spp1_pf_k(
     pb = cutlass.Array(Float32, 2 * n_b, space=cutlass.AddressSpace.smem, alignment=16)
     red = cutlass.Array(Float32, _RED_W, space=cutlass.AddressSpace.smem, alignment=16)
 
-    xw = _hn._ldg_v4(hc_b + (row64 * Int64(s_hc) + Int64(s_idx) * Int64(N) + col) * 2, one)
     ww = _hn._ldg_v4(w_b + (Int64(s_idx) * Int64(N) + col) * 2, one)
-    g = _ld_bf16_f32(inj_b + (row64 * Int64(s_inj) + Int64(s_idx)) * 2)
 
     cta_id = row * Int32(HC) + s_idx
     n_ctas = rows_g * Int32(HC)
@@ -382,6 +364,8 @@ def _hc_inj_spp1_pf_k(
     if cutlass.const_expr(PDL):
         cute.arch.griddepcontrol_wait()
 
+    xw = _hn._ldg_v4(hc_b + (row64 * Int64(s_hc) + Int64(s_idx) * Int64(N) + col) * 2, one)
+    g = _ld_bf16_f32_coh(inj_b + (row64 * Int64(s_inj) + Int64(s_idx)) * 2)
     bv = _hn._vals(_hn._ldg_v4(blk_b + (row64 * Int64(s_blk) + col) * 2, one))
     if cutlass.const_expr(WITH_SHARED):
         sg = _hn._sigmoid(_ld_bf16_f32_coh(gate_b + row64 * Int64(s_gate) * 2))

@@ -273,9 +273,7 @@ def test_shared_quarter_build(monkeypatch, served, inter, built, warns):
     if got is not None:
         q = inter // 4
         assert got.inter_q == q and len(got.quarters) == 2
-        assert tuple(got.zero_shared.shape) == (max(built), core.hidden)
-        assert not got.zero_shared.any()
-        assert tuple(got.zero_gate.shape) == (max(built), 1) and not got.zero_gate.any()
+        assert got.zero_shared is None and got.zero_gate is None
 
 
 def test_shared_quarter_weights_take_this_ranks_rows():
@@ -317,9 +315,7 @@ def test_moe_block_runs_the_quarter_and_hands_zeros(monkeypatch):
         assert routed == "summed"
         if quarter:
             assert seen == [("quarter", "quarter gate")]
-            assert tuple(sh.shape) == (rows, 4) and tuple(gate.shape) == (rows, 1)
-            assert sh.data_ptr() == zero.data_ptr() and gate.data_ptr() == zero_gate.data_ptr()
-            assert not sh.any() and not gate.any()
+            assert sh is None and gate is None
         else:
             assert seen == [None] and (sh, gate) == ("whole", "whole gate")
 

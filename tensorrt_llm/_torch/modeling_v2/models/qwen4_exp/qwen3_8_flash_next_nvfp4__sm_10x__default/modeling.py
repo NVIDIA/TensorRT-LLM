@@ -500,6 +500,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion import (  # noqa: E501
     cute_dsl_nvfp4_gather_grouped_gemm_act_fusion,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.cute_dsl_nvfp4_grouped_gemm import (
+    cute_dsl_nvfp4_grouped_gemm,  # noqa: F401
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.dep_lamport_pack_gather import (
     PackGather as _PackGather,
 )
@@ -5531,9 +5534,15 @@ def _dp_pack_block(
     out = _route_front_run(core, st, None, L, layer, None, None, not fin, (xq, xsf, ids, wts))
     partial = _Unfinalized(out[0], wts, st.views[g][layer][0].view(g, core.topk)) if fin else out[0]
     if rsi is not None:
-        fused = _rs_inject_tail(core, rsi, rs_next, lambda: forked[0], main, side, pf_cfg=pf_cfg)(
-            partial
-        )
+        fused = _rs_inject_tail(
+            core,
+            rsi,
+            rs_next,
+            lambda: forked[0],
+            main,
+            side,
+            **({"pf_cfg": pf_cfg} if pf_cfg is not None else {}),
+        )(partial)
         if fused is not None:
             return fused, True
     return dep_lamport_round_trip(partial, core._lamport_trip, True), False
@@ -5754,10 +5763,18 @@ def _inproj_release_build(core, device) -> dict | None:
                     f"{core.dp_rank}; those row counts keep the stock forms"
                 )
             if bad:
-                logger.warning(
-                    f"{DP_INPROJ_RELEASE_ENV}: the bf16 mid-rows GEMM of a {geom[0]} x {geom[1]} "
-                    f"input projection {bad} at rank {core.dp_rank}; skipping this geometry"
-                )
+                if _tep_inproj and not _dp_decode_rank(core, device):
+                    logger.warning(
+                        f"{DP_INPROJ_RELEASE_ENV}: the bf16 mid-rows GEMM of a {geom[0]} x {geom[1]} "
+                        f"input projection {bad} at rank {core.dp_rank}; skipping this geometry"
+                    )
+                else:
+                    logger.warning(
+                        f"{DP_INPROJ_RELEASE_ENV}: the bf16 mid-rows GEMM of a {geom[0]} x {geom[1]} "
+                        f"input projection {bad} at rank {core.dp_rank}; every site and input "
+                        "projection keeps the stock forms"
+                    )
+                    return None
         if checked[geom][0]:
             continue
         for rows in checked[geom][1]:
@@ -10145,7 +10162,6 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
     precompiles the stack-final `combine=False` rows-pair kernel so CUDA graph capture never JITs."""
     on = _switch(TEP_FINAR_SHARED_ENV, default=True)
     n_shards = getattr(core, "attn_tp_size", _TEP_FINAR_QUARTERS)
-    q = core.shared_inter // n_shards
     served = tuple(r for r in _TEP_FINAR_SHARED_ROWS if r in rows) if on else None
     import torch.distributed as _dist_sh
 
@@ -10158,6 +10174,7 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
             )
     if not on:
         return None
+    q = core.shared_inter // n_shards
     why = None
     if q * n_shards != core.shared_inter or q % 8:
         why = f"shared intermediate {core.shared_inter} is not {n_shards} shards of a multiple of 8"
@@ -10171,7 +10188,7 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
     quarters = {
         L.sh_gug.data_ptr(): _tep_finar_quarter_weights(core, L, rank) for L in core._decode._layers
     }
-    if core.hc_decode_pairs:
+    if getattr(core, "hc_decode_pairs", False):
         # Precompile stack-final (`n_cols=core.hc_lowrank`, `combine=False`) so CUDA-graph capture
         # never misses the CuTe-DSL JIT cache when `_moe` returns `(routed, None)`.
         S = core._decode._stack
@@ -11029,7 +11046,7 @@ def _tep_finar_serves(core, fin: _TepFinar, x, L: _LayerWeights, fp4, router_mm)
     only, the same on every rank."""
     st = core._route_front
     rows = x.shape[0]
-    _max_r = 64 if core.attn_tp_size >= 8 else _TEP_FINAR.MAX_ROWS
+    _max_r = 64 if getattr(core, "attn_tp_size", 4) >= 8 else _TEP_FINAR.MAX_ROWS
     return (
         rows <= _max_r
         and rows in fin.rows
@@ -13024,7 +13041,13 @@ def _moe_block(
             side,
             **(
                 {"pre_gug": _pre_gug}
-                if (not forked and not (decode_gemm is not None and L.sh_gu_g is not None))
+                if (
+                    not forked
+                    and getattr(pk, "rs_gug_w", None) is not None
+                    and _PACK_FUSED_RS
+                    and x.shape[0] >= 128
+                    and not (decode_gemm is not None and L.sh_gu_g is not None)
+                )
                 else {}
             ),
             **({"pf_cfg": pf_cfg} if pf_cfg is not None else {}),
@@ -14174,10 +14197,18 @@ def _sparse_gqa(
         rowtile_min_rows = _ROWTILE_MIN_ROWS
     if kv.k_scale is None:
         if query_positions is not None and q.shape[0] >= rowtile_min_rows:
+            _rt_kw = {}
+            if fp8_plan is not None:
+                _rt_kw["fp8_plan"] = fp8_plan
+            if topk_indices is not None:
+                _rt_kw["topk_indices"] = topk_indices
+            if seq_lens_q is not None:
+                _rt_kw["seq_lens_q"] = seq_lens_q
+            if fp8_meta_cache is not None:
+                _rt_kw["fp8_meta_cache"] = fp8_meta_cache
             out = _sparse_gqa_rowtile(
                 core, kv, q, block_table, selected, request_indices, tpb, query_positions,
-                fp8_pages, rowtile_out, fp8_plan=fp8_plan, topk_indices=topk_indices,
-                seq_lens_q=seq_lens_q, fp8_meta_cache=fp8_meta_cache,
+                fp8_pages, rowtile_out, **_rt_kw,
             )  # fmt: skip
             if out is None:
                 _ctx_form("row-tile declined, per-row kernel", q.shape[0])
@@ -14902,15 +14933,16 @@ class PrefillTarget:
             qkv.copy_(proj[:, : core.qkv_width])
         if step.stage:
             core.spec_rollback.stage_index(core._bound.pools.position_cache)
+        _ple = getattr(step, "ple", ())
         _index_plane(
             core,
             proj,
             i,
             L,
             (req_idx, logical, block_table, tokens_per_block, coords),
-            si_all=step.ple[2],
+            si_all=_ple[2] if len(_ple) > 2 else None,
             stage=step.stage,
-            inforward=step.inforward,
+            inforward=getattr(step, "inforward", None),
             num_ctx=step.attn["num_ctx_tokens"],
         )
 
@@ -14967,6 +14999,7 @@ class PrefillTarget:
                     step.attn["predicted_tokens_per_seq"],
                 )
                 parts = []
+            _fp8_plans = getattr(step, "fp8_plans", None)
             if parts and step.fp8_groups is not None:
                 _ctx_form("fp8 context groups", num_ctx)
                 # The context rows a scratch-sized group of requests at a time.
@@ -14981,7 +15014,7 @@ class PrefillTarget:
                         True,
                         pages,
                         _FP8_GROUP_ROWTILE_MIN_ROWS,
-                        step.fp8_plans[g] if step.fp8_plans else None,
+                        _fp8_plans[g] if _fp8_plans else None,
                     )
                     for g, (lo, hi, pages) in enumerate(step.fp8_groups)
                 ] + [(lo, hi, context_rows, None, None, None) for lo, hi, context_rows in parts[1:]]
@@ -14993,11 +15026,13 @@ class PrefillTarget:
                         context_rows,
                         step.fp8_pages,
                         None,
-                        step.fp8_plans[0] if (context_rows and step.fp8_plans) else None,
+                        _fp8_plans[0] if (context_rows and _fp8_plans) else None,
                     )
                     for lo, hi, context_rows in parts
                 ]
-            _use_fcache = _CTX_FP8_META_CACHE
+            _use_fcache = (
+                _CTX_FP8_META_CACHE and getattr(kv.k, "dtype", None) == torch.float8_e4m3fn
+            )
             if _use_fcache and (
                 not hasattr(self, "_fp8_rt_cache_step") or self._fp8_rt_cache_step is not step
             ):
@@ -15018,6 +15053,15 @@ class PrefillTarget:
                     )
                 else:
                     _fcache = None
+                _gqa_kw = {}
+                if fp8_plan is not None:
+                    _gqa_kw["fp8_plan"] = fp8_plan
+                if context_rows and topk_indices is not None:
+                    _gqa_kw["topk_indices"] = topk_indices[lo:hi]
+                if context_rows and seq_lens_q is not None:
+                    _gqa_kw["seq_lens_q"] = seq_lens_q[lo:hi]
+                if _fcache is not None:
+                    _gqa_kw["fp8_meta_cache"] = _fcache
                 out = _sparse_gqa(
                     core,
                     kv,
@@ -15030,14 +15074,12 @@ class PrefillTarget:
                     pages,
                     rowtile_out=direct,
                     rowtile_min_rows=rowtile_min_rows,
-                    fp8_plan=fp8_plan,
-                    topk_indices=topk_indices[lo:hi] if context_rows else None,
-                    seq_lens_q=seq_lens_q[lo:hi] if context_rows else None,
-                    fp8_meta_cache=_fcache,
+                    **_gqa_kw,
                 )
                 if direct is None or out.data_ptr() != direct.data_ptr():
                     attn_out[lo:hi].copy_(torch.reshape(out, [hi - lo, core.q_width]))
-            if _use_fcache and core.attn_layers and i == core.attn_layers[-1]:
+            _attn_layers = getattr(core, "attn_layers", None)
+            if _use_fcache and _attn_layers and i == _attn_layers[-1]:
                 # Release step-level FP8 rowtile scratch immediately after the last attention layer
                 # (essential during breakable prefill CUDA graph replay, where forward() does not run).
                 self._fp8_rt_caches.clear()
@@ -15057,7 +15099,7 @@ class PrefillTarget:
                 **step.attn,
                 **_CALL_CONSTANTS,
             )
-        if num_tokens < step.physical_tokens:
+        if num_tokens < getattr(step, "physical_tokens", num_tokens):
             attn_out[num_tokens:].zero_()
 
     def _gdn_block(self, x, i, L, core_out) -> torch.Tensor:
@@ -15223,7 +15265,7 @@ class PrefillTarget:
                 has_initial_state=hi_all,
                 linear_gate=True,
             )
-        if num_tokens < step.physical_tokens:
+        if num_tokens < getattr(step, "physical_tokens", num_tokens):
             out[:, num_tokens:].zero_()
 
     def _gdn_inforward(self, mq, a, b, L, i, qsl, si, hi, out, num_tokens) -> None:
@@ -17314,7 +17356,16 @@ class DecodeTarget:
         M = core._mtp
         dt, dev = x.dtype, x.device
         proj, q_index = self._mtp_attn_front(
-            x, md, draft, rows, reuse, pos3, coords, gemm, p=0 if core.one_rank else p, step_p=p
+            x,
+            md,
+            draft,
+            rows,
+            reuse,
+            pos3,
+            coords,
+            gemm,
+            p=0 if core.one_rank else p,
+            **({"step_p": p} if getattr(core, "hot_compact_index", False) else {}),
         )
         qkv_view, gate, _ = torch.split(
             proj, [core.qkv_width, core.q_width, core.index_scratch_width], 1
@@ -18658,7 +18709,15 @@ class DecodeTarget:
             # multi-rank core past it (a rank's own row counts and collectives are unchanged).
             gemm = core.decode_mm if md.is_cuda_graph else cublas_mm
             proj, q_index = self._mtp_attn_front(
-                mixed, md, draft, rows, reuse, pos3, coords, gemm, step_p=p
+                mixed,
+                md,
+                draft,
+                rows,
+                reuse,
+                pos3,
+                coords,
+                gemm,
+                **({"step_p": p} if getattr(core, "hot_compact_index", False) else {}),
             )
             attn = self._mtp_attention_tp(
                 md, step, draft, layer_idx, proj, q_index, rows, gen_seqs, p, sparse, share,

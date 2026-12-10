@@ -358,14 +358,18 @@ def test_inproj_release_gemm_is_bitwise_the_stock_entry(geom):
     gen = torch.Generator(device=dev).manual_seed(n)
     w = (torch.randn(n, k, generator=gen, device=dev) * k**-0.5).to(torch.bfloat16)
     x = torch.randn(256, k, generator=gen, device=dev).to(torch.bfloat16)
-    attn = geom == (14080, 2560)
+    max_rows = max(b for b, _, _ in M._INPROJ_RELEASE_PLANS[geom])
+    is_dp_gdn = geom == (16480, 2560)
+    min_rows = 20 if geom in ((14080, 2560), (16480, 2560)) else 33
     for rows in (20, 28, 48, 64, 65, 72, 80, 96, 97, 120, 128, 144, 224, 256):
+        if not (min_rows <= rows <= max_rows):
+            continue
         mpad, plan = M._inproj_plan(n, k, rows)
         got = M._inproj_mm(x[:rows], M._InProj(0, w, mpad, plan))
-        if attn:
-            ref = M._decode_projection(x[:rows], w.t())
-        else:
+        if is_dp_gdn:
             ref = M.low_m_bf16_mm(x[:rows], w.t(), M._DECODE_PROJ_PDL)
+        else:
+            ref = M._decode_projection(x[:rows], w.t())
         torch.cuda.synchronize()
         bad = int((got.view(torch.int16) != ref.view(torch.int16)).sum())
         assert bad == 0, f"{geom} at {rows} rows (MMA N {mpad}): {bad} elements differ"
