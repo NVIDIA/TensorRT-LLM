@@ -2275,6 +2275,61 @@ def test_qwen3vl_video_digest_includes_sampled_frames() -> None:
 
 
 @pytest.mark.cpu_only
+def test_qwen2_5_clip_is_keyed_by_the_metadata_of_its_slot() -> None:
+    from tensorrt_llm.inputs.multimodal_data import MultimodalHasher, VideoData
+
+    processor = _make_qwen_media_processor("qwen2.5")
+    frames = np.random.default_rng(1210).integers(0, 256, (8, 64, 64, 3), dtype=np.uint8)
+    clips = [VideoData(frames, {"fps": 2})] * 3
+    refs = [("video", slot) for slot in range(len(clips))]
+    prompt = "<|vision_start|><|video_pad|><|vision_end|>" * len(clips)
+    # At 2 fps the frame planner keeps all 8 frames of a slow clip and 4 of a fast one.
+    slow, fast = {"total_num_frames": 8, "fps": 2}, {"total_num_frames": 8, "fps": 4}
+    reordered = {"fps": 2, "total_num_frames": 8}
+    sampling = {"do_sample_frames": True, "fps": 2}
+
+    def keys(options, expected_grid_t=None):
+        if expected_grid_t is not None:
+            processed = processor._preprocess(prompt, {"video": clips}, copy.deepcopy(options))
+            assert processed["video_grid_thw"][:, 0].tolist() == expected_grid_t
+        inputs = {"multi_modal_data": {"video": clips}, "mm_processor_kwargs": options}
+        scopes = MultimodalHasher.item_scopes(processor, inputs, refs)
+        return [scopes[ref] for ref in refs]
+
+    def request(metadata, nested):
+        values = {**sampling, "video_metadata": metadata}
+        return {"videos_kwargs": values} if nested else values
+
+    for nested in (True, False):
+        # Equal metadata gives one key in every slot, in any key order.
+        first, second, third = keys(request([slow, fast, reordered], nested), [4, 2, 4])
+        assert first == third != second
+        # A list of lists is flattened.
+        first, second, third = keys(request([[slow], [fast, reordered]], nested), [4, 2, 4])
+        assert first == third != second
+        with pytest.raises(ValueError, match="1 records for 3 videos"):
+            processor._preprocess(prompt, {"video": clips}, request(slow, nested))
+    # Without a metadata override the clip has one key in every slot.
+    first, second, third = keys({})
+    assert first == second == third
+    marker = {**sampling, "video_metadata": "__empty__"}
+    duplicate = {"video_metadata": [slow, slow, fast], "videos_kwargs": marker}
+    with pytest.raises(ValueError, match="video_metadata was specified both directly"):
+        processor._preprocess(prompt, {"video": clips}, duplicate)
+    # A NumPy number computes in its own precision: its slot is not shared.
+    typed = {"total_num_frames": 8, "fps": np.float32(2)}
+    first, second, third = keys(request([typed, typed, slow], nested=False))
+    assert len({first, second, third}) == 3
+    # The frame planner supplies each record, even when the processor has default metadata.
+    processor.processor.video_processor.video_metadata = [slow, fast, slow]
+    first, second, third = keys(dict(sampling), [4, 4, 4])
+    assert first == second == third
+    options = {"video_metadata": [slow] * 3, "videos_kwargs": dict(sampling)}
+    first, second, third = keys(options, [4, 4, 4])
+    assert first == second == third
+
+
+@pytest.mark.cpu_only
 def test_exaone4_5_image_input_gets_pixels_and_identity() -> None:
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash
 

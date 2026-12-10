@@ -444,14 +444,15 @@ class MultimodalHasher:
                 formats = [_media_format(frame) for frame in frames]
                 if len(items) > 1:
                     for frame, fmt in zip(frames, formats):
-                        # HF infers channels first when the leading image dimension is 1 or 3.
+                        # HF reads a dimension of 1 or 3 as the channel axis, and a
+                        # processor can change the layout of a frame before that.
                         if isinstance(frame, Image.Image):
-                            leading_dim = frame.height
-                        elif isinstance(frame, (np.ndarray, torch.Tensor)) and frame.ndim >= 3:
-                            leading_dim = frame.shape[-3]
+                            shape = (frame.height, frame.width)
+                        elif isinstance(frame, (np.ndarray, torch.Tensor)):
+                            shape = tuple(frame.shape[-3:])
                         else:
-                            leading_dim = None
-                        conventions[fmt[0], leading_dim in (1, 3)] = None
+                            shape = ()
+                        conventions[fmt[0], tuple(dim in (1, 3) for dim in shape)] = None
                 options: list[object] = [
                     formats[0] if len(set(formats)) == 1 else formats,
                     hash_inputs[i],
