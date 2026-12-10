@@ -176,6 +176,8 @@ class DisaggTransferCoordinator:
     _pace_verdict = False
     _pace_epoch = 0
     _pace_world_rings: Optional[int] = None
+    # Whether this pass ended a transfer's last claim (_end_transfer), freeing its KV.
+    _released_kv = False
     # Since take_gen_receive_counters: most deferred receives pending at once, and the wait (s).
     _max_deferred_gen_receives = 0
     _gen_receive_ready_wait_s = 0.0
@@ -372,6 +374,7 @@ class DisaggTransferCoordinator:
             self._progress_seen = TRANSFER_PROGRESS.rings()
         # Only this pass's vote may let the group park.
         self._pace_verdict = False
+        self._released_kv = False
 
     @nvtx_range("handle_errors_synced")
     def handle_errors_synced(self) -> bool:
@@ -1316,7 +1319,7 @@ class DisaggTransferCoordinator:
                     req.state = LlmRequestState.DISAGG_TRANS_ERROR
                     if req.py_request_id in self._transfers.requests_in_transfer():
                         # Undo start_transfer(): untrack and unpin.
-                        self._transfers.end_transfer(req)
+                        self._end_transfer(req)
                     continue
                 # Bridge validation can reject before a transfer session exists.
                 # Release the claim right away: there is no physical accessor
@@ -1543,6 +1546,18 @@ class DisaggTransferCoordinator:
                 continue
             self.request_cancellation(request, failed=failed)
 
+    def _end_transfer(self, request: LlmRequest) -> bool:
+        """End one transfer claim on ``request``; True when it was the last.
+
+        The last claim's end unpins the request's KV blocks, which a request
+        the scheduler could not fit may need: ``pace_idle`` then runs the next
+        pass at once.
+        """
+        if not self._transfers.end_transfer(request):
+            return False
+        self._released_kv = True
+        return True
+
     def release_transfer(self, request: LlmRequest) -> None:
         """Release one transfer claim and terminate once the last owner releases.
 
@@ -1559,7 +1574,7 @@ class DisaggTransferCoordinator:
             # The logical response is owned by the executor, or was already
             # delivered before this cancellation. Retirement must not emit it
             # again or replace it with a late transfer error.
-            if self._transfers.end_transfer(request):
+            if self._end_transfer(request):
                 self._context_cancellation_drains.discard(request.py_request_id)
                 if not self._registry.contains(request):
                     self._effects.terminate_request(request)
@@ -1567,12 +1582,12 @@ class DisaggTransferCoordinator:
         transfer_failed = request.state == LlmRequestState.DISAGG_TRANS_ERROR
         if self._registry.contains(request):
             if transfer_failed:
-                self._transfers.end_transfer(request)
+                self._end_transfer(request)
                 return
             # Create the response while the state is still TRANS_IN_PROGRESS
             # (required by C++ createResult).
             response = prepare_response(request, publish_metadata=True)
-            released = self._transfers.end_transfer(request)
+            released = self._end_transfer(request)
             if response or released:
                 self._registry.remove(request)
             if response:
@@ -1582,7 +1597,7 @@ class DisaggTransferCoordinator:
             elif released:
                 self._effects.terminate_request(request)
             return
-        if self._transfers.end_transfer(request):
+        if self._end_transfer(request):
             # The response pass removed this request, but termination was
             # deferred while a transfer owned its KV blocks. No active-request
             # error pass can reclaim it now, so the last owner must do so.
@@ -2164,7 +2179,9 @@ class DisaggTransferCoordinator:
         state that work left behind. A queued request that the next pass
         fetches is work the loop can do now, so on a single-rank world there is
         no sleep then; the queue is checked last, only while a transfer is
-        pending. On more ranks the next pass starts with a collective, which
+        pending. So is a transfer this pass released: its KV may fit a request
+        that the scheduler, which ran before the reap, could not fit. On more
+        ranks the next pass starts with a collective, which
         would wait for the ranks still sleeping, so the sleep stays. The checks
         are rank-local; the sleep only paces and never gates a collective.
         Logically cancelled receives remain pending while their published
@@ -2183,7 +2200,7 @@ class DisaggTransferCoordinator:
         if not self._waiting_on_transfer():
             return
         single_rank = self._dist is None or self._dist.world_size == 1
-        if single_rank and self._registry.has_queued_requests():
+        if single_rank and (self._released_kv or self._registry.has_queued_requests()):
             return
         if self._paces_on_progress:
             self._pace_on_progress()
@@ -2359,9 +2376,11 @@ class DisaggTransferCoordinator:
         A park ends on every rank at once: the leader's wait ends on its own
         rings, on a ring that a follower relays, at its next deadline, or after
         ``PaceGroup`` bounds; then it sends go. A rank whose pending work
-        became one that only polling advances since the vote, or that holds
+        became one that only polling advances since the vote, that holds
         requests the next fetch takes (those behind a control request that
-        fired after the vote ring nothing), ends the park at once. Otherwise
+        fired after the vote ring nothing), or that released a transfer in
+        this pass (its KV may fit a request the scheduler could not), ends the
+        park at once. Otherwise
         each rank keeps the fixed pacing: a 1 ms sleep while a transfer is
         pending here. Only the leader's gate decides, so only the leader counts
         rings.
@@ -2372,7 +2391,7 @@ class DisaggTransferCoordinator:
             self._pace_verdict = False
             self._pace_epoch += 1
             polled_only, timeout = self._idle_wait_timeout()
-            if polled_only or self._registry.has_queued_requests():
+            if polled_only or self._released_kv or self._registry.has_queued_requests():
                 timeout = 0.0
             parked_at = time.monotonic()
             with self._pause_hang_detector():

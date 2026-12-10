@@ -1583,6 +1583,25 @@ def test_requests_the_next_fetch_takes_end_the_groups_pace_at_once():
             assert c._pace_group.pace.call_args.args[2] == timeout
 
 
+def test_a_transfer_released_in_the_pass_ends_the_groups_pace_at_once():
+    """The scheduler runs before the idle reap, so KV that the reap frees may fit a request it
+    could not. A rank whose pass ended a transfer's last claim ends the group's pace at once, as a
+    single rank's does not start. The next loop head clears it, so that pass parks again."""
+    for leader in (True, False):
+        for last_claim, timeout in ((True, 0.0), (False, 0.5)):
+            c = _coordinator(leader=leader)
+            c._paces_on_progress = True  # as set_pace_group leaves it
+            c._transfers = SimpleNamespace(end_transfer=Mock(return_value=last_claim))
+            assert c._end_transfer(object()) is last_claim
+            c._pace_verdict = True
+            c.pace_idle()
+            assert c._pace_group.pace.call_args.args[2] == timeout
+            c._start_loop_head()
+            c._pace_verdict = True
+            c.pace_idle()
+            assert c._pace_group.pace.call_args.args[2] == 0.5
+
+
 def test_only_the_leader_keeps_its_gates_count():
     """Without a verdict each rank keeps the fixed sleep; only the leader's gate counts the pace."""
     for leader in (True, False):
