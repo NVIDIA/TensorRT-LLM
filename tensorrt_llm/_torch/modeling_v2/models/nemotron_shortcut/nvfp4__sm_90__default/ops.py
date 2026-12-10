@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import torch
 
-from ..ops.gemm.fp8 import fp8_projection
+from ..ops.gemm.fp8 import fp8_projection_sm90
 from ..ops.gemm.nvfp4_w4a16 import nvfp4_w4a16_experts, nvfp4_w4a16_mm
 
 __all__ = ["Fp8Projection", "Nvfp4W4A16Projection", "grouped_nvfp4_w4a16_experts"]
@@ -23,7 +23,7 @@ class Fp8Projection:
     def apply(self, x: torch.Tensor) -> torch.Tensor:
         if x.shape[0] == 0:
             return x.new_empty((0, self.weight.shape[0]))
-        return fp8_projection(x, self.weight, self.input_scale, self.weight_scale)
+        return fp8_projection_sm90(x, self.weight, self.input_scale, self.weight_scale)
 
 
 @dataclass

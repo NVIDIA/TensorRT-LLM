@@ -10,7 +10,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 class Fp8Projection(OpWrapper):
     """Project BF16 rows using E4M3 weights and explicit scalar calibration."""
 
-    ARCHS = frozenset({Arch.SM_90, Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(why="single-token calibrated output projection", spec=dict(rows=1)),
         Cell(why="non-tile-aligned prefill rows use the same calibration", spec=dict(rows=129)),
@@ -64,4 +64,32 @@ class Fp8Projection(OpWrapper):
         assert weight.dtype == torch.float8_e4m3fn, "the GEMM reads E4M3 weights"
 
 
+class Fp8ProjectionSm90(Fp8Projection):
+    """Hopper calibrated E4M3 projection with full FP32 accumulation (use_fast_accum=False)."""
+
+    ARCHS = frozenset({Arch.SM_90})
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        input_scale: torch.Tensor,
+        weight_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        # MV2-EXCEPTION(op): activation quantization is the calibrated GEMM's required
+        # operand preparation; both stages use the same explicit per-tensor scale.
+        packed, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
+            x.contiguous(), input_scale
+        )
+        return torch._scaled_mm(
+            packed,
+            weight.t(),
+            scale_a=input_scale,
+            scale_b=weight_scale,
+            out_dtype=x.dtype,
+            use_fast_accum=False,
+        )
+
+
 fp8_projection = Fp8Projection()
+fp8_projection_sm90 = Fp8ProjectionSm90()

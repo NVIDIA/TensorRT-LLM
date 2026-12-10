@@ -11,7 +11,10 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.fp8 import fp8_projection
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.fp8 import (
+    fp8_projection,
+    fp8_projection_sm90,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.mxfp8 import (
     mxfp8_gemm,
     mxfp8_masked_gemm,
@@ -40,6 +43,10 @@ pytestmark = pytest.mark.skipif(
 _BLACKWELL_ONLY = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="block-scaled grouped GEMMs require Blackwell SM100/SM103",
+)
+_HOPPER_ONLY = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="Hopper FP8 accumulation path targets SM90",
 )
 
 
@@ -80,6 +87,7 @@ def _assert_active(actual: torch.Tensor, expected: torch.Tensor, counts: torch.T
         )
 
 
+@_BLACKWELL_ONLY
 @pytest.mark.parametrize("cell", fp8_projection.CELLS, ids=lambda cell: cell.why)
 def test_fp8_projection_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     rows = cell.spec["rows"]
@@ -90,6 +98,55 @@ def test_fp8_projection_cells(cell: Cell, certifying: Callable[..., None]) -> No
     with true_fp32_matmul():
         actual, expected = fp8_projection(*args), fp8_projection.reference(*args)
     torch.testing.assert_close(actual, expected, rtol=0.015625, atol=0.015625)
+
+
+@_HOPPER_ONLY
+@pytest.mark.parametrize("cell", fp8_projection_sm90.CELLS, ids=lambda cell: cell.why)
+def test_fp8_projection_sm90_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
+    rows = cell.spec["rows"]
+    x = _input(rows, 128)
+    weight = torch.eye(128, device="cuda").to(torch.float8_e4m3fn)
+    args = x, weight, torch.tensor(0.125, device="cuda"), torch.tensor(0.75, device="cuda")
+    certifying(fp8_projection_sm90)
+    with true_fp32_matmul():
+        actual, expected = fp8_projection_sm90(*args), fp8_projection_sm90.reference(*args)
+    torch.testing.assert_close(actual, expected, rtol=0.015625, atol=0.015625)
+
+
+@_HOPPER_ONLY
+def test_fp8_projection_sm90_full_fp32_accum(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hopper NVFP4 FP8 projections must disable fast_accum and avoid tile-dependent drift."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.ops import (
+        Fp8Projection as Sm90Fp8Projection,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    x_128 = torch.randn((128, 4096), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.5
+    weight = (torch.randn((1024, 4096), generator=gen, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    input_scale = torch.tensor([0.125], device="cuda", dtype=torch.float32)
+    weight_scale = torch.tensor([0.125], device="cuda", dtype=torch.float32)
+    proj = Sm90Fp8Projection(weight, input_scale, weight_scale)
+
+    seen_fast_accum: list[bool] = []
+    orig_scaled_mm = torch._scaled_mm
+
+    def _spy_scaled_mm(*args, **kwargs):
+        seen_fast_accum.append(bool(kwargs.get("use_fast_accum", True)))
+        return orig_scaled_mm(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "_scaled_mm", _spy_scaled_mm)
+    with true_fp32_matmul():
+        out_16 = proj.apply(x_128[:16])
+        out_128 = proj.apply(x_128)
+        ref_16 = fp8_projection_sm90.reference(x_128[:16], weight, input_scale, weight_scale)
+
+    assert seen_fast_accum == [False, False]
+    assert torch.equal(out_16, out_128[:16])
+    rel_rms = float(
+        (out_16.float() - ref_16.float()).pow(2).mean().sqrt()
+        / ref_16.float().pow(2).mean().sqrt().clamp_min(1e-9)
+    )
+    assert rel_rms <= 1e-3, f"unexpected FP8 accumulation error: rel_rms={rel_rms:.6f}"
 
 
 @_BLACKWELL_ONLY
