@@ -140,7 +140,7 @@ def test_draft_cost_charges_history_and_scratch():
 
 def _manager(*, window=None, capacity=100, draft_layers=(61,)):
     manager = object.__new__(_Manager)
-    manager.kv_cache_map = {7: SimpleNamespace(is_active=True, capacity=capacity)}
+    manager.kv_cache_map = {7: SimpleNamespace(is_active=True, capacity=capacity, history_length=0)}
     manager.draft_history = {}
     manager._draft_dummy_request_ids = set()
     manager._pending_draft_history = deque()
@@ -212,6 +212,29 @@ def test_overlapping_context_history_survives_page_release_and_late_readback(
     assert manager.get_draft_history(7) == expected
     manager._pending_draft_history.popleft().publish()
     assert manager.get_draft_history(7) == expected
+
+
+def test_a_history_behind_the_committed_cache_needs_only_the_kept_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page_size, window = 64, 128
+    manager = _manager(window=window, capacity=6 * page_size)
+    cache = manager.kv_cache_map[7]
+    cache.num_blocks = 6
+    manager.max_blocks_per_seq = 6
+    manager._helix_cp_size = 1
+    manager._ledger_tokens_per_block = page_size
+    # A decode readback still pending: the published history trails the committed tokens by
+    # four, so its window starts in block 1 while the pool keeps blocks 2 onward.
+    manager.set_draft_history(7, window, 4 * page_size - 2)
+    cache.history_length = 4 * page_size + 2
+    pages = [BAD_PAGE_INDEX, BAD_PAGE_INDEX, 5, 6, 7, 8]
+    monkeypatch.setattr(manager, "get_batch_cache_indices", lambda *args, **kwargs: [pages])
+    assert manager.get_draft_block_indices([7]) == [pages]
+
+    pages[2] = BAD_PAGE_INDEX
+    with pytest.raises(ValueError, match="missing pages"):
+        manager.get_draft_block_indices([7])
 
 
 def test_a_dummy_requests_draft_table_lists_the_pages_it_holds():

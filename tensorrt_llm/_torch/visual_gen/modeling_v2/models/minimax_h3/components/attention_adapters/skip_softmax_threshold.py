@@ -4,13 +4,15 @@
 import fnmatch
 import math
 import numbers
+import struct
 from dataclasses import dataclass
 
 import torch
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_key
 from tensorrt_llm.logger import logger
-from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
+from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig, SolAttentionConfig
 
 
 def dense_prefix(timestep: object, cutoff: float | None) -> bool:
@@ -121,6 +123,43 @@ class H3SkipSoftmax:
         return cls(threshold, cutoff)
 
 
+def resolve_skip_softmax_params(
+    config: DiffusionModelConfig, *, module_name: str
+) -> H3SkipSoftmax | None:
+    """Resolve calibrated per-layer skip-softmax settings from model and checkpoint configs.
+
+    Args:
+        config: Model configuration carrying ``attention``, ``component_name`` and
+            ``pretrained_config``.
+        module_name: Layer path relative to the transformer component.
+    """
+    sparse = config.attention.sparse_attention_config
+    if not isinstance(sparse, SkipSoftmaxAttentionConfig):
+        return None
+    prefix = config.component_name
+    qualified = (
+        f"{prefix}.{module_name}"
+        if prefix and not module_name.startswith(prefix + ".")
+        else module_name
+    )
+    return H3SkipSoftmax.from_config(sparse, qualified, config.pretrained_config)
+
+
+def normalize_sol_params(sparse: SolAttentionConfig) -> SolAttentionConfig:
+    """Validate and round SOL ``tau`` to finite float32 and materialize ``dense_layers``.
+
+    Args:
+        sparse: User-provided SOL sparse attention configuration.
+    """
+    try:
+        tau = struct.unpack("=f", struct.pack("=f", sparse.tau))[0]
+    except (OverflowError, ValueError, struct.error) as error:
+        raise ValueError("SOL tau must be representable as float32") from error
+    if not math.isfinite(tau):
+        raise ValueError("SOL tau must be finite")
+    return sparse.model_copy(update={"tau": tau, "dense_layers": list(sparse.dense_layers or ())})
+
+
 def resolve_skip_softmax_threshold_scale_factor(
     threshold_scale_factor: float | None, sparse_params: H3SkipSoftmax | None, timestep
 ) -> float | None:
@@ -139,8 +178,8 @@ def _scheduled_threshold(params: H3SkipSoftmax, timestep) -> float:
     if timestep is None:
         logger.warning_once(
             f"SkipSoftmax scheduler has disabled_until_timestep={params.disabled_until_timestep} "
-            "configured, but no timestep was passed to CuTeDSL attention.",
-            key="cute_dsl_skip_softmax_missing_timestep",
+            "configured, but no timestep was passed to skip-softmax attention.",
+            key="h3_skip_softmax_missing_timestep",
         )
     phase = resolved_extra_key("sparse_attn_phase")
     dense = (
