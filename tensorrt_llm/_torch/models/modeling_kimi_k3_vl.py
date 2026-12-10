@@ -503,7 +503,9 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
         return KimiLinearForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
 
     @staticmethod
-    def validate_spec_config(spec_config: Any, pretrained_config: Any = None) -> None:
+    def validate_spec_config(
+        spec_config: Optional[object], pretrained_config: Optional[object] = None
+    ) -> None:
         """Forward speculative decoding validation to the text backbone."""
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         KimiLinearForCausalLM.validate_spec_config(spec_config, text_config)

@@ -135,6 +135,7 @@ from ..moe.fused_moe.interface import MoESchedulerKind
 from ..moe.fused_moe.routing import DeepSeekV3MoeRoutingMethod
 from ..nccl_window_tensor_scope import nccl_window_tensor_scoped_module
 from ..recurrent_state_spec import RecurrentStateSpec, recurrent_state_spec_from_mamba_params
+from ..speculative.interface import SpeculativeDecodingMode
 from ..utils import AuxStreamType, Fp4QuantizedTensor
 from .modeling_kimi_k3_loader import (
     _KIMI_K3_MXFP8_SHARED_EXPERT_ENV,
@@ -3066,18 +3067,25 @@ class KimiLinearForCausalLM(
         return KimiK3HybridCacheManager
 
     @staticmethod
-    def validate_spec_config(spec_config: Any, pretrained_config: Any = None) -> None:
+    def validate_spec_config(
+        spec_config: Optional[object], pretrained_config: Optional[object] = None
+    ) -> None:
         """Validate speculative decoding modes supported by Kimi K3."""
         del pretrained_config
         if spec_config is None:
             return
-        mode = spec_config.spec_dec_mode
+        mode = getattr(spec_config, "spec_dec_mode", None)
+        if not isinstance(mode, SpeculativeDecodingMode):
+            raise ValueError(
+                "Kimi K3 requires spec_config.spec_dec_mode to be a SpeculativeDecodingMode; "
+                f"got {type(mode).__name__}."
+            )
         if mode.is_none():
             return
         if mode.is_sa() or mode.is_dflash():
             return
         if mode.is_dspark():
-            if spec_config.draft_is_embedded_in_target:
+            if getattr(spec_config, "draft_is_embedded_in_target", False):
                 raise ValueError(
                     "Kimi K3 does not support embedded DSpark "
                     "(draft_is_embedded_in_target=True) because its worker does not commit "

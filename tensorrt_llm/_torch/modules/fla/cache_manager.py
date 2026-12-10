@@ -1376,7 +1376,7 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
         self._replay_region = None
         self._inforward_snapshots = InforwardSnapshots()
         pool_args.setdefault("conv_state_layout", "q_k_v")
-        super().__init__(**pool_args)
+        super().__init__(model_config=model_config, **pool_args)
 
     def get_replay_dummy_request_mask(self) -> torch.Tensor | None:
         """The batch-ordered dummy-request mask of the last state-index setup.

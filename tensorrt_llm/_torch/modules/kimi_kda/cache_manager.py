@@ -1607,7 +1607,7 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         self._kda_replay: KDAReplayState | None = None
         self._kda_replay_region: KDAReplayRegion | None = None
         pool_args.setdefault("conv_state_layout", "q_k_v")
-        super().__init__(**pool_args)
+        super().__init__(model_config=model_config, **pool_args)
 
     @staticmethod
     def _append_draft_layers(

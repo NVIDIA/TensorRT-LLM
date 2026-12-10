@@ -47,4 +47,4 @@ dtypes, replay environment variables, and accuracy-validation requirements.
 
 [^dynamic-tree-recurrent]: For hybrid recurrent-state models (Mamba2, GDN, KDA), EAGLE 3 dynamic tree is unsupported; MTP-Eagle dynamic tree is supported only on Mamba2 (Nemotron-H) and rejected on GDN and KDA models.
 
-[^legacy-spec-recurrent]: For hybrid recurrent-state models on KV cache manager V2, user-provided drafters are unsupported and NGram is supported only with V2 KDA fused replay (rejected on V2 Mamba2/GDN).
+[^legacy-spec-recurrent]: For hybrid recurrent-state models on KV cache manager V2, user-provided drafters are unsupported, and NGram is supported only on GLM5-Next with KDA fused replay (rejected on V2 Mamba2/GDN, and by Kimi K3).

@@ -2230,21 +2230,11 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         spec = type(self).get_recurrent_state_spec(pretrained_config)
         if spec is None or not any(spec.recurrent_layer_mask):
             return
-        sparse_cfg = model_config.sparse_attention_config
-        if getattr(sparse_cfg, "algorithm", None) == "qsa":
-            from ..attention.backends.sparse.registry import \
-                get_sparse_attn_kv_cache_manager
+        from .modeling_utils import validate_recurrent_manager_spec_config
 
-            manager_cls = get_sparse_attn_kv_cache_manager(
-                sparse_cfg, use_kv_cache_manager_v2=True)
-        else:
-            manager_cls = type(self).get_recurrent_kv_cache_manager_cls(
-                pretrained_config)
-        validate = getattr(manager_cls, "validate_spec_config", None)
-        if validate is not None:
-            validate(spec_config,
-                     model_config=model_config,
-                     check_host_drafter=False)
+        validate_recurrent_manager_spec_config(model_config,
+                                               check_host_drafter=False,
+                                               model_cls=type(self))
 
     def _enable_vocab_parallel_argmax(self, model_config: ModelConfig,
                                       key_exchange) -> None:

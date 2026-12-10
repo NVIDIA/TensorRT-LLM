@@ -522,6 +522,37 @@ def test_new_v2_manager_subclass_enforces_spec_contract_inside_init(tmp_path) ->
             )
 
 
+def test_v2_manager_draft_and_attention_only_pools_skip_the_spec_contract(tmp_path) -> None:
+    """A draft pool, or a layout without recurrent layers, verifies no drafts on recurrent state."""
+
+    class _SetupReached(Exception):
+        pass
+
+    class _SetupProbeManager(MambaHybridCacheManagerV2):
+        def _initialize_spec_state(self):
+            raise _SetupReached
+
+    common = dict(
+        mamba_params=_minimal_mamba_params(),
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
+        kv_cache_type=CacheTypeCpp.SELF,
+        num_kv_heads=4,
+        head_dim=8,
+        tokens_per_block=32,
+        max_seq_len=64,
+        max_batch_size=2,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        dtype=DataType.HALF,
+        spec_config=_make_spec_config("pard", tmp_path),
+    )
+    with pytest.raises(ValueError, match="PARDWorker"):
+        _SetupProbeManager(**common)
+    with pytest.raises(_SetupReached):
+        _SetupProbeManager(is_draft=True, **common)
+    with pytest.raises(_SetupReached):
+        _SetupProbeManager(mamba_layer_mask=[False, False], layer_mask=[True, True], **common)
+
+
 def test_manager_validate_spec_config_fails_closed_on_invalid_mode_and_unmapped_worker(
     monkeypatch,
 ) -> None:
@@ -531,6 +562,8 @@ def test_manager_validate_spec_config_fails_closed_on_invalid_mode_and_unmapped_
         MambaHybridCacheManagerV2.validate_spec_config(bad_stub)
     with pytest.raises(ValueError, match="SpeculativeDecodingMode"):
         Qwen4ExpHybridCacheManager.validate_spec_config(bad_stub)
+    with pytest.raises(ValueError, match="SpeculativeDecodingMode"):
+        KimiLinearForCausalLM.validate_spec_config(bad_stub)
 
     auto_stub = SimpleNamespace(spec_dec_mode=SpeculativeDecodingMode.AUTO)
     with pytest.raises(ValueError, match="AUTO"):
@@ -623,6 +656,18 @@ def test_validate_recurrent_spec_config_leaves_v1_legacy_host_drafters_unchanged
 ) -> None:
     cfg = _model_config(_text_config(family), _make_spec_config(spec_kind, tmp_path))
     validate_recurrent_spec_config(cfg, _llm_args(use_kv_cache_manager_v2=False))
+
+
+def test_validate_recurrent_spec_config_checks_the_qsa_manager_only_with_a_v2_cache(
+    tmp_path,
+) -> None:
+    """QSA is served by its V2 sparse-attention manager; with a V1 cache the family manager is."""
+    cfg = _model_config(_text_config("nemotron"), _make_spec_config("mtp_eagle_tree", tmp_path))
+    cfg.sparse_attention_config = SimpleNamespace(algorithm="qsa")
+
+    validate_recurrent_spec_config(cfg, _llm_args(use_kv_cache_manager_v2=False))
+    with pytest.raises(ValueError, match="Qwen4ExpHybridCacheManager"):
+        validate_recurrent_spec_config(cfg, _llm_args(use_kv_cache_manager_v2=True))
 
 
 @pytest.mark.parametrize(
@@ -736,6 +781,7 @@ def test_v2_kda_managers_reject_ngram_without_active_replay(
     )
     mgr = object.__new__(manager_cls)
     mgr.spec_config = _make_spec_config("ngram", tmp_path)
+    mgr._model_config = None
     mgr._requested_num_spec = requested_num_spec
     mgr._requested_draft_records = False
     mgr._kda_replay = None
@@ -752,6 +798,7 @@ def test_v2_kda_context_only_manager_allows_ngram_with_active_replay(tmp_path, m
     """Disaggregated context servers with KDA replay configured do not reject NGram."""
     mgr = object.__new__(manager_cls)
     mgr.spec_config = _make_spec_config("ngram", tmp_path)
+    mgr._model_config = None
     mgr._requested_num_spec = 2
     mgr._requested_draft_records = False
     mgr._kda_replay = None
@@ -766,13 +813,15 @@ def test_v2_kda_context_only_manager_allows_ngram_with_active_replay(tmp_path, m
 def test_qwen4_exp_manager_follows_gdn_rules_for_non_qwen4_gdn_without_side_state(
     tmp_path,
 ) -> None:
-    """Non-Qwen4Exp GDN configs without QSA/PLE follow GDN rules rather than Qwen4Exp rules."""
+    """GDN configs without QSA/PLE follow GDN rules rather than Qwen4Exp rules, also when the
+    manager is given no pretrained config."""
     gdn_cfg = _text_config("gdn")
     for allowed_kind in ("eagle3_linear", "sa", "dflash", "save_hidden_states"):
         spec_config = _make_spec_config(allowed_kind, tmp_path)
         Qwen4ExpHybridCacheManager.validate_spec_config(
             spec_config, model_config=_model_config(gdn_cfg, spec_config)
         )
+        Qwen4ExpHybridCacheManager.validate_spec_config(spec_config)
 
     for rejected_kind in ("mtp_eagle_tree", "eagle3_tree", "pard", "ngram", "user_provided"):
         spec_config = _make_spec_config(rejected_kind, tmp_path)
@@ -780,3 +829,34 @@ def test_qwen4_exp_manager_follows_gdn_rules_for_non_qwen4_gdn_without_side_stat
             Qwen4ExpHybridCacheManager.validate_spec_config(
                 spec_config, model_config=_model_config(gdn_cfg, spec_config)
             )
+
+
+def test_qwen4_exp_manager_side_state_contract_follows_its_ple_state(tmp_path) -> None:
+    """Without a pretrained config, PLE state alone selects the Qwen4-Exp side-state contract."""
+    mgr = object.__new__(Qwen4ExpHybridCacheManager)
+    mgr._pretrained_config = None
+    mgr._qsa_enabled = False
+    mgr._model_config = None
+    mgr.spec_config = _make_spec_config("sa", tmp_path)
+
+    mgr._ple_params = None
+    mgr._validate_spec_config()
+
+    mgr._ple_params = object()
+    with pytest.raises(ValueError, match="Qwen4-Exp"):
+        mgr._validate_spec_config()
+
+
+@pytest.mark.parametrize("spec_kind", ["ngram", "user_provided"])
+def test_qwen4_exp_manager_leaves_host_drafters_to_the_cache_the_executor_builds(
+    tmp_path, spec_kind: str
+) -> None:
+    """check_host_drafter=False leaves host-drafter modes to the cache the executor builds."""
+    spec_config = _make_spec_config(spec_kind, tmp_path)
+    model_config = _model_config(_text_config("qwen4"), spec_config)
+
+    Qwen4ExpHybridCacheManager.validate_spec_config(
+        spec_config, model_config=model_config, check_host_drafter=False
+    )
+    with pytest.raises(ValueError, match="Qwen4-Exp"):
+        Qwen4ExpHybridCacheManager.validate_spec_config(spec_config, model_config=model_config)

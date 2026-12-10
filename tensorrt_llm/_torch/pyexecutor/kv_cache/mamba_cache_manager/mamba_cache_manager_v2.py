@@ -98,6 +98,7 @@ from .common import (
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
@@ -237,6 +238,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         is_estimating_kv_cache: bool = False,
         is_draft: bool = False,
         conv_state_layout: Literal["x_b_c", "q_k_v"] = "x_b_c",
+        model_config: Optional["ModelConfig"] = None,
         **kwargs,
     ) -> None:
         """See the class docstring."""
@@ -291,7 +293,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
         self._mamba_layer_mask = list(resolved_mamba_mask)
         self.spec_config = spec_config
-        self._model_config = kwargs.get("model_config")
+        self._model_config = model_config
         self._recurrent_evicted_blocks_total = 0
         self._recurrent_onboarded_blocks_total = 0
         self._recurrent_dropped_blocks_total = 0
@@ -420,7 +422,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             conv_section_dims=tuple(self.conv_section_dims),
             conv_state_layout=conv_state_layout,
         )
-        self._validate_spec_config()
+        # The target pool verifies the drafts; a draft pool or a layout without
+        # recurrent layers commits no recurrent state.
+        if not is_draft and any(resolved_mamba_mask):
+            self._validate_spec_config()
         self._speculative_state: MambaState | None = self._initialize_spec_state()
         if isinstance(num_kv_heads, int):
             per_layer_kv_heads = [num_kv_heads] * total_layers
@@ -675,7 +680,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         type(self)._validate_spec_config_impl(
             self.spec_config,
             get_supported_host_drafter_modes=self._supported_host_drafter_modes,
-            model_config=getattr(self, "_model_config", None),
+            model_config=self._model_config,
         )
 
     def _initialize_spec_state(self) -> MambaState | None:

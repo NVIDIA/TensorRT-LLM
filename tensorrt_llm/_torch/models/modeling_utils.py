@@ -1513,6 +1513,40 @@ def validate_model_spec_config(
         validate(spec_config, pretrained_config)
 
 
+def validate_recurrent_manager_spec_config(
+    model_config: ModelConfig,
+    *,
+    check_host_drafter: bool,
+    use_kv_cache_manager_v2: bool = True,
+    model_cls: Optional[type[DecoderModelForCausalLM]] = None,
+) -> None:
+    """Validate ``model_config.spec_config`` against the recurrent cache manager that serves it.
+
+    QSA on a recurrent model is served by its sparse-attention manager, which only the V2
+    cache provides; every other configuration is served by the family manager that
+    ``model_cls`` declares. ``None`` resolves the class from ``model_config.pretrained_config``.
+    """
+    sparse_cfg = model_config.sparse_attention_config
+    pretrained_config = model_config.pretrained_config
+    if use_kv_cache_manager_v2 and getattr(sparse_cfg, 'algorithm',
+                                           None) == 'qsa':
+        from ..attention.backends.sparse.registry import \
+            get_sparse_attn_kv_cache_manager
+
+        manager_cls = get_sparse_attn_kv_cache_manager(
+            sparse_cfg, use_kv_cache_manager_v2=True)
+    elif model_cls is None:
+        manager_cls = resolve_recurrent_kv_cache_manager_cls(pretrained_config)
+    else:
+        manager_cls = model_cls.get_recurrent_kv_cache_manager_cls(
+            pretrained_config)
+    validate = getattr(manager_cls, 'validate_spec_config', None)
+    if validate is not None:
+        validate(model_config.spec_config,
+                 model_config=model_config,
+                 check_host_drafter=check_host_drafter)
+
+
 def is_model_arch_known(model_arch: str) -> bool:
     """Whether ``get_registered_model_class`` has a source for ``model_arch``.
 

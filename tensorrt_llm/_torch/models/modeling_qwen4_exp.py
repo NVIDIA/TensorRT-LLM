@@ -1242,7 +1242,9 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
         return Qwen4ExpHybridCacheManager
 
     @staticmethod
-    def validate_spec_config(spec_config: Any, pretrained_config: Any = None) -> None:
+    def validate_spec_config(
+        spec_config: Optional[object], pretrained_config: Optional[object] = None
+    ) -> None:
         """Validate speculative decoding modes supported by Qwen4-Exp."""
         del pretrained_config
         from ..modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
@@ -1408,7 +1410,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
         return Qwen4ExpForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
 
     @staticmethod
-    def validate_spec_config(spec_config: Any, pretrained_config: Any = None) -> None:
+    def validate_spec_config(
+        spec_config: Optional[object], pretrained_config: Optional[object] = None
+    ) -> None:
         """Forward speculative decoding validation to the text core."""
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         Qwen4ExpForCausalLM.validate_spec_config(spec_config, text_config)

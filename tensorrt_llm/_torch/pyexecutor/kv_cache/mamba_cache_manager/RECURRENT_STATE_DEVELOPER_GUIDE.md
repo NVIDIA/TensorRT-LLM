@@ -369,11 +369,15 @@ cache manager declares its own contract facts on `MambaHybridCacheManagerV2`
 (`required_spec_acceptance_phases`, `supports_tree_spec_acceptance`, and
 `supported_host_drafter_modes` / `_supported_host_drafter_modes` /
 `_supported_host_drafter_modes_for_config`), and `MambaHybridCacheManagerV2.__init__`
-enforces that contract automatically before `_initialize_spec_state()` and pool allocation.
+enforces that contract automatically before `_initialize_spec_state()` and pool allocation. It
+skips a draft pool (`is_draft=True`) and a layout without recurrent layers: neither commits
+recurrent state for a verification.
 Model-specific allowlists live on the model class (`DecoderModelForCausalLM.validate_spec_config`,
 overridden by `KimiLinearForCausalLM` and `Qwen4ExpForCausalLM` and forwarded by VLM wrappers).
 `ModelLoader._load_and_validate_config` runs the same model and cache-manager contracts before weight
 loading, and `SpecDecOneEngineForCausalLM.__init__` enforces them before constructing the worker.
+Both pick the manager through `validate_recurrent_manager_spec_config` (`models/modeling_utils.py`):
+with QSA on the V2 cache, the QSA manager; otherwise the family manager.
 
 | Rejected combination | Reason |
 |---|---|
@@ -383,12 +387,12 @@ loading, and `SpecDecOneEngineForCausalLM.__init__` enforces them before constru
 | `Qwen4Exp` + anything other than linear one-model MTP (`MTPWorker` or linear `MTPEagleWorker`) | PLE and QSA side states are committed only under linear one-model MTP |
 | `Kimi K3` + anything other than `SA`, `DFlash`, or standalone `DSpark` | `KimiLinearForCausalLM.validate_spec_config` rejects draft-head and non-KDA-verified modes |
 | V2 recurrent managers + `UserProvided` | No V2 recurrent cache manager includes `USER_PROVIDED` in its supported host-drafter modes |
-| V2 Mamba2/GDN, or V2 KDA without fused replay + `NGram` | Only `KimiK3HybridCacheManager` / `Glm5NextCacheManager` include `NGRAM` when KDA replay is active |
+| V2 Mamba2/GDN, or V2 KDA without fused replay + `NGram` | Only `KimiK3HybridCacheManager` / `Glm5NextCacheManager` include `NGRAM` when KDA replay is active; `KimiLinearForCausalLM.validate_spec_config` rejects `NGram` before its manager is asked, so GLM5Next is the only built-in model that runs it |
 
 Allowed edge cases kept intact: `SaveHiddenStates` (prefill-only, on models outside Qwen4Exp/Kimi K3
 allowlists), standalone `DSparkWorker`, Nemotron-H with MTP-Eagle dynamic tree, vanilla MTP with
 `use_dynamic_tree=True` (routes to linear `MTPWorker`), V1 `MixedMambaHybridCacheManager` with
-`NGram`, and V2 KDA with fused replay active with `NGram`.
+`NGram`, and GLM5Next with KDA fused replay active with `NGram`.
 
 Rules:
 
@@ -438,13 +442,16 @@ acceptance themselves does not raise the event either.
 2. Subclass `MambaHybridCacheManagerV2` in the family module and return the subclass from
    `get_recurrent_kv_cache_manager_cls` on the model class. Derive any family-specific attention
    geometry or constructor options from `model_config`, `model` and `sparse_attention_config`
-   in `__init__` before calling `super().__init__`. A family whose recurrent layers keep no SSM
+   in `__init__` before calling `super().__init__`, and pass `model_config` on to it. Declare the
+   speculative acceptance facts that differ from the base (`required_spec_acceptance_phases`,
+   `supports_tree_spec_acceptance`, `supported_host_drafter_modes` or
+   `_supported_host_drafter_modes_for_config`). A family whose recurrent layers keep no SSM
    state declares its buffers in `_get_recurrent_buffer_configs`, names one of them
    `_state_anchor_role`, and overrides `_setup_states()` to bind its buffers through
    `_get_state_buffer()`: the inherited `_setup_states()` binds the SSM and convolution state.
-3. In every VLM wrapper around the model, forward `get_recurrent_state_spec` and
-   `get_recurrent_kv_cache_manager_cls` with the config the wrapper builds the language model
-   from, and accept that config as well as the composite one. Forward
+3. In every VLM wrapper around the model, forward `get_recurrent_state_spec`,
+   `get_recurrent_kv_cache_manager_cls` and `validate_spec_config` with the config the wrapper
+   builds the language model from, and accept that config as well as the composite one. Forward
    `requires_kv_cache_manager_v2` as well when the model overrides it: model loading reads it on
    the wrapper class.
 4. Add the family's predicate to `is_hybrid_linear` in `pyexecutor/config_utils.py`, which the

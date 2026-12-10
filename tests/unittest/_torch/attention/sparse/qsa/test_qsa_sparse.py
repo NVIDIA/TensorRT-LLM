@@ -2253,6 +2253,8 @@ def test_qsa_manager_rejects_spec_configs_without_side_state_commit(
     and PLE side state."""
     manager = _qsa_record_manager(spec_config=spec_config)
     manager._qsa_enabled = True
+    manager._ple_params = None
+    manager._model_config = None
 
     with pytest.raises(ValueError, match="Qwen4-Exp does not support speculative decoding mode"):
         manager._validate_spec_config()

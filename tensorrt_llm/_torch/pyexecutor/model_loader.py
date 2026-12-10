@@ -58,9 +58,9 @@ from ..models.checkpoints.weight_load_plan import WeightLoadPlan
 from ..models.modeling_utils import (DecoderModelForCausalLM,
                                      ModelLoaderMetricNames,
                                      get_registered_model_class,
-                                     resolve_recurrent_kv_cache_manager_cls,
                                      resolve_recurrent_state_spec,
-                                     timing_metric, validate_model_spec_config)
+                                     timing_metric, validate_model_spec_config,
+                                     validate_recurrent_manager_spec_config)
 from ..modules.embedding import Embedding, LMHead
 from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
@@ -490,23 +490,10 @@ def validate_recurrent_spec_config(config: ModelConfig,
     spec = resolve_recurrent_state_spec(pretrained_config)
     if spec is None or not any(spec.recurrent_layer_mask):
         return
-    sparse_cfg = config.sparse_attention_config
-    if getattr(sparse_cfg, "algorithm", None) == "qsa":
-        from ..attention.backends.sparse.registry import \
-            get_sparse_attn_kv_cache_manager
-
-        manager_cls = get_sparse_attn_kv_cache_manager(
-            sparse_cfg, use_kv_cache_manager_v2=True)
-    else:
-        manager_cls = resolve_recurrent_kv_cache_manager_cls(pretrained_config)
-    validate = getattr(manager_cls, "validate_spec_config", None)
-    if validate is not None:
-        validate(
-            spec_config,
-            model_config=config,
-            check_host_drafter=(llm_args.kv_cache_config.use_kv_cache_manager_v2
-                                is True),
-        )
+    uses_v2 = llm_args.kv_cache_config.use_kv_cache_manager_v2 is True
+    validate_recurrent_manager_spec_config(config,
+                                           check_host_drafter=uses_v2,
+                                           use_kv_cache_manager_v2=uses_v2)
 
 
 def validate_lm_head_output_dtype(model: torch.nn.Module,
