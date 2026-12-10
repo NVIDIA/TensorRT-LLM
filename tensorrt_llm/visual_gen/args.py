@@ -284,7 +284,8 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         status="prototype",
         description=(
             "Q/K quantization format. nvfp4 is the default block-scaled 4-bit format; mxfp8 "
-            "uses block-scaled E4M3 with per-32 UE8M0 scales on tcgen05 GPUs."
+            "uses block-scaled E4M3 with per-32 UE8M0 scales on B200/GB300/Rubin (SM100, SM103, "
+            "SM107)."
         ),
     )
     v_dtype: Literal["fp8", "nvfp4"] = Field(
@@ -328,7 +329,7 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         description=(
             "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by "
             "per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation "
-            "and quantization on tcgen05 GPUs."
+            "and quantization on B200/GB300/Rubin (SM100, SM103, SM107)."
         ),
     )
     q_sample_rate: DeCoSampleRate = Field(

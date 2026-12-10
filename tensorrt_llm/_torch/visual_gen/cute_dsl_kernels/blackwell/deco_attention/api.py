@@ -33,11 +33,11 @@ Kernels:
       resolve the defaults and forward resolved values to it: the compensation of a call as inputs.Compensation, a
       basis as the tuple of its tensors (runtime.Basis).
 
-Compensation (the switches of prepare; workspace_size takes rank and bases):
+Compensation (the switches of prepare; workspace_size takes rank, bases, qk and qk_smoothing):
     * rank: the channels (r_q, r_k) of the two compensation terms, multiples of 16 with r_q + r_k at most
-      max_comp_channels(): 64, or 128 on a target with the 256-channel QK. An int r is (r, r); None is half of
-      max_comp_channels() each. The Q-residual term compensates the rounding residual of Q on r_q directions, the
-      K-residual term that of K on r_k directions; 0 drops a term.
+      max_comp_channels(qk) (NVFP4: 128 on tcgen05, 64 on sm120; MXFP8: 64 on tcgen05). An int r is (r, r); None
+      selects target.default_rank(qk) for each term. The Q-residual term compensates the rounding residual of Q on r_q
+      directions, the K-residual term that of K on r_k directions; 0 drops a term.
     * bases: "shared" uses the leading eigenvectors of the sum of the trace-normalized Q and K Gram matrices.
       "separate" projects the Q residual onto the leading eigenvectors of Gk and the K residual onto those of Gq.
       With a single separate term only the other operand supplies its basis.
@@ -93,15 +93,10 @@ def supports_qk_smoothing() -> bool:
     return target.family().supports_qk_smoothing()
 
 
-def max_comp_channels(qk: str = DEFAULT_QK) -> int:
-    """Return the most compensation channels r_q + r_k of the current target for QK format `qk`."""
-    family = target.family()
-    if qk not in family.qk_formats():
-        raise ValueError(
-            f"qk {qk!r} is not offered on {target.arch()}: the QK formats of this target are "
-            f"{family.qk_formats()}"
-        )
-    return family.max_comp_channels(qk)
+def max_comp_channels(qk: str | None = None) -> int:
+    """Return the most compensation channels r_q + r_k of the current target for QK format `qk` (None: default)."""
+    resolved = target.resolve_qk(qk)
+    return target.family().max_comp_channels(resolved)
 
 
 def rescale_thresholds(pv: str | None = None) -> tuple[float, ...]:
@@ -120,14 +115,8 @@ def _family(pv: str | None, qk: str | None = None) -> tuple[ModuleType, str, str
             f"pv {pv!r} is not offered on {target.arch()}: the PV formats of this target are "
             f"{family.pv_formats()}"
         )
-    if qk is None:
-        qk = family.DEFAULT_QK
-    elif qk not in family.qk_formats():
-        raise ValueError(
-            f"qk {qk!r} is not offered on {target.arch()}: the QK formats of this target are "
-            f"{family.qk_formats()}"
-        )
-    return family, pv, qk
+    resolved_qk = target.resolve_qk(qk)
+    return family, pv, resolved_qk
 
 
 def _terms(
@@ -318,8 +307,9 @@ def prepare(
         q, k, v: BF16 [B, S, H, 128] on one device, at 256-byte aligned addresses (as every allocation and every view
             at an offset of a multiple of 128 elements is): contiguous, or the slices of a fused projection
             [B, S, Hq + 2 Hkv, 128], whose tokens the kernels read in place at the projection's pitch.
-        workspace: uint8 [>= workspace_size(B, S, H, device, pv, rank, bases=bases)] on that device, 256-byte aligned,
-            any content.
+        workspace: uint8 [>= workspace_size(B, S, H, device, pv, rank, bases=bases, qk=qk, qk_smoothing=qk_smoothing)]
+            on that device, 256-byte aligned, any content.
+        pv: PV format ("fp8" or "nvfp4", None selects the GPU default).
         rank, bases: the compensation channels and their bases (module docstring).
         rows: int32 [m] on that device at a 16-byte aligned address, not empty: the tokens the Gram matrices of Q and
             of K are estimated on; a pair (rows of Q, rows of K) gives each operand its own.
@@ -327,8 +317,9 @@ def prepare(
             * A caller's draw should hold at least twice the channels of the larger term where the sequence has that
               many tokens, as the default draw does; the kernels clamp a row outside [0, S) to the sequence.
         grams: FP32 [2, B, H, 128, 128] on the input device. The matrices of Q and K, in that order, are read in
-            place before trace normalization and must lie outside the workspace. A packed sequence can pass
-            modality_grams(...). Mutually exclusive with rows and basis.
+            place before trace normalization and must lie outside the workspace. When qk_smoothing is True, grams must
+            be mean outer products matching the sample weights of k_mean (as modality_grams and modality_k_mean
+            produce). Mutually exclusive with rows and basis.
         basis: None, or Operands.basis of an earlier call of this batch, heads, rank and bases: the preparation then
             runs no eigensolver and reads the tensors in place, and rows is not used.
             * Operands.basis of a call that computed its basis is a view into the workspace. A later call on that
@@ -337,6 +328,11 @@ def prepare(
               Nothing detects an overwritten view, so a basis that is to outlive other calls is cloned first.
             * A basis that overlaps the bytes of this call in the workspace must be the view of such a call
               (ValueError otherwise); a clone lies anywhere else.
+        qk: QK format ("nvfp4" or "mxfp8", None selects the GPU default).
+        qk_smoothing: when True (supported on SM100/SM103/SM107), applies fused K-smoothing (channel mean subtraction)
+            followed by per-channel RMS Q/K equalization clamped to [1/32, 32] before rotation and quantization.
+        k_mean: required when both qk_smoothing and grams are given: contiguous FP32 [B, H, 128] weighted mean of K
+            on the input device, outside the workspace, matching the sample weights of grams (e.g. modality_k_mean).
         valid_seq_lens: None (every batch element is full), or int32 [B] on that device at a 16-byte aligned address.
             * Batch element b has valid tokens on its first n = clamp(valid_seq_lens[b], 0, S) positions: it attends
               only its valid keys, its output rows from n on are zero, and q, k and v from n on have no influence.
@@ -397,11 +393,21 @@ def prepare(
             raise ValueError("grams overlaps the preparation workspace")
         if qk_smoothing:
             km_shape = (shape[0], shape[2], HEAD_DIM)
-            if k_mean is None or not _read_in_place(k_mean, torch.float32, device) or tuple(k_mean.shape) != km_shape:
+            if (
+                k_mean is None
+                or not _read_in_place(k_mean, torch.float32, device)
+                or tuple(k_mean.shape) != km_shape
+            ):
                 raise ValueError(
                     f"qk_smoothing with grams requires k_mean as a contiguous FP32 tensor {km_shape} "
                     f"on {device} at a 16-byte aligned address"
                 )
+            k_mean_start = k_mean.data_ptr()
+            if (
+                k_mean_start < workspace_start + workspace.numel()
+                and workspace_start < k_mean_start + k_mean.nbytes
+            ):
+                raise ValueError("k_mean overlaps the preparation workspace")
     elif basis is not None:
         if not compensated:
             raise ValueError(f"rank {rank} has no compensation channels and takes no basis")

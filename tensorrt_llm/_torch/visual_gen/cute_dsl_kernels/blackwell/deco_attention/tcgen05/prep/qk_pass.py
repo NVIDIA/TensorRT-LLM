@@ -86,8 +86,6 @@ from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
 from ...common.state import State
 from ...constants import (
     HEAD_DIM,
-    MXFP8_BALANCE_BOOST,
-    MXFP8_BALANCE_SHRINK,
     MXFP8_BLOCK,
     QK_BLOCK,
     QPRE,
@@ -810,19 +808,16 @@ def _ld_blocks_absmax_wait(addr, count):
     return blocks, maxima
 
 
-def _scale_list(vals, s):
-    out = []
-    for j in range(0, len(vals), 2):
-        p = cute.arch.mul_packed_f32x2((vals[j], vals[j + 1]), (s, s))
-        out += [p[0], p[1]]
-    return out
+def _mxf8_scale_tile(st, bh, sblk):
+    """Return the byte offset of the MXFP8 UE8M0 scale atoms for tile (bh, sblk), widened to Int64 before multiplying."""
+    return (Int64(bh) * Int64(st.NB) + Int64(sblk)) * Int64(st.mxf8_sf_bytes)
 
 
 @cute.jit
-def _compensation_warps_mxf8(st, codes, scales):
+def _compensation_warps_mxf8(st, codes: tuple, scales: tuple) -> None:
     """Compensation warps (18-21) for MXFP8 QK: quantize projected channels in 32-value UE8M0 blocks and write
     E4M3 codes and 512-byte UE8M0 scale atoms directly (no encode launch)."""
-    r_q, r_k = st.RANK
+    assert st.d_layout != "ring", "MXFP8 compensation supports at most 64 channels (pair layout)"
     loads = _d_loads(st.RANK, st.d_layout)
     lq = st.warp & 3
     row = lq * 32 + st.lane
@@ -855,29 +850,9 @@ def _compensation_warps_mxf8(st, codes, scales):
             if cutlass.const_expr(last):
                 tcgen05_fence(Tcgen05Fence.BEFORE_THREAD_SYNC)
                 _warp_arrive(st, empty + dp)
-            ch0 = held[0] * QK_BLOCK
-            straddles = (ch0 < r_q) and (r_q < ch0 + MXFP8_BLOCK) and (r_k > 0)
             if cutlass.const_expr(len(held) == 2):
-                lo16, hi16 = dv[0], dv[1]
-                if cutlass.const_expr(straddles):
-                    # Shared 32-channel UE8M0 block holds [term 0 (0..15) | term 1 (16..31)].
-                    # Boost residual half by 4x and shrink body half by 1/4x so both fill E4M3 range equally.
-                    s_lo = Float32(
-                        cutlass.select_(
-                            kind == 0, Float32(MXFP8_BALANCE_BOOST), Float32(MXFP8_BALANCE_SHRINK)
-                        )
-                    )
-                    s_hi = Float32(
-                        cutlass.select_(
-                            kind == 0, Float32(MXFP8_BALANCE_SHRINK), Float32(MXFP8_BALANCE_BOOST)
-                        )
-                    )
-                    lo16 = _scale_list(lo16, s_lo)
-                    hi16 = _scale_list(hi16, s_hi)
-                    am = None
-                else:
-                    am = None if dv_max[0] is None else cute.arch.fmax(dv_max[0], dv_max[1])
-                ue8m0, ws = quant32_mxf8(lo16 + hi16, am)
+                am = None if dv_max[0] is None else cute.arch.fmax(dv_max[0], dv_max[1])
+                ue8m0, ws = quant32_mxf8(dv[0] + dv[1], am)
             else:
                 zeros16 = [Float32(0.0)] * 16
                 ue8m0, ws = quant32_mxf8(dv[0] + zeros16, dv_max[0])
@@ -896,11 +871,7 @@ def _compensation_warps_mxf8(st, codes, scales):
                     store_vector(gptr(Uint32, dst, 16), (z, z, z, z))
                     store_vector(gptr(Uint32, dst + Int64(16), 16), (z, z, z, z))
         if cutlass.const_expr(comp_mxf8_blocks > 0):
-            sf_dst = (
-                scale_base
-                + Int64((bh * st.NB + sblk) * st.mxf8_sf_bytes + 512)
-                + sf_row_off
-            )
+            sf_dst = scale_base + _mxf8_scale_tile(st, bh, sblk) + Int64(512) + sf_row_off
             cute.arch.store(gptr(Uint32, sf_dst), sf_word)
         kind, sblk, bh, h, b = _next_tile(st, kind, sblk, bh, h, b)
 
@@ -1075,7 +1046,7 @@ def _math_warps_mxf8(st, codes, scales):
             store_vector(gptr(Uint32, dst, 16), (ws[0], ws[1], ws[2], ws[3]))
             store_vector(gptr(Uint32, dst + Int64(16), 16), (ws[4], ws[5], ws[6], ws[7]))
         sc_u8 = Uint32(cutlass.select_(live, ue8m0.to(Uint32), Uint32(0))).to(Uint8)
-        sf_dst = scale_base + Int64((bh * st.NB + sblk) * st.mxf8_sf_bytes) + sf_byte_off
+        sf_dst = scale_base + _mxf8_scale_tile(st, bh, sblk) + sf_byte_off
         cute.arch.store(gptr(Uint8, sf_dst), sc_u8)
         kind, sblk, bh, h, b = _next_tile(st, kind, sblk, bh, h, b)
 
@@ -1218,7 +1189,7 @@ def _qk_body(
     u_two_stage_rows = 32 if qk_smoothing else U_TWO_STAGE_ROWS
     u_stages = 2 if urows <= u_two_stage_rows else 1
     # BF16 block scales of a tile in the write-coalesced layout (NVFP4), or final 512B UE8M0 scale atoms (MXFP8)
-    mxf8_k = 64 if target.has_k64_mxf8_mma() else 32
+    mxf8_k = target.mxfp8_mma_k()
     channels = qk_channels(RANK, QK_DTYPE, mxfp8_k=mxf8_k)
     row_bytes = qk_row_bytes(channels, QK_DTYPE)
     sfv_tile = 0 if QK_DTYPE == "mxfp8" else sfv_tile_bytes(channels) // 2

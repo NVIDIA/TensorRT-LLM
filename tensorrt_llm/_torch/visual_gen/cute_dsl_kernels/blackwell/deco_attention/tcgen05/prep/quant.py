@@ -73,19 +73,13 @@ def quant16(x, am=None):
     return _nvfp4_codes(x, _absmax(x) if am is None else am)
 
 
-def _mxfp8_codes(x, am):
+def _mxfp8_codes(x: list, am: Float32) -> tuple[Uint8, Float32, list]:
     """Return (ue8m0_u8, scale_f32, 8 u32 words of 32 E4M3 bytes) for a 32-value block whose max |x| is am."""
     nz = am > Float32(0.0)
     sc_pos = pow2_ceil_448(am)
     exp_pos = (f2u(sc_pos) >> Uint32(23)) & Uint32(0xFF)
-    # Clamp UE8M0 exponent to [1, 254] so exact power-of-two reciprocal u2f((254 - exp) << 23) stays normal.
-    exp_clamped = Uint32(
-        cutlass.select_(
-            exp_pos < Uint32(1),
-            Uint32(1),
-            cutlass.select_(exp_pos > Uint32(254), Uint32(254), exp_pos),
-        )
-    )
+    # Cap UE8M0 exponent at 253 (2^126) so its reciprocal u2f((254 - exp) << 23) = 2^(127 - exp) stays a normal FP32.
+    exp_clamped = Uint32(cutlass.select_(exp_pos > Uint32(253), Uint32(253), exp_pos))
     sc = Float32(cutlass.select_(nz, u2f(exp_clamped << Uint32(23)), Float32(0.0)))
     ue8m0 = Uint32(cutlass.select_(nz, exp_clamped, Uint32(0)))
     inv = Float32(
@@ -96,7 +90,9 @@ def _mxfp8_codes(x, am):
     return ue8m0.to(Uint8), sc, words
 
 
-def quant32_mxf8_dq_knownmax(x, am0, am1):
+def quant32_mxf8_dq_knownmax(
+    x: list, am0: Float32, am1: Float32
+) -> tuple[Uint8, list, list]:
     """Quantize an MXFP8 block of 32 values with known half-block maxima: return (ue8m0_u8, 8 u32 E4M3 words, dq[32])."""
     am = cute.arch.fmax(am0, am1)
     ue8m0, sc, words = _mxfp8_codes(x, am)
@@ -112,7 +108,7 @@ def quant32_mxf8_dq_knownmax(x, am0, am1):
     return ue8m0, words, dq
 
 
-def quant32_mxf8(x, am=None):
+def quant32_mxf8(x: list, am: Float32 | None = None) -> tuple[Uint8, list]:
     """Quantize an MXFP8 block of 32 values (am: max |x| if known): return (ue8m0_u8, 8 u32 E4M3 words)."""
     ue8m0, _, words = _mxfp8_codes(x, _absmax(x) if am is None else am)
     return ue8m0, words

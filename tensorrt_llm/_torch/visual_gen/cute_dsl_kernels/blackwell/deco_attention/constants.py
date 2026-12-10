@@ -45,10 +45,6 @@ DEFAULT_QK = "nvfp4"
 # up to the compensation channels of the QK build.
 COMP_CHANNELS = 64
 MXFP8_COMP_CHANNELS = 64
-# Exact power-of-two balancing for an MXFP8 32-channel scale block shared by a residual half (~1/16 body magnitude)
-# and a body half: multiplying residual by 4 and body by 1/4 aligns both halves inside one UE8M0 block without error.
-MXFP8_BALANCE_BOOST = 4.0
-MXFP8_BALANCE_SHRINK = 0.25
 # Fused Q/K smoothing (prepare: qk_smoothing=True): K is centered by its sampled mean m, then channel c of Q is
 # multiplied and channel c of (K - m) divided by d_c = clamp(sqrt(rms(K_c - m_c) / rms(Q_c)), 1 / MAX_FACTOR,
 # MAX_FACTOR). Dead channels where both RMS magnitudes are below MIN_RMS keep d_c = 1.
@@ -83,8 +79,10 @@ def qk_channels(
         if mxfp8_k == 64 or comp > MXFP8_BLOCK:
             return HEAD_DIM + MXFP8_COMP_CHANNELS
         return HEAD_DIM + MXFP8_BLOCK
-    wide = comp > COMP_CHANNELS
-    return HEAD_DIM + (2 * COMP_CHANNELS if wide else COMP_CHANNELS)
+    if qk == "nvfp4":
+        wide = comp > COMP_CHANNELS
+        return HEAD_DIM + (2 * COMP_CHANNELS if wide else COMP_CHANNELS)
+    raise ValueError(f"unsupported QK format {qk!r}; expected one of {QK_FORMATS}")
 
 
 def qk_row_bytes(channels: int, qk: str = DEFAULT_QK) -> int:
@@ -95,7 +93,9 @@ def qk_row_bytes(channels: int, qk: str = DEFAULT_QK) -> int:
     """
     if qk == "mxfp8":
         return ((channels + 63) // 64) * 64
-    return QK_ROW_BYTES
+    if qk == "nvfp4":
+        return QK_ROW_BYTES
+    raise ValueError(f"unsupported QK format {qk!r}; expected one of {QK_FORMATS}")
 
 
 def qk_scale_atoms(channels: int, qk: str = DEFAULT_QK) -> int:
@@ -103,7 +103,9 @@ def qk_scale_atoms(channels: int, qk: str = DEFAULT_QK) -> int:
     for NVFP4 (sf_vec_size=16) and one per 128 channels for MXFP8 (sf_vec_size=32)."""
     if qk == "mxfp8":
         return (channels + 127) // 128
-    return channels // 64
+    if qk == "nvfp4":
+        return channels // 64
+    raise ValueError(f"unsupported QK format {qk!r}; expected one of {QK_FORMATS}")
 
 
 # The channels and the scale atoms of the QK build of COMP_CHANNELS compensation channels, the one build of the sm120

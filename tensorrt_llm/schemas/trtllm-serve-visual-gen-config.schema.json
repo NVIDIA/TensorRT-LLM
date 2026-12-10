@@ -488,7 +488,7 @@
         },
         "qk_dtype": {
           "default": "nvfp4",
-          "description": "Q/K quantization format. nvfp4 is the default block-scaled 4-bit format; mxfp8 uses block-scaled E4M3 with per-32 UE8M0 scales on tcgen05 GPUs.",
+          "description": "Q/K quantization format. nvfp4 is the default block-scaled 4-bit format; mxfp8 uses block-scaled E4M3 with per-32 UE8M0 scales on B200/GB300/Rubin (SM100, SM103, SM107).",
           "enum": [
             "nvfp4",
             "mxfp8"
@@ -499,7 +499,7 @@
         },
         "qk_smoothing": {
           "default": false,
-          "description": "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation and quantization on tcgen05 GPUs.",
+          "description": "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation and quantization on B200/GB300/Rubin (SM100, SM103, SM107).",
           "status": "prototype",
           "title": "Qk Smoothing",
           "type": "boolean"

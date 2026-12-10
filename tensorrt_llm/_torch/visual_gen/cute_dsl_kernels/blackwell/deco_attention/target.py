@@ -41,17 +41,23 @@ _K96_FP4_MMA = _archs("sm_103a")
 _K128_FP4_MMA = _archs("sm_107a")
 # kind::f8f6f4 MMA with K = 64 (SM107MmaFP8Op)
 _K64_FP8_MMA = _archs("sm_107a")
+# kind::mxf8f6f4 block-scaled MMA with K = 64 (SM107BlockScaledMmaMXF8F6F4Op)
+_K64_MXF8_MMA = _archs("sm_107a")
 # tcgen05.ld.red: a TMEM load that also returns the max (or max |x|) of the loaded values
 _TMEM_LD_RED = _archs("sm_103a", "sm_107a")
 # redux.sync on f32: the maximum of a value over the lanes of a warp in one instruction
 _REDUX_F32 = _archs("sm_100a", "sm_103a", "sm_107a")
 # the tcgen05 targets -> their name without the feature suffix, which CuTe's TMEM helpers take
 _NAMES = {a: name for name in ("sm_100", "sm_103", "sm_107") for a in _archs(name + "a")}
-# Kernel family and default compensation channels per term for each supported target.
+# Opt-in dynamic shared-memory limit per CTA (bytes) on each tcgen05 target.
+_MAX_SMEM_OPTIN = {
+    **dict.fromkeys(_archs("sm_100a", "sm_103a", "sm_107a"), 227 * 1024),
+}
+# Kernel family and per-QK-format default compensation channels per term for each supported target.
 _TARGETS = {
-    **dict.fromkeys(_archs("sm_100a", "sm_103a"), ("tcgen05", 32)),
-    **dict.fromkeys(_archs("sm_107a"), ("tcgen05", 64)),
-    **dict.fromkeys(_archs("sm_120a"), ("sm120", 32)),
+    **dict.fromkeys(_archs("sm_100a", "sm_103a"), ("tcgen05", {"nvfp4": 32, "mxfp8": 16})),
+    **dict.fromkeys(_archs("sm_107a"), ("tcgen05", {"nvfp4": 64, "mxfp8": 32})),
+    **dict.fromkeys(_archs("sm_120a"), ("sm120", {"nvfp4": 32})),
 }
 
 
@@ -72,10 +78,20 @@ def kernel_family() -> str:
     return _TARGETS[arch()][0]
 
 
-def default_rank(qk: str = "nvfp4") -> int:
+def resolve_qk(qk: str | None = None) -> str:
+    """Resolve and validate a QK format name against the current target's offered formats."""
+    fam = family()
+    resolved = fam.DEFAULT_QK if qk is None else qk
+    offered = fam.qk_formats()
+    if resolved not in offered:
+        raise ValueError(f"unsupported QK format {qk!r}; offered formats on this GPU: {offered}")
+    return resolved
+
+
+def default_rank(qk: str | None = None) -> int:
     """Return the default number of channels for each compensation term on the current target and QK format."""
-    base = _TARGETS[arch()][1]
-    return base // 2 if qk == "mxfp8" else base
+    resolved = resolve_qk(qk)
+    return _TARGETS[arch()][1][resolved]
 
 
 @functools.cache
@@ -88,6 +104,11 @@ def family() -> ModuleType:
 def arch_name() -> str:
     """Return the target's name without the feature suffix ("sm_100", "sm_103", "sm_107"); tcgen05 targets only."""
     return _NAMES[arch()]
+
+
+def max_smem_optin() -> int:
+    """Return the opt-in shared-memory limit per CTA (bytes) on the current tcgen05 target."""
+    return _MAX_SMEM_OPTIN[arch()]
 
 
 def has_k96_fp4_mma() -> bool:
@@ -103,7 +124,12 @@ def has_k64_fp8_mma() -> bool:
 
 
 def has_k64_mxf8_mma() -> bool:
-    return arch() in _K64_FP8_MMA
+    return arch() in _K64_MXF8_MMA
+
+
+def mxfp8_mma_k() -> int:
+    """Return the MXFP8 QK MMA K dimension (32 on SM100/SM103, 64 on SM107)."""
+    return 64 if has_k64_mxf8_mma() else 32
 
 
 def has_tmem_ld_red() -> bool:

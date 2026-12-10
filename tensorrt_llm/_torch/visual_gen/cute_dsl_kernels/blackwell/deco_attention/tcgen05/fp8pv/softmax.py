@@ -164,13 +164,14 @@ class SoftmaxRole:
         # the addend takes the subnormal multiplier of the exp, and 15 is the exponent bias of the f16 pattern: the
         # anchor score maps exactly onto s_P = 2^p_prescale_log2 (exact in the P format)
         anchor_bias = subnormal_anchor_bias(row_max_safe, scale_sub, self.p_prescale_log2)
-        if whether_apply_mask:
+        if whether_apply_mask or self.is_mxfp8:
             far = cute.math.absf(row_max_safe) * score_scale >= Float32(FAR_ANCHOR_LOG2)
-            origin = Float32(cutlass.select_(far, row_max_safe, Float32(0.0)))
-            for i in cutlass.range_constexpr(cute.size(tTMEM_LOADrS)):
-                tTMEM_LOADrS[i] = tTMEM_LOADrS[i] - origin
-            bias = Float32((15 + self.p_prescale_log2) * SUBNORMAL_ULPS * 2.0**-149)
-            anchor_bias = Float32(cutlass.select_(far, bias, anchor_bias))
+            if cute.arch.vote_ballot_sync(far) != 0:
+                origin = Float32(cutlass.select_(far, row_max_safe, Float32(0.0)))
+                for i in cutlass.range_constexpr(cute.size(tTMEM_LOADrS)):
+                    tTMEM_LOADrS[i] = tTMEM_LOADrS[i] - origin
+                bias = Float32((15 + self.p_prescale_log2) * SUBNORMAL_ULPS * 2.0**-149)
+                anchor_bias = Float32(cutlass.select_(far, bias, anchor_bias))
         self.exp_cast(
             tTMEM_LOADrS,
             tTMEM_STORErS_x4,

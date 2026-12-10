@@ -46,8 +46,7 @@ from . import launch, prep
 
 
 def _channels(rank: tuple[int, int], qk: str) -> int:
-    mxf8_k = 64 if target.has_k64_mxf8_mma() else 32
-    return qk_channels(rank, qk, mxfp8_k=mxf8_k)
+    return qk_channels(rank, qk, mxfp8_k=target.mxfp8_mma_k())
 
 
 def layout(

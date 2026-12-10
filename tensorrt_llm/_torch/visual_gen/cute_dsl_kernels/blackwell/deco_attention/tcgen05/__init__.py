@@ -20,9 +20,9 @@
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
 Kernels:
-    * One kernel, of PV format "fp8" (fp8pv/): NVFP4 QK and FP8 PV with V smoothing.
+    * One kernel, of PV format "fp8" (fp8pv/): NVFP4 or MXFP8 QK with residual compensation and FP8 PV with V smoothing.
     * rank is the pair (r_q, r_k) of the compensation channels of the two terms, r_q + r_k at most
-      max_comp_channels(): 64, and 128 on the targets with the K = 128 block-scaled MMA.
+      max_comp_channels(qk): 128 for "nvfp4" (256-channel QK) and 64 for "mxfp8" (192-channel QK).
 Files (what does not depend on the PV format is at this level):
     ptx.py   the inline PTX that the family alone issues
     tmem.py  tensor-memory loads and stores of register values
@@ -37,11 +37,8 @@ Calls:
     * The callers' arguments are checked by deco_attention.api, not here.
 """
 
-import functools
-
 import torch
 
-from .. import target
 from ..constants import COMP_CHANNELS, DEFAULT_QK, MXFP8_COMP_CHANNELS, QK_FORMATS
 from ..inputs import Compensation
 from ..runtime import Basis, carve, check_caller_basis, num_sms, workspace_bytes
@@ -85,12 +82,14 @@ def min_seq_len(pv: str) -> int:
     return 1
 
 
-@functools.cache
+_MAX_COMP_CHANNELS = {"nvfp4": 2 * COMP_CHANNELS, "mxfp8": MXFP8_COMP_CHANNELS}
+
+
 def max_comp_channels(qk: str = DEFAULT_QK) -> int:
     """Return the most compensation channels r_q + r_k of the compile target for QK format `qk`."""
-    if qk == "mxfp8":
-        return MXFP8_COMP_CHANNELS
-    return 2 * COMP_CHANNELS
+    if qk not in _MAX_COMP_CHANNELS:
+        raise ValueError(f"unsupported QK format {qk!r}; offered formats: {QK_FORMATS}")
+    return _MAX_COMP_CHANNELS[qk]
 
 
 def workspace_size(

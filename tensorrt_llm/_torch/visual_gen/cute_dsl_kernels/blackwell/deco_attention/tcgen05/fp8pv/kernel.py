@@ -110,7 +110,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         qk_dtype: str = "nvfp4",
     ):
         self.sm_count = sm_count
-        self.qk_dtype = qk_dtype
+        self.is_mxfp8 = qk_dtype == "mxfp8"
         # T of the skip correction and the P pre-scale that goes with it (softmax.py)
         self.rescale_threshold = rescale_threshold
         self.p_prescale_log2 = p_prescale_log2(rescale_threshold)
@@ -137,9 +137,8 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         self.s_probe = tune.s_probe
         self.rescale_loop = tune.rescale_loop
         self.vs_batched = tune.vs_batched
-        self.q_scales_early = 0 < tune.q_scales_early_channels <= qk_channels and qk_dtype == "nvfp4"
-        wide_mxf8 = qk_dtype == "mxfp8" and qk_channels > HEAD_DIM
-        self.kv_stage = 2 if (split and wide_mxf8) else tuning.KV_STAGE
+        self.q_scales_early = 0 < tune.q_scales_early_channels <= qk_channels and not self.is_mxfp8
+        self.kv_stage, self.epi_stage = tuning.stage_depths(qk_dtype, qk_channels, split)
         # V smoothing (mma.py): a means batch has vs_tiles KV tiles and as many v_mean rows. The sum of P over KV tile
         # t is in column 128 + t % 8 of O_j and becomes K slot t % 8 of the means MMA's A operand (K slot = column)
         self.vs_tiles = 8
@@ -212,7 +211,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         self.softmax_epi_stage = 2
         self.mma_epi_stage = 2
         self.mma_softmax_stage = 1
-        self.epi_stage = 1 if (not split and wide_mxf8) else 2
 
     def _shared_storage(self, o_smem_layout_staged, qk_fields, vs_layouts):
         """Return the struct of the CTA's shared memory; vs_layouts: the A and B layouts of the means MMA's operands."""
@@ -232,7 +230,8 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             tmem_holding_buf=Int32,
             # softmax warpgroup j -> MMA warp: the last quarter of P_j is stored
             p_tail_mbar_ptr=MemRange[Int64, 2],
-            # the v_mean ring's empty barriers (its TMA completes on the K/V slot loaded with it)
+            # Keep vm_mbar_ptr in the leading barrier block rather than after sMB so trailing 1 KiB alignment
+            # padding does not push the 256-channel NVFP4 split launch past Blackwell's 227 KiB SMEM opt-in limit.
             vm_mbar_ptr=MemRange[Int64, 2],
         )
         if self.split:
@@ -453,10 +452,13 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             ),
             (sMA_l, sMB_l),
         )
-        if cutlass.const_expr(self.shared_storage.size_in_bytes() + 1024 > 256 * 1024):
+        smem_bytes = self.shared_storage.size_in_bytes()
+        smem_limit = target.max_smem_optin()
+        if cutlass.const_expr(smem_bytes > smem_limit):
             raise ValueError(
-                f"shared memory of {self.shared_storage.size_in_bytes()} B exceeds the range that the kernel's "
-                "shared-memory descriptors address"
+                f"shared memory of {smem_bytes} B for {type(self.qk).__name__} "
+                f"(channels={self.qk.channels}, split={self.split}) exceeds {target.arch_name()} "
+                f"opt-in limit {smem_limit} B"
             )
         # shared memory offsets of the means MMA operands and the v_mean ring's empty barriers
         offs = self.shared_storage._offsets
@@ -1098,3 +1100,8 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
     def valid_keys(self, work_tile):
         """Return the valid prefix length of the batch element of a work item of a launch with lengths."""
         return work_tile.tile_idx[SPLIT_VALID_LEN if self.split else VALID_LEN]
+
+
+PingPongAttention.kernel.set_name_prefix(
+    PingPongAttention.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

@@ -56,7 +56,8 @@ class Compensation(NamedTuple):
                   they are taken as given (a row at or past a length stands for the last valid token)
     basis         None, or the caller's basis, which the kernels read in place: no eigensolver runs and the rows are
                   not read
-    grams         None, or contiguous FP32 [2, B, H, 128, 128] containing the unnormalized Gq and Gk
+    grams         None, or contiguous FP32 [2, B, H, 128, 128] containing Gq and Gk before trace normalization; when
+                  qk_smoothing is True, must be mean outer products matching the sample weights of k_mean
     qk_smoothing  whether fused K-smoothing + RMS Q/K channel equalization is enabled
     k_mean        None, or contiguous FP32 [B, H, 128] weighted mean of K paired with caller-supplied grams
     """
@@ -75,15 +76,21 @@ class Compensation(NamedTuple):
 
 def rank_pair(
     rank: int | tuple[int | None, int | None] | list[int] | list[int | None] | None,
-    qk: str = "nvfp4",
+    qk: str | None = None,
 ) -> tuple[int, int]:
-    """Return the rank (r_q, r_k) of a rank argument for QK format `qk` ("nvfp4" or "mxfp8")."""
-    default = target.default_rank(qk)
+    """Return the rank (r_q, r_k) of a rank argument for QK format `qk` (None selects the GPU default, among "nvfp4"
+    and "mxfp8").
+
+    Raises ValueError if `qk` is not offered on the target GPU, if either count is not a nonnegative multiple of 16,
+    or if r_q + r_k exceeds the target's compensation channel ceiling for `qk`.
+    """
+    resolved = target.resolve_qk(qk)
+    default = target.default_rank(resolved)
     if rank is None:
         return default, default
     if isinstance(rank, (tuple, list)) and len(rank) == 2:
         rank = tuple(default if r is None else r for r in rank)
-    return _explicit_rank(rank, target.family().max_comp_channels(qk))
+    return _explicit_rank(rank, target.family().max_comp_channels(resolved))
 
 
 def _explicit_rank(rank: object, limit: int | None) -> tuple[int, int]:
@@ -116,9 +123,15 @@ def sample_count(
     rate: float | None = None,
     min_rows: int | None = None,
     *,
-    qk: str = "nvfp4",
+    qk: str | None = None,
 ) -> int:
-    """Return the number of sampled tokens of a sequence of s tokens: floor(s rate), at least min_rows."""
+    """Return the number of sampled tokens of a sequence of `s` tokens: floor(s * rate), at least `min_rows`.
+
+    * rank: compensation rank (resolved via rank_pair for QK format `qk`).
+    * rate: fraction in (0, 1] (None selects 1 / SAMPLE_FRAC).
+    * min_rows: floor on the draw size (None selects max(2 * max(rank), MIN_SAMPLE_ROWS)).
+    * qk: QK format name ("nvfp4" or "mxfp8", None selects the target default).
+    """
     return _sample_count(s, rank_pair(rank, qk), rate, min_rows)
 
 

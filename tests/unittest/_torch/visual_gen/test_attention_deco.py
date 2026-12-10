@@ -1836,18 +1836,100 @@ def test_deco_cuda_graph(require_deco_kernels, v_dtype: str) -> None:
 
 
 def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
-    """MXFP8 QK (0/0, 16/16, 32/32, 16/32) and 256-channel NVFP4 (64/64) follow SDPA, honor
-    prefix key padding masks, and capture cleanly into a CUDA graph on tcgen05 GPUs."""
+    """MXFP8 QK (0/0, 16/16, 32/32, 16/32), 256-channel NVFP4 (64/64), separate bases, and fused
+    qk_smoothing honor prefix masks, NaN padding, multicast main launches, zero/far-anchor blocks,
+    monotonic compensation accuracy, and CUDA graph capture on SM100/SM103/SM107 GPUs."""
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.tcgen05.fp8pv import (
+        launch as fp8pv_launch,
+    )
+    from tensorrt_llm.visual_gen.args import _DECO_MAX_COMPENSATION_CHANNELS
+
     device = require_deco_kernels("fp8")
-    if "mxfp8" not in deco_backend.supported_qk_dtypes():
-        pytest.skip("MXFP8 QK kernels are offered on tcgen05 GPUs only.")
+    if torch.cuda.get_device_capability(device) not in {(10, 0), (10, 3), (10, 7)}:
+        pytest.skip("MXFP8 QK, 256-channel NVFP4, and qk_smoothing require SM100/SM103/SM107.")
+    assert "mxfp8" in deco_backend.supported_qk_dtypes()
+    assert deco_backend.supports_qk_smoothing()
+    for qk_fmt in deco_attention.qk_formats():
+        assert _DECO_MAX_COMPENSATION_CHANNELS[qk_fmt] == deco_attention.max_comp_channels(qk_fmt)
+    assert deco_attention.max_comp_channels(None) == deco_attention.max_comp_channels("nvfp4")
+    with pytest.raises(ValueError, match="unsupported QK format"):
+        deco_attention.rank_pair(None, qk="MXFP8")
+
+    # 1. Direct numerical contract of modality_k_mean (0.7 visual / 0.3 nonvisual, sole group, empty).
+    km_k = torch.empty((3, 128, 2, 128), dtype=torch.bfloat16, device=device)
+    km_k[:, :64] = 2.0
+    km_k[:, 64:] = 10.0
+    km_tags = torch.zeros(128, dtype=torch.int64, device=device)
+    km_tags[64:] = 1
+    km_mask = torch.zeros((3, 128), dtype=torch.bool, device=device)
+    km_mask[0, :] = True  # mixed visual + nonvisual -> 0.7 * 2 + 0.3 * 10 = 4.4
+    km_mask[1, :64] = True  # visual-only -> 2.0
+    # sample 2: fully masked -> 0.0
+    km_out = deco_attention.modality_k_mean(km_k, km_tags, km_mask, k_rows=64)
+    torch.testing.assert_close(km_out[0], torch.full_like(km_out[0], 4.4), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(km_out[1], torch.full_like(km_out[1], 2.0), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(km_out[2], torch.zeros_like(km_out[2]), rtol=0.0, atol=0.0)
+
+    # 2. Host check: k_mean overlapping workspace is rejected.
     num_heads = 2
     q, k, v = _random_qkv(2, 1032, num_heads, device, q_scale=4.0)
-    mask = (
-        torch.arange(q.shape[1], device=device)[None]
-        < torch.tensor([800, 960], device=device)[:, None]
+    ws_sm = torch.empty(
+        deco_attention.workspace_size(2, 1032, num_heads, device, "fp8", (16, 16), qk="mxfp8", qk_smoothing=True),
+        dtype=torch.uint8,
+        device=device,
     )
+    grams_tmp = deco_attention.modality_grams(
+        q,
+        k,
+        torch.zeros(1032, dtype=torch.int64, device=device),
+        None,
+        q_rows=128,
+        k_rows=128,
+        visual_weight=0.7,
+    )
+    k_mean_alias = ws_sm[: 2 * num_heads * 128 * 4].view(torch.float32).view(2, num_heads, 128)
+    with pytest.raises(ValueError, match="k_mean overlaps the preparation workspace"):
+        deco_attention.prepare(
+            q,
+            k,
+            v,
+            ws_sm,
+            "fp8",
+            (16, 16),
+            grams=grams_tmp,
+            qk="mxfp8",
+            qk_smoothing=True,
+            k_mean=k_mean_alias,
+        )
+
+    # 3. Monotonic compensation accuracy across both batch elements with NaN-filled padded tails.
+    lens = (800, 960)
+    mask = torch.arange(q.shape[1], device=device)[None] < torch.tensor(lens, device=device)[:, None]
+    k_nan, v_nan = k.clone(), v.clone()
+    k_nan[~mask] = float("nan")
+    v_nan[~mask] = float("nan")
+    refs = [
+        torch.nn.functional.scaled_dot_product_attention(
+            q[b : b + 1, :n].transpose(1, 2).float(),
+            k[b : b + 1, :n].transpose(1, 2).float(),
+            v[b : b + 1, :n].transpose(1, 2).float(),
+        ).transpose(1, 2)
+        for b, n in enumerate(lens)
+    ]
+
+    def _rel_errs(out: torch.Tensor) -> tuple[float, float]:
+        assert torch.equal(out[0, lens[0] :], torch.zeros_like(out[0, lens[0] :]))
+        assert torch.equal(out[1, lens[1] :], torch.zeros_like(out[1, lens[1] :]))
+        return tuple(
+            float((out[b : b + 1, :n].float() - refs[b]).norm() / refs[b].norm())
+            for b, n in enumerate(lens)
+        )
+
+    errs_by_cfg = {}
     for qk_dtype, rank in (
+        ("nvfp4", (32, 32)),
         ("nvfp4", (64, 64)),
         ("mxfp8", (0, 0)),
         ("mxfp8", (16, 16)),
@@ -1857,33 +1939,94 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
         recipe = DeCoQuantAttentionConfig(
             qk_dtype=qk_dtype, v_dtype="fp8", q_channels=rank[0], k_channels=rank[1]
         )
-        attn = _backend(num_heads, recipe)
-        out = attn.forward(q, k, v, key_padding_mask=mask)
-        assert torch.equal(out[0, 800:], torch.zeros_like(out[0, 800:]))
-        assert torch.equal(out[1, 960:], torch.zeros_like(out[1, 960:]))
-        _assert_follows_the_scores(out[:1, :800], q[:1, :800], k[:1, :800], v[:1, :800])
+        out = _backend(num_heads, recipe).forward(q, k_nan, v_nan, key_padding_mask=mask)
+        errs_by_cfg[(qk_dtype, rank)] = _rel_errs(out)
+    # Every compensated MXFP8 rank beats uncompensated MXFP8 (0, 0), and NVFP4 (64, 64) beats (32, 32).
+    for b in range(2):
+        assert errs_by_cfg[("nvfp4", (64, 64))][b] < errs_by_cfg[("nvfp4", (32, 32))][b]
+        for rank in ((16, 16), (32, 32), (16, 32)):
+            assert errs_by_cfg[("mxfp8", rank)][b] < errs_by_cfg[("mxfp8", (0, 0))][b]
 
+    # Verify Operands.qk == "mxfp8" directly and capture CUDA Graph.
+    ws_mx = torch.empty(
+        deco_attention.workspace_size(2, 1032, num_heads, device, "fp8", (16, 16), qk="mxfp8"),
+        dtype=torch.uint8,
+        device=device,
+    )
+    ops_mx = deco_attention.prepare(q, k_nan, v_nan, ws_mx, "fp8", (16, 16), qk="mxfp8")
+    assert ops_mx.qk == "mxfp8"
     recipe = DeCoQuantAttentionConfig(
         qk_dtype="mxfp8", v_dtype="fp8", q_channels=16, k_channels=16
     )
     attn = _backend(num_heads, recipe)
-    eager = attn.forward(q, k, v, key_padding_mask=mask)
+    eager = attn.forward(q, k_nan, v_nan, key_padding_mask=mask)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = attn.forward(q, k, v, key_padding_mask=mask)
+        captured = attn.forward(q, k_nan, v_nan, key_padding_mask=mask)
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(eager, captured)
 
-    # Fused qk_smoothing + separate bases: works across NVFP4/MXFP8, (0, 0), tags, and CUDA graphs,
-    # and cuts error on strongly asymmetric DC+AC outlier channels.
+    # 4. Main-launch + cluster_m=2 multicast for MXFP8 (16, 16) and NVFP4 (64, 64).
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    mc_b, mc_s, mc_h = 1, 512, max(2, ((sm_count // 2) // 2) * 2)
+    n_full, n_tail, _ = fp8pv_launch.split_plan(mc_b, mc_s, mc_h, sm_count)
+    assert n_full > 0 and n_full % 2 == 0 and min(sm_count, n_full) % 2 == 0
+    assert ((mc_s + 255) // 256) % 2 == 0
+    q_mc, k_mc, v_mc = _random_qkv(mc_b, mc_s, mc_h, device, q_scale=4.0, seed=3)
+    ref_mc = torch.nn.functional.scaled_dot_product_attention(
+        q_mc.transpose(1, 2).float(), k_mc.transpose(1, 2).float(), v_mc.transpose(1, 2).float()
+    ).transpose(1, 2)
+    for qk_dtype, rank, limit in (("mxfp8", (16, 16), 0.06), ("nvfp4", (64, 64), 0.12)):
+        ws_mc = torch.empty(
+            deco_attention.workspace_size(mc_b, mc_s, mc_h, device, "fp8", rank, qk=qk_dtype),
+            dtype=torch.uint8,
+            device=device,
+        )
+        o_mc = torch.empty_like(q_mc)
+        deco_attention.attention(
+            deco_attention.prepare(q_mc, k_mc, v_mc, ws_mc, "fp8", rank, qk=qk_dtype), o_mc
+        )
+        for q_tile in (slice(0, 256), slice(256, 512)):
+            err = float((o_mc[:, q_tile].float() - ref_mc[:, q_tile]).norm() / ref_mc[:, q_tile].norm())
+            assert err < limit, f"cluster_m=2 {qk_dtype} {rank} tile {q_tile}: {err}"
+
+    # 5. Edge blocks on MXFP8: all-zero Q and far-anchor constant Q = K = 8192 both match uniform V.
+    v_nc = (torch.randn((1, 512, 2, 128), device=device) + 1.0).bfloat16()
+    v_unif = v_nc.float().mean(dim=1, keepdim=True).expand_as(v_nc)
+    ws_edge = torch.empty(
+        deco_attention.workspace_size(1, 512, 2, device, "fp8", (0, 0), qk="mxfp8"),
+        dtype=torch.uint8,
+        device=device,
+    )
+    for q_edge, k_edge in (
+        (torch.zeros_like(v_nc), torch.randn_like(v_nc)),
+        (torch.full_like(v_nc, 8192.0), torch.full_like(v_nc, 8192.0)),
+    ):
+        o_edge = torch.empty_like(v_nc)
+        deco_attention.attention(
+            deco_attention.prepare(q_edge, k_edge, v_nc, ws_edge, "fp8", (0, 0), qk="mxfp8"), o_edge
+        )
+        assert torch.isfinite(o_edge).all()
+        assert float((o_edge.float() - v_unif).norm() / v_unif.norm()) < 0.02
+
+    # 6. Fused qk_smoothing + separate bases: both tagged (mixed-modality sample 1) and untagged
+    # (unequal Q/K sample rates via sampled rows, including rank (0, 0)), plus CUDA graph capture.
     q_out = q.clone()
     k_out = k.clone()
     q_out[..., 51] *= 0.02
     k_out[..., 51] = k_out[..., 51] * 8.0 + 120.0
+    refs_out = [
+        torch.nn.functional.scaled_dot_product_attention(
+            q_out[b : b + 1, :n].transpose(1, 2).float(),
+            k_out[b : b + 1, :n].transpose(1, 2).float(),
+            v[b : b + 1, :n].transpose(1, 2).float(),
+        ).transpose(1, 2)
+        for b, n in enumerate(lens)
+    ]
     tags = torch.zeros(q.shape[1], dtype=torch.int64, device=device)
-    tags[-128:] = 1
+    tags[-128:] = 1  # spans tokens 904..1031: sample 0 (0..799) visual-only, sample 1 (0..959) mixed
     for qk_dtype, rank, basis_kind in (
         ("nvfp4", (0, 0), "shared"),
         ("nvfp4", (32, 32), "separate"),
@@ -1901,20 +2044,16 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
             basis=basis_kind,
             qk_smoothing=True,
         )
-        ref = torch.nn.functional.scaled_dot_product_attention(
-            q_out[:1, :800].transpose(1, 2).float(),
-            k_out[:1, :800].transpose(1, 2).float(),
-            v[:1, :800].transpose(1, 2).float(),
-        ).transpose(1, 2)
         out_off = _backend(num_heads, cfg_off).forward(
             q_out, k_out, v, key_padding_mask=mask, token_tags=tags
         )
         attn_on = _backend(num_heads, cfg_on)
         out_on = attn_on.forward(q_out, k_out, v, key_padding_mask=mask, token_tags=tags)
-        assert torch.equal(out_on[0, 800:], torch.zeros_like(out_on[0, 800:]))
-        err_off = float((out_off[:1, :800].float() - ref).norm() / ref.norm())
-        err_on = float((out_on[:1, :800].float() - ref).norm() / ref.norm())
-        assert err_on < 0.5 * err_off, f"{qk_dtype} {rank} {basis_kind}: {err_off} -> {err_on}"
+        for b, n in enumerate(lens):
+            assert torch.equal(out_on[b, n:], torch.zeros_like(out_on[b, n:]))
+            err_off = float((out_off[b : b + 1, :n].float() - refs_out[b]).norm() / refs_out[b].norm())
+            err_on = float((out_on[b : b + 1, :n].float() - refs_out[b]).norm() / refs_out[b].norm())
+            assert err_on < 0.5 * err_off, f"b={b} {qk_dtype} {rank} {basis_kind}: {err_off} -> {err_on}"
         if qk_dtype == "mxfp8" and rank == (16, 16):
             torch.cuda.synchronize()
             g_sm = torch.cuda.CUDAGraph()
@@ -1923,3 +2062,34 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
             g_sm.replay()
             torch.cuda.synchronize()
             assert torch.equal(out_on, cap_sm)
+
+    # Untagged qk_smoothing with unequal Q/K sample rates (exercises sampled-row _chunk_k_sum & rank (0, 0)).
+    for rank in ((0, 0), (16, 16)):
+        cfg_ut_off = DeCoQuantAttentionConfig(
+            qk_dtype="mxfp8",
+            v_dtype="fp8",
+            q_channels=rank[0],
+            k_channels=rank[1],
+            q_sample_rate=0.25,
+            k_sample_rate=0.5,
+            min_sample_rows=128,
+        )
+        cfg_ut_on = DeCoQuantAttentionConfig(
+            qk_dtype="mxfp8",
+            v_dtype="fp8",
+            q_channels=rank[0],
+            k_channels=rank[1],
+            q_sample_rate=0.25,
+            k_sample_rate=0.5,
+            min_sample_rows=128,
+            qk_smoothing=True,
+        )
+        out_ut_off = _backend(num_heads, cfg_ut_off).forward(q_out, k_out, v, key_padding_mask=mask)
+        with patch.object(deco_attention, "prepare", wraps=deco_attention.prepare) as spy_prep:
+            out_ut_on = _backend(num_heads, cfg_ut_on).forward(q_out, k_out, v, key_padding_mask=mask)
+        assert spy_prep.call_args.kwargs["grams"] is None
+        assert isinstance(spy_prep.call_args.kwargs["rows"], tuple)
+        for b, n in enumerate(lens):
+            err_off = float((out_ut_off[b : b + 1, :n].float() - refs_out[b]).norm() / refs_out[b].norm())
+            err_on = float((out_ut_on[b : b + 1, :n].float() - refs_out[b]).norm() / refs_out[b].norm())
+            assert err_on < 0.5 * err_off, f"untagged b={b} rank={rank}: {err_off} -> {err_on}"

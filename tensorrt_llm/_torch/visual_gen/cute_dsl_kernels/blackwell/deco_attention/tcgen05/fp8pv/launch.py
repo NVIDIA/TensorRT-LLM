@@ -151,7 +151,12 @@ def run(
     rescale_threshold: float,
     qk_dtype: str = "nvfp4",
 ) -> None:
-    """Run the Q'K' (NVFP4 or MXFP8) + FP8 PV attention on the operands of the preparation into BF16 o."""
+    """Run the Q'K' (NVFP4 or MXFP8) + FP8 PV attention on the operands of the preparation into BF16 o.
+
+    The kernel takes its score scale (at least 2^MIN_SCORE_LOG2) and v8_scale on the device, allocates nothing and
+    reads no device value back, so prepare and attention capture into one CUDA graph once the configuration has been
+    compiled.
+    """
     q4, k4, q_sf, k_sf, v8, v_mean, score_scale, v8_scale = (
         buffers[n] for n in ("q4", "k4", "q_sf", "k_sf", "v8", "v_mean", "score_scale", "v8_scale")
     )
@@ -162,13 +167,15 @@ def run(
             gmem_ptr(cutlass.Float8E8M0FNU, q_sf),
             gmem_ptr(cutlass.Float8E8M0FNU, k_sf),
         )
-    else:
+    elif qk_dtype == "nvfp4":
         qk_ptrs = (
             gmem_ptr(cutlass.Float4E2M1FN, q4),
             gmem_ptr(cutlass.Float4E2M1FN, k4),
             gmem_ptr(cutlass.Float8E4M3FN, q_sf),
             gmem_ptr(cutlass.Float8E4M3FN, k_sf),
         )
+    else:
+        raise ValueError(f"unsupported QK format {qk_dtype!r}")
     b, s, h, _ = q4.shape
     dev = q4.device
     stream = current_stream(dev)

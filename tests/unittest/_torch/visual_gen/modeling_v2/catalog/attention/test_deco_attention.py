@@ -90,6 +90,10 @@ def test_deco_attention(spec, require_deco_kernels):
         actual = deco_attention(q, k, v, **kwargs)
     quantized = tokens >= DECO_MIN_SEQ_LEN
     assert prepare.call_count == int(quantized)
+    if quantized:
+        assert prepare.call_args.kwargs["qk"] == qk_dtype
+        assert prepare.call_args.kwargs["bases"] == basis
+        assert prepare.call_args.kwargs["qk_smoothing"] is qk_smoothing
     if any(paddings) and quantized:
         assert prepare.call_args.kwargs["valid_seq_lens"].tolist() == valid.tolist()
         if "token_tags" in kwargs:
