@@ -38,9 +38,9 @@ _ULTRA_BLOCK_KINDS = frozenset({"mamba", "attention", "moe"})
 # experts, top-k, expert intermediate, latent width, shared-expert intermediate.
 _ULTRA_SHAPE = (8192, 256, 64, 8, 128, 64, 2, 128, 512, 22, 5120, 2048, 10240)
 
-# The BF16 release declares no quantization. Its 8- and 16-rank ModelCores serve SM100.
+# The BF16 release declares no weight quantization.
 _BF16_QUANT = (None, None)
-_BF16_SM = (10, 0)
+_BF16_CAPABILITIES = {(10, 0), (10, 3), (10, 7)}
 
 # A parallel layout, as (world_size, attention_dp, moe_tp, moe_ep). A layout is
 # admitted only once it has been measured. The BF16 checkpoint is 1.1 TB, so on 8
@@ -200,6 +200,45 @@ def _shape(cfg: Any) -> tuple:
     )
 
 
+def _check_bf16_kernels(
+    capability: tuple[int, int],
+    layout: tuple[int, bool, int, int],
+    backend: str,
+    tokens_per_block: int,
+    *,
+    paged_context: bool,
+) -> None:
+    # Native KV-cache V2 computes page indices with shifts and masks.
+    if tokens_per_block <= 0 or tokens_per_block & (tokens_per_block - 1):
+        raise NoTarget(f"tokens_per_block={tokens_per_block} must be a positive power of two")
+    if capability == (10, 0):
+        return
+    if paged_context:
+        # Native H128 context uses 32-token cubins. On SM107 NVRTC can also
+        # compile 128-token pages for BF16 or E4M3 Q/K/V with BF16 output.
+        page_sizes = (32, 128) if capability == (10, 7) else (32,)
+        if tokens_per_block not in page_sizes:
+            raise NoTarget(
+                f"tokens_per_block={tokens_per_block} has no native paged-context attention kernel "
+                f"on SM{capability[0]}{capability[1]} for this KV dtype; supported page sizes: "
+                + ", ".join(str(size) for size in page_sizes)
+            )
+    if capability == (10, 7) and backend == "MEGAMOE_CUTEDSL":
+        raise NoTarget(
+            "BF16 MEGAMOE_CUTEDSL supports SM100 and SM103; the Rubin MegaMoE kernel "
+            "requires block-scaled weights. Use CUTLASS or TRTLLM for BF16 on SM107."
+        )
+    if layout in (_BF16_DEP16, _BF16_DEP32):
+        # Only the attention-DP ModelCores expose these GB200 decode kernels.
+        for suffix in ("LOWM_MAX_ROWS", "SPLITK_MAX_ROWS", "FI_SSU_MIN_ROWS"):
+            name = f"TRTLLM_NEMOTRON_ULTRA_DEP{layout[0]}_{suffix}"
+            if os.environ.get(name, "").strip() not in ("", "0"):
+                raise NoTarget(
+                    f"{name} selects a decode kernel enabled only on SM100; unset {name} "
+                    f"for BF16 on SM{capability[0]}{capability[1]}"
+                )
+
+
 @routes("NemotronHForCausalLM")
 def route(
     model_config: ModelConfig, llm_args: TorchLlmArgs, compute_capability: Tuple[int, int]
@@ -228,6 +267,15 @@ def route(
             "quantization) or the NVFP4 one (MIXED_PRECISION, FP8 KV)"
         )
     nvfp4 = quant == _NVFP4_QUANT
+    if nvfp4 and compute_capability != _NVFP4_SM:
+        raise NoTarget(
+            f"compute capability {compute_capability}, quantization {quant}; NVFP4 requires SM107"
+        )
+    if not nvfp4 and compute_capability not in _BF16_CAPABILITIES:
+        raise NoTarget(
+            f"compute capability {compute_capability}; BF16 supports SM100, SM103 and SM107"
+        )
+
     # The parallel layout.
     layout = (
         mapping.world_size,
@@ -241,24 +289,6 @@ def route(
         f"moe_tp={mapping.moe_tp_size} moe_ep={mapping.moe_ep_size} "
         f"moe_cluster={mapping.moe_cluster_size}"
     )
-    if not nvfp4 and layout == _BF16_DEP32:
-        from .nemotron3_ultra_bf16__sm_10x__dep32.deployment import check_deployment
-
-        check_deployment(
-            compute_capability,
-            str(model_config.moe_backend_requested).upper(),
-            llm_args.kv_cache_config.tokens_per_block,
-            paged_context=(
-                llm_args.enable_chunked_prefill or llm_args.kv_cache_config.enable_block_reuse
-            ),
-        )
-    else:
-        sm = _NVFP4_SM if nvfp4 else _BF16_SM
-        if compute_capability != sm:
-            raise NoTarget(
-                f"compute capability {compute_capability}, quantization {quant}; the "
-                f"{'NVFP4' if nvfp4 else 'BF16'} ModelCore for {split} supports sm_{sm[0]}{sm[1]}"
-            )
     if mapping.pp_size != 1 or mapping.cp_size != 1 or mapping.moe_cluster_size != 1:
         raise NoTarget(
             f"parallel layout {split}; no nemotron_h target implements pipeline, context or "
@@ -375,7 +405,13 @@ def route(
             "every routed expert during an in-flight weight update (a second copy of this rank's "
             "experts); use the CUTLASS BF16 backend for this build"
         )
-    if str(llm_args.prefill_cuda_graph_backend.value) == "piecewise":
+    prefill_graph = llm_args.prefill_cuda_graph_backend.value
+    if prefill_graph == "breakable" and layout in (_BF16_TEP8, _BF16_TP8EP2):
+        raise NoTarget(
+            f"prefill_cuda_graph_backend='breakable' at {split}; the two 8-rank BF16 targets "
+            "do not implement breakable prefill CUDA graphs"
+        )
+    if prefill_graph == "piecewise":
         raise NoTarget(
             "prefill_cuda_graph_backend='piecewise' makes the engine torch.compile the model, "
             "which the targets do not implement"
@@ -387,6 +423,14 @@ def route(
         raise NoTarget(
             f"KV cache {kv_cache_quant_algo} at parallel layout {split}; the target reads and "
             f"writes a {served} KV cache"
+        )
+    if not nvfp4:
+        _check_bf16_kernels(
+            compute_capability,
+            layout,
+            requested,
+            kv_cache_config.tokens_per_block,
+            paged_context=llm_args.enable_chunked_prefill or kv_cache_config.enable_block_reuse,
         )
     # Imported here: the loader module is heavy and routing modules hold no engine code.
     from tensorrt_llm._torch.pyexecutor.model_loader import effective_mamba_ssm_cache_dtype
@@ -425,13 +469,13 @@ def route(
 
         return ModelingV2Nemotron3UltraNvfp4Sm107Dep4
 
-    # Nemotron-3 Ultra 550B-A55B BF16 on 16 sm_100 GPUs, dep16.
+    # Nemotron-3 Ultra 550B-A55B BF16 on 16 SM100/SM103/SM107 GPUs, dep16.
     if layout == _BF16_DEP16:
-        from .nemotron3_ultra_bf16__sm_100__dep16.modeling import (
-            ModelingV2Nemotron3UltraBf16Sm100Dep16,
+        from .nemotron3_ultra_bf16__sm_10x__dep16.modeling import (
+            ModelingV2Nemotron3UltraBf16Sm10xDep16,
         )
 
-        return ModelingV2Nemotron3UltraBf16Sm100Dep16
+        return ModelingV2Nemotron3UltraBf16Sm10xDep16
 
     # Nemotron-3 Ultra 550B-A55B BF16 on 32 GB200, GB300 or VR200 GPUs, dep32.
     if layout == _BF16_DEP32:
@@ -441,17 +485,17 @@ def route(
 
         return ModelingV2Nemotron3UltraBf16Sm10xDep32
 
-    # Nemotron-3 Ultra 550B-A55B BF16 on 8 sm_100 GPUs, tep8.
+    # Nemotron-3 Ultra 550B-A55B BF16 on 8 SM100/SM103/SM107 GPUs, tep8.
     if layout == _BF16_TEP8:
-        from .nemotron3_ultra_bf16__sm_100__tep8.modeling import (
-            ModelingV2Nemotron3UltraBf16Sm100Tep8,
+        from .nemotron3_ultra_bf16__sm_10x__tep8.modeling import (
+            ModelingV2Nemotron3UltraBf16Sm10xTep8,
         )
 
-        return ModelingV2Nemotron3UltraBf16Sm100Tep8
+        return ModelingV2Nemotron3UltraBf16Sm10xTep8
 
-    # Nemotron-3 Ultra 550B-A55B BF16 on 8 sm_100 GPUs, tp8ep2: moe_ep 2 x moe_tp 4.
-    from .nemotron3_ultra_bf16__sm_100__tp8ep2.modeling import (
-        ModelingV2Nemotron3UltraBf16Sm100Tp8ep2,
+    # Nemotron-3 Ultra 550B-A55B BF16 on 8 SM100/SM103/SM107 GPUs, tp8ep2: moe_ep 2 x moe_tp 4.
+    from .nemotron3_ultra_bf16__sm_10x__tp8ep2.modeling import (
+        ModelingV2Nemotron3UltraBf16Sm10xTp8ep2,
     )
 
-    return ModelingV2Nemotron3UltraBf16Sm100Tp8ep2
+    return ModelingV2Nemotron3UltraBf16Sm10xTp8ep2

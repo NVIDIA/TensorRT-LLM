@@ -12,20 +12,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Whole-model gate for nemotron3_ultra_bf16__sm_100__dep16: GSM8K on four GB200 trays."""
+"""Whole-model gate for nemotron3_ultra_bf16__sm_10x__dep16: GSM8K on 16 GB200, GB300 or VR200 GPUs."""
 
 import pytest
 
-from .._common import NemotronHBf16Target, skip_not_gb200
+from .._common import NemotronHBf16Target, skip_bf16_megamoe_unsupported, skip_not_bf16_platform
 
 # Prefill CUDA graph buckets: powers of two to 512, then coarser steps to the 4096-token step.
 _BCG_BUCKETS = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096]
 
 
-@skip_not_gb200
+@skip_not_bf16_platform
 @pytest.mark.skip_less_mpi_world_size(16)
-class TestModelingV2Nemotron3UltraBf16Sm100Dep16(NemotronHBf16Target):
-    """Nemotron-3 Ultra 550B-A55B BF16 / sm_100 / dep16.
+class TestModelingV2Nemotron3UltraBf16Sm10xDep16(NemotronHBf16Target):
+    """Nemotron-3 Ultra 550B-A55B BF16 / sm_10x / dep16.
 
     Attention data parallel over 16 ranks, everything but the routed experts whole on every
     rank; the routed experts in sixteen 32-expert windows, exchanged between ranks by the
@@ -41,6 +41,7 @@ class TestModelingV2Nemotron3UltraBf16Sm100Dep16(NemotronHBf16Target):
     # cap is the step times 16 (32768), the setting Modeling V1 ran this layout with.
     MAX_NUM_TOKENS = 2048
 
+    @skip_bf16_megamoe_unsupported
     def test_gsm8k_megamoe_cutedsl(self):
         # The serving path: CuTe DSL MegaMoE (BF16 Relu2, top-22) at the disaggregated context
         # tier's 4096 tokens a rank and its cap of 1024 rows a rank per launch, so a full prefill
@@ -52,6 +53,7 @@ class TestModelingV2Nemotron3UltraBf16Sm100Dep16(NemotronHBf16Target):
             max_num_tokens=4096,
         )
 
+    @skip_bf16_megamoe_unsupported
     def test_gsm8k_megamoe_cutedsl_bcg(self):
         # The context tier's serving path with breakable prefill CUDA graphs: every bucket up to
         # the 4096-token step captured, the mamba core and attention eager between segments.

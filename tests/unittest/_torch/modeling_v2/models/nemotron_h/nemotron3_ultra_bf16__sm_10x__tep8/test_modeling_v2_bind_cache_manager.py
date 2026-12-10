@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_bf16__sm_100__tep8 import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_bf16__sm_10x__tep8 import (  # noqa: E501
     modeling as M,
 )
 from tensorrt_llm.bindings import DataType

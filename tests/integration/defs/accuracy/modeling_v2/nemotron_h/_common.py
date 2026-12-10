@@ -21,10 +21,10 @@ checks its step contract on the first forward; the switch travels to the ranks a
 ``env_overrides``, scoped to the engine.
 
 The NVFP4 targets run the NVFP4 release on 4 Rubin GPUs (sm_107) with its FP8 KV cache
-and an fp16 recurrent state. The BF16 cases exercise 8 GB200 GPUs with tensor-parallel
-attention and Mamba, 16 GB200 GPUs with attention DP, or 32 GB200, GB300 or VR200 GPUs
-with attention DP. They use fp32 recurrent state and disable block reuse. GSM8K runs with
-thinking off, matching the built-in TestNemotronV3Ultra.
+and an fp16 recurrent state. BF16 runs on GB200, GB300 and VR200, with tensor-parallel
+attention and Mamba on 8 GPUs or attention DP on 16 or 32 GPUs. These tests use fp32
+recurrent state and disable block reuse. GSM8K runs with thinking off, matching the
+built-in TestNemotronV3Ultra.
 """
 
 import pytest
@@ -45,19 +45,17 @@ MODEL_NAME = "nvidia/Nemotron-Ultra-V3"
 BF16_MODEL_PATH = f"{llm_models_root()}/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16"
 NVFP4_MODEL_PATH = f"{llm_models_root()}/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4"
 
-# The original 8- and 16-rank BF16 deployments use GB200 trays.
-skip_not_gb200 = pytest.mark.skipif(
-    get_sm_version() != 100 or not check_device_contain(["GB200"]),
-    reason="the 8- and 16-rank BF16 deployments use GB200 (sm_100)",
-)
-
-skip_not_dep32 = pytest.mark.skipif(
+skip_not_bf16_platform = pytest.mark.skipif(
     not (
         (get_sm_version() == 100 and check_device_contain(["GB200"]))
         or (get_sm_version() == 103 and check_device_contain(["GB300"]))
         or get_sm_version() == 107
     ),
-    reason="the 32-rank deployment requires GB200, GB300 or VR200 trays",
+    reason="the BF16 deployments require GB200, GB300 or VR200 trays",
+)
+
+skip_bf16_megamoe_unsupported = pytest.mark.skipif(
+    get_sm_version() == 107, reason="BF16 MegaMoE requires a Blackwell mainloop"
 )
 
 skip_not_sm107 = pytest.mark.skipif(

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Weight table: Nemotron-3 Ultra 550B-A55B BF16 / sm_100 / tep8.
+"""Weight table: Nemotron-3 Ultra 550B-A55B BF16 / sm_10x / tp8ep2.
 
 One `W` per weight role, carrying its shape, checkpoint sources, dtype and
 load-time transform. Every rank is handed the whole checkpoint dict and takes
@@ -13,10 +13,13 @@ its own share of it:
   partial sums are all-reduced by the forward.
 * **attention** (12 layers): 8 of the 64 query heads per rank; the 2 KV heads
   are replicated, rank r reading KV head r // 4. `o_proj` split along K.
-* **LatentMoE** (48 layers): the routed experts are expert-parallel -- rank r
-  holds experts [64 r, 64 r + 64) -- and everything else the MoE reads is
-  replicated except the shared expert, which is tensor-parallel (up rows,
-  down columns) so its partial sum joins the routed one in a single all-reduce.
+* **LatentMoE** (48 layers): the routed experts are split two ways, as the
+  engine's mapping lays out moe_ep 2 x moe_tp 4 -- rank r holds the 256 experts
+  of window e = r % 2 (experts [256 e, 256 e + 256)), each cut to its quarter of
+  the intermediate width, t = r // 2 (FC1 rows and FC2 columns
+  [1280 t, 1280 t + 1280) of 5120). The shared expert is tensor-parallel over all
+  8 ranks (up rows, down columns); everything else the MoE reads is replicated.
+  Both partial sums join in a single all-reduce.
 * embeddings, final norm: replicated; `lm_head` is the shell's vocab-parallel
   shard (rows [16384 r, 16384 r + 16384)).
 
@@ -27,11 +30,6 @@ The checkpoint has no quantization scales of any kind.
 
 The checkpoint's MTP module (`mtp.*`) is not loaded: this target implements no
 draft path, and routing refuses speculative decoding.
-
-With `moe_config.backend` MEGAMOE_CUTEDSL or TRTLLM the routed experts run in the
-engine's MoE layer instead of this target's fused_moe. That layer owns its expert
-weights, so the table declares none for them, and `load` hands each layer this rank's
-window of the checkpoint in the engine's per-expert key format.
 """
 
 from dataclasses import dataclass
@@ -44,21 +42,6 @@ import torch.nn as nn
 # A source row: (checkpoint key, index into the checkpoint tensor | None,
 # index into the destination parameter | None).
 Source = tuple[str, Any, Any]
-
-# The moe_config.backend values that run the routed experts in the engine's MoE layer
-# (create_moe) rather than in this target's fused_moe. Any other request routing admits
-# (AUTO, CUTLASS) keeps fused_moe, the default.
-ENGINE_MOE_BACKENDS = ("MEGAMOE_CUTEDSL", "TRTLLM")
-
-
-def engine_moe_backend(model_config) -> str | None:
-    """The engine MoE backend the user asked for by name, or None for fused_moe.
-
-    Read off the request, not the resolved backend: only an explicit opt-in leaves the
-    default path, whatever AUTO may resolve to.
-    """
-    requested = str(model_config.moe_backend_requested).upper()
-    return requested if requested in ENGINE_MOE_BACKENDS else None
 
 
 @dataclass(frozen=True)
@@ -116,12 +99,18 @@ def _cols(template: str, start: Callable, length: Callable):
     ]
 
 
-def _expert_window(suffix: str):
-    """This rank's routed experts, one source per local expert, into row `local`."""
+def _expert_split(suffix: str, axis: int):
+    """This rank's routed experts (its expert window), one source per local expert into row
+    `e`, each cut to the rank's `moe_inter_r`-wide slice of the intermediate width: rows of
+    the up projection (`axis` 0, `[I, H]`) or columns of the down projection (`axis` 1,
+    `[H, I]`)."""
 
     def build(d, i):
+        lo = d.moe_tp_rank * d.moe_inter_r
+        window = slice(lo, lo + d.moe_inter_r)
+        index = (window,) if axis == 0 else (slice(None), window)
         return [
-            (f"backbone.layers.{i}.mixer.experts.{d.expert_offset + e}.{suffix}", None, (e,))
+            (f"backbone.layers.{i}.mixer.experts.{d.expert_offset + e}.{suffix}", index, (e,))
             for e in range(d.local_experts)
         ]
 
@@ -216,18 +205,12 @@ def _moe(d):
     return d.moe_layers
 
 
-def _moe_own_experts(d):
-    """The MoE layers whose routed experts this table declares: none when the engine's MoE
-    layer owns them."""
-    return [] if d.engine_moe else d.moe_layers
-
-
 _L = "backbone.layers.{i}"
 _M = "backbone.layers.{i}.mixer"
 
 
-class NemotronUltraBf16Tep8Weights:
-    """Nemotron-3 Ultra BF16 / sm_100 / tep8.
+class NemotronUltraBf16Tp8ep2Weights:
+    """Nemotron-3 Ultra BF16 / sm_10x / tp8ep2.
 
     `declare` allocates every weight the table names, `manifest` maps checkpoint
     keys onto them, `load` fills them. `declare` and `manifest` share one "which
@@ -358,15 +341,15 @@ class NemotronUltraBf16Tep8Weights:
         # ([H, I]); both are stacked as the checkpoint stores them. ---
         W(
             "ex_fc1_w",
-            lambda d: (d.local_experts, d.moe_inter, d.latent),
-            _expert_window("up_proj.weight"),
-            _moe_own_experts,
+            lambda d: (d.local_experts, d.moe_inter_r, d.latent),
+            _expert_split("up_proj.weight", 0),
+            _moe,
         ),
         W(
             "ex_fc2_w",
-            lambda d: (d.local_experts, d.latent, d.moe_inter),
-            _expert_window("down_proj.weight"),
-            _moe_own_experts,
+            lambda d: (d.local_experts, d.latent, d.moe_inter_r),
+            _expert_split("down_proj.weight", 1),
+            _moe,
         ),
     )
 
@@ -387,6 +370,8 @@ class NemotronUltraBf16Tep8Weights:
         assert cfg.num_attention_heads % tp == 0 and tp % cfg.num_key_value_heads == 0
         q_heads_r = cfg.num_attention_heads // tp
         local_experts = cfg.n_routed_experts // mapping.moe_ep_size
+        moe_tp = mapping.moe_tp_size
+        assert cfg.moe_intermediate_size % moe_tp == 0, (cfg.moe_intermediate_size, moe_tp)
         return SimpleNamespace(
             num_layers=len(kinds),
             kinds=kinds,
@@ -426,11 +411,12 @@ class NemotronUltraBf16Tep8Weights:
             ep_rank=mapping.moe_ep_rank,
             expert_offset=local_experts * mapping.moe_ep_rank,
             moe_inter=cfg.moe_intermediate_size,
+            moe_tp=moe_tp,
+            moe_tp_rank=mapping.moe_tp_rank,
+            moe_inter_r=cfg.moe_intermediate_size // moe_tp,
             latent=cfg.moe_latent_size,
             shared_r=cfg.moe_shared_expert_intermediate_size // tp,
             dtype=core.model_config.torch_dtype,
-            # MEGAMOE_CUTEDSL / TRTLLM: the engine's MoE layer owns the routed experts.
-            engine_moe=engine_moe_backend(core.model_config),
         )
 
     def _targets(self, entry: W, d: SimpleNamespace) -> list[tuple[str, int | None]]:
@@ -459,20 +445,6 @@ class NemotronUltraBf16Tep8Weights:
             for key, i in self._targets(entry, d):
                 rows[key] = [(s, entry.transform) for s in entry.src(d, i)]
         return rows
-
-    @staticmethod
-    def engine_expert_feed(d: SimpleNamespace, i: int) -> list[tuple[str, str, str]]:
-        """Layer `i`'s routed experts for the engine's MoE layer: `(checkpoint up key,
-        checkpoint down key, engine expert prefix)` per expert of this rank's window.
-
-        The engine's loader takes `{e}.w1.weight` (FC1), `{e}.w3.weight` (the gate half,
-        empty for the non-gated Relu2) and `{e}.w2.weight` (FC2), by global expert id.
-        """
-        p = f"backbone.layers.{i}.mixer.experts"
-        return [
-            (f"{p}.{e}.up_proj.weight", f"{p}.{e}.down_proj.weight", str(e))
-            for e in range(d.expert_offset, d.expert_offset + d.local_experts)
-        ]
 
     @staticmethod
     def _take(entry, index) -> torch.Tensor:
@@ -510,27 +482,11 @@ class NemotronUltraBf16Tep8Weights:
             if param_key.endswith(self.RELEASE_AFTER):
                 torch.cuda.empty_cache()
 
-        if d.engine_moe:
-            # One layer at a time, the scratch released after each, as for fused_moe's experts.
-            for i in d.moe_layers:
-                fed = {}
-                for up_key, down_key, e in self.engine_expert_feed(d, i):
-                    assert up_key in weights and down_key in weights, (
-                        f"checkpoint key missing: {up_key} / {down_key}"
-                    )
-                    up = self._take(weights[up_key], None)
-                    fed[f"{e}.w1.weight"] = up
-                    fed[f"{e}.w3.weight"] = up[:0]
-                    fed[f"{e}.w2.weight"] = self._take(weights[down_key], None)
-                    consumed.update((up_key, down_key))
-                core.routed_experts[str(i)].load_weights([fed])
-                torch.cuda.empty_cache()
-
         # Shell-registered exception: the base class owns lm_head (untied), and under
         # tensor parallelism without attention DP it builds a vocab-parallel shard.
         vocab_r = d.vocab // d.tp
         assert tuple(model.lm_head.weight.shape) == (vocab_r, d.hidden), (
-            f"tep{d.tp} expects the shell's vocab-parallel lm_head [{vocab_r}, {d.hidden}], "
+            f"tp{d.tp}ep{d.ep_size} expects the shell's vocab-parallel lm_head [{vocab_r}, {d.hidden}], "
             f"got {tuple(model.lm_head.weight.shape)}"
         )
         fill(
@@ -538,12 +494,7 @@ class NemotronUltraBf16Tep8Weights:
             ("lm_head.weight", (slice(d.tp_rank * vocab_r, (d.tp_rank + 1) * vocab_r),), None),
             None,
         )
-        # The engine MoE layers' parameters were fed above, layer by layer.
-        shell = {
-            n
-            for n, _ in model.named_parameters()
-            if not n.startswith(("model.w.", "model.routed_experts."))
-        }
+        shell = {n for n, _ in model.named_parameters() if not n.startswith("model.w.")}
         assert shell == {"lm_head.weight"}, f"unfed shell parameters: {sorted(shell)}"
 
         torch.cuda.synchronize()
@@ -578,4 +529,4 @@ class NemotronUltraBf16Tep8Weights:
         return out
 
 
-MODEL_WEIGHTS = NemotronUltraBf16Tep8Weights()
+MODEL_WEIGHTS = NemotronUltraBf16Tp8ep2Weights()

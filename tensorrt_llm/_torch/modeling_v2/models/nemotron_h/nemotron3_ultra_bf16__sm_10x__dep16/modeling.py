@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""ModelingV2 target: Nemotron-3 Ultra 550B-A55B BF16 / sm_100 / dep16 -- self-contained modeling code.
+"""ModelingV2 target: Nemotron-3 Ultra 550B-A55B BF16 / sm_10x / dep16 -- self-contained modeling code.
 
 A 108-block hybrid stack (48 Mamba2, 12 attention, 48 LatentMoE blocks, the order
 read from the checkpoint's `layers_block_type`), every block pre-normed with its
@@ -16,7 +16,7 @@ activation is bf16 (the router's logits and the SSM state are fp32):
   between two projections; a relu2 shared expert runs on the full hidden state
   beside them.
 
-dep16: attention data parallel over 16 GB200 GPUs (four trays of four). Every
+dep16: attention data parallel over 16 GB200, GB300 or VR200 GPUs. Every
 rank runs its own requests through a whole copy of the mamba, attention and
 shared-expert blocks, the router and both latent projections; only the routed
 experts are expert-parallel, 32 of the 512 per rank. There is no all-reduce
@@ -25,7 +25,8 @@ anywhere: a block's output is this rank's own, added straight to the residual.
 The routed experts run in the engine's MoE layer, built with Modeling V1's
 `create_moe` on its unquantized Relu2 leaf, for every `moe_config.backend` routing
 admits: CUTLASS (AUTO resolves to it), TRTLLM (TRTLLM-Gen BF16 MoE) or
-MEGAMOE_CUTEDSL (CuTe DSL MegaMoE). That layer owns the exchange of tokens between
+MEGAMOE_CUTEDSL (CuTe DSL MegaMoE on GB200 and GB300). CUTLASS Relu2 and all-to-all
+require a build with `USING_OSS_CUTLASS_MOE_GEMM=ON`. That layer owns the exchange of tokens between
 ranks, which a target-local expert path would have to rebuild: CUTLASS and TRTLLM
 dispatch and combine the 2048-wide latent with the engine's all-to-all (NVLinkOneSided
 where the system has it, the strategy Modeling V1 runs at this layout; AllGather +
@@ -35,6 +36,8 @@ checkpoint's noaux_tc selection) and returns the routed sum for this rank's own 
 A request the leaf turns down fails at construction; it is never served by another
 kernel. `UNCERTIFIED_GENERIC_CALLS` names that stock code.
 
+The specialized decode GEMMs and FlashInfer Mamba2 state update are tuned on GB200.
+GB300 and VR200 use cuBLAS projections and the Triton state update.
 Tuning knobs (read once, at load): `TRTLLM_NEMOTRON_ULTRA_DEP16_LOWM_MAX_ROWS`,
 `TRTLLM_NEMOTRON_ULTRA_DEP16_FI_SSU_MIN_ROWS`, `TRTLLM_NEMOTRON_ULTRA_DEP16_MOE_FRONT_FIRST` and
 `TRTLLM_NEMOTRON_ULTRA_DEP16_SPLITK_MAX_ROWS` (see below); the MoE layer's own knobs
@@ -64,24 +67,22 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
     step_contract_enabled,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
-    thop_attention,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
-from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import (
-    eager_on_graph,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (  # noqa: E501
     flashinfer_fused_add_rmsnorm,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import (
-    flashinfer_rmsnorm,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.gemm.flashinfer_direct_bf16_gemm import (  # noqa: E501
     flashinfer_direct_bf16_gemm,
 )
@@ -106,10 +107,6 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.mamba_chunk_scan_
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.selective_state_update import (  # noqa: E501
     selective_state_update,
 )
-from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.utils import get_model_extra_attrs
@@ -117,9 +114,6 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
 from . import weights as _weights
-
-# The certification is per GPU architecture: this code was gated on sm_100 only.
-_SM = (10, 0)
 
 #: Stock code this target runs outside the catalog, declared so it is not consumed silently: every
 #: tensorrt_llm import of this module that computes. An entry leaves the list when a catalog entry
@@ -489,8 +483,8 @@ class NemotronUltraBf16Dep16ModelingV2(DecoderModel):
         self._binds = 0
         # Set by post_load_weights, once the weights are real.
         self.side_stream: "torch.cuda.Stream | None" = None
-        self.lowm_max_rows = _LOWM_MAX_ROWS_DEFAULT
-        self.fi_ssu_min_rows = _FI_SSU_MIN_ROWS_DEFAULT
+        self.lowm_max_rows = 0
+        self.fi_ssu_min_rows: int | None = None
         self.moe_front_first = False
         self.splitk_max_rows = 0
         self.splitk_projections = _SPLITK_PROJECTIONS_DEFAULT
@@ -529,10 +523,10 @@ class NemotronUltraBf16Dep16ModelingV2(DecoderModel):
                     restaging.append(i)
             if restaging:
                 raise NotImplementedError(
-                    "nemotron3_ultra_bf16__sm_100__dep16: on moe_config.backend=TRTLLM, MoE layers "
+                    "nemotron3_ultra_bf16__sm_10x__dep16: on moe_config.backend=TRTLLM, MoE layers "
                     f"{', '.join(restaging[:4])} ({len(restaging)} of {len(self.routed_experts)}) "
                     "do not reload in place, so this weight update could hold a second copy of this "
-                    "rank's routed experts; build RL engines on CUTLASS or MEGAMOE_CUTEDSL"
+                    "rank's routed experts; use the CUTLASS BF16 backend for this build"
                 )
         self._refit_fed = set()
 
@@ -553,7 +547,7 @@ class NemotronUltraBf16Dep16ModelingV2(DecoderModel):
         report = stale if rank == 0 else experts
         if report:
             logger.warning(
-                f"nemotron3_ultra_bf16__sm_100__dep16: rank {rank}: the weight update left "
+                f"nemotron3_ultra_bf16__sm_10x__dep16: rank {rank}: the weight update left "
                 f"{len(report)} checkpoint tensors at their previous values ({len(experts)} of "
                 f"them this rank's routed experts), e.g. {report[:4]}"
             )
@@ -573,22 +567,23 @@ class NemotronUltraBf16Dep16ModelingV2(DecoderModel):
             self._report_refit()
             return
         mapping = self.model_config.mapping
-        self.lowm_max_rows = _env_rows(
-            LOWM_MAX_ROWS_ENV, _LOWM_MAX_ROWS_DEFAULT, 0, _LOWM_MAX_ROWS_CERTIFIED
-        )
-        self.fi_ssu_min_rows = _env_rows(FI_SSU_MIN_ROWS_ENV, _FI_SSU_MIN_ROWS_DEFAULT, 1, None)
+        if torch.cuda.get_device_capability() == (10, 0):
+            self.lowm_max_rows = _env_rows(
+                LOWM_MAX_ROWS_ENV, _LOWM_MAX_ROWS_DEFAULT, 0, _LOWM_MAX_ROWS_CERTIFIED
+            )
+            self.fi_ssu_min_rows = _env_rows(FI_SSU_MIN_ROWS_ENV, _FI_SSU_MIN_ROWS_DEFAULT, 1, None)
+            self.splitk_max_rows = _env_rows(SPLITK_MAX_ROWS_ENV, 0, 0, _SPLITK_MAX_ROWS_CAP)
         self.moe_front_first = _env_rows(MOE_FRONT_FIRST_ENV, 0, 0, 1) == 1
-        self.splitk_max_rows = _env_rows(SPLITK_MAX_ROWS_ENV, 0, 0, _SPLITK_MAX_ROWS_CAP)
         self.splitk_projections = _env_projections(SPLITK_PROJECTIONS_ENV)
         if mapping.rank == 0:
             first = self.routed_experts[str(self.dims.moe_layers[0])]
             logger.info(
-                f"nemotron3_ultra_bf16__sm_100__dep16: routed experts on "
+                f"nemotron3_ultra_bf16__sm_10x__dep16: routed experts on "
                 f"{_ENGINE_MOE_LEAVES[self.dims.engine_moe]} (moe_config.backend="
                 f"{self.model_config.moe_backend_requested}), exchange between the "
                 f"{mapping.moe_ep_size} ranks {_exchange(first)}, moe_max_num_tokens "
                 f"{first.moe_max_num_tokens}; decode low-M GEMMs up to {self.lowm_max_rows} "
-                f"rows, FlashInfer Mamba2 step from {self.fi_ssu_min_rows} rows, decode MoE "
+                f"rows, FlashInfer Mamba2 minimum rows={self.fi_ssu_min_rows}, decode MoE "
                 f"front first {self.moe_front_first}, split-K GEMMs up to {self.splitk_max_rows} rows on "
                 f"{','.join(sorted(self.splitk_projections))}"
             )
@@ -645,7 +640,7 @@ class NemotronUltraBf16Dep16ModelingV2(DecoderModel):
         # elements and the slot offsets the state kernels index pass 2^31 elements from slot 22.
         if self.model_config.mapping.rank == 0:
             logger.info(
-                f"nemotron3_ultra_bf16__sm_100__dep16: recurrent-state pools of {s0.shape[0]} "
+                f"nemotron3_ultra_bf16__sm_10x__dep16: recurrent-state pools of {s0.shape[0]} "
                 f"slots, ssm slot stride {s0.stride(0)} elements ({s0.dtype}), conv slot stride "
                 f"{c0.stride(0)} ({c0.dtype})"
             )
@@ -1086,13 +1081,13 @@ class DecodeTarget:
             h = inputs_embeds
         num_tokens = h.shape[0]
         attn_out = torch.empty([num_tokens, d.q_width_r], dtype=h.dtype, device=h.device)
-        lowm = num_tokens <= self._lowm_max_rows
+        lowm = 0 < num_tokens <= self._lowm_max_rows
         sk = (
             self._splitk_projections
-            if not lowm and num_tokens <= self._splitk_max_rows
+            if not lowm and 0 < num_tokens <= self._splitk_max_rows
             else frozenset()
         )
-        fi_ssu = num_tokens >= self._fi_ssu_min_rows
+        fi_ssu = self._fi_ssu_min_rows is not None and num_tokens >= self._fi_ssu_min_rows
 
         din, conv_c = d.d_inner_r, d.conv_r
         heads, hd, gn = d.heads_r, d.head_dim_ssm, d.gn_r
@@ -1231,17 +1226,12 @@ class DecodeTarget:
 
 
 @disable_v2_by_default
-class ModelingV2Nemotron3UltraBf16Sm100Dep16(
+class ModelingV2Nemotron3UltraBf16Sm10xDep16(
     DecoderModelForCausalLM[NemotronUltraBf16Dep16ModelingV2, PretrainedConfig]
 ):
     step_targets = (PrefillTarget, DecodeTarget)
 
     def __init__(self, model_config: ModelConfig):
-        cap = torch.cuda.get_device_capability()
-        assert cap == _SM, (
-            f"this target is certified on sm_{_SM[0]}{_SM[1]} only; the device is "
-            f"sm_{cap[0]}{cap[1]}"
-        )
         cfg = model_config.pretrained_config
         super().__init__(
             NemotronUltraBf16Dep16ModelingV2(model_config),

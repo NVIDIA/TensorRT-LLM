@@ -208,7 +208,7 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
     # Nemotron-3 Ultra BF16 at tp8: every dense projection a rank runs, at one row, the
     # decode CUDA-graph ceilings (32 and 256 rows) and a max_num_tokens prefill step. The
     # tp8ep2 target runs the same shapes (its experts differ, not its dense layers).
-    "nemotron_h/nemotron3_ultra_bf16__sm_100__tep8": tuple(
+    "nemotron_h/nemotron3_ultra_bf16__sm_10x__tep8": tuple(
         Cell(
             why=f"nemotron_h BF16 tp8 {what}, T={m}",
             spec=dict(m=m, k=k, n=n, dtype=torch.bfloat16, bias=False, out_dtype=out_dtype),
@@ -259,7 +259,7 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
     # Nemotron-3 Ultra BF16 at dep16 (attention DP over 16 ranks): every dense projection
     # unsharded, at one row, the decode CUDA-graph ceiling of 32 rows a rank and a 4096-token
     # prefill step (the disaggregated context tier's per-rank chunk).
-    "nemotron_h/nemotron3_ultra_bf16__sm_100__dep16": _ultra_bf16_dep_cells("dep16"),
+    "nemotron_h/nemotron3_ultra_bf16__sm_10x__dep16": _ultra_bf16_dep_cells("dep16"),
     # ... and at dep32 (attention DP over 32 ranks): only the expert window differs, so every
     # dense projection is dep16's and the cells are the same specs (run once).
     "nemotron_h/nemotron3_ultra_bf16__sm_10x__dep32": _ultra_bf16_dep_cells("dep32"),

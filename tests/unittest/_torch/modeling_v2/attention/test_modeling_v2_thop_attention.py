@@ -8246,10 +8246,10 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
     ),
     # Both BF16 targets bind the bf16 pool; the cells sit under tep8, the duplicates under
     # tp8ep2 would run once anyway. Only tp8ep2 binds the fp8 pool.
-    "nemotron_h/nemotron3_ultra_bf16__sm_100__tep8": _ultra_cells(
+    "nemotron_h/nemotron3_ultra_bf16__sm_10x__tep8": _ultra_cells(
         _ULTRA_BF16_8_1_128, "BF16 tp8", mixed_packed=True
     ),
-    "nemotron_h/nemotron3_ultra_bf16__sm_100__tp8ep2": _ultra_cells(
+    "nemotron_h/nemotron3_ultra_bf16__sm_10x__tp8ep2": _ultra_cells(
         _ULTRA_BF16_FP8KV_8_1_128, "BF16 tp8 fp8KV", mixed_packed=False
     ),
     "nemotron_h/nemotron3_ultra_nvfp4__sm_107__tep4": _ultra_cells(
@@ -8258,7 +8258,7 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
     "nemotron_h/nemotron3_ultra_nvfp4__sm_107__dep4": _ultra_cells(
         _ULTRA_NVFP4_DEP4_64_2_128, "NVFP4 dep4", mixed_packed=False, decode_256=False
     ),
-    "nemotron_h/nemotron3_ultra_bf16__sm_100__dep16": _ultra_cells(
+    "nemotron_h/nemotron3_ultra_bf16__sm_10x__dep16": _ultra_cells(
         _ULTRA_BF16_DEP16_64_2_128, "BF16 dep16", mixed_packed=True, decode_256=False
     ),
     # dep32 runs dep16's attention whole on every rank: the same specs, run once.

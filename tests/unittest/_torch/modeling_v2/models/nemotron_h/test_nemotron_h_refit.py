@@ -24,7 +24,6 @@ pytestmark = pytest.mark.cpu_only
 
 _PKG = "tensorrt_llm._torch.modeling_v2.models.nemotron_h"
 TARGETS = {"dep16": 16, "dep32": 32}
-_TARGET_ARCH = {"dep16": "100", "dep32": "10x"}
 
 # Ultra's structure at small dims: one of each block kind, mamba and moe twice.
 HIDDEN, VOCAB = 32, 64
@@ -65,11 +64,11 @@ def _shapes(experts: int) -> list[tuple[str, tuple[int, ...]]]:
 
 
 def _weights(target: str):
-    return importlib.import_module(f"{_PKG}.nemotron3_ultra_bf16__sm_{_TARGET_ARCH[target]}__{target}.weights")
+    return importlib.import_module(f"{_PKG}.nemotron3_ultra_bf16__sm_10x__{target}.weights")
 
 
 def _modeling(target: str):
-    return importlib.import_module(f"{_PKG}.nemotron3_ultra_bf16__sm_{_TARGET_ARCH[target]}__{target}.modeling")
+    return importlib.import_module(f"{_PKG}.nemotron3_ultra_bf16__sm_10x__{target}.modeling")
 
 
 def _core_cls(target: str):
@@ -77,7 +76,7 @@ def _core_cls(target: str):
 
 
 def _shell_cls(target: str):
-    return getattr(_modeling(target), f"ModelingV2Nemotron3UltraBf16Sm{_TARGET_ARCH[target]}{target.capitalize()}")
+    return getattr(_modeling(target), f"ModelingV2Nemotron3UltraBf16Sm10x{target.capitalize()}")
 
 
 class _EngineMoe(nn.Module):

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""ModelingV2 target: Nemotron-3 Ultra 550B-A55B BF16 / sm_100 / tep8 -- self-contained modeling code.
+"""ModelingV2 target: Nemotron-3 Ultra 550B-A55B BF16 / sm_10x / tp8ep2 -- self-contained modeling code.
 
 A 108-block hybrid stack (48 Mamba2, 12 attention, 48 LatentMoE blocks, the order
 read from the checkpoint's `layers_block_type`), every block pre-normed with its
@@ -10,24 +10,23 @@ activation is bf16 (the router's logits and the SSM state are fp32):
 * Mamba2: `in_proj` -> depthwise causal conv + SiLU over x|B|C -> SSD scan
   (chunked on context rows, one recurrence step on generation rows) -> gated
   grouped RMSNorm (gate before the norm) -> `out_proj`.
-* attention: GQA with no positional encoding at all, bf16 KV cache.
+* attention: GQA with no positional encoding, BF16 or FP8 KV cache.
 * LatentMoE: an fp32 sigmoid router with a selection-only correction bias over
   the full hidden state; the 512 relu2 experts run in a 2048-wide latent space
   between two projections; a relu2 shared expert runs on the full hidden state
   beside them.
 
-tep8: every block's output is a per-rank partial sum (mamba and attention by
-head, the shared expert by its intermediate split, the routed experts by EP
-window) completed by one all-reduce over the 8 ranks.
-
-The routed experts run on this target's fused_moe (CUTLASS) by default. Asking
-for `moe_config.backend` MEGAMOE_CUTEDSL or TRTLLM by name runs them instead in
-the engine's MoE layer, built with Modeling V1's `create_moe` on its unquantized
-Relu2 leaf: CuTe DSL MegaMoE (fused dispatch, experts and combine) or the
-TRTLLM-Gen BF16 MoE. Those layers route the fp32 logits themselves (the same
-noaux_tc selection) and return this rank's partial, so the block's all-reduce is
-unchanged. A request either leaf turns down fails at construction; it is never
-served by another kernel. `UNCERTIFIED_GENERIC_CALLS` names that stock code.
+tp8ep2: every block's output is a per-rank partial sum (mamba and attention by
+head, the shared expert by its intermediate split, the routed experts by expert
+window and intermediate split) completed by one all-reduce over the 8 ranks. The
+routed experts are split two ways at once, as the engine's mapping lays out
+moe_ep 2 x moe_tp 4: rank r runs the experts of window r % 2 (256 of the 512),
+each on its quarter of the intermediate width (slice r // 2 of four 1280-wide
+slices of 5120). Against tep8's eight 64-expert windows, a step's routed work is
+spread over two windows, so the busiest rank's excess over the others -- what
+they wait for at the MoE block's all-reduce -- shrinks; against splitting every
+expert eight ways, a 1280-wide slice keeps the grouped GEMMs of a prefill step
+efficient.
 
 Each target is self-contained: it holds the per-layer weight views it reads,
 passes every argument to every op at the call site, and shares no code with the
@@ -45,6 +44,7 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
     step_contract_enabled,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
+    QM_FP8_KV_CACHE,
     thop_attention,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import (
@@ -102,33 +102,6 @@ from tensorrt_llm.logger import logger
 
 from . import weights as _weights
 
-# The certification is per GPU architecture: this code was gated on sm_100 only.
-_SM = (10, 0)
-
-#: Stock code this target runs outside the catalog, declared so it is not consumed silently: every
-#: tensorrt_llm import of this module that computes. The `create_moe` route runs only when
-#: moe_config.backend names MEGAMOE_CUTEDSL or TRTLLM; an entry leaves the list when a catalog
-#: entry or a family op replaces it.
-UNCERTIFIED_GENERIC_CALLS = (
-    # The engine hooks this target inherits.
-    "tensorrt_llm._torch.models.modeling_utils.DecoderModel",
-    "tensorrt_llm._torch.models.modeling_utils.DecoderModelForCausalLM",
-    # The MNNVL eligibility probe of the all-reduce group.
-    "tensorrt_llm._torch.distributed.ops.MNNVLAllReduce",
-    # The opt-in routed experts: the engine's MoE layer and the routing it applies.
-    "tensorrt_llm._torch.moe.fused_moe.create_moe",
-    "tensorrt_llm._torch.moe.fused_moe.ConfigurableMoE",
-    "tensorrt_llm._torch.moe.fused_moe.DeepSeekV3MoeRoutingMethod",
-)
-
-# The engine MoE leaf each opt-in backend must resolve to. create_moe runs with backend
-# degradation off, so a backend that declines the layer raises with its rejection trail; this
-# also pins the leaf within the backend, so the request cannot be served by another kernel.
-_ENGINE_MOE_LEAVES = {
-    "MEGAMOE_CUTEDSL": "trtllm.cutedsl.mega_moe.none",
-    "TRTLLM": "trtllm.trtllm_gen.fused_moe.none",
-}
-
 # An empty slot in the recurrent-state pools (padding rows of a captured batch).
 _PAD_SLOT_ID = -1
 # Decode steps of up to this many rows run the K = 8192 projections (mamba in_proj, qkv,
@@ -174,10 +147,9 @@ _CALL_CONSTANTS = dict(
     is_mla_enable=False,
     mask_type=1,
     q_scaling=1.0,
-    # bf16 KV cache: no quantization of Q, K, V or the cache, so no scale tensors.
-    quant_mode=0,
-    kv_scale_orig_quant=None,
-    kv_scale_quant_orig=None,
+    # quant_mode and the kv scales come from the bound pool (`_Bound`): quant_mode 0 and no
+    # scales over a bf16 pool; QM_FP8_KV_CACHE and one fp32 [1] tensor of ones as both scales
+    # over an fp8-e4m3 pool, which runs at unit kv scales.
     attention_sinks=None,
     # No positional encoding: in-kernel RoPE is disabled; the rope_* values below are
     # inert placeholders.
@@ -254,11 +226,8 @@ class _Moe(NamedTuple):
     fc2_lat: torch.Tensor
     sh_up: torch.Tensor
     sh_down: torch.Tensor
-    # fused_moe's expert operands, or None when `experts` runs them.
-    fc1_w: "torch.Tensor | None"
-    fc2_w: "torch.Tensor | None"
-    # The engine's MoE layer (MEGAMOE_CUTEDSL / TRTLLM), or None for fused_moe.
-    experts: "nn.Module | None"
+    fc1_w: torch.Tensor
+    fc2_w: torch.Tensor
 
 
 class _Bound(NamedTuple):
@@ -269,6 +238,8 @@ class _Bound(NamedTuple):
     pool_row: dict
     conv: dict
     ssm: dict
+    kv_quant_mode: int
+    kv_scale: "torch.Tensor | None"
 
 
 def _layer_views(core) -> list:
@@ -307,7 +278,6 @@ def _layer_views(core) -> list:
             L = _Attention(qkv=w[f"l{i}_qkv_w"].t(), o=w[f"l{i}_o_w"].t())
         else:
             assert kind == "moe", kind
-            engine = core.routed_experts is not None
             L = _Moe(
                 gate=w[f"l{i}_gate_w"].t(),
                 gate_bias=w[f"l{i}_gate_b"],
@@ -315,103 +285,19 @@ def _layer_views(core) -> list:
                 fc2_lat=w[f"l{i}_fc2_lat_w"].t(),
                 sh_up=w[f"l{i}_sh_up_w"].t(),
                 sh_down=w[f"l{i}_sh_down_w"].t(),
-                fc1_w=None if engine else w[f"l{i}_ex_fc1_w"],
-                fc2_w=None if engine else w[f"l{i}_ex_fc2_w"],
-                experts=core.routed_experts[str(i)] if engine else None,
+                fc1_w=w[f"l{i}_ex_fc1_w"],
+                fc2_w=w[f"l{i}_ex_fc2_w"],
             )
         nxt = w[f"l{i + 1}_norm"] if i + 1 < d.num_layers else w["final_norm"]
         views.append((L, nxt))
     return views
 
 
-def _routed_moe_kwargs(model_config: ModelConfig, d, w: nn.ParameterDict, layer_idx: int) -> dict:
-    """`create_moe`'s arguments for MoE block `layer_idx`: the checkpoint's routed experts in
-    the latent space (512 x [5120, 2048], non-gated Relu2, no bias) behind its router (sigmoid
-    + correction bias selection, one group, top-22, renormalized and scaled), expert-parallel
-    by the engine's mapping (moe_tp 1, moe_ep 8: the same 64-expert windows as fused_moe)."""
-    from tensorrt_llm._torch.moe.fused_moe import (
-        DeepSeekV3MoeRoutingMethod,
-        MoEWeightLoadingMode,
-        SimpleActivation,
-    )
-    from tensorrt_llm._torch.utils import ActivationType
-
-    bias_key = f"l{layer_idx}_gate_b"
-    return dict(
-        routing_method=DeepSeekV3MoeRoutingMethod(
-            top_k=d.top_k,
-            n_group=1,
-            topk_group=1,
-            routed_scaling_factor=d.routed_scale,
-            # Looked up on every call: the loader replaces the meta parameter with the
-            # loaded one. fp32, as the checkpoint stores it and fused_moe's router reads it.
-            callable_e_score_correction_bias=lambda w=w, k=bias_key: w[k],
-            is_fused=True,
-        ),
-        num_experts=d.num_experts,
-        hidden_size=d.latent,
-        intermediate_size=d.moe_inter,
-        dtype=torch.bfloat16,
-        # The block's own all-reduce sums the routed and shared partials together.
-        reduce_results=False,
-        model_config=model_config,
-        weight_loading_mode=MoEWeightLoadingMode.VANILLA,
-        bias=False,
-        layer_idx=layer_idx,
-        activation=SimpleActivation(kind=ActivationType.Relu2),
-        # A request the leaf declines raises with the rejection trail instead of running on
-        # another backend and being reported as the one asked for.
-        allow_backend_degradation=False,
-    )
-
-
-def _routed_experts(model_config: ModelConfig, d, w: nn.ParameterDict) -> nn.ModuleDict:
-    """The engine's MoE layer per MoE block, for an explicit MEGAMOE_CUTEDSL / TRTLLM request.
-
-    Fails loudly on anything but the requested leaf over this rank's contiguous 64-expert
-    window, which is what the weight table feeds it.
-    """
-    from tensorrt_llm._torch.moe.fused_moe import ConfigurableMoE, create_moe
-
-    backend = d.engine_moe
-    assert model_config.moe_backend == backend, (
-        f"moe_config.backend={backend!r} resolved to {model_config.moe_backend!r}"
-    )
-    leaf = _ENGINE_MOE_LEAVES[backend]
-    window = list(range(d.expert_offset, d.expert_offset + d.local_experts))
-    layers = nn.ModuleDict()
-    for i in d.moe_layers:
-        moe = create_moe(**_routed_moe_kwargs(model_config, d, w, i))
-        if not isinstance(moe, ConfigurableMoE):
-            raise RuntimeError(
-                f"moe_config.backend={backend!r} built {type(moe).__name__}, not ConfigurableMoE; "
-                "ENABLE_CONFIGURABLE_MOE must not be disabled for this target"
-            )
-        got = str(type(moe.backend).descriptor.identity)
-        if got != leaf:
-            raise RuntimeError(
-                f"moe_config.backend={backend!r} resolved layer {i} to {got}; this target runs "
-                f"that request only on {leaf}"
-            )
-        if list(moe.backend.initial_local_expert_ids) != window:
-            raise RuntimeError(
-                f"layer {i}: the MoE layer holds experts {moe.backend.initial_local_expert_ids}, "
-                f"not this rank's window [{window[0]}, {window[-1] + 1})"
-            )
-        layers[str(i)] = moe
-    return layers
-
-
-class NemotronUltraBf16Tep8ModelingV2(DecoderModel):
+class NemotronUltraBf16Tp8ep2ModelingV2(DecoderModel):
     def __init__(self, model_config: ModelConfig):
         super().__init__(model_config)
         self.dims = _weights.MODEL_WEIGHTS.dims(self)
         self.w = _weights.MODEL_WEIGHTS.declare(self.dims)
-        # moe_config.backend MEGAMOE_CUTEDSL / TRTLLM: the engine's MoE layers, which own the
-        # routed experts' weights. None runs them on fused_moe (the default).
-        self.routed_experts: "nn.ModuleDict | None" = (
-            _routed_experts(model_config, self.dims, self.w) if self.dims.engine_moe else None
-        )
         mapping = model_config.mapping
         self.tp_group = list(mapping.tp_group)
         self._bound: "_Bound | None" = None
@@ -461,15 +347,9 @@ class NemotronUltraBf16Tep8ModelingV2(DecoderModel):
                 logger.warning(f"MNNVL all-reduce workspace setup failed, using NCCL: {exc}")
                 self.mnnvl = False
                 self.mnnvl_args = None
-        if mapping.rank == 0 and self.routed_experts is not None:
-            logger.info(
-                f"nemotron3_ultra_bf16__sm_100__tep8: routed experts on "
-                f"{_ENGINE_MOE_LEAVES[self.dims.engine_moe]} (moe_config.backend="
-                f"{self.dims.engine_moe})"
-            )
         if mapping.rank == 0:
             logger.info(
-                f"nemotron3_ultra_bf16__sm_100__tep8: all-reduce over {mapping.tp_size} ranks via "
+                f"nemotron3_ultra_bf16__sm_10x__tp8ep2: all-reduce over {mapping.tp_size} ranks via "
                 + (
                     "MNNVL, fused with the residual add and RMSNorm"
                     if self.mnnvl
@@ -477,6 +357,9 @@ class NemotronUltraBf16Tep8ModelingV2(DecoderModel):
                 )
             )
         # Whether kernels that take the choice launch as programmatic dependents.
+        # Both kv scales of an fp8 pool: unit, as the checkpoint family declares them.
+        self.kv_unit_scale = torch.ones(1, dtype=torch.float32, device="cuda")
+
         self.pdl = get_env_enable_pdl()
         # The shared expert runs on this stream beside the routed experts.
         self.side_stream = torch.cuda.Stream()
@@ -535,11 +418,15 @@ class NemotronUltraBf16Tep8ModelingV2(DecoderModel):
             f"[slots, {d.heads_r}, {d.head_dim_ssm}, {d.ssm_state}]"
         )
         # The pools hold what the runtime was configured with, not what this target was gated on:
-        # `kv_cache_config.dtype` or `mamba_ssm_cache_dtype` can change them, and the kernels
-        # would read and write bf16 KV (no scales, quant_mode 0) and an fp32 SSM state regardless.
-        assert getattr(cm, "dtype", DataType.BF16) == DataType.BF16, (
-            f"KV cache dtype {cm.dtype}: this target reads and writes a bf16 KV cache"
+        # `kv_cache_config.dtype` picks the KV pool -- bf16, or fp8-e4m3 at unit scales (what the
+        # NVFP4 checkpoint declares; GSM8K at parity) -- and the attention calls follow it;
+        # `mamba_ssm_cache_dtype` can change the SSM state, which the kernels read as fp32 only.
+        kv_dtype = getattr(cm, "dtype", DataType.BF16)
+        assert kv_dtype in (DataType.BF16, DataType.FP8), (
+            f"KV cache dtype {kv_dtype}: this target reads and writes a bf16 or fp8 KV cache"
         )
+        kv_quant_mode = QM_FP8_KV_CACHE if kv_dtype == DataType.FP8 else 0
+        kv_scale = self.kv_unit_scale if kv_dtype == DataType.FP8 else None
         assert c0.dtype == torch.bfloat16 and s0.dtype == torch.float32, (
             f"conv state {c0.dtype} / ssm state {s0.dtype}: this target needs bf16 / fp32"
         )
@@ -547,14 +434,14 @@ class NemotronUltraBf16Tep8ModelingV2(DecoderModel):
         # kernels index: past 2^31 elements from about 171 slots of this fp32 state on.
         if self.model_config.mapping.rank == 0:
             logger.info(
-                f"nemotron3_ultra_bf16__sm_100__tep8: recurrent-state pools of {s0.shape[0]} "
+                f"nemotron3_ultra_bf16__sm_10x__tp8ep2: recurrent-state pools of {s0.shape[0]} "
                 f"slots, ssm slot stride {s0.stride(0)} elements ({s0.dtype}), conv slot stride "
                 f"{c0.stride(0)} ({c0.dtype})"
             )
         assert md.effective_beam_width == 1, "beam search is not implemented"
         assert md.cache_indirection is None, "beam search is not implemented"
         assert not md.is_cross, "cross attention is not implemented"
-        self._bound = _Bound(cm, pool_row, conv, ssm)
+        self._bound = _Bound(cm, pool_row, conv, ssm, kv_quant_mode, kv_scale)
 
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
         """One host-side integer read: a mixed batch goes to prefill, so prefill is the
@@ -569,7 +456,7 @@ class NemotronUltraBf16Tep8ModelingV2(DecoderModel):
             # The prefill body reads the step's batch on the host; captured whole it would
             # replay one step's metadata for every later one (the dep16 target breaks there).
             raise RuntimeError(
-                "nemotron3_ultra_bf16__sm_100__tep8 does not support breakable prefill CUDA "
+                "nemotron3_ultra_bf16__sm_10x__tp8ep2 does not support breakable prefill CUDA "
                 "graphs (prefill_cuda_graph_backend: breakable): its prefill has no "
                 "eager_on_graph breaks"
             )
@@ -579,7 +466,7 @@ class NemotronUltraBf16Tep8ModelingV2(DecoderModel):
 class PrefillTarget:
     """The general case: context rows, and possibly generation rows after them."""
 
-    def __init__(self, core: NemotronUltraBf16Tep8ModelingV2) -> None:
+    def __init__(self, core: NemotronUltraBf16Tp8ep2ModelingV2) -> None:
         """Take the views and constants this target's forward reads, once, off the real weights."""
         self.core = core
         # Off unless TRTLLM_MODELING_V2_VALIDATE asks for it; read once here.
@@ -601,8 +488,6 @@ class PrefillTarget:
             for name in ("state_indices", "has_initial_states", "query_start_loc", "seq_idx"):
                 getattr(mm, name)
             mm.use_initial_states, mm.chunk_size  # noqa: B018 — read for the AttributeError
-            if self.core.routed_experts is not None:
-                md.all_rank_num_tokens  # noqa: B018 — the engine MoE layers read it
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
         self._contract_pending = False
@@ -796,6 +681,9 @@ class PrefillTarget:
                     num_kv_heads=1,
                     head_size=d.head_dim,
                     attention_window_size=window,
+                    quant_mode=bound.kv_quant_mode,
+                    kv_scale_orig_quant=bound.kv_scale,
+                    kv_scale_quant_orig=bound.kv_scale,
                     **step,
                     **_CALL_CONSTANTS,
                 )
@@ -813,39 +701,28 @@ class PrefillTarget:
                 # Router: fp32 logits over the full hidden state, selection on sigmoid +
                 # correction bias, weights from the unbiased sigmoid, renormalized and scaled.
                 logits = cublas_mm(x, L.gate, out_dtype=torch.float32)
-                if L.experts is None:
-                    topk_w, topk_ids = noaux_tc_op(
-                        logits, L.gate_bias, 1, 1, d.top_k, d.routed_scale
-                    )
+                topk_w, topk_ids = noaux_tc_op(logits, L.gate_bias, 1, 1, d.top_k, d.routed_scale)
                 # Routed experts in the latent space: every rank routes the same tokens over
-                # all 512 experts, answers for its own EP window and contributes zero for the
-                # ids outside it.
+                # all 512 experts and runs the ones in its 256-expert window, each on its
+                # quarter of the intermediate width (FC1 rows, FC2 columns), so each rank's
+                # output is a partial sum over its window and its slice of the width.
                 xl = cublas_mm(x, L.fc1_lat)
-                if L.experts is None:
-                    routed = fused_moe(
-                        xl,
-                        topk_ids,
-                        topk_w,
-                        L.fc1_w,
-                        None,
-                        L.fc2_w,
-                        None,
-                        torch.bfloat16,
-                        [],
-                        ep_size=d.ep_size,
-                        ep_rank=d.ep_rank,
-                        activation_type=ACTIVATION_RELU2,
-                    )[0]
-                else:
-                    # The engine's MoE layer routes the logits itself and returns this
-                    # rank's partial (MegaMoE: the combined output on TP rank 0, zeros on
-                    # the others), consumed by fc2_lat before the next MoE launch.
-                    routed = L.experts(
-                        xl,
-                        logits,
-                        all_rank_num_tokens=md.all_rank_num_tokens,
-                        use_dp_padding=False,
-                    )
+                routed = fused_moe(
+                    xl,
+                    topk_ids,
+                    topk_w,
+                    L.fc1_w,
+                    None,
+                    L.fc2_w,
+                    None,
+                    torch.bfloat16,
+                    [],
+                    tp_size=d.moe_tp,
+                    tp_rank=d.moe_tp_rank,
+                    ep_size=d.ep_size,
+                    ep_rank=d.ep_rank,
+                    activation_type=ACTIVATION_RELU2,
+                )[0]
                 out = cublas_mm(routed, L.fc2_lat)
                 main.wait_stream(side)
                 out = out + shared
@@ -872,9 +749,11 @@ class PrefillTarget:
 class DecodeTarget:
     """The specialization: routed to only when there are no context rows."""
 
-    def __init__(self, core: NemotronUltraBf16Tep8ModelingV2) -> None:
+    def __init__(self, core: NemotronUltraBf16Tp8ep2ModelingV2) -> None:
         """Take the views and constants this target's forward reads, once, off the real weights."""
         self.core = core
+        # The direct BF16 projection and FlashInfer SSU are qualified on GB200.
+        self._sm100_decode = torch.cuda.get_device_capability() == (10, 0)
         self._contract_pending = step_contract_enabled()
         cfg = core.model_config.pretrained_config
         self._eps = cfg.layer_norm_epsilon
@@ -889,8 +768,6 @@ class DecodeTarget:
         try:
             self.step_args(md)
             md.mamba_metadata.state_indices  # noqa: B018 — read for the AttributeError
-            if self.core.routed_experts is not None:
-                md.all_rank_num_tokens  # noqa: B018 — the engine MoE layers read it
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
         self._contract_pending = False
@@ -965,6 +842,8 @@ class DecodeTarget:
         else:
             h = inputs_embeds
         num_tokens = h.shape[0]
+        lowm = self._sm100_decode and 0 < num_tokens <= _LOWM_MAX_ROWS
+        fi_ssu = self._sm100_decode and num_tokens >= _FI_SSU_MIN_ROWS
         attn_out = torch.empty([num_tokens, d.q_width_r], dtype=h.dtype, device=h.device)
         mnnvl = core.mnnvl_args
 
@@ -978,7 +857,7 @@ class DecodeTarget:
             if isinstance(L, _Mamba):
                 conv_state = bound.conv[i]
                 ssm_state = bound.ssm[i]
-                if num_tokens <= _LOWM_MAX_ROWS:
+                if lowm:
                     zxbcdt = flashinfer_direct_bf16_gemm(x, L.in_w, core.pdl)
                 else:
                     zxbcdt = cublas_mm(x, L.in_w)
@@ -990,7 +869,7 @@ class DecodeTarget:
                     xbc, conv_state, L.conv_w, L.conv_b, True, None, si, _PAD_SLOT_ID
                 )
                 y = torch.empty([num_tokens, heads, hd], dtype=h.dtype, device=h.device)
-                if num_tokens >= _FI_SSU_MIN_ROWS:
+                if fi_ssu:
                     flashinfer_selective_state_update(
                         ssm_state,
                         xbc[:, :din].reshape(num_tokens, heads, hd),
@@ -1027,7 +906,7 @@ class DecodeTarget:
                 )
                 out = cublas_mm(yn, L.out_w)
             elif isinstance(L, _Attention):
-                if num_tokens <= _LOWM_MAX_ROWS:
+                if lowm:
                     qkv = flashinfer_direct_bf16_gemm(x, L.qkv, core.pdl)
                 else:
                     qkv = cublas_mm(x, L.qkv)
@@ -1039,6 +918,9 @@ class DecodeTarget:
                     num_kv_heads=1,
                     head_size=d.head_dim,
                     attention_window_size=window,
+                    quant_mode=bound.kv_quant_mode,
+                    kv_scale_orig_quant=bound.kv_scale,
+                    kv_scale_quant_orig=bound.kv_scale,
                     **step,
                     **_CALL_CONSTANTS,
                 )
@@ -1050,43 +932,34 @@ class DecodeTarget:
                 main = torch.cuda.current_stream()
                 side.wait_stream(main)
                 with torch.cuda.stream(side):
-                    if num_tokens <= _LOWM_MAX_ROWS:
+                    if lowm:
                         u = flashinfer_direct_bf16_gemm(x, L.sh_up, core.pdl)
                     else:
                         u = cublas_mm(x, L.sh_up)
                     a = torch.square(torch.relu(u))
                     shared = cublas_mm(a, L.sh_down)
                 logits = cublas_mm(x, L.gate, out_dtype=torch.float32)
-                if L.experts is None:
-                    topk_w, topk_ids = noaux_tc_op(
-                        logits, L.gate_bias, 1, 1, d.top_k, d.routed_scale
-                    )
-                if num_tokens <= _LOWM_MAX_ROWS:
+                topk_w, topk_ids = noaux_tc_op(logits, L.gate_bias, 1, 1, d.top_k, d.routed_scale)
+                if lowm:
                     xl = flashinfer_direct_bf16_gemm(x, L.fc1_lat, core.pdl)
                 else:
                     xl = cublas_mm(x, L.fc1_lat)
-                if L.experts is None:
-                    routed = fused_moe(
-                        xl,
-                        topk_ids,
-                        topk_w,
-                        L.fc1_w,
-                        None,
-                        L.fc2_w,
-                        None,
-                        torch.bfloat16,
-                        [],
-                        ep_size=d.ep_size,
-                        ep_rank=d.ep_rank,
-                        activation_type=ACTIVATION_RELU2,
-                    )[0]
-                else:
-                    routed = L.experts(
-                        xl,
-                        logits,
-                        all_rank_num_tokens=md.all_rank_num_tokens,
-                        use_dp_padding=False,
-                    )
+                routed = fused_moe(
+                    xl,
+                    topk_ids,
+                    topk_w,
+                    L.fc1_w,
+                    None,
+                    L.fc2_w,
+                    None,
+                    torch.bfloat16,
+                    [],
+                    tp_size=d.moe_tp,
+                    tp_rank=d.moe_tp_rank,
+                    ep_size=d.ep_size,
+                    ep_rank=d.ep_rank,
+                    activation_type=ACTIVATION_RELU2,
+                )[0]
                 out = cublas_mm(routed, L.fc2_lat)
                 main.wait_stream(side)
                 out = out + shared
@@ -1111,18 +984,16 @@ class DecodeTarget:
 
 
 @disable_v2_by_default
-class ModelingV2Nemotron3UltraBf16Sm100Tep8(
-    DecoderModelForCausalLM[NemotronUltraBf16Tep8ModelingV2, PretrainedConfig]
+class ModelingV2Nemotron3UltraBf16Sm10xTp8ep2(
+    DecoderModelForCausalLM[NemotronUltraBf16Tp8ep2ModelingV2, PretrainedConfig]
 ):
     def __init__(self, model_config: ModelConfig):
         cap = torch.cuda.get_device_capability()
-        assert cap == _SM, (
-            f"this target is certified on sm_{_SM[0]}{_SM[1]} only; the device is "
-            f"sm_{cap[0]}{cap[1]}"
-        )
+        if cap not in {(10, 0), (10, 3), (10, 7)}:
+            raise ValueError(f"TP8EP2 requires SM100, SM103 or SM107, got {cap}")
         cfg = model_config.pretrained_config
         super().__init__(
-            NemotronUltraBf16Tep8ModelingV2(model_config),
+            NemotronUltraBf16Tp8ep2ModelingV2(model_config),
             config=model_config,
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,

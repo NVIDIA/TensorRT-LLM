@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Weight table: Nemotron-3 Ultra 550B-A55B BF16 / sm_100 / dep16.
+"""Weight table: Nemotron-3 Ultra 550B-A55B BF16 / sm_10x / dep16.
 
 One `W` per weight role, carrying its shape, checkpoint sources, dtype and
 load-time transform. dep16 is attention data-parallel over 16 ranks: every rank
@@ -156,7 +156,7 @@ _M = "backbone.layers.{i}.mixer"
 
 
 class NemotronUltraBf16Dep16Weights:
-    """Nemotron-3 Ultra BF16 / sm_100 / dep16.
+    """Nemotron-3 Ultra BF16 / sm_10x / dep16.
 
     `declare` allocates every weight the table names, `manifest` maps checkpoint
     keys onto them, `load` fills them and feeds the engine's MoE layers. `declare`

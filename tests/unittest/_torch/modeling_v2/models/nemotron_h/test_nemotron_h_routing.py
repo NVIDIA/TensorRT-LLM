@@ -28,12 +28,12 @@ _DUMMY_MODEL = "/tmp/dummy_model"
 _NGRAM = NGramDecodingConfig(max_draft_len=3, max_matching_ngram_size=2)
 
 _ULTRA_BF16_TARGET = (
-    "models.nemotron_h.nemotron3_ultra_bf16__sm_100__tep8.modeling."
-    "ModelingV2Nemotron3UltraBf16Sm100Tep8"
+    "models.nemotron_h.nemotron3_ultra_bf16__sm_10x__tep8.modeling."
+    "ModelingV2Nemotron3UltraBf16Sm10xTep8"
 )
 _ULTRA_BF16_TP8EP2_TARGET = (
-    "models.nemotron_h.nemotron3_ultra_bf16__sm_100__tp8ep2.modeling."
-    "ModelingV2Nemotron3UltraBf16Sm100Tp8ep2"
+    "models.nemotron_h.nemotron3_ultra_bf16__sm_10x__tp8ep2.modeling."
+    "ModelingV2Nemotron3UltraBf16Sm10xTp8ep2"
 )
 # Two GB200 trays of four GPUs: the deployment the BF16 targets were gated on.
 _TEP8 = dict(
@@ -180,14 +180,6 @@ def test_ultra_bf16_near_misses_do_not_match(config_kwargs, mapping_kwargs, miss
     _refused(config, missed)
 
 
-@pytest.mark.parametrize("capability", [(10, 3), (10, 7), (9, 0)])
-def test_ultra_bf16_on_another_architecture_does_not_match(capability, monkeypatch):
-    """The eight-rank BF16 TEP target only serves SM100."""
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: capability)
-    config = _model_config(_ultra_bf16_config(), **_TEP8)
-    _refused(config, rf"compute capability \({capability[0]}, {capability[1]}\)")
-
-
 def test_ultra_nvfp4_does_not_route_to_a_bf16_target():
     """The NVFP4 release of the same model on sm_100 falls back."""
     config = _model_config(_ultra_config(), **_TEP8)
@@ -224,10 +216,19 @@ def test_ultra_bf16_refuses_another_moe_backend(backend):
 
 
 @pytest.mark.parametrize("mode", ["auto", "require"])
-@pytest.mark.parametrize("backend", ["AUTO", "CUTLASS", "MEGAMOE_CUTEDSL", "TRTLLM"])
-def test_ultra_bf16_tep8_takes_its_moe_backends(backend, mode):
+@pytest.mark.parametrize(
+    "capability, backend",
+    [
+        (capability, backend)
+        for capability in (_SM100, (10, 3), (10, 7))
+        for backend in ("AUTO", "CUTLASS", "MEGAMOE_CUTEDSL", "TRTLLM")
+        if (capability, backend) != ((10, 7), "MEGAMOE_CUTEDSL")
+    ],
+)
+def test_ultra_bf16_tep8_takes_its_moe_backends(monkeypatch, capability, backend, mode):
     """fused_moe by default (AUTO, CUTLASS); the engine's MegaMoE or TRTLLM-Gen BF16 MoE layer
     when asked for by name. The target, not routing, checks that the leaf serves the layer."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: capability)
     config = replace(_model_config(_ultra_bf16_config(), **_TEP8), moe_backend_requested=backend)
     assert _qualified(modeling_v2_resolve(config, _llm_args(mode))) == _ULTRA_BF16_TARGET
 
@@ -272,6 +273,30 @@ def test_ultra_bf16_tp8ep2_matches_over_an_fp8_kv_cache(mode):
     assert _qualified(resolved) == _ULTRA_BF16_TP8EP2_TARGET
 
 
+@pytest.mark.parametrize("capability, page", [((10, 3), 32), ((10, 7), 32), ((10, 7), 128)])
+def test_ultra_bf16_tp8ep2_routes_fp8_paged_kv(monkeypatch, capability, page):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: capability)
+    config = _model_config(_ultra_bf16_config(), **_TP8EP2)
+    args = _llm_args(
+        "require",
+        enable_chunked_prefill=True,
+        kv_cache_config=_kv(dtype="fp8", tokens_per_block=page),
+    )
+    assert _qualified(modeling_v2_resolve(config, args)) == _ULTRA_BF16_TP8EP2_TARGET
+
+
+@pytest.mark.parametrize("capability, page", [((10, 3), 128), ((10, 7), 64)])
+def test_ultra_bf16_tp8ep2_rejects_unavailable_fp8_paged_kv(monkeypatch, capability, page):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: capability)
+    config = _model_config(_ultra_bf16_config(), **_TP8EP2)
+    _refused(
+        config,
+        "no native paged-context",
+        enable_chunked_prefill=True,
+        kv_cache_config=_kv(dtype="fp8", tokens_per_block=page),
+    )
+
+
 @pytest.mark.parametrize(
     "backend, missed",
     [
@@ -281,7 +306,11 @@ def test_ultra_bf16_tp8ep2_matches_over_an_fp8_kv_cache(mode):
         ("CUTEDSL", "moe_config.backend"),
     ],
 )
-def test_ultra_bf16_tp8ep2_refuses_the_engine_moe_backends(backend, missed):
+@pytest.mark.parametrize("capability", [_SM100, (10, 3), (10, 7)])
+def test_ultra_bf16_tp8ep2_refuses_the_engine_moe_backends(
+    monkeypatch, capability, backend, missed
+):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: capability)
     config = replace(_model_config(_ultra_bf16_config(), **_TP8EP2), moe_backend_requested=backend)
     _refused(config, missed)
 
@@ -294,8 +323,8 @@ def test_ultra_bf16_tp8ep2_refuses_an_nvfp4_kv_cache():
 # --- BF16 dep16: attention DP over four GB200 trays -------------------------------
 
 _ULTRA_BF16_DEP16_TARGET = (
-    "models.nemotron_h.nemotron3_ultra_bf16__sm_100__dep16.modeling."
-    "ModelingV2Nemotron3UltraBf16Sm100Dep16"
+    "models.nemotron_h.nemotron3_ultra_bf16__sm_10x__dep16.modeling."
+    "ModelingV2Nemotron3UltraBf16Sm10xDep16"
 )
 # Four GB200 trays of four: the disaggregated serving tiers' layout (ctx DEP16, gen DEP16).
 _DEP16 = dict(
@@ -408,6 +437,33 @@ _ULTRA_BF16_DEP32_TARGET = (
 _DEP32 = dict(_DEP16, world_size=32, tp_size=32, moe_ep_size=32)
 
 
+_DEP_LAYOUTS = pytest.mark.parametrize(
+    "mapping, target",
+    [(_DEP16, _ULTRA_BF16_DEP16_TARGET), (_DEP32, _ULTRA_BF16_DEP32_TARGET)],
+    ids=["dep16", "dep32"],
+)
+
+
+_BF16_LAYOUTS = pytest.mark.parametrize(
+    "mapping, target",
+    [
+        (_TEP8, _ULTRA_BF16_TARGET),
+        (_TP8EP2, _ULTRA_BF16_TP8EP2_TARGET),
+        (_DEP16, _ULTRA_BF16_DEP16_TARGET),
+        (_DEP32, _ULTRA_BF16_DEP32_TARGET),
+    ],
+    ids=["tep8", "tp8ep2", "dep16", "dep32"],
+)
+
+
+@_BF16_LAYOUTS
+@pytest.mark.parametrize("capability", [(9, 0), (10, 1)])
+def test_ultra_bf16_refuses_another_architecture(monkeypatch, mapping, target, capability):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: capability)
+    config = _model_config(_ultra_bf16_config(), **mapping)
+    _refused(config, rf"compute capability \({capability[0]}, {capability[1]}\)")
+
+
 @pytest.mark.parametrize("mode", ["auto", "require"])
 def test_ultra_bf16_dep32_matches(mode):
     """Attention DP over 32 ranks with the experts in thirty-two windows selects dep32."""
@@ -427,17 +483,19 @@ def test_ultra_bf16_dep32_matches(mode):
         ((10, 7), "TRTLLM"),
     ],
 )
-def test_ultra_bf16_dep32_rl_on_gb300_and_vr200(monkeypatch, capability, backend):
+@_DEP_LAYOUTS
+def test_ultra_bf16_dep_rl_on_gb300_and_vr200(monkeypatch, capability, backend, mapping, target):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: capability)
     _trtllm_leaf_refits_in_place(monkeypatch, True)
-    config = replace(_model_config(_ultra_bf16_config(), **_DEP32), moe_backend_requested=backend)
+    config = replace(_model_config(_ultra_bf16_config(), **mapping), moe_backend_requested=backend)
     result = modeling_v2_resolve(config, _llm_args("require", **_RL_WEIGHT_SYNC))
-    assert _qualified(result) == _ULTRA_BF16_DEP32_TARGET
+    assert _qualified(result) == target
 
 
 @pytest.mark.parametrize("tokens_per_block", [0, 48])
-def test_ultra_bf16_dep32_requires_native_kv_index_page_size(tokens_per_block):
-    config = _model_config(_ultra_bf16_config(), **_DEP32)
+@_BF16_LAYOUTS
+def test_ultra_bf16_requires_native_kv_index_page_size(mapping, target, tokens_per_block):
+    config = _model_config(_ultra_bf16_config(), **mapping)
     _refused(
         config, "positive power of two", kv_cache_config=_kv(tokens_per_block=tokens_per_block)
     )
@@ -446,26 +504,30 @@ def test_ultra_bf16_dep32_requires_native_kv_index_page_size(tokens_per_block):
 @pytest.mark.parametrize(
     ("capability", "tokens_per_block"), [((10, 3), 32), ((10, 7), 32), ((10, 7), 128)]
 )
-def test_ultra_bf16_dep32_native_paged_context_routing(monkeypatch, capability, tokens_per_block):
+@_BF16_LAYOUTS
+def test_ultra_bf16_native_paged_context_routing(
+    monkeypatch, mapping, target, capability, tokens_per_block
+):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: capability)
-    config = _model_config(_ultra_bf16_config(), **_DEP32)
+    config = _model_config(_ultra_bf16_config(), **mapping)
     args = _llm_args(
         "require",
         kv_cache_config=_kv(tokens_per_block=tokens_per_block),
         enable_chunked_prefill=True,
     )
-    assert _qualified(modeling_v2_resolve(config, args)) == _ULTRA_BF16_DEP32_TARGET
+    assert _qualified(modeling_v2_resolve(config, args)) == target
 
 
 @pytest.mark.parametrize(
     ("capability", "tokens_per_block"),
     [((10, 3), 1), ((10, 3), 128), ((10, 3), 256), ((10, 7), 64), ((10, 7), 256)],
 )
-def test_ultra_bf16_dep32_refuses_missing_paged_context_kernel(
-    monkeypatch, capability, tokens_per_block
+@_BF16_LAYOUTS
+def test_ultra_bf16_refuses_missing_paged_context_kernel(
+    monkeypatch, mapping, target, capability, tokens_per_block
 ):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: capability)
-    config = _model_config(_ultra_bf16_config(), **_DEP32)
+    config = _model_config(_ultra_bf16_config(), **mapping)
     _refused(
         config,
         f"tokens_per_block={tokens_per_block} has no native",
@@ -474,21 +536,23 @@ def test_ultra_bf16_dep32_refuses_missing_paged_context_kernel(
     )
 
 
-def test_ultra_bf16_vr200_refuses_block_scaled_megamoe_on_unquantized_weights(monkeypatch):
+@pytest.mark.parametrize("mapping", [_TEP8, _DEP16, _DEP32], ids=["tep8", "dep16", "dep32"])
+def test_ultra_bf16_vr200_refuses_block_scaled_megamoe_on_unquantized_weights(monkeypatch, mapping):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (10, 7))
     config = replace(
-        _model_config(_ultra_bf16_config(), **_DEP32), moe_backend_requested="MEGAMOE_CUTEDSL"
+        _model_config(_ultra_bf16_config(), **mapping), moe_backend_requested="MEGAMOE_CUTEDSL"
     )
-    _refused(config, "Rubin MegaMoE kernel", **_RL_WEIGHT_SYNC)
+    _refused(config, "Rubin MegaMoE kernel")
 
 
 @pytest.mark.parametrize("capability", [(10, 3), (10, 7)])
 @pytest.mark.parametrize("knob", ["LOWM_MAX_ROWS", "SPLITK_MAX_ROWS", "FI_SSU_MIN_ROWS"])
-def test_ultra_dep32_refuses_gb200_only_decode_kernels(monkeypatch, capability, knob):
+@pytest.mark.parametrize("mapping", [_DEP16, _DEP32], ids=["dep16", "dep32"])
+def test_ultra_dep_refuses_gb200_only_decode_kernels(monkeypatch, mapping, capability, knob):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: capability)
-    switch = f"TRTLLM_NEMOTRON_ULTRA_DEP32_{knob}"
+    switch = f"TRTLLM_NEMOTRON_ULTRA_DEP{mapping['world_size']}_{knob}"
     monkeypatch.setenv(switch, "1")
-    _refused(_model_config(_ultra_bf16_config(), **_DEP32), switch)
+    _refused(_model_config(_ultra_bf16_config(), **mapping), switch)
 
 
 def test_ultra_bf16_dep16_and_dep32_each_take_their_own_mapping():
@@ -671,18 +735,13 @@ _RL_WEIGHT_SYNC = dict(
 
 
 @pytest.mark.parametrize("mapping", [_TEP8, _TP8EP2], ids=["tep8", "tp8ep2"])
-def test_ultra_bf16_refuses_in_flight_weight_updates(mapping):
+@pytest.mark.parametrize("capability", [_SM100, (10, 3), (10, 7)])
+def test_ultra_bf16_refuses_in_flight_weight_updates(monkeypatch, capability, mapping):
     """The targets load a whole checkpoint only, so an RL engine keeps the built-in model in auto
     and fails at build in require, not at its first weight sync."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: capability)
     config = _model_config(_ultra_bf16_config(), **mapping)
     _refused(config, "ray_worker_extension_cls", **_RL_WEIGHT_SYNC)
-
-
-_DEP_LAYOUTS = pytest.mark.parametrize(
-    "mapping, target",
-    [(_DEP16, _ULTRA_BF16_DEP16_TARGET), (_DEP32, _ULTRA_BF16_DEP32_TARGET)],
-    ids=["dep16", "dep32"],
-)
 
 
 @pytest.mark.parametrize("mode", ["auto", "require"])
@@ -694,6 +753,14 @@ def test_ultra_bf16_dep_targets_take_in_flight_weight_updates(mapping, target, b
     config = replace(_model_config(_ultra_bf16_config(), **mapping), moe_backend_requested=backend)
     llm_args = _llm_args(mode, **_RL_WEIGHT_SYNC)
     assert _qualified(modeling_v2_resolve(config, llm_args)) == target
+
+
+@pytest.mark.parametrize("mapping", [_TEP8, _TP8EP2], ids=["tep8", "tp8ep2"])
+@pytest.mark.parametrize("capability", [_SM100, (10, 3), (10, 7)])
+def test_ultra_bf16_tp_targets_refuse_breakable_prefill_graphs(monkeypatch, mapping, capability):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: capability)
+    config = _model_config(_ultra_bf16_config(), **mapping)
+    _refused(config, "breakable", prefill_cuda_graph_backend="breakable")
 
 
 @_DEP_LAYOUTS

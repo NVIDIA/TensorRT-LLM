@@ -12,17 +12,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Whole-model gate for nemotron3_ultra_bf16__sm_100__tep8: GSM8K on two GB200 trays."""
+"""Whole-model gate for nemotron3_ultra_bf16__sm_10x__tep8: GSM8K on eight GPUs."""
 
 import pytest
 
-from .._common import NemotronHBf16Target, skip_not_gb200
+from .._common import NemotronHBf16Target, skip_bf16_megamoe_unsupported, skip_not_bf16_platform
 
 
-@skip_not_gb200
+@skip_not_bf16_platform
 @pytest.mark.skip_less_mpi_world_size(8)
-class TestModelingV2Nemotron3UltraBf16Sm100Tep8(NemotronHBf16Target):
-    """Nemotron-3 Ultra 550B-A55B BF16 / sm_100 / tep8.
+class TestModelingV2Nemotron3UltraBf16Sm10xTep8(NemotronHBf16Target):
+    """Nemotron-3 Ultra 550B-A55B BF16 / sm_10x / tep8.
 
     The routed experts sit in eight 64-expert windows, one per rank.
     """
@@ -32,6 +32,7 @@ class TestModelingV2Nemotron3UltraBf16Sm100Tep8(NemotronHBf16Target):
     def test_gsm8k(self):
         self._gsm8k(max_batch_size=256)
 
+    @skip_bf16_megamoe_unsupported
     def test_gsm8k_megamoe_cutedsl(self):
         # The routed experts on the engine's CuTe DSL MegaMoE BF16 leaf (Relu2, top-22). Built-in
         # implementation, same layout: 94.85 with MegaMoE, 95.11 with CUTLASS.

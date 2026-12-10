@@ -128,7 +128,6 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
 from . import weights as _weights
-from .deployment import FI_SSU_MIN_ROWS_ENV, LOWM_MAX_ROWS_ENV, SPLITK_MAX_ROWS_ENV
 
 #: Stock code this target runs outside the catalog, declared so it is not consumed silently: every
 #: tensorrt_llm import of this module that computes. An entry leaves the list when a catalog entry
@@ -163,6 +162,7 @@ _PAD_SLOT_ID = -1
 #: cublas_mm. Its cells cover one and two rows, so the knob takes 0 (off), 1 or 2. At tep8's
 #: per-rank shapes it was 1.3-2.3x faster at one row and still ahead at two; dep32's projections
 #: are the whole ones (in_proj 8192 -> 35072, qkv -> 8704, shared up -> 10240), not measured.
+LOWM_MAX_ROWS_ENV = "TRTLLM_NEMOTRON_ULTRA_DEP32_LOWM_MAX_ROWS"
 _LOWM_MAX_ROWS_DEFAULT = 2
 _LOWM_MAX_ROWS_CERTIFIED = 2
 #: The decode step runs FlashInfer's Mamba2 kernel from this many rows on and the Triton kernel
@@ -171,6 +171,7 @@ _LOWM_MAX_ROWS_CERTIFIED = 2
 #: times the work per row, so the crossover is likely lower but not measured. A mixed step's
 #: generation rows stay on the Triton kernel: FlashInfer's reads x, B and C through TMA, which needs
 #: them 128-byte aligned, and those rows start past the context tokens' in_proj rows.
+FI_SSU_MIN_ROWS_ENV = "TRTLLM_NEMOTRON_ULTRA_DEP32_FI_SSU_MIN_ROWS"
 _FI_SSU_MIN_ROWS_DEFAULT = 32
 #: Decode MoE block order. The shared expert forks onto the side stream as the block starts, and its
 #: GEMMs take the SMs the latency-bound front (the router GEMM, fc1_latent) needs. Set to 1, the
@@ -184,6 +185,7 @@ MOE_FRONT_FIRST_ENV = "TRTLLM_NEMOTRON_ULTRA_DEP32_MOE_FRONT_FIRST"
 #: default) is off; at most 32.
 _SPLITK_MAX_ROWS_CAP = 32
 #: Which decode projections the split-K kernel runs (comma-separated), of `_SPLITK_PROJECTIONS_ALL`.
+SPLITK_MAX_ROWS_ENV = "TRTLLM_NEMOTRON_ULTRA_DEP32_SPLITK_MAX_ROWS"
 SPLITK_PROJECTIONS_ENV = "TRTLLM_NEMOTRON_ULTRA_DEP32_SPLITK_PROJECTIONS"
 _SPLITK_PROJECTIONS_ALL = frozenset(
     {"in_proj", "out_proj", "qkv", "o_proj", "shared_up", "shared_down", "fc1_latent", "fc2_latent"}
@@ -1094,10 +1096,10 @@ class DecodeTarget:
             h = inputs_embeds
         num_tokens = h.shape[0]
         attn_out = torch.empty([num_tokens, d.q_width_r], dtype=h.dtype, device=h.device)
-        lowm = num_tokens <= self._lowm_max_rows
+        lowm = 0 < num_tokens <= self._lowm_max_rows
         sk = (
             self._splitk_projections
-            if not lowm and num_tokens <= self._splitk_max_rows
+            if not lowm and 0 < num_tokens <= self._splitk_max_rows
             else frozenset()
         )
         fi_ssu = self._fi_ssu_min_rows is not None and num_tokens >= self._fi_ssu_min_rows

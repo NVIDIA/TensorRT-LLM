@@ -16,15 +16,13 @@
 
 import pytest
 
-from tensorrt_llm._utils import get_sm_version
-
-from .._common import NemotronHBf16Target, skip_not_dep32
+from .._common import NemotronHBf16Target, skip_bf16_megamoe_unsupported, skip_not_bf16_platform
 
 # Prefill CUDA graph buckets: powers of two to 512, then coarser steps to the 4096-token step.
 _BCG_BUCKETS = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096]
 
 
-@skip_not_dep32
+@skip_not_bf16_platform
 @pytest.mark.skip_less_mpi_world_size(32)
 class TestModelingV2Nemotron3UltraBf16Sm10xDep32(NemotronHBf16Target):
     """Nemotron-3 Ultra 550B-A55B BF16 with 32-way expert and attention data parallelism.
@@ -43,7 +41,7 @@ class TestModelingV2Nemotron3UltraBf16Sm10xDep32(NemotronHBf16Target):
     # cap is the step times 32 (65536).
     MAX_NUM_TOKENS = 2048
 
-    @pytest.mark.skipif(get_sm_version() == 107, reason="BF16 MegaMoE needs a Blackwell mainloop")
+    @skip_bf16_megamoe_unsupported
     def test_gsm8k_megamoe_cutedsl(self):
         # The serving path: CuTe DSL MegaMoE (BF16 Relu2, top-22) at the disaggregated context
         # tier's 4096 tokens a rank and its cap of 1024 rows a rank per launch, so a full prefill
@@ -55,7 +53,7 @@ class TestModelingV2Nemotron3UltraBf16Sm10xDep32(NemotronHBf16Target):
             max_num_tokens=4096,
         )
 
-    @pytest.mark.skipif(get_sm_version() == 107, reason="BF16 MegaMoE needs a Blackwell mainloop")
+    @skip_bf16_megamoe_unsupported
     def test_gsm8k_megamoe_cutedsl_bcg(self):
         # The context tier's serving path with breakable prefill CUDA graphs: every bucket up to
         # the 4096-token step captured, the mamba core and attention eager between segments.

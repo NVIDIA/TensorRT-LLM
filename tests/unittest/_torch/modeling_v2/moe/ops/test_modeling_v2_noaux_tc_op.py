@@ -88,7 +88,7 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             ),
         ),
     ),
-    "nemotron_h/nemotron3_ultra_bf16__sm_100__tep8": (
+    "nemotron_h/nemotron3_ultra_bf16__sm_10x__tep8": (
         Cell(
             why="nemotron-3 ultra BF16 prefill, 8192 tokens, layer 107's bias range: above 256 "
             "tokens the kernel switches to its single-warp iterated top-k",

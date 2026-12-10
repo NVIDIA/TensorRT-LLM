@@ -29,7 +29,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_bf16__sm_100__dep16 import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_bf16__sm_10x__dep16 import (  # noqa: E501
     weights as W,
 )
 

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The BF16 tp8ep2 target binds the cache pool dtypes it was gated on and refuses the rest.
 
-The KV pool may be bf16 (`quant_mode` 0) or fp8-e4m3 at unit scales (`QM_FP8_KV_CACHE`, no scale
-tensors), and the attention calls follow the bound pool; the SSM kernels read an fp32 state. A
+The KV pool may be bf16 (`quant_mode` 0) or fp8-e4m3 with an FP32 unit scale
+(`QM_FP8_KV_CACHE`), and the attention calls follow the bound pool; the SSM kernels read an fp32 state. A
 runtime configured otherwise (`kv_cache_config.dtype`, `mamba_ssm_cache_dtype`) would be read and
 written in the wrong width without a shape error anywhere. The pools are the runtime's to size; the
 target's job is to notice the mismatch when it takes them, which is what `_bind_cache_manager` does.
@@ -19,7 +19,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
     QM_FP8_KV_CACHE,
 )
-from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_bf16__sm_100__tp8ep2 import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_bf16__sm_10x__tp8ep2 import (  # noqa: E501
     modeling as M,
 )
 from tensorrt_llm.bindings import DataType
