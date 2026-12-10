@@ -507,6 +507,10 @@ class RequestBroadcaster:
         # all ranks: it changes the length.
         self.sync_clock = sync_clock
         self.rank0_now: Optional[float] = None
+        # This rank's time.monotonic() when it took ``rank0_now``: rank 0's own
+        # read, and the broadcast's receipt on the other ranks. A delay measured
+        # from ``rank0_now`` ends at ``rank0_local`` plus that delay here.
+        self.rank0_local: Optional[float] = None
         self.aux: Optional[float] = None
         self.rank0_aux: Optional[float] = None
         if prompts_to_owners:
@@ -646,6 +650,7 @@ class RequestBroadcaster:
                     payloads, header, root=0
                 )
             self.rank0_now = now_us / 1e6
+            self.rank0_local = self.rank0_now if is_root else time.monotonic()
             self.rank0_aux = None if aux_us < 0 else aux_us / 1e6
         else:
             with self.hang_detector.pause():
@@ -673,6 +678,7 @@ class RequestBroadcaster:
         header = self._broadcast_header(header, prefer_cpu=prefer_cpu)
         if self.sync_clock:
             self.rank0_now = header[1] / 1e6
+            self.rank0_local = self.rank0_now if is_root else time.monotonic()
             self.rank0_aux = None if header[2] < 0 else header[2] / 1e6
         if pace is not None:
             pace.take_pace_votes([(int(header[-2]), int(header[-1]))])
