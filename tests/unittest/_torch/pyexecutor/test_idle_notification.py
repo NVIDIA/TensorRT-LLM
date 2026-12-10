@@ -1616,7 +1616,7 @@ def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypat
         queues[0].socket.setsockopt.assert_not_called()
     else:
         queues[0].socket.setsockopt.assert_called_once_with(zmq.LINGER, 0)
-    assert comm.Free.call_count == int(clean)
+    comm.Free.assert_not_called()
 
 
 class _HeldNoticeQueue:
@@ -1705,7 +1705,8 @@ def test_last_notice_reaches_a_socket_follower_before_close(monkeypatch, complet
         executor._event_loop_completed = completed
 
     assert delivered == ([_ZMQ_HELLO, (0, True, 1)] if completed else [_ZMQ_HELLO])
-    assert comm.Ibarrier.call_count == comm.Free.call_count == int(completed)
+    assert comm.Ibarrier.call_count == int(completed)
+    comm.Free.assert_not_called()
 
 
 @pytest.mark.parametrize("met", [True, False], ids=["met", "unmet"])
@@ -1730,8 +1731,34 @@ def test_a_zeromq_follower_that_misses_teardown_ends_the_world(monkeypatch, met)
             with worker:
                 executor._event_loop_completed = True
     assert comm.Ibarrier.call_count == 1
-    assert comm.Free.call_count == int(met)
+    comm.Free.assert_not_called()
     assert len(runtime._UNMET_MEETINGS) == int(not met)
+
+
+@pytest.mark.parametrize("completed", [True, False], ids=["completed", "failed"])
+@pytest.mark.parametrize("met", [True, False], ids=["met", "unmet"])
+def test_teardown_never_frees_the_group_communicator(monkeypatch, completed, met) -> None:
+    """MPI defines a communicator's free as collective, and the teardown meeting has a deadline:
+    one rank's barrier can complete after another rank gave up waiting. So no teardown path frees
+    the group's communicator; it stays referenced for the process's life. Fail-before: a completed
+    loop whose meeting completed freed it, while a rank whose meeting timed out did not."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    monkeypatch.setattr(runtime, "_REMOTE_MEET_S", 0.05)
+    monkeypatch.setattr(runtime, "_UNMET_MEETINGS", [])
+    # raising=False: on code without the list, the test still reaches its Free check.
+    monkeypatch.setattr(runtime, "_RETAINED_COMMS", [], raising=False)
+    _, comm, executor = _held_notice_group(monkeypatch, met=met)
+    worker = IdleNotificationRuntime(comm, None).worker(executor)
+    if completed and not met:
+        with pytest.raises(runtime.IdleNotificationUndelivered):
+            with worker:
+                executor._event_loop_completed = True
+    else:
+        with worker:
+            executor._event_loop_completed = completed
+    comm.Free.assert_not_called()
+    assert runtime._RETAINED_COMMS == [comm]
 
 
 def test_partial_worker_setup_closes_queues_without_collective_cleanup(monkeypatch) -> None:
@@ -1792,7 +1819,7 @@ def test_worker_context_exception_uses_actual_loop_completion(monkeypatch, compl
 
     receiver.close.assert_called_once()
     assert executor.request_broadcaster.idle_notification is None
-    assert comm.Free.call_count == int(completed)
+    comm.Free.assert_not_called()
 
 
 def test_queue_cleanup_error_does_not_skip_peers_normal_collective(monkeypatch) -> None:
@@ -1822,7 +1849,7 @@ def test_queue_cleanup_error_does_not_skip_peers_normal_collective(monkeypatch) 
 
     first.close.assert_called_once()
     second.close.assert_called_once()
-    comm.Free.assert_called_once()
+    comm.Free.assert_not_called()
     assert executor.request_broadcaster.idle_notification is None
 
 
@@ -2447,7 +2474,7 @@ def test_leader_sends_socket_notices_then_one_node_wake(monkeypatch) -> None:
         "socket-close",
         "close",
     ]
-    comm.Free.assert_called_once()
+    comm.Free.assert_not_called()
 
 
 def test_node_follower_checks_each_notice_epoch() -> None:
@@ -3976,7 +4003,8 @@ def test_remote_followers_prefer_rdma(monkeypatch, size) -> None:
     expected = ["gather", "scatter", "allgather", "allgather", "bcast", "bcast", "ibarrier"]
     assert all(kinds == expected for kinds in world.kinds)
     assert all(channel.closed for channel in fabric.channels)
-    assert fabric.peer_dead == 0 and world.freed == [True] * size
+    # No rank frees the group's communicator at teardown.
+    assert fabric.peer_dead == 0 and world.freed == [False] * size
 
 
 def test_each_ranks_card_line_is_at_debug_and_rank_zeros_group_line_at_info(monkeypatch) -> None:
@@ -4180,7 +4208,8 @@ def test_last_rdma_notice_is_flushed_before_its_queue_pair_closes(monkeypatch, c
     )
     leader = fabric.channels[1]
     assert leader.closed and leader.flushes == (2 if completed else 1)
-    assert comm.Ibarrier.call_count == comm.Free.call_count == int(completed)
+    assert comm.Ibarrier.call_count == int(completed)
+    comm.Free.assert_not_called()
 
 
 @pytest.mark.parametrize("size", [2, 4])
@@ -4232,7 +4261,8 @@ def test_a_completed_rdma_group_closes_only_after_the_leaders_flush(monkeypatch,
     assert _run_ranks(size, run) == [(["shutdown"], 1)] + [([], 1)] * (size - 1)
     assert fabric.peer_dead == 0
     assert all(channel.closed for channel in fabric.channels)
-    assert world.freed == [True] * size
+    # No rank frees the group's communicator at teardown.
+    assert world.freed == [False] * size
 
 
 def test_ranks_stop_waiting_for_a_rank_whose_loop_failed(monkeypatch) -> None:
@@ -4268,7 +4298,7 @@ def test_ranks_stop_waiting_for_a_rank_whose_loop_failed(monkeypatch) -> None:
 
     waits = _run_ranks(3, run)
     # The failed rank closes without the meeting: its last collective is the notice's bcast.
-    # The others close once the bound passes, without retiring the communicator, and log it.
+    # The others close once the bound passes and log it; no rank frees the communicator.
     assert [kinds[-1] for kinds in world.kinds] == ["ibarrier", "ibarrier", "bcast"]
     assert world.freed == [False, False, False]
     assert all(channel.closed for channel in fabric.channels)
@@ -4323,8 +4353,8 @@ def test_a_leader_that_cannot_confirm_its_last_notices_fails_only_if_a_rank_is_m
         with pytest.raises(runtime.IdleNotificationUndelivered, match=r"followers \[1\]"):
             serve()
     assert fabric.channels[1].closed
-    # Only a group whose ranks all met retires its communicator.
-    assert comm.Free.call_count == int(met)
+    # No teardown frees the group's communicator, met or not.
+    comm.Free.assert_not_called()
     assert len(runtime._UNMET_MEETINGS) == int(not met)
     assert [call.args[0] for call in warning.call_args_list if "teardown" in call.args[0]] == (
         []

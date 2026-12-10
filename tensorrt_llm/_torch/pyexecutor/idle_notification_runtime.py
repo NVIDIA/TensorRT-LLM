@@ -367,6 +367,11 @@ _Link = tuple[int, remote_wake.Channel, bytes]
 # process's life: MPI forbids freeing a nonblocking collective's request before
 # it completes.
 _UNMET_MEETINGS: list[MPI.Request] = []
+# Each group's private communicator, never freed: MPI defines its free as
+# collective, and a teardown meeting has a deadline, so a rank that gave up
+# waiting cannot know whether another rank saw the meeting complete. No rank
+# frees it alone; MPI_Finalize releases it with the process.
+_RETAINED_COMMS: list[MPI.Comm] = []
 
 
 class IdleNotificationUndelivered(RuntimeError):
@@ -1119,6 +1124,7 @@ class IdleNotificationRuntime:
 
     Args:
         comm: The private communicator; its collectives set up the transports.
+            It stays referenced for the process's life (``_RETAINED_COMMS``).
         address: This rank's peer-reachable IPv4 address: a remote follower's
             socket address (:func:`_follower_address`: its card's, an
             address-map entry on a card admitted for it, or with the
@@ -1175,6 +1181,7 @@ class IdleNotificationRuntime:
         measure: bool = False,
     ) -> None:
         self._comm = comm
+        _RETAINED_COMMS.append(comm)
         self._measure = measure
         self._address = address
         self._address_note = address_note
@@ -2089,10 +2096,10 @@ class IdleNotificationRuntime:
             # notice, which can carry the shutdown request, is still queued.
             # A completed loop therefore closes each queue with ZeroMqQueue's
             # bounded linger, which sends what is queued before the context
-            # ends; it must still retire its communicator even if a local
-            # profiler or queue teardown raises. A genuinely failed loop drops
-            # queued notices at once and must not wait in collective cleanup
-            # before launcher containment. Closing rank 0's node wake group
+            # ends. A genuinely failed loop drops queued notices at once and
+            # must not wait in collective cleanup before launcher containment.
+            # No path frees the group's communicator (_RETAINED_COMMS).
+            # Closing rank 0's node wake group
             # keeps its last notice: a same-node follower that has not read it
             # yet still gets it, and a follower with nothing left to read gets
             # an error instead of waiting forever.
@@ -2101,86 +2108,82 @@ class IdleNotificationRuntime:
             met = True
             # The remote followers whose last notices the leader could not confirm.
             unconfirmed: list[int] = []
-            try:
-                check_owner()
-                # A completed loop first waits, within a bound, until the
-                # notices it sent have reached each remote follower: closing an
-                # RDMA queue pair drops sends the NIC has not finished. A TCP
-                # channel's flush only finishes a frame the kernel took in part,
-                # since its close still delivers what was written. A failed
-                # loop closes at once.
-                if completed and direct:
-                    until = time.monotonic() + _REMOTE_FLUSH_S
-                    unconfirmed = [
-                        follower for follower, channel, _ in direct if not channel.flush(until)
-                    ]
-                # A follower that destroys its queue pair while the leader's
-                # flush is still under way fails that flush, so no rank of a
-                # completed loop closes until every rank is here: the leader
-                # once its flush has returned. The wait is bounded: if a
-                # rank's loop failed, the others close once the bound passes,
-                # as a failed loop does, without retiring the communicator.
-                if completed and meet:
-                    try:
-                        unmet = _meet(self._comm, time.monotonic() + _REMOTE_MEET_S)
-                    except RuntimeError as error:
-                        met = False
-                        cleanup_error = error
-                    else:
-                        if unmet is not None:
-                            from tensorrt_llm.logger import logger
+            check_owner()
+            # A completed loop first waits, within a bound, until the
+            # notices it sent have reached each remote follower: closing an
+            # RDMA queue pair drops sends the NIC has not finished. A TCP
+            # channel's flush only finishes a frame the kernel took in part,
+            # since its close still delivers what was written. A failed
+            # loop closes at once.
+            if completed and direct:
+                until = time.monotonic() + _REMOTE_FLUSH_S
+                unconfirmed = [
+                    follower for follower, channel, _ in direct if not channel.flush(until)
+                ]
+            # A follower that destroys its queue pair while the leader's
+            # flush is still under way fails that flush, so no rank of a
+            # completed loop closes until every rank is here: the leader
+            # once its flush has returned. The wait is bounded: if a
+            # rank's loop failed, the others close once the bound passes,
+            # as a failed loop does.
+            if completed and meet:
+                try:
+                    unmet = _meet(self._comm, time.monotonic() + _REMOTE_MEET_S)
+                except RuntimeError as error:
+                    met = False
+                    cleanup_error = error
+                else:
+                    if unmet is not None:
+                        from tensorrt_llm.logger import logger
 
-                            met = False
-                            _UNMET_MEETINGS.append(unmet)
-                            logger.warning(
-                                "MPI idle notification: not every rank reached teardown within "
-                                f"{_REMOTE_MEET_S:g} s; closing without waiting further"
-                            )
-                # A flush that timed out cancels nothing, so a last notice can
-                # still land during the meeting: before an unmet meeting
-                # escalates, look once more, without waiting.
-                if unconfirmed and not met:
-                    links = {follower: channel for follower, channel, _ in direct}
-                    unconfirmed = [
-                        follower
-                        for follower in unconfirmed
-                        if not links[follower].flush(time.monotonic())
-                    ]
-                # A queue's close sends what is queued only within its bounded linger, and
-                # ZeroMqQueue reports no delivery: without the meeting, no follower of a
-                # completed loop's queues is confirmed.
-                if completed and not met:
-                    unconfirmed += zmq_followers
-                for channel in [entry[1] for entry in direct] + (
-                    [direct_in[0]] if direct_in is not None else []
-                ):
+                        met = False
+                        _UNMET_MEETINGS.append(unmet)
+                        logger.warning(
+                            "MPI idle notification: not every rank reached teardown within "
+                            f"{_REMOTE_MEET_S:g} s; closing without waiting further"
+                        )
+            # A flush that timed out cancels nothing, so a last notice can
+            # still land during the meeting: before an unmet meeting
+            # escalates, look once more, without waiting.
+            if unconfirmed and not met:
+                links = {follower: channel for follower, channel, _ in direct}
+                unconfirmed = [
+                    follower
+                    for follower in unconfirmed
+                    if not links[follower].flush(time.monotonic())
+                ]
+            # A queue's close sends what is queued only within its bounded linger, and
+            # ZeroMqQueue reports no delivery: without the meeting, no follower of a
+            # completed loop's queues is confirmed.
+            if completed and not met:
+                unconfirmed += zmq_followers
+            for channel in [entry[1] for entry in direct] + (
+                [direct_in[0]] if direct_in is not None else []
+            ):
+                try:
+                    channel.close()
+                except OSError as error:
+                    if cleanup_error is None:
+                        cleanup_error = error
+            for queue in queues:
+                if not completed:
                     try:
-                        channel.close()
-                    except OSError as error:
-                        if cleanup_error is None:
-                            cleanup_error = error
-                for queue in queues:
-                    if not completed:
-                        try:
-                            if queue.socket is not None:
-                                queue.socket.setsockopt(zmq.LINGER, 0)
-                        except zmq.ZMQError as error:
-                            if cleanup_error is None:
-                                cleanup_error = error
-                    try:
-                        queue.close()
+                        if queue.socket is not None:
+                            queue.socket.setsockopt(zmq.LINGER, 0)
                     except zmq.ZMQError as error:
                         if cleanup_error is None:
                             cleanup_error = error
-                if node_group is not None:
-                    try:
-                        node_group.close()
-                    except OSError as error:
-                        if cleanup_error is None:
-                            cleanup_error = error
-            finally:
-                if completed and met:
-                    self._comm.Free()
+                try:
+                    queue.close()
+                except zmq.ZMQError as error:
+                    if cleanup_error is None:
+                        cleanup_error = error
+            if node_group is not None:
+                try:
+                    node_group.close()
+                except OSError as error:
+                    if cleanup_error is None:
+                        cleanup_error = error
             # If not every rank reached teardown, a follower whose last notices
             # the leader could not confirm may still be waiting for them, and
             # nothing ends an RDMA or ZeroMqQueue follower's wait. Fail as a
