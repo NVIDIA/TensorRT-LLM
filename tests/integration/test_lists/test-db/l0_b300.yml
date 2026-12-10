@@ -156,6 +156,9 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/gpt_oss/gpt_oss_120b__sm_10x__default TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/inkling2/ops TIMEOUT (30)
+  # Keep Shortcut QSA coverage on its family-owned implementations.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/attention/test_modeling_v2_qsa_paged_kv_store_nvfp4.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/attention/test_modeling_v2_qsa_paged_sparse_gqa_nvfp4.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops/activation TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops/attention TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops/embedding TIMEOUT (30)

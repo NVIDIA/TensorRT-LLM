@@ -5046,6 +5046,25 @@ class TestPoolsideV1ToolParserFactory:
 
 
 # ============================================================================
+# Nemotron Shortcut Parser Tests
+# ============================================================================
+
+
+class TestNemotronShortcutToolParserFactory:
+    """Test automatic parser selection for Nemotron shortcut checkpoints."""
+
+    @pytest.mark.parametrize("model_type", ["nemotron4", "nemotron4_text"])
+    def test_auto_detect_nemotron_shortcut(self, tmp_path, model_type):
+        """Both Shortcut checkpoint types select the same parser."""
+        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+            resolve_auto_tool_parser
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": model_type}))
+
+        assert resolve_auto_tool_parser(str(tmp_path)) == "qwen3_coder"
+
+
+# ============================================================================
 # Integration Tests
 # ============================================================================
 
