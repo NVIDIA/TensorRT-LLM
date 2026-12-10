@@ -34,7 +34,8 @@ machinery / pytest actually load by bare name live outside the `cbts` package, i
 | `../../command/coverage/collection/pystart_report.py` | The CLI (`cbts.command coverage collection pystart-report`): unions compact databases and emits `--out-sqlite` (the selector artifact), `--out-dir` (a split HTML report) and `--out-json` (the full `test -> [file::qualname]` map). |
 | `coveragerc.template`, `make_coveragerc.sh` | The runtime rcfile: `[run] source`, `include` and `data_file`, with `@...@` placeholders substituted into `$JOB_WORKSPACE/.coveragerc`. |
 
-The default scope covers Python in the checkout and the installed library wheel.
+The default scope covers Python in the checkout and the installed library wheel, excluding the
+collector implementation and its injectors.
 The Python bootstrap resolves `%(repository_root)s` from its own location in the checkout, so K8s
 and SLURM use the checkout visible to their test process. Include patterns match repository-relative
 paths with `fnmatch` semantics (`*` also matches `/`). Extending collection does not extend the

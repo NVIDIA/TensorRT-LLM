@@ -74,6 +74,9 @@ def test_canonicalize_without_repository_root(
         ("tests/unittest/a/conftest.py", True),
         ("tests/unittest/a/test_x.py", True),
         ("jenkins/scripts/x.py", True),
+        ("jenkins/scripts/cbts/cbts/coverage/collection/pystart.py", False),
+        ("jenkins/scripts/cbts/cbts_injectors/sitecustomize.py", False),
+        ("jenkins/scripts/cbts/cbts/coverage/selection/selector.py", True),
         ("tests/integration/defs/common.py", True),
         ("3rdparty/x.py", True),
         ("examples/data.json", False),
@@ -218,7 +221,10 @@ def test_report_scope_and_directory_pruning(
         "cpp/build/x.py",
         ".git/x.py",
     }
-    excluded: set[str] = set()
+    excluded = {
+        "jenkins/scripts/cbts/cbts/coverage/collection/pystart.py",
+        "jenkins/scripts/cbts/cbts_injectors/sitecustomize.py",
+    }
     for relative in included | excluded:
         path = checkout / relative
         path.parent.mkdir(parents=True, exist_ok=True)
