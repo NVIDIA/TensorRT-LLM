@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU regressions for the Lamport process group's cross-node rendezvous."""
 
+import ctypes
 import os
 import socket
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -13,7 +15,10 @@ import torch
 import torch.distributed as dist
 
 from tensorrt_llm._torch.disaggregation.native import utils as native_utils
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import _lamport
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
+    _lamport,
+    _lamport_topology,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -131,7 +136,11 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
             assert dtype == self._tensor.dtype
             return self._tensor
 
+    def gather_on_one_host(peers, value):
+        peers[:] = [value] * len(peers)
+
     monkeypatch.setattr(_lamport, "ensure_process_group", lambda rank, world: None)
+    monkeypatch.setattr(dist, "all_gather_object", gather_on_one_host)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(symm_mem, "empty", fake_empty)
     monkeypatch.setattr(symm_mem, "rendezvous", lambda tensor, group: _FakeHandle(tensor))
@@ -149,8 +158,8 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
 
     ws = _lamport.build_workspace(hidden=8, eps=1e-5, max_rows=32768, rank=0, world=8)
     assert allocations == [
-        ((3, 8, 32768 * 8), torch.bfloat16),
         ((3, 2, 8192), torch.int32),
+        ((3, 8, 32768 * 8), torch.bfloat16),
     ]
     assert tuple(ws.flags.shape) == (3, 2, 8192)
     assert ws.flags.numel() * ws.flags.element_size() == 192 * 1024
@@ -159,7 +168,98 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     allocations.clear()
     ws_odd = _lamport.build_workspace(hidden=8, eps=1e-5, max_rows=10, rank=0, world=4)
     assert allocations == [
-        ((3, 4, 10 * 8), torch.bfloat16),
         ((3, 2, 3), torch.int32),
+        ((3, 4, 10 * 8), torch.bfloat16),
     ]
     assert tuple(ws_odd.flags.shape) == (3, 2, 3)
+
+
+@pytest.mark.parametrize(
+    ("remote_domain", "remote_error", "import_denied", "expected"),
+    [
+        ((b"rack-a", 0), None, False, None),
+        ((b"rack-b", 0), None, False, "NVLink domain"),
+        ((b"rack-a", 1), None, False, "NVLink domain"),
+        (None, "NVLink fabric is not ready", False, "Rank 4 on tray-b"),
+        ((b"rack-a", 0), "cannot export CUDA fabric memory", False, "Rank 4 on tray-b"),
+        ((b"rack-a", 0), None, True, "could not import rank 4"),
+    ],
+)
+def test_cross_host_lamport_requires_shared_fabric(
+    monkeypatch, remote_domain, remote_error, import_denied, expected
+):
+    topology = _lamport_topology
+    monkeypatch.setattr(socket, "gethostname", lambda: "tray-a")
+    monkeypatch.setattr(topology.symm_mem, "get_backend", lambda device: "CUDA")
+    monkeypatch.setattr(topology, "_fabric_domain", lambda device: (b"rack-a", 0))
+    monkeypatch.setattr(topology, "_export_fabric_handle", lambda buf: b"local")
+    ok = topology.cuda.CUresult.CUDA_SUCCESS
+    imported = Mock(
+        return_value=(topology.cuda.CUresult.CUDA_ERROR_NOT_PERMITTED, 0)
+        if import_denied
+        else (ok, 123)
+    )
+    released = Mock(return_value=(ok,))
+    monkeypatch.setattr(topology.cuda, "cuMemImportFromShareableHandle", imported)
+    monkeypatch.setattr(topology.cuda, "cuMemRelease", released)
+
+    def all_gather(peers, local):
+        if local == "tray-a":
+            peers[:] = ["tray-a"] * 4 + ["tray-b"] * 4
+        elif isinstance(local, tuple):
+            peers[:] = [local] * 4 + [(remote_domain, "CUDA", b"remote", remote_error)] * 4
+        else:
+            peers[:] = [local] + [None] * 7
+
+    monkeypatch.setattr(dist, "all_gather_object", all_gather)
+    buffer = torch.empty(1)
+    if expected:
+        with pytest.raises(RuntimeError, match=expected):
+            topology.check_lamport_topology(buffer, 8)
+        released.assert_not_called()
+    else:
+        topology.check_lamport_topology(buffer, 8)
+        assert imported.call_count == released.call_count == 4
+        imported.assert_called_with(bytearray(b"remote"), topology._FABRIC)
+
+
+@pytest.mark.parametrize(
+    ("ready", "status", "uuid", "valid"),
+    [
+        (True, 0, bytes(range(16)), True),
+        (False, 0, bytes(range(16)), False),
+        (True, 1, bytes(range(16)), False),
+        (True, 0, bytes(16), False),
+    ],
+)
+def test_fabric_domain_uses_bound_gpu_and_requires_completed_registration(
+    monkeypatch, ready, status, uuid, valid
+):
+    topology = _lamport_topology
+    nvml = topology.pynvml
+    monkeypatch.setattr(topology, "pynvml_context", nullcontext)
+    device_uuid = Mock(return_value="GPU-remapped")
+    monkeypatch.setattr(topology, "get_device_uuid", device_uuid)
+    lookup = Mock(return_value="device handle")
+    monkeypatch.setattr(nvml, "nvmlDeviceGetHandleByUUID", lookup)
+
+    def fabric_info(handle, ptr):
+        assert handle == "device handle"
+        info = ctypes.cast(ptr, ctypes.POINTER(nvml.c_nvmlGpuFabricInfo_v2_t)).contents
+        info.clusterUuid[:] = uuid
+        info.cliqueId = 0
+        info.state = (
+            nvml.NVML_GPU_FABRIC_STATE_COMPLETED
+            if ready
+            else nvml.NVML_GPU_FABRIC_STATE_NOT_STARTED
+        )
+        info.status = status
+
+    monkeypatch.setattr(nvml, "nvmlDeviceGetGpuFabricInfoV", fabric_info)
+    if valid:
+        assert topology._fabric_domain(3) == (uuid, 0)
+    else:
+        with pytest.raises(RuntimeError, match="NVLink fabric is not ready"):
+            topology._fabric_domain(3)
+    device_uuid.assert_called_once_with(3)
+    lookup.assert_called_once_with("GPU-remapped")
