@@ -476,22 +476,33 @@ class NodeWakeGroup:
         if it is new to the waiter, or else raises
         :class:`ConnectionAbortedError`. Closing twice is allowed.
 
-        If the name cannot be removed, the group still closes and the mapping
-        is still released before the error is raised; :meth:`unlink` can try
-        the removal again.
+        If the name cannot be removed, or the closing wake fails, the group
+        still closes and the mapping is still released before the error is
+        raised: the removal's, with a failed wake noted on it, else the
+        wake's. :meth:`unlink` can try the removal again.
         """
         if self._memory.closed:
             return
+        unlink_error: OSError | None = None
         try:
             if self._creator:
                 self.unlink()
+        except OSError as error:
+            unlink_error = error
+            raise
         finally:
-            if self._creator:
-                # Only the creator stores the word, so it holds the last published value.
-                self._publish(_CLOSED_BIT | self._word.value, force=True)
-            del self._word
-            del self._waiters
-            self._memory.close()
+            try:
+                if self._creator:
+                    # Only the creator stores the word, so it holds the last published value.
+                    self._publish(_CLOSED_BIT | self._word.value, force=True)
+            except OSError as wake_error:
+                if unlink_error is None:
+                    raise
+                unlink_error.add_note(f"The closing wake also failed: {wake_error}")
+            finally:
+                del self._word
+                del self._waiters
+                self._memory.close()
 
     def _publish(self, value: int, force: bool) -> None:
         """Store ``value``, then wake the waiters; ``force`` wakes even when none is counted."""
