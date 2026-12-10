@@ -47,8 +47,9 @@ reason, but not all of them: see [Limitations](#limitations) for what it checks 
 - `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER`, if set, from the launch environment and the same for every rank of a
   node, not from `env_overrides`, because the node supervisor finds each rank's GPU in the launch environment.
 - Each node's GPUs given to one deployment. A restarted node supervisor starts a rank's replacement only once NVML
-  lists no compute process on that rank's GPU. A GPU that NVML cannot check counts as a replacement that could not
-  start.
+  lists no compute process on that rank's GPU, which it finds by the UUID that CUDA lists for it in the launch
+  environment. A GPU that CUDA cannot list or NVML cannot check, or a CUDA listing that gives two of the node's ranks
+  the same GPU, counts as a replacement that could not start.
 - The built-in HF checkpoint loader (`checkpoint_format: HF`, the default, and no `checkpoint_loader` of another class
   or with another weight loader), and the same checkpoint on every node, and with DSpark the same drafter checkpoint,
   unchanged while the deployment runs. A replacement loads them again from rank 0's model path and drafter path, and
