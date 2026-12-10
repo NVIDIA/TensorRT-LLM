@@ -29,7 +29,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalRuntimeData,
     select_multimodal_fields,
 )
-from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES, AudioData, VideoData
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES, AudioData, ImageData, VideoData
 from tensorrt_llm.inputs.registry import (
     BaseMultimodalInputProcessor,
     create_input_processor_with_hash,
@@ -342,7 +342,9 @@ def test_raw_image_locator_matches_server_pixels_and_identity(
     else:
         Image.new("RGBA", (4, 2), (10, 30, 50, 0)).save(path)
     fetch = mocker.spy(media_io, "_safe_read_local_file")
-    server_image = ImageMediaIO().load_file(str(path))
+    # The server's image loader returns the image with the digest of its bytes.
+    loaded = ImageMediaIO().sourced().load_file(str(path))
+    server_image = loaded.image
     assert fetch.call_count == 1
 
     class Processor(_ItemMetadataFakeProcessor):
@@ -358,12 +360,14 @@ def test_raw_image_locator_matches_server_pixels_and_identity(
         _, extra = process({"prompt": "", "multi_modal_data": {"image": payload}}, None)
         return extra["multimodal_input"].multimodal_hashes
 
-    expected = identity([server_image])
+    expected = identity([loaded])
     assert fetch.call_count == 1
-    for payload in (path, (path,)):
+    # The decoded image alone is identified by its pixels.
+    assert identity([server_image]) != expected
+    for payload in (path, (path,), path.read_bytes()):
         fetch.reset_mock()
         assert identity(payload) == expected
-        assert fetch.call_count == 1
+        assert fetch.call_count == (0 if isinstance(payload, bytes) else 1)
     # A relative path is a local file even when its name looks like a URL.
     monkeypatch.chdir(tmp_path)
     path.rename(f"cam:1{path.suffix}")
@@ -380,6 +384,10 @@ def test_plain_input_processor_gets_media_unread(tmp_path):
         [1],
         {"image": [missing]},
     )
+    # An image that a loader returned with its source digest arrives plain.
+    image = Image.new("RGB", (2, 2))
+    loaded = {"image": [ImageData(image, "00")]}
+    assert process({"prompt": "", "multi_modal_data": loaded}, None)[1]["image"][0] is image
 
 
 def test_mm_item_metadata_is_materialized_when_embedding_lengths_match():
@@ -1198,14 +1206,17 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
         patch.setattr(processor, "get_mm_item_hash_inputs", lambda *_: [{}, {"scale": Decimal(2)}])
         unshared = identity({})
         assert unshared[0] == resolved[0] and unshared[1] != identity({})[1]
-    # A decoded file and a converted copy of it have one identity.
+    # A file is identified by its bytes, as a video is. A decoded copy of it is
+    # identified by its pixels.
     jpeg = tmp_path / "image.jpg"
     Image.new("RGB", (8, 8), (10, 20, 30)).save(jpeg)
     request["multi_modal_data"]["image"] = [jpeg]
     from_file = identity({})
+    request["multi_modal_data"]["image"] = [jpeg.read_bytes()]
+    assert identity({}) == from_file
     with Image.open(jpeg) as opened:
         request["multi_modal_data"]["image"] = [opened.convert("RGB")]
-    assert identity({}) == from_file
+    assert identity({}) != from_file
 
     # A channel-ambiguous clip can inherit its layout from the first clip.
     clips = {

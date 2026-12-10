@@ -4,6 +4,7 @@
 
 import asyncio
 import base64
+import copy
 import errno
 import functools
 import ipaddress
@@ -49,6 +50,7 @@ from typing_extensions import Self
 
 from tensorrt_llm.inputs.multimodal_data import (
     AudioData,
+    ImageData,
     MediaModality,
     MultimodalHasher,
     VideoData,
@@ -1683,16 +1685,34 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
             .to(device=self._device)
         )
 
-    def load_bytes(self, data: bytes) -> Union[Image.Image, torch.Tensor, np.ndarray]:
+    # Whether a loaded image carries the digest of its encoded bytes.
+    _sourced = False
+
+    def sourced(self) -> Self:
+        """Return a copy whose images carry the digest of their encoded bytes.
+
+        The copy returns an internal `ImageData` for the hashing wrapper. A
+        loader that hands images to a caller stays plain.
+        """
+        loader = copy.copy(self)
+        loader._sourced = True
+        return loader
+
+    def load_bytes(self, data: bytes) -> Union[Image.Image, torch.Tensor, np.ndarray, ImageData]:
+        image = None
         if self._format in ("np", "pt"):
             decoded = _decode_jpeg_image(data)
             if decoded is not None:
-                return self._postprocess_decoded(decoded)
-        try:
-            image = _load_and_convert_image(BytesIO(data))
-        except OSError:
-            raise ValueError("Invalid image data") from None
-        return self._postprocess(image)
+                image = self._postprocess_decoded(decoded)
+        if image is None:
+            try:
+                pil_image = _load_and_convert_image(BytesIO(data))
+            except OSError:
+                raise ValueError("Invalid image data") from None
+            image = self._postprocess(pil_image)
+        if self._sourced:
+            return ImageData(image, MultimodalHasher.source_digest(data).hex())
+        return image
 
     def load_base64(
         self, media_type: str, data: str

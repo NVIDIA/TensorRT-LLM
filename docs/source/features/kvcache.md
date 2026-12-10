@@ -337,7 +337,7 @@ This isolation is enforced entirely by the block-key hash: the salt is mixed int
 
 ### Multimodal UUID Support for Cache Identification
 
-The KV cache and encoder cache use the same identity for each media item. When the server loads an encoded video, the identity uses the digest of the video bytes (`raw_bytes_hash`) and the sampling metadata, so re-encoding the video changes it. A loaded image or audio item is identified by its decoded pixels or samples. Sending the same file by path or inline with the same decoder and processor settings produces the same identity.
+The KV cache and encoder cache use the same identity for each media item. When the server loads an encoded video, the identity uses the digest of the video bytes (`raw_bytes_hash`) and the sampling metadata, so re-encoding the video changes it. An image that the server or the Python API decodes from bytes, a URL or a file is identified the same way, by the digest of its encoded bytes and its decoded format, so re-encoding the image changes it. A loaded audio item is identified by its decoded samples. Sending the same file by path or inline with the same decoder and processor settings produces the same identity.
 
 For decoded media supplied by the caller, preprocessing hashes the image, audio samples or video frames at submission. A `VideoData` that carries `raw_bytes_hash`, such as one returned by `load_video` or the Python prompt builders, is hashed by that digest and its sampling metadata instead of its frames, so editing its frames does not change the item digest. Editing image pixels, or the frames of a video without `raw_bytes_hash`, changes the digest.
 

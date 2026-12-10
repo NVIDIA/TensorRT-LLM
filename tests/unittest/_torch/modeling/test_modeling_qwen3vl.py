@@ -1711,7 +1711,11 @@ def test_qwen3vl_image_strings_match_the_decoded_image() -> None:
         pixels = extra["multimodal_data"]["image"]["pixel_values"]
         return pixels.float().tolist(), extra["multimodal_input"].multimodal_hashes
 
-    expected = patches_and_digest(image)
+    pixels, pixel_digest = patches_and_digest(image)
+    # The encoded forms give the pixels of the decoded image. They are
+    # identified by their bytes, the decoded image by its pixels.
+    expected = patches_and_digest(png.getvalue())
+    assert expected[0] == pixels and expected[1] != pixel_digest
     # A data URL, one with a media type parameter, and the bare base64 string.
     for prefix in ("data:image/png;base64,", "data:image/png;name=a.png;base64,", ""):
         assert patches_and_digest(prefix + encoded) == expected

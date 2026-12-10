@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import torch
+from blake3 import blake3
 
 from tensorrt_llm.inputs import MultimodalDataTracker
 from tensorrt_llm.inputs.media_io import AudioMediaIO
@@ -983,7 +984,9 @@ class TestRequestLocalMediaPaths:
     async def _load(url, kind="image_url"):
         tracker = MultimodalDataTracker(model_type="dummy")
         part = {"type": kind, kind: {"url": url}}
-        return await parse_chat_message_content_part(part, tracker)["data"]
+        loaded = await parse_chat_message_content_part(part, tracker)["data"]
+        # The chat loader returns an image with the digest of its encoded bytes.
+        return getattr(loaded, "image", loaded)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("form", ["file_uri", "bare_path"])
@@ -1062,6 +1065,11 @@ class TestRequestLocalMediaPaths:
             encoded = base64.b64encode(buf.getvalue()).decode("ascii")
         image = await self._load(f"data:image/png;base64,{encoded}")
         assert image.size == (8, 8)
+        # The image is identified by the digest of the bytes it was decoded from.
+        tracker = MultimodalDataTracker(model_type="dummy")
+        part = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}}
+        loaded = await parse_chat_message_content_part(part, tracker)["data"]
+        assert loaded.raw_bytes_hash == blake3(base64.b64decode(encoded)).hexdigest()
 
     @pytest.mark.asyncio
     async def test_remote_url_not_checked_as_local(self, monkeypatch):

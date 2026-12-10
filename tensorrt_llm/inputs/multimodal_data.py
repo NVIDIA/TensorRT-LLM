@@ -586,6 +586,23 @@ class AudioData(BaseModalityData):
 
 
 @dataclass
+class ImageData(BaseModalityData):
+    """A decoded image and the digest of the encoded bytes it was decoded from.
+
+    Internal. An image loader that TRT-LLM runs returns it, and the hashing
+    wrapper identifies the image by `raw_bytes_hash`, as it does a video, and
+    hands the plain image to the processor.
+    """
+
+    image: Any
+    raw_bytes_hash: str
+
+    def update_hash(self, hasher: ContentHasher) -> None:
+        chunks = (b"<image>", b"<raw_bytes>", self.raw_bytes_hash.encode("utf-8"))
+        MultimodalHasher._update_chunks(hasher, chunks)
+
+
+@dataclass
 class VideoData(BaseModalityData):
     """Data class for video loading results.
 
