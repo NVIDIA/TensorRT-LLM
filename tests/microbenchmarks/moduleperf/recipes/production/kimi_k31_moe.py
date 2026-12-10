@@ -35,6 +35,7 @@ its all-reduce) and ``latent`` (latent all-reduce + norm, latent-up).
 from __future__ import annotations
 
 import importlib
+import os
 from dataclasses import replace
 from typing import Any, Callable, Mapping, Sequence
 
@@ -292,7 +293,14 @@ def _moe_rows(weights: Any, d: Any) -> tuple:
     return tuple(r for r in (*weights.w1_rows(d), *weights.w2_rows(d)) if r.name.startswith("moe_"))
 
 
+def gpus_per_node(env: Mapping[str, str], device_count: int) -> int:
+    """The ranks of one node: torchrun's ``LOCAL_WORLD_SIZE``, else the visible GPUs (the engine's)."""
+    return int(env.get("LOCAL_WORLD_SIZE") or env.get("OMPI_COMM_WORLD_LOCAL_SIZE") or device_count)
+
+
 def _mapping(ctx: Any) -> Any:
+    import torch
+
     from tensorrt_llm._utils import mpi_disabled
     from tensorrt_llm.mapping import Mapping
 
@@ -302,6 +310,7 @@ def _mapping(ctx: Any) -> Any:
         tp_size=WORLD_SIZE,
         moe_tp_size=MOE_TP_SIZE,
         moe_ep_size=MOE_EP_SIZE,
+        gpus_per_node=gpus_per_node(os.environ, torch.cuda.device_count()),
     )
     if mpi_disabled():
         mapping.build_mesh()  # torchrun: the TP group's ProcessGroup names the all-reduce

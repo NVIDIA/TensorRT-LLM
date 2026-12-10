@@ -172,6 +172,12 @@ def test_synthetic_checkpoint_is_lazy_deterministic_and_closed():
         a[_P + "experts.9.w1.weight"]
 
 
+def test_gpus_per_node_follows_the_launcher():
+    assert kimi_k31_moe.gpus_per_node({"LOCAL_WORLD_SIZE": "4"}, 8) == 4
+    assert kimi_k31_moe.gpus_per_node({"OMPI_COMM_WORLD_LOCAL_SIZE": "4"}, 8) == 4
+    assert kimi_k31_moe.gpus_per_node({}, 4) == 4
+
+
 def test_text_config_truncates_to_one_moe_layer():
     geometry = {
         "num_attention_heads": 96,
@@ -413,6 +419,8 @@ def test_build_fills_production_rows_and_builds_the_runtime(monkeypatch):
     _install(monkeypatch, "tensorrt_llm.mapping", mapping)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "Stream", lambda *a, **k: "stream")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
 
     adapter, case, run = _expand(_row())
     handle = adapter.build(run, _ctx(rank=1))
@@ -423,6 +431,7 @@ def test_build_fills_production_rows_and_builds_the_runtime(monkeypatch):
         "tp_size": 8,
         "moe_tp_size": 1,
         "moe_ep_size": 8,
+        "gpus_per_node": 4,
     }
     assert calls["mesh"] is True
     assert calls["rows"] == ["moe_router", "moe_fc1_w"]  # only the MoE rows of the table
