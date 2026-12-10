@@ -1071,3 +1071,76 @@ def test_committed_prompt_depth_aligns_to_helix_ledger_block() -> None:
     mgr._attention_cache_layout_policy = None
     assert mgr.committed_prompt_depth(258) == 256
     assert mgr.committed_prompt_depth(129) == 0
+
+
+def test_closing_a_claim_marks_stats_excluded_before_close() -> None:
+    """Closing a parked or failed-resume claim marks the request stats-excluded before close()
+    so abandoned claims never pollute manager capacity/length statistics."""
+    events: list[str] = []
+    manager, helper = _claim_manager()
+    kv_cache = manager.impl.create_kv_cache.return_value
+    kv_cache.resume.return_value = True
+    manager.impl.mark_stats_excluded.side_effect = lambda rid: events.append(f"mark:{rid}")
+    kv_cache.discard_pending_stats.side_effect = lambda: events.append("discard")
+    kv_cache.close.side_effect = lambda: events.append("close")
+    manager.impl.clear_stats_excluded.side_effect = lambda rid: events.append(f"clear:{rid}")
+
+    manager.claim_context_ahead([_context_request(5)])
+    helper.begin_forward(may_capture=False)
+    assert helper.run_one() is True
+    assert manager.release_claims_ahead() is True
+    assert events == ["mark:5", "discard", "close", "clear:5"]
+
+    events.clear()
+    kv_cache.resume.return_value = False
+    manager._claims_paused = 0
+    manager.claim_context_ahead([_context_request(6)])
+    helper.begin_forward(may_capture=False)
+    assert helper.run_one() is True
+    assert events == ["mark:6", "discard", "close", "clear:6"]
+
+
+def test_validate_and_release_memory_drain_deferred_closes_and_parked_claims() -> None:
+    """Sleep preflight and memory release flush deferred closes and drop parked claims before
+    checking or releasing native memory."""
+    from collections import deque
+
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+
+    for method in ("validate_memory_release", "release_memory"):
+        manager, helper = _claim_manager()
+        manager.validate_sleep_config = Mock()
+        manager._sleep_restore_mode = None
+        manager._fresh_pages_filled = set()
+        manager.conversation_manager = None
+        manager.event_manager = None
+        manager.kv_cache_map = {}
+
+        deferred_cache = Mock()
+        manager._deferred_closes = deque([(9, deferred_cache)])
+        claim_cache = manager.impl.create_kv_cache.return_value
+        claim_cache.resume.return_value = True
+        manager.claim_context_ahead([_context_request(5)])
+        helper.begin_forward(may_capture=False)
+        assert helper.run_one() is True
+
+        seen: list[tuple[int, dict, int, int]] = []
+
+        def record(*_args, **_kwargs):
+            seen.append(
+                (
+                    len(manager._deferred_closes),
+                    dict(manager._claims),
+                    deferred_cache.close.call_count,
+                    claim_cache.close.call_count,
+                )
+            )
+
+        if method == "validate_memory_release":
+            manager.impl.validate_memory_release.side_effect = record
+            manager.validate_memory_release(RestoreMode.NONE)
+        else:
+            manager.impl.release_gpu_memory.side_effect = record
+            manager.release_memory(RestoreMode.NONE)
+
+        assert seen == [(0, {}, 1, 1)], method

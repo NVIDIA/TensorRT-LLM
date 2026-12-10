@@ -10821,7 +10821,12 @@ class KVCacheManagerV2(BaseResourceManager):
             if not resumed and kv_cache is not None:
                 # Forgotten before the close, which may raise: the claim then still fails.
                 failed, kv_cache = kv_cache, None
-                failed.close()
+                self.impl.mark_stats_excluded(claim.request_id)
+                try:
+                    failed.discard_pending_stats()
+                    failed.close()
+                finally:
+                    self.impl.clear_stats_excluded(claim.request_id)
         finally:
             # Only a cache whose resume succeeded is handed over; every other path fails the
             # claim, so the scheduling pass creates the cache itself.
@@ -10854,9 +10859,12 @@ class KVCacheManagerV2(BaseResourceManager):
         return claim, kv_cache
 
     def _close_claimed(self, request_id: int, kv_cache: _KVCache) -> None:
-        kv_cache.discard_pending_stats()
-        kv_cache.close()
-        self.impl.clear_stats_excluded(request_id)
+        self.impl.mark_stats_excluded(request_id)
+        try:
+            kv_cache.discard_pending_stats()
+            kv_cache.close()
+        finally:
+            self.impl.clear_stats_excluded(request_id)
 
     def _take_claim(self, request_id: int, num_tokens: int):
         """The resumed cache a claim ahead made for this request and this lookup, else None.
@@ -12541,6 +12549,15 @@ class KVCacheManagerV2(BaseResourceManager):
                 key=("kv_sleep_host_shortfall", weakref.ref(self), gpu_quota, host_quota),
             )
 
+    def _drain_deferred_and_claims(self) -> None:
+        """Flush helper-deferred closes, drop parked claims ahead, and withdraw queued prefetches
+        before native bulk state transitions (reuse clear, sleep preflight, memory release)."""
+        self.flush_deferred_closes()
+        for request_id in list(self._claims):
+            self._drop_claim(request_id)
+        for request_id in list(self._prefetches):
+            self._end_prefetch(request_id)
+
     def validate_memory_release(
         self, mode: RestoreMode, *, retiring_padding_ids: set[int] | None = None
     ) -> None:
@@ -12556,6 +12573,7 @@ class KVCacheManagerV2(BaseResourceManager):
             RuntimeError: Native ownership or transition state is invalid.
         """
         self.validate_sleep_config(mode)
+        self._drain_deferred_and_claims()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         retiring = []
         if not discard and retiring_padding_ids is not None:
@@ -12593,6 +12611,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise ValueError("KV cache is already asleep with a different restore mode")
             return
         self.validate_sleep_config(mode)
+        self._drain_deferred_and_claims()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         if discard and any(
             not self.impl.is_stats_excluded(req_id) or cache.num_committed_tokens != 0
@@ -12691,13 +12710,10 @@ class KVCacheManagerV2(BaseResourceManager):
         *,
         on_cleared: Optional[Callable[[], None]] = None,
     ):
-        # A deferred close commits its pages for reuse, which must not outlive the clear.
-        self.flush_deferred_closes()
-        # A parked claim ahead holds an open cache, which the native clear refuses (after the
-        # caller may already have paused its active requests). Its reused prefix is about to be
-        # cleared anyway: drop it. Its request is not given up, and may be claimed again.
-        for request_id in list(self._claims):
-            self._drop_claim(request_id)
+        # A deferred close commits its pages for reuse, which must not outlive the clear, and a
+        # parked claim ahead holds an open cache, which the native clear refuses. Its request is
+        # not given up and may be claimed again.
+        self._drain_deferred_and_claims()
         try:
             self.impl.clear_reusable_blocks()
             self._clear_reuse_metadata(on_cleared)

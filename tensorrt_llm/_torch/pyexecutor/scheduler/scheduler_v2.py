@@ -205,6 +205,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _gen_init_pause_after_release = False
     _gen_release_pending = False
     _reclaim_context_claims = False
+    _reclaimed_pages = False
     # scheduler_config.context_claim_hold / context_demote_no_walk (see __init__).
     _claim_hold = False
     _ctx_prompt_records: Optional[ConversationPromptRecords] = None
@@ -1063,7 +1064,7 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         # Pages given back by deferred closes or released claims in this pass: progress for the
         # deadlock detector, as a preemption is, since the request that needed them retries.
-        reclaimed_pages = False
+        self._reclaimed_pages = False
 
         def preempt_for_pages(req: LlmRequest) -> bool:
             """Free pages for `req` by giving up one started request.
@@ -1076,12 +1077,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             # Pages held by deferred closes (defer_context_only_release) or by caches
             # claimed ahead for waiting requests come back first; `req` retries next
             # pass, as after a preemption.
-            nonlocal reclaimed_pages
             if self.kv_cache_manager.flush_deferred_closes():
-                reclaimed_pages = True
+                self._reclaimed_pages = True
                 return True
             if self._release_context_claims_ahead():
-                reclaimed_pages = True
+                self._reclaimed_pages = True
                 return True
             protected = {r.py_request_id for r in scheduled_gen}
             protected.update(r.py_request_id for r in scheduled_ctx)
@@ -1341,7 +1341,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             or deferred_behind_contributor
             # A decoder-batching hold defers a request by one pass on purpose.
             or self._ctx_decoder_held
-            or reclaimed_pages
+            or self._reclaimed_pages
         )
         if (
             self.remote_tail_phase is None
@@ -2177,7 +2177,7 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         # Prepare first so block reuse updates context_remaining_length
         # before budget check.
-        if not self._prepare_context_pair(req):
+        if not self._prepare_context_pair_with_reclaim(req):
             logger.debug(f"prepare_context failed for context request {req.py_request_id}")
             self._preempt_for_resume(req, preempt_for_pages)
             return ScheduleAction.STOP, 0, False
@@ -2291,7 +2291,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             return ScheduleAction.SKIP, 0, False
 
         # Prepare context (create _KVCache, block reuse, resume — no resize)
-        if not self._prepare_context_pair(req):
+        if not self._prepare_context_pair_with_reclaim(req):
             logger.debug(f"prepare_context failed for chunked context request {req.py_request_id}")
             if self._preempt_for_resume(req, preempt_for_pages):
                 return ScheduleAction.STOP, 0, False
@@ -2535,6 +2535,25 @@ class KVCacheV2Scheduler(RequestScheduler):
         if draft_manager is None or self._joint_draft_manager is not None:
             return True
         return draft_manager.admit_mirror(req)
+
+    def _prepare_context_pair_with_reclaim(self, req: LlmRequest) -> bool:
+        """Prepare target/draft caches, reclaiming deferred closes and parked context claims
+        non-destructively on target-pool refusal and retrying before failing."""
+        if self._prepare_context_pair(req):
+            return True
+        if self._short_manager is self.kv_cache_manager:
+            if self.kv_cache_manager.flush_deferred_closes():
+                self._reclaimed_pages = True
+                if self._prepare_context_pair(req):
+                    return True
+            if (
+                self._short_manager is self.kv_cache_manager
+                and self._release_context_claims_ahead()
+            ):
+                self._reclaimed_pages = True
+                if self._prepare_context_pair(req):
+                    return True
+        return False
 
     def _prepare_context_pair(self, req: LlmRequest) -> bool:
         """Prepare target/draft caches with one verified logical reuse depth."""

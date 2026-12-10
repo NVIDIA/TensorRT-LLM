@@ -7355,6 +7355,122 @@ class TestContextClaimsReclaimedBeforeDecodeSuspension:
         assert ids(out.paused_requests) == [0]
 
 
+class TestContextPrepareReclaimsNonDestructively:
+    """When prepare_context fails on the target pool (for example, resume() refuses under GPU
+    utilization or page pressure), deferred closes and parked context claims are reclaimed
+    non-destructively and preparation is retried before giving up or stalling."""
+
+    @pytest.mark.parametrize(
+        "ctx_chunk_config",
+        [None, (ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64)],
+        ids=["full", "chunked"],
+    )
+    def test_prepare_failure_reclaims_parked_claims_and_retries(self, ctx_chunk_config):
+        claims_parked = [True]
+
+        def release_claims():
+            had, claims_parked[0] = claims_parked[0], False
+            return had
+
+        mgr = make_kv_cache_manager(
+            prepare_context_fn=lambda req, reuse_limit=None: not claims_parked[0],
+            has_cache_tier_below_gpu=False,
+        )
+        mgr.release_claims_ahead.side_effect = release_claims
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1000,
+            ctx_chunk_config=ctx_chunk_config,
+            reclaim_context_claims=True,
+        )
+        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
+
+        out = sched.schedule_request([make_ctx_request(0, 100), victim], set())
+
+        mgr.release_claims_ahead.assert_called_once_with()
+        mgr.preempt_request.assert_not_called()
+        assert ids(out.context_requests) == [0, 99]
+        assert out.recompute_paused_requests == []
+        assert sched._claim_hold_off_until == sched._sched_iter + 9
+
+    def test_prepare_failure_flushes_deferred_closes_before_parked_claims(self):
+        closes_pending = [True]
+        claims_parked = [True]
+
+        def flush():
+            had, closes_pending[0] = closes_pending[0], False
+            return had
+
+        def release_claims():
+            had, claims_parked[0] = claims_parked[0], False
+            return had
+
+        mgr = make_kv_cache_manager(
+            prepare_context_fn=lambda req, reuse_limit=None: not closes_pending[0],
+        )
+        mgr.flush_deferred_closes.side_effect = flush
+        mgr.release_claims_ahead.side_effect = release_claims
+        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
+
+        out = sched.schedule_request([make_ctx_request(0, 100)], set())
+
+        assert ids(out.context_requests) == [0]
+        mgr.flush_deferred_closes.assert_called_once_with()
+        mgr.release_claims_ahead.assert_not_called()
+        assert claims_parked[0] is True
+
+        closes_pending[0] = True
+        mgr2 = make_kv_cache_manager(
+            prepare_context_fn=lambda req, reuse_limit=None: (
+                not closes_pending[0] and not claims_parked[0]
+            ),
+        )
+        mgr2.flush_deferred_closes.side_effect = flush
+        mgr2.release_claims_ahead.side_effect = release_claims
+        sched2 = make_scheduler(mgr2, max_num_tokens=1000, reclaim_context_claims=True)
+
+        out2 = sched2.schedule_request([make_ctx_request(0, 100)], set())
+
+        assert ids(out2.context_requests) == [0]
+        mgr2.flush_deferred_closes.assert_called_once_with()
+        mgr2.release_claims_ahead.assert_called_once_with()
+
+    def test_prepare_failure_unpaired_draft_shortage_does_not_release_target_claims(self):
+        mgr = make_kv_cache_manager()
+        mgr.release_claims_ahead.return_value = True
+        draft_mgr = make_kv_cache_manager()
+        draft_mgr.admit_mirror.side_effect = lambda req: False
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1000,
+            draft_kv_cache_manager=draft_mgr,
+            reclaim_context_claims=True,
+        )
+
+        out = sched.schedule_request([make_ctx_request(0, 100)], set())
+
+        assert out.context_requests == []
+        mgr.release_claims_ahead.assert_not_called()
+
+    def test_prepare_failure_reclaim_counts_as_progress_even_when_retry_fails(self):
+        claims_parked = [True]
+
+        def release_claims():
+            had, claims_parked[0] = claims_parked[0], False
+            return had
+
+        mgr = make_kv_cache_manager(prepare_context_fn=lambda req, reuse_limit=None: False)
+        mgr.release_claims_ahead.side_effect = release_claims
+        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
+        sched._stalled_schedules = 5
+
+        out = sched.schedule_request([make_ctx_request(0, 100)], set())
+
+        assert out.context_requests == []
+        mgr.release_claims_ahead.assert_called_once_with()
+        assert sched._stalled_schedules == 0
+
+
 class TestContextClaimHold:
     """scheduler_config.context_claim_hold: a first context chunk goes behind the demoted long
     prefills of the pass that first sees it, once, and the scheduler picks what the host helper
