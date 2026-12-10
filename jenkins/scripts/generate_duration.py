@@ -41,6 +41,12 @@ DEFAULT_TEST_LIST_DIR = os.path.join(_REPO_ROOT, "tests", "integration", "test_l
 # jenkins/UpdateTestDurations.groovy.
 TEST_DURATIONS_DIR = "tests/integration/defs/test_durations"
 
+# Each page is a composite aggregation over a multi-day window, which takes much
+# longer to answer than the point lookups open_search_db.QUERY_TIMEOUT_SECONDS
+# is sized for. Retries back off exponentially from RETRY_BACKOFF_SECONDS.
+AGG_QUERY_TIMEOUT_SECONDS = 120
+RETRY_BACKOFF_SECONDS = 5
+
 # A per-cluster file with fewer tests than this (after filtering) gives sharding
 # about as little timing data as no file at all, so it is not written.
 MIN_CLUSTER_TESTS = 10
@@ -107,7 +113,7 @@ def query_opensearch_durations(days, cluster=None):
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import requests
-    from open_search_db import DEFAULT_RETRY_COUNT, OPEN_SEARCH_DB_BASE_URL, QUERY_TIMEOUT_SECONDS
+    from open_search_db import DEFAULT_RETRY_COUNT, OPEN_SEARCH_DB_BASE_URL
 
     since_ms = int((time.time() - days * 86400) * 1000)
     search_url = f"{OPEN_SEARCH_DB_BASE_URL}/opensearch/{OPENSEARCH_INDEX}/_search"
@@ -156,11 +162,17 @@ def query_opensearch_durations(days, cluster=None):
         for attempt in range(DEFAULT_RETRY_COUNT):
             try:
                 res = requests.get(
-                    search_url, data=query_str, headers=headers, timeout=QUERY_TIMEOUT_SECONDS
+                    search_url, data=query_str, headers=headers, timeout=AGG_QUERY_TIMEOUT_SECONDS
                 )
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
                 if attempt + 1 == DEFAULT_RETRY_COUNT:
                     raise
+                delay = RETRY_BACKOFF_SECONDS * 2**attempt
+                print(
+                    f"  Warning: {type(e).__name__} on page {page + 1}, "
+                    f"attempt {attempt + 1}/{DEFAULT_RETRY_COUNT}; retrying in {delay}s"
+                )
+                time.sleep(delay)
                 continue
             if res.status_code in (200, 201, 202):
                 break
