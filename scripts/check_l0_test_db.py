@@ -29,10 +29,9 @@ Usage:
     Through pre-commit, the hook id is validate-l0-test-db, which runs both:
     pre-commit run validate-l0-test-db
 
-    The same commit range as the Release Checks job. release_check.py runs this
-    hook on that range by itself.
-    pre-commit exports the range as PRE_COMMIT_FROM_REF and PRE_COMMIT_TO_REF:
+    Run the checker or the release wrapper on a commit range:
     python $LLM_ROOT/scripts/check_l0_test_db.py --from-ref origin/main --to-ref HEAD
+    python $LLM_ROOT/scripts/release_check.py --diff-base origin/main --diff-head HEAD
 
 Options:
 --liveness:        Check the test-db diff for entries no live L0 stage selects.
@@ -57,7 +56,10 @@ The two checks, which the ``validate-l0-test-db`` hook runs together:
    stage selects. A commented-out stage is not live, even when it is only
    commented out for temporary maintenance.
 2. A new ``l0_*.yml``, or a new condition in an existing ``l0_*.yml``, has no
-   live stage pointing at it.
+   live stage pointing at a block with tests. Empty placeholder lists are allowed.
+
+When a candidate stage depends on values only available at runtime, liveness
+warns that selection could not be confirmed.
 
 ``--duplicates`` fails when this diff adds a duplicate. Entries compare without
 ``TIMEOUT`` / ``ISOLATION`` markers, and with their ``[params]`` and ``-k`` / ``-m``
@@ -80,6 +82,7 @@ options, so ``X -k "a"`` and ``X -k "b"`` are different entries. It fails when:
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import os
 import re
@@ -88,6 +91,7 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
+from copy import copy
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -99,6 +103,8 @@ if str(_CBTS_ROOT) not in sys.path:
 
 import yaml  # noqa: E402
 from cbts.blocks import (  # noqa: E402
+    Block,
+    Stage,
     YAMLIndex,
     block_matches_stage,
     normalize_test_id,
@@ -123,7 +129,7 @@ def _index_from_texts(files: dict[str, str]) -> YAMLIndex:
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp)
         for name, content in files.items():
-            if Path(name).name.startswith("l0_") and name.endswith((".yml", ".yaml")):
+            if Path(name).match("l0_*.yml"):
                 (db / Path(name).name).write_text(content)
         return YAMLIndex.load(db)
 
@@ -211,12 +217,18 @@ def _parse_entry(entry: str) -> _ParsedEntry:
             ignores.add(_path_segments(option.partition("=")[2]))
             i += 1
         else:
+            if not option.startswith("-"):
+                # More positional targets may select tests outside the first target.
+                return _ParsedEntry(opaque=text)
             # Any other option changes how tests run, so it is kept whole, with its values.
             group = [option]
             i += 1
             while i < len(options) and not options[i].startswith("-"):
                 group.append(options[i])
                 i += 1
+            if len(group) > 1 and not (option == "--import-mode" and len(group) == 2):
+                # An unknown option's following arguments may include positional targets.
+                return _ParsedEntry(opaque=text)
             extras.append(" ".join(group))
     return _ParsedEntry(
         segments=_path_segments(path) + tuple(nodes),
@@ -251,7 +263,12 @@ def _covers(a: _ParsedEntry, b: _ParsedEntry) -> bool:
         (a.k, a.m) != (b.k, b.m) or a.segments != b.segments
     ):
         return False
-    for ignored in a.ignores - b.ignores:
+    for ignored in a.ignores:
+        if a.segments[: len(ignored)] == ignored:
+            # Pytest collects an explicit target even underneath an ignored path.
+            continue
+        if len(ignored) > len(b.segments) and ignored in b.ignores:
+            continue
         shared = min(len(ignored), len(b.segments))
         if ignored[:shared] == b.segments[:shared]:
             return False
@@ -324,23 +341,34 @@ def _entry_positions(yamls: dict[str, str]) -> dict[tuple[str, int], list[tuple[
     """
     found: dict[tuple[str, int], list[tuple[int, str]]] = {}
     for name, text in yamls.items():
-        if not (Path(name).name.startswith("l0_") and name.endswith((".yml", ".yaml"))):
+        if not Path(name).match("l0_*.yml"):
             continue
         for context, index, block in _block_nodes(text):
-            found[(context, index)] = _block_entries(block)
+            found[(context, index)] = [(start, raw) for start, _, raw in _block_entries(block)]
     return found
 
 
-def _block_entries(block: yaml.MappingNode) -> list[tuple[int, str]]:
+def _block_entries(block: yaml.MappingNode) -> list[tuple[int, int, str]]:
     entries = []
     for key, tests in block.value:
         if key.value == "tests" and isinstance(tests, yaml.SequenceNode):
             entries = [
-                (item.start_mark.line + 1, item.value.strip())
+                (item.start_mark.line + 1, _last_line(item) + 1, item.value.strip())
                 for item in tests.value
                 if isinstance(item, yaml.ScalarNode)
             ]
     return entries
+
+
+class _OccurrenceLoader(yaml.SafeLoader):
+    def compose_node(self, parent: yaml.Node | None, index: int | yaml.Node | None) -> yaml.Node:
+        event = self.peek_event()
+        node = super().compose_node(parent, index)
+        if isinstance(event, yaml.AliasEvent) and isinstance(node, yaml.ScalarNode):
+            node = copy(node)
+            node.start_mark = event.start_mark
+            node.end_mark = event.end_mark
+        return node
 
 
 def _block_nodes(text: str):
@@ -349,7 +377,7 @@ def _block_nodes(text: str):
     The block index counts the way ``YAMLIndex`` does.
     """
     try:
-        root = yaml.compose(text, Loader=yaml.SafeLoader)
+        root = yaml.compose(text, Loader=_OccurrenceLoader)
     except yaml.YAMLError:
         return
     if not isinstance(root, yaml.MappingNode):
@@ -363,13 +391,13 @@ def _block_nodes(text: str):
 
 
 def _last_line(node: yaml.Node) -> int:
-    """The last 0-based line a YAML node's content starts on."""
+    """The last 0-based line with YAML content in this node."""
     if isinstance(node, yaml.MappingNode):
         children = [part for pair in node.value for part in pair]
     elif isinstance(node, yaml.SequenceNode):
         children = list(node.value)
     else:
-        children = []
+        return max(node.start_mark.line, node.end_mark.line - (node.end_mark.column == 0))
     return max([node.start_mark.line, *(_last_line(child) for child in children)])
 
 
@@ -405,31 +433,34 @@ def _changed_blocks(yamls: dict[str, str], changed: dict[str, set[int]]) -> list
     for name, lines in sorted(changed.items()):
         if name not in yamls or not lines:
             continue
-        blocks = sorted(_block_nodes(yamls[name]), key=lambda block: block[:2])
+        text = yamls[name]
+        blocks = sorted(_block_nodes(text), key=lambda block: block[:2])
+        if not blocks:
+            continue
+        # YAML tokens omit comments and include the contents of multiline scalars.
+        content_lines = {
+            line
+            for token in yaml.scan(text, Loader=yaml.SafeLoader)
+            if token.end_mark.index > token.start_mark.index
+            for line in range(
+                token.start_mark.line + 1,
+                token.end_mark.line + 2 - (token.end_mark.column == 0),
+            )
+        }
         for context, index, block in blocks:
             condition_line = None
             for key, value in block.value:
                 if key.value == "condition":
                     span = range(key.start_mark.line + 1, _last_line(value) + 2)
-                    condition_line = min(lines.intersection(span), default=None)
-            entries = _block_entries(block)
-            if condition_line is None:
-                entries = [(line, raw) for line, raw in entries if line in lines]
+                    condition_line = min(lines.intersection(content_lines, span), default=None)
+            entries = [
+                (start, raw)
+                for start, end, raw in _block_entries(block)
+                if condition_line is not None or not lines.isdisjoint(range(start, end + 1))
+            ]
             if entries:
                 found.append(_ChangedBlock(name, context, index, condition_line, entries))
     return found
-
-
-def _stage_terms(slots, key, mako) -> set[str]:
-    """``pre_merge`` / ``post_merge`` values of the blocks that run ``key`` on ``mako``."""
-    return {term for _stem, _condition, term in slots.get((key, mako), {})}
-
-
-def _pre_covered_only_by_post(slots, covered, covering, mako) -> bool:
-    """A pre-merge entry covered only by a post-merge entry is acceptable."""
-    return _stage_terms(slots, covered, mako) == {"pre_merge"} and _stage_terms(
-        slots, covering, mako
-    ) == {"post_merge"}
 
 
 def _where(key: str, slots: dict, positions: dict, index: YAMLIndex) -> str:
@@ -442,7 +473,7 @@ def _where(key: str, slots: dict, positions: dict, index: YAMLIndex) -> str:
 
 
 def _overlap_issues(
-    judged: set[tuple],
+    judged: dict[tuple, set[tuple[str, str]]],
     slots: dict[tuple, dict[tuple[str, str, str], set[str]]],
     positions: dict[tuple[str, int], list[tuple[int, str]]],
     index: YAMLIndex,
@@ -450,8 +481,8 @@ def _overlap_issues(
     """Report each judged entry that another entry runs, or that runs other entries.
 
     Entries are compared only when some stage runs both, so ``slots`` is grouped by
-    mako. ``judged`` holds ``(entry, mako)``, so an entry is compared only on a mako
-    where this diff added it. Entries with the same text are left to the repeat checks.
+    mako. ``judged`` records which blocks changed for each ``(entry, mako)``.
+    Entries with the same text are left to the repeat checks.
 
     * A judged entry that another covers (``_covers``) is redundant: one report per
       entry, naming what already runs it. Two entries that select the same tests but
@@ -470,8 +501,16 @@ def _overlap_issues(
     absorbs: dict[str, dict[str, tuple]] = defaultdict(dict)  # entry -> {entry it covers: mako}
     same: set[frozenset[str]] = set()
     for mako, entries in sorted(by_mako.items()):
-        # ``judged`` is ``(entry, mako)``. The same text on another mako is not here.
         scoped = {key for key in entries if (key, mako) in judged}
+        scoped_terms = {
+            key: {
+                term
+                for stem, condition, term in entries[key]
+                if (stem, condition) in judged[(key, mako)]
+            }
+            for key in scoped
+        }
+        terms = {key: {term for _, _, term in entry_slots} for key, entry_slots in entries.items()}
         for key in sorted(scoped):
             mine = _parse_entry(key)
             for other in sorted(entries):
@@ -484,12 +523,14 @@ def _overlap_issues(
                         same.add(frozenset((key, other)))
                         runs[key].setdefault(other, mako)
                 elif other_covers:
-                    if not _pre_covered_only_by_post(slots, key, other, mako):
+                    if "post_merge" in scoped_terms[key] or "pre_merge" in terms[other]:
                         runs[key].setdefault(other, mako)
-                elif key_covers and (other, mako) not in judged:
-                    # A judged ``other`` reports this pair as its own ``runs`` entry.
-                    # A pre-merge entry covered only by this post-merge entry is acceptable.
-                    if not _pre_covered_only_by_post(slots, other, key, mako):
+                elif key_covers:
+                    other_scoped = scoped_terms.get(other, set())
+                    # If the covered occurrence was also judged, it reports the pair.
+                    if "post_merge" in other_scoped or (other_scoped and "pre_merge" in terms[key]):
+                        continue
+                    if "post_merge" in terms[other] or "pre_merge" in scoped_terms[key]:
                         absorbs[key].setdefault(other, mako)
 
     def mako_text(mako: tuple) -> str:
@@ -544,12 +585,12 @@ def _makos_by_block_entry(
     return found
 
 
-def _added_mako_keys(
+def _added_mako_blocks(
     changed_blocks: list[_ChangedBlock], blocks, makos_by_block_entry
-) -> set[tuple]:
-    """``(entry, mako)`` of each judged line, on the makos its own block runs."""
+) -> dict[tuple, set[tuple[str, str]]]:
+    """Map ``(entry, mako)`` to the changed blocks that select it."""
     block_of = {(block.yaml_stem, block.block_index): _block_key(block) for block in blocks}
-    keys = set()
+    keys: dict[tuple, set[tuple[str, str]]] = defaultdict(set)
     for changed in changed_blocks:
         identity = block_of.get((changed.context, changed.index))
         if identity is None:
@@ -557,7 +598,7 @@ def _added_mako_keys(
         for _line, raw in changed.entries:
             entry = _entry_key(raw)
             for mako in makos_by_block_entry.get((*identity, entry), ()):
-                keys.add((entry, mako))
+                keys[(entry, mako)].add(identity)
     return keys
 
 
@@ -587,15 +628,17 @@ def find_duplicate_issues(
     changed_blocks = _changed_blocks(head_yamls, added)
     all_slots = _stage_slots(_stages_from_text(head_groovy), head_index)
     by_block = _makos_by_block_entry(all_slots)
-    # ``(entry, mako)`` of the judged lines.
-    added_keys = _added_mako_keys(changed_blocks, head_index.blocks, by_block)
-    if not added_keys:
+    added_blocks = _added_mako_blocks(changed_blocks, head_index.blocks, by_block)
+    if not added_blocks:
         return []
 
     repeats = []
     for block_key, (count, block_index) in sorted(_repeats_in_block(head_index).items()):
         entry = block_key[2]
-        on_added_mako = any((entry, mako) in added_keys for mako in by_block.get(block_key, ()))
+        on_added_mako = any(
+            block_key[:2] in added_blocks.get((entry, mako), ())
+            for mako in by_block.get(block_key, ())
+        )
         if count > 1 and on_added_mako:
             repeats.append((block_key, count, block_index))
     positions = _entry_positions(head_yamls)
@@ -611,7 +654,7 @@ def find_duplicate_issues(
             report.append(f"  Occurrence {i} at line {line}: '{raw}'")
         issues.append("\n".join(report))
 
-    for key, mako in sorted(added_keys):
+    for key, mako in sorted(added_blocks):
         slots = all_slots[(key, mako)]
         # Both merge phases may select the same listing.
         runs_by_block: dict[tuple[str, str], list[str]] = defaultdict(list)
@@ -636,7 +679,7 @@ def find_duplicate_issues(
             else:
                 report.append(f"  Occurrence {i} in {stem}.yml ({run})")
         issues.append("\n".join(report))
-    return issues + _overlap_issues(added_keys, all_slots, positions, head_index)
+    return issues + _overlap_issues(added_blocks, all_slots, positions, head_index)
 
 
 def _condition_text(condition: str) -> str:
@@ -654,15 +697,24 @@ def _condition_text(condition: str) -> str:
     return ", ".join(parts) or "no condition"
 
 
-def _stage_as_rendered(stage):
+def _stage_as_rendered(stage: Stage) -> Stage:
     """Stage carrying the mako ``renderTestDB`` adds before it matches.
 
-    A ``CPU-`` stage is rendered with ``linux_distribution_name=ubuntu``.
-    Liveness matches the rendered value, on a copy of the stage.
+    Jenkins supplies the architecture and distro for CPU stages.
     """
     if not stage.name.startswith("CPU-"):
         return stage
-    return replace(stage, mako={**stage.mako, "linux_distribution_name": "ubuntu"})
+    cpu = "aarch64" if stage.cpu_arch == "sbsa" else "x86_64"
+    return replace(stage, mako={**stage.mako, "cpu": cpu, "linux_distribution_name": "ubuntu"})
+
+
+def _runtime_fields(block: Block, stage: Stage) -> set[str]:
+    return {
+        field
+        for kind in ("terms", "ranges", "wildcards")
+        for field in (block.condition.get(kind) or {})
+        if field not in stage.mako
+    }
 
 
 def find_list_issues(
@@ -683,24 +735,33 @@ def find_list_issues(
     Entries on lines the diff does not add, in blocks whose condition it leaves alone,
     are not judged.
     """
-    stages = list(_stages_from_text(head_groovy).values())
+    stages = [_stage_as_rendered(stage) for stage in _stages_from_text(head_groovy).values()]
     blocks = {
         (block.yaml_stem, block.block_index): block
         for block in _index_from_texts(head_yamls).blocks
     }
 
-    def is_live(block) -> bool:
-        return any(
-            stage.yaml_stem == block.yaml_stem
-            and block_matches_stage(block, _stage_as_rendered(stage))
-            for stage in stages
-        )
-
     block_issues = []
     entry_issues = []
     for changed in _changed_blocks(head_yamls, added):
         block = blocks.get((changed.context, changed.index))
-        if block is None or is_live(block):
+        if block is None:
+            continue
+        candidates = [
+            stage
+            for stage in stages
+            if stage.yaml_stem == block.yaml_stem and block_matches_stage(block, stage)
+        ]
+        if candidates:
+            missing = [_runtime_fields(block, stage) for stage in candidates]
+            if all(missing):
+                fields = ", ".join(sorted(set.union(*missing)))
+                line = changed.condition_line or changed.entries[0][0]
+                print(
+                    f"WARNING: {changed.filename}:{line}: L0 selection for block "
+                    f"{changed.index} depends on runtime values ({fields}).",
+                    file=sys.stderr,
+                )
             continue
 
         condition = _condition_text(_block_key(block)[1])
@@ -768,10 +829,10 @@ def resolve_scope(repo: Path, base: str | None, to_ref: str | None = None) -> Sc
     whose base is missing is an error, not a pass.
     """
     base = base or "HEAD"
-    _resolve_commit(repo, base, "base")
+    base = _resolve_commit(repo, base, "base")
     to_ref = to_ref or ""
     if to_ref:
-        _resolve_commit(repo, to_ref, "--to-ref")
+        to_ref = _resolve_commit(repo, to_ref, "--to-ref")
     return Scope(base, to_ref)
 
 
@@ -783,12 +844,12 @@ def _git_show(repo: Path, rev: str, path: str) -> str:
 
 
 def _git_yamls(repo: Path, rev: str) -> dict[str, str]:
-    listing = _git(repo, "ls-tree", "-r", "--name-only", rev, _TEST_DB)
+    listing = _git(repo, "ls-tree", "-r", "-z", "--name-only", rev, _TEST_DB)
     if listing.returncode != 0:
         raise RuntimeError(listing.stderr.strip() or "git ls-tree failed")
     files = {}
-    for path in listing.stdout.splitlines():
-        if Path(path).name.startswith("l0_") and path.endswith((".yml", ".yaml")):
+    for path in listing.stdout.split("\0"):
+        if Path(path).parent.as_posix() == _TEST_DB and Path(path).match("l0_*.yml"):
             files[Path(path).name] = _git_show(repo, rev, path)
     return files
 
@@ -798,7 +859,7 @@ def _worktree_yamls(repo: Path) -> dict[str, str]:
     files = {}
     if not db.is_dir():
         return files
-    for path in sorted(db.glob("l0_*.yml")) + sorted(db.glob("l0_*.yaml")):
+    for path in sorted(db.glob("l0_*.yml")):
         files[path.name] = path.read_text()
     return files
 
@@ -825,13 +886,17 @@ def _diff_hunks(diff: str) -> dict[str, list[_DiffHunk]]:
     """Read old and new line ranges from a zero-context test-db diff."""
     found: dict[str, list[_DiffHunk]] = defaultdict(list)
     name = None
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         if line.startswith("diff --git "):
             name = None
-        elif line.startswith("+++ b/"):
-            candidate = Path(line[6:]).name
-            if candidate.startswith("l0_") and candidate.endswith((".yml", ".yaml")):
-                name = candidate
+        elif name is None and line.startswith("+++ "):
+            path = line[4:].removesuffix("\t")
+            if path.startswith('"') and path.endswith('"'):
+                path = os.fsdecode(codecs.escape_decode(os.fsencode(path[1:-1]))[0])
+            if path.startswith(f"b/{_TEST_DB}/"):
+                candidate = Path(path)
+                if candidate.parent.as_posix() == f"b/{_TEST_DB}" and candidate.match("l0_*.yml"):
+                    name = candidate.name
         elif name is not None and (match := _HUNK_HEADER.match(line)):
             old_start, old_count, new_start, new_count = match.groups()
             found[name].append(
@@ -872,6 +937,8 @@ def _test_db_diff(repo: Path, scope: Scope) -> dict[str, list[_DiffHunk]]:
         "--inter-hunk-context=0",
         "--no-color",
         "--no-renames",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         scope.base,
         *end,
         "--",
@@ -880,6 +947,27 @@ def _test_db_diff(repo: Path, scope: Scope) -> dict[str, list[_DiffHunk]]:
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "git diff failed")
     return _diff_hunks(result.stdout)
+
+
+def _check_file_extensions(repo: Path, scope: Scope) -> None:
+    end = [scope.to_ref] if scope.to_ref else []
+    result = _git(
+        repo,
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--diff-filter=AMT",
+        scope.base,
+        *end,
+        "--",
+        f":(glob){_TEST_DB}/l0_*.yaml",
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "git diff failed")
+    if result.stdout:
+        names = ", ".join(repr(path) for path in result.stdout.rstrip("\0").split("\0"))
+        raise RuntimeError(f"L0 test-db files must use .yml: {names}")
 
 
 def _lists_at(repo: Path, rev: str) -> tuple[str, dict[str, str]]:
@@ -993,6 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
             args.base or os.environ.get("PRE_COMMIT_FROM_REF"),
             args.to_ref or os.environ.get("PRE_COMMIT_TO_REF"),
         )
+        _check_file_extensions(repo, scope)
     except (OSError, RuntimeError) as exc:
         print(f"ERROR: l0 test-db check could not run: {exc}", file=sys.stderr)
         return 1
