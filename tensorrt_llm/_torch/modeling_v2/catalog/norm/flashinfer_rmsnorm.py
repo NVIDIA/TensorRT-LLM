@@ -53,6 +53,101 @@ class FlashinferRmsnorm(OpWrapper):
             why="prefill-shaped: enough rows to cross the kernel's grid tiling",
             spec=dict(shape=(2048, 7168), dtype=torch.bfloat16, eps=1e-6),
         ),
+        # Width 3072 (hidden_size) at eps=1e-5 across decode, spec-verify, chunked and prefill rows.
+        Cell(
+            why="width 3072 eps=1e-5: m=1 single-token decode",
+            spec=dict(shape=(1, 3072), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 3072 eps=1e-5: m=6 spec-verify single request",
+            spec=dict(shape=(6, 3072), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 3072 eps=1e-5: m=64 max decode batch",
+            spec=dict(shape=(64, 3072), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 3072 eps=1e-5: m=384 max spec-verify batch",
+            spec=dict(shape=(384, 3072), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 3072 eps=1e-5: m=512 chunked prefill",
+            spec=dict(shape=(512, 3072), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 3072 eps=1e-5: m=5120 max_seq_len prefill",
+            spec=dict(shape=(5120, 3072), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 3072 eps=1e-5: m=8192 max_num_tokens prefill",
+            spec=dict(shape=(8192, 3072), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        # Width 1024 (q_lora_rank) at eps=1e-5 across decode, spec-verify and prefill rows.
+        Cell(
+            why="width 1024 eps=1e-5: m=1 decode",
+            spec=dict(shape=(1, 1024), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 1024 eps=1e-5: m=64 decode",
+            spec=dict(shape=(64, 1024), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 1024 eps=1e-5: m=384 spec-verify",
+            spec=dict(shape=(384, 1024), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 1024 eps=1e-5: m=8192 prefill",
+            spec=dict(shape=(8192, 1024), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        # Width 512 (kv_lora_rank) at eps=1e-5: contiguous and 576-strided in-place.
+        Cell(
+            why="width 512 contiguous eps=1e-5: m=1 decode",
+            spec=dict(shape=(1, 512), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 512 contiguous eps=1e-5: m=8192 prefill",
+            spec=dict(shape=(8192, 512), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 512 576-strided in-place eps=1e-5: m=1 decode (compact kernel)",
+            spec=dict(shape=(1, 512), dtype=torch.bfloat16, eps=1e-5, row_stride=576, inplace=True),
+        ),
+        Cell(
+            why="width 512 576-strided in-place eps=1e-5: m=64 decode (strided kernel)",
+            spec=dict(
+                shape=(64, 512), dtype=torch.bfloat16, eps=1e-5, row_stride=576, inplace=True
+            ),
+        ),
+        Cell(
+            why="width 512 576-strided in-place eps=1e-5: m=384 spec-verify (strided kernel)",
+            spec=dict(
+                shape=(384, 512), dtype=torch.bfloat16, eps=1e-5, row_stride=576, inplace=True
+            ),
+        ),
+        Cell(
+            why="width 512 576-strided in-place eps=1e-5: m=8192 prefill (strided kernel)",
+            spec=dict(
+                shape=(8192, 512), dtype=torch.bfloat16, eps=1e-5, row_stride=576, inplace=True
+            ),
+        ),
+        # Width 128 (indexer key head_dim) at eps=1e-5 across decode, spec-verify and prefill rows.
+        Cell(
+            why="width 128 eps=1e-5: m=1 decode",
+            spec=dict(shape=(1, 128), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 128 eps=1e-5: m=384 spec-verify",
+            spec=dict(shape=(384, 128), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="width 128 eps=1e-5: m=8192 prefill",
+            spec=dict(shape=(8192, 128), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        # Width 1152 (vision adapter norm) at eps=1e-5.
+        Cell(
+            why="width 1152 eps=1e-5: m=4096 vision adapter",
+            spec=dict(shape=(4096, 1152), dtype=torch.bfloat16, eps=1e-5),
+        ),
     )
 
     note = """
@@ -62,14 +157,16 @@ class FlashinferRmsnorm(OpWrapper):
     `flashinfer.norm.rmsnorm` runs `rmsnorm_cute`
     (`flashinfer/norm/kernels/rmsnorm.py`) unless `FLASHINFER_USE_CUDA_NORM=1`
     is set or the installed CuTe DSL cannot target the device; then it runs
-    the CUDA-JIT kernel, which this entry does not certify. `rmsnorm_cute`
+    the CUDA-JIT kernel, which this entry does not certify. For 3-D inputs
+    `(batch, num_heads, hidden_size)`, `flashinfer.norm.rmsnorm` routes to
+    `qk_rmsnorm_cute`, which this entry does not certify either. `rmsnorm_cute`
     compiles on the first call in a process for each (dtype, width, row
-    layout): a compact kernel when input and output are contiguous as torch
-    counts it, a strided one otherwise. A one-row view of a wider row is
-    contiguous to torch, so it takes the compact kernel; measured, and again
-    at 32768 rows on the 576-strided latent: compact at 1 row, strided from 2.
-    The cells drive both at width 512 and the compact one at every other
-    width.
+    layout): a compact kernel (`align128`) when input and output are contiguous
+    as torch counts it, a strided one (`align16`, runtime int64 `div8` row
+    stride) otherwise. A one-row view of a wider row is contiguous to torch, so
+    it takes the compact kernel; measured at 1..8192 and 32768 rows on the
+    576-strided latent: compact at 1 row, strided from 2. The cells drive both
+    at width 512 and the compact one at every other width.
 
     PDL is controlled by `TRTLLM_ENABLE_PDL` (default on) inside the trtllm
     custom op; it changes scheduling, not results, and is not a cell axis.
@@ -121,9 +218,34 @@ class FlashinferRmsnorm(OpWrapper):
     32768-row call is at most one bf16 ulp from the reference, on 6.44e-6 of
     the elements at 6144 and 1.55e-6 to 1.85e-6 at 512.
 
-    fp16 and fp32 inputs are accepted by the op and were measured to work,
-    but no shipped target uses them, so they are not cells. TRT-LLM's own
-    `RMSNorm` module routes here for fp16/bf16 only.
+    At widths 3072, 1024, 512 (contiguous and 576-strided in-place), 128, and
+    1152 with `eps=1e-5` in `bfloat16` across rows `1..8192` (`4096` for 1152)
+    on sm_103 (152-SM GB300), the profiler shows one CuTe DSL `RMSNormKernel`
+    launch per call (compact at every contiguous shape and at 1-row 576-strided
+    in-place; strided from 2 rows on 576-strided in-place). Against the
+    fp32-accumulated reference, every cell is at most 1 bf16 ULP from reference
+    (`max_ulp <= 1`), differing by 1 ULP on at most 2.54e-5 of elements
+    (1.14e-5 at 8192 x 3072, 2.03e-6 at 8192 x 1024, 4.53e-6 at 8192 x 512
+    contiguous, 2.15e-6 at 8192 x 512 576-strided in-place, 3.81e-6 at
+    8192 x 128, 4.24e-6 at 4096 x 1152), with relative L2 <= 2.23e-5 and cosine
+    similarity >= 0.9999998; all pass torch's default bf16 `assert_close`.
+    In-place 576-strided calls at rows {1, 64, 384, 8192} are bitwise equal to
+    allocating calls and leave the trailing 64-column RoPE slice untouched.
+    Row independence (leading rows of 8192-row calls) holds bitwise at every
+    width and layout, CUDA graph capture/replay over rows {1, 6, 64, 384} is
+    bitwise equal to eager, and all-zero rows return zeros without NaN. Empty
+    0-row inputs raise `CUDA_LAUNCH_INVALID_CONFIG` (`cudaErrorInvalidValue`)
+    loudly before running.
+
+    Uncertified: `fp16` and `fp32` inputs (accepted by the op and measured to
+    work, but TRT-LLM's own `RMSNorm` routes here for fp16/bf16 only and no
+    shipped target uses them here), the `FLASHINFER_USE_CUDA_NORM=1` CUDA-JIT
+    path, 3-D inputs `(batch, num_heads, hidden_size)` routed to
+    `qk_rmsnorm_cute`, empty 0-row inputs (rejected loudly at launch),
+    row-strided non-in-place `out` buffers at widths other than 512, row counts
+    above 8192 at widths {3072, 1024, 128} or above 4096 at width 1152 (a
+    single probe at 131072 x 128 passed at <= 1 bf16 ULP, not in `CELLS`), and
+    widths or `eps` values outside `CELLS` and `TARGET_CELLS`.
 
     `float8_e4m3fn` is the trap this entry cannot guard: the CuTe DSL path's
     dtype table maps it and returns a plausible fp8 rmsnorm rather than
@@ -132,19 +254,21 @@ class FlashinferRmsnorm(OpWrapper):
     (`FLASHINFER_USE_CUDA_NORM=1`) does raise, but this entry does not
     certify that path.
 
-    Hard limits (sm_103). Computed, not probed: the envelope's largest call,
-    32768 x 6144 (the NVFP4 target's step), is 201,326,592 elements, 9.4% of
-    2^31; its last row starts at element 201,320,448.
+    Hard limits (sm_103). Computed, not probed: the NVFP4 target's largest
+    call, 32768 x 6144, is 201,326,592 elements (9.4% of 2^31); the 8192-row
+    envelope at widths 3072, 1024, 512, 128 (and 4096 x 1152) reaches at most
+    25,165,824 elements (1.17% of 2^31 at 8192 x 3072).
       rows x width   the compact kernel computes row * width in int32;
                      `rmsnorm_cute` switches to the strided kernel (int64 row
-                     stride) itself once rows * width > 2^31 - 1, at 349526
-                     rows for 6144 and 4194304 for 512 (read in the source),
-                     10.7x and 128x the 32768-row step
+                     stride) itself once rows * width > 2^31 - 1, at 349,526
+                     rows for 6144, 699,051 for 3072, 1,864,136 for 1152,
+                     2,097,152 for 1024, 4,194,304 for 512, and 16,777,216 for
+                     128 (read in the source), >= 85x the 8192-row step
       row offset     the strided kernel's row stride is int64: no 32-bit
-                     product at row stride 576 (the kv_a buffer of a
-                     32768-row step is 18,874,368 elements)
+                     product at row stride 576 (the kv_a buffer is 18,874,368
+                     elements at 32768 rows and 4,718,592 at 8192 rows)
       rows           int64 in the kernel; the grid is rows / rows-per-block,
-                     16384 blocks at 32768 x 6144 and 8192 at 32768 x 512,
+                     16384 blocks at 32768 x 6144 and <= 8192 at 8192 rows,
                      against the 2^31 - 1 grid limit
       fp32           no index passes through fp32
       KV pool        none read: the op takes this step's rows only, so the
