@@ -495,6 +495,7 @@ def _run_live_planes_rank(
                 base = torch.arange(n_tok, dtype=torch.int32, device="cuda").unsqueeze(1)
                 cols = torch.arange(top_k, dtype=torch.int32, device="cuda").unsqueeze(0)
                 sel = hot_lo + ((base + cols) % min(experts_per_rank, max(top_k, 4)))
+            main.wait_stream(torch.cuda.default_stream())
             with MoeLoadBalancerIterContext(balancer), torch.cuda.stream(main):
                 remapped = layer.route(sel)
                 plan = layer.require_replica_plan()

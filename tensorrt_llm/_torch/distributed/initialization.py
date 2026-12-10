@@ -98,22 +98,9 @@ def _pick_rendezvous_host() -> str:
             if addr is not None and _is_routable_ipv4(addr):
                 return addr
     try:
-        addr = socket.gethostbyname(socket.gethostname())
-        if _is_routable_ipv4(addr):
-            return addr
+        return socket.gethostbyname(socket.gethostname())
     except OSError:
-        addr = "127.0.0.1"
-    # Fallback for hosts whose /etc/hosts maps hostname to 127.0.1.1: ask the kernel
-    # which routable interface carries outbound IPv4 traffic.
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("10.255.255.255", 1))
-            candidate = sock.getsockname()[0]
-        if _is_routable_ipv4(candidate):
-            return candidate
-    except OSError:
-        pass
-    return addr
+        return "127.0.0.1"
 
 
 def ensure_cutedsl_torch_distributed(ep_size: int) -> None:

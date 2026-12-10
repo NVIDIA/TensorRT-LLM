@@ -371,7 +371,7 @@ def test_real_halo_r_config_builds_the_halo_r_group_through_the_factory(
     config = MoePerLayerDynamicLoadBalancerConfig(
         num_slots=24, planner="halo_r", helper_slot_mode="shared_banks"
     )
-    mapping = SimpleNamespace(moe_ep_rank=0, moe_ep_size=4, moe_cluster_size=1)
+    mapping = SimpleNamespace(moe_ep_rank=0, moe_ep_size=4, moe_tp_size=1, moe_cluster_size=1)
     model_config = SimpleNamespace(
         mapping=mapping,
         pretrained_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
