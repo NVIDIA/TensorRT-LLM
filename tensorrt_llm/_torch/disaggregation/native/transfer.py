@@ -3017,18 +3017,17 @@ class Sender(SenderBase):
     def _refuse_prompt_embeds_mismatch(
         self, task: KVSendTask | AuxSendTask, info: RecvReqInfo
     ) -> bool:
-        """Refuse a generation_first publication whose prompt_embeds differ from the request's.
+        """Refuse a publication to a generation_first sender whose prompt_embeds differ.
 
         The first refusal of a peer reports a terminal failure to it and fails
-        the session. Absent prompt_embeds on one side only is a mismatch.
+        the session. Absent prompt_embeds on one side only is a mismatch, so a
+        context_first publication, which carries no digest, cannot take KV
+        derived from prompt_embeds.
 
         Returns:
             Whether ``info`` was refused, in which case nothing may be written to it.
         """
-        if (
-            task._params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST
-            or info.context_first
-        ):
+        if task._params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST:
             return False
         with self._sessions_lock:
             session = self._get_session(task._unique_rid)

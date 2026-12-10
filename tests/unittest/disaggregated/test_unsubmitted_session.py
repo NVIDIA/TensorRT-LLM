@@ -688,10 +688,13 @@ def test_request_data_from_an_older_generation_server_fails_it_at_once(
     assert errors[0].startswith("Failing every request from generation server gen rank 0")
 
 
-def _digest_request_data(digest: bytes | None, *, bounce: bool = False) -> list[bytes]:
+def _digest_request_data(
+    digest: bytes | None, *, bounce: bool = False, context_first: bool = False
+) -> list[bytes]:
     info = _request_info()
     info.prompt_embeds_digest = digest
     info.wants_no_submission_result = bounce
+    info.context_first = context_first
     return [transfer_mod.MessageType.REQUEST_DATA, info.to_bytes(), _KV_RESULT_REPORT_TOKEN]
 
 
@@ -730,13 +733,16 @@ def test_receiver_sends_prompt_embeds_digest_only_for_generation_first(
 @pytest.mark.parametrize("ownership", [False, True])
 @pytest.mark.parametrize("request_data_first", [False, True])
 @pytest.mark.parametrize(
-    ("ctx_digest", "gen_digest"),
+    ("ctx_digest", "gen_digest", "context_first"),
     [
-        (None, None),
-        (b"a" * 32, b"a" * 32),
-        (b"a" * 32, None),
-        (None, b"a" * 32),
-        (b"a" * 32, b"b" * 32),
+        (None, None, False),
+        (b"a" * 32, b"a" * 32, False),
+        (b"a" * 32, None, False),
+        (None, b"a" * 32, False),
+        (b"a" * 32, b"b" * 32, False),
+        # A context_first receiver never sends a digest.
+        (None, None, True),
+        (b"a" * 32, None, True),
     ],
 )
 def test_sender_refuses_mismatched_prompt_embeds_before_writing(
@@ -745,6 +751,7 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
     request_data_first: bool,
     ctx_digest: bytes | None,
     gen_digest: bytes | None,
+    context_first: bool,
 ) -> None:
     # Both arrival orders reach the check before any write is dispatched; a
     # mismatch fails the peer's KV and auxiliary results and the TxSession.
@@ -754,12 +761,16 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
     sender._build_kv_write_meta = Mock(return_value="write")
     sender._enqueue = Mock()
     if request_data_first:
-        sender._respond_with_kv(b"gen", _digest_request_data(gen_digest, bounce=bounce))
+        sender._respond_with_kv(
+            b"gen", _digest_request_data(gen_digest, bounce=bounce, context_first=context_first)
+        )
     session = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=ctx_digest)
     try:
         session.send(_piece())
         if not request_data_first:
-            sender._respond_with_kv(b"gen", _digest_request_data(gen_digest, bounce=bounce))
+            sender._respond_with_kv(
+                b"gen", _digest_request_data(gen_digest, bounce=bounce, context_first=context_first)
+            )
         sent = [message for _endpoint, message in _drain(sender._send_task_queues[0])]
         sent += [call.args[0] for call in dealer.send.call_args_list]
         if ctx_digest == gen_digest:
@@ -794,7 +805,7 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
         # A later dispatch to the refused peer neither writes nor reports again.
         reports = dealer.send.call_count
         republished = transfer_mod.RecvReqInfo.from_bytes(
-            _digest_request_data(gen_digest, bounce=bounce)[1]
+            _digest_request_data(gen_digest, bounce=bounce, context_first=context_first)[1]
         )
         # The refusal itself, not the failed session, stops a repeat.
         assert sender._refuse_prompt_embeds_mismatch(session.kv_tasks[0], republished)
