@@ -344,23 +344,24 @@ class GenerationRequest:
 
         A disaggregated context server relays the prompt to the generation
         server as these bytes (``prompt_token_ids_b64``). This returns a
-        read-only view of the int32 buffer the request holds, or of the bytes
-        the pickle path already encoded for the worker, so the relay does not
-        convert the prompt a second time. A list prompt's array is backed by
-        immutable bytes, so no caller can change the bytes the relay sends.
+        read-only view of the bytes the pickle path already encoded for the
+        worker, or of an int32 copy the first call makes, so the relay does
+        not convert the prompt a second time. Either way the array is backed
+        by immutable bytes, whether the prompt is a list or an int32 buffer,
+        so no caller can change the bytes the relay sends.
         Returns None when the prompt is not a flat token list.
         """
-        buf = self.__dict__.get("_prompt_token_ids_i32")
-        if buf is None:
-            buf = self.__dict__.get("_prompt_token_ids_wire")
-            if buf is None:
+        wire = self.__dict__.get("_prompt_token_ids_wire")
+        if wire is None:
+            arr = self.__dict__.get("_prompt_token_ids_i32")
+            if arr is None:
                 arr = GenerationRequest._flat_int32(
                     self.__dict__.get("_prompt_token_ids"))
                 if arr is None:
                     return None
-                buf = np.frombuffer(arr.tobytes(), dtype=np.int32)
-                self._prompt_token_ids_wire = buf
-        view = buf.view()
+            wire = np.frombuffer(arr.tobytes(), dtype=np.int32)
+            self._prompt_token_ids_wire = wire
+        view = wire.view()
         view.flags.writeable = False
         return view
 
@@ -394,6 +395,7 @@ class GenerationRequest:
         keep = state.pop("_keep_prompt_int32", False)
         tail = state.pop("_prompt_tail_tokens", 0)
         ptids = state.get("_prompt_token_ids")
+        raw = None
         if tail:
             ids = buf if buf is not None else ptids
             tail_ids = np.ascontiguousarray(ids[len(ids) - tail:],
@@ -407,18 +409,18 @@ class GenerationRequest:
                 state["_prompt_token_ids"] = ptids
             else:
                 raw = wire.tobytes()
-                state["_prompt_token_ids"] = (GenerationRequest._I32, raw)
-                # A request whose caller relays the prompt as int32 bytes
-                # (prompt_token_ids_int32) keeps an array over these same
-                # immutable bytes, so the relay sends exactly what the worker
-                # received, without a second conversion; no other request
-                # keeps it.
-                if keep:
-                    self._prompt_token_ids_wire = np.frombuffer(raw,
-                                                                dtype=np.int32)
         elif buf is not None:
             # not yet materialized -> encode the buffer's bytes directly
-            state["_prompt_token_ids"] = (GenerationRequest._I32, buf.tobytes())
+            raw = buf.tobytes()
+        if raw is not None:
+            state["_prompt_token_ids"] = (GenerationRequest._I32, raw)
+            # A request whose caller relays the prompt as int32 bytes
+            # (prompt_token_ids_int32) keeps an array over these same
+            # immutable bytes, so the relay sends exactly what the worker
+            # received, without a second conversion; no other request keeps
+            # it.
+            if keep:
+                self._prompt_token_ids_wire = np.frombuffer(raw, dtype=np.int32)
         return state
 
     def __setstate__(self, state):

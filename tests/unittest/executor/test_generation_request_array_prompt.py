@@ -248,20 +248,27 @@ def test_context_relay_reuses_the_wire_encoding(monkeypatch):
     assert "_prompt_token_ids_wire" not in req.__getstate__()
 
 
+@pytest.mark.parametrize("prompt", ["list", "int32_array", "int64_tensor"])
 @pytest.mark.parametrize("read", ["after_the_pickle", "before_the_pickle"])
-def test_the_relayed_prompt_is_the_workers_bytes_and_cannot_be_written(read):
+def test_the_relayed_prompt_is_the_workers_bytes_and_cannot_be_written(read, prompt):
     """The relay sends the bytes the worker got, and no caller can change them.
 
     A request that relays its prompt keeps an array over the immutable bytes its pickle
     sends the worker (or, when the relay reads it before the pickle, over immutable bytes of
-    its own). Neither that array nor the read-only view the relay reads can be written or
-    made writable again.
+    its own), whether it holds the prompt as a list or as the int32 buffer it copies a flat
+    array or tensor into. Neither that array nor the read-only view the relay reads can be
+    written or made writable again.
     """
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
     ids = _ids()
+    prompt_token_ids = {
+        "list": ids.tolist(),
+        "int32_array": ids,
+        "int64_tensor": torch.from_numpy(ids.astype(np.int64)),
+    }[prompt]
     req = GenerationRequest(
-        prompt_token_ids=ids.tolist(),
+        prompt_token_ids=prompt_token_ids,
         sampling_params=SamplingParams(max_tokens=1),
         disaggregated_params=DisaggregatedParams(request_type="context_only"),
         keep_prompt_int32=True,
