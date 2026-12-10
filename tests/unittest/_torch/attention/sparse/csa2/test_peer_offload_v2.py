@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for opt-in 4-slot PeerOffload V2 (contract, planner, reserve, emulated GPU)."""
+"""Unit tests for auto-enabled CSA2 4-slot PeerOffload V2 (scenario gate, planner, emulated GPU)."""
 
 from __future__ import annotations
 
@@ -46,38 +46,89 @@ def _blk(flag: int, pieces: list[tuple[int, int, int, int]]) -> list[int]:
 
 
 @pytest.mark.cpu_only
-def test_opt_in_default_off_and_reserved_bytes(monkeypatch):
+def test_auto_enable_scenario_gating_kill_switch_and_reserved_bytes(monkeypatch):
     monkeypatch.delenv(po.PEER_OFFLOAD_V2_ENV, raising=False)
     monkeypatch.delenv(po.PEER_OFFLOAD_V2_MIN_GAP_ENV, raising=False)
+    monkeypatch.setenv(po.PEER_OFFLOAD_V2_PAY_MB_ENV, "16")
+    monkeypatch.setenv(po.PEER_OFFLOAD_V2_RES_MB_ENV, "8")
+    monkeypatch.setenv(po.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV, "0")
     m = Mapping(world_size=2, tp_size=2, rank=0, enable_attention_dp=True)
-    assert not po.peer_offload_v2_enabled() and po.peer_offload_v2_min_gap_us() == 0
-    assert po.peer_offload_v2_reserved_bytes(m) == 0
+    csa2_ctx = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: None)
+    csa2_dec = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: object())
+    other_sparse = SimpleNamespace(algorithm="dsa", get_kv_cache_offload_config=lambda: None)
+
+    # Auto-enabled by default on eligible SM100+ TP=2 ADP CSA2 context workers (max_num_tokens>=4096).
+    assert po.peer_offload_v2_enabled() and po.peer_offload_v2_min_gap_us() == 500
+    assert po.peer_offload_v2_timeout_ms() >= 1
+    assert po.peer_offload_v2_scenario_eligible(
+        m, sparse_attention_config=csa2_ctx, max_num_tokens=4096
+    )
+    # 2 MiB IPC-aligned: (64 MiB + 256 B -> 66 MiB) + (32 MiB + 256 B -> 34 MiB) = 100 MiB.
+    assert (
+        po.peer_offload_v2_reserved_bytes(m, sparse_attention_config=csa2_ctx, max_num_tokens=4096)
+        == (66 + 34) << 20
+    )
+
+    # Scenario exclusions: decode-only, non-CSA2, small max_num_tokens, non-TP2, non-ADP, PP>1, CP>1.
+    assert (
+        po.peer_offload_v2_reserved_bytes(m, sparse_attention_config=csa2_dec, max_num_tokens=8192)
+        == 0
+    )
+    assert (
+        po.peer_offload_v2_reserved_bytes(
+            m, sparse_attention_config=other_sparse, max_num_tokens=8192
+        )
+        == 0
+    )
+    assert (
+        po.peer_offload_v2_reserved_bytes(m, sparse_attention_config=csa2_ctx, max_num_tokens=2048)
+        == 0
+    )
+    tp4 = Mapping(world_size=4, tp_size=4, rank=0, enable_attention_dp=True)
+    pp2 = Mapping(world_size=4, tp_size=2, pp_size=2, rank=0, enable_attention_dp=True)
+    cp2 = Mapping(world_size=4, tp_size=2, cp_size=2, rank=0, enable_attention_dp=True)
+    assert po.peer_offload_v2_reserved_bytes(tp4, max_num_tokens=8192) == 0
+    assert po.peer_offload_v2_reserved_bytes(pp2, max_num_tokens=8192) == 0
+    assert po.peer_offload_v2_reserved_bytes(cp2, max_num_tokens=8192) == 0
+    assert (
+        po.peer_offload_v2_reserved_bytes(
+            Mapping(world_size=2, tp_size=2, rank=0), max_num_tokens=8192
+        )
+        == 0
+    )
+
+    # Unallocated channels keep get_adp_token_counts at its exact 3-int contract (zero overhead/breakage).
+    po.close_peer_offload_v2_channels()
+    assert not po.peer_offload_v2_is_allocated(m)
     meta = CSA2TrtllmMetadata.__new__(CSA2TrtllmMetadata)
     meta.decoder_replay_plan, meta.padded_num_tokens, meta.mapping = None, 128, m
     assert meta.get_adp_token_counts() == [128, 128, 0]
 
-    monkeypatch.setenv(po.PEER_OFFLOAD_V2_ENV, "1")
-    monkeypatch.setenv(po.PEER_OFFLOAD_V2_PAY_MB_ENV, "16")
-    monkeypatch.setenv(po.PEER_OFFLOAD_V2_RES_MB_ENV, "8")
-    monkeypatch.setenv(po.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV, "0")
-    assert po.peer_offload_v2_enabled() and po.peer_offload_v2_timeout_ms() >= 1
-    # 2 MiB IPC-aligned: (64 MiB + 256 B -> 66 MiB) + (32 MiB + 256 B -> 34 MiB) = 100 MiB.
-    assert po.peer_offload_v2_reserved_bytes(m) == (66 + 34) << 20
-    # Non-TP2 / non-ADP workers neither reserve memory nor inflate ADP token counts.
-    tp4 = Mapping(world_size=4, tp_size=4, rank=0, enable_attention_dp=True)
-    assert po.peer_offload_v2_reserved_bytes(tp4) == 0
-    assert po.peer_offload_v2_reserved_bytes(Mapping(world_size=2, tp_size=2, rank=0)) == 0
-    meta.mapping = tp4
-    assert meta.get_adp_token_counts() == [128, 128, 0]
+    # Once allocated, is_allocated stays True across sticky faults so ADP collective widths match.
+    pay, res = po.peer_offload_v2_slot_bytes()
+    stub_pay = SimpleNamespace(_closed=False, faulted=True)
+    stub_res = SimpleNamespace(_closed=False, faulted=False)
+    po._CHAN_CACHE[po._ckey(m, "pay", pay)] = stub_pay  # type: ignore[assignment]
+    po._CHAN_CACHE[po._ckey(m, "res", res)] = stub_res  # type: ignore[assignment]
+    assert po.peer_offload_v2_is_allocated(m)
+    assert not po.peer_offload_v2_is_ready(m) and not po.peer_offload_v2_available(m)
+    po._CHAN_CACHE.clear()
 
     # Failed prealloc caches None and must stop reserving memory.
-    pay, res = po.peer_offload_v2_slot_bytes()
     po._CHAN_CACHE[po._ckey(m, "pay", pay)] = None
     po._CHAN_CACHE[po._ckey(m, "res", res)] = None
+    assert not po.peer_offload_v2_is_allocated(m)
     assert not po.peer_offload_v2_available(m) and po.peer_offload_v2_reserved_bytes(m) == 0
     po.close_peer_offload_v2_channels()
 
-    # MIN_GAP_US=0 disables both offload and pre-allocation/reservation.
+    # Explicit kill-switch (=0) or MIN_GAP_US=0 disables offload and reservation completely.
+    monkeypatch.setenv(po.PEER_OFFLOAD_V2_ENV, "0")
+    assert not po.peer_offload_v2_enabled() and po.peer_offload_v2_min_gap_us() == 0
+    assert (
+        po.peer_offload_v2_reserved_bytes(m, sparse_attention_config=csa2_ctx, max_num_tokens=8192)
+        == 0
+    )
+    monkeypatch.delenv(po.PEER_OFFLOAD_V2_ENV, raising=False)
     monkeypatch.setenv(po.PEER_OFFLOAD_V2_MIN_GAP_ENV, "0")
     assert not po.peer_offload_v2_enabled() and po.peer_offload_v2_reserved_bytes(m) == 0
 

@@ -736,7 +736,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         replay whatever its peers' counts are.
         """
         from tensorrt_llm._torch.distributed.peer_offload_v2 import (
-            peer_offload_v2_mapping_eligible,
+            peer_offload_v2_is_allocated,
             peer_offload_v2_min_gap_us,
         )
 
@@ -747,7 +747,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         )
         required = int(plan is not None and plan.updates_local_metadata)
         counts = [input_tokens, decoder_tokens, required]
-        if peer_offload_v2_min_gap_us() > 0 and peer_offload_v2_mapping_eligible(
+        if peer_offload_v2_min_gap_us() > 0 and peer_offload_v2_is_allocated(
             getattr(self, "mapping", None)
         ):
             if getattr(self, "_csa2_pending_prepare", None) is not None:
@@ -789,7 +789,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         only when no rank requires its plan and no rank compacts rows.
         """
         from tensorrt_llm._torch.distributed.peer_offload_v2 import (
-            peer_offload_v2_mapping_eligible,
+            peer_offload_v2_is_allocated,
             peer_offload_v2_min_gap_us,
         )
 
@@ -798,7 +798,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         min_gap = peer_offload_v2_min_gap_us()
         if (
             min_gap > 0
-            and peer_offload_v2_mapping_eligible(getattr(self, "mapping", None))
+            and peer_offload_v2_is_allocated(getattr(self, "mapping", None))
             and len(counts) == 3 + _PEER_OFFLOAD_FIELDS
             and len(input_counts) == 2
             and min(input_counts) >= 1
@@ -1183,7 +1183,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             return mqa_logits_tile_rows(ceil_div(width, 256) * 256, budget, alignment)
 
         from tensorrt_llm._torch.distributed.peer_offload_v2 import (
-            peer_offload_v2_mapping_eligible,
+            peer_offload_v2_is_allocated,
             peer_offload_v2_min_gap_us,
         )
 
@@ -1198,7 +1198,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         offload_pieces: dict[int, list[tuple[int, int, int, int]]] = {}
         offload_ok = (
             peer_offload_v2_min_gap_us() > 0
-            and peer_offload_v2_mapping_eligible(getattr(self, "mapping", None))
+            and peer_offload_v2_is_allocated(getattr(self, "mapping", None))
             and not decoded
         )
         cand_sources = {
