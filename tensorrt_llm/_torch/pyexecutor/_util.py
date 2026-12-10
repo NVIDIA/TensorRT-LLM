@@ -1438,12 +1438,15 @@ class KvCacheCreator:
         if choice.runs and choice.manager_cls is not None:
             self._kv_cache_manager_cls = choice.manager_cls
         if choice.runs and choice.feature == plan.MIXED_DTYPE:
-            # How the prompts arrive, which the loader's decision does not know: with chunks only a request's window
-            # and current chunk must fit gpu.hi (the manager sizes gpu.hi and the longest request from it).
+            # With chunked prefill or disaggregated decode (incoming blocks arrive directly in gpu.lo),
+            # only a request's window and current chunk must fit gpu.hi.
+            is_disagg = getattr(self._llm_args, "cache_transceiver_config",
+                                None) is not None
             choice = dataclasses.replace(
                 choice,
                 chunked_prefill=bool(
-                    self._model_engine.attn_runtime_features.chunked_prefill))
+                    self._model_engine.attn_runtime_features.chunked_prefill
+                    or is_disagg))
         plan.log_choice(choice)
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import \
             announce_cache_levels_read
