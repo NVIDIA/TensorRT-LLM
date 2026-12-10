@@ -22,6 +22,7 @@ from contextlib import (AbstractContextManager, ExitStack, contextmanager,
 from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List,
                     Optional, Sequence, Union)
 
+import psutil
 import torch
 from torch.utils._pytree import tree_flatten
 
@@ -29,8 +30,9 @@ import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm._errors import ResourceError, UnsupportedError
 from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
-                                 is_sm_100f, prefer_pinned,
-                                 str_dtype_to_binding, torch_dtype_to_str)
+                                 is_device_integrated, is_sm_100f,
+                                 prefer_pinned, str_dtype_to_binding,
+                                 torch_dtype_to_str)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
@@ -127,6 +129,18 @@ if TYPE_CHECKING:
     from .resource_manager import BaseResourceManager
 
 GB = 1 << 30
+
+
+def _get_free_gpu_memory_for_kv_sizing(
+        count_reclaimable: bool) -> tuple[int, int]:
+    """Include reclaimable page cache in integrated-GPU KV sizing."""
+    free, total = torch.cuda.mem_get_info()
+    if count_reclaimable and is_device_integrated():
+        available = psutil.virtual_memory().available
+        free = max(free, min(available, total))
+    return free, total
+
+
 _DEFAULT_INDEX_MAPPER_RESERVED_SLOTS = 1
 _CONFIDENCE_INDEX_MAPPER_RESERVED_SLOTS = 2
 
@@ -2162,6 +2176,11 @@ class KvCacheCreator:
         free_mem, _ = torch.cuda.mem_get_info()
         max_memory = self._kv_cache_config.free_gpu_memory_fraction * free_mem
         kv_size_per_token = self._get_kv_size_per_token()
+        if kv_size_per_token.intercept > 0 and is_device_integrated():
+            # CUDA's free-memory count excludes reclaimable page cache on integrated GPUs.
+            # Relax the dry-run cap. Final sizing still charges the fixed state cost.
+            kv_size_per_token = dataclasses.replace(kv_size_per_token,
+                                                    intercept=0)
         max_num_tokens_in_memory = (
             kv_size_per_token.tokens_for_budget(max_memory) //
             self._tokens_per_block * self._tokens_per_block)
@@ -2346,10 +2365,13 @@ class KvCacheCreator:
         assert mapping.cp_config.get('cp_type') in (None, CpType.HELIX)
 
         fraction = self._kv_cache_config.free_gpu_memory_fraction
+        count_reclaimable = (not self._is_kv_cache_manager_v2
+                             and self._get_kv_size_per_token().intercept > 0)
 
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
-        end, total_gpu_memory = torch.cuda.mem_get_info()
+        end, total_gpu_memory = _get_free_gpu_memory_for_kv_sizing(
+            count_reclaimable)
         total_used_bytes = total_gpu_memory - end
         model_bytes = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         encoder_profile_output = (self._encoder_profile_output
@@ -2400,7 +2422,8 @@ class KvCacheCreator:
 
                 # Clear the caching allocator before measuring the current memory usage
                 torch.cuda.empty_cache()
-                end, total_gpu_memory = torch.cuda.mem_get_info()
+                end, total_gpu_memory = _get_free_gpu_memory_for_kv_sizing(
+                    count_reclaimable)
                 torch_used_bytes = torch.cuda.memory_stats(
                 )["allocated_bytes.all.current"]
             finally:

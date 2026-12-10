@@ -34,12 +34,14 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     MultimodalModelMixin,
     make_multimodal_encoder_model_config,
 )
+from tensorrt_llm._torch.pyexecutor import _util
 from tensorrt_llm._torch.pyexecutor._util import (
     _NO_CTX_MLA_KV_LEN_CAP,
     CacheCost,
     KvCacheCreator,
     _create_kv_cache_manager,
     _derive_v2_layer_type_attention_windows,
+    _get_free_gpu_memory_for_kv_sizing,
     _get_num_pool_groups_for_estimation,
     _get_num_storage_pool_groups,
     get_mla_context_workspace_kv_len_cap,
@@ -668,6 +670,34 @@ def _make_creator(
     return c
 
 
+@pytest.mark.parametrize(
+    ("count_reclaimable", "is_integrated", "available", "expected_free"),
+    [
+        (True, True, 110, 110),
+        (True, True, 125, 120),
+        (True, True, 40, 60),
+        (True, False, 110, 60),
+        (False, True, 110, 60),
+    ],
+)
+def test_free_memory_for_kv_sizing(
+    monkeypatch: pytest.MonkeyPatch,
+    count_reclaimable: bool,
+    is_integrated: bool,
+    available: int,
+    expected_free: int,
+) -> None:
+    """Count reclaimable page cache only on integrated GPUs and cap at total."""
+    gb = 1 << 30
+    monkeypatch.setattr(_util.torch.cuda, "mem_get_info", lambda: (60 * gb, 120 * gb))
+    monkeypatch.setattr(_util, "is_device_integrated", lambda: is_integrated)
+    monkeypatch.setattr(
+        _util.psutil, "virtual_memory", lambda: SimpleNamespace(available=available * gb)
+    )
+
+    assert _get_free_gpu_memory_for_kv_sizing(count_reclaimable) == (expected_free * gb, 120 * gb)
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -775,6 +805,34 @@ def test_regression_without_fix_would_overcount():
     wrong = tp * 3 * tpb  # 768  (all duplicates summed)
     assert result == correct
     assert result != wrong
+
+
+@pytest.mark.parametrize(("is_integrated", "expected_tokens"), [(True, 64), (False, 0)])
+def test_v1_estimation_with_fixed_state_cost(is_integrated: bool, expected_tokens: int) -> None:
+    """Only integrated GPUs relax the fixed state cost in the dry-run cap."""
+    tpb = 16
+    c = _make_creator(
+        tpb,
+        [_make_mock_request(63)],
+        enable_attention_dp=False,
+        tp_size=1,
+    )
+    # This regression covers the V1 memory-budget path; V2 returns before it.
+    c._is_kv_cache_manager_v2 = False
+
+    with (
+        patch("torch.cuda.mem_get_info", return_value=(100, 100)),
+        patch.object(
+            KvCacheCreator,
+            "_get_kv_size_per_token",
+            return_value=CacheCost(slope=1, intercept=128),
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.is_device_integrated",
+            return_value=is_integrated,
+        ),
+    ):
+        assert c._get_token_num_for_estimation() == expected_tokens
 
 
 @pytest.mark.parametrize(
