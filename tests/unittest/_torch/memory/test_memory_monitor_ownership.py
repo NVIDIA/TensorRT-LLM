@@ -546,10 +546,11 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(monkeypatch):
         md.cuda_graph_workspace = None
         md.locality_domain_workspaces = []
         pool.buffers["added"] = [SimpleNamespace(buffer=_fake_cuda(added_buf_addr))]
-        updated = dict(claimed_runtime_storages(device_index=0))
-        assert updated[ws_addr_new] == ATTENTION_WORKSPACE
-        assert updated[added_buf_addr] == MEMORY_BUFFERS
-        assert updated.get(ws_addr) != ATTENTION_WORKSPACE
+        updated_claims = claimed_runtime_storages(device_index=0)
+        assert (ws_addr_new, ATTENTION_WORKSPACE) in updated_claims
+        assert (added_buf_addr, MEMORY_BUFFERS) in updated_claims
+        assert (ws_addr, ATTENTION_WORKSPACE) not in updated_claims
+        assert (ws_addr, MEMORY_BUFFERS) in updated_claims
 
         # Claims are weak: dropping owners removes them cleanly.
         del md, pool

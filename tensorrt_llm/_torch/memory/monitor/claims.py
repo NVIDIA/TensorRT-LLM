@@ -136,7 +136,7 @@ def _claim_owner(
         _claimed_owners[:] = [
             (ref, fn, name)
             for ref, fn, name in _claimed_owners
-            if ref() is not None and not (ref() is owner and name == label)
+            if ref() is not None and not (ref() is owner and fn is extractor and name == label)
         ]
         _claimed_owners.append((reference, extractor, label))
     return True
