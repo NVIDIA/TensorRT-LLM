@@ -114,6 +114,7 @@ def reference_outputs(
             None: _generate(llm, input_prompts, _make_sampling_params(fixed_params, None)),
             (15,): _generate(llm, input_prompts, _make_sampling_params(fixed_params, [15])),
         }
+    del llm
     gc.collect(2)
     return outputs
 
@@ -139,6 +140,7 @@ def speculative_llm(
         warmup = _generate(llm, input_prompts, _make_sampling_params(fixed_params, None))
         _assert_outputs_equal(warmup, reference_outputs[None])
         yield llm
+    del llm
     gc.collect(2)
 
 
@@ -449,7 +451,6 @@ def test_speculative_d2h_skips_only_when_no_request_can_finish(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.threadleak(enabled=False)
 def test_speculative_d2h_rejects_async_worker_combo() -> None:
     """`TorchLlmArgs.validate_speculative_beam_history_d2h` must raise when
     both `enable_speculative_beam_history_d2h=True` and
