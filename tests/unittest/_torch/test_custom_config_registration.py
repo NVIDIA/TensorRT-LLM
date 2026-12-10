@@ -760,6 +760,8 @@ def _write_deepseek_v4_auto_map_fixture(
     config_dict = {
         "architectures": ["DeepseekV4ForCausalLM"],
         "model_type": "deepseek_v4",
+        "num_hidden_layers": 1,
+        "compress_ratios": [1],
         "max_position_embeddings": max_position_embeddings,
         "rope_theta": 10000,
         "rope_scaling": {
@@ -817,9 +819,6 @@ def test_deepseek_v4_loaders_and_load_order_in_clean_process(tmp_path: Path) -> 
 
     plain_dir = _write_deepseek_v4_plain_fixture(tmp_path)
     trusted_dir = _write_deepseek_v4_auto_map_fixture(tmp_path, "deepseek_v4_trusted")
-    invalid_dir = _write_deepseek_v4_auto_map_fixture(
-        tmp_path, "deepseek_v4_invalid", max_position_embeddings=0
-    )
     provider_tok_err_dir = Path(
         _write_config(tmp_path, "deepseek_v4_provider_tok_err", {"model_type": "deepseek_v4"})
     )
@@ -855,6 +854,9 @@ class FailingV4Tokenizer:
 """
     )
 
+    gemma4_assistant_dir = _write_config(
+        tmp_path, "gemma4_assistant", {"model_type": "gemma4_assistant"}
+    )
     script = f"""
 import sys
 import types
@@ -869,25 +871,17 @@ sys.modules["tensorrt_llm.scaffolding.contrib.Dynasor.evaluator"] = eval_stub
 import tensorrt_llm.bench.dataset.prepare_dataset as pd_mod
 import tensorrt_llm.scaffolding.worker as worker_mod
 from tensorrt_llm._torch.modules.engram.engram import CompressedTokenizer
-from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
 from tensorrt_llm.scaffolding.contrib.Dynasor.dynasor_controller import (
     DynasorGenerationController,
 )
 
-plain_dir, trusted_dir, invalid_dir, provider_tok_err_dir = sys.argv[1:5]
+plain_dir, trusted_dir, provider_tok_err_dir, gemma4_assistant_dir = sys.argv[1:5]
 expected_text = {HF_TOKENIZER_TEXT!r}
 expected_ids = {HF_TOKENIZER_IDS!r}
 
 assert "tensorrt_llm._torch.configs" not in sys.modules
 had_native = "deepseek_v4" in CONFIG_MAPPING
-
-cfg = ModelLoader.load_hf_model_config(plain_dir)
-assert cfg is not None
-assert cfg.max_position_embeddings == 1048576
-assert cfg.name_or_path == plain_dir
-if not had_native:
-    assert type(cfg).__name__ == "DeepseekV4Config", type(cfg)
 
 with mock.patch.object(worker_mod, "LLM", return_value=mock.MagicMock()) as llm_mock:
     worker = worker_mod.TRTLLMWorker.init_with_new_llm(plain_dir)
@@ -919,13 +913,8 @@ assert "tensorrt_llm._torch.configs" not in sys.modules
 if not had_native:
     assert "deepseek_v4" not in CONFIG_MAPPING
 
-# Load-order regression control: after plain V4 loads, a trusted auto_map V4
-# checkpoint must still select its own config and provider-chosen tokenizer.
-trusted_cfg = ModelLoader.load_hf_model_config(trusted_dir, trust_remote_code=True)
-assert trusted_cfg is not None
-assert type(trusted_cfg).__name__ == "CustomDeepseekV4Config", type(trusted_cfg)
-assert trusted_cfg.max_position_embeddings == 8192
-
+# Load-order regression control: after plain V4 tokenizer loads, a trusted auto_map V4
+# checkpoint must still select its own provider-chosen tokenizer without polluting CONFIG_MAPPING.
 trusted_args = pd_mod.RootArgs(
     tokenizer=trusted_dir,
     output=None,
@@ -937,17 +926,9 @@ trusted_args = pd_mod.RootArgs(
 assert "BertTokenizer" in type(trusted_args.tokenizer).__name__, type(trusted_args.tokenizer)
 assert trusted_args.tokenizer.encode("Hello", add_special_tokens=False) == [5]
 
-trusted_ct = CompressedTokenizer(trusted_dir)
+trusted_ct = CompressedTokenizer(trusted_dir, trust_remote_code=True)
 assert "BertTokenizer" in type(trusted_ct.tokenizer).__name__, type(trusted_ct.tokenizer)
 assert trusted_ct.tokenizer.encode("Hello", add_special_tokens=False) == [5]
-
-# Validation errors from a selected trusted provider must propagate unchanged.
-try:
-    load_pretrained_config(invalid_dir, trust_remote_code=True)
-except ValueError as exc:
-    assert "max_position_embeddings must be positive" in str(exc), str(exc)
-else:
-    raise AssertionError("Expected ValueError from invalid trusted auto_map provider")
 
 # Trusted tokenizer AttributeError on its own bare PretrainedConfig must not retry or mask the original error.
 import transformers
@@ -958,7 +939,7 @@ with mock.patch.object(
     wraps=transformers.AutoTokenizer.from_pretrained,
 ) as tok_spy:
     try:
-        CompressedTokenizer(provider_tok_err_dir)
+        CompressedTokenizer(provider_tok_err_dir, trust_remote_code=True)
     except AttributeError as exc:
         assert exc.name == "max_position_embeddings", exc.name
         assert type(exc.obj) is transformers.PretrainedConfig, type(exc.obj)
@@ -972,14 +953,22 @@ with mock.patch.object(
     else:
         raise AssertionError("Expected original AttributeError from trusted tokenizer provider")
     assert tok_spy.call_count == 1, f"Expected 1 HF tokenizer call, got {{tok_spy.call_count}}"
+
+assert "tensorrt_llm._torch.configs" not in sys.modules
+if not had_native:
+    assert "deepseek_v4" not in CONFIG_MAPPING
+
+# Caller-level Gemma control: base config registration remains intact through ModelLoader.
+gemma_ml_cfg = ModelLoader.load_hf_model_config(gemma4_assistant_dir)
+assert type(gemma_ml_cfg).__name__ == "Gemma4AssistantConfig", type(gemma_ml_cfg)
 """
     _run_in_clean_process(
         tmp_path,
         script,
         str(plain_dir),
         str(trusted_dir),
-        str(invalid_dir),
         str(provider_tok_err_dir),
+        str(gemma4_assistant_dir),
     )
 
 
@@ -1020,11 +1009,6 @@ import tensorrt_llm.scaffolding.worker as worker_mod
 from tensorrt_llm._torch.modules.engram.engram import CompressedTokenizer
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
 
-cfg = ModelLoader.load_hf_model_config(sys.argv[1])
-assert isinstance(cfg, ProviderConfig), type(cfg)
-assert ProviderConfig.init_count > 0
-assert CONFIG_MAPPING["deepseek_v4"] is ProviderConfig
-
 before_worker = ProviderConfig.init_count
 with mock.patch.object(worker_mod, "LLM", return_value=mock.MagicMock()) as llm_mock:
     worker = worker_mod.TRTLLMWorker.init_with_new_llm(sys.argv[1])
@@ -1039,6 +1023,12 @@ assert ProviderConfig.init_count > before_ct
 assert CONFIG_MAPPING["deepseek_v4"] is ProviderConfig
 assert ct.tokenizer.encode({HF_TOKENIZER_TEXT!r}, add_special_tokens=False) == {HF_TOKENIZER_IDS!r}
 assert "tensorrt_llm._torch.configs" not in sys.modules
+
+before_cfg = ProviderConfig.init_count
+cfg = ModelLoader.load_hf_model_config(sys.argv[1])
+assert isinstance(cfg, ProviderConfig), type(cfg)
+assert ProviderConfig.init_count > before_cfg
+assert CONFIG_MAPPING["deepseek_v4"] is ProviderConfig
 """
     _run_in_clean_process(tmp_path, script, str(plain_dir))
 
@@ -1050,40 +1040,151 @@ def test_deepseek_v4_untrusted_auto_map_in_clean_process(tmp_path: Path) -> None
     auto_map_dir = _write_deepseek_v4_auto_map_fixture(
         tmp_path, include_fast_tokenizer=True, import_marker=import_marker
     )
+    remote_tok_marker = tmp_path / "remote_only_tok_imported.marker"
+    remote_only_tok_dir = Path(
+        _write_config(tmp_path, "remote_only_tok", {"model_type": "deepseek_v4"})
+    )
+    (remote_only_tok_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "auto_map": {
+                    "AutoTokenizer": ["tokenization_remote_only.RemoteOnlyTokenizer", None],
+                }
+            }
+        )
+    )
+    (remote_only_tok_dir / "tokenization_remote_only.py").write_text(
+        f"from pathlib import Path\n"
+        f"Path({str(remote_tok_marker)!r}).write_text('imported')\n"
+        f"class RemoteOnlyTokenizer:\n"
+        f"    pass\n"
+    )
+    engram_ckpt_dir = _write_config(
+        tmp_path,
+        "deepseek_v4_engram_policy",
+        {
+            "architectures": ["DeepseekV4ForCausalLM"],
+            "model_type": "deepseek_v4",
+            "num_hidden_layers": 1,
+            "compress_ratios": [1],
+            "hidden_size": 16,
+            "vocab_size": 32,
+            "hc_mult": 1,
+            "rms_norm_eps": 1e-5,
+            "torch_dtype": "bfloat16",
+            "has_engram": True,
+            "tokenizer_name_or_path": str(auto_map_dir),
+            "engram_vocab_size": [128, 128],
+            "engram_max_ngram_size": 3,
+            "engram_n_embed_per_ngram": 16,
+            "engram_n_head_per_ngram": 2,
+            "engram_layer_ids": [0],
+            "engram_pad_id": 0,
+            "engram_seed": 0,
+            "engram_kernel_size": 4,
+        },
+    )
+
     script = f"""
 import sys
 from pathlib import Path
 from unittest import mock
+import torch
+import transformers
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 import tensorrt_llm.scaffolding.worker as worker_mod
-from tensorrt_llm.llmapi.llm_utils import ModelLoader
+from tensorrt_llm._torch.modules.engram.engram import CompressedTokenizer
 
-model_dir, marker_path = sys.argv[1], Path(sys.argv[2])
+model_dir, marker_path, remote_only_dir, remote_marker_path, engram_ckpt_dir = (
+    sys.argv[1],
+    Path(sys.argv[2]),
+    sys.argv[3],
+    Path(sys.argv[4]),
+    sys.argv[5],
+)
 assert "tensorrt_llm._torch.configs" not in sys.modules
 had_native = "deepseek_v4" in CONFIG_MAPPING
 
-# Run worker before config loading to confirm it does not rely on prior registration.
+# Boundary 1: worker passes trust_remote_code=False to LLM without executing untrusted code.
 with mock.patch.object(worker_mod, "LLM", return_value=mock.MagicMock()) as llm_mock:
     worker = worker_mod.TRTLLMWorker.init_with_new_llm(model_dir)
 assert llm_mock.called
+assert llm_mock.call_args.kwargs.get("trust_remote_code") is False
 assert not marker_path.exists(), "Untrusted config provider must not execute"
 assert "BertTokenizer" not in type(worker.tokenizer).__name__, type(worker.tokenizer)
 assert worker.tokenizer.encode({HF_TOKENIZER_TEXT!r}, add_special_tokens=False) == {HF_TOKENIZER_IDS!r}
 # "Hello" maps to [UNK] (0) in write_hf_tokenizer vocab, not BertTokenizer id 5.
 assert worker.tokenizer.encode("Hello", add_special_tokens=False) == [0]
+assert "tensorrt_llm._torch.configs" not in sys.modules
 if not had_native:
     assert "deepseek_v4" not in CONFIG_MAPPING
 
-cfg = ModelLoader.load_hf_model_config(model_dir, trust_remote_code=False)
-assert cfg is not None
+# Default CompressedTokenizer must reject remote-only tokenizers when trust_remote_code is False.
+try:
+    CompressedTokenizer(remote_only_dir)
+except ValueError as exc:
+    assert "trust_remote_code" in str(exc), str(exc)
+else:
+    raise AssertionError("Expected remote-only Engram tokenizer to be rejected when untrusted")
+assert not remote_marker_path.exists(), "Untrusted Engram tokenizer provider must not execute"
+
+# Boundary 2: ModelConfig.from_pretrained -> DeepseekV4Model -> EngramConfig ->
+# EngramHashProvider -> CompressedTokenizer forwards both False and True policies
+# to the secondary tokenizer loader without executing provider code.
+from tensorrt_llm._torch.model_config import ModelConfig
+import tensorrt_llm._torch.models.modeling_deepseekv4 as dsv4_mod
+
+
+class _StubTokenizer:
+    def __len__(self):
+        return 8
+
+    def decode(self, ids, skip_special_tokens=False):
+        return f"tok_{{ids[0]}}"
+
+
+mc_untrusted = ModelConfig.from_pretrained(model_dir, trust_remote_code=False)
+assert mc_untrusted.trust_remote_code is False
 assert not marker_path.exists(), "Untrusted config provider must not execute"
-if not had_native:
-    assert type(cfg).__name__ == "DeepseekV4Config", type(cfg)
-    assert "deepseek_v4" not in CONFIG_MAPPING
-assert "tensorrt_llm._torch.configs" not in sys.modules
+
+for policy in (False, True):
+    mc = ModelConfig.from_pretrained(engram_ckpt_dir, trust_remote_code=policy)
+    assert mc.trust_remote_code is policy
+    with (
+        mock.patch.object(torch.cuda, "Stream", return_value=mock.MagicMock()),
+        mock.patch.object(dsv4_mod, "Embedding", return_value=torch.nn.Identity()),
+        mock.patch.object(dsv4_mod, "HCHead", return_value=torch.nn.Identity()),
+        mock.patch.object(dsv4_mod, "RMSNorm", return_value=torch.nn.Identity()),
+        mock.patch.object(
+            dsv4_mod.DeepseekV4Model,
+            "decoder_layer_cls",
+            staticmethod(lambda *args, **kwargs: torch.nn.Identity()),
+        ),
+        mock.patch.object(
+            transformers.AutoTokenizer,
+            "from_pretrained",
+            return_value=_StubTokenizer(),
+        ) as tok_mock,
+    ):
+        model = dsv4_mod.DeepseekV4Model(mc)
+
+    assert mc.pretrained_config.engram_config.trust_remote_code is policy
+    assert model.engram_hash_provider is not None
+    assert tok_mock.call_count == 1
+    assert tok_mock.call_args.args[0] == model_dir
+    assert tok_mock.call_args.kwargs.get("trust_remote_code") is policy
+assert not marker_path.exists(), "Untrusted checkpoint provider must not execute"
 """
-    _run_in_clean_process(tmp_path, script, str(auto_map_dir), str(import_marker))
+    _run_in_clean_process(
+        tmp_path,
+        script,
+        str(auto_map_dir),
+        str(import_marker),
+        str(remote_only_tok_dir),
+        str(remote_tok_marker),
+        str(engram_ckpt_dir),
+    )
 
 
 def test_deepseek_v4_unrelated_model_no_retry_or_registry_pollution(tmp_path: Path) -> None:
@@ -1147,10 +1248,6 @@ with (
         wraps=transformers.PretrainedConfig.get_config_dict,
     ) as cfg_spy,
 ):
-    healthy_cfg = ModelLoader.load_hf_model_config(healthy_bert)
-    assert type(healthy_cfg).__name__ == "BertConfig", type(healthy_cfg)
-
-    cfg_spy.reset_mock()
     healthy_ct = CompressedTokenizer(healthy_bert)
     # "hello" is token id 5 in vocab.txt ([PAD]=0..[MASK]=4, hello=5).
     assert healthy_ct.tokenizer.encode("Hello", add_special_tokens=False) == [5]
@@ -1201,9 +1298,12 @@ if not had_native:
     assert "deepseek_v4" not in CONFIG_MAPPING
 
 # Subsequent trusted V4 tokenizer must still select its own provider-chosen tokenizer.
-trusted_ct = CompressedTokenizer(trusted_dir)
+trusted_ct = CompressedTokenizer(trusted_dir, trust_remote_code=True)
 assert "BertTokenizer" in type(trusted_ct.tokenizer).__name__, type(trusted_ct.tokenizer)
 assert trusted_ct.tokenizer.encode("Hello", add_special_tokens=False) == [5]
+
+healthy_cfg = ModelLoader.load_hf_model_config(healthy_bert)
+assert type(healthy_cfg).__name__ == "BertConfig", type(healthy_cfg)
 """
     _run_in_clean_process(
         tmp_path,

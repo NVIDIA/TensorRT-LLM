@@ -579,7 +579,8 @@ class TRTLLMWorker(Worker):
                   kv_cache_config=kv_cache_config,
                   max_batch_size=max_batch_size,
                   max_num_tokens=max_num_tokens,
-                  scheduler_config=scheduler_config)
+                  scheduler_config=scheduler_config,
+                  trust_remote_code=False)
 
         worker = cls(llm, tokenizer)
         worker.own_llm = True

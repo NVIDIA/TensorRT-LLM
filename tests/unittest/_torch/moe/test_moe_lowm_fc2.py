@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The decode-sized CuTe DSL FC2 (decode_moe CUTE_FC2) after the FC1-only trtllm-gen runner vs the runner's own FC2
-cubin: bit-identical un-finalized outputs (gemm2 rows, expert weights, expanded -> permuted index), on the runner's
-routing or a route kernel's tables, eager and replayed in a CUDA graph."""
+cubin: bit-identical un-finalized outputs (gemm2 rows, expert weights, expanded -> permuted index), for the NVFP4 and
+the MXFP4 x MXFP8 runners, on the runner's routing or a route kernel's tables, eager and replayed in a CUDA graph."""
 
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -605,3 +605,166 @@ def test_cute_fc2_opt_in_matches_the_fc2_cubin(num_tokens, inter, local_offset, 
         expected = cubin.forward(inputs, tactic=tactic, **table_kwargs)
         _assert_same_table_rows(captured, expected, table_kwargs, num_tokens, shape.top_k)
         calls.clear()
+
+
+# An MXFP4 x MXFP8 MoE (the DSpark draft MoE's format), all experts local: 768 intermediate columns take more K tiles
+# than the kernel's five K stages; the FC2 cubins' 256 / 512-column K tiles leave a zero-filled tail.
+_MX = _Shape(32, 32, 1024, 768, 4, 4)
+
+
+def _mx_inputs(m, shape):
+    """MxE4m3MxE2m1BlockScaleMoERunner inputs: MXFP8 activations, MXFP4 experts, and the top-k routes."""
+    torch.manual_seed(29 + shape.inter)
+    dev = "cuda"
+    e, hidden, inter = shape.local, shape.hidden, shape.inter
+
+    def ue8m0(*size):  # 2^-9 .. 2^8
+        return torch.randint(118, 136, size, dtype=torch.uint8, device=dev)
+
+    def packed(*size):
+        return torch.randint(0, 256, size, dtype=torch.uint8, device=dev)
+
+    x = torch.randn(m, hidden, device=dev).to(torch.float8_e4m3fn)
+    ids = torch.stack([torch.randperm(e, device=dev)[: shape.top_k] for _ in range(m)]).int()
+    w = torch.softmax(torch.randn(m, shape.top_k, device=dev), -1).to(torch.bfloat16)
+    return [
+        None, None, x, ue8m0(m * hidden // 32),
+        packed(e, 2 * inter, hidden // 2), ue8m0(e, 2 * inter, hidden // 32),
+        None, None, None, torch.full((e,), 10.0, device=dev),
+        packed(e, hidden, inter // 2), ue8m0(e, hidden, inter // 32), None,
+        w, ids,
+    ]  # fmt: skip
+
+
+@_datacenter_fc2
+@pytest.mark.parametrize("inter,valid_inter", [(640, 640), (768, 768), (768, 736)])
+@torch.inference_mode()
+def test_mx_cute_fc2_matches_the_fc2_cubin(inter, valid_inter, monkeypatch):
+    """The MXFP4 x MXFP8 runner's un-finalized calls (``mxe4m3_mxe2m1_block_scale_moe_runner_ext``) with
+    ``cute_fc2_rows``: the CuTe FC2 in ``mx`` mode after the FC1-only ``run_moe_ext``, bit for bit the FC2 cubin."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import MxE4m3MxE2m1BlockScaleMoERunner
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+    monkeypatch.setenv("TLLM_USE_FINE_GRAINED_SYNC", "0")
+    m, shape = 6, _MX._replace(inter=inter)
+    inputs = _mx_inputs(m, shape)
+    if valid_inter < inter:
+        # Keep the invalid FC2 weights nonzero to expose a missing K-tail mask.
+        inputs[10][..., valid_inter // 2 :].fill_(0x77)
+
+    def runner(cute_fc2_rows):
+        return MxE4m3MxE2m1BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, inter, None, valid_inter, 0, shape.local, None, 1, 0,
+            do_finalize=False, cute_fc2_rows=cute_fc2_rows,
+        )  # fmt: skip
+
+    cute, cubin = runner(16), runner(0)
+    kernel_runner = cute.get_runner()
+    tactics = [
+        list(t)
+        for t in kernel_runner.get_valid_configs(
+            shape.top_k, shape.hidden, inter, shape.local, m, shape.hidden, valid_inter
+        )
+        if t[0] == _TILE
+        and decode_moe.cute_fc2_reproduces(kernel_runner.get_gemm2_kernel_options(*t), mx=True)
+    ]
+    assert tactics, "no tile-8 tactic whose MXFP4 x MXFP8 FC2 cubin the CuTe FC2 reproduces"
+    calls = []
+    run_cute_fc2 = decode_moe.run_cute_fc2
+    monkeypatch.setattr(
+        decode_moe, "run_cute_fc2", lambda *a, **kw: calls.append(1) or run_cute_fc2(*a, **kw)
+    )
+    for tactic in tactics:
+        ref = cubin.forward(inputs, tactic=tactic)
+        assert not calls
+        got = cute.forward(inputs, tactic=tactic)
+        assert len(calls) == 1
+        calls.clear()
+        torch.cuda.synchronize()
+        _assert_same_expert_rows(got, ref)
+
+
+@_datacenter_fc2
+@pytest.mark.parametrize("local_experts", [2, 3, 16])
+@torch.no_grad()
+def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts):
+    from tensorrt_llm._torch.attention.kernels.blackwell.dspark.draft_routing import (
+        dspark_draft_route_mxfp8,
+    )
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        mxe4m3_mxe2m1_block_scale_moe_runner_ext as op,
+    )
+
+    monkeypatch.setenv("TLLM_USE_FINE_GRAINED_SYNC", "0")
+    m, offset = 5, 16
+    shape = _MX._replace(num_experts=128, local=local_experts, inter=512, top_k=3)
+    inputs = _mx_inputs(m, shape)
+    logits = torch.full((m, shape.num_experts), -12.0, device="cuda", dtype=torch.float32)
+    # Deliberately route position 0 to a remote expert for every token.
+    logits[:, [0, offset, offset + 1]] = torch.tensor([9.0, 5.0, 3.0], device="cuda")
+    bias = torch.zeros(shape.num_experts, device="cuda", dtype=torch.float32)
+    ids, weights, x, scale, tables = dspark_draft_route_mxfp8(
+        logits,
+        bias,
+        torch.randn(m, shape.hidden, device="cuda", dtype=torch.bfloat16),
+        shape.top_k,
+        _DSV41_ROUTED_SCALE,
+        torch.bfloat16,
+        local_experts=(offset, shape.local),
+        routing_tiles=(_TILE,),
+    )
+    assert tables is not None
+    inputs[2:4] = [x, scale.flatten()]
+    inputs[-2:] = [weights, ids]
+    args = (
+        *inputs[:13], shape.num_experts, shape.top_k, 1, 1, shape.inter, None, None,
+        offset, shape.local, _DSV41_ROUTED_SCALE, 2, 0,
+    )  # fmt: skip
+
+    def choose_tile(name, runners, tuning_config, input_tensors):
+        (runner,) = runners
+        tactic = next(t for t in runner.get_valid_tactics(input_tensors, None) if t[0] == _TILE)
+        return runner, list(tactic)
+
+    monkeypatch.setattr(AutoTuner.get(), "choose_one", choose_tile)
+    routes = dict(topk_weights=weights, topk_ids=ids)
+    table_kwargs = dict(routing_tables=tables, routing_tiles=[_TILE])
+    input_weights = weights.clone()
+    native = op(*args, False, **routes)
+    tabled = op(*args, False, **routes, **table_kwargs)
+    expected_local = (ids >= offset) & (ids < offset + shape.local)
+    assert expected_local.any() and not expected_local.all()
+    assert torch.equal(native[2] >= 0, expected_local)
+    if local_experts <= shape.top_k:
+        assert torch.equal(tabled[2], native[2])
+    else:
+        assert tabled[2].shape == (0, _TILE)
+    _assert_same_table_rows(tabled, native, table_kwargs, m, shape.top_k)
+    for result in (native, tabled):
+        assert result[1].shape == (0, shape.top_k)
+    torch.testing.assert_close(weights, input_weights, rtol=0, atol=0)
+    for kwargs in ({}, table_kwargs):
+        torch.library.opcheck(op, (*args, False), routes | kwargs, test_utils=("test_faketensor",))
+
+    (expected,) = op(*args, True, **routes)
+    if local_experts <= shape.top_k:
+        (fallback,) = op(*args, True, **routes, **table_kwargs)
+        torch.testing.assert_close(fallback, expected, rtol=0, atol=0)
+    output = torch.full_like(expected, float("nan"))
+    buffered = routes | dict(output=output)
+    # SchemaCheckMode uses allclose to detect mutations, but CUDA allclose
+    # cannot compare the FP8 activations. Only cast the comparison operands.
+    allclose = torch.allclose
+
+    def allclose_with_float8(actual, expected, *compare_args, **compare_kwargs):
+        if actual.dtype == expected.dtype == torch.float8_e4m3fn:
+            actual, expected = actual.float(), expected.float()
+        return allclose(actual, expected, *compare_args, **compare_kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "allclose", allclose_with_float8)
+        torch.library.opcheck(op, (*args, True), buffered, test_utils=("test_schema",))
+    (placeholder,) = op(*args, True, **buffered)
+    assert placeholder.numel() == 0
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)

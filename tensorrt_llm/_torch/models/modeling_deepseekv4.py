@@ -3288,6 +3288,7 @@ class DeepseekV4Model(DecoderModel):
                 hc_mult=config.hc_mult,
                 norm_eps=config.rms_norm_eps,
                 dtype=config.torch_dtype,
+                trust_remote_code=model_config.trust_remote_code,
             )
             self.engram_hash_provider = EngramHashProvider(engram_config)
             self.engram_layer_ids = engram_config.layer_ids
@@ -3548,6 +3549,7 @@ class DeepseekV4Model(DecoderModel):
             request_ids=attn_metadata.request_ids,
             seq_lens_host=attn_metadata.seq_lens,
             max_seq_len=getattr(attn_metadata.kv_cache_manager, "max_seq_len", None),
+            graph_shape=getattr(attn_metadata, "is_cuda_graph", False),
             **({"token_mask": token_mask} if token_mask is not None else {}),
         )
 

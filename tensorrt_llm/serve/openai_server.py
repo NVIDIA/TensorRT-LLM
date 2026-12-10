@@ -1674,29 +1674,37 @@ class OpenAIServer(_VideoRoutesMixin):
         stack mode, source paths, and each request makes every rank build a
         report next to its executor loop. The route therefore takes the
         runtime-control request signing, like ``/memory_status``, and exists
-        only when ``memory_monitor_config`` selects full mode (the
-        arguments fold ``TLLM_MEM_MONITOR`` into it) and a runtime-control
-        key is set. Sleep mode is not needed. The key is the
-        server's ``runtime_control_api_key`` or, failing that,
+        only when full mode is requested (for LLM, via
+        ``memory_monitor_config``, which folds ``TLLM_MEM_MONITOR`` into it;
+        for VisualGen, via ``TLLM_MEM_MONITOR``) and a runtime-control key is
+        set. Sleep mode is not needed. The key is the server's
+        ``runtime_control_api_key`` or, failing that,
         ``TRTLLM_RUNTIME_CONTROL_API_KEY``. With several frontends the route
         is not served, since each frontend keeps its own replay cache. The
         frontend is rank 0 and serves every rank's report, so
         ``TLLM_MEM_MONITOR_RANKS`` does not decide whether it exists.
         """
-        from tensorrt_llm._torch.memory.monitor.settings import full_mode_in
+        from tensorrt_llm._torch.memory.monitor.settings import (
+            full_mode_in, full_mode_requested)
 
-        args = self.generator.args
-        if not full_mode_in(getattr(args, "memory_monitor_config", None)):
+        args = getattr(self.generator, "args", None)
+        is_visual_gen = getattr(self, "_is_visual_gen", False)
+        if is_visual_gen:
+            if not full_mode_requested():
+                return
+        elif not full_mode_in(getattr(args, "memory_monitor_config", None)):
             return
         api_key = (self._runtime_control_api_key
                    or os.getenv("TRTLLM_RUNTIME_CONTROL_API_KEY"))
         if not api_key:
+            api_name = ("VisualGen.get_memory_report()"
+                        if is_visual_gen else "LLM.get_memory_report()")
             logger.info(
                 "GET /memory_report is not served: set "
                 "TRTLLM_RUNTIME_CONTROL_API_KEY to serve it with signed "
-                "requests. LLM.get_memory_report() returns the same reports.")
+                f"requests. {api_name} returns the same reports.")
             return
-        if args.num_serve_frontends > 1:
+        if getattr(args, "num_serve_frontends", 1) > 1:
             logger.info(
                 "GET /memory_report is not served with num_serve_frontends > "
                 "1: request signing keeps its replay cache per frontend.")
@@ -2037,6 +2045,7 @@ class OpenAIServer(_VideoRoutesMixin):
         self.app.add_api_route("/v1/videos/{video_id}",
                                self.delete_video,
                                methods=["DELETE"])
+        self._register_memory_report_route()
 
     async def data_transceiver_state(self) -> JSONResponse:
         """Return the serialized DataTransceiverState as base64-encoded JSON."""
@@ -3662,7 +3671,10 @@ class OpenAIServer(_VideoRoutesMixin):
                 gather_generation_logits=self.generator.args.
                 gather_generation_logits,
                 backend=self.generator.args.backend,
-                materialize_logit_bias=not self._takes_request_data())
+                materialize_logit_bias=not self._takes_request_data(),
+                # The generator that takes request data is the external-engine
+                # facade (ServeEngineLLM).
+                external_engine=self._takes_request_data())
             if not self._takes_request_data():
                 add_thinking_budget_logits_processor(
                     sampling_params,
@@ -3707,6 +3719,10 @@ class OpenAIServer(_VideoRoutesMixin):
                         prompt_token_ids=prompt_token_ids)
                 else:
                     tokens_prompt = prompt
+                if (postproc_args.echo
+                        and sampling_params.prompt_logprobs is not None):
+                    postproc_args.prompt_token_ids = list(
+                        tokens_prompt["prompt_token_ids"])
 
                 promise = self.generator.generate_async(
                     inputs=tokens_prompt,

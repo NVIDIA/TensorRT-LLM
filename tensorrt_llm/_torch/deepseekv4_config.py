@@ -181,8 +181,6 @@ def resolve_deepseek_v4_config(
     pretrained_model_name_or_path: str | PathLike[str],
     *,
     trust_remote_code: bool = False,
-    config_dict: dict[str, Any] | None = None,
-    require_bare_config_error: bool = False,
 ) -> DeepseekV4Config | None:
     """Return a local DeepseekV4Config when Hugging Face has no applicable provider.
 
@@ -191,28 +189,23 @@ def resolve_deepseek_v4_config(
     Face when: (1) ``deepseek_v4`` is already in ``CONFIG_MAPPING``, (2)
     ``config.json`` cannot be read or its ``model_type`` is not
     ``"deepseek_v4"``, (3) the checkpoint declares ``auto_map["AutoConfig"]``
-    and ``trust_remote_code`` is ``True``, or (4) ``require_bare_config_error``
-    is ``True`` and bare ``PretrainedConfig.from_dict`` does not raise the
-    missing ``max_position_embeddings`` ``AttributeError``.
+    and ``trust_remote_code`` is ``True``, or (4) bare
+    ``PretrainedConfig.from_dict`` does not reproduce the missing
+    ``max_position_embeddings`` ``AttributeError``.
 
     Args:
         pretrained_model_name_or_path: Local checkpoint path or Hub model id.
         trust_remote_code: Whether the caller allows checkpoint ``auto_map`` code.
-        config_dict: Pre-parsed ``config.json`` dictionary, if already loaded.
-        require_bare_config_error: When ``True``, only return a fallback config
-            if ``PretrainedConfig.from_dict`` reproduces the bare-config
-            ``max_position_embeddings`` ``AttributeError``.
     """
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
     if "deepseek_v4" in CONFIG_MAPPING:
         return None
 
-    if config_dict is None:
-        try:
-            config_dict, _ = PretrainedConfig.get_config_dict(pretrained_model_name_or_path)
-        except (OSError, ValueError):
-            return None
+    try:
+        config_dict, _ = PretrainedConfig.get_config_dict(pretrained_model_name_or_path)
+    except (OSError, ValueError):
+        return None
 
     if config_dict.get("model_type") != "deepseek_v4":
         return None
@@ -222,17 +215,13 @@ def resolve_deepseek_v4_config(
     if has_remote_config and trust_remote_code:
         return None
 
-    if require_bare_config_error:
-        try:
-            PretrainedConfig.from_dict(dict(config_dict))
-        except AttributeError as bare_exc:
-            if (
-                bare_exc.name != "max_position_embeddings"
-                or type(bare_exc.obj) is not PretrainedConfig
-            ):
-                return None
-        else:
+    try:
+        PretrainedConfig.from_dict(dict(config_dict))
+    except AttributeError as bare_exc:
+        if bare_exc.name != "max_position_embeddings" or type(bare_exc.obj) is not PretrainedConfig:
             return None
+    else:
+        return None
 
     config_copy = dict(config_dict)
     config_copy["_name_or_path"] = str(pretrained_model_name_or_path)
@@ -269,7 +258,6 @@ def auto_tokenizer_from_pretrained(
         fallback_config = resolve_deepseek_v4_config(
             pretrained_model_name_or_path,
             trust_remote_code=bool(kwargs.get("trust_remote_code", False)),
-            require_bare_config_error=True,
         )
         if fallback_config is None:
             raise
