@@ -54,16 +54,10 @@ import random
 import re
 
 import pytest
-import torch
-from utils.util import skip_num_gpus_less_than
+from utils.util import skip_num_gpus_less_than, skip_pre_blackwell
 
 from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
-
-_skip_non_b200 = pytest.mark.skipif(
-    not torch.cuda.is_available() or "NVIDIA B200" not in torch.cuda.get_device_name(0),
-    reason="The Kimi KV-cache cancellation test is calibrated for B200",
-)
 
 NUM_DISTINCT_TAGS = 100
 TAG_DIGITS = 10
@@ -289,7 +283,7 @@ async def _send_one(
     return None
 
 
-@_skip_non_b200
+@skip_pre_blackwell
 @skip_num_gpus_less_than(4)
 @pytest.mark.asyncio(loop_scope="module")
 async def test_no_kv_cache_contamination_under_cancel(server: RemoteOpenAIServer, model_name: str):
@@ -377,7 +371,7 @@ async def test_no_kv_cache_contamination_under_cancel(server: RemoteOpenAIServer
     )
 
 
-@_skip_non_b200
+@skip_pre_blackwell
 @skip_num_gpus_less_than(4)
 @pytest.mark.asyncio(loop_scope="module")
 async def test_no_kv_cache_contamination_number_set_probe(
