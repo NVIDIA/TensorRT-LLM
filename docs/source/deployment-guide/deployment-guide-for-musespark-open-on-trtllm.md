@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 ## Introduction
 
-This deployment guide provides step-by-step instructions for running the Muse Spark Open (816B-A42B) model using TensorRT LLM on NVIDIA Blackwell GPUs. The deployment configuration in this guide was validated on NVIDIA GB300 NVL GPUs. It covers preparing the model weights, configuring TensorRT LLM parameters, launching the server on a single 4-GPU node, and validating inference output.
+This deployment guide provides step-by-step instructions for running the Muse Spark Open (816B-A42B) model using TensorRT LLM on NVIDIA Blackwell GPUs. The deployment configuration in this guide was validated on NVIDIA GB300 NVL GPUs and also runs unchanged on NVIDIA B200 GPUs. It covers preparing the model weights, configuring TensorRT LLM parameters, launching the server on a single 4-GPU node, and validating inference output.
 
 Muse Spark Open is a large multimodal sparse Mixture-of-Experts (MoE) model. Its 62 decoder layers are all sparse: each MoE block routes every token to 8 of 256 experts, with no shared expert. Attention interleaves two window regimes in a repeating 3:1 pattern — three sliding-window layers (2,048-token window) followed by one full-attention layer (46 sliding-window and 16 full-attention layers in total) — with 128 query heads of head dimension 64 grouped over 16 KV heads. The model applies final logit softcapping (20.0), uses a 202,048-token vocabulary, and supports context lengths up to 1M tokens (`max_position_embeddings: 1048576`). The published checkpoint quantizes the routed-expert weights to NVFP4 (group size 16, via ModelOpt); the attention projections, the LM head, and the first and last decoder layers stay in BF16.
 
@@ -17,7 +17,7 @@ The configuration walkthrough focuses on the validated aggregated serving deploy
 
 ## Prerequisites
 
-* GPU: 4x NVIDIA Blackwell GPUs (`SM100` family) on one node. The configuration in this guide was validated on GB300 NVL GPUs (`SM103`).
+* GPU: 4x NVIDIA Blackwell GPUs (`SM100` family) on one node. The configuration in this guide was validated on GB300 NVL GPUs (`SM103`) and B200 GPUs (`SM100`). B200 has less memory per GPU, which mainly limits the KV cache and speculative decoding (see [Feature Support Notes](#feature-support-notes)).
 * OS: Linux
 * Drivers: CUDA Driver 580 or later
 * Container runtime with NVIDIA GPU support
@@ -31,10 +31,12 @@ The examples below use `/path/to/musespark-open-checkpoint` — replace it with 
 
 ## Feature Support Notes
 
-* **Blackwell (`SM100` family) GPUs are supported.** The results and constraints in this guide were validated on GB300 NVL (`SM103`).
+* **Blackwell (`SM100` family) GPUs are supported.** The results and constraints in this guide were validated on GB300 NVL (`SM103`). The recommended configuration below also runs unchanged on 4x B200 (`SM100`), with the same GSM8K accuracy (94.5 against 94.8 on GB300, within run-to-run variation). Two differences matter on B200:
+  * **KV-cache capacity.** B200 has about 180 GiB per GPU, against about 280 GiB on GB300, and the weights take about 132 GiB per GPU on both. On B200 the KV cache therefore gets about 30 GiB per GPU, about 2.4 million tokens, instead of about 108 GiB. With 8,192-token prompts and 1,024-token outputs the cache is full at about 256 concurrent requests; further requests wait for KV-cache space, which raises their time to first token.
+  * **Kernel fusions.** Two fused kernels used on `SM103`, the MoE expert finalize fused with the tensor-parallel all-reduce and a fused layer-boundary kernel, are not used on `SM100`, which runs the unfused equivalents.
 * **Aggregated serving with TP4/EP4 is the validated deployment.** Attention runs tensor-parallel (`enable_attention_dp: false`) and the 256 experts shard 4-way (`moe_expert_parallel_size: 4`).
 * **The model runs on the KV cache manager v2**, the default; setting `kv_cache_config.use_kv_cache_manager_v2: false` is refused.
-* **FP8 KV cache is required with chunked prefill or KV reuse on `SM103`.** For head dimension 64 on `SM103`, the fused paged-context FMHA kernel exists only for the FP8 KV-cache dtype. Paged-context FMHA is exercised whenever a request enters attention with a non-zero cached prefix — chunked prefill, KV-cache block reuse, or speculative draft verification — so those features require `kv_cache_config.dtype: fp8` on `SM103`; a 16-bit KV cache in that combination is refused rather than risking silent accuracy loss. The recommended configuration below satisfies this.
+* **FP8 KV cache is required with chunked prefill or KV reuse on `SM103`.** For head dimension 64 on `SM103`, the fused paged-context FMHA kernel exists only for the FP8 KV-cache dtype. Paged-context FMHA is exercised whenever a request enters attention with a non-zero cached prefix — chunked prefill, KV-cache block reuse, or speculative draft verification — so those features require `kv_cache_config.dtype: fp8` on `SM103`; a 16-bit KV cache in that combination is refused rather than risking silent accuracy loss. The recommended configuration below satisfies this. On `SM100` a 16-bit KV cache is not refused and works with chunked prefill and block reuse, but it holds far fewer tokens: on B200 it leaves about 6 GiB per GPU for the full-attention layers' KV cache, about 0.4 million tokens. Keep `kv_cache_config.dtype: fp8` there as well.
 * **CUDA graphs and the overlap scheduler are enabled** (`disable_overlap_scheduler: false`, `cuda_graph_config.max_batch_size: 256` with `enable_padding: true`).
 * **Chunked prefill is supported and enabled** (`enable_chunked_prefill: true`).
 * **KV-cache block reuse is supported and enabled** (`enable_block_reuse: true`, `enable_partial_reuse: true`).
@@ -110,7 +112,7 @@ EOF
 
 Notes:
 
-* `kv_cache_config.dtype: fp8` is required on `SM103` whenever chunked prefill or block reuse is enabled (see Feature Support Notes).
+* `kv_cache_config.dtype: fp8` is required on `SM103` whenever chunked prefill or block reuse is enabled, and recommended on `SM100` for KV-cache capacity (see Feature Support Notes).
 * `max_seq_len: 49152` is the validated serving window; the model itself supports up to 1M tokens of context. Longer windows need proportionally more KV-cache memory.
 
 ### Launch the TensorRT LLM Server
@@ -170,7 +172,7 @@ These options are set within the YAML file passed to `trtllm-serve` via the `--c
 #### `attn_backend` / `allreduce_strategy` / `moe_config.backend`
 
 * **Description:** The validated configuration uses the `TRTLLM` attention backend, `NCCL` all-reduce, and the `TRTLLM` MoE backend.
-* **`allreduce_strategy`:** For this model, `AUTO` (the default) is replaced by `NCCL`, `NCCL_SYMMETRIC` is rejected, and any other value is used as given.
+* **`allreduce_strategy`:** For this model, `AUTO` (the default) is replaced by `NCCL`, `NCCL_SYMMETRIC` is rejected, and any other value is used as given. Its NCCL all-reduce runs with NCCL graph mixing enabled by default; setting `NCCL_GRAPH_MIXING_SUPPORT=0` is not safe with `musespark-open.yaml`, because eager prefill steps can overlap captured decode graphs on the same communicator.
 
 #### `trust_remote_code`
 
@@ -196,9 +198,11 @@ speculative_config:
   speculative_model: nvidia/Muse-Spark-Open-816B-A42B-DFlash2
 ```
 
-The drafter keeps a context buffer for every batch slot, sized for `max_seq_len`. With the recommended configuration (`max_batch_size: 256`, `max_seq_len: 49152`) it takes about 60 GiB per GPU, which comes out of the KV cache: on one GB300 node the KV cache shrinks from about 108 GiB to about 50 GiB per GPU. Lowering `max_batch_size` or `max_seq_len` shrinks the buffer proportionally. With this configuration the drafter measured a mean acceptance length of 4.25 tokens per step on coding prompts at temperature 0.
+The drafter keeps a context buffer, sized for `max_seq_len`, for every request slot of the executor, and the executor keeps twice `max_batch_size` plus one request slots. At `max_seq_len: 49152` each slot takes about 0.23 GiB per GPU, so every unit of `max_batch_size` adds about 0.47 GiB per GPU, and that memory comes out of the KV cache. At the recommended `max_batch_size: 256` the buffer would take about 120 GiB per GPU, most of the memory left after the weights even on GB300, so lower `max_batch_size` (or `max_seq_len`) when you add the drafter, and set `cuda_graph_config.max_batch_size` to the same value. On B200 the buffer fits up to `max_batch_size: 48` at `max_seq_len: 49152`, which leaves about 6 GiB per GPU for the KV cache; `max_batch_size: 32` leaves about 12 GiB. To keep `max_batch_size: 64`, halve `max_seq_len` to 24576, which also leaves about 12 GiB. On GB300 the drafter measured a mean acceptance length of 4.25 tokens per step on coding prompts at temperature 0.
 
 DFlash requires the `TRTLLM` attention backend for the target model — the backend the validated aggregated recipe above already ships; a FlashInfer-attention configuration is refused at startup.
+
+When you add a `speculative_config` (DFlash2 or SA), also remove `guided_decoding_backend` from the configuration unless requests need structured output. With speculative decoding the guided decoder runs on every step, even for requests without a grammar, and under heavy load (hundreds of concurrent requests) the server can stop making progress. The recommended configuration enables `xgrammar`, so this applies to the overlay above.
 
 Draft-token acceptance is strict: an accepted token is exactly the token the target model emits at that position. At temperature 0, completions still often differ from the same server with speculation off: draft verification runs the target model through a different attention path than one-token decoding, and the resulting small numeric differences flip which of two near-tied candidate tokens wins. Near-ties are common in this model's reasoning text, so the greedy text often diverges early in the reasoning. KV-cache prefix reuse and batch composition change temperature-0 completions in the same way; at temperature > 0 the effect disappears into ordinary sampling variation.
 
@@ -401,7 +405,8 @@ Before running the benchmark, adjust `ISL` and `OSL` for the server configuratio
 ## Troubleshooting Tips
 
 * **Startup fails with a paged-context FMHA error naming head dimension 64 on `SM103`:** chunked prefill, KV-cache block reuse, and speculative decoding require the FP8 KV cache for this model on `SM103` (`kv_cache_config.dtype: fp8`); a 16-bit KV cache in that combination is refused by design. Either keep the FP8 KV cache (recommended) or disable chunked prefill, block reuse, and speculative decoding.
-* **CUDA out-of-memory errors:** Reduce `kv_cache_config.free_gpu_memory_fraction`, `max_batch_size`, or `max_seq_len`.
+* **CUDA out-of-memory errors:** Reduce `kv_cache_config.free_gpu_memory_fraction`, `max_batch_size`, or `max_seq_len`. With DFlash2 on B200, see the batch sizes in [Speculative Decoding](#speculative-decoding).
+* **The server stops making progress (0 % GPU utilization) with speculative decoding:** if the configuration also sets `guided_decoding_backend`, remove it unless requests need structured output (see [Speculative Decoding](#speculative-decoding)).
 * **Disaggregated serving produces attention-kernel errors:** Set `TLLM_FMHA_LIBS=-fallback` in the server environment for the affected configuration.
 * **Startup refuses the cache transceiver configuration:** keep the defaults (`backend: NIXL`, `transceiver_runtime: PYTHON`); the model needs the KV cache manager v2, and disaggregated serving supports it only on that route.
 * **Model fails to load:** Make sure the checkpoint path is a complete Hugging Face-format Muse Spark Open checkpoint with its tokenizer and processor files.

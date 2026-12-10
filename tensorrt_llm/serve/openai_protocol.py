@@ -60,12 +60,15 @@ from tensorrt_llm.kv_hints.protocol import admit_kv_hints
 from tensorrt_llm.llmapi import ConversationParams as LlmConversationParams
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import DisaggScheduleStyle, GuidedDecodingParams
-from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning_parser import (IdentityReasoningParser,
+                                                  ReasoningParserFactory)
+from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import (EmbeddingBias, SamplingParams,
                                           check_logprobs_limit,
                                           validate_thinking_token_budget)
 from tensorrt_llm.scheduling_params import AgentHierarchy
-from tensorrt_llm.serve.serving_extensions import structured_output_format_for
+from tensorrt_llm.serve.serving_extensions import (structured_output_format_for,
+                                                   validate_tools_for)
 from tensorrt_llm.visual_gen.params import MediaRole
 
 _LOGIT_BIAS_MIN = -100.0
@@ -102,8 +105,13 @@ def ensure_request_chat_template_allowed(request: Any,
 
 def _logit_bias_to_embedding_bias(
         logit_bias: Optional[Dict[str, float]],
-        vocab_size: Optional[int]) -> Optional[EmbeddingBias]:
-    """Convert OpenAI logit_bias dict to sparse embedding_bias for sampling."""
+        vocab_size: Optional[int],
+        materialize: bool = True) -> Optional[EmbeddingBias]:
+    """Convert OpenAI logit_bias dict to sparse embedding_bias for sampling.
+
+    With ``materialize=False`` the dict is only validated and None is returned,
+    for a generator that takes ``logit_bias`` as data.
+    """
     if logit_bias is None:
         return None
     if vocab_size is None:
@@ -115,7 +123,8 @@ def _logit_bias_to_embedding_bias(
     elif vocab_size <= 0:
         raise ValueError("vocab_size must be positive when logit_bias is used")
 
-    embedding_bias_dict = {}
+    embedding_bias_dict: Optional[Dict[int,
+                                       float]] = {} if materialize else None
 
     # Apply biases for specified token IDs
     for token_str, bias in logit_bias.items():
@@ -144,9 +153,12 @@ def _logit_bias_to_embedding_bias(
             raise ValueError(
                 f"logit_bias value for token ID {token_id} must be in "
                 f"[{_LOGIT_BIAS_MIN:g}, {_LOGIT_BIAS_MAX:g}]")
-        embedding_bias_dict[
-            token_id] = bias_value  # if several keys resolve to same token_id, last one wins
+        if embedding_bias_dict is not None:
+            embedding_bias_dict[
+                token_id] = bias_value  # if several keys resolve to same token_id, last one wins
 
+    if embedding_bias_dict is None:
+        return None
     return tuple(
         sorted(embedding_bias_dict.items(),
                key=lambda idx_and_val: idx_and_val[0]))
@@ -740,9 +752,20 @@ def _response_format_to_guided_decoding_params(
         if stag_format is None:
             return guided_decoding_params
     else:
-        # Force thinking and then trigger user constraint
+        kwargs = chat_template_kwargs if isinstance(chat_template_kwargs,
+                                                    dict) else None
         parser = ReasoningParserFactory.create_reasoning_parser(
-            reasoning_parser)
+            reasoning_parser, chat_template_kwargs=kwargs)
+        vals = ((kwargs or {}).get("thinking"), (kwargs
+                                                 or {}).get("enable_thinking"))
+        starts_in_reasoning = getattr(parser, "reasoning_at_start", True)
+        if isinstance(getattr(parser, "_parser", None),
+                      IdentityReasoningParser):
+            starts_in_reasoning = False
+        if (any(v is False for v in vals) and not any(v is True for v in vals)
+                and not starts_in_reasoning):
+            return guided_decoding_params
+        # Force thinking and then trigger user constraint
         stag_format = {
             "type":
             "sequence",
@@ -767,6 +790,7 @@ def _response_format_to_guided_decoding_params(
 def _response_format_text_config_to_guided_decoding_params(
     text_format: Optional[ResponseFormatTextConfig],
     reasoning_parser: Optional[str] = None,
+    chat_template_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Optional[GuidedDecodingParams]:
     if text_format is None:
         return None
@@ -775,7 +799,9 @@ def _response_format_text_config_to_guided_decoding_params(
                                  json_schema=getattr(text_format, "schema_",
                                                      None))
     return _response_format_to_guided_decoding_params(
-        resp_format, reasoning_parser=reasoning_parser)
+        resp_format,
+        reasoning_parser=reasoning_parser,
+        chat_template_kwargs=chat_template_kwargs)
 
 
 def _record_sampling_params_request_fields(
@@ -796,7 +822,7 @@ class CompletionRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/completions/create
     model: str
-    prompt: Union[List[int], List[List[int]], str, List[str]]
+    prompt: Optional[Union[List[int], List[List[int]], str, List[str]]] = None
     best_of: Optional[int] = None
     echo: Optional[bool] = False
     frequency_penalty: Optional[float] = 0.0
@@ -879,13 +905,26 @@ class CompletionRequest(OpenAIBaseModel):
         default=None,
         description=("Parameters for multi-turn conversation routing"),
     )
+    prompt_embeds: Optional[Union[str, List[str]]] = Field(
+        default=None,
+        repr=False,
+        description=(
+            "Prompts given as precomputed input embeddings: each entry is a "
+            "base64 torch.save of a [num_tokens, hidden_size] float16, "
+            "bfloat16 or float32 tensor, one row per prompt position, equal to "
+            "the output of the model's input embedding module. Served before "
+            "any `prompt` entries. Requires the server flag "
+            "--enable_prompt_embeds."),
+    )
 
     # doc: end-completion-extra-params
 
     def to_sampling_params(self,
                            vocab_size: Optional[int] = None,
                            gather_generation_logits: bool = False,
-                           backend: Optional[str] = None) -> SamplingParams:
+                           backend: Optional[str] = None,
+                           materialize_logit_bias: bool = True,
+                           external_engine: bool = False) -> SamplingParams:
         sampling_logprobs = None
         if self.logprobs:
             if backend == "pytorch" or gather_generation_logits:
@@ -895,10 +934,40 @@ class CompletionRequest(OpenAIBaseModel):
                     "`logprobs` must be 1 or `gather_generation_logits` must be `True` to use `logprobs` > 1"
                 )
 
+        # As in the OpenAI API, an echoed prompt reports its logprobs too, on
+        # PyTorch, where context logits are available on demand.
+        echo_prompt_logprobs = (self.echo and backend == "pytorch"
+                                and sampling_logprobs is not None)
+        # Not on disaggregated workers: a generation-only worker runs no
+        # prefill, and a context-only worker's logprobs are dropped when its
+        # response is handed to the generation worker, so computing them would
+        # only cost it its KV cache reuse.
+        is_disagg_worker = (self.disaggregated_params is not None
+                            and self.disaggregated_params.request_type
+                            in ("context_only", "generation_only"))
+        if echo_prompt_logprobs and is_disagg_worker:
+            logger.warning_once(
+                "Echoed /v1/completions prompts get no prompt logprobs in "
+                "disaggregated serving; only the generated tokens' logprobs "
+                "are returned.",
+                key="completion_echo_prompt_logprobs_disaggregated")
+            echo_prompt_logprobs = False
+        # Nor from an external engine (trtllm.engine.v1): whether it returns
+        # prompt logprobs, and for the whole prompt, depends on the
+        # capabilities it declares, and a request beyond them fails.
+        if echo_prompt_logprobs and external_engine:
+            logger.warning_once(
+                "Echoed /v1/completions prompts get no prompt logprobs from an "
+                "external engine; only the generated tokens' logprobs are "
+                "returned.",
+                key="completion_echo_prompt_logprobs_external_engine")
+            echo_prompt_logprobs = False
         sampling_params = SamplingParams(
             best_of=self.best_of,
             frequency_penalty=self.frequency_penalty,
             logprobs=sampling_logprobs,
+            prompt_logprobs=(sampling_logprobs
+                             if echo_prompt_logprobs else None),
             max_tokens=self.max_tokens,
             n=self.n,
             presence_penalty=self.presence_penalty,
@@ -933,7 +1002,7 @@ class CompletionRequest(OpenAIBaseModel):
 
             # logits_bias
             embedding_bias=_logit_bias_to_embedding_bias(
-                self.logit_bias, vocab_size),
+                self.logit_bias, vocab_size, materialize_logit_bias),
 
             # completion-extra-params
             add_special_tokens=self.add_special_tokens,
@@ -966,6 +1035,22 @@ class CompletionRequest(OpenAIBaseModel):
         if data.get("suffix"):
             raise ValueError("suffix is not supported")
         return data
+
+    @model_validator(mode="after")
+    def check_prompt_embeds(self) -> "CompletionRequest":
+        """Require a prompt and reject options that need prompt text."""
+        if self.prompt is None and self.prompt_embeds is None:
+            raise ValueError("Either 'prompt' or 'prompt_embeds' is required.")
+        if self.prompt_embeds is None:
+            return self
+        if isinstance(self.prompt_embeds, list) and not self.prompt_embeds:
+            raise ValueError("'prompt_embeds' must not be empty.")
+        if self.echo:
+            raise ValueError("echo is not supported with prompt_embeds.")
+        if self.truncate_prompt_tokens is not None:
+            raise ValueError(
+                "truncate_prompt_tokens is not supported with prompt_embeds.")
+        return self
 
 
 class FunctionCall(OpenAIBaseModel):
@@ -1295,9 +1380,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
     tools: Optional[List[ChatCompletionToolsParam]] = None
     tool_choice: Optional[Union[Literal["none", "auto", "required"],
                                 ChatCompletionNamedToolChoiceParam]] = "none"
-    # Standard OpenAI field, accepted for compatibility. `false` is not
-    # enforced: the engine does not restrict how many tool calls the model
-    # emits per turn, so parallel emission remains model behavior either way.
+    # Standard OpenAI field. `false` ends generation after the first tool
+    # call when the tool-call format has a text that ends one call
+    # (BaseToolParser.single_call_stops) and the request has no stops of its
+    # own that are left out of the output; otherwise it is accepted but not
+    # enforced.
     parallel_tool_calls: Optional[bool] = None
     user: Optional[str] = None
     reasoning_effort: Optional[ReasoningEffort | Literal[
@@ -1368,6 +1455,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ("If true, the generation prompt will be added to the chat template. "
          "This is a parameter used by chat template in tokenizer config of the "
          "model."),
+    )
+    continue_final_message: bool = Field(
+        default=False,
+        description="Continue the final assistant message without closing it. "
+        "Cannot be combined with add_generation_prompt.",
     )
     add_special_tokens: bool = Field(
         default=False,
@@ -1462,11 +1554,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     # doc: end-chat-completion-extra-params
 
-    def to_sampling_params(self,
-                           vocab_size: Optional[int] = None,
-                           gather_generation_logits: bool = False,
-                           reasoning_parser: Optional[str] = None,
-                           backend: Optional[str] = None) -> SamplingParams:
+    def to_sampling_params(
+            self,
+            vocab_size: Optional[int] = None,
+            gather_generation_logits: bool = False,
+            reasoning_parser: Optional[str] = None,
+            backend: Optional[str] = None,
+            materialize_logit_bias: bool = True) -> SamplingParams:
+        validate_tools_for(reasoning_parser, self.tools)
         sampling_logprobs = None
         if self.logprobs:
             logprobs = 1 if not self.top_logprobs else self.top_logprobs
@@ -1515,7 +1610,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
             # logits_bias
             embedding_bias=_logit_bias_to_embedding_bias(
-                self.logit_bias, vocab_size),
+                self.logit_bias, vocab_size, materialize_logit_bias),
 
             # chat-completion-extra-params
             add_special_tokens=self.add_special_tokens,
@@ -1559,6 +1654,20 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 raise ValueError(
                     "When using `tool_choice`, `tools` must be set.")
         return data
+
+    @model_validator(mode="after")
+    def check_continue_final_message(self):
+        if "continue_final_message" in self.model_fields_set:
+            if self.continue_final_message and self.add_generation_prompt:
+                raise ValueError(
+                    "Cannot set both add_generation_prompt and continue_final_message to True."
+                )
+            self.chat_template_kwargs = {
+                **(self.chat_template_kwargs or {}),
+                "continue_final_message":
+                self.continue_final_message,
+            }
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -1837,7 +1946,8 @@ class ResponsesRequest(OpenAIBaseModel):
     max_tool_calls: Optional[int] = None
     metadata: Optional[Metadata] = None
     model: str
-    parallel_tool_calls: Optional[bool] = False
+    # True unless the request says otherwise, as in the OpenAI API.
+    parallel_tool_calls: Optional[bool] = True
     previous_response_id: Optional[str] = None
     prompt: Optional[ResponsePrompt] = None
     reasoning: Optional[Reasoning] = None
@@ -1880,6 +1990,7 @@ class ResponsesRequest(OpenAIBaseModel):
     prompt_token_ids_b64: Optional[str] = None
 
     # doc: end-responses-extra-params
+    _resolved_thinking: Optional[bool] = PrivateAttr(default=None)
 
     @field_validator("prompt_token_ids_b64")
     @classmethod
@@ -1925,7 +2036,9 @@ class ResponsesRequest(OpenAIBaseModel):
         self,
         default_sampling_params: Optional[dict] = None,
         reasoning_parser: Optional[str] = None,
+        chat_template_kwargs: Optional[Dict[str, Any]] = None,
     ) -> SamplingParams:
+        validate_tools_for(reasoning_parser, self.tools)
         max_tokens = None
         if self.max_output_tokens is not None:
             max_tokens = self.max_output_tokens
@@ -1943,19 +2056,34 @@ class ResponsesRequest(OpenAIBaseModel):
         guided_decoding = None
         if self.text is not None and self.text.format is not None:
             guided_decoding = _response_format_text_config_to_guided_decoding_params(
-                self.text.format, reasoning_parser=reasoning_parser)
+                self.text.format,
+                reasoning_parser=reasoning_parser,
+                chat_template_kwargs=chat_template_kwargs)
 
+        # Responses output carries no logprobs: leave them unset unless the
+        # request asks for them with a positive top_logprobs.
+        logprobs = (self.top_logprobs if "top_logprobs" in self.model_fields_set
+                    and self.top_logprobs else None)
         sampling_params = SamplingParams(
             temperature=temperature,
             top_p=top_p,
             max_tokens=max_tokens,
-            logprobs=self.top_logprobs,
+            logprobs=logprobs,
             stop_token_ids=stop_token_ids,
             guided_decoding=guided_decoding,
             thinking_token_budget=self.thinking_token_budget,
         )
         _record_sampling_params_request_fields(self, sampling_params)
         return sampling_params
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_prompt_embeds(cls, data: Any) -> Any:
+        """Refuse ``prompt_embeds``, which the unknown-field allowance would drop."""
+        if isinstance(data, dict) and "prompt_embeds" in data:
+            raise ValueError("/v1/responses does not accept prompt_embeds; "
+                             "send them to /v1/completions.")
+        return data
 
     @model_validator(mode="before")
     @classmethod
@@ -2156,7 +2284,7 @@ class ResponsesResponse(OpenAIBaseModel):
             service_tier=request.service_tier,
             status=status,
             text=request.text,
-            top_logprobs=sampling_params.logprobs,
+            top_logprobs=sampling_params.logprobs or 0,
             truncation=request.truncation,
             user=request.user,
             usage=usage,
@@ -2240,7 +2368,7 @@ def _deserialize_first_gen_log_probs(
     """
     if serialized is None:
         return None
-    from tensorrt_llm.executor.result import Logprob
+    from tensorrt_llm.llmapi.engine_client.result import Logprob
     result = []
     for i, pos in enumerate(serialized):
         if isinstance(pos, (float, int)):

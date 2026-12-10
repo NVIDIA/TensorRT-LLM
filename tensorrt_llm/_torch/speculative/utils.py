@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
 from ..pyexecutor.config_utils import (is_glm5_next, is_nemotron_hybrid,
+                                       is_nemotron_shortcut,
                                        match_nemotron_h_layer_types)
 from ..pyexecutor.sampler import TorchSampler
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
@@ -823,18 +824,21 @@ def get_spec_worker(spec_config,
         return PARDWorker(spec_config, mapping, use_separate_draft_kv_cache)
     if spec_dec_mode.is_dflash():
         return DFlashWorker(spec_config, mapping, use_separate_draft_kv_cache)
-    # DSpark splits by deployment form, mirroring the draft-model side. The
-    # embedded DeepSeek-V4-Pro draft needs DSv4DSparkWorker, whose rolling-window
-    # plumbing reads V4-draft-only attributes (num_stages, write_context_windows,
-    # forward_batched). A standalone drafter is DFlash lineage and is served by
-    # DSparkWorker, which adds only the Markov bias and the shift_label
-    # slot convention on top of DFlashWorker.
+    # Embedded DSpark uses captured target hidden states with V4 rolling
+    # windows or V4.1 CSA2 draft pages. Standalone DSpark extends DFlashWorker
+    # with the Markov bias, shift_label slot convention, and confidence state.
     if spec_dec_mode.is_dspark():
         if spec_config.draft_is_embedded_in_target:
             if spec_config.use_ancestral_draft_sampling:
                 raise ValueError(
                     "use_ancestral_draft_sampling=True is not supported with a "
                     "drafter embedded in the target checkpoint.")
+            if getattr(getattr(model_config, "sparse_attention_config", None),
+                       "algorithm", None) == "csa2":
+                from .dspark_v41 import DSv41DSparkWorker
+
+                return DSv41DSparkWorker(spec_config, mapping,
+                                         use_separate_draft_kv_cache)
             return DSv4DSparkWorker(spec_config, mapping,
                                     use_separate_draft_kv_cache)
         return DSparkWorker(spec_config, mapping, use_separate_draft_kv_cache)
@@ -966,6 +970,10 @@ def update_spec_config_from_model_config(spec_config,
             num_nextn_predict_layers = getattr(model_config,
                                                "mtp_num_hidden_layers", None)
         if num_nextn_predict_layers is None:
+            num_nextn_predict_layers = 1
+        if (num_nextn_predict_layers > 0 and is_nemotron_shortcut(model_config)
+                and getattr(model_config, "mtp_use_repeated_layer", False)):
+            # Each prediction depth reuses the same physical checkpoint layer.
             num_nextn_predict_layers = 1
     if (draft_nextn is None and num_nextn_predict_layers == 0
             and spec_config.uses_replacement_heads):

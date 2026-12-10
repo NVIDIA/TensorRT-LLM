@@ -17,9 +17,10 @@ l0_h100:
       orchestrator: mpi
   tests:
   - unittest/_torch/modeling/test_gemma_swa_scratch.py
-  - unittest/_torch/moe/test_moe_backend.py::test_cutlass_moe_routing_round_trip
-  - unittest/_torch/moe/test_moe_backend.py::test_cutlass_moe_public_activation_ids
-  - unittest/_torch/moe/test_moe_backend.py::test_cutlass_fp8_block_scales_skewed_routing
+  - unittest/llmapi/test_memory_profiling.py::test_multimodal_encoder_profile_survives_release_resume
+  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_routing_round_trip
+  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_public_activation_ids
+  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_fp8_block_scales_skewed_routing
   # Covers the GPU cases of tests/unittest/_torch/attention/ on H100; its cpu_only cases
   # run on CPU (l0_cpu). kernels/ has no entry of its own on any list, so this entry is
   # what runs it here. multi_gpu/ is excluded; distributed cases run on Blackwell
@@ -40,11 +41,10 @@ l0_h100:
   # this stage's "not cpu_only" selection runs the ones that need a real allocator and device.
   - unittest/_torch/memory
   # ------------- modules (non-MoE) ---------------
-  - unittest/_torch/modules/test_fused_add_rms_norm_quant.py
+  # Only the single-rank NCCL allreduce fallback tests run on Hopper; the rest of the file is SM100+.
+  - unittest/_torch/modules/test_fused_add_rms_norm_quant.py -k "test_nccl_residual_rms_norm_quant_fp8"
   - unittest/_torch/modules/test_rms_norm_fp8_per_token.py
   - unittest/_torch/kernels/fused_ops/test_add_rmsnorm_fp8_quant.py
-  - unittest/_torch/modules/test_fused_activation_quant.py
-  - unittest/_torch/modules/test_awq_quantization.py
   - unittest/_torch/modules/test_triton_linear.py
   - unittest/_torch/modules/test_group_rmn_norm.py
   - unittest/_torch/modules/mamba
@@ -65,10 +65,15 @@ l0_h100:
   # Pre-merge runs the SM-agnostic load balancer and fused DeepGEMM helper tests on B200
   # (l0_b200), and post-merge here.
   - unittest/_torch/moe/test_moe_routing.py
-  - unittest/_torch/moe/fused_moe/test_triton_fp8_block_scale.py
-  # ------------- MoE: test_moe_backend (by backend) ---------------
-  # ------------- MoE: test_single_gpu (by backend) ---------------
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "CUTLASS and not None"
+  - unittest/_torch/moe/impls/test_trtllm_triton_grouped_gemm.py
+  - unittest/_torch/moe/impls/test_trtllm_triton_fp8_act_grouped_gemm.py
+  # ------------- MoE: test_moe_impl (by impl) ---------------
+  # Any CUDA GPU: MegaMoE CuteDSL's input staging captured in a CUDA graph.
+  - unittest/_torch/moe/test_moe_impl.py::test_megamoe_staging_cuda_graph_replay_resets_rows_an_eager_launch_wrote
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_without_pre_quant_scale
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_undeclared_pre_quant_scale
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sharded_vanilla_scales
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sm89_without_pre_quant_scale
   # ------------- Kimi K3 MoE unit tests ---------------
   # Any-CUDA (Triton trtllm::situ_and_mul op + torch reference, requires_cuda
   # only; not SM100/SM103-gated), so they run on Hopper rather than consuming
@@ -78,12 +83,9 @@ l0_h100:
   - unittest/_torch/moe/test_kimi_k3_moe_gate.py
   - unittest/_torch/moe/test_kimi_k3_situ_and_mul.py
   - unittest/_torch/multimodal -k "not nemotron_nano_v2_vl_fp8"
-  # test_speculative_d2h_parity_real_predictor (both no_stop_token and
-  # stop_token_15) is a HW-agnostic sampler D2H-parity invariant (plain CUDA
-  # stream/event, no SM gating), covered on A30 pre-merge; drop that whole
-  # function's leaves on Hopper, keep the rest of the sampler dir.
-  - unittest/_torch/sampler -k "not test_speculative_d2h_parity_real_predictor"
-  - unittest/_torch/speculative/test_eagle3.py
+  # Qwen3.5 watermarking (Qwen3.5-35B-A3B is ~70 GB in BF16, exceeding a 24 GB A10) runs on Hopper.
+  # test_beam_search.py and HW-agnostic sampler unit tests run on A10 (l0_a10) and CPU (l0_cpu).
+  - unittest/_torch/sampler/test_watermark_qwen35.py
   - unittest/_torch/speculative/test_eagle3_qwen2.py
   - unittest/_torch/speculative/test_lilicorr_loading.py
   - unittest/_torch/speculative/test_fused_sampling_op.py
@@ -102,6 +104,7 @@ l0_h100:
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
   - unittest/_torch/visual_gen/test_block_causal_attention.py
   - unittest/_torch/visual_gen/test_block_causal_kv_cache.py
+  - unittest/_torch/visual_gen/test_session_result.py
   - unittest/_torch/kernels/parallel_hw_agnostic
   - unittest/_torch/visual_gen/kernels/parallel_hw_agnostic
   - unittest/_torch/visual_gen/test_attention_trtllm_sage.py
@@ -115,16 +118,9 @@ l0_h100:
   - unittest/_torch/modeling/test_modeling_gemma4.py
   - unittest/_torch/modeling/test_modeling_whisper.py
   - unittest/_torch/modeling/test_gemma4_unified.py
+  - unittest/_torch/modeling/test_prompt_embeds_model_forward.py
   - unittest/_torch/modeling/test_modeling_deepseekv3.py
   - unittest/_torch/modeling/test_modeling_deepseekv32.py
-  - unittest/_torch/modeling/test_modeling_kimi_k25.py::test_kimi_k25_forward_with_attached_embeddings
-  - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_sanity
-  # Real-weight Nano CG/overlap and chunked-prefill path smoke (MoE L0 cannot
-  # reuse dense-8B greedy/logprob equality; accuracy stays on GSM8K/MMLU).
-  - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_cuda_graph_overlap_scheduler
-  - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_chunked_prefill
-  # Breakable prefill CUDA graphs (BCG) on the hybrid Mamba path; mpi_ray_parity (Ray id runs in the ray stage below).
-  - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_breakable_prefill_cuda_graph[tp1] TIMEOUT (90)
   - unittest/_torch/modeling/test_multimodal_encoder_graph.py
   - unittest/_torch/modeling/test_modeling_qwen3vl.py::test_qwen3_vision_cuda_graph_replay_matches_eager
   # Register the full EXAONE suite on Hopper to include the SM90-only
@@ -145,26 +141,7 @@ l0_h100:
   - unittest/disaggregated/test_kv_transfer_mp.py
   - unittest/disaggregated/test_deepseek_v4_kv_transfer.py
   - unittest/disaggregated/test_minimax_m3_kv_transfer.py
-  # Split the large cache transceiver parametrization into readable chunks.
-  # Main transfer matrix.
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_cache_transceiver -k "v2 and no_window"
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_cache_transceiver -k "v2 and uniform_window"
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_cache_transceiver -k "v2 and vswa"
-  # Uneven pipeline-parallel layer distribution.
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_cache_transceiver_uneven_pp -k "no_window"
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_cache_transceiver_uneven_pp -k "uniform_window"
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_cache_transceiver_uneven_pp -k "v2 and vswa"
-  # Boundary request lengths.
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_cache_transceiver_boundary_lengths -k "v2"
-  # Python transceiver with the C++ NIXL agent's bounce v2 enabled.
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_python_nixl_cache_transceiver_uses_cpp_bounce
-  # Unified draft KV cache: the draft layers must transfer with the target's.
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_cache_transceiver_with_draft_layers
-  # Helix CP
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_cache_transceiver_helix_cp
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_cache_transceiver_helix_cp_with_draft_layers
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_kv_cache_manager_v2_accepts_attention_dp_with_helix_cp
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_kv_cache_manager_v2_rejects_attention_dp_with_helix_cp_under_pp
+  - unittest/disaggregated/test_cache_transceiver_single_process.py
   - unittest/disaggregated/test_cache_transceiver_harness.py
   - unittest/disaggregated/test_cache_transceiver_precheck_e2e.py
   - unittest/llmapi/test_llm_telemetry.py
@@ -179,7 +156,6 @@ l0_h100:
   - unittest/llmapi/test_return_routed_experts.py
   - unittest/llmapi/test_lm_head_dtype.py
   - unittest/scaffolding
-  - unittest/usage/test_transport.py
   - unittest/usage/test_e2e_capture.py
   - accuracy/test_kv_pool_rebalance_accuracy.py::TestKvPoolRebalanceAccuracy::test_rebalance_matches_baseline[no_overlap]
   - accuracy/test_kv_pool_rebalance_accuracy.py::TestKvPoolRebalanceAccuracy::test_rebalance_matches_baseline[overlap]
@@ -187,33 +163,15 @@ l0_h100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales[mtp=disable-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales[mtp=eagle-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales[mtp=vanilla-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=True]
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False-enable_chunked_prefill=False-v2_kv_cache=False]
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False-enable_chunked_prefill=False-v2_kv_cache=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_no_kv_cache_reuse[quant_dtype=fp8-mtp_nextn=2-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=none-kv_cache_reuse=True-fp8kv=False-overlap_scheduler=True]
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=none-kv_cache_reuse=False-fp8kv=False-overlap_scheduler=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=fp8-kv_cache_reuse=True-fp8kv=True-overlap_scheduler=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_dummy_load_format
-  - accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[fp8]
-  - accuracy/test_epd_disagg_multimodal.py::TestVideoMMEEPD::test_disaggregated_videomme[nemotron_nano_v3_omni_fp8]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_fp8_block_scales[latency]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_fp8_block_scales_early_first_token_response
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dummy_load_format
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_30B_A3B::test_fp8[latency-torch_compile=True]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_30B_A3B::test_dummy_load_format
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_eagle3[eagle3_one_model=True-enable_chunked_prefill=False-enable_max_concurrency=False-enable_draft_len_schedule=False]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dflash
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark[VANILLA]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_dflash
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_5_4B::test_bf16
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_5_4B::test_fp8
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_5_4B::test_fp8_piecewise_cuda_graph
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_5_4B::test_dflash[FA4]
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_cuda_graph_padding[mtp_nextn=0]
+  - accuracy/test_llm_api_pytorch_encode.py::TestEncoderEncode::test_qwen3_text_embedding_cuda_graph_matches_eager[qwen3-embedding-0.6b]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_cuda_graph_padding[mtp_nextn=2]
-  - accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_fp8
   - accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_fp8_dflash
-  - accuracy/test_llm_api_pytorch.py::TestNemotron35Lightning::test_nvfp4_marlin_mtp3_chunked_prefill
+  - accuracy/test_llm_api_pytorch.py::TestQwen4_35B_A3B::test_fp8_mtp3 TIMEOUT (60)
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_tp1_single_gpu[DeepSeek-V3-Lite-fp8]
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_tp1_single_gpu_mtp[DeepSeek-V3-Lite-fp8]
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_tp1_two_mtp[DeepSeek-V3-Lite-fp8]
@@ -290,23 +248,19 @@ l0_h100:
       orchestrator: ray
   tests:
     - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales[mtp=disable-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=True]
-    - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_fp8_block_scales[latency]
     - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_deepseek[False-False-DeepSeek-V3-Lite-fp8/fp8]
     - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_qwen3[False-False-Qwen3-8B-FP8]
     - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits[False-Qwen3-0.6B]
     - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits[True-Qwen3-0.6B]
     - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logprobs[False-Qwen3-0.6B]
     - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logprobs[True-Qwen3-0.6B]
-    - unittest/_torch/pyexecutor/test_overlap_scheduler.py
-    - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_breakable_prefill_cuda_graph -k "tp1" TIMEOUT (90)
     - unittest/executor/test_ray_sleep_state.py
-    - unittest/executor/test_shim_ray.py
+    - unittest/executor/test_ray_sleep_process.py
     - unittest/_torch/ray_orchestrator/single_gpu/test_llm_sleep.py
     - unittest/_torch/ray_orchestrator/single_gpu/test_postproc_workers.py
     - unittest/_torch/ray_orchestrator/single_gpu/test_kv_cache_reset_events.py
-    - unittest/_torch/ray_orchestrator/single_gpu/test_llm_update_weights.py -m "part0"
-    - unittest/_torch/ray_orchestrator/single_gpu/test_llm_update_weights.py -m "part1"
-    - unittest/_torch/ray_orchestrator/single_gpu/test_llm_update_weights.py -m "part2"
+    - unittest/_torch/ray_orchestrator/single_gpu/test_llm_update_weights.py::test_llm_update_weights[Qwen3/Qwen3-8B]
+    - unittest/_torch/ray_orchestrator/single_gpu/test_partial_loading.py
     - unittest/llmapi/test_llm_pytorch.py
     - unittest/llmapi/test_llm_pytorch_errors.py
     - unittest/llmapi/test_llm_pytorch_lora.py
@@ -360,6 +314,7 @@ l0_h100:
       orchestrator: mpi
   tests:
   # ------------- PyTorch tests ---------------
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.) and not None"
   # Encoder-decoder full matrix (dtype, model-size, kv-v2, overlap variants);
   # the representative pre-merge subset runs on L40S (l0_l40s.yml).
   - llmapi/test_llm_api_pytorch_bart.py::test_bart_pytorch_generate_encoder_decoder_end_to_end[fp16-kv-v2-cuda-graph-on-greedy-bart-large-cnn]
@@ -407,12 +362,6 @@ l0_h100:
   - llmapi/test_llm_api_pytorch_moe_lora.py::test_qwen_moe_routed_expert_multi_lora_varying_ranks[cudagraph] TIMEOUT (300)
   - llmapi/test_llm_api_pytorch_moe_lora.py::test_qwen_moe_native_fp8_lora_matches_bf16_reference[eager]
   - llmapi/test_llm_api_pytorch_moe_lora.py::test_qwen_moe_native_fp8_lora_matches_bf16_reference[cudagraph]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_eagle3[eagle3_one_model=True-enable_chunked_prefill=True-enable_max_concurrency=False-enable_draft_len_schedule=False]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_eagle3[eagle3_one_model=True-enable_chunked_prefill=False-enable_max_concurrency=False-enable_draft_len_schedule=True]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_eagle3[eagle3_one_model=True-enable_chunked_prefill=False-enable_max_concurrency=True-enable_draft_len_schedule=False]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_5_4B::test_dflash[VANILLA]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8_27B::test_dflash2[VANILLA]
-  - accuracy/test_llm_api_pytorch.py::TestNemotronV3Nano::test_fp8
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=0-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=False-enable_chunked_prefill=False-v2_kv_cache=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=0-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=False-enable_chunked_prefill=False-v2_kv_cache=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=0-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=True-enable_chunked_prefill=False-v2_kv_cache=False]
@@ -441,6 +390,8 @@ l0_h100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=2-attention_dp=False-cuda_graph=False-overlap_scheduler=True-torch_compile=False-enable_chunked_prefill=False-v2_kv_cache=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False-enable_chunked_prefill=False-v2_kv_cache=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False-enable_chunked_prefill=False-v2_kv_cache=True]
+  - test_e2e.py::test_ptp_quickstart_advanced_mtp[DeepSeek-V3-Lite-BF16-DeepSeek-V3-Lite/bf16]
+  - test_e2e.py::test_ptp_quickstart_advanced_mtp_eagle[DeepSeek-V3-Lite-BF16-DeepSeek-V3-Lite/bf16]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales[mtp=disable-fp8kv=False-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales[mtp=disable-fp8kv=False-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales[mtp=disable-fp8kv=True-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=False]
@@ -458,23 +409,24 @@ l0_h100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales[mtp=vanilla-fp8kv=False-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_no_kv_cache_reuse[quant_dtype=none-mtp_nextn=2-fp8kv=False-attention_dp=True-cuda_graph=True-overlap_scheduler=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_guided_decoding[xgrammar-mtp_nextn=0]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_30B_A3B::test_fp8[latency-torch_compile=False]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_30B_A3B::test_fp8_block_scales[latency-torch_compile=False]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_30B_A3B::test_fp8_block_scales[latency-torch_compile=True]
   - accuracy/test_llm_api_pytorch_multimodal.py::TestMistralSmall24B::test_auto_dtype[forced_chunked_prefill]
   - accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3VL::test_auto_dtype[forced_chunked_prefill]
-  - accuracy/test_llm_api_pytorch_multimodal.py::TestNemotron_Nano_12B_V2_VL::test_auto_dtype[forced_chunked_prefill]
+  - accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[fp8]
   # ---- moved to post-merge (MoE CI optimization) ----
-  - unittest/_torch/moe/test_moe_backend.py::test_moe_backend -k "CUTLASS"
-  # ---- non-quantized (quant=None) moved to post-merge ----
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "CUTLASS and None"
+  - unittest/_torch/moe/test_moe_impl.py::test_moe_impl -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.)"
   # SM90 runs of the SM-agnostic MoE checks that pre-merge runs on B200 (l0_b200).
   - unittest/_torch/moe/test_moe_load_balancer.py
-  - unittest/_torch/moe/fused_moe/test_deepgemm_fused_gather_finalize.py
-  - unittest/_torch/moe/fused_moe/test_deepgemm_fused_expand_quant.py
+  - unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py
+  # SM90 runs of the GVR Top-K grid cases outside PRE_MERGE_CELLS; the cells run in the
+  # kernels/parallel pre_merge entry. test_indexer_topk.py needs no entry: its other cases
+  # skip on SM90.
+  - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py -m post_merge TIMEOUT (90)
   # Documentation link validation (CPU-only, no GPU needed)
   - test_doc.py::test_http_url_validity
   - test_doc.py::test_relative_path_validity
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=none-kv_cache_reuse=False-fp8kv=False-overlap_scheduler=True]
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_cuda_graph_padding[mtp_nextn=0]
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False-enable_chunked_prefill=True-v2_kv_cache=False]
 - condition:
     ranges:
       system_gpu_count:

@@ -43,7 +43,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
-from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
     FlashInferTrtllmGenFmha,
 )
@@ -65,6 +65,7 @@ from tensorrt_llm._torch.attention.backends.sparse.params import SparseBackendFo
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceParams, MiniMaxAllReduceRMS
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._native import namespace_of
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep2ctx import (
     native_ops,
@@ -3514,9 +3515,10 @@ class MiniMaxM3Attention(Attention):
         enabled_libs = get_enabled_fmha_lib_classes()
         if FlashInferTrtllmGenFmha not in enabled_libs:
             return
-        if FallbackFmha in enabled_libs and enabled_libs.index(FallbackFmha) < enabled_libs.index(
-            FlashInferTrtllmGenFmha
-        ):
+        first_native = next(
+            (index for index, lib in enumerate(enabled_libs) if lib in NATIVE_FMHA_LIBS), None
+        )
+        if first_native is not None and first_native < enabled_libs.index(FlashInferTrtllmGenFmha):
             # A fallback-first policy cannot serve P128 cached prefill safely.
             return
         if not FlashInferTrtllmGenFmha.is_environment_available():
@@ -5439,6 +5441,7 @@ def _strip_language_model_prefix(
     return text_weights, ignored
 
 
+@PrefillCudaGraph.supported()
 class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
     """MiniMax-M3.1 context (prefill) worker, sm_107, attention DP 2 + EP2 experts, text only.
 

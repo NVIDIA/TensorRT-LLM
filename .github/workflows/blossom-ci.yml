@@ -14,6 +14,28 @@
 # limitations under the License.
 
 # A workflow to trigger ci on hybrid infra (github + self hosted runner)
+#
+# IMPORTANT: this file must match the Blossom template. On every /bot command the Blossom
+# runner compares the parsed YAML of this file with the template. If they differ, the command
+# is rejected with "Workflow file integrity check failed".
+#
+# You can change:
+#   - the `if` of the Authorization job (command prefixes and the user list)
+#   - the version of an action in `uses:`, for example actions/checkout@v6. The action itself
+#     must stay the same.
+#   - comments
+#
+# You cannot change anything else. For example, do not:
+#   - add a job or a step
+#   - add a key such as `permissions`, `concurrency`, `env` or `needs`
+#   - change `on:`, `runs-on`, `needs`, a step name, or the `run`, `env` and `with` of a step
+#
+# A change cannot be tested in a pull request, because this workflow always runs from the
+# default branch.
+#
+# Before you change this file, read the code that does the comparison (`compareYaml` and
+# `checkWorkflowFile`) and make sure your change is allowed: http://nv/blossom-ci-yml-check
+# (NVIDIA internal link). The rules above come from that code and may be out of date.
 name: Blossom-CI
 on:
   issue_comment:
@@ -56,7 +78,6 @@ jobs:
         "amukkara",
         "anikaj-eng",
         "anish-shanbhag",
-        "arekay",
         "arusli-nv",
         "arysef",
         "asfiyab-nvidia",
@@ -67,11 +88,11 @@ jobs:
         "barneuman",
         "barry-delaney",
         "bashimao",
+        "bastianhagedorn",
         "BatshevaBlack",
         "belgarten-nv",
         "BestJuly",
         "binghanc",
-        "biswapanda",
         "bmarimuthu-nv",
         "bo-nv",
         "bobboli",
@@ -82,7 +103,7 @@ jobs:
         "byshiue",
         "CarstyYou",
         "cascade812",
-        "caitlinw",
+        "caitlinw-nvidia",
         "chang-l",
         "chenfeiz0326",
         "cherichy",
@@ -103,7 +124,6 @@ jobs:
         "dc3671",
         "dcampora",
         "dhansen-nvidia",
-        "Dido0o0",
         "djns99",
         "DomBrown",
         "dominicshanshan",
@@ -112,8 +132,6 @@ jobs:
         "dongxuy04",
         "dpitman-nvda",
         "DylanChen-NV",
-        "ebarilanM",
-        "ekou24",
         "elvischenv",
         "EmmaQiaoCh",
         "eopXD",
@@ -134,7 +152,6 @@ jobs:
         "galagam",
         "galletas1712",
         "GalSha",
-        "georgeliu95",
         "govind-ramnarayan",
         "greg-kwasniewski1",
         "guangyunh-nv",
@@ -145,6 +162,7 @@ jobs:
         "hanjingtian",
         "haow-nv",
         "harrisonzhy",
+        "hbao-maker",
         "hchings",
         "hello-11",
         "heyuhhh",
@@ -178,7 +196,6 @@ jobs:
         "jiefangz-nv",
         "jieli-matrix",
         "JintaoPengCS",
-        "jinyangyuan-nvidia",
         "jinzh-nvidia",
         "jloftin-nv",
         "jmydurant",
@@ -190,7 +207,6 @@ jobs:
         "jupiterepoch",
         "JyChang012",
         "kaiyux",
-        "kanghui0204",
         "karljang",
         "katec846",
         "Kefeng-Duan",
@@ -199,13 +215,10 @@ jobs:
         "KrishnanPrash",
         "krishung5",
         "kunlunl",
-        "kxdc",
         "kyleliang-nv",
         "laikhtewari",
         "lancelly",
         "LarryXFly",
-        "latency1024",
-        "leo0519",
         "leslie-fang25",
         "lfr-0531",
         "liji-nv",
@@ -240,6 +253,7 @@ jobs:
         "mlefeb01",
         "moraxu",
         "MrGeva",
+        "Muchuan-Jin",
         "mzweilz",
         "Naveassaf",
         "nekorobov",
@@ -252,9 +266,9 @@ jobs:
         "nv-lschneider",
         "nv-xtf",
         "nv-yna",
-        "nvamyt",
         "nvbrantz",
         "nvchenghaoz",
+        "nvclark",
         "nvegesna-netizen",
         "NVGaryJi",
         "nvjullin",
@@ -264,26 +278,22 @@ jobs:
         "nvxuanyuc",
         "nvyocox",
         "nvzhihanj",
-        "nvzhou",
         "o-stoner",
         "omera-nv",
         "pamelap-nvidia",
         "patchychen-nv",
         "pcastonguay",
         "pcicotti",
-        "pdrake-nv",
         "peaceh-nv",
         "peihu-nv",
         "pengbowang-nv",
         "PerkzZheng",
         "pranav-nvidia",
-        "pst2154",
         "qiangxu1996",
         "qiaoxj07",
         "QiJune",
         "qixiang-99",
         "qsang-nv",
-        "rabiel",
         "rahul-steiger-nv",
         "rakib-hasan",
         "RayenTian",
@@ -294,14 +304,12 @@ jobs:
         "rmccorm4",
         "rmeghwal-nv",
         "roborluo",
-        "RoeyAzran1992",
         "roikoren755",
         "rosenrodt",
         "rosong11",
         "ruocheng-nv",
         "ruodil",
         "ruoqianguo",
-        "rzilberstein-nvidia",
         "samuellees",
         "schetlur-nv",
         "shaharmor98",
@@ -316,6 +324,7 @@ jobs:
         "shyeh25",
         "SimengLiu-nv",
         "skasetty-Siri",
+        "skhasawneh",
         "sklevtsov-nvidia",
         "StanleySun639",
         "stnie",
@@ -346,11 +355,9 @@ jobs:
         "torotoki",
         "Tracin",
         "trtllm-agent",
-        "tshmilnvidia",
         "ttyio",
         "uchihatmtkinu",
         "v-shobhit",
-        "vadiklyutiy",
         "vallis-neria",
         "vanshilshah97",
         "vegaluisjose",
@@ -362,6 +369,7 @@ jobs:
         "WeiHaocheng",
         "weiminwang-nv",
         "weireweire",
+        "weishao-nv",
         "wenmingw",
         "wili-65535",
         "wm2012011492",
@@ -381,7 +389,6 @@ jobs:
         "xuwchen",
         "xwang233",
         "xxi-nv",
-        "yali-arch",
         "yanxinzhangcs",
         "yechank-nvidia",
         "yibinl-nvidia",
@@ -396,13 +403,12 @@ jobs:
         "yiqingy0",
         "yizhang-nv",
         "ynpandey-nv",
-        "yongzhiz",
         "yt0428",
         "yuanjingx87",
         "Yuening-wa",
         "yufeiwu-nv",
         "yuhsuan-t",
-        "yuki-666",
+        "yuki-97",
         "yumin066",
         "yunruis",
         "yuxianq",
@@ -420,8 +426,6 @@ jobs:
         "zhenhuaw-me",
         "zheyuf",
         "zhhuang-nv",
-        "zhuolingwang",
-        "zhuoyao1012",
         "zihaok",
         "ziqifan617",
         "ziyixiong-nv",

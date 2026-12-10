@@ -65,7 +65,16 @@ def rule(tmp_path) -> ModelingV2Rule:
             condition={},
             tests=[_COMM, _DEEPSEEK_ACCURACY],
         ),
-        Block(yaml_stem="l0_b200", block_index=0, condition={}, tests=[_NATIVE_UNIT]),
+        Block(
+            yaml_stem="l0_b200",
+            block_index=0,
+            condition={},
+            tests=[
+                _NATIVE_UNIT,
+                "unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_modeling_v2_op.py",
+                "visual_gen/modeling_v2/minimax_h3/fasth3/test_modeling_v2_target.py",
+            ],
+        ),
         Block(yaml_stem="l0_cpu", block_index=0, condition={}, tests=["unittest/tools", _TREE]),
     ]
     stages = {
@@ -124,6 +133,8 @@ def test_claims_and_families():
         f"{_CPP}/README.md",
         "cpp/tensorrt_llm/thop/attentionOp.cpp",
         "tensorrt_llm/_torch/pyexecutor/model_loader.py",
+        "tensorrt_llm/_torch/visual_gen/modeling_v2/catalog/attention/attention.py",
+        "tensorrt_llm/_torch/visual_gen/modeling_v2/models/minimax_h3/pipeline_registry.py",
     ):
         assert not _is_mv2_claim(path), path
 
@@ -355,9 +366,15 @@ def test_m3_family_sources_keep_companion_configurations(
 
 def _m3_family_check_stages() -> dict[str, set[str]]:
     root = "unittest/_torch/modeling_v2/models/minimax_m3"
-    cpu_stages = {f"CPU-Generic-{arch}-{split}" for arch in ("arm", "x86") for split in (1, 2)}
+    # l0_cpu runs the launcher test on both CPU architectures and the others on x86_64 only.
+    on_both = {"test_collective_launcher_cleanup.py"}
+
+    def cpu_stages(relative: str) -> set[str]:
+        archs = ("arm", "x86") if relative in on_both else ("x86",)
+        return {f"CPU-Generic-{arch}-{split}" for arch in archs for split in (1, 2)}
+
     return {
-        f"{root}/{relative}": cpu_stages
+        f"{root}/{relative}": cpu_stages(relative)
         | (
             {"GR100-PyTorch-Post-Merge-1"}
             if relative == "test_shared_kernel_contracts.py"
@@ -527,6 +544,7 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
         "test_modeling_v2_mnnvl_mcast_workspace_op_matrix.py",
         "kimi_k3_nvfp4__sm_107__dep16/test_k3_megamoe.py",
         "ops/comm/test_core_allreduce.py",
+        "ops/comm/test_k3_lamport_ar_ull.py",
         "ops/gemm/test_k3_fp8w_gemm_push_cells.py",
         *files("kernels/k3r_comm"),
     }
