@@ -1670,6 +1670,19 @@ class TestKExaoneToolParser(BaseToolParserTestClass):
 
         assert [call.name for call in result.calls] == ["search_web"]
 
+    def test_mixed_list_keeps_object_calls(self, sample_tools):
+        text = ('<tool_call>[null, {"name": "get_weather", "arguments": '
+                '{"location": "Seoul"}}, 1]</tool_call>'
+                '<tool_call>{"name": "search_web", "arguments": '
+                '{"query": "AI"}}</tool_call>')
+        result = KExaoneToolParser().detect_and_parse(text, sample_tools)
+
+        assert [call.name for call in result.calls] == [
+            "get_weather", "search_web"
+        ]
+        assert json.loads(result.calls[0].parameters) == {"location": "Seoul"}
+        assert json.loads(result.calls[1].parameters) == {"query": "AI"}
+
     def test_streaming_matches_whole_text_parse(self, sample_tools):
         text = ('Checking.<tool_call>{"name": "get_weather", "arguments": '
                 '{"location": "Seoul"}}</tool_call>')
