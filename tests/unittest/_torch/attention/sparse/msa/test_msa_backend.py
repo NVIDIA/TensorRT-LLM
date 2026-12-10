@@ -204,6 +204,7 @@ def test_msa_import_preserves_cute_compile_option_selection() -> None:
     assert callable(selected_compile)
 
 
+@pytest.mark.cpu_only
 def test_resolver_selects_msa_backend_when_available(monkeypatch):
     import tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_availability as avail
 
@@ -212,6 +213,7 @@ def test_resolver_selects_msa_backend_when_available(monkeypatch):
     assert _resolve_minimax_m3_backend_cls(params) is MiniMaxM3MsaSparseAttention
 
 
+@pytest.mark.cpu_only
 def test_msa_requires_block_size_128():
     # The MSA implementation is fixed to a 128-token page size; a mismatched
     # sparse_block_size must fail loudly at config construction rather than being
@@ -224,6 +226,7 @@ def test_msa_requires_block_size_128():
     assert cfg.sparse_block_size == 64
 
 
+@pytest.mark.cpu_only
 def test_msa_fp8_indexer_config_is_explicit_and_lowered() -> None:
     """FP8 is explicit, MSA-only, and incompatible with index values."""
     cfg = MiniMaxM3SparseAttentionConfig(implementation="msa", indexer_kv_dtype="fp8")
@@ -245,6 +248,7 @@ def test_msa_fp8_indexer_config_is_explicit_and_lowered() -> None:
             MiniMaxM3SparseAttentionConfig(sparse_index_dim=sparse_index_dim)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     (
         "configured_sparse_index_dim",
@@ -451,6 +455,7 @@ def test_index_k_views_are_fullgraph_safe(
         torch._dynamo.reset()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("sparse_index_dim", [0, -1])
 def test_cache_manager_rejects_non_positive_sparse_index_dim(sparse_index_dim: int) -> None:
     for kwargs in (
@@ -465,6 +470,7 @@ def test_cache_manager_rejects_non_positive_sparse_index_dim(sparse_index_dim: i
             MiniMaxM3KVCacheManagerV2(num_layers=4, **kwargs)
 
 
+@pytest.mark.cpu_only
 def test_msa_metadata_rejects_undersized_max_score_buffer():
     metadata_cls = MiniMaxM3MsaSparseAttention.Metadata
     metadata = metadata_cls.__new__(metadata_cls)
@@ -695,6 +701,7 @@ def test_msa_buffers_stage_the_subpage_table_only_for_a_uniform_pool(factors, ex
         )
 
 
+@pytest.mark.cpu_only
 def test_msa_subpage_rows_slice_the_generation_span():
     """A mixed step hands the dense kernel only the span's rows, so its sub-page
     table has to be sliced the same way the slot table is. The factor travels
@@ -714,6 +721,7 @@ def test_msa_subpage_rows_slice_the_generation_span():
     assert metadata.msa_subpage_rows(2, 4) == (None, 0)
 
 
+@pytest.mark.cpu_only
 def test_msa_proxy_max_score_view_is_contiguous_over_stable_store():
     """The proxy view fed to fmha_sm100 must be contiguous in the exact
     [num_index_heads, plan_max_k_tiles, num_tokens] shape the kernel writes,
@@ -822,6 +830,7 @@ def test_msa_paged_hnd_input_materializes_unaligned_outer_stride() -> None:
     torch.testing.assert_close(prepared, view, rtol=0, atol=0)
 
 
+@pytest.mark.cpu_only
 def test_per_token_valid_blocks_multi_token_decode():
     """Spec-verify decode rows get one entry per query token, following the causal
     ladder inside the verify window.
@@ -847,6 +856,7 @@ def test_per_token_valid_blocks_multi_token_decode():
     assert n_valid.tolist() == [3, 1, 2, 2]
 
 
+@pytest.mark.cpu_only
 def test_msa_index_k_uses_hnd_cache_view_and_writer():
     metadata_cls = MiniMaxM3MsaSparseAttention.Metadata
     metadata = metadata_cls.__new__(metadata_cls)
@@ -886,6 +896,7 @@ def test_msa_index_k_uses_hnd_cache_view_and_writer():
     torch.testing.assert_close(hnd_cache[1, 0, 5], values[1, 0].to(torch.bfloat16))
 
 
+@pytest.mark.cpu_only
 def test_msa_indexer_preserves_strided_hnd_index_k(monkeypatch):
     import tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_indexer as indexer_module
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.common import (
@@ -1055,6 +1066,7 @@ def test_msa_indexer_enforces_real_fp8_and_bf16_handoff_states() -> None:
     torch.testing.assert_close(bf16_metadata.cache[1, 0, 0], idx_k[1])
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     (
         "num_contexts",
@@ -1242,6 +1254,7 @@ def _expand_slot_rows(block_ids: torch.Tensor, tokens_per_block: int) -> torch.T
     return grid.reshape(block_ids.shape[0], -1).to(torch.int32)
 
 
+@pytest.mark.cpu_only
 def test_build_kv_page_indices_matches_first_slot_of_each_page():
     """The host page table must equal the page ids each request's req_to_token
     row holds at its page boundaries, since both use the manager's
@@ -1273,6 +1286,7 @@ def test_build_kv_page_indices_matches_first_slot_of_each_page():
     torch.testing.assert_close(page_indices, reference, rtol=0, atol=0)
 
 
+@pytest.mark.cpu_only
 def test_build_paged_kv_slot_mapping_out_cache_loc_matches_slot_grid():
     """out_cache_loc must name the same slots as indexing req_to_token per new
     token, for a mixed batch of one context request plus decode rows."""
@@ -1388,6 +1402,7 @@ def _span_metadata(*, num_contexts=0, qo_lens=(1, 1), kv_lens=(9, 11), is_cuda_g
     return metadata
 
 
+@pytest.mark.cpu_only
 def test_the_decode_span_of_a_pure_decode_step_is_the_whole_batch():
     """A pure-decode step leaves fmha_sm100 nothing, which is what lets
     prepare() skip its plans and its page table entirely."""
@@ -1401,6 +1416,7 @@ def test_the_decode_span_of_a_pure_decode_step_is_the_whole_batch():
     assert metadata._msa_runs_no_fmha() is True
 
 
+@pytest.mark.cpu_only
 def test_the_decode_span_of_a_mixed_step_is_its_generation_suffix():
     """A context request does not move the generation rows off their kernels.
 
@@ -1421,6 +1437,7 @@ def test_the_decode_span_of_a_mixed_step_is_its_generation_suffix():
     assert metadata.msa_max_kv_len == 40
 
 
+@pytest.mark.cpu_only
 def test_the_triton_sparse_decode_rejects_a_q_that_outruns_the_batch():
     """The guard has to be reached, not merely available.
 
@@ -1478,6 +1495,7 @@ def test_the_trtllm_gen_dense_decode_rejects_a_q_that_outruns_the_batch():
         )
 
 
+@pytest.mark.cpu_only
 def test_the_eager_writer_drops_the_sentinel_tail_it_is_handed():
     """The padded rows of a step must reach no page at all, the wrap target of a
     surviving -1 included."""
@@ -1495,6 +1513,7 @@ def test_the_eager_writer_drops_the_sentinel_tail_it_is_handed():
     assert not cache[num_pages - 1].any()
 
 
+@pytest.mark.cpu_only
 def test_the_eager_writer_refuses_a_live_count_it_has_no_rows_for():
     """A count past the rows supplied is a caller bug, not a short write."""
     cache = torch.zeros(4, 1, 8, 16, dtype=torch.bfloat16)
@@ -1512,6 +1531,7 @@ def test_the_eager_writer_refuses_a_live_count_it_has_no_rows_for():
     assert not cache.any()
 
 
+@pytest.mark.cpu_only
 def test_a_pure_prefill_step_has_no_decode_span():
     """A step with no generation row has nothing for the decode kernels, and
     fmha_sm100 keeps every plan and the page table they read."""
@@ -1524,6 +1544,7 @@ def test_a_pure_prefill_step_has_no_decode_span():
     assert metadata._msa_runs_no_fmha() is False
 
 
+@pytest.mark.cpu_only
 def test_plan_rows_narrow_to_the_rows_fmha_sm100_still_runs():
     """The plans must cover exactly those rows.
 
@@ -1553,6 +1574,7 @@ def test_plan_rows_narrow_to_the_rows_fmha_sm100_still_runs():
     assert prefill._msa_attn_plan_rows() == (0, 2)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("dtype", [DataType.FP8, DataType.NVFP4])
 def test_nvfp4_step_plans_skip_the_sparse_attention_plan(monkeypatch, dtype):
     """NVFP4 sparse layers run the CSR kernel, so only FP8 caches plan sparse GQA."""
@@ -1590,6 +1612,7 @@ def test_nvfp4_step_plans_skip_the_sparse_attention_plan(monkeypatch, dtype):
         assert len(planned) == 3
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("head_major", [False, True])
 def test_combined_topk_table_preserves_the_requested_backing(head_major):
     """Joining the two halves of a mixed step's table must not change its layout.
@@ -1660,6 +1683,7 @@ def _generation_params(
     return params
 
 
+@pytest.mark.cpu_only
 def test_decode_fmha_runs_the_phase_its_span_describes():
     """The agreeing case is the one production takes, so the check must let it
     through to the dispatch by layer type."""
@@ -1683,6 +1707,7 @@ def test_decode_fmha_runs_the_phase_its_span_describes():
     assert dispatched == [(2, 2)]
 
 
+@pytest.mark.cpu_only
 def test_each_phase_writes_the_cache_slots_of_the_rows_it_attends():
     """A mixed step's cache write is split with its phases, not repeated.
 
@@ -1718,6 +1743,7 @@ def test_each_phase_writes_the_cache_slots_of_the_rows_it_attends():
     assert int((k_cache != 0).sum()) == 3 * head_dim
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "num_contexts, num_generations, expected",
     [
@@ -1947,6 +1973,7 @@ def test_mixed_batch_generation_span_matches_the_whole_batch_msa_path():
     )
 
 
+@pytest.mark.cpu_only
 def test_msa_scratch_sizing_covers_spec_verify_tokens():
     """With Eagle3 a decode step has 1 + draft_len query tokens per request, so the
     proxy scratch must be sized by tokens, not by batch. The draft length comes
@@ -2021,6 +2048,7 @@ def _kv_lens_update_metadata(
     return metadata
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("nvfp4", [False, True])
 def test_on_update_kv_lens_rederives_lengths_slots_and_counts(monkeypatch, nvfp4):
     """Request 0 loses one rejected draft token (staged 9 -> corrected 8), request 1
@@ -2055,6 +2083,7 @@ def test_on_update_kv_lens_rederives_lengths_slots_and_counts(monkeypatch, nvfp4
     assert metadata.msa_n_valid_blocks[5:].tolist() == [0, 0, 0]
 
 
+@pytest.mark.cpu_only
 def test_on_update_kv_lens_clamps_to_the_staged_lens(monkeypatch):
     """A correction can only shrink lengths; anything above the staged value is
     clamped, so the staged page table stays valid.
@@ -2070,6 +2099,7 @@ def test_on_update_kv_lens_clamps_to_the_staged_lens(monkeypatch):
     assert metadata.msa_n_valid_blocks[:2].tolist() == [2, 2]
 
 
+@pytest.mark.cpu_only
 def test_on_update_kv_lens_patches_a_mixed_steps_per_step_counts(monkeypatch):
     """A mixed step stages its valid-block counts in the per-step prefill buffer
     rather than the graph-stable one, and the correction must land there. The
@@ -2096,6 +2126,7 @@ def test_on_update_kv_lens_patches_a_mixed_steps_per_step_counts(monkeypatch):
     assert metadata.msa_n_valid_blocks.tolist() == [0] * 11
 
 
+@pytest.mark.cpu_only
 def test_on_update_kv_lens_is_a_noop_without_speculative_decoding(monkeypatch):
     """Without speculative decoding the patch and its staging are skipped. The gate
     also sees max_total_draft_tokens, set by update_spec_dec_param, which
@@ -2169,6 +2200,7 @@ class _RecordingKvUpdate:
         return self._taken
 
 
+@pytest.mark.cpu_only
 def test_default_msa_policy_has_no_kv_update(monkeypatch):
     metadata = _kv_lens_update_metadata(
         monkeypatch, qo_lens=(1,), kv_staged=(5,), kv_corrected=(5,), page_size=4
@@ -2178,6 +2210,7 @@ def test_default_msa_policy_has_no_kv_update(monkeypatch):
     assert metadata.msa_policy.kv_update is None
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("prefill_counts", [False, True])
 def test_a_taken_kv_update_replaces_the_rederivation(monkeypatch, prefill_counts):
     metadata = _kv_lens_update_metadata(
@@ -2214,6 +2247,7 @@ def test_a_taken_kv_update_replaces_the_rederivation(monkeypatch, prefill_counts
     assert call["n_valid_blocks"].numel() == 5
 
 
+@pytest.mark.cpu_only
 def test_a_declined_kv_update_falls_back_to_the_rederivation(monkeypatch):
     metadata = _kv_lens_update_metadata(
         monkeypatch, qo_lens=(2, 3), kv_staged=(9, 12), kv_corrected=(8, 12), page_size=4
@@ -2229,6 +2263,7 @@ def test_a_declined_kv_update_falls_back_to_the_rederivation(monkeypatch):
     assert metadata.msa_n_valid_blocks[:5].tolist() == [2, 2, 3, 3, 3]
 
 
+@pytest.mark.cpu_only
 def test_kv_update_is_not_called_without_dynamic_kv_lens(monkeypatch):
     metadata = _kv_lens_update_metadata(
         monkeypatch, qo_lens=(1, 1), kv_staged=(4, 6), kv_corrected=(3, 5), page_size=4
