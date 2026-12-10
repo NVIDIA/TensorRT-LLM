@@ -25,10 +25,12 @@ from typing import (
     List,
     Literal,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
     Union,
     cast,
+    runtime_checkable,
 )
 
 import torch
@@ -99,6 +101,15 @@ if TYPE_CHECKING:
     from tensorrt_llm.sampling_params import SamplingParams
 
 GB = 1 << 30
+
+
+@runtime_checkable
+class _BankedSpeculativeMambaState(Protocol):
+    """Recurrent state providing per-microbatch intermediate scratch banks for PP."""
+
+    def select_intermediate_bank(self, bank_id: int) -> None: ...
+
+    def intermediate_indices_for_bank(self, bank_id: int) -> torch.Tensor: ...
 
 
 def _equal_state_slices(capacity: int, num_states: int) -> List[KVCacheDesc]:
@@ -1705,14 +1716,19 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         """Apply acceptance to the selected model state."""
         self._speculative_state.update(batch)
 
+    def _banked_speculative_state(self) -> _BankedSpeculativeMambaState | None:
+        state = self._speculative_state
+        if isinstance(state, _BankedSpeculativeMambaState):
+            return state
+        return None
+
     @property
     def supports_pp_speculative_state_commit(self) -> bool:
         """Whether this rank owns recurrent layers needing deferred non-last-PP commit."""
         return (
             self.local_num_mamba_layers > 0
             and self.spec_config is not None
-            and self._speculative_state is not None
-            and hasattr(self._speculative_state, "select_intermediate_bank")
+            and self._banked_speculative_state() is not None
         )
 
     @property
@@ -1723,11 +1739,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         same microbatch-bound decision, including the last stage and stages without local
         Mamba layers.
         """
-        if (
-            self.spec_config is None
-            or self._speculative_state is None
-            or not hasattr(self._speculative_state, "select_intermediate_bank")
-        ):
+        if self.spec_config is None or self._banked_speculative_state() is None:
             return False
         layout = getattr(self, "_state_layout", None)
         if layout is None or layout.mapping.pp_size <= 1:
@@ -1747,8 +1759,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
     def select_pp_speculative_bank(self, bank_id: int) -> None:
         """Select the intermediate scratch bank for an in-flight PP microbatch."""
-        if self.supports_pp_speculative_state_commit:
-            self._speculative_state.select_intermediate_bank(bank_id)
+        if not self.supports_pp_speculative_state_commit:
+            return
+        state = self._banked_speculative_state()
+        if state is not None:
+            state.select_intermediate_bank(bank_id)
 
     def commit_pp_speculative_states(
         self,
@@ -1759,8 +1774,12 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         """Promote accepted intermediate states for a non-last PP microbatch."""
         if not self.supports_pp_speculative_state_commit or not generation_requests:
             return
-        max_steps = self.spec_config.tokens_per_gen_step
-        bank_indices = self._speculative_state.intermediate_indices_for_bank(bank_id)
+        state = self._banked_speculative_state()
+        spec_config = self.spec_config
+        if state is None or spec_config is None:
+            return
+        max_steps = spec_config.tokens_per_gen_step
+        bank_indices = state.intermediate_indices_for_bank(bank_id)
         device = bank_indices.device
         src_rows: list[int] = []
         dst_slots: list[int] = []
