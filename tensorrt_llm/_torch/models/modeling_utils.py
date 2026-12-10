@@ -1467,10 +1467,16 @@ def resolve_recurrent_state_spec(
 ) -> Optional['RecurrentStateSpec']:
     """Return the recurrent-state declaration of the model class of a config.
 
-    The class is the one :func:`resolve_model_class` finds. ``None`` means
-    that class declares no recurrent state, or that no class can be found.
+    The class is the one :func:`resolve_model_class` finds. A Modeling V2
+    family without a built-in model declares the state in its routing module.
+    ``None`` means that neither source declares recurrent state.
     """
     model_cls = resolve_model_class(pretrained_config)
+    if model_cls is None:
+        from tensorrt_llm._torch.modeling_v2 import \
+            modeling_v2_recurrent_state_spec
+        return modeling_v2_recurrent_state_spec(pretrained_config,
+                                                quant_config=quant_config)
     get_spec = getattr(model_cls, 'get_recurrent_state_spec', None)
     if get_spec is None:
         return None
@@ -1492,10 +1498,14 @@ def resolve_recurrent_kv_cache_manager_cls(
     """Return the V2 cache manager class of the recurrent family of a config.
 
     The model class that :func:`resolve_model_class` finds declares it.
-    ``None`` means that class has no recurrent family, or that no class can
-    be found.
+    A Modeling V2 family without a built-in model declares the manager in its
+    routing module. ``None`` means neither source declares a recurrent family.
     """
     model_cls = resolve_model_class(pretrained_config)
+    if model_cls is None:
+        from tensorrt_llm._torch.modeling_v2 import \
+            modeling_v2_recurrent_kv_cache_manager_cls
+        return modeling_v2_recurrent_kv_cache_manager_cls(pretrained_config)
     get_cls = getattr(model_cls, 'get_recurrent_kv_cache_manager_cls', None)
     if get_cls is None:
         return None

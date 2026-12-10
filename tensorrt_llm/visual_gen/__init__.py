@@ -65,6 +65,24 @@ if TYPE_CHECKING:
     )
     from .output import VisualGenMetrics, VisualGenOutput
     from .params import MediaRef, VisualGenParams
+    from .session import (
+        SessionCapabilities,
+        SessionInput,
+        SessionInputSpec,
+        SessionResult,
+        SessionResultsIterator,
+        SessionStreamSpec,
+        VisualGenSession,
+    )
+    from .session_errors import (
+        EngineBusy,
+        SessionEnded,
+        SessionError,
+        SessionLeaseExpired,
+        SessionQueueFull,
+    )
+    from .streaming import StreamingVisualGen
+    from .streaming_args import SessionConfig, StreamingVisualGenArgs
     from .visual_gen import ExtraParamSchema, VisualGen, VisualGenResult
 
 # Public name -> providing module.
@@ -94,6 +112,21 @@ _LAZY_ATTRS = {
     "TorchCompileConfig": "tensorrt_llm.visual_gen.args",
     "VideoSparseAttentionConfig": "tensorrt_llm.visual_gen.args",
     "VAEConfig": "tensorrt_llm.visual_gen.args",
+    "SessionConfig": "tensorrt_llm.visual_gen.streaming_args",
+    "StreamingVisualGenArgs": "tensorrt_llm.visual_gen.streaming_args",
+    "StreamingVisualGen": "tensorrt_llm.visual_gen.streaming",
+    "VisualGenSession": "tensorrt_llm.visual_gen.session",
+    "SessionInput": "tensorrt_llm.visual_gen.session",
+    "SessionCapabilities": "tensorrt_llm.visual_gen.session",
+    "SessionInputSpec": "tensorrt_llm.visual_gen.session",
+    "SessionStreamSpec": "tensorrt_llm.visual_gen.session",
+    "SessionResultsIterator": "tensorrt_llm.visual_gen.session",
+    "SessionResult": "tensorrt_llm.visual_gen.session",
+    "EngineBusy": "tensorrt_llm.visual_gen.session_errors",
+    "SessionError": "tensorrt_llm.visual_gen.session_errors",
+    "SessionQueueFull": "tensorrt_llm.visual_gen.session_errors",
+    "SessionEnded": "tensorrt_llm.visual_gen.session_errors",
+    "SessionLeaseExpired": "tensorrt_llm.visual_gen.session_errors",
     "VCQuantAttentionConfig": "tensorrt_llm.visual_gen.args",
     "VisualGenMetrics": "tensorrt_llm.visual_gen.output",
     "VisualGenOutput": "tensorrt_llm.visual_gen.output",
@@ -153,6 +186,22 @@ __all__ = [
     "VisualGenOutput",
     "VisualGenMetrics",
     "ExtraParamSchema",
+    # Streaming sessions
+    "StreamingVisualGen",
+    "StreamingVisualGenArgs",
+    "SessionConfig",
+    "VisualGenSession",
+    "SessionInput",
+    "SessionCapabilities",
+    "SessionInputSpec",
+    "SessionStreamSpec",
+    "SessionResultsIterator",
+    "SessionResult",
+    "EngineBusy",
+    "SessionError",
+    "SessionQueueFull",
+    "SessionEnded",
+    "SessionLeaseExpired",
     # Cross-cutting sub-configs
     "BatchingConfig",
     "CompilationConfig",
