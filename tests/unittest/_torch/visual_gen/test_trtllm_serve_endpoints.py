@@ -3880,7 +3880,7 @@ class TestAsyncVideoTransport:
 
 
 @pytest.fixture()
-def seconds_rejecting_video_client(tmp_path):
+def seconds_rejecting_video_client(tmp_path, monkeypatch):
     """Video client whose pipeline declares a parameter that rejects ``seconds``."""
     from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema
 
@@ -3889,10 +3889,8 @@ def seconds_rejecting_video_client(tmp_path):
         "other": ExtraParamSchema(type="str", default=None),
     }
     gen = MockVisualGen(video_output=_make_dummy_video_tensor(), extra_param_specs=specs)
-    os.environ["TRTLLM_MEDIA_STORAGE_PATH"] = str(tmp_path)
-    client = _create_server(gen)
-    yield client
-    os.environ.pop("TRTLLM_MEDIA_STORAGE_PATH", None)
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    return _create_server(gen)
 
 
 @pytest.mark.threadleak(enabled=False)  # FileResponse spawns AnyIO worker threads
