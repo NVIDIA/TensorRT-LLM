@@ -4,6 +4,7 @@
 """Tests for VisualGen warmup configuration, plan resolution, and shape validation."""
 
 import contextlib
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -69,7 +70,14 @@ def test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset(mo
     pipeline._profiler = MagicMock()
     pipeline.offloader = MagicMock()
     pipeline._cuda_graph_runners = runners
+    pipeline._ulysses_ce_context = MagicMock()
     released_pools = []
+
+    def close_ce():
+        assert all(graph.was_reset for graph in graphs)
+        assert len(released_pools) == 2
+
+    pipeline._ulysses_ce_context.close.side_effect = close_ce
 
     def release_graph_pool(graph_pool):
         assert all(graph.was_reset for graph in graphs)
@@ -88,6 +96,171 @@ def test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset(mo
     assert set(released_pools) == {first_pool, second_pool}
     assert len(released_pools) == 2
     assert all(runner.memory_pool is None for runner in runners.values())
+    pipeline._ulysses_ce_context.close.assert_called_once_with()
+
+
+def test_ce_context_reuses_one_exchange_per_group_and_pipeline(monkeypatch):
+    import tensorrt_llm._torch.visual_gen.ulysses_ce_context as ce_module
+
+    create = MagicMock(side_effect=lambda group, device, plan: MagicMock(plan=plan))
+    monkeypatch.setattr(ce_module, "HeadChunkedUlysses", create)
+    group = object()
+    first = pipeline_module._PipelineUlyssesCEContext(torch.device("cpu"))
+    second = pipeline_module._PipelineUlyssesCEContext(torch.device("cpu"))
+
+    exchange = first.get_exchange(group, "auto")
+    assert first.get_exchange(group, "auto") is exchange
+    assert second.get_exchange(group, "auto") is not exchange
+    with pytest.raises(ValueError, match="different CE head plans"):
+        first.get_exchange(group, "whole")
+
+    first.prepare()
+    exchange.prepare.assert_called_once_with()
+    exchange.transport = object()
+    assert first.needs_eager_warmup
+    exchange.transport = None
+    assert not first.needs_eager_warmup
+    first.close()
+    exchange.close.assert_called_once_with()
+    second.get_exchange(group, "auto").close.assert_not_called()
+
+
+@pytest.mark.parametrize("plan", ("auto", "per_head"))
+@pytest.mark.parametrize(
+    ("capabilities", "sm_counts", "hosts", "transport_ok", "reason"),
+    (
+        (((9, 0), (9, 0)), (148, 148), ("node", "node"), True, "SM100 or SM103"),
+        (((10, 0), (10, 2)), (148, 148), ("node", "node"), True, "SM100 or SM103"),
+        (((10, 0), (10, 0)), (0, 148), ("node", "node"), True, "no SMs"),
+        (((10, 0), (10, 0)), (148, 148), ("node", "peer"), True, "one node"),
+        (((10, 0), (10, 3)), (148, 148), ("node", "node"), True, "matching GPUs"),
+        (((10, 0), (10, 0)), (148, 147), ("node", "node"), True, "matching GPUs"),
+        (((10, 0), (10, 0)), (148, 148), ("node", "node"), False, "probe or transport"),
+        (((10, 0), (10, 0)), (148, 148), ("node", "node"), True, None),
+        (((10, 3), (10, 3)), (148, 148), ("node", "node"), True, None),
+    ),
+)
+def test_ce_preparation_checks_static_eligibility_before_forward(
+    monkeypatch: pytest.MonkeyPatch,
+    plan: str,
+    capabilities: tuple[tuple[int, int], tuple[int, int]],
+    sm_counts: tuple[int, int],
+    hosts: tuple[str, str],
+    transport_ok: bool,
+    reason: str | None,
+) -> None:
+    import tensorrt_llm._torch.visual_gen.ulysses_ce_context as ce_module
+
+    group = object()
+    create = MagicMock(return_value=object() if transport_ok else None)
+    monkeypatch.setattr(ce_module.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(ce_module.CeTransport, "create", create)
+
+    def all_gather(members, local, group):
+        members[:] = [
+            (hosts[i], "cuda", *capabilities[i], sm_counts[i], plan, "") for i in range(2)
+        ]
+        assert local == members[rank]
+
+    monkeypatch.setattr(ce_module.dist, "all_gather_object", all_gather)
+    for rank, (major, minor) in enumerate(capabilities):
+        monkeypatch.setattr(ce_module.dist, "get_rank", lambda group: rank)
+        monkeypatch.setattr(ce_module.socket, "gethostname", lambda: hosts[rank])
+        monkeypatch.setattr(
+            ce_module.torch.cuda,
+            "get_device_properties",
+            lambda device: SimpleNamespace(
+                major=major, minor=minor, multi_processor_count=sm_counts[rank]
+            ),
+        )
+        exchange = ce_module.HeadChunkedUlysses(group, torch.device("cuda"), plan)
+        if reason is None or plan == "auto":
+            exchange.prepare()
+        else:
+            with pytest.raises(RuntimeError, match=reason):
+                exchange.prepare()
+            with pytest.raises(RuntimeError, match=reason):
+                exchange.prepare()
+        if reason is None:
+            assert exchange.transport is create.return_value
+            assert exchange.sm_count == 148
+            assert exchange.unavailable_reason is None
+        else:
+            assert reason in exchange.unavailable_reason
+            assert exchange.transport is None
+            assert exchange.sm_count == 0
+        assert exchange._prepared
+    assert create.call_count == (2 if reason in (None, "probe or transport") else 0)
+
+
+@pytest.mark.parametrize(
+    ("device", "group_size", "global_size", "reason"),
+    (
+        ("cuda", 1, 1, "at least two CUDA ranks"),
+        ("cuda", 2, 4, "subgroup"),
+        ("cpu", 2, 2, "at least two CUDA ranks"),
+    ),
+)
+@pytest.mark.parametrize("plan", ("auto", "whole"))
+def test_ce_preparation_declines_unsupported_group_or_device(
+    monkeypatch: pytest.MonkeyPatch,
+    device: str,
+    group_size: int,
+    global_size: int,
+    reason: str,
+    plan: str,
+) -> None:
+    import tensorrt_llm._torch.visual_gen.ulysses_ce_context as ce_module
+
+    group = object()
+    monkeypatch.setattr(
+        ce_module.dist,
+        "get_world_size",
+        lambda queried_group=None: group_size if queried_group is not None else global_size,
+    )
+    monkeypatch.setattr(ce_module.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(
+        ce_module.dist,
+        "all_gather_object",
+        lambda members, local, group: members.__setitem__(slice(None), [local] * 2),
+    )
+    create = MagicMock(side_effect=AssertionError("transport setup should be skipped"))
+    monkeypatch.setattr(ce_module.CeTransport, "create", create)
+    if device == "cuda":
+        monkeypatch.setattr(
+            ce_module.torch.cuda,
+            "get_device_properties",
+            lambda device: (_ for _ in ()).throw(AssertionError("CUDA probe should be skipped")),
+        )
+
+    exchange = ce_module.HeadChunkedUlysses(group, torch.device(device), plan)
+    if plan == "auto":
+        exchange.prepare()
+    else:
+        with pytest.raises(RuntimeError, match=reason):
+            exchange.prepare()
+    assert reason in exchange.unavailable_reason
+    assert exchange._prepared
+    assert exchange.transport is None
+    create.assert_not_called()
+
+
+def test_ce_warmup_runs_every_shape_before_graph_capture():
+    pipe = _make_stub_pipeline()
+    pipe._ulysses_ce_context = MagicMock(needs_eager_warmup=True)
+    pipe.pipeline_config.cuda_graph.enable = True
+    runner = MagicMock(allow_capture=True)
+    pipe._cuda_graph_runners = {"transformer": runner}
+    seen = []
+    pipe._run_warmup_pass = lambda shapes, steps: seen.extend(
+        (shape, runner.allow_capture) for shape in shapes
+    )
+    shapes, _ = pipe.resolve_warmup_plan()
+
+    pipe.warmup()
+
+    assert seen == [(shape, False) for shape in shapes] + [(shape, True) for shape in shapes]
+    assert runner.allow_capture is True
 
 
 def test_request_scopes_nccl_window_outputs(monkeypatch):
@@ -460,12 +633,16 @@ class TestWarmupPhasing:
     the branch logic without a GPU or a real process group.
     """
 
-    def _count_passes(self, monkeypatch, *, enable_autotune, world_size, cuda_graph_enable):
+    def _count_passes(
+        self, monkeypatch, *, enable_autotune, world_size, cuda_graph_enable, ce_enabled=False
+    ):
         import tensorrt_llm._torch.visual_gen.pipeline as pmod
 
         pipe = _make_stub_pipeline(CompilationConfig(resolutions=[(480, 832)], num_frames=[33]))
         pipe.pipeline_config.torch_compile.enable_autotune = enable_autotune
         pipe.pipeline_config.cuda_graph.enable = cuda_graph_enable
+        if ce_enabled:
+            pipe._ulysses_ce_context = MagicMock(needs_eager_warmup=True)
 
         passes = {"n": 0}
         monkeypatch.setattr(
@@ -511,6 +688,32 @@ class TestWarmupPhasing:
             )
             == 1
         )
+
+    def test_ce_multi_rank_autotune_reuses_eager_pass(self, monkeypatch):
+        assert (
+            self._count_passes(
+                monkeypatch,
+                enable_autotune=True,
+                world_size=2,
+                cuda_graph_enable=True,
+                ce_enabled=True,
+            )
+            == 2
+        )
+
+    def test_ce_native_fallback_does_not_add_eager_pass(self, monkeypatch):
+        import tensorrt_llm._torch.visual_gen.pipeline as pmod
+
+        pipe = _make_stub_pipeline(CompilationConfig(resolutions=[(480, 832)], num_frames=[33]))
+        pipe.pipeline_config.cuda_graph.enable = True
+        context = pmod._PipelineUlyssesCEContext(torch.device("cpu"))
+        context._exchanges[object()] = MagicMock(transport=None)
+        pipe._ulysses_ce_context = context
+        pipe._run_warmup_pass = MagicMock()
+
+        pipe.warmup()
+
+        pipe._run_warmup_pass.assert_called_once()
 
 
 class TestRequestValidation:

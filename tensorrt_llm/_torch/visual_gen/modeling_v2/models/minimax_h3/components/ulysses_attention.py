@@ -4,7 +4,34 @@
 import torch
 import torch.distributed as dist
 
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import in_cuda_graph_runner_scope
+from tensorrt_llm._torch.visual_gen.parallel.ulysses_head_plan import (
+    plan_head_groups,
+    resolve_ulysses_head_plan,
+)
+from tensorrt_llm._torch.visual_gen.ulysses_ce_context import (
+    HeadChunkedUlysses,
+    log_ulysses_ce_fallback,
+)
+
+from ....catalog.comm.ulysses_ce_exchange import ulysses_ce_exchange
 from ..ops.ulysses_qkv import exchange_shards, ulysses_qkv_all_to_all, ulysses_unscatter_qkv
+from ..runtime import H3AttentionRuntime
+from .attention_adapters.fa4 import H3FA4Attention
+from .attention_adapters.vanilla import H3VanillaAttention
+
+# These describe the full sequence and apply unchanged to every group of heads.
+_HEAD_GROUP_KWARGS = {
+    "batch_size",
+    "seq_len",
+    "seq_len_kv",
+    "key_padding_mask",
+    "discard_padded_queries",
+    "valid_seq_len",
+    "timestep",
+    "token_tags",
+}
+_CE_QUERY_TILE_ROWS = 256
 
 
 class H3UlyssesAttention:
@@ -12,9 +39,19 @@ class H3UlyssesAttention:
 
     heads_first = False
 
-    def __init__(self, inner, group, stream):
+    def __init__(
+        self,
+        inner,
+        group,
+        stream,
+        ce_exchange: HeadChunkedUlysses | None = None,
+        head_plan=None,
+    ):
         self.inner = inner
         self.group = group
+        self.ce_exchange = ce_exchange
+        self._ce_warmed_shapes: set[tuple[torch.Size, bool]] = set()
+        self.head_plan = head_plan
         self.size = dist.get_world_size(group)
         self.inner_heads_first = inner.heads_first
         if stream is not None:
@@ -31,7 +68,95 @@ class H3UlyssesAttention:
         kwargs.update(batch_size=batch, seq_len=seq, seq_len_kv=seq)
         return self._output(self.inner.forward(q=q, k=k, v=v, **kwargs), batch, seq)
 
+    @torch.compiler.disable
+    def _try_head_groups(self, q, k, v, kwargs):
+        exchange = self.ce_exchange
+        assert exchange is not None
+        if not exchange.sm_count:
+            self._ce_unavailable(
+                exchange.unavailable_reason or "the CE transport was not prepared or is unavailable"
+            )
+            return None
+        if (
+            not q.is_cuda
+            or torch.is_grad_enabled()
+            or q.ndim != 4
+            or q.shape != k.shape
+            or q.shape != v.shape
+            or min(q.shape) < 1
+            or q.shape[2] % exchange.size
+            or q.shape[2] // exchange.size < 2
+            or any(t.dtype != torch.bfloat16 or t.device != q.device for t in (q, k, v))
+        ):
+            self._ce_unavailable("this Q/K/V shape, dtype, or execution mode is ineligible")
+            return None
+        mask = kwargs.get("key_padding_mask")
+        if mask is not None and (
+            mask.shape != (q.shape[0], q.shape[1] * exchange.size)
+            or mask.device != q.device
+            or mask.dtype != torch.bool
+        ):
+            self._ce_unavailable("the key-padding mask is ineligible")
+            return None
+        if q.shape[2:] != (self.size * self.inner.num_heads, self.inner.head_dim) or any(
+            key not in _HEAD_GROUP_KWARGS and value is not None for key, value in kwargs.items()
+        ):
+            self._ce_unavailable("this H3 attention call is ineligible")
+            return None
+        if q.device != exchange.device:
+            self._ce_unavailable("Q/K/V device differs from the prepared CE transport")
+            return None
+        groups = plan_head_groups(
+            self.inner.num_heads,
+            self.size * q.shape[1],
+            q.shape[0],
+            exchange.sm_count,
+            self.head_plan,
+            query_tile_rows=_CE_QUERY_TILE_ROWS,
+        )
+        if self.head_plan == "auto" and len(groups) == 1:
+            self._ce_unavailable("the planner selected one head group")
+            return None
+        capturing = torch.cuda.is_current_stream_capturing()
+        signature = (q.shape, mask is not None)
+        # A captured graph may only replay through the runner that owns its scratch pool.
+        if capturing and (
+            signature not in self._ce_warmed_shapes or not in_cuda_graph_runner_scope()
+        ):
+            self._ce_unavailable("CUDA graph capture requires a warmed VisualGen runner")
+            return None
+        transport = exchange.acquire(q, groups, capturing=capturing)
+        if transport is None:
+            self._ce_unavailable(
+                exchange.unavailable_reason or "the CE exchange declined before communication"
+            )
+            return None
+        output = ulysses_ce_exchange(
+            transport,
+            q,
+            k,
+            v,
+            groups,
+            self.inner.forward,
+            heads_first=self.inner_heads_first,
+            **kwargs,
+        )
+        exchange.finish(capturing=capturing)
+        if not capturing:
+            self._ce_warmed_shapes.add(signature)
+        return output
+
+    def _ce_unavailable(self, reason: str) -> None:
+        assert self.ce_exchange is not None
+        if self.head_plan != "auto":
+            raise RuntimeError(f"Ulysses CE head plan {self.head_plan!r} cannot run: {reason}")
+        log_ulysses_ce_fallback(self.head_plan, self.group, reason)
+
     def forward(self, q, k, v, **kwargs):
+        if self.ce_exchange is not None:
+            out = self._try_head_groups(q, k, v, kwargs)
+            if out is not None:
+                return out
         batch, local_rows = q.shape[:2]
         seq = local_rows * self.size
         if self.inner.support_fused_qkv():
@@ -72,10 +197,22 @@ class H3UlyssesAttention:
         return self._run(q, k, v, batch, self.size * rows, kwargs)
 
 
-def wrap_parallel_attention(inner, *, visual_gen_mapping, async_ulysses, config):
+def wrap_parallel_attention(
+    inner,
+    *,
+    visual_gen_mapping,
+    async_ulysses,
+    config,
+    attention_runtime: H3AttentionRuntime | None = None,
+):
     if visual_gen_mapping is None or visual_gen_mapping.ulysses_size == 1:
         return inner
+    if async_ulysses and config.parallel.ulysses_head_plan is not None:
+        raise ValueError("ulysses_head_plan requires async_ulysses=false")
+    group = visual_gen_mapping.ulysses_group
     stream = None
+    ce_exchange = None
+    plan = config.parallel.ulysses_head_plan
     if async_ulysses:
         if config.attention_metadata_state is None:
             config.attention_metadata_state = {}
@@ -84,4 +221,37 @@ def wrap_parallel_attention(inner, *, visual_gen_mapping, async_ulysses, config)
         if device not in streams:
             streams[device] = torch.cuda.Stream(device=device)
         stream = streams[device]
-    return H3UlyssesAttention(inner, visual_gen_mapping.ulysses_group, stream)
+    elif plan is not None:
+        if type(inner) not in (H3VanillaAttention, H3FA4Attention):
+            reason = f"H3 {config.attention.backend} attention has no CE head-group adapter"
+        elif config.attention.quant_attention_config is not None:
+            reason = "the H3 attention quantization recipe has no CE head-group adapter"
+        elif config.attention.sparse_attention_config is not None:
+            reason = "sparse attention has no CE head-group adapter"
+        else:
+            reason = None
+        if reason is None and plan != "auto":
+            resolve_ulysses_head_plan(plan, inner.num_heads)
+        if reason is not None:
+            log_ulysses_ce_fallback(plan, group, reason)
+        elif config.torch_compile.enable and config.torch_compile.enable_fullgraph:
+            if plan != "auto":
+                raise RuntimeError(
+                    f"Ulysses CE head plan {plan!r} cannot run with torch.compile fullgraph"
+                )
+            log_ulysses_ce_fallback(plan, group, "torch.compile fullgraph is enabled")
+        else:
+            context = (
+                attention_runtime.ulysses_ce_context if attention_runtime is not None else None
+            )
+            if context is not None:
+                ce_exchange = context.get_exchange(group, plan)
+            elif plan != "auto":
+                raise RuntimeError(
+                    "An explicit Ulysses CE head plan requires a pipeline CE context"
+                )
+            else:
+                log_ulysses_ce_fallback(plan, group, "the pipeline CE context is unavailable")
+    return H3UlyssesAttention(
+        inner, group, stream, ce_exchange, head_plan=config.parallel.ulysses_head_plan
+    )

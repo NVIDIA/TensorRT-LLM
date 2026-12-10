@@ -77,6 +77,7 @@ class FastH3Pipeline(H3PipelineBase):
         self.transformer = MiniMaxH3Transformer3DModel(
             self.pipeline_config.model_configs[PipelineComponent.TRANSFORMER],
             attention_cls=MiniMaxH3VSAAttention,
+            attention_runtime=self._attention_runtime,
         )
 
     def load_standard_components(self, checkpoint_dir, device, skip_components=None, **kwargs):

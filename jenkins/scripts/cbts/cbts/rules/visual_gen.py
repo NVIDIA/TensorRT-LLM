@@ -76,6 +76,26 @@ _VG_QUALITY = "visual_gen/modeling_v2"
 _VG_CATALOG = f"{_VG_V2}/catalog/"
 _VG_CATALOG_PACKAGE = f"{_VG_V2_PACKAGE}.catalog"
 _VG_CATALOG_UNIT = f"{_VG_UNIT}/catalog"
+_VG_CE_CATALOG_ENTRY = f"{_VG_CATALOG}comm/ulysses_ce_exchange.py"
+# The Ulysses service and primitive serve V1 and the V2 catalog wrapper.
+# Generic CE transport and memory sources keep the broader VisualGen selection.
+_VG_CE_SOURCE_EXTRA_TESTS = {
+    "tensorrt_llm/_torch/visual_gen/ulysses_ce_context.py": {"test_warmup.py"},
+    "tensorrt_llm/_torch/visual_gen/parallel/ulysses_ce_exchange.py": {"test_warmup.py"},
+    "tensorrt_llm/_torch/visual_gen/parallel/ulysses_head_plan.py": {"test_visual_gen_args.py"},
+}
+_VG_CE_SOURCE_TESTS = {
+    source: {
+        "unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py",
+        *(f"unittest/_torch/visual_gen/{test}" for test in tests),
+    }
+    for source, tests in _VG_CE_SOURCE_EXTRA_TESTS.items()
+}
+_VG_CE_GENERIC_SOURCES = {
+    "tensorrt_llm/_torch/visual_gen/parallel/_wait_many.py",
+    "tensorrt_llm/_torch/visual_gen/parallel/ce_transport.py",
+    "tensorrt_llm/_torch/visual_gen/parallel/symm_mem_pool.py",
+}
 _CATALOG_CONTRACT_TEST = "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py"
 # Trace shared provider packages as units, including changes to private or deleted implementation files.
 _PRIMS_PACKAGE = "tensorrt_llm._torch.attention.backends.prims_ts"
@@ -368,6 +388,7 @@ class VisualGenRule(Rule):
     def apply(self, pr: PRInputs) -> Optional[RuleResult]:
         claimed: set[str] = set()
         selected: set[str] = set()
+        ce_catalog_consumers: set[str] = set()
         all_vg = False
         shared: set[str] = set()
         for path in pr.changed_files:
@@ -415,6 +436,18 @@ class VisualGenRule(Rule):
                     selected |= consumers
                     if not provider:
                         claimed.add(path)
+            elif path in _VG_CE_SOURCE_TESTS:
+                claimed.add(path)
+                selected |= _VG_CE_SOURCE_TESTS[path]
+                if self.root is None:
+                    all_vg = True
+                else:
+                    selected |= self._catalog_tests(_VG_CE_CATALOG_ENTRY)
+                    for prefix, scope in self.families.items():
+                        consumers = scope.select(_VG_CE_CATALOG_ENTRY)
+                        selected |= consumers
+                        if consumers:
+                            ce_catalog_consumers.add(prefix)
             elif _is_vg_claim(path):
                 claimed.add(path)
                 family = next(
@@ -433,8 +466,12 @@ class VisualGenRule(Rule):
         outward = {f for f in claimed if f.startswith(_VG_OUTWARD_PREFIXES)}
 
         for prefix, family in self.families.items():
-            if (family.unit_root / "test_dependencies.py").is_file() and any(
-                path.endswith(".py") and path.startswith((_VG_CATALOG, prefix)) for path in claimed
+            if (family.unit_root / "test_dependencies.py").is_file() and (
+                prefix in ce_catalog_consumers
+                or any(
+                    path.endswith(".py") and path.startswith((_VG_CATALOG, prefix))
+                    for path in claimed
+                )
             ):
                 selected.add(f"{family.unit}/test_dependencies.py")
 
@@ -445,6 +482,8 @@ class VisualGenRule(Rule):
         if shared or any(
             path.startswith((_VG_CATALOG, _SHARED_VG_KERNELS))
             or path == _SOL_PREDICTOR_KERNEL
+            or path in _VG_CE_SOURCE_TESTS
+            or path in _VG_CE_GENERIC_SOURCES
             or (path.startswith(tuple(self.families)) and "/ops/" in path)
             for path in claimed
         ):

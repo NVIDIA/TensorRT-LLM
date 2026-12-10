@@ -27,6 +27,7 @@ from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
 from ..ops.qkv_qk_rope import h3_qkv_qk_norm_rope
 from ..ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
 from ..ops.vsa import H3VSAMetadata, h3_vsa_attention
+from ..runtime import H3AttentionRuntime
 from .attention_adapters.base import filter_adapter_inputs
 from .attention_adapters.dispatch import create_h3_attention
 from .linear import Linear, shard_bounds
@@ -96,6 +97,7 @@ class MiniMaxH3Attention(nn.Module):
         model_config: DiffusionModelConfig,
         layer_idx: int,
         module_name: str,
+        attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
         super().__init__()
         self.head_dim = attention_head_dim
@@ -192,7 +194,11 @@ class MiniMaxH3Attention(nn.Module):
             module_name=module_name,
         )
         self.attn = wrap_parallel_attention(
-            inner, visual_gen_mapping=vgm, async_ulysses=self.use_async_ulysses, config=model_config
+            inner,
+            visual_gen_mapping=vgm,
+            async_ulysses=self.use_async_ulysses,
+            config=model_config,
+            attention_runtime=attention_runtime,
         )
 
     def _inner_attention_config(self, model_config: DiffusionModelConfig) -> DiffusionModelConfig:
