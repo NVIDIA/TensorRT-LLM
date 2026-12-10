@@ -41,6 +41,110 @@ class FlashinferSiluAndMul(OpWrapper):
             why="the dense layers' wider intermediate, 2 x 18432",
             spec=dict(shape=(16, 36864), dtype=torch.bfloat16),
         ),
+        # Hy4-Flash Layer-0 dense FFN (2 x 13824 = 27648, sharded across dep4/tep2/tp4/tep4/tep8),
+        # shared expert (2 x 1536 = 3072, sharded across dep4/tep2/tp4/tep4/tep8), and DFly2
+        # draft MLP (2 x 9216 / 4 = 4608 at tep4) across decode, dflash verify/draft (6, 384),
+        # chunked (512), and prefill (5120, 8192).
+        Cell(
+            why="dense FFN tp4/tep4 (2 x 3456): m=1 decode",
+            spec=dict(shape=(1, 6912), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="dense FFN tp4/tep4 (2 x 3456): m=6 dflash",
+            spec=dict(shape=(6, 6912), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="dense FFN tp4/tep4 (2 x 3456): m=64 decode",
+            spec=dict(shape=(64, 6912), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="dense FFN tp4/tep4 (2 x 3456): m=384 dflash",
+            spec=dict(shape=(384, 6912), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="dense FFN tp4/tep4 (2 x 3456): m=512 chunked",
+            spec=dict(shape=(512, 6912), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="dense FFN tp4/tep4 (2 x 3456): m=8192 prefill",
+            spec=dict(shape=(8192, 6912), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="dense FFN dep4 replicated (2 x 13824): m=64 decode",
+            spec=dict(shape=(64, 27648), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="dense FFN dep4 replicated (2 x 13824): m=8192 prefill",
+            spec=dict(shape=(8192, 27648), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="dense FFN tep2 (2 x 6912): m=64 decode",
+            spec=dict(shape=(64, 13824), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="dense FFN tep2 (2 x 6912): m=5120 prefill",
+            spec=dict(shape=(5120, 13824), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="dense FFN tep2 (2 x 6912): m=8192 prefill",
+            spec=dict(shape=(8192, 13824), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="dense FFN tep8 (2 x 1728): m=64 decode",
+            spec=dict(shape=(64, 3456), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="dense FFN tep8 (2 x 1728): m=8192 prefill",
+            spec=dict(shape=(8192, 3456), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="shared expert tp4/tep4 (2 x 384): m=1 decode",
+            spec=dict(shape=(1, 768), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="shared expert tp4/tep4 (2 x 384): m=64 decode",
+            spec=dict(shape=(64, 768), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="shared expert tp4/tep4 (2 x 384): m=384 dflash",
+            spec=dict(shape=(384, 768), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="shared expert tp4/tep4 (2 x 384): m=8192 prefill",
+            spec=dict(shape=(8192, 768), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="shared expert tep8 (2 x 192): m=64 decode",
+            spec=dict(shape=(64, 384), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="shared expert tep8 (2 x 192): m=8192 prefill",
+            spec=dict(shape=(8192, 384), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="shared expert dep4 replicated (2 x 1536): m=64 decode",
+            spec=dict(shape=(64, 3072), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="shared expert dep4 replicated (2 x 1536): m=8192 prefill",
+            spec=dict(shape=(8192, 3072), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="shared expert tep2 (2 x 768): m=64 decode",
+            spec=dict(shape=(64, 1536), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="shared expert tep2 (2 x 768): m=8192 prefill",
+            spec=dict(shape=(8192, 1536), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="DFly2 MLP tep4 (2 x 2304): m=6 dflash",
+            spec=dict(shape=(6, 4608), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="DFly2 MLP tep4 (2 x 2304): m=384 dflash",
+            spec=dict(shape=(384, 4608), dtype=torch.bfloat16),
+        ),
     )
 
     note = """
@@ -125,20 +229,51 @@ class FlashinferSiluAndMul(OpWrapper):
     gives nan where the reference gives +-inf. inf and nan otherwise propagate
     as in the reference (gate -inf gives nan in both).
 
-    Uncertified: widths other than 4096, 12288, 3072, 36864, 49152, 6144 and
-    1536; width 4096 at rows other than 1 and 2048, and width 36864 at rows
-    other than 16; rows above 32768 at 12288, 3072, 49152, 6144 and 1536 (the
-    probes below are not cells); fp16; PDL off. At 49152 pre-merge drives only
-    the sampled row counts; the other counts in 1..32767 are the `large` cell's.
+    Widths 27648, 13824, 6912, 3456 (Hy4-Flash Layer-0 dense FFN), 3072, 1536,
+    768, 384 (shared expert), and 4608 (DFly2 MLP at tep4). Profiled on sm_103
+    (152-SM GB300) with FlashInfer's JIT module `silu_and_mul` compiled for
+    sm_103: one kernel launch per call across all 25 cells, dispatching
+    `act_and_mul_split_kernel` when `rows < 2 * num_sms` (< 304) and
+    `d / 8 > 256` (width > 4096: `(1, 6912)`, `(6, 6912)`, `(64, 6912)`,
+    `(64, 27648)`, `(64, 13824)`, `(6, 4608)`), and `act_and_mul_kernel`
+    (`blockDim = min(d / 8, 256)`) otherwise. Against `reference`, 24 of 25
+    cells are bitwise equal; `(5120, 13824)` has 1 of 35,389,440 outputs 1 bf16
+    ULP off (0.0029 of torch's bf16 band, relative L2 8.40e-12). At 16x randn
+    scale all 25 pass within 0.0722 of torch's bf16 band (at most 1 `__expf`
+    zero-tail output at `(5120, 13824)`). Batch-invariant across the
+    split-kernel / single-CTA boundary: sampled row counts in 1..8191 (and
+    1..383 at width 4608) match leading rows of the full call bitwise across
+    all 9 widths. CUDA graph capture and replay on fresh inputs is bitwise
+    equal to eager across 15 decode/dflash shapes spanning both kernels. PDL on
+    vs off (`TRTLLM_ENABLE_PDL=0`) is bitwise equal across all 9 widths at max
+    envelope rows (8192; 384 at 4608). Non-contiguous `[::2]` rows silently
+    corrupt 93.69% of outputs at width 27648 and 93.68% at width 4608 (caught
+    by `is_valid`).
+
+    Uncertified: widths other than 4096, 12288, 3072, 36864, 49152, 6144, 1536,
+    27648, 13824, 6912, 3456, 768, 384 and 4608; width 4096 at rows other than
+    1 and 2048, and width 36864 at rows other than 16; rows above 32768 at
+    12288, 3072, 49152, 6144 and 1536 (the probes below are not cells); rows
+    above 8192 at 27648, 13824, 6912, 3456, 768 and 384, and rows above 384 at
+    4608; 1D/3D contiguous shapes (probed at `(4608,)` and `(4, 6, 4608)`,
+    bitwise equal to reference, not cells); fp16; PDL off. At 49152 pre-merge
+    drives only the sampled row counts; the other counts in 1..32767 are the
+    `large` cell's.
 
     Hard limits (sm_103), at the target widths. Offsets are int64 in
-    `act_and_mul_kernel`. The serving envelopes reach none of these: 9216 rows
-    on the FP8 checkpoint's target, 32768 on the NVFP4 ones (at most 1610612736
-    input elements, 75% of 2^31, at dep4's 49152, and 805306368 output
-    elements). The input's byte offset does pass 2^31 inside row 21845 at
-    49152, so every 32768-row call there crosses it; offsets are typed-pointer
-    arithmetic, and those calls are gated against `reference`. The op reads no
-    KV pool, slot or page table, so no pool size bounds it.
+    `act_and_mul_kernel` and `act_and_mul_split_kernel`. The serving envelopes
+    reach none of these: 9216 rows on the FP8 checkpoint's target, 32768 on the
+    NVFP4 ones (at most 1610612736 input elements, 75% of 2^31, at dep4's
+    49152, and 805306368 output elements), and 8192 on Hy4-Flash (at most
+    226,492,416 input elements, 10.55% of 2^31, and 452,984,832 input bytes,
+    21.1% of 2^31, at `8192 x 27648`). First 2^31-element input crossings for
+    the Hy4-Flash widths (computed, unprobed): row 77,672 (27648), row 155,344
+    (13824), row 310,689 (6912), row 466,033 (4608), row 621,378 (3456), row
+    2,796,202 (768), and row 5,592,405 (384). The input's byte offset does pass
+    2^31 inside row 21845 at 49152, so every 32768-row call there crosses it;
+    offsets are typed-pointer arithmetic, and those calls are gated against
+    `reference`. The op reads no KV pool, slot or page table, so no pool size
+    bounds it.
       in offset   row * width, int64         2^31 elements, inside row 174762 (12288),
                                              row 699050 (3072) and row 43690 (49152);
                                              2^32 inside row 87381 (49152)
