@@ -529,6 +529,10 @@ def test_visualgen_ops_select_only_importing_families(module):
         catalog_consumers.add(
             "unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_sol_attention.py"
         )
+    if op == "gate_up_swiglu_quack":
+        catalog_consumers.add(
+            "unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_bf16_gemm_quack.py"
+        )
     assert catalog_consumers <= selected
     assert all(
         path.startswith((unit + "/", "visual_gen/modeling_v2/minimax_h3/"))

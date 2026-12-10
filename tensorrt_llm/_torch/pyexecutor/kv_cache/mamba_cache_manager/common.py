@@ -406,6 +406,7 @@ def use_py_mamba_cache_manager() -> bool:
 class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
     """Common recurrent views and snapshot planning, independent of algorithms."""
 
+    keeps_recurrent_state = True
     _supports_additional_snapshot_offsets = False
 
     @property
@@ -672,8 +673,8 @@ def _conv_state_layout_from_plane(
 ) -> Literal["x_b_c", "q_k_v"] | None:
     """Infer ``'x_b_c'`` or ``'q_k_v'`` from the convolution plane's section sizes.
 
-    Returns ``None`` when all three sections are equal (symmetric KDA layout),
-    where the section sizes alone do not distinguish the two orders.
+    Returns ``None`` when all three sections are equal (symmetric layout) or when the plane
+    declares explicit multi-section widths outside the two three-section orders.
     """
     ssm_logical = ssm.effective_logical_shape
     inner_dim = ssm_logical[0] * ssm_logical[1]
@@ -687,6 +688,8 @@ def _conv_state_layout_from_plane(
             return "x_b_c"
         if is_qkv:
             return "q_k_v"
+    if sections and all(width > 0 for width in sections) and sum(sections) == conv.shape[0]:
+        return None
     raise ValueError(
         f"Cannot infer convolution state layout from sections {sections} and inner_dim {inner_dim}"
     )
@@ -712,15 +715,16 @@ def _resolve_conv_state_layout(
 
 
 def _global_n_groups_from_planes(conv: StatePlaneSpec, ssm: StatePlaneSpec) -> int:
-    """Extract global group count from the middle convolution section and SSM state size."""
-    state_size = ssm.effective_logical_shape[2]
-    grouped_dim = conv.shard.sections[1]
-    if grouped_dim % state_size != 0:
+    """Derive global group count from the total convolution width and SSM geometry."""
+    num_heads, head_dim, state_size = ssm.effective_logical_shape
+    grouped_width = conv.shape[0] - num_heads * head_dim
+    n_groups, remainder = divmod(grouped_width, 2 * state_size)
+    if n_groups < 0 or remainder:
         raise ValueError(
-            f"Convolution grouped section ({grouped_dim}) is not a multiple of "
-            f"state_size ({state_size})"
+            f"Convolution width ({conv.shape[0]}) minus inner_dim ({num_heads * head_dim}) "
+            f"is not an even non-negative multiple of state_size ({state_size})"
         )
-    return grouped_dim // state_size
+    return n_groups
 
 
 def _resolve_base_geometry_from_planes(

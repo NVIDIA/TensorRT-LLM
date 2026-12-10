@@ -299,12 +299,14 @@ class RecurrentStateSpec:
 
 
 def _mamba_base_planes(
-    params: MambaKVCacheParams, conv_sections: Literal["x_b_c", "q_k_v"]
+    params: MambaKVCacheParams,
+    conv_sections: Literal["x_b_c", "q_k_v"] | tuple[int, ...],
 ) -> tuple[StatePlaneSpec, StatePlaneSpec]:
     """Return the convolution and SSM planes of a recurrent layer with the geometry of ``params``.
 
     Raises:
-        ValueError: If ``conv_sections`` is neither order.
+        ValueError: If ``conv_sections`` is neither order nor a tuple of positive sizes that
+            add up to the convolution plane.
     """
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
 
@@ -314,6 +316,10 @@ def _mamba_base_planes(
         sections = (inner_dim, grouped_dim, grouped_dim)
     elif conv_sections == "q_k_v":
         sections = (grouped_dim, grouped_dim, inner_dim)
+    elif isinstance(conv_sections, tuple):
+        if not conv_sections or any(width <= 0 for width in conv_sections):
+            raise ValueError("Explicit convolution sections must contain positive widths")
+        sections = conv_sections
     else:
         raise ValueError(f"Unsupported convolution section order: {conv_sections!r}")
     conv_plane = StatePlaneSpec(
@@ -346,7 +352,7 @@ def _mamba_base_planes(
 def recurrent_state_spec_from_mamba_params(
     params: MambaKVCacheParams,
     *,
-    conv_sections: Literal["x_b_c", "q_k_v"],
+    conv_sections: Literal["x_b_c", "q_k_v"] | tuple[int, ...],
     extra_planes: Mapping[int, tuple[StatePlaneSpec, ...]] | None = None,
 ) -> RecurrentStateSpec:
     """Declare the state of a model whose recurrent layers share one Mamba-style geometry.
@@ -358,14 +364,16 @@ def recurrent_state_spec_from_mamba_params(
     Args:
         params: Geometry, target-layer masks and dtypes of the model.
         conv_sections: Order of the channel sections of the convolution plane: ``"x_b_c"`` is
-            ``(inner, grouped, grouped)`` and ``"q_k_v"`` is ``(grouped, grouped, inner)``.
+            ``(inner, grouped, grouped)`` and ``"q_k_v"`` is ``(grouped, grouped, inner)``. A
+            family with another split passes its positive section sizes.
         extra_planes: Further planes of individual layers, keyed by layer index.
 
     Returns:
         The declaration of the target-model layers.
 
     Raises:
-        ValueError: If ``conv_sections`` is neither order.
+        ValueError: If ``conv_sections`` is neither order nor a tuple of positive sizes that
+            add up to the convolution plane.
     """
     conv_plane, ssm_plane = _mamba_base_planes(params, conv_sections)
 
@@ -439,7 +447,8 @@ def _extract_standard_base_planes(
         or len(ssm.shape) != 3
         or len(ssm_logical) != 3
         or conv.shard.axis != 0
-        or len(conv.shard.sections) != 3
+        or not conv.shard.sections
+        or any(width <= 0 for width in conv.shard.sections)
         or ssm.shard != PlaneShard(axis=0)
         or ssm_logical[2] < 1
     ):
@@ -456,8 +465,9 @@ def mamba_params_from_recurrent_state_spec(
     """Return the Mamba-style cache parameters of a declaration.
 
     The inverse of :func:`recurrent_state_spec_from_mamba_params`: it validates and converts the
-    convolution and SSM planes that function declares, in either section order, and leaves any
-    family-specific planes (such as Qwen4Exp's PLE planes) out of :class:`MambaKVCacheParams`. The
+    convolution and SSM planes that function declares, including explicit convolution sections,
+    and leaves family-specific planes (such as Qwen4Exp's PLE planes) out of
+    :class:`MambaKVCacheParams`. The
     cache managers take one geometry for all recurrent layers, so these layers must declare the
     same two base planes.
 
@@ -482,6 +492,10 @@ def mamba_params_from_recurrent_state_spec(
     )
     sections = conv.shard.sections
     num_heads, head_dim, state_size = ssm.effective_logical_shape
+    grouped_width = conv.shape[0] - num_heads * head_dim
+    n_groups, remainder = divmod(grouped_width, 2 * state_size)
+    if n_groups < 0 or remainder:
+        raise inexpressible
     storage_tail = ssm.shape[1:]
     ssm_state_storage_shape = (
         storage_tail
@@ -492,7 +506,7 @@ def mamba_params_from_recurrent_state_spec(
         state_size=state_size,
         conv_kernel=conv.shape[1] + 1,
         num_heads=num_heads,
-        n_groups=sections[1] // state_size,
+        n_groups=n_groups,
         head_dim=head_dim,
         mamba_layer_mask=list(spec.recurrent_layer_mask),
         target_full_attention_layer_mask=list(spec.attention_layer_mask),
@@ -507,5 +521,8 @@ def mamba_params_from_recurrent_state_spec(
         _mamba_base_planes(params, "x_b_c"),
         _mamba_base_planes(params, "q_k_v"),
     ):
-        raise inexpressible
+        if not sections or any(width <= 0 for width in sections):
+            raise inexpressible
+        if (conv, ssm) != _mamba_base_planes(params, sections):
+            raise inexpressible
     return params

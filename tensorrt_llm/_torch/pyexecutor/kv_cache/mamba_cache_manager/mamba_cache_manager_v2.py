@@ -182,10 +182,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         (see ``_append_layers``)."""
         return False
 
-    # Recurrent (conv/SSM) state summarizes the whole matched prefix, so the
-    # cache manager __init__ coerces a positive spec recompute tail to a full
-    # re-prefill (see _has_recurrent_state on the attention-only base classes).
-    _has_recurrent_state = True
+    describes_own_target_layers = True
+    appended_draft_layers_use_target_kv_factor = True
 
     # The buffer role through which the manager addresses a recurrent layer's
     # state slots: their layer group, page index scale and page count. A
@@ -228,6 +226,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         is_estimating_kv_cache: bool = False,
         is_draft: bool = False,
         conv_state_layout: Literal["x_b_c", "q_k_v"] | None = None,
+        conv_section_widths: Optional[List[int]] = None,
         **kwargs: Any,
     ) -> None:
         """Initialize the hybrid V2 cache manager.
@@ -243,6 +242,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 if present; otherwise ``layer_mask`` is required.
             conv_state_layout: Convolution channel section order (``"x_b_c"`` or ``"q_k_v"``).
                 When ``None``, uses ``state_layout.conv_state_layout`` if set, else ``"x_b_c"``.
+            conv_section_widths: Optional explicit global convolution section widths. Each section
+                must be positive, divide evenly over the effective TP size, and sum to the global
+                convolution width.
         """
         if (state_layout is None) == (mamba_params is None):
             raise ValueError(
@@ -397,7 +399,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                         "Disaggregated Mamba transfer requires each convolution "
                         "state section to be divisible by tp_size"
                     )
-                if len(state_layout.conv_section_dims) == 3:
+                if len(state_layout.conv_section_dims) == 3 and conv_section_widths is None:
                     expected_equal = (
                         state_layout.conv_section_dims[1] == state_layout.conv_section_dims[2]
                         if resolved_conv_layout == "x_b_c"
@@ -416,6 +418,23 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                     f"state_layout.conv_state_layout ({state_layout.conv_state_layout!r}) "
                     f"does not match conv_state_layout ({resolved_conv_layout!r})"
                 )
+            resolved_section_dims = state_layout.conv_section_dims
+            if conv_section_widths is not None and self.local_num_mamba_layers > 0:
+                tp_size = _mamba_effective_tp_size(mapping)
+                global_conv_width = state_layout.conv_state_shape[0] * tp_size
+                if sum(conv_section_widths) != global_conv_width or any(
+                    width <= 0 or width % tp_size for width in conv_section_widths
+                ):
+                    raise ValueError(
+                        "Convolution sections must cover the global width and divide over TP"
+                    )
+                expected_sections = tuple(width // tp_size for width in conv_section_widths)
+                if resolved_section_dims and resolved_section_dims != expected_sections:
+                    raise ValueError(
+                        f"state_layout.conv_section_dims ({resolved_section_dims}) does not match "
+                        f"conv_section_widths ({conv_section_widths})"
+                    )
+                resolved_section_dims = expected_sections
             self._state_layout = replace(
                 state_layout,
                 layer_mask=tuple(self._mamba_layer_mask),
@@ -425,12 +444,29 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 state_index_capacity=(max_batch_size + self._num_reserved_dummy_slots),
                 slot_capacity=None,
                 spec_config=spec_config,
-                conv_state_layout=resolved_conv_layout,
+                conv_section_dims=resolved_section_dims,
+                conv_state_layout=(
+                    None if conv_section_widths is not None else resolved_conv_layout
+                ),
             )
         else:
             from tensorrt_llm._torch.recurrent_state_spec import _mamba_base_planes
 
-            conv_plane, ssm_plane = _mamba_base_planes(mamba_params, resolved_conv_layout)
+            if conv_section_widths is not None:
+                tp_size = _mamba_effective_tp_size(mapping)
+                if self.local_num_mamba_layers > 0 and (
+                    not conv_section_widths
+                    or any(width <= 0 or width % tp_size for width in conv_section_widths)
+                ):
+                    raise ValueError(
+                        "Convolution sections must cover the global width and divide over TP"
+                    )
+                conv_sections: Literal["x_b_c", "q_k_v"] | tuple[int, ...] = tuple(
+                    conv_section_widths
+                )
+            else:
+                conv_sections = resolved_conv_layout
+            conv_plane, ssm_plane = _mamba_base_planes(mamba_params, conv_sections)
             self._state_layout = _resolve_layout_from_base_planes(
                 conv_plane,
                 ssm_plane,
@@ -440,7 +476,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 max_batch_size=max_batch_size,
                 spec_config=spec_config,
                 num_reserved_index_slots=num_reserved_index_slots,
-                conv_state_layout=resolved_conv_layout,
+                conv_state_layout=(
+                    None if conv_section_widths is not None else resolved_conv_layout
+                ),
                 is_disagg=kwargs.get("is_disagg", False),
                 pp_layers=self.pp_layers,
                 mamba_pp_layers=self.mamba_pp_layers,

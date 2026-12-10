@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Sequence, Union
 import torch
 import transformers
 
+from tensorrt_llm._torch.configs.nemotron_shortcut import (
+    NemotronShortcutConfig, NemotronShortcutTextConfig)
 from tensorrt_llm._utils import str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
@@ -183,7 +185,21 @@ def dspark_layer_window_size(use_swa: bool, swa_window: int,
 
 def is_hybrid_linear(config):
     return is_nemotron_hybrid(config) or is_qwen3_hybrid(config) or \
-        is_kimi_linear(config) or is_qwen4_exp(config) or is_glm5_next(config)
+        is_kimi_linear(config) or is_qwen4_exp(config) or is_glm5_next(config) or \
+        is_nemotron_shortcut(config)
+
+
+def is_nemotron_shortcut(config):
+    model_type = getattr(config, "model_type", None)
+    return model_type in (NemotronShortcutConfig.model_type,
+                          NemotronShortcutTextConfig.model_type)
+
+
+def get_nemotron_shortcut_layer_masks(config):
+    """The two cache masks exclude plain MLP blocks."""
+    text = getattr(config, "text_config", None) or config
+    return ([kind == "full_attention" for kind in text.layer_types],
+            [kind == "linear_attention" for kind in text.layer_types])
 
 
 def is_kimi_linear(config):
@@ -366,6 +382,9 @@ def resolve_auto_ssm_cache_dtype(config, fallback):
         return resolve_kimi_ssm_cache_dtype(config)
     if is_glm5_next(config):
         return torch.float32
+    if is_nemotron_shortcut(config):
+        # GDP accumulates its recurrent state in FP32 even with quantized weights.
+        return resolve_ssm_cache_dtype(config) or torch.float32
     return (resolve_ssm_cache_dtype(config) or resolve_hf_torch_dtype(config)
             or fallback)
 
@@ -682,9 +701,9 @@ def extract_mamba_kv_cache_params(
     if spec is None:
         if resolve_model_class(pretrained_config) is None:
             raise ValueError(
-                f"No model class is registered for {type(pretrained_config).__name__} with "
-                f"architectures={getattr(pretrained_config, 'architectures', None)!r}; the "
-                "model class declares the recurrent state")
+                f"No model class is registered for {type(pretrained_config).__name__} "
+                f"with architectures={getattr(pretrained_config, 'architectures', None)!r}; "
+                "no Modeling V2 recurrent-state declaration is available")
         raise ValueError(
             f"{type(pretrained_config).__name__} is not a supported hybrid Mamba config"
         )
@@ -834,7 +853,7 @@ def is_qwen4_exp_multimodal_config(config_dict: dict) -> bool:
     """Return whether a checkpoint contains the composite vision model."""
     text_config = config_dict.get("text_config")
     vision_config = config_dict.get("vision_config")
-    return (config_dict.get("model_type") == "qwen4_exp"
+    return (config_dict.get("model_type") in ("qwen4_exp", "qwen4_moe")
             and config_dict.get("language_model_only") is not True
             and isinstance(text_config, dict) and bool(text_config)
             and isinstance(vision_config, dict) and bool(vision_config))
@@ -1149,6 +1168,30 @@ def load_pretrained_config(model_name_or_path: str,
             f"qwen3 with target_layer_ids "
             f"{translated['dflash_config']['target_layer_ids']} "
             f"(aux_hidden_state_layer_ids - 1) and no sliding window")
+    elif model_type in (NemotronShortcutConfig.model_type,
+                        NemotronShortcutTextConfig.model_type):
+        # The decoder uses the same config for dense and quantized weights.
+        text_dict = (config_dict["text_config"] if model_type
+                     == NemotronShortcutConfig.model_type else config_dict)
+        model_config = NemotronShortcutTextConfig.from_dict(text_dict, **kwargs)
+        if config_dict.get("vision_config"):
+            model_config.media_config = {
+                key: config_dict[key]
+                for key in ("vision_config", "vision_feature_layer",
+                            "image_token_id", "multimodal_projector_bias",
+                            "projector_hidden_act", "projector_norm_eps",
+                            "spatial_merge_size", "video_temporal_patch_size")
+                if key in config_dict
+            }
+        model_config.architectures = [
+            NemotronShortcutTextConfig.causal_lm_architecture
+        ]
+        if model_config.dtype is None:
+            model_config.dtype = _resolve_composite_torch_dtype(config_dict)
+        if (getattr(model_config, "quantization_config", None) is None
+                and "quantization_config" in config_dict):
+            model_config.quantization_config = config_dict[
+                "quantization_config"]
     elif model_type in ("glm5_next", "glm5_next_text"):
         from tensorrt_llm._torch import configs
         config_name = ("Glm5NextConfig"
@@ -1244,7 +1287,8 @@ def load_pretrained_config(model_name_or_path: str,
         model_config.text_config.architectures = ["Qwen4ExpForCausalLM"]
         model_config.text_config.torch_dtype = resolved_dtype
         model_config.torch_dtype = resolved_dtype
-    elif model_type in ("qwen4_exp", "qwen4_exp_text"):
+    elif model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe",
+                        "qwen4_moe_text"):
         from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
         text_dict = dict(config_dict.get("text_config") or config_dict)
         quantization_config = _normalize_qwen4_exp_quantization_config(
@@ -1398,9 +1442,9 @@ def load_pretrained_config(model_name_or_path: str,
                         f"rope_scaling.rope_theta ({rope_theta}) differs from "
                         f"config rope_theta ({user_top_level}); keeping the "
                         f"top-level value.")
-                    model_config.rope_theta = user_top_level
+                    setattr(model_config, "rope_theta", user_top_level)
                 else:
-                    model_config.rope_theta = rope_theta
+                    setattr(model_config, "rope_theta", rope_theta)
             model_config.rope_scaling = None
 
     return model_config
