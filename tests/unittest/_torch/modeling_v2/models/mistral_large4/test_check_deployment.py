@@ -776,8 +776,9 @@ def test_a2a_workspace_nvfp4_sizing_and_timeout_proxy(monkeypatch) -> None:
     assert timeouts == [1800, 0]
 
 
-def test_single_radix_topk_requires_eight_aligned_width_and_stride() -> None:
-    """`dsa_indexer_topk_decode` falls back off single-token radix on unaligned widths/strides."""
+def test_single_radix_topk_requires_eight_aligned_width_and_stride(monkeypatch) -> None:
+    """`dsa_indexer_topk_decode` falls back off single-token radix on unaligned widths/strides
+    consistently across `__call__`, `reference`, and `is_valid`."""
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention import (
         dsa_indexer_topk_decode as topk_mod,
     )
@@ -790,6 +791,31 @@ def test_single_radix_topk_requires_eight_aligned_width_and_stride() -> None:
     assert topk_mod._uses_single_radix(unaligned_width, 1, sel) is False
     assert topk_mod._uses_single_radix(unaligned_stride, 1, sel) is False
     assert topk_mod._uses_single_radix(aligned, 4, sel) is False
+
+    # Verify `is_valid` dispatches through `_uses_single_radix(logits, next_n, selector)` without
+    # TypeError in both the single-token radix and fallback branches.
+    calls: list[str] = []
+    monkeypatch.setattr(
+        topk_mod.cute_dsl_radix_topk_decode,
+        "is_valid",
+        lambda *a, **kw: calls.append("radix"),
+    )
+    monkeypatch.setattr(
+        topk_mod.indexer_topk_decode,
+        "is_valid",
+        lambda *a, **kw: calls.append("fallback"),
+    )
+    kv_lens = torch.tensor([32768, 32768], dtype=torch.int32)
+    indices = torch.empty((2, 2048), dtype=torch.int32)
+    aux_i = torch.empty((2, 16), dtype=torch.int32)
+    aux_l = torch.empty((2, 16), dtype=torch.float32)
+    topk_mod.dsa_indexer_topk_decode.is_valid(
+        aligned, kv_lens, indices, 1, aux_i, aux_l, selector=sel
+    )
+    topk_mod.dsa_indexer_topk_decode.is_valid(
+        unaligned_width, kv_lens, indices, 1, aux_i, aux_l, selector=sel
+    )
+    assert calls == ["radix" if aligned.data_ptr() % 32 == 0 else "fallback", "fallback"]
 
 
 def test_steady_dsa_metadata_checks_base_config_gate() -> None:

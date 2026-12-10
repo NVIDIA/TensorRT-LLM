@@ -126,7 +126,7 @@ def test_groups_by_request_kv_and_workspace_rows(monkeypatch) -> None:
             max_num_requests=reqs,
             max_seq_len=max_seq,
         )
-        assert M._ctx_workspace_rows(md) == rows
+        assert M._dep_ctx_workspace_rows(md) == rows
 
 
 def _dev_rows(n: int, g: torch.Generator, nope: bool) -> torch.Tensor:

@@ -110,10 +110,12 @@ def _uses_cluster_verify(
 def _uses_single_radix(
     logits: torch.Tensor, next_n: int, selector: CompiledDecodeTopkSelector
 ) -> bool:
+    if next_n != 1 or selector.single_compiled is None:
+        return False
+    if not isinstance(logits, torch.Tensor):
+        return True
     return (
-        next_n == 1
-        and selector.single_compiled is not None
-        and logits.dtype == torch.float32
+        logits.dtype == torch.float32
         and logits.dim() == 2
         and logits.stride(1) == 1
         and logits.shape[1] % 8 == 0
@@ -216,7 +218,7 @@ class DsaIndexerTopkDecode(OpWrapper):
                 logits, kv_lens, indices, aux_indices, aux_logits, compiled=selector.verify_compiled
             )
             return
-        if _uses_single_radix(next_n, selector):
+        if _uses_single_radix(logits, next_n, selector):
             assert selector.single_compiled is not None
             cute_dsl_radix_topk_decode.is_valid(
                 logits, kv_lens, indices, next_n=1, compiled=selector.single_compiled
