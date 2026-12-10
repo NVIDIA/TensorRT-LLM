@@ -23,9 +23,9 @@ last step: a missing or broken native op (``ImportError``) is then one more reas
 so ``auto`` falls back to V1 instead of failing (``require`` still raises).
 
 One recipe exists only on the V2 target: FLASHINFER attention with per-tensor FP8 Q/K/V
-(``qk_dtype='fp8'``, ``v_dtype='fp8'``, block sizes 0). ``VisualGenArgs`` accepts it only
-while this variable opts in, and a deployment the target declines with it raises here rather
-than building a V1 pipeline that cannot run it.
+(``qk_dtype='fp8'``, ``v_dtype='fp8'``, ``v_scale_granularity='per_tensor'``).
+``VisualGenArgs`` accepts it only while this variable opts in, and a deployment the target
+declines with it raises here rather than building a V1 pipeline that cannot run it.
 """
 
 from __future__ import annotations

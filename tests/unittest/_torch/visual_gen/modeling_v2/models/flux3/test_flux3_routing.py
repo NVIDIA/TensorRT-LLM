@@ -75,14 +75,12 @@ def _write_checkpoint(root, bfl=None, quant_algo="NVFP4", bf16_blocks=routing._B
 
 def _config(**overrides) -> SimpleNamespace:
     quant = SimpleNamespace(
+        algorithm="default",
         qk_dtype="fp8",
         v_dtype="fp8",
-        q_block_size=0,
-        k_block_size=0,
-        v_block_size=0,
-        smooth_k=False,
-        smooth_v=False,
-        vc_attention=False,
+        v_scale_granularity="per_tensor",
+        ignore=[],
+        ignore_steps=[],
     )
     config = SimpleNamespace(
         extra_attrs={"variant": "nvfp4"},
@@ -200,8 +198,22 @@ _DECLINES = [
     ("dynamic-quant", {"dynamic_weight_quant": True}, {}, (12, 0), "dynamic weight"),
     ("attention", _NON_FP8_ATTENTION, {}, (12, 0), "attention"),
     (
-        "block-sizes",
-        {"attention.quant_attention_config.q_block_size": 1},
+        "per-channel-v",
+        {"attention.quant_attention_config.v_scale_granularity": "per_channel"},
+        {},
+        (12, 0),
+        "attention",
+    ),  # fmt: skip
+    (
+        "sage",
+        {"attention.quant_attention_config.algorithm": "sage"},
+        {},
+        (12, 0),
+        "attention",
+    ),  # fmt: skip
+    (
+        "ignore-steps",
+        {"attention.quant_attention_config.ignore_steps": [0]},
         {},
         (12, 0),
         "attention",
@@ -318,7 +330,7 @@ def test_registry_routes_klein_through_the_router() -> None:
 def test_args_offer_the_v2_only_recipe_only_with_the_opt_in_on_sm120(
     monkeypatch, opt_in, sm, accepted
 ) -> None:
-    """VisualGenArgs accepts FLASHINFER (fp8, fp8, (0, 0, 0)) only with the
+    """VisualGenArgs accepts FLASHINFER (fp8, fp8, per_tensor) only with the
     opt-in on SM120 and rejects it otherwise (the router's claim decides the rest, see
     test_auto_with_the_v2_only_recipe_never_builds_v1)."""
     from tensorrt_llm.visual_gen import args as vg_args
