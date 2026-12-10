@@ -58,6 +58,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.cluster_storage import (
     ClusterStorage,
+    Etcd3ClusterStorage,
     WatchEventType,
     create_cluster_storage,
     validate_http_cluster_storage_scope,
@@ -250,6 +251,39 @@ class DisaggCoordinatorService(DisaggCoordinator):
             if config.disagg_cluster_config
             else None
         )
+        self.switch_transactions = None
+        self._switch_registrations: dict[str, dict[str, str]] = {}
+        self._switch_publish_lock = asyncio.Lock()
+        self._switch_versions: dict[str, int] = {}
+        self._switch_recovery_tasks: list[asyncio.Task] = []
+        topology = os.getenv("TRTLLM_SWITCH_TOPOLOGY")
+        if topology:
+            from .switch_transaction import SwitchTransactionCoordinator
+
+            if not isinstance(self._cluster_storage, Etcd3ClusterStorage):
+                raise ValueError("Managed switching requires persistent etcd compare-and-swap")
+            key = os.environ.get("TRTLLM_RUNTIME_CONTROL_API_KEY")
+            if not key:
+                raise ValueError("Managed switching requires TRTLLM_RUNTIME_CONTROL_API_KEY")
+            self.switch_transactions = SwitchTransactionCoordinator.from_file(
+                topology,
+                self._cluster_storage,
+                config.disagg_cluster_config.cluster_name,
+                key,
+                self._publish_switch_routes,
+            )
+            self._ctx_router.placement_guard = self._refresh_switch_placement
+            self._gen_router.placement_guard = self._refresh_switch_placement
+            for group in self.switch_transactions.groups.values():
+                for member in group.templates.values():
+                    if member.control_transport == "grpc" and member.control_address in {
+                        None,
+                        member.address,
+                    }:
+                        raise ValueError(
+                            "Native routing needs an HTTP data-plane address; configure "
+                            "a distinct gRPC control_address for this worker"
+                        )
         self._server_start_timeout_secs = server_start_timeout_secs
         self._health_check_interval_secs = health_check_interval_secs
         # How long `servers` may go un-refreshed before readiness stops
@@ -722,6 +756,10 @@ class DisaggCoordinatorService(DisaggCoordinator):
         return self._gen_router
 
     async def start(self) -> None:
+        if self.switch_transactions:
+            for name in self.switch_transactions.groups:
+                state = await self.switch_transactions.status(name)
+                await self._publish_switch_routes(name, state, False)
         await self._ctx_router.prepare_servers()
         await self._gen_router.prepare_servers()
         if self._ctx_client is None or self._gen_client is None:
@@ -739,6 +777,11 @@ class DisaggCoordinatorService(DisaggCoordinator):
             )
             await self._disagg_cluster_manager.start()
             await self._disagg_cluster_manager.watch_workers(on_event=self._on_worker_event)
+            if self.switch_transactions:
+                for group in self.switch_transactions.groups:
+                    self._switch_recovery_tasks.append(
+                        asyncio.create_task(self._recover_switch(group))
+                    )
             logger.info("Disagg cluster manager started")
         else:
             if self._metadata_server and self._metadata_config:
@@ -750,6 +793,108 @@ class DisaggCoordinatorService(DisaggCoordinator):
                     self._metadata_config.refresh_interval
                 )
             await self._wait_for_all_servers_ready()
+
+    async def _recover_switch(self, group: str) -> None:
+        try:
+            await self.switch_transactions.resume(group)
+        except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
+            logger.warning(f"Switch {group} awaits reconciliation: {exc}")
+
+    def mount_switch_routes(self, app) -> None:
+        if self.switch_transactions is not None:
+            from .switch_transaction import mount_switch_routes
+
+            mount_switch_routes(
+                app, self.switch_transactions, os.environ["TRTLLM_RUNTIME_CONTROL_API_KEY"]
+            )
+
+    @staticmethod
+    def _same_placement(a: dict, b: dict) -> bool:
+        return all(a[k] == b[k] for k in ("revision", "route_revision", "routes", "instances"))
+
+    async def _refresh_switch_placement(self) -> None:
+        tx = self.switch_transactions
+        versions = await tx.placement_versions()
+        changed = [g for g, version in versions.items() if self._switch_versions.get(g) != version]
+
+        async def refresh(group: str) -> None:
+            await self._publish_switch_routes(group, await tx.status(group), False)
+            if group not in self._switch_versions:
+                raise ValueError("Managed routing changed during placement; retry")
+
+        if changed:
+            await asyncio.gather(*(refresh(group) for group in changed))
+
+    async def _publish_switch_routes(self, group: str, state: dict, strict: bool) -> None:
+        from .switch_transaction import SwitchConflict
+
+        tx = self.switch_transactions
+        async with self._switch_publish_lock:
+            # A heartbeat can enter the owner lock after a later phase withdrew its source.
+            current = await tx.status(group)
+            if not self._same_placement(current, state):
+                if strict:
+                    raise SwitchConflict("Publication was superseded")
+                state = current
+            templates = tx.groups[group].templates
+            placements = {"context": {}, "generation": {}}
+            members = {"context": set(), "generation": set()}
+            for template in templates.values():
+                members[template.role].add(template.address)
+            for name, policy in state["routes"].items():
+                template = templates[name]
+                identity = state["instances"][name]
+                if set(self._switch_registrations.get(template.address, {}).values()) == {identity}:
+                    placements[template.role][template.address] = policy
+            incomplete = sum(map(len, placements.values())) != len(state["routes"])
+            if not incomplete:
+                # A matching heartbeat survives worker-local failures. Check live control
+                # state before ever adding an address, including after owner restart.
+                for name in state["routes"]:
+                    member = templates[name]
+                    if member.address in self._router_for_role(member.role).servers:
+                        continue
+                    try:
+                        status = await tx.instance_status(group, name, state["instances"][name])
+                    except (aiohttp.ClientError, OSError, SwitchConflict):
+                        incomplete = True
+                        break
+                    if (
+                        status["phase"] != "SERVING"
+                        or not status["admission_open"]
+                        or not status["transport_ready"]
+                    ):
+                        incomplete = True
+                        break
+            if incomplete:
+                placements = {"context": {}, "generation": {}}
+            ctx, gen = await asyncio.gather(
+                self._ctx_router.prepare_group_servers(placements["context"]),
+                self._gen_router.prepare_group_servers(placements["generation"]),
+            )
+            async with self._ctx_router.placement_lock, self._gen_router.placement_lock:
+                # Preparing server_info can outlive a different coordinator's withdrawal.
+                # Recheck under both placement locks, immediately before changing eligibility.
+                latest, version = await tx.versioned_status(group)
+                superseded = not self._same_placement(latest, state)
+                if superseded or any(
+                    set(self._switch_registrations.get(templates[n].address, {}).values())
+                    != {state["instances"][n]}
+                    for n in state["routes"]
+                ):
+                    ctx, gen, incomplete = set(), set(), True
+                self._ctx_router.publish_group_servers(
+                    members["context"], ctx, placements["context"]
+                )
+                self._gen_router.publish_group_servers(
+                    members["generation"], gen, placements["generation"]
+                )
+                if superseded:
+                    self._switch_versions.pop(group, None)
+                else:
+                    self._switch_versions[group] = version
+            if strict and incomplete:
+                raise SwitchConflict("The complete target set is not registered and ready")
 
     async def fail_seat_waiters(self) -> None:
         """Fail the requests waiting for a generation seat and refuse new ones (shutdown).
@@ -764,6 +909,10 @@ class DisaggCoordinatorService(DisaggCoordinator):
                     logger.info(f"Failed {failed} requests waiting for a seat at shutdown")
 
     async def stop(self) -> None:
+        for task in self._switch_recovery_tasks:
+            task.cancel()
+        if self._switch_recovery_tasks:
+            await asyncio.gather(*self._switch_recovery_tasks, return_exceptions=True)
         await self.fail_seat_waiters()
         self._reservation_deadlines.clear()
         self._reservation_heap.clear()
@@ -791,6 +940,10 @@ class DisaggCoordinatorService(DisaggCoordinator):
 
     async def is_ready(self) -> bool:
         if self._disagg_cluster_manager:
+            if self.switch_transactions:
+                return await self._disagg_cluster_manager.is_ready_with_router(
+                    self._ctx_router.new_placement_count, self._gen_router.new_placement_count
+                )
             return await self._disagg_cluster_manager.is_ready_with_router(
                 self._ctx_router.num_prepared_servers,
                 self._gen_router.num_prepared_servers,
@@ -836,6 +989,8 @@ class DisaggCoordinatorService(DisaggCoordinator):
                 "generation": list(self._gen_router.servers),
             },
         }
+        if self.switch_transactions:
+            info["managed_switching"] = True
         routing_key_configs = {}
         for role, router in (("context", self._ctx_router), ("generation", self._gen_router)):
             if isinstance(router, KvCacheAwareRouter):
@@ -895,6 +1050,23 @@ class DisaggCoordinatorService(DisaggCoordinator):
         }
         worker_addr = f"{worker_info.host}:{worker_info.port}"
         try:
+            if self.switch_transactions:
+                role = worker_info.role.name.lower()
+                owner = self.switch_transactions.members.get(worker_addr)
+                if owner:
+                    group, name = owner
+                    registrations = self._switch_registrations.setdefault(worker_addr, {})
+                    if event_type == WatchEventType.DELETE:
+                        registrations.pop(worker_info.worker_id, None)
+                    elif event_type == WatchEventType.SET:
+                        expected = self.switch_transactions.groups[group].templates[name].role
+                        registrations[worker_info.worker_id] = (
+                            (worker_info.instance_id or "") if role == expected else ""
+                        )
+                    await self._publish_switch_routes(
+                        group, await self.switch_transactions.status(group), False
+                    )
+                    return
             router = router_map[worker_info.role]
             if event_type == WatchEventType.SET:
                 await router.add_server(worker_addr)
@@ -1054,6 +1226,13 @@ class CoordinatorClient(DisaggCoordinator):
         # Fail fast: probe /cluster_info with bounded retry so a delegating server
         # exits non-zero if its coordinator never comes up (vs 500-ing every req).
         info = await self._await_coordinator()
+        if info.get("managed_switching") and not all(
+            isinstance(r, CoordinatorDelegatingRouter) for r in (self._ctx_router, self._gen_router)
+        ):
+            raise ValueError(
+                "Managed coordinator requires remote placement for both router roles; "
+                "set TRTLLM_SWITCH_TOPOLOGY on fleet workers"
+            )
         await self._apply_cluster_info(info)
         self._sync_task = asyncio.create_task(
             self._sync_coordinator_state(self._state_sync_interval_s)

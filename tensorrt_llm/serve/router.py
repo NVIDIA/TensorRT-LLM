@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import os
 import sys
 import time
 from abc import ABC, abstractmethod
@@ -361,6 +362,8 @@ class LoadBalancingMixin:
 
 class Router(ABC):
 
+    placement_guard: Optional[Callable[[], Awaitable[None]]] = None
+
     # True for a router whose placement may wait for capacity (a generation seat). The coordinator
     # then runs its select outside the reservation lock that its finish takes, waits for it longer
     # (POOLED_SELECT_TIMEOUT_S), and fails its waiters (fail_waiters) when it stops.
@@ -513,6 +516,53 @@ class Router(ABC):
 
     def _unstage_server(self, server: str) -> None:
         pass
+
+    @property
+    def new_placement_count(self) -> int:
+        """Prepared and published endpoints that admit new conversations."""
+        servers = self._prepared_ready_servers.intersection(self._servers)
+        if isinstance(self, ConversationRouter):
+            servers.difference_update(self._bound_only)
+        return len(servers)
+
+    async def prepare_group_servers(self, placements: dict[str,
+                                                           str]) -> set[str]:
+        """Prepare the complete eligible set before publication."""
+        eligible = {
+            server
+            for server, placement in placements.items()
+            if placement == "open" or isinstance(self, ConversationRouter)
+        }
+        for server in sorted(eligible - self.prepared_servers):
+            async with self._lock:
+                self._stage_server(server)
+            await self._prepare_server(server)
+            if server not in self._prepared_ready_servers:
+                async with self._lock:
+                    self._unstage_server(server)
+                raise RuntimeError(f"Failed to prepare switch target {server}")
+        return eligible
+
+    @property
+    def placement_lock(self) -> asyncio.Lock:
+        return self._lock
+
+    def publish_group_servers(self, group: set[str], eligible: set[str],
+                              placements: dict[str, str]) -> None:
+        """Publish while the coordinator holds the placement locks of both roles."""
+        old = self._servers
+        self._servers = [s for s in old if s not in group or s in eligible]
+        self._servers.extend(sorted(eligible - set(self._servers)))
+        if isinstance(self, ConversationRouter):
+            self._bound_only.difference_update(group)
+            self._bound_only.update(s for s in eligible
+                                    if placements[s] == "bound")
+        if self._servers != old:
+            self._on_servers_updated(old, self._servers)
+        for server in group - eligible:
+            self._prepared_ready_servers.discard(server)
+            self._server_info.pop(server, None)
+            self._unstage_server(server)
 
     async def add_server(self, server: str) -> bool:
         if server in self._servers:
@@ -869,6 +919,8 @@ class RoundRobinRouter(Router):
                               request: OpenAIRequest,
                               exclude_server: Optional[str] = None,
                               req_id: Optional[int] = None) -> tuple[str, dict]:
+        if self.placement_guard is not None:
+            await self.placement_guard()
         del req_id
         if not self._servers:
             if self._metadata_server:
@@ -894,6 +946,23 @@ class RoundRobinRouter(Router):
                              success: bool = True,
                              req_id: Optional[int] = None):
         del request, session, success, req_id
+
+
+class _CoordinatedRoundRobinRouter(RoundRobinRouter):
+    """Route replicas of a managed frontend through the placement owner."""
+
+    def routing_key(self, request: OpenAIRequest) -> None:
+        return None
+
+    async def get_next_server_by_key(self,
+                                     routing_key,
+                                     exclude_server=None,
+                                     req_id=None):
+        server, info = await self.get_next_server(None, exclude_server)
+        return server, info, req_id
+
+    async def finish_request_by_id(self, req_id, success=True) -> None:
+        pass
 
 
 class LoadBalancingRouter(LoadBalancingMixin, Router):
@@ -924,6 +993,8 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
                               exclude_server: Optional[str] = None,
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         del req_id
+        if self.placement_guard is not None:
+            await self.placement_guard()
         self._validate_servers_available()
 
         async with self._lock:
@@ -965,6 +1036,8 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
         if req_id is None:
             raise ValueError(
                 "Load-balancing coordinator routing requires a request ID")
+        if self.placement_guard is not None:
+            await self.placement_guard()
         self._validate_servers_available()
         num_tokens = int((routing_key or {}).get("num_tokens", 0))
         async with self._lock:
@@ -1263,15 +1336,30 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
             waiter.holders += 1
             await self._dispatch_locked()
             waiter.arriving = False
+            queued = not waiter.future.done()
         try:
             try:
-                return await asyncio.wait_for(asyncio.shield(waiter.future),
-                                              self._pool.remaining_s(waiter))
+                server = await asyncio.wait_for(asyncio.shield(waiter.future),
+                                                self._pool.remaining_s(waiter))
             except asyncio.TimeoutError:
                 async with self._lock:
                     if not waiter.future.done():
                         self._expire_locked(waiter)
-                return await asyncio.shield(waiter.future)
+                server = await asyncio.shield(waiter.future)
+            if queued and self.placement_guard is not None:
+                # The route may be withdrawn by another owner during the KV transfer wait.
+                valid = False
+                try:
+                    await self.placement_guard()
+                    if server not in self._servers:
+                        raise ValueError(
+                            "Queued generation placement was withdrawn")
+                    valid = True
+                finally:
+                    if not valid:
+                        async with self._lock:
+                            await self._release_locked(rid)
+            return server
         except asyncio.CancelledError:
             async with self._lock:
                 waiter.holders -= 1
@@ -1309,6 +1397,8 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                               exclude_server: Optional[str] = None,
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         del req_id
+        if self.placement_guard is not None:
+            await self.placement_guard()
         self._validate_servers_available()
         server = await self._acquire(id(request),
                                      self._request_priority(request),
@@ -1334,6 +1424,8 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
             raise ValueError(
                 "Pooled generation routing through the coordinator requires a "
                 "request ID")
+        if self.placement_guard is not None:
+            await self.placement_guard()
         self._validate_servers_available()
         routing_key = routing_key or {}
         server = await self._acquire(req_id,
@@ -1593,6 +1685,8 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         conversation affinity, and round-robin tie-breaking. Standalone requests
         are keyed by ``id(request)``; coordinator requests use ``req_id``.
         """
+        if self.placement_guard is not None:
+            await self.placement_guard()
         block_hashes_by_algo = (key or {}).get("block_hashes_by_algo") or {}
         conv_key = (key or {}).get("conv_key")
         num_tokens = (key or {}).get("num_tokens", 0)
@@ -1966,6 +2060,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 "uncached prompt tokens")
 
         # conversation_id -> (server, block_hashes)  LRU-ordered
+        self._bound_only: set[str] = set()
         self._session_table: OrderedDict[str,
                                          tuple[str,
                                                list[int]]] = (OrderedDict())
@@ -2025,6 +2120,16 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
 
     def _get_content_load(self, server: str) -> int:
         return self._server_content_load.get(server, 0)
+
+    def _select_new_server(self,
+                           exclude_server: Optional[str]) -> Optional[str]:
+        if not self._bound_only:
+            return self._select_least_loaded(exclude_server)
+        candidates = [
+            server for server in self._servers
+            if server != exclude_server and server not in self._bound_only
+        ]
+        return self._select_least_loaded(exclude_server, candidates)
 
     def _get_server_load(self, server: str) -> int:
         """Use content weight so ``_select_least_loaded`` balances by
@@ -2157,7 +2262,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             if entry is None:
                 return False
             server = entry[0]
-            return (server in self._server_state and server != exclude_server)
+            return (server in self._server_state and server != exclude_server
+                    and server not in self._bound_only)
 
         best_conv_id, best_depth = self._hash_trie.find_longest_prefix_match(
             block_hashes, _valid)
@@ -2370,7 +2476,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if content_hashes:
             match_id, depth = self._conv_content_trie.find_longest_prefix_match(
                 content_hashes,
-                lambda cid: self._is_routable_session(cid, exclude_server))
+                lambda cid: self._is_routable_session(cid, exclude_server) and
+                self._session_table[cid][0] not in self._bound_only)
         match_blocks = depth * CONVERSATION_CONTENT_STRIDE
         sharers = 0
         follow = (match_id is not None
@@ -2385,7 +2492,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if follow:
             server = self._session_table[match_id][0]
         else:
-            server = self._select_least_loaded(exclude_server)
+            server = self._select_new_server(exclude_server)
             if server is None:
                 raise ValueError(
                     f"No available servers after excluding {exclude_server}")
@@ -2422,6 +2529,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                               exclude_server: Optional[str] = None,
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         del req_id
+        if self.placement_guard is not None:
+            await self.placement_guard()
         self._validate_servers_available()
 
         conv_id = self._get_conversation_id(request)
@@ -2486,7 +2595,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                     "server_info": self._server_info.get(server, {})
                 }
 
-            server = self._select_least_loaded(exclude_server)
+            server = self._select_new_server(exclude_server)
             if server is None:
                 raise ValueError(
                     f"No available servers after excluding {exclude_server}")
@@ -2566,6 +2675,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             content_hashes = routing_key.get("block_hashes")
             num_tokens = routing_key.get("num_tokens")
             block_tokens = routing_key.get("block_tokens")
+        if self.placement_guard is not None:
+            await self.placement_guard()
         self._validate_servers_available()
         async with self._lock:
             load = previous = None
@@ -2583,7 +2694,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                                                         num_tokens,
                                                         block_tokens)
             else:
-                server = self._select_least_loaded(exclude_server)
+                server = self._select_new_server(exclude_server)
                 if server is None:
                     raise ValueError(
                         f"No available servers after excluding {exclude_server}"
@@ -3170,10 +3281,15 @@ def create_router(
         ValueError: If an unsupported router type is provided
     """
     router_map = {
-        "round_robin": RoundRobinRouter,
-        "load_balancing": LoadBalancingRouter,
-        "kv_cache_aware": KvCacheAwareRouter,
-        "conversation": ConversationRouter,
+        "round_robin":
+        (_CoordinatedRoundRobinRouter
+         if os.getenv("TRTLLM_SWITCH_TOPOLOGY") else RoundRobinRouter),
+        "load_balancing":
+        LoadBalancingRouter,
+        "kv_cache_aware":
+        KvCacheAwareRouter,
+        "conversation":
+        ConversationRouter,
     }
     router_type = router_config.type if router_config else "round_robin"
     router_class = router_map.get(router_type.lower())

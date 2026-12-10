@@ -34,6 +34,13 @@ class WorkerInfo:
     host: str = ""
     port: int = 0
     role: ServerRole = ServerRole.CONTEXT
+    instance_id: str | None = None
+
+    def registration(self) -> dict:
+        record = asdict(self)
+        if self.instance_id is None:
+            del record["instance_id"]
+        return record
 
 
 def get_worker_key_prefix(cluster_name: str) -> str:
@@ -94,11 +101,11 @@ class DisaggClusterManager:
             return {
                 "current_workers": {
                     "context_servers": [
-                        asdict(worker)
+                        worker.registration()
                         for worker in self._current_ctx_workers.values()
                     ],
                     "generation_servers": [
-                        asdict(worker)
+                        worker.registration()
                         for worker in self._current_gen_workers.values()
                     ]
                 },
@@ -293,6 +300,7 @@ class DisaggClusterWorker:
         if host in self.LOCALHOST_IPS and disagg_host not in self.LOCALHOST_IPS:
             register_host = get_local_ip(disagg_host)
         self._host = register_host
+        self.instance_id: str | None = None
         self._worker_id = f"{role.name}-{register_host}:{port}-{int(time.time()*1000)}-{os.getpid()}-{random.randint(0, 1000):03}"
 
     def __del__(self):
@@ -311,6 +319,7 @@ class DisaggClusterWorker:
     @property
     def worker_info(self) -> WorkerInfo:
         return WorkerInfo(worker_id=self._worker_id,
+                          instance_id=self.instance_id,
                           role=self._role,
                           host=self._host,
                           port=self._port)
@@ -333,12 +342,12 @@ class DisaggClusterWorker:
             return False
         worker_info = self.worker_info
         logger.debug(
-            f"Worker {self.worker_info.worker_id} registering, {asdict(worker_info)}"
+            f"Worker {self.worker_info.worker_id} registering, {worker_info.registration()}"
         )
         ttl_applied_after = key_time()
         success = await self._cluster_storage.set(
             self.worker_key,
-            json.dumps(asdict(worker_info)),
+            json.dumps(worker_info.registration()),
             overwrite_if_exists=overwrite_if_exists,
             ttl=self._config.inactive_timeout_sec)
         if not success:

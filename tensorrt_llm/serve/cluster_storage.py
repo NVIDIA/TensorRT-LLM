@@ -966,6 +966,44 @@ class Etcd3ClusterStorage(ClusterStorage):
                 records[key] = value
         return records, response.header.revision
 
+    async def prefix_revisions(self, prefix: str) -> dict[str, int]:
+        """One linearizable key-only range read, excluding the transaction bodies."""
+        await self.connect()
+        client = self.client
+        assert client is not None
+        result = await asyncio.to_thread(client.get_prefix_response,
+                                         prefix,
+                                         keys_only=True)
+        return {kv.key.decode(): kv.mod_revision for kv in result.kvs}
+
+    async def read_revision(self, key: str) -> tuple[str | None, int]:
+        """Read a signed persistent value and its etcd mod_revision; zero means absent."""
+        await self.connect()
+        client = self.client
+        assert client is not None
+        data, metadata = await asyncio.to_thread(client.get, key)
+        if data is None:
+            return None, 0
+        value = self._decode_record(key, data)
+        if value is None:
+            raise ValueError(f"Invalid stored switch record {key}")
+        return value, metadata.mod_revision
+
+    async def compare_and_swap(self, key: str, expected: int,
+                               value: str) -> bool:
+        """Conditionally replace a durable record without attaching a worker lease."""
+        await self.connect()
+        client = self.client
+        assert client is not None
+        tx = client.transactions
+        compare = tx.mod(key) == expected if expected else tx.version(key) == 0
+        success, _ = await asyncio.to_thread(
+            client.transaction,
+            compare=[compare],
+            success=[tx.put(key, self._encode_record(key, value))],
+            failure=[])
+        return success
+
     async def start(self):
         # nothing to do
         ...

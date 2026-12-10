@@ -134,6 +134,7 @@ class CoordinatorServer:
         self.app.add_api_route("/cluster_info", self.cluster_info, methods=["GET"])
         self.app.add_api_route("/health", self.health, methods=["GET"])
         self.app.add_api_route("/version", self.version, methods=["GET"])
+        self._coordinator.mount_switch_routes(self.app)
         cluster_storage = self._coordinator.cluster_storage
         if isinstance(cluster_storage, HttpClusterStorageServer):
             cluster_storage.add_routes(self.app)

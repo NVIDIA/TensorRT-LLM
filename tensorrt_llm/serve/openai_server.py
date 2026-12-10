@@ -5379,6 +5379,11 @@ class OpenAIServer(_VideoRoutesMixin):
                     with _StartupTimer(
                             f"service_registration/{self.disagg_cluster_worker.worker_info.worker_id}"
                     ):
+                        if self._standby_role_configured():
+                            status = await asyncio.to_thread(
+                                self._dispatch_standby_control, "status", {})
+                            self.disagg_cluster_worker.instance_id = status[
+                                "instance_id"]
                         await self.disagg_cluster_worker.register_worker(
                             validator=lambda: not server.should_exit)
             except Exception as error:
