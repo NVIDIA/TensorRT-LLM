@@ -12,6 +12,7 @@ import os
 import socket
 import threading
 import time
+import urllib.parse
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -840,26 +841,57 @@ def _port_refusal(
     device: str | None,
     strict: bool,
     allow_frontend: bool,
-) -> str | None:
-    """Why the leader may not dial a follower's listener, judged by the port it listens on, or None.
+) -> tuple[str | None, str | None]:
+    """Why the leader may not dial a follower's listeners, judged by the ports they listen on.
 
     The early screen runs before the follower's sockets have ports, and policy
-    routing can pick a route by destination port, so the listener the leader
-    dials is screened again with its port: the plain one (from ``source``, as
-    the early screen) unless the pair is strict, and the pinned one, through
+    routing can pick a route by destination port, so the listeners the leader
+    dials are screened again with their ports: the plain one (from ``source``,
+    as the early screen) unless the pair is strict, and the pinned one, through
     the pin's ``device``, where it is. A strict pair whose follower offers no
     pinned listener is left to NIQL, whose strict dial then refuses with no
-    connection at all.
+    connection at all. A pair that may fall back to its plain path, and whose
+    pin binds a device, is dialed unpinned when only its pinned listener is
+    refused: NIQL would otherwise dial that listener first and fail.
+
+    Returns:
+        ``(refused, unpinned)``: why the pair may not be dialed at all
+        (``None``: it may); and why its pinned listener may not be (``None``:
+        it may, or the pair dials none).
     """
     plain, pinned = ports
-    if not strict:
-        if not plain:
-            return f"{_LEADER_PATH} (its listener's port is unknown)"
-        why = remote_wake.refused_egress(address, source, allow_frontend, port=plain)
-    elif pinned:
+    if strict:
+        if not pinned:
+            return None, None
         why = remote_wake.refused_egress(address, None, allow_frontend, oif=device, port=pinned)
+    elif not plain:
+        return f"{_LEADER_PATH} (its listener's port is unknown)", None
     else:
-        return None
+        why = remote_wake.refused_egress(address, source, allow_frontend, port=plain)
+        if why is None and device and pinned:
+            pin_why = remote_wake.refused_egress(
+                address, None, allow_frontend, oif=device, port=pinned
+            )
+            return None, None if pin_why is None else f"the pinned listener's route: {pin_why}"
+    return None if why is None else f"{_LEADER_PATH} by the port it listens on ({why})", None
+
+
+def _queue_port_refusal(endpoint: str, allow_frontend: bool) -> str | None:
+    """Why the leader may not dial a follower's ZeroMqQueue, judged by the port it took, or None.
+
+    The fallback's early screen runs before the follower binds its queue, so its
+    route lookup carries no port, and policy routing can pick a route by
+    destination port: the leader's dial to ``endpoint`` (``tcp://address:port``)
+    is screened again with the port, as the TCP channel's is (:func:`_port_refusal`).
+    """
+    try:
+        parts = urllib.parse.urlsplit(endpoint)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        host = port = None
+    if not host or not port:
+        return f"{_LEADER_PATH} (its queue's port is unknown)"
+    why = remote_wake.refused_egress(host, None, allow_frontend, port=port)
     return None if why is None else f"{_LEADER_PATH} by the port it listens on ({why})"
 
 
@@ -1655,12 +1687,19 @@ class IdleNotificationRuntime:
                     local, choice, _ = plans[follower]
                     pin = choice.src_bind if choice is not None and choice.pin == 1 else None
                     strict = dialing[follower][3] is not None
-                    refusal = _port_refusal(
+                    refusal, unpinned = _port_refusal(
                         *screens[follower], theirs[follower][2], pin, strict, self._allow_frontend
                     )
                     if refusal is not None:
                         led[follower] = refusal
                         continue
+                    if unpinned is not None:
+                        _log_at(
+                            f"MPI idle notification TCP route for rank {follower}: {unpinned}; "
+                            "the leader dials its plain listener alone",
+                            True,
+                        )
+                        pin = None
                     try:
                         if local not in on_address:
                             on_address[local] = remote_wake.TcpDomain(local)
@@ -2042,6 +2081,14 @@ class IdleNotificationRuntime:
                             raise RuntimeError("Inconsistent idle notification wake tiers")
                         if endpoint is None:
                             continue  # same-node, or its bind failed, which it reports
+                        why = _queue_port_refusal(endpoint[0], self._allow_frontend)
+                        if why is not None:
+                            # Into the vote below, before the leader opens a queue to it.
+                            zmq_failure = zmq_failure or (
+                                f"remote follower {follower} has no socket path for "
+                                f"ZeroMqQueue ({why})"
+                            )
+                            continue
                         try:
                             queue = ZeroMqQueue(
                                 address=endpoint, is_server=False, name="idle-request-notification"

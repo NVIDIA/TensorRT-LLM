@@ -1832,9 +1832,11 @@ def test_queue_cleanup_error_does_not_skip_peers_normal_collective(monkeypatch) 
     )
     second = SimpleNamespace(socket=Mock(), put=Mock(), close=Mock())
     monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(side_effect=[first, second]))
+    # Each follower's endpoint as its bound queue reports it (the leader screens its port).
+    endpoints = [None, ("tcp://192.0.2.2:41001", b"key"), ("tcp://192.0.2.3:41002", b"key")]
     comm = SimpleNamespace(
         allgather=Mock(return_value=[None, None, None]),
-        gather=Mock(return_value=[None, ("a", b"key"), ("b", b"key")]),
+        gather=Mock(return_value=endpoints),
         Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
         Free=Mock(),
     )
@@ -3457,6 +3459,59 @@ def test_zeromq_queue_screens_the_leaders_route_before_any_queue_opens(monkeypat
         "MPI idle notification inactive (auto): remote follower 2 has no socket path for "
         "ZeroMqQueue (the leader's path to it is a never path: default-route on front0); "
         "keeping existing wait"
+    )
+    assert [call.args[0] for call in info.call_args_list].count(line) == 3
+
+
+def test_zeromq_queue_screens_the_leaders_dial_by_the_port_the_queue_took(monkeypatch) -> None:
+    """The early screen runs before a follower binds its queue, so its route lookup carries no
+    port, and a policy rule by destination port could still send the leader's dial out a never
+    device. So the leader screens each queue again by the port it took, before it opens its own
+    queue to it. Fail-before: the leader opened a queue to follower 2 and dialed it."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor import ipc
+    from tensorrt_llm.logger import logger
+
+    boxes, made = {}, []
+    monkeypatch.setattr(
+        ipc,
+        "ZeroMqQueue",
+        lambda address, is_server, name: _ThreadQueue(
+            address, is_server, name, boxes=boxes, made=made
+        ),
+    )
+    monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.2)
+    info = Mock()
+    monkeypatch.setattr(logger, "info", info)
+    screened = []
+
+    def egress(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+        screened.append((peer, port))
+        # Follower 2's queue took port 2 (_ThreadQueue's), which a rule sends out a storage port.
+        return "storage on stor0" if port == 2 else None
+
+    monkeypatch.setattr(runtime.remote_wake, "refused_egress", egress)
+    world = _ThreadWorld(3)
+    tiers = [runtime.WakeTier.REMOTE] * 3
+    addresses = [None, "127.0.0.2", "127.0.0.3"]
+
+    def run(rank):
+        _RANK.value = rank
+        executor = _remote_executor(rank)
+        worker = IdleNotificationRuntime(world.comm(rank), addresses[rank], tiers, None, remote=())
+        with worker.worker(executor):
+            installed = executor.request_broadcaster.idle_notification
+        return worker.remote_transport, installed, executor._idle_notification_runtime
+
+    assert _run_ranks(3, run) == [(None, None, None)] * 3
+    assert screened == [("127.0.0.2", 0), ("127.0.0.3", 0), ("fake", 1), ("fake", 2)]
+    # Both followers' queues and the leader's one to follower 1: none to follower 2, all closed.
+    assert [queue.address[0] for queue in made].count("tcp://fake:2") == 1
+    assert len(made) == 3 and all(queue.closed == 1 for queue in made)
+    line = (
+        "MPI idle notification inactive (auto): remote follower 2 has no socket path for "
+        "ZeroMqQueue (the leader's path to it is a never path by the port it listens on "
+        "(storage on stor0)); keeping existing wait"
     )
     assert [call.args[0] for call in info.call_args_list].count(line) == 3
 
@@ -7584,6 +7639,31 @@ def test_a_refused_plain_route_still_refuses_a_pair_the_pin_does_not_clear(
         "existing wait"
     )
     assert run.inactive == [("info", line)] * 2
+
+
+def test_a_pinned_listener_refused_by_its_port_is_dialed_unpinned(monkeypatch) -> None:
+    """A pair that may fall back to its plain path, whose plain listener's route passes by its port
+    and whose pinned listener's does not (a policy rule by destination port), is dialed on its
+    plain listener alone: NIQL would otherwise dial the pinned one first, and fail. Fail-before:
+    only the plain listener was screened, and the leader's channel asked for the pin."""
+
+    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+        return "storage on ib_p2r1" if oif is not None and port == 50001 else None
+
+    run = _run_pin_pair(monkeypatch, _pin_choice(**_PINNED), egress=Mock(side_effect=screen))
+    assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
+    assert run.results[0][1] == (["request"], 1)
+    # The follower still offers its pinned listener; the leader's channel binds no device.
+    assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, None, "127.0.0.1")]
+    assert run.pinned == [(1, True), (0, False)]
+    assert run.plain_dials == []
+    assert run.routes == [
+        (
+            "info",
+            "MPI idle notification TCP route for rank 1: the pinned listener's route: storage on "
+            "ib_p2r1; the leader dials its plain listener alone",
+        )
+    ]
 
 
 @pytest.mark.parametrize(
