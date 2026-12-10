@@ -2043,6 +2043,12 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
     ]
     tags = torch.zeros(q.shape[1], dtype=torch.int64, device=device)
     tags[-128:] = 1  # spans tokens 904..1031: sample 0 (0..799) visual-only, sample 1 (0..959) mixed
+    sm_limits = {
+        ("nvfp4", (0, 0)): 0.25,
+        ("nvfp4", (32, 32)): 0.14,
+        ("mxfp8", (0, 0)): 0.06,
+        ("mxfp8", (16, 16)): 0.05,
+    }
     for qk_dtype, rank, basis_kind in (
         ("nvfp4", (0, 0), "shared"),
         ("nvfp4", (32, 32), "separate"),
@@ -2065,11 +2071,13 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
         )
         attn_on = _backend(num_heads, cfg_on)
         out_on = attn_on.forward(q_out, k_out, v, key_padding_mask=mask, token_tags=tags)
+        sm_limit = sm_limits[(qk_dtype, rank)]
         for b, n in enumerate(lens):
             assert torch.equal(out_on[b, n:], torch.zeros_like(out_on[b, n:]))
             err_off = float((out_off[b : b + 1, :n].float() - refs_out[b]).norm() / refs_out[b].norm())
             err_on = float((out_on[b : b + 1, :n].float() - refs_out[b]).norm() / refs_out[b].norm())
             assert err_on < 0.5 * err_off, f"b={b} {qk_dtype} {rank} {basis_kind}: {err_off} -> {err_on}"
+            assert err_on < sm_limit, f"b={b} {qk_dtype} {rank} {basis_kind}: {err_on} >= {sm_limit}"
         if qk_dtype == "mxfp8" and rank == (16, 16):
             torch.cuda.synchronize()
             g_sm = torch.cuda.CUDAGraph()
@@ -2105,10 +2113,12 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
             out_ut_on = _backend(num_heads, cfg_ut_on).forward(q_out, k_out, v, key_padding_mask=mask)
         assert spy_prep.call_args.kwargs["grams"] is None
         assert isinstance(spy_prep.call_args.kwargs["rows"], tuple)
+        sm_limit = sm_limits[("mxfp8", rank)]
         for b, n in enumerate(lens):
             err_off = float((out_ut_off[b : b + 1, :n].float() - refs_out[b]).norm() / refs_out[b].norm())
             err_on = float((out_ut_on[b : b + 1, :n].float() - refs_out[b]).norm() / refs_out[b].norm())
             assert err_on < 0.5 * err_off, f"untagged b={b} rank={rank}: {err_off} -> {err_on}"
+            assert err_on < sm_limit, f"untagged b={b} rank={rank}: {err_on} >= {sm_limit}"
 
 
 def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> None:
@@ -2150,8 +2160,10 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
             kw = dict(key_padding_mask=mask, token_tags=tags if use_tags else None)
             out_off = _backend(num_heads, cfg_off).forward(q, k, v, **kw)
             out_on = _backend(num_heads, cfg_on).forward(q, k, v, **kw)
+            abs_limit = 0.22 if v_dtype == "nvfp4" else (0.15 if rank == (0, 0) else 0.11)
             for b, n in enumerate(lens):
                 assert torch.equal(out_on[b, n:], torch.zeros_like(out_on[b, n:]))
                 err_off = float((out_off[b : b + 1, :n].float() - refs[b]).norm() / refs[b].norm())
                 err_on = float((out_on[b : b + 1, :n].float() - refs[b]).norm() / refs[b].norm())
                 assert err_on < 0.5 * err_off, f"{v_dtype} {rank} {basis_kind} tags={use_tags}: {err_off}->{err_on}"
+                assert err_on < abs_limit, f"{v_dtype} {rank} {basis_kind} tags={use_tags}: {err_on} >= {abs_limit}"
