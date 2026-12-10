@@ -599,6 +599,8 @@ def make_kv_cache_manager(
     mgr.has_pending_preemption.return_value = False
     # No deferred close is pending unless a test queues one.
     mgr.flush_deferred_closes.return_value = False
+    # No parked context claim is pending unless a test queues one.
+    mgr.release_claims_ahead.return_value = False
     return mgr
 
 
@@ -7165,6 +7167,192 @@ class TestContextClaimsReclaimedBeforePreemption:
         mgr, victim, _ = _context_out_of_pages(closes_deferred=False, claims_parked=True)
         mgr.release_claims_ahead.assert_not_called()
         mgr.preempt_request.assert_called_once_with(victim)
+
+
+class TestContextClaimsReclaimedBeforeDecodeSuspension:
+    """kv_cache_config.context_claim_ahead: a decoding request out of pages releases parked
+    context claims and retries before suspending or evicting any running request."""
+
+    @pytest.mark.parametrize(
+        "has_cache_tier_below_gpu", [True, False], ids=["host_tier", "gpu_only"]
+    )
+    def test_decode_allocation_failure_releases_parked_claims_before_self_suspension(
+        self, has_cache_tier_below_gpu
+    ):
+        """Aggregated server: A is decoding and needs another page while waiting first-chunk B's
+        parked claim pins the remaining GPU pages. Releasing B's claim lets A grow without
+        self-suspending and stopping Phase 1 before B is collected."""
+        claims_parked = [True]
+
+        def release_claims():
+            had, claims_parked[0] = claims_parked[0], False
+            return had
+
+        def alloc_fn(req):
+            return req.py_request_id != 0 or not claims_parked[0]
+
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=alloc_fn,
+            can_evict=True,
+            has_cache_tier_below_gpu=has_cache_tier_below_gpu,
+        )
+        mgr.release_claims_ahead.side_effect = release_claims
+        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
+        decoding = make_gen_request(0)
+        waiting_ctx = make_ctx_request(1, 100)
+
+        out = sched.schedule_request([decoding, waiting_ctx], set())
+
+        mgr.release_claims_ahead.assert_called_once_with()
+        mgr.suspend_request.assert_not_called()
+        assert ids(out.generation_requests) == [0]
+        assert ids(out.context_requests) == [1]
+        assert out.paused_requests == []
+        assert out.recompute_paused_requests == []
+        assert sched._claim_hold_off_until == sched._sched_iter + 9
+
+    def test_decode_allocation_failure_releases_parked_claims_before_evicting_other_decode(self):
+        claims_parked = [True]
+
+        def release_claims():
+            had, claims_parked[0] = claims_parked[0], False
+            return had
+
+        def alloc_fn(req):
+            return req.py_request_id != 0 or not claims_parked[0]
+
+        mgr = make_kv_cache_manager(try_allocate_generation_fn=alloc_fn, can_evict=True)
+        mgr.release_claims_ahead.side_effect = release_claims
+        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
+        reqs = [make_gen_request(0), make_gen_request(1), make_ctx_request(2, 100)]
+
+        out = sched.schedule_request(reqs, set())
+
+        mgr.release_claims_ahead.assert_called_once_with()
+        mgr.suspend_request.assert_not_called()
+        assert ids(out.generation_requests) == [0, 1]
+        assert out.paused_requests == []
+        assert out.recompute_paused_requests == []
+
+    def test_deferred_closes_go_before_parked_claims_on_decode_failure(self):
+        closes_pending = [True]
+        claims_parked = [True]
+
+        def flush():
+            had, closes_pending[0] = closes_pending[0], False
+            return had
+
+        def release_claims():
+            had, claims_parked[0] = claims_parked[0], False
+            return had
+
+        # When flushing deferred closes frees enough pages, parked claims stay intact.
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: not closes_pending[0], can_evict=True
+        )
+        mgr.flush_deferred_closes.side_effect = flush
+        mgr.release_claims_ahead.side_effect = release_claims
+        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
+
+        out = sched.schedule_request([make_gen_request(0), make_ctx_request(1, 100)], set())
+
+        assert ids(out.generation_requests) == [0]
+        mgr.flush_deferred_closes.assert_called_once_with()
+        mgr.release_claims_ahead.assert_not_called()
+        assert claims_parked[0] is True
+
+        # When deferred closes alone are insufficient, parked claims are released next.
+        closes_pending[0] = True
+        mgr2 = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: not closes_pending[0] and not claims_parked[0],
+            can_evict=True,
+        )
+        mgr2.flush_deferred_closes.side_effect = flush
+        mgr2.release_claims_ahead.side_effect = release_claims
+        sched2 = make_scheduler(mgr2, max_num_tokens=1000, reclaim_context_claims=True)
+
+        out2 = sched2.schedule_request([make_gen_request(0), make_ctx_request(1, 100)], set())
+
+        assert ids(out2.generation_requests) == [0]
+        mgr2.flush_deferred_closes.assert_called_once_with()
+        mgr2.release_claims_ahead.assert_called_once_with()
+        assert out2.paused_requests == []
+
+    def test_decode_allocation_failure_falls_back_when_claims_do_not_suffice(self):
+        claims_parked = [True]
+
+        def release_claims():
+            had, claims_parked[0] = claims_parked[0], False
+            return had
+
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: False,
+            can_evict=True,
+        )
+        mgr.release_claims_ahead.side_effect = release_claims
+        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
+        decoding = make_gen_request(0)
+
+        out = sched.schedule_request([decoding, make_ctx_request(1, 100)], set())
+
+        mgr.release_claims_ahead.assert_called_once_with()
+        assert out.generation_requests == []
+        assert ids(out.paused_requests) == [0]
+
+    def test_decode_allocation_failure_ignores_claims_when_disabled(self):
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: False,
+            can_evict=True,
+        )
+        mgr.release_claims_ahead.return_value = True
+        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=False)
+
+        out = sched.schedule_request([make_gen_request(0), make_ctx_request(1, 100)], set())
+
+        mgr.release_claims_ahead.assert_not_called()
+        assert ids(out.paused_requests) == [0]
+
+    def test_decode_retry_after_claim_release_handles_remote_mem_error(self):
+        claims_parked = [True]
+
+        def release_claims():
+            had, claims_parked[0] = claims_parked[0], False
+            return had
+
+        def alloc_fn(req):
+            if req.py_request_id != 0:
+                return True
+            if claims_parked[0]:
+                return False
+            raise _remote_level_failed()
+
+        mgr = make_kv_cache_manager(try_allocate_generation_fn=alloc_fn, can_evict=True)
+        mgr.release_claims_ahead.side_effect = release_claims
+        sched = make_scheduler(mgr, max_num_tokens=1000, reclaim_context_claims=True)
+
+        out = sched.schedule_request([make_gen_request(0), make_gen_request(1)], set())
+
+        mgr.release_claims_ahead.assert_called_once_with()
+        assert ids(out.recompute_paused_requests) == [0]
+        assert ids(out.generation_requests) == [1]
+        assert out.paused_requests == []
+
+    def test_unpaired_draft_shortage_does_not_release_target_parked_claims(self):
+        mgr = make_kv_cache_manager(can_evict=True)
+        mgr.release_claims_ahead.return_value = True
+        draft_mgr = make_kv_cache_manager(can_evict=True)
+        draft_mgr.admit_mirror.side_effect = lambda req: False
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1000,
+            draft_kv_cache_manager=draft_mgr,
+            reclaim_context_claims=True,
+        )
+
+        out = sched.schedule_request([make_gen_request(0), make_ctx_request(1, 100)], set())
+
+        mgr.release_claims_ahead.assert_not_called()
+        assert ids(out.paused_requests) == [0]
 
 
 class TestContextClaimHold:

@@ -399,8 +399,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # generation-init request (note_generation_release).
         self._gen_init_pause_after_release = gen_init_pause_after_release
         self._gen_release_pending = False
-        # Claims ahead (kv_cache_config.context_claim_ahead) hold GPU pages, which a context
-        # request out of pages takes back before it gives up a started request.
+        # Claims ahead (kv_cache_config.context_claim_ahead) hold GPU pages, which a generation
+        # or context request out of pages takes back before any started request is suspended or
+        # preempted.
         self._reclaim_context_claims = reclaim_context_claims
 
         # Long-prefill demotion (opt-in). Context scheduling is FCFS, so a
@@ -1079,9 +1080,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             if self.kv_cache_manager.flush_deferred_closes():
                 reclaimed_pages = True
                 return True
-            if self._reclaim_context_claims and self.kv_cache_manager.release_claims_ahead():
-                # Claims pinned pages a request needed: hold nobody for a while.
-                self._claim_hold_off_until = self._sched_iter + _CLAIM_HOLD_PAGES_PASSES + 1
+            if self._release_context_claims_ahead():
                 reclaimed_pages = True
                 return True
             protected = {r.py_request_id for r in scheduled_gen}
@@ -1509,6 +1508,18 @@ class KVCacheV2Scheduler(RequestScheduler):
         return req.context_current_position > 0 or self._holds_context_cache(req)
 
     # ---- Claim hold (scheduler_config.context_claim_hold) ----
+
+    def _release_context_claims_ahead(self) -> bool:
+        """Close parked claims ahead and pause claim holds while GPU pages are tight."""
+        if (
+            not self._reclaim_context_claims
+            or self._short_manager is not self.kv_cache_manager
+            or not self.kv_cache_manager.release_claims_ahead()
+        ):
+            return False
+        # Claims pinned pages a request needed: hold nobody for a while.
+        self._claim_hold_off_until = self._sched_iter + _CLAIM_HOLD_PAGES_PASSES + 1
+        return True
 
     def _init_context_claim_hold(self, enabled: bool) -> None:
         """Claims ahead (kv_cache_config.context_claim_ahead) take a first chunk's reuse match
@@ -2902,6 +2913,22 @@ class KVCacheV2Scheduler(RequestScheduler):
             # (kv_cache_config.defer_generation_only_release) still hold pages.
             # Closing them now is never earlier than the immediate close they
             # replace, and costs no running request a suspend or a recompute.
+            success = self._try_allocate_generation(req)
+            if self._lost_kv_error is not None:
+                lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
+                return lost, 0, scheduled_beam_width, req_it_end
+
+        if (
+            not success
+            and getattr(self, "_reclaim_context_claims", False)
+            and self._release_context_claims_ahead()
+        ):
+            # Parked claims ahead (kv_cache_config.context_claim_ahead) pin GPU
+            # pages for waiting first chunks. Releasing them before the eviction
+            # ladder avoids suspending a decoding request—and prevents a
+            # live-lock where self-suspension stops Phase 1 before the claimed
+            # context request is collected and no forward runs to age out its
+            # claim.
             success = self._try_allocate_generation(req)
             if self._lost_kv_error is not None:
                 lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
