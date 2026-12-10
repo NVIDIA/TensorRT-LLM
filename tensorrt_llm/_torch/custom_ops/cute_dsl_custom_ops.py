@@ -10429,9 +10429,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             by exactly one of them, so the scores do not depend on it.
 
             The compile allocates, so it must not land inside a CUDA graph
-            capture. It does not: CUDAGraphRunner.capture runs eager warmup
-            forwards first, and those cover every geometry the graphs it then
-            captures will replay.
+            capture. It does not: before any capture, the warmup-only pass runs
+            an eager forward of every geometry the captured graphs replay.
             """
             _, num_heads, head_dim = idx_q.shape
             key = (idx_q.dtype, num_heads, max_decode_query_len, head_dim,
@@ -14332,9 +14331,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             that needed a larger workspace would resize the buffer, dangling
             the address baked into every previously captured graph.
 
-            # cuda graph capture(B=8):   eager warmup N times  →  capture graph_8
-            # cuda graph capture(B=4):   eager warmup N times  →  capture graph_4
-            # ...
+            # warmup-only pass:  eager forward of B=8, then of B=4, ...
+            # capture pass:      capture graph_8, then graph_4, ...
             # cuda graph replay
             # A later capture with a bigger workspace would resize it, so the
             # bound covers every batch size up-front; ``forward`` lowers

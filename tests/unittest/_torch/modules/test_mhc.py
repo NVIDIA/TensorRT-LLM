@@ -2808,6 +2808,58 @@ def test_fused_hc_lagged_mega_mhc_cuda_graph_matches_eager():
 
 @skip_pre_blackwell
 @requires_cuda
+def test_fused_hc_lagged_mega_mhc_capture_after_eager_launches_before_any_graph(monkeypatch):
+    """A capture whose eager launches all ran before any CUDA graph existed takes mega_mhc."""
+    from tensorrt_llm._torch.modules.mhc import mhc_cuda
+
+    mega_mhc = mhc_cuda._get_mega_mhc()
+    if mega_mhc is None:
+        pytest.skip("needs DeepGEMM's mega_mhc")
+    from tensorrt_llm._utils import get_sm_version
+
+    if get_sm_version() not in (100, 103, 107):
+        pytest.skip("mhc_fused_hc takes mega_mhc on SM100, SM103 and SM107 only")
+    # A process before its first graph: no capture stream, and no stream holds mega_mhc's barriers.
+    monkeypatch.setattr(torch.cuda.graph, "default_capture_stream", None)
+    monkeypatch.setattr(mhc_cuda, "_MEGA_MHC_CAPTURE_STREAMS", set())
+    captured_launches = []
+
+    def counting_mega_mhc(**kwargs):
+        if torch.cuda.is_current_stream_capturing():
+            captured_launches.append(kwargs["x"].shape)
+        return mega_mhc(**kwargs)
+
+    monkeypatch.setattr(mhc_cuda, "_get_mega_mhc", lambda: counting_mega_mhc)
+    module_prev = _build_mhc(1024, seed=0)
+    module = _build_mhc(1024, seed=2)
+    residual_prev = _residual(1024, 1024, seed=1)
+    x_prev = (_residual(1024, 1024, seed=4)[:, 0, :]).contiguous()
+    _, post_prev, comb_prev = module_prev.hc_coeffs(residual_prev)
+    pre_ext = module_prev.hc_coeffs(_residual(1024, 1024, seed=3))[0]
+    norm_w = (torch.rand(1024, device="cuda") + 0.5).bfloat16()
+
+    def boundary():
+        return module.fused_hc_lagged(
+            x_prev, residual_prev, post_prev, comb_prev, pre_ext, norm_weight=norm_w, norm_eps=1e-6
+        )
+
+    boundary()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = boundary()
+    assert captured_launches, "the capture took the composition instead of mega_mhc"
+    x_prev.normal_().mul_(0.25)
+    residual_prev.normal_().mul_(0.5)
+    graph.replay()
+    torch.cuda.synchronize()
+    eager = boundary()
+    torch.cuda.synchronize()
+    for replayed, expected in zip(captured, eager):
+        assert torch.equal(replayed, expected)
+
+
+@skip_pre_blackwell
+@requires_cuda
 def test_fused_hc_lagged_deterministic_on_replicated_streams():
     """A replicated stream's boundary (DeepGEMM's mega_mhc below 1024 tokens on SM100/SM103, the
     composition elsewhere) repeats bitwise, so tensor-parallel replicas stay identical."""

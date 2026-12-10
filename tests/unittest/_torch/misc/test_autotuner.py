@@ -2574,6 +2574,25 @@ def test_post_tune_merge_tactics_single_rank_noop():
     assert tuner.profiling_cache.cache == original
 
 
+def test_post_tune_merge_tactics_counts_a_changed_runner():
+    """A merge that hands this rank another runner's tactic of the same id changes its choice;
+    one that only takes a peer's faster time for the same choice does not."""
+    tuner = autotuner.AutoTuner()
+    tuner.mapping = Mapping(world_size=2, rank=0, tp_size=2)
+    r0 = {("gemm", "X"): (0, 3, 1.0), ("q", "A"): (0, -1, 2.0)}
+    r1 = {("gemm", "X"): (1, 3, 0.5), ("q", "A"): (0, -1, 1.0)}
+
+    class _FakeDist:
+
+        def tp_cp_allgather(self, obj):
+            return [obj, r1]
+
+    tuner._dist = _FakeDist()
+    tuner.profiling_cache.cache = dict(r0)
+    assert tuner.post_tune_merge_tactics() == 1
+    assert tuner.profiling_cache.cache == r1
+
+
 @pytest.mark.parametrize("tp_size,cp_size", [(1, 4), (2, 2)])
 def test_parallel_tactics_split_across_helix_cp_ranks(tp_size, cp_size):
     """Helix CP ranks share the PARALLEL tactic sweep with the TP ranks."""

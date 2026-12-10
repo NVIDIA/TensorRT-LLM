@@ -3833,7 +3833,7 @@ class AutoTuner:
         """After tuning, keep per cache key the ranks' fastest tactic, or with ``majority`` the one
         most ranks chose. ``custom_ops`` limits the merge to those op names and ``custom_op_prefix``
         to op names starting with it. Collective — all ranks must call it with the same scope.
-        Returns how many of this rank's tactics changed."""
+        Returns how many of this rank's (runner, tactic) choices changed."""
         if not self._is_distributed():
             return 0
         mine = {
@@ -3845,8 +3845,9 @@ class AutoTuner:
         per_rank = self._dist.tp_cp_allgather(obj=mine)
         merged = (_majority_entries(per_rank)
                   if majority else _fastest_entries(per_rank))
+        # An entry is (runner id, tactic, time).
         changed = sum(1 for key, value in merged.items()
-                      if key not in mine or mine[key][1] != value[1])
+                      if key not in mine or mine[key][:2] != value[:2])
         self.profiling_cache.merge_cache_data(merged)
         return changed
 
