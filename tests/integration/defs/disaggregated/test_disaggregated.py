@@ -447,6 +447,8 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_ctxdp4_gendp4_deepseek_v41_flash_nvfp4_dspark.yaml",
         "minimax_m3_nvfp4_eagle3_stress":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp4_minimax_m3_nvfp4_eagle3.yaml",
+        "minimax_m3_nvfp4_eagle3_stress_short":
+        f"{test_configs_root}/disagg_config_ctxtp2_gentp4_minimax_m3_nvfp4_eagle3.yaml",
         "req120-conc64-qwen3_32b_fp8_mixed_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp4_qwen3_32b_fp8.yaml",
         "req10k-conc512-qwen3_32b_fp8_mixed_stress":
@@ -3383,6 +3385,8 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
 # Most of the configs these Blackwell cases load pin MoE implementations
 # (trtllm_gen, cutedsl.grouped_gemm, or the built-in MiniMax-M3 model's CUTLASS
 # backend) that are exercised on the SM100 family only.
+# minimax_m3_nvfp4_eagle3_stress_short is the post-merge variant of the
+# MiniMax-M3 case: same servers and load profile, a quarter of the requests.
 @pytest.mark.timeout(12600)
 @pytest.mark.parametrize("test_config", [
     pytest.param(TestConfig(model_path='DeepSeek-R1/DeepSeek-R1-0528-FP4-v2',
@@ -3484,6 +3488,16 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
         TestConfig(model_path='MiniMax-M3-NVFP4',
                    test_desc='minimax_m3_nvfp4_eagle3_stress',
                    request_count=10000,
+                   accuracy_threshold=0.85,
+                   speculative_model_path='MiniMax-M3-EAGLE3-GQA',
+                   cancellation_rate=10,
+                   cancellation_delay=0.5),
+        marks=(pytest.mark.skip_less_device(6),
+               pytest.mark.skip_less_device_memory(140000), skip_no_sm100f)),
+    pytest.param(
+        TestConfig(model_path='MiniMax-M3-NVFP4',
+                   test_desc='minimax_m3_nvfp4_eagle3_stress_short',
+                   request_count=2500,
                    accuracy_threshold=0.85,
                    speculative_model_path='MiniMax-M3-EAGLE3-GQA',
                    cancellation_rate=10,
