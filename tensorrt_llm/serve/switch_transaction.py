@@ -406,6 +406,8 @@ class SwitchTransactionCoordinator:
                         await self.instance_status(plan.group, name, identity),
                     )
         for name in (*plan.targets, *plan.sources):
+            if name in state.get("exited", {}):
+                continue
             identity = state["instances"].get(name)
             if not identity:
                 raise SwitchConflict(f"Missing prewarmed instance {name}")
@@ -521,10 +523,28 @@ class SwitchTransactionCoordinator:
             sources = [n for n in state["plan"]["sources"] if n not in exited]
             targets = [n for n in state["plan"]["targets"] if n not in exited]
             calls = {
-                "BIND": ("bind", targets + sources, "SOFT_DRAIN"),
-                "CANCEL_BIND": ("bind", targets + sources, "ABORT_FINISH"),
+                "BIND": (
+                    "bind",
+                    targets + sources,
+                    "UNPUBLISH"
+                    if set(exited).intersection(state["plan"]["sources"])
+                    else "SOFT_DRAIN",
+                ),
+                "BIND_TO_PARK": ("bind", targets + sources, "RELEASE_ALL"),
+                "ISOLATE_CANCEL": ("cancel_drain", sources, "ISOLATE"),
+                "CANCEL_BIND": ("bind", targets + sources, "RESTORE_SOURCE"),
+                "FINISH_PREVIOUS": ("finish", targets + sources, "RECOVERY_REVISION"),
+                "REBIND": ("bind", targets + sources, "RELEASE_ALL"),
                 "DRAIN": ("drain", sources, "SLEEP"),
-                "SLEEP": ("sleep", sources, "CHECK_CAPACITY" if targets else "PUBLISH"),
+                "SLEEP": (
+                    "sleep",
+                    sources,
+                    "RELEASE"
+                    if set(exited).intersection(state["plan"]["targets"])
+                    else "CHECK_CAPACITY"
+                    if targets
+                    else "PUBLISH",
+                ),
                 "WAKE": ("wake", targets, "PROBE"),
                 "PROBE": (
                     "probe",
@@ -561,8 +581,23 @@ class SwitchTransactionCoordinator:
                     await self._save(group, state, version)
                     raise
                 state["phase"] = "BIND"
-            elif phase == "RELEASE":
-                await self._release_targets(group, state, targets)
+            elif phase == "ISOLATE":
+                await self._publish(group, state, False)
+                state["phase"] = "FINISH_PREVIOUS"
+            elif phase == "RECOVERY_REVISION":
+                # An old Finish can arrive after its acknowledgement was lost. Complete it on
+                # every survivor before binding a higher revision to park the isolated group.
+                state.update(
+                    phase="REBIND",
+                    revision=state["revision"] + 1,
+                    confirmed={},
+                    results={},
+                    rejected={},
+                )
+            elif phase in {"RELEASE", "RELEASE_ALL"}:
+                await self._release_targets(
+                    group, state, targets if phase == "RELEASE" else targets + sources
+                )
                 state.update(
                     routes={}, active=[], phase="ABORT_FINISH", route_revision=state["revision"]
                 )
@@ -702,38 +737,83 @@ class SwitchTransactionCoordinator:
         instance_id: str,
         all_ranks_exited: Literal[True],
     ) -> dict:
-        """Accept supervisor proof for a withdrawn source, or a failed, unpublished target."""
+        """Fence a supervisor-confirmed dead generation and reconcile the whole placement."""
         async with self._locks[group]:
             state, version = await self._read(group)
             plan = state["plan"]
-            if (
-                not all_ranks_exited
-                or not plan
-                or state["revision"] != revision
-                or plan["operation_id"] != operation_id
-                or (state["routes"] and state["phase"] not in {"BIND", "CANCEL_BIND"})
-            ):
-                raise SwitchConflict("Exit proof does not match an isolated switch operation")
-            if (
-                member in plan["sources"]
-                and state["phase"] in {"DRAIN", "SLEEP", "CHECK_CAPACITY"}
-                or member in plan["targets"]
-                and state["phase"]
-                in {"BIND", "CANCEL_BIND", "WAKE", "PROBE", "ACTIVATE", "RELEASE"}
-            ):
-                if state.get("exited", {}).get(member) == instance_id:
-                    return state
-                if state["instances"].get(member) != instance_id:
-                    raise SwitchConflict("Exit proof is for a different process generation")
-                state.setdefault("exited", {})[member] = instance_id
-                del state["instances"][member]
-                if member in plan["targets"]:
-                    state["phase"] = (
-                        "CANCEL_BIND" if state["phase"] in {"BIND", "CANCEL_BIND"} else "RELEASE"
-                    )
-                await self._save(group, state, version)
+            if not all_ranks_exited or state["revision"] != revision or state["launch"]:
+                raise SwitchConflict("Exit proof does not match the resource-group revision")
+            owner = state.get("last_launch") if state["phase"] == "IDLE" else plan
+            if owner and owner["operation_id"] != operation_id:
+                raise SwitchConflict("Exit proof does not match the switch operation")
+            if state.get("exited", {}).get(member) == instance_id:
                 return state
-            raise SwitchConflict("Member is not an isolated participant in this phase")
+            if state["instances"].get(member) != instance_id:
+                raise SwitchConflict("Exit proof is for a different process generation")
+
+            phase = state["phase"]
+            if phase in self.terminal:
+                if member not in state["active"]:
+                    raise SwitchConflict("Instance is not in the active placement")
+                # No survivor is bound to the finished operation. Fence the complete active
+                # placement and acquire a fresh revision for the surviving jobs.
+                state.update(
+                    plan=SwitchPlan(
+                        group=group,
+                        sources=tuple(state["active"]),
+                        targets=(),
+                        expected_revision=revision,
+                        operation_id=operation_id,
+                    ).model_dump(mode="json"),
+                    confirmed={},
+                    results={},
+                    rejected={},
+                    exited={},
+                    phase="REBIND",
+                    revision=revision + 1,
+                )
+            else:
+                source = member in plan["sources"]
+                if not source and member not in plan["targets"]:
+                    raise SwitchConflict("Instance is not a participant in the current switch")
+                if phase in {
+                    "PREFLIGHT",
+                    "BIND",
+                    "CANCEL_BIND",
+                    "WAIT_BOUND",
+                    "SOFT_DRAIN",
+                    "UNPUBLISH",
+                }:
+                    exited = set(state.get("exited", {})) | {member}
+                    if exited.intersection(plan["sources"]) and exited.intersection(
+                        plan["targets"]
+                    ):
+                        state["phase"] = "BIND_TO_PARK"
+                    elif not source:
+                        state["phase"] = "ABORTED" if phase == "PREFLIGHT" else "CANCEL_BIND"
+                    elif phase in {"WAIT_BOUND", "SOFT_DRAIN", "UNPUBLISH"}:
+                        state["phase"] = "UNPUBLISH"
+                elif phase in {"CHECK_CAPACITY", "WAKE", "PROBE", "ACTIVATE"} and not source:
+                    state["phase"] = "RELEASE"
+                elif phase in {"PUBLISH", "PUBLISH_ACK", "FINISH"} and not source:
+                    state["phase"] = "ISOLATE"
+                elif phase in {"RESTORE_SOURCE", "RESTORE_ACK", "ABORT_FINISH"} and source:
+                    state["phase"] = "ISOLATE"
+                elif phase == "CANCEL" and source:
+                    state["cancel_sources"] = [s for s in state["cancel_sources"] if s != member]
+                    state["phase"] = "ISOLATE_CANCEL"
+
+            state.setdefault("exited", {})[member] = instance_id
+            del state["instances"][member]
+            if member in state["routes"] or state["phase"] in {
+                "ISOLATE",
+                "ISOLATE_CANCEL",
+                "REBIND",
+            }:
+                state.update(routes={}, active=[], route_revision=state["revision"])
+            await self._save(group, state, version)
+            await self._publish(group, state, False)
+            return state
 
     async def _release_targets(self, group: str, state: dict, targets: list[str]) -> None:
         # On failed target rollout, retain ownership until every survivor is parked. Transfer

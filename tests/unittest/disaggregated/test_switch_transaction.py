@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -290,6 +291,71 @@ def test_target_exit_witness_releases_survivors_for_maintenance():
             "G", state["plan"]["operation_id"], state["revision"], dep.free
         )
         assert state["active"] == ["A"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("phase", ["PUBLISH", "PUBLISH_ACK", "FINISH", "COMMITTED"])
+def test_confirm_target_exit_across_atomic_publication(phase):
+    async def run():
+        dep = Deployment()
+        await dep.setup()
+        plan = await dep.plan(("A",), dep.standbys)
+        state = await dep.tx.switch(plan)
+        save = dep.store.compare_and_swap
+
+        async def stop_at_phase(key, expected, value):
+            committed = await save(key, expected, value)
+            if committed and json.loads(value)["phase"] == phase:
+                raise InterruptedError("coordinator stopped")
+            return committed
+
+        dep.store.compare_and_swap = stop_at_phase
+        with pytest.raises(InterruptedError):
+            await dep.tx.capacity("G", plan.operation_id, state["revision"], dep.free)
+        dep.store.compare_and_swap = save
+        state = await dep.tx.status("G")
+        assert state["phase"] == phase
+        if phase == "FINISH":
+            # The first target released its binding, but the coordinator lost its reply.
+            await dep.tx._issue("G", state, "B0", "finish")
+        retired, _ = dep.instances.pop("B3")
+        dep.connect()
+        exit_identity = ("G", "B3", state["revision"], plan.operation_id)
+        with pytest.raises(SwitchConflict):
+            await dep.tx.confirm_exit(*exit_identity, "wrong-generation", True)
+        isolated = await dep.tx.confirm_exit(*exit_identity, retired.instance_id, True)
+        assert not isolated["routes"] and not dep.published[-1]
+        dep.connect()
+        recovered = await dep.tx.resume("G")
+        assert recovered["phase"] == "ABORTED" and recovered["revision"] > state["revision"]
+        assert not recovered["routes"] and not recovered["active"]
+        assert all(w.snapshot()["phase"] == "PARKED" for w, _ in dep.instances.values())
+        await dep.launch("B3")
+
+    asyncio.run(run())
+
+
+def test_source_exit_during_bind_withdraws_group_before_recovery():
+    async def run():
+        dep = Deployment()
+        await dep.setup()
+        plan = await dep.plan(("A",), dep.standbys)
+        dep.failure = ("after", "A", "bind")
+        with pytest.raises(SwitchConflict):
+            await dep.tx.switch(plan)
+        state = await dep.tx.status("G")
+        assert state["phase"] == "BIND"
+        retired, _ = dep.instances.pop("A")
+        await dep.tx.confirm_exit(
+            "G", "A", state["revision"], plan.operation_id, retired.instance_id, True
+        )
+        assert not dep.published[-1]
+        dep.connect()
+        state = await dep.tx.resume("G")
+        assert state["phase"] == "CHECK_CAPACITY"
+        state = await dep.tx.capacity("G", plan.operation_id, state["revision"], dep.free)
+        assert state["phase"] == "COMMITTED" and set(state["routes"]) == set(dep.standbys)
 
     asyncio.run(run())
 
