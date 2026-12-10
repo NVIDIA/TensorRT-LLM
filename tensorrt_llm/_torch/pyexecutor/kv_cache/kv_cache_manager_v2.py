@@ -2505,6 +2505,11 @@ class KVCacheManagerV2(BaseResourceManager):
     _spec_recompute_tail: int = 0
     # Set by the executor; see `set_first_token_close_out`.
     _first_token_closes_out: bool = False
+    #: Decode steps the executor can schedule for a request after the one that
+    #: produced its last token: 1 under the overlap scheduler or pipeline
+    #: parallelism, which schedule a pass before the previous one's results
+    #: are processed, else 0. Set in `__init__`; 1 is the conservative default.
+    _steps_past_final_token: int = 1
     # Staging rows per batch for recurrent-state snapshots taken inside the
     # forward (the GDN cache manager's in-forward snapshots); 0 = none.
     inforward_snapshot_rows: int = 0
@@ -2759,6 +2764,8 @@ class KVCacheManagerV2(BaseResourceManager):
         self.is_disagg = is_disagg
         # Read by _windowed_draft_pool_ratio, which runs before max_admissible_sequences is set.
         self._disable_overlap_scheduler = disable_overlap_scheduler
+        # Pipeline parallelism is kept conservative, like the overlap scheduler.
+        self._steps_past_final_token = int(not disable_overlap_scheduler or mapping.pp_size > 1)
         self.kv_connector_manager = kv_connector_manager
         codec_config = getattr(cold_page_codec_provider, "config", None)
         self._has_lossy_cold_page_codec = (
@@ -8023,8 +8030,9 @@ class KVCacheManagerV2(BaseResourceManager):
     def reserve_context_completion(self, req: LlmRequest) -> bool:
         """Bound a first context chunk before allocating its pages.
 
-        A context-only request limited to one new token reserves the prompt;
-        other requests also reserve decode growth. A failed reservation holds later newcomers behind this
+        A context-only request reserves its prompt, and at most the one decode
+        step it can take before handing off its KV; other requests also reserve
+        decode growth. A failed reservation holds later newcomers behind this
         request while admitted work continues and releases capacity. This
         applies to every request when completion reservation is enabled,
         independently of whether a connector offers an external prefix.
@@ -8038,12 +8046,13 @@ class KVCacheManagerV2(BaseResourceManager):
         self.validate_completion_capacity(req)
         prompt_len = self._completion_prompt_len(req)
         limit = (
-            # It hands off after prefill and never decodes on this server, so
-            # its bound takes no generation lead.
+            # It hands off its KV without decoding on this server, beyond the
+            # one step `_context_only_completion_end` counts, so its bound
+            # takes no generation lead.
             self._disagg_completion_limit(
-                self._context_only_completion_end(prompt_len), grows=False
+                self._context_only_completion_end(req, prompt_len), grows=False
             )
-            if self._hands_off_at_prefill(req)
+            if req.is_context_only_request
             else self._disagg_generation_limit(req, prompt_len)
         )
         if not self._can_reserve_disagg_completion(req.py_request_id, limit):
@@ -8137,10 +8146,15 @@ class KVCacheManagerV2(BaseResourceManager):
     def _generation_completion_end(self, req: LlmRequest, prompt_len: int) -> int:
         """Tokens a decode request reaches: capped at `max_seq_len`, but never below its prompt.
 
-        A `max_seq_len` lowered below the prompt still leaves the prompt to allocate, so a
-        bound short of it would admit a request whose generation-init resize can never fit.
+        Its last sampled token is never written to the cache, unless the
+        executor can schedule a step past it (`_steps_past_final_token`): a
+        31-token prompt with two outputs then holds 32 tokens. A `max_seq_len`
+        lowered below the prompt still leaves the prompt to allocate, so a
+        bound short of it would admit a request whose generation-init resize
+        can never fit.
         """
-        return max(prompt_len, min(self.max_seq_len, prompt_len + req.max_new_tokens))
+        written = prompt_len + req.max_new_tokens - 1 + self._steps_past_final_token
+        return max(prompt_len, min(self.max_seq_len, written))
 
     def completion_capacity(self) -> int | None:
         """Idle ledger capacity excluding live padding allocations.
@@ -8163,22 +8177,22 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         return max(0, self._disagg_completion_capacity - dummy_blocks)
 
-    @staticmethod
-    def _hands_off_at_prefill(req: LlmRequest) -> bool:
-        """Whether `req` is a context-only request its prefill finishes.
+    def _context_only_completion_end(self, req: LlmRequest, prompt_len: int) -> int:
+        """Tokens a context-only request can allocate before it hands off its KV.
 
-        `LLM.generate_async` limits context-only requests to one new token, so
-        the prefill's token ends them. A context-only request submitted
-        through `GenerationExecutor` keeps its own limit; with more than one
-        new token, a scheduling pass can grow its cache by a decode step
-        before the previous batch hands off its KV, so it is sized like a
-        full request.
+        Its prompt plus the speculative padding. The executor hands the KV off
+        after the final prefill, so the rest of its output horizon is never
+        reached here. Only a request with more than one new token, which a
+        context-only request submitted through `GenerationExecutor` can keep
+        (`LLM.generate_async` sets one), can also take one decode step, and
+        only where the executor schedules a pass before the previous one's
+        results are processed (`_steps_past_final_token`). That step grows the
+        cache by one token plus its draft slots, as a first decode does.
         """
-        return req.is_context_only_request and req.max_new_tokens == 1
-
-    def _context_only_completion_end(self, prompt_len: int) -> int:
-        """Tokens a context-only request allocates: its prompt plus the speculative padding."""
-        return prompt_len + self._kv_alloc_extra_tokens
+        end = prompt_len + self._kv_alloc_extra_tokens
+        if req.max_new_tokens > 1 and self._steps_past_final_token:
+            end += BASE_GENERATION_TOKEN_COUNT + self._completion_draft_tokens(req)
+        return end
 
     def _completion_prompt_len(self, req: LlmRequest) -> int:
         """Prompt tokens a completion bound covers.
@@ -8203,8 +8217,8 @@ class KVCacheManagerV2(BaseResourceManager):
         only its generation init counts (`_ends_on_transferred_token`).
         """
         prompt_len = self._completion_prompt_len(req)
-        if self._hands_off_at_prefill(req):
-            end = self._context_only_completion_end(prompt_len)
+        if req.is_context_only_request:
+            end = self._context_only_completion_end(req, prompt_len)
         else:
             end = self._generation_required_end(req, prompt_len)
         return ceil_div(end, self._ledger_tokens_per_block)
@@ -8252,8 +8266,9 @@ class KVCacheManagerV2(BaseResourceManager):
         """Ledger blocks to reach `end`, plus the maximum generation lead if it `grows`.
 
         A request that `grows` is one whose decode steps can allocate ahead of
-        `end`. A context-only request limited to one new token, which hands off
-        after prefill, and one finished on its transferred first token never do.
+        `end`. A context-only request, whose `end` already counts the one step
+        it can take before handing off, and one finished on its transferred
+        first token never do.
         """
         capacity = end + (self._generation_kv_capacity_headroom if grows else 0)
         blocks = (capacity + self._ledger_tokens_per_block - 1) // self._ledger_tokens_per_block

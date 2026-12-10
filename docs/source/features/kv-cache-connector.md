@@ -389,9 +389,10 @@ kv_cache_config:
   the transferred first token (a cache transceiver and no connector that moves KV): it reserves
   only its prompt and speculative padding. Incoming transfers may overlap decoding, but cannot
   consume the pages reserved for admitted requests to finish.
-- **Context admission.** Context-only requests limited to one new token (as `LLM.generate_async`
-  sets them) reserve their remaining prompt; other requests also reserve decode growth, with or
-  without a connector. Before allocating the first chunk,
+- **Context admission.** Context-only requests reserve their remaining prompt, plus one decode
+  step when they allow more than one new token and the overlap scheduler or pipeline parallelism
+  can schedule it before their KV is handed off; other requests also reserve decode growth, with
+  or without a connector. Before allocating the first chunk,
   the scheduler reserves the request's completion headroom; chunk
   allocation stays incremental. A new request waits for headroom instead of preempting an
   admitted one, so other requests' small chunks cannot consume the pages needed to restore its

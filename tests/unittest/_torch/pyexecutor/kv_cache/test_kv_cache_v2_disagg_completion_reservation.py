@@ -559,6 +559,76 @@ def test_context_only_request_reserves_no_generation_lead(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "steps_past_final_token, admitted",
+    [(0, True), (1, False)],
+    ids=["no_overlap", "overlap"],
+)
+def test_last_sampled_token_is_charged_only_where_a_step_can_follow_it(
+    steps_past_final_token: int, admitted: bool
+) -> None:
+    """A 31-token prompt with two outputs holds 32 tokens: prefill supplies the first output.
+
+    Its last sampled token is never written to the cache, so without the overlap
+    scheduler it fits the one 32-slot block left after padding. Where a pass can be
+    scheduled before the previous one's results are processed, that pass writes it,
+    so the request needs a second block and is rejected.
+    """
+    manager = _context_reservation_manager(available=1)
+    manager._ledger_tokens_per_block = 32
+    manager._disagg_completion_capacity = 1
+    manager._completion_dummy_ids = set()
+    manager._steps_past_final_token = steps_past_final_token
+    request = _first_chunk(prompt_len=31, max_new_tokens=2, is_context_only_request=False)
+
+    assert manager._completion_blocks_required(request) == (1 if admitted else 2)
+    if admitted:
+        manager.validate_completion_capacity(request)
+        assert manager.reserve_context_completion(request)
+        assert manager._disagg_completion_limits == {7: 1}
+    else:
+        with pytest.raises(ValueError, match="after retained padding allocations"):
+            manager.validate_completion_capacity(request)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "is_context_only_request, steps_past_final_token, required",
+    [(True, 0, 1), (True, 1, 2), (False, 0, 3)],
+    ids=["context_only_no_overlap", "context_only_overlap", "decodes"],
+)
+def test_context_only_request_is_charged_only_the_work_before_its_handoff(
+    is_context_only_request: bool, steps_past_final_token: int, required: int
+) -> None:
+    """A context-only request with a 64-token limit is not charged its output horizon.
+
+    `GenerationExecutor.generate_async` keeps the limit. The context server hands the
+    KV off after the final prefill, so a 32-token prompt needs one 32-slot page, and
+    with the overlap scheduler at most one more decode step, a second page. Two usable
+    pages admit it either way. A request that decodes its 64 tokens here still needs
+    a third page and is rejected.
+    """
+    manager = _context_reservation_manager(available=2)
+    manager.max_seq_len = 128
+    manager._ledger_tokens_per_block = 32
+    manager._disagg_completion_capacity = 2
+    manager._completion_dummy_ids = set()
+    manager._steps_past_final_token = steps_past_final_token
+    request = _first_chunk(
+        prompt_len=32, max_new_tokens=64, is_context_only_request=is_context_only_request
+    )
+
+    assert manager._completion_blocks_required(request) == required
+    if required <= 2:
+        manager.validate_completion_capacity(request)
+        assert manager.reserve_context_completion(request)
+        assert manager._disagg_completion_limits == {7: required}
+    else:
+        with pytest.raises(ValueError, match="after retained padding allocations"):
+            manager.validate_completion_capacity(request)
+
+
+@pytest.mark.cpu_only
 def test_helix_padding_step_is_sized_in_ledger_blocks() -> None:
     """Under helix CP a generation dummy's step is counted in CP-scaled ledger blocks."""
     manager = _context_reservation_manager(available=1)
