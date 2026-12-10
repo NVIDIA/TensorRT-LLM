@@ -13764,7 +13764,7 @@ class PyExecutor:
         # A cp_type takes effect only with context parallelism on.
         if 'cp_type' in cp_config and self.dist.cp_size > 1:
             cp_type = cp_config['cp_type']
-            if cp_type == CpType.HELIX:
+            if cp_type in (CpType.HELIX, CpType.ULYSSES):
                 # Take the usual route with _update_request_states_tp().
                 pass
             else:

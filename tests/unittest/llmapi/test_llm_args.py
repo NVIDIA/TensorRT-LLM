@@ -1151,28 +1151,26 @@ def test_guided_decoding_rank_split_is_validated(kwargs, missing):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "cp_config",
-    [None,
-     CpConfig(),
-     CpConfig(cp_type="ULYSSES"),
-     CpConfig(cp_type="RING")],
-    ids=["no_cp_config", "default", "ulysses", "ring"])
-def test_context_parallelism_rejects_cp_config_other_than_helix(cp_config):
+@pytest.mark.parametrize("cp_config", [None, CpConfig(cp_type="RING")],
+                         ids=["no_cp_config", "ring"])
+def test_context_parallelism_rejects_unsupported_cp_config(cp_config):
     with pytest.raises(ValueError,
-                       match="supports context parallelism only with cp_type "
-                       "HELIX"):
+                       match="requires cp_config.cp_type HELIX or ULYSSES"):
         TorchLlmArgs(model="/tmp/dummy_model",
                      context_parallel_size=2,
                      cp_config=cp_config)
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "context_parallel_size,cp_config",
-    [(1, CpConfig()), (1, CpConfig(cp_type="RING")), (1, None),
-     (2, CpConfig(cp_type="HELIX"))],
-    ids=["one_rank_default", "one_rank_ring", "one_rank_no_cp_config", "helix"])
+@pytest.mark.parametrize("context_parallel_size,cp_config",
+                         [(1, CpConfig()), (1, CpConfig(cp_type="RING")),
+                          (1, None), (2, CpConfig(cp_type="HELIX")),
+                          (2, CpConfig(cp_type="ULYSSES")), (2, CpConfig())],
+                         ids=[
+                             "one_rank_default", "one_rank_ring",
+                             "one_rank_no_cp_config", "helix", "ulysses",
+                             "default_ulysses"
+                         ])
 def test_context_parallelism_accepts_supported_cp_config(
         context_parallel_size, cp_config):
     args = TorchLlmArgs(model="/tmp/dummy_model",

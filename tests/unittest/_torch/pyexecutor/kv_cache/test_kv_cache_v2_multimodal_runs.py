@@ -340,6 +340,7 @@ def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
         expect_snapshot_points=[4, 8, 12],
         prompt_len=12,
         get_tokens=lambda beam: tokens,
+        get_tokens_view=lambda beam: tokens,
     )
     commit_blocks = (
         MambaHybridCacheManagerV2.try_commit_blocks

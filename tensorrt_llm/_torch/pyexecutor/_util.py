@@ -152,6 +152,16 @@ _HELIX_AGG_FREE_GPU_MEMORY_FRACTION = 0.6
 _NO_CTX_MLA_KV_LEN_CAP = 2**53
 
 
+def _cp_splits_kv(mapping: Mapping) -> bool:
+    """Whether context parallelism lays the KV cache out other than TP does.
+
+    Ulysses CP keeps the TP layout over its TP x CP ranks (attn_tp_size), so KV
+    cache sizing treats it as TP.
+    """
+    cp_type = mapping.cp_config.get('cp_type')
+    return cp_type is not None and cp_type != CpType.ULYSSES
+
+
 def _cuda_tensor_attributes(obj) -> List[torch.Tensor]:
     """CUDA tensors stored directly as attributes of ``obj``.
 
@@ -2048,7 +2058,7 @@ class KvCacheCreator:
     def _get_token_num_for_estimation(self) -> int:
         """Compute KV cache capacity required for estimate_max_kv_cache_tokens to succeed."""
         agg_helix = self._is_agg_helix
-        if 'cp_type' in self._mapping.cp_config and not agg_helix:
+        if _cp_splits_kv(self._mapping) and not agg_helix:
             raise ValueError(
                 "KV cache size estimation supports context parallelism only "
                 "for aggregated Helix.")
@@ -2190,7 +2200,7 @@ class KvCacheCreator:
 
         estimating_kv_cache = True
         agg_helix = self._is_agg_helix
-        if 'cp_type' in self._mapping.cp_config and not agg_helix:
+        if _cp_splits_kv(self._mapping) and not agg_helix:
             estimating_kv_cache = False
             logger.info(
                 "KV cache size estimation supports context parallelism only "
@@ -2210,7 +2220,7 @@ class KvCacheCreator:
             # HELIX never reaches here, since Helix MLA requires the TRTLLM
             # backend.
             if (self._is_kv_cache_manager_v2
-                    and 'cp_type' not in self._mapping.cp_config):
+                    and not _cp_splits_kv(self._mapping)):
                 self._skip_est = True
             estimating_kv_cache = False
             logger.info(
@@ -2343,7 +2353,8 @@ class KvCacheCreator:
                     "(kv_cache_config.use_kv_cache_manager_v2=True).")
             self._configure_helix_kv_cache_capacity()
             return
-        assert mapping.cp_config.get('cp_type') in (None, CpType.HELIX)
+        assert not _cp_splits_kv(mapping) or mapping.cp_config.get(
+            'cp_type') == CpType.HELIX
 
         fraction = self._kv_cache_config.free_gpu_memory_fraction
 
