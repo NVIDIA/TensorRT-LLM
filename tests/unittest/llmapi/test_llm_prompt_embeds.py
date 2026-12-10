@@ -520,8 +520,8 @@ def test_generation_first_handoff() -> None:
         for context_prompt, gen_prompt in ((request, other), (plain, request), (request, plain)):
             with pytest.raises(RequestError, match="kv cache transfer"):
                 handoff(context_prompt, gen_prompt)
-        # The failed receives left both engines serving and committed no KV:
-        # "other" was never handed off, so its keys hold nothing yet.
+        # The failed receives left both engines serving, and "other", never
+        # handed off before, still matches aggregate output.
         assert handoff(other, other) == _run(ctx, [other])[0]
         assert handoff(request, request) == _run(ctx, [request])[0]
 

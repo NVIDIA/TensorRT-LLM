@@ -1370,15 +1370,20 @@ def test_prompt_embeds_disaggregated_deployment_checks(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("beam", [False, True])
-def test_prompt_embeds_generation_first_rejects_candidates(beam: bool) -> None:
+@pytest.mark.parametrize("candidates", [
+    dict(n=2, top_k=4),
+    dict(n=2, use_beam_search=True),
+    dict(use_beam_search=True, beam_width_array=[1, 2])
+])
+def test_prompt_embeds_generation_first_rejects_candidates(
+        candidates: dict) -> None:
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
     from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
     _, pe = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
     request = GenerationRequest(
         [1, 2, 3],
-        SamplingParams(max_tokens=1, n=2, top_k=4, use_beam_search=beam),
+        SamplingParams(max_tokens=1, **candidates),
         prompt_embeds=pe,
         disaggregated_params=DisaggregatedParams(
             request_type="context_only",

@@ -495,8 +495,10 @@ class BaseWorker(GenerationExecutor):
                 "prompt_embeds positions exceed the prompt length.")
         if (request_type in ("context_only", "generation_only")
                 and request.disaggregated_params.schedule_style
-                == DisaggScheduleStyle.GENERATION_FIRST
-                and (request.sampling_params.best_of or 1) > 1):
+                == DisaggScheduleStyle.GENERATION_FIRST and max([
+                    request.sampling_params.best_of or 1,
+                    *(request.sampling_params.beam_width_array or ())
+                ]) > 1):
             # Child candidates share the parent's id and only it receives KV;
             # the handoff carries no per-beam first-token log probs.
             raise RequestError(
