@@ -83,6 +83,7 @@ def build_dspark_drafter(
     context_kv_only: bool,
     helix_mapping: Optional[Callable[[ModelConfig], Optional[Mapping]]] = None,
     helix_worker_cls: Optional[type] = None,
+    helix_exchange_mapping: Optional[Mapping] = None,
 ) -> Tuple[K31DSparkDraftModel, Any]:
     """Build the drafter's config, the family's GQA DSpark drafter and the worker, and append the drafter and the
     worker to the epilogue of ``target`` in that order.
@@ -103,6 +104,8 @@ def build_dspark_drafter(
         helix_mapping: the function that gives the drafter's Helix mapping from its config, or None when the
             drafter keeps its context rows whole on every rank.
         helix_worker_cls: the worker class when the drafter has a Helix mapping.
+        helix_exchange_mapping: the target's Helix CP mapping. With it, the drafter's block decode exchanges the
+            ranks' partials by head shard over the target's transport. None: the drafter all-gathers them.
 
     Returns:
         The drafter and the worker.
@@ -133,6 +136,7 @@ def build_dspark_drafter(
         mask_token_id=spec_config.mask_token_id,
         context_kv_only=context_kv_only,
         helix_mapping=helix,
+        helix_exchange_mapping=helix_exchange_mapping,
     )
     if not context_kv_only:
         vocab_size = text_config_of(model_config.pretrained_config).vocab_size

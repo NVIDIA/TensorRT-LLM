@@ -296,6 +296,51 @@ def helix_gqa_window_attention(
     )
 
 
+def helix_gqa_window_shard_attention(
+    query: torch.Tensor,
+    pool: torch.Tensor,
+    plan: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    block_rows: torch.Tensor,
+    num_kv_heads: int,
+    head_dim: int,
+    mapping,
+) -> torch.Tensor:
+    """This rank's head shard of the block decode over a context page-sharded over the Helix CP ranks.
+
+    The decode of :func:`helix_gqa_window_attention` through the Helix exchange and combine of the engine's
+    attention layers (``_torch/attention/attention._helix_post_process``, the path of the target's MLA layers): a
+    rank sends head shard ``c`` of its partial (:func:`helix_gqa_window_partial`) and of the partial's base-2
+    log-sum-exp to CP rank ``c`` and merges the shards it receives in one kernel. No rank gathers the heads another
+    rank projects out, and the merge is not a chain of elementwise kernels.
+
+    Args:
+        query, pool, plan, block_rows, num_kv_heads, head_dim: as :func:`helix_gqa_window_partial`; the query is
+            BF16 or FP16, which the exchange carries.
+        mapping: the Helix CP mapping of the group that shards the context. Its ``cp_config`` picks the transport
+            of the exchange: the NCCL all-to-all, or the MNNVL FIFO, whose workspace is cached by mapping.
+
+    Returns:
+        ``[B * block, H // cp_size, head_dim]`` in the query's dtype: query heads
+        ``[cp_rank * H // cp_size, (cp_rank + 1) * H // cp_size)``, the shard the row-parallel ``o_proj`` reads.
+    """
+    from tensorrt_llm._torch.attention.attention import _helix_post_process
+
+    partial, lse = helix_gqa_window_partial(query, pool, plan, block_rows, num_kv_heads, head_dim)
+    rows, num_heads = lse.shape
+    heads = num_heads // mapping.cp_size
+    # A query with no visible row on this rank is already the combine's no-op (a zero partial and an LSE of -inf),
+    # so the exchange gets no mask.
+    merged = _helix_post_process(
+        partial.contiguous().view(rows, num_heads * head_dim),
+        lse.view(rows, num_heads, 1),
+        mapping,
+        heads,
+        head_dim,
+        is_lse=True,
+    )
+    return merged.view(rows, heads, head_dim)
+
+
 __all__ = [
     "dspark_window_rows",
     "gqa_window_attention",
@@ -303,4 +348,5 @@ __all__ = [
     "helix_gqa_window_attention",
     "helix_gqa_window_partial",
     "helix_gqa_window_plan",
+    "helix_gqa_window_shard_attention",
 ]

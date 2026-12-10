@@ -4861,6 +4861,9 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             worker_cls=K31HelixDSparkWorker,
             context_kv_only=dflash2_context_kv_only(spec_config),
             helix_mapping=helix8_dspark_helix_mapping,
+            # The drafter's CP group is the target's: its block decode exchanges the ranks' partials over the
+            # target's transport, as the MLA layers do.
+            helix_exchange_mapping=self.mapping_with_cp,
         )
         log_dspark_drafter_build(draft_model, spec_worker)
 
