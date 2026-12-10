@@ -283,6 +283,7 @@ class GenerationRequest:
     # of ids left out in ``_prompt_trimmed_prefix``.
     _wire_generated_only: bool = False
     _decoded_from_proto_wire: bool = False
+    _wire_effective_max_tokens: Optional[int] = None
     _prompt_tail_tokens: int = 0
     _prompt_trimmed_prefix: int = 0
 

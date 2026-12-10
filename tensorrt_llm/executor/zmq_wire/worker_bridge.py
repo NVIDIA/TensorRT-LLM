@@ -1442,6 +1442,19 @@ def _has_direct_prompt_logprobs(res: object) -> bool:
     return getattr(res, "prompt_logprobs", None) is not None
 
 
+def record_request_effective_max_tokens(
+    worker: object, cid: int, effective_max_tokens: int
+) -> None:
+    """Populate worker-deduced max_tokens on an existing decoded stream state."""
+    if effective_max_tokens <= 0:
+        return
+    worker_key = _worker_state_key(worker)
+    with _GLOBAL_LOCK:
+        state = _CLIENT_STREAM_STATE.get((worker_key, int(cid)))
+        if state is not None and not state.max_tokens_emitted:
+            state.effective_max_tokens = int(effective_max_tokens)
+
+
 def _get_or_init_stream_state(
     worker_key: int,
     cid: int,
@@ -1451,6 +1464,18 @@ def _get_or_init_stream_state(
     with _GLOBAL_LOCK:
         state = _CLIENT_STREAM_STATE.get((worker_key, cid))
     if state is not None:
+        if state.effective_max_tokens == 0 and not state.max_tokens_emitted:
+            gen_res = _lookup_worker_result(worker, cid)
+            gen_req = (
+                getattr(gen_res, "_generation_request", None)
+                if gen_res is not _UNTRACKED and gen_res is not None
+                else None
+            )
+            eff_max = getattr(gen_req, "_wire_effective_max_tokens", None)
+            if isinstance(eff_max, int) and not isinstance(eff_max, bool) and eff_max > 0:
+                with _GLOBAL_LOCK:
+                    if not state.max_tokens_emitted:
+                        state.effective_max_tokens = eff_max
         return state
 
     is_beam = False

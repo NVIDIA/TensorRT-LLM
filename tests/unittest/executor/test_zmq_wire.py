@@ -2210,25 +2210,33 @@ def test_worker_publish_emits_effective_max_tokens_on_first_row_only() -> None:
     from tensorrt_llm.bindings.executor import FinishReason
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        record_request_effective_max_tokens,
         reset_worker_wire_state,
+        worker_decode_raw_frame,
         worker_publish_responses,
     )
-    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import (
+        proxy_decode_raw_frame,
+        proxy_send_request,
+    )
     from tensorrt_llm.sampling_params import SamplingParams
 
     key = os.urandom(32)
-    q = _CapQueue(key)
-    req = GenerationRequest([1, 2, 3, 4], sampling_params=SamplingParams(max_tokens=5)).set_id(77)
-    req._wire_effective_max_tokens = 2
-    res_obj = SimpleNamespace(
-        sampling_params=req.sampling_params,
-        _streaming=True,
-        _generation_request=req,
-        _logprob_params=None,
-        clear_logprob_params=lambda: None,
-    )
-    worker = _fake_worker(_results={77: res_obj}, result_queue=q)
+    req_q = _CapQueue(key)
+    res_q = _CapQueue(key)
+    # 1. Decode-before-publish with proxy_holds_results=True (_results[cid] is None):
+    # _reconstruct_generation_request pre-creates stream state with effective_max_tokens=0;
+    # record_request_effective_max_tokens populates the cap (2) before publishing.
+    wire_req = GenerationRequest(
+        [1, 2, 3, 4, 5, 6, 7, 28], sampling_params=SamplingParams(max_tokens=5), streaming=True
+    ).set_id(77)
+    assert proxy_send_request(req_q, wire_req, mode="strict")
+    worker = _fake_worker(_results={77: None}, result_queue=res_q)
     try:
+        (decoded_req,) = worker_decode_raw_frame(req_q.sent[0], key, worker=worker)
+        assert isinstance(decoded_req, GenerationRequest) and decoded_req._decoded_from_proto_wire
+        decoded_req._wire_effective_max_tokens = 2
+        record_request_effective_max_tokens(worker, decoded_req.id, 2)
         step1 = ZmqStepResponse(
             client_id=77,
             request_id=77,
@@ -2262,11 +2270,39 @@ def test_worker_publish_emits_effective_max_tokens_on_first_row_only() -> None:
         # Same-batch [step1, step2] emits effective_max_tokens on row 1 only; next batch omits it.
         assert worker_publish_responses(worker, [step1, step2], mode="strict")
         assert worker_publish_responses(worker, [step3], mode="strict")
-        decoded1, decoded2 = proxy_decode_raw_frame(q.sent[0], key)
-        (decoded3,) = proxy_decode_raw_frame(q.sent[1], key)
+        decoded1, decoded2 = proxy_decode_raw_frame(res_q.sent[0], key)
+        (decoded3,) = proxy_decode_raw_frame(res_q.sent[1], key)
         assert decoded1.result.effective_max_tokens == 2
         assert not decoded2.result.effective_max_tokens
         assert not decoded3.result.effective_max_tokens
+
+        # 2. Decode-before-publish fallback via _results[cid]._generation_request._wire_effective_max_tokens.
+        wire_req2 = GenerationRequest(
+            [1, 2, 3, 4], sampling_params=SamplingParams(max_tokens=5), streaming=True
+        ).set_id(78)
+        assert proxy_send_request(req_q, wire_req2, mode="strict")
+        (decoded_req2,) = worker_decode_raw_frame(req_q.sent[1], key, worker=worker)
+        decoded_req2._wire_effective_max_tokens = 3
+        worker._results[78] = SimpleNamespace(
+            sampling_params=decoded_req2.sampling_params,
+            _streaming=True,
+            _generation_request=decoded_req2,
+            _logprob_params=None,
+            clear_logprob_params=lambda: None,
+        )
+        r78 = ZmqStepResponse(
+            client_id=78,
+            request_id=78,
+            result=ZmqStepResult(
+                output_token_ids=[[15]],
+                is_final=True,
+                is_request_done=True,
+                finish_reasons=[FinishReason.LENGTH],
+            ),
+        )
+        assert worker_publish_responses(worker, [r78], mode="strict")
+        (decoded78,) = proxy_decode_raw_frame(res_q.sent[2], key)
+        assert decoded78.result.effective_max_tokens == 3
     finally:
         reset_worker_wire_state(worker)
 

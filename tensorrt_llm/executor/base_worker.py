@@ -681,6 +681,11 @@ class BaseWorker(GenerationExecutor):
 
             deduced_max_tokens = _deduce_max_tokens(request)
             request._wire_effective_max_tokens = deduced_max_tokens
+            if request._decoded_from_proto_wire:
+                from .zmq_wire.worker_bridge import \
+                    record_request_effective_max_tokens
+                record_request_effective_max_tokens(self, request.id,
+                                                    deduced_max_tokens)
             executor_request = tllm.Request(
                 client_id=request.id,
                 input_token_ids=prompt_token_ids,
