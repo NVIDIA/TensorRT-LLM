@@ -427,7 +427,8 @@ class EngramAdpExchange:
         keepalive: object = None,
         local_ptr: Optional[int] = None,
         block_size: int = 32,
-    ):
+        use_sm103: Optional[bool] = None,
+    ) -> None:
         if not 0 <= rank < nranks or len(peer_ptrs) != nranks:
             raise ValueError(f"unsupported exchange group: rank {rank} of {nranks}")
         if num_layers not in (1, 2) or dim < 4 or dim & (dim - 1):
@@ -450,7 +451,11 @@ class EngramAdpExchange:
         self._push_programs = max(1, int(num_sms * _PUSH_SM_FRACTION))
         self._keepalive = keepalive
 
-        self._use_sm103_cuda = _supports_sm103_fast_exchange(nranks, dim, block_size)
+        self._use_sm103_cuda = (
+            bool(use_sm103)
+            if use_sm103 is not None
+            else _supports_sm103_fast_exchange(nranks, dim, block_size)
+        )
         self._hash_ctas = max(1, min(_SM103_HASH_MAX_CTAS, num_sms))
         (
             self._fast_hash_flags_byte_base,
@@ -499,8 +504,14 @@ class EngramAdpExchange:
         dim: int,
         num_layers: int,
         block_size: int = 32,
+        use_sm103: Optional[bool] = None,
     ) -> int:
-        if _supports_sm103_fast_exchange(nranks, dim, block_size):
+        native = (
+            bool(use_sm103)
+            if use_sm103 is not None
+            else _supports_sm103_fast_exchange(nranks, dim, block_size)
+        )
+        if native:
             return cls._fast_layout(nranks, capacity, heads, dim, num_layers)[4]
         hash_packets = 2 * nranks * cls._hash_slot_packets(capacity, heads, num_layers)
         row_packets = num_layers * capacity * heads * (dim // 2)
@@ -523,13 +534,31 @@ class EngramAdpExchange:
         dim: int,
         num_layers: int,
         block_size: int = 32,
+        use_sm103: Optional[bool] = None,
     ) -> Optional["EngramAdpExchange"]:
         """The exchange of the group of tensor-parallel ranks ``[group_start, group_start +
         group_size)`` that holds ``mapping``'s rank, or None where the tensor-parallel group has no
         peer memory (every rank alike). Collective over the tensor-parallel group."""
+        from ...distributed.communicator import Distributed
         from ...distributed.peer_buffers import PeerBuffers
 
-        nbytes = cls.buffer_bytes(group_size, capacity, heads, dim, num_layers, block_size)
+        if use_sm103 is None:
+            local_native = _supports_sm103_fast_exchange(group_size, dim, block_size)
+            dist = Distributed.get(mapping)
+            flags = dist.tp_allgather(bool(local_native))
+            if any(flags) and not all(flags):
+                logger.warning(
+                    "DeepSeek-V4.1 Engram ADP exchange off: inconsistent SM103 native capability "
+                    f"across TP ranks ({flags}); falling back to NCCL on all ranks."
+                )
+                return None
+            agreed_sm103 = all(flags)
+        else:
+            agreed_sm103 = bool(use_sm103)
+
+        nbytes = cls.buffer_bytes(
+            group_size, capacity, heads, dim, num_layers, block_size, use_sm103=agreed_sm103
+        )
         buffers = PeerBuffers.create(mapping, nbytes)
         if buffers is None:
             return None
@@ -544,6 +573,7 @@ class EngramAdpExchange:
             keepalive=buffers,
             local_ptr=buffers.local_ptr,
             block_size=block_size,
+            use_sm103=agreed_sm103,
         )
         logger.info(
             f"DeepSeek-V4.1 Engram ADP exchange: groups of {group_size} of {mapping.tp_size} "
@@ -559,10 +589,18 @@ class EngramAdpExchange:
         return 0 < sum(counts) and max(counts) <= self.capacity
 
     def exchange_hashes(
-        self, hashes: Sequence[torch.Tensor], counts: Sequence[int]
+        self,
+        hashes: Sequence[torch.Tensor],
+        counts: Sequence[int],
+        *,
+        gather_hashes: bool = True,
     ) -> ExchangeRound:
         """Gather the ``[count, heads]`` int64 hash rows of every group rank (``counts``, in group
-        order) for every layer (one launch on the current stream)."""
+        order) for every layer (one launch on the current stream).
+
+        With ``gather_hashes=False`` on SM103, skips copying the gathered hash snapshot out of the
+        peer buffer (serving callers only consume the looked-up rows via :meth:`push` / :meth:`receive`).
+        """
         if len(hashes) != self.num_layers or len(counts) != self.nranks:
             raise ValueError("one hash tensor per Engram layer and one count per group rank")
         local = counts[self.rank]
@@ -580,10 +618,28 @@ class EngramAdpExchange:
                 )
         device = hashes[0].device
         max_count = max(counts)
+        if max_count == 0:
+            # An entirely empty subgroup does not advance the epoch or launch any exchange kernels.
+            gathered = torch.empty(
+                (self.nranks, self.num_layers, 0, self.heads),
+                dtype=torch.int64,
+                device=device,
+            )
+            counts_dev = torch.zeros(self.nranks, dtype=torch.int32, device=device)
+            return ExchangeRound(gathered, counts_dev, 0, 0, tuple(hashes))
         counts_dev = torch.empty(self.nranks, dtype=torch.int32, device=device)
         if self._use_sm103_cuda:
             push_blocks = (self.num_layers * local * self.heads + 255) // 256
             grid = max(1, min(max(push_blocks, 1), self._hash_ctas))
+            gathered_out = (
+                torch.empty(
+                    (self.nranks, self.num_layers, max_count, self.heads),
+                    dtype=torch.int64,
+                    device=device,
+                )
+                if gather_hashes
+                else None
+            )
             torch.ops.trtllm.engram_adp_hash_exchange(
                 hashes[0],
                 hashes[-1],
@@ -602,8 +658,16 @@ class EngramAdpExchange:
                 self.capacity,
                 self.heads,
                 _SM103_HASH_SLEEP_NS,
+                gathered_out,
+                max_count if gather_hashes else 0,
             )
-            gathered = torch.empty((1,), dtype=torch.int64, device=device)
+            gathered = (
+                gathered_out
+                if gathered_out is not None
+                else torch.empty(
+                    (0, self.num_layers, 0, self.heads), dtype=torch.int64, device=device
+                )
+            )
             return ExchangeRound(gathered, counts_dev, max_count, local, tuple(hashes))
         gathered = torch.empty(
             (self.nranks, self.num_layers, max_count, self.heads),
@@ -654,7 +718,7 @@ class EngramAdpExchange:
                 )
             rows_byte_base = self._fast_row_byte_base + layer_index * self._fast_layer_row_bytes
             flags_byte_base = self._fast_row_flags_byte_base + layer_index * self.nranks * 4
-            rpt = 2 if round_.max_count <= 256 else 4
+            rpt = 2 if (table.mxfp4 and round_.max_count <= 256) else 4
             rows_per_wave = 1024 // (self.dim // 16)
             rows_per_iter = rows_per_wave * rpt
             v256_grid = max(
@@ -762,10 +826,23 @@ class EngramAdpExchange:
         return out
 
 
-def engine_capacity(max_num_tokens: int) -> Optional[int]:
+def engine_capacity(
+    max_num_tokens: int,
+    *,
+    nranks: Optional[int] = None,
+    dim: Optional[int] = None,
+    block_size: Optional[int] = None,
+    use_sm103: Optional[bool] = None,
+) -> Optional[int]:
     """Rows per rank of an engine's exchange: its ``max_num_tokens`` up to ``_SM103_MAX_ROWS``
-    (2048) on SM103 or ``_MAX_ROWS`` (256) on other architectures, else None."""
-    max_rows = _SM103_MAX_ROWS if _engram_functional.engram_sm103_supported() else _MAX_ROWS
+    (2048) when native SM103 exchange is eligible or ``_MAX_ROWS`` (256) for legacy packets, else None."""
+    if use_sm103 is not None:
+        native = bool(use_sm103)
+    elif nranks is not None and dim is not None and block_size is not None:
+        native = _supports_sm103_fast_exchange(nranks, dim, block_size)
+    else:
+        native = _engram_functional.engram_sm103_supported()
+    max_rows = _SM103_MAX_ROWS if native else _MAX_ROWS
     return max_num_tokens if 0 < max_num_tokens <= max_rows else None
 
 

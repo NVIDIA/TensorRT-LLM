@@ -592,12 +592,21 @@ class _ExchangedEngramLookup:
 
 
 # Minimum allocated GPU KV-cache quota (16 GiB) required per rank before lazily allocating the
-# persistent ~447 MiB/rank EP=2 P2P symmetric buffers (2 slots x 2 x 32768 x 3168 B direct-lookup
-# + 2 x 16 MiB hash buffer). Distinguishes live serving from dummy memory-profiling passes
-# (quota == 0) and avoids allocating peer memory out of tightly constrained KV pools.
+# engine-owned EP=2 P2P symmetric buffers (up to 428 MiB payload / 432 MiB IPC-rounded per rank at
+# 32,768 max_num_tokens for 24 heads, scaled down proportionally with max_num_tokens — e.g. ~52 MiB
+# at 4,096 tokens). Distinguishes live serving from memory-profiling passes and avoids allocating
+# peer memory out of tightly constrained KV pools.
 _ENGRAM_EP2_P2P_MIN_KV_QUOTA_BYTES = 16 << 30
 # Maximum consecutive zero-quota context-overlap calls (profiling passes) before latching False.
 _ENGRAM_EP2_P2P_MAX_ZERO_QUOTA_PROBES = 2
+
+
+def _align16_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a contiguous tensor guaranteed 16-byte aligned in eager mode for vector loads."""
+    out = tensor.contiguous()
+    if not torch.compiler.is_compiling() and out.numel() > 0 and (out.data_ptr() & 15) != 0:
+        out = out.clone()
+    return out
 
 
 def _engram_table_share_key(checkpoint_dir: Optional[str], layer_id: int) -> Optional[str]:
@@ -881,6 +890,9 @@ class DeepseekV41Engram(Engram):
         all_rank_num_tokens: list[int] | None,
         *,
         allow_p2p: bool = False,
+        ep2_max_tokens: int = 32768,
+        channel_store: dict[tuple, object] | None = None,
+        capability_verified: bool | None = None,
     ) -> tuple[torch.Tensor, int, int, tuple[int, ...]]:
         """Gather the exchange group's tokens in rank order on every table shard; also return
         this rank's offset in them and the group's per-rank token counts."""
@@ -904,12 +916,16 @@ class DeepseekV41Engram(Engram):
                 if allow_p2p and self.tp_size == 2 and max(all_rank_num_tokens) > 2048:
                     from ..distributed.ep2_ctx_p2p import ep2_allgather_dim0_p2p
 
+                    hash_row_bytes = int(hash_indices.shape[1]) * hash_indices.element_size()
+                    hash_slot_cap = min(16 * 1024 * 1024, ep2_max_tokens * hash_row_bytes)
                     p2p_gathered = ep2_allgather_dim0_p2p(
                         hash_indices,
                         self.mapping,
                         list(all_rank_num_tokens),
                         name="engram_hash_ag",
-                        max_slot_bytes=16 * 1024 * 1024,
+                        max_slot_bytes=hash_slot_cap,
+                        channel_store=channel_store,  # type: ignore[arg-type]
+                        capability_verified=capability_verified,
                     )
                 if p2p_gathered is not None:
                     hash_indices = p2p_gathered
@@ -931,13 +947,22 @@ class DeepseekV41Engram(Engram):
         all_rank_num_tokens: list[int],
         max_ctas: int | None = None,
         allow_p2p: bool = False,
+        *,
+        ep2_max_tokens: int = 32768,
+        channel_store: dict[tuple, object] | None = None,
+        capability_verified: bool | None = None,
     ) -> _StagedEngramLookup:
         """Look up packed MXFP8 rows of every attention-DP rank's tokens on the Engram stream.
 
         Hash rows are gathered on the caller's stream, which orders the model's collectives.
         """
         hash_indices, _, _, group_num_tokens = self._gather_hash_indices(
-            hash_indices, all_rank_num_tokens, allow_p2p=allow_p2p
+            hash_indices,
+            all_rank_num_tokens,
+            allow_p2p=allow_p2p,
+            ep2_max_tokens=ep2_max_tokens,
+            channel_store=channel_store,
+            capability_verified=capability_verified,
         )
         caller_stream = torch.cuda.current_stream()
         stream = self.stream
@@ -955,7 +980,12 @@ class DeepseekV41Engram(Engram):
             )
 
             channel = prepare_ep2_engram_direct_channel(
-                self.multi_head_embedding, group_num_tokens, self.mapping
+                self.multi_head_embedding,
+                group_num_tokens,
+                self.mapping,
+                max_tokens=ep2_max_tokens,
+                channel_store=channel_store,  # type: ignore[arg-type]
+                capability_verified=capability_verified,
             )
             if channel is not None:
                 stream.wait_stream(caller_stream)
@@ -967,6 +997,7 @@ class DeepseekV41Engram(Engram):
                         group_num_tokens,
                         self.mapping,
                         max_ctas,
+                        max_tokens=ep2_max_tokens,
                         channel=channel,
                     )
                     if direct_info is not None:
@@ -1497,7 +1528,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         skip_bf16 = False
 
         # SM103 fused 1-ahead L2-prefetch EngramGate + mHC Collapse + RMSNorm
-        # (+ optional deferred mhcPost, + optional MXFP8, + M297/M364 dynamic live rows).
+        # (+ optional deferred mhcPost, + optional MXFP8, + dynamic live-row prefix during replay).
         if (
             self.engram is not None
             and engram_embeddings is not None
@@ -1510,11 +1541,11 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             and hc_state.x_prev_allreduce is None
         ):
             dev = residual.device
-            res_in = residual.reshape(num_rows, 4, 5120).contiguous()
+            res_in = _align16_contiguous(residual.reshape(num_rows, 4, 5120))
             # Always use a distinct output buffer so __restrict__ hiddenIn/residualOut never alias.
             res_cur = torch.empty_like(res_in)
             pre_in = pre_mix.reshape(num_rows, 4).to(torch.float32).contiguous()
-            nw = self.input_layernorm.weight.to(torch.bfloat16).contiguous()
+            nw = _align16_contiguous(self.input_layernorm.weight.to(torch.bfloat16))
             norm_eps = self.input_layernorm.variance_epsilon
             engram_eps = self.engram.norm_eps
             gnp = self.engram._gate_norm_product
@@ -1522,6 +1553,8 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 gnp = (
                     self.engram.query_norm_weight.float() * self.engram.key_norm_weight.float()
                 ).contiguous()
+            else:
+                gnp = _align16_contiguous(gnp)
             if deferred:
                 reduced_x = hc_state.reduced_x_prev()
                 assert (
@@ -1529,7 +1562,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                     and hc_state.post_mix is not None
                     and hc_state.comb_mix is not None
                 )
-                x_prev_in = reduced_x.contiguous()
+                x_prev_in = _align16_contiguous(reduced_x)
                 pm_in = hc_state.post_mix.reshape(num_rows, 4).to(torch.float32).contiguous()
                 cm_in = hc_state.comb_mix.reshape(num_rows, 16).to(torch.float32).contiguous()
             else:
@@ -1541,7 +1574,12 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 and not is_in_breakable_cuda_graph()
                 and self.self_attn.takes_mxfp8_input_for(num_rows)
             )
-            y_bf16 = torch.empty((num_rows, 5120), dtype=torch.bfloat16, device=dev)
+            skip_bf16 = mxfp8 and self._can_skip_attn_bf16(attn_metadata, kwargs)
+            y_bf16 = (
+                None
+                if skip_bf16
+                else torch.empty((num_rows, 5120), dtype=torch.bfloat16, device=dev)
+            )
             y_fp8 = y_sf = None
             if mxfp8:
                 padded_m = ((num_rows + 127) // 128) * 128
@@ -1553,7 +1591,16 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 layer_idx = self.layer_idx
                 engram_mod = self.engram
 
-                def _apply_fused_engram(xp, rp, pmp, cmp, prep, rc, yb, imask) -> None:
+                def _apply_fused_engram(
+                    xp: torch.Tensor | None,
+                    rp: torch.Tensor,
+                    pmp: torch.Tensor | None,
+                    cmp: torch.Tensor | None,
+                    prep: torch.Tensor,
+                    rc: torch.Tensor,
+                    yb: torch.Tensor | None,
+                    imask: torch.Tensor | None,
+                ) -> None:
                     rows = live.rows
                     if rows > rp.shape[0]:
                         raise ValueError("Engram rows exceed the padded pass input")
@@ -1578,7 +1625,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                         rp,
                         pmp,
                         cmp,
-                        kv.contiguous() if kv is not None else None,
+                        _align16_contiguous(kv) if kv is not None else None,
                         gnp,
                         prep,
                         nw,
@@ -1607,7 +1654,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                     res_in,
                     pm_in,
                     cm_in,
-                    kv.contiguous() if kv is not None else None,
+                    _align16_contiguous(kv) if kv is not None else None,
                     gnp,
                     pre_in,
                     nw,
@@ -1638,7 +1685,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                     res_cur, release_after_wait=ffn_split
                 )
             residual = res_cur
-            layer_input = y_bf16
+            layer_input = res_cur[:, 0, :] if y_bf16 is None else y_bf16
             if mxfp8:
                 layer_input_mxfp8 = MxFp8QuantizedTensor(y_fp8, y_sf, is_sf_swizzled=True)
         else:
@@ -1949,6 +1996,8 @@ class DeepseekV41Model(DeepseekV4Model):
     _engram_ep2_p2p_active: bool | None = None
     _engram_ep2_p2p_checked_kv_impl: object = None
     _engram_ep2_p2p_zero_quota_probes = 0
+    _engram_ep2_p2p_max_tokens: int = 32768
+    _ep2_p2p_channels: dict[tuple, object] | None = None
     _pending_direct_p2p_lookups: list[tuple[DeepseekV41Engram, _StagedEngramLookup]] | None = None
     _engram_projection_layers: dict[int, int] = {}
     _engram_wkv_gather_event: torch.cuda.Event | None = None
@@ -1983,6 +2032,7 @@ class DeepseekV41Model(DeepseekV4Model):
         # The router logits come as K-chunk partials from 12 rows per rank (SM100/SM103).
         model_config.extra_attrs["moe_router_partials_small_m"] = True
         super().__init__(model_config, *args, **kwargs)
+        self._ep2_p2p_channels = {}
         self._decoder_replay_observed = False
         self._decoder_replay_reuse_warning_emitted = False
         self.ced_kv_precompute = False
@@ -2434,11 +2484,16 @@ class DeepseekV41Model(DeepseekV4Model):
                                 "(KV cache quota remained 0 across consecutive probes)."
                             )
                 allow_p2p = bool(self._engram_ep2_p2p_active)
+            if self._ep2_p2p_channels is None:
+                self._ep2_p2p_channels = {}
             staged = engram.precompute_lookup(
                 hash_indices,
                 attn_metadata.all_rank_num_tokens,
                 max_ctas=self._engram_lookup_ctas[layer_id],
                 allow_p2p=allow_p2p,
+                ep2_max_tokens=self._engram_ep2_p2p_max_tokens,
+                channel_store=self._ep2_p2p_channels,
+                capability_verified=True if allow_p2p else None,
             )
             if (
                 self._pending_direct_p2p_lookups is not None
@@ -2492,7 +2547,9 @@ class DeepseekV41Model(DeepseekV4Model):
                 )
             start = engram.exchange_start
             group_counts = list(counts[start : start + engram.exchange_size])
-            self._engram_adp_round = exchange.exchange_hashes(rows, group_counts)
+            self._engram_adp_round = exchange.exchange_hashes(
+                rows, group_counts, gather_hashes=False
+            )
         round_ = self._engram_adp_round
         if round_ is None or round_.hashes[layer_index] is not hash_indices:
             raise RuntimeError(
@@ -2511,6 +2568,14 @@ class DeepseekV41Model(DeepseekV4Model):
             round_.gathered.record_stream(stream)
             round_.counts.record_stream(stream)
         return _ExchangedEngramLookup(exchange, round_, layer_index)
+
+    def release_ep2_p2p_channels(self) -> None:
+        """Drain and release this engine's owned EP=2 P2P channels."""
+        if not self._ep2_p2p_channels:
+            return
+        from ..distributed.ep2_ctx_p2p import release_ep2_p2p_channels
+
+        release_ep2_p2p_channels(self._ep2_p2p_channels)  # type: ignore[arg-type]
 
     def _retire_pending_direct_p2p_lookups(self) -> None:
         """Retire any staged direct-P2P lookups left unconsumed by an aborted forward so host
@@ -4320,6 +4385,15 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         model = self.model
         if not model._engram_context_overlap:
             return
+        max_tok = getattr(self.model_config, "max_num_tokens", None)
+        if isinstance(max_tok, int) and max_tok > 0:
+            clamped = min(max_tok, 32768)
+            if clamped <= _ENGRAM_CONTEXT_MIN_TOKENS:
+                model._engram_ep2_p2p_ready = False
+                return
+            model._engram_ep2_p2p_max_tokens = clamped
+        if model._ep2_p2p_channels is None:
+            model._ep2_p2p_channels = {}
         from ..distributed.ep2_ctx_p2p import probe_ep2_p2p_capability
 
         model._engram_ep2_p2p_ready = probe_ep2_p2p_capability(self.model_config.mapping)
@@ -4386,14 +4460,8 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         ]
         if not (mapping.enable_attention_dp and mapping.tp_size > 1) or not engrams:
             return
-        capacity = adp_exchange.engine_capacity(self.model_config.max_num_tokens)
         reason = None
-        if capacity is None:
-            reason = (
-                f"max_num_tokens {self.model_config.max_num_tokens} exceeds the exchange's rows "
-                "per rank"
-            )
-        elif mapping.has_pp() or mapping.cp_size > 1:
+        if mapping.has_pp() or mapping.cp_size > 1:
             reason = "pipeline or context parallelism is enabled"
         elif len(engrams) > 2:
             reason = f"{len(engrams)} Engram layers (supported: 1 or 2)"
@@ -4414,6 +4482,29 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             return
         engram = engrams[0]
         table = engram.multi_head_embedding
+        from ..distributed.communicator import Distributed
+
+        local_native = adp_exchange._supports_sm103_fast_exchange(
+            engram.exchange_size, table.embedding_dim, table.block_size
+        )
+        dist = Distributed.get(mapping)
+        native_flags = dist.tp_allgather(bool(local_native))
+        if any(native_flags) and not all(native_flags):
+            logger.warning(
+                "DeepSeek-V4.1 Engram ADP exchange off: inconsistent SM103 native eligibility "
+                f"across TP ranks ({native_flags}); keeping NCCL on all ranks."
+            )
+            return
+        all_native = all(native_flags)
+        capacity = adp_exchange.engine_capacity(
+            self.model_config.max_num_tokens, use_sm103=all_native
+        )
+        if capacity is None:
+            logger.info(
+                f"DeepSeek-V4.1 Engram ADP exchange off: max_num_tokens "
+                f"{self.model_config.max_num_tokens} exceeds the exchange's rows per rank"
+            )
+            return
         model._engram_adp_exchange = adp_exchange.EngramAdpExchange.create(
             mapping,
             engram.exchange_start,
@@ -4423,6 +4514,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             table.embedding_dim,
             len(engrams),
             block_size=table.block_size,
+            use_sm103=all_native,
         )
         if model._engram_adp_exchange is None:
             logger.info("DeepSeek-V4.1 Engram ADP exchange off: no peer memory (IPC or MNNVL)")

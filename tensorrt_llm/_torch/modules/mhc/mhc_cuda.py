@@ -558,16 +558,24 @@ def mhc_pre_mapping_fused(
         sinkhorn_repeat=sinkhorn_repeat,
     )
 
-    tuner = AutoTuner.get()
-    _, best_tactic = tuner.choose_one(
-        "trtllm::mhc_pre_mapping",
-        [runner],
-        MhcPreMappingRunner.tuning_config,
-        [x, w_t, residual, hc_scale, hc_base],
-        norm_weight=norm_weight,
-        norm_eps=norm_eps,
-        pre_mix_ext=pre_mix_ext,
+    force_deterministic = (
+        os.getenv("FORCE_DETERMINISTIC", "0") == "1"
+        or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
     )
+    if force_deterministic:
+        # Fixed single-split FP32 FMA tactic: batch-size invariant and skips the autotuner.
+        best_tactic = ("fma", 2 if w_t.shape[0] % 2 == 0 else 1, 1, 128)
+    else:
+        tuner = AutoTuner.get()
+        _, best_tactic = tuner.choose_one(
+            "trtllm::mhc_pre_mapping",
+            [runner],
+            MhcPreMappingRunner.tuning_config,
+            [x, w_t, residual, hc_scale, hc_base],
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            pre_mix_ext=pre_mix_ext,
+        )
 
     return runner(
         inputs=[x, w_t, residual, hc_scale, hc_base],

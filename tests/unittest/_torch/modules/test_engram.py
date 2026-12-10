@@ -929,32 +929,24 @@ def test_v41_wkv_shards_match_replicated_columns(monkeypatch: pytest.MonkeyPatch
         check()
 
 
-def _unswizzle_sf_128x4(sf_flat: torch.Tensor, rows: int, sf_cols: int) -> torch.Tensor:
-    """Inverse of Blackwell 128x4 scale-factor swizzle for MXFP8 verification."""
-    padded = ((rows + 127) // 128) * 128
-    out = torch.empty((padded, sf_cols), dtype=torch.uint8, device=sf_flat.device)
-    r = torch.arange(padded, device=sf_flat.device)[:, None]
-    b = torch.arange(sf_cols, device=sf_flat.device)[None, :]
-    off = (
-        (r >> 7) * (sf_cols * 128) + (b >> 2) * 512 + (r & 31) * 16 + ((r & 127) >> 5) * 4 + (b & 3)
-    )
-    out.copy_(sf_flat[off])
-    return out
-
-
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="SM103 Engram kernel test requires CUDA")
-@pytest.mark.parametrize("has_post", [False, True], ids=["no_post", "with_post"])
 @pytest.mark.parametrize(
-    "batch_size,valid_rows,use_mask",
+    "has_post,batch_size,valid_rows,use_mask",
     [
-        pytest.param(0, 0, False, id="empty"),
-        pytest.param(1, 1, False, id="single_row"),
-        pytest.param(13, 5, False, id="mixed_step_partial"),
-        pytest.param(13, 5, True, id="mixed_step_partial_mask"),
-        pytest.param(13, 0, False, id="mixed_step_zero_valid"),
-        pytest.param(17, 17, True, id="multimodal_mask"),
-        pytest.param(129, 129, False, id="cross_128_sf_tile"),
+        pytest.param(False, 0, 0, False, id="empty"),
+        pytest.param(False, 1, 1, False, id="single_row-no_post"),
+        pytest.param(True, 1, 1, False, id="single_row-with_post"),
+        pytest.param(False, 13, 5, False, id="mixed_step_partial-no_post"),
+        pytest.param(True, 13, 5, False, id="mixed_step_partial-with_post"),
+        pytest.param(False, 13, 5, True, id="mixed_step_partial_mask-no_post"),
+        pytest.param(True, 13, 5, True, id="mixed_step_partial_mask-with_post"),
+        pytest.param(False, 13, 0, False, id="mixed_step_zero_valid-no_post"),
+        pytest.param(True, 13, 0, False, id="mixed_step_zero_valid-with_post"),
+        pytest.param(False, 17, 17, True, id="multimodal_mask-no_post"),
+        pytest.param(True, 17, 17, True, id="multimodal_mask-with_post"),
+        pytest.param(False, 129, 129, False, id="cross_128_sf_tile-no_post"),
+        pytest.param(True, 129, 129, False, id="cross_128_sf_tile-with_post"),
     ],
 )
 @torch.no_grad()
@@ -1054,13 +1046,15 @@ def test_sm103_engram_fused_gate_collapse_norm(
     expected_y = (collapsed.float() * rstd * norm_weight.float()).to(torch.bfloat16)
     torch.testing.assert_close(y_bf16, expected_y, rtol=1.6e-2, atol=2e-3)
 
-    # Verify MXFP8 dequantization parity and zeroed scale-factor padding rows.
-    sf_unswizzled = _unswizzle_sf_128x4(y_sf, batch_size, dim // 32)
+    # Verify exact MXFP8 payload + swizzled scale bytes against mxfp8_quantize and zeroed padding.
+    from tensorrt_llm._torch.utils import unswizzle_sf
+
+    sf_unswizzled = unswizzle_sf(y_sf, padded_m, dim, scaling_vector_size=32)
     if padded_m > batch_size:
         assert torch.all(sf_unswizzled[batch_size:] == 0)
-    scales = torch.exp2(sf_unswizzled[:batch_size].float() - 127.0).repeat_interleave(32, dim=1)
-    dequant = y_fp8.float() * scales
-    torch.testing.assert_close(dequant, y_bf16.float(), rtol=0.15, atol=0.05)
+    ref_fp8, ref_sf = torch.ops.trtllm.mxfp8_quantize(y_bf16, True)
+    assert torch.equal(y_fp8.view(torch.uint8), ref_fp8.view(torch.uint8))
+    assert torch.equal(y_sf.view(torch.uint8), ref_sf.view(torch.uint8))
 
 
 @skip_pre_blackwell
@@ -1421,3 +1415,332 @@ def test_sm103_engram_adp_receive_wait_survives_compile_dce(max_num_streams: int
 
     expected = torch.mm(payload, w_kv) + torch.mm(other_x, other_w)
     assert torch.equal(out, expected)
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="SM103 parity test requires CUDA")
+@torch.no_grad()
+def test_sm103_engram_gate_cancellation_and_mxfp8_tiny_scale_bitwise_parity() -> None:
+    """Verify SM103 standalone gate, fused gate, and Triton gate match bit-for-bit on adversarial
+    cancellation cases (cross-warp and single-lane FMA), and fused MXFP8 matches mxfp8_quantize
+    byte-for-byte on tiny code-zero blocks (2**-120), all-zero blocks, and FP8-only 8B-aligned views."""
+    if not engram_functional.engram_sm103_supported():
+        pytest.skip("SM103 Engram kernels require SM103")
+
+    hc, dim = 4, 5120
+    eps = 1e-5
+
+    # Case 1: Cross-warp cancellation (keys nonzero at cols 0, 512, 1024).
+    h1 = torch.ones((1, hc, dim), dtype=torch.bfloat16, device="cuda")
+    kv1 = torch.zeros((1, (hc + 1) * dim), dtype=torch.bfloat16, device="cuda")
+    for j in range(hc):
+        kv1[0, j * dim + 0] = 1.0
+        kv1[0, j * dim + 512] = -(2.0**-25)
+        kv1[0, j * dim + 1024] = -1.0
+    kv1[0, hc * dim :] = -2.0
+    qw1 = torch.ones((hc, dim), dtype=torch.bfloat16, device="cuda")
+    kw1 = torch.ones((hc, dim), dtype=torch.bfloat16, device="cuda")
+    wp1 = (qw1.float() * kw1.float()).contiguous()
+
+    # Case 2: Single-lane FMA cancellation (a = 131/128).
+    a = 131.0 / 128.0
+    h2 = torch.zeros((1, hc, dim), dtype=torch.bfloat16, device="cuda")
+    kv2 = torch.zeros((1, (hc + 1) * dim), dtype=torch.bfloat16, device="cuda")
+    qw2 = torch.ones((hc, dim), dtype=torch.bfloat16, device="cuda")
+    kw2 = torch.ones((hc, dim), dtype=torch.bfloat16, device="cuda")
+    for j in range(hc):
+        h2[0, j, 0] = a
+        h2[0, j, 1] = a
+        h2[0, j, 2] = -0.5
+        kv2[0, j * dim + 0] = a
+        kv2[0, j * dim + 1] = -a
+        qw2[j, 0] = a
+        qw2[j, 1] = a
+        kw2[j, 0] = a
+        kw2[j, 1] = a
+    kv2[0, hc * dim + 2] = 1.0
+    wp2 = (qw2.float() * kw2.float()).contiguous()
+
+    for h, kv, qw, kw, wp in ((h1, kv1, qw1, kw1, wp1), (h2, kv2, qw2, kw2, wp2)):
+        triton_out = torch.empty_like(h)
+        engram_functional._launch_triton_engram_gate(h, kv, qw, kw, triton_out, eps, True, wp)
+        sm103_out = torch.empty_like(h)
+        torch.ops.trtllm.engram_gate_sm103(h, kv, wp, sm103_out, eps, True, False)
+        fused_res = torch.empty_like(h)
+        fused_y = torch.empty((1, dim), dtype=torch.bfloat16, device="cuda")
+        torch.ops.trtllm.engram_fused_gate_collapse_norm(
+            None,
+            h,
+            None,
+            None,
+            kv,
+            wp,
+            torch.full((1, hc), 0.25, dtype=torch.float32, device="cuda"),
+            torch.ones((dim,), dtype=torch.bfloat16, device="cuda"),
+            fused_res,
+            fused_y,
+            None,
+            None,
+            None,
+            eps,
+            1e-6,
+            1,
+        )
+        assert torch.equal(sm103_out.view(torch.int16), triton_out.view(torch.int16))
+        assert torch.equal(fused_res.view(torch.int16), triton_out.view(torch.int16))
+
+    # Case 3: Tiny nonzero MXFP8 block (amax <= 2**-120 -> scale code 0, rcp=1.0 -> 0x00),
+    # all-zero block, subnormal sf block, and FP8-only 8B-not-32B view at 32 & 128 rows.
+    torch.manual_seed(2029)
+    for batch_size in (32, 128):
+        hidden = torch.zeros((batch_size, hc, dim), dtype=torch.bfloat16, device="cuda")
+        # Row 0 block 0: tiny nonzero 2**-120 (scale code 0); block 1: all-zero; block 2: normal.
+        hidden[0, :, 0] = 2.0**-120
+        hidden[0, :, 64:96] = 0.25
+        hidden[1:, :, :] = (
+            torch.randn((batch_size - 1, hc, dim), dtype=torch.bfloat16, device="cuda") * 0.5
+        )
+        pre_mix = torch.full((batch_size, hc), 0.25, dtype=torch.float32, device="cuda")
+        nw = torch.ones((dim,), dtype=torch.bfloat16, device="cuda")
+        # Scale col 0..31 by 2**-121 so post-RMSNorm y_bf16 hits nonzero code-zero (~2**-120)
+        # on both generic (batch=32) and V256 (batch=128) mxfp8_quantize paths.
+        nw[:32] = 2.0**-121
+        wp = torch.ones((hc, dim), dtype=torch.float32, device="cuda")
+        res_out = torch.empty_like(hidden)
+        y_bf16 = torch.empty((batch_size, dim), dtype=torch.bfloat16, device="cuda")
+        padded_m = ((batch_size + 127) // 128) * 128
+        y_fp8_buf = torch.empty(batch_size * dim + 8, dtype=torch.uint8, device="cuda")
+        # Offset by 8 bytes: 8B-aligned, NOT 32B-aligned.
+        y_fp8 = y_fp8_buf[8 : 8 + batch_size * dim].view(torch.float8_e4m3fn).view(batch_size, dim)
+        assert (y_fp8.data_ptr() & 7) == 0 and (y_fp8.data_ptr() & 31) != 0
+        y_sf = torch.empty(padded_m * (dim // 32), dtype=torch.uint8, device="cuda")
+
+        # First compute BF16 reference with y_bf16 present.
+        torch.ops.trtllm.engram_fused_gate_collapse_norm(
+            None,
+            hidden,
+            None,
+            None,
+            None,
+            wp,
+            pre_mix,
+            nw,
+            res_out,
+            y_bf16,
+            None,
+            None,
+            None,
+            eps,
+            1e-6,
+            0,
+        )
+        # Confirm we actually generated nonzero code-zero entries in block 0.
+        assert (y_bf16[1:, :32].abs() > 0).any()
+        # Then compute FP8-only (y_bf16=None) into the 8B-not-32B-aligned y_fp8 buffer.
+        res_out2 = torch.empty_like(hidden)
+        torch.ops.trtllm.engram_fused_gate_collapse_norm(
+            None,
+            hidden,
+            None,
+            None,
+            None,
+            wp,
+            pre_mix,
+            nw,
+            res_out2,
+            None,
+            y_fp8,
+            y_sf,
+            None,
+            eps,
+            1e-6,
+            0,
+        )
+        ref_fp8, ref_sf = torch.ops.trtllm.mxfp8_quantize(y_bf16, True)
+        assert torch.equal(y_fp8.view(torch.uint8), ref_fp8.view(torch.uint8))
+        assert torch.equal(y_sf.view(torch.uint8), ref_sf.view(torch.uint8))
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="SM103 alignment/compile test requires CUDA"
+)
+@torch.no_grad()
+def test_sm103_engram_alignment_and_fullgraph_compile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify native ops reject misaligned vector pointers, engram_gate routes offset views cleanly
+    to fallback, accepts 16B-not-32B weight_prod, and traces cleanly with fullgraph=True."""
+    if not engram_functional.engram_sm103_supported():
+        pytest.skip("SM103 Engram kernels require SM103")
+
+    hc, dim = 4, 5120
+    eps = 1e-5
+    h = torch.randn((2, hc, dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    kv = torch.randn((2, (hc + 1) * dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    qw = torch.randn((hc, dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    kw = torch.randn((hc, dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    wp_backing_mis = torch.empty(hc * dim + 8, dtype=torch.float32, device="cuda")
+    wp_backing_16b = torch.empty(hc * dim + 8, dtype=torch.float32, device="cuda")
+    wp_vals = (qw.float() * kw.float()).reshape(-1)
+    # 4B offset -> misaligned for float4 (16B).
+    wp_misaligned = wp_backing_mis[1 : 1 + hc * dim].copy_(wp_vals).view(hc, dim)
+    # 16B offset -> 16B-aligned, NOT 32B-aligned (valid for float4).
+    wp_16b = wp_backing_16b[4 : 4 + hc * dim].copy_(wp_vals).view(hc, dim)
+    assert (wp_misaligned.data_ptr() & 15) != 0
+    assert (wp_16b.data_ptr() & 15) == 0 and (wp_16b.data_ptr() & 31) != 0
+
+    out = torch.empty_like(h)
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        torch.ops.trtllm.engram_gate_sm103(h, kv, wp_misaligned, out, eps, True, False)
+    # 16B-not-32B weight_prod succeeds for both residual and delta modes.
+    torch.ops.trtllm.engram_gate_sm103(h, kv, wp_16b, out, eps, True, False)
+    torch.ops.trtllm.engram_gate_sm103(h, kv, wp_16b, out, eps, False, False)
+
+    # Offset BF16 view rejected by fused native op.
+    h_backing = torch.empty(2 * hc * dim + 1, dtype=torch.bfloat16, device="cuda")
+    h_off = h_backing[1:].view(2, hc, dim).copy_(h)
+    assert (h_off.data_ptr() & 15) != 0
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        torch.ops.trtllm.engram_fused_gate_collapse_norm(
+            None,
+            h_off,
+            None,
+            None,
+            kv,
+            wp_16b,
+            torch.full((2, hc), 0.25, dtype=torch.float32, device="cuda"),
+            torch.ones((dim,), dtype=torch.bfloat16, device="cuda"),
+            torch.empty_like(h),
+            torch.empty((2, dim), dtype=torch.bfloat16, device="cuda"),
+            None,
+            None,
+            None,
+            eps,
+            1e-6,
+            2,
+        )
+
+    # engram_gate routes misaligned weight_prod to Triton fallback without faulting.
+    got_mis = engram_functional.engram_gate(
+        h, kv, qw, kw, eps, add_residual=True, norm_weight_product=wp_misaligned
+    )
+    ref_out = torch.empty_like(h)
+    engram_functional._launch_triton_engram_gate(h, kv, qw, kw, ref_out, eps, True, wp_16b)
+    assert torch.equal(got_mis.view(torch.int16), ref_out.view(torch.int16))
+
+    # fullgraph=True tracing: allocated, supplied, exact in-place, and offset view into larger backing.
+    @torch.compile(fullgraph=True)
+    def _gate_alloc(x, k, q, kw_, wp_):
+        return engram_functional.engram_gate(
+            x, k, q, kw_, eps, add_residual=True, norm_weight_product=wp_
+        )
+
+    @torch.compile(fullgraph=True)
+    def _gate_out(x, k, q, kw_, wp_, dst):
+        return engram_functional.engram_gate(
+            x, k, q, kw_, eps, add_residual=True, norm_weight_product=wp_, out=dst
+        )
+
+    assert torch.equal(
+        _gate_alloc(h, kv, qw, kw, wp_16b).view(torch.int16), ref_out.view(torch.int16)
+    )
+    dst_disjoint = torch.empty_like(h)
+    assert torch.equal(
+        _gate_out(h, kv, qw, kw, wp_16b, dst_disjoint).view(torch.int16), ref_out.view(torch.int16)
+    )
+    h_inplace = h.clone()
+    assert torch.equal(
+        _gate_out(h_inplace, kv, qw, kw, wp_16b, h_inplace).view(torch.int16),
+        ref_out.view(torch.int16),
+    )
+
+    backing = torch.full((4, hc, dim), -3.0, dtype=torch.bfloat16, device="cuda")
+    out_view = backing[1:3]
+    res_view = _gate_out(h, kv, qw, kw, wp_16b, out_view)
+    assert torch.equal(res_view.view(torch.int16), ref_out.view(torch.int16))
+    assert torch.equal(backing[1:3].view(torch.int16), ref_out.view(torch.int16))
+    assert torch.all(backing[0] == -3.0) and torch.all(backing[3] == -3.0)
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Deterministic mHC test requires CUDA")
+@torch.no_grad()
+def test_sm103_engram_deterministic_mhc_coefficients_batch_invariant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With FORCE_DETERMINISTIC=1, lagged_coefficients and pre_mapping_lagged produce bit-for-bit
+    identical coefficients for row 0 at M=1, M=9, and M=65 without entering AutoTuner."""
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.modules.mhc.hyper_connection import mHC
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    hc, dim = 4, 5120
+    with torch.device("cuda"):
+        mod = mHC(mult=hc, hidden_size=dim, sinkhorn_iters=20, dtype=torch.bfloat16)
+    # Use the adversarial mixer pattern [1, 2**-24, -1] on leading columns.
+    mod.fn.zero_()
+    mod.fn[:, 0] = 1.0
+    mod.fn[:, 1] = 2.0**-24
+    mod.fn[:, 2] = -1.0
+    mod.scale.fill_(0.5)
+    mod.base.zero_()
+
+    row0 = torch.zeros((1, hc, dim), dtype=torch.bfloat16, device="cuda")
+    row0[0, 0, :3] = 1.0
+    tuner_calls = [0]
+    orig_choose = AutoTuner.choose_one
+
+    def _spy_choose(self_tuner, *args, **kwargs):
+        tuner_calls[0] += 1
+        return orig_choose(self_tuner, *args, **kwargs)
+
+    monkeypatch.setattr(AutoTuner, "choose_one", _spy_choose)
+
+    results_lagged = []
+    results_pre = []
+    nw = torch.ones((dim,), dtype=torch.bfloat16, device="cuda")
+    for m in (1, 9, 65):
+        res = torch.randn((m, hc, dim), dtype=torch.bfloat16, device="cuda") * 0.25
+        res[0].copy_(row0[0])
+        pre_ext = torch.full((m, hc, 1), 0.25, dtype=torch.float32, device="cuda")
+        p1, po1, c1 = mod.lagged_coefficients(res)
+        p2, po2, c2, _ = mod.pre_mapping_lagged(res, pre_ext, norm_weight=nw, norm_eps=1e-6)
+        results_lagged.append((p1[0].clone(), po1[0].clone(), c1[0].clone()))
+        results_pre.append((p2[0].clone(), po2[0].clone(), c2[0].clone()))
+
+    assert tuner_calls[0] == 0, "FORCE_DETERMINISTIC=1 must bypass AutoTuner"
+    for idx in (1, 2):
+        for t_idx in range(3):
+            assert torch.equal(results_lagged[idx][t_idx], results_lagged[0][t_idx])
+            assert torch.equal(results_pre[idx][t_idx], results_pre[0][t_idx])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_ep2_p2p_wait_release_fake_and_record_stream_external() -> None:
+    """Verify ep2_p2p_wait / ep2_p2p_release have side-effect-free fake impls and
+    trtllm::record_stream handles externally owned buffers cleanly under cudaMallocAsync."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from tensorrt_llm._torch.distributed.ep2_ctx_p2p import _cuda_view
+    from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
+    from tensorrt_llm._torch.utils import model_extra_attrs
+
+    with FakeTensorMode():
+        # Unaligned/bogus pointers would fail TORCH_CHECK in C++ if real impl ran during tracing.
+        assert torch.ops.trtllm.ep2_p2p_wait(1, 1, 1, 16, False, 0, -1) is None
+        assert torch.ops.trtllm.ep2_p2p_release(1, 1, 1, 0, -1) is None
+
+    # External raw CUDA allocation wrapped via __cuda_array_interface__ must not raise under record_stream.
+    from cuda.bindings import runtime as cudart
+
+    err, ptr = cudart.cudaMalloc(4096)
+    assert int(err) == 0
+    try:
+        ext_view = _cuda_view(int(ptr), (16, 16), torch.float32, torch.device("cuda"))
+        with (
+            model_extra_attrs({"global_stream": torch.cuda.current_stream()}),
+            with_multi_stream(True),
+        ):
+            torch.ops.trtllm.record_stream(ext_view, 0)
+    finally:
+        cudart.cudaFree(ptr)

@@ -632,8 +632,16 @@ class mHC(nn.Module):
         residual_flat = x.reshape(-1, self.mult, self.hidden_size).contiguous()
         num_tokens = residual_flat.shape[0]
         pre_mix = pre_mix.reshape(num_tokens, self.mult)
-        single = self._single_pass_boundary(
-            None, residual_flat, None, None, pre_mix, norm_weight, norm_eps
+        force_deterministic = (
+            os.getenv("FORCE_DETERMINISTIC", "0") == "1"
+            or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
+        )
+        single = (
+            None
+            if force_deterministic
+            else self._single_pass_boundary(
+                None, residual_flat, None, None, pre_mix, norm_weight, norm_eps
+            )
         )
         if single is not None:
             _, post_mix, comb_mix, layer_input, pre_own, _ = single
@@ -821,77 +829,82 @@ class mHC(nn.Module):
 
         n = self.mult
         m = residual.shape[0]
-        if (
-            self._sm103_coefficient_eligible(m)
-            and residual.is_cuda
-            and residual.dtype == torch.bfloat16
-        ):
-            return self._run_sm103_coefficients(residual, release_after_wait)
-        if self._fma_coefficients_ready(m):
-            from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_fma as fma
+        force_deterministic = (
+            os.getenv("FORCE_DETERMINISTIC", "0") == "1"
+            or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
+        )
+        if not force_deterministic:
+            if (
+                self._sm103_coefficient_eligible(m)
+                and residual.is_cuda
+                and residual.dtype == torch.bfloat16
+            ):
+                return self._run_sm103_coefficients(residual, release_after_wait)
+            if self._fma_coefficients_ready(m):
+                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_fma as fma
 
-            pre, post, comb = fma.mhc_coefficients_fma(
-                residual.reshape(m, self.hc_dim),
-                self._fma_weight,
-                self.scale,
-                self.base,
-                self.norm_eps,
-                self.eps,
-                self.sinkhorn_eps,
-                self.post_mult_value,
-                self.sinkhorn_iters,
-                self._fma_counter,
-                release_after_wait=release_after_wait,
-            )
-            return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
-        # Without the tcgen05 weight (another architecture or hidden size) these rows take the
-        # mma.sync kernel up to MMA_SYNC_MAX_TOKENS rows, else the bigfuse path below.
-        if self.tc_rows(m):
-            from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+                pre, post, comb = fma.mhc_coefficients_fma(
+                    residual.reshape(m, self.hc_dim),
+                    self._fma_weight,
+                    self.scale,
+                    self.base,
+                    self.norm_eps,
+                    self.eps,
+                    self.sinkhorn_eps,
+                    self.post_mult_value,
+                    self.sinkhorn_iters,
+                    self._fma_counter,
+                    release_after_wait=release_after_wait,
+                )
+                return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
+            # Without the tcgen05 weight (another architecture or hidden size) these rows take the
+            # mma.sync kernel up to MMA_SYNC_MAX_TOKENS rows, else the bigfuse path below.
+            if self.tc_rows(m):
+                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
 
-            pre, post, comb = tc.mhc_coefficients_tc(
-                residual.view(m, n, self.hidden_size),
-                self._tc_weight,
-                self.scale,
-                self.base,
-                self.norm_eps,
-                self.eps,
-                self.sinkhorn_eps,
-                self.post_mult_value,
-                self.sinkhorn_iters,
-                self._tc_counters,
-            )
-            return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
-        if self._small_coefficients_ready(m):
-            kernel = _boundary_kernel(residual.device, self.hidden_size)
-            pre, post, comb = kernel.mhc_small_coefficients(
-                residual.view(m, n, self.hidden_size),
-                self.fn,
-                self.scale,
-                self.base,
-                self.norm_eps,
-                self.eps,
-                self.sinkhorn_eps,
-                self.post_mult_value,
-                self.sinkhorn_iters,
-                self._coeff_counters,
-            )
-            return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
-        if LOWM_MAX_TOKENS < m <= MMA_SYNC_MAX_TOKENS and self.coefficient_kernel_ready(m):
-            kernel = _boundary_kernel(residual.device, self.hidden_size)
-            pre, post, comb = kernel.mhc_coefficients(
-                residual.view(m, n, self.hidden_size),
-                self._boundary_weight,
-                self.scale,
-                self.base,
-                self.norm_eps,
-                self.eps,
-                self.sinkhorn_eps,
-                self.post_mult_value,
-                self.sinkhorn_iters,
-                self._coeff_counters,
-            )
-            return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
+                pre, post, comb = tc.mhc_coefficients_tc(
+                    residual.view(m, n, self.hidden_size),
+                    self._tc_weight,
+                    self.scale,
+                    self.base,
+                    self.norm_eps,
+                    self.eps,
+                    self.sinkhorn_eps,
+                    self.post_mult_value,
+                    self.sinkhorn_iters,
+                    self._tc_counters,
+                )
+                return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
+            if self._small_coefficients_ready(m):
+                kernel = _boundary_kernel(residual.device, self.hidden_size)
+                pre, post, comb = kernel.mhc_small_coefficients(
+                    residual.view(m, n, self.hidden_size),
+                    self.fn,
+                    self.scale,
+                    self.base,
+                    self.norm_eps,
+                    self.eps,
+                    self.sinkhorn_eps,
+                    self.post_mult_value,
+                    self.sinkhorn_iters,
+                    self._coeff_counters,
+                )
+                return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
+            if LOWM_MAX_TOKENS < m <= MMA_SYNC_MAX_TOKENS and self.coefficient_kernel_ready(m):
+                kernel = _boundary_kernel(residual.device, self.hidden_size)
+                pre, post, comb = kernel.mhc_coefficients(
+                    residual.view(m, n, self.hidden_size),
+                    self._boundary_weight,
+                    self.scale,
+                    self.base,
+                    self.norm_eps,
+                    self.eps,
+                    self.sinkhorn_eps,
+                    self.post_mult_value,
+                    self.sinkhorn_iters,
+                    self._coeff_counters,
+                )
+                return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
         ones = _coefficient_scratch_pre(m, n, residual.device)
         standin = _coefficient_scratch_residual(m, n, residual.device)
         post_mix, comb_mix, _, pre_own = mhc_pre_mapping_fused_cuda(

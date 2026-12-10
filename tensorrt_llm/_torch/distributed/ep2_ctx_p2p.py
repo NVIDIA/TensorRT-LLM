@@ -51,13 +51,25 @@ _DEFAULT_PUSH_CTAS = 128
 _DEFAULT_SPIN_NS = 16
 
 _CHAN_CACHE: dict[tuple, Optional["Ep2CtxP2pChannel"]] = {}
-_CAPABILITY_CACHE: dict[tuple, bool] = {}
+_LOCAL_HW_CACHE: dict[tuple, bool] = {}
+_QUARANTINED_CHANNELS: list["Ep2CtxP2pChannel"] = []
+_TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 
 
 def is_ep2_p2p_enabled() -> bool:
     """Whether EP=2 NVLink-5 P2P communication is enabled (default True)."""
-    raw = os.environ.get(_EP2_P2P_ENV, "1").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    raw = os.environ.get(_EP2_P2P_ENV)
+    if raw is None:
+        return True
+    normalized = raw.strip().lower()
+    if normalized in _TRUE_ENV_VALUES:
+        return True
+    if normalized in _FALSE_ENV_VALUES:
+        return False
+    raise ValueError(
+        f"Invalid {_EP2_P2P_ENV}={raw!r}; expected one of 1/true/yes/on or 0/false/no/off."
+    )
 
 
 def _tp_group(mapping: Mapping) -> list[int]:
@@ -118,27 +130,46 @@ def _local_nvlink_p2p_capable(mapping: Mapping) -> bool:
 def probe_ep2_p2p_capability(mapping: Optional[Mapping]) -> bool:
     """Collectively probe EP=2 NVLink-5 P2P capability and assert cross-rank config consistency.
 
-    Must be called collectively by both ranks of ``mapping``'s TP=2 group. Raises
-    ``RuntimeError`` if ranks disagree on ``TRTLLM_ENGRAM_EP2_P2P``. Falls back
-    identically to NCCL on all ranks when SM103 kernels or NVLink P2P are unavailable.
+    Must be called collectively by both ranks of ``mapping``'s TP=2 group. Always executes the
+    cross-rank ``tp_allgather`` so a reloaded engine on reused MPI workers never misses a config
+    change on a peer rank. Raises ``ValueError`` if any rank sets an invalid ``TRTLLM_ENGRAM_EP2_P2P``
+    value, or ``RuntimeError`` if ranks disagree on ``TRTLLM_ENGRAM_EP2_P2P``. Falls back identically
+    to NCCL on all ranks when SM103 kernels or NVLink P2P are unavailable.
     """
     if mapping is None or int(mapping.tp_size) != 2:
         return False
-    enabled = is_ep2_p2p_enabled()
+    config_err: Optional[str] = None
+    enabled = False
+    try:
+        enabled = is_ep2_p2p_enabled()
+    except ValueError as exc:
+        config_err = str(exc)
+
     tp_group = _tp_group(mapping)
     tp_group_key = tuple(tp_group)
-    cache_key = (tp_group_key, int(mapping.tp_rank), enabled)
-    cached = _CAPABILITY_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    sm103_ok = _engram_functional.engram_sm103_supported() if enabled else False
-    hw_ok = _local_nvlink_p2p_capable(mapping) if (enabled and sm103_ok) else False
+    sm103_ok = (
+        _engram_functional.engram_sm103_supported() if (config_err is None and enabled) else False
+    )
+    if config_err is None and enabled and sm103_ok:
+        src_dev = mapping.local_rank
+        peer_global_rank = tp_group[1 - mapping.tp_rank]
+        dst_dev = mapping.get_local_rank(peer_global_rank)
+        hw_key = (src_dev, dst_dev, bool(mapping.is_multi_node()))
+        hw_ok = _LOCAL_HW_CACHE.get(hw_key)
+        if hw_ok is None:
+            hw_ok = _local_nvlink_p2p_capable(mapping)
+            _LOCAL_HW_CACHE[hw_key] = hw_ok
+    else:
+        hw_ok = False
 
     from .communicator import Distributed
 
     dist = Distributed.get(mapping)
-    rank_states = dist.tp_allgather((enabled, sm103_ok, hw_ok))
+    rank_states = dist.tp_allgather((enabled, sm103_ok, hw_ok, config_err))
+
+    bad_configs = [state[3] for state in rank_states if state[3] is not None]
+    if bad_configs:
+        raise ValueError(bad_configs[0])
 
     enabled_flags = {state[0] for state in rank_states}
     if len(enabled_flags) != 1:
@@ -153,7 +184,6 @@ def probe_ep2_p2p_capability(mapping: Optional[Mapping]) -> bool:
             f"EP=2 Engram NVLink-5 P2P disabled via {_EP2_P2P_ENV}=0; using standard NCCL.",
             key=("ep2_p2p_disabled", tp_group_key),
         )
-        _CAPABILITY_CACHE[cache_key] = False
         return False
 
     all_sm103 = all(state[1] for state in rank_states)
@@ -171,7 +201,6 @@ def probe_ep2_p2p_capability(mapping: Optional[Mapping]) -> bool:
             f"EP=2 Engram NVLink-5 P2P verified and enabled for TP=2 group {tp_group}.",
             key=("ep2_p2p_enabled", tp_group_key),
         )
-    _CAPABILITY_CACHE[cache_key] = capable
     return capable
 
 
@@ -200,7 +229,7 @@ def _cuda_view(
 class Ep2CtxP2pChannel:
     """Persistent 2-slot symmetric NVLink-5 P2P channel for EP=2 / TP=2."""
 
-    def __init__(self, buffers: PeerBuffers, rank: int, slot_bytes: int, name: str):
+    def __init__(self, buffers: PeerBuffers, rank: int, slot_bytes: int, name: str) -> None:
         self.buffers = buffers
         self.rank = int(rank)
         self.peer = 1 - self.rank
@@ -217,29 +246,62 @@ class Ep2CtxP2pChannel:
         self.push_ctas = _DEFAULT_PUSH_CTAS
         self.spin_ns = _DEFAULT_SPIN_NS
         self.use_pdl = get_env_enable_pdl()
+        self._slot_views: tuple[torch.Tensor, torch.Tensor] = (
+            _cuda_view(self.local_ptr, (self.slot_bytes,), torch.uint8, self.device),
+            _cuda_view(
+                self.local_ptr + self.slot_bytes, (self.slot_bytes,), torch.uint8, self.device
+            ),
+        )
 
 
 def get_ep2_ctx_channel(
-    mapping: Optional[Mapping], name: str, slot_bytes: int
+    mapping: Optional[Mapping],
+    name: str,
+    slot_bytes: int,
+    *,
+    channel_store: Optional[dict[tuple, Optional[Ep2CtxP2pChannel]]] = None,
+    capability_verified: Optional[bool] = None,
 ) -> Optional[Ep2CtxP2pChannel]:
     """Return or lazily create a symmetric 2-slot NVLink-5 P2P channel for ``mapping``."""
     if mapping is None or int(mapping.tp_size) != 2:
         return None
-    if not probe_ep2_p2p_capability(mapping):
-        return None
     slot_aligned = ((int(slot_bytes) + 255) // 256) * 256
     key = (name, tuple(_tp_group(mapping)), int(mapping.tp_rank), slot_aligned)
-    if key in _CHAN_CACHE:
-        return _CHAN_CACHE[key]
+    store = _CHAN_CACHE if channel_store is None else channel_store
+    if key in store:
+        return store[key]
+    if capability_verified is False:
+        return None
+    if capability_verified is None and not probe_ep2_p2p_capability(mapping):
+        return None
     if torch.cuda.is_current_stream_capturing():
         return None
     total_bytes = 2 * slot_aligned + 256
     buffers = PeerBuffers.create(mapping, total_bytes)
     if buffers is None:
-        _CHAN_CACHE[key] = None
+        store[key] = None
         return None
-    channel = Ep2CtxP2pChannel(buffers, int(mapping.tp_rank), slot_aligned, name)
-    _CHAN_CACHE[key] = channel
+    channel: Optional[Ep2CtxP2pChannel] = None
+    local_ok = False
+    try:
+        channel = Ep2CtxP2pChannel(buffers, int(mapping.tp_rank), slot_aligned, name)
+        local_ok = True
+    except Exception as exc:
+        logger.warning(
+            f"EP=2 P2P channel '{name}' local initialization failed on rank {mapping.tp_rank}: "
+            f"{exc}; falling back to NCCL across both ranks."
+        )
+    from .communicator import Distributed
+
+    dist = Distributed.get(mapping)
+    rank_ok = dist.tp_allgather(local_ok)
+    if not all(rank_ok) or channel is None:
+        # Both ranks agree to abort channel publication and fall back to NCCL cleanly.
+        channel = None
+        buffers = None
+        store[key] = None
+        return None
+    store[key] = channel
     logger.info_once(
         f"Created EP=2 NVLink-5 channel '{name}' (rank={channel.rank}, "
         f"2x{slot_aligned / 1048576:.1f} MiB, transport={buffers.transport.value})",
@@ -249,12 +311,14 @@ def get_ep2_ctx_channel(
 
 
 def prepare_ep2_engram_direct_channel(
-    table,
+    table: object,
     group_num_tokens: tuple[int, ...],
     mapping: Optional[Mapping],
     *,
     min_tokens: int = _DEFAULT_DIRECT_MIN_TOKENS,
     max_tokens: int = _DEFAULT_DIRECT_MAX_TOKENS,
+    channel_store: Optional[dict[tuple, Optional[Ep2CtxP2pChannel]]] = None,
+    capability_verified: Optional[bool] = None,
 ) -> Optional[Ep2CtxP2pChannel]:
     """Validate eligibility and return/lazily allocate the direct-lookup channel on the caller stream.
 
@@ -276,14 +340,22 @@ def prepare_ep2_engram_direct_channel(
     max_rank_tokens = max(r0, r1)
     if total_tokens <= 0 or max_rank_tokens <= min_tokens or max_rank_tokens > max_tokens:
         return None
-    local_heads = int(table.num_local_heads)
-    row_bytes = packed_row_bytes(local_heads, int(table.embedding_dim), int(table.block_size))
+    local_heads = int(getattr(table, "num_local_heads"))
+    row_bytes = packed_row_bytes(
+        local_heads, int(getattr(table, "embedding_dim")), int(getattr(table, "block_size"))
+    )
     slot_bytes = 2 * max_tokens * row_bytes
-    return get_ep2_ctx_channel(mapping, "engram_direct_packed", slot_bytes)
+    return get_ep2_ctx_channel(
+        mapping,
+        "engram_direct_packed",
+        slot_bytes,
+        channel_store=channel_store,
+        capability_verified=capability_verified,
+    )
 
 
 def ep2_engram_direct_lookup_launch(
-    table,
+    table: object,
     hash_indices: torch.Tensor,
     group_num_tokens: tuple[int, ...],
     mapping: Optional[Mapping],
@@ -292,6 +364,8 @@ def ep2_engram_direct_lookup_launch(
     min_tokens: int = _DEFAULT_DIRECT_MIN_TOKENS,
     max_tokens: int = _DEFAULT_DIRECT_MAX_TOKENS,
     channel: Optional[Ep2CtxP2pChannel] = None,
+    channel_store: Optional[dict[tuple, Optional[Ep2CtxP2pChannel]]] = None,
+    capability_verified: Optional[bool] = None,
 ) -> Optional[tuple[Ep2CtxP2pChannel, int, int, int, int]]:
     """Launch fused Engram packed lookup + direct EP=2 NVLink-5 peer write on the current stream.
 
@@ -305,6 +379,8 @@ def ep2_engram_direct_lookup_launch(
             mapping,
             min_tokens=min_tokens,
             max_tokens=max_tokens,
+            channel_store=channel_store,
+            capability_verified=capability_verified,
         )
     if channel is None or mapping is None:
         return None
@@ -394,12 +470,7 @@ def ep2_engram_direct_wait(
         channel.rel_host_epoch = next_wait_epoch
     if my_tokens == 0:
         return torch.empty((2, 0, row_bytes), dtype=torch.uint8, device=device)
-    return _cuda_view(
-        channel.local_ptr + slot * channel.slot_bytes,
-        (2, my_tokens, row_bytes),
-        torch.uint8,
-        device,
-    )
+    return channel._slot_views[slot][: 2 * my_tokens * row_bytes].view(2, my_tokens, row_bytes)
 
 
 def ep2_engram_direct_release(
@@ -458,6 +529,9 @@ def ep2_allgather_dim0_p2p(
     name: str,
     max_slot_bytes: int,
     min_total_bytes: int = 0,
+    *,
+    channel_store: Optional[dict[tuple, Optional[Ep2CtxP2pChannel]]] = None,
+    capability_verified: Optional[bool] = None,
 ) -> Optional[torch.Tensor]:
     """100% bitwise-exact EP=2 NVLink-5 P2P replacement for dim=0 AllGather."""
     if (
@@ -484,7 +558,13 @@ def ep2_allgather_dim0_p2p(
         return None
     if my_bytes > max_slot_bytes or peer_bytes > max_slot_bytes:
         return None
-    channel = get_ep2_ctx_channel(mapping, name, max_slot_bytes)
+    channel = get_ep2_ctx_channel(
+        mapping,
+        name,
+        max_slot_bytes,
+        channel_store=channel_store,
+        capability_verified=capability_verified,
+    )
     if channel is None:
         return None
     if not tensor.is_contiguous():
@@ -557,12 +637,29 @@ def ep2_allgather_dim0_p2p(
     return out
 
 
+def release_ep2_p2p_channels(channel_store: dict[tuple, Optional[Ep2CtxP2pChannel]]) -> None:
+    """Release an engine's owned EP=2 P2P channels, quarantining any poisoned channels."""
+    if not channel_store:
+        return
+    devices_to_sync: set[torch.device] = set()
+    for ch in channel_store.values():
+        if ch is None:
+            continue
+        if ch.poisoned:
+            _QUARANTINED_CHANNELS.append(ch)
+        else:
+            devices_to_sync.add(ch.device)
+    if torch.cuda.is_available():
+        for dev in devices_to_sync:
+            with torch.cuda.device(dev):
+                torch.cuda.synchronize()
+    channel_store.clear()
+
+
 def reset_ep2_p2p_state() -> None:
-    """Drain device work and clear cached EP=2 P2P channels and capability probe results."""
-    if _CHAN_CACHE and torch.cuda.is_available():
-        torch.cuda.synchronize()
-    _CHAN_CACHE.clear()
-    _CAPABILITY_CACHE.clear()
+    """Drain device work and clear cached EP=2 P2P channels and local hardware probe results."""
+    release_ep2_p2p_channels(_CHAN_CACHE)
+    _LOCAL_HW_CACHE.clear()
 
 
 __all__ = [
@@ -576,5 +673,6 @@ __all__ = [
     "is_ep2_p2p_enabled",
     "prepare_ep2_engram_direct_channel",
     "probe_ep2_p2p_capability",
+    "release_ep2_p2p_channels",
     "reset_ep2_p2p_state",
 ]

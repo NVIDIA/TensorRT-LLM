@@ -1746,7 +1746,8 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
             precompute_lookup=lambda _h,
             _counts,
             max_ctas=None,
-            allow_p2p=False: recorded_allow.append(bool(allow_p2p))
+            allow_p2p=False,
+            **_kw: recorded_allow.append(bool(allow_p2p))
         )
         stub_model.layers = {1: SimpleNamespace(engram=stub_engram)}
         dummy_h = torch.zeros((4, 24), dtype=torch.int64, device=device)
@@ -1980,11 +1981,15 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
                 actual_copy = actual_rows.clone()
                 ep2_ctx_p2p.ep2_engram_direct_release(info, device)
                 torch.cuda.synchronize()
-                assert torch.equal(actual_copy, expected_rows), (
-                    f"Direct P2P mismatch mxfp4={mxfp4} sizes={(r0, r1)}"
+                dir_err: str | None = (
+                    None
+                    if torch.equal(actual_copy, expected_rows)
+                    else f"rank {rank}: Direct P2P mismatch mxfp4={mxfp4} sizes={(r0, r1)}"
                 )
+                dir_errs = [e for e in MPI.COMM_WORLD.allgather(dir_err) if e is not None]
+                assert not dir_errs, dir_errs
 
-            # M476 stress: 64 rapid back-to-back steps using 5 distinct precomputed payloads
+            # 64 rapid back-to-back steps using 5 distinct precomputed payloads
             # (coprime to both 2-slot buffer and 16-slot ready ring so stale reads cannot pass).
             if mxfp4:
                 num_payloads = 5
@@ -2036,9 +2041,16 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
                         ep2_ctx_p2p.ep2_engram_direct_release(info, device)
                     if snap is not None:
                         torch.cuda.synchronize()
-                        assert torch.equal(snap, expected_stress_list[p_idx]), (
-                            f"M476 stress mismatch step={step} payload={p_idx}"
+                        st_err: str | None = (
+                            None
+                            if torch.equal(snap, expected_stress_list[p_idx])
+                            else (
+                                f"rank {rank}: direct-P2P slot-reuse stress mismatch "
+                                f"step={step} payload={p_idx}"
+                            )
                         )
+                        st_errs = [e for e in MPI.COMM_WORLD.allgather(st_err) if e is not None]
+                        assert not st_errs, st_errs
                 torch.cuda.synchronize()
 
         # 6b. End-to-end DeepseekV41Engram.precompute_lookup() + project_lookup() with [0, 2049]
@@ -2794,7 +2806,80 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         rs_errs = [e for e in MPI.COMM_WORLD.allgather(rs_err) if e is not None]
         assert not rs_errs, rs_errs
 
-        # 7. SM103 256-bit EngramAdpExchange at dim=256, capacity=2048 (row 2047 boundary).
+        # 6i. Engine-owned EP2 channel lifecycle, one-rank counter OOM agreement, reused-worker
+        #     config mismatch detection (without reset_ep2_p2p_state), and max_num_tokens sizing.
+        engine_store_1: dict[tuple, object] = {}
+        ch_4k = ep2_ctx_p2p.prepare_ep2_engram_direct_channel(
+            staged_engram.multi_head_embedding,
+            (2049, 2049),
+            mapping,
+            max_tokens=4096,
+            channel_store=engine_store_1,
+            capability_verified=True,
+        )
+        assert ch_4k is not None
+        # At max_tokens=4096, slot_bytes is 2 * 4096 * row_bytes (~50 MiB), not 32K (~400 MiB).
+        expected_4k_slot = (
+            (2 * 4096 * packed_row_bytes(num_heads // 2, dim, 32) + 255) // 256
+        ) * 256
+        assert ch_4k.slot_bytes == expected_4k_slot
+        buf_ref = weakref.ref(ch_4k.buffers)
+        del ch_4k
+        ep2_ctx_p2p.release_ep2_p2p_channels(engine_store_1)  # type: ignore[arg-type]
+        gc.collect()
+        assert buf_ref() is None, "releasing engine channel_store must free PeerBuffers"
+
+        # One-rank counter allocation OOM during channel creation must abort on BOTH ranks.
+        oom_store: dict[tuple, object] = {}
+        orig_zeros = torch.zeros
+
+        def _oom_on_rank1(*z_args, **z_kwargs):
+            if rank == 1:
+                raise RuntimeError("simulated rank-1 counter OOM")
+            return orig_zeros(*z_args, **z_kwargs)
+
+        with patch.object(torch, "zeros", side_effect=_oom_on_rank1):
+            ch_oom = ep2_ctx_p2p.get_ep2_ctx_channel(
+                mapping,
+                "engram_oom_test",
+                4096,
+                channel_store=oom_store,  # type: ignore[arg-type]
+                capability_verified=True,
+            )
+        assert ch_oom is None
+        # Reused-worker probe without reset_ep2_p2p_state: rank-1 env change must raise, not hang.
+        assert ep2_ctx_p2p.probe_ep2_p2p_capability(mapping) is True
+        if rank == 1:
+            os.environ["TRTLLM_ENGRAM_EP2_P2P"] = "0"
+        with pytest.raises(RuntimeError, match="Inconsistent TRTLLM_ENGRAM_EP2_P2P"):
+            ep2_ctx_p2p.probe_ep2_p2p_capability(mapping)
+        # Invalid env value on one rank must raise ValueError collectively on both ranks.
+        if rank == 1:
+            os.environ["TRTLLM_ENGRAM_EP2_P2P"] = "maybe"
+        with pytest.raises(ValueError, match="Invalid TRTLLM_ENGRAM_EP2_P2P"):
+            ep2_ctx_p2p.probe_ep2_p2p_capability(mapping)
+        os.environ["TRTLLM_ENGRAM_EP2_P2P"] = "1"
+        assert ep2_ctx_p2p.probe_ep2_p2p_capability(mapping) is True
+
+        # 7. SM103 256-bit EngramAdpExchange at dim=256, capacity=2048 (row 2047 boundary),
+        #    owned hash snapshot (gather_hashes=True/False), rollover (0xFFFFFFFE->1->2),
+        #    MXFP8 rpt=4 grid sizing, width-64 cap, and mixed-probe agreement.
+        assert adp_exchange.engine_capacity(257, nranks=2, dim=64, block_size=32) is None
+        assert adp_exchange.engine_capacity(256, nranks=2, dim=64, block_size=32) == 256
+        with patch.object(adp_exchange, "_supports_sm103_fast_exchange", return_value=(rank == 0)):
+            assert (
+                adp_exchange.EngramAdpExchange.create(
+                    mapping, 0, 2, 256, num_heads, 256, 2, block_size=32
+                )
+                is None
+            )
+            assert (
+                adp_exchange.EngramAdpExchange.create(
+                    mapping, 0, 2, 512, num_heads, 256, 2, block_size=32
+                )
+                is None
+            )
+
         exchange = adp_exchange.EngramAdpExchange.create(
             mapping,
             group_start=0,
@@ -2835,6 +2920,8 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         tbl_adp.load_weights([ckpt4])
         tbl_full.load_weights([ckpt4])
 
+        # Verify default gather_hashes=True populates owned [nranks, layers, max_count, heads]
+        # snapshot, and gather_hashes=False skips copying while still matching lookup bitwise.
         adp_counts = [2048, 1024]
         g_adp = torch.Generator().manual_seed(800 + rank)
         h_layers = [
@@ -2847,16 +2934,117 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
             ).to(device)
             for _ in range(2)
         ]
-        rnd = exchange.exchange_hashes(h_layers, adp_counts)
+        all_h_cpu = MPI.COMM_WORLD.allgather([h.cpu() for h in h_layers])
+        for gather_flag in (True, False):
+            rnd = exchange.exchange_hashes(h_layers, adp_counts, gather_hashes=gather_flag)
+            for li in range(2):
+                exchange.push(rnd, li, tbl_adp)
+            for li in range(2):
+                got_owned = exchange.receive(rnd, li, zero_copy=False)
+                got_zc = exchange.receive(rnd, li, zero_copy=True)
+                ref_dense = tbl_full(h_layers[li]).flatten(start_dim=-2)
+                torch.cuda.synchronize()
+                adp_err: str | None = None
+                if gather_flag:
+                    if rnd.gathered.shape != (2, 2, 2048, num_heads):
+                        adp_err = f"rank {rank}: wrong gathered shape {rnd.gathered.shape}"
+                    else:
+                        for src_r in range(2):
+                            want_h = all_h_cpu[src_r][li].to(device)
+                            if not torch.equal(
+                                rnd.gathered[src_r, li, : adp_counts[src_r]], want_h
+                            ):
+                                adp_err = f"rank {rank}: gathered hash mismatch for src {src_r} layer {li}"
+                                break
+                if adp_err is None and (
+                    not torch.equal(got_owned.view(torch.int16), ref_dense.view(torch.int16))
+                    or not torch.equal(got_zc.view(torch.int16), ref_dense.view(torch.int16))
+                ):
+                    adp_err = f"rank {rank}: ADP receive mismatch gather={gather_flag} layer={li}"
+                adp_errs = [e for e in MPI.COMM_WORLD.allgather(adp_err) if e is not None]
+                assert not adp_errs, adp_errs
+
+        # 7b. Native ADP 32-bit epoch rollover (0xFFFFFFFD -> 0xFFFFFFFE -> 1 -> 2) with small
+        #     asymmetric [3, 4] MXFP4 batches so both hash slots hold 0xFFFFFFFD / 0xFFFFFFFE
+        #     before wrapping to 1 and 2, exercising delayed rank-1 reader across the wrap.
+        torch.cuda.synchronize()
+        MPI.COMM_WORLD.Barrier()
+        exchange._state[0] = -3  # uint32 0xFFFFFFFD -> 0xFFFFFFFE -> 1 -> 2
+        torch.cuda.synchronize()
+        MPI.COMM_WORLD.Barrier()
+        wrap_counts = [3, 4]
+        for wrap_step in range(4):
+            g_w = torch.Generator().manual_seed(9100 + wrap_step * 17 + rank)
+            hw_layers = [
+                torch.cat(
+                    [
+                        torch.randint(
+                            0, n, (wrap_counts[rank], 1), dtype=torch.int64, generator=g_w
+                        )
+                        for n in buckets
+                    ],
+                    dim=1,
+                ).to(device)
+                for _ in range(2)
+            ]
+            if rank == 1 and wrap_step in (1, 2):
+                torch.cuda._sleep(5_000_000)
+            rnd_w = exchange.exchange_hashes(hw_layers, wrap_counts, gather_hashes=True)
+            for li in range(2):
+                exchange.push(rnd_w, li, tbl_adp)
+            for li in range(2):
+                got_w = exchange.receive(rnd_w, li, zero_copy=False)
+                ref_w = tbl_full(hw_layers[li]).flatten(start_dim=-2)
+                torch.cuda.synchronize()
+                w_err = (
+                    None
+                    if torch.equal(got_w.view(torch.int16), ref_w.view(torch.int16))
+                    else f"rank {rank}: ADP rollover mismatch step={wrap_step} layer={li}"
+                )
+                w_errs = [e for e in MPI.COMM_WORLD.allgather(w_err) if e is not None]
+                assert not w_errs, w_errs
+
+        # 7c. Verify MXFP8 small batch uses rpt=4 grid (not rpt=2 idle CTAs).
+        with torch.device(device):
+            tbl_adp_fp8 = ShardedFp8MultiHeadEmbedding(
+                list_of_N=buckets,
+                D=256,
+                block_size=32,
+                dtype=torch.bfloat16,
+                tp_size=2,
+                tp_rank=rank,
+                mxfp4=False,
+            )
+        tbl_adp_fp8.load_weights(
+            [
+                {
+                    "weight": torch.zeros((total_tbl_rows, 256), dtype=torch.uint8).view(
+                        torch.float8_e4m3fn
+                    ),
+                    "scale": torch.full((total_tbl_rows, 8), 127, dtype=torch.uint8).view(
+                        torch.float8_e8m0fnu
+                    ),
+                }
+            ]
+        )
+        orig_push_op = torch.ops.trtllm.engram_adp_owner_push
+        push_grid_rpt: list[tuple[int, int]] = []
+
+        def _spy_push_op(*p_args, **p_kwargs):
+            # args[11] = grid, args[21] = rpt
+            push_grid_rpt.append((int(p_args[11]), int(p_args[21])))
+            return orig_push_op(*p_args, **p_kwargs)
+
+        h_small = [torch.zeros((64, num_heads), dtype=torch.int64, device=device) for _ in range(2)]
+        rnd_s = exchange.exchange_hashes(h_small, [64, 64], gather_hashes=False)
+        with patch.object(torch.ops.trtllm, "engram_adp_owner_push", side_effect=_spy_push_op):
+            exchange.push(rnd_s, 0, tbl_adp_fp8)
+            exchange.push(rnd_s, 1, tbl_adp_fp8)
         for li in range(2):
-            exchange.push(rnd, li, tbl_adp)
-        for li in range(2):
-            got_owned = exchange.receive(rnd, li, zero_copy=False)
-            got_zc = exchange.receive(rnd, li, zero_copy=True)
-            ref_dense = tbl_full(h_layers[li]).flatten(start_dim=-2)
-            torch.cuda.synchronize()
-            assert torch.equal(got_owned.view(torch.int16), ref_dense.view(torch.int16))
-            assert torch.equal(got_zc.view(torch.int16), ref_dense.view(torch.int16))
+            _ = exchange.receive(rnd_s, li, zero_copy=False)
+        torch.cuda.synchronize()
+        # 2 ranks * 64 tokens * 12 local_heads = 1536 rows; rows_per_iter = 64 * 4 = 256 -> 6 CTAs.
+        assert push_grid_rpt == [(6, 4), (6, 4)], f"expected [(6, 4), (6, 4)], got {push_grid_rpt}"
 
         del exchange
         ep2_ctx_p2p.reset_ep2_p2p_state()

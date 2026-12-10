@@ -579,7 +579,9 @@ def _register_fake():
           num_layers: int,
           capacity: int,
           heads: int,
-          sleep_ns: int = 128) -> None:
+          sleep_ns: int = 128,
+          gathered: Optional[torch.Tensor] = None,
+          max_count: int = 0) -> None:
         return None
 
     @torch.library.register_fake("trtllm::engram_adp_owner_push")
@@ -670,6 +672,24 @@ def _register_fake():
           push_ctas: int = 128,
           spin_ns: int = 16,
           use_pdl: bool = True) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::ep2_p2p_wait")
+    def _(local_base_ptr: int,
+          peer_base_ptr: int,
+          slot_bytes: int,
+          spin_ns: int = 16,
+          auto_ack: bool = False,
+          device_idx: int = 0,
+          expected_epoch: int = -1) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::ep2_p2p_release")
+    def _(local_base_ptr: int,
+          peer_base_ptr: int,
+          slot_bytes: int,
+          device_idx: int = 0,
+          expected_epoch: int = -1) -> None:
         return None
 
     for op_name in (
