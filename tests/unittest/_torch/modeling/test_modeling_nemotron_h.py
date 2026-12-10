@@ -170,6 +170,8 @@ def test_nemotron_h_breakable_prefill_cuda_graph(tp_size, monkeypatch,
                                             tp_size)
     # PyExecutor profiles the serving loop after warmup. Decode-only CUDA
     # graphs do not call this prefill replay method.
+    # Forward an empty window to workers even if the Ray cluster inherited one.
+    monkeypatch.setenv("TLLM_PROFILE_START_STOP", "")
     monkeypatch.setenv("TLLM_LINE_PROFILER_PATH",
                        str(tmp_path / "replay-{pid}.txt"))
     monkeypatch.setenv(
