@@ -141,7 +141,8 @@ def disk_io_write_cap_stats_for_testing(reset: bool = False) -> dict[str, int]:
     workers seen in write pieces at once), ``reads_past_capped_writes`` (reads started while a write waited at the
     cap), ``expired_write_holds`` (write pieces ``hold_disk_write_pieces_for_testing`` released at its deadline) and
     ``reads_queued_behind_writes`` (read transfers queued while every worker ran a write piece).
-    All 0 without the pool. ``reset`` zeroes the counters after reading them.
+    All 0 without the pool. ``reset`` zeroes the event counters and restarts ``peak_writers`` at the currently
+    running write pieces.
     """
     return {k: int(v) for k, v in _cpp().disk_io_write_cap_stats_for_testing(reset).items()}
 
@@ -156,7 +157,8 @@ def set_disk_io_max_write_threads_for_testing(max_writers: int) -> int:
 
 def hold_disk_write_pieces_for_testing(seconds: float) -> None:
     """For the next ``seconds``, an async disk I/O worker that starts a write piece waits before writing, as a
-    buffered write blocked in the kernel would; the deadline releases them (0: release now).
+    buffered write blocked in the kernel would; the deadline releases them (0: release now; a later call also
+    releases writes held by an earlier one).
 
     The deadline is kept in C++, so a test whose thread waits on the held writes is freed without a Python thread.
     """

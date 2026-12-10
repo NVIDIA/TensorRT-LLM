@@ -2568,9 +2568,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             return stats;
         },
         nb::arg("reset") = false,
-        "The async disk I/O pool's write cap (max_writers, 0: none), the most workers seen in write pieces at once, "
-        "the reads started while a write waited at the cap and the held write pieces released by their deadline; "
-        "`reset` zeroes the counters.");
+        "The async disk I/O pool's worker count (threads), write cap (max_writers, 0: none), peak concurrent "
+        "writers (peak_writers), reads started while a write waited at the cap (reads_past_capped_writes), held "
+        "write pieces released by their deadline (expired_write_holds), and read transfers queued while every "
+        "worker ran a write piece (reads_queued_behind_writes); `reset` zeroes the event counters and restarts "
+        "peak_writers at the currently running write pieces.");
     mIntrospection.def(
         "set_disk_io_max_write_threads_for_testing",
         [](size_t maxWriters) { return kv::setDiskIoMaxWriteThreadsForTesting(maxWriters); }, nb::arg("max_writers"),

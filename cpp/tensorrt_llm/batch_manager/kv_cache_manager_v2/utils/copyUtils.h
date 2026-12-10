@@ -35,7 +35,9 @@ struct Task
     SrcAddr src;
 };
 
-//! Process-wide: run host <-> disk copies on a pool of \p numThreads threads. The first nonzero call sizes it.
+//! Process-wide: run host <-> disk copies on a pool of \p numThreads threads, capping concurrent write pieces at half
+//! the workers (at least one; overridden by TLLM_KV_DISK_IO_MAX_WRITE_THREADS, 0 for no cap). The first nonzero call
+//! sizes it.
 void configureAsyncDiskIo(size_t numThreads) noexcept;
 
 //! Process-wide: spread the page tasks of one host-side copy callback (host <-> host, disk <-> disk, and host <-> disk
@@ -100,7 +102,8 @@ struct DiskIoWriteCapStats
     uint64_t readsQueuedBehindWrites = 0; //!< read transfers queued while every worker ran a write piece
 };
 
-//! Testing only: the pool's write cap and its counters; \p reset zeroes the counters after reading them.
+//! Testing only: the pool's write cap and its counters; \p reset zeroes the event counters and restarts peakWriters at
+//! the number of write pieces running now.
 [[nodiscard]] DiskIoWriteCapStats diskIoWriteCapStatsForTesting(bool reset) noexcept;
 
 //! Testing only: let at most \p maxWriters workers run write pieces at once (0: no cap). Returns the previous cap
@@ -109,7 +112,8 @@ size_t setDiskIoMaxWriteThreadsForTesting(size_t maxWriters) noexcept;
 
 //! Testing only: for the next \p seconds, a worker that starts a write piece waits before writing, as a buffered
 //! write blocked in the kernel (the file's inode lock, dirty-page throttling) would; the deadline releases them. 0
-//! releases them now. The deadline frees a test that would otherwise wait for them forever, without a Python thread.
+//! releases them now, and a later call also releases writes held by an earlier one. The deadline frees a test that
+//! would otherwise wait for them forever, without a Python thread.
 void holdDiskWritePiecesForTesting(double seconds) noexcept;
 
 //! Background writes issued in one BackgroundDiskWriteScope on the async I/O pool. It does not keep them alive: once a

@@ -13478,7 +13478,7 @@ class TestNoBatchingDiskIoWriteCap(TestNoBatchingDiskWriteBehind):
         _introspection.hold_disk_write_pieces_for_testing(0)
         super().tearDown()
 
-    def _restore_while_writes_are_held(self, half_cap: bool, hold_s: float) -> dict:
+    def _restore_while_writes_are_held(self, half_cap: bool, hold_s: float) -> dict[str, int]:
         """Restore a prefix from disk while every write piece is held.
 
         Push the first request's pages to disk and flush them, then hold every write piece for `hold_s` seconds, cap
@@ -13518,12 +13518,11 @@ class TestNoBatchingDiskIoWriteCap(TestNoBatchingDiskWriteBehind):
             _introspection.set_disk_io_max_write_threads_for_testing(previous_cap)
         self._wait_for_flushes()
         self.manager.clear_reusable_blocks()
-        stats["expected_threads"] = threads
         return stats
 
     def test_reads_run_while_writes_hold_their_workers(self) -> None:
         stats = self._restore_while_writes_are_held(half_cap=True, hold_s=120.0)
-        cap = stats["expected_threads"] // 2
+        cap = stats["threads"] // 2
         self.assertEqual(
             stats["expired_write_holds"], 0, "the restore waited for held write pieces"
         )
@@ -13534,27 +13533,27 @@ class TestNoBatchingDiskIoWriteCap(TestNoBatchingDiskWriteBehind):
         self.assertEqual(stats["reads_queued_behind_writes"], 0, stats)
 
     def test_without_a_cap_held_writes_take_every_worker(self) -> None:
-        # The previous scheduling (no cap): the flushes take every worker, so the restore waits until the deadline
-        # releases the writes, and is still correct afterwards (refcheck).
-        # The hold outlasts the fillers by far, so the restore's reads are queued while every worker is held, which
-        # the pool records; the deadline is only the release.
+        # With the cap removed (TLLM_KV_DISK_IO_MAX_WRITE_THREADS=0): every worker holds a flush, so the fillers'
+        # own stage pieces wait for the deadline and the restore queues behind the backlog left after it while every
+        # worker is held; refcheck still passes once the deadline releases the writes.
         stats = self._restore_while_writes_are_held(half_cap=False, hold_s=20.0)
         self.assertGreater(stats["expired_write_holds"], 0, stats)
         self.assertEqual(stats["max_writers"], 0, stats)
-        self.assertEqual(stats["peak_writers"], stats["expected_threads"], stats)
+        self.assertEqual(stats["peak_writers"], stats["threads"], stats)
         self.assertGreater(stats["reads_queued_behind_writes"], 0, stats)
 
     @parameterized.expand(
         [
-            ("unset", None, "half"),
             ("zero_removes_the_cap", "0", 0),
             ("explicit", "3", 3),
-            ("malformed", "abc", "half"),
-            ("negative_with_blank", " -1", "half"),
-            ("out_of_range", "99999999999999999999999", "half"),
+            ("malformed", "abc", None),
+            ("negative_with_blank", " -1", None),
+            ("out_of_range", "99999999999999999999999", None),
         ]
     )
-    def test_the_write_thread_override_at_pool_start(self, _, value, expected) -> None:
+    def test_the_write_thread_override_at_pool_start(
+        self, _name: str, value: str, expected: int | None
+    ) -> None:
         # The pool is process-wide and reads the variable once, when it starts: a fresh process starts it here.
         import subprocess
         import tempfile
@@ -13587,9 +13586,7 @@ class TestNoBatchingDiskIoWriteCap(TestNoBatchingDiskWriteBehind):
                 """
             )
             env = dict(os.environ, TLLM_LOG_LEVEL="WARNING")
-            env.pop("TLLM_KV_DISK_IO_MAX_WRITE_THREADS", None)
-            if value is not None:
-                env["TLLM_KV_DISK_IO_MAX_WRITE_THREADS"] = value
+            env["TLLM_KV_DISK_IO_MAX_WRITE_THREADS"] = value
             result = subprocess.run(
                 [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=900
             )
@@ -13597,14 +13594,14 @@ class TestNoBatchingDiskIoWriteCap(TestNoBatchingDiskWriteBehind):
         self.assertEqual(result.returncode, 0, output[-4000:])
         threads, max_writers = (int(v) for v in output.split("STATS", 1)[1].split()[:2])
         self.assertEqual(threads, 4)
-        self.assertEqual(max_writers, max(1, threads // 2) if expected == "half" else expected)
+        self.assertEqual(max_writers, max(1, threads // 2) if expected is None else expected)
         ignored = "ignoring TLLM_KV_DISK_IO_MAX_WRITE_THREADS" in output
-        self.assertEqual(ignored, value is not None and expected == "half", output[-4000:])
+        self.assertEqual(ignored, expected is None, output[-4000:])
 
     def test_default_cap_is_half_the_workers(self) -> None:
         if os.environ.get("TLLM_KV_DISK_IO_MAX_WRITE_THREADS"):
             self.skipTest("TLLM_KV_DISK_IO_MAX_WRITE_THREADS overrides the default")
-        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
+        self.prepare(4 << 20, 4 << 20, 64 << 20, 1, 128, 1, kv_buf_size=4096)
         stats = _introspection.disk_io_write_cap_stats_for_testing()
         self.assertGreaterEqual(stats["threads"], 1)
         self.assertEqual(stats["max_writers"], max(1, stats["threads"] // 2), stats)

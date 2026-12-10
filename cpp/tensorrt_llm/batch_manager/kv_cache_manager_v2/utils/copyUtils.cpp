@@ -935,9 +935,10 @@ constexpr ssize_t kDiskIoChunkBytes = ssize_t{4} << 20;
 // second of NVMe write bandwidth.
 constexpr size_t kMaxBackgroundDiskWriteBytes = size_t{1} << 30;
 
-// Pieces are served reads first, then required writes, then background writes. A piece that has waited longer than
-// its limit is served ahead of that order (at most every other piece while reads wait), so a steady stream of reads
-// cannot starve writes. Required writes free host slots that restores may be waiting for, so they age sooner.
+// Pieces are served reads first, then required writes, then background writes. While the writer share has room, a
+// piece that has waited longer than its limit is served ahead of that order (at most every other piece while reads
+// wait), so a steady stream of reads cannot starve writes; at the writer cap, reads still go first. Required writes
+// free host slots that restores may be waiting for, so they age sooner.
 constexpr auto kRequiredWriteMaxWait = std::chrono::milliseconds(10);
 constexpr auto kBackgroundWriteMaxWait = std::chrono::milliseconds(100);
 
@@ -1511,8 +1512,8 @@ private:
     }
 
     //! Copies page \p task of a staged write into staging, makes it the page's pending content and queues its flush.
-    //! Without memory for it, the page is written here instead, as an unstaged write would be.
-    //! Returns false when the page was handed to a direct write piece, which then completes it.
+    //! Without staging memory, the page is queued as a direct write piece under the writer cap, which completes it
+    //! (returns false), or written here when even that piece cannot be queued (returns true).
     bool stagePage(DiskTransfer& transfer, size_t task) noexcept
     {
         auto const& t = transfer.writes[task];
@@ -2007,8 +2008,9 @@ void configureAsyncDiskIo(size_t numThreads) noexcept
         else
         {
             TLLM_LOG_WARNING(
-                "[kvCacheManagerV2Utils] ignoring TLLM_KV_DISK_IO_MAX_WRITE_THREADS=%s (not a non-negative integer)",
-                env);
+                "[kvCacheManagerV2Utils] ignoring TLLM_KV_DISK_IO_MAX_WRITE_THREADS=%s (expected digits only, at most "
+                "%zu); write pieces use at most %zu of %zu threads",
+                env, std::numeric_limits<size_t>::max(), maxWriters, started);
         }
     }
     pool->setMaxWriters(maxWriters);
