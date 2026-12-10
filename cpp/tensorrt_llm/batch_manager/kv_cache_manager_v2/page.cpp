@@ -625,8 +625,7 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
                 ++requirements[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
         storeMgr->prepareFreeSlots(
             kHotLevel, requirements, migrationRecorder, dropRecorder, kvCache.localityDomainId());
-        storeMgr->batchedMigrate(
-            kHotLevel, pages, migrationRecorder, kvCache.localityDomainId(), /*pagesAreUnique=*/true);
+        storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder, kvCache.localityDomainId());
     }
 
     // Wait for all ready events on KvCache's stream (deduplicated).

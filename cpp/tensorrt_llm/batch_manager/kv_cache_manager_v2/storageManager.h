@@ -241,13 +241,10 @@ public:
 
     // ---- Migration ---------------------------------------------------------
 
-    //! Migrate pages excluded from eviction to one destination level. Locked pages cannot move.
-    //! \param dstLocalityDomainId Required when the destination is a localized GPU tier.
-    //! \param pagesAreUnique True when the caller already deduplicated `pages` (skips visit-stamp
-    //!                       writes in release builds; verified under `gDebug`).
+    // Migrate pages excluded from eviction to one destination level. Locked pages cannot move.
+    // dstLocalityDomainId is required when the destination is a localized GPU tier.
     void batchedMigrate(CacheLevel dstLevel, std::vector<SharedPtr<Page>> const& pages,
-        MigrationRecorder const& migrationRecorder, std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt,
-        bool pagesAreUnique = false);
+        MigrationRecorder const& migrationRecorder, std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt);
 
     // Best-effort migration of grouped pages to a destination cache level. Returns how many pages
     // it moved off the disk tier, counted per migrated batch rather than per page. A throw reports

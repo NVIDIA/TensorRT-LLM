@@ -2872,33 +2872,17 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
 // ---------------------------------------------------------------------------
 
 void StorageManager::batchedMigrate(CacheLevel dstLevel, std::vector<SharedPtr<Page>> const& pages,
-    MigrationRecorder const& migrationRecorder, std::optional<LocalityDomainId> dstLocalityDomainId,
-    bool pagesAreUnique)
+    MigrationRecorder const& migrationRecorder, std::optional<LocalityDomainId> dstLocalityDomainId)
 {
-    if (TLLM_UNLIKELY(gDebug) && pagesAreUnique)
-    {
-        std::vector<Page const*> sorted;
-        sorted.reserve(pages.size());
-        for (auto const& page : pages)
-        {
-            sorted.push_back(page.get());
-        }
-        std::sort(sorted.begin(), sorted.end());
-        TLLM_CHECK_WITH_INFO(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(),
-            "batchedMigrate: pagesAreUnique but a page is listed twice");
-    }
     std::map<MigrationBatchKey, std::vector<SharedPtr<Page>>> groups;
-    uint64_t const visit = pagesAreUnique ? 0 : nextVisitStamp();
+    uint64_t const visit = nextVisitStamp();
     for (auto const& page : pages)
     {
-        if (page->cacheLevel == dstLevel || (!pagesAreUnique && page->visitStamp == visit))
+        if (page->cacheLevel == dstLevel || page->visitStamp == visit)
         {
             continue;
         }
-        if (!pagesAreUnique)
-        {
-            page->visitStamp = visit;
-        }
+        page->visitStamp = visit;
         CacheLevel const srcLevel = page->cacheLevel;
         groups[{srcLevel, getMigrationBatchingLayerGroupId(dstLevel, srcLevel, page->lifeCycle)}].push_back(page);
     }
