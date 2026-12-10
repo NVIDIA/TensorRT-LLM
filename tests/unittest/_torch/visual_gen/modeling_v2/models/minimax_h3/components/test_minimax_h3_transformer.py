@@ -1584,7 +1584,7 @@ def test_provider_failure_propagates_without_permanent_latch(monkeypatch):
     weight = torch.randn((32, 32), dtype=torch.bfloat16, device="cuda", generator=gen)
     for _ in range(2):
         with pytest.raises(RuntimeError, match="test JIT failure"):
-            ffn_swiglu_module.gate_up_swiglu_quack_bf16(x, weight)
+            ffn_swiglu_module.h3_gate_up_swiglu(x, weight)
     assert len(calls) == 2
 
 

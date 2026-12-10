@@ -13,10 +13,6 @@ Weight layout contract:
     ``weight`` has shape ``[28672, 5376]`` (``[2 * I_DIM, K_DIM]``), row-major stacked
     ``[gate; up]`` where ``gate = weight[:14336]`` and ``up = weight[14336:]`` — identical
     to ``GatedMLP.gate_up_proj.weight`` in ``components/mlp.py``.
-
-Measured on OCI-HSG GB200 (1200W TDP steady-state, M=37757, 3 interleaved rounds):
-    7.928 ms (1,468.2 TF/s, 1,200 MHz SM, 0.798 J/TF, -1,142.2 ms/req across 2,450 calls,
-    parity_pass=True vs FP32 oracle and stock QuACK).
 """
 
 import torch
@@ -1296,7 +1292,6 @@ def ffn_swiglu_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         and weight.shape == (N_DIM, K_DIM)
         and x.shape[1] == K_DIM
     ):
-        _get_compiled(x.device)
         x_c = _ensure_aligned_contiguous(x)
         w_c = _ensure_aligned_contiguous(weight)
         out = torch.empty((x_c.shape[0], I_DIM), dtype=x_c.dtype, device=x_c.device)

@@ -10,10 +10,10 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 from ....catalog.gemm.gate_up_swiglu_quack import (
-    gate_up_swiglu_quack_available as _catalog_quack_available,
+    gate_up_swiglu_quack_available,
+    gate_up_swiglu_quack_shape_ok,
 )
 from ....catalog.gemm.gate_up_swiglu_quack import gate_up_swiglu_quack_bf16 as quack_gate_up_swiglu
-from ....catalog.gemm.gate_up_swiglu_quack import gate_up_swiglu_quack_shape_ok
 from ..kernels.ffn_swiglu_cute import (
     I_DIM,
     K_DIM,
@@ -21,23 +21,6 @@ from ..kernels.ffn_swiglu_cute import (
     ffn_swiglu_cute_available,
     ffn_swiglu_cute_shape_ok,
 )
-
-
-def gate_up_swiglu_quack_available() -> bool:
-    return _catalog_quack_available()
-
-
-# Keep the BF16 QuACK call inside an opaque custom op for torch.compile.
-@torch.library.custom_op(
-    "trtllm::minimax_h3_v2_gate_up_swiglu", mutates_args=(), device_types="cuda"
-)
-def gate_up_swiglu_quack_bf16(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    return quack_gate_up_swiglu(x, weight)
-
-
-@gate_up_swiglu_quack_bf16.register_fake
-def _(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    return x.new_empty((x.shape[0], weight.shape[0] // 2))
 
 
 class H3GateUpSwiGLU(OpWrapper):
@@ -100,7 +83,7 @@ class H3GateUpSwiGLU(OpWrapper):
             weight.shape, x.shape[-1]
         ):
             return ffn_swiglu_cute(x, weight)
-        return gate_up_swiglu_quack_bf16(x, weight)
+        return quack_gate_up_swiglu(x, weight)
 
     def reference(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         gate_w, up_w = weight.float().chunk(2, dim=0)

@@ -32,15 +32,10 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from ....catalog.attention import KeyPadding
-from ..ops.adaln import (
-    can_use_fused_adaln_block,
-    can_use_gate_res_norm_mod_final,
-    can_use_norm_mod,
-    h3_adaln_supported,
-)
 from ..ops.adaln import gate_res_norm_mod as h3_gate_res_norm_mod
 from ..ops.adaln import gate_res_norm_mod_ext as h3_gate_res_norm_mod_ext
 from ..ops.adaln import gate_res_norm_mod_final as h3_gate_res_norm_mod_final
+from ..ops.adaln import h3_adaln_supported
 from ..ops.adaln import norm_mod as h3_norm_mod
 from ..ops.vsa import H3VSAMetadata
 from ..weights import load_transformer_weights, map_runtime_lora_names
@@ -308,7 +303,7 @@ class MiniMaxH3AdaLayerNormOut(nn.Module):
         )
         if prev_residual_add is not None:
             prev_ff, prev_gate, adaln_indices = prev_residual_add
-            if can_use_gate_res_norm_mod_final(
+            if h3_gate_res_norm_mod_final.can_use(
                 enabled=self._fused_adaln,
                 hidden_states=hidden_states,
                 norm_weight=self.norm.weight,
@@ -335,7 +330,7 @@ class MiniMaxH3AdaLayerNormOut(nn.Module):
                     0,
                 )
             hidden_states = hidden_states + prev_gate.index_select(0, adaln_indices) * prev_ff
-        elif can_use_norm_mod(
+        elif h3_norm_mod.can_use(
             enabled=self._fused_adaln,
             hidden_states=hidden_states,
             norm_weight=self.norm.weight,
@@ -563,7 +558,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         prev_gate_mlp: Optional[torch.Tensor] = None,
         defer_mlp_residual: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if can_use_fused_adaln_block(enabled=self._fused_adaln, hidden_states=hidden_states):
+        if h3_gate_res_norm_mod.can_use(enabled=self._fused_adaln, hidden_states=hidden_states):
             return self._forward_fused_adaln(
                 hidden_states,
                 temb,
@@ -1362,6 +1357,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             attention_inputs["token_tags"] = padded_token_tags
         can_defer = (
             packed_hidden_states.dtype == torch.bfloat16
+            and packed_hidden_states.is_cuda
             and len(self.transformer_blocks) >= 2
             and all(_supports_xblk_adaln(block) for block in self.transformer_blocks)
         )

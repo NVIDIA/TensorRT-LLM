@@ -46,7 +46,7 @@ class H3AttentionAdapter(Protocol):
     def padding_delivery(cls, attention_config: AttentionConfig) -> H3PaddingDelivery: ...
 
     @staticmethod
-    def check_device_support(device: torch.device | str | None = None) -> None: ...
+    def check_device_support(device: torch.device | str) -> None: ...
 
     @classmethod
     def build(
@@ -85,7 +85,7 @@ class H3AdapterBase:
         return H3PaddingDelivery.MASK
 
     @staticmethod
-    def check_device_support(device: torch.device | str | None = None) -> None:
+    def check_device_support(device: torch.device | str) -> None:
         del device
 
     def __init__(self, *, num_heads: int, head_dim: int) -> None:

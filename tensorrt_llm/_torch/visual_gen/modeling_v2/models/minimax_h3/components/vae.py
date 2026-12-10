@@ -529,9 +529,10 @@ def install_fused_vae_ffn(
         orig.ff.net[0] = create_fused_vae_swiglu(proj, backend=selected, tuned=tuned)
 
     decoder._fused_vae_ffn_backend = selected
+    detail = f" (tuned={tuned})" if selected == "quack" else ""
     logger.info(
-        f"MiniMax-H3 Video VAE: installed fused FFN SwiGLU backend={selected} "
-        f"(tuned={tuned}) on {len(blocks)} blocks."
+        f"MiniMax-H3 Video VAE: installed fused FFN SwiGLU backend={selected}{detail} "
+        f"on {len(blocks)} blocks."
     )
     return selected
 

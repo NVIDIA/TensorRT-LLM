@@ -71,6 +71,12 @@ def test_h3_ffn_swiglu_cute_compile_failure_propagates_and_recovers(monkeypatch)
         "_fallback_gate_up_swiglu",
         lambda *_a, **_kw: pytest.fail("compile failure must not silently fall back"),
     )
+    monkeypatch.setattr(ffn_swiglu_cute_module, "_ensure_aligned_contiguous", lambda t: t)
+    monkeypatch.setattr(
+        ffn_swiglu_cute_module.torch,
+        "empty",
+        lambda shape, *, dtype, device: torch.zeros(shape, dtype=dtype),
+    )
 
     def _boom(_device):
         raise RuntimeError("transient compile error")
@@ -80,21 +86,21 @@ def test_h3_ffn_swiglu_cute_compile_failure_propagates_and_recovers(monkeypatch)
         ffn_swiglu_cute_module.ffn_swiglu_cute._init_fn(x, w)
     assert ffn_swiglu_cute_module.ffn_swiglu_cute_available(cuda_dev) is True
 
+    compile_calls = 0
     run_calls: list[tuple[int, int]] = []
-    monkeypatch.setattr(ffn_swiglu_cute_module, "_get_compiled", lambda _dev: object())
-    monkeypatch.setattr(ffn_swiglu_cute_module, "_ensure_aligned_contiguous", lambda t: t)
-    monkeypatch.setattr(
-        ffn_swiglu_cute_module.torch,
-        "empty",
-        lambda shape, *, dtype, device: torch.zeros(shape, dtype=dtype),
-    )
 
-    def _fake_run(_x, _w, out):
+    def _fake_kernel(_x, _w, out):
         out.fill_(3.0)
         run_calls.append(tuple(out.shape))
 
-    monkeypatch.setattr(ffn_swiglu_cute_module, "run", _fake_run)
+    def _fake_get_compiled(_dev):
+        nonlocal compile_calls
+        compile_calls += 1
+        return _fake_kernel
+
+    monkeypatch.setattr(ffn_swiglu_cute_module, "_get_compiled", _fake_get_compiled)
     recovered = ffn_swiglu_cute_module.ffn_swiglu_cute._init_fn(x, w)
+    assert compile_calls == 1
     assert run_calls == [(4, ffn_swiglu_cute_module.I_DIM)]
     assert torch.equal(
         recovered, torch.full((4, ffn_swiglu_cute_module.I_DIM), 3.0, dtype=torch.bfloat16)

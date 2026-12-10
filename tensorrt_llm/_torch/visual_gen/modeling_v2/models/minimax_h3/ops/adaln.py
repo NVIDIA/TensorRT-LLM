@@ -136,7 +136,7 @@ class H3GateResNormMod(OpWrapper):
     CELLS = _CELLS
 
     def can_use(self, *, enabled: bool, hidden_states: torch.Tensor) -> bool:
-        return enabled and hidden_states.dtype == torch.bfloat16
+        return enabled and hidden_states.dtype == torch.bfloat16 and hidden_states.is_cuda
 
     def __call__(self, x, a, w, mod, idx, eps, gate_col, scale_col, shift_col):
         if _can_use_adaln_gate_res_norm_mod_cute(
@@ -235,43 +235,6 @@ class H3GateResNormModFinal(OpWrapper):
 def h3_adaln_supported(hidden_size: int, dtype: torch.dtype) -> bool:
     """Return True when fused H3 AdaLN kernels support ``hidden_size`` and ``dtype``."""
     return fused_adaln.h3_adaln_supported(hidden_size, dtype)
-
-
-def can_use_fused_adaln_block(*, enabled: bool, hidden_states: torch.Tensor) -> bool:
-    """Check dynamic preconditions for the fused AdaLN transformer block path."""
-    return gate_res_norm_mod.can_use(enabled=enabled, hidden_states=hidden_states)
-
-
-def can_use_norm_mod(
-    *,
-    enabled: bool,
-    hidden_states: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    mod_out: torch.Tensor,
-) -> bool:
-    """Check dynamic preconditions for fused final RMSNorm + modulation."""
-    return norm_mod.can_use(
-        enabled=enabled,
-        hidden_states=hidden_states,
-        norm_weight=norm_weight,
-        mod_out=mod_out,
-    )
-
-
-def can_use_gate_res_norm_mod_final(
-    *,
-    enabled: bool,
-    hidden_states: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    mod_out: torch.Tensor,
-) -> bool:
-    """Check dynamic preconditions for fused deferred-residual + final RMSNorm + modulation."""
-    return gate_res_norm_mod_final.can_use(
-        enabled=enabled,
-        hidden_states=hidden_states,
-        norm_weight=norm_weight,
-        mod_out=mod_out,
-    )
 
 
 norm_mod = H3NormMod()

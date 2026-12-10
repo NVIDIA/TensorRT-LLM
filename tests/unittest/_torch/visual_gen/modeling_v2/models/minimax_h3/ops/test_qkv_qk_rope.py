@@ -92,6 +92,12 @@ def test_h3_qkv_qk_rope_cute_compile_failure_propagates_and_recovers(monkeypatch
         "_fallback_qkv_qk_epilogue",
         lambda *_a, **_kw: pytest.fail("compile failure must not silently fall back"),
     )
+    monkeypatch.setattr(qkv_qk_rope_cute_module, "_ensure_aligned_contiguous", lambda t: t)
+    monkeypatch.setattr(
+        qkv_qk_rope_cute_module.torch,
+        "empty",
+        lambda shape, *, dtype, device: torch.zeros(shape, dtype=dtype),
+    )
 
     def _boom(_device):
         raise RuntimeError("transient qkv compile error")
@@ -101,23 +107,23 @@ def test_h3_qkv_qk_rope_cute_compile_failure_propagates_and_recovers(monkeypatch
         qkv_qk_rope_cute_module.qkv_qk_rope_cute._init_fn(x, w, wq, wk, cos, sin)
     assert qkv_qk_rope_cute_module.qkv_qk_rope_cute_available(cuda_dev) is True
 
+    compile_calls = 0
     run_calls: list[int] = []
-    monkeypatch.setattr(qkv_qk_rope_cute_module, "_get_compiled", lambda _dev: object())
-    monkeypatch.setattr(qkv_qk_rope_cute_module, "_ensure_aligned_contiguous", lambda t: t)
-    monkeypatch.setattr(
-        qkv_qk_rope_cute_module.torch,
-        "empty",
-        lambda shape, *, dtype, device: torch.zeros(shape, dtype=dtype),
-    )
 
-    def _fake_run(_x, _w, _wq, _wk, _cos, _sin, q_out, k_out, v_out):
+    def _fake_kernel(_x, _w, _wq, _wk, _cos, _sin, q_out, k_out, v_out):
         q_out.fill_(1.0)
         k_out.fill_(2.0)
         v_out.fill_(3.0)
         run_calls.append(q_out.shape[0])
 
-    monkeypatch.setattr(qkv_qk_rope_cute_module, "run", _fake_run)
+    def _fake_get_compiled(_dev):
+        nonlocal compile_calls
+        compile_calls += 1
+        return _fake_kernel
+
+    monkeypatch.setattr(qkv_qk_rope_cute_module, "_get_compiled", _fake_get_compiled)
     q_out, k_out, v_out = qkv_qk_rope_cute_module.qkv_qk_rope_cute._init_fn(x, w, wq, wk, cos, sin)
+    assert compile_calls == 1
     assert run_calls == [seq_len]
     assert q_out.shape == (seq_len, qkv_qk_rope_cute_module.HD)
     assert float(q_out[0, 0]) == 1.0 and float(k_out[0, 0]) == 2.0 and float(v_out[0, 0]) == 3.0

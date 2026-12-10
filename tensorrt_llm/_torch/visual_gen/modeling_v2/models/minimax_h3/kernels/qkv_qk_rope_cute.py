@@ -17,10 +17,6 @@ Tensor contracts:
       ``cos = cat([cos_half, cos_half], dim=-1)`` (already produced once per request by
       ``MiniMaxH3RotaryPosEmbed`` in ``prepare_static_context``)
     - Returns ``(q_out, k_out, v_out)``, each contiguous ``[S, 7168]`` BF16 CUDA.
-
-Measured on OCI-HSG GB200 (1200W TDP steady-state, S=37757, 3 interleaved rounds):
-    6.360 ms (1,372.6 TF/s, 0.853 J/TF, -1,469.5 ms/req across 2,450 calls vs stock
-    cuBLAS QKV + Triton QK-Norm+RoPE, parity_pass=True vs FP32 oracle and stock).
 """
 
 import torch
@@ -1001,7 +997,6 @@ def qkv_qk_rope_cute(
         and cos.shape == (seq_len, ROT)
         and sin.shape == (seq_len, ROT)
     ):
-        _get_compiled(x.device)
         x_c = _ensure_aligned_contiguous(x)
         w_c = _ensure_aligned_contiguous(weight)
         wq_c = _ensure_aligned_contiguous(weight_q)

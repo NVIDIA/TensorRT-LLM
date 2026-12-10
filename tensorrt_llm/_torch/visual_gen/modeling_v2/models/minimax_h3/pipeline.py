@@ -122,7 +122,7 @@ class H3PipelineBase(BasePipeline):
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
         adapter_cls = resolve_h3_attention_cls(pipeline_config.attention)
         if adapter_cls is not None:
-            adapter_cls.check_device_support(getattr(pipeline_config, "device", None))
+            adapter_cls.check_device_support(getattr(pipeline_config, "device", None) or "cuda")
         if pipeline_config.cache is not None:
             raise NotImplementedError(
                 "TeaCache and Cache-DiT are not quality-validated for MiniMax-H3."
