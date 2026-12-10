@@ -983,11 +983,15 @@ class Cosmos3EdgeInputProcessor(Qwen3VLInputProcessorBase):
         if modality == "image":
             mm_processor_kwargs = inputs.get("mm_processor_kwargs") or {}
             # `per_image_kwargs` gives each image slot its own resize bounds, so
-            # the same image can get another grid in another slot.
+            # the same image can get another grid in another slot. HF versions
+            # differ on whether the flat key applies next to `images_kwargs`.
             nested = mm_processor_kwargs.get("images_kwargs") or {}
             slots = nested.get("per_image_kwargs") or mm_processor_kwargs.get("per_image_kwargs")
             for entry, slot in zip(settings, slots or ()):
-                bounds = {k: slot[k] for k in ("min_pixels", "max_pixels") if k in (slot or {})}
+                # A bound of 0 or None selects the processor default.
+                bounds = {
+                    k: slot[k] or None for k in ("min_pixels", "max_pixels") if k in (slot or {})
+                }
                 if bounds:
                     entry["per_image_kwargs"] = bounds
         return settings
