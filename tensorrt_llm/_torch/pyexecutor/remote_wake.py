@@ -1366,6 +1366,9 @@ class RdmaDomain(_Domain):
             first one by name with an active port, preferring a receiver's
             NUMA node. An InfiniBand port needs no address; a RoCE port needs
             a v2 GID for ``local_ip``.
+        port: With ``device``, the port to open: a card's (:class:`Card`), since
+            each port of a device is its own card, with its own never rules.
+            ``None`` takes the device's first active port.
         fabric: With no ``device``, take NIQL's fabric card (:func:`topology`)
             for ``gpu_pci`` instead: never a storage, front-end or management
             card. With no fabric card for this rank, a receiver gets
@@ -1388,12 +1391,15 @@ class RdmaDomain(_Domain):
         *,
         receiver: bool,
         device: str | None = None,
+        port: int | None = None,
         fabric: bool = False,
         gpu_pci: str | None = None,
         devices: str | None = None,
         verbs_lib: str | None = None,
         sys_root: str | None = None,
     ) -> None:
+        if port is not None and (device is None or port < 1):
+            raise ValueError(f"an RDMA port needs its device and a number from 1 ({port!r})")
         try:
             super().__init__(remote_library())
         except OSError as error:
@@ -1409,6 +1415,7 @@ class RdmaDomain(_Domain):
             cpu=-1,
             comp_vector=-1,
             device=None if device is None else device.encode(),
+            port=0 if port is None else port,
             gid_index=-1,
             local_ip=None if local_ip is None else local_ip.encode(),
             max_msg=_MAX_MESSAGE,
