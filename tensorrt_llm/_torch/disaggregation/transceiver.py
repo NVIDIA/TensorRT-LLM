@@ -63,6 +63,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TxSession,
     _validate_rank_info_auth_key,
     agent_recovery_supported,
+    in_standby_fleet,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellation,
@@ -557,6 +558,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 kv_cache_manager=kv_cache_manager,
                 device_id=self._device_id,
                 instance_name=self._instance_name,
+                generation=self._instance_name if in_standby_fleet() else "",
                 # Context-only requests are released after KV transfer completes, so many batches
                 # can be in-flight simultaneously. AuxBuffer holds only small CPU metadata, so a
                 # large multiplier is cheap.

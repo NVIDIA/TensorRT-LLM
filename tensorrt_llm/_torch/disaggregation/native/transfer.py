@@ -840,6 +840,49 @@ class _SessionQuiescence:
 _SENDER_FABRIC_WORKER_DRAIN_S = 60.0
 
 
+def _split_sleep_epoch(instance_name: str) -> tuple[str, int]:
+    if instance_name.endswith("_"):
+        base, separator, number = instance_name[:-1].rpartition("_e")
+        if separator and number.isdecimal() and len(number) < 20:
+            return base, int(number)
+    return instance_name, 0
+
+
+# Only cache misses and changes of peer registration need serialization.
+_dealer_cache_lock = threading.Lock()
+
+
+def _connect_peer_dealer(dealers: dict[str, ZMQMessenger], endpoint: str) -> ZMQMessenger:
+    dealer = dealers.get(endpoint)
+    if dealer is not None:
+        return dealer
+    with _dealer_cache_lock:
+        dealer = dealers.get(endpoint)
+        if dealer is not None:
+            return dealer
+        instance = endpoint.partition("#")[2]
+        previous_endpoints = []
+        if instance:
+            base, epoch = _split_sleep_epoch(instance)
+            for previous in dealers:
+                old_instance = previous.partition("#")[2]
+                if not old_instance:
+                    continue
+                old_base, old_epoch = _split_sleep_epoch(old_instance)
+                if old_base != base:
+                    continue
+                if old_epoch > epoch:
+                    raise RuntimeError("KV connection targets a retired peer generation")
+                if old_epoch < epoch:
+                    previous_endpoints.append(previous)
+        dealer = ZMQMessenger(mode="DEALER", endpoint=endpoint)
+        dealers[endpoint] = dealer
+        retired = [dealers.pop(previous) for previous in previous_endpoints]
+    for previous_dealer in retired:
+        previous_dealer.stop()
+    return dealer
+
+
 class Sender(SenderBase):
     # Time-to-live for orphaned RecvReqInfo entries (seconds).
     # In gen-first ADP broadcast, non-assigned DP ranks accumulate
@@ -1386,9 +1429,7 @@ class Sender(SenderBase):
         if dealers is None:
             dealers = {}
             self._thread_local.dealers = dealers
-        if endpoint not in dealers:
-            dealers[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
-        return dealers[endpoint]
+        return _connect_peer_dealer(dealers, endpoint)
 
     def _get_result_dealer(
         self, endpoint: Optional[str], *, legacy_shared: bool = False, owned: bool | None = None
@@ -3127,23 +3168,15 @@ class Sender(SenderBase):
 
         self._messenger.start_listener(handle_message)
 
-    @staticmethod
-    def _split_sleep_epoch(instance_name: str) -> tuple[str, int]:
-        if instance_name.endswith("_"):
-            base, separator, number = instance_name[:-1].rpartition("_e")
-            if separator and number.isdecimal() and len(number) < 20:
-                return base, int(number)
-        return instance_name, 0
-
     def _stale_peer_epoch(self, instance_name: str, rank: int) -> bool:
         if not self._peer_sleep_epochs:
             return False
-        base, generation = self._split_sleep_epoch(instance_name)
+        base, generation = _split_sleep_epoch(instance_name)
         return generation < self._peer_sleep_epochs.get((base, rank), 0)
 
     def _advance_peer_epoch_locked(self, instance_name: str, rank: int) -> bool:
         """Retire the preceding agent identity after its owner remapped its KV pages."""
-        base, generation = self._split_sleep_epoch(instance_name)
+        base, generation = _split_sleep_epoch(instance_name)
         current = (self._peer_sleep_epochs or {}).get((base, rank), 0)
         if generation <= current:
             return generation == current
@@ -3167,7 +3200,12 @@ class Sender(SenderBase):
         self._remote_agent_descriptors.pop(name, None)
         self._deferred_remote_agents.pop(name, None)
         self._forget_peer_disconnect_locked(name)
-        for table in ("_peer_heard_seq", "_peer_load_failures", "_peer_rebuild_descriptors"):
+        for table in (
+            "_peer_heard_seq",
+            "_peer_load_failures",
+            "_peer_rebuild_descriptors",
+            "_peer_instance_names",
+        ):
             getattr(self, table, {}).pop(name, None)
 
     def _register_peer_rank(self, _send_id: bytes, message: list[bytes]):
@@ -3177,7 +3215,18 @@ class Sender(SenderBase):
         CUASSERT(cudart.cudaSetDevice(self._device_id))
         ri: RankInfo = RankInfo.from_bytes(message[1])
         agent_name = ri.instance_name + str(ri.instance_rank)
-        self._note_peer_heard(agent_name)
+        if (
+            _split_sleep_epoch(ri.instance_name)[1] > 0
+            and not in_standby_fleet()
+            and os.getenv("TRTLLM_NIXL_NUM_THREADS", "8") != "0"
+            and _ucx_peer_refresh_supported()
+        ):
+            logger.warning_once(
+                "This worker receives registrations from a switching KV peer. Set "
+                "TRTLLM_SWITCH_TOPOLOGY on all communicating workers or start this "
+                "worker with TRTLLM_NIXL_NUM_THREADS=0 so UCX can retire idle connections.",
+                key="switching-peer-ucx-dedicated-workers",
+            )
         logger.debug(f"Loading remote transfer agent descriptor for peer '{agent_name}'")
         # NIXL serializes descriptor load against submit internally. This lock
         # closes the load-vs-shutdown window. Native direct senders also use
@@ -3187,6 +3236,7 @@ class Sender(SenderBase):
                 return
             if self._stale_peer_epoch(ri.instance_name, ri.instance_rank):
                 return
+            self._note_peer_heard(agent_name)
             self._registrar.register(ri.instance_name, ri.instance_rank, ri)
             self._advance_peer_epoch_locked(ri.instance_name, ri.instance_rank)
             self.__dict__.setdefault("_peer_instance_names", {})[agent_name] = ri.instance_name
@@ -3661,9 +3711,7 @@ class Sender(SenderBase):
     def _get_or_connect_dealer(self, endpoint: Optional[str]):
         if endpoint is None:
             raise ValueError("Sender: peer endpoint is None; peer may not have registered yet")
-        if endpoint not in self._dealers:
-            self._dealers[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
-        return self._dealers[endpoint]
+        return _connect_peer_dealer(self._dealers, endpoint)
 
     def _save_peer_req_info(self, peer_transfer_req_info: RecvReqInfo):
         req_info = peer_transfer_req_info
@@ -5135,12 +5183,36 @@ class Receiver(ReceiverBase):
     def _get_or_connect_dealer(self, endpoint: Optional[str]):
         if endpoint is None:
             raise ValueError("Receiver: peer endpoint is None; peer may not have registered yet")
-        if endpoint not in self._dealers:
-            self._dealers[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
-        return self._dealers[endpoint]
+        return _connect_peer_dealer(self._dealers, endpoint)
+
+    def _reject_stale_sender(self, instance: str) -> None:
+        base, epoch = _split_sleep_epoch(instance)
+        if epoch < (getattr(self, "_sender_epochs", None) or {}).get(base, 0):
+            raise PeerIncompatibleError("RankInfo targets a retired KV registration generation")
+
+    def _advance_sender_epoch(self, endpoint: str, instance: str) -> None:
+        base, epoch = _split_sleep_epoch(instance)
+        epochs = self.__dict__.setdefault("_sender_epochs", {})
+        address = endpoint.partition("#")[0]
+        with self._sessions_lock:
+            for previous, info in tuple(self._sender_ep_instance_map.items()):
+                old_base, old_epoch = _split_sleep_epoch(info.instance_name)
+                replaced = previous != endpoint and previous.partition("#")[0] == address
+                if replaced or (old_base == base and old_epoch < epoch):
+                    del self._sender_ep_instance_map[previous]
+            for cache in (self._incompatible_peers, self._context_first_incompatible_peers):
+                for previous in tuple(cache):
+                    old_base, old_epoch = _split_sleep_epoch(previous.partition("#")[2])
+                    if old_base == base and old_epoch < epoch:
+                        del cache[previous]
+            if epoch:
+                epochs[base] = epoch
 
     def _get_sender_info(self, params: DisaggregatedParams) -> RankInfo:
         info_endpoint = self._extract_info_endpoint(params)
+        _, _, instance_name = info_endpoint.partition("#")
+        if instance_name:
+            self._reject_stale_sender(instance_name)
         if info_endpoint in self._incompatible_peers:
             # Known-incompatible peer: fail fast without another
             # REQUEST_INSTANCE_INFO round-trip or re-validation.
@@ -5149,7 +5221,6 @@ class Receiver(ReceiverBase):
             logger.info(f"Registering peer in first request to endpoint '{info_endpoint}'")
             # A resumed instance may bind a port previously used by another
             # registration. Keep its generation in the cache key and verify it.
-            _, _, instance_name = info_endpoint.partition("#")
             messenger = ZMQMessenger(mode="DEALER", endpoint=info_endpoint)
             deadline = time.monotonic() + self._rank_info_timeout_s
             try:
@@ -5219,6 +5290,9 @@ class Receiver(ReceiverBase):
                 if instance_name and instance_name != sender_info.instance_name:
                     raise ValueError("RankInfo belongs to a different KV registration generation")
                 validate_protocol_version(sender_info)
+                if instance_name or getattr(self, "_sender_epochs", None):
+                    self._reject_stale_sender(sender_info.instance_name)
+                    self._advance_sender_epoch(info_endpoint, sender_info.instance_name)
                 self._registrar.validate_bounded_replay_compatible(sender_info)
                 MambaPolicy.validate_peer_compatible(
                     self._registrar.self_rank_info,
@@ -6665,6 +6739,13 @@ class RankInfoServer:
         self.shutdown()
 
 
+def in_standby_fleet() -> bool:
+    return bool(os.getenv("TRTLLM_SWITCH_TOPOLOGY")) or os.getenv("TRTLLM_STANDBY_ROLE") in (
+        "active",
+        "standby",
+    )
+
+
 def _create_nixl_agent(
     name: str,
     rank: int,
@@ -6675,7 +6756,18 @@ def _create_nixl_agent(
     num_workers: Optional[int] = None,
     enable_numa_affinity: bool = False,
 ) -> NixlTransferAgent:
-    num_threads = int(os.environ.get("TRTLLM_NIXL_NUM_THREADS", "8"))
+    # Dedicated UCX workers only progress split transfers. After a peer disconnects,
+    # their asynchronous endpoint closes can retain one socket per worker per wake.
+    # Preserve background progress on the shared workers of a switching fleet.
+    shared_progress = in_standby_fleet() and (
+        not hasattr(NixlTransferAgent, "normalize_backend") or _ucx_peer_refresh_supported()
+    )
+    num_threads = int(os.environ.get("TRTLLM_NIXL_NUM_THREADS", "0" if shared_progress else "8"))
+    if shared_progress and num_threads != 0:
+        raise ValueError(
+            "Warm standby with NIXL UCX requires TRTLLM_NIXL_NUM_THREADS=0 "
+            "(shared progress) on every communicating worker"
+        )
     normalize = getattr(NixlTransferAgent, "normalize_backend", None)
     raw_backend = os.environ.get("TRTLLM_NIXL_KVCACHE_BACKEND", "UCX")
     backend = normalize(raw_backend) if normalize is not None else "UCX"
@@ -6757,7 +6849,7 @@ class TransferWorkerConfig:
     agent_enable_numa_affinity: bool = False
     rank_info_auth_key: Optional[bytes] = field(default=None, repr=False)
     recovery_fatal_callback: Optional[Callable[[QuiescenceFatalEvent], None]] = None
-    # Set only when replacing the original agent following a KV unmap.
+    # Identifies a managed launch or an agent rebuilt after a KV unmap.
     generation: str = ""
 
 

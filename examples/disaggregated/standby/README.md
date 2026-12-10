@@ -9,6 +9,8 @@ This example runs two generation jobs on the same allocation. It uses one GPU to
 
 Start with a working PyTorch disaggregated fleet. Configure its persistent etcd cluster and worker registration, and enable its coordinator management listener. The supervisor needs to reach that listener and each worker's management endpoint. Provision the same `TRTLLM_RUNTIME_CONTROL_API_KEY` on the coordinator, supervisors, and managed workers. Set `TRTLLM_SWITCH_TOPOLOGY` to the path of `topology.json` on the coordinator **and fleet workers** before starting the fleet.
 
+Python/NIXL UCX uses a shared progress worker for switching fleets. Leave `TRTLLM_NIXL_NUM_THREADS` unset or set it to `0` on every communicating worker, including the persistent context worker. Dedicated UCX workers can retain TCP connections from retired peer generations until another split transfer progresses them. Benchmark both contiguous and fragmented KV transfers when calibrating the fleet. Shared-worker progress can reduce throughput for highly fragmented transfers.
+
 The numeric values below illustrate the schema. Replace the UUID and addresses with the deployment inventory. Measure cold-start and wake peaks separately per physical GPU in bytes, add a reserve for variability, and list the tags the standby worker actually releases. Measure each profile's usable KV tokens and the concurrency at which throughput overtakes the latency profile at the intended sequence lengths.
 
 `topology.json`

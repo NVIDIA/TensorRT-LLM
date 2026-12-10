@@ -128,7 +128,10 @@ class ZMQMessenger(MessengerInterface):
 
     def send(self, messages: list[bytes], recipient: Optional[bytes] = None) -> None:
         if self._mode == "DEALER" and self._generation_frame:
-            messages = [self._generation_frame, *messages]
+            # A peer may publish its next registration while another thread holds this dealer.
+            with self._lock:
+                self._socket.send_multipart([self._generation_frame, *messages])
+            return
         if recipient:
             self._socket.send_multipart([recipient] + messages)
         else:
@@ -148,10 +151,14 @@ class ZMQMessenger(MessengerInterface):
         """
         if self._mode != "DEALER":
             raise ValueError("try_send requires a DEALER socket")
-        if self._generation_frame:
-            messages = [self._generation_frame, *messages]
         try:
-            self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
+            if self._generation_frame:
+                with self._lock:
+                    self._socket.send_multipart(
+                        [self._generation_frame, *messages], flags=zmq.DONTWAIT
+                    )
+            else:
+                self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
         except zmq.Again:
             return False
         return True

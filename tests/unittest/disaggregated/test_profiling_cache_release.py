@@ -265,3 +265,130 @@ def test_resident_sender_rejects_previous_registration_and_queued_publication():
         b"dealer", [b"REQUEST_DATA", old.to_bytes(), b"x" * _KV_RESULT_REPORT_TOKEN_BYTES]
     )
     sender._save_peer_req_info.assert_not_called()
+
+
+def test_resident_dealers_release_superseded_generations():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
+    from tensorrt_llm._torch.disaggregation.native.transfer import Receiver
+
+    sender = object.__new__(Sender)
+    sender._shutdown = True
+    sender._sessions_lock = threading.Lock()
+    sender._thread_local = threading.local()
+    sender._dealers = {}
+    receiver = object.__new__(Receiver)
+    receiver._shutdown = True
+    receiver._sessions_lock = threading.Lock()
+    receiver._dealers = {}
+
+    def round_trip(get_dealer, endpoint):
+        dealer = get_dealer(endpoint)
+        dealer.send([b"probe"])
+        assert dealer.receive(timeout_ms=2000) == [b"ack"]
+        return dealer
+
+    previous = []
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            for epoch in range(4):
+                generation = f"peer_e{epoch}_"
+                with ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", generation=generation) as peer:
+                    peer.start_listener(lambda message: peer.send([message[0], b"ack"]))
+                    handles = [
+                        round_trip(receiver._get_or_connect_dealer, peer.endpoint),
+                        round_trip(sender._get_or_connect_dealer, peer.endpoint),
+                        worker.submit(
+                            round_trip, sender._get_or_connect_thread_dealer, peer.endpoint
+                        ).result(),
+                    ]
+                    assert len(receiver._dealers) == len(sender._dealers) == 1
+                    for old in previous:
+                        assert old._context.closed
+                    previous = handles
+                    if epoch == 0:
+                        stale = peer.endpoint
+            with pytest.raises(RuntimeError, match="retired"):
+                receiver._get_or_connect_dealer(stale)
+            worker.submit(handles[2].stop).result()
+    finally:
+        for dealer in previous:
+            dealer.stop()
+
+
+def test_cold_restart_on_same_port_forces_new_rank_info():
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.disaggregation.native import transfer
+
+    receiver = object.__new__(transfer.Receiver)
+    receiver._shutdown = True
+    receiver._sessions_lock = threading.Lock()
+    receiver._rank_info_timeout_s = 0.25
+    receiver._rank_info_auth_key = None
+    receiver._registrar = Mock()
+    receiver._sender_ep_instance_map = {}
+    receiver._incompatible_peers = {}
+    receiver._context_first_incompatible_peers = {}
+
+    from tensorrt_llm._torch.disaggregation.native.rank_info import NATIVE_TRANSFER_PROTOCOL_VERSION
+
+    def rank_info(raw):
+        return Mock(
+            instance_name=raw.decode(),
+            sender_endpoints=[],
+            protocol_version=NATIVE_TRANSFER_PROTOCOL_VERSION,
+        )
+
+    with (
+        patch.object(transfer.RankInfo, "from_bytes", side_effect=rank_info),
+        patch.object(transfer.MambaPolicy, "validate_peer_compatible"),
+        patch.object(transfer.AttentionPolicy, "validate_peer_compatible"),
+    ):
+        port = 0
+        for instance in ("old-launch", "new-launch"):
+            info = Mock()
+            info.to_bytes.return_value = instance.encode()
+            server = transfer.RankInfoServer(info, "127.0.0.1", port, generation=instance)
+            try:
+                endpoint = server.endpoint
+                port = int(endpoint.partition("#")[0].rsplit(":", 1)[1])
+                params = SimpleNamespace(ctx_info_endpoint=endpoint)
+                assert receiver._get_sender_info(params).instance_name == instance
+                assert list(receiver._sender_ep_instance_map) == [endpoint]
+                if instance == "old-launch":
+                    stale = params
+                else:
+                    with pytest.raises(transfer.RankInfoAuthenticationError, match="timed out"):
+                        receiver._get_sender_info(stale)
+            finally:
+                server.shutdown()
+
+
+def test_standby_fleet_uses_shared_ucx_progress(monkeypatch):
+    from tensorrt_llm._torch.disaggregation.native import transfer
+
+    agent = Mock()
+    agent.normalize_backend.side_effect = lambda backend: backend
+    monkeypatch.setattr(transfer, "NixlTransferAgent", agent)
+    for var in (
+        "TRTLLM_SWITCH_TOPOLOGY",
+        "TRTLLM_STANDBY_ROLE",
+        "TRTLLM_NIXL_KVCACHE_BACKEND",
+        "TRTLLM_NIXL_NUM_THREADS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    def make():
+        transfer._create_nixl_agent("peer", 0, 1)
+        return agent.call_args.kwargs["num_threads"]
+
+    assert make() == 8
+    monkeypatch.setenv("TRTLLM_SWITCH_TOPOLOGY", "/etc/fleet.json")
+    assert make() == 0
+    monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", "8")
+    with pytest.raises(ValueError, match="requires TRTLLM_NIXL_NUM_THREADS=0"):
+        make()
+    monkeypatch.setenv("TRTLLM_NIXL_KVCACHE_BACKEND", "LIBFABRIC")
+    assert make() == 8

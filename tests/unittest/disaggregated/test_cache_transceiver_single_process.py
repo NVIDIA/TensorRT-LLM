@@ -2143,10 +2143,13 @@ def test_cache_transceiver_deferred_gen_receive(monkeypatch) -> None:
 
 
 @pytest.mark.timeout(90)
-def test_kv_transfer_after_sleep_with_resident_peer():
+def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch):
     """Transfer in both directions through a resumed agent and replay a graph over its KV VA."""
     from tensorrt_llm._torch.virtual_memory import RestoreMode
 
+    monkeypatch.delenv("TRTLLM_STANDBY_ROLE", raising=False)
+    monkeypatch.delenv("TRTLLM_SWITCH_TOPOLOGY", raising=False)
+    monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", "0")
     managers = [
         _create_managers_for_instance(1, 1, False, False, True, num_layers=1)[0] for _ in range(2)
     ]
@@ -2158,7 +2161,10 @@ def test_kv_transfer_after_sleep_with_resident_peer():
         for manager in managers:
             (peer,) = create_instance_transceivers(1, 1, False, [manager], config, False)
             cleanup.callback(peer.shutdown)
+            expected_generation = peer._instance_name if peers else ""
+            assert peer._context_info_endpoint.partition("#")[2] == expected_generation
             peers.append(peer)
+            monkeypatch.setenv("TRTLLM_STANDBY_ROLE", "standby")
         # Capture a read from the native V2 pool. The same graph reads remapped
         # pages after wake and cannot be repaired by updating a Python reference.
         pool = managers[1].get_buffers(0, kv_layout="HND")
