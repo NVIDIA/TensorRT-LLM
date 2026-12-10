@@ -157,7 +157,7 @@ def _build_wan_accuracy_cases():
     cases = []
     for model in WAN_MODEL_SPECS:
         for profile_id, features in WAN_FEATURE_PROFILES:
-            if model.id != "wan21" and features.quantization is not None:
+            if model.id != "wan21" and features.quantization != "none":
                 continue
             _validate_single_feature_config(
                 features,
