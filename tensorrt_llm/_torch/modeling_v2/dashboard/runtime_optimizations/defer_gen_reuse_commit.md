@@ -1,0 +1,20 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# KV Prefix Reuse — `defer_gen_reuse_commit`
+
+## Introduction
+
+Defers radix-tree block-reuse commit on disaggregated generation workers (`RuntimeHooks.defer_gen_reuse_commit=True`) until after the GPU forward pass is launched, hiding host-side KV prefix tree insertion overhead behind GPU execution.
+
+## Adoption Statistics
+
+- **Models**: 1/13 (7.7%)
+- **Targets**: 1/49 (2.0%)
+- **Score**: 0.097
+- **Adopted by**:
+  - `minimax_m3` (1): `minimax_m3_1_flash_nvfp4__sm_107__dep`
+
+## Implementation Differences
+
+- Activated on `m3_1/dep` when `runtime_hooks_compat` supports the hook and `m31` runtime hooks are enabled, removing prefix-commit CPU latency from the critical pre-forward launch gap on DEP generation workers.

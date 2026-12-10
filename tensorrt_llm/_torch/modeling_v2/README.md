@@ -17,7 +17,7 @@ forward pass, so it can be optimized without affecting any other model.
 The [code rules](CODE_RULES.md) say what Modeling V2 code has to satisfy when it
 merges. They apply when a pull request is cleaned up for merging, not while the
 code is being written and its performance explored. The
-[optimization dashboard](DASHBOARD.md) tracks which runtime, kernel, and
+[optimization dashboard](dashboard/README.md) tracks which runtime, kernel, and
 load-balancing optimizations each family and ModelCore uses.
 
 ## Using it
