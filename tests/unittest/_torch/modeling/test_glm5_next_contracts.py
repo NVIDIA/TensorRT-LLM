@@ -2154,6 +2154,42 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     )
     assert torch.equal(layer0.dense_mlp.gate_up_proj.weight.data, torch.cat([gate_w, up_w], dim=0))
 
+    # NVFP4 gate_up_proj stages coupled (weight, weight_scale) across halves without requiring
+    # input_scale (dynamic quant), then allows a later scalar-only weight_scale_2 bucket.
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    nvfp4_proj = layer0.dense_mlp.gate_up_proj
+    nvfp4_proj.quant_config = QuantConfig(quant_algo=QuantAlgo.NVFP4)
+    nvfp4_proj.calls.clear()
+    model.pre_reload_weights()
+    _reload(
+        {
+            "model.layers.0.dense_mlp.gate_proj.weight": "ngw",
+            "model.layers.0.dense_mlp.gate_proj.weight_scale": "ngs",
+        },
+        {"ngw": gate_w, "ngs": torch.ones((2, 1), dtype=torch.uint8)},
+    )
+    assert len(nvfp4_proj.calls) == 0
+    _reload(
+        {
+            "model.layers.0.dense_mlp.up_proj.weight": "nuw",
+            "model.layers.0.dense_mlp.up_proj.weight_scale": "nus",
+        },
+        {"nuw": up_w, "nus": torch.ones((2, 1), dtype=torch.uint8)},
+    )
+    assert len(nvfp4_proj.calls) == 1
+    _reload(
+        {
+            "model.layers.0.dense_mlp.gate_proj.weight_scale_2": "ngs2",
+            "model.layers.0.dense_mlp.up_proj.weight_scale_2": "nus2",
+        },
+        {"ngs2": torch.tensor(1.0), "nus2": torch.tensor(2.0)},
+    )
+    assert len(nvfp4_proj.calls) == 2
+    model.post_load_weights()
+    nvfp4_proj.quant_config = None
+
     model.pre_reload_weights()
     part_a = torch.full((2, 4), 8.0, dtype=torch.bfloat16)
     part_b = torch.full((2, 4), 9.0, dtype=torch.bfloat16)

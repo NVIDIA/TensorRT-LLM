@@ -644,9 +644,10 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         return torch.device("cuda", torch.cuda.current_device())
 
     def pre_reload_weights(self) -> None:
-        staging = self.__dict__.get("_partial_fused_staging")
-        if staging:
-            staging.clear()
+        for name in ("_partial_fused_staging", "_partial_fused_written"):
+            state = self.__dict__.get(name)
+            if state:
+                state.clear()
 
     def post_load_weights(self) -> None:
         staging = self.__dict__.get("_partial_fused_staging")
@@ -930,22 +931,27 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                     and fused_quant is not None
                     and fused_quant.quant_algo == QuantAlgo.NVFP4
                 ):
-                    # NVFP4 gate/up finalize couples both halves' scales, so stage
-                    # until all required tensors for both parts have arrived.
-                    req_nvfp4 = {"weight", "weight_scale", "weight_scale_2", "input_scale"}
+                    # NVFP4 gate/up finalize concatenates both halves' block scales, so
+                    # write both halves' packed weights and block scales together. The
+                    # per-tensor scales (weight_scale_2, input_scale) have no partner:
+                    # they go with that write, or alone once this update has written the
+                    # group (omitted input_scale selects dynamic activation quantization).
+                    coupled = {"weight", "weight_scale"}
                     staging = self.__dict__.setdefault("_partial_fused_staging", {})
+                    written = self.__dict__.setdefault("_partial_fused_written", set())
                     key = (owner, fused_path)
                     group_state = staging.setdefault(key, {})
                     for pos, part_dict in parts.items():
                         slot = group_state.setdefault(pos, {})
                         for label, tensor in part_dict.items():
                             slot[label] = tensor.detach().cpu().clone()
-                    if all(
-                        req_nvfp4 <= group_state.get(i, {}).keys() for i in range(expected_parts)
+                    slots = [group_state.get(i, {}) for i in range(expected_parts)]
+                    if all(coupled <= s.keys() for s in slots) or (
+                        key in written and not any(coupled & s.keys() for s in slots)
                     ):
-                        ready = [group_state[i] for i in range(expected_parts)]
-                        staging.pop(key, None)
-                        load_linear(fused_path, ready)
+                        staging.pop(key)
+                        written.add(key)
+                        load_linear(fused_path, slots)
                     continue
                 if (
                     not allow_partial_loading
