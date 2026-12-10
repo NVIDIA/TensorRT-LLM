@@ -1997,6 +1997,8 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         self._share: Optional[NodeShare] = None
         # An importer's checkpoint rows until its owner marks the table ready.
         self._share_source: Optional[Dict] = None
+        if os.environ.get("TRTLLM_ENGRAM_DISABLE_NODE_SHARE", "0") == "1":
+            share_key = None
         if share_key is not None:
             self._share_spec = (
                 f"{share_key} heads {self.num_heads} rows {self.num_embeddings} "
