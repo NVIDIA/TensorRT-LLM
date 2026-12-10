@@ -97,6 +97,7 @@ _CLEARED_ENV_VARS = (
     # With a runtime-control key, the GPU memory monitor's full mode adds GET /memory_report.
     "TLLM_MEM_MONITOR",
     "TRTLLM_RUNTIME_CONTROL_API_KEY",
+    "TRTLLM_PROMPT_EMBEDS_MAX_BYTES",
 )
 
 
@@ -123,6 +124,8 @@ class AggConfig:
     # Attached frontend of a multi-frontend server: registers the launcher
     # forwarding routes ahead of the local handlers, which they shadow.
     multi_frontend_attached: bool = False
+    enable_prompt_embeds: bool = False  # OpenAIServer(enable_prompt_embeds=...)
+    hidden_size: Optional[int] = None  # written to the fake config.json when set
 
 
 @dataclass(frozen=True)
@@ -187,7 +190,7 @@ class ServeTestEnv:
 
     # -- builders ---------------------------------------------------------
 
-    def _write_fake_checkpoint(self, model_type: str) -> Path:
+    def _write_fake_checkpoint(self, model_type: str, hidden_size: Optional[int] = None) -> Path:
         """A directory with only a config.json, so load_pretrained_config works.
 
         No tokenizer files are written: they would make AutoProcessor succeed
@@ -199,6 +202,10 @@ class ServeTestEnv:
             "beam": {"model_type": "beam", "architectures": ["BeamForCausalLM"]},
             "llama": {"model_type": "llama", "architectures": ["LlamaForCausalLM"]},
             "gpt_oss": {"model_type": "gpt_oss", "architectures": ["GptOssForCausalLM"]},
+            "qwen2_vl": {
+                "model_type": "qwen2_vl",
+                "architectures": ["Qwen2VLForConditionalGeneration"],
+            },
             # The composite checkpoint shape: a bare kimi_k3 config loads as its
             # kimi_linear text config and resolves to that model type instead.
             "kimi_k3": {
@@ -212,7 +219,10 @@ class ServeTestEnv:
                 "vision_config": {"model_type": "moonvit"},
             },
         }
-        (model_dir / "config.json").write_text(json.dumps(configs[model_type]))
+        config = dict(configs[model_type])
+        if hidden_size is not None:
+            config["hidden_size"] = hidden_size
+        (model_dir / "config.json").write_text(json.dumps(config))
         return model_dir
 
     def build_openai_server(self, config: AggConfig) -> OpenAIServer:
@@ -222,7 +232,7 @@ class ServeTestEnv:
             os.environ[name] = value
 
         args = FakeLlmArgs(
-            model=str(self._write_fake_checkpoint(config.model_type)),
+            model=str(self._write_fake_checkpoint(config.model_type, config.hidden_size)),
             return_perf_metrics=config.return_perf_metrics,
             perf_metrics_output_dir=(
                 str(self.tmp_dir / "perf") if config.perf_metrics_output_dir else None
@@ -286,6 +296,7 @@ class ServeTestEnv:
             ),
             enable_checkpoint_mode=config.checkpoint,
             multi_frontend_serving=multi_frontend_serving,
+            enable_prompt_embeds=config.enable_prompt_embeds,
         )
         self._servers.append(server)
         return server
