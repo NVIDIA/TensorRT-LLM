@@ -2271,6 +2271,98 @@ def test_control_stats_mm_key_roundtrip_preserves_non_digest_hashes() -> None:
     assert rt_keys[2] == {"type": "mm_key", "start_offset": 2, "hash": digest32.hex()}
 
 
+def test_control_kv_events_preserve_v2_sha256_hex_hashes(
+    live_control: tuple[_Worker, str, bytes, ZmqControlClient],
+) -> None:
+    from tensorrt_llm._utils import KVCacheEventSerializer
+
+    worker, addr, key, _ = live_control
+    parent_hex = bytes(range(32)).hex()
+    block_hex = bytes(range(32, 64)).hex()
+    removed_hex = bytes(range(64, 96)).hex()
+    updated_hex = bytes(range(96, 128)).hex()
+
+    class KVCacheStoredData:
+        def __init__(self, parent_hash, blocks):
+            self.parent_hash = parent_hash
+            self.blocks = blocks
+
+    class KVCacheRemovedData:
+        def __init__(self, block_hashes):
+            self.block_hashes = block_hashes
+
+    class KVCacheUpdatedData:
+        def __init__(self, block_hash, cache_level, priority):
+            self.block_hash = block_hash
+            self.cache_level = cache_level
+            self.priority = priority
+
+    worker._kv_cache_events_serializer = lambda ev: json.dumps(KVCacheEventSerializer.serialize(ev))
+    worker.events = [
+        SimpleNamespace(
+            event_id=0,
+            window_size=0,
+            attention_dp_rank=0,
+            hash_algo="v2_sha256",
+            data=KVCacheStoredData(
+                parent_hex,
+                [
+                    SimpleNamespace(
+                        block_hash=block_hex,
+                        tokens=[],
+                        cache_salt=None,
+                        cache_level=0,
+                        priority=50,
+                        mm_keys=[],
+                    )
+                ],
+            ),
+        ),
+        SimpleNamespace(
+            event_id=1,
+            window_size=0,
+            attention_dp_rank=0,
+            hash_algo="v2_sha256",
+            data=KVCacheRemovedData([removed_hex]),
+        ),
+        SimpleNamespace(
+            event_id=2,
+            window_size=0,
+            attention_dp_rank=0,
+            hash_algo="v2_sha256",
+            data=KVCacheUpdatedData(updated_hex, SimpleNamespace(old_value=0, new_value=1), None),
+        ),
+    ]
+    proxy = _proxy("auto", key)
+    proxy._connect_control(addr, key)
+    try:
+        events = proxy.get_kv_events(timeout=2.0)
+        assert len(events) == 3
+        stored, removed, updated = events
+        assert stored["hash_algo"] == "v2_sha256"
+        assert stored["data"]["parent_hash"] == parent_hex
+        assert stored["data"]["blocks"][0]["block_hash"] == block_hex
+        assert removed["data"]["block_hashes"] == [removed_hex]
+        assert updated["data"]["block_hash"] == updated_hex
+        assert updated["data"]["cache_level"] == {
+            "type": "event_diff",
+            "old_value": 0,
+            "new_value": 1,
+        }
+        from tensorrt_llm.executor.zmq_wire.control_stats import kv_event_from_native
+
+        with pytest.raises(ValueError, match="cannot mix 64-bit integer and byte block hashes"):
+            kv_event_from_native(
+                {
+                    "event_id": 3,
+                    "window_size": 0,
+                    "data": {"type": "removed", "block_hashes": [0, removed_hex]},
+                }
+            )
+    finally:
+        proxy.shutdown()
+
+
 @pytest.mark.parametrize("action", ["suppress", "terminate"])
 def test_non_streaming_prompt_echo_hook_withhold_keeps_nonnegative_length(
     monkeypatch: pytest.MonkeyPatch, action: str

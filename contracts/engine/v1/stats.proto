@@ -230,6 +230,8 @@ message KvStoredBlock {
   int32 priority = 6;
   // Multimodal keys of the block.
   repeated KvMmKey mm_keys = 7;
+  // Variable-width block hash digest (e.g. 32 B SHA-256 under v2_sha256); unset for 64-bit hashes.
+  optional bytes block_hash_bytes = 8;
 }
 
 // Payload of KV_EVENT_KIND_CREATED.
@@ -244,11 +246,15 @@ message KvEventStored {
   optional fixed64 parent_hash = 1;
   // Stored blocks in prefix-chain order (the parent of blocks[i] is blocks[i-1]).
   repeated KvStoredBlock blocks = 2;
+  // Variable-width parent block hash digest (v2_sha256); unset for root or 64-bit hashes.
+  optional bytes parent_hash_bytes = 3;
 }
 
 // Payload of KV_EVENT_KIND_REMOVED.
 message KvEventRemoved {
   repeated fixed64 block_hashes = 1;
+  // Variable-width removed block hash digests (v2_sha256); empty for 64-bit hashes.
+  repeated bytes block_hash_bytes = 2;
 }
 
 // Change of an integer field (mirrors native KVCacheEventDiff<SizeType32>).
@@ -264,6 +270,8 @@ message KvEventUpdated {
   KvEventIntDiff cache_level = 2;
   // Priority change; unset = unchanged.
   KvEventIntDiff priority = 3;
+  // Variable-width updated block hash digest (v2_sha256); unset for 64-bit hashes.
+  optional bytes block_hash_bytes = 4;
 }
 
 // Payload of KV_EVENT_KIND_ALL_CLEARED (explicit marker that the whole pool was cleared).

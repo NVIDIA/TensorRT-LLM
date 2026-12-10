@@ -144,10 +144,24 @@ def iteration_stats_to_native(msg: stats_pb2.IterationStats) -> dict:
     return row
 
 
+def _encode_block_hash(value: object) -> tuple[int | None, bytes | None]:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value, None
+    if isinstance(value, (bytes, bytearray)):
+        return None, bytes(value)
+    if isinstance(value, str):
+        return None, bytes.fromhex(value)
+    raise TypeError(f"Unsupported KV block hash type: {type(value).__name__}")
+
+
 def _encode_stored_block(data: dict, *, skip_mm_keys: bool = False) -> stats_pb2.KvStoredBlock:
-    msg = stats_pb2.KvStoredBlock(
-        block_hash=data["block_hash"], cache_level=data["cache_level"], priority=data["priority"]
-    )
+    hash_u64, hash_bytes = _encode_block_hash(data["block_hash"])
+    msg = stats_pb2.KvStoredBlock(cache_level=data["cache_level"], priority=data["priority"])
+    if hash_bytes is not None:
+        msg.block_hash_bytes = hash_bytes
+    else:
+        assert hash_u64 is not None
+        msg.block_hash = hash_u64
     for field in ("lora_id", "cache_salt"):
         if data.get(field) is not None:
             setattr(msg, field, data[field])
@@ -227,7 +241,12 @@ def kv_event_from_native(row: dict, *, native_event: object = None) -> stats_pb2
     elif kind == "stored":
         msg.stored.SetInParent()
         if data["parent_hash"] is not None:
-            msg.stored.parent_hash = data["parent_hash"]
+            parent_u64, parent_bytes = _encode_block_hash(data["parent_hash"])
+            if parent_bytes is not None:
+                msg.stored.parent_hash_bytes = parent_bytes
+            else:
+                assert parent_u64 is not None
+                msg.stored.parent_hash = parent_u64
         native_blocks = (
             getattr(getattr(native_event, "data", None), "blocks", None)
             if native_event is not None and not isinstance(native_event, dict)
@@ -247,9 +266,23 @@ def kv_event_from_native(row: dict, *, native_event: object = None) -> stats_pb2
                 block_msg = _encode_stored_block(block)
             msg.stored.blocks.append(block_msg)
     elif kind == "removed":
-        msg.removed.block_hashes.extend(data["block_hashes"])
+        msg.removed.SetInParent()
+        for bh in data["block_hashes"]:
+            bh_u64, bh_bytes = _encode_block_hash(bh)
+            if bh_bytes is not None:
+                msg.removed.block_hash_bytes.append(bh_bytes)
+            else:
+                assert bh_u64 is not None
+                msg.removed.block_hashes.append(bh_u64)
+        if msg.removed.block_hashes and msg.removed.block_hash_bytes:
+            raise ValueError("KvEventRemoved cannot mix 64-bit integer and byte block hashes")
     elif kind == "updated":
-        msg.updated.block_hash = data["block_hash"]
+        bh_u64, bh_bytes = _encode_block_hash(data["block_hash"])
+        if bh_bytes is not None:
+            msg.updated.block_hash_bytes = bh_bytes
+        else:
+            assert bh_u64 is not None
+            msg.updated.block_hash = bh_u64
         for field in ("cache_level", "priority"):
             if diff := data.get(field):
                 getattr(msg.updated, field).CopyFrom(
@@ -275,7 +308,9 @@ def _decode_stored_block(block: stats_pb2.KvStoredBlock) -> dict:
         keys.append(decoded)
     data = {
         "type": "stored_block",
-        "block_hash": block.block_hash,
+        "block_hash": (
+            block.block_hash_bytes.hex() if block.HasField("block_hash_bytes") else block.block_hash
+        ),
         "tokens": [
             {"type": "unique_token", "token_id": t.token_id, "token_extra_id": t.token_extra_id}
             for t in block.tokens
@@ -297,12 +332,25 @@ def kv_event_to_native(msg: stats_pb2.KvEvent) -> dict:
         data["num_blocks_per_cache_level"] = list(msg.created.num_blocks_per_cache_level)
     elif kind == "stored":
         stored = msg.stored
-        data["parent_hash"] = stored.parent_hash if stored.HasField("parent_hash") else None
+        if stored.HasField("parent_hash_bytes"):
+            data["parent_hash"] = stored.parent_hash_bytes.hex()
+        elif stored.HasField("parent_hash"):
+            data["parent_hash"] = stored.parent_hash
+        else:
+            data["parent_hash"] = None
         data["blocks"] = [_decode_stored_block(block) for block in stored.blocks]
     elif kind == "removed":
-        data["block_hashes"] = list(msg.removed.block_hashes)
+        data["block_hashes"] = (
+            [h.hex() for h in msg.removed.block_hash_bytes]
+            if msg.removed.block_hash_bytes
+            else list(msg.removed.block_hashes)
+        )
     elif kind == "updated":
-        data["block_hash"] = msg.updated.block_hash
+        data["block_hash"] = (
+            msg.updated.block_hash_bytes.hex()
+            if msg.updated.HasField("block_hash_bytes")
+            else msg.updated.block_hash
+        )
         for field in ("cache_level", "priority"):
             data[field] = None
             if msg.updated.HasField(field):
