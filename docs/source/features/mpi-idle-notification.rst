@@ -402,6 +402,10 @@ A context send that only the KV cache transceiver tracks does not keep the
 group busy: as without notification, the leader's request fetch then waits no
 longer than the transfer poll interval (``kv_transfer_poll_interval_ms``), the
 followers park until it returns, and the next pass reaps the completed sends.
+Where the group's idle loop paces on KV-transfer progress instead (a group
+pace, set up with this policy when the transceiver signals its progress), such
+a send keeps the group busy: no rank parks for request arrival, and the pace,
+which each completed transfer ends, reaps the send as it completes.
 The vote is not added to the active-request path and adds no polling timer.
 
 The built-in NGram drafter and its built-in NGram pool are supported: draft
