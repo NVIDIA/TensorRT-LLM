@@ -15,10 +15,10 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.mega_moe import (
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.mega_moe import (
     build_megamoe_shared_expert_weight_layout,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.registry import (
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.registry import (
     MOE_IMPL_TO_NICKNAME,
     MOE_LAYOUT_NICKNAMES,
     MOE_METHOD_TO_NICKNAME,
@@ -26,7 +26,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.registry import (
     build_moe_weight_layout,
     resolve_moe_layout_nickname,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.spec import (
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.spec import (
     prepare_logical_fc1,
     prepare_logical_fc2,
 )

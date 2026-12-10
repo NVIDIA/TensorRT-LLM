@@ -18,7 +18,7 @@ Layout steps consume one tensor. The shard preparation helpers slice and pad
 column-parallel or row-parallel checkpoint tensors before those steps run.
 Joint transforms explicitly consume and return a weight/scale pair.
 Domain-specific layout bundles (such as ``MoEWeightLayout`` in
-``catalog/weight_layout/moe/spec.py``) build on top of these primitives and
+``weight_layout/moe/spec.py``) build on top of these primitives and
 share ``layout_to_dict``, ``layout_fingerprint``, and ``layout_diff_summary``.
 """
 

@@ -24,17 +24,15 @@ from typing import Literal, cast
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout import transform as wt
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.registry import (
-    build_moe_weight_layout,
-)
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.spec import (
+from tensorrt_llm._torch.modeling_v2.weight_layout import transform as wt
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.registry import build_moe_weight_layout
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.spec import (
     MoEAlignments,
     MoEWeightLayout,
     prepare_logical_fc1,
     prepare_logical_fc2,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.trtllm_gen import (
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.trtllm_gen import (
     assert_trtllm_gen_nvfp4_weights_match_layout,
     build_trtllm_gen_nvfp4_launch_layout,
     build_trtllm_gen_nvfp4_weight_layout,

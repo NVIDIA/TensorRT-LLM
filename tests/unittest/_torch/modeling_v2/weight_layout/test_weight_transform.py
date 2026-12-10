@@ -24,17 +24,14 @@ from typing import Literal
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.common import (
+from tensorrt_llm._torch.modeling_v2.weight_layout.common import (
     DeepGemmFP8Resmooth,
     Fp8FusedShardRequant,
     deepgemm_tma_ue8m0_scale_transform,
     marlin_nvfp4_scale_transform,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.spec import (
-    MoEAlignments,
-    MoEWeightLayout,
-)
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.transform import (
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.spec import MoEAlignments, MoEWeightLayout
+from tensorrt_llm._torch.modeling_v2.weight_layout.transform import (
     AffineScale,
     BitPack,
     BitPermute,

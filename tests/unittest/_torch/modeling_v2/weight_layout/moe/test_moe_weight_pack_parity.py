@@ -27,26 +27,22 @@ import pytest
 import torch
 from torch import nn
 
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.cutlass import (
-    prepare_wfp4_a16_tp_shard,
-)
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.deepgemm import (
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutlass import prepare_wfp4_a16_tp_shard
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.deepgemm import (
     prepare_deepseek_fused_fc1_scale,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.mega_moe import (
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.mega_moe import (
     build_megamoe_shared_expert_weight_layout,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.registry import (
-    build_moe_weight_layout,
-)
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.spec import (
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.registry import build_moe_weight_layout
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.spec import (
     prepare_logical_fc1,
     prepare_logical_fc2,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.moe.trtllm_gen import (
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.trtllm_gen import (
     derive_trtllm_gen_nvfp4_scale_c,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.weight_layout.transform import tp_shard
+from tensorrt_llm._torch.modeling_v2.weight_layout.transform import tp_shard
 from tensorrt_llm._torch.moe.core.trtllm_gen import nvfp4 as core_nvfp4
 from tensorrt_llm._torch.moe.fused_moe import quantization as legacy
 from tensorrt_llm._torch.moe.fused_moe.activation import ActivationType
