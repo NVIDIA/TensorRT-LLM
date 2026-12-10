@@ -23,7 +23,7 @@ from tensorrt_llm._torch.visual_gen.executor import (
     find_free_port,
     run_diffusion_worker,
 )
-from tensorrt_llm._torch.visual_gen.output import PipelineOutput
+from tensorrt_llm._torch.visual_gen.output import PipelineOutput, _IpcMappingCache
 from tensorrt_llm.executor.ipc import ZeroMqQueue
 from tensorrt_llm.visual_gen import VisualGenArgs, VisualGenParams
 
@@ -33,13 +33,35 @@ def _producer(q, device):
     try:
         video = torch.arange(2 * 3 * 4 * 5 * 3, dtype=torch.uint8).reshape(2, 3, 4, 5, 3).to(device)
         audio = torch.randn(2, 2, 100).to(device)
-        output = PipelineOutput(video=video, audio=audio, frame_rate=24.0)
+        image = torch.randint(0, 256, (6, 7, 3), dtype=torch.uint8).to(device)
+        output = PipelineOutput(video=video, audio=audio, image=image, frame_rate=24.0)
         output.to_handle()
-        q.put(("ok", output, video.cpu(), audio.cpu()))
+        q.put(("ok", output, video.cpu(), audio.cpu(), image.cpu()))
         # Stay alive until the consumer has rebuilt the views (IPC refcount).
         q.get()
     except Exception as e:  # noqa: BLE001 - surface producer errors to the test
-        q.put(("error", repr(e), None, None))
+        q.put(("error", repr(e), None, None, None))
+
+
+def _segment_producer(to_consumer, to_producer):
+    """Share one CUDA image, then report reserved memory on each "collect".
+
+    Every local reference is dropped first; each report follows ipc_collect + empty_cache.
+    """
+    try:
+        torch.cuda.set_device(0)
+        image = torch.randint(0, 256, (64, 64, 3), dtype=torch.uint8).cuda()
+        output = PipelineOutput(image=image)
+        output.to_handle()
+        to_consumer.put(("ok", output, image.cpu()))
+        del image, output
+        while to_producer.get() == "collect":
+            torch.cuda.synchronize()
+            torch.cuda.ipc_collect()
+            torch.cuda.empty_cache()
+            to_consumer.put(("reserved", torch.cuda.memory_reserved()))
+    except Exception as e:  # noqa: BLE001 - surface producer errors to the test
+        to_consumer.put(("error", repr(e), None))
 
 
 class TestExecutorSharedTensorIPC(unittest.TestCase):
@@ -49,7 +71,7 @@ class TestExecutorSharedTensorIPC(unittest.TestCase):
         try:
             producer = mp.Process(target=_producer, args=(q, device))
             producer.start()
-            status, output, ref_video, ref_audio = q.get(timeout=120)
+            status, output, ref_video, ref_audio, ref_image = q.get(timeout=120)
             self.assertEqual(status, "ok", msg=str(output))
             # Media fields cross the IPC as handle dicts, not tensors.
             self.assertIsInstance(output.video, dict)
@@ -62,6 +84,7 @@ class TestExecutorSharedTensorIPC(unittest.TestCase):
 
             self.assertTrue(torch.equal(resp.output.video.cpu(), ref_video))
             self.assertTrue(torch.equal(resp.output.audio.cpu(), ref_audio))
+            self.assertTrue(torch.equal(resp.output.image.cpu(), ref_image))
             self.assertEqual(resp.output.frame_rate, 24.0)
             producer.join()
         finally:
@@ -73,8 +96,58 @@ class TestExecutorSharedTensorIPC(unittest.TestCase):
 
     @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
     def test_roundtrip_cuda(self):
+        """The image field keeps its producer segment mapped and still rebuilds exactly."""
         torch.cuda.set_device(0)
-        self._run_roundtrip("cuda")
+        _IpcMappingCache.clear()
+        try:
+            self._run_roundtrip("cuda")
+            self.assertEqual(len(_IpcMappingCache._anchors), 1)
+        finally:
+            _IpcMappingCache.clear()
+
+    @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
+    def test_cached_mapping_keeps_the_producer_segment_allocated(self):
+        """A segment the consumer keeps mapped stays allocated in the producer.
+
+        While the consumer keeps the segment mapped, the producer must not be able to
+        cudaFree it; once the consumer lets go, it can. The producer drops its own
+        references, collects released IPC blocks and empties its cache, then reports how
+        much memory it still reserves.
+        """
+        torch.cuda.set_device(0)
+        _IpcMappingCache.clear()
+        mp.set_start_method("spawn", force=True)
+        to_consumer, to_producer = mp.Queue(), mp.Queue()
+        producer = mp.Process(target=_segment_producer, args=(to_consumer, to_producer))
+        producer.start()
+        try:
+            status, output, ref_image = to_consumer.get(timeout=120)
+            self.assertEqual(status, "ok", msg=str(output))
+            resp = DiffusionResponse(request_id=0, output=output)
+            resp.output.to_tensor()
+            self.assertTrue(torch.equal(resp.output.image.cpu(), ref_image))
+            self.assertEqual(len(_IpcMappingCache._anchors), 1)
+
+            to_producer.put("collect")
+            status, reserved = to_consumer.get(timeout=120)
+            self.assertEqual(status, "reserved")
+            self.assertGreater(reserved, 0, "producer freed a segment the consumer still maps")
+
+            _IpcMappingCache.clear()
+            to_producer.put("collect")
+            status, reserved = to_consumer.get(timeout=120)
+            self.assertEqual(status, "reserved")
+            self.assertEqual(reserved, 0, "the segment stayed held after the consumer let go")
+            to_producer.put("exit")
+            producer.join(timeout=60)
+            self.assertEqual(producer.exitcode, 0)
+        finally:
+            _IpcMappingCache.clear()
+            if producer.is_alive():
+                producer.terminate()
+            for q in (to_consumer, to_producer):
+                q.close()
+                q.join_thread()
 
     def test_restore_noop_without_handles(self):
         """A response carrying plain tensors (handle-passing off) is untouched."""

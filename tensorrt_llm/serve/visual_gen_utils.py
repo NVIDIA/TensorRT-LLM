@@ -16,6 +16,7 @@ from PIL import Image, UnidentifiedImageError
 
 from tensorrt_llm.inputs.media_io import read_allowed_local_media, sniff_media_kind
 from tensorrt_llm.logger import logger
+from tensorrt_llm.media.encoding import _B64_ALPHABET
 from tensorrt_llm.serve.openai_protocol import (
     ImageEditRequest,
     ImageGenerationRequest,
@@ -384,6 +385,85 @@ def _b64(key: str, value: str) -> bytes:
         ) from exc
 
 
+# Below this many encoded characters the CPU decode is already cheap.
+_B64_GPU_MIN_CHARS = 1 << 20
+# Per-device (lookup table, side stream) of the GPU decode.
+_b64_gpu_state: Dict[Any, Any] = {}
+
+
+def _b64_gpu_resources(torch, dev):
+    state = _b64_gpu_state.get(dev)
+    if state is None:
+        # A pool stream is created non-blocking, so the decode never waits behind
+        # (or orders) work that this process queued on the legacy default stream.
+        stream = torch.cuda.Stream(device=dev)
+        table = torch.full((256,), -1, dtype=torch.int32)
+        table[torch.frombuffer(bytearray(_B64_ALPHABET), dtype=torch.uint8).long()] = torch.arange(
+            64, dtype=torch.int32
+        )
+        with torch.cuda.stream(stream):
+            lut = table.to(dev)
+        state = _b64_gpu_state[dev] = (lut, stream)
+    return state
+
+
+def _b64decode_canonical_gpu(payload: str) -> Optional[bytes]:
+    """Decode a large, canonical base64 string on the GPU, or return None.
+
+    Only canonical input takes this path: ASCII, length a multiple of 4, every
+    character in the standard alphabet except up to two trailing ``=``, and
+    zero pad bits. For such input ``base64.b64decode(payload, validate=True)``
+    has exactly one answer, which this computes; everything else (including
+    every input the strict decoder rejects) returns None so the caller runs
+    the strict CPU decode unchanged.
+
+    The GPU path runs only when this process has already initialized CUDA
+    (``torch.cuda.is_initialized()``); it never creates a CUDA context, so an
+    API-server process that has not touched the GPU always decodes on the CPU.
+    Its kernels and its two host syncs run on a dedicated non-blocking stream,
+    so they wait only for this decode, never for other GPU work of the process.
+    A CUDA out-of-memory falls back to the CPU decode; any other error (a CUDA
+    fault in particular) propagates: it is not an input problem and must not be
+    hidden behind a silent CPU fallback.
+    """
+    n = len(payload)
+    if n < _B64_GPU_MIN_CHARS or n % 4 or not payload.isascii():
+        return None
+    try:
+        import torch
+    except ImportError:
+        return None
+    if not torch.cuda.is_initialized():
+        return None
+    raw = payload.encode("ascii")
+    pad = 2 if raw.endswith(b"==") else (1 if raw.endswith(b"=") else 0)
+    dev = torch.device("cuda", torch.cuda.current_device())
+    try:
+        lut, stream = _b64_gpu_resources(torch, dev)
+        with torch.cuda.stream(stream):
+            chars = torch.frombuffer(raw, dtype=torch.uint8).to(dev)
+            vals = lut[chars.long()]
+            if pad:
+                vals[n - pad :] = 0
+            q = vals.view(-1, 4)
+            # Any non-alphabet character (an '=' anywhere but the tail included).
+            bad = (vals < 0).any()
+            last = q[-1]
+            if pad == 1:
+                bad = bad | ((last[2] & 0x3) != 0)
+            elif pad == 2:
+                bad = bad | ((last[1] & 0xF) != 0)
+            w = (q[:, 0] << 18) | (q[:, 1] << 12) | (q[:, 2] << 6) | q[:, 3]
+            out = torch.stack(((w >> 16) & 0xFF, (w >> 8) & 0xFF, w & 0xFF), dim=1)
+            out = out.to(torch.uint8).view(-1)[: (n // 4) * 3 - pad]
+            if bool(bad.item()):
+                return None
+            return out.cpu().numpy().tobytes()
+    except torch.cuda.OutOfMemoryError:
+        logger.warning("GPU base64 decode ran out of memory; decoding on the CPU")
+        return None
+
+
 def _decode_base64_media(value: str) -> Optional[bytes]:
     payload = value
     if value.startswith("data:"):
@@ -395,6 +475,9 @@ def _decode_base64_media(value: str) -> Optional[bytes]:
             "Image edit input exceeds the per-image byte limit "
             f"before decoding ({len(payload)} encoded bytes)."
         )
+    decoded = _b64decode_canonical_gpu(payload)
+    if decoded is not None:
+        return decoded
     try:
         return base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError):

@@ -23,6 +23,7 @@ from torch.distributed.constants import default_pg_timeout
 
 from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+from tensorrt_llm._torch.visual_gen import ref_shm
 from tensorrt_llm._torch.visual_gen.batching import (
     BatchInfo,
     DynamicBatchScheduler,
@@ -45,6 +46,12 @@ if TYPE_CHECKING:
 # Timeouts (seconds) for the client-side coordinator.
 POLL_TIMEOUT = 0.01
 AWAIT_TIMEOUT = 0.05
+# Upper bound on how long the coordinator loop sleeps when nothing wakes it.
+# Request dispatch and response delivery wake the loop immediately (enqueue
+# wakes it through call_soon_threadsafe, responses through an add_reader
+# registration on the ZMQ socket's FD); this timeout only paces worker
+# liveness checks and send retries.
+SERVE_IDLE_TIMEOUT = 0.02
 THREAD_TIMEOUT = 5.0
 WORKER_TIMEOUT = 2.0
 EXT_WORKER_TEARDOWN_TIMEOUT = 30.0
@@ -388,22 +395,23 @@ class DiffusionRequest:
         Only the coordinator -> rank0 hop travels as handles: rank0 restores the
         bytes before broadcasting, because a shared-tensor handle is consumed
         exactly once and minting one for N ranks would free the block N-1 times.
+
+        Each payload goes into its own POSIX shm file (``ref_shm.put``, one
+        ``os.write``); when that fails, it takes the torch shared-tensor path
+        instead.
         """
         if self.params is None:
             return
         self.ref_handles = handles = []
         for slot in ("image_reference", "video_reference", "audio_reference"):
             for index, ref in enumerate(getattr(self.params, slot, None) or []):
-                # A read-only view: the one copy happens inside from_tensor(),
-                # which is what moves the payload into shared memory.
-                buffer = torch.frombuffer(ref.content, dtype=torch.uint8)
-                handles.append(
-                    {
-                        "slot": slot,
-                        "index": index,
-                        "handle": SharedTensorContainer.from_tensor(buffer).dump_to_dict(),
-                    }
-                )
+                handle = ref_shm.put(ref.content)
+                if handle is None:
+                    # A read-only view: the one copy happens inside from_tensor(),
+                    # which is what moves the payload into shared memory.
+                    buffer = torch.frombuffer(ref.content, dtype=torch.uint8)
+                    handle = SharedTensorContainer.from_tensor(buffer).dump_to_dict()
+                handles.append({"slot": slot, "index": index, "handle": handle})
                 ref.content = b""
         if not handles:
             self.ref_handles = None
@@ -417,8 +425,17 @@ class DiffusionRequest:
         failures = []
         for entry in self.ref_handles or []:
             try:
+                handle = entry["handle"]
+                if ref_shm.is_handle(handle):
+                    # take() unlinks the file even when the lookup below fails.
+                    try:
+                        ref = getattr(self.params, entry["slot"])[entry["index"]]
+                    finally:
+                        content = ref_shm.take(handle)
+                    ref.content = content
+                    continue
                 ref = getattr(self.params, entry["slot"])[entry["index"]]
-                container = SharedTensorContainer.from_dict(entry["handle"])
+                container = SharedTensorContainer.from_dict(handle)
                 ref.content = container.get_local_view().numpy().tobytes()
             except Exception as exc:
                 failures.append(f"{entry['slot']}[{entry['index']}]: {exc}")
@@ -1198,20 +1215,44 @@ class DiffusionRemoteClient:
             ipc_queue.close()
 
     def enqueue_requests(self, requests: List[DiffusionRequest]) -> List[int]:
-        """Enqueue requests and return their IDs."""
-        if self._worker_failure is not None:
-            raise RuntimeError(self._worker_failure)
+        """Enqueue requests and return their IDs.
 
-        req_ids = []
-        for req in requests:
-            self.pending_requests.put(req)
-            req_ids.append(req.request_id)
+        A queued request's shared-memory reference handles belong to the
+        coordinator, which sends the request. If this raises before every
+        request is queued, the handles of the requests that did not reach the
+        queue are released here; queued requests are left intact.
+        """
+        queued = 0
+        try:
+            if self._worker_failure is not None:
+                raise RuntimeError(self._worker_failure)
+            for req in requests:
+                self.pending_requests.put(req)
+                queued += 1
+        finally:
+            for req in requests[queued:]:
+                self._discard_unsent_request(req)
+
+        req_ids = [req.request_id for req in requests]
         # Record one snapshot per enqueue so a /metrics consumer sees the
         # queued-request transitions even if the dispatcher drains the queue
         # before the next poll.
         if req_ids:
             self._iter_stats.record_enqueue(self.pending_requests.qsize())
+            self._wake_serve_loop()
         return req_ids
+
+    def _wake_serve_loop(self) -> None:
+        """Wake the coordinator loop from any thread (no-op if it is gone)."""
+        loop = getattr(self, "_event_loop", None)
+        wake = getattr(self, "_serve_wake", None)
+        if loop is None or wake is None:
+            return
+        try:
+            loop.call_soon_threadsafe(wake.set)
+        except RuntimeError:
+            # The event loop is already closed; nothing left to wake.
+            pass
 
     async def await_responses(
         self, request_ids: Union[int, List[int]], timeout: Optional[float] = None
@@ -1338,19 +1379,26 @@ class DiffusionRemoteClient:
         except RuntimeError as e:
             logger.warning(f"DiffusionClient: Failed to release request {request.request_id}: {e}")
 
-    def _process_requests(self, max_requests: int = 1):
-        """Send a bounded burst before polling responses so queued peers can batch."""
+    def _process_requests(self, max_requests: int = 1) -> bool:
+        """Send a bounded burst of pending requests without blocking.
+
+        Sends at most ``max_requests`` requests so queued peers can batch.
+        Returns True when at least one request was handed to the workers;
+        False when the queue is empty, the send must be retried later, or
+        shutdown was requested.
+        """
+        sent = 0
         req = None
         try:
-            for index in range(max_requests):
+            while sent < max_requests:
                 if self._request_to_send is None:
-                    req = self.pending_requests.get(timeout=POLL_TIMEOUT if index == 0 else 0)
+                    req = self.pending_requests.get_nowait()
                     if req is None:
                         try:
                             self._send_shutdown()
                         finally:
                             self.shutdown_event.set()
-                        return
+                        return sent > 0
                     self._request_to_send = req
 
                 req = self._request_to_send
@@ -1361,6 +1409,7 @@ class DiffusionRemoteClient:
                 self._iter_stats.record_request_started(
                     req.request_id, self.pending_requests.qsize()
                 )
+                sent += 1
         except queue.Empty:
             pass
         except zmq.Again:
@@ -1374,13 +1423,18 @@ class DiffusionRemoteClient:
             self._request_to_send = None
             logger.error(f"DiffusionClient: Error sending request: {e}")
             logger.error(traceback.format_exc())
+        return sent > 0
 
-    def _process_responses(self, max_responses: int = 1):
-        """Poll once, then drain a bounded burst of already-ready responses."""
-        try:
-            for index in range(max_responses):
-                if not self.responses_ipc.poll(timeout=POLL_TIMEOUT if index == 0 else 0):
-                    break
+    def _process_responses(self):
+        """Receive and process every response that is already available.
+
+        Never blocks: the coordinator loop is woken by the response socket's
+        FD (see ``_serve_forever``), so this only drains what has arrived.
+        """
+        while True:
+            try:
+                if not self.responses_ipc.poll(timeout=0):
+                    return
                 response = self.responses_ipc.get()
                 if isinstance(response, DiffusionResponse):
                     if response.request_id == -1:
@@ -1393,8 +1447,9 @@ class DiffusionRemoteClient:
                     asyncio.run_coroutine_threadsafe(
                         self._store_response(response), self._event_loop
                     )
-        except Exception as e:
-            logger.error(f"DiffusionClient: Error processing response: {e}")
+            except Exception as e:
+                logger.error(f"DiffusionClient: Error processing response: {e}")
+                return
 
     async def _store_response(self, response: DiffusionResponse):
         """Store response in the completed_responses dict (async helper).
@@ -1497,6 +1552,9 @@ class DiffusionRemoteClient:
         # Create async primitives in this thread's event loop
         self.response_event = asyncio.Event()
         self.lock = asyncio.Lock()
+        # Set (from any thread, via _wake_serve_loop or the response socket's
+        # FD reader) whenever the coordinator loop has work to do.
+        self._serve_wake = asyncio.Event()
 
         # Signal that the event loop is ready
         self.event_loop_ready.set()
@@ -1513,14 +1571,42 @@ class DiffusionRemoteClient:
         if not self._init_ipc():
             return
 
-        while not self.shutdown_event.is_set():
-            worker_failure = self._check_worker_liveness()
-            if worker_failure is not None:
-                self._abort_worker_group(worker_failure)
-            if self._worker_failure is None:
-                self._process_requests(max_requests=self.args.batching_config.max_batch_size)
-                self._process_responses(max_responses=self.args.batching_config.max_batch_size)
-            await asyncio.sleep(0.001)  # Yield control to allow other coroutines to run
+        wake = getattr(self, "_serve_wake", None)
+        if wake is None:
+            wake = self._serve_wake = asyncio.Event()
+        response_fd = self._add_response_reader(wake)
+        max_burst = max(1, self.args.batching_config.max_batch_size)
+        try:
+            while not self.shutdown_event.is_set():
+                # Clear before processing so a wake-up that arrives while we
+                # work is kept for the next wait instead of being lost.
+                wake.clear()
+                worker_failure = self._check_worker_liveness()
+                if worker_failure is not None:
+                    self._abort_worker_group(worker_failure)
+                more = False
+                if self._worker_failure is None:
+                    # A bounded burst of requests goes out before responses are
+                    # drained, so queued peers can batch.
+                    self._process_requests(max_requests=max_burst)
+                    self._process_responses()
+                    # A request still queued behind this burst goes out in the
+                    # next pass; one the socket refused waits for the retry.
+                    more = self._request_to_send is None and not self.pending_requests.empty()
+                if self.shutdown_event.is_set():
+                    break
+                if more:
+                    await asyncio.sleep(0)
+                    continue
+                # Sleep until a request is enqueued, a response arrives on the
+                # socket, or the idle timeout paces the liveness check. This
+                # also yields to _store_response/await_responses coroutines.
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=SERVE_IDLE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self._remove_response_reader(response_fd)
 
         self._cleanup_ipc()
 
@@ -1530,6 +1616,43 @@ class DiffusionRemoteClient:
         # within one polling interval and remains bounded.
         while self._worker_failure is not None and not self._shutdown_started:
             await asyncio.sleep(POLL_TIMEOUT)
+
+    def _add_response_reader(self, wake: asyncio.Event) -> Optional[int]:
+        """Wake the coordinator loop when the response socket has activity.
+
+        ZMQ exposes a signalling FD that becomes readable whenever the socket
+        has pending internal commands (e.g. an incoming message). The socket
+        itself is still only touched from this loop's thread; the reader
+        callback only sets ``wake``. ``_process_responses`` drains every
+        available message after each wake-up, which re-arms the FD. If the FD
+        cannot be registered, the loop falls back to SERVE_IDLE_TIMEOUT
+        polling.
+        """
+        responses_ipc = getattr(self, "responses_ipc", None)
+        if responses_ipc is None:
+            # No response socket to watch: the loop wakes on its idle timeout.
+            return None
+        try:
+            responses_ipc.setup_lazily()
+            fd = responses_ipc.socket.getsockopt(zmq.FD)
+            asyncio.get_running_loop().add_reader(fd, wake.set)
+            return fd
+        except (zmq.ZMQError, OSError, ValueError, NotImplementedError) as e:
+            logger.warning(
+                f"DiffusionClient: response socket wake-up unavailable ({e}); "
+                f"polling every {SERVE_IDLE_TIMEOUT * 1000:.0f} ms"
+            )
+            return None
+
+    @staticmethod
+    def _remove_response_reader(fd: Optional[int]) -> None:
+        if fd is None:
+            return
+        try:
+            asyncio.get_running_loop().remove_reader(fd)
+        except (OSError, ValueError, RuntimeError):
+            # The FD or the loop is already gone; nothing to unregister.
+            pass
 
     def _check_worker_liveness(self) -> Optional[str]:
         if (
@@ -1658,6 +1781,7 @@ class DiffusionRemoteClient:
                     )
 
             self.pending_requests.put(None)
+            self._wake_serve_loop()
 
             if not self.background_thread.is_alive():
                 self.event_loop_ready.wait(timeout=THREAD_TIMEOUT)

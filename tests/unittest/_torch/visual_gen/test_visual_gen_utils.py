@@ -20,6 +20,7 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 import pytest
+import torch
 from fastapi import UploadFile
 from PIL import Image
 
@@ -689,6 +690,101 @@ class TestInlineMediaDecoding:
             parse_visual_gen_params(request, self._generator())
 
 
+class TestBase64MediaDecode:
+    """Large canonical base64 decodes on the GPU; the result must be exactly the
+    strict CPU decoder's, and anything non-canonical must take the CPU path."""
+
+    @staticmethod
+    def _payload(pad: int) -> str:
+        # 3 * k + (3 - pad) % 3 bytes give `pad` trailing '='.
+        n = 3 * (visual_gen_utils._B64_GPU_MIN_CHARS // 4 + 7) + (3 - pad) % 3
+        return base64.b64encode(os.urandom(n)).decode()
+
+    @pytest.mark.parametrize("pad", [0, 1, 2])
+    def test_decode_matches_strict_cpu_decode(self, pad):
+        payload = self._payload(pad)
+        assert payload.count("=") == pad
+        expected = base64.b64decode(payload, validate=True)
+        assert visual_gen_utils._decode_base64_media(payload) == expected
+        assert visual_gen_utils._decode_base64_media("data:image/png;base64," + payload) == expected
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    @pytest.mark.parametrize("pad", [0, 1, 2])
+    def test_gpu_decode_is_the_strict_decode(self, pad):
+        torch.cuda.init()  # the GPU path runs only once this process holds a CUDA context
+        payload = self._payload(pad)
+        decoded = visual_gen_utils._b64decode_canonical_gpu(payload)
+        assert decoded == base64.b64decode(payload, validate=True)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_gpu_decode_rejects_non_canonical_input(self):
+        torch.cuda.init()
+        payload = self._payload(1)
+        # Non-zero pad bits: the strict decoder accepts this, the canonical path must not.
+        last = payload[-2]
+        alphabet = visual_gen_utils._B64_ALPHABET.decode()
+        flipped = alphabet[alphabet.index(last) ^ 1]
+        non_canonical = [
+            payload[:-2] + flipped + "=",
+            payload[:100] + "=" + payload[101:],  # '=' inside the body
+            payload[:100] + "!" + payload[101:],  # outside the alphabet
+            payload[:-1],  # length not a multiple of 4
+        ]
+        for value in non_canonical:
+            assert visual_gen_utils._b64decode_canonical_gpu(value) is None
+        assert visual_gen_utils._b64decode_canonical_gpu(payload[:64]) is None  # below threshold
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_gpu_decode_does_not_wait_for_other_gpu_work(self):
+        """The decode syncs only its own stream: work this process queued on the
+        default stream (e.g. an in-process worker) must not block it."""
+        torch.cuda.init()
+        payload = self._payload(0)
+        assert visual_gen_utils._b64decode_canonical_gpu(payload) is not None  # set up
+        torch.cuda.synchronize()
+        # Calibrate a default-stream spin of about 2 s.
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        torch.cuda._sleep(10_000_000)
+        end.record()
+        end.synchronize()
+        cycles = int(10_000_000 * 2000 / max(start.elapsed_time(end), 1e-3))
+        torch.cuda._sleep(cycles)
+        decoded = visual_gen_utils._b64decode_canonical_gpu(payload)
+        busy = not torch.cuda.current_stream().query()
+        torch.cuda.synchronize()
+        assert decoded == base64.b64decode(payload, validate=True)
+        assert busy, "the decode waited for the default stream"
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_gpu_decode_falls_back_only_on_out_of_memory(self, monkeypatch):
+        """An OOM takes the CPU decode; any other failure (a CUDA fault) propagates
+        instead of being hidden behind a silent fallback."""
+        torch.cuda.init()
+        payload = self._payload(0)
+        visual_gen_utils._b64decode_canonical_gpu(payload)  # set up the device state
+
+        def fail(error):
+            def resources(torch_module, dev):
+                raise error
+
+            return resources
+
+        monkeypatch.setattr(
+            visual_gen_utils, "_b64_gpu_resources", fail(torch.cuda.OutOfMemoryError("oom"))
+        )
+        assert visual_gen_utils._b64decode_canonical_gpu(payload) is None
+        assert visual_gen_utils._decode_base64_media(payload) == base64.b64decode(payload)
+
+        monkeypatch.setattr(
+            visual_gen_utils,
+            "_b64_gpu_resources",
+            fail(RuntimeError("CUDA error: an illegal memory access was encountered")),
+        )
+        with pytest.raises(RuntimeError, match="illegal memory access"):
+            visual_gen_utils._decode_base64_media(payload)
+
+
 class TestPrepareReferenceSlots:
     """The engine choke point: every declared form resolves to raw bytes."""
 
@@ -813,6 +909,123 @@ class TestReferenceHandleTransport:
 
         assert received.params.image_reference[0].content == payload
 
+    @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="POSIX shm (/dev/shm) required")
+    def test_posix_shm_file_is_consumed_exactly_once(self):
+        """Each payload rides its own /dev/shm file; consuming the handle unlinks
+        it, and a second consume of the same handle fails instead of reading
+        someone else's data."""
+        from tensorrt_llm._torch.visual_gen import ref_shm
+
+        payloads = (os.urandom(3 * 1024 * 1024 + 5), os.urandom(17))
+        req = self._request(*payloads)
+        req.refs_to_shm()
+        handles = [e["handle"] for e in req.ref_handles]
+        assert all(ref_shm.is_handle(h) for h in handles)
+        paths = [Path(h[ref_shm.HANDLE_KEY]) for h in handles]
+        assert all(p.exists() for p in paths)
+
+        req.refs_from_shm()
+        assert tuple(r.content for r in req.params.image_reference) == payloads
+        assert not any(p.exists() for p in paths)
+        with pytest.raises(FileNotFoundError):
+            ref_shm.take(handles[0])
+
+    @staticmethod
+    def _client():
+        import queue
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm._torch.visual_gen.executor import DiffusionRemoteClient
+
+        client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+        client._worker_failure = None
+        client.pending_requests = queue.Queue()
+        client._iter_stats = MagicMock()
+        client._event_loop = None
+        client._serve_wake = None
+        return client
+
+    @staticmethod
+    def _shm_paths(req):
+        from tensorrt_llm._torch.visual_gen import ref_shm
+
+        return [Path(e["handle"][ref_shm.HANDLE_KEY]) for e in req.ref_handles]
+
+    @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="POSIX shm (/dev/shm) required")
+    def test_enqueue_failure_after_queueing_keeps_the_handles(self):
+        """A request that reached the queue will be sent: a later failure (stats)
+        must not release its shared memory."""
+        client = self._client()
+        client._iter_stats.record_enqueue.side_effect = RuntimeError("stats down")
+        req = self._request(os.urandom(4096))
+        req.refs_to_shm()
+        paths = self._shm_paths(req)
+        with pytest.raises(RuntimeError, match="stats down"):
+            client.enqueue_requests([req])
+        assert client.pending_requests.get_nowait() is req
+        assert all(p.exists() for p in paths)
+        req.refs_from_shm()  # what rank0 does
+        assert not any(p.exists() for p in paths)
+
+    @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="POSIX shm (/dev/shm) required")
+    def test_enqueue_failure_before_queueing_releases_only_the_unqueued(self):
+        """Requests that never reached the queue release their shared memory; the
+        ones already queued keep theirs."""
+        client = self._client()
+        first, second = self._request(os.urandom(4096)), self._request(os.urandom(4096))
+        first.refs_to_shm()
+        second.refs_to_shm()
+        first_paths, second_paths = self._shm_paths(first), self._shm_paths(second)
+        real_put = client.pending_requests.put
+        puts = []
+
+        class Interrupted(BaseException):
+            pass
+
+        def put(item):
+            if puts:
+                raise Interrupted
+            puts.append(item)
+            real_put(item)
+
+        client.pending_requests.put = put
+        with pytest.raises(Interrupted):
+            client.enqueue_requests([first, second])
+        assert all(p.exists() for p in first_paths)
+        assert not any(p.exists() for p in second_paths)
+        first.refs_from_shm()
+
+        client._worker_failure = "worker died"
+        third = self._request(os.urandom(4096))
+        third.refs_to_shm()
+        third_paths = self._shm_paths(third)
+        with pytest.raises(RuntimeError, match="worker died"):
+            client.enqueue_requests([third])
+        assert not any(p.exists() for p in third_paths)
+
+    def test_torch_shared_tensor_path_when_shm_is_unavailable(self, monkeypatch):
+        from tensorrt_llm._torch.visual_gen import ref_shm
+
+        monkeypatch.setattr(ref_shm, "put", lambda content: None)
+        payload = os.urandom(64 * 1024)
+        req = self._request(payload)
+        req.refs_to_shm()
+        assert not ref_shm.is_handle(req.ref_handles[0]["handle"])
+
+        received = pickle.loads(pickle.dumps(req))
+        received.refs_from_shm()
+        assert received.params.image_reference[0].content == payload
+
+    def test_take_refuses_paths_outside_its_namespace(self, tmp_path):
+        from tensorrt_llm._torch.visual_gen import ref_shm
+
+        target = tmp_path / "secret"
+        target.write_bytes(b"x")
+        for path in (str(target), "/dev/shm/other_file", "/dev/shm/../etc/passwd"):
+            with pytest.raises(ValueError):
+                ref_shm.take({ref_shm.HANDLE_KEY: path, "size": 1})
+        assert target.exists()
+
 
 class TestReferenceBroadcastSplit:
     """Reference payloads leave the object before the rank0 -> N-rank hop.
@@ -910,10 +1123,17 @@ class TestReferenceBroadcastSplit:
         Named per handle rather than scanned out of /dev/shm, which is global
         to the machine and picks up unrelated processes.
         """
-        return [
-            Path("/dev/shm") / base64.b64decode(e["handle"]["storage_handle"]).decode().lstrip("/")
-            for e in req.ref_handles or []
-        ]
+        from tensorrt_llm._torch.visual_gen import ref_shm
+
+        blocks = []
+        for e in req.ref_handles or []:
+            handle = e["handle"]
+            if ref_shm.is_handle(handle):
+                blocks.append(Path(handle[ref_shm.HANDLE_KEY]))
+            else:
+                name = base64.b64decode(handle["storage_handle"]).decode().lstrip("/")
+                blocks.append(Path("/dev/shm") / name)
+        return blocks
 
     def test_consuming_a_handle_releases_its_block(self):
         """rank0 frees a block by consuming its handle; nothing else does, so an

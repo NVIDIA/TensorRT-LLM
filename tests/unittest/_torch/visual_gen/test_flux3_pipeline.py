@@ -3,6 +3,7 @@
 
 """FLUX 3 pipeline tests: CPU cases are marked cpu_only; the rest run end to end on a GPU."""
 
+import contextlib
 import copy
 import io
 from pathlib import Path
@@ -56,6 +57,7 @@ from tensorrt_llm._torch.visual_gen.models.flux3.pipeline_flux3 import (
     trim_for_text,
 )
 from tensorrt_llm._torch.visual_gen.models.flux3.transformer_flux3 import Flux3Attention
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm._torch.visual_gen.pipeline_registry import (
     PIPELINE_REGISTRY,
@@ -744,6 +746,114 @@ def test_reference_decoding_rejects_16_bit_grayscale():
     assert PIL.Image.open(io.BytesIO(buffer.getvalue())).mode == "I;16"
     with pytest.raises(ValueError, match="rescale it to 8 bits"):
         load_reference_images(buffer.getvalue())
+
+
+def _png_with_exif(width: int, height: int) -> bytes:
+    exif = PIL.Image.Exif()
+    exif[0x0112] = 8
+    image = PIL.Image.fromarray(
+        np.random.default_rng(5).integers(0, 256, (height, width, 3), np.uint8)
+    )
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", exif=exif)
+    return buffer.getvalue()
+
+
+def _rgba_png(width: int, height: int) -> bytes:
+    pixels = np.random.default_rng(6).integers(0, 256, (height, width, 4), np.uint8)
+    buffer = io.BytesIO()
+    PIL.Image.fromarray(pixels).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _jpeg(width: int, height: int) -> bytes:
+    buffer = io.BytesIO()
+    to_pil(width, height).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "references, on_gpu",
+    [
+        # Single references: no pad, reflect pad, symmetric pad (side 16), several reflections.
+        pytest.param(lambda: [png_bytes(64, 64)], [True], id="single_canvas"),
+        pytest.param(lambda: [png_bytes(1500, 1000, 1)], [True], id="single_reflect"),
+        pytest.param(lambda: [png_bytes(16, 40, 2)], [True], id="single_symmetric"),
+        pytest.param(lambda: [png_bytes(17, 23, 3)], [True], id="single_multi_reflection"),
+        pytest.param(lambda: [png_bytes(2048, 2048, 4)], [True], id="single_exactly_4mp"),
+        # Needs a LANCZOS resize: PIL path.
+        pytest.param(lambda: [png_bytes(2047, 2049, 5)], [False], id="single_resized"),
+        # Out of the decoder's scope: PIL path.
+        pytest.param(lambda: [_png_with_exif(40, 24)], [False], id="single_exif"),
+        pytest.param(lambda: [_rgba_png(40, 24)], [False], id="single_rgba"),
+        pytest.param(lambda: [_jpeg(40, 24)], [False], id="single_jpeg"),
+        pytest.param(lambda: [png_bytes(10, 10)], [False], id="single_tiny"),
+        # Several references: crop on the GPU when within 1 MP, PIL otherwise.
+        pytest.param(
+            lambda: [png_bytes(2000, 1500), png_bytes(300, 200, 1), png_bytes(1024, 1024, 2)],
+            [False, True, True],
+            id="multi_mixed",
+        ),
+        pytest.param(
+            lambda: [_rgba_png(40, 24), png_bytes(33, 47, 1), to_pil(50, 20)],
+            [False, True, False],
+            id="multi_rgba_png_and_pil",
+        ),
+    ],
+)
+def test_gpu_reference_decode_is_the_pil_path(references, on_gpu):
+    """prepare_references on CUDA returns exactly preprocess_references(load_reference_images()):
+    the same crop box and bitwise the same float32 values, for references decoded on the
+    GPU and for those left to PIL."""
+    items = references()
+    expected = preprocess_references(load_reference_images(items))
+    actual = pipeline_flux3.prepare_references(items, torch.device("cuda"))
+    assert actual.crop == expected.crop
+    assert actual.shapes == expected.shapes
+    for image, reference, gpu in zip(actual.images, expected.images, on_gpu):
+        assert image.is_cuda == gpu
+        assert image.dtype == torch.float32 and image.is_contiguous()
+        assert torch.equal(image.cpu(), reference)
+
+
+@requires_cuda
+def test_gpu_reference_decode_keeps_the_error_order():
+    """Decoding runs over every reference before any is fitted, as on the CPU."""
+    items = [png_bytes(10, 40), b"not an image"]
+    with pytest.raises(ValueError, match="Unable to decode FLUX 3 reference image 1"):
+        pipeline_flux3.prepare_references(items, torch.device("cuda"))
+    with pytest.raises(ValueError, match="at least 16 pixels"):
+        pipeline_flux3.prepare_references([png_bytes(32, 32), png_bytes(10, 40)], "cuda")
+
+
+@pytest.mark.cpu_only
+def test_index_padding_is_np_pad():
+    """Padding by gathering np.pad of the index ranges is np.pad of the image."""
+    rng = np.random.default_rng(0)
+    for height, width, canvas in [(17, 23, (64, 64)), (16, 40, (64, 64)), (50, 3, (64, 112))]:
+        image = rng.integers(0, 256, (height, width, 3), np.uint8)
+        top, left = (canvas[0] - height) // 2, (canvas[1] - width) // 2
+        pads = ((top, canvas[0] - height - top), (left, canvas[1] - width - left), (0, 0))
+        for mode in ("reflect", "symmetric"):
+            rows = pipeline_flux3._pad_indices(height, *pads[0], mode, torch.device("cpu"))
+            cols = pipeline_flux3._pad_indices(width, *pads[1], mode, torch.device("cpu"))
+            gathered = torch.from_numpy(image).index_select(0, rows).index_select(1, cols)
+            np.testing.assert_array_equal(gathered.numpy(), np.pad(image, pads, mode=mode))
+
+
+@pytest.mark.cpu_only
+def test_warmup_compiles_the_png_decoder_first(monkeypatch):
+    """The first edit with a PNG reference must not JIT-compile the GPU decoder."""
+    pipeline = bare_pipeline()
+    calls = []
+    monkeypatch.setattr(pipeline_flux3.png_decode, "warmup", lambda device: calls.append(device))
+    monkeypatch.setattr(BasePipeline, "warmup", lambda self: calls.append("base"), raising=True)
+    monkeypatch.setattr(
+        pipeline_flux3.prims_ts, "autotune_context", lambda *a, **k: contextlib.nullcontext()
+    )
+    pipeline.warmup()
+    assert calls == [pipeline.device, "base"]
 
 
 # =============================================================================
