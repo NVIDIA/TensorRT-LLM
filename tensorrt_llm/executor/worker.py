@@ -142,8 +142,10 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         return [getattr(self, method)(*args, **(kwargs or {}))]
 
     def start_thread(self, thread: ManagedThread) -> None:
+        is_reload_leader = getattr(self, "_is_forward_hot_reload_leader", None)
         if not (self.engine.can_enqueue_requests()
-                or self._is_checkpoint_leader()):
+                or self._is_checkpoint_leader() or
+                (callable(is_reload_leader) and is_reload_leader())):
             return
         if thread.is_alive():
             return

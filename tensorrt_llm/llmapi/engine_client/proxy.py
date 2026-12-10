@@ -495,6 +495,14 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         self.model_world_size = model_world_size
 
+        from ..._torch.pyexecutor.forward_hot_reload import \
+            propagate_startup_environment
+        if _llm_args is not None:
+            worker_kwargs = dict(
+                worker_kwargs,
+                llm_args=propagate_startup_environment(_llm_args,
+                                                       copy_args=True),
+            )
         self.garbage_collection_gen0_threshold = _llm_args.garbage_collection_gen0_threshold if _llm_args is not None else None
         self._enable_resource_governor = bool(
             getattr(_llm_args, "enable_resource_governor", False))
