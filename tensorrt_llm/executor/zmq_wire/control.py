@@ -279,6 +279,20 @@ class ZmqControlClient:
                 completion_thread.join(timeout=0.05)
 
 
+def _peek_native_stats(worker: object) -> list[object] | None:
+    """Return a non-destructive snapshot of buffered engine stats when supported."""
+    engine = getattr(worker, "engine", None)
+    peek = getattr(engine, "peek_latest_iteration_stats", None)
+    if callable(peek):
+        return list(peek())
+    stats = getattr(engine, "stats", None)
+    lock = getattr(engine, "stats_lock", None)
+    if lock is not None and isinstance(stats, (list, deque)):
+        with lock:
+            return list(stats)
+    return None
+
+
 def _read_native_kv_dropped_count(worker: object) -> int | None:
     """Return monotonic dropped KV-event count when exposed by the native event manager."""
     engine = getattr(worker, "engine", None)
@@ -657,6 +671,29 @@ class ZmqControlServer:
         for _ in range(max(0, overflow)):
             self._unread_stats.popleft()
 
+    def _merge_stats_history(self, batch: list[stats_pb2.IterationStats]) -> None:
+        if not batch:
+            return
+        if not self._stats:
+            self._stats.extend(batch)
+            return
+        # Deduplicate overlap between previously peeked history and a subsequent
+        # peek or drain while refreshing matched tail rows in place.
+        existing = list(self._stats)
+        existing_keys = [(row.iter, row.rank) for row in existing]
+        batch_keys = [(row.iter, row.rank) for row in batch]
+        max_overlap = min(len(existing_keys), len(batch_keys))
+        overlap = 0
+        for size in range(max_overlap, 0, -1):
+            if existing_keys[-size:] == batch_keys[:size]:
+                overlap = size
+                break
+        if overlap:
+            for offset in range(overlap):
+                existing[-overlap + offset] = batch[offset]
+            self._stats = deque(existing, maxlen=self._stats.maxlen)
+        self._stats.extend(batch[overlap:])
+
     def _get_iteration_stats(
         self, request: control_pb2.GetIterationStatsRequest
     ) -> control_pb2.GetIterationStatsResponse:
@@ -666,6 +703,19 @@ class ZmqControlServer:
 
         def _eligible(row: stats_pb2.IterationStats) -> bool:
             return since_iter is None or row.iter > since_iter
+
+        if not request.consume:
+            peeked = _peek_native_stats(worker)
+            if peeked is not None:
+                pending = [
+                    iteration_stats_from_native(_as_dict(row, worker._stats_serializer))
+                    for row in peeked
+                ]
+                self._merge_stats_history(pending)
+                selected = [row for row in self._stats if _eligible(row)]
+                return control_pb2.GetIterationStatsResponse(
+                    stats=selected[: request.max_count or None]
+                )
 
         if request.consume and request.max_count:
             if since_iter is None:
@@ -692,7 +742,7 @@ class ZmqControlServer:
             stats = [
                 iteration_stats_from_native(_as_dict(row, worker._stats_serializer)) for row in rows
             ]
-            self._stats.extend(stats)
+            self._merge_stats_history(stats)
             self._unread_stats.extend(stats)
             self._trim_unread_stats(stats)
         if not request.consume:

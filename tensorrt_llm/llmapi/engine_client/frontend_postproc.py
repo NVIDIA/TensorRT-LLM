@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable, Mapping
 from copy import copy, deepcopy
 from queue import Empty, SimpleQueue
@@ -29,34 +30,57 @@ Retire = Callable[[int, GenerationResult], None]
 _CompletionState = tuple[list[int], int, object, int, int]
 
 
+_IMMUTABLE_SCALARS = (bool, int, float, complex, str, bytes)
+
+
 def _snapshot_formatter_output(value: object) -> object:
-    # Copy the formatter's containers while preserving opaque values that
-    # the formatter may have embedded in them.
-    if not isinstance(value, (Mapping, list, tuple, set, frozenset, bytearray)):
+    # Deep-copy the formatter's output so later decoding steps cannot mutate a
+    # delivered streaming chunk, matching the isolation of IPC pickling.
+    if value is None or type(value) in _IMMUTABLE_SCALARS:
         return value
     memo: dict[int, object] = {}
     seen: set[int] = set()
     proxies: list[MappingProxyType[object, object]] = []
-    pending = [value]
+    pending: list[object] = [value]
     while pending:
         item = pending.pop()
-        if id(item) in seen:
+        if item is None or type(item) in _IMMUTABLE_SCALARS:
             continue
-        seen.add(id(item))
+        item_id = id(item)
+        if item_id in seen:
+            continue
+        seen.add(item_id)
         if isinstance(item, CompletionOutput):
-            memo[id(item)] = _snapshot_completion(item)
-        elif isinstance(item, Mapping):
+            memo[item_id] = _snapshot_completion(item)
+            continue
+        if isinstance(item, Mapping):
             if isinstance(item, MappingProxyType):
                 proxies.append(item)
             pending.extend(item.keys())
             pending.extend(item.values())
-        elif isinstance(item, (list, tuple, set, frozenset)):
+        elif isinstance(item, (list, tuple, set, frozenset, deque)):
             pending.extend(item)
-        elif not isinstance(item, bytearray):
-            memo[id(item)] = item
-    for proxy in reversed(proxies):
+        attrs = getattr(item, "__dict__", None)
+        if isinstance(attrs, dict):
+            pending.extend(attrs.values())
+        for cls in type(item).__mro__:
+            slots = cls.__dict__.get("__slots__")
+            if not slots:
+                continue
+            slot_names = (slots,) if isinstance(slots, str) else slots
+            for name in slot_names:
+                if name in ("__dict__", "__weakref__"):
+                    continue
+                if hasattr(item, name):
+                    pending.append(getattr(item, name))
+    # Register every MappingProxyType in memo before populating any backing dict
+    # so nested or shared MappingProxyType instances resolve regardless of order.
+    proxy_backings: list[tuple[MappingProxyType[object, object], dict[object, object]]] = []
+    for proxy in proxies:
         backing: dict[object, object] = {}
         memo[id(proxy)] = MappingProxyType(backing)
+        proxy_backings.append((proxy, backing))
+    for proxy, backing in proxy_backings:
         for k, v in proxy.items():
             backing[deepcopy(k, memo)] = deepcopy(v, memo)
     return deepcopy(value, memo)

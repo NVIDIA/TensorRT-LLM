@@ -477,6 +477,94 @@ def test_control_unread_stats_preserve_attention_dp_siblings(
     all_three = server7._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
     assert [row.iter for row in all_three.stats] == [1, 2, 3]
 
+    # When the engine exposes non-destructive peek (stats + stats_lock /
+    # peek_latest_iteration_stats), intermediate history polls never drain the
+    # native buffer, so consume=True matches the exact producer retention on
+    # BOTH _append_stats_rows (max_stats_len + 1 even with TLLM_METRICS_ALL_RANKS=1)
+    # and _flush_iter_stats_synced (max_stats_len * tp_size).
+    monkeypatch.setenv("TLLM_METRICS_ALL_RANKS", "1")
+    for mode, expected_rows in (
+        ("fanout", [(1, 1), (2, 0), (2, 1)]),
+        ("dict_gather", [(1, 0), (1, 1), (2, 0), (2, 1)]),
+    ):
+        native_engine = SimpleNamespace(
+            _num_embeddings=256,
+            enable_iter_perf_stats=True,
+            max_stats_len=2,
+            enable_attention_dp=True,
+            stats=[],
+            stats_lock=threading.Lock(),
+            _pending_rank_observations={},
+        )
+
+        def _append_native(batch: list[dict], *, _eng=native_engine, _mode=mode) -> None:
+            with _eng.stats_lock:
+                if _mode == "fanout":
+                    for row in batch:
+                        if len(_eng.stats) > _eng.max_stats_len:
+                            _eng.stats.pop(0)
+                        _eng.stats.append(row)
+                else:
+                    cap = _eng.max_stats_len * 2
+                    overflow = max(0, len(_eng.stats) + len(batch) - cap)
+                    if overflow:
+                        del _eng.stats[:overflow]
+                    _eng.stats.extend(batch)
+
+        def _peek_native(*, _eng=native_engine) -> list[dict]:
+            with _eng.stats_lock:
+                return list(_eng.stats)
+
+        def _drain_native(*, _eng=native_engine) -> list[dict]:
+            with _eng.stats_lock:
+                rows, _eng.stats = _eng.stats, []
+                return rows
+
+        native_engine.peek_latest_iteration_stats = _peek_native
+        worker8 = _Worker()
+        worker8.engine = native_engine
+        worker8.mapping = SimpleNamespace(enable_attention_dp=True, tp_size=2)
+        worker8.fetch_stats = _drain_native
+        server8 = ZmqControlServer(worker8, get_unique_ipc_addr(), os.urandom(32))
+        for it in (1, 2):
+            _append_native([{"iter": it, "attentionDpRank": 0}, {"iter": it, "attentionDpRank": 1}])
+            hist = server8._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+            assert hist.stats
+        consumed = server8._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+        assert [(row.iter, row.rank) for row in consumed.stats] == expected_rows
+    monkeypatch.delenv("TLLM_METRICS_ALL_RANKS")
+
+    # History window larger than native max_stats_len retains earlier peeked rows
+    # while consume=True returns only the native buffer contents without duplication.
+    hist_engine = SimpleNamespace(
+        _num_embeddings=256,
+        enable_iter_perf_stats=True,
+        max_stats_len=1,
+        stats=[],
+        stats_lock=threading.Lock(),
+    )
+    hist_engine.peek_latest_iteration_stats = lambda: list(hist_engine.stats)
+    worker9 = _Worker()
+    worker9.engine = hist_engine
+    worker9.llm_args.iter_stats_max_iterations = 5
+
+    def _drain9() -> list[dict]:
+        rows, hist_engine.stats = hist_engine.stats, []
+        return rows
+
+    worker9.fetch_stats = _drain9
+    server9 = ZmqControlServer(worker9, get_unique_ipc_addr(), os.urandom(32))
+    for it in (1, 2, 3):
+        if len(hist_engine.stats) > hist_engine.max_stats_len:
+            hist_engine.stats.pop(0)
+        hist_engine.stats.append({"iter": it})
+        h = server9._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+        assert [row.iter for row in h.stats] == list(range(1, it + 1))
+    c9 = server9._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [row.iter for row in c9.stats] == [2, 3]
+    h9_after = server9._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [row.iter for row in h9_after.stats] == [1, 2, 3]
+
 
 @pytest.mark.parametrize("max_count", [0, 1])
 def test_control_preserves_large_native_kv_event_batch(max_count: int) -> None:
@@ -1290,13 +1378,36 @@ def test_frontend_preserves_prompt_echo_for_pickled_response_batch(
 def test_frontend_snapshots_streaming_formatter_containers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from collections import OrderedDict, defaultdict, namedtuple
+    from collections import OrderedDict, UserList, defaultdict, deque, namedtuple
+    from dataclasses import dataclass
     from types import MappingProxyType
 
     ChunkRow = namedtuple("ChunkRow", ["ids"])
 
     class TokenHistory(list):
         pass
+
+    @dataclass(slots=True)
+    class SlottedWrap:
+        proxy: object
+        out: object
+
+    def _make_complex_wrap(record):
+        inner = MappingProxyType({"ids": record.outputs[0].token_ids})
+        outer = MappingProxyType({"inner": inner})
+        rows = TokenHistory([record.outputs[0].token_ids])
+        rows.metadata = inner
+        return {
+            "nested": defaultdict(list, ids=record.outputs[0].token_ids),
+            "proxy": inner,
+            "shared": [outer, inner],
+            "slotted": SlottedWrap(proxy=inner, out=record.outputs[0]),
+            "row": ChunkRow(ids=record.outputs[0].token_ids),
+            "history": rows,
+            "deque_ids": deque([record.outputs[0].token_ids]),
+            "user_list": UserList([record.outputs[0].token_ids]),
+            "deque_out": deque([record.outputs[0]]),
+        }
 
     from tensorrt_llm.llmapi.engine_client import postproc_worker
 
@@ -1327,12 +1438,7 @@ def test_frontend_snapshots_streaming_formatter_containers(
         SamplingParams(max_tokens=8, detokenize=False),
         streaming=True,
         postproc_params=PostprocParams(
-            post_processor=lambda record, _: {
-                "nested": defaultdict(list, ids=record.outputs[0].token_ids),
-                "proxy": MappingProxyType({"ids": record.outputs[0].token_ids}),
-                "row": ChunkRow(ids=record.outputs[0].token_ids),
-                "history": TokenHistory([record.outputs[0].token_ids]),
-            },
+            post_processor=lambda record, _: _make_complex_wrap(record),
             postproc_args=PostprocArgs(num_prompt_tokens=1),
         ),
     )
@@ -1394,6 +1500,24 @@ def test_frontend_snapshots_streaming_formatter_containers(
         assert type(second_wrap["row"]) is ChunkRow and second_wrap["row"].ids == [97, 98]
         assert type(first_wrap["history"]) is TokenHistory and first_wrap["history"] == [[97]]
         assert type(second_wrap["history"]) is TokenHistory and second_wrap["history"] == [[97, 98]]
+        assert first_wrap["history"].metadata["ids"] == [97]
+        assert first_wrap["shared"][0]["inner"] is first_wrap["shared"][1]
+        assert first_wrap["slotted"].proxy["ids"] == [97]
+        assert first_wrap["slotted"].out.token_ids == [97]
+        assert second_wrap["slotted"].out.token_ids == [97, 98]
+        assert type(first_wrap["deque_ids"]) is deque and list(first_wrap["deque_ids"]) == [[97]]
+        assert type(second_wrap["deque_ids"]) is deque and list(second_wrap["deque_ids"]) == [
+            [97, 98]
+        ]
+        assert type(first_wrap["user_list"]) is UserList and list(first_wrap["user_list"]) == [[97]]
+        assert type(second_wrap["user_list"]) is UserList and list(second_wrap["user_list"]) == [
+            [97, 98]
+        ]
+        assert (
+            type(first_wrap["deque_out"]) is deque
+            and first_wrap["deque_out"][0].token_ids == [97]
+            and second_wrap["deque_out"][0].token_ids == [97, 98]
+        )
         first_nt = nt_result.queue.get(timeout=2).res
         second_nt = nt_result.queue.get(timeout=2).res
         assert type(first_nt) is ChunkRow and first_nt.ids == [97]

@@ -3773,12 +3773,39 @@ class PyExecutor:
     def can_shutdown(self) -> bool:
         return self.executor_request_queue.can_enqueue_control_request()
 
+    def peek_latest_iteration_stats(self):
+        """Return a non-destructive snapshot of buffered iteration stats."""
+        if not self.enable_iter_perf_stats:
+            return []
+
+        with self.stats_lock:
+            latest_stats = list(self.stats)
+            pending = dict(self._pending_rank_observations)
+        if pending:
+            for index in range(len(latest_stats) - 1, -1, -1):
+                entry = latest_stats[index]
+                if isinstance(entry, str):
+                    row = json.loads(entry)
+                elif isinstance(entry, IterationStatsRecord):
+                    if (entry.attention_dp_rank or 0) not in pending:
+                        continue
+                    row = entry.to_dict()
+                else:
+                    continue
+                fields = pending.pop(row.get("attentionDpRank", 0), None)
+                if fields is not None:
+                    row.update(fields)
+                    latest_stats[index] = ("per_rank_dict", row)
+                if not pending:
+                    break
+        return latest_stats
+
     def get_latest_iteration_stats(self):
         """
         Returns the per-iterations statistics computed since last call to this method.
         Includes the bounded iteration history and the latest changed snapshot per rank.
         """
-        if self.enable_iter_perf_stats == False:
+        if not self.enable_iter_perf_stats:
             return []
 
         with self.stats_lock:
