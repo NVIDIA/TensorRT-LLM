@@ -5,7 +5,7 @@
 Covered without a GPU: ``make_runtime_hooks`` declares the served shell; the executor selects the
 expected core on synthetic topologies, and the pin and the GIL switch interval are applied.
 The engine hook points are tested in ``tests/unittest/_torch/pyexecutor/``
-(``test_runtime_hooks.py``, ``test_step_inputs.py``)."""
+(``test_runtime_hooks.py``, ``test_device_copy.py``)."""
 
 import ast
 import hashlib
@@ -74,10 +74,20 @@ def test_make_runtime_hooks_and_copy_plan_declare_the_served_shell():
         "pack_parallel_scatter",
         "pack_in_graph",
         "loop_on_execution_stream",
-        "skip_unchanged_h2d",
     ):
         assert getattr(hooks, name) == getattr(DEFAULT_RUNTIME_HOOKS, name), name
     assert runtime.GIL_SWITCH_US == 200
+    # copy_plan_prologue must stay importable on CPU-only hosts without CuTe DSL installed.
+    prologue_tree = ast.parse((_FAM_DIR / "kernels/k3r_step/copy_plan_prologue.py").read_text())
+    top_imports = {
+        alias.name
+        for node in prologue_tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in (
+            node.names if isinstance(node, ast.Import) else [ast.alias(name=node.module or "")]
+        )
+    }
+    assert not any(m.startswith(("cutlass", "cuda.")) for m in top_imports), top_imports
 
 
 def _topology(siblings_of):
@@ -196,7 +206,7 @@ def test_overlap_loops_restore_the_switch_interval_after_the_last_exit(monkeypat
         assert pin_calls == [True]
         # CPython keeps the interval in whole microseconds (200e-6 reads back as 199e-6).
         assert round(sys.getswitchinterval() * 1e6) in (199, 200)
-        events.on_iteration(runtime.PIN_REFRESH_ITERS)  # no pin: only the fold counters
+        events.on_iteration(runtime.PIN_REFRESH_ITERS)  # no pin: on_iteration is a no-op
         events.after_warmup()
         events.at_shutdown()
         assert round(sys.getswitchinterval() * 1e6) in (199, 200)

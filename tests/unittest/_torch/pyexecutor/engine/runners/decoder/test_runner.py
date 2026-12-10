@@ -998,6 +998,7 @@ class TestDecodeGraphMetadataPreparation(unittest.TestCase):
                         self.assertEqual(actual_outputs, {**outputs, "runtime_draft_len": 0})
                         self.assertIs(actual_outputs["logits"], outputs["logits"])
                 self.assertFalse(metadata._csa2_defer_decode_outputs)
+                engine._inputs.record_input_copy.assert_called_once()
                 if mode in ("warmup", "capture"):
                     runner.capture.assert_called_once()
                 if mode in ("capture", "replay"):

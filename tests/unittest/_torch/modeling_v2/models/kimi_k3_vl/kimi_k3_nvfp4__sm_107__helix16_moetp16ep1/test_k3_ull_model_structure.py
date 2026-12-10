@@ -370,6 +370,20 @@ def test_target_class():
     hooks_source = inspect.getsource(modeling.KimiK3Helix16UllForCausalLM.runtime_hooks.fget)
     assert "kv_cache_manager_cls=K3UllCacheManager" in hooks_source
     assert "self.llm.runtime_hooks" in inspect.getsource(target.runtime_hooks.fget)
+    assert "self.llm.copy_plan" in inspect.getsource(target.copy_plan.fget)
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.common import (
+        k3_ull_runtime as ull_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.device_copy import copy_plan_of
+
+    inner_stub = modeling.KimiK3Helix16UllForCausalLM.__new__(modeling.KimiK3Helix16UllForCausalLM)
+    object.__setattr__(inner_stub, "_k3", SimpleNamespace(step_prep=True))
+    outer_stub = target.__new__(target)
+    object.__setattr__(outer_stub, "llm", inner_stub)
+    assert copy_plan_of(inner_stub) == ull_runtime.make_copy_plan()
+    assert copy_plan_of(outer_stub) == ull_runtime.make_copy_plan()
     assert set(target.SUPPORTED_SMS) == {(10, 7), (10, 3)}
     assert target.mamba_metadata_cls is decode.K3UllMambaMetadata
     assert target.get_preferred_kv_cache_manager_version() == "V2"
