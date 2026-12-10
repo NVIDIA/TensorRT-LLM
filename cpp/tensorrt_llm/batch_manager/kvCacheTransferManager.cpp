@@ -123,8 +123,12 @@ PoolTransferSize poolTransferSize(KVCacheBlockPool const& pool, int requestedTok
         return {0, 0, false};
     }
     auto const& shape = pool.primaryPtr->getShape();
-    auto const numBlocks = static_cast<std::size_t>(shape.d[pool.layerFirstLayout ? 1 : 0]);
-    auto const blockBytes = pool.primaryPtr->getSizeInBytes() / numBlocks;
+    int const blockDim = pool.layerFirstLayout ? 1 : 0;
+    if (shape.nbDims <= blockDim || shape.d[blockDim] <= 0)
+    {
+        return {0, 0, false};
+    }
+    auto const blockBytes = pool.primaryPtr->getSizeInBytes() / static_cast<std::size_t>(shape.d[blockDim]);
     auto const dataType = pool.primaryPtr->getDataType();
     bool const partial = !pool.layerFirstLayout && requestedTokens > 0 && requestedTokens < pool.tokensPerBlock
         && dataType != tensorrt_llm::DataType::kINT4 && dataType != tensorrt_llm::DataType::kFP4
@@ -157,10 +161,11 @@ std::size_t KVCacheTransferManager::copyBlock(BlockPtr const& src, BlockPtr cons
             auto const transferSize = poolTransferSize(pool, numTokensToCopy);
             totalBytes += transferSize.bytes;
             auto const stream = (isOffload ? mOffloadManager : mOnboardManager).getStream().get();
+            auto const& srcPool = src->isPrimary() ? pool.primaryPtr : pool.secondaryPtr;
+            auto const& dstPool = dst->isPrimary() ? pool.primaryPtr : pool.secondaryPtr;
             detail::KvCacheTransferScope scope;
-            scope.startHostDeviceCopy(*(src->isPrimary() ? pool.primaryPtr : pool.secondaryPtr),
-                *(dst->isPrimary() ? pool.primaryPtr : pool.secondaryPtr), detail::KvManagerVersion::kV1,
-                transferSize.bytes, stream,
+            scope.startHostDeviceCopy(srcPool.get(), dstPool.get(), detail::KvManagerVersion::kV1, transferSize.bytes,
+                stream,
                 [&](auto& metadata)
                 {
                     metadata.add("kv.pool_index", static_cast<std::int64_t>(poolIdx));
@@ -181,8 +186,6 @@ std::size_t KVCacheTransferManager::copyBlock(BlockPtr const& src, BlockPtr cons
             // pitched cudaMemcpy2DAsync instead of one cudaMemcpyAsync per layer.
             if (pool.layerFirstLayout)
             {
-                auto srcPool = src->isPrimary() ? pool.primaryPtr : pool.secondaryPtr;
-                auto dstPool = dst->isPrimary() ? pool.primaryPtr : pool.secondaryPtr;
                 auto const srcBlockIdx = static_cast<size_t>(src->getMemoryPoolBlockIndex());
                 auto const dstBlockIdx = static_cast<size_t>(dst->getMemoryPoolBlockIndex());
 

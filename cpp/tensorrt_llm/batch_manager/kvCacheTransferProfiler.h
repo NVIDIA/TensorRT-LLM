@@ -124,17 +124,17 @@ public:
 
     //! Infer direction once for direct host/device buffers; device reuse emits no migration scope.
     template <typename MetadataFactory>
-    void startHostDeviceCopy(runtime::IBuffer const& source, runtime::IBuffer const& destination,
+    void startHostDeviceCopy(runtime::IBuffer const* source, runtime::IBuffer const* destination,
         KvManagerVersion version, std::size_t bytes, cudaStream_t stream, MetadataFactory&& extraMetadata) noexcept
     {
-        if (!mScope.isActive())
+        if (!mScope.isActive() || source == nullptr || destination == nullptr)
         {
             return;
         }
         try
         {
-            auto const srcType = source.getMemoryType();
-            auto const dstType = destination.getMemoryType();
+            auto const srcType = source->getMemoryType();
+            auto const dstType = destination->getMemoryType();
             auto const isHost = [](runtime::MemoryType type)
             {
                 return type == runtime::MemoryType::kCPU || type == runtime::MemoryType::kPINNED
