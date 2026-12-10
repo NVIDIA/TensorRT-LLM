@@ -52,7 +52,9 @@ padding gives it the same grid. For clips already sampled by the caller, set
 `mm_processor_kwargs={"do_sample_frames": False}`.
 
 Kimi K2.5 matches the items of a request with a video to the markers in its
-prompt. The prompt marks every image and video, or none of them. An image has
+prompt. The prompt marks every image and video, or none of them; a request
+with videos only may also mark just its first videos, and the others then
+follow the last marker as in a prompt without markers. An image has
 the framed marker that the chat template writes,
 `<|media_begin|>image<|media_content|><|media_pad|><|media_end|>`, and a video
 has the model's video placeholder. The shared marker
