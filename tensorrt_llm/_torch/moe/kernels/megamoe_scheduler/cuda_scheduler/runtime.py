@@ -13,9 +13,10 @@ import torch
 from ..geometry import MAX_EP, MIN_EP, hierarchy_group_sizes
 
 
-MAX_EXPERTS = 384
+MAX_EXPERTS = 1024
 MAX_CTAS = 128
-MAX_BROADCASTS = MAX_EXPERTS
+# Experts one plan replicates: the stride of the plan fields and of the route prefix.
+MAX_BROADCASTS = 384
 # Nominal clock64 rate that converts a timeout in seconds to SM cycles, as the
 # MoE all-to-all kernels assume.
 ASSUMED_CLOCK_HZ = 2_000_000_000
@@ -153,6 +154,8 @@ class CudaSchedulerConfig:
             raise ValueError("logical_expert_count must be EP-divisible")
         if self.extra_slots_per_rank <= 0:
             raise ValueError("extra_slots_per_rank must be positive")
+        if min(self.ep_size * self.extra_slots_per_rank, self.logical_expert_count) > MAX_BROADCASTS:
+            raise ValueError(f"a plan replicates at most {MAX_BROADCASTS} experts")
         if self.ep_size * self.local_physical_slot_count > 2**31 - 1:
             raise ValueError("global physical slot addresses must fit int32")
         if self.max_tokens_per_rank <= 0 or self.topk <= 0:
@@ -252,8 +255,7 @@ class CudaPhysicalSlotScheduler:
         )
         # The main barrier uses [arrival, epoch]; word 2 publishes route readiness.
         self.grid_sync = torch.zeros(4, dtype=torch.int32, device=scheduler_device)
-        # Each expert is broadcast at most once. The private plan's fixed
-        # field stride is bounded by E, independently of requested slot capacity.
+        # A plan replicates at most min(EP * S, E) experts; its field stride is fixed.
         self.max_broadcasts = MAX_BROADCASTS
         self.plan_workspace = torch.full(
             (2 + 6 * self.max_broadcasts,),

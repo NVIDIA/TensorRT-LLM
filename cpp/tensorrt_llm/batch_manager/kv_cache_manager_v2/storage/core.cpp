@@ -1060,6 +1060,14 @@ void PoolGroupBase::_waitSlotUsable(SlotId slot) const
     }
 }
 
+void PoolGroupBase::waitUsable() const
+{
+    if (numSlots() != 0)
+    {
+        _waitSlotUsable(SlotId{numSlots() - 1});
+    }
+}
+
 std::vector<Slot> PoolGroupBase::allocateMultiple(SlotCount numSlots, LocalityDomainId localityDomainId)
 {
     if (numSlots == SlotCount{0})
@@ -2096,7 +2104,6 @@ ArenaHostCacheLevelStorage::ArenaHostCacheLevelStorage(TypedVec<PoolGroupIndex, 
     size_t arenaBytes, size_t unitBytes, TypedVec<PoolGroupIndex, float> const& ratioList,
     TypedVec<PoolGroupIndex, SlotCount> const& minSlots, HostMemBackingOptions const& options)
     : mArenaBytes(arenaBytes)
-    , mUnitBytes(unitBytes)
     // Committed in full now, in the background like a host pool; never resized.
     , mArena(arenaBytes, arenaBytes, HostMemBackingOptions{unitBytes, options.allowRemoteNumaFallback},
           /*waitForFill=*/false)

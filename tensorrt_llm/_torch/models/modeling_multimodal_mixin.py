@@ -17,9 +17,10 @@
 import contextlib
 import copy
 import itertools
+import sys
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import cached_property, wraps
+from functools import cached_property, partial, wraps
 from inspect import getattr_static
 from typing import (
     TYPE_CHECKING,
@@ -38,6 +39,7 @@ from typing import (
 )
 
 import torch
+from torch.utils._pytree import tree_flatten
 
 from tensorrt_llm._torch.distributed import Distributed, allgather
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -52,6 +54,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalRuntimeData,
     get_multimodal_item_metadata,
     select_multimodal_fields,
+    validate_multimodal_output_lengths,
 )
 from tensorrt_llm.logger import logger
 
@@ -62,11 +65,13 @@ from .modeling_multimodal_utils import (
     _concat_embeddings,
     _normalize_encoder_embeddings,
     _store_chunked_prefill_embeddings,
+    apply_prompt_embeds_overlay,
     find_input_mm_embeds,
     fuse_input_embeds,
     get_multimodal_embeddings,
 )
 from .multimodal_encoder_data_parallel import (
+    EncoderDpError,
     EncoderParallelLayout,
     MultimodalEncoderContractError,
     encoder_dp_error_guard,
@@ -99,25 +104,12 @@ def _assemble_multimodal_encoder_embeddings(
 
 @dataclass(frozen=True)
 class EncoderGroup:
-    """Modalities that share a single encoder call.
+    """Modalities served by one tower.
 
-    Batching all items in a group into one encoder invocation amortizes
-    fixed costs (kernel launches, dispatch) across items. The framework
-    splits the output back per-modality and reorders it into prompt order
-    via each request's `MultimodalItemMetadata.item_refs` manifest.
-
-    Contract between `build_batched_input` and `encoder_fn`:
-
-    * `build_batched_input` must concatenate items across requests in
-      `modalities` order (all items for the first modality across requests,
-      then all items for the second modality, etc.).
-    * Within a modality, items must appear in the same per-request iteration
-      order that `_lengths_by_modality` uses (i.e. the order of
-      `multimodal_params` passed in).
-    * `encoder_fn` must return one tensor whose rows correspond 1:1 to the
-      input layout produced by `build_batched_input`, so the framework can
-      split the output by `_lengths_by_modality` and reorder into prompt
-      order via each request's item manifest.
+    The default builder calls the tower separately for each modality and
+    compatible input shape. A custom builder controls its group's input
+    layout: it batches in modality order and, within a modality, in request
+    order and then payload-local item order.
     """
 
     modalities: Tuple[str, ...]
@@ -134,10 +126,285 @@ class EncoderGroup:
     graph's static output buffer); clone such outputs before returning
     them."""
 
-    build_batched_input: Callable[[List[MultimodalParams]], Dict[str, Any]]
+    build_batched_input: Optional[Callable[[List[MultimodalParams]], Dict[str, Any]]] = None
     """Builds the kwargs dict passed to `encoder_fn`. Responsible for
     concatenating raw per-item tensors from `multimodal_data` across
-    requests in the order described in the class docstring."""
+    requests in the order described above. By default, the runtime batches
+    the fields declared in the modality's input partitions."""
+
+
+_before_group_tower = ContextVar[Callable[[], None] | None]("mm_before_group_tower", default=None)
+
+
+def _run_group_tower(group: EncoderGroup, inputs: dict[str, Any]) -> torch.Tensor:
+    before_tower = _before_group_tower.get()
+    if before_tower is not None:
+        before_tower()
+    return group.encoder_fn(**inputs)
+
+
+def _encoder_fields(
+    data: dict[str, Any], partitions: dict[str, MultimodalItemPartition], item_count: int
+) -> dict[str, tuple[int | None, Any]]:
+    fields = {}
+    for key, (axis, lengths) in partitions.items():
+        value = data.get(key)
+        if value is None:
+            continue
+        if axis is not None:
+            if isinstance(value, torch.Tensor):
+                if not -value.ndim <= axis < value.ndim:
+                    raise MultimodalEncoderContractError(f"Invalid item axis {axis} for {key}")
+                axis %= value.ndim
+                size = value.shape[axis]
+            elif isinstance(value, (list, tuple)) and axis == 0:
+                size = len(value)
+            else:
+                raise MultimodalEncoderContractError(f"Invalid item axis {axis} for {key}")
+            if (size if lengths is None else len(lengths)) != item_count:
+                raise MultimodalEncoderContractError(
+                    f"The {key} item count does not match the request's item metadata"
+                )
+            if lengths is not None and sum(lengths) != size:
+                raise MultimodalEncoderContractError(
+                    "Packed field size does not match its item lengths"
+                )
+        fields[key] = (axis, value)
+    return fields
+
+
+def _same_shared_value(left: Any, right: Any) -> bool:
+    # A peer reconstructing transferred inputs may see separate objects for
+    # fields that alias on the owner. TP peers must choose identical batches.
+    if left is right and _before_group_tower.get() is None:
+        return True
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, torch.Tensor):
+        # Comparing distinct CUDA tensors by value would synchronize the host.
+        return (
+            left.device.type == right.device.type == "cpu"
+            and left.dtype == right.dtype
+            and torch.equal(left, right)
+        )
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(
+            _same_shared_value(a, b) for a, b in zip(left, right)
+        )
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _same_shared_value(left[k], right[k]) for k in left
+        )
+    return isinstance(left, (int, float, str, bytes)) and left == right
+
+
+def _tensor_list_layout(value: Sequence[Any]) -> set[tuple[Any, ...]]:
+    layouts = set()
+    for item in value:
+        if isinstance(item, torch.Tensor):
+            layouts.add((item.dtype, item.device, item.shape))
+        elif isinstance(item, (list, tuple, dict)):
+            leaves, structure = tree_flatten(item)
+            tensors = tuple(
+                (v.dtype, v.device, v.shape) for v in leaves if isinstance(v, torch.Tensor)
+            )
+            if tensors:
+                layouts.add((structure, tensors))
+    return layouts
+
+
+def _compatible_field(first: tuple[int | None, Any], second: tuple[int | None, Any]) -> bool:
+    axis, left = first
+    other_axis, right = second
+    if axis != other_axis or type(left) is not type(right):
+        return False
+    if axis is None:
+        return _same_shared_value(left, right)
+    if isinstance(left, torch.Tensor):
+        return (
+            left.dtype == right.dtype
+            and left.device == right.device
+            and left.shape[:axis] == right.shape[:axis]
+            and left.shape[axis + 1 :] == right.shape[axis + 1 :]
+        )
+    return _tensor_list_layout(left) == _tensor_list_layout(right)
+
+
+def _build_batched_input(fields: list[dict[str, tuple[int | None, Any]]]) -> dict[str, Any]:
+    """Combine already placed fields, preserving singleton storage."""
+    inputs = {}
+    for key, (axis, first) in fields[0].items():
+        if axis is None or len(fields) == 1:
+            inputs[key] = first
+        elif isinstance(first, torch.Tensor):
+            inputs[key] = torch.cat([payload[key][1] for payload in fields], dim=axis)
+        else:
+            inputs[key] = type(first)(item for payload in fields for item in payload[key][1])
+    return inputs
+
+
+def _encoder_batch_slices(
+    sizes: Iterable[tuple[int | None, int]], max_tokens: int, max_items: int
+) -> Iterator[slice]:
+    start = end = tokens = items = 0
+    for index, (cost, count) in enumerate(sizes):
+        if cost is None:
+            cost = max_tokens + 1  # An unknown-size payload takes a call of its own.
+        if index > start and (tokens + cost > max_tokens or items + count > max_items):
+            yield slice(start, index)
+            start = index
+            tokens = items = 0
+        tokens += cost
+        items += count
+        end = index + 1
+    if end > start:
+        yield slice(start, end)
+
+
+def _encoder_payload_size(
+    param: MultimodalParams, modalities: tuple[str, ...]
+) -> tuple[int | None, int]:
+    metadata = param.item_metadata
+    assert metadata is not None  # Group members have already supplied an output layout.
+    indices = [i for i, (m, _) in enumerate(metadata.item_refs) if m in modalities]
+    costs = metadata.encoder_token_lengths
+    return (sum(costs[i] for i in indices) if costs is not None else None, len(indices))
+
+
+def _custom_encoder_batches(
+    params: list[MultimodalParams],
+    modalities: tuple[str, ...],
+    model: object | None,
+    max_tokens: int,
+    max_items: int,
+) -> Iterator[list[MultimodalParams]]:
+    # Standalone towers use the same partition-based selector as the item scheduler.
+    selector = model if isinstance(model, MultimodalModelMixin) else MultimodalModelMixin()
+    members = []
+    sizes = []
+    for param in params:
+        cost, count = _encoder_payload_size(param, modalities)
+        if count > 1 and cost is not None and (count > max_items or cost > max_tokens):
+            metadata = param.item_metadata
+            assert metadata is not None and metadata.encoder_token_lengths is not None
+            refs = metadata.item_refs
+            indices = [i for i, (m, _) in enumerate(refs) if m in modalities]
+            if all(metadata.input_partitions.get(refs[i][0]) for i in indices):
+                # Later assembly expects each modality in its original payload order.
+                indices.sort(key=lambda i: (modalities.index(refs[i][0]), refs[i][1]))
+                for i in indices:
+                    members.append((param, i))
+                    sizes.append((metadata.encoder_token_lengths[i], 1))
+                continue
+        members.append((param, None))
+        sizes.append((cost, count))
+
+    for span in _encoder_batch_slices(sizes, max_tokens, max_items):
+        if span.start == 0 and span.stop == len(members):
+            yield params
+            continue
+        batch = []
+        for intact, run in itertools.groupby(members[span], key=lambda item: item[1] is None):
+            if intact:
+                batch.extend(param for param, _ in run)
+            else:
+                batch.extend(
+                    view for view, _, _ in selector.prepare_multimodal_encoder_inputs(list(run))
+                )
+        yield batch
+
+
+def _validate_encoder_output_length(out: torch.Tensor, expected: int) -> None:
+    if out.shape[0] != expected:
+        raise MultimodalEncoderContractError(
+            f"MM encoder returned {out.shape[0]} embeddings, item metadata expects {expected}"
+        )
+
+
+def _encode_modality(
+    group: EncoderGroup,
+    modality: str,
+    params: list[MultimodalParams],
+    max_tokens: int,
+    max_items: int,
+) -> torch.Tensor:
+    """Batch compatible payloads and return their embeddings in request and local item order."""
+    fields = []
+    output_lengths = []
+    request_indices = []
+    owner = getattr(group.encoder_fn, "__self__", None)
+    derive_partitions = getattr(owner, "get_multimodal_item_partitions", None)
+    for request_index, param in enumerate(params):
+        refs, lengths = param.get_item_layout()
+        data = param.multimodal_data.get(modality)
+        if data is None:
+            continue
+        item_lengths = [(i, n) for (m, i), n in zip(refs, lengths, strict=True) if m == modality]
+        if not item_lengths:
+            continue
+        metadata = param.item_metadata
+        assert metadata is not None
+        partitions = metadata.input_partitions.get(modality)
+        if derive_partitions is not None and data.keys() - (partitions or {}).keys():
+            defaults = derive_partitions(param, modality)
+            if defaults is not None:
+                partitions = {**defaults, **(partitions or {})}
+        if partitions is None:
+            raise MultimodalEncoderContractError(
+                f"The {modality} payload declares no input partitions"
+            )
+        payload = _encoder_fields(data, partitions, len(item_lengths))
+        # A single request may carry a list of items with different shapes.
+        if any(
+            axis == 0 and isinstance(value, (list, tuple)) and len(_tensor_list_layout(value)) > 1
+            for axis, value in payload.values()
+        ):
+            for index, length in sorted(item_lengths):
+                request_indices.append(request_index)
+                fields.append(
+                    {
+                        key: (axis, partitions[key].select(value, [index]))
+                        for key, (axis, value) in payload.items()
+                    }
+                )
+                output_lengths.append(length)
+        else:
+            request_indices.append(request_index)
+            fields.append(payload)
+            output_lengths.append(sum(length for _, length in item_lengths))
+
+    batches: list[list[int]] = []
+    for index, candidate in enumerate(fields):
+        for batch in batches:
+            first = fields[batch[0]]
+            if first.keys() == candidate.keys() and all(
+                _compatible_field(first[key], value) for key, value in candidate.items()
+            ):
+                batch.append(index)
+                break
+        else:
+            batches.append([index])
+
+    bounded_batches = []
+    for batch in batches:
+        # A heterogeneous request can contribute several fields of the same shape.
+        # Apply capacity at request boundaries within this compatible batch.
+        members = []
+        sizes = []
+        for i, indices in itertools.groupby(batch, key=request_indices.__getitem__):
+            members.append(list(indices))
+            sizes.append(_encoder_payload_size(params[i], (modality,)))
+        for span in _encoder_batch_slices(sizes, max_tokens, max_items):
+            bounded_batches.append(list(itertools.chain.from_iterable(members[span])))
+    pieces = {}
+    for batch in bounded_batches:
+        out = _run_group_tower(group, _build_batched_input([fields[i] for i in batch]))
+        lengths = [output_lengths[i] for i in batch]
+        _validate_encoder_output_length(out, sum(lengths))
+        if len(bounded_batches) == 1:
+            return out
+        pieces.update(zip(batch, out.split(lengths), strict=True))
+    return torch.cat([pieces[i] for i in range(len(output_lengths))])
 
 
 def _lengths_by_modality(
@@ -248,21 +515,26 @@ def _reorder_embeds_by_manifest(
 
 def encode_multimodal_by_groups(
     mm_encoder_groups: Sequence["EncoderGroup"],
-    multimodal_params: List[MultimodalParams],
+    multimodal_params: Sequence[MultimodalParams],
+    model: object | None = None,
 ) -> torch.Tensor:
     """Run each group's encoder over its batched items and reorder into
     per-request prompt order.
 
-    For each group present in the batch, one encoder call is issued over all
-    items across all requests belonging to that group's modalities
-    (arithmetic-intensity win). The output is split back per-modality using
-    the prompt-ordered output lengths in `MultimodalItemMetadata`,
-    then reordered by the same metadata's `item_refs`.
+    With the default builder, each call receives compatible items of one
+    modality. Custom builders keep their group layout. The framework restores
+    prompt order using the output lengths and item references in the request.
 
     Shared entry point for both the aggregated (`MultimodalModelMixin`) and
     mm-encoder-only (`Qwen3VisionModelBase.forward`) paths so the ordering
     contract lives in one place.
     """
+    config = getattr(model, "model_config", None)
+    attrs = getattr(config, "extra_attrs", {})
+    max_tokens = attrs.get(
+        "encoder_max_num_tokens", getattr(config, "max_num_tokens", None) or sys.maxsize
+    )
+    max_items = attrs.get("encoder_batch_size", sys.maxsize)
     per_modality_embeds: Dict[str, torch.Tensor] = {}
     per_modality_lengths: Dict[str, List[int]] = {}
     item_layouts = [mp.get_item_layout() for mp in multimodal_params]
@@ -279,14 +551,35 @@ def encode_multimodal_by_groups(
                 group_layouts.append(layout)
         if not group_params:
             continue
-        out = group.encoder_fn(**group.build_batched_input(group_params))
         lengths = _lengths_by_modality(group_layouts, group.modalities)
-        cursor = 0
-        for m in group.modalities:
-            total = sum(lengths[m])
-            per_modality_embeds[m] = out[cursor : cursor + total]
-            cursor += total
         per_modality_lengths.update(lengths)
+        if group.build_batched_input is None:
+            for modality in group.modalities:
+                if lengths[modality]:
+                    per_modality_embeds[modality] = _encode_modality(
+                        group, modality, group_params, max_tokens, max_items
+                    )
+            continue
+        pieces = {m: [] for m in group.modalities}
+        for batch in _custom_encoder_batches(
+            group_params, group.modalities, model, max_tokens, max_items
+        ):
+            out = _run_group_tower(group, group.build_batched_input(batch))
+            batch_lengths = (
+                lengths
+                if batch is group_params
+                else _lengths_by_modality(
+                    [param.get_item_layout() for param in batch], group.modalities
+                )
+            )
+            cursor = 0
+            for m in group.modalities:
+                total = sum(batch_lengths[m])
+                pieces[m].append(out[cursor : cursor + total])
+                cursor += total
+            _validate_encoder_output_length(out, cursor)
+        for m, outputs in pieces.items():
+            per_modality_embeds[m] = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
     return _reorder_embeds_by_manifest(item_layouts, per_modality_embeds, per_modality_lengths)
 
 
@@ -380,7 +673,7 @@ def _encode_per_modality_tower(
     modalities: Sequence[str],
     params: list[MultimodalParams],
 ) -> torch.Tensor:
-    """Return the local tensor from a tower that emits one output per modality."""
+    """Return the local tower's embeddings in prompt order."""
     call = _local_encoder_call.get()
     if call is not None and call.model is model and call.keep_modality_outputs:
         call.outputs = _normalize_encoder_embeddings(tower_forward(params))
@@ -389,6 +682,10 @@ def _encode_per_modality_tower(
         return get_multimodal_embeddings(tower_forward, params)[0]
 
     outputs = _normalize_encoder_embeddings(tower_forward(params))
+    if model.mm_encoder_groups:
+        # Grouped towers already restore the selected items to prompt order.
+        (embeddings,) = outputs
+        return embeddings
     active = (m for m in modalities if any(p.multimodal_data.get(m) is not None for p in params))
     return _reorder_embeds_by_manifest(
         [param.get_item_layout() for param in params], dict(zip(active, outputs, strict=True))
@@ -631,6 +928,9 @@ class MultimodalModelMixin:
     supports_encoder_cache: ClassVar[bool] = False
     """Whether the model's production forward path uses the persistent encoder cache."""
 
+    fuses_prompt_embeds: ClassVar[bool] = True
+    """Whether ``forward`` takes ``prompt_embeds_overlay`` and applies it after multimodal fusion."""
+
     supports_mm_encoder_item_scheduling: ClassVar[bool] = False
     """Whether the model supports item-level MM encoder scheduling: it implements the item-encode
     forward and pairs with a processor that overrides
@@ -646,6 +946,9 @@ class MultimodalModelMixin:
     """
 
     supports_mm_encoder_data_parallel: ClassVar[bool] = False
+
+    uses_dynamic_encoder_groups: ClassVar[bool] = False
+    """The local hook builds encoder groups from its inputs."""
 
     # TODO: Move capability declarations into the planned single
     # SupportsMultimodal Protocol; keep shared execution in this mixin
@@ -689,26 +992,28 @@ class MultimodalModelMixin:
 
         return module._apply(convert)
 
-    # Per-model registration of encoder-batching groups. Each `EncoderGroup`
-    # bundles a set of modalities that share one encoder call. Set as a class
-    # attribute or on `self` in `__init__` (when `encoder_fn` binds to instance
-    # methods). Consumers call the module-level `encode_multimodal_by_groups`
-    # with these groups; both the aggregated and mm-encoder-only paths share
-    # that helper so the ordering contract lives in one place.
     mm_encoder_groups: Sequence[EncoderGroup] = ()
+    """Groups of modalities that share an encoder call.
+
+    Inline and standalone encoders pass these groups to `encode_multimodal_by_groups`.
+    Set them on the class, or on the instance when `encoder_fn` binds to an instance method.
+    For media that need encoding in a declared group, request admission requires
+    exact per-item output lengths.
+    """
 
     def encode_multimodal_inputs(
         self,
         multimodal_params: Sequence[MultimodalParams],
     ) -> torch.Tensor:
-        """Run model-specific multimodal encoder work (the local encode hook).
+        """Run the declared encoder groups on the items assigned to this replica.
 
-        Returns a single primary embedding tensor in request order and, within each request,
-        in prompt order. Special multimodal tokens occupy token positions but contribute no
-        embeddings. Forward paths call this hook through `_run_multimodal_encoder`, which
-        assigns the items to encoder replicas.
+        Override for model-specific work. Return a single tensor in request and prompt
+        order, excluding special tokens that have no encoder embedding.
         """
-        raise NotImplementedError
+        groups = self.mm_encoder_groups
+        if not groups:
+            raise NotImplementedError
+        return encode_multimodal_by_groups(groups, multimodal_params, self)
 
     def validate_multimodal_request_data(self, mm_data: dict) -> None:
         """Admission-time validation of one request's multimodal payload.
@@ -717,9 +1022,15 @@ class MultimodalModelMixin:
         `ValueError` to reject just this request. Conditions a model would
         reject inside `forward` belong here instead: a forward-time failure
         is handled batch-wide and fails every request scheduled alongside
-        the bad one. Default: accept everything.
+        the bad one. Overrides should call `super().validate_multimodal_request_data(mm_data)`
+        to retain the length check for declared encoder groups.
         """
-        return None
+        if mm_data.get("multimodal_embedding") is None and any(
+            mm_data.get(modality) is not None
+            for group in self.mm_encoder_groups
+            for modality in group.modalities
+        ):
+            validate_multimodal_output_lengths(mm_data)
 
     @final
     def _run_multimodal_encoder(
@@ -736,9 +1047,52 @@ class MultimodalModelMixin:
                 self._encode_multimodal_inputs_dp(multimodal_params, self.encode_multimodal_inputs)
             )
         if self._encoder_forward_context is None:
-            return self.encode_multimodal_inputs(multimodal_params)
+            return self._call_local_encoder(
+                self.encode_multimodal_inputs, multimodal_params, layout
+            )
         with self._encoder_forward_context():
-            return self.encode_multimodal_inputs(multimodal_params)
+            return self._call_local_encoder(
+                self.encode_multimodal_inputs, multimodal_params, layout
+            )
+
+    def _call_local_encoder(
+        self,
+        encode: Callable[[Sequence[MultimodalParams]], torch.Tensor],
+        params: Sequence[MultimodalParams],
+        layout: EncoderParallelLayout | None,
+    ) -> torch.Tensor:
+        """Share preparation and validation failures before each encoder TP call."""
+        if (
+            layout is None
+            or layout.tp_size == 1
+            or not (self.uses_dynamic_encoder_groups or self.mm_encoder_groups)
+        ):
+            return encode(params)
+        exchange = self._exchange_encoder_status
+        if layout.dp_size > 1:
+            # Replicas can receive different numbers of local tower calls.
+            exchange = partial(Distributed.get(layout.mapping).tp_allgather_int64, prefer_cpu=True)
+        try:
+            with contextlib.ExitStack() as phase:
+                phase.enter_context(encoder_dp_error_guard(exchange))
+
+                def before_tower() -> None:
+                    # Close the prior phase only after the next tower's inputs are ready.
+                    # A peer failing between calls closes its phase with the exception.
+                    phase.close()
+                    phase.enter_context(encoder_dp_error_guard(exchange))
+
+                token = _before_group_tower.set(before_tower)
+                try:
+                    return encode(params)
+                finally:
+                    _before_group_tower.reset(token)
+        except EncoderDpError as error:
+            if layout.dp_size == 1:
+                raise
+            # Only this replica has agreed on the error. Let the outer guard
+            # share it with every replica before the output gather.
+            raise RuntimeError(str(error)) from error
 
     def prepare_multimodal_encoder_inputs(
         self,
@@ -870,7 +1224,7 @@ class MultimodalModelMixin:
 
         Args:
             encoder_inputs: Tuples returned by `prepare_multimodal_encoder_inputs`. Consecutive
-                inputs with the same modality must be batch-compatible.
+                inputs with the same modality or a shared custom builder are encoded together.
             max_tokens: Encoder input tokens of one encoder step.
             max_items: Items of one encoder step. With a shared encoder TP pass, the batches of
                 several ranks run as one encoder call while they fit both limits together.
@@ -920,7 +1274,7 @@ class MultimodalModelMixin:
         self,
         group: Sequence[tuple[int, Sequence[tuple[MultimodalParams, Sequence[int], str]]]],
     ) -> Optional[list[torch.Tensor]]:
-        """Encode a group of owners' batches on every rank, one encoder call per modality run.
+        """Encode a group of owners' batches on every rank.
 
         Returns this rank's outputs, or ``None`` when it owns no batch in the
         group. A request error fails only the owner's requests: every rank
@@ -930,15 +1284,14 @@ class MultimodalModelMixin:
         """
         tp_rank = self.model_config.mapping.tp_rank
         encoder_inputs = [encoder_input for _, inputs in group for encoder_input in inputs]
-        # Each modality is its own encoder TP forward. Share failures after each
-        # one, so no rank starts the next forward while a peer has failed. With encoder
-        # DP, each replica runs its entire assigned batch through the model hook.
+        # Encoder DP assigns the whole batch to replicas. Shared encoder TP
+        # combines adjacent inputs when they use the same tower builder.
         if self._encoder_parallel_layout.distributes_items:
             runs = [encoder_inputs]
             encode = self._encode_prepared_multimodal_items
         else:
-            runs = [list(run) for _, run in itertools.groupby(encoder_inputs, key=lambda e: e[2])]
-            encode = self._forward_multimodal_encoder_items_local
+            runs = self._encoder_item_runs(encoder_inputs)
+            encode = self._encode_multimodal_item_run
         shared_outputs: list[torch.Tensor] = []
         try:
             for run in runs:
@@ -975,38 +1328,50 @@ class MultimodalModelMixin:
             start += num_items
         return None
 
+    def _encoder_item_runs(
+        self, encoder_inputs: Sequence[tuple[MultimodalParams, Sequence[int], str]]
+    ) -> Iterator[list[tuple[MultimodalParams, Sequence[int], str]]]:
+        run = []
+        for entry in encoder_inputs:
+            modality = entry[2]
+            if (
+                run
+                and run[-1][2] != modality
+                and not any(
+                    group.build_batched_input is not None
+                    and run[-1][2] in group.modalities
+                    and modality in group.modalities
+                    for group in self.mm_encoder_groups
+                )
+            ):
+                yield run
+                run = []
+            run.append(entry)
+        if run:
+            yield run
+
+    def _encode_multimodal_item_run(
+        self, run: Sequence[tuple[MultimodalParams, Sequence[int], str]]
+    ) -> list[torch.Tensor]:
+        embeddings = self._run_multimodal_encoder([param for param, _, _ in run])
+        lengths = [n for _, item_lengths, _ in run for n in item_lengths]
+        expected_length = sum(lengths)
+        if embeddings.shape[0] != expected_length:
+            raise MultimodalEncoderContractError(
+                f"MM encoder output length {embeddings.shape[0]} does not "
+                f"match the {expected_length} rows declared by the selected items"
+            )
+        return list(embeddings.split(lengths))
+
     def _forward_multimodal_encoder_items_local(
         self,
         encoder_inputs: Sequence[tuple[MultimodalParams, Sequence[int], str]],
     ) -> list[torch.Tensor]:
-        outputs: list[torch.Tensor] = []
-        group_params: list[MultimodalParams] = []
-        group_lengths: list[int] = []
-        group_modality: Optional[str] = None
-
-        def flush_group() -> None:
-            if not group_params:
-                return
-            embeddings = self._run_multimodal_encoder(group_params)
-            expected_length = sum(group_lengths)
-            if embeddings.shape[0] != expected_length:
-                raise MultimodalEncoderContractError(
-                    f"MM encoder output length {embeddings.shape[0]} does not "
-                    f"match the {expected_length} rows declared by the "
-                    "selected items"
-                )
-            outputs.extend(torch.split(embeddings, group_lengths, dim=0))
-            group_params.clear()
-            group_lengths.clear()
-
-        for multimodal_param, embedding_lengths, modality in encoder_inputs:
-            if group_modality is not None and modality != group_modality:
-                flush_group()
-            group_modality = modality
-            group_params.append(multimodal_param)
-            group_lengths.extend(embedding_lengths)
-        flush_group()
-        return outputs
+        return [
+            output
+            for run in self._encoder_item_runs(encoder_inputs)
+            for output in self._encode_multimodal_item_run(run)
+        ]
 
     @property
     def multimodal_token_ids(self) -> Optional[Sequence[int] | torch.Tensor]:
@@ -1183,7 +1548,7 @@ class MultimodalModelMixin:
             )
             if transfer_local_inputs is not None:
                 transfer_local_inputs(params)
-            return lambda: encode_local(params)
+            return lambda: self._call_local_encoder(encode_local, params, layout)
 
         encoder_context = self._encoder_forward_context
         with contextlib.ExitStack() as encoder_scope:
@@ -1266,6 +1631,16 @@ class MultimodalModelMixin:
             return self.llm
         except AttributeError:
             raise NotImplementedError from None
+
+    # Wrappers opt in once ``forward`` applies ``prompt_embeds_overlay`` after
+    # multimodal fusion and the ids they pass on handle prompt-embedding rows.
+    supports_prompt_embeds: ClassVar[bool] = False
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        """Refuse what the language model refuses."""
+        from .modeling_utils import prompt_embeds_unsupported_reason
+
+        return prompt_embeds_unsupported_reason(self.language_model)
 
     @property
     def runtime_hooks(self) -> RuntimeHooks:
@@ -1361,6 +1736,7 @@ class MultimodalModelMixin:
     ) -> torch.Tensor:
         """Prepare multimodal inputs and dispatch them to the language model."""
         multimodal_params = kwargs.pop("multimodal_params", [])
+        prompt_embeds_overlay = kwargs.pop("prompt_embeds_overlay", None)
         mm_inputs = self.prepare_multimodal_inputs(
             input_ids=input_ids,
             positions=position_ids,
@@ -1379,6 +1755,17 @@ class MultimodalModelMixin:
             mm_inputs = PreparedLlmInputs(
                 input_ids=None,
                 inputs_embeds=inputs_embeds,
+                extra_embeds=mm_inputs.extra_embeds,
+            )
+        if prompt_embeds_overlay is not None:
+            mm_inputs = PreparedLlmInputs(
+                input_ids=None,
+                inputs_embeds=apply_prompt_embeds_overlay(
+                    self.text_embedding_layer,
+                    input_ids,
+                    mm_inputs.inputs_embeds,
+                    prompt_embeds_overlay,
+                ),
                 extra_embeds=mm_inputs.extra_embeds,
             )
 

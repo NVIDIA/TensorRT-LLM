@@ -42,7 +42,7 @@ class RpcWorkerMixin:
     # Default number of RPC server workers
     # This can be overridden by setting num_workers in the inheriting class
     NUM_WORKERS = 6
-    # Set by workers that stream responses to an RPC proxy.
+    # IPC workers can reuse stats RPC without initializing a response stream.
     _response_queue: Optional[Queue] = None
 
     def init_rpc_worker(self, rank: int, rpc_addr: Optional[str], hmac_key: bytes):
@@ -85,8 +85,8 @@ class RpcWorkerMixin:
 
         import zmq
 
+        from ..llmapi.engine_client.postproc_worker import PostprocWorker, postproc_worker_main
         from .ipc import IpcQueue
-        from .postproc_worker import PostprocWorker, postproc_worker_main
 
         num = self.postproc_config.num_postprocess_workers
         assert num > 0
@@ -261,6 +261,7 @@ class RpcWorkerMixin:
                 self._fail_pending_requests(loop_error)
             logger_debug(f"[worker] Fetched {len(responses)} responses", color="green")
 
+        assert self._response_queue is not None
         qsize = self._response_queue.qsize()
         logger_debug(f"[worker] RpcWorker returning {qsize} responses", color="yellow")
 

@@ -137,7 +137,7 @@ class DraftHistoryUpdate:
         return self.copied is None or self.copied.query()
 
     def publish(self) -> None:
-        """Publish the readback without reviving released or replaced requests."""
+        """Publish the readback for active caches without rewinding their draft position."""
         if self.copied is not None:
             self.copied.synchronize()
         for request_id, cache, (length, position) in zip(
@@ -145,6 +145,11 @@ class DraftHistoryUpdate:
         ):
             current = self.manager.kv_cache_map.get(request_id)
             if current is cache and current.is_active:
+                # A later context chunk can publish its history on the host
+                # while this forward's readback is still queued.
+                published = self.manager.get_draft_history(request_id)
+                if published is not None and position < published.position:
+                    continue
                 self.manager.set_draft_history(request_id, length, position)
 
 
@@ -950,11 +955,11 @@ class UnifiedDraftCacheMixin:
                     if histories is not None
                     else self.get_draft_history(request_ids[row])
                 )
-                history_start = (
-                    history.position - history.valid_length
-                    if history is not None
-                    else max(0, cache.history_length - self.draft_window_size)
-                )
+                # The pool keeps the window behind the committed tokens; a published history can
+                # trail them (its readback still pending) and start in an already released page.
+                history_start = max(0, cache.history_length - self.draft_window_size)
+                if history is not None:
+                    history_start = max(history_start, history.position - history.valid_length)
                 # One table entry per ledger block (tokens_per_block x the helix CP size).
                 first_required_block = history_start // self._ledger_tokens_per_block
             if any(index == BAD_PAGE_INDEX for index in indices[first_required_block:]):

@@ -28,9 +28,13 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/logger.h"
+#include "tensorrt_llm/common/stringUtils.h"
+#include "tensorrt_llm/common/tllmException.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <new>
@@ -151,6 +155,7 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     cuCheck(cuCtxGetCurrent(&mCudaContext));
     TLLM_CHECK_WITH_INFO(mCudaContext != nullptr, "KVCacheManagerV2 requires a current CUDA context");
 
+    _checkPageIndexRange();
     _computeSparseCacheShape();
 
     // The storage above has a device context up, which this needs.
@@ -222,6 +227,55 @@ KvCacheManager::~KvCacheManager()
             "context.");
     }
     KVCM2_POISON_ON_EXCEPT([this]() { shutdown(); });
+}
+
+void KvCacheManager::_checkPageIndexRange() const
+{
+    // Kernels take page indices as int32: the published page tables, their GPU conversion and the Python block
+    // offsets. Only the raw slot id is range-checked (slotIdToPageIndexValue); the scaled index is not. An index is
+    // (slot * scale + layerOffset) * expansion + i with layerOffset < scale and i < expansion, so every index of a
+    // buffer lies below slotIdUpperBound * scale * expansion: the bytes its pool's ids span from the base pointer,
+    // over the page size. With copy-based rebalancing every arena pool is addressed from the arena start, so that
+    // span is the arena, whatever the pool's own share, and the groups beside the arena keep their startup size.
+    // Both are fixed for the life of the manager, so this one check covers every index it will publish. Without an
+    // arena a pool's bound grows with the pool, which a check here would not cover, so it is skipped.
+    if (!mStorage->isGpuArena())
+    {
+        return;
+    }
+    constexpr int64_t kMaxIndex = std::numeric_limits<int32_t>::max();
+    for (auto const& [bufferId, attr] : mStorage->mBufferAttr)
+    {
+        PoolGroupIndex const pg = mStorage->getPoolGroupIndex(attr.lifeCycleId);
+        int64_t const slots = mStorage->slotIdUpperBound(pg, attr.poolIndex);
+        int64_t const pagesPerSlot
+            = int64_t{mStorage->mSlotToPageIndices.at(attr.lifeCycleId).at(attr.poolIndex)} * attr.expansion;
+        // Pages are at least a byte, so this is at most the bytes the ids span: no int64 overflow.
+        int64_t const indexBound = slots * pagesPerSlot;
+        if (indexBound - 1 <= kMaxIndex)
+        {
+            continue;
+        }
+        size_t const slotBytes = mStorage->slotSize(pg).at(attr.poolIndex);
+        size_t const pageBytes = attr.size / static_cast<size_t>(attr.expansion);
+        // The most slots, counted from the pool's base, whose page indices still fit in int32.
+        int64_t const maxSlots = (kMaxIndex + 1) / pagesPerSlot;
+        std::string const advice = mStorage->isHotArenaGroup(pg)
+            ? tensorrt_llm::common::fmtstr(
+                "With copy-based rebalancing every pool is addressed from the arena start, so its indices reach the "
+                "arena end: use at most %.2f GiB of GPU KV cache, or turn off copy_based_rebalancing.",
+                static_cast<double>(maxSlots) * static_cast<double>(slotBytes) / static_cast<double>(1 << 30))
+            : tensorrt_llm::common::fmtstr(
+                "Its pool group holds more than the %ld slots whose indices fit: give the GPU KV cache "
+                "less memory.",
+                static_cast<long>(maxSlots));
+        TLLM_THROW(
+            "KVCacheManagerV2: page indices of layer %d role '%s' can reach %ld, past INT32_MAX (kernels take int32 "
+            "page indices). Its pages are %zu bytes and its pool's slots %zu bytes; slot ids run below %ld from the "
+            "pool's base. %s",
+            bufferId.layerId, bufferId.role.c_str(), static_cast<long>(indexBound - 1), pageBytes, slotBytes,
+            static_cast<long>(slots), advice.c_str());
+    }
 }
 
 void KvCacheManager::_computeSparseCacheShape()
@@ -486,15 +540,28 @@ void KvCacheManager::shutdown()
     //
     // The latch is read under the lock because it is normally set by a thread holding it: a read
     // taken before blocking would only say the cache was intact before this call started waiting.
+    //
+    // Every shutdown, poisoned included, takes the host-drop hook out: its Python callable may refer back
+    // to the manager's owner. Declared before the lock, so it is destroyed after the lock is released.
+    HostDropHook hostDropHook;
     auto const apiLock = lockExclusive();
+    auto const takeHostDropHook = [&]()
+    {
+        if (mStorage)
+        {
+            hostDropHook = mStorage->setHostDropHook({});
+        }
+    };
     if (Poison::poisoned() || mShutDown)
     {
+        takeHostDropHook();
         // Recorded on the poisoned path too: nothing will be released later either way, and the
         // destructor should not then report a missing shutdown() to a caller who made it.
         mShutDown = true;
         return;
     }
     _checkNoLivingKvCaches("shutdown()");
+    takeHostDropHook();
     clearReusableBlocks();
     TLLM_CHECK_DEBUG(mStorage);
 
@@ -514,11 +581,341 @@ void KvCacheManager::shutdown()
 
 void KvCacheManager::clearReusableBlocks()
 {
-    KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
-    _checkNoLivingKvCaches("clear_reusable_blocks()");
+    KVCM2_API_GUARD();
+    // Private graph-padding caches have no tree references and cannot publish new prefixes.
+    auto const unsafe = std::count_if(mLivingKvCaches.begin(), mLivingKvCaches.end(),
+        [&](KvCache const* cache)
+        {
+            return !cache->id || mStatsExcludedKvCacheIds.find(*cache->id) == mStatsExcludedKvCacheIds.end()
+                || cache->numCommittedTokens() != 0 || cache->commitState() != KvCache::CommitState::USER_STOP;
+        });
+    TLLM_CHECK_WITH_INFO(unsafe == 0,
+        "clear_reusable_blocks() with %zu KV cache(s) still open; close them (or drain the engine) first",
+        static_cast<size_t>(unsafe));
     TLLM_CHECK_DEBUG(mRadixTree);
     mRadixTree->clear();
+    ++mReuseStateVersion;
+}
+
+uint64_t KvCacheManager::getReuseStateVersion() const
+{
+    auto const apiLock = lockShared();
+    KVCM2_API_GUARD();
+    return mReuseStateVersion;
+}
+
+bool KvCacheManager::isMemoryReady() const
+{
+    auto const apiLock = lockShared();
+    KVCM2_API_GUARD();
+    return !mShutDown && mMemoryState == MemoryState::kActive;
+}
+
+void KvCacheManager::validateMemoryRelease(bool discard, std::vector<std::shared_ptr<KvCache>> const& retiring) const
+{
+    // Page status checks temporarily acquire non-atomic holder references.
+    auto const apiLock = lockExclusive();
+    KVCM2_API_GUARD();
+    TLLM_CHECK_WITH_INFO(!mShutDown, "KV cache manager is shut down");
+    TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory release or restoration is pending");
+    std::set<KvCache const*> retiringCaches;
+    for (auto const& cache : retiring)
+    {
+        TLLM_CHECK_WITH_INFO(mLivingKvCaches.count(cache.get()) && cache->id
+                && mStatsExcludedKvCacheIds.count(*cache->id) && cache->numCommittedTokens() == 0
+                && cache->commitState() == KvCache::CommitState::USER_STOP,
+            "Only living, noncommitting internal caches of this manager may retire before sleep");
+        retiringCaches.insert(cache.get());
+    }
+    _validateMemoryRelease(discard, retiringCaches);
+}
+
+void KvCacheManager::_validateMemoryRelease(bool discard, std::set<KvCache const*> const& retiring) const
+{
+    TLLM_CHECK_WITH_INFO(numLocalityDomains() == 1, "KV cache sleep with multiple locality domains is not supported");
+    std::set<Page const*> requiredPages;
+
+    struct References
+    {
+        int holders = 0;
+        int locks = 0;
+    };
+
+    std::map<Page const*, References> retiringRefs;
+    auto collect = [&](BeamBlockPages const& beams, bool retires)
+    {
+        for (auto const& beam : beams)
+        {
+            for (auto const& blockPage : beam)
+            {
+                if (auto const& page = blockPageGetPage(blockPage))
+                {
+                    requiredPages.insert(page.get());
+                    // Graph padding and the guard neither match nor commit prefixes.
+                    if (retires && !page->isCommitted())
+                    {
+                        auto& refs = retiringRefs[page.get()];
+                        if (std::holds_alternative<SharedPageLock>(blockPage))
+                        {
+                            ++refs.locks;
+                        }
+                        else
+                        {
+                            ++refs.holders;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    for (KvCache const* cache : mLivingKvCaches)
+    {
+        TLLM_CHECK_WITH_INFO(cache->status() == KvCache::Status::SUSPENDED || cache->isActive(),
+            "Invalid cache state for memory release");
+        TLLM_CHECK_WITH_INFO(!discard
+                || (cache->id && mStatsExcludedKvCacheIds.find(*cache->id) != mStatsExcludedKvCacheIds.end()
+                    && cache->numCommittedTokens() == 0),
+            "Discarding KV cache memory requires all user requests to be drained");
+        if (!discard)
+        {
+            bool const retires = retiring.count(cache) != 0;
+            for (auto const& block : cache->mBlocks)
+            {
+                collect(block.pages, retires);
+            }
+            collect(cache->mSsmBlocks, retires);
+            for (auto const& candidates : cache->mOptionalCandidates)
+            {
+                for (auto const& [ordinal, holder] : candidates)
+                {
+                    requiredPages.insert(holder->page.get());
+                }
+            }
+        }
+    }
+    if (!discard)
+    {
+        std::set<Page const*> retiringPages;
+        for (auto const& [page, refs] : retiringRefs)
+        {
+            // A shared lock owns the unique lock, which in turn owns one holder. Do not
+            // credit a page still needed by another cache or by a holder outside the caches.
+            auto const holder = page->holder.lock();
+            auto const lock = holder->uniqLock.lock();
+            if (holder.useCount() == refs.holders + 1 + (lock ? 1 : 0) && (!lock || lock.useCount() == refs.locks + 1)
+                && holder->page.useCount() == 1 + page->scheduledForEviction())
+            {
+                retiringPages.insert(page);
+            }
+        }
+        mStorage->validateReleaseMemory(requiredPages, retiringPages);
+    }
+}
+
+void KvCacheManager::releaseGpuMemory(bool discard)
+{
+    auto const apiLock = lockExclusive();
+    KVCM2_API_GUARD();
+    TLLM_CHECK_WITH_INFO(!mShutDown, "KV cache manager is shut down");
+    if (mMemoryState == MemoryState::kReleased)
+    {
+        TLLM_CHECK_WITH_INFO(mSleepDiscard == discard, "Cannot change discard mode while cache memory is released");
+        return;
+    }
+    TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory release or restoration is pending");
+    _validateMemoryRelease(discard);
+    mSleepDiscard = discard;
+    mMemoryState = MemoryState::kReleasing;
+    for (KvCache* cache : mLivingKvCaches)
+    {
+        cache->mResumeAfterSleep = cache->isActive();
+    }
+    bool recoverable = true;
+    bool preparingBackups = true;
+    auto recover = [&]()
+    {
+        if (recoverable)
+        {
+            _recoverMemoryRelease();
+        }
+        else
+        {
+            mMemoryState = MemoryState::kFailed;
+        }
+    };
+    try
+    {
+        // Reserve and copy sparse backups before any native pool loses backing.
+        for (auto* batch : mLivingBatches)
+        {
+            batch->_prepareMemoryRelease(discard);
+        }
+        preparingBackups = false;
+        for (auto* batch : mLivingBatches)
+        {
+            recoverable = false;
+            batch->_suspendForSleep();
+            recoverable = true;
+        }
+        for (KvCache* cache : mLivingKvCaches)
+        {
+            if (cache->isActive())
+            {
+                recoverable = false;
+                cache->suspend();
+                recoverable = true;
+            }
+            else if (cache->hasScratchSlots())
+            {
+                auto scope = cache->recordEventScope();
+                cache->_freeReservedGpuSlots();
+            }
+        }
+        if (discard)
+        {
+            recoverable = false;
+            for (KvCache* cache : mLivingKvCaches)
+            {
+                cache->releaseMemory();
+            }
+            // Released caches retain only their private page layout, with no references into the tree.
+            mRadixTree->clear();
+            ++mReuseStateVersion;
+            recoverable = true;
+        }
+        if (!discard)
+        {
+            // Eviction may change reuse before an offload fails. Rollback restores execution,
+            // not identical prefix contents on every rank; conservatively invalidate its epoch.
+            ++mReuseStateVersion;
+        }
+        mStorage->releaseMemory(discard);
+        for (auto* batch : mLivingBatches)
+        {
+            batch->_releaseMemory(discard);
+        }
+        mMemoryState = MemoryState::kReleased;
+    }
+    catch (OutOfPagesError const&)
+    {
+        recover();
+        throw;
+    }
+    catch (OutOfMemoryError const&)
+    {
+        recover();
+        throw;
+    }
+    catch (ResourceBusyError const&)
+    {
+        recover();
+        throw;
+    }
+    catch (std::bad_alloc const&)
+    {
+        // Allocation failure during metadata mutation need not leave a retryable state.
+        recoverable = recoverable && preparingBackups;
+        recover();
+        throw;
+    }
+    catch (...)
+    {
+        mMemoryState = MemoryState::kFailed;
+        throw;
+    }
+}
+
+void KvCacheManager::_recoverMemoryRelease()
+{
+    mMemoryState = MemoryState::kRestoring;
+    try
+    {
+        // A partially released pool can acquire fresh backing during recovery.
+        // Initialize it before restoring retained pages and graph-visible state.
+        _restoreGpuMemory(/*zero=*/true);
+    }
+    catch (...)
+    {
+        mMemoryState = MemoryState::kFailed;
+        throw;
+    }
+}
+
+void KvCacheManager::materializeGpuMemory(bool zero)
+{
+    auto const apiLock = lockExclusive();
+    KVCM2_API_GUARD();
+    TLLM_CHECK_WITH_INFO(!mShutDown, "KV cache manager is shut down");
+    if (mMemoryState == MemoryState::kActive)
+    {
+        return;
+    }
+    TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kReleased || mMemoryState == MemoryState::kRestoring,
+        "Cache memory recovery failed; the manager must be shut down");
+    TLLM_CHECK_WITH_INFO(!mMaterializingGpuMemory.has_value() || *mMaterializingGpuMemory == zero,
+        "Cannot change zero mode while retrying GPU memory restoration");
+    mMemoryState = MemoryState::kRestoring;
+    try
+    {
+        _restoreGpuMemory(zero);
+    }
+    catch (OutOfPagesError const&)
+    {
+        throw;
+    }
+    catch (OutOfMemoryError const&)
+    {
+        throw;
+    }
+    catch (...)
+    {
+        mMemoryState = MemoryState::kFailed;
+        throw;
+    }
+}
+
+void KvCacheManager::_restoreGpuMemory(bool zero)
+{
+    if (!mMaterializingGpuMemory.has_value())
+    {
+        mMaterializingGpuMemory = zero;
+    }
+    // An eviction failure can precede unmapping. Those pools need no rematerialization.
+    if (mStorage->hasSavedPoolCapacities())
+    {
+        mStorage->materializeMemory(zero);
+    }
+    std::vector<KvCache*> releasedCaches;
+    for (KvCache* cache : mLivingKvCaches)
+    {
+        if (cache->status() == KvCache::Status::UNMATERIALIZED)
+        {
+            releasedCaches.push_back(cache);
+        }
+    }
+    KvCache::materializeMemory(releasedCaches);
+    // Every arena must be backed before any Batch republishes graph-visible state.
+    for (auto* batch : mLivingBatches)
+    {
+        batch->_materializeMemory(zero);
+    }
+    for (auto* batch : mLivingBatches)
+    {
+        batch->_resumeAfterSleep();
+        batch->_cancelMemoryRelease();
+    }
+    for (KvCache* cache : mLivingKvCaches)
+    {
+        if (cache->mResumeAfterSleep)
+        {
+            TLLM_CHECK_WITH_INFO(cache->isActive() || cache->resume(cache->cudaStream()),
+                "Could not restore an unbatched cache after memory release");
+            cache->mResumeAfterSleep = false;
+        }
+    }
+    mMaterializingGpuMemory.reset();
+    mMemoryState = MemoryState::kActive;
 }
 
 std::shared_ptr<KvCache> KvCacheManager::createKvCache(ReuseScope reuseScope, TokenSpan inputTokens,
@@ -531,6 +928,7 @@ std::shared_ptr<KvCache> KvCacheManager::createKvCache(ReuseScope reuseScope, To
     auto const apiLock = lockExclusive();
     if (optionalReuseMaxBacktrack < 0)
         throw std::invalid_argument("OPTIONAL reuse max backtrack must be nonnegative");
+    TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for allocation");
     if (numLocalityDomains() > 1)
     {
         TLLM_CHECK_WITH_INFO(localityDomainId.has_value(),
@@ -562,7 +960,7 @@ std::shared_ptr<KvCache> KvCacheManager::createKvCache(ReuseScope reuseScope, To
         _unlinkPagesOfFailedRemoteLevels();
         reuseMatch = mRadixTree->match(reuseScope, inputTokens,
             textOnly.value_or(this->textOnly()) || inputKnownNoDigest, enablePartialMatch(), mConfig.reuseMatchBackoff,
-            /*collectOptionalMatches=*/true);
+            /*collectOptionalMatches=*/true, mConfig.reuseMatchAlignment);
     }
 
     return std::make_shared<KvCache>(*this, std::move(reuseScope), localityDomainId, std::move(reuseMatch),
@@ -648,6 +1046,7 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
 {
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
+    TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for prefetch");
     if (target < kHotLevel || target >= mStorage->numCacheLevels())
         throw std::out_of_range("Prefetch target is outside the configured cache tiers");
     _unlinkPagesOfFailedRemoteLevels();
@@ -662,7 +1061,8 @@ BlockRadixTree::ReuseMatch KvCacheManager::matchReuse(
     ReuseScope const& reuseScope, TokenSpan inputTokens, bool knownNoDigest) const
 {
     KVCM2_REJECT_IF_POISONED();
-    return mRadixTree->match(reuseScope, inputTokens, knownNoDigest, enablePartialMatch(), mConfig.reuseMatchBackoff);
+    return mRadixTree->match(reuseScope, inputTokens, knownNoDigest, enablePartialMatch(), mConfig.reuseMatchBackoff,
+        /*collectOptionalMatches=*/false, mConfig.reuseMatchAlignment);
 }
 
 int KvCacheManager::probeReuse(ReuseScope reuseScope, TokenSpan inputTokens, bool knownNoDigest)
@@ -1100,6 +1500,7 @@ bool KvCacheManager::resize(CacheLevel level, size_t quota, bool bestEfforts)
 {
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
+    TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for pool resize");
     // Same precondition as adjust(): _adjustLevel may defragment, invalidating any page index an
     // ACTIVE cache holds.
     for (KvCache* kvc : mLivingKvCaches)
@@ -1735,6 +2136,10 @@ void KvCacheManager::unregisterKvCache(KvCache* kvc)
 
 void KvCacheManager::tryUpdateTargetRatios()
 {
+    if (mMemoryState != MemoryState::kActive)
+    {
+        return;
+    }
     if (mNumSampledKvCaches - mLastUpdateNumSampledKvCaches < mConfig.poolRebalance.targetRatioUpdateInterval)
         return;
     mLastUpdateNumSampledKvCaches = mNumSampledKvCaches;
@@ -1889,6 +2294,7 @@ void KvCacheManager::adjust()
 {
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
+    TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for pool adjustment");
     // In-place relocation rewrites the indices ACTIVE caches hold, so they may stay active; the
     // caller must still be between iterations (no forward reading or writing their pages). So may
     // a host-only re-split, which moves no page an ACTIVE cache locks (_adjustNeedsSuspend).

@@ -772,6 +772,8 @@ public:
     void waitSlotUsable(SlotId slot) const override;
 
 private:
+    friend class KvCacheIntrospection;
+
     //! Declared before mHostMem: alignedSize() reads it while building mHostMem.
     size_t mCommitUnit;
     HostMem mHostMem;
@@ -981,6 +983,9 @@ public:
     //! window, and unbind every id outside it. The window must not hold more bound ids than fit.
     void completeBindings();
 
+    //! Wait for all backing before publishing a completed memory restoration.
+    void waitUsable() const;
+
     // Addresses for all pools at a given slot id.
     TypedVec<PoolIndex, Address> slotAddress(SlotId slotId) const;
 
@@ -1063,6 +1068,8 @@ public:
     }
 
 protected:
+    friend class KvCacheIntrospection;
+
     // Mirrors Python _get_num_slots_from_pools: min(p.num_slots for p in pools).
     [[nodiscard]] virtual SlotCount getNumSlotsFromPools(
         LocalityDomainId localityDomainId = LocalityDomainId{0}) const noexcept;
@@ -1773,7 +1780,7 @@ public:
         return CacheTier::HOST_MEM;
     }
 
-    //! The arena is the quota and cannot change size. Its pools count in mUnitBytes, so
+    //! The arena is the quota and cannot change size. Its pools count in the registration unit, so
     //! poolSizeGranularity(HOST_MEM) is the unit.
     [[nodiscard]] size_t roundedNumBytes(CacheTier medium) const override
     {
@@ -1805,7 +1812,6 @@ public:
 
 private:
     size_t mArenaBytes;
-    size_t mUnitBytes;
     HostMem mArena;
     bool mSplitRangeAdded = false;
 };

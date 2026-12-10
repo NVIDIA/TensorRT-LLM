@@ -180,12 +180,12 @@ private:
 
 //! Host ranges registered with the driver in several pieces whose copies may cross from one piece to the next.
 //!
-//! The copy engine rejects a copy that spans two cuMemHostRegister registrations. A host pool keeps its slots
-//! inside one registration by sizing its units to whole slots, but a host arena (copy-based rebalancing) holds
-//! pools of different slot sizes in one range registered in fixed units, so some of their pages straddle a unit
-//! boundary. Such a range is listed here, and BatchedPageCopier's copy-engine path splits every copy at the unit
-//! boundaries it crosses. Kernels read registered host memory through its mapping, where the units are contiguous,
-//! so they need no split.
+//! The copy engine can reject a copy that spans two cuMemHostRegister registrations (it depends on the driver).
+//! A host pool keeps its slots inside one registration by sizing its units to whole slots, but a host arena
+//! (copy-based rebalancing) holds pools of different slot sizes in one range registered in fixed units, so some
+//! of their pages straddle a unit boundary. Such a range is listed here, and BatchedPageCopier's copy-engine path
+//! splits every copy at the unit boundaries it crosses. Kernels read registered host memory through its mapping,
+//! where the units are contiguous, so they need no split.
 void addHostCopySplitRange(MemAddress base, size_t size, size_t unitBytes);
 void removeHostCopySplitRange(MemAddress base);
 

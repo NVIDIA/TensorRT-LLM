@@ -217,6 +217,20 @@ def _manager(tokens_per_block=128):
 
 
 @pytest.mark.cpu_only
+def test_translate_page_indices_through_padded_bindings():
+    """Bound-pool translation maps each base index through the bindings; a negative index or one
+    past the bindings becomes BAD_PAGE_INDEX."""
+    bindings = torch.tensor([5, 3, 9, 0], dtype=torch.int32)
+    base = torch.tensor([[0, 1, 2, 3], [-1, -7, 4, 99]], dtype=torch.int32)
+    translated = deepseek_v4_cache._translate_page_indices(
+        base, deepseek_v4_cache._padded_bindings(bindings)
+    )
+    bad = deepseek_v4_cache.BAD_PAGE_INDEX
+    assert translated.dtype == base.dtype and translated.shape == base.shape
+    assert translated.tolist() == [[5, 3, 9, 0], [bad, bad, bad, bad]]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("tokens_per_block", [128, 256])
 def test_sparse_offload_descriptors_use_runtime_ids(tokens_per_block):
     manager = _manager(tokens_per_block)
@@ -682,6 +696,7 @@ def _history_case(
     manager._stream = stream or Mock(cuda_stream=19, device=None)
     manager.block_reuse_policy = BlockReusePolicy.ALL_REUSABLE
     manager.conversation_manager = None
+    manager._retained_generation_allocations = {}
     manager._allocated_draft_lens = {}
     manager._inflight_draft_lens = {}
     cache = _HistoryCache(tokens_per_block, manager._stream.cuda_stream)

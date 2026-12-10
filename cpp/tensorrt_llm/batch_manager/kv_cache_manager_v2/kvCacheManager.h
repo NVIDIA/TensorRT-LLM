@@ -165,8 +165,26 @@ public:
         return mCudaContext;
     }
 
-    // Clear all reusable (committed) blocks from the radix tree.
+    //! Clear reusable blocks. Reject living caches except private, noncommitting graph padding.
     void clearReusableBlocks();
+
+    //! Monotonic reuse epoch. Advances on tree reset and before preserve-mode sleep eviction.
+    [[nodiscard]] uint64_t getReuseStateVersion() const;
+
+    //! Suspend living caches and release GPU backing while retaining their logical state.
+    //! Discard also releases HOST backing, invalidates reusable blocks, and releases stats-excluded cache pages in
+    //! place.
+    void releaseGpuMemory(bool discard = false);
+
+    //! Check capacity after the specified internal caches retire, without changing cache state.
+    void validateMemoryRelease(bool discard = false, std::vector<std::shared_ptr<KvCache>> const& retiring = {}) const;
+
+    //! Whether native backing, caches and Batch bindings are usable. Not serving readiness.
+    [[nodiscard]] bool isMemoryReady() const;
+
+    //! Restore backing and discarded pages. Previously active caches resume, and Batch
+    //! members republish their indices. Unbatched consumers must refresh their own indices.
+    void materializeGpuMemory(bool zero = false);
 
     // ---- KvCache creation -------------------------------------------------
 
@@ -632,6 +650,19 @@ private:
     //! the probes, which otherwise match under the shared lock. Without a failure it reads only atomics.
     void _unlinkPagesIfARemoteLevelFailed();
 
+    enum class MemoryState
+    {
+        kActive,    //!< Backing and bindings are usable.
+        kReleasing, //!< Suspension or backing release is in progress.
+        kReleased,  //!< Backing is released; logical caches remain.
+        kRestoring, //!< Restoration is incomplete; only eligible retries may proceed.
+        kFailed,    //!< Recovery cannot establish validity; shut down the manager.
+    };
+
+    void _validateMemoryRelease(bool discard, std::set<KvCache const*> const& retiring = {}) const;
+    void _restoreGpuMemory(bool zero);
+    void _recoverMemoryRelease();
+
     //! Units a step selects per buffer of this life cycle. The cache must hold a whole
     //! selection on top of everything in flight, so this is what the in-flight headroom is
     //! measured against.
@@ -771,6 +802,9 @@ private:
 
     // Fill the sparse cache shape tables from the configured buffers. Called once at construction.
     void _computeSparseCacheShape();
+    // With copy-based rebalancing, reject a layout whose kernel page indices could pass INT32_MAX. Called once at
+    // construction: the arena's slot-id bounds are fixed for the life of the manager.
+    void _checkPageIndexRange() const;
     void _updateIterationPeakNumBlocks();
 
     // Current per-pool-group utilization ratios for the hot and cold representations.
@@ -796,6 +830,14 @@ private:
 
     // Weak references to all living KvCaches.
     std::set<KvCache*> mLivingKvCaches;
+    //! Batches outlive neither their manager nor its storage.
+    std::set<Batch*> mLivingBatches;
+    //! Fix the zeroing policy from the first restore attempt until every binding is restored.
+    std::optional<bool> mMaterializingGpuMemory;
+
+    MemoryState mMemoryState = MemoryState::kActive;
+    bool mSleepDiscard = false;
+    uint64_t mReuseStateVersion = 0;
 
     // Moving averages used for ratio rebalancing.
     MovingAverage mAvgReusedLength;

@@ -23,6 +23,8 @@ except ImportError:
 from tensorrt_llm._utils import CUASSERT, customized_gc_thresholds, nvtx_range, release_gc
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.executor.utils import check_prompt_capacity
+from tensorrt_llm.inputs.multimodal import validate_multimodal_output_lengths
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.llmapi.utils import _reapply_current_thread_affinity_to_all_threads
 from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import host_profiler_context
@@ -44,7 +46,7 @@ from .hang_detector import (
 from .llm_request import LlmRequest, LlmRequestState, LlmResponse
 from .perf_metrics_manager import PerfMetricsManager
 from .profiling import ProfileController
-from .request_delivery import ResponseChannel
+from .request_delivery import ResponseChannel, mark_shutdown
 from .request_utils import RequestBroadcaster, drain_queued_items, merge_requests_to_llm_requests
 from .scheduler import ScheduledRequests
 from .scheduler.waiting_queue import create_waiting_queue
@@ -431,9 +433,15 @@ class ScheduledEncoderExecutor:
             request_id,
             timeout,
             is_shutdown=lambda: self.is_shutdown,
-            read_error=lambda: self._event_loop_error,
-            mark_error_delivered=self._event_loop_error_delivered.set,
+            # The shutdown wake can reach a waiter before the loop records its error.
+            read_error=lambda: self.execution_error,
+            mark_error_delivered=self._mark_loop_error_delivered,
         )
+
+    def _mark_loop_error_delivered(self, error: BaseException) -> None:
+        # The mark lets the rank-crash kill stand down, so only the loop's recorded error may set it.
+        if error is self._event_loop_error:
+            self._event_loop_error_delivered.set()
 
     def cancel_request(self, id: int) -> None:
         """Cancel a request; it finishes as cancelled unless its batch's completion was settled.
@@ -556,9 +564,7 @@ class ScheduledEncoderExecutor:
                 if crashed and completion_thread is not None and completion_thread.is_alive():
                     completion_thread.join(timeout=_CRASH_DRAIN_TIMEOUT_S)
                 self._response_channel.close()
-                with self._response_channel.response_cv:
-                    self.is_shutdown = True
-                    self._response_channel.response_cv.notify_all()
+                mark_shutdown(self, self._response_channel)
                 self.shutdown_event.set()
             finally:
                 if crashed:
@@ -641,7 +647,8 @@ class ScheduledEncoderExecutor:
         rejected = []
         for item in items:
             if item.is_shutdown_request:
-                self.is_shutdown = True
+                # The response waiters learn of it now, not at the loop's cleanup.
+                mark_shutdown(self, self._response_channel)
                 break
             if item.is_canceled_request:
                 canceled_ids.add(item.id)
@@ -654,7 +661,7 @@ class ScheduledEncoderExecutor:
             else:
                 try:
                     self._check_admissible(item)
-                except ValueError as error:
+                except (TypeError, ValueError) as error:
                     rejected.append((item, str(error)))
                 else:
                     self._waiting_queue.add_request(item)
@@ -669,14 +676,16 @@ class ScheduledEncoderExecutor:
 
     @nvtx_range("_check_admissible")
     def _check_admissible(self, item: RequestQueueItem) -> None:
-        """Raise ValueError if one forward cannot run this request."""
+        """Check that one forward can run this request and export its outputs."""
         request = item.request
+        mm_data = getattr(request, "py_multimodal_data", None)
         if not self._completion.accepts_multimodal_inputs and (
-            getattr(request, "py_multimodal_data", None) is not None
-            or request.mrope_config is not None
+            mm_data is not None or request.mrope_config is not None
         ):
             raise ValueError(_MULTIMODAL_INPUT_ERROR)
         check_prompt_capacity(request.num_input_tokens, min(self.max_seq_len, self.max_num_tokens))
+        if mm_data and any(mm_data.get(modality) is not None for modality in MEDIA_MODALITIES):
+            validate_multimodal_output_lengths(mm_data)
         rows, tokens = prompt_cost(item)
         if rows > self.max_batch_size or tokens > self.max_num_tokens:
             raise ValueError(
@@ -900,7 +909,7 @@ class ScheduledEncoderExecutor:
         if fatal:
             logger.error(f"Fatal error detected, initiating shutdown: {error_msg}")
             self._fatal_error = error
-            self.is_shutdown = True
+            mark_shutdown(self, self._response_channel)
             drained = [
                 item
                 for item in drain_queued_items(self._waiting_queue, self._request_queue)

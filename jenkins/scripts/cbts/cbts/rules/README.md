@@ -80,10 +80,10 @@ it does not infer a complete graph of runtime docstring consumers.
 ## WaivesRule
 
 Reads `+`/`-` lines from the diff, normalizes each to a test id, then for
-each id calls `YAMLIndex.find_match_for_waive` to walk the pytest parent
-chain (function → class → file → dir) until a YAML entry matches. The
-matched level becomes that block's Layer 3 filter prefix; stages whose
-`mako` matches the block's `condition` go into `affected_stages`.
+each id walks the pytest parent chain (function → class → file → dir).
+The first matching level in each test-db context becomes the Layer 3 filter
+prefix for that context's matching blocks. Stages whose `mako` matches a
+selected block's `condition` go into `affected_stages`.
 
 Outcomes:
 
@@ -361,7 +361,7 @@ markers in `_SPEC_ENTRY_PATTERNS`:
   `test_redrafter`, `test_ngram`, `test_draft_target_model`,
   `test_ad_speculative_decoding`, `unittest/_torch/speculative/`,
   `test_spec_decoding_metrics`, `test_llmapi_speculative_decoding`,
-  `speculative_decoding_bls`, `test_mtp`.
+  `speculative_decoding_bls`, `test_kimi_k3_specdec`, `test_mtp`.
 - MTP parametrize-id markers: `mtp_nextn` (filtered — see below),
   `_mtp` (covers `throughput_mtp`, `*_mtp1`, `*_mtp3` suffixes).
 
@@ -554,6 +554,7 @@ including at the repository root or under `scripts/` and `jenkins/`.
 | `scripts/bandit.yaml`, `jenkins/license_cpp.json` | External checks |
 | `legacy-files.txt`, `ruff-legacy.toml`, `ruff-legacy-baseline.json` | Legacy lint configuration |
 | `scripts/templates/precommit-legacy-files.j2`, `scripts/templates/pyproject-format-exclude.j2`, `scripts/templates/ruff-legacy.toml.j2` | Lint configuration templates |
+| `scripts/check_mock_interfaces.py`, `tests/test_common/interface_checks.py`, `tests/test_common/interface_checks.md` | Advisory mock-interface checks and documentation |
 
 `OUT_OF_SCOPE_PREFIXES` covers the complete root directories
 `.github/ISSUE_TEMPLATE/`, `.codex/`, `.claude/`, and `skills/`, including new
@@ -632,7 +633,7 @@ and `OUT_OF_SCOPE_DIRECTORY_FILENAMES` in `out_of_scope.py` list the policies.
 | `iter_diff_post_line_numbers(diff)` | testdef | Yields post-image line numbers for AST scope mapping; `-` lines anchor to the next surviving line. |
 | `iter_diff_added_post_line_numbers(diff)` | testdef | Same, but `+` lines only — for callers reading meaning off the post-image. |
 | `iter_diff_pre_image(diff)` | testdef | Yields `(sign, body)` reconstructing each hunk's pre-image (`-` + context); `("@", "")` marks a hunk boundary. |
-| `lookup_ids_into_block_filters` | waives, testlist | Runs `find_match_for_waive` over a set of test ids; returns block_filters and miss set. |
+| `lookup_ids_into_block_filters` | waives, testlist | Resolves test IDs to block filters and misses. Waives use per-context matching. |
 | `lookup_paths_into_block_filters` | testdef | Runs `find_match_for_path` over a set of anchors; returns block_filters and miss set. |
 | `resolve_affected_stages` | all narrowing rules | Maps `block_filters` keys to stage names via `stages_by_yaml_stem`. |
 | `stages_by_yaml_stem` | all rules | Builds `{yaml_stem: [Stage, ...]}` index from the parsed Groovy stages. |

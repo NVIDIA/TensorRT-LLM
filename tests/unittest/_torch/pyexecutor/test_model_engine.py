@@ -552,7 +552,9 @@ class DecoderForwardTestCase(unittest.TestCase):
 
         expected = torch.tensor([[[13, 5]]] * 3, dtype=torch.int32, device="cuda")
         torch.testing.assert_close(model_kwargs["position_ids"], expected, atol=0, rtol=0)
-        self.assertEqual(model_kwargs["mrope_delta_write_seq_slots"].cpu().tolist(), [0])
+        # The model has no delta cache, so seeding only marks the slot.
+        self.assertEqual(multimodal.py_mrope_delta_cache_slot, 0)
+        self.assertNotIn("mrope_delta_write_seq_slots", model_kwargs)
         # Read slots are dense w.r.t. the generation batch: the padded dummy
         # has no MRoPE metadata, so it resolves to the reserved zero slot
         # (max_num_tokens * pp_size) rather than being dropped, which would
@@ -586,8 +588,12 @@ class DecoderForwardTestCase(unittest.TestCase):
         self.assertEqual(
             model_kwargs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, engine.max_num_tokens, 2]
         )
-        # Only the two multimodal requests seed the seq-slot delta cache.
-        self.assertEqual(model_kwargs["mrope_delta_write_seq_slots"].cpu().tolist(), [0, 2])
+        # Only the two multimodal requests are seeded, which only marks their slots.
+        self.assertEqual(
+            [getattr(request, "py_mrope_delta_cache_slot", None) for request in requests],
+            [0, None, 2],
+        )
+        self.assertNotIn("mrope_delta_write_seq_slots", model_kwargs)
         # The position is num_tokens - 1, offset by the request's delta; the
         # text-only request keeps the plain scalar position on all 3 axes.
         expected = torch.tensor([[[13, 4, 25]]] * 3, dtype=torch.int32, device="cuda")
@@ -664,7 +670,7 @@ def test_model_engine_resolves_multimodal_prefill_graphs_before_validation(
     monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     model = DummyLegacyMultimodalIndexModel()
-    model.model_config = SimpleNamespace(is_generation=True)
+    model.model_config = SimpleNamespace(is_generation=True, extra_attrs={})
     llm_args = TorchLlmArgs(model="dummy", prefill_cuda_graph_backend=backend)
     monkeypatch.setattr(model_setup, "_configure_deep_gemm_pdl", Mock())
     monkeypatch.setattr(
@@ -700,7 +706,7 @@ class _BreakableMultimodalOwner(MultimodalModelMixin, torch.nn.Module):
 
     def __init__(self, decoder: DecoderModelForCausalLM, disable_mm_encoder: bool) -> None:
         torch.nn.Module.__init__(self)
-        self.model_config = SimpleNamespace(disable_mm_encoder=disable_mm_encoder)
+        self.model_config = SimpleNamespace(disable_mm_encoder=disable_mm_encoder, extra_attrs={})
         # The encoder rule of the models that honor the flag (e.g. Qwen3-VL).
         self.mm_encoder = None if _is_mm_disagg() or disable_mm_encoder else torch.nn.Identity()
         self._decoder = decoder
@@ -1219,7 +1225,9 @@ def test_pcg_fx_fallback_policy_is_model_specific(
         model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
     )
     monkeypatch.setattr(
-        model_engine_module, "is_hybrid_linear", lambda config: model_kind in ("gdn", "mamba")
+        model_engine_module,
+        "declares_recurrent_state",
+        lambda config: model_kind in ("gdn", "mamba"),
     )
     monkeypatch.setattr(
         model_engine_module.MultimodalItemScheduler, "maybe_create", Mock(return_value=None)
@@ -1586,6 +1594,7 @@ def test_layerwise_nvtx_flag_controls_real_forward_markers(
     engine.enable_in_graph_sampling = False
     engine.max_beam_width = 1
     engine.batch_size = 4
+    engine.encoder_batch_size = engine.batch_size
     engine.is_spec_decode = False
     engine.input_processor = None
     engine.encoder_max_num_tokens = 16

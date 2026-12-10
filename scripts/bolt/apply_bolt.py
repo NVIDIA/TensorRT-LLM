@@ -234,6 +234,9 @@ def repack_wheel(root: Path, dest: Path, original_infos: dict[str, zipfile.ZipIn
     wheel ships. So carry the source archive's external_attr (mode) and timestamp
     across for every member, bolted or not; only the content differs. Members
     absent from `original_infos` were created here and have no mode to preserve.
+
+    Each member also keeps its compression, so a wheel built without compression
+    is not deflated here, which on a multi-GB wheel takes minutes on one core.
     """
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in sorted(root.rglob("*")):
@@ -248,7 +251,7 @@ def repack_wheel(root: Path, dest: Path, original_infos: dict[str, zipfile.ZipIn
             info.external_attr = src_info.external_attr
             info.internal_attr = src_info.internal_attr
             info.create_system = src_info.create_system
-            info.compress_type = zipfile.ZIP_DEFLATED
+            info.compress_type = src_info.compress_type
             # Stream rather than read the member into memory: the bolted
             # members include multi-hundred-MB shared objects.
             with zf.open(info, "w", force_zip64=True) as dst, f.open("rb") as src:
@@ -588,10 +591,12 @@ def _apply(args: argparse.Namespace, workdir: Path) -> int:
         log("dry-run: skipping repack.")
         return 0
 
-    # Repack the tarball under the new name.
+    # Repack the tarball under the new name. pigz writes the same gzip format as
+    # tar's own -z, using every core.
     args.output.parent.mkdir(parents=True, exist_ok=True)
     log(f"Repacking -> {args.output}")
-    rc, out = run(["tar", "-C", str(extract), "-czf", str(args.output), tree.name])
+    compress = "--use-compress-program=pigz" if shutil.which("pigz") else "--gzip"
+    rc, out = run(["tar", "-C", str(extract), compress, "-cf", str(args.output), tree.name])
     if rc != 0:
         err(f"repack failed: {out}")
         return 2

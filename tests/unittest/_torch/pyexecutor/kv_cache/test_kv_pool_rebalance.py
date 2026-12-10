@@ -45,6 +45,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheEventManager, OutOfPagesError
 
 pytestmark = pytest.mark.cpu_only
@@ -97,6 +98,7 @@ def _make_executor(
 
     # Gate inputs.
     exe.enable_kv_pool_rebalance = enable_kv_pool_rebalance
+    exe._sleeping_memory_tags = set()
     exe.dist = MagicMock(pp_size=pp_size, tp_size=tp_size, cp_size=cp_size)
     exe.enable_attention_dp = enable_attention_dp
     exe.disable_overlap_scheduler = disable_overlap_scheduler
@@ -242,6 +244,15 @@ class TestCanPauseForRebalance:
         exe = _make_executor(enable_kv_pool_rebalance=False)
         assert PyExecutor._can_pause_for_rebalance(exe) is False
 
+    def test_sleeping_memory_blocks_rebalance_until_restored(self) -> None:
+        """Released KV backing prevents rebalance until the sleep tag is cleared."""
+        exe = _make_executor(rebalance_check_interval=1)
+        exe._sleeping_memory_tags = {ExecutorMemoryType.KV_CACHE}
+        assert PyExecutor._can_pause_for_rebalance(exe) is False
+
+        exe._sleeping_memory_tags.clear()
+        assert PyExecutor._can_pause_for_rebalance(exe) is True
+
     def test_pp_size_gt_one_is_allowed(self):
         """PP no longer short-circuits the gate.
 
@@ -340,6 +351,34 @@ class TestMaybeRebalanceKvPools:
         exe.kv_cache_manager.impl.adjust.assert_called_once()
         exe.kv_cache_manager.suspend_request.assert_not_called()
         exe.kv_cache_manager.resume_request.assert_not_called()
+
+    @pytest.mark.parametrize("in_place_relocation", [False, True])
+    def test_adjust_invalidates_block_table_keys(self, monkeypatch, in_place_relocation):
+        # adjust() can move any block of a running request; the steady decode step must not reuse a
+        # block table keyed before it, whether or not the requests were suspended.
+        exe = _make_executor(
+            active_requests=[_make_request(1)], in_place_relocation=in_place_relocation
+        )
+        exe._consume_previous_batch_for_rebalance = MagicMock()
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+        mgr = exe.kv_cache_manager
+        order = []
+        mgr.impl.adjust.side_effect = lambda: order.append("adjust")
+        mgr.invalidate_batch_block_table_keys.side_effect = lambda: order.append("invalidate")
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        assert order == ["adjust", "invalidate"]
+
+    def test_failed_adjust_still_invalidates_block_table_keys(self, monkeypatch):
+        exe = _make_executor(active_requests=[_make_request(1)], in_place_relocation=True)
+        exe._consume_previous_batch_for_rebalance = MagicMock()
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+        exe.kv_cache_manager.impl.adjust.side_effect = OutOfPagesError("partial move")
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        exe.kv_cache_manager.invalidate_batch_block_table_keys.assert_called_once()
 
     def test_skips_already_suspended_requests(self, monkeypatch):
         active = _make_request(1)

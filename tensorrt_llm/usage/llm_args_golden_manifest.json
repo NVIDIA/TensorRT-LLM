@@ -611,6 +611,11 @@
       "path": "guided_decoding_backend"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "guided_decoding_rank_split"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "iter_perf_stats_interval"
@@ -675,7 +680,8 @@
     },
     {
       "allowed_values": [
-        "nvfp4"
+        "nvfp4",
+        "turboquant"
       ],
       "capture_policy": "literal",
       "kind": "categorical",
@@ -685,6 +691,11 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "kv_cache_compression_config.skip_rope_quantization"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_cache_compression_config.turboquant_bits"
     },
     {
       "capture_policy": "int",
@@ -933,7 +944,8 @@
         "auto",
         "float16",
         "bfloat16",
-        "float32"
+        "float32",
+        "int8"
       ],
       "capture_policy": "literal",
       "kind": "categorical",
@@ -1339,6 +1351,15 @@
       "path": "moe_config.load_balancer.num_slots"
     },
     {
+      "allowed_values": [
+        "halo_q",
+        "halo_r"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "moe_config.load_balancer.planner"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "moe_config.load_balancer.warmup_placement.count_every_steps"
@@ -1352,6 +1373,11 @@
       "capture_policy": "float",
       "kind": "value",
       "path": "moe_config.load_balancer.warmup_placement.decay"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "moe_config.load_balancer.warmup_placement.drift_alpha"
     },
     {
       "capture_policy": "int",
@@ -1401,6 +1427,11 @@
       "capture_policy": "int",
       "kind": "value",
       "path": "moe_config.load_balancer.warmup_placement.start_step"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "moe_config.load_balancer.warmup_placement.step_ema"
     },
     {
       "capture_policy": "int|none",
