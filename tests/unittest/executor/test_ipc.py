@@ -28,7 +28,6 @@ from typing import Literal
 
 import pytest
 import zmq
-from zmq.utils.monitor import recv_monitor_message
 
 from tensorrt_llm.executor.ipc import SERVE_ENGINE_FRAME_MAGIC, RawServeEngineFrame, ZeroMqQueue
 
@@ -1030,8 +1029,8 @@ class TestIpcPressureTest:
             server.close()
 
 
-class TestIpcFrameBoundsAndAuthHandling:
-    """Test opt-in inbound frame bounds and invalid-frame handling in ZeroMqQueue."""
+class TestIpcInvalidFrameHandling:
+    """Test invalid-frame and multipart-arity handling in ZeroMqQueue."""
 
     @staticmethod
     def _make_preloaded_pull(
@@ -1053,162 +1052,9 @@ class TestIpcFrameBoundsAndAuthHandling:
         pusher.connect(endpoint)
         return server, pusher
 
-    def test_opt_in_max_msg_size_and_validation(self, monkeypatch: pytest.MonkeyPatch):
-        """Default leaves zmq.MAXMSGSIZE unbounded; opt-in env/arg validates and configures it."""
-        from tensorrt_llm.executor.ipc import MAX_MSG_SIZE_ENV_VAR
-
-        monkeypatch.delenv(MAX_MSG_SIZE_ENV_VAR, raising=False)
-        server_default = ZeroMqQueue(socket_type=zmq.PULL, is_server=True, name="default_unbounded")
-        try:
-            assert server_default.max_msg_size is None
-            assert server_default.socket.getsockopt(zmq.MAXMSGSIZE) == -1
-        finally:
-            server_default.socket.setsockopt(zmq.LINGER, 0)
-            server_default.close()
-
-        monkeypatch.setenv(MAX_MSG_SIZE_ENV_VAR, "   ")
-        server_blank = ZeroMqQueue(socket_type=zmq.PULL, is_server=True, name="blank_env")
-        try:
-            assert server_blank.max_msg_size is None
-            assert server_blank.socket.getsockopt(zmq.MAXMSGSIZE) == -1
-        finally:
-            server_blank.socket.setsockopt(zmq.LINGER, 0)
-            server_blank.close()
-
-        monkeypatch.setenv(MAX_MSG_SIZE_ENV_VAR, "16384")
-        server_env = ZeroMqQueue(socket_type=zmq.PULL, is_server=True, name="env_limit")
-        try:
-            assert server_env.max_msg_size == 16384
-            assert server_env.socket.getsockopt(zmq.MAXMSGSIZE) == 16384
-        finally:
-            server_env.socket.setsockopt(zmq.LINGER, 0)
-            server_env.close()
-
-        server_arg = ZeroMqQueue(
-            socket_type=zmq.PULL, is_server=True, name="arg_override", max_msg_size=8192
-        )
-        try:
-            assert server_arg.max_msg_size == 8192
-            assert server_arg.socket.getsockopt(zmq.MAXMSGSIZE) == 8192
-        finally:
-            server_arg.socket.setsockopt(zmq.LINGER, 0)
-            server_arg.close()
-
-        for bad_arg in (0, -1, True, False, "4096", 1 << 63):
-            with pytest.raises(ValueError):
-                ZeroMqQueue(socket_type=zmq.PULL, is_server=True, max_msg_size=bad_arg)
-
-        for bad_env in ("0", "-10", "not_an_int", str(1 << 63)):
-            monkeypatch.setenv(MAX_MSG_SIZE_ENV_VAR, bad_env)
-            with pytest.raises(ValueError):
-                ZeroMqQueue(socket_type=zmq.PULL, is_server=True)
-
-    def test_oversized_frame_rejected_without_disrupting_peer(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ):
-        """Opt-in limit enforces exact signed wire boundary while default stays unbounded."""
-        env_var = "TLLM_IPC_MAX_MSG_SIZE"
-        limit = 4096
-
-        def make_signed_payload(queue: ZeroMqQueue, target_wire_bytes: int) -> dict[str, str]:
-            base_len = len(queue._prepare_data({"blob": "a" * 1000}))
-            payload = {"blob": "a" * (1000 + target_wire_bytes - base_len)}
-            assert len(queue._prepare_data(payload)) == target_wire_bytes
-            return payload
-
-        monkeypatch.delenv(env_var, raising=False)
-        unbounded_endpoint = f"ipc://{tmp_path / 'unbounded_pull.sock'}"
-        unbounded_server = ZeroMqQueue(
-            address=(unbounded_endpoint, None),
-            socket_type=zmq.PULL,
-            is_server=True,
-            name="unbounded_pull_server",
-        )
-        unbounded_client = ZeroMqQueue(
-            address=unbounded_server.address,
-            socket_type=zmq.PUSH,
-            is_server=False,
-            name="unbounded_pull_client",
-        )
-        try:
-            exact_payload = make_signed_payload(unbounded_client, limit)
-            over_payload = make_signed_payload(unbounded_client, limit + 1)
-            unbounded_client.put(exact_payload)
-            assert unbounded_server.get(timeout=2.0) == exact_payload
-            unbounded_client.put(over_payload)
-            assert unbounded_server.get(timeout=2.0) == over_payload
-        finally:
-            unbounded_client.socket.setsockopt(zmq.LINGER, 0)
-            unbounded_server.socket.setsockopt(zmq.LINGER, 0)
-            unbounded_client.close()
-            unbounded_server.close()
-
-        monkeypatch.setenv(env_var, str(limit))
-        endpoint = f"ipc://{tmp_path / 'bounded_pull.sock'}"
-        server = ZeroMqQueue(
-            address=(endpoint, None),
-            socket_type=zmq.PULL,
-            is_server=True,
-            name="bounded_pull_server",
-        )
-        valid_client = ZeroMqQueue(
-            address=server.address,
-            socket_type=zmq.PUSH,
-            is_server=False,
-            name="valid_pull_client",
-        )
-        oversized_peer = ZeroMqQueue(
-            address=server.address,
-            socket_type=zmq.PUSH,
-            is_server=False,
-            name="oversized_signed_peer",
-        )
-        monitor = None
-        try:
-            server.setup_lazily()
-            valid_client.setup_lazily()
-            monitor = oversized_peer.socket.get_monitor_socket(zmq.EVENT_DISCONNECTED)
-            oversized_peer.setup_lazily()
-
-            # Valid signed record at the exact limit arrives intact.
-            exact_limit = make_signed_payload(valid_client, limit)
-            valid_client.put(exact_limit)
-            assert server.get(timeout=2.0) == exact_limit
-
-            # Valid signed record one byte over the limit is rejected at transport level.
-            over_limit = make_signed_payload(oversized_peer, limit + 1)
-            oversized_peer.put(over_limit)
-
-            mon_poller = zmq.Poller()
-            mon_poller.register(monitor, zmq.POLLIN)
-            assert monitor in dict(mon_poller.poll(timeout=2000)), (
-                "Expected libzmq disconnect event on oversized peer connection"
-            )
-            disconnect_event = recv_monitor_message(monitor)
-            assert disconnect_event["event"] == zmq.EVENT_DISCONNECTED
-
-            with pytest.raises(Empty):
-                server.get(timeout=0.3)
-
-            # Separate legitimate peer remains healthy after the oversized peer is disconnected.
-            follow_up = {"kind": "after_oversized", "value": 99}
-            valid_client.put(follow_up)
-            assert server.get(timeout=2.0) == follow_up
-        finally:
-            if monitor is not None:
-                monitor.setsockopt(zmq.LINGER, 0)
-                monitor.close()
-                oversized_peer.socket.disable_monitor()
-            oversized_peer.socket.setsockopt(zmq.LINGER, 0)
-            valid_client.socket.setsockopt(zmq.LINGER, 0)
-            server.socket.setsockopt(zmq.LINGER, 0)
-            oversized_peer.close()
-            valid_client.close()
-            server.close()
-
     def test_sync_receive_poll_and_drain_drop_unauthenticated_and_malformed_frames(
         self, monkeypatch: pytest.MonkeyPatch
-    ):
+    ) -> None:
         """Sync get(), get(timeout), poll(), and drain() drop invalid frames without raising."""
         import tensorrt_llm.executor.ipc as ipc_mod
 
@@ -1274,7 +1120,7 @@ class TestIpcFrameBoundsAndAuthHandling:
             orig_verify = server._verify_hmac
             fake_now = [0.0]
 
-            def counting_verify(data, actual_hmac):
+            def counting_verify(data: bytes | memoryview, actual_hmac: bytes | memoryview) -> bool:
                 nonlocal verify_calls
                 verify_calls += 1
                 fake_now[0] += 1.0
@@ -1309,7 +1155,7 @@ class TestIpcFrameBoundsAndAuthHandling:
             server.socket.setsockopt(zmq.LINGER, 0)
             server.close()
 
-    def test_sync_parse_gate_runs_before_hmac_verification(self):
+    def test_sync_parse_gate_runs_before_hmac_verification(self) -> None:
         """Valid sync direct get() and poll()+get() both run parse_gate before HMAC verification."""
         server = ZeroMqQueue(socket_type=zmq.PAIR, is_server=True, name="gated_server")
         client = ZeroMqQueue(
@@ -1318,7 +1164,7 @@ class TestIpcFrameBoundsAndAuthHandling:
         events: list[str] = []
         orig_verify = server._verify_hmac
 
-        def tracked_verify(data, actual_hmac):
+        def tracked_verify(data: bytes | memoryview, actual_hmac: bytes | memoryview) -> bool:
             events.append("verify")
             return orig_verify(data, actual_hmac)
 
@@ -1341,8 +1187,9 @@ class TestIpcFrameBoundsAndAuthHandling:
             client.close()
             server.close()
 
-    def test_strict_serve_engine_wire_drops_unauthenticated_frames(self, tmp_path: Path):
+    def test_strict_serve_engine_wire_drops_unauthenticated_frames(self, tmp_path: Path) -> None:
         """Strict serve_engine mode drops unauthenticated frames before strict/format errors."""
+        from tensorrt_llm.executor.ipc import HmacVerificationError
         from tensorrt_llm.executor.zmq_wire.transport import FrameAuthError, StrictProtoWireError
 
         endpoint = f"ipc://{tmp_path / 'strict_pull.sock'}"
@@ -1384,13 +1231,17 @@ class TestIpcFrameBoundsAndAuthHandling:
             # Direct _parse_data verifies HMAC before length checks on unsigned short 0x53 frames.
             with pytest.raises(FrameAuthError, match="HMAC verification failed"):
                 server._parse_data(truncated_wire)
+
+            # Direct _parse_data verifies HMAC before strict-mode checks on unauthenticated pickle.
+            with pytest.raises(HmacVerificationError, match="HMAC verification failed"):
+                server._parse_data(forged_pickle)
         finally:
             raw_push.close()
             raw_ctx.term()
             server.socket.setsockopt(zmq.LINGER, 0)
             server.close()
 
-    def test_router_drops_invalid_frames_without_clobbering_last_identity(self):
+    def test_router_drops_invalid_frames_without_clobbering_last_identity(self) -> None:
         """ROUTER drops invalid/malformed frames without overwriting _last_identity."""
         server = ZeroMqQueue(socket_type=zmq.ROUTER, is_server=True, name="router_auth_server")
         valid_dealer = ZeroMqQueue(
@@ -1434,7 +1285,7 @@ class TestIpcFrameBoundsAndAuthHandling:
     @pytest.mark.asyncio
     async def test_async_receive_drops_invalid_frames_and_respects_timeout(
         self, async_queue_pair: tuple[ZeroMqQueue, ZeroMqQueue]
-    ):
+    ) -> None:
         """Async PAIR and ROUTER queues drop invalid frames and honor timeouts."""
         receiver, sender = async_queue_pair
         is_router = receiver.socket_type == zmq.ROUTER
@@ -1499,7 +1350,7 @@ class TestIpcFrameBoundsAndAuthHandling:
                 raw_ctx.term()
 
     @pytest.mark.asyncio
-    async def test_async_pull_drops_invalid_and_multipart_frames(self):
+    async def test_async_pull_drops_invalid_and_multipart_frames(self) -> None:
         """Async PULL drops unauthenticated and multipart frames across get_async and noblock."""
         server, raw_push = self._make_preloaded_pull("async_pull_preloaded", is_async=True)
         try:
@@ -1510,10 +1361,10 @@ class TestIpcFrameBoundsAndAuthHandling:
             scheduled_tasks: list[asyncio.Task] = []
             orig_verify = server._verify_hmac
 
-            async def sibling_task():
+            async def sibling_task() -> None:
                 events.append("sibling")
 
-            def tracked_verify(data, actual_hmac):
+            def tracked_verify(data: bytes | memoryview, actual_hmac: bytes | memoryview) -> bool:
                 ok = orig_verify(data, actual_hmac)
                 if ok:
                     events.append("accept")
@@ -1549,7 +1400,9 @@ class TestIpcFrameBoundsAndAuthHandling:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_noblock", [False, True], ids=["get_async", "get_async_noblock"])
-    async def test_concurrent_async_router_readers_deliver_whole_messages(self, use_noblock: bool):
+    async def test_concurrent_async_router_readers_deliver_whole_messages(
+        self, use_noblock: bool
+    ) -> None:
         """Concurrent async ROUTER readers never split frames across coroutines."""
         server = ZeroMqQueue(
             socket_type=zmq.ROUTER,
@@ -1577,7 +1430,7 @@ class TestIpcFrameBoundsAndAuthHandling:
             ready_count = 0
             all_ready = asyncio.Event()
 
-            async def read_one():
+            async def read_one() -> dict[str, int]:
                 nonlocal ready_count
                 ready_count += 1
                 if ready_count == num_readers:

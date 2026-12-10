@@ -393,18 +393,6 @@ of at most six digits. A process-guard registration timeout also returns 124.
 If registration of the stop helper fails after the task has exited, an existing
 nonzero task status still takes precedence.
 
-### Inbound IPC frame size limit
-
-`ZeroMqQueue` leaves `zmq.MAXMSGSIZE` unbounded by default. To cap inbound
-ZeroMQ frame sizes in bytes before Python receives each frame on TCP and IPC
-transports, set the opt-in `TLLM_IPC_MAX_MSG_SIZE=<bytes>` environment variable
-to a positive integer (or pass `max_msg_size=<bytes>` to `ZeroMqQueue`). Choose
-a value larger than the largest expected serialized IPC frame or batch: on TCP
-and IPC transports, libzmq rejects inbound frames exceeding `zmq.MAXMSGSIZE`
-and disconnects the sending peer (`inproc://` does not enforce
-`zmq.MAXMSGSIZE`). This setting limits individual frame sizes rather than total
-queued memory across messages.
-
 ### Remote MPI batch ordering
 
 The remote MPI server dispatches the next batch only after every future in the

@@ -135,12 +135,11 @@ class _RpcWorkerStub(RpcWorkerMixin, _WorkerBaseStub):
 class _FakeIpcQueue:
     def __init__(self, *args, **kwargs) -> None:
         self.address = "unused"
-        self.socket = SimpleNamespace(poll=lambda timeout: True)
 
     def setup_lazily(self) -> None:
         pass
 
-    def get(self, timeout=None) -> None:
+    def get(self, timeout: float | None = None) -> None:
         # The shutdown sentinel: the collector thread exits at once.
         return None
 

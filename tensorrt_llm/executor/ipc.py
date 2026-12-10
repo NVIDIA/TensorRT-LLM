@@ -36,8 +36,6 @@ from ..llmapi.utils import (ManagedThread, enable_llm_debug, logger_debug,
 # Linger applied by ZeroMqQueue.close() to a socket still at zmq's infinite
 # default, so closing never waits forever for a peer that has exited.
 CLOSE_LINGER_MS = 1000
-MAX_MSG_SIZE_ENV_VAR = "TLLM_IPC_MAX_MSG_SIZE"
-_MAX_INT64 = (1 << 63) - 1
 # Bounded number of immediately-readable rejected frames skipped on explicit
 # zero-timeout poll(0) / get(timeout=0) calls so a ready valid frame behind
 # invalid traffic is still observed without spinning indefinitely.
@@ -55,30 +53,6 @@ SERVE_ENGINE_MIN_FRAME_SIZE = 38
 
 class HmacVerificationError(RuntimeError):
     """Raised when an inbound IPC frame fails HMAC-SHA256 verification."""
-
-
-def _resolve_max_msg_size(max_msg_size: Optional[int]) -> Optional[int]:
-    """Resolve and validate the optional positive zmq.MAXMSGSIZE byte limit."""
-    if max_msg_size is None:
-        raw_env = os.environ.get(MAX_MSG_SIZE_ENV_VAR)
-        if raw_env is None or not raw_env.strip():
-            return None
-        try:
-            resolved = int(raw_env.strip())
-        except ValueError as exc:
-            raise ValueError(
-                f"{MAX_MSG_SIZE_ENV_VAR} must be a positive integer, got {raw_env!r}"
-            ) from exc
-    else:
-        if isinstance(max_msg_size, bool) or not isinstance(max_msg_size, int):
-            raise ValueError(
-                f"max_msg_size must be a positive integer, got {max_msg_size!r}"
-            )
-        resolved = max_msg_size
-    if resolved <= 0 or resolved > _MAX_INT64:
-        raise ValueError(
-            f"max_msg_size must be between 1 and {_MAX_INT64}, got {resolved}")
-    return resolved
 
 
 class RawServeEngineFrame(NamedTuple):
@@ -115,8 +89,7 @@ class ZeroMqQueue:
                  name: Optional[str] = None,
                  use_hmac_encryption: bool = True,
                  serve_engine_wire_enabled: bool = False,
-                 serve_engine_wire_strict: bool = False,
-                 max_msg_size: Optional[int] = None):
+                 serve_engine_wire_strict: bool = False):
         '''
         Parameters:
             address (tuple[str, Optional[bytes]], optional): The address (tcp-ip_port, hmac_auth_key) for the IPC. Defaults to None. If hmac_auth_key is None and use_hmac_encryption is False, the queue will not use HMAC encryption.
@@ -129,10 +102,6 @@ class ZeroMqQueue:
                 frames (magic 0x53) as RawServeEngineFrame instead of unpickling them. Defaults to False.
             serve_engine_wire_strict (bool): Whether get() rejects every message that is not a
                 serve_engine.v1 frame before unpickling it. Defaults to False.
-            max_msg_size (int, optional): Optional maximum inbound ZeroMQ frame size in bytes
-                enforced via ``zmq.MAXMSGSIZE`` on TCP and IPC transports (not ``inproc://``).
-                When omitted, uses ``TLLM_IPC_MAX_MSG_SIZE`` if set; otherwise leaves the socket
-                unbounded. Must be a positive integer when set.
         '''
 
         if not use_hmac_encryption:
@@ -140,7 +109,6 @@ class ZeroMqQueue:
                 "use_hmac_encryption HMAC encryption is always required. Turning off HMAC encryption risks security vulnerability of unauthorized data serialization and deserialization. "
             )
 
-        self.max_msg_size = _resolve_max_msg_size(max_msg_size)
         self.socket_type = socket_type
         self.address_endpoint = address[
             0] if address is not None else "tcp://127.0.0.1:*"
@@ -154,8 +122,6 @@ class ZeroMqQueue:
         self.name = name
         self.socket = self.context.socket(socket_type)
         self.socket.set_hwm(0)
-        if self.max_msg_size is not None:
-            self.socket.setsockopt(zmq.MAXMSGSIZE, self.max_msg_size)
 
         # For ROUTER sockets, track the last identity to enable replies. For now we assume there is only one client in our case.
         self._last_identity = None
@@ -279,7 +245,13 @@ class ZeroMqQueue:
         self._zmq_thread_id = None
 
     def poll(self, timeout: float) -> bool:
-        """
+        """Wait up to ``timeout`` seconds for a readable message.
+
+        On synchronous HMAC queues without ``parse_gate``, invalid frames are
+        discarded and the first authenticated frame is staged for the next
+        ``get()`` / ``drain()``. On async or gated queues this remains a raw
+        socket readiness probe.
+
         Parameters:
             timeout (float): Timeout in seconds
         """
@@ -332,6 +304,16 @@ class ZeroMqQueue:
         if staged is not None:
             self._staged_message = None
         return staged
+
+    def _take_staged(self, return_identity: bool = False) -> tuple[bool, Any]:
+        staged = self._pop_staged_message()
+        if staged is None:
+            return False, None
+        return self._verify_and_parse(staged[0],
+                                      staged[1],
+                                      wait_parse_gate=True,
+                                      hmac_verified=True,
+                                      return_identity=return_identity)
 
     def put(self, obj: Any, routing_id: Optional[bytes] = None):
         self.setup_lazily()
@@ -443,14 +425,9 @@ class ZeroMqQueue:
         self._check_thread_safety()
         if timeout is None:
             return self._recv_data()
-        staged = self._pop_staged_message()
-        if staged is not None:
-            _, result = self._verify_and_parse(staged[0],
-                                               staged[1],
-                                               wait_parse_gate=True,
-                                               hmac_verified=True,
-                                               return_identity=False)
-            return result
+        has_staged, staged_result = self._take_staged(return_identity=False)
+        if has_staged:
+            return staged_result
         deadline = time.monotonic() + timeout
         zero_timeout_drops = 0
         while True:
@@ -479,14 +456,9 @@ class ZeroMqQueue:
         self.setup_lazily()
         self._check_thread_safety()
         results = []
-        staged = self._pop_staged_message()
-        if staged is not None:
-            _, result = self._verify_and_parse(staged[0],
-                                               staged[1],
-                                               wait_parse_gate=True,
-                                               hmac_verified=True,
-                                               return_identity=False)
-            results.append(result)
+        has_staged, staged_result = self._take_staged(return_identity=False)
+        if has_staged:
+            results.append(staged_result)
         while self.socket.poll(timeout=0):
             try:
                 valid, obj = self._recv_one(flags=zmq.NOBLOCK)
@@ -553,11 +525,12 @@ class ZeroMqQueue:
             async_poller = zmq.asyncio.Poller()
             async_poller.register(self.socket, zmq.POLLIN)
             try:
-                events = await async_poller.poll(timeout=remaining_ms)
+                await async_poller.poll(timeout=remaining_ms)
             finally:
                 async_poller.unregister(self.socket)
-            if not events:
-                raise asyncio.TimeoutError()
+            # An empty poll result can occur when another concurrent reader
+            # consumes the frame before this poller wakes; loop back to
+            # re-check EVENTS and raise TimeoutError only once deadline expires.
 
     def close(self):
         """Close the socket and terminate the queue's context.
@@ -631,7 +604,7 @@ class ZeroMqQueue:
                 raw = self._parse_serve_engine_frame(data, _hmac_verified=True)
                 if raw is not None:
                     return raw
-            return pickle.loads(data[:-32])  # nosec B301
+            return pickle.loads(memoryview(data)[:-32])  # nosec B301
 
         if self._serve_engine_wire_enabled:
             raw = self._parse_serve_engine_frame(data)
@@ -646,11 +619,11 @@ class ZeroMqQueue:
             _hmac_verified: bool = False) -> Optional["RawServeEngineFrame"]:
         """Return an authenticated serve_engine.v1 frame, or None for a pickled message.
 
-        The HMAC of a serve_engine.v1 frame is verified before the frame is returned. Frames
+        HMAC verification runs before length, channel-tag, or strict-mode checks. Frames
         starting with the serve_engine magic byte (0x53) are never passed to pickle.loads:
-        truncated frames and unknown channel tags raise FrameFormatError, and bad signatures
-        raise FrameAuthError (a RuntimeError subclass). In strict mode any other message is
-        also rejected before pickle.loads.
+        bad signatures raise FrameAuthError (a RuntimeError subclass), and authenticated
+        truncated frames or unknown channel tags raise FrameFormatError. In strict mode
+        authenticated non-serve_engine frames are rejected before pickle.loads.
         """
         if (self.use_hmac_encryption and data
                 and data[0] == SERVE_ENGINE_FRAME_MAGIC):
@@ -929,14 +902,10 @@ class ZeroMqQueue:
 
     def _recv_data(self, return_identity: bool = False) -> Any:
         """Receive data using appropriate API based on socket type."""
-        staged = self._pop_staged_message()
-        if staged is not None:
-            _, result = self._verify_and_parse(staged[0],
-                                               staged[1],
-                                               wait_parse_gate=True,
-                                               hmac_verified=True,
-                                               return_identity=return_identity)
-            return result
+        has_staged, staged_result = self._take_staged(
+            return_identity=return_identity)
+        if has_staged:
+            return staged_result
         while True:
             valid, result = self._recv_one(return_identity=return_identity)
             if valid:
