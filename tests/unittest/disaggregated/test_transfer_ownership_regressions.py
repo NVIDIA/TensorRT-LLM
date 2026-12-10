@@ -1676,13 +1676,31 @@ def _make_legacy_sender(*, instance_rank: int = 0) -> transfer_mod.Sender:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("diagnostics_enabled", [False, True])
-@pytest.mark.parametrize("perf_enabled", [False, True])
+@pytest.mark.parametrize(
+    "diagnostics_enabled, perf_enabled, pending_piece",
+    [
+        (False, False, False),
+        (False, True, False),
+        (True, False, False),
+        (True, True, False),
+        # The ring's other branch, once: another piece of the session is still pending.
+        (False, False, True),
+    ],
+)
 def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
     monkeypatch: pytest.MonkeyPatch,
     diagnostics_enabled: bool,
     perf_enabled: bool,
+    pending_piece: bool,
 ) -> None:
+    """A write reports its bytes, and the worker rings once a write settles its session.
+
+    The write reports the bytes of the descriptor it completed, and its payload sizes are taken
+    once and shared with a later write of the same peer. The worker rings the executor's
+    doorbell once a write settles its session, which the send status poll then reads, and not
+    after a write that leaves another piece of the session pending. Fail-before (rings): no
+    test saw the worker's ring.
+    """
     rid = 108
     peer_rank = 2
     sender = _make_owned_sender()
@@ -1788,10 +1806,16 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
     monkeypatch.setattr(transfer_mod.cudart, "cudaSetDevice", Mock())
     monkeypatch.setattr(transfer_mod, "CUASSERT", Mock())
 
+    if pending_piece:
+        task._logical_outcomes.add_task()  # another piece of the session, still pending
+    rings = []
+    monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
+
     sender._enqueue(write_meta)
     sender._send_task_queues[0].put(None)
     sender._process_task_queue(0)
 
+    assert rings == ([] if pending_piece else [1])
     result = transfer_mod._KV_RESULT_FRAME.unpack(dealer.send.call_args.args[0][1])
     # Successful wire reports attest the completed descriptor's bytes even
     # when neither diagnostics nor performance logging is enabled.
@@ -3921,6 +3945,40 @@ def test_the_receivers_listener_rings_for_a_failure_and_the_last_result(monkeypa
     assert rings == [] and not session.settled
     assert listen(result(4, AgentResult.SUCCESS)) is True
     assert rings == [1] and session.settled
+
+
+@pytest.mark.cpu_only
+def test_the_receivers_listener_rings_when_aux_completes_the_receive(monkeypatch):
+    """The listener rings for the AUX result that completes a generation-first receive.
+
+    Such a receive completes only once its AUX results land: its KV results leave it
+    transferring, and the receive status poll reads the AUX result that completes it.
+    Fail-before: an AUX branch that returned without the ring passed every test.
+    """
+    rings = []
+    monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
+    monkeypatch.setattr(transfer_mod.tensorrt_llm.bindings, "global_steady_clock_now", lambda: 0)
+    aux = transfer_mod.AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=1)
+    rid = 144
+    receiver, session, _, _ = _two_writer_receive_failed_by_one(
+        rid, first_result=False, aux_buffer=aux
+    )
+    listeners = []
+    receiver._messenger = SimpleNamespace(start_listener=listeners.append)
+    receiver._start_listener()
+    (listen,) = listeners
+    for peer in (3, 4):
+        kv = transfer_mod._make_kv_result_msg(
+            peer, rid, 0, True, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        )
+        assert listen([b"ctx", *kv]) is True
+    assert session.status == SessionStatus.TRANSFERRING
+    assert listen([b"ctx", *transfer_mod._make_aux_result_msg(3, rid, AgentResult.SUCCESS)])
+    assert session.status == SessionStatus.TRANSFERRING
+    rung = len(rings)
+    assert listen([b"ctx", *transfer_mod._make_aux_result_msg(4, rid, AgentResult.SUCCESS)])
+    assert session.status == SessionStatus.TRANSFERRED
+    assert len(rings) == rung + 1
 
 
 @pytest.mark.cpu_only

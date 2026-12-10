@@ -124,11 +124,18 @@ def test_a_ring_after_the_snapshot_ends_the_wait_at_once(doorbell, writes):
 
 
 def test_a_ring_while_parked_writes_the_eventfd_and_ends_the_wait(doorbell, writes):
+    """A ring while the wait is armed writes the eventfd, which ends the parked wait. The ring
+    comes once the wait has armed (its poll starts), and the wait's own bound only protects the
+    test. Fail-before (a timer, and no bound): a ring before the arm only counted, so the test
+    failed though the code was right, and a lost write hung it."""
+    poll = doorbell._poller = _ArmedPoll(doorbell._poller)
     since = doorbell.rings()
-    ringer = threading.Timer(0.05, doorbell.ring)
+    ringer = threading.Thread(target=lambda: poll.armed.wait(5) and doorbell.ring())
     ringer.start()
-    assert doorbell.wait(since, None) is True
-    ringer.join()
+    try:
+        assert doorbell.wait(since, 5.0) is True
+    finally:
+        ringer.join(5)
     assert writes == [1]
 
 
@@ -200,24 +207,30 @@ def test_a_wait_on_a_poll_set_ends_when_another_source_is_ready(doorbell):
     leader's node relays, ends it as a ring does (True)."""
     read_end, write_end = os.pipe()
     relay = os.dup(doorbell.fileno())
+    # Each writer is stopped and joined before the descriptors close, also when an assertion
+    # fails first: a late write must not land on a closed or reused descriptor.
+    writers = []
     try:
         poller = select.poll()
         poller.register(doorbell.fileno(), select.POLLIN)
         poller.register(read_end, select.POLLIN)
-        writer = threading.Timer(0.05, os.write, (write_end, b"x"))
-        writer.start()
+        writers.append(threading.Timer(0.05, os.write, (write_end, b"x")))
+        writers[-1].start()
         start = time.monotonic()
         assert doorbell.wait(doorbell.rings(), 5.0, poller=poller) is False
         assert time.monotonic() - start < 1.0
-        writer.join()
+        writers[-1].join()
         os.read(read_end, 1)
-        writer = threading.Timer(0.05, os.eventfd_write, (relay, 1))
-        writer.start()
+        writers.append(threading.Timer(0.05, os.eventfd_write, (relay, 1)))
+        writers[-1].start()
         start = time.monotonic()
         assert doorbell.wait(doorbell.rings(), 5.0, poller=poller) is True
         assert time.monotonic() - start < 1.0
-        writer.join()
+        writers[-1].join()
     finally:
+        for writer in writers:
+            writer.cancel()
+            writer.join(5)
         os.close(relay)
         os.close(read_end)
         os.close(write_end)
@@ -229,10 +242,23 @@ def test_a_doorbell_has_no_fileno_before_start():
 
 
 def test_a_registered_deadline_bounds_the_wait(doorbell):
+    """A registered deadline bounds a wait that has no timeout of its own. A poll that the
+    deadline did not bound fails at once, rather than hang the test."""
+    real = doorbell._poller
+    asked = []
+
+    class Bounded:
+        def poll(self, timeout_ms):
+            asked.append(timeout_ms)
+            assert timeout_ms >= 0, "the registered deadline did not bound the poll"
+            return real.poll(timeout_ms)
+
+    doorbell._poller = Bounded()
     doorbell.wake_by(time.monotonic() + 0.05)
     start = time.monotonic()
     assert doorbell.wait(doorbell.rings(), None) is False
     assert 0.04 <= time.monotonic() - start < 5.0
+    assert len(asked) == 1 and 0 <= asked[0] <= 50
 
 
 def test_a_passed_deadline_ends_the_wait_at_once_and_is_dropped(doorbell):
@@ -593,10 +619,10 @@ def test_a_watched_descriptor_ends_the_wait_as_a_ring(doorbell):
     descriptor: one that turns readable ends the parked wait and counts as a ring. Unwatched, it
     no longer does."""
     read_end, write_end = os.pipe()
+    writer = threading.Timer(0.05, os.write, (write_end, b"x"))
     try:
         doorbell.watch(read_end)
         since = doorbell.rings()
-        writer = threading.Timer(0.05, os.write, (write_end, b"x"))
         writer.start()
         start = time.monotonic()
         assert doorbell.wait(since, 5.0) is True
@@ -606,6 +632,10 @@ def test_a_watched_descriptor_ends_the_wait_as_a_ring(doorbell):
         doorbell.unwatch(read_end)
         assert doorbell.wait(doorbell.rings(), 0.05) is False  # still readable, no longer watched
     finally:
+        # Stopped and joined before the pipe closes, also when an assertion fails first.
+        writer.cancel()
+        if writer.ident is not None:
+            writer.join(5)
         os.close(read_end)
         os.close(write_end)
 
@@ -832,7 +862,11 @@ def test_each_clock_event_is_registered_once_and_an_earlier_one_at_once(monkeypa
 
 def test_the_fetch_and_the_preemption_step_register_their_clock_events():
     """Each pass's fetch registers the waiting queue's next reordering once the new requests are in,
-    and the GEN preemption step its next forced resume, wherever the pacing may wait."""
+    and the GEN preemption step its next forced resume, wherever the pacing may wait. Each
+    registration is pinned to its method and to the exact branches it sits under: the fetch's at
+    its method's top level, the preemption step's under its own ``if preemption is not None``, so
+    a registration moved under a branch that never runs fails. Fail-before: any enclosing branch
+    passed."""
     import ast
     from pathlib import Path
 
@@ -841,24 +875,46 @@ def test_the_fetch_and_the_preemption_step_register_their_clock_events():
     (cls,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PyExecutor"]
     wanted = {
         "_wake_on_clock_due(self, waiting_queue.seconds_until_reorder())": (
-            "waiting_queue.add_requests(new_requests)"
+            "_fetch_and_enqueue_requests",
+            (),
+            "waiting_queue.add_requests(new_requests)",
         ),
         "_wake_on_clock_due(self, preemption.seconds_until_resume())": (
-            "self.scheduler.set_gen_paused_ids(preemption.paused_ids, preemption.resumed_ids)"
+            "_fetch_new_requests",
+            ("if preemption is not None",),
+            "self.scheduler.set_gen_paused_ids(preemption.paused_ids, preemption.resumed_ids)",
         ),
     }
     found = {}
-    for node in ast.walk(cls):
-        body = getattr(node, "body", None)
-        if not isinstance(body, list):
-            continue
+
+    def visit(body, method, branches):
         for before, statement in zip(body, body[1:]):
             if (
                 isinstance(statement, ast.If)
                 and ast.unparse(statement.test) == "_pacing_waits_on_clock(self)"
                 and len(statement.body) == 1
             ):
-                found[ast.unparse(statement.body[0])] = ast.unparse(before)
+                found[ast.unparse(statement.body[0])] = (method, branches, ast.unparse(before))
+        for statement in body:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue  # a nested definition runs only when called
+            if isinstance(statement, ast.If):
+                label = f"if {ast.unparse(statement.test)}"
+            elif isinstance(statement, ast.While):
+                label = f"while {ast.unparse(statement.test)}"
+            else:
+                label = type(statement).__name__
+            for field in ("body", "orelse", "finalbody"):
+                inner = getattr(statement, field, None)
+                if isinstance(inner, list) and inner:
+                    tag = label if field == "body" else f"{label} ({field})"
+                    visit(inner, method, branches + (tag,))
+            for handler in getattr(statement, "handlers", ()):
+                visit(handler.body, method, branches + (f"{label} (except)",))
+
+    for method in cls.body:
+        if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            visit(method.body, method.name, ())
     assert found == wanted
 
 
@@ -872,6 +928,7 @@ def test_a_swapped_resource_governor_queue_takes_over_at_the_next_drain(doorbell
     monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
     old, _ = _governor_queues("in_process")
     sender, new = _governor_queues("zeromq")
+    putter = None
     try:
         executor = _governor_executor(old)
         executor._sync_and_process_resource_governor_queue()
@@ -892,6 +949,11 @@ def test_a_swapped_resource_governor_queue_takes_over_at_the_next_drain(doorbell
         putter.join()
         assert new.drain() == ["truncate"]
     finally:
+        # ZeroMQ sockets are not thread-safe: the putter is stopped and joined before they close.
+        if putter is not None:
+            putter.cancel()
+            if putter.ident is not None:
+                putter.join(5)
         new.close()
         sender.close()
 
