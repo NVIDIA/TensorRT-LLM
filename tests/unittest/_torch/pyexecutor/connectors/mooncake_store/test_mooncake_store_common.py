@@ -854,7 +854,12 @@ def test_validate_node_budget_returns_the_figure_it_measured():
     )
     available = 2 * gib + NODE_BUDGET_RESERVE_BYTES
     assert validate_node_budget(config, ranks_on_node=2, available_bytes=available) == available
+    # Claiming nothing yet, a role that transfers KV is still measured: a cold-page
+    # codec found once the layout is known is checked against this figure.
     config.global_segment_size = 0
+    assert validate_node_budget(config, ranks_on_node=2, available_bytes=available) == available
+    # A role that neither lends memory nor transfers KV has nothing to measure.
+    config.role = SimpleNamespace(loads=False, saves=False)
     assert validate_node_budget(config, ranks_on_node=2, available_bytes=available) is None
 
 

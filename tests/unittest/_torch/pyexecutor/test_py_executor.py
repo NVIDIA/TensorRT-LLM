@@ -60,11 +60,13 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.py_executor import (
+    _GPU_MEM_USAGE_REFRESH_INTERVAL_S,
     ATTENTION_DP_DUMMY_REQUEST_ID,
     BatchState,
     EncoderStepResult,
     PyExecutor,
     _ADPForwardIntent,
+    _GpuMemUsageSampler,
 )
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
@@ -5337,15 +5339,15 @@ def test_sleep_recreates_internal_caches_in_order(
         sleep_config=SleepConfig(restore_modes={ExecutorMemoryType.KV_CACHE: mode})
     )
     manager = Mock(spec=KVCacheManagerV2)
-    manager.release_guard_page_for_sleep.side_effect = (
-        lambda: events.append("guard_release") or True
+    manager.release_guard_page_for_sleep.side_effect = lambda: (
+        events.append("guard_release") or True
     )
     manager.restore_guard_page_after_sleep.side_effect = lambda: events.append("guard_restore")
     manager.materialize_memory.side_effect = lambda: events.append("native_restore")
     runner = Mock(spec=CUDAGraphRunner)
     variants = ((0, 0), (2, 0), (2, 1))
-    runner.release_padding_dummies.side_effect = (
-        lambda _: events.append("dummy_release") or variants
+    runner.release_padding_dummies.side_effect = lambda _: (
+        events.append("dummy_release") or variants
     )
     runner.restore_padding_dummies.side_effect = lambda *_: events.append("dummy_restore")
     executor.model_engine = types.SimpleNamespace(cuda_graph_runner=runner)
@@ -6323,3 +6325,47 @@ def test_kv_transfer_routes_cannot_rebalance_pools(route: str | None) -> None:
     executor.kv_cache_transceiver = Mock() if route == "transceiver" else None
     executor.kv_connector_manager = Mock() if route == "connector" else None
     assert executor._can_pause_for_rebalance() is (route is None)
+
+
+def test_gpu_mem_usage_sampler_throttles_within_interval_and_refreshes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First query reads mem_get_info; calls inside the interval reuse cache; expiry refreshes."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+
+    now = [100.0]
+    samples = iter([(300, 1000), (200, 1000), (100, 1000)])
+    calls = 0
+
+    def fake_mem_get_info() -> tuple[int, int]:
+        nonlocal calls
+        calls += 1
+        return next(samples)
+
+    monkeypatch.setattr(py_executor_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "mem_get_info", fake_mem_get_info)
+
+    sampler = _GpuMemUsageSampler()
+    interval = _GPU_MEM_USAGE_REFRESH_INTERVAL_S
+
+    assert sampler.get() == 700
+    assert calls == 1
+
+    # Still within the refresh interval: returns cached value without querying CUDA.
+    now[0] = 100.0 + interval - 1e-3
+    assert sampler.get() == 700
+    assert calls == 1
+
+    # Exact expiry triggers a fresh query and advances the next refresh deadline.
+    now[0] = 100.0 + interval
+    assert sampler.get() == 800
+    assert calls == 2
+
+    now[0] = 100.0 + 2.0 * interval - 0.5
+    assert sampler.get() == 800
+    assert calls == 2
+
+    # Past the refreshed interval triggers another update.
+    now[0] = 100.0 + 3.0 * interval
+    assert sampler.get() == 900
+    assert calls == 3

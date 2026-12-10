@@ -235,6 +235,7 @@ def validate_node_budget(
     *,
     ranks_on_node: Optional[int] = None,
     available_bytes: Optional[int] = None,
+    may_encode_pages: bool = False,
 ) -> Optional[int]:
     """Reject a segment size this node cannot afford once every rank asks.
 
@@ -251,35 +252,53 @@ def validate_node_budget(
         available_bytes: Host memory to measure against. Defaults to the
             smallest figure the local ranks read before any of them mounts or
             pins (a collective over the local ranks; see `_node_available_memory`).
+        may_encode_pages: Whether pages may go through the cache's cold-page
+            codec, whose arenas are pinned staging of the same per-direction
+            budget whether or not `stage_through_host` is set. Only the cache
+            knows once it is built, so a caller that cannot rule it out passes
+            True. Arenas larger than that budget, or opened although nothing
+            was counted, are re-checked by `validate_staging_allocation`.
 
     Returns:
         The available host memory this decision used, taken before this
-        server pins anything, or None when nothing was measured.
-        `validate_staging_allocation` checks against the same figure.
+        server pins anything, or None when nothing was measured: when the
+        figure is unknowable, or when this rank neither lends memory nor
+        transfers KV. `validate_staging_allocation` checks against the same
+        figure.
     """
     if ranks_on_node is None:
         ranks_on_node = _local_ranks()
 
-    segment_claim = ranks_on_node * max(0, config.global_segment_size)
+    segment_per_rank = max(0, config.global_segment_size)
+    segment_claim = ranks_on_node * segment_per_rank
     # Staging is pinned for the process's lifetime and comes out of the same
     # DRAM, so it belongs in the sum even when no segment is mounted.
     staging_claim = 0
-    if config.stage_through_host:
+    if config.stage_through_host or may_encode_pages:
         # One budget per direction, and a capacity-only rank opens neither.
         # `async_load` adds nothing: the load direction is either the
         # synchronous load pool or the load workers' pools splitting the same
         # budget, never both (see `MooncakeStoreConnectorWorker._open_staging`).
-        # A pool raised to one page because its share is below one page needs
-        # the layout, so `validate_staging_allocation` checks it before pinning.
+        # A cold-page codec's arenas take the same budget instead of the raw
+        # pools. A pool raised to one page because its share is below one page
+        # needs the layout, so `validate_staging_allocation` checks it before
+        # pinning.
         directions = int(config.role.loads) + int(config.role.saves)
         staging_claim = ranks_on_node * directions * config.staging_buffer_bytes
 
     claimed = segment_claim + staging_claim
-    if claimed <= 0:
+    # A role that transfers KV is measured even when it claims nothing yet: a
+    # cold-page codec it did not expect still opens pinned arenas once the
+    # layout is known, and `validate_staging_allocation` needs this figure,
+    # read before any rank pins, to check them.
+    transfers = config.role.loads or config.role.saves
+    if claimed <= 0 and not transfers:
         return None
 
     if available_bytes is None:
         available_bytes = _node_available_memory(ranks_on_node)
+    if claimed <= 0:
+        return available_bytes
     if available_bytes is None:
         logger.warning(
             "mooncake-store: cannot read this node's available memory, so the "
@@ -304,23 +323,35 @@ def validate_node_budget(
             f"Lower segment_size to at most {affordable / _GIB:.1f} GiB, or run "
             "fewer ranks per node"
         )
-        # Naming the staging knobs only where staging is pinned at all.
-        remedy += (
-            ", lower staging_buffer_bytes, or turn off stage_through_host."
-            if staging_claim
-            else "."
-        )
+        # Naming the staging knobs only where staging is pinned at all, and
+        # stage_through_host only where it is what pins it.
+        if not staging_claim:
+            remedy += "."
+        elif config.stage_through_host and not may_encode_pages:
+            remedy += ", lower staging_buffer_bytes, or turn off stage_through_host."
+        else:
+            remedy += ", or lower staging_buffer_bytes."
     else:
         remedy = (
             f"Lending nothing would not be enough: the {staging_claim / _GIB:.1f} "
             f"GiB of pinned staging buffers alone overruns the budget. Run fewer "
-            f"ranks per node, lower staging_buffer_bytes, or turn off "
-            f"stage_through_host."
+            f"ranks per node or lower staging_buffer_bytes"
+            + (
+                ", or turn off stage_through_host."
+                if config.stage_through_host and not may_encode_pages
+                else "."
+            )
+        )
+    if may_encode_pages and staging_claim:
+        remedy += (
+            " The staging is counted because kv_cache_compression_config is set: its "
+            "method may give the cache a cold-page codec, whose pages pass through "
+            "pinned arenas whatever stage_through_host says."
         )
     raise ValueError(
         f"mooncake-store: this node cannot afford what the pool is configured "
         f"to claim from it. {ranks_on_node} rank(s) here would lend "
-        f"{config.global_segment_size / _GIB:.1f} GiB each and pin "
+        f"{segment_per_rank / _GIB:.1f} GiB each and pin "
         f"{staging_claim / _GIB:.1f} GiB of staging between them, "
         f"{claimed / _GIB:.1f} GiB in total, but only "
         f"{available_bytes / _GIB:.1f} GiB is available and "
@@ -352,10 +383,12 @@ def validate_staging_allocation(
     """Redo the node check with the staging pools' real size, before any is pinned.
 
     `validate_node_budget` runs before the layout is known and counts
-    `staging_buffer_bytes` per direction. A pool is never smaller than one
-    page, so a share below one page (for example the budget split over many
-    asynchronous load workers) pins more. Once the layout is known, the node
-    total is recomputed with the real size.
+    `staging_buffer_bytes` per direction, or nothing when no staging was
+    expected. A pool is never smaller than one page, so a share below one page
+    (for example the budget split over many asynchronous load workers) pins
+    more, as does a cold-page codec's arena whose half must hold one encoded
+    page. A codec can also appear where startup ruled one out. Once the layout
+    is known, the node total is recomputed with the real size.
 
     It is measured against the figure `validate_node_budget` read, not a fresh
     one: by now other ranks on the node may have pinned their own pools, and a
@@ -386,11 +419,11 @@ def validate_staging_allocation(
         f"mooncake-store: {ranks_on_node} rank(s) on this node would claim "
         f"{claimed / _GIB:.2f} GiB for segments and staging; staging alone is more than the "
         f"{ranks_on_node * configured_bytes / _GIB:.2f} GiB staging_buffer_bytes "
-        "allows, because every staging pool holds at least one whole page. Only "
-        f"{available_bytes / _GIB:.1f} GiB is available and "
+        "allows, because every staging pool or encoded arena holds at least one "
+        f"whole page. Only {available_bytes / _GIB:.1f} GiB is available and "
         f"{NODE_BUDGET_RESERVE_BYTES / _GIB:.0f} GiB of that is reserved. Raise "
         "staging_buffer_bytes to at least one page per pool, lower "
-        "async_load_workers, or turn off stage_through_host."
+        "async_load_workers or segment_size, or turn off stage_through_host."
     )
 
 
