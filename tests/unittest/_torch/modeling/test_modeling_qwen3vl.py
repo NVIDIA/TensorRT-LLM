@@ -1675,9 +1675,7 @@ def test_qwen3vl_image_digest_is_the_same_on_device_and_host() -> None:
     from tensorrt_llm.inputs.multimodal_data import MultimodalHasher
 
     media = {**request["multi_modal_data"], "video": []}
-    scopes = MultimodalHasher.item_scopes(
-        processor, {"multi_modal_data": media}, (("image", 0),), None
-    )
+    scopes = MultimodalHasher.item_scopes(processor, {"multi_modal_data": media}, (("image", 0),))
     assert list(scopes) == [("image", 0)]
 
 

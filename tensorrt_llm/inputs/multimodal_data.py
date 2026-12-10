@@ -7,8 +7,6 @@ import hashlib
 import os
 import struct
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import chain
@@ -77,11 +75,6 @@ class MMHashResult(NamedTuple):
     """Modality -> list of original UUID strings. `None` entries mark
     items hashed without a UUID. The whole dict is
     `None` when the caller supplied no UUIDs at all."""
-
-
-@dataclass
-class _ProcessorSettings:
-    media: dict[str, Any]
 
 
 class MultimodalHasher:
@@ -376,49 +369,25 @@ class MultimodalHasher:
 
         raise ValueError(f"Unsupported object type: {type(obj)}")
 
-    _settings: ContextVar[_ProcessorSettings | None] = ContextVar(
-        "mm_processor_settings", default=None
-    )
-
-    @classmethod
-    @contextmanager
-    def capture_settings(cls, media: dict[str, Any]) -> Iterator[_ProcessorSettings]:
-        """Capture the decoded media used for this request."""
-        settings = _ProcessorSettings(media)
-        token = cls._settings.set(settings)
-        try:
-            yield settings
-        finally:
-            cls._settings.reset(token)
-
-    @classmethod
-    def record_decoded_media(cls, media: dict[str, Any]) -> bool:
-        """Return whether decoding replaced the video inputs seen by the wrapper."""
-        settings = cls._settings.get()
-        if settings is None or settings.media.get("video") is media.get("video"):
-            return False
-        settings.media = media
-        return True
-
     @classmethod
     def item_scopes(
         cls,
         input_processor: BaseMultimodalInputProcessor,
         inputs: dict[str, Any],
         refs: Sequence[tuple[str, int]],
-        settings: _ProcessorSettings | None = None,
     ) -> dict[tuple[str, int], bytes]:
         """Return the processing-settings digest for each (modality, index) in refs.
 
-        input_processor supplies the fixed and per-item settings through its cache
-        hooks, and inputs the request kwargs. Every value comes from the request's
-        inputs, none from the processed media. settings records the media decoded
-        during this call.
+        input_processor supplies the fixed settings through its fingerprint and
+        the per-item values through `get_mm_item_hash_inputs`. inputs is the
+        request with its media decoded. Every value comes from the request's
+        inputs, none from the processed media, so the digests are known before
+        the processor runs.
         """
         kwargs = inputs.get("mm_processor_kwargs") or {}
         settings_digest = cls._settings_digest(input_processor, kwargs)
         item_scopes = dict.fromkeys(refs, settings_digest)
-        media = settings.media if settings is not None else inputs["multi_modal_data"]
+        media = inputs["multi_modal_data"]
         for modality in ("image", "video"):
             items = media.get(modality)
             if items is None:

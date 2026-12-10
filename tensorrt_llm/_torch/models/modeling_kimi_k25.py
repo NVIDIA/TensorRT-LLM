@@ -1034,7 +1034,7 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
         trust_remote_code: Whether to allow custom code from the model repo.
     """
 
-    # `__call__` decodes encoded clips with `_decode_video`.
+    # `decode_videos` decodes encoded clips with `_decode_video`.
     decodes_video_bytes = True
 
     def __init__(
@@ -1116,9 +1116,7 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
         """
         return torch.tensor([self._media_placeholder_token_id], dtype=torch.int32)
 
-    def __call__(
-        self, inputs: TextPrompt, sampling_params: SamplingParams
-    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
+    def decode_videos(self, inputs: TextPrompt) -> TextPrompt:
         media = inputs.get("multi_modal_data") or {}
         videos = media.get("video")
         video_items = videos if isinstance(videos, list) else [videos]
@@ -1133,7 +1131,7 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                 for video in video_items
             ]
             inputs = {**inputs, "multi_modal_data": {**media, "video": decoded}}
-        return super().__call__(inputs, sampling_params)
+        return inputs
 
     @torch.inference_mode()
     def call_with_text_prompt(
