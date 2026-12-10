@@ -195,8 +195,10 @@ participating MPI rank through the launcher's normal environment mechanism:
     source address, so it takes that route. Where that route leaves from
     such a device but NIQL's verdict pins the pair, the leader judges the
     pinned route instead (the kernel's route through the pin's device) and
-    serves the pair only while it stays pinned: if the pin fails at setup,
-    the pair gets no socket notices. The remote tier applies the same rules
+    serves the pair only while it stays pinned. It dials such a pair strict,
+    so it never takes the plain path: if the pinned connection fails at
+    setup, the connect fails and the pair gets no socket notices. The remote
+    tier applies the same rules
     to a TCP channel's path as to an RDMA card (``niql_remote_path_rules``). An address
     they cannot judge is refused: an IPv6 address, or one that no local device
     holds and no route reaches. For an address that no local device holds, the

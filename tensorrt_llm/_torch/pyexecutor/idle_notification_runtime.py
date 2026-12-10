@@ -1266,7 +1266,13 @@ class IdleNotificationRuntime:
                 try:
                     channel.connect(peers[follower], until)
                 except OSError as error:
-                    led[follower] = f"connect: {_error_name(error)}"
+                    refused = pinned_only.get(follower)
+                    led[follower] = (
+                        f"connect: {_error_name(error)}"
+                        if refused is None
+                        else f"its pinned connect failed ({_error_name(error)}), and "
+                        f"{_LEADER_PATH} ({refused})"
+                    )
                 else:
                     lost = _lost_pin(pinned_only.get(follower), channel)
                     if lost is not None:
@@ -1429,8 +1435,9 @@ class IdleNotificationRuntime:
         keep off NIQL's never paths. Where the main table's route does not,
         but NIQL's verdict pins the pair, the kernel's TCP route through the
         pin's device is judged instead, and the pair is served only while it
-        stays pinned (:meth:`_link`): NIQL's plain connection after a pin
-        fails at setup would take the refused route. It takes NIQL's verdict
+        stays pinned (:meth:`_link`): the leader dials it strict, so a pinned
+        connection that fails at setup fails the pair rather than take the
+        refused route. It takes NIQL's verdict
         for the pair (:func:`_leader_choice`) and broadcasts whom it connects to, with its
         descriptor for each, so the follower takes the same verdict from the
         same bytes, and the verdict's measure gap, which every rank needs to
@@ -1438,7 +1445,7 @@ class IdleNotificationRuntime:
         endpoints (``remote_wake.TcpDomain``), each with the verdict's bind
         device and NIQL's pin flag when the pair pins (an end in a VRF has no
         device: its VRF pins it); NIQL falls back to the plain path if the
-        pinned one fails at setup. MAC keys and blobs (which carry the
+        pinned one fails at setup, except for a strict pair. MAC keys and blobs (which carry the
         follower's admission token) reach the other side only through the MPI
         bootstrap, and the leader connects to each follower in rank order
         (:meth:`_link`). Both ends log the pair's pin (:func:`_pin_state`).
@@ -1590,11 +1597,13 @@ class IdleNotificationRuntime:
                         if local not in on_address:
                             on_address[local] = remote_wake.TcpDomain(local)
                             domains.append(on_address[local])
+                        # A pair that may use only its pinned path never dials the plain one.
                         channel = remote_wake.Channel(
                             on_address[local],
                             receive=False,
                             bind_device=pin,
                             pinned=pin is not None,
+                            strict=dialing[follower][3] is not None,
                         )
                     except OSError as error:
                         led[follower] = f"the leader's endpoint: {_error_name(error)}"

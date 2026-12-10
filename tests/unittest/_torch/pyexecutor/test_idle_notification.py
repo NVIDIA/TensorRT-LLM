@@ -3738,7 +3738,9 @@ class _FakeNiql:
     unless ``one_fabric``. TCP: a domain opens on any address but those in
     ``tcp_refused`` (mapped to the error), a follower in ``tcp_unreached``
     is never connected, and ``pins`` gives a rank's TCP channels their pin
-    outcome (``tcp_pin`` and its reason; by default as asked).
+    outcome (``tcp_pin`` and its reason; by default as asked). A dialing TCP
+    channel whose pin outcome is -1 took the plain path (``plain_dials``),
+    unless it is strict: its connect then fails, as NIQL's does.
     """
 
     def __init__(
@@ -3760,6 +3762,7 @@ class _FakeNiql:
         self.tcp_refused = tcp_refused or {}
         self.tcp_unreached = tcp_unreached
         self.pins = pins or {}
+        self.plain_dials: list[int] = []
         self.unavailable_rank = unavailable_rank
         self.reasons = reasons or {}
         self.tiers = tiers or {}
@@ -3837,19 +3840,20 @@ class _FakeNiql:
             self.tcp_domains.append(domain)
         return domain
 
-    def channel(self, domain, *, receive, bind_device=None, pinned=False):
-        return _FakeChannel(self, domain, receive, bind_device, pinned)
+    def channel(self, domain, *, receive, bind_device=None, pinned=False, strict=False):
+        return _FakeChannel(self, domain, receive, bind_device, pinned, strict)
 
 
 class _FakeChannel:
     def __init__(
-        self, fabric: _FakeNiql, domain, receive: bool, bind_device=None, pinned=False
+        self, fabric: _FakeNiql, domain, receive: bool, bind_device=None, pinned=False, strict=False
     ) -> None:
         self.fabric = fabric
         self.domain = domain
         self.receive_end = receive
         self.bind_device = bind_device
         self.pinned = pinned
+        self.strict = strict
         self.rank = getattr(_RANK, "value", None)
         self.tcp = getattr(domain, "tcp", False)
         self.box: queue.Queue = queue.Queue()
@@ -3871,7 +3875,18 @@ class _FakeChannel:
             raise TimeoutError(errno.ETIMEDOUT, "no connection")
         if self.tcp and peer_channel.domain.rank in self.fabric.tcp_unreached:
             raise ConnectionRefusedError(errno.ECONNREFUSED, "refused")
+        if self.tcp and not self.receive_end and self._pin()[0] == -1:
+            # The pinned dial failed: NIQL dials the plain listener, unless the end is strict.
+            if self.strict:
+                raise ConnectionRefusedError(errno.ECONNREFUSED, "pinned connect failed")
+            with self.fabric.lock:
+                self.fabric.plain_dials.append(self.domain.rank)
         self.peer = peer_channel
+
+    def _pin(self) -> tuple[int, str]:
+        # NIQL pins an end that asks with a device or, in a VRF, with the flag alone.
+        asked = bool(self.bind_device) or self.pinned
+        return self.fabric.pins.get(self.domain.rank, (1 if asked else 0, "ok" if asked else "off"))
 
     def _reaches(self) -> bool:
         if self.tcp:
@@ -3918,11 +3933,7 @@ class _FakeChannel:
 
     def info(self) -> dict:
         if self.tcp:
-            # NIQL pins an end that asks with a device or, in a VRF, with the flag alone.
-            asked = bool(self.bind_device) or self.pinned
-            pin, why = self.fabric.pins.get(
-                self.domain.rank, (1 if asked else 0, "ok" if asked else "off")
-            )
+            pin, why = self._pin()
             return {
                 "transport": "tcp",
                 "device": "",
@@ -6846,14 +6857,20 @@ def _parked(thread: threading.Thread) -> bool:
 
 
 @pytest.mark.parametrize(
-    "bind_device, pinned, options",
-    [(None, False, None), ("ib_p1r1", True, (1, b"ib_p1r1")), ("", True, (1, None))],
-    ids=["unpinned", "pinned", "vrf_end"],
+    "bind_device, pinned, strict, options",
+    [
+        (None, False, False, None),
+        ("ib_p1r1", True, False, (1, b"ib_p1r1")),
+        ("", True, False, (1, None)),
+        ("ib_p1r1", True, True, (3, b"ib_p1r1")),
+    ],
+    ids=["unpinned", "pinned", "vrf_end", "strict"],
 )
-def test_a_channel_passes_niql_the_pairs_pin(bind_device, pinned, options) -> None:
+def test_a_channel_passes_niql_the_pairs_pin(bind_device, pinned, strict, options) -> None:
     """An end of a pinned pair passes NIQL_REMOTE_EP_PIN with its device, or, in a VRF, with no
-    device to bind; an unpinned end passes no options. Fail-before: there was no flag, and an end
-    in a VRF passed nothing."""
+    device to bind; a strict dialing end adds NIQL_REMOTE_EP_PIN_STRICT; an unpinned end passes
+    no options. Fail-before: there was no flag, an end in a VRF passed nothing, and there was no
+    strict end."""
     import ctypes
 
     from tensorrt_llm._torch.pyexecutor import remote_wake
@@ -6867,7 +6884,9 @@ def test_a_channel_passes_niql_the_pairs_pin(bind_device, pinned, options) -> No
     domain = SimpleNamespace(
         _lib=SimpleNamespace(open_ep=open_ep), _handle=ctypes.c_void_p(1), _channels=0
     )
-    remote_wake.Channel(domain, receive=True, bind_device=bind_device, pinned=pinned)
+    remote_wake.Channel(
+        domain, receive=not strict, bind_device=bind_device, pinned=pinned, strict=strict
+    )
     assert opened == [options]
     assert domain._channels == 1
 
@@ -7083,7 +7102,8 @@ def _run_pin_pair(
     for the leader's route screen (``remote_wake.refused_egress``; by default it refuses nothing).
     Returns a namespace with the transports, the first notice's result (``None`` where the group
     keeps the existing wait), every TCP channel's ``(rank, bind device, domain address)`` in the
-    order they opened and its ``(rank, pinned)`` (NIQL's pin flag), the verdict's calls (rank,
+    order they opened, its ``(rank, pinned)`` (NIQL's pin flag) and ``(rank, strict)``, the ranks
+    that dialed the plain listener after a failed pin (``plain_dials``), the verdict's calls (rank,
     source bytes, destination bytes), the descriptions, the pin lines, the route and inactive
     lines, and the collectives.
     """
@@ -7182,6 +7202,10 @@ def _run_pin_pair(
         pinned=[
             (channel.domain.rank, channel.pinned) for channel in fabric.channels if channel.tcp
         ],
+        strict=[
+            (channel.domain.rank, channel.strict) for channel in fabric.channels if channel.tcp
+        ],
+        plain_dials=fabric.plain_dials,
         verdicts=verdicts,
         described=described,
         lines=lines,
@@ -7265,22 +7289,26 @@ def _plain_route_refused(peer, local=None, allow_frontend=False, *, port=0, oif=
     "outcome, failure",
     [
         (None, None),
-        ({0: (-1, "connect"), 1: (-1, "peer")}, "connect"),
-        ({0: (1, "ok"), 1: (-1, "peer")}, "peer"),
+        ({0: (-1, "connect"), 1: (-1, "peer")}, "its pinned connect failed (ECONNREFUSED)"),
+        ({0: (1, "ok"), 1: (-1, "peer")}, "its pin fell back (peer)"),
     ],
-    ids=["pinned", "fell_back", "fell_back_at_the_follower"],
+    ids=["pinned", "pinned_connect_failed", "fell_back_at_the_follower"],
 )
 def test_a_pinned_pair_whose_plain_route_is_refused_is_served_only_pinned(
     monkeypatch, outcome, failure
 ) -> None:
     """The main table's route to the follower leaves by a never device, but NIQL's verdict pins the
     pair to its cards. The leader judges the pinned route instead (the kernel's TCP route through
-    the pin's device) and keeps the pair, which may then use only that path: NIQL's plain
-    connection after a failed pin would take the refused route. So where NIQL reports the pair
-    unpinned at either end, the pair fails, and with no other transport the group keeps the
-    existing wait."""
+    the pin's device) and keeps the pair, which may then use only that path, so the leader dials
+    it strict: where the pinned connection fails, the connect fails and no plain dial is made.
+    Where NIQL reports the pair unpinned at the follower, the pair fails too. With no other
+    transport the group keeps the existing wait. Fail-before: the leader's dial fell back to the
+    refused plain route, and only the pin check after it failed the pair."""
     screen = Mock(side_effect=_plain_route_refused)
     run = _run_pin_pair(monkeypatch, _pin_choice(**_PINNED), pins=outcome, egress=screen)
+    # Only the dialing end is strict, and no end ever dials the plain listener.
+    assert run.strict == [(1, False), (0, True)]
+    assert run.plain_dials == []
     assert [(call.args, call.kwargs) for call in screen.call_args_list] == [
         (("127.0.0.1", None, False), {}),
         (("127.0.0.1", None, False), {"oif": "ib_p1r1"}),
@@ -7303,8 +7331,8 @@ def test_a_pinned_pair_whose_plain_route_is_refused_is_served_only_pinned(
         assert run.results == [(None, None), (None, None)]
         line = (
             "MPI idle notification inactive (auto): remote follower 1 has neither RDMA nor a "
-            f"socket (tcp: its pin fell back ({failure}), and the leader's path to it is a "
-            "never path (default-route on front0)); keeping existing wait"
+            f"socket (tcp: {failure}, and the leader's path to it is a never path "
+            "(default-route on front0)); keeping existing wait"
         )
         assert run.inactive == [("info", line)] * 2
 

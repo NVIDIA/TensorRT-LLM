@@ -398,6 +398,9 @@ class _DomainOptions(ctypes.Structure):
 
 # niql_remote_ep_opts.flags (NIQL ABI 2.1): NIQL_REMOTE_EP_PIN, the pair's tcp_pin is 1.
 _EP_PIN = 0x1
+# NIQL_REMOTE_EP_PIN_STRICT: a dialing end whose pinned connection fails never takes the plain
+# path; its connect fails instead. A library without the flag refuses it at open, as any flag.
+_EP_PIN_STRICT = 0x2
 
 
 class _EndpointOptions(ctypes.Structure):
@@ -1489,6 +1492,10 @@ class Channel:
             no device to bind, since its VRF pins its sockets; it still takes
             part in the pin: it offers its listener as the pinned one, and it
             dials the peer's pinned listener first.
+        strict: For a dialing end of a pinned pair, that its connect fails
+            rather than fall back to the plain path when the pinned connection
+            fails (``NIQL_REMOTE_EP_PIN_STRICT``): for a pair whose plain path
+            a screen refused.
 
     Raises:
         OSError: The endpoint cannot be opened.
@@ -1501,17 +1508,18 @@ class Channel:
         receive: bool,
         bind_device: str | None = None,
         pinned: bool = False,
+        strict: bool = False,
     ) -> None:
         self._lib = domain._lib
         self._domain = domain
         self._ep = ctypes.c_void_p()
         role = _ROLE_RECV if receive else _ROLE_SEND
         options = None
-        if bind_device or pinned:
+        if bind_device or pinned or strict:
             options = ctypes.byref(
                 _EndpointOptions(
                     size=ctypes.sizeof(_EndpointOptions),
-                    flags=_EP_PIN if pinned else 0,
+                    flags=(_EP_PIN if pinned else 0) | (_EP_PIN_STRICT if strict else 0),
                     bind_device=bind_device.encode() if bind_device else None,
                 )
             )
