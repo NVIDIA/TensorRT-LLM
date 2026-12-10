@@ -270,7 +270,7 @@ def test_a_flagged_request_keeps_its_tokens_and_logprobs(beam_width: int) -> Non
             sampling_config=SamplingConfig(params._get_sampling_config()),
             is_streaming=False,
             return_log_probs=True,
-            num_logprobs=1,
+            num_logprobs=0 if beam_width > 1 else 1,
         )
         for i in range(2)
     ]
