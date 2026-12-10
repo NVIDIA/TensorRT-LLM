@@ -2071,6 +2071,116 @@ class MoeNvfp4Engine(PersistentMoeEngine):
 
 
 # ----------------------------------------------------------------------------------------------------------------
+def _validate_ownk_args(
+    ownk_lg: torch.Tensor,
+    ownk_e2p: Optional[torch.Tensor],
+    ownk_wts: Optional[torch.Tensor],
+    xq: torch.Tensor,
+    e: int,
+    n_max: int,
+    candidates: Optional[torch.Tensor],
+) -> tuple[int, int, int]:
+    """Validate host layout, device, dtype, and capacity assumptions for owned-expert routing."""
+    if candidates is not None:
+        raise ValueError("ownk_lg and candidates routing modes are mutually exclusive")
+    if ownk_e2p is None or ownk_wts is None:
+        raise ValueError("ownk_lg requires non-None ownk_e2p and ownk_wts output tensors")
+    if ownk_lg.device != xq.device:
+        raise ValueError(f"ownk_lg must be on {xq.device}, got {ownk_lg.device}")
+    if ownk_lg.dim() != 2 or ownk_lg.dtype != torch.int16 or ownk_lg.shape[1] != 24:
+        raise ValueError(
+            f"ownk_lg must be a 2D int16 tensor of shape [rows, 24], "
+            f"got shape={tuple(ownk_lg.shape)} dtype={ownk_lg.dtype}"
+        )
+    if not ownk_lg.is_contiguous() or ownk_lg.stride() != (24, 1):
+        raise ValueError(
+            f"ownk_lg must be densely packed with stride (24, 1), got stride={ownk_lg.stride()}"
+        )
+    ownk_rows = int(ownk_lg.shape[0])
+    if not (1 <= ownk_rows <= 1024):
+        raise ValueError(f"ownk_rows must be in [1, 1024], got {ownk_rows}")
+    if ownk_rows > int(xq.shape[0]):
+        raise ValueError(f"ownk_rows={ownk_rows} exceeds xq rows ({int(xq.shape[0])})")
+
+    if ownk_e2p.device != xq.device:
+        raise ValueError(f"ownk_e2p must be on {xq.device}, got {ownk_e2p.device}")
+    if ownk_e2p.dtype != torch.int32:
+        raise ValueError(f"ownk_e2p must have dtype torch.int32, got {ownk_e2p.dtype}")
+    if ownk_e2p.dim() not in (1, 2):
+        raise ValueError(f"ownk_e2p must be 1D or 2D, got dim={ownk_e2p.dim()}")
+
+    if ownk_wts.device != xq.device:
+        raise ValueError(f"ownk_wts must be on {xq.device}, got {ownk_wts.device}")
+    if ownk_wts.dtype != torch.bfloat16:
+        raise ValueError(f"ownk_wts must have dtype torch.bfloat16, got {ownk_wts.dtype}")
+    if ownk_wts.dim() not in (1, 2):
+        raise ValueError(f"ownk_wts must be 1D or 2D, got dim={ownk_wts.dim()}")
+
+    if ownk_e2p.dim() == 2:
+        ownk_top_k = int(ownk_e2p.shape[1])
+    elif ownk_wts.dim() == 2:
+        ownk_top_k = int(ownk_wts.shape[1])
+    else:
+        ownk_top_k = 10
+
+    if not (1 <= ownk_top_k and 2 * ownk_top_k <= ownk_lg.shape[1]):
+        raise ValueError(
+            f"ownk_top_k={ownk_top_k} exceeds packed ownk_lg capacity "
+            f"({ownk_lg.shape[1]} int16 slots for IDs + weights)"
+        )
+
+    ownk_picks = ownk_rows * ownk_top_k
+    if ownk_e2p.dim() == 2:
+        if ownk_e2p.shape[0] < ownk_rows:
+            raise ValueError(f"ownk_e2p has {ownk_e2p.shape[0]} rows, need at least {ownk_rows}")
+        if not ownk_e2p.is_contiguous() or ownk_e2p.stride() != (ownk_top_k, 1):
+            raise ValueError(
+                f"ownk_e2p must be densely packed with stride ({ownk_top_k}, 1), "
+                f"got stride={ownk_e2p.stride()}"
+            )
+    else:
+        if ownk_e2p.numel() < ownk_picks:
+            raise ValueError(
+                f"ownk_e2p has {ownk_e2p.numel()} elements, need at least {ownk_picks}"
+            )
+        if not ownk_e2p.is_contiguous() or ownk_e2p.stride() != (1,):
+            raise ValueError(
+                f"1D ownk_e2p must be contiguous with stride (1,), got stride={ownk_e2p.stride()}"
+            )
+
+    if ownk_wts.dim() == 2:
+        if ownk_wts.shape[0] < ownk_rows or ownk_wts.shape[1] != ownk_top_k:
+            raise ValueError(
+                f"ownk_wts shape {tuple(ownk_wts.shape)} incompatible with "
+                f"ownk_rows={ownk_rows}, ownk_top_k={ownk_top_k}"
+            )
+        if not ownk_wts.is_contiguous() or ownk_wts.stride() != (ownk_top_k, 1):
+            raise ValueError(
+                f"ownk_wts must be densely packed with stride ({ownk_top_k}, 1), "
+                f"got stride={ownk_wts.stride()}"
+            )
+    else:
+        if ownk_wts.numel() < ownk_picks:
+            raise ValueError(
+                f"ownk_wts has {ownk_wts.numel()} elements, need at least {ownk_picks}"
+            )
+        if not ownk_wts.is_contiguous() or ownk_wts.stride() != (1,):
+            raise ValueError(
+                f"1D ownk_wts must be contiguous with stride (1,), got stride={ownk_wts.stride()}"
+            )
+
+    ownk_max_exp = 64 if e <= 64 else 128
+    ownk_active = min(e, ownk_picks)
+    ownk_max_segs = ownk_active + (ownk_picks - ownk_active) // n_max
+    if ownk_max_segs > SEG_CAP:
+        raise ValueError(
+            f"ownk batch ({ownk_rows} rows x top_k={ownk_top_k}, e={e}, n_max={n_max}) "
+            f"can require up to {ownk_max_segs} segments > SEG_CAP={SEG_CAP}"
+        )
+    return ownk_rows, ownk_top_k, ownk_max_exp
+
+
+# ----------------------------------------------------------------------------------------------------------------
 def moe_nvfp4_engine(
     xq: torch.Tensor,
     xsf: torch.Tensor,
@@ -2132,12 +2242,13 @@ def moe_nvfp4_engine(
     hidden, inter = 2 * half_h, two_i // 2
     assert e <= MAX_LOCAL_EXPERTS, "per-expert scalars are staged for <= 128 local experts"
     assert ctas_per_sm >= 1, f"ctas_per_sm must be >= 1, got {ctas_per_sm}"
-    per_stage = (128 + n_max) * tile_k // 2 + 2 * 128 * tile_k // SF_VEC
-    ownk_smem = (
-        4 * (64 if e <= 64 else 128) * ((int(ownk_lg.shape[0]) + 31) // 32) + 512
+    ownk_rows, ownk_top_k, ownk_max_exp = (
+        _validate_ownk_args(ownk_lg, ownk_e2p, ownk_wts, xq, e, n_max, candidates)
         if ownk_lg is not None
-        else 0
+        else (0, 10, 64)
     )
+    per_stage = (128 + n_max) * tile_k // 2 + 2 * 128 * tile_k // SF_VEC
+    ownk_smem = 4 * ownk_max_exp * ((ownk_rows + 31) // 32) + 512 if ownk_lg is not None else 0
     fixed_smem = 14336 + ownk_smem
     max_ctas_per_sm = 512 // _tmem_alloc_cols(n_max, tile_k)
     ctas_per_sm = min(ctas_per_sm, max_ctas_per_sm)
@@ -2178,25 +2289,9 @@ def moe_nvfp4_engine(
         Int32(e),
     )
     route_lists, route_top_k = 0, 0
-    ownk_rows, ownk_top_k, ownk_max_exp = 0, 10, 64
     route_args = ()
     if ownk_lg is not None:
-        assert ownk_lg.dim() == 2 and ownk_lg.dtype == torch.int16 and ownk_lg.shape[1] == 24
-        ownk_rows = int(ownk_lg.shape[0])
-        ownk_top_k = int(ownk_e2p.shape[1]) if ownk_e2p.dim() == 2 else 10
-        ownk_max_exp = 64 if e <= 64 else 128
-        assert 1 <= ownk_rows <= 1024
-        assert 1 <= ownk_top_k and 2 * ownk_top_k <= ownk_lg.shape[1], (
-            f"ownk_top_k={ownk_top_k} exceeds packed ownk_lg capacity "
-            f"({ownk_lg.shape[1]} int16 slots for IDs + weights)"
-        )
-        ownk_picks = ownk_rows * ownk_top_k
-        ownk_active = min(e, ownk_picks)
-        ownk_max_segs = ownk_active + (ownk_picks - ownk_active) // n_max
-        assert ownk_max_segs <= SEG_CAP, (
-            f"ownk batch ({ownk_rows} rows x top_k={ownk_top_k}, e={e}, n_max={n_max}) "
-            f"can require up to {ownk_max_segs} segments > SEG_CAP={SEG_CAP}"
-        )
+        assert ownk_wts is not None and ownk_e2p is not None
         route_args = (
             Int64(ownk_lg.data_ptr()),
             Int64(0),
