@@ -28,9 +28,13 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/logger.h"
+#include "tensorrt_llm/common/stringUtils.h"
+#include "tensorrt_llm/common/tllmException.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <new>
@@ -151,6 +155,7 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     cuCheck(cuCtxGetCurrent(&mCudaContext));
     TLLM_CHECK_WITH_INFO(mCudaContext != nullptr, "KVCacheManagerV2 requires a current CUDA context");
 
+    _checkPageIndexRange();
     _computeSparseCacheShape();
 
     // The storage above has a device context up, which this needs.
@@ -222,6 +227,55 @@ KvCacheManager::~KvCacheManager()
             "context.");
     }
     KVCM2_POISON_ON_EXCEPT([this]() { shutdown(); });
+}
+
+void KvCacheManager::_checkPageIndexRange() const
+{
+    // Kernels take page indices as int32: the published page tables, their GPU conversion and the Python block
+    // offsets. Only the raw slot id is range-checked (slotIdToPageIndexValue); the scaled index is not. An index is
+    // (slot * scale + layerOffset) * expansion + i with layerOffset < scale and i < expansion, so every index of a
+    // buffer lies below slotIdUpperBound * scale * expansion: the bytes its pool's ids span from the base pointer,
+    // over the page size. With copy-based rebalancing every arena pool is addressed from the arena start, so that
+    // span is the arena, whatever the pool's own share, and the groups beside the arena keep their startup size.
+    // Both are fixed for the life of the manager, so this one check covers every index it will publish. Without an
+    // arena a pool's bound grows with the pool, which a check here would not cover, so it is skipped.
+    if (!mStorage->isGpuArena())
+    {
+        return;
+    }
+    constexpr int64_t kMaxIndex = std::numeric_limits<int32_t>::max();
+    for (auto const& [bufferId, attr] : mStorage->mBufferAttr)
+    {
+        PoolGroupIndex const pg = mStorage->getPoolGroupIndex(attr.lifeCycleId);
+        int64_t const slots = mStorage->slotIdUpperBound(pg, attr.poolIndex);
+        int64_t const pagesPerSlot
+            = int64_t{mStorage->mSlotToPageIndices.at(attr.lifeCycleId).at(attr.poolIndex)} * attr.expansion;
+        // Pages are at least a byte, so this is at most the bytes the ids span: no int64 overflow.
+        int64_t const indexBound = slots * pagesPerSlot;
+        if (indexBound - 1 <= kMaxIndex)
+        {
+            continue;
+        }
+        size_t const slotBytes = mStorage->slotSize(pg).at(attr.poolIndex);
+        size_t const pageBytes = attr.size / static_cast<size_t>(attr.expansion);
+        // The most slots, counted from the pool's base, whose page indices still fit in int32.
+        int64_t const maxSlots = (kMaxIndex + 1) / pagesPerSlot;
+        std::string const advice = mStorage->isHotArenaGroup(pg)
+            ? tensorrt_llm::common::fmtstr(
+                "With copy-based rebalancing every pool is addressed from the arena start, so its indices reach the "
+                "arena end: use at most %.2f GiB of GPU KV cache, or turn off copy_based_rebalancing.",
+                static_cast<double>(maxSlots) * static_cast<double>(slotBytes) / static_cast<double>(1 << 30))
+            : tensorrt_llm::common::fmtstr(
+                "Its pool group holds more than the %ld slots whose indices fit: give the GPU KV cache "
+                "less memory.",
+                static_cast<long>(maxSlots));
+        TLLM_THROW(
+            "KVCacheManagerV2: page indices of layer %d role '%s' can reach %ld, past INT32_MAX (kernels take int32 "
+            "page indices). Its pages are %zu bytes and its pool's slots %zu bytes; slot ids run below %ld from the "
+            "pool's base. %s",
+            bufferId.layerId, bufferId.role.c_str(), static_cast<long>(indexBound - 1), pageBytes, slotBytes,
+            static_cast<long>(slots), advice.c_str());
+    }
 }
 
 void KvCacheManager::_computeSparseCacheShape()
