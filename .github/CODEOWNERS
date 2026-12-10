@@ -85,6 +85,7 @@
 /security_scanning @NVIDIA/trt-llm-infra-devs
 
 # ===== AGENT =====
+/.agents @NVIDIA/trt-llm-agent-devs
 /.claude @NVIDIA/trt-llm-agent-devs
 /.codex @NVIDIA/trt-llm-agent-devs
 /skills @NVIDIA/trt-llm-agent-devs

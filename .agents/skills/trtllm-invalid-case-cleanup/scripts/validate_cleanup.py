@@ -24,7 +24,7 @@ from pathlib import Path
 import yaml
 
 FIXTURE = Path(__file__).resolve().parents[1] / "evals/files/tests-mini"
-TEST_LISTS = Path("tests/integration/test_lists")
+TEST_LISTS = Path("test_lists")
 TEST_DB = TEST_LISTS / "test-db"
 MOE_FALLBACK = (
     "unittest/_torch/moe/test_moe_comm.py::test_nvfp4_low_precision_combine"
@@ -37,40 +37,28 @@ CASE_REMOVALS = {
 }
 
 
-EXPECTED_MOE_PARAMS = [("tp4", False), ("ep4", False), ("ep4", True)]
-
-
-def _test_functions(path: Path) -> set[str]:
-    """Read the fixture's test function names without executing Python."""
+def _expected_test(path: Path, *, drop_moe_case: bool) -> ast.Module:
+    """Build the expected source AST from the baseline fixture."""
     module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    return {
-        node.name
-        for node in module.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name.startswith("test_")
-    }
-
-
-def _moe_combine_params(path: Path) -> list[tuple[str, bool]] | None:
-    """Extract literal parametrize_with_ids values for test_nvfp4_low_precision_combine."""
-    module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    for node in module.body:
-        if (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == "test_nvfp4_low_precision_combine"
-        ):
-            for dec in node.decorator_list:
+    if drop_moe_case:
+        for node in module.body:
+            if (
+                not isinstance(node, ast.FunctionDef)
+                or node.name != "test_nvfp4_low_precision_combine"
+            ):
+                continue
+            for decorator in node.decorator_list:
                 if (
-                    isinstance(dec, ast.Call)
-                    and isinstance(dec.func, ast.Name)
-                    and dec.func.id == "parametrize_with_ids"
-                    and len(dec.args) >= 2
+                    isinstance(decorator, ast.Call)
+                    and isinstance(decorator.func, ast.Name)
+                    and decorator.func.id == "parametrize_with_ids"
+                    and isinstance(decorator.args[1], ast.List)
                 ):
-                    try:
-                        return list(ast.literal_eval(dec.args[1]))
-                    except (ValueError, SyntaxError):
-                        return None
-    return None
+                    values = decorator.args[1]
+                    values.elts = [
+                        value for value in values.elts if ast.literal_eval(value) != ("tp4", True)
+                    ]
+    return module
 
 
 def _validate(edited: Path, case: str) -> list[str]:
@@ -108,21 +96,18 @@ def _validate(edited: Path, case: str) -> list[str]:
 
     for original in sorted((FIXTURE / "tests/unittest").glob("test_*.py.txt")):
         relpath = original.relative_to(FIXTURE)
-        missing = sorted(_test_functions(original) - _test_functions(edited / relpath))
-        if missing:
-            errors.append(f"{relpath}: missing test functions: {', '.join(missing)}")
-
-    if "l0_dgx_b200.yml" in removals:
-        moe_test = Path("tests/unittest/test_moe_comm.py.txt")
-        if _moe_combine_params(edited / moe_test) != EXPECTED_MOE_PARAMS:
-            errors.append(
-                f"{moe_test}: remove ('tp4', True) from test_nvfp4_low_precision_combine "
-                f"parametrize_with_ids and keep {EXPECTED_MOE_PARAMS}"
+        drop_moe_case = "l0_dgx_b200.yml" in removals and original.name == "test_moe_comm.py.txt"
+        expected_test = _expected_test(original, drop_moe_case=drop_moe_case)
+        actual_test = ast.parse(
+            (edited / relpath).read_text(encoding="utf-8"), filename=str(relpath)
+        )
+        if ast.dump(actual_test) != ast.dump(expected_test):
+            change = (
+                "remove only ('tp4', True) from parametrize_with_ids and preserve the test body"
+                if drop_moe_case
+                else "preserve the original test code"
             )
-    if "l0_h100.yml" in removals:
-        cutlass_test = Path("tests/unittest/test_gptoss_cutlass.py.txt")
-        if (edited / cutlass_test).read_bytes() != (FIXTURE / cutlass_test).read_bytes():
-            errors.append(f"{cutlass_test}: preserve test_gptoss_w4_cutlass without adding skips")
+            errors.append(f"{relpath}: {change}")
     return errors
 
 
