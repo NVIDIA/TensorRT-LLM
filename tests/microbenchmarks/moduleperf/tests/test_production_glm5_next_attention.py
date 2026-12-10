@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import subprocess
 import sys
@@ -34,6 +35,17 @@ pytestmark = pytest.mark.cpu_only
 
 ROOT = Path(__file__).resolve().parents[1]
 CSV_PATH = ROOT / "cases" / "smoke_attention_module.csv"
+MLA_SOURCE = (
+    ROOT.parents[2]
+    / "tensorrt_llm"
+    / "_torch"
+    / "modeling_v2"
+    / "models"
+    / "glm5_next"
+    / prod.MODEL
+    / "layers"
+    / "mla.py"
+)
 SUBGRAPH_CSV = ROOT / "cases" / "smoke_attention_subgraph.csv"
 
 
@@ -218,11 +230,22 @@ def test_build_constructs_the_production_layer(monkeypatch):
             return dims
 
     dims = Dims()
+
+    class MlaLayer:
+        def __new__(cls, *args):
+            calls.append(("layer", *args))
+            return "layer"
+
+        def generation_partial(self, x, step):
+            return x, step
+
     mla = types.SimpleNamespace(
         load_mla=lambda ck, d, layer: calls.append(("load_mla", ck, d, layer)) or "weights",
         SparseAttentionScratch=lambda d: calls.append(("scratch", d)) or "scratch",
-        MlaLayer=lambda *a: calls.append(("layer", *a)) or "layer",
+        MlaLayer=MlaLayer,
     )
+    checked = []
+    monkeypatch.setattr(prod, "check_composition", checked.append)
 
     class Checkpoint:
         def __init__(self, weights, device):
@@ -259,6 +282,7 @@ def test_build_constructs_the_production_layer(monkeypatch):
     assert calls[3] == ("scratch", dims)
     assert calls[4] == ("layer", "weights", dims, prod.LAYER, "aux", "scratch")
     assert handle.introspection["production"].endswith("layers.mla.MlaLayer.generation_partial")
+    assert len(checked) == 1 and "def generation_partial" in checked[0]
 
 
 def test_chain_is_the_production_method():
@@ -400,3 +424,46 @@ def test_stages_call_the_production_layer_ops_in_method_order():
         calls.clear()
         stage.call()
         assert calls == expected, stage.name
+
+
+def _generation_partial_source() -> str:
+    if not MLA_SOURCE.is_file():
+        pytest.skip("modeling_v2 sources are not present")
+    tree = ast.parse(MLA_SOURCE.read_text(encoding="utf-8"))
+    layer = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MlaLayer")
+    method = next(
+        n for n in layer.body if isinstance(n, ast.FunctionDef) and n.name == "generation_partial"
+    )
+    return ast.get_source_segment(MLA_SOURCE.read_text(encoding="utf-8"), method)
+
+
+def test_production_method_runs_the_calls_stages_recompose():
+    source = _generation_partial_source()
+    assert prod.production_calls(source) == prod.PRODUCTION_CALLS
+    prod.check_composition(source)
+
+
+def test_stage_calls_concatenate_to_the_production_sequence():
+    torch = pytest.importorskip("torch")
+    handle, inputs, calls = _fake_stage_setup(torch)
+    seen = []
+    for stage in prod.stages(handle, inputs):
+        calls.clear()
+        stage.call()
+        seen.extend(c for c in calls if c != "_cache_pools" or not seen)
+    assert tuple(seen) == prod.PRODUCTION_CALLS
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("kpool_select(", "kpool_select_v2("),
+        ("latent_values(latent", "_apply_values(latent"),
+        ("q_resid = mla_prologue(", "q_resid = mla_prologue_v2("),
+    ],
+)
+def test_check_composition_fails_when_the_production_method_changes(old, new):
+    source = _generation_partial_source()
+    assert old in source
+    with pytest.raises(RuntimeError, match="generation_partial calls"):
+        prod.check_composition(source.replace(old, new, 1))

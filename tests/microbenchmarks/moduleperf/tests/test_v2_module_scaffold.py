@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import csv
+import pkgutil
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -25,7 +27,7 @@ import pytest
 from moduleperf.adapters.attention_subgraph import AttentionModuleAdapter
 from moduleperf.adapters.moe_subgraph import MoeV2ModuleAdapter, MoeV2SubgraphAdapter
 from moduleperf.adapters.registry import adapter_name_for_impl
-from moduleperf.recipes import subgraph
+from moduleperf.recipes import production, subgraph
 from moduleperf.runner.report import registered_stages
 
 pytestmark = pytest.mark.cpu_only
@@ -105,3 +107,17 @@ def test_v2_module_adapters_reject_subgraph_recipes():
 def test_production_package_is_discovered():
     subgraph.recipes()
     assert subgraph._production_imported
+
+
+@pytest.mark.parametrize(
+    "name",
+    sorted(info.name for info in pkgutil.iter_modules(production.__path__)),
+)
+def test_each_production_module_imports_alone_without_gpu_stacks(name):
+    """Every recipes() call imports all production modules, so each must import CPU-only."""
+    code = (
+        "import sys\n"
+        f"import moduleperf.recipes.production.{name}\n"
+        "assert 'torch' not in sys.modules and 'tensorrt_llm' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], cwd=_CASES.parents[1], check=True)

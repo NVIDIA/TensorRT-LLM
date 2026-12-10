@@ -39,7 +39,10 @@ layer module's own op bindings with the layer's constants: ``prologue`` (input G
 
 from __future__ import annotations
 
+import ast
 import importlib
+import inspect
+import textwrap
 from typing import Any, Mapping
 
 from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
@@ -81,6 +84,24 @@ TP_SIZE = 4
 LAYER = 1
 
 _EXACT = tuple(GEOMETRY)
+
+#: The layer-module calls of ``MlaLayer.generation_partial`` in source order, which ``stages()``
+#: re-composes as ``prologue`` (first four), ``indexer`` (next four) and ``attention`` (rest).
+PRODUCTION_CALLS = (
+    "_cache_pools",
+    "_linear_fp8",
+    "low_m_bf16_gemm",
+    "mla_prologue",
+    "kpool_update",
+    "low_m_bf16_gemm",
+    "kpool_score",
+    "kpool_select",
+    "_linear_fp8",
+    "saturate_fp8",
+    "sparse_mla_decode",
+    "latent_values",
+    "_linear_fp8",
+)
 
 
 def text_config_fields() -> dict[str, Any]:
@@ -176,6 +197,27 @@ def step_plan(case: Any) -> dict[str, Any]:
     }
 
 
+def production_calls(source: str) -> tuple[str, ...]:
+    """The calls of ``source`` named in ``PRODUCTION_CALLS``, in source order (CPU-only)."""
+    names = set(PRODUCTION_CALLS)
+    calls = [
+        (node.lineno, node.col_offset, node.func.id)
+        for node in ast.walk(ast.parse(textwrap.dedent(source)))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in names
+    ]
+    return tuple(name for _line, _col, name in sorted(calls))
+
+
+def check_composition(source: str) -> None:
+    """Raise when ``generation_partial`` no longer runs the calls ``stages()`` re-composes."""
+    found = production_calls(source)
+    if found != PRODUCTION_CALLS:
+        raise RuntimeError(
+            f"{RECIPE.name}: production MlaLayer.generation_partial calls {found}, "
+            f"stages() re-compose {PRODUCTION_CALLS}"
+        )
+
+
 def _target(name: str) -> Any:
     return importlib.import_module(f"{_TARGET}.{name}")
 
@@ -240,6 +282,7 @@ def build(run: Any, ctx: Any) -> Any:
 
     dims_mod, mla, streams = _target("dims"), _target("layers.mla"), _target("layers.streams")
     checkpoint = _target("checkpoint")
+    check_composition(inspect.getsource(mla.MlaLayer.generation_partial))
     device = _torch_device(torch, ctx.device)
     torch.cuda.set_device(device)
     plan = step_plan(run.case)
