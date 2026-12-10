@@ -112,6 +112,7 @@ from tensorrt_llm._torch.distributed.ops import (
 )
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     ModelingV2Mode,
@@ -170,6 +171,7 @@ from tensorrt_llm._torch.speculative.interface import (
 from tensorrt_llm._torch.utils import ActType_TrtllmGen, get_model_extra_attrs, is_torch_compiling
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.functional import PositionEmbeddingType
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -5512,6 +5514,12 @@ def _prefill_attention_boundary(
 _prefill_attention_eager = eager_on_graph(_prefill_attention_boundary)
 
 
+def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
+    """The breakable prefill graph (`PrefillTarget`); the target does not run under torch.compile."""
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE
+
+
+@PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph)
 class PrefillTarget:
     """A step with context rows: prefill chunks, and the mixed steps that carry generation rows beside them. Every
     layer runs in its generic form; the attention core is the MSA backend's for every row.
@@ -6082,6 +6090,12 @@ def _push_gemm_init(core) -> None:
         logger.info(f"[M3.1] OPROJ_PUSH_GEMM not taken rank={core.mapping.tp_rank}: {why}")
 
 
+def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
+    """A prefill graph that leaves generation steps uncompiled."""
+    return not feature.compiles_decode
+
+
+@PrefillCudaGraph.supported(when=_decode_left_uncompiled)
 class DecodeTarget:
     """A pure generation step (no context rows), of any width.
 
@@ -9312,6 +9326,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2(
     # selects the drafter as it does built-in. The trunk runs its own expert kernels, which no
     # moe_config.tactic names, so it declares no moe_impls_honored.
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         assert torch.cuda.get_device_capability() == _SM, (

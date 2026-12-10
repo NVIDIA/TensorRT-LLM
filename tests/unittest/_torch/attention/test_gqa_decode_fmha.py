@@ -923,8 +923,13 @@ def test_rope_gather_is_armed_only_where_the_fused_library_is_selected(
     monkeypatch: pytest.MonkeyPatch, q_len: int, armed: bool
 ) -> None:
     """kv_append_plan arms the RoPE kernel's q all-gather on the selection-cache cell bound that _is_supported uses:
-    q_len 9..16 share the cell up to 31 > MAX_Q_LEN, which another library serves, so no gather runs there."""
+    q_len 9..16 share the cell up to 31 > MAX_Q_LEN, which another library serves, so no gather runs there.
+
+    An armed call creates the exchange before taking the gather arguments: the layer's prepare_workspace runs after
+    the prologue, so the first call (the first CUDA-graph warmup shape) gathers too.
+    """
     from tensorrt_llm._torch.attention.backends.fmha.manager import generation_cell_bound
+    from tensorrt_llm._torch.distributed import ll_exchange
 
     class _Attn:
         num_heads, num_kv_heads, head_dim = 4, 1, F.HEAD_DIM
@@ -934,15 +939,31 @@ def test_rope_gather_is_armed_only_where_the_fused_library_is_selected(
     lib._attn_ref = weakref.ref(attn)
     lib._kv_replicas = 2
     lib._multi_processor_count = 148
+    lib._mapping = None
+    lib._tokens_per_gen_step = q_len
+    lib._enable_pdl = True
+    lib._exchange = None
+    lib._exchange_created = False
+    exchange = object()
+    created = []
+
+    def get_tp_group_exchange(mapping, group_size, *args):
+        created.append(group_size)
+        return exchange
+
+    monkeypatch.setattr(ll_exchange, "get_tp_group_exchange", get_tp_group_exchange)
     x = torch.zeros(1)
     batch = 2
     plan = KvAppendPlan(0, batch * q_len, batch, q_len, x, x, x, x, x, 1.0)
     monkeypatch.setattr(GqaDecodeFmha, "kv_append_plan", lambda self, metadata, num_tokens: plan)
+    # The gather arguments come from the exchange the call sees.
     monkeypatch.setattr(
-        GqaKvReplicaFusedFmha, "_rope_gather", lambda self, attn, num_tokens: "gather"
+        GqaKvReplicaFusedFmha, "_rope_gather", lambda self, attn, num_tokens: self._exchange
     )
-    metadata = SimpleNamespace(tokens_per_block=F.PAGE)
-    got = lib.kv_append_plan(metadata, batch * q_len)
-    assert (got.rope_gather == "gather") is armed
+    metadata = SimpleNamespace(tokens_per_block=F.PAGE, max_num_requests=8)
+    for _ in range(2):
+        got = lib.kv_append_plan(metadata, batch * q_len)
+        assert (got.rope_gather is exchange) is armed
+    assert created == ([2] if armed else [])
     # The library's selection (_is_supported) at this call's cell agrees.
     assert lib._takes(*generation_cell_bound(batch, q_len), metadata) is armed
