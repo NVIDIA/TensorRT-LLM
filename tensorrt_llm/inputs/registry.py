@@ -1868,6 +1868,35 @@ def _validate_media_representations(modality: str, items: list | tuple) -> None:
                 f"got {float_kind} and {byte_kind}")
 
 
+# Array dimensions of one media item. An array with one more is a batch.
+_MEDIA_ITEM_NDIM = {"image": 3, "video": 4, "audio": 1}
+
+
+def _media_items(modality: str, payload: Any) -> Any:
+    """Return a media payload as the items that its processor reads from it.
+
+    An array with one more dimension than one item is a batch of items. For
+    images, a list of such batches holds the images of all of them, as in
+    `make_flat_list_of_images` of Hugging Face, and a single image is a list
+    of one. In any other list each member stays one item: a nested list and
+    a list that mixes images with batches reach the processor as given.
+    """
+
+    def is_batch(value: Any) -> bool:
+        return (isinstance(value, (np.ndarray, torch.Tensor))
+                and value.ndim == _MEDIA_ITEM_NDIM[modality] + 1)
+
+    if is_batch(payload):
+        return list(payload)
+    if modality != "image":
+        return payload
+    if not isinstance(payload, (list, tuple)):
+        return [payload]
+    if payload and all(map(is_batch, payload)):
+        return [image for batch in payload for image in batch]
+    return payload if isinstance(payload, list) else list(payload)
+
+
 def create_input_processor_with_hash(
     input_processor: Union[BaseMultimodalInputProcessor, InputProcessor],
     hash_lib: Callable[[], ContentHasher] = blake3,
@@ -1898,11 +1927,11 @@ def create_input_processor_with_hash(
             if m in MEDIA_MODALITIES and items is not None
         }
         decoded = {}
-        images = media.get("image")
-        if (isinstance(input_processor, BaseMultimodalInputProcessor)
-                and images is not None and not isinstance(images, list)):
-            media["image"] = decoded["image"] = list(images) if isinstance(
-                images, tuple) else [images]
+        if isinstance(input_processor, BaseMultimodalInputProcessor):
+            for modality, payload in list(media.items()):
+                items = _media_items(modality, payload)
+                if items is not payload:
+                    media[modality] = decoded[modality] = items
         item_counts = _mm_data_to_counts(media)
         if uuids := inputs.get("multi_modal_uuids"):
             MultimodalHasher.validate_mm_uuids(item_counts, uuids)
