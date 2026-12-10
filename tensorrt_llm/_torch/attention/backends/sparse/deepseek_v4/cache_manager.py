@@ -26,6 +26,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _RESERVED_REQUEST_IDS,
     GPU_LEVEL,
     KVCacheManagerV2,
+    _copy_based_rebalancing_flags,
     _fill_kv_pages,
     _get_generation_kv_capacity,
     get_scratch_entry,
@@ -438,6 +439,18 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         self._swa_window_size = sparse_attn_config.window_size
         self._compressor_dtype = compressor_dtype
         self._use_nvfp4_compress = dtype == DataType.NVFP4
+        if self._use_nvfp4_compress and _copy_based_rebalancing_flags(kv_cache_config)[0]:
+            # The NVFP4 COMPRESS gather reads data and block scales with one page index, which
+            # needs both pools to share block ids (_assert_nvfp4_compress_pool_layout). Copy-based
+            # rebalancing gives each pool of a group ids of its own. Refused here, before anything
+            # is allocated, rather than by that check after the cache is built.
+            raise ValueError(
+                "DeepSeek-V4 with an NVFP4 KV cache does not support "
+                "kv_cache_config.kv_pool_rebalance_config.copy_based_rebalancing: the NVFP4 "
+                "COMPRESS kernels read data and block scales with one page index, but copy-based "
+                "rebalancing gives the scale pools block ids of their own. Disable "
+                "copy_based_rebalancing or use an FP8 KV cache."
+            )
         self._nvfp4_residual_dim = get_nvfp4_compress_residual_dim()
         cache_dtype = DataType.FP8 if self._use_nvfp4_compress else dtype
         # If MTP is enabled, append compress ratios for MTP virtual layers.
