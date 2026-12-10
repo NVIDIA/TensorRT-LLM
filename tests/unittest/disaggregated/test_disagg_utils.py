@@ -9,11 +9,15 @@ from typing import Optional
 import pytest
 import yaml
 
+from tensorrt_llm.disaggregated_params import (MIN_GLOBAL_ID,
+                                               get_global_disagg_request_id,
+                                               get_local_request_id)
+from tensorrt_llm.llmapi import disagg_utils
+
 # isort: off
 from tensorrt_llm.llmapi.disagg_utils import (
-    MIN_GLOBAL_ID, CtxGenServerConfig, DisaggServerConfig,
-    disagg_process_id_space, extract_ctx_gen_cfgs, extract_router_config,
-    extract_disagg_cfg, get_global_disagg_request_id, get_local_request_id,
+    CtxGenServerConfig, DisaggServerConfig, disagg_process_id_space,
+    extract_ctx_gen_cfgs, extract_router_config, extract_disagg_cfg,
     get_server_configs_dict, parse_disagg_config_file, worker_local_process_id)
 # isort: on
 
@@ -429,6 +433,11 @@ def test_get_server_configs_dict():
     assert len(server_dict) == 2
     assert ("host1", 8001) in server_dict
     assert ("host2", 8002) in server_dict
+
+
+def test_request_id_helpers_are_reexported() -> None:
+    assert disagg_utils.get_global_disagg_request_id is get_global_disagg_request_id
+    assert disagg_utils.get_local_request_id is get_local_request_id
 
 
 # test get_global_disagg_request_id

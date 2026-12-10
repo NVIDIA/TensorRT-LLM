@@ -258,8 +258,10 @@ class BaseResourceManager(ABC):
     # A cache that omits generation-only state overrides this; see
     # is_context_only_kv_cache.
     is_context_only_cache: bool = False
-    # A cache that holds recurrent (conv/SSM) state overrides this; see
-    # cache_keeps_recurrent_state.
+    # True on the cache manager of a model with recurrent (conv/SSM) layers, on
+    # every rank, including a pipeline rank that holds none of them; ask
+    # ``has_state_layers()`` for this rank's layout (see
+    # ``cache_keeps_recurrent_state``).
     keeps_recurrent_state: bool = False
 
     @abstractmethod

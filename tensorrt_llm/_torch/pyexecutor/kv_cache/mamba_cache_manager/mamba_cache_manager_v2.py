@@ -181,6 +181,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         (see ``_append_layers``)."""
         return False
 
+    describes_own_target_layers = True
+    appended_draft_layers_use_target_kv_factor = True
+
     # The buffer role through which the manager addresses a recurrent layer's
     # state slots: their layer group, page index scale and page count. A
     # subclass whose recurrent layers declare other buffers
