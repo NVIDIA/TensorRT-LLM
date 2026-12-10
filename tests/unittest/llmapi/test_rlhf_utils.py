@@ -123,6 +123,34 @@ def _make_worker_extension(device_id: int = 0) -> tuple[WorkerExtension, nn.Modu
     return extension, model, model_loader
 
 
+def _refit_with_nonfinite_check_off(extension: WorkerExtension) -> None:
+    extension.engine.sampler = SimpleNamespace(fail_nonfinite_logits=False)
+    with (
+        patch("torch.cuda.synchronize"),
+        patch("torch.cuda.ipc_collect"),
+        patch("torch.cuda.empty_cache"),
+    ):
+        extension.update_weights(None)
+
+
+def test_a_finalized_refit_turns_the_nonfinite_logits_check_on() -> None:
+    extension, _, _ = _make_worker_extension()
+
+    _refit_with_nonfinite_check_off(extension)
+
+    assert extension.engine.sampler.fail_nonfinite_logits
+
+
+def test_a_failed_refit_leaves_the_nonfinite_logits_check_off() -> None:
+    extension, _, model_loader = _make_worker_extension()
+    model_loader.finalize_update_weights.side_effect = RuntimeError("missing weights")
+
+    with pytest.raises(RuntimeError, match="missing weights"):
+        _refit_with_nonfinite_check_off(extension)
+
+    assert not extension.engine.sampler.fail_nonfinite_logits
+
+
 def _make_cuda_handle_args(
     *,
     tensor_cls: object = torch.Tensor,

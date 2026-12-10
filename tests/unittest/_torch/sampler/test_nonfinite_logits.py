@@ -14,9 +14,13 @@
 # limitations under the License.
 """TorchSampler stops only the requests whose logits hold NaN or +inf."""
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 import torch
 
+from tensorrt_llm._torch.pyexecutor import _util
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import (
     NonfiniteLogitRows,
@@ -26,6 +30,8 @@ from tensorrt_llm._torch.pyexecutor.sampler.sampler import (
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.bindings import SamplingConfig
+from tensorrt_llm.llmapi.llm_args import LoadFormat
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import SamplingParams
 
 VOCAB_SIZE = 16
@@ -149,6 +155,30 @@ def test_dummy_weights_fail_no_request() -> None:
     assert all(request.get_num_tokens(0) == 4 for request in requests)
 
 
+@pytest.mark.parametrize(
+    ("load_format", "fails"), [(LoadFormat.AUTO, True), (LoadFormat.DUMMY, False)]
+)
+def test_dummy_weights_turn_the_check_off(load_format: LoadFormat, fails: bool) -> None:
+    engine = SimpleNamespace(max_seq_len=32, spec_config=None)
+    llm_args = SimpleNamespace(
+        load_format=load_format,
+        sampler_force_async_worker=False,
+        disable_overlap_scheduler=True,
+        enable_speculative_beam_history_d2h=False,
+    )
+    with patch.object(_util, "resolve_max_num_sequences", return_value=NUM_REQUESTS):
+        sampler = _util.instantiate_sampler(
+            engine,
+            llm_args,
+            Mapping(),
+            max_batch_size=NUM_REQUESTS,
+            max_beam_width=1,
+            speculative_config=None,
+        )
+
+    assert sampler.fail_nonfinite_logits is fails
+
+
 def test_negative_infinity_is_a_legal_mask_value() -> None:
     requests = _requests(SamplingParams(temperature=0.8))
 
@@ -215,6 +245,56 @@ def test_beam_search_flags_only_live_beam_rows(bad_row: int, flagged: list[int])
     torch.cuda.synchronize()
 
     assert state.host.nonfinite_rows.request_indices() == flagged
+
+
+@pytest.mark.parametrize("beam_width", [1, 2], ids=["logprobs", "beam_search_logprobs"])
+def test_a_flagged_request_keeps_its_tokens_and_logprobs(beam_width: int) -> None:
+    sampler = TorchSampler(
+        TorchSampler.Args(
+            max_seq_len=32,
+            max_draft_len=0,
+            max_num_sequences=2,
+            max_beam_width=beam_width,
+            max_total_draft_tokens=0,
+            disable_overlap_scheduler=True,
+        )
+    )
+    params = SamplingParams(n=beam_width, best_of=beam_width, use_beam_search=beam_width > 1)
+    requests = [
+        LlmRequest(
+            request_id=i,
+            seq_slot=i,
+            max_new_tokens=8,
+            input_tokens=[1, 2, 3],
+            end_id=-1,
+            sampling_config=SamplingConfig(params._get_sampling_config()),
+            is_streaming=False,
+            return_log_probs=True,
+            num_logprobs=1,
+        )
+        for i in range(2)
+    ]
+    _admit(sampler, requests)
+    for request in requests:
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        request.py_decoding_iter = request.decoding_iter = 1
+    flagged, healthy = requests
+    batch = ScheduledRequests()
+    batch.generation_requests = list(requests)
+    logits = torch.randn(2 * beam_width, VOCAB_SIZE, device="cuda")
+    logits[0, 5] = float("nan")
+
+    state = sampler.sample_async(batch, {"logits": logits}, num_context_logits_prefix_sum=[0])
+    sampler.update_requests(state)
+
+    assert state.nonfinite_requests == [flagged]
+    assert flagged.state == LlmRequestState.GENERATION_IN_PROGRESS
+    assert flagged.py_decoding_iter == 1
+    assert flagged.get_num_tokens(0) == 3
+    assert not flagged.py_result.log_probs
+    assert healthy.py_decoding_iter == 2
+    assert healthy.get_num_tokens(0) == 4
+    assert len(healthy.py_result.log_probs[0]) == 1
 
 
 def test_flagged_rows_map_to_their_requests() -> None:
