@@ -169,6 +169,18 @@ class ModelLoader:
             is_mistral_large4_checkpoint
         return is_mistral_large4_checkpoint(self._model_dir)
 
+    @staticmethod
+    def _get_hf_quant_config(hf_config: Any) -> Optional[Dict[str, Any]]:
+        """Extract ``quantization_config`` from top-level or nested ``text_config``."""
+        if not isinstance(hf_config, dict):
+            return None
+        hf_quant_config = hf_config.get("quantization_config")
+        if hf_quant_config is None:
+            text_config = hf_config.get("text_config")
+            if isinstance(text_config, dict):
+                hf_quant_config = text_config.get("quantization_config")
+        return hf_quant_config
+
     def _update_from_hf_quant_config(self) -> bool:
         """Update quant_config from the config file of pre-quantized HF checkpoint.
 
@@ -208,7 +220,7 @@ class ModelLoader:
                 with open(f"{self._model_dir}/config.json", "r") as f:
                     warn_if_inline_diverges(
                         normalized,
-                        json.load(f).get("quantization_config"),
+                        self._get_hf_quant_config(json.load(f)),
                         source_file="hf_quant_config.json",
                     )
             except FileNotFoundError:
@@ -243,7 +255,7 @@ class ModelLoader:
             with open(hf_config_path, "r") as f:
                 hf_config = json.load(f)
         if hf_config is not None:
-            hf_quant_config = hf_config.get("quantization_config", None)
+            hf_quant_config = self._get_hf_quant_config(hf_config)
             if hf_quant_config is not None:
                 logger.info(
                     f"Found quantization_config field in {hf_config_path}, pre-quantized checkpoint is used."
