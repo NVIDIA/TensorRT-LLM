@@ -422,7 +422,7 @@ def test_k31_hybrid_cache_manager_reset_before_and_after_capture():
 
 def test_unaudited_mamba_hybrid_manager_still_refused():
     """Plain MambaHybridCacheManagerV2 without Kimi K3/K3.1 reset hook stays refused."""
-    assert MambaHybridCacheManagerV2._has_recurrent_state is True
+    assert MambaHybridCacheManagerV2.keeps_recurrent_state is True
     assert not hasattr(MambaHybridCacheManagerV2, "reset_forward_hot_reload_state")
     assert callable(getattr(K31TepHybridCacheManager, "reset_forward_hot_reload_state", None))
 

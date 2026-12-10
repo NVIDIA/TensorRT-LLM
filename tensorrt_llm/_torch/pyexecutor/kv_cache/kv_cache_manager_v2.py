@@ -12280,7 +12280,7 @@ class KVCacheManagerV2(BaseResourceManager):
             return "host-backed sparse KV pools"
         if self._sharing is not None:
             return "KV cache lending"
-        if self._has_recurrent_state:
+        if self.keeps_recurrent_state:
             return "recurrent-state pools"
         if self._fhr_keep_cache_scope is not None:
             return "a keep-cache scope is already active"

@@ -320,7 +320,7 @@ class KeepCacheSupportTests(unittest.TestCase):
 
         manager = Manager()
         self.assertIsNone(support(manager))
-        manager._has_recurrent_state = True
+        manager.keeps_recurrent_state = True
         self.assertIn("recurrent", support(manager))
 
 

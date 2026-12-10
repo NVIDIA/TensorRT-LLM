@@ -433,7 +433,7 @@ class DecoderAdapter:
             if resource not in ("KV_CACHE_MANAGER", "SEQ_SLOT_MANAGER"):
                 raise ValueError(f"Forward hot reload does not handle resource {resource}")
             if (
-                getattr(manager, "_has_recurrent_state", False)
+                getattr(manager, "keeps_recurrent_state", False)
                 or getattr(manager, "is_linear_attention", False)
                 or getattr(manager, "linear_attention_metadata", None) is not None
             ) and not callable(getattr(manager, "reset_forward_hot_reload_state", None)):

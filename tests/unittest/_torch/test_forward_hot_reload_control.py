@@ -754,7 +754,7 @@ def make_executor():
     )
     model_engine.model.model.owners = [Owner()]
     manager = SimpleNamespace(
-        _has_recurrent_state=True,
+        keeps_recurrent_state=True,
         reset_forward_hot_reload_state=lambda: EVENTS.append("recurrent-reset"),
     )
     return SimpleNamespace(
