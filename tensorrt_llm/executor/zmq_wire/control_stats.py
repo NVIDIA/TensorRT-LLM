@@ -166,7 +166,12 @@ def _encode_stored_block(data: dict, *, skip_mm_keys: bool = False) -> stats_pb2
         if data.get(field) is not None:
             setattr(msg, field, data[field])
     for token in data["tokens"]:
-        msg.tokens.add(token_id=token["token_id"], token_extra_id=token["token_extra_id"])
+        tid_u, tid_bytes = _encode_block_hash(token["token_id"])
+        if tid_bytes is not None:
+            msg.tokens.add(token_id_bytes=tid_bytes, token_extra_id=token["token_extra_id"])
+        else:
+            assert tid_u is not None
+            msg.tokens.add(token_id=tid_u, token_extra_id=token["token_extra_id"])
     if skip_mm_keys:
         return msg
     for key in data.get("mm_keys") or ():
@@ -312,7 +317,13 @@ def _decode_stored_block(block: stats_pb2.KvStoredBlock) -> dict:
             block.block_hash_bytes.hex() if block.HasField("block_hash_bytes") else block.block_hash
         ),
         "tokens": [
-            {"type": "unique_token", "token_id": t.token_id, "token_extra_id": t.token_extra_id}
+            {
+                "type": "unique_token",
+                "token_id": (
+                    t.token_id_bytes.hex() if t.HasField("token_id_bytes") else t.token_id
+                ),
+                "token_extra_id": t.token_extra_id,
+            }
             for t in block.tokens
         ],
         "cache_salt": block.cache_salt if block.HasField("cache_salt") else None,

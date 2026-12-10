@@ -2279,6 +2279,7 @@ def test_control_kv_events_preserve_v2_sha256_hex_hashes(
     worker, addr, key, _ = live_control
     parent_hex = bytes(range(32)).hex()
     block_hex = bytes(range(32, 64)).hex()
+    token_digest_hex = bytes(range(128, 160)).hex()
     removed_hex = bytes(range(64, 96)).hex()
     updated_hex = bytes(range(96, 128)).hex()
 
@@ -2309,7 +2310,10 @@ def test_control_kv_events_preserve_v2_sha256_hex_hashes(
                 [
                     SimpleNamespace(
                         block_hash=block_hex,
-                        tokens=[],
+                        tokens=[
+                            SimpleNamespace(token_id=42, token_extra_id=0),
+                            SimpleNamespace(token_id=token_digest_hex, token_extra_id=7),
+                        ],
                         cache_salt=None,
                         cache_level=0,
                         priority=50,
@@ -2342,6 +2346,10 @@ def test_control_kv_events_preserve_v2_sha256_hex_hashes(
         assert stored["hash_algo"] == "v2_sha256"
         assert stored["data"]["parent_hash"] == parent_hex
         assert stored["data"]["blocks"][0]["block_hash"] == block_hex
+        assert stored["data"]["blocks"][0]["tokens"] == [
+            {"type": "unique_token", "token_id": 42, "token_extra_id": 0},
+            {"type": "unique_token", "token_id": token_digest_hex, "token_extra_id": 7},
+        ]
         assert removed["data"]["block_hashes"] == [removed_hex]
         assert updated["data"]["block_hash"] == updated_hex
         assert updated["data"]["cache_level"] == {

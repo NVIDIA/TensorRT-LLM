@@ -8,7 +8,7 @@
     "engine/v1/output.proto": "a162e66a78ea50a3734bf833154c6b22324643ec20ab50a2ddf189779672d13a",
     "engine/v1/request.proto": "224ea42174449e4fa8608990c801dd0c96f6f289f237550270ef1919a85b57a3",
     "engine/v1/session.proto": "42f053cf4e2bc35565bcf642d5a4e766e6723493aba0095494c4e617f09bfd48",
-    "engine/v1/stats.proto": "c0aaad8a9d6ed5a310478494f2542850012a2ae0a3375c9e0a3657961a5f7e62"
+    "engine/v1/stats.proto": "19f937e6a9c68816969c34252aff637a709edfa602e1e3f8ba9e2d861ce9130e"
   },
   "protocol_version": {
     "major": 1,
@@ -17,5 +17,5 @@
   "runtime_floors": {
     "protobuf": "6.33.6"
   },
-  "tree_digest": "sha256-tree-v1:729659ea9a4b4849de1b5cebeab51ae0af001e16a1792c9adf14bea1550bfc2c"
+  "tree_digest": "sha256-tree-v1:ae3a5a7daff980d8e00c940e0528d515d474796fe2575ca4651059060162dfab"
 }

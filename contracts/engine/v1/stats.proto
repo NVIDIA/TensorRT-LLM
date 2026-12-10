@@ -201,6 +201,9 @@ message KvUniqueToken {
   // Extra id that distinguishes the same token_id from different sources (multimodal placeholders,
   // LoRA, ...).
   uint64 token_extra_id = 2;
+  // Digest-valued multimodal token id (for example hex digest under KV cache manager V2);
+  // unset for integer token ids.
+  optional bytes token_id_bytes = 3;
 }
 
 // Multimodal key of a KV event (mirrors the native multimodal key serialization).
