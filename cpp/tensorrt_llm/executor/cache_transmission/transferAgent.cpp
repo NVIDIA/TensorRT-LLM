@@ -100,6 +100,11 @@ namespace
 // first one (see detectVramRegionMap). The registrations that span allocations are VMM mappings, whose allocations
 // are never smaller than 4 KiB.
 constexpr size_t kMinRegionChunkBytes = 4096;
+// Magic tag ("FABREG01") prefixing the optional length-prefixed fabric-region tail after
+// mBounceHandshake. Omitted when mFabricRegions is empty so the default wire is byte-identical.
+constexpr uint64_t kFabricRegionsTag = 0x4641425245473031ULL;
+// Magic tag ("DRAMREG1") used by optional DRAM region tables (count-prefixed VramRegionMeta entries).
+constexpr uint64_t kDramRegionsTag = 0x4452414D52454731ULL;
 } // namespace
 
 std::string AgentDesc::serialize() const
@@ -118,6 +123,7 @@ std::string AgentDesc::serialize() const
     su::serialize(mBounceHandshake, os); // NIXL-bounce capability handshake (empty when bounce disabled)
     if (!mFabricRegions.empty())
     {
+        su::serialize(kFabricRegionsTag, os);
         su::serialize(mFabricRegions, os);
     }
     return os.str();
@@ -179,10 +185,78 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     {
         bounceHandshake = readBytes("bounce handshake");
     }
+    // Optional tagged extension sections after the bounce handshake. Parsed in a loop so sections can
+    // appear in any order and unknown TLV sections ({uint64_t tag, size_t byteLen, bytes}) are skipped
+    // without rejecting the peer's core backend descriptor, VRAM regions, or bounce handshake.
     std::string fabricRegions;
-    if (is.peek() != std::char_traits<char>::eof())
+    while (is.peek() != std::char_traits<char>::eof())
     {
-        fabricRegions = readBytes("fabric regions");
+        if (remainingBytes() < sizeof(uint64_t))
+        {
+            TLLM_LOG_WARNING_ONCE("agent_desc_short_optional_tail",
+                "AgentDesc::deserialize: ignoring truncated optional tail (%zu bytes remaining)", remainingBytes());
+            break;
+        }
+        auto const tailTag = su::deserialize<uint64_t>(is);
+        if (is.fail())
+        {
+            break;
+        }
+        if (tailTag == kFabricRegionsTag)
+        {
+            if (remainingBytes() < sizeof(size_t))
+            {
+                TLLM_LOG_WARNING_ONCE("agent_desc_fabric_truncated_len",
+                    "AgentDesc::deserialize: truncated fabric regions length (%zu bytes remaining); ignoring",
+                    remainingBytes());
+                break;
+            }
+            auto const fabricLen = su::deserialize<size_t>(is);
+            if (is.fail() || fabricLen > remainingBytes())
+            {
+                TLLM_LOG_WARNING_ONCE("agent_desc_fabric_bad_len",
+                    "AgentDesc::deserialize: fabric regions declares %zu bytes but only %zu remain; ignoring",
+                    fabricLen, remainingBytes());
+                break;
+            }
+            std::string parsed(fabricLen, '\0');
+            is.read(parsed.data(), static_cast<std::streamsize>(fabricLen));
+            if (is.fail())
+            {
+                break;
+            }
+            fabricRegions = std::move(parsed);
+        }
+        else if (tailTag == kDramRegionsTag)
+        {
+            if (remainingBytes() < sizeof(size_t))
+            {
+                break;
+            }
+            auto const numDramRegions = su::deserialize<size_t>(is);
+            if (is.fail() || numDramRegions > remainingBytes() / regionBytes)
+            {
+                break;
+            }
+            is.seekg(static_cast<std::streamoff>(numDramRegions * regionBytes), std::ios::cur);
+        }
+        else
+        {
+            if (remainingBytes() < sizeof(size_t))
+            {
+                TLLM_LOG_DEBUG("AgentDesc::deserialize: stopping on short unknown tail tag 0x%llx",
+                    static_cast<unsigned long long>(tailTag));
+                break;
+            }
+            auto const skipLen = su::deserialize<size_t>(is);
+            if (is.fail() || skipLen > remainingBytes())
+            {
+                TLLM_LOG_DEBUG("AgentDesc::deserialize: stopping on unknown tail tag 0x%llx (len=%zu, rem=%zu)",
+                    static_cast<unsigned long long>(tailTag), skipLen, remainingBytes());
+                break;
+            }
+            is.seekg(static_cast<std::streamoff>(skipLen), std::ios::cur);
+        }
     }
     return AgentDesc{
         std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake), std::move(fabricRegions)};

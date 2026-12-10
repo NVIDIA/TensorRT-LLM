@@ -138,65 +138,6 @@ _COLD_PAGE_FORMAT_CASES = [
         ),
         (generator.SERVE_SCHEMA, {"env_overrides": {"FLAG": 1, "OTHER": True}}, True),
         (generator.SERVE_SCHEMA, {"telemetry_config": {"disabled": True}}, True),
-        (
-            generator.SERVE_SCHEMA,
-            {"cache_transceiver_config": {"backend": "NIXL", "enable_fabric_d2d_transfer": True}},
-            True,
-        ),
-        (
-            generator.SERVE_SCHEMA,
-            {"cache_transceiver_config": {"backend": "NIXL", "enable_fabric_d2d_transfer": False}},
-            True,
-        ),
-        (
-            generator.SERVE_SCHEMA,
-            {
-                "cache_transceiver_config": {
-                    "backend": "NIXL",
-                    "kv_cache_bounce_size_mb": 0,
-                    "enable_fabric_d2d_transfer": True,
-                }
-            },
-            True,
-        ),
-        (
-            generator.SERVE_SCHEMA,
-            {
-                "cache_transceiver_config": {
-                    "backend": "NIXL",
-                    "kv_cache_bounce_size_mb": 64,
-                    "enable_fabric_d2d_transfer": False,
-                }
-            },
-            True,
-        ),
-        (
-            generator.SERVE_SCHEMA,
-            {
-                "cache_transceiver_config": {
-                    "backend": "NIXL",
-                    "kv_cache_bounce_size_mb": 64,
-                    "enable_fabric_d2d_transfer": True,
-                }
-            },
-            False,
-        ),
-        (
-            generator.DISAGG_SCHEMA,
-            {
-                "cache_transceiver_config": {
-                    "backend": "NIXL",
-                    "kv_cache_bounce_size_mb": 64,
-                    "enable_fabric_d2d_transfer": True,
-                }
-            },
-            False,
-        ),
-        (
-            generator.SERVE_SCHEMA,
-            {"cache_transceiver_config": {"backend": "NIXL", "enable_fabric_d2d_transfer": "yes"}},
-            False,
-        ),
         (generator.SERVE_SCHEMA, {"multimodal_config": None}, True),
         (
             generator.SERVE_SCHEMA,
@@ -1703,18 +1644,45 @@ _GIB = 1 << 30
             {"waiting_queue_policy": "fcfs", "waiting_queue_max_wait_s": 60},
             False,
         ),
+        # CacheTransceiverConfig: bounce and fabric D2D mutual exclusion
+        (
+            "cache_transceiver_config",
+            {"backend": "NIXL", "kv_cache_bounce_size_mb": 0, "enable_fabric_d2d_transfer": True},
+            True,
+        ),
+        (
+            "cache_transceiver_config",
+            {"backend": "NIXL", "kv_cache_bounce_size_mb": 64, "enable_fabric_d2d_transfer": False},
+            True,
+        ),
+        (
+            "cache_transceiver_config",
+            {"backend": "NIXL", "kv_cache_bounce_size_mb": 64, "enable_fabric_d2d_transfer": True},
+            False,
+        ),
+        (
+            "cache_transceiver_config",
+            {"backend": "NIXL", "enable_fabric_d2d_transfer": "not-a-bool"},
+            False,
+        ),
     ],
 )
 def test_cross_field_rules_match_runtime(
     schemas: dict[str, dict], section: str, config: dict, valid: bool
 ) -> None:
-    """Both schemas accept the remote cache, home-wait and waiting-queue options exactly when the models do."""
-    from tensorrt_llm.llmapi.llm_args import AttentionDpConfig, KvCacheConfig, SchedulerConfig
+    """Both schemas accept cross-field options exactly when the Pydantic models do."""
+    from tensorrt_llm.llmapi.llm_args import (
+        AttentionDpConfig,
+        CacheTransceiverConfig,
+        KvCacheConfig,
+        SchedulerConfig,
+    )
 
     model = {
         "kv_cache_config": KvCacheConfig,
         "attention_dp_config": AttentionDpConfig,
         "scheduler_config": SchedulerConfig,
+        "cache_transceiver_config": CacheTransceiverConfig,
     }[section]
     if valid:
         model(**config)

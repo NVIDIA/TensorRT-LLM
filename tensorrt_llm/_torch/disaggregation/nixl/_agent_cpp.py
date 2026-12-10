@@ -168,19 +168,21 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
 
         # Bounce config stays OUT of backend_params: backend_params is forwarded verbatim to the
         # NIXL backend plugin, while the bounce knobs ride their own BaseAgentConfig fields.
-        config = BaseAgentConfig(
-            name,
-            use_prog_thread,
-            multi_thread=False,
-            use_listen_thread=False,
-            enable_telemetry=enable_telemetry,
-            backend_params=backend_params,
-            rank=rank,
-            world_size=world_size,
-            agent_buffer_size_mb=agent_buffer_size_mb,
-            bounce_params=agent_bounce_params or {},
-            enable_fabric_d2d_transfer=enable_fabric_d2d_transfer,
-        )
+        # Omit enable_fabric_d2d_transfer when False so pre-existing C++ bindings without that
+        # keyword continue to start standard NIXL without raising TypeError.
+        config_kwargs: dict[str, object] = {
+            "multi_thread": False,
+            "use_listen_thread": False,
+            "enable_telemetry": enable_telemetry,
+            "backend_params": backend_params,
+            "rank": rank,
+            "world_size": world_size,
+            "agent_buffer_size_mb": agent_buffer_size_mb,
+            "bounce_params": agent_bounce_params or {},
+        }
+        if enable_fabric_d2d_transfer:
+            config_kwargs["enable_fabric_d2d_transfer"] = True
+        config = BaseAgentConfig(name, use_prog_thread, **config_kwargs)
         self._cpp_agent = CppNixlTransferAgent(config)
         self.name = name
         logger.info(
@@ -257,9 +259,14 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         return bool(getattr(self._cpp_agent, "fabric_d2d_enabled", False))
 
     def peer_supports_fabric_d2d(self, name: str) -> bool:
-        """Whether remote peer `name` has imported fabric regions ready for 0-SM D2D writes."""
+        """Whether remote peer `name` has published fabric regions ready for D2D writes."""
         supports = getattr(self._cpp_agent, "peer_supports_fabric_d2d", None)
         return False if supports is None else bool(supports(name))
+
+    def peer_fabric_d2d_failed(self, name: str) -> bool:
+        """Whether asynchronous fabric import for remote peer `name` failed."""
+        failed = getattr(self._cpp_agent, "peer_fabric_d2d_failed", None)
+        return False if failed is None else bool(failed(name))
 
     @property
     def fabric_d2d_submit_count(self) -> int:

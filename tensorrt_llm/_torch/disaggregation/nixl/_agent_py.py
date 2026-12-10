@@ -113,6 +113,8 @@ class NixlTransferAgent(BaseTransferAgent):
             transfer-agent bounce buffer, so a positive size is ignored with a warning.
         :param agent_bounce_params: Accepted for interface consistency; ignored alongside
             agent_buffer_size_mb.
+        :param enable_fabric_d2d_transfer: Accepted for interface consistency; this pure-Python
+            agent has no PostXfer Fabric D2D path, so True is ignored with a warning.
         """
         if agent_buffer_size_mb > 0:
             logger.warning(

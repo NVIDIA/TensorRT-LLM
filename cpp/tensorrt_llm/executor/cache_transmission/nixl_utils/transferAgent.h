@@ -199,11 +199,14 @@ public:
         return out;
     }
 
-    /// Whether the opt-in 0-SM PostXfer Fabric D2D fast path is active on this agent.
+    /// Whether the opt-in PostXfer Fabric D2D fast path is active on this agent.
     [[nodiscard]] bool isFabricD2dEnabled() const noexcept;
 
-    /// Whether remote peer `name` has imported fabric regions ready for 0-SM D2D writes.
+    /// Whether remote peer `name` has published imported fabric regions ready for D2D writes.
     [[nodiscard]] bool peerSupportsFabricD2d(std::string const& name) const;
+
+    /// Whether asynchronous fabric import for remote peer `name` failed for its latest descriptor.
+    [[nodiscard]] bool peerFabricD2dFailed(std::string const& name) const;
 
     [[nodiscard]] std::uint64_t getFabricD2dSubmitCount() const noexcept;
     [[nodiscard]] std::uint64_t getFabricD2dFallbackCount() const noexcept;
@@ -247,11 +250,12 @@ private:
     /// at the top of bounce/BounceTransport.h.
     std::unique_ptr<bounce::NixlBounceState> mBounce;
 
-    /// Opt-in 0-SM PostXfer Fabric D2D transport (CacheTransceiverConfig.enable_fabric_d2d_transfer).
-    /// Null when disabled or when the runtime CU_MEM_HANDLE_TYPE_FABRIC probe fails.
+    /// Opt-in PostXfer Fabric D2D transport (CacheTransceiverConfig.enable_fabric_d2d_transfer).
+    /// Created in the constructor; null when disabled, combined with agentBufferSizeMb > 0,
+    /// or when runtime fabric probe, primary-context retain, or copy-stream creation fails.
     std::shared_ptr<PostXferFabricTransport> mPostXferFabric;
 
-    /// Lazily create the PostXfer Fabric D2D transport when enabled.
+    /// Initialize the PostXfer Fabric D2D transport during agent construction when enabled.
     void maybeInitPostXferFabric(bool enableFabricD2dTransfer, size_t agentBufferSizeMb);
 
     /// Lazily create the bounce transport (ctor, before any metadata exchange) when enabled.

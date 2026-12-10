@@ -5080,6 +5080,17 @@ class TestStrictBaseModelArbitraryArgs:
             backend="NIXL", kv_cache_bounce_size_mb=384)._to_pybind()
         assert not any("bounce" in attr for attr in dir(pybind_config))
 
+        # enable_fabric_d2d_transfer defaults to False, stays Python-transceiver-only,
+        # and is mutually exclusive with kv_cache_bounce_size_mb > 0.
+        assert config.enable_fabric_d2d_transfer is False
+        fabric_pybind = CacheTransceiverConfig(
+            backend="NIXL", enable_fabric_d2d_transfer=True)._to_pybind()
+        assert not any("fabric_d2d" in attr for attr in dir(fabric_pybind))
+        with pytest.raises(ValidationError, match="mutually exclusive"):
+            CacheTransceiverConfig(backend="NIXL",
+                                   kv_cache_bounce_size_mb=64,
+                                   enable_fabric_d2d_transfer=True)
+
         # Arbitrary arguments should be rejected
         with pytest.raises(ValidationError) as exc_info:
             CacheTransceiverConfig(backend="UCX", invalid_config="should_fail")

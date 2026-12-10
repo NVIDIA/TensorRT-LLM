@@ -206,11 +206,13 @@ The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` 
 
 `agent_bounce_buffer_enable` is deprecated and ignored. Remove it from existing configs.
 
-`enable_fabric_d2d_transfer` (default `false`) enables the opt-in 0-SM MNNVL Fabric batched D2D KV transfer fast path in the C++ NIXL transfer agent.
+`enable_fabric_d2d_transfer` (default `false`) enables the opt-in MNNVL Fabric batched D2D KV transfer fast path in the C++ NIXL transfer agent.
 
-- When enabled on both context and generation workers inside one NVLink / MNNVL fabric domain (such as an NVL72 GB300 rack), each worker probes `CU_MEM_HANDLE_TYPE_FABRIC` and CUDA 12.8+ `cuMemcpyBatchAsync` at startup, exports its registered VMM KV pools (including unified DSpark draft KV pools) inside `AgentDesc`, and submits eligible VRAM-to-VRAM writes as a single hardware copy-engine batch with zero SM occupancy and zero bounce VRAM.
-- If the runtime fabric probe fails (for example, missing IMEX permissions or an unsupported GPU), if registered memory is not fabric-exportable, or if importing a peer's fabric handles fails (for example, across NVLink domains), the worker logs a warning and automatically falls back to standard NIXL. If a remote peer has `enable_fabric_d2d_transfer: false`, the pair silently falls back to standard NIXL.
-- It requires the Python transceiver (`transceiver_runtime: PYTHON`) with the C++ NIXL agent binding. It is mutually exclusive with `kv_cache_bounce_size_mb > 0` and with PACT lifecycle enforcement (`TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT=1`). The C++ transceiver and the pure-Python NIXL agent ignore it with a warning. Leaving it `false` (default) preserves standard NIXL behavior unchanged.
+- When enabled on both context and generation workers inside one NVLink / MNNVL fabric domain (such as an NVL72 GB300 rack), each worker probes `CU_MEM_HANDLE_TYPE_FABRIC` and CUDA 13.0+ `cuMemcpyBatchAsync` at startup, exports its registered VMM KV pools (including unified DSpark draft KV pools) inside `AgentDesc`, imports peers asynchronously in the background, and submits eligible notification-free VRAM-to-VRAM writes as a single batch with `CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE` (a CUDA driver hint requesting hardware copy-engine execution; measured zero SM occupancy and zero bounce VRAM on GB300 NVL72).
+- If the runtime fabric probe fails (for example, missing IMEX permissions or an unsupported GPU), if registered memory is not fabric-exportable VMM, or if importing a peer's fabric handles fails (for example, across NVLink domains), the worker logs a warning and automatically falls back to standard NIXL. If a remote peer has `enable_fabric_d2d_transfer: false`, the pair silently falls back to standard NIXL.
+- It requires the Python transceiver (`transceiver_runtime: PYTHON`) with the C++ NIXL agent binding and UCX agent recovery enabled (`TRTLLM_NIXL_KVCACHE_BACKEND=UCX`, request-handle release support, and MPI with `MPI_THREAD_MULTIPLE` when `world_size > 1`) so unproven DMA failures remain fenced; when agent recovery is unavailable, the transceiver disables Fabric D2D with a warning. It is mutually exclusive with `kv_cache_bounce_size_mb > 0` and with PACT lifecycle enforcement (`TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT=1`). The C++ transceiver and the pure-Python NIXL agent ignore it with a warning. Leaving it `false` (default) preserves standard NIXL behavior unchanged.
+- Graceful generation-worker shutdown sends a deregistration notice so live context ranks invalidate and release imported fabric handles promptly. If a generation worker terminates ungracefully without shutting down (for example `SIGKILL` or OOM crash), its imported fabric KV pools may remain referenced on that GPU until every context rank that imported them restarts.
+- To confirm activation in worker logs, check for `0-SM PostXfer Fabric D2D enabled on device`, `imported PostXfer Fabric regions for peer`, and the shutdown summary counters (`fabric_d2d_submit_count`, `fabric_d2d_fallback_count`, `fabric_d2d_bytes`).
 
 #### KV transfer lifecycle enforcement (PACT)
 
@@ -220,7 +222,7 @@ For context-first, protection applies to requests with an explicit context-first
 
 - Full-context BF16 MHA/GQA K/V in KV cache manager V2, ordinary HND page views, symmetric TP1 or TP2, attention-DP disabled, PP1 and CP1.
 - `transceiver_runtime: PYTHON`, `backend: NIXL`, the C++ agent binding (`TRTLLM_USE_PY_NIXL_KVCACHE=0`), and `TRTLLM_NIXL_KVCACHE_BACKEND=UCX`.
-- Direct asynchronous transfer with a finite timeout: no Python/agent bounce buffer, pipelined or layerwise transfer, or disabled transfer overlap.
+- Direct asynchronous transfer with a finite timeout: no Python/agent bounce buffer, no Fabric D2D (`enable_fabric_d2d_transfer: false`), no pipelined or layerwise transfer, and transfer overlap enabled.
 - `TRTLLM_DISAGG_NO_RETRY=1` on the coordinator and every worker; no rerouting/replay of a published pairing ID.
 - MPI executor workers with a matching rank/world mapping and `MPI_THREAD_MULTIPLE`, so the existing fatal policy can stop the executor.
 

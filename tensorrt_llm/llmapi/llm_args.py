@@ -7536,15 +7536,19 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
 
     enable_fabric_d2d_transfer: bool = Field(
         default=False,
-        description="Enable opt-in 0-SM MNNVL Fabric batched D2D KV transfer "
-        "(cuMemcpyBatchAsync) in the C++ NIXL transfer agent. Default False "
-        "preserves standard NIXL behavior. When enabled on both peers within "
-        "one NVLink/MNNVL fabric domain, registered VMM KV slabs (including "
-        "unified DSpark draft KV pools) are exported via "
-        "CU_MEM_HANDLE_TYPE_FABRIC and written directly with zero SM usage. "
-        "Automatically falls back to standard NIXL if runtime fabric probing, "
-        "export, or peer import fails. Ignored with a warning by the C++ "
-        "transceiver and the pure-Python NIXL agent.")
+        description="Enable the opt-in MNNVL Fabric batched D2D KV transfer "
+        "fast path (cuMemcpyBatchAsync with "
+        "CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE) in the C++ NIXL transfer "
+        "agent. Default False preserves standard NIXL behavior. Requires the "
+        "Python transceiver with the C++ NIXL agent and UCX agent recovery on "
+        "both peers (TRTLLM_NIXL_KVCACHE_BACKEND=UCX; MPI with "
+        "MPI_THREAD_MULTIPLE for world_size > 1). Rejected with "
+        "kv_cache_bounce_size_mb > 0 and under PACT lifecycle enforcement. "
+        "Only notification-free VRAM-to-VRAM writes between VMM-backed pools "
+        "(including unified DSpark draft KV pools) within one NVLink/MNNVL "
+        "fabric domain qualify; all other transfers and probe/export/import "
+        "failures automatically fall back to standard NIXL. Ignored with a "
+        "warning by the C++ transceiver and the pure-Python NIXL agent.")
 
     agent_bounce_buffer_enable: bool = Field(
         default=False,
@@ -7594,6 +7598,8 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
                 "enables the C++ transfer-agent bounce buffer. Remove the "
                 "field; it will be deleted in a future release.",
                 key="cache_transceiver_config.agent_bounce_buffer_enable")
+        # Bounce reserves a dedicated VRAM arena and uses a different quiescence/drain
+        # lifecycle from Fabric D2D, so keep the two transfer fast paths mutually exclusive.
         if self.kv_cache_bounce_size_mb > 0 and self.enable_fabric_d2d_transfer:
             raise ValueError(
                 "kv_cache_bounce_size_mb > 0 and enable_fabric_d2d_transfer=True "

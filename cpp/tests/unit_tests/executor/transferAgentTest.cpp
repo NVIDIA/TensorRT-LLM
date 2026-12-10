@@ -191,6 +191,18 @@ TEST_P(TransferAgentTest, CheckRemoteDescriptorsAcrossVmmChunks)
         xferAgent0->checkRemoteDescs(agent1, MemoryDescs{MemoryType::kVRAM, {MemoryDesc{destination, kTotalSize, 0}}}));
     EXPECT_FALSE(xferAgent0->checkRemoteDescs(
         agent1, MemoryDescs{MemoryType::kVRAM, {MemoryDesc{destination, kTotalSize + 1, 0}}}));
+
+    // Reloading the peer with a region-less descriptor must replace (not merge onto) the previous
+    // remote region map, so a descriptor crossing the chunk boundary is no longer split.
+    AgentDesc const regionless{metadata.getBackendAgentDesc(), {}};
+    xferAgent0->loadRemoteAgent(agent1, regionless);
+    EXPECT_FALSE(
+        xferAgent0->checkRemoteDescs(agent1, MemoryDescs{MemoryType::kVRAM, {MemoryDesc{destination, kTotalSize, 0}}}));
+
+    // Reloading the full chunked descriptor restores cross-chunk splitting.
+    xferAgent0->loadRemoteAgent(agent1, chunked);
+    EXPECT_TRUE(
+        xferAgent0->checkRemoteDescs(agent1, MemoryDescs{MemoryType::kVRAM, {MemoryDesc{destination, kTotalSize, 0}}}));
     xferAgent0->invalidateRemoteAgent(agent1);
 }
 

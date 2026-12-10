@@ -950,11 +950,16 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
 
     // Record per-desc VMM chunk info for use in deregisterMemory / submitTransferRequests
     auto detectedRegionMap = VmmDescSplitter::detectVramRegionMap(descs);
-    mLocalVramRegionInfo.merge(detectedRegionMap);
 
     nixl_status_t status;
     status = mRawAgent->registerMem(NixlHelper::convertRegDlist(splitDescs), &mExtraParams);
     TLLM_CHECK(status == NIXL_SUCCESS);
+
+    if (mPostXferFabric && !detectedRegionMap.empty())
+    {
+        mPostXferFabric->registerLocalRegions(detectedRegionMap);
+    }
+    mLocalVramRegionInfo.merge(detectedRegionMap);
 
     std::string localMD;
     status = mRawAgent->getLocalMD(localMD);
@@ -975,9 +980,22 @@ void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
     // Remove entries from registry
     if (descs.getType() == MemoryType::kVRAM)
     {
+        std::vector<std::uint64_t> removedBases;
+        if (mPostXferFabric)
+        {
+            removedBases.reserve(descs.getDescs().size());
+        }
         for (auto const& desc : descs.getDescs())
         {
             mLocalVramRegionInfo.erase(desc.getAddr());
+            if (mPostXferFabric)
+            {
+                removedBases.push_back(desc.getAddr());
+            }
+        }
+        if (mPostXferFabric && !removedBases.empty())
+        {
+            mPostXferFabric->deregisterLocalRegions(removedBases);
         }
     }
 }
@@ -1004,7 +1022,7 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
 
     if (mPostXferFabric)
     {
-        (void) mPostXferFabric->importRemoteRegions(name, agentDesc.getFabricRegions(), agentDesc.getVramRegions());
+        mPostXferFabric->enqueueImportPeer(name, agentDesc.getFabricRegions(), agentDesc.getVramRegions());
     }
 
     // Replace remote VMM region info with the latest AgentDesc snapshot so stale regions from a
@@ -1096,6 +1114,12 @@ bool NixlTransferAgent::peerSupportsFabricD2d(std::string const& name) const
     return mPostXferFabric != nullptr && mPostXferFabric->hasPeer(name);
 }
 
+bool NixlTransferAgent::peerFabricD2dFailed(std::string const& name) const
+{
+    std::shared_lock<std::shared_mutex> lock(mLock);
+    return mPostXferFabric != nullptr && mPostXferFabric->getPeerState(name) == PeerFabricState::kFailed;
+}
+
 std::uint64_t NixlTransferAgent::getFabricD2dSubmitCount() const noexcept
 {
     return mPostXferFabric != nullptr ? mPostXferFabric->getSubmitCount() : 0U;
@@ -1126,20 +1150,13 @@ bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::submitTransferRequests called after shutdown");
 
-    if (mPostXferFabric)
+    if (mPostXferFabric && request.getOp() == TransferOp::kWRITE && !request.getSyncMessage().has_value())
     {
-        if (request.getOp() == TransferOp::kWRITE && !request.getSyncMessage().has_value())
+        auto fabricStatus
+            = mPostXferFabric->trySubmitWrite(request.getRemoteName(), request.getSrcDescs(), request.getDstDescs());
+        if (fabricStatus != nullptr)
         {
-            auto fabricStatus = mPostXferFabric->trySubmitWrite(
-                request.getRemoteName(), request.getSrcDescs(), request.getDstDescs(), mLocalVramRegionInfo);
-            if (fabricStatus != nullptr)
-            {
-                return fabricStatus;
-            }
-        }
-        else
-        {
-            mPostXferFabric->recordFallback();
+            return fabricStatus;
         }
     }
 

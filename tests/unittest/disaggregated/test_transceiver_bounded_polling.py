@@ -1150,6 +1150,115 @@ def test_transceiver_routes_bounce_capacity_to_agent_buffer(
     assert worker_config.agent_bounce_params == params
 
 
+@pytest.mark.parametrize("recovery_available", [True, False])
+def test_transceiver_gates_fabric_d2d_on_agent_recovery(
+    monkeypatch, recovery_available: bool
+) -> None:
+    from tensorrt_llm._torch.disaggregation import transceiver as transceiver_mod
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        transceiver_mod,
+        "agent_recovery_supported",
+        lambda *_args, **_kwargs: recovery_available,
+    )
+    monkeypatch.setattr(
+        transceiver_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(str(msg))
+    )
+    worker_config = _construct_worker_config(
+        monkeypatch,
+        _make_cache_config(enable_fabric_d2d_transfer=True),
+    )
+    assert worker_config.enable_fabric_d2d_transfer is recovery_available
+    if recovery_available:
+        assert not any("enable_fabric_d2d_transfer" in msg for msg in warnings)
+    else:
+        assert any("enable_fabric_d2d_transfer" in msg for msg in warnings), warnings
+
+
+def test_fabric_d2d_receiver_deregister_and_sender_peer_cleanup() -> None:
+    from tensorrt_llm._torch.disaggregation.native.transfer import (
+        MessageType,
+        Receiver,
+        Sender,
+        _TransferNotSubmittedError,
+    )
+
+    # Receiver.shutdown sends DEREGISTER_RANK_INFO when fabric_d2d_enabled is True.
+    receiver = object.__new__(Receiver)
+    receiver._agent = SimpleNamespace(fabric_d2d_enabled=True)
+    receiver._fabric_d2d_enabled = True
+    receiver._registrar = SimpleNamespace(
+        self_rank_info=SimpleNamespace(instance_name="gen_inst", instance_rank=1)
+    )
+    receiver._sender_ep_instance_map = {
+        "tcp://ctx:5000": SimpleNamespace(sender_endpoints=["tcp://ctx:5001", "tcp://ctx:5002"])
+    }
+    sent_messages: list[tuple[str, list[bytes]]] = []
+
+    def _make_dealer(ep: str):
+        d = Mock()
+        d.try_send.side_effect = lambda msg: (sent_messages.append((ep, msg)), True)[1]
+        return d
+
+    receiver._dealers = {
+        "tcp://ctx:5001": _make_dealer("tcp://ctx:5001"),
+        "tcp://ctx:5002": _make_dealer("tcp://ctx:5002"),
+    }
+    receiver._get_or_connect_dealer = lambda ep: receiver._dealers[ep]
+    receiver._sessions = {}
+    receiver._sessions_lock = threading.Lock()
+    receiver._shutdown = False
+    receiver._messenger = Mock()
+    receiver.shutdown()
+    assert sent_messages == [
+        ("tcp://ctx:5001", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"]),
+        ("tcp://ctx:5002", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"]),
+    ]
+
+    # Sender._deregister_peer_rank prunes all peer tables immediately (even when _agent_failed)
+    # and defers invalidate_remote_agent until in-flight peer leases drain.
+    sender = object.__new__(Sender)
+    sender._shutdown_requested = False
+    sender._agent_failed = False
+    sender._fabric_d2d_enabled = True
+    sender._agent = Mock(fabric_d2d_enabled=True)
+    sender._loaded_remote_agents_lock = threading.Lock()
+    sender._loaded_remote_agents = {"gen_inst1", "gen_inst2"}
+    sender._remote_agent_descriptors = {"gen_inst1": b"d1", "gen_inst2": b"d2"}
+    sender._deferred_remote_agents = {"gen_inst1": (b"d1", 0.0), "gen_inst2": (b"d2", 0.0)}
+    sender._peer_load_failures = {"gen_inst1": 1, "gen_inst2": 1}
+    sender._peer_rebuild_descriptors = {"gen_inst1": b"d1", "gen_inst2": b"d2"}
+    sender._peer_transfer_counts = {"gen_inst1": 1}
+    sender._deregistering_peers = set()
+
+    # Active lease on gen_inst1 defers invalidation but prunes descriptors and fences new leases.
+    sender._deregister_peer_rank([MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"])
+    assert "gen_inst1" not in sender._remote_agent_descriptors
+    assert "gen_inst1" not in sender._deferred_remote_agents
+    assert "gen_inst1" not in sender._peer_load_failures
+    assert "gen_inst1" not in sender._peer_rebuild_descriptors
+    assert "gen_inst1" in sender._deregistering_peers
+    sender._agent.invalidate_remote_agent.assert_not_called()
+    with pytest.raises(_TransferNotSubmittedError, match="deregistering"):
+        with sender._peer_transfers((SimpleNamespace(remote_name="gen_inst1"),)):
+            pass
+    # Simulate in-flight lease finishing.
+    with sender._loaded_remote_agents_lock:
+        sender._peer_transfer_counts.pop("gen_inst1")
+        sender._finalize_deregistered_peer_locked("gen_inst1")
+    sender._agent.invalidate_remote_agent.assert_called_once_with("gen_inst1")
+    assert "gen_inst1" not in sender._loaded_remote_agents
+
+    # Even while _agent_failed is True, deregistration prunes descriptors so recovery won't replay.
+    sender._agent_failed = True
+    sender._deregister_peer_rank([MessageType.DEREGISTER_RANK_INFO, b"gen_inst2"])
+    assert "gen_inst2" not in sender._remote_agent_descriptors
+    assert "gen_inst2" not in sender._deferred_remote_agents
+    assert "gen_inst2" not in sender._loaded_remote_agents
+    assert sender._agent.invalidate_remote_agent.call_count == 1
+
+
 def test_transceiver_rejects_unset_transfer_timeout() -> None:
     cache_config = SimpleNamespace(
         kv_transfer_timeout_ms=None,

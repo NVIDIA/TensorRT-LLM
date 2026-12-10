@@ -250,15 +250,58 @@ TEST(AgentDescTest, FabricRegionsRoundTripAndDefaultWireInvariance)
     EXPECT_EQ(decoded.getBounceHandshake(), "bounce_hs");
     EXPECT_EQ(decoded.getFabricRegions(), fabricBlob);
 
-    // Oversized fabric regions length and truncated length prefix must be rejected before allocation.
-    std::string badWire = withoutFabric.serialize();
-    appendSize(badWire, std::size_t{1} << 20);
-    badWire += "short";
-    EXPECT_THAT(deserializeError(badWire), HasSubstr("the fabric regions declares"));
+    // Unknown TLV tail sections and DRAMREG1 sections in either order must be skipped cleanly while
+    // preserving the FABREG01 payload.
+    auto appendU64
+        = [](std::string& dst, std::uint64_t v) { dst.append(reinterpret_cast<char const*>(&v), sizeof(v)); };
+    constexpr std::uint64_t kFabricTag = 0x4641425245473031ULL;
+    constexpr std::uint64_t kDramTag = 0x4452414D52454731ULL;
+    constexpr std::uint64_t kUnknownTag = 0x554E4B4E544C5631ULL;
 
-    std::string truncLenWire = emptyBoth3.serialize();
-    truncLenWire.append(3, '\x01');
-    EXPECT_THROW(static_cast<void>(AgentDesc::deserialize(truncLenWire)), std::exception);
+    std::string dramSection;
+    appendU64(dramSection, kDramTag);
+    appendSize(dramSection, 1U);
+    VramRegionMeta const dramReg{0x800000UL, 4096U, 0U};
+    dramSection.append(reinterpret_cast<char const*>(&dramReg.baseAddr), sizeof(dramReg.baseAddr));
+    dramSection.append(reinterpret_cast<char const*>(&dramReg.totalLen), sizeof(dramReg.totalLen));
+    dramSection.append(reinterpret_cast<char const*>(&dramReg.chunkSize), sizeof(dramReg.chunkSize));
+
+    std::string unknownTlv;
+    appendU64(unknownTlv, kUnknownTag);
+    std::string const unknownPayload = "future_tlv_payload";
+    appendSize(unknownTlv, unknownPayload.size());
+    unknownTlv += unknownPayload;
+
+    std::string fabricSection;
+    appendU64(fabricSection, kFabricTag);
+    appendSize(fabricSection, fabricBlob.size());
+    fabricSection += fabricBlob;
+
+    std::string const baseWire = withoutFabric.serialize();
+    // Order 1: unknown TLV -> DRAMREG1 -> FABREG01
+    auto const decodedOrder1 = AgentDesc::deserialize(baseWire + unknownTlv + dramSection + fabricSection);
+    EXPECT_EQ(decodedOrder1.getBackendAgentDesc(), "nixl_blob");
+    EXPECT_EQ(decodedOrder1.getBounceHandshake(), "bounce_hs");
+    EXPECT_EQ(decodedOrder1.getFabricRegions(), fabricBlob);
+
+    // Order 2: FABREG01 -> DRAMREG1 -> unknown TLV
+    auto const decodedOrder2 = AgentDesc::deserialize(baseWire + fabricSection + dramSection + unknownTlv);
+    EXPECT_EQ(decodedOrder2.getFabricRegions(), fabricBlob);
+
+    // Oversized fabric regions length and truncated optional tail degrade gracefully without rejecting core AgentDesc.
+    std::string badFabricWire = baseWire;
+    appendU64(badFabricWire, kFabricTag);
+    appendSize(badFabricWire, std::size_t{1} << 20);
+    badFabricWire += "short";
+    auto const decodedBadLen = AgentDesc::deserialize(badFabricWire);
+    EXPECT_EQ(decodedBadLen.getBackendAgentDesc(), "nixl_blob");
+    EXPECT_TRUE(decodedBadLen.getFabricRegions().empty());
+
+    std::string truncTagWire = emptyBoth3.serialize();
+    truncTagWire.append(3, '\x01');
+    auto const decodedTrunc = AgentDesc::deserialize(truncTagWire);
+    EXPECT_EQ(decodedTrunc.getBackendAgentDesc(), "nixl_blob");
+    EXPECT_TRUE(decodedTrunc.getFabricRegions().empty());
 }
 
 // ── VmmDescSplitter tests (backend-agnostic, no NIXL dependency) ──

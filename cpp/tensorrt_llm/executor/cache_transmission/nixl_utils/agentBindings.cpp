@@ -339,9 +339,11 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                 }
                 return out;
             })
-        // Programmatic 0-SM PostXfer Fabric D2D observability.
+        // Programmatic PostXfer Fabric D2D observability.
         .def_prop_ro("fabric_d2d_enabled", &kvc::NixlTransferAgent::isFabricD2dEnabled)
         .def("peer_supports_fabric_d2d", &kvc::NixlTransferAgent::peerSupportsFabricD2d, nb::arg("name"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("peer_fabric_d2d_failed", &kvc::NixlTransferAgent::peerFabricD2dFailed, nb::arg("name"),
             nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("fabric_d2d_submit_count", &kvc::NixlTransferAgent::getFabricD2dSubmitCount)
         .def_prop_ro("fabric_d2d_fallback_count", &kvc::NixlTransferAgent::getFabricD2dFallbackCount)
