@@ -415,7 +415,7 @@ def test_prefix_polling_adds_no_collective(manager, req, monkeypatch, with_load)
 
     monkeypatch.setattr(connector, "mpi_allgather", gather)
     manager.get_finished()
-    assert calls == [([], [])]
+    assert calls == [([], [], False)]
     if with_load:
         assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
         manager.finish_prefix_loads(manager.take_finished_prefix_loads())
