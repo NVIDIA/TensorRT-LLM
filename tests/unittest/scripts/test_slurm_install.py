@@ -816,11 +816,11 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     assert "llmTarfileSha1" not in body
     assert "llmTarfileOnAws" not in body
 
-    # A retry that reuses the job workspace keeps both files.
-    keep_list = re.search(r"def filesToKeepWhenRetry = \[(?P<items>[^\]]*)\]", body)
-    assert keep_list
-    kept = {item.strip() for item in keep_list.group("items").split(",")}
-    assert {"scriptFetchHelperPathNode", "artifactoryNetrcPathNode"} <= kept
+    # On frontend replay the reservation prevents any submit-time workspace cleanup,
+    # including deletion of the helper and its netrc while the original job uses them.
+    submit = body.split('def scriptSubmit = """', 1)[1].split('""".replaceAll', 1)[0]
+    assert submit.index('mkdir "\\$reservation"') < submit.index("sbatch ${scriptLaunchPathNode}")
+    assert "rm -rf" not in submit
 
     # The shared library writes the netrc, with one entry that names its host; a "default" entry
     # would send the token to every host, including the CDN. The pipeline writes no netrc of its
@@ -1215,7 +1215,7 @@ def test_l0_deletes_checkpoints_with_the_publishing_credential() -> None:
 # that holds that step.
 _TESTS_BESIDE_THE_WATCHER = {
     "runLLMTestlistOnPlatformImpl": "python3 ${llmSrc}/jenkins/scripts/run_tests.py",
-    "runLLMTestlistWithSbatch": "${trackCmd}",
+    "runLLMTestlistWithSbatch": "python3 '${monitorPath}'",
 }
 
 
@@ -1255,10 +1255,14 @@ def test_l0_takes_checkpoints_from_a_watcher_beside_the_tests() -> None:
     assert busy < batch.index("${scpCollectionCmd}", busy) < final_copy
     assert busy < batch.index("/results_isolated_*.xml", busy) < final_copy
     batch.index('touch "\\$PROGRESS_DONE_FILE"', final_copy)
-    # Its checkpoints, like its final snapshot, wait for the job's results.xml, without which the
-    # copy brings nothing back.
-    for name in ("SNAPSHOT_REQUIRES", "FINAL_REQUIRES"):
-        assert f'"{name}=${{WORKSPACE}}/${{stageName}}/results.xml",' in batch
+    # A disconnect can stop the watcher without finishing the job. Only a terminal
+    # poll followed by an XML copy can enable the final snapshot.
+    assert '"SNAPSHOT_REQUIRES=${WORKSPACE}/${stageName}/results.xml",' in batch
+    assert '"FINAL_REQUIRES=${WORKSPACE}/.slurm-final-xml-${jobUID}",' in batch
+    assert batch.index('if [ "\\$rc" -ne 0 ]; then') < final_copy
+    assert batch.index("results.xml' ] && touch", final_copy) < batch.index(
+        'touch "\\$PROGRESS_DONE_FILE"', final_copy
+    )
 
 
 def test_l0_checkpoint_watcher_gets_its_target_only_with_its_netrc() -> None:
