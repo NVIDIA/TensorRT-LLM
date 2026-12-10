@@ -77,7 +77,8 @@ def _generate(llm: LLM, inputs: dict, params: SamplingParams, **kwargs: str) -> 
 def _assert_same_tokens(output: RequestOutput, reference: RequestOutput) -> None:
     """Token ids match, but a bf16 step (0.125) may flip a tied top-2 pair after the floor.
 
-    The flipped pair must be tied in both outputs, with each token scoring alike in both.
+    The flipped pair must be tied in both outputs, with each token scoring alike in both,
+    and both outputs must run to the same length past the flip.
     """
     got, want = output.outputs[0].token_ids, reference.outputs[0].token_ids
     step = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
@@ -99,13 +100,15 @@ def _assert_same_tokens(output: RequestOutput, reference: RequestOutput) -> None
         and all(abs(got_scores[t] - want_scores[t]) <= _TIE_SCORE_TOLERANCE for t in flipped)
     )
     assert step >= _MIN_MATCHED_TOKENS and tied, (step, got, want, got_scores, want_scores)
+    assert len(got) == len(want) > step + 1, (step, got, want)
 
 
-def _fake_output(flip_token: int, scores: dict[int, float]) -> SimpleNamespace:
-    """Five tokens whose last is ``flip_token``, with top-2 scores at that step."""
+def _fake_output(flip_token: int, scores: dict[int, float], suffix_len: int = 1) -> SimpleNamespace:
+    """Four tokens, then ``flip_token`` with top-2 scores at that step, then ``suffix_len`` more."""
     logprobs = [{}] * 4 + [{token: SimpleNamespace(logprob=lp) for token, lp in scores.items()}]
+    token_ids = [1, 2, 3, 4, flip_token] + [9] * suffix_len
     return SimpleNamespace(
-        outputs=[SimpleNamespace(token_ids=[1, 2, 3, 4, flip_token], logprobs=logprobs)]
+        outputs=[SimpleNamespace(token_ids=token_ids, logprobs=logprobs + [{}] * suffix_len)]
     )
 
 
@@ -126,6 +129,16 @@ def test_tied_flip_needs_alike_scores(
     else:
         with pytest.raises(AssertionError):
             _assert_same_tokens(output, reference)
+
+
+@pytest.mark.parametrize(("got_suffix", "want_suffix"), [(0, 27), (0, 0)])
+def test_tied_flip_needs_the_full_output(got_suffix: int, want_suffix: int) -> None:
+    """A tied flip is no pass for an output cut short at it."""
+    scores = {323: -0.6933, 11: -0.6933}
+    output = _fake_output(11, scores, got_suffix)
+    reference = _fake_output(323, scores, want_suffix)
+    with pytest.raises(AssertionError):
+        _assert_same_tokens(output, reference)
 
 
 def _load_inputs(llm: LLM, prompt: str, images: list[str]) -> dict:
