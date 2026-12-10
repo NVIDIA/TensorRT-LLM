@@ -96,11 +96,11 @@ For multi-rank PyTorch inference, select the NCCL graph policy before starting
 any workers or creating communicators:
 
 ```shell
-export TRTLLM_NCCL_GRAPH_POLICY=sync  # Default: graphUsageMode=1 and transition stream waits
+export TRTLLM_NCCL_GRAPH_POLICY=sync  # graphUsageMode=1 and transition stream waits
 # Or, for a separate run:
 export TRTLLM_NCCL_GRAPH_POLICY=auto  # graphUsageMode=2, without application transition waits
 # Or use isolated communicators for captured work:
-export TRTLLM_NCCL_GRAPH_POLICY=split # Separate eager/graph communicators, no transition waits
+export TRTLLM_NCCL_GRAPH_POLICY=split # Default: separate eager/graph comms, no transition waits
 ```
 
 `sync` waits at decoder eager/graph transitions and graph replay stream changes.
@@ -108,7 +108,7 @@ Steady execution on the same stream stays asynchronous. `auto` delegates graph
 mixing protection to NCCL and requires NCCL 2.29 or newer. This setting is
 independent of the all-reduce strategy named `AUTO`.
 
-`split` uses mode 1 with independent communicators for eager and captured work.
+`split` is the default. It uses mode 1 with independent communicators for eager and captured work.
 It requires NCCL 2.29 or newer. Graph preparation warms up the child communicators;
 graph wrappers retain native shared ownership through their final replay and reset.
 Preparation and retirement can synchronize, but serving eager/graph transitions do not.

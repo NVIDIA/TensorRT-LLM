@@ -86,7 +86,7 @@ NcclGraphPolicy getEnvNcclGraphPolicy()
 {
     static auto const policy = []()
     {
-        auto const value = getStrEnv("TRTLLM_NCCL_GRAPH_POLICY").value_or("sync");
+        auto const value = getStrEnv("TRTLLM_NCCL_GRAPH_POLICY").value_or("split");
         TLLM_CHECK_WITH_INFO(value == "sync" || value == "auto" || value == "split",
             "TRTLLM_NCCL_GRAPH_POLICY must be 'sync', 'auto' or 'split', got '%s'", value.c_str());
         auto const result = value == "auto" ? NcclGraphPolicy::kAuto
