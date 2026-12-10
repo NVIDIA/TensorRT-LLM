@@ -164,7 +164,7 @@ def test_non_production_geometry_is_rejected(recipe, overrides, match):
 
 def test_unknown_recipe_is_rejected():
     adapter = dispatch.AttentionSubgraphAdapter()
-    with pytest.raises(ValueError, match="unsupported attention v2_subgraph recipe"):
+    with pytest.raises(ValueError, match="unsupported attention recipe"):
         adapter.validate_row(_row("glm5_next_sparse_mla_decode", recipe="minimax_m3_unknown"))
 
 

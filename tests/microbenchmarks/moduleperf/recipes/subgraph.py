@@ -20,13 +20,16 @@ reflect over model code.  Each family supplies a recipe module implementing
 :class:`SubgraphRecipeImpl`; the adapters dispatch on ``case.recipe``.
 
 ``RECIPE_MODULES`` names the module of every recipe; a module is imported
-(registering its ``RECIPE``) on first lookup.  Recipe modules keep torch/CUDA
-imports inside function bodies, so lookups stay CPU-only.
+(registering its ``RECIPE``) on first lookup.  ``impl=v2_module`` rows name a
+module of the ``production`` subpackage instead, which builds the production
+ModelCore module itself; every module there is imported on lookup.  Recipe
+modules keep torch/CUDA imports inside function bodies, so lookups stay CPU-only.
 """
 
 from __future__ import annotations
 
 import importlib
+import pkgutil
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
@@ -45,6 +48,7 @@ class SubgraphRecipe:
     stages: tuple[str, ...]  # ordered measured boundary, e.g. ("router", "experts")
     weight_layout_source: str  # op/test file the synthetic layout is derived from
     weight_semantics: str = "synthetic_random"
+    impl: str = "v2_subgraph"  # CSV ``impl`` the recipe measures: "v2_subgraph" | "v2_module"
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,19 @@ RECIPE_MODULES: Mapping[str, str] = {
 }
 
 _RECIPES: dict[str, SubgraphRecipe] = {}
+_PRODUCTION_PACKAGE = "production"
+_production_imported = False
+
+
+def _import_production() -> None:
+    global _production_imported
+    if _production_imported:
+        return
+    package = importlib.import_module(f"{__package__}.{_PRODUCTION_PACKAGE}")
+    for info in pkgutil.iter_modules(package.__path__):
+        if not info.name.startswith("_"):
+            importlib.import_module(f"{package.__name__}.{info.name}")
+    _production_imported = True
 
 
 def _import_recipe(name: str) -> None:
@@ -116,15 +133,18 @@ def register(recipe: SubgraphRecipe) -> SubgraphRecipe:
 def recipes(module: str | None = None) -> Mapping[str, SubgraphRecipe]:
     for name in RECIPE_MODULES:
         _import_recipe(name)
+    _import_production()
     return {k: v for k, v in sorted(_RECIPES.items()) if module is None or v.module == module}
 
 
 def get_recipe(module: str, name: str) -> SubgraphRecipe:
     _import_recipe(name)
+    if name not in _RECIPES:
+        _import_production()
     recipe = _RECIPES.get(name)
     if recipe is None or recipe.module != module:
         known = ", ".join(recipes(module)) or "<none>"
-        raise ValueError(f"unsupported {module} v2_subgraph recipe {name!r}; registered: {known}")
+        raise ValueError(f"unsupported {module} recipe {name!r}; registered: {known}")
     return recipe
 
 

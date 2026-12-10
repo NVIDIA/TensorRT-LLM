@@ -41,8 +41,8 @@ STATUS_SKIPPED = "skipped"
 STATUS_PRUNED = "pruned"
 STATUSES = frozenset({STATUS_SUCCESS, STATUS_FAILED, STATUS_SKIPPED, STATUS_PRUNED})
 
-MOE_IMPLS = frozenset({"v1_configurable", "v2_op", "v2_subgraph"})
-ATTENTION_IMPLS = frozenset({"v1_gqa", "v1_mla", "v1_dsa", "v2_op", "v2_subgraph"})
+MOE_IMPLS = frozenset({"v1_configurable", "v2_op", "v2_subgraph", "v2_module"})
+ATTENTION_IMPLS = frozenset({"v1_gqa", "v1_mla", "v1_dsa", "v2_op", "v2_subgraph", "v2_module"})
 ISOLATION_MODES = frozenset({"inproc", "subprocess"})
 TIMING_MODES = frozenset({"eager", "cuda_graph"})
 COMM_METHODS = frozenset(
@@ -938,7 +938,7 @@ def case_spec_from_moe_row(row: Mapping[str, str], *, source: str = "moe case ro
         "isolation",
         ISOLATION_MODES,
         source=source,
-        default="subprocess" if impl in {"v2_op", "v2_subgraph"} else "inproc",
+        default="subprocess" if impl in {"v2_op", "v2_subgraph", "v2_module"} else "inproc",
     )
     cuda_graph = _bool_value(row, "cuda_graph", source=source, default=False)
     max_configs = _positive_int_value(row, "max_configs", source=source, default=None)

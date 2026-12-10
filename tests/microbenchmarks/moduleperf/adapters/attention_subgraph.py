@@ -111,12 +111,18 @@ class AttentionSubgraphAdapter(ModuleAdapterBase):
 
     name = "attention_subgraph"
     module = "attention"
+    impl = "v2_subgraph"
 
     def validate_row(self, row: Mapping[str, str]) -> CaseSpec:
         case = super().validate_row(row)
-        if case.impl != "v2_subgraph":
-            raise ValueError(f"attention_subgraph requires impl=v2_subgraph, got {case.impl!r}")
+        if case.impl != self.impl:
+            raise ValueError(f"{self.name} requires impl={self.impl}, got {case.impl!r}")
         impl = _impl_for(case.recipe)
+        if impl.RECIPE.impl != self.impl:
+            raise ValueError(
+                f"recipe {impl.RECIPE.name!r} is registered for impl={impl.RECIPE.impl}; "
+                f"{self.name} measures impl={self.impl}"
+            )
         dtype = case.config.get("dtype")
         if dtype not in _DTYPES:
             raise ValueError(f"{case.recipe} measures bfloat16 activations, got dtype={dtype!r}")
@@ -172,4 +178,16 @@ class AttentionSubgraphAdapter(ModuleAdapterBase):
             torch.cuda.empty_cache()
 
 
-__all__ = ["AttentionSubgraphAdapter", "complete_introspection", "recipe_names"]
+class AttentionModuleAdapter(AttentionSubgraphAdapter):
+    """Dispatch ``impl=v2_module`` attention rows to the family's production attention module."""
+
+    name = "attention_module"
+    impl = "v2_module"
+
+
+__all__ = [
+    "AttentionModuleAdapter",
+    "AttentionSubgraphAdapter",
+    "complete_introspection",
+    "recipe_names",
+]

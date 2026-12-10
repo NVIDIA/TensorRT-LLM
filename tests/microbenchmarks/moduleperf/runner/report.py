@@ -28,6 +28,9 @@ from typing import Any, Mapping, Optional, Sequence
 
 from ..specs import STATUSES, jsonable
 
+#: Impls whose ``recipe`` names a registered subgraph recipe or production module.
+RECIPE_IMPLS = frozenset({"v2_subgraph", "v2_module"})
+
 _VERSION_RE = re.compile(r"^\d{8}-[0-9a-f]{10}$")
 _MANDATORY_ROW_KEYS = frozenset(
     {
@@ -141,9 +144,9 @@ def probe_environment(
 
 
 def registered_stages(case: Any) -> Optional[list[str]]:
-    """Stage names of the registered subgraph recipe of a v2_subgraph case, else None."""
+    """Stage names of the registered recipe of a v2_subgraph / v2_module case, else None."""
     recipe = getattr(case, "recipe", "") or ""
-    if getattr(case, "impl", "") != "v2_subgraph" or not recipe:
+    if getattr(case, "impl", "") not in RECIPE_IMPLS or not recipe:
         return None
     from ..recipes.subgraph import recipes as subgraph_recipes
 

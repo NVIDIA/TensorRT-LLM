@@ -86,7 +86,7 @@ def test_every_recipe_is_registered_with_layout_source_and_semantics(name):
 
 
 def test_unknown_recipe_is_rejected_on_cpu():
-    with pytest.raises(ValueError, match="unsupported moe v2_subgraph recipe"):
+    with pytest.raises(ValueError, match="unsupported moe recipe"):
         MoeV2SubgraphAdapter().validate_row({**_row("beam_router_experts_nvfp4"), "recipe": "nope"})
 
 
@@ -1582,9 +1582,11 @@ def test_deepseek_v41_fused_chain_and_stages_follow_production_order(monkeypatch
 
 
 def test_deepseek_v41_build_moves_shared_expert_to_the_runner_device(monkeypatch):
-    """The shared expert declares its parameters on CPU; the recipe must move them to the runner
-    device before filling them, otherwise the DeepGEMM shared-expert GEMMs fail their
-    ``t.is_cuda()`` layout assert on GPU (smoke pipeline 88739261)."""
+    """The recipe moves the CPU-declared shared expert to the runner device before filling it.
+
+    Otherwise the DeepGEMM shared-expert GEMMs fail their ``t.is_cuda()`` layout assert on GPU
+    (smoke pipeline 88739261).
+    """
     geometry = _small_deepseek_v41(monkeypatch)
     events: list = []
     _install_fake_deepseek_v41_ops(monkeypatch, events)

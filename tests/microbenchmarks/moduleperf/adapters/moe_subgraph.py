@@ -28,7 +28,7 @@ def _impl(name: str) -> Any:
     return load_impl("moe", name)
 
 
-def _common_row(row: Mapping[str, str], quant: str) -> dict[str, Any]:
+def _common_row(row: Mapping[str, str], quant: str, impl: str = "v2_subgraph") -> dict[str, Any]:
     """Validate the closed MoE row against the recipe's own quantization.
 
     The shared MoE validator certifies NVFP4 rows; a recipe with another
@@ -37,7 +37,7 @@ def _common_row(row: Mapping[str, str], quant: str) -> dict[str, Any]:
     row_quant = (row.get("quant") or "").strip() or quant
     if row_quant != quant:
         raise ValueError(f"recipe {row.get('recipe')!r} measures quant={quant}; got {row_quant!r}")
-    common = _validate_common_row({**row, "quant": "NVFP4"}, impl="v2_subgraph")
+    common = _validate_common_row({**row, "quant": "NVFP4"}, impl=impl)
     common["config"]["quant"] = quant
     return common
 
@@ -46,14 +46,20 @@ class MoeV2SubgraphAdapter:
     """Adapter for per-family V2 MoE subgraph recipes."""
 
     name = "moe_v2_subgraph"
+    impl = "v2_subgraph"
 
     def validate_row(self, row: Mapping[str, str]) -> CaseSpec:
         impl = _impl((row.get("recipe") or "").strip())
-        common = _common_row(row, impl.QUANT)
+        if impl.RECIPE.impl != self.impl:
+            raise ValueError(
+                f"recipe {impl.RECIPE.name!r} is registered for impl={impl.RECIPE.impl}; "
+                f"{self.name} measures impl={self.impl}"
+            )
+        common = _common_row(row, impl.QUANT, self.impl)
         case = CaseSpec(
             case_id=common["case_id"],
             module="moe",
-            impl="v2_subgraph",
+            impl=self.impl,
             model=common["model"],
             recipe=common["recipe"],
             world_size=common["world_size"],
@@ -102,6 +108,13 @@ class MoeV2SubgraphAdapter:
         _reset_module_handle(handle)
 
 
+class MoeV2ModuleAdapter(MoeV2SubgraphAdapter):
+    """Adapter for ``impl=v2_module`` rows: the family's production MoE module, built directly."""
+
+    name = "moe_v2_module"
+    impl = "v2_module"
+
+
 MoeSubgraphAdapter = MoeV2SubgraphAdapter
 
-__all__ = ["MoeSubgraphAdapter", "MoeV2SubgraphAdapter"]
+__all__ = ["MoeSubgraphAdapter", "MoeV2ModuleAdapter", "MoeV2SubgraphAdapter"]
