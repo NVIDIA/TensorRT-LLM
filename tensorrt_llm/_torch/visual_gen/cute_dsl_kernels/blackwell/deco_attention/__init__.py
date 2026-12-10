@@ -24,6 +24,7 @@ from .api import (
     pv_formats,
     qk_formats,
     rescale_thresholds,
+    supports_qk_smoothing,
     token_rows,
     workspace_size,
 )
@@ -31,6 +32,7 @@ from .inputs import (
     basis_inputs,
     capture_graph,
     modality_grams,
+    modality_k_mean,
     rank_pair,
     sample_count,
     sample_rows,
@@ -46,6 +48,7 @@ __all__ = [
     "max_comp_channels",
     "min_seq_len",
     "modality_grams",
+    "modality_k_mean",
     "prepare",
     "pv_formats",
     "qk_formats",
@@ -53,6 +56,7 @@ __all__ = [
     "rescale_thresholds",
     "sample_count",
     "sample_rows",
+    "supports_qk_smoothing",
     "token_rows",
     "workspace_size",
 ]

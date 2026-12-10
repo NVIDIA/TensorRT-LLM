@@ -34,12 +34,15 @@ def _mul2_list(x, s):
     return out
 
 
-def _absmax(x):
+def absmax(x):
     """Return max |x_j|, as a chain of maxima with the absolute values."""
     am = cute.math.absf(x[0])
     for j in range(1, len(x)):
         am = cute.arch.fmax(am, cute.math.absf(x[j]))
     return am
+
+
+_absmax = absmax
 
 
 def _nvfp4_codes(x, am):

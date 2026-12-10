@@ -45,6 +45,8 @@ def deco_unavailable_reason(recipe: "DeCoQuantAttentionConfig") -> str | None:
             f"DeCo-Attention has no kernel for qk_dtype={qk_dtype!r}, v_dtype={v_dtype!r} on this "
             f"GPU, whose kernels take qk_dtype in {qk_formats} with v_dtype in {pv_formats}."
         )
+    if recipe.qk_smoothing and not kernels.supports_qk_smoothing():
+        return "DeCo-Attention qk_smoothing is not supported on this GPU."
     try:
         kernels.rank_pair((recipe.q_channels, recipe.k_channels), qk=qk_dtype)
     except ValueError as error:
@@ -126,10 +128,31 @@ def _launch(
         q_rate=recipe.q_sample_rate,
         k_rate=recipe.k_sample_rate,
         min_rows=recipe.min_sample_rows,
+        qk_smoothing=recipe.qk_smoothing,
     )
+    k_mean = None
+    if recipe.qk_smoothing and grams is not None:
+        km_tokens = key_padding_mask
+        if token_counts is not None:
+            positions = torch.arange(seq_len, dtype=torch.int32, device=q.device)
+            km_tokens = positions < token_counts[:, None]
+        min_rows = min(recipe.min_sample_rows, seq_len)
+        k_budget = min(
+            seq_len,
+            kernels.sample_count(seq_len, rank, recipe.k_sample_rate, min_rows),
+        )
+        k_mean = kernels.modality_k_mean(k, token_tags, km_tokens, k_rows=k_budget)
     with torch.cuda.device(q.device):
         num_bytes = kernels.workspace_size(
-            batch_size, seq_len, num_heads, q.device, recipe.v_dtype, rank, qk=recipe.qk_dtype
+            batch_size,
+            seq_len,
+            num_heads,
+            q.device,
+            recipe.v_dtype,
+            rank,
+            bases=recipe.basis,
+            qk=recipe.qk_dtype,
+            qk_smoothing=recipe.qk_smoothing,
         )
         operands = kernels.prepare(
             q,
@@ -141,7 +164,10 @@ def _launch(
             rows=rows,
             grams=grams,
             valid_seq_lens=token_counts,
+            bases=recipe.basis,
             qk=recipe.qk_dtype,
+            qk_smoothing=recipe.qk_smoothing,
+            k_mean=k_mean,
         )
         return kernels.attention(operands, torch.empty_like(q))
 

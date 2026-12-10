@@ -82,7 +82,7 @@ from ...common.dsl import (
     tcgen05_wait,
 )
 from ...common.expmath import f2u, warp_max
-from ...common.mem import gptr, load_invariant, sptr, store_vector
+from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
 from ...common.state import State
 from ...constants import (
     HEAD_DIM,
@@ -104,9 +104,17 @@ from ..tmem import (
     tc_mma,
 )
 from ..valid_len import valid_len
-from .basis import GMAX_K, GMAX_Q, eig_directions
+from .basis import (
+    GMAX_K,
+    GMAX_Q,
+    TRANSFORM_BYTES,
+    TRANSFORM_CENTER,
+    TRANSFORM_D,
+    TRANSFORM_INV_D,
+    eig_directions,
+)
 from .encode import sfv_tile_bytes
-from .quant import quant16, quant16_dq_knownmax, quant32_mxf8, quant32_mxf8_dq_knownmax
+from .quant import absmax, quant16, quant16_dq_knownmax, quant32_mxf8, quant32_mxf8_dq_knownmax
 
 QK_THREADS = 22 * 32  # 16 math warps, load warp 16, MMA warp 17, compensation warps 18-21
 X_STAGES = 3  # input tile ring depth
@@ -265,6 +273,36 @@ def _stage_hadamard(hadamard, tidx, ht_base):
                     + ((((kb >> 3) ^ (nn & 7)) << 4) | ((kb & 7) * 2))
                 )
                 cute.arch.store(sptr(Uint16, dst), hv.to(Uint16))
+
+
+@cute.jit
+def _stage_transform(st, bh, slot):
+    """Load warp: stage the Q/K smoothing transforms of (batch, head) bh from its record: diag(d) Hd in ht_base,
+    diag(1 / d) Hd in hk_base, and rotated center in c_base[slot]."""
+    record = st.records + Int64(bh) * Int64(TRANSFORM_BYTES)
+    kc = st.lane & 15
+    d = load_invariant(Uint32, record + Int64(TRANSFORM_D) + Int64(kc) * Int64(16), 4)
+    inv_d = load_invariant(Uint32, record + Int64(TRANSFORM_INV_D) + Int64(kc) * Int64(16), 4)
+    for group in cutlass.range(8):
+        loaded = []
+        for e in cutlass.range_constexpr(8):
+            ch = st.lane + 32 * (8 * group + e)
+            loaded.append((ch, load_invariant(Uint32, st.had_t + Int64(ch) * Int64(16), 4)))
+        for e in cutlass.range_constexpr(8):
+            n = loaded[e][0] >> 4
+            signs = [w & Uint32(0x80008000) for w in loaded[e][1]]
+            off = (kc >> 3) * 16384 + n * 128 + (((kc & 7) ^ (n & 7)) << 4)
+            store_vector(
+                sptr(Uint32, st.ht_base + off, 16), tuple(signs[w] | d[w] for w in range(4))
+            )
+            store_vector(
+                sptr(Uint32, st.hk_base + off, 16), tuple(signs[w] | inv_d[w] for w in range(4))
+            )
+    c = load_invariant(Float32, record + Int64(TRANSFORM_CENTER) + Int64(st.lane) * Int64(16), 4)
+    store_vector(
+        sptr(Float32, st.c_base + slot * 512 + st.lane * 16, 16), (c[0], c[1], c[2], c[3])
+    )
+    cute.arch.fence_proxy("async.shared", space="cta")
 
 
 # ------------------------------------------------------------------------------------------------ steps of the roles
@@ -432,12 +470,25 @@ def _load_warp(st, ut_addrs, scales):
     bh_prev = Int32(-1)
     ucount = Int32(-1)
     kind, sblk, bh, h, b = _first_tile(st)
+    bh_staged = Int32(-1)
+    slot = Int32(1)
     for i in cutlass.range(st.n):
         if cutlass.const_expr(st.urows > 0 and st.u_stages == 2):
             if bh != bh_prev:
                 ucount = ucount + 1
                 bh_prev = bh
                 _stage_basis(st, ut_addrs, bh, ucount)
+        if cutlass.const_expr(st.qk_smoothing):
+            if bh != bh_staged:
+                bh_staged = bh
+                slot = slot ^ 1
+                if i > 0:
+                    mbar_wait_bounded(
+                        st.bars + 8 * (B_XEMPTY + (i - 1) % X_STAGES), ((i - 1) // X_STAGES) & 1
+                    )
+                _stage_transform(st, bh, slot)
+            if st.lane == 0:
+                cute.arch.store(sptr(Int32, st.slot_base + (i & 7) * 4), slot)
         xs = i % X_STAGES
         mbar_wait_bounded(st.bars + 8 * (B_XEMPTY + xs), ((i // X_STAGES) + 1) & 1)
         if st.lane == 0:
@@ -497,9 +548,11 @@ def _zero_scales(st, scales):
 
 
 # ------------------------------------------------------------------------------------------------ MMA warp
-def _qk_rotation(st, j, idesc):
+def _qk_rotation(st, j, idesc, operand=None):
     """MMA warp: rotate tile j, xr[j & 1] = X[j % X_STAGES] * Hd. Waits XFULL of the ring stage and XREMPTY of the
     rotated tile buffer; commits XRFULL of the buffer and XEMPTY of the stage."""
+    if operand is None:
+        operand = st.ht_base
     xs = j % X_STAGES
     s = j & 1
     mbar_wait_bounded(st.bars + 8 * (B_XFULL + xs), (j // X_STAGES) & 1)
@@ -511,7 +564,7 @@ def _qk_rotation(st, j, idesc):
         tc_mma(
             st.tm + TM_XR + s * 128,
             smem_desc_sw128(xa + off),
-            smem_desc_sw128(st.ht_base + off),
+            smem_desc_sw128(operand + off),
             idesc,
             Int32(kk),
             kind="f16",
@@ -519,6 +572,12 @@ def _qk_rotation(st, j, idesc):
         )
     tc_commit(st.bars + 8 * (B_XRFULL + s))
     tc_commit(st.bars + 8 * (B_XEMPTY + xs))
+
+
+def _rotation_operand(st, kind):
+    """Return the shared address of the rotation operand of a tile of `kind` (qk_smoothing): diag(d) Hd for Q,
+    diag(1 / d) Hd for K."""
+    return Int32(cutlass.select_(kind == 0, st.ht_base, st.hk_base))
 
 
 def _by_kind(q_tile, for_q, for_k):
@@ -670,8 +729,9 @@ def _mma_warp(st):
     """
     idesc1 = Int32(idesc_bf16(128, 128))
 
-    if st.n > 0:
-        _qk_rotation(st, Int32(0), idesc1)
+    if cutlass.const_expr(not st.qk_smoothing):
+        if st.n > 0:
+            _qk_rotation(st, Int32(0), idesc1)
     bh_prev = Int32(-1)
     ucount = Int32(-1)
     if cutlass.const_expr(st.lens is not None):
@@ -680,9 +740,16 @@ def _mma_warp(st):
     else:
         bh, rem = _tile_origin(st)
         kind = rem & 1
+    if cutlass.const_expr(st.qk_smoothing):
+        if st.n > 0:
+            _qk_rotation(st, Int32(0), idesc1, _rotation_operand(st, kind))
     for i in cutlass.range(st.n):
-        if i + 1 < st.n:
-            _qk_rotation(st, i + 1, idesc1)
+        if cutlass.const_expr(st.qk_smoothing):
+            if i + 1 < st.n:
+                _qk_rotation(st, i + 1, idesc1, _rotation_operand(st, kind ^ 1))
+        else:
+            if i + 1 < st.n:
+                _qk_rotation(st, i + 1, idesc1)
         if bh != bh_prev:
             ucount = ucount + 1
             bh_prev = bh
@@ -954,6 +1021,15 @@ def _prescaled(x, am0, am1):
     return xs, am0 * pre, am1 * pre
 
 
+def _centered(x, addr):
+    """Return the 32 values x minus the 32 FP32 values at shared address addr, and the absmax of each 16-value half."""
+    xs = []
+    for j in range(0, 32, 4):
+        c = load_vector(sptr(Float32, addr + j * 4, 16), 4)
+        xs += [x[j + e] - c[e] for e in range(4)]
+    return xs, absmax(xs[0:16]), absmax(xs[16:32])
+
+
 @cute.jit
 def _math_warps_mxf8(st, codes, scales):
     """Math warps (0-15) for MXFP8 QK: quantize rotated head channels to 32-element MXFP8 blocks, write residual dq
@@ -978,6 +1054,11 @@ def _math_warps_mxf8(st, codes, scales):
         if kind == 0:
             x, am0, am1 = _prescaled(x, am0, am1)
             st_tmem_16x32bx2_f32_x32_wait(xr, x)
+        if cutlass.const_expr(st.qk_smoothing):
+            if kind == 1:
+                slot = cute.arch.load(sptr(Int32, st.slot_base + (i & 7) * 4), Int32)
+                x, am0, am1 = _centered(x, st.c_base + slot * 512 + cq * 128)
+                st_tmem_16x32bx2_f32_x32_wait(xr, x)
         ue8m0, ws, dq = quant32_mxf8_dq_knownmax(x, am0, am1)
         mbar_wait_bounded(st.bars + 8 * B_AEMPTY, (i + 1) & 1)
         tcgen05_fence(Tcgen05Fence.AFTER_THREAD_SYNC)
@@ -1034,6 +1115,11 @@ def _math_warps(st, codes, scales, gmax):
         if kind == 0:
             x, am0, am1 = _prescaled(x, am0, am1)
             st_tmem_16x32bx2_f32_x32_wait(xr, x)
+        if cutlass.const_expr(st.qk_smoothing):
+            if kind == 1:
+                slot = cute.arch.load(sptr(Int32, st.slot_base + (i & 7) * 4), Int32)
+                x, am0, am1 = _centered(x, st.c_base + slot * 512 + cq * 128)
+                st_tmem_16x32bx2_f32_x32_wait(xr, x)
         sc0, w0, w1, dq0 = quant16_dq_knownmax(x[0:16], am0)
         sc1, w2, w3, dq1 = quant16_dq_knownmax(x[16:32], am1)
         mbar_wait_bounded(st.bars + 8 * B_AEMPTY, (i + 1) & 1)
@@ -1088,6 +1174,7 @@ def _qk_body(
     RANK,
     lens,
     QK_DTYPE="nvfp4",
+    smoothing=None,
 ):
     """Run the Q'/K' pass of the CTA's share of the ntiles tiles: the setup, the role of the thread's warp, the release.
 
@@ -1096,6 +1183,7 @@ def _qk_body(
       Q-residual term and that of the K-residual term.
     * lens: None, or the global address of the valid prefix lengths: the block scales of the tokens past the length of
       their batch element are then zero and stay out of the maxima, and the CTAs share the live tiles (_live_tiles).
+    * smoothing: None, or (records, rotation_t) for fused K-smoothing + RMS Q/K channel equalization.
     """
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -1109,8 +1197,16 @@ def _qk_body(
     tmem_columns = max(512, TM_D + _d_columns(RANK, d_layout))
     tmem_arch = target.arch_name() if tmem_columns > 512 else "sm_100"
     nbars = QK_RING_NBARS if d_layout == "ring" else QK_NBARS
+    qk_smoothing = smoothing is not None
     bars_p = smem.allocate_array(Int64, nbars, byte_alignment=8)
     hold_p = smem.allocate_array(Int32, 4, byte_alignment=16)
+    c_base = Int32(0)
+    slot_base = Int32(0)
+    if cutlass.const_expr(qk_smoothing):
+        sC = smem.allocate_array(Float32, 2 * HEAD_DIM, byte_alignment=16)
+        sSlot = smem.allocate_array(Int32, 8, byte_alignment=4)
+        c_base = Int32(sC.toint())
+        slot_base = Int32(sSlot.toint())
     sX = smem.allocate_tensor(
         BFloat16, tma_q.smem_layout.outer, byte_alignment=1024, swizzle=tma_q.smem_layout.inner
     )
@@ -1119,7 +1215,8 @@ def _qk_body(
     comp = RANK[0] + RANK[1]
     urows, u_row_q, u_row_k, u_source = _u_rows(RANK, len(ut_addrs) == 2)
     ustage = urows * 512
-    u_stages = 2 if urows <= U_TWO_STAGE_ROWS else 1
+    u_two_stage_rows = 32 if qk_smoothing else U_TWO_STAGE_ROWS
+    u_stages = 2 if urows <= u_two_stage_rows else 1
     # BF16 block scales of a tile in the write-coalesced layout (NVFP4), or final 512B UE8M0 scale atoms (MXFP8)
     mxf8_k = 64 if target.has_k64_mxf8_mma() else 32
     channels = qk_channels(RANK, QK_DTYPE, mxfp8_k=mxf8_k)
@@ -1135,6 +1232,10 @@ def _qk_body(
     if cutlass.const_expr(urows > 0):
         sU = smem.allocate_array(Uint8, u_stages * ustage, byte_alignment=1024)
         u_base = Int32(sU.toint())
+    hk_base = ht_base
+    if cutlass.const_expr(qk_smoothing):
+        sHK = smem.allocate_array(Uint8, 32768, byte_alignment=1024)
+        hk_base = Int32(sHK.toint())
 
     # the tiles of this CTA: n tiles from t0
     t0 = (bidx * ntiles) // gdim
@@ -1146,7 +1247,8 @@ def _qk_body(
     if warp == 0:
         cute.arch.alloc_tmem(tmem_columns, sptr(Uint32, hold), arch=tmem_arch)
         cute.arch.relinquish_tmem_alloc_permit()
-    _stage_hadamard(hadamard, tidx, ht_base)
+    if cutlass.const_expr(not qk_smoothing):
+        _stage_hadamard(hadamard, tidx, ht_base)
     # the barriers, the TMEM address and the Hadamard operand are set for every thread after this barrier
     cute.arch.fence_proxy("async.shared", space="cta")
     tcgen05_fence(Tcgen05Fence.BEFORE_THREAD_SYNC)
@@ -1185,6 +1287,13 @@ def _qk_body(
         t0_all=t0_all,
         n_all=n_all,
         B=batch,
+        # fused Q/K smoothing state
+        qk_smoothing=qk_smoothing,
+        records=smoothing[0] if smoothing is not None else None,
+        had_t=smoothing[1] if smoothing is not None else None,
+        hk_base=hk_base,
+        c_base=c_base,
+        slot_base=slot_base,
         # trace-time constants
         RANK=RANK,
         QK_DTYPE=QK_DTYPE,
@@ -1322,4 +1431,52 @@ def qk_kernel(
         RANK,
         lens if LENS else None,
         QK_DTYPE,
+    )
+
+
+@cute.kernel
+def qk_smooth_kernel(
+    tiled_mma: cute.TiledMma,
+    tma_q: cpasync.TmaInfo,
+    tma_k: cpasync.TmaInfo,
+    hadamard: cute.Tensor,
+    ut_q: cute.Tensor,
+    ut_k: Int64,
+    q4: cute.Tensor,
+    k4: cute.Tensor,
+    q_sfv: cute.Tensor,
+    k_sfv: cute.Tensor,
+    gmax: cute.Tensor,
+    S: Int32,
+    H: Int32,
+    NB: Int32,
+    ntiles: Int32,
+    lens: Int64,
+    records: Int64,
+    rotation_t: Int64,
+    RANK: cutlass.Constexpr,
+    LENS: cutlass.Constexpr,
+    SEPARATE: cutlass.Constexpr,
+    QK_DTYPE: cutlass.Constexpr = "nvfp4",
+):
+    """Run the Q'/K' pass (_qk_body) with fused K-smoothing + RMS Q/K equalization from `records` and `rotation_t`."""
+    _qk_body(
+        tiled_mma,
+        tma_q,
+        tma_k,
+        hadamard,
+        (Int64(ut_q.iterator.toint()), ut_k) if SEPARATE else (Int64(ut_q.iterator.toint()),),
+        q4,
+        k4,
+        q_sfv,
+        k_sfv,
+        gmax,
+        S,
+        H,
+        NB,
+        ntiles,
+        RANK,
+        lens if LENS else None,
+        QK_DTYPE,
+        (records, rotation_t),
     )

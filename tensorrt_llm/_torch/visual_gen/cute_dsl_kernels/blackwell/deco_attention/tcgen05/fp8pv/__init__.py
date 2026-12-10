@@ -58,6 +58,7 @@ def layout(
     bases: str,
     nsm: int,
     qk: str = DEFAULT_QK,
+    qk_smoothing: bool = False,
 ) -> Layout:
     """Return the buffers of one call in workspace order, name -> (dtype, shape): the operands, then the scratch."""
     tiles = key_tiles(s)
@@ -73,7 +74,7 @@ def layout(
         "v_mean": (torch.bfloat16, (b, h, tiles, HEAD_DIM)),
         "score_scale": (torch.float32, (1,)),
         "v8_scale": (torch.float32, (1,)),
-        **prep.scratch(b, s, h, rank, bases, qk),
+        **prep.scratch(b, s, h, rank, bases, qk, qk_smoothing),
         **launch.scratch(b, s, h, nsm),
     }
 

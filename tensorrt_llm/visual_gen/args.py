@@ -311,6 +311,26 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
             "the term. Defaults to null, which selects the GPU's default channel count."
         ),
     )
+    basis: Literal["shared", "separate"] = Field(
+        "shared",
+        status="prototype",
+        description=(
+            "Bases of the two compensation terms. shared: one basis for both terms, from one "
+            "eigensolve on the sum of the trace-normalized Q and K Gram matrices. separate: "
+            "with both terms active, the Q-residual basis from the K Gram matrix and the "
+            "K-residual basis from the Q Gram matrix, which takes a second eigensolve."
+        ),
+    )
+    qk_smoothing: bool = Field(
+        False,
+        strict=True,
+        status="prototype",
+        description=(
+            "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by "
+            "per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation "
+            "and quantization on tcgen05 GPUs."
+        ),
+    )
     q_sample_rate: DeCoSampleRate = Field(
         1 / 64,
         status="prototype",

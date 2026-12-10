@@ -746,8 +746,8 @@ def test_config_validation(
 
 
 _DECO_FIELD_CASES = [
-    ({"basis": "shared"}, False),
-    ({"basis": "separate"}, False),
+    ({"basis": "shared"}, True),
+    ({"basis": "separate"}, True),
     ({"visual_weight": 0.7}, False),
     ({"min_sample_rows": None}, False),
     ({"v_dtype": None}, False),
@@ -763,6 +763,9 @@ _DECO_FIELD_CASES = [
     ({"qk_dtype": "mxfp8"}, True),
     ({"qk_dtype": "mxfp8", "q_channels": 16, "k_channels": 16}, True),
     ({"qk_dtype": "mxfp8", "q_channels": 32, "k_channels": 32}, True),
+    ({"basis": "separate", "qk_smoothing": True}, True),
+    ({"basis": "unknown"}, False),
+    ({"qk_smoothing": "yes"}, False),
 ]
 
 

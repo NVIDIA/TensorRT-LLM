@@ -80,6 +80,11 @@ def qk_formats() -> tuple[str, ...]:
     return (DEFAULT_QK,)
 
 
+def supports_qk_smoothing() -> bool:
+    """Return whether this family supports fused K-smoothing + RMS Q/K equalization."""
+    return False
+
+
 def min_seq_len(pv: str) -> int:
     """Return the shortest sequence of the kernel of PV format pv: one key tile for "fp8", one token for "nvfp4"."""
     return {"fp8": KEY_TILE, "nvfp4": 1}[pv]
@@ -108,9 +113,12 @@ def workspace_size(
     rank: tuple[int, int],
     bases: str,
     qk: str = DEFAULT_QK,
+    qk_smoothing: bool = False,
 ) -> int:
     """Return the bytes of the workspace of one call of this shape, rank and bases kind with the kernel of PV format
     pv on `device`."""
+    if qk_smoothing:
+        raise ValueError("qk_smoothing is not supported on this GPU family")
     return _layout(pv, b, s, h, num_sms(device), rank, bases)[1]
 
 

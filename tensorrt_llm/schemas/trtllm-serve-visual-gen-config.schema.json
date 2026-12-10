@@ -398,6 +398,17 @@
           "title": "Algorithm",
           "type": "string"
         },
+        "basis": {
+          "default": "shared",
+          "description": "Bases of the two compensation terms. shared: one basis for both terms, from one eigensolve on the sum of the trace-normalized Q and K Gram matrices. separate: with both terms active, the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix, which takes a second eigensolve.",
+          "enum": [
+            "shared",
+            "separate"
+          ],
+          "status": "prototype",
+          "title": "Basis",
+          "type": "string"
+        },
         "ignore": {
           "description": "Attention module paths excluded from attention quantization at every step. Uses the same glob and re: patterns as Linear exclude_modules; paths may be relative to a transformer or qualified by its component name. Cannot be combined with nonempty Linear or attention ignore_steps lists.",
           "items": {
@@ -485,6 +496,13 @@
           "status": "prototype",
           "title": "Qk Dtype",
           "type": "string"
+        },
+        "qk_smoothing": {
+          "default": false,
+          "description": "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation and quantization on tcgen05 GPUs.",
+          "status": "prototype",
+          "title": "Qk Smoothing",
+          "type": "boolean"
         },
         "v_dtype": {
           "default": "fp8",

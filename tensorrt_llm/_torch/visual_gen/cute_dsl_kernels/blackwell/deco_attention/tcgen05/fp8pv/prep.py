@@ -33,6 +33,7 @@ scan starts beside the eigensolver CTAs and ends with a wait for them, so the pl
 Without an eigensolver launch the V scan is a plain launch after the clear launch.
 """
 
+import functools
 from collections.abc import Callable
 
 import cuda.bindings.driver as cuda
@@ -47,9 +48,17 @@ from ... import target
 from ...constants import DEFAULT_QK, HEAD_DIM, KEY_TILE, key_tiles, qk_channels, qk_scale_atoms
 from ...inputs import Compensation, hadamard
 from ...runtime import Basis, Layout, compiled, num_sms, pdl_enabled, token_pitches
-from ..prep.basis import EIG_THREADS, GMAX_WORDS, clear_kernel, eig_directions, eig_kernel
+from ..prep.basis import (
+    EIG_THREADS,
+    GMAX_WORDS,
+    TRANSFORM_BYTES,
+    clear_kernel,
+    eig_directions,
+    eig_kernel,
+    eig_smooth_kernel,
+)
 from ..prep.encode import encode_kernel, encode_threads, mxfp8_finalize_kernel
-from ..prep.qk_pass import QK_THREADS, X_STAGES, qk_kernel
+from ..prep.qk_pass import QK_THREADS, X_STAGES, qk_kernel, qk_smooth_kernel
 from .softmax import MIN_SCORE_LOG2
 from .v_pass import V_BLOCK, V_CTAS_PER_SM, V_THREADS, v_encode_kernel, v_scan_kernel
 
@@ -69,6 +78,9 @@ def _launch_chain(
     grids: tuple,
     gram_weight: Float32,
     lens: Int64,
+    records: Int64,
+    k_mean: Int64,
+    rotation_t: Int64,
     stream: cuda.CUstream,
     config: tuple,
 ) -> None:
@@ -78,7 +90,7 @@ def _launch_chain(
     gmax, ut_q, ut_k, q_sfv, k_sfv = scratch
     QP, KP, VP = pitches
     v_grid, qgrid, egrid, v_counted = grids
-    rank, separate, eig, two_row_sets, rows_mode, pdl, grams, qk_dtype = config
+    rank, separate, eig, two_row_sets, rows_mode, pdl, grams, qk_dtype, qk_smoothing = config
     # the shape of the call, and the sizes of its launches that follow from it
     B, S, H = (Int32(n) for n in q.shape[:3])
     BH = B * H
@@ -91,9 +103,12 @@ def _launch_chain(
     if eig:
         NQ = Int32(rows_q.shape[-1])
         eig_args = (q, k, rows_q, rows_k, hadamard, ut_q, S, H, QP, KP, NQ, NK, gram_weight, lens)
-        eig_kernel(
-            *eig_args, eig_directions(rank), rows_mode, two_row_sets, separate, grams
-        ).launch(
+        eig_build = (eig_directions(rank), rows_mode, two_row_sets, separate, grams)
+        if qk_smoothing:
+            eigs = eig_smooth_kernel(*eig_args, records, k_mean, *eig_build)
+        else:
+            eigs = eig_kernel(*eig_args, *eig_build)
+        eigs.launch(
             grid=(BH * (2 if separate else 1), 1, 1),
             block=(EIG_THREADS, 1, 1),
             use_pdl=pdl,
@@ -132,7 +147,23 @@ def _launch_chain(
     sf_dst_q = q_sf if qk_dtype == "mxfp8" else q_sfv
     sf_dst_k = k_sf if qk_dtype == "mxfp8" else k_sfv
     qk_args = (tiled_mma, tma_q, tma_k, hadamard, ut_q, ut_k, q4, k4, sf_dst_q, sf_dst_k, gmax)
-    qkp = qk_kernel(*qk_args, S, H, NB, ntiles, lens, rank, with_lens, separate, qk_dtype)
+    if qk_smoothing:
+        qkp = qk_smooth_kernel(
+            *qk_args,
+            S,
+            H,
+            NB,
+            ntiles,
+            lens,
+            records,
+            rotation_t,
+            rank,
+            with_lens,
+            separate,
+            qk_dtype,
+        )
+    else:
+        qkp = qk_kernel(*qk_args, S, H, NB, ntiles, lens, rank, with_lens, separate, qk_dtype)
     qkp.launch(grid=(qgrid, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
     if qk_dtype == "mxfp8":
         mxfp8_finalize_kernel(gmax, score_scale, v8_scale).launch(
@@ -147,29 +178,7 @@ def _launch_chain(
 
 
 def _make_host(config: tuple) -> Callable:
-    """Return the host function that launches the chain of a configuration on its `stream` argument.
-
-    * config: (rank, separate, eig, two_row_sets, rows_mode, pdl, grams).
-        - rank: (r_q, r_k), the channels of the compensation terms. separate: each term has a basis of its own, ut_q
-          (the Q-residual term's) and the one at the address ut_k (else both read ut_q); the eigensolver then writes
-          both from the address of ut_q.
-        - eig: the eigensolver launch is part of the chain; without it ut_q and ut_k hold the caller's basis or
-          are not read (rank (0, 0)), and the rows and the Gram weight are not read.
-        - two_row_sets: the Gram matrix of K takes the NK rows at the address rows_k (else both take rows_q).
-        - rows_mode: None for a call whose batch elements are all full (the host function's lens is not read);
-          otherwise lens is the address of the valid prefix lengths [B], and rows_mode is (rows per sample, mapped
-          rows): the row arguments are [B, rows] or [rows], and the eigensolver maps them into each valid prefix
-          (the default draw) or takes them as given.
-        - pdl: the launches of the chain follow each other as programmatic dependents.
-        - grams: rows_q carries both FP32 Gram matrices for the eigensolver.
-    * The score prescale log2(e) / sqrt(128) is folded into Q' (QPRE), so the multiplier of the raw scores in log2
-      units is the score scale (group scale product / 128) itself, a power of two; the encode launch raises it to at
-      least 2^MIN_SCORE_LOG2, the floor of the attention's landing (softmax.py), by shrinking the Q' / K' block scales.
-    * gram_weight: the Gram weight of the shared basis. QP, KP, VP: the bytes between consecutive tokens of q, k
-      and v, which the eigensolver and the V scan and encode read in place (the Q/K pass reads them through TMA
-      descriptors built on the tensors' layouts). v_grid, qgrid, egrid: the CTAs of the V passes, the Q/K pass and
-      the encode launch. v_counted: nonzero when the V scan shares its SMs with the eigensolver CTAs.
-    """
+    """Return the host function that launches the chain of a configuration on its `stream` argument."""
 
     @cute.jit
     def deco_host(
@@ -202,6 +211,9 @@ def _make_host(config: tuple) -> Callable:
         rows_k: Int64,
         ut_k: Int64,
         lens: Int64,
+        records: Int64,
+        k_mean: Int64,
+        rotation_t: Int64,
         stream: cuda.CUstream,
     ):
         _launch_chain(
@@ -212,6 +224,9 @@ def _make_host(config: tuple) -> Callable:
             (v_grid, qgrid, egrid, v_counted),
             gram_weight,
             lens,
+            records,
+            k_mean,
+            rotation_t,
             stream,
             config,
         )
@@ -233,14 +248,26 @@ def _ffi_tensor(t: torch.Tensor) -> cute.Tensor:
     )
 
 
+@functools.cache
+def _transposed_rotation(device: torch.device) -> torch.Tensor:
+    """Return the transposed Hadamard rotation, contiguous, built once per device."""
+    return hadamard(device).t().contiguous()
+
+
 # the operands of a call that the host function takes after q, k, v, the rows and the rotation, in its order
 _HOST_OPERANDS = ("q4", "k4", "q_sf", "k_sf", "score_scale", "v8", "v_mean", "v8_scale")
 
 
 def scratch(
-    B: int, S: int, H: int, rank: tuple[int, int], bases: str, qk: str = DEFAULT_QK
+    B: int,
+    S: int,
+    H: int,
+    rank: tuple[int, int],
+    bases: str,
+    qk: str = DEFAULT_QK,
+    qk_smoothing: bool = False,
 ) -> Layout:
-    """Return the scratch of the chain at this shape, rank, bases and QK format."""
+    """Return the scratch of the chain at this shape, rank, bases, QK format and smoothing setting."""
     NB = key_tiles(S)
     atoms = qk_scale_atoms(qk_channels(rank, qk), qk)
     directions = eig_directions(rank)
@@ -260,6 +287,8 @@ def scratch(
     if qk == "nvfp4":
         out["q_sfv"] = (torch.bfloat16, (B, H, NB, atoms, 512))
         out["k_sfv"] = (torch.bfloat16, (B, H, NB, atoms, 512))
+    if qk_smoothing:
+        out["transform"] = (torch.uint8, (B, H, TRANSFORM_BYTES))
     return out
 
 
@@ -285,17 +314,28 @@ def run(
       least 2^MIN_SCORE_LOG2 (_make_host); v8 and v_mean (row j: the mean of block j) are over v8_scale (v_pass.py).
     * lens: None, or the int32 valid prefix lengths [B] on the device, which the kernels read in place.
     * comp: the compensation of the call (inputs.Compensation). The eigensolver reads supplied grams or samples
-      rows. With a caller's basis or rank (0, 0) it is not launched.
+      rows. With a caller's basis it is not launched; with rank (0, 0) it runs only when qk_smoothing is enabled.
     """
     B, S, H, _ = q.shape
     NB = key_tiles(S)
     dev = q.device
     nsm = num_sms(dev)
     BH = B * H
-    rank, bases, gram_weight, rows_q, rows_k, map_rows, caller_basis, grams = comp
+    (
+        rank,
+        bases,
+        gram_weight,
+        rows_q,
+        rows_k,
+        map_rows,
+        caller_basis,
+        grams,
+        qk_smoothing,
+        k_mean,
+    ) = comp
     separate = bases == "separate"
     compensated = rank != (0, 0)
-    eig = compensated and caller_basis is None
+    eig = (compensated or qk_smoothing) and caller_basis is None
     gmax = buffers["gmax"]
     # the basis of the Q-residual term and the rows of Gq (gmax where a configuration reads neither); the basis of the
     # K-residual term and the rows of Gk go by address
@@ -327,9 +367,12 @@ def run(
     tensors += (gmax, ut_q, q_sfv, k_sfv)
     sizes = (*token_pitches(q, k, v), v_grid, qgrid, egrid, v_counted, nk)
     lens_addr = 0 if lens is None else lens.data_ptr()
+    records_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
+    k_mean_addr = k_mean.data_ptr() if (qk_smoothing and k_mean is not None) else 0
+    rot_t_addr = _transposed_rotation(dev).data_ptr() if qk_smoothing else 0
     pdl = pdl_enabled()
-    config = (rank, separate, eig, two_row_sets, rows_mode, pdl, grams is not None, qk)
-    values = (gram_weight, rows_k_addr, ut_k_addr, lens_addr)
+    config = (rank, separate, eig, two_row_sets, rows_mode, pdl, grams is not None, qk, qk_smoothing)
+    values = (gram_weight, rows_k_addr, ut_k_addr, lens_addr, records_addr, k_mean_addr, rot_t_addr)
 
     # the chain compiles per device and configuration (_make_host)
     def make():

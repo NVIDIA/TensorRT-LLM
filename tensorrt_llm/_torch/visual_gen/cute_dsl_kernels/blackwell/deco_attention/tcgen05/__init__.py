@@ -75,6 +75,11 @@ def qk_formats() -> tuple[str, ...]:
     return QK_FORMATS
 
 
+def supports_qk_smoothing() -> bool:
+    """Return whether this family supports fused K-smoothing + RMS Q/K equalization."""
+    return True
+
+
 def min_seq_len(pv: str) -> int:
     """Return the shortest sequence of the kernel of PV format pv: one token."""
     return 1
@@ -97,9 +102,12 @@ def workspace_size(
     rank: tuple[int, int],
     bases: str,
     qk: str = DEFAULT_QK,
+    qk_smoothing: bool = False,
 ) -> int:
     """Return the bytes of the workspace of one call of this shape, PV/QK format, rank and bases on `device`."""
-    return workspace_bytes(_KERNELS[pv].layout(b, s, h, rank, bases, num_sms(device), qk))
+    return workspace_bytes(
+        _KERNELS[pv].layout(b, s, h, rank, bases, num_sms(device), qk, qk_smoothing)
+    )
 
 
 def prepare(
@@ -115,7 +123,9 @@ def prepare(
     """Carve the buffers of a call from the workspace and fill the operands from raw q, k, v, on the current stream."""
     b, s, h, _ = q.shape
     kernel = _KERNELS[pv]
-    layout = kernel.layout(b, s, h, comp.rank, comp.bases, num_sms(q.device), qk)
+    layout = kernel.layout(
+        b, s, h, comp.rank, comp.bases, num_sms(q.device), qk, comp.qk_smoothing
+    )
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, kernel.basis(buffers, comp.bases), workspace, layout)

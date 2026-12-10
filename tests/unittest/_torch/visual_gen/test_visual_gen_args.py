@@ -543,6 +543,25 @@ class TestAttentionConfigQuantValidation:
                 ),
                 id="mxfp8_wide",
             ),
+            pytest.param(
+                dict(
+                    qk_dtype="mxfp8",
+                    q_channels=16,
+                    k_channels=16,
+                    basis="separate",
+                    qk_smoothing=True,
+                ),
+                id="mxfp8_separate_smoothing",
+            ),
+            pytest.param(
+                dict(
+                    qk_dtype="nvfp4",
+                    q_channels=0,
+                    k_channels=0,
+                    qk_smoothing=True,
+                ),
+                id="nvfp4_uncompensated_smoothing",
+            ),
         ],
     )
     def test_supported_quant_config_deco_attention(self, recipe: dict) -> None:

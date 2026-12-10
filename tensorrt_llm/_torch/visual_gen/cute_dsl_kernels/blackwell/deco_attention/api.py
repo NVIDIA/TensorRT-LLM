@@ -88,6 +88,11 @@ def qk_formats() -> tuple[str, ...]:
     return target.family().qk_formats()
 
 
+def supports_qk_smoothing() -> bool:
+    """Return whether fused K-smoothing + RMS Q/K equalization is supported on the current target."""
+    return target.family().supports_qk_smoothing()
+
+
 def max_comp_channels(qk: str = DEFAULT_QK) -> int:
     """Return the most compensation channels r_q + r_k of the current target for QK format `qk`."""
     family = target.family()
@@ -275,12 +280,19 @@ def workspace_size(
     *,
     bases: str = "shared",
     qk: str | None = None,
+    qk_smoothing: bool = False,
 ) -> int:
-    """Return the bytes of workspace that one call of this shape, PV/QK format, rank and bases needs on `device`."""
+    """Return the bytes of workspace that one call of this shape, PV/QK format, rank, bases and smoothing needs."""
     family, pv, qk = _family(pv, qk)
+    if not isinstance(qk_smoothing, bool):
+        raise ValueError(f"qk_smoothing must be a bool, got {qk_smoothing!r}")
+    if qk_smoothing and not family.supports_qk_smoothing():
+        raise ValueError("qk_smoothing is not supported on this GPU")
     rank, bases, _ = _terms(rank, bases, qk)
     _check_seq_len(family, pv, seq_len)
-    return family.workspace_size(batch, seq_len, heads, device, pv, rank, bases, qk)
+    return family.workspace_size(
+        batch, seq_len, heads, device, pv, rank, bases, qk, qk_smoothing
+    )
 
 
 def prepare(
@@ -297,6 +309,8 @@ def prepare(
     grams: torch.Tensor | None = None,
     basis: torch.Tensor | Basis | None = None,
     qk: str | None = None,
+    qk_smoothing: bool = False,
+    k_mean: torch.Tensor | None = None,
 ) -> Operands:
     """Run the preparation: write the operands of the attention into the workspace and return them (views into it).
 
@@ -336,6 +350,10 @@ def prepare(
               the draw for the same mask while its version counter matches. Inference tensors are sampled each time.
     """
     family, pv, qk = _family(pv, qk)
+    if not isinstance(qk_smoothing, bool):
+        raise ValueError(f"qk_smoothing must be a bool, got {qk_smoothing!r}")
+    if qk_smoothing and not family.supports_qk_smoothing():
+        raise ValueError("qk_smoothing is not supported on this GPU")
     rank, bases, q_weight = _terms(rank, bases, qk)
     shape, device = _check(None, None, token_views=True, q=q, k=k, v=v)
     _check_seq_len(family, pv, shape[1])
@@ -357,10 +375,13 @@ def prepare(
         )
     rows_q = rows_k = None
     compensated = rank != (0, 0)
+    needs_stats = compensated or qk_smoothing
+    if k_mean is not None and (not qk_smoothing or grams is None):
+        raise ValueError("k_mean is only used when both qk_smoothing and grams are given")
     if grams is not None:
-        if not compensated or rows is not None or basis is not None:
+        if not needs_stats or rows is not None or basis is not None:
             raise ValueError(
-                "grams requires compensation channels and cannot be combined with rows or basis"
+                "grams requires compensation channels or qk_smoothing and cannot be combined with rows or basis"
             )
         gram_shape = (2, shape[0], shape[2], HEAD_DIM, HEAD_DIM)
         if not _read_in_place(grams, torch.float32, device) or tuple(grams.shape) != gram_shape:
@@ -374,11 +395,20 @@ def prepare(
             and workspace_start < gram_start + grams.nbytes
         ):
             raise ValueError("grams overlaps the preparation workspace")
+        if qk_smoothing:
+            km_shape = (shape[0], shape[2], HEAD_DIM)
+            if k_mean is None or not _read_in_place(k_mean, torch.float32, device) or tuple(k_mean.shape) != km_shape:
+                raise ValueError(
+                    f"qk_smoothing with grams requires k_mean as a contiguous FP32 tensor {km_shape} "
+                    f"on {device} at a 16-byte aligned address"
+                )
     elif basis is not None:
         if not compensated:
             raise ValueError(f"rank {rank} has no compensation channels and takes no basis")
+        if qk_smoothing:
+            raise ValueError("qk_smoothing cannot be combined with a caller-supplied basis")
         basis = _basis_tensors(basis, bases, shape, device)
-    elif compensated:
+    elif needs_stats:
         if rows is None:
             rows_q = rows_k = sample_rows(shape[1], device, rank=rank)
         elif isinstance(rows, (tuple, list)):
@@ -397,7 +427,9 @@ def prepare(
     elif rows is not None:
         raise ValueError(f"rank {rank} has no compensation channels and takes no rows")
     map_rows = rows_q is not None and rows is None and lens is not None
-    comp = Compensation(rank, bases, q_weight, rows_q, rows_k, map_rows, basis, grams)
+    comp = Compensation(
+        rank, bases, q_weight, rows_q, rows_k, map_rows, basis, grams, qk_smoothing, k_mean
+    )
     buffers = family.prepare(q, k, v, workspace, pv, lens, comp, qk)
     if compensated and basis is None:
         basis = family.basis(buffers, pv, bases)

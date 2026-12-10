@@ -57,6 +57,8 @@ class Compensation(NamedTuple):
     basis         None, or the caller's basis, which the kernels read in place: no eigensolver runs and the rows are
                   not read
     grams         None, or contiguous FP32 [2, B, H, 128, 128] containing the unnormalized Gq and Gk
+    qk_smoothing  whether fused K-smoothing + RMS Q/K channel equalization is enabled
+    k_mean        None, or contiguous FP32 [B, H, 128] weighted mean of K paired with caller-supplied grams
     """
 
     rank: tuple[int, int]
@@ -67,6 +69,8 @@ class Compensation(NamedTuple):
     map_rows: bool
     basis: Basis | None
     grams: torch.Tensor | None = None
+    qk_smoothing: bool = False
+    k_mean: torch.Tensor | None = None
 
 
 def rank_pair(
@@ -484,6 +488,122 @@ def modality_grams(
         return out
 
 
+@triton.jit(do_not_specialize=["budget", "seq_len", "visual_weight", "other_weight"])
+def _modality_k_mean_kernel(
+    x,
+    row_indices,
+    non_visual_counts,
+    valid_counts,
+    out,
+    budget,
+    seq_len,
+    heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    stride_b,
+    stride_s,
+    stride_h,
+    stride_d,
+    per_sample: tl.constexpr,
+    visual_weight,
+    other_weight,
+    block_rows: tl.constexpr,
+):
+    bh = tl.program_id(0).to(tl.int64)
+    batch, head = bh // heads, bh % heads
+    sample = batch if per_sample else 0
+    non_visual_count = tl.load(non_visual_counts + sample)
+    visual_count = tl.minimum(tl.load(valid_counts + sample) - non_visual_count, budget)
+    rows = row_indices + sample * seq_len
+    x += batch * stride_b + head * stride_h
+    cols = tl.arange(0, head_dim)
+    visual_scale = tl.where(non_visual_count > 0, visual_weight, 1.0)
+    other_scale = tl.where(visual_count > 0, other_weight, 1.0)
+
+    v_sum = tl.zeros((head_dim,), dtype=tl.float32)
+    v_cnt = tl.where(visual_scale == 0.0, 0, visual_count)
+    for start in range(0, v_cnt, block_rows):
+        slot = start + tl.arange(0, block_rows)
+        tok = tl.load(rows + non_visual_count + slot, mask=slot < v_cnt, other=0).to(tl.int64)
+        vals = tl.load(
+            x + tok[:, None] * stride_s + cols[None, :] * stride_d,
+            mask=slot[:, None] < v_cnt,
+            other=0,
+        ).to(tl.float32)
+        v_sum += tl.sum(vals, axis=0)
+
+    o_sum = tl.zeros((head_dim,), dtype=tl.float32)
+    o_cnt = tl.where(other_scale == 0.0, 0, non_visual_count)
+    for start in range(0, o_cnt, block_rows):
+        slot = start + tl.arange(0, block_rows)
+        tok = tl.load(rows + slot, mask=slot < o_cnt, other=0).to(tl.int64)
+        vals = tl.load(
+            x + tok[:, None] * stride_s + cols[None, :] * stride_d,
+            mask=slot[:, None] < o_cnt,
+            other=0,
+        ).to(tl.float32)
+        o_sum += tl.sum(vals, axis=0)
+
+    mean = v_sum * (visual_scale / tl.maximum(visual_count, 1))
+    mean += o_sum * (other_scale / tl.maximum(non_visual_count, 1))
+    tl.store(out + bh * head_dim + cols, mean)
+
+
+def modality_k_mean(
+    k: torch.Tensor,
+    token_tags: torch.Tensor,
+    tokens: torch.Tensor | None,
+    *,
+    k_rows: int,
+    visual_weight: float = VISUAL_WEIGHT,
+) -> torch.Tensor:
+    """Return the modality-weighted FP32 mean of K in input coordinates, contiguous [B, H, 128].
+
+    Uses the same visual draw and visual_weight / (1 - visual_weight) weighting as modality_grams.
+    """
+    if type(visual_weight) not in (int, float) or not 0.0 <= visual_weight <= 1.0:
+        raise ValueError(f"visual_weight must be a number between 0 and 1, got {visual_weight!r}")
+    if k.ndim != 4 or k.shape[-1] != HEAD_DIM:
+        raise ValueError(f"k must have shape [B,S,H,{HEAD_DIM}]")
+    if not k.is_cuda or k.dtype != torch.bfloat16:
+        raise ValueError("k must be a bfloat16 CUDA tensor")
+    batch, seq_len, heads, dim = k.shape
+    if token_tags.numel() != seq_len:
+        raise ValueError(f"token_tags must hold {seq_len} tags, got {tuple(token_tags.shape)}")
+    if tokens is not None and (tokens.dtype != torch.bool or tokens.shape != (batch, seq_len)):
+        raise ValueError(f"tokens must be a bool tensor of shape {(batch, seq_len)}")
+    if type(k_rows) is not int or k_rows < 0:
+        raise ValueError("k_rows must be a nonnegative integer visual row budget")
+    capture_graph(k.device)
+    out = torch.zeros((batch, heads, dim), dtype=torch.float32, device=k.device)
+    if not k.numel():
+        return out
+    visual_weight = float(visual_weight)
+    other_weight = 1.0 - visual_weight
+    with torch.cuda.device(k.device):
+        rows, non_visual, valid = _ordered_rows(token_tags, tokens, k.device)
+        stride_b, stride_s, stride_h, stride_d = k.stride()
+        _modality_k_mean_kernel[(batch * heads,)](
+            k,
+            rows,
+            non_visual,
+            valid,
+            out,
+            min(k_rows, seq_len),
+            seq_len,
+            heads,
+            dim,
+            stride_b,
+            stride_s,
+            stride_h,
+            stride_d,
+            tokens is not None,
+            visual_weight,
+            other_weight,
+            32,
+        )
+    return out
+
+
 def basis_inputs(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -495,19 +615,21 @@ def basis_inputs(
     q_rate: float,
     k_rate: float,
     min_rows: int,
+    qk_smoothing: bool = False,
 ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None]:
     """Return the rows and grams arguments of prepare for a call. One of the two is None.
 
     A tagged sequence gets modality-weighted Grams from modality_grams at VISUAL_WEIGHT. An untagged sequence gets
     sampled rows from sample_rows. The rows are one draw when Q and K have equal sample budgets and a pair of draws
-    otherwise. Both results are None without compensation channels.
+    otherwise. Both results are None without compensation channels unless qk_smoothing is enabled.
 
     * rank is the rank (r_q, r_k) that rank_pair returns.
     * tokens is the caller's mask [B, S], or None. The sampler keeps its last draws by mask identity and version.
     * valid_seq_lens is the int32 [B] count of leading tokens per sample on the q device, or None without a mask.
     * q_rate, k_rate and min_rows give the sample budgets of Q and K as in sample_count. min_rows is capped at S.
+    * qk_smoothing: when True, still draws rows (or Grams for tagged sequences) even for rank (0, 0).
     """
-    if rank == (0, 0):
+    if rank == (0, 0) and not qk_smoothing:
         return None, None
     seq_len = q.shape[1]
     min_rows = min(min_rows, seq_len)

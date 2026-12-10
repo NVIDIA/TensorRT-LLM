@@ -49,6 +49,11 @@ MXFP8_COMP_CHANNELS = 64
 # and a body half: multiplying residual by 4 and body by 1/4 aligns both halves inside one UE8M0 block without error.
 MXFP8_BALANCE_BOOST = 4.0
 MXFP8_BALANCE_SHRINK = 0.25
+# Fused Q/K smoothing (prepare: qk_smoothing=True): K is centered by its sampled mean m, then channel c of Q is
+# multiplied and channel c of (K - m) divided by d_c = clamp(sqrt(rms(K_c - m_c) / rms(Q_c)), 1 / MAX_FACTOR,
+# MAX_FACTOR). Dead channels where both RMS magnitudes are below MIN_RMS keep d_c = 1.
+QK_SMOOTHING_MIN_RMS = 1.0e-6
+QK_SMOOTHING_MAX_FACTOR = 32.0
 QK_ROW_BYTES = 128  # a packed token row of NVFP4 Q' / K': room for 256 E2M1 codes
 # The bases kinds of the two compensation terms: "shared", the leading eigenvectors of one weighted sum of the Gram
 # matrices of Q and K; "separate", each term on the leading eigenvectors of the other operand's Gram matrix

@@ -1875,3 +1875,51 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(eager, captured)
+
+    # Fused qk_smoothing + separate bases: works across NVFP4/MXFP8, (0, 0), tags, and CUDA graphs,
+    # and cuts error on strongly asymmetric DC+AC outlier channels.
+    q_out = q.clone()
+    k_out = k.clone()
+    q_out[..., 51] *= 0.02
+    k_out[..., 51] = k_out[..., 51] * 8.0 + 120.0
+    tags = torch.zeros(q.shape[1], dtype=torch.int64, device=device)
+    tags[-128:] = 1
+    for qk_dtype, rank, basis_kind in (
+        ("nvfp4", (0, 0), "shared"),
+        ("nvfp4", (32, 32), "separate"),
+        ("mxfp8", (0, 0), "shared"),
+        ("mxfp8", (16, 16), "separate"),
+    ):
+        cfg_off = DeCoQuantAttentionConfig(
+            qk_dtype=qk_dtype, v_dtype="fp8", q_channels=rank[0], k_channels=rank[1], basis=basis_kind
+        )
+        cfg_on = DeCoQuantAttentionConfig(
+            qk_dtype=qk_dtype,
+            v_dtype="fp8",
+            q_channels=rank[0],
+            k_channels=rank[1],
+            basis=basis_kind,
+            qk_smoothing=True,
+        )
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q_out[:1, :800].transpose(1, 2).float(),
+            k_out[:1, :800].transpose(1, 2).float(),
+            v[:1, :800].transpose(1, 2).float(),
+        ).transpose(1, 2)
+        out_off = _backend(num_heads, cfg_off).forward(
+            q_out, k_out, v, key_padding_mask=mask, token_tags=tags
+        )
+        attn_on = _backend(num_heads, cfg_on)
+        out_on = attn_on.forward(q_out, k_out, v, key_padding_mask=mask, token_tags=tags)
+        assert torch.equal(out_on[0, 800:], torch.zeros_like(out_on[0, 800:]))
+        err_off = float((out_off[:1, :800].float() - ref).norm() / ref.norm())
+        err_on = float((out_on[:1, :800].float() - ref).norm() / ref.norm())
+        assert err_on < 0.5 * err_off, f"{qk_dtype} {rank} {basis_kind}: {err_off} -> {err_on}"
+        if qk_dtype == "mxfp8" and rank == (16, 16):
+            torch.cuda.synchronize()
+            g_sm = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_sm):
+                cap_sm = attn_on.forward(q_out, k_out, v, key_padding_mask=mask, token_tags=tags)
+            g_sm.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out_on, cap_sm)
