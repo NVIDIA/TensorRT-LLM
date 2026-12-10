@@ -450,7 +450,7 @@ NATIVE_ROOT = "tensorrt_llm"
 
 
 def native_artifacts(repo: str | Path) -> list[str]:
-    """Git-ignored entries directly under ``tensorrt_llm/`` in ``repo``: the native build."""
+    """Git-ignored entries under ``tensorrt_llm/`` in ``repo``: the native build and generated protos."""
     out = git_checked(
         Path(repo),
         *("ls-files", "--others", "--ignored", "--exclude-standard", "--directory"),
@@ -460,9 +460,10 @@ def native_artifacts(repo: str | Path) -> list[str]:
     found = []
     for line in out.splitlines():
         parts = line.strip().rstrip("/").split("/")
-        if len(parts) == 2 and parts[0] == NATIVE_ROOT and parts[1] != "__pycache__":
-            if not parts[1].endswith(".egg-info"):
-                found.append("/".join(parts))
+        if parts[0] != NATIVE_ROOT or "__pycache__" in parts or parts[-1].endswith(".egg-info"):
+            continue
+        if len(parts) == 2 or parts[-1] == "_generated":
+            found.append("/".join(parts))
     return found
 
 

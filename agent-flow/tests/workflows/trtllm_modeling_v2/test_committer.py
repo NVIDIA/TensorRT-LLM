@@ -13,7 +13,6 @@ import hashlib
 import subprocess
 
 import pytest
-
 from agent_flow.workflows.trtllm_modeling_v2.infra.git import CommitPolicy, audit_commits
 
 
@@ -105,3 +104,40 @@ def test_a_file_whose_owner_alone_changed_is_not_a_change(repo):
     assert git_output(repo, "status", "--porcelain", "--untracked-files=all") == ""
     (repo / "seed.txt").write_text("edited\n")
     assert git_output(repo, "status", "--porcelain", "--untracked-files=all") == " M seed.txt\n"
+
+
+def test_link_native_includes_nested_generated_bindings(repo, tmp_path):
+    """Build-generated protobuf packages under tracked subpackages reach snapshots and worktrees."""
+    from agent_flow.workflows.trtllm_modeling_v2.infra.git import link_native, native_artifacts
+
+    (repo / ".gitignore").write_text(
+        "tensorrt_llm/libs/\n"
+        "tensorrt_llm/bindings.*.so\n"
+        "tensorrt_llm/contracts/engine/v1/_generated\n"
+        "__pycache__/\n"
+        "*.egg-info/\n"
+    )
+    _commit_raw(
+        repo,
+        "pkg\n\nSigned-off-by: Test <t@example.invalid>",
+        "tensorrt_llm/contracts/engine/v1/bindings.py",
+    )
+    (repo / "tensorrt_llm" / "libs").mkdir(parents=True)
+    (repo / "tensorrt_llm" / "bindings.cpython-312.so").write_bytes(b"so")
+    gen = repo / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
+    gen.mkdir(parents=True)
+    (gen / "disagg_pb2.py").write_text("X = 1\n")
+    (repo / "tensorrt_llm" / "contracts" / "__pycache__").mkdir()
+
+    assert set(native_artifacts(repo)) == {
+        "tensorrt_llm/libs",
+        "tensorrt_llm/bindings.cpython-312.so",
+        "tensorrt_llm/contracts/engine/v1/_generated",
+    }
+
+    tree = tmp_path / "tree"
+    (tree / "tensorrt_llm" / "contracts" / "engine" / "v1").mkdir(parents=True)
+    link_native(repo, tree)
+    assert (
+        tree / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated" / "disagg_pb2.py"
+    ).is_file()
