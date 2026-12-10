@@ -83,6 +83,7 @@ l0_cpu:
   - unittest/_torch/distributed
   # -m cpu_only selects only the marked tests here; the directory's GPU tests stay on l0_b200.
   - unittest/_torch/kv_cache_compression
+  - unittest/_torch/modeling_v2/models/nemotron_h
   # The qwen4_exp FP8 target's cpu_only tests; this stage runs -m cpu_only, so the directory's
   # GPU tests are left to l0_b300's modeling_v2 entry.
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default

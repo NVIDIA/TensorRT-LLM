@@ -856,8 +856,9 @@ def should_skip_megamoe_cutedsl(
     """Check MegaMoECuteDsl-specific constraints for the generic MoE test matrix.
 
     Mirrors :func:`should_skip_megamoe_deepgemm` but applies to the
-    CuteDSL variant: NVFP4 + bfloat16 + 32-aligned hidden + 16-aligned
-    intermediate. Multi-rank coverage runs through the kernel's own
+    CuteDSL leaves: NVFP4 + bfloat16 + 32-aligned hidden + 16-aligned
+    intermediate, or unquantized BF16 + 64-aligned hidden and intermediate.
+    Multi-rank coverage runs through the kernel's own
     cuMem-based symmetric-memory provider (``MegaMoeSymmMemProvider``)
     rather than the host ``Communication.dispatch`` strategies, so the
     only sanctioned ``comm_method`` value here is the explicit
@@ -872,6 +873,9 @@ def should_skip_megamoe_cutedsl(
 
     if not torch.cuda.is_available():
         return "MegaMoECuteDsl requires CUDA"
+
+    if quant_algo is None and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        return "BF16 MegaMoECuteDsl requires SM100 or SM103"
 
     ok, reason = is_megamoe_cute_dsl_runtime_available()
     if not ok:
@@ -891,8 +895,8 @@ def should_skip_megamoe_cutedsl(
     if parallel_mode is not None and parallel_mode not in ("DEP", "TEP"):
         return f"MegaMoECuteDsl is EP-only; got parallel_mode={parallel_mode}"
 
-    if quant_algo != QuantAlgo.NVFP4:
-        return f"MegaMoECuteDsl only supports NVFP4 (got quant_algo={quant_algo})."
+    if quant_algo not in (QuantAlgo.NVFP4, None):
+        return f"MegaMoECuteDsl only supports NVFP4 and unquantized BF16 (got quant_algo={quant_algo})."
 
     if dtype is not None and dtype != torch.bfloat16:
         return f"MegaMoECuteDsl only supports bfloat16 activations (got dtype={dtype})."
@@ -903,7 +907,16 @@ def should_skip_megamoe_cutedsl(
     if parallel_mode == "TEP" and not swiglu_gptoss_style:
         return "MegaMoECuteDsl supports TEP only for bias-free MiniMax-style SwigluBias"
 
-    if model_config is not None:
+    if model_config is not None and quant_algo is None:
+        # The BF16 leaf keeps FC1 (K = hidden) and FC2 (K = intermediate) on
+        # whole 64-element MMA K tiles (TrtllmCutedslMegaMoeBf16Impl.can_implement).
+        for name, size in (
+            ("hidden_size", model_config.hidden_size),
+            ("intermediate_size", model_config.intermediate_size),
+        ):
+            if size % 64 != 0:
+                return f"MegaMoECuteDsl BF16 requires {name} % 64 == 0; got {name}={size}"
+    elif model_config is not None:
         hidden_size = model_config.hidden_size
         intermediate_size = model_config.intermediate_size
         # ProblemDesc.__post_init__ in upstream mega_runner.py:312-339:
@@ -1514,10 +1527,11 @@ def should_skip_to_accelerate_ci(
         return None
 
     # --- Rule 0: Skip gated and unquantized (quant=None) for most backends ---
-    # Keep TRTLLM BF16, and CuteDSL BF16 with locality domain for the dedicated
-    # locality domain backend matrix.
+    # Keep TRTLLM BF16, CuteDSL BF16 with locality domain for the dedicated
+    # locality domain backend matrix, and the MegaMoE CuteDSL BF16 leaf, which
+    # is its own kernel path rather than a format of a shared one.
     keeps_unquantized_bf16_coverage = dtype == torch.bfloat16 and (
-        backend_type == MoeTestFamily.TRTLLM
+        backend_type in (MoeTestFamily.TRTLLM, MoeTestFamily.MEGAMOE_CUTEDSL)
         or (backend_type == MoeTestFamily.CUTEDSL and enable_locality_domains)
     )
     if (

@@ -622,6 +622,11 @@ nvidia/Nemotron-Ultra-V3:
     kv_cache_quant_algo: FP8
     spec_dec_algo: MTP
     accuracy: 94.655
+  # BF16 Ultra measured with the built-in implementation at TP8/EP8.
+  - accuracy: 94.769
+  # BF16 weights with FP8 KV cache at TP8/EP2.
+  - kv_cache_quant_algo: FP8
+    accuracy: 94.655
 nvidia/Nemotron-3.5-Lightning:
   - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: FP8

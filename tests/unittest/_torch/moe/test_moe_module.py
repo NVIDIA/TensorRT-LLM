@@ -296,6 +296,7 @@ def _create_model_config(
     num_slots=-1,
     layer_updates_per_iter=-1,
     max_num_tokens=None,
+    moe_max_num_tokens=None,
 ):
     """Create PretrainedConfig and ModelConfig for MoE testing."""
     pretrained_config = PretrainedConfig()
@@ -324,6 +325,8 @@ def _create_model_config(
     )
     if max_num_tokens is not None:
         kwargs["max_num_tokens"] = max_num_tokens
+    if moe_max_num_tokens is not None:
+        kwargs["moe_max_num_tokens"] = moe_max_num_tokens
 
     return ModelConfig(**kwargs)
 
@@ -489,6 +492,8 @@ def _test_moe_worker(
     simulate_sm89_scale_loading: bool = False,
     quant_test_family: Optional[MoeTestFamily] = None,
     expected_tuned_ops: tuple[str, ...] = (),
+    moe_max_num_tokens: Optional[int] = None,
+    allow_backend_degradation: bool = True,
 ):
     """
     Test MoE module worker function.
@@ -510,6 +515,10 @@ def _test_moe_worker(
         quant_test_family: Selects the quantized test inputs and numerical reference.
         expected_tuned_ops: Operations whose tactics the inference forward must read
                             from the case's in-memory tuning cache.
+        moe_max_num_tokens: Tokens per rank of one MoE launch; a forward over
+                            more runs in chunks (default: ModelConfig's).
+        allow_backend_degradation: Whether ``create_moe`` may fall back from
+                                   ``moe_backend`` to another backend.
     """
     env_key = "TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL"
     old_sync_protocol = os.environ.get(env_key)
@@ -540,6 +549,8 @@ def _test_moe_worker(
             simulate_sm89_scale_loading=simulate_sm89_scale_loading,
             quant_test_family=quant_test_family,
             expected_tuned_ops=expected_tuned_ops,
+            moe_max_num_tokens=moe_max_num_tokens,
+            allow_backend_degradation=allow_backend_degradation,
         )
     except Exception:
         traceback.print_exc()
@@ -576,6 +587,8 @@ def _test_moe_worker_impl(
     simulate_sm89_scale_loading: bool = False,
     quant_test_family: Optional[MoeTestFamily] = None,
     expected_tuned_ops: tuple[str, ...] = (),
+    moe_max_num_tokens: Optional[int] = None,
+    allow_backend_degradation: bool = True,
 ):
     """Actual implementation of _test_moe_worker."""
     # Default routing logits dtype to model dtype if not specified
@@ -685,6 +698,7 @@ def _test_moe_worker_impl(
             num_slots=num_slots,
             layer_updates_per_iter=layer_updates_per_iter,
             max_num_tokens=test_max_num_tokens,
+            moe_max_num_tokens=moe_max_num_tokens,
         )
 
         # Create MoE load balancer
@@ -718,9 +732,12 @@ def _test_moe_worker_impl(
                     else DEFAULT_MOE_ACTIVATION
                 ),
                 weight_loading_mode=weight_loading_mode,
+                allow_backend_degradation=allow_backend_degradation,
             ) as fused_moe,
         ):
             assert type(fused_moe.backend).descriptor.impl_id == impl_id
+            if moe_max_num_tokens is not None:
+                assert fused_moe.moe_max_num_tokens == moe_max_num_tokens
             # Direct construction: no host post-init to allocate for us, and
             # the branch below reads the backend's quant_method shapes.
             fused_moe.create_weights()
@@ -1290,7 +1307,7 @@ def should_skip_MegaMoECuteDsl(
     """Check MegaMoECuteDsl constraints for module-level multi-GPU tests.
 
     Mirrors :func:`should_skip_MegaMoEDeepGemm` but applies to the
-    NVFP4 CuteDSL variant: the kernel owns cross-rank exchange via
+    CuteDSL leaves (NVFP4, unquantized BF16): the kernel owns cross-rank exchange via
     ``MegaMoeSymmMemProvider``, so any forced host comm method is
     rejected. Multi-GPU coverage is limited to EP-shard routing
     (``DEP`` / ``TEP``) and routing methods exercised elsewhere in
@@ -1940,6 +1957,43 @@ def test_a_tactic_builds_the_implementation_it_names(moe_tactic: str):
         assert type(moe.backend).descriptor.impl_id == "trtllm.cutlass.grouped_gemm.none"
 
 
+@pytest.mark.parametrize(
+    "seq_len, moe_max_num_tokens",
+    [
+        pytest.param(301, 256, id="2_chunks"),
+        pytest.param(600, 256, id="3_chunks"),
+    ],
+)
+def test_configurable_moe_single_gpu_megamoe_cutedsl_chunked(seq_len: int, moe_max_num_tokens: int):
+    """NVFP4 MegaMoE CuteDSL over more tokens than ``moe_max_num_tokens``.
+
+    The forward runs as ceil(seq_len / moe_max_num_tokens) launches that the
+    scheduler concatenates after the last one, while every launch of the leaf
+    returns rows of the combine buffer the next launch rewrites. No backend
+    degradation, so the layer is MegaMoE's or the test fails.
+    """
+    impl_id = get_test_impl_id(MoeTestFamily.MEGAMOE_CUTEDSL, QuantAlgo.NVFP4)
+    model_config = MoeModelConfig(num_experts=8, top_k=2, hidden_size=512, intermediate_size=512)
+    skip_reason = get_quick_skip_reason(
+        impl_id,
+        QuantAlgo.NVFP4,
+        torch.bfloat16,
+        model_config,
+        routing_method_cls=RenormalizeMoeRoutingMethod,
+    )
+    if skip_reason:
+        pytest.skip(skip_reason)
+    _test_moe_worker(
+        impl_id=impl_id,
+        dtype=torch.bfloat16,
+        quant_algo=QuantAlgo.NVFP4,
+        model_config=model_config,
+        seq_len=seq_len,
+        moe_max_num_tokens=moe_max_num_tokens,
+        allow_backend_degradation=False,
+    )
+
+
 # ============================================================================
 # FP32 Routing Bias Tests
 # ============================================================================
@@ -2280,6 +2334,14 @@ MULTI_GPU_TEST_PARAMS += _generate_focused_multi_gpu_test_params(
 MULTI_GPU_TEST_PARAMS += _generate_focused_multi_gpu_test_params(
     backend_type=MoeTestFamily.MEGAMOE_CUTEDSL,
     quant_algo=QuantAlgo.NVFP4,
+    parallel_modes=MEGAMOE_PARALLEL_MODES,
+    comm_methods=[MEGAMOE_IGNORE_COMM_METHOD],
+    should_skip_fn=should_skip_MegaMoECuteDsl,
+)
+# The unquantized BF16 leaf of the same backend (SM100/SM103).
+MULTI_GPU_TEST_PARAMS += _generate_focused_multi_gpu_test_params(
+    backend_type=MoeTestFamily.MEGAMOE_CUTEDSL,
+    quant_algo=None,
     parallel_modes=MEGAMOE_PARALLEL_MODES,
     comm_methods=[MEGAMOE_IGNORE_COMM_METHOD],
     should_skip_fn=should_skip_MegaMoECuteDsl,
@@ -2962,7 +3024,9 @@ def _generate_megamoe_eplb_test_params(
     shared-staging tensors registered by their quantization method, so slot
     migration replaces all derived state atomically alongside the raw
     weights + scales. Only the backend/quant enum and capability skip hook
-    differ between DeepGemm (W4A8_MXFP4_MXFP8) and CuteDsl (NVFP4).
+    differ between DeepGemm (W4A8_MXFP4_MXFP8) and CuteDsl (NVFP4, and
+    unquantized BF16, whose kernel reads the standard ``w3_w1_weight`` /
+    ``w2_weight`` the unquantized method stages for migration).
 
     The comm method is hardcoded to the ``IGNORE`` sentinel: the fused
     kernel owns dispatch/combine, so the harness must pop
@@ -3067,6 +3131,12 @@ EPLB_TEST_PARAMS = (
     + _generate_megamoe_eplb_test_params(
         backend_type=MoeTestFamily.MEGAMOE_CUTEDSL,
         quant_algo=QuantAlgo.NVFP4,
+        should_skip_fn=should_skip_MegaMoECuteDsl,
+    )
+    # The unquantized BF16 leaf declares EPLB support too (SM100/SM103).
+    + _generate_megamoe_eplb_test_params(
+        backend_type=MoeTestFamily.MEGAMOE_CUTEDSL,
+        quant_algo=None,
         should_skip_fn=should_skip_MegaMoECuteDsl,
     )
 )

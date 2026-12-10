@@ -79,6 +79,7 @@ l0_b300:
   - unittest/_torch/modules/test_expert_l2_prefetch.py
   - unittest/_torch/modules/test_inproj_ba_splitk.py
   - unittest/_torch/modules/test_gate_add_rmsnorm_fp8.py
+  - unittest/_torch/moe/test_megamoe_cute_dsl_bf16.py -k "ep1 or cutlass"
   # ------------- MoE ---------------
   # Before merge these run on B300 and not on B200 (l0_b200), which runs them post-merge;
   # their kernels are the sm_100f ones SM100 and SM103 share. CUTLASS, and the SM-agnostic
