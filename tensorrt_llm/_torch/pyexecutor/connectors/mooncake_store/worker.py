@@ -1414,7 +1414,19 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         loads = list(metadata.loads)
         metadata.loads.clear()
         if self._codec is not None:
-            self._load_encoded(loads, stream)
+            transfer_start = time.perf_counter()
+            failed_requests, num_failed_pages, first_failure, loaded_bytes, store_calls, total = (
+                self._load_encoded(loads, stream, recover=self._recover_failed_loads)
+            )
+            if self._load_stats is not None and total:
+                self._load_stats.record(
+                    time.perf_counter() - transfer_start,
+                    pages=total,
+                    batches=store_calls,
+                    loaded_bytes=loaded_bytes,
+                    failed_pages=num_failed_pages,
+                )
+            self._restart_failed_loads(failed_requests, num_failed_pages, first_failure)
             return
 
         # Per-phase times of this load, collected only when stats are on.
@@ -1478,23 +1490,33 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 phases=phases,
                 failed_pages=num_failed_pages,
             )
-        if failed_requests:
-            # The executor takes these requests out of the batch and restarts
-            # them; see `take_failed_load_requests`. Nothing of theirs is
-            # computed this pass, so their saves leave the bound metadata now:
-            # `wait_for_save` would otherwise read pages the executor has freed,
-            # or another request has since filled, and publish them under the
-            # failed request's valid keys.
-            self.drop_bound_saves(failed_requests)
-            self._failed_load_requests.update(failed_requests)
-            logger.warning(
-                f"mooncake-store rank {self._rank} failed to load {num_failed_pages} page(s) "
-                f"for {len(failed_requests)} request(s); they restart without the offered "
-                f"prefix. First failure: {first_failure!r}"
-            )
+        self._restart_failed_loads(failed_requests, num_failed_pages, first_failure)
         logger.debug(f"mooncake-store rank {self._rank} loaded {total_pages} pages")
 
-    def _load_encoded(self, transfers: Sequence[RequestTransfers], stream: Any) -> None:
+    def _restart_failed_loads(
+        self, failed_requests: Set[int], num_failed_pages: int, first_failure: Optional[str]
+    ) -> None:
+        """Hand the requests a synchronous load could not fill back for a restart.
+
+        The executor takes these requests out of the batch and restarts them;
+        see `take_failed_load_requests`. Nothing of theirs is computed this
+        pass, so their saves leave the bound metadata now: `wait_for_save`
+        would otherwise read pages the executor has freed, or another request
+        has since filled, and publish them under the failed request's valid keys.
+        """
+        if not failed_requests:
+            return
+        self.drop_bound_saves(failed_requests)
+        self._failed_load_requests.update(failed_requests)
+        logger.warning(
+            f"mooncake-store rank {self._rank} failed to load {num_failed_pages} page(s) "
+            f"for {len(failed_requests)} request(s); they restart without the offered "
+            f"prefix. First failure: {first_failure!r}"
+        )
+
+    def _load_encoded(
+        self, transfers: Sequence[RequestTransfers], stream: Any, *, recover: bool
+    ) -> Tuple[Set[int], int, Optional[str], int, int, int]:
         """Read encoded pages into the arena, then decode them into their GPU slots.
 
         Decoding runs on this worker's load stream once the cache's allocation
@@ -1507,14 +1529,31 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         while the GPU decodes the previous batch out of the other. A half is
         reused only after the decode that read it has finished.
 
-        Any failed page is fatal: the decode path has no per-request restart.
-        A failure that does not rule out a native write still landing in the
-        arena, or a store call that raised, also marks the worker unsettled, so
-        `shutdown` keeps the store and the arena; see `_unsettled_write`.
+        A page the pool answered missing before any transfer is handed back, as
+        on the raw path, when `recover` is set: its request's pages are neither
+        decoded nor read any further, since the request restarts and recomputes
+        them. Any other failed page is fatal. One that does not rule out a
+        native write still landing in the arena, or a store call that raised,
+        also marks the worker unsettled, so `shutdown` keeps the store and the
+        arena; see `_unsettled_write`.
+
+        Args:
+            transfers: The pages to load, per request.
+            stream: The executor's stream, which waits for the last decode.
+            recover: Whether a missing page is handed back rather than raised.
+
+        Returns:
+            The requests that lost a page, how many pages were lost, the first
+            missing key, the bytes that landed, the store calls made, and the
+            pages asked for.
+
+        Raises:
+            RuntimeError: On a failed page that cannot be handed back.
         """
         items = self._resolve_pages(transfers)
+        failed_requests: Set[int] = set()
         if not items:
-            return
+            return failed_requests, 0, None, 0, 0, 0
         fence = self.get_allocation_fence()
         if fence is None:
             raise RuntimeError(
@@ -1522,61 +1561,112 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 "it could decode into pages earlier GPU work still owns. The KV cache "
                 "manager must offer wait_allocation_fences; KVCacheManagerV2 does."
             )
+        # A GPU page belongs to one request, so this names the owner of every
+        # page a batch holds, in the arena and in the decode alike.
+        owner_of: Dict[Tuple[int, int], int] = {
+            (page.layer_group_id, page.page_index): entry.request_id
+            for entry in transfers
+            for page in entry.pages
+        }
+        item_owners = [owner_of[(layer_group_id, page)] for _, layer_group_id, page in items]
+        owner_by_key_position: List[int] = []
+        num_failed_pages = 0
+        first_failure: Optional[str] = None
+        loaded_bytes = 0
+        store_calls = 0
         decode_stream = self._load_stream
         handle = _stream_handle(decode_stream)
         arena = self._load_arena
         half = arena.capacity // 2
         fenced = False
         last = None
+        position = 0
         try:
             for index, batch in enumerate(
                 plan_encoded_batches(items, self._codec.page_bytes, 0, half, self._batch_size)
             ):
+                owner_by_key_position = item_owners[position : position + len(batch.keys)]
+                position += len(batch.keys)
+                # Pages of a request that already lost one are not read again.
+                wanted = [
+                    offset
+                    for offset, owner in enumerate(owner_by_key_position)
+                    if owner not in failed_requests
+                ]
+                if not wanted:
+                    continue
                 which = index % 2
                 host_base = arena.base + which * half
                 device_base = arena.device_base + which * half
                 _wait_event(self._load_half_ready[which])
+                keys = [batch.keys[offset] for offset in wanted]
+                sizes = [batch.sizes[offset] for offset in wanted]
+                store_calls += 1
                 try:
                     results = self._store.batch_get_into_multi_buffers(
-                        batch.keys,
-                        [[host_base + address] for address in batch.addresses],
-                        [[size] for size in batch.sizes],
+                        keys,
+                        [[host_base + batch.addresses[offset]] for offset in wanted],
+                        [[size] for size in sizes],
                     )
                 except BaseException:
                     # Whether the store submitted a transfer before raising is
                     # unknown, so it may still write into this half.
                     self._mark_unsettled_write()
                     raise
+                if len(results) != len(keys):
+                    # Which pages landed is unknowable, so none of them counts.
+                    self._mark_unsettled_write()
+                    raise RuntimeError(
+                        f"mooncake-store answered {len(results)} results for {len(keys)} "
+                        "encoded pages; the affected KV slots were already reported as computed"
+                    )
                 # An encoded page has exactly one size, so a short read is as
                 # much a failure as an error: the slot still holds an older page.
                 failed = [
-                    key
-                    for key, size, result in zip(batch.keys, batch.sizes, results)
+                    (offset, result)
+                    for offset, size, result in zip(wanted, sizes, results)
                     if not isinstance(result, int) or result != size
                 ]
-                if len(results) != len(batch.keys) or any(
+                loaded_bytes += sum(sizes) - sum(batch.sizes[offset] for offset, _ in failed)
+                if any(
                     not isinstance(result, int)
                     or (result < 0 and result not in _QUIESCENT_GET_FAILURES)
-                    for result in results
+                    for _, result in failed
                 ):
                     self._mark_unsettled_write()
-                if failed or len(results) != len(batch.keys):
+                restartable = recover and all(
+                    isinstance(result, int) and result in _QUIESCENT_GET_FAILURES
+                    for _, result in failed
+                )
+                if failed and not restartable:
                     # As for a raw load: these tokens already count as computed.
                     raise RuntimeError(
-                        f"mooncake-store failed to load {len(failed) or len(batch.keys)} of "
-                        f"{len(batch.keys)} encoded pages; the affected KV slots were already "
-                        f"reported as computed. First failure: {failed[:1]}"
+                        f"mooncake-store failed to load {len(failed)} of {len(keys)} encoded "
+                        "pages; the affected KV slots were already reported as computed. "
+                        f"First failure: {batch.keys[failed[0][0]]!r}"
                     )
+                for offset, _ in failed:
+                    failed_requests.add(owner_by_key_position[offset])
+                    num_failed_pages += 1
+                    if first_failure is None:
+                        first_failure = batch.keys[offset]
                 if not fenced:
                     fence({entry.request_id for entry in transfers})
                     fenced = True
                 try:
                     for group in batch.groups:
+                        kept = [
+                            (slot, page)
+                            for slot, page in zip(group.slots, group.pages)
+                            if owner_of[(group.layer_group_id, page)] not in failed_requests
+                        ]
+                        if not kept:
+                            continue
                         self._codec.decode(
                             group.layer_group_id,
                             device_base + group.base,
-                            group.pages,
-                            group.slots,
+                            [page for _, page in kept],
+                            [slot for slot, _ in kept],
                             handle,
                         )
                 finally:
@@ -1591,9 +1681,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 decode_stream.synchronize()
             raise
         if last is not None:
-            # The pass reads these pages: order it after the last decode, on the device.
+            # The pass reads these pages, and a restarted request's pages are
+            # freed after it: order both after the last decode, on the device.
             (stream if stream is not None else torch.cuda.current_stream()).wait_event(last)
         logger.debug(f"mooncake-store rank {self._rank} loaded {len(items)} encoded pages")
+        return (
+            failed_requests,
+            num_failed_pages,
+            first_failure,
+            loaded_bytes,
+            store_calls,
+            len(items),
+        )
 
     def _load_pages(
         self,
@@ -2321,13 +2420,17 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"{len(pending)} pages"
                 )
                 if self._soft_pin_ttl_ms is not None and failures == len(pending):
-                    logger.warning_once(
-                        f"mooncake-store rank {self._rank}: the pool refused every page "
-                        f"of a put with soft_pin_ttl_ms={self._soft_pin_ttl_ms}. A "
-                        "soft_pin_ttl_ms above the master's --max_kv_soft_pin_ttl (24 h "
-                        "by default) makes the master refuse every put.",
-                        key="mooncake-store-soft-pin-refused",
-                    )
+                    self._warn_soft_pin_refused()
+
+    def _warn_soft_pin_refused(self) -> None:
+        """Name the likeliest cause of a put the pool refused page for page."""
+        logger.warning_once(
+            f"mooncake-store rank {self._rank}: the pool refused every page "
+            f"of a put with soft_pin_ttl_ms={self._soft_pin_ttl_ms}. A "
+            "soft_pin_ttl_ms above the master's --max_kv_soft_pin_ttl (24 h "
+            "by default) makes the master refuse every put.",
+            key="mooncake-store-soft-pin-refused",
+        )
 
     def _block_groups(self, transfers: Sequence[RequestTransfers]) -> List[str]:
         """The eviction group of every page `_resolve` lists, in the same order.
@@ -2434,6 +2537,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"mooncake-store rank {self._rank} failed to save {failures} of "
                 f"{len(batch.keys)} encoded pages"
             )
+            if self._soft_pin_ttl_ms is not None and failures == len(batch.keys):
+                self._warn_soft_pin_refused()
 
     # ---- shared ----
 

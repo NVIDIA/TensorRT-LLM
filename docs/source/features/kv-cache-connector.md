@@ -936,9 +936,10 @@ kv_connector_config:
   `kv_cache_compression_config` may supply a cold-page codec (skipped for `triattention` and when
   NVFP4 cold-page quantization is configured on an active NVFP4 KV cache), and checks the arenas'
   real size again before pinning them.
-- A page missing or unreadable at load time fails the server rather than restarting the request,
-  and a read that may still be writing the arena keeps it, and the store, through shutdown.
-  `async_load` is refused at startup, since its load threads move only raw pages.
+- A page missing at load time restarts only its request, as for raw pages (see
+  [Restrictions](#restrictions)); any other failed read fails the server, and one that may still
+  be writing the arena keeps it, and the store, through shutdown. `async_load` is refused at
+  startup, since its load threads move only raw pages.
 - `mixed_precision_first_n` and `mixed_precision_last_n` stay rejected with any connector.
 
 ### Restrictions

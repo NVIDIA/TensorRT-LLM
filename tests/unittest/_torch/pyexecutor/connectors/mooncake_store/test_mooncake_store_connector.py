@@ -4490,8 +4490,10 @@ def test_codec_load_reads_into_the_arena_then_decodes(store_config, fake_store):
 
 
 def test_codec_load_decodes_nothing_when_a_page_is_missing(store_config, fake_store):
+    """On a rank that cannot restart a request alone (tensor parallelism) a miss is fatal."""
     codec = FakeCodec({0: 24})
     with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        worker._recover_failed_loads = False
         worker.bind_connector_meta(
             SimpleNamespace(
                 loads=[RequestTransfers(7, [PageTransfer(b"\x07" * 16, 0, 1)])], saves=[]
@@ -4651,6 +4653,8 @@ def test_codec_load_stops_at_the_first_failed_batch(store_config, fake_store, mo
             events.append("sync")
 
     with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        # A rank that cannot restart the request, so the miss is fatal.
+        worker._recover_failed_loads = False
         worker._load_stream = RecordingLoadStream()
         hashes = [bytes([index + 20]) * 16 for index in range(3)]
         for block_hash in hashes:
@@ -5281,6 +5285,42 @@ def test_codec_layout_refuses_async_load(store_config, fake_store):
         worker.shutdown()
 
 
+def test_codec_load_restarts_only_the_request_that_lost_a_page(store_config, fake_store):
+    """As on the raw path, a page evicted since the lookup restarts only its own request.
+
+    Its later pages are not read and none of its pages is decoded; the other request in
+    the same store calls loads and decodes as usual, and the failed request's saves leave
+    the bound metadata.
+    """
+    set_pool_setting(store_config, transfer_batch_size=2)
+    codec = FakeCodec({0: 24})
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        assert worker._recover_failed_loads
+        lost = [bytes([index + 60]) * 16 for index in range(2)]
+        kept = [bytes([index + 70]) * 16 for index in range(2)]
+        for block_hash in lost + kept:
+            fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        fake_store.fail_gets_for.add(worker._namespaces[0].key(lost[0]))
+        metadata = SimpleNamespace(
+            loads=[
+                RequestTransfers(1, [PageTransfer(lost[0], 0, 1), PageTransfer(lost[1], 0, 2)]),
+                RequestTransfers(2, [PageTransfer(kept[0], 0, 3), PageTransfer(kept[1], 0, 4)]),
+            ],
+            saves=[RequestTransfers(1, [PageTransfer(b"\x7f" * 16, 0, 5)])],
+        )
+        worker.bind_connector_meta(metadata)
+        worker.bind_allocation_fence(AllocationFence(fake_store))
+        worker.start_load_kv(None)
+
+        assert worker.take_failed_load_requests() == {1}
+        assert metadata.saves == []
+        # Two pages per call: request 1's pages, then request 2's. Request 1's second
+        # page shares the first call, and nothing of it is decoded.
+        assert [len(keys) for keys, _, _ in fake_store.get_calls] == [2, 2]
+        assert [call[3] for call in codec.calls] == [[3, 4]]
+        assert worker.shutdown() is True
+
+
 @pytest.mark.parametrize("failure", ["transfer_failed", "store_raised"])
 def test_codec_load_that_may_still_write_keeps_its_arena(
     store_config, fake_store, monkeypatch, failure
@@ -5317,6 +5357,7 @@ def test_codec_load_of_a_missing_page_settles(store_config, fake_store):
     """A page the pool does not hold is answered before any transfer, so nothing is kept."""
     codec = FakeCodec({0: 24})
     with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        worker._recover_failed_loads = False
         worker.bind_connector_meta(
             SimpleNamespace(
                 loads=[RequestTransfers(7, [PageTransfer(b"\x52" * 16, 0, 1)])], saves=[]
