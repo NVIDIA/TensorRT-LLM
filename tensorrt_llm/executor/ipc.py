@@ -548,12 +548,14 @@ class ZeroMqQueue:
             async_poller = zmq.asyncio.Poller()
             async_poller.register(self.socket, zmq.POLLIN)
             try:
-                await async_poller.poll(timeout=remaining_ms)
+                events = await async_poller.poll(timeout=remaining_ms)
             finally:
                 async_poller.unregister(self.socket)
-            # An empty poll result can occur when another concurrent reader
-            # consumes the frame before this poller wakes; loop back to
-            # re-check EVENTS and raise TimeoutError only once deadline expires.
+            # An empty poll result before deadline can occur when another
+            # concurrent reader consumes the frame; only retry while time
+            # remains so a message arriving after expiry stays queued.
+            if not events and asyncio.get_event_loop().time() >= deadline:
+                raise asyncio.TimeoutError()
 
     def close(self):
         """Close the socket and terminate the queue's context.
