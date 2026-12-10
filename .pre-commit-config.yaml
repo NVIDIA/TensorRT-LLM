@@ -1577,6 +1577,12 @@ repos:
         additional_dependencies: [PyYAML]
         always_run: true
         pass_filenames: false
+    -   id: niql-vendor-check
+        name: verify the vendored NIQL copy against its NIQL_VERSION manifest
+        entry: python scripts/check_niql_vendor.py
+        language: python
+        always_run: true
+        pass_filenames: false
     -   id: version-records-check
         name: verify every version record matches tensorrt_llm/version.py
         entry: python scripts/bump_version.py --check
