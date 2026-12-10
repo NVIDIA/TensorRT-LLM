@@ -1417,9 +1417,16 @@ def test_full_context_rows_reach_their_own_requests() -> None:
     torch.testing.assert_close(stored[3], full[5:9])
 
     # When every prompt request returns its context logits, the every-token
-    # rows stay, unless a guided-decoding mask would read one row per request.
+    # rows stay, unless a guided-decoding mask would read one row per request
+    # or a batched logits processor would edit the returned rows in place.
     plain = request(5, 2, returns=True)
     guided = request(6, 3, returns=True, guided=object())
-    for requests, expected in (([plain], False), ([plain, guided], True)):
+    batched = request(7, 2, returns=True)
+    batched.py_apply_batched_logits_processor = True
+    for requests, expected in (
+        ([plain], False),
+        ([plain, guided], True),
+        ([plain, batched], True),
+    ):
         batch = SimpleNamespace(context_requests=requests, all_requests=lambda r=requests: r)
         assert decoder_runner_module._needs_sampling_row_copy(batch) is expected

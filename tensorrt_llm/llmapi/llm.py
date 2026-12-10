@@ -1961,8 +1961,7 @@ class BaseLLM:
                 # the drafter-based modes (NGram, draft-target) sample
                 # 1 + draft_len rows per request while the post-processor
                 # walk steps by beam width, so it would hand the processor
-                # another request's rows. RequestError so the OpenAI frontend
-                # answers 4xx before the stream opens.
+                # another request's rows.
                 raise RequestError(
                     "`sampling_params.apply_batched_logits_processor=True` is "
                     "not supported with speculative decoding on the PyTorch "

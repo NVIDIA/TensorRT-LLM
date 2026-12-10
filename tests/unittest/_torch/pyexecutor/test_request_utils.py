@@ -177,6 +177,7 @@ def test_request_broadcast_preserves_python_inputs(enabled, original_end_id) -> 
     request.py_prompt_logprobs = 3 if enabled else 0
     request.py_prompt_logprobs_simple_format = enabled
     request.py_arrival_time = 123.0
+    request.py_apply_batched_logits_processor = enabled
 
     restored = _broadcast_round_trip(request)
     for attribute in (
@@ -188,6 +189,7 @@ def test_request_broadcast_preserves_python_inputs(enabled, original_end_id) -> 
         "py_return_routed_experts",
         "py_original_end_id",
         "py_arrival_time",
+        "py_apply_batched_logits_processor",
     ):
         assert getattr(restored.inputs, attribute.removeprefix("py_")) == getattr(
             request, attribute
@@ -201,24 +203,12 @@ def test_request_broadcast_preserves_python_inputs(enabled, original_end_id) -> 
     assert translated.py_logprobs_simple_format is enabled
     assert translated.py_return_routed_experts is enabled
     assert translated.py_original_end_id == original_end_id
+    assert translated.py_apply_batched_logits_processor is enabled
     translated.finish_by_reason(trtllm.FinishReason.CANCELLED)
     response = translated.create_response()
     assert response is not None
     metrics = response.result.get_result().request_perf_metrics
     assert metrics.timing_metrics.arrival_time == datetime.timedelta(seconds=123)
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-def test_request_broadcast_carries_the_batched_logits_processor_flag(enabled) -> None:
-    # Pipeline stages other than the first rebuild requests from the broadcast
-    # envelope, so the flag must travel inside PythonRequestInputs.
-    request = trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=10)
-    if enabled:
-        request.py_apply_batched_logits_processor = True
-    restored = _broadcast_round_trip(request)
-    assert restored.inputs.apply_batched_logits_processor is enabled
-    translated = executor_request_to_llm_request(42, restored, [], False)
-    assert translated.py_apply_batched_logits_processor is enabled
 
 
 def test_request_broadcast_preserves_absent_python_input_defaults() -> None:

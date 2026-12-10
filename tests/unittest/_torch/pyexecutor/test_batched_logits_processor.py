@@ -12,9 +12,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import tensorrt_llm._torch.distributed as distributed
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
-from tensorrt_llm._torch.pyexecutor.py_executor import _register_batched_logits_processor
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.llmapi.llm import BaseLLM
 from tensorrt_llm.sampling_params import SamplingParams
@@ -77,12 +76,10 @@ def _cuda_stream(monkeypatch):
     )
 
 
-def _engine(processor, *, attention_dp=False, vocab_size=None):
+def _engine(processor):
     engine = object.__new__(DecoderRunner)
-    engine._mapping = SimpleNamespace(
-        is_last_pp_rank=lambda: True, enable_attention_dp=attention_dp
-    )
-    engine._model = SimpleNamespace(lm_head=SimpleNamespace(num_embeddings=vocab_size))
+    engine._mapping = SimpleNamespace(is_last_pp_rank=lambda: True, enable_attention_dp=False)
+    engine._model = SimpleNamespace(lm_head=SimpleNamespace(num_embeddings=None))
     engine.batched_logits_processor = processor
     engine.start_beam_histories_callable = None
     return engine
@@ -103,13 +100,17 @@ def _logits(rows):
 
 def test_flagged_requests_share_one_call_in_scheduling_order():
     processor = _Recorder()
+    # A middle prefill chunk is not sampled from, so it is not handed over;
+    # get_tokens(0) is the whole prompt then, so only its chunk bookkeeping tells.
+    middle_chunk = _request(4, batched=True, tokens=(1, 2, 3), is_last_context_chunk=False)
     context = _request(1, batched=True, tokens=(4, 5))
     plain = _request(2)
     generation = _request(3, batched=True, tokens=(6, 7, 8))
-    logits = _logits(3)
+    logits = _logits(4)
 
     _engine(processor)._execute_logit_post_processors(
-        _scheduled(context=[context], generation=[plain, generation]), {"logits": logits}
+        _scheduled(context=[middle_chunk, context], generation=[plain, generation]),
+        {"logits": logits},
     )
 
     assert len(processor.calls) == 1
@@ -119,8 +120,9 @@ def test_flagged_requests_share_one_call_in_scheduling_order():
     assert token_ids == [[[4, 5]], [[6, 7, 8]]]
     assert [tuple(r.shape) for r in rows] == [(1, 1, VOCAB), (1, 1, VOCAB)]
     assert stream_ptr == _STREAM_PTR
-    # The callback's in-place edits land in the step's logits; the other request's row is untouched.
-    assert torch.equal(logits[:, 0], torch.tensor([1.0, 1.0, 3.0]))
+    # The callback's in-place edits land in the step's logits, at each request's
+    # own offset; the middle chunk's and the plain request's rows are untouched.
+    assert torch.equal(logits[:, 0], torch.tensor([0.0, 2.0, 2.0, 4.0]))
 
 
 def test_per_request_processors_run_before_the_batched_one():
@@ -165,23 +167,6 @@ def test_beam_rows_and_histories_reach_the_batched_processor():
     assert torch.equal(logits[:, 0], torch.tensor([1.0, 2.0, 2.0, 3.0, 5.0, 5.0, 6.0, 7.0]))
 
 
-def test_a_middle_context_chunk_is_not_handed_over():
-    # get_tokens(0) is the whole prompt during chunked prefill, so only the
-    # request's own chunk bookkeeping tells a middle chunk apart.
-    processor = _Recorder()
-    chunk = _request(1, batched=True, tokens=(1, 2, 3), is_last_context_chunk=False)
-    last = _request(2, batched=True, tokens=(4, 5))
-
-    logits = _logits(2)
-    _engine(processor)._execute_logit_post_processors(
-        _scheduled(context=[chunk, last]), {"logits": logits}
-    )
-
-    # The last chunk's row still reaches the processor, at its own offset.
-    assert [call[0] for call in processor.calls] == [[2]]
-    assert torch.equal(logits[:, 0], torch.tensor([0.0, 2.0]))
-
-
 def test_a_prompt_with_context_logits_hands_over_its_last_row():
     # A prompt request that returns context logits keeps every row of its
     # chunk, and the token is sampled from the last of them.
@@ -222,14 +207,19 @@ def test_without_opted_in_requests_the_processor_is_not_called():
     assert processor.calls == []
 
 
-def test_the_flag_without_a_registered_processor_is_skipped_with_a_warning(monkeypatch):
-    # LLM refuses it earlier; a direct caller gets a warning, not a failed step.
-    import tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner as runner_module
+def test_the_executor_refuses_the_flag_without_a_batched_processor():
+    # LLM refuses it earlier; a request submitted to the executor directly fails
+    # alone at admission instead of generating unprocessed.
+    executor = object.__new__(PyExecutor)
+    executor.llm_args = SimpleNamespace(batched_logits_processor=None)
+    request = _request(1, batched=True)
+    request.raise_if_validation_failed = lambda: None
 
-    warnings = []
-    monkeypatch.setattr(
-        runner_module.logger, "warning_once", lambda msg, key=None: warnings.append(key)
-    )
+    with pytest.raises(ValueError, match="batched_logits_processor"):
+        executor._validate_request(request)
+
+
+def test_the_walk_skips_flagged_requests_without_a_configured_processor():
     logits = _logits(1)
 
     _engine(None)._execute_logit_post_processors(
@@ -237,7 +227,6 @@ def test_the_flag_without_a_registered_processor_is_skipped_with_a_warning(monke
     )
 
     assert torch.equal(logits, _logits(1))
-    assert warnings == ["batched_logits_processor_unregistered"]
 
 
 def test_beam_histories_start_for_batched_only_requests():
@@ -247,31 +236,12 @@ def test_beam_histories_start_for_batched_only_requests():
     beam = _request(1, batched=True, beam_width=2)
     single = _request(2, batched=True, beam_width=1)
     plain = _request(3, beam_width=2)
+    own_single = _request(4, processors=[lambda *args: None], beam_width=1)
 
-    result = engine._start_beam_histories(_scheduled(generation=[beam, single, plain]))
+    result = engine._start_beam_histories(_scheduled(generation=[beam, single, plain, own_single]))
 
     assert result == ([beam], "pending")
     assert started == [[beam]]
-
-
-def test_sharded_logits_are_gathered_for_the_batched_processor(monkeypatch):
-    calls = []
-
-    def allgather(tensor, mapping, dim=-1):
-        calls.append(tensor)
-        return torch.zeros(tensor.shape[0], 32)
-
-    monkeypatch.setattr(distributed, "allgather", allgather)
-    processor = _Recorder()
-    shard = torch.ones(1, 8)
-
-    _engine(processor)._execute_logit_post_processors(
-        _scheduled(generation=[_request(1, batched=True)]),
-        {"logits": shard, "logits_vocab_shard": True},
-    )
-
-    assert calls == [shard]
-    assert [tuple(r.shape) for r in processor.calls[0][1]] == [(1, 1, 32)]
 
 
 def _llm(**args):
@@ -284,6 +254,7 @@ def _llm(**args):
     return SimpleNamespace(
         args=SimpleNamespace(**{**defaults, **args}),
         _check_one_model_speculative_sampling=lambda params: None,
+        _is_remote_engine_frontend=False,
     )
 
 
@@ -311,26 +282,3 @@ def test_the_flag_is_refused_with_speculative_decoding():
     BaseLLM._check_arguments(llm, 3, SamplingParams(), is_gen_only=True)
     llm.args.speculative_config = None
     BaseLLM._check_arguments(llm, 3, params, is_gen_only=True)
-
-
-def test_the_executor_registers_the_processor_with_the_engine():
-    processor = _Recorder()
-    registered = []
-    engine = SimpleNamespace(register_batched_logits_processor=registered.append)
-
-    _register_batched_logits_processor(SimpleNamespace(batched_logits_processor=processor), engine)
-
-    assert registered == [processor]
-
-
-def test_the_executor_refuses_an_engine_without_a_post_processor_walk():
-    """Fail at construction rather than serve requests nothing would process."""
-    engine = SimpleNamespace()  # no register_batched_logits_processor
-
-    with pytest.raises(ValueError, match="SimpleNamespace"):
-        _register_batched_logits_processor(
-            SimpleNamespace(batched_logits_processor=_Recorder()), engine
-        )
-
-    # Without a processor there is nothing to register, whatever the engine.
-    _register_batched_logits_processor(SimpleNamespace(batched_logits_processor=None), engine)
