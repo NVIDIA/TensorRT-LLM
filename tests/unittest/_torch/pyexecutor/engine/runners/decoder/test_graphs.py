@@ -1429,6 +1429,10 @@ def _rank_of_two_passes(
         patch.object(graphs, "_capture_prefill_cuda_graphs"),
         patch.object(graphs, "_warm_inforward_split"),
         patch.object(torch.cuda, "synchronize"),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs.AutoTuner.get",
+            return_value=SimpleNamespace(tuning_pass=lambda name: contextlib.nullcontext()),
+        ),
     ):
         graphs.warmup_and_capture(ResourceManager({}), warm_up_before_capture=False)
     return forwards, [value for (value,), _ in peer_dist.allgather.call_args_list]
@@ -1637,6 +1641,10 @@ def test_only_a_warmup_only_pass_tuning_mxfp8_agrees_per_shape(
     monkeypatch.setattr(graphs, "_flashinfer_mxfp8_autotune_methods", lambda: methods)
     monkeypatch.setattr(linear, "flashinfer_mxfp8_autotune", contextlib.nullcontext)
     monkeypatch.setattr(graphs, "_capture_prefill_cuda_graphs", lambda resource_manager: None)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs.AutoTuner.get",
+        lambda: SimpleNamespace(tuning_pass=lambda name: contextlib.nullcontext()),
+    )
     agreements: list[object] = []
     monkeypatch.setattr(
         graphs,
