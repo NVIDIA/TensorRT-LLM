@@ -14,10 +14,17 @@
 # limitations under the License.
 """Shared utilities for Helix context-parallelism unit tests (MHA & MLA)."""
 
+import gc
+import os
 import sys
+import tempfile
 import traceback
+import warnings
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from functools import partial
 from types import SimpleNamespace
+from typing import Protocol, TypeVar
 
 import torch
 from mpi4py.futures import MPIPoolExecutor
@@ -35,6 +42,183 @@ from tensorrt_llm.mapping import Mapping
 # Convenient aliases for the two KV-cache types used by MHA and MLA tests.
 CACHE_TYPE_SELF = tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF
 CACHE_TYPE_SELFKONLY = tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY
+
+_REUSABLE_WORLD_SIZES = frozenset((2, 4))
+_POOL_ENVIRONMENT_PREFIXES = ("CUDA_", "NCCL_", "TLLM_", "TRTLLM_")
+_POOL_ENVIRONMENT_KEYS = frozenset(
+    ("LD_LIBRARY_PATH", "PATH", "PYTHONPATH", "TEMP", "TMP", "TMPDIR")
+)
+_ResultT = TypeVar("_ResultT")
+_PoolProcessSignature = tuple[tuple[str, ...], tuple[tuple[str, str], ...]]
+
+
+class _Executor(Protocol):
+    def map(
+        self,
+        fn: Callable[..., _ResultT],
+        *iterables: Iterable[object],
+    ) -> Iterator[_ResultT]: ...
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None: ...
+
+
+def _pool_process_signature() -> _PoolProcessSignature:
+    """Return parent state that workers inherit only when their pool starts."""
+    environment = tuple(
+        sorted(
+            (key, value)
+            for key, value in os.environ.items()
+            if key in _POOL_ENVIRONMENT_KEYS or key.startswith(_POOL_ENVIRONMENT_PREFIXES)
+        )
+    )
+    return tuple(sys.path), environment
+
+
+def _create_mpi_pool(world_size: int) -> MPIPoolExecutor:
+    # Workers import the shared test helpers through the same paths as pytest.
+    return MPIPoolExecutor(max_workers=world_size, path=list(sys.path))
+
+
+class _MPIPoolGroup:
+    """Own reusable worker pools and discard any pool involved in a failed case."""
+
+    def __init__(
+        self,
+        executor_factory: Callable[[int], _Executor] = _create_mpi_pool,
+        signature_factory: Callable[[], _PoolProcessSignature] = _pool_process_signature,
+    ) -> None:
+        self._executor_factory = executor_factory
+        self._signature_factory = signature_factory
+        self._executors: dict[int, tuple[_PoolProcessSignature, _Executor]] = {}
+        self._in_use: set[int] = set()
+
+    def _shutdown_one(self, world_size: int, *, suppress_errors: bool) -> None:
+        entry = self._executors.pop(world_size, None)
+        if entry is None:
+            return
+        try:
+            entry[1].shutdown(wait=True, cancel_futures=True)
+        except Exception as error:
+            if not suppress_errors:
+                raise
+            warnings.warn(
+                f"Failed to shut down the invalid {world_size}-rank MPI pool: {error}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+    def _get_executor(self, world_size: int) -> _Executor:
+        signature = self._signature_factory()
+        entry = self._executors.get(world_size)
+        if entry is not None and entry[0] != signature:
+            self._shutdown_one(world_size, suppress_errors=False)
+            entry = None
+        if entry is None:
+            entry = (signature, self._executor_factory(world_size))
+            self._executors[world_size] = entry
+        return entry[1]
+
+    @contextmanager
+    def executor(self, world_size: int) -> Iterator[_Executor]:
+        if world_size not in _REUSABLE_WORLD_SIZES:
+            raise ValueError(
+                f"Reusable Helix MPI pools support world sizes 2 and 4, got {world_size}."
+            )
+        if world_size in self._in_use:
+            raise RuntimeError(f"The {world_size}-rank Helix MPI pool is already in use.")
+
+        executor = self._get_executor(world_size)
+        self._in_use.add(world_size)
+        try:
+            yield executor
+        except BaseException:
+            self._in_use.remove(world_size)
+            self._shutdown_one(world_size, suppress_errors=True)
+            raise
+        else:
+            self._in_use.remove(world_size)
+
+    def shutdown(self) -> None:
+        """Close all idle pools while keeping this group available for the next test module."""
+        if self._in_use:
+            raise RuntimeError(f"Cannot shut down active Helix MPI pools: {sorted(self._in_use)}.")
+        entries = list(self._executors.values())
+        self._executors.clear()
+        first_error = None
+        for _, executor in entries:
+            try:
+                executor.shutdown(wait=True, cancel_futures=True)
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+
+
+_active_mpi_pool_group: _MPIPoolGroup | None = None
+
+
+@contextmanager
+def reusable_mpi_pool_session() -> Iterator[None]:
+    """Enable module-bounded pool reuse and guarantee final session cleanup."""
+    global _active_mpi_pool_group
+    if _active_mpi_pool_group is not None:
+        raise RuntimeError("A reusable Helix MPI pool session is already active.")
+
+    group = _MPIPoolGroup()
+    _active_mpi_pool_group = group
+    try:
+        yield
+    finally:
+        _active_mpi_pool_group = None
+        group.shutdown()
+
+
+def shutdown_reusable_mpi_pools() -> None:
+    """End the current test module's pools without ending the pytest session."""
+    if _active_mpi_pool_group is not None:
+        _active_mpi_pool_group.shutdown()
+
+
+@contextmanager
+def mpi_pool_executor(world_size: int) -> Iterator[_Executor]:
+    """Yield a reusable 2/4-rank executor, or an isolated executor for other sizes."""
+    if _active_mpi_pool_group is not None and world_size in _REUSABLE_WORLD_SIZES:
+        with _active_mpi_pool_group.executor(world_size) as executor:
+            yield executor
+        return
+
+    executor = _create_mpi_pool(world_size)
+    try:
+        yield executor
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
+@contextmanager
+def _isolated_worker_process_state(cuda_device: int | None) -> Iterator[None]:
+    """Restore mutable process state and release per-case CUDA allocations."""
+    environment = os.environ.copy()
+    python_path = list(sys.path)
+    working_directory = os.getcwd()
+    temporary_directory = tempfile.tempdir
+    completed = False
+    try:
+        yield
+        completed = True
+    finally:
+        try:
+            if completed and cuda_device is not None:
+                torch.cuda.set_device(cuda_device)
+                torch.cuda.synchronize()
+                gc.collect()
+                torch.cuda.empty_cache()
+        finally:
+            os.environ.clear()
+            os.environ.update(environment)
+            sys.path[:] = python_path
+            os.chdir(working_directory)
+            tempfile.tempdir = temporary_directory
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +485,11 @@ def compute_mismatch_ratio(output, ref_output, atol, rtol, rank, world_size):
     mismatch_count = 0
     for b in range(output.shape[0]):
         mismatch_count += error_report(
-            output[b], ref_output[b], atol, rtol, f"Rank {rank} {world_size}-GPU batch {b}"
+            output[b],
+            ref_output[b],
+            atol,
+            rtol,
+            f"Rank {rank} {world_size}-GPU batch {b}",
         )
     ratio_mismatch = mismatch_count / output.numel()
     print(
@@ -322,7 +510,8 @@ def run_single_rank(func, *args, **kwargs):
     torch.cuda.set_device(rank)
     print(f"rank {rank} starting")
     try:
-        ret = func(rank, *args, **kwargs)
+        with _isolated_worker_process_state(rank):
+            ret = func(rank, *args, **kwargs)
         print(f"rank {rank} done")
         return ret
     except Exception:
@@ -364,8 +553,7 @@ def run_helix_test(
     """Parse *comms_medium*, launch MPI workers, and assert mismatch ratio."""
     use_nccl_for_alltoall, fifo_version = parse_comms_medium(comms_medium)
     print(f"Testing with comms_medium={comms_medium}.")
-    # Workers import the shared test helpers through the same paths as pytest.
-    with MPIPoolExecutor(max_workers=world_size, path=sys.path) as executor:
+    with mpi_pool_executor(world_size) as executor:
         results = executor.map(
             run_single_rank,
             *zip(
