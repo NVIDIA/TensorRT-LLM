@@ -36,6 +36,8 @@ FORCED_BOS = 2
 def _result(streaming: bool) -> GenerationResultBase:
     sampling_params = SamplingParams(max_tokens=8, logprobs=0, logprobs_simple_format=True)
     sampling_params._decoder_output_token_prefix = (FORCED_BOS,)
+    # Streaming only selects the prefix when the input is not already excluded.
+    sampling_params.exclude_input_from_output = not streaming
     result = GenerationResultBase(id=1, sampling_params=sampling_params)
     result._streaming = streaming
     return result
@@ -85,6 +87,18 @@ def test_cancel_before_first_token_has_no_forced_prefix(
     assert output.finish_reason == "cancelled"
     assert output.token_ids == []
     assert output.logprobs == []
+
+
+def test_beam_search_cancel_before_first_token_has_no_forced_prefix() -> None:
+    sampling_params = SamplingParams(max_tokens=8, n=2, best_of=2, use_beam_search=True, logprobs=0)
+    sampling_params._decoder_output_token_prefix = (FORCED_BOS,)
+    result = GenerationResultBase(id=1, sampling_params=sampling_params)
+    response = _response([], FinishReason.CANCELLED, None, is_final=True)
+    response.result.output_token_ids = [[], []]
+    response.result.finish_reasons = [FinishReason.CANCELLED] * 2
+    result._handle_response(response)
+
+    assert [(o.token_ids, o.logprobs) for o in result.outputs] == [([], []), ([], [])]
 
 
 @pytest.mark.parametrize("finish_reason", [FinishReason.END_ID, FinishReason.CANCELLED])
