@@ -11,6 +11,8 @@ Start with a working PyTorch disaggregated fleet. Configure its persistent etcd 
 
 Python/NIXL UCX uses a shared progress worker for switching fleets. Leave `TRTLLM_NIXL_NUM_THREADS` unset or set it to `0` on every communicating worker, including the persistent context worker. Dedicated UCX workers can retain TCP connections from retired peer generations until another split transfer progresses them. Benchmark both contiguous and fragmented KV transfers when calibrating the fleet. Shared-worker progress can reduce throughput for highly fragmented transfers.
 
+Large GPU KV pools can reduce NIXL registration time on wake by using fewer physical allocations. Set `TRTLLM_KV_CACHE_V2_MAX_GPU_PAGE_MIB=64` or `128` before starting the workers and their memory-budget estimator to try a larger upper limit. The default limit is 32 MiB. The actual allocation size scales with the GPU tier quota, independently of KV tokens per block. Larger allocations round each pool up further. Recalibrate per-GPU cold and wake budgets and compare usable KV slots at the same total quota before selecting a limit.
+
 The numeric values below illustrate the schema. Replace the UUID and addresses with the deployment inventory. Measure cold-start and wake peaks separately per physical GPU in bytes, add a reserve for variability, and list the tags the standby worker actually releases. Measure each profile's usable KV tokens and the concurrency at which throughput overtakes the latency profile at the intended sequence lengths.
 
 `topology.json`

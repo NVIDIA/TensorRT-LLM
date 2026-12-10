@@ -22,9 +22,10 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <climits>
-#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
@@ -32,6 +33,7 @@
 #include <ranges>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <unistd.h>
 #include <unordered_map>
@@ -49,9 +51,23 @@ size_t tierAllocationGranularity(CacheTier tier, size_t quota)
         // way, so a large tier wants a large one: the mappings, not the bytes, are what a
         // bigger quota would otherwise multiply.
         constexpr size_t kPageSize = 2ULL << 20;
-        size_t const ratio = quota / (kPageSize * 512);
-        int const exponent = ratio == 0 ? 0 : std::min(4, static_cast<int>(std::log2(ratio)));
-        return kPageSize << exponent;
+        size_t maxPageBytes = 32ULL << 20;
+        if (auto const* setting = std::getenv("TRTLLM_KV_CACHE_V2_MAX_GPU_PAGE_MIB"))
+        {
+            std::string_view const value{setting};
+            TLLM_CHECK_WITH_INFO(value == "32" || value == "64" || value == "128",
+                "TRTLLM_KV_CACHE_V2_MAX_GPU_PAGE_MIB must be 32, 64, or 128 (got '%s')", setting);
+            if (value == "64")
+            {
+                maxPageBytes = 64ULL << 20;
+            }
+            else if (value == "128")
+            {
+                maxPageBytes = 128ULL << 20;
+            }
+        }
+        size_t const ratio = std::max(size_t{1}, quota / (kPageSize * 512));
+        return std::min(maxPageBytes, kPageSize * std::bit_floor(ratio));
     }
     // Host memory has no such constraint: madvise and mprotect take any page-aligned range,
     // so the unit is a fill chunk rather than a quantum and one size serves every tier. The

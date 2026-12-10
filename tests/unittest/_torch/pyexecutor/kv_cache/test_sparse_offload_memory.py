@@ -369,6 +369,19 @@ def test_gpu_pool_granule_follows_the_quota(quota: int, granule_bytes: int) -> N
 
 
 @pytest.mark.cpu_only
+def test_gpu_pool_granule_cap(monkeypatch) -> None:
+    grain = _introspection.tier_allocation_granularity
+    key = "TRTLLM_KV_CACHE_V2_MAX_GPU_PAGE_MIB"
+    for cap in (32, 64, 128):
+        monkeypatch.setenv(key, str(cap))
+        assert grain(CacheTier.GPU_MEM, 128 << 30) == cap << 20
+        assert grain(CacheTier.GPU_MEM, 1 << 30) == 2 << 20
+    monkeypatch.setenv(key, "128MB")
+    with pytest.raises(RuntimeError, match=key):
+        grain(CacheTier.GPU_MEM, 128 << 30)
+
+
+@pytest.mark.cpu_only
 def test_host_history_holds_a_page_of_every_sparse_buffer() -> None:
     layers = [_sparse_layer(layer_id) for layer_id in range(21)]
     layers.append(_layer(21, ("key", 8704, False)))

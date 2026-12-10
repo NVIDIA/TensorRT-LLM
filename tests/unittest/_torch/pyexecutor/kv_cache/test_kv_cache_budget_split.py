@@ -2395,6 +2395,21 @@ class TestCacheQuotaPerRequest:
         pool up to the 2 MiB allocation granularity: it insists on 68 MiB."""
         assert self._call(_v2_model_config(num_layers=1)) == 68 * (1 << 20)
 
+    def test_floor_crosses_physical_page_threshold(self, monkeypatch, mocker):
+        monkeypatch.setenv("TRTLLM_KV_CACHE_V2_MAX_GPU_PAGE_MIB", "64")
+        # Each layer needs just over 960 MiB. Rounding 34 layers to 32 MiB
+        # puts the quota above 32 GiB, where the runtime allocates in 64 MiB.
+        mib = 1 << 20
+        entries = [(960 * mib + 1, 1, 0)] * 34
+        mocker.patch.object(
+            KVCacheManagerV2, "_get_per_request_layer_tokens", return_value=(entries, 0)
+        )
+        config = KvCacheConfig(avg_seq_len=8192, max_util_for_resume=1.0)
+        quota = self._call(
+            _v2_model_config(num_layers=1), kv_cache_config=config, tokens_per_block=1
+        )
+        assert quota == 34 * (1 << 30)
+
     def test_declines_without_runtime_constraints(self):
         """No avg_seq_len (or an explicit pool_ratio) means the runtime builds
         no capacity constraints, so there is no allocator floor to reserve."""
