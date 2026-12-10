@@ -35,13 +35,13 @@ torch = pytest.importorskip("torch", reason="moduleperf recipe construction requ
 pytestmark = pytest.mark.cpu_only
 
 _CASES = Path(__file__).resolve().parents[1] / "cases"
-_CSV = _CASES / "production" / "kimi_k31_moe.csv"
+_CSV = _CASES / "smoke_moe_module.csv"
 _STAGES = ("router", "experts", "shared", "latent")
 
 
 def _row(**overrides: str) -> dict[str, str]:
     with _CSV.open(newline="") as handle:
-        rows = list(csv.DictReader(handle))
+        rows = [r for r in csv.DictReader(handle) if r["recipe"] == "kimi_k31_moe_module"]
     assert len(rows) == 1
     row = dict(rows[0])
     row.update(overrides)

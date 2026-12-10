@@ -30,12 +30,12 @@ from moduleperf.runner.report import registered_stages
 
 pytestmark = pytest.mark.cpu_only
 
-CSV_PATH = Path(__file__).resolve().parents[1] / "cases" / "production" / "kimi_k31_attention.csv"
+CSV_PATH = Path(__file__).resolve().parents[1] / "cases" / "smoke_attention_module.csv"
 
 
 def _row(**overrides: str) -> dict[str, str]:
     with CSV_PATH.open(newline="") as handle:
-        rows = list(csv.DictReader(handle))
+        rows = [r for r in csv.DictReader(handle) if r["recipe"] == "kimi_k31_attention_module"]
     assert len(rows) == 1
     row = dict(rows[0])
     row.update(overrides)
@@ -60,7 +60,7 @@ def test_case_row_matches_schema_and_existing_recipe_row():
     with CSV_PATH.open(newline="") as handle:
         assert tuple(next(csv.reader(handle))) == tuple(ATTENTION_CSV_COLUMNS)
     row = _row()
-    existing_csv = CSV_PATH.parents[1] / "smoke_attention_subgraph.csv"
+    existing_csv = CSV_PATH.parent / "smoke_attention_subgraph.csv"
     with existing_csv.open(newline="") as handle:
         existing = next(
             r for r in csv.DictReader(handle) if r["recipe"] == "kimi_k31_sparse_decode"

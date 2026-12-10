@@ -73,7 +73,9 @@ def _expand(row: dict[str, str]):
 # --------------------------------------------------------------------------- registry
 
 
-@pytest.mark.parametrize("name", sorted(recipes("moe")))
+@pytest.mark.parametrize(
+    "name", sorted(n for n, r in recipes("moe").items() if r.impl == "v2_subgraph")
+)
 def test_every_recipe_is_registered_with_layout_source_and_semantics(name):
     impl = _impl(name)
     recipe = get_recipe("moe", name)

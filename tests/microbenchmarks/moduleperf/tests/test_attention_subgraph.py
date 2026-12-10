@@ -61,8 +61,16 @@ def test_header_matches_attention_schema():
         assert tuple(next(csv.reader(handle))) == tuple(ATTENTION_CSV_COLUMNS)
 
 
+def _subgraph_recipe_names() -> set[str]:
+    return {
+        n
+        for n in dispatch.recipe_names()
+        if subgraph.get_recipe("attention", n).impl == "v2_subgraph"
+    }
+
+
 def test_every_recipe_is_registered_with_layout_and_semantics():
-    for name in dispatch.recipe_names():
+    for name in _subgraph_recipe_names():
         impl = dispatch._impl_for(name)
         recipe = subgraph.get_recipe("attention", name)
         assert impl.RECIPE is recipe
@@ -77,7 +85,7 @@ def test_every_recipe_is_registered_with_layout_and_semantics():
     assert mistral.RECIPE.stages == ("indexer", "attention")
     assert kimi.RECIPE.stages == ("indexer", "attention")
     assert v41.RECIPE.stages == ("indexer", "attention")
-    assert {r["recipe"] for r in _rows()} == set(dispatch.recipe_names())
+    assert {r["recipe"] for r in _rows()} == _subgraph_recipe_names()
 
 
 def test_import_is_cpu_only():
@@ -271,7 +279,8 @@ def test_registry_table_maps_each_recipe_to_its_module():
         recipe = importlib.import_module(path).RECIPE
         assert (recipe.name, recipe.import_path) == (name, path)
         assert subgraph.get_recipe(recipe.module, name) is recipe
-    assert set(subgraph.recipes()) == set(subgraph.RECIPE_MODULES)
+    subgraph_recipes = {n for n, r in subgraph.recipes().items() if r.impl == "v2_subgraph"}
+    assert subgraph_recipes == set(subgraph.RECIPE_MODULES)
 
 
 class _Any:

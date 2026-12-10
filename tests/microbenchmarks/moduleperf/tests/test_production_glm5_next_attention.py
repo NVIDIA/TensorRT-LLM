@@ -33,13 +33,15 @@ from moduleperf.specs import ATTENTION_CSV_COLUMNS, RunContext, RunSpec
 pytestmark = pytest.mark.cpu_only
 
 ROOT = Path(__file__).resolve().parents[1]
-CSV_PATH = ROOT / "cases" / "production" / "glm5_next_attention.csv"
+CSV_PATH = ROOT / "cases" / "smoke_attention_module.csv"
 SUBGRAPH_CSV = ROOT / "cases" / "smoke_attention_subgraph.csv"
 
 
 def _row(**overrides: str) -> dict[str, str]:
     with CSV_PATH.open(newline="") as handle:
-        row = dict(next(csv.DictReader(handle)))
+        row = dict(
+            next(r for r in csv.DictReader(handle) if r["recipe"] == "glm5_next_attention_module")
+        )
     row.update(overrides)
     return row
 

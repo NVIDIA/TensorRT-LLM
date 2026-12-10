@@ -30,12 +30,12 @@ from moduleperf.runner.report import registered_stages
 
 pytestmark = pytest.mark.cpu_only
 
-CSV_PATH = Path(__file__).resolve().parents[1] / "cases" / "production" / "inkling2_attention.csv"
+CSV_PATH = Path(__file__).resolve().parents[1] / "cases" / "smoke_attention_module.csv"
 
 
 def _rows() -> list[dict[str, str]]:
     with CSV_PATH.open(newline="") as handle:
-        return list(csv.DictReader(handle))
+        return [r for r in csv.DictReader(handle) if r["recipe"] == "inkling2_attention_module"]
 
 
 def _row(kind: str, **overrides: str) -> dict[str, str]:

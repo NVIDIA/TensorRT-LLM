@@ -33,12 +33,12 @@ torch = pytest.importorskip("torch", reason="moduleperf recipe construction requ
 
 pytestmark = pytest.mark.cpu_only
 
-_CSV = Path(__file__).resolve().parents[1] / "cases" / "production" / "deepseek_v41_moe.csv"
+_CSV = Path(__file__).resolve().parents[1] / "cases" / "smoke_moe_module.csv"
 
 
 def _row(**overrides: str) -> dict[str, str]:
     with _CSV.open(newline="") as handle:
-        rows = list(csv.DictReader(handle))
+        rows = [r for r in csv.DictReader(handle) if r["recipe"] == "deepseek_v41_moe_module"]
     assert len(rows) == 1
     return {**rows[0], **overrides}
 

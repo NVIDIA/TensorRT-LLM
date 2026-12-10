@@ -34,12 +34,12 @@ torch = pytest.importorskip("torch", reason="moduleperf recipe construction requ
 
 pytestmark = pytest.mark.cpu_only
 
-_CSV = Path(__file__).resolve().parents[1] / "cases" / "production" / "inkling2_moe.csv"
+_CSV = Path(__file__).resolve().parents[1] / "cases" / "smoke_moe_module.csv"
 
 
 def _row(**overrides: str) -> dict[str, str]:
     with _CSV.open(newline="") as handle:
-        (row,) = list(csv.DictReader(handle))
+        (row,) = [r for r in csv.DictReader(handle) if r["recipe"] == "inkling2_moe_module"]
     row.update(overrides)
     return row
 

@@ -33,12 +33,14 @@ from moduleperf.runner.report import registered_stages
 
 pytestmark = pytest.mark.cpu_only
 
-_CSV = Path(__file__).resolve().parents[1] / "cases" / "production" / "deepseek_v41_attention.csv"
+_CSV = Path(__file__).resolve().parents[1] / "cases" / "smoke_attention_module.csv"
 
 
 def _row(**overrides: str) -> dict[str, str]:
     with _CSV.open(newline="") as handle:
-        (row,) = list(csv.DictReader(handle))
+        (row,) = [
+            r for r in csv.DictReader(handle) if r["recipe"] == "deepseek_v41_attention_module"
+        ]
     row.update(overrides)
     return row
 

@@ -46,7 +46,7 @@ pytestmark = pytest.mark.cpu_only
 _REPO = Path(__file__).resolve().parents[4]
 _TARGET = _REPO / recipe._TARGET
 _CASES = Path(__file__).resolve().parents[1] / "cases"
-_CSV = _CASES / "production" / "glm5_next_moe.csv"
+_CSV = _CASES / "smoke_moe_module.csv"
 _SOURCE_CSV = _CASES / "smoke_moe_subgraph.csv"
 _SOURCE_CASE = "moe__glm5_next_router_experts_fp8__tp4_rank0_t4__moe__time"
 _FFN_NAMES = ("GatedWeights", "MoeWeights", "_load_gated", "load_moe", "MoeLayer")
@@ -57,8 +57,12 @@ def _rows(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(handle))
 
 
+def _module_rows() -> list[dict[str, str]]:
+    return [r for r in _rows(_CSV) if r["recipe"] == "glm5_next_moe_module"]
+
+
 def _row(**updates: str) -> dict[str, str]:
-    row = dict(_rows(_CSV)[0])
+    row = dict(_module_rows()[0])
     row.update(updates)
     return row
 
@@ -235,7 +239,7 @@ def test_production_recipe_is_registered_as_v2_module():
 
 def test_production_csv_is_the_source_row_on_four_real_ranks():
     source = next(r for r in _rows(_SOURCE_CSV) if r["case_id"] == _SOURCE_CASE)
-    (row,) = _rows(_CSV)
+    (row,) = _module_rows()
     assert list(row) == list(source)
     assert row["case_id"] == _SOURCE_CASE.replace("__moe__time", "__moe_module__time")
     assert (row["impl"], row["recipe"]) == ("v2_module", recipe.RECIPE_NAME)
