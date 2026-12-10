@@ -76,6 +76,23 @@ class UnifiedDraftCacheWorkerMixin:
         # The position offsets a context store records, uploaded once after it.
         self._context_position_offsets: dict[int, int] = {}
 
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear managed draft history bindings and slot offsets alongside base DFlash state."""
+        from .dflash2_sampling import reset_dflash2_sampling_state
+
+        super().reset_forward_hot_reload_state()
+        reset_dflash2_sampling_state(self)
+        self._saved_ctx_position_offset = None
+        self._managed_cache_bindings.clear()
+        self._managed_request_ids = ()
+        self._ctx_block_counts_host = None
+        self._context_histories.clear()
+        self._context_position_offsets.clear()
+        if self._ctx_position_offset is not None:
+            self._ctx_position_offset.zero_()
+        if self._managed_snapshot_slots is not None:
+            self._managed_snapshot_slots.zero_()
+
     def set_draft_model(self, draft_model) -> None:
         super().set_draft_model(draft_model)
         self._helix_mapping = getattr(draft_model, "_helix_mapping", None)

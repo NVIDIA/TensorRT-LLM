@@ -2125,6 +2125,41 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             # Recurrent roles have no attention guard page.
             yield -1, buffer
 
+    def _reset_recurrent_forward_hot_reload_state(self) -> None:
+        """Clear recurrent state pools and host tracking in place without moving buffers.
+
+        Called by subclasses whose speculative recurrent state implements
+        ``reset_forward_hot_reload_state`` at a drained, device-synchronized hot-reload
+        boundary. Live entries still present in ``kv_cache_map`` (such as CUDA-graph
+        padding dummies retained after recapture) stay mapped while drained requests
+        and warmup scratch are cleared.
+        """
+        for buffer in self._recurrent_buffers.values():
+            if buffer is not None:
+                buffer.zero_()
+        self._steady_state_index_key = None
+        if getattr(self, "_host_state_indices", None) is not None:
+            self._host_state_indices.zero_()
+        if getattr(self, "_state_indices_buffer", None) is not None:
+            self._state_indices_buffer.tensor.zero_()
+            self._state_indices_buffer.invalidate()
+        if getattr(self, "_dummy_request_mask_host", None) is not None:
+            self._dummy_request_mask_host.zero_()
+        if getattr(self, "_dummy_request_mask_buffer", None) is not None:
+            self._dummy_request_mask_buffer.tensor.zero_()
+            self._dummy_request_mask_buffer.invalidate()
+        self._branch_snapshot_points.clear()
+        self._context_fork_hints.clear()
+        active_ids = set(self.kv_cache_map)
+        for req_id in list(self._request_id_to_state_index):
+            if req_id not in active_ids:
+                self._request_id_to_state_index.pop(req_id, None)
+        for req_id in list(self._request_id_to_is_dummy):
+            if req_id not in active_ids:
+                self._request_id_to_is_dummy.pop(req_id, None)
+        if self._speculative_state is not None:
+            self._speculative_state.reset_forward_hot_reload_state()
+
     @override
     def shutdown(self):
         if self._speculative_state is not None:

@@ -1010,6 +1010,55 @@ class DFlashWorker(SpecWorkerBase):
             f"use_separate_draft_kv_cache={use_separate_draft_kv_cache}"
         )
 
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear per-request DFlash context state in place without moving captured buffers.
+
+        Called by the forward hot reload adapter (``pyexecutor/forward_hot_reload.py``)
+        at a drained, device-synchronized boundary. Only worker-owned private context
+        arenas/rings are zeroed here; borrowed KV cache manager pools are reset by
+        their own manager.
+        """
+        self._ctx_len_restore_pending = False
+        self._saved_ctx_len = None
+        self._saved_ctx_len_host = None
+        self._saved_req_ctx_pos = None
+        self._saved_ctx_base = None
+        self._saved_ctx_base_host = None
+        self._kv_rewind_pending = False
+        self._kv_rewind_amount = None
+        self._kv_rewind_nc = None
+        self._kv_rewind_bs = None
+        if not self._ctx_buf_inited:
+            return
+        self._req_to_slot.clear()
+        self._req_ctx_pos.clear()
+        if self._dummy_slot is not None:
+            self._free_slots = deque(range(self._dummy_slot))
+        if self._ctx_len is not None:
+            self._ctx_len.zero_()
+        if self._ctx_len_host is not None:
+            self._ctx_len_host[:] = [0] * len(self._ctx_len_host)
+        if self._ctx_base_pages is not None:
+            self._ctx_base_pages.zero_()
+        if self._ctx_base_host is not None:
+            self._ctx_base_host[:] = [0] * len(self._ctx_base_host)
+        if self._batch_to_slot_buffer is not None:
+            fill = self._dummy_slot if self._dummy_slot is not None else 0
+            self._batch_to_slot_buffer.tensor.fill_(fill)
+            self._batch_to_slot_buffer.invalidate()
+        if self._ctx_block_tables is not None:
+            self._ctx_block_tables.zero_()
+        if self._ctx_block_tables_read is not None:
+            self._ctx_block_tables_read.zero_()
+        if self._ctx_block_counts is not None:
+            self._ctx_block_counts.zero_()
+        if self._ctx_k_buf is not None:
+            self._ctx_k_buf.zero_()
+        if self._ctx_v_buf is not None:
+            self._ctx_v_buf.zero_()
+        if isinstance(self._ctx_kv_buf, torch.Tensor):
+            self._ctx_kv_buf.zero_()
+
     @property
     def max_draft_len(self) -> int:
         return self.spec_config.max_draft_len

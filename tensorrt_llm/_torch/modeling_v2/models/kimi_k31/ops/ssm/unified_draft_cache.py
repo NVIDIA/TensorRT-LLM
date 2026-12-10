@@ -614,6 +614,28 @@ class UnifiedDraftCacheMixin:
             self.draft_history.pop(request.py_request_id, None)
             self._draft_dummy_request_ids.discard(request.py_request_id)
 
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear standalone draft histories and zero draft layer pools in place."""
+        super().reset_forward_hot_reload_state()
+        if not self._standalone_draft_layer_ids:
+            return
+        self._pending_draft_history.clear()
+        self.draft_history.clear()
+        self._draft_dummy_request_ids.intersection_update(self.kv_cache_map)
+        buffers = [
+            self.get_draft_buffers(layer_idx)
+            for layer_idx in range(len(self._standalone_draft_layer_ids))
+        ]
+        covered_end = 0
+        for buf in sorted(buffers, key=lambda t: (t.data_ptr(), -t.nbytes)):
+            contiguous = buf.is_contiguous()
+            end = buf.data_ptr() + buf.nbytes
+            if contiguous and end <= covered_end:
+                continue
+            buf.zero_()
+            if contiguous:
+                covered_end = max(covered_end, end)
+
     def _shutdown_caches(self) -> None:
         super()._shutdown_caches()
         if self._standalone_draft_layer_ids:

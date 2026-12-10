@@ -912,11 +912,15 @@ class ModelEngine:
             outputs["encoder_seq_lens"],
         )
 
+    def warmup_without_kv_cleanup(self, resource_manager: ResourceManager | None = None) -> None:
+        """Run model warmup without the full-pool KV cache scrub (for keep-cache reloads)."""
+        with self.warmup_scope():
+            self._warmup_impl(resource_manager)
+
     @warmup_with_kv_cache_cleanup
     def warmup(self, resource_manager: ResourceManager | None = None) -> None:
         """Run model warmup and record its total wall-clock duration."""
-        with self.warmup_scope():
-            self._warmup_impl(resource_manager)
+        self.warmup_without_kv_cleanup(resource_manager)
 
     def _configure_allreduce_tuning(self) -> None:
         """Configure profiling buckets from the resolved budget before runner warmup."""
@@ -947,7 +951,7 @@ class ModelEngine:
         if model_config is not None:
             for layer_ref in model_config.extra_attrs.get("kda_layers", {}).values():
                 layer = layer_ref()
-                if layer is not None:
+                if layer is not None and hasattr(layer, "validate_breakable_cuda_graph"):
                     layer.validate_breakable_cuda_graph()
 
         if keeps_text_prefill_body(self.model, self.llm_args.disable_mm_encoder):

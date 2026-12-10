@@ -395,6 +395,13 @@ class KDAIntermediateState:
             self._conv_states, self.intermediate_conv, batch, self._stacked_conv
         )
 
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear intermediate SSM/conv scratch buffers in place."""
+        if self.intermediate_ssm is not None:
+            self.intermediate_ssm.zero_()
+        if self.intermediate_conv is not None:
+            self.intermediate_conv.zero_()
+
     def shutdown(self) -> None:
         self._ssm_states = ()
         self._conv_states = ()
@@ -1002,6 +1009,22 @@ class KDAReplayState:
         """GPU bytes ``bind`` allocates outside the KV cache pools for ``context``."""
         return 0
 
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear KDA replay caches and per-request tracking in place without moving buffers."""
+        self.seed_on_resume.clear()
+        self.acceptance_pending.clear()
+        self.unseeded_requests.clear()
+        if self.prev_num_accepted_tokens is not None:
+            self.prev_num_accepted_tokens.zero_()
+        if self.pool_layers is not None:
+            for layer in self.pool_layers:
+                for buffer in layer.values():
+                    if buffer is not None:
+                        buffer.zero_()
+        elif self.kda_conv_q is not None:
+            for buffer in self._layer_replay_buffers():
+                buffer.zero_()
+
     def shutdown(self) -> None:
         self.pool_layers = None
         self._pool_views = None
@@ -1295,6 +1318,15 @@ class KDAMtpReplayState(KDAReplayState):
             ssm_state_descriptors=self._state_descriptors,
             conv_state_descriptors=self._conv_descriptors,
         )
+
+    @override
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear KDA MTP replay histories and scratch buffers in place."""
+        super().reset_forward_hot_reload_state()
+        if self.candidate_x is not None:
+            self.candidate_x.zero_()
+        if self._work_items is not None:
+            self._work_items.zero_()
 
     @override
     def shutdown(self) -> None:
@@ -1960,6 +1992,12 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
             super()._update_model_state(batch)
         else:
             self._kda_replay_region.update(batch, self.cuda_state_indices)
+
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear KDA recurrent pools, replay caches and request tracking in place."""
+        self._reset_recurrent_forward_hot_reload_state()
+        if self._kda_replay_region is not None:
+            self._kda_replay_region.reset_forward_hot_reload_state(self.kv_cache_map.keys())
 
     @override
     def shutdown(self) -> None:

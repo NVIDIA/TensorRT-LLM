@@ -431,6 +431,16 @@ class DFlash2DraftPagesWorkerMixin:
         self._draft_page_seeded = 0
         self._draft_page_late = 0
 
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear pending draft-page seeds, updates and chunk histories alongside base DFlash state."""
+        from .dflash2_sampling import reset_dflash2_sampling_state
+
+        super().reset_forward_hot_reload_state()
+        reset_dflash2_sampling_state(self)
+        self._draft_page_seeds.clear()
+        self._draft_page_update = None
+        self._draft_page_histories.clear()
+
     def _draft_page_planner(self, manager, window: int) -> DraftPagePlanner:
         """A planner for this step's context chunks, sharing the worker's chunk histories (pruned of
         requests the manager no longer holds)."""

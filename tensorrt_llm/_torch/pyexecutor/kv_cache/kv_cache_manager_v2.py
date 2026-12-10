@@ -383,6 +383,175 @@ def _fill_kv_pages(buffer: torch.Tensor, pages: Sequence[int], value: float) -> 
     return True
 
 
+class _ForwardHotReloadKeepCacheScope:
+    """Warmup bookkeeping for a forward hot reload that keeps the prefix cache.
+
+    A drained hot reload normally clears the reuse tree and then zero-fills
+    every KV pool after the recapture warmup. With this scope active instead:
+
+    * Warmup dummies may take only GPU slots that are truly free (unallocated),
+      never slots holding cached/reusable pages. The budget is the minimum free
+      count over all ranks of the forward group, so every rank sizes and skips
+      the same warmup shapes (attention DP holds different caches per rank).
+    * Every page slot a dummy held (including the retired graph padding
+      dummies and the newly preallocated ones) is recorded per layer group and,
+      at ``finish``, exactly those slots are zeroed in every buffer of the
+      group. Addressing uses the native aggregated-page contract
+      (``base + stride * i + [0, size)``), the one KV connectors and the
+      disaggregated transfer use, so every role is covered (e.g. CSA2's SWA,
+      GLOBAL, INDEX and compressor buffers), not only the per-layer KV view.
+    * The reuse tree, the host tier and conversation drop plans are untouched.
+    """
+
+    def __init__(self, manager: "KVCacheManagerV2") -> None:
+        self.manager = manager
+        self.pages: Dict[int, set] = defaultdict(set)
+        self.refused = 0
+        self.armed = False
+        self.budget: Optional[List[int]] = None
+        self.entry_free: Optional[List[int]] = None
+        self.entry_evictable: Optional[List[List[int]]] = None
+        counts: Dict[int, int] = defaultdict(int)
+        for pool_group in manager.impl.get_life_cycle_pool_group_indices(GPU_LEVEL):
+            counts[int(pool_group)] += 1
+        self.life_cycles_per_pool_group = dict(counts)
+
+    def _reclaimable_slots(self) -> List[int]:
+        return [
+            int(s.free) + int(s.evictable) for s in self.manager._get_storage_statistics(GPU_LEVEL)
+        ]
+
+    def _evictable_by_level(self) -> List[List[int]]:
+        levels = len(self.manager.impl.cache_tier_list)
+        return [
+            [int(s.evictable) for s in self.manager._get_storage_statistics(CacheLevel(level))]
+            for level in range(levels)
+        ]
+
+    def arm(self, allgather: Optional[Callable] = None) -> None:
+        """Fix the rank-agreed warmup slot budget (free + evictable GPU slots).
+
+        Free slots are used first; when the prefix cache is full, warmup may
+        evict only the few coldest LRU blocks needed for dummy allocation and
+        graph capture while keeping the rest of the prefix cache intact.
+        """
+        # Every rank must reach the allgather; an error string stands for its slots.
+        try:
+            local = self._reclaimable_slots()
+        except Exception as error:
+            local = f"{type(error).__name__}: {error}"
+        per_rank = [local] if allgather is None else list(allgather(local))
+        errors = [item for item in per_rank if isinstance(item, str)]
+        if errors:
+            raise RuntimeError(f"Cannot arm the keep-cache scope: {errors}")
+        if any(len(item) != len(local) for item in per_rank):
+            raise RuntimeError("KV pool groups differ across ranks")
+        budget = [min(int(item[i]) for item in per_rank) for i in range(len(local))]
+        self.entry_free = local
+        self.budget = budget
+        self.entry_evictable = self._evictable_by_level()
+        self.armed = True
+
+    def available_blocks(self) -> int:
+        """Blocks every rank can still give one more dummy (using free, then coldest evictable)."""
+        current = self._reclaimable_slots()
+        blocks = None
+        for pool_group, count in self.life_cycles_per_pool_group.items():
+            used = self.entry_free[pool_group] - current[pool_group]
+            reclaimable = min(self.budget[pool_group] - used, current[pool_group])
+            pool_blocks = max(reclaimable, 0) // count
+            blocks = pool_blocks if blocks is None else min(blocks, pool_blocks)
+        return blocks or 0
+
+    def admit(self, token_nums, num_requests, is_gen, max_num_draft_tokens, kv_draft, beam_width):
+        """Refuse (as add_dummy_requests' insufficient-capacity None) what exceeds the rank budget."""
+        if not self.armed:
+            return True
+        manager = self.manager
+        need = 0
+        for i in range(num_requests):
+            token_num = token_nums[i] if token_nums is not None else 1 + max_num_draft_tokens
+            capacity = max(int(token_num), 2) + manager._kv_alloc_extra_tokens
+            if is_gen:
+                capacity += kv_draft
+            # One block of slack per request covers rounding of draft/extra tokens.
+            need += (ceil_div(capacity, manager.tokens_per_block) + 1) * max(int(beam_width), 1)
+        if need <= self.available_blocks():
+            return True
+        self.refused += 1
+        return False
+
+    def record_request(self, request: LlmRequest) -> None:
+        kv_cache = self.manager.kv_cache_map.get(request.py_request_id)
+        if kv_cache is not None:
+            self.record_kv_cache(kv_cache)
+
+    def record_kv_cache(self, kv_cache) -> None:
+        if int(kv_cache.num_blocks) <= 0:
+            return
+        for layer_group_id in range(len(self.manager.impl.buffer_grouping)):
+            for beam in range(max(int(kv_cache.beam_width), 1)):
+                indices = kv_cache.get_aggregated_page_indices(
+                    layer_group_id, BeamIndex(beam), valid_only=False
+                )
+                self.pages[layer_group_id].update(
+                    int(i) for i in indices if int(i) != BAD_PAGE_INDEX and int(i) >= 0
+                )
+
+    def _regions(self):
+        """Yield ``(layer_group_id, base, size, stride, num_slots)`` for every buffer region."""
+        impl = self.manager.impl
+        slots_by_group: Dict[int, int] = {}
+        for pool_group in impl.pool_group_descs:
+            for variant in pool_group.slot_desc.variants:
+                slots_by_group[int(variant.layer_group_id)] = int(pool_group.num_slots)
+        for layer_group_id, group_buffers in enumerate(impl.buffer_grouping):
+            if not self.pages.get(layer_group_id):
+                continue
+            for desc in impl.get_aggregated_pages(list(group_buffers)):
+                if int(desc.layer_group_id) != layer_group_id:
+                    continue
+                yield (
+                    layer_group_id,
+                    int(desc.base),
+                    int(desc.size),
+                    int(desc.stride),
+                    slots_by_group[layer_group_id],
+                )
+
+    def finish(self) -> Dict[str, object]:
+        """Zero every recorded slot in every buffer region of its layer group, then synchronize."""
+        zeroed_ranges = 0
+        zeroed_page_keys: set[tuple[int, int]] = set()
+        for layer_group_id, base, size, stride, num_slots in self._regions():
+            slots = sorted(p for p in self.pages[layer_group_id] if p < num_slots)
+            if not slots or size <= 0:
+                continue
+            flat = convert_to_torch_tensor(
+                TensorWrapper(base, torch.uint8, [(num_slots - 1) * stride + size])
+            )
+            view = flat.as_strided((num_slots, size), (stride, 1))
+            index = torch.as_tensor(slots, dtype=torch.long, device=view.device)
+            view.index_fill_(0, index, 0)
+            zeroed_ranges += len(slots)
+            zeroed_page_keys.update((layer_group_id, p) for p in slots)
+        torch.cuda.synchronize()
+        report: Dict[str, object] = dict(
+            zeroed_pages=len(zeroed_page_keys),
+            zeroed_ranges=zeroed_ranges,
+            refused_dummy_allocations=self.refused,
+        )
+        if self.armed:
+            after = self._evictable_by_level()
+            report["budget_free_slots"] = list(self.budget)
+            report["evictable_before"] = self.entry_evictable
+            report["evictable_after"] = after
+            report["gpu_cached_pages_lost"] = sum(
+                max(before - now, 0) for before, now in zip(self.entry_evictable[0], after[0])
+            )
+        return report
+
+
 class Role:
     KEY = DataRole("key")
     VALUE = DataRole("value")
@@ -2463,6 +2632,8 @@ def resolve_fork_join_attn(
 
 class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
+    # Active only inside a forward hot reload that keeps the prefix cache.
+    _fhr_keep_cache_scope: Optional[_ForwardHotReloadKeepCacheScope] = None
     # Block keys carry prompt_embeds rows (_augment_tokens_for_block_reuse); managers
     # without this flag get the embedding identity through the cache salt instead.
     keys_prompt_embeds_rows: bool = True
@@ -6892,9 +7063,28 @@ class KVCacheManagerV2(BaseResourceManager):
         # (e.g. CUDA graph warmup) don't exceed the GPU pool.
         if self._gpu_max_tokens is not None:
             clamped = min(clamped, self._gpu_max_tokens - extra_tokens)
+        scope = getattr(self, "_fhr_keep_cache_scope", None)
+        if isinstance(scope, _ForwardHotReloadKeepCacheScope) and scope.armed:
+            # Hot reload keeping the prefix cache: size warmups to free slots only.
+            # Two blocks below the free budget: a dummy sized to this bound still
+            # passes add_dummy_requests' admission (one block of slack per request
+            # plus draft-token rounding). Floor at one token: a zero/negative bound
+            # would become an empty warmup batch; a one-token shape is refused on
+            # every rank alike and skipped as "not enough KV cache space".
+            free_blocks = scope.available_blocks() // max(int(batch_size), 1) - 2
+            clamped = min(clamped, max(free_blocks * self.tokens_per_block - extra_tokens, 1))
         return clamped
 
     def get_num_free_blocks(self) -> int:
+        """Estimate warmup block capacity, clamped to truly free slots while a
+        forward hot reload keeps the prefix cache."""
+        blocks = self._get_num_free_blocks_unclamped()
+        scope = getattr(self, "_fhr_keep_cache_scope", None)
+        if isinstance(scope, _ForwardHotReloadKeepCacheScope) and scope.armed:
+            blocks = min(blocks, scope.available_blocks())
+        return blocks
+
+    def _get_num_free_blocks_unclamped(self) -> int:
         """Estimate warmup block capacity when only permanent reservations remain.
 
         Explicit specs count independent one-block sequences across all required
@@ -9933,6 +10123,19 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
         beam_width = max_beam_width
+        keep_cache_scope = getattr(self, "_fhr_keep_cache_scope", None)
+        if isinstance(
+            keep_cache_scope, _ForwardHotReloadKeepCacheScope
+        ) and not keep_cache_scope.admit(
+            token_nums,
+            len(request_ids),
+            is_gen,
+            max_num_draft_tokens,
+            _kv_draft,
+            beam_width,
+        ):
+            # Would need slots that hold cached pages: report insufficient capacity.
+            return None
         requests = []
 
         def release_resources(
@@ -10107,6 +10310,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 _populate_dummy_mrope_config(req, token_num, is_gen)
             requests.append(req)
 
+        if keep_cache_scope is not None:
+            for req in requests:
+                keep_cache_scope.record_request(req)
         return requests
 
     def try_commit_blocks(self, request: LlmRequest) -> None:
@@ -10378,6 +10584,10 @@ class KVCacheManagerV2(BaseResourceManager):
         return True
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
+        keep_cache_scope = getattr(self, "_fhr_keep_cache_scope", None)
+        if isinstance(keep_cache_scope, _ForwardHotReloadKeepCacheScope) and request.is_dummy:
+            # Record the dummy's pages before they return to the free pool.
+            keep_cache_scope.record_request(request)
         # A request awaiting preemption can still be cancelled or fail while
         # its saves drain, and a dead entry here would block every later
         # preemption through has_pending_preemption.
@@ -12055,6 +12265,60 @@ class KVCacheManagerV2(BaseResourceManager):
             on_cleared()
         if self.conversation_manager is not None:
             self.conversation_manager.clear()
+
+    def forward_hot_reload_keep_cache_support(self) -> Optional[str]:
+        """Return None when a hot reload can keep this manager's prefix cache, else why not."""
+        if self.is_draft:
+            return "draft KV cache manager"
+        if self.num_locality_domains > 1:
+            return "locality domains split the layer buffers"
+        if self.mixed_precision_high_layers:
+            return "mixed-precision high-pool layers"
+        if self.enable_swa_scratch_reuse:
+            return "SWA scratch reuse writes outside dummy pages"
+        if self._sparse_kv_offload is not None:
+            return "host-backed sparse KV pools"
+        if self._sharing is not None:
+            return "KV cache lending"
+        if self.keeps_recurrent_state:
+            return "recurrent-state pools"
+        if self._fhr_keep_cache_scope is not None:
+            return "a keep-cache scope is already active"
+        return None
+
+    def begin_forward_hot_reload_keep_cache(self) -> _ForwardHotReloadKeepCacheScope:
+        """Start recording dummy pages; call before retiring graph padding dummies."""
+        reason = self.forward_hot_reload_keep_cache_support()
+        if reason is not None:
+            raise RuntimeError(f"Cannot keep the prefix cache across hot reload: {reason}")
+        # Same as reset_reuse_state's first step: no close stays pending across the reload.
+        self.flush_deferred_closes()
+        scope = _ForwardHotReloadKeepCacheScope(self)
+        self._fhr_keep_cache_scope = scope
+        return scope
+
+    def arm_forward_hot_reload_keep_cache(self, allgather: Optional[Callable] = None) -> None:
+        """Fix the rank-agreed free-slot budget right before the warmup."""
+        scope = self._fhr_keep_cache_scope
+        if scope is None:
+            raise RuntimeError("No forward hot reload keep-cache scope is active")
+        scope.arm(allgather)
+
+    def end_forward_hot_reload_keep_cache(self, finish: bool = True) -> Dict[str, object]:
+        """Zero exactly the recorded dummy pages and close the scope.
+
+        ``finish=False`` (a failed install) closes the scope without zeroing.
+        """
+        scope = self._fhr_keep_cache_scope
+        if not finish:
+            self._fhr_keep_cache_scope = None
+            return {}
+        if scope is None:
+            raise RuntimeError("No forward hot reload keep-cache scope is active")
+        try:
+            return scope.finish()
+        finally:
+            self._fhr_keep_cache_scope = None
 
     def reset_reuse_state(
         self,

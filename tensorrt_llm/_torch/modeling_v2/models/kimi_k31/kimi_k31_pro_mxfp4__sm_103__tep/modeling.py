@@ -5910,6 +5910,11 @@ class K31DFlashWorker(
         # _block_gather_ids per (requests, block, draft tokens, rows).
         self._k31_gather_ids: dict[tuple[int, int, int, int], torch.Tensor] = {}
 
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear pending side-stream context latents alongside base DFlash2 worker state."""
+        super().reset_forward_hot_reload_state()
+        self._k31_ctx_pending = None
+
     def set_draft_model(self, draft_model) -> None:
         super().set_draft_model(draft_model)
         # The MLA drafter decodes from its own paged context pool with its own kernels: its forward reads none
