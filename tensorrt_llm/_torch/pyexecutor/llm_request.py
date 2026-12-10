@@ -1181,7 +1181,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_uncached_prefill_tokens: int | None = None
         # Set once the V2 scheduler has checked that estimate against the prefix cache.
         self.py_uncached_prefill_probed = False
-        # Held batch-wait iterations; set to limit on release.
+        # Held batch-wait iterations; set past limit on release.
         self.py_batch_wait_iters = 0
         self.py_original_end_id = self.py_end_id
         self.py_bad_words = None

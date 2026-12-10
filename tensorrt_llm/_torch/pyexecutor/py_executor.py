@@ -2534,9 +2534,9 @@ class PyExecutor:
                 if node_server is not None:
                     node_server.close()
                     self._openengine_node_server = None
-                self._executor_loop_cleanup()
                 if self.enable_batch_waiting:
                     self._maybe_log_batch_wait_stats(force=True)
+                self._executor_loop_cleanup()
             finally:
                 if not crashed:
                     # A rank whose loop ends without its own shutdown() -- a
@@ -11667,7 +11667,8 @@ class PyExecutor:
         a request is marked at the limit and never held again.
         """
         limit = self.batch_wait_timeout_iters
-        if any(req.py_batch_wait_iters >= limit for req in context_requests):
+        if limit > 0 and any(req.py_batch_wait_iters == limit
+                             for req in context_requests):
             return self._release_batch_wait(context_requests, "timeout")
 
         num_scheduled_tokens = self._compute_scheduled_tokens(
@@ -11675,6 +11676,9 @@ class PyExecutor:
         token_threshold = self.batch_wait_max_tokens_ratio * self.max_num_tokens
         if num_scheduled_tokens >= token_threshold:
             return self._release_batch_wait(context_requests, "tokens")
+
+        if any(req.py_batch_wait_iters >= limit for req in context_requests):
+            return self._release_batch_wait(context_requests, "timeout")
 
         for req in context_requests:
             req.py_batch_wait_iters += 1
@@ -11696,16 +11700,22 @@ class PyExecutor:
 
     def _release_batch_wait(self, context_requests: list[LlmRequest],
                             reason: str) -> list[LlmRequest]:
-        """Admit `context_requests` and mark them at the hold limit so they are not held again.
+        """Admit `context_requests` and mark them released (`limit + 1`) so they are not held again.
 
-        `drain` releases apply after capacity filters and count only when ending a hold.
+        `release_*` counters increment only when the release actually ends a hold.
         """
         limit = self.batch_wait_timeout_iters
-        if reason != "drain" or any(0 < req.py_batch_wait_iters < limit
-                                    for req in context_requests):
+        if reason == "timeout":
+            ended_hold = limit > 0 and any(req.py_batch_wait_iters == limit
+                                           for req in context_requests)
+        else:
+            ended_hold = any(0 < req.py_batch_wait_iters <= limit
+                             for req in context_requests)
+        if ended_hold:
             self._batch_wait_stats[f"release_{reason}"] += 1
+        released_sentinel = limit + 1
         for req in context_requests:
-            req.py_batch_wait_iters = limit
+            req.py_batch_wait_iters = released_sentinel
         self.batch_wait_iters_count = 0
         return context_requests
 
@@ -12033,9 +12043,10 @@ class PyExecutor:
                 scheduler_output.generation_requests)
 
         # If no generation requests, no need to wait, to avoid dead waiting
-        should_check_waiting = (not self.is_encoder_decoder
-                                and not self.enable_attention_dp
-                                and self.enable_batch_waiting
+        decoder_batch_wait_eligible = (not self.is_encoder_decoder
+                                       and not self.enable_attention_dp
+                                       and self.enable_batch_waiting)
+        should_check_waiting = (decoder_batch_wait_eligible
                                 and len(scheduler_output.context_requests) > 0
                                 and len(
                                     scheduler_output.generation_requests) > 0)
@@ -12048,8 +12059,8 @@ class PyExecutor:
                 scheduler_output.context_requests,
                 scheduler_output.generation_requests)
             batch_wait_held = not scheduled_context_requests
-        elif self.enable_batch_waiting and len(
-                scheduler_output.context_requests) > 0:
+        elif (decoder_batch_wait_eligible
+              and len(scheduler_output.context_requests) > 0):
             release_without_wait_check = True
 
         num_fitting = scheduler_output.num_fitting_requests
@@ -12076,12 +12087,12 @@ class PyExecutor:
                 if id(req) not in kept
             ])
 
-        if self.enable_batch_waiting:
+        if decoder_batch_wait_eligible:
             if release_without_wait_check:
                 # Mark only context requests surviving capacity filters.
                 self._release_batch_wait(scheduled_context_requests, "drain")
             self.batch_wait_iter_log = (
-                f", batch_wait_hold = {self.batch_wait_iters_count}"
+                f"batch_wait_hold = {self.batch_wait_iters_count}, "
                 if batch_wait_held else "")
             self._maybe_log_batch_wait_stats()
 

@@ -3501,7 +3501,7 @@ class TestScheduleBatchWaiting:
         for expected_count in (1, 2, 3):
             assert _schedule_batch_wait(executor, [ctx], [gen]) == []
             assert ctx.py_batch_wait_iters == expected_count
-            assert executor.batch_wait_iter_log == f", batch_wait_hold = {expected_count}"
+            assert executor.batch_wait_iter_log == f"batch_wait_hold = {expected_count}, "
         assert executor._batch_wait_stats["held_iters"] == 3
         assert executor._batch_wait_stats["max_hold"] == 3
 
@@ -3512,7 +3512,7 @@ class TestScheduleBatchWaiting:
             _schedule_batch_wait(executor, [ctx], [gen])
 
         assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
-        assert ctx.py_batch_wait_iters == 3
+        assert ctx.py_batch_wait_iters == 4
         assert executor.batch_wait_iters_count == 0
         assert executor.batch_wait_iter_log == ""
         assert executor._batch_wait_stats["release_timeout"] == 1
@@ -3538,7 +3538,7 @@ class TestScheduleBatchWaiting:
         ctx = _make_batch_wait_ctx(1)
 
         assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
-        assert ctx.py_batch_wait_iters == 3
+        assert ctx.py_batch_wait_iters == 4
         assert executor._batch_wait_stats["release_drain"] == 0
 
     def test_disabled_batch_waiting_admits_and_leaves_state(self):
@@ -3576,11 +3576,23 @@ class TestScheduleBatchWaiting:
         small, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
         assert _schedule_batch_wait(executor, [small], [gen]) == []
 
-        # 8120 context + (1 + 7) generation tokens reach ratio * max_num_tokens.
+        # Fresh request reaching the token threshold alone never waited: release_tokens stays 0.
         large = _make_batch_wait_ctx(2, chunk=8120, remaining=8120)
         assert _schedule_batch_wait(executor, [large], [gen]) == [large]
-        assert large.py_batch_wait_iters == 3
+        assert large.py_batch_wait_iters == 4
+        assert executor._batch_wait_stats["release_tokens"] == 0
+
+        # A previously held request admitted when the batch reaches the token threshold counts once.
+        filler = _make_batch_wait_ctx(3, chunk=8100, remaining=8100)
+        assert _schedule_batch_wait(executor, [small, filler], [gen]) == [small, filler]
+        assert small.py_batch_wait_iters == 4
         assert executor._batch_wait_stats["release_tokens"] == 1
+
+        # A previously released peer alongside a held request still counts token release.
+        held = _make_batch_wait_ctx(4)
+        assert _schedule_batch_wait(executor, [held], [gen]) == []
+        assert _schedule_batch_wait(executor, [large, held], [gen]) == [large, held]
+        assert executor._batch_wait_stats["release_tokens"] == 2
 
     def test_chunk_below_token_threshold_is_held(self):
         """A 64-aligned chunk under the generation-reduced budget stays below the threshold."""
@@ -3624,7 +3636,7 @@ class TestScheduleBatchWaiting:
             assert _schedule_batch_wait(executor, [first, second], [gen]) == []
         assert (first.py_batch_wait_iters, second.py_batch_wait_iters) == (3, 2)
         assert _schedule_batch_wait(executor, [first, second], [gen]) == [first, second]
-        assert second.py_batch_wait_iters == 3
+        assert second.py_batch_wait_iters == 4
 
     def test_continuation_chunk_is_not_held_again(self):
         executor = _make_batch_wait_executor(timeout_iters=3)
@@ -3678,7 +3690,7 @@ class TestScheduleBatchWaiting:
 
         # No generation scheduled, so no wait check: the KV cap keeps `first` and defers `second`.
         assert _schedule_batch_wait(executor, [first, second], []) == [first]
-        assert first.py_batch_wait_iters == timeout_iters
+        assert first.py_batch_wait_iters == timeout_iters + 1
         assert second.py_batch_wait_iters == held_before
         assert executor._batch_wait_stats["release_drain"] == 0
 
@@ -3740,6 +3752,59 @@ class TestScheduleBatchWaiting:
             # Nothing new since the last log: a flush logs nothing.
             executor._maybe_log_batch_wait_stats(force=True)
             assert mock_logger.info.call_count == 2
+
+    def test_drain_at_exact_timeout_limit_counts_once_and_continuation_does_not_recount(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1, chunk=64, remaining=256), _make_batch_wait_gen(100)
+        for _ in range(3):
+            assert _schedule_batch_wait(executor, [ctx], [gen]) == []
+        assert ctx.py_batch_wait_iters == 3
+
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        assert ctx.py_batch_wait_iters == 4
+        assert executor._batch_wait_stats["release_drain"] == 1
+
+        ctx.is_first_context_chunk = False
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert executor._batch_wait_stats["release_drain"] == 1
+        assert executor._batch_wait_stats["release_timeout"] == 0
+
+    def test_continuations_and_unheld_modes_do_not_inflate_release_counters(self):
+        # Drain-admitted request followed by mixed continuations records zero releases.
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1, chunk=64, remaining=256), _make_batch_wait_gen(100)
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        ctx.is_first_context_chunk = False
+        for _ in range(3):
+            assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert executor._batch_wait_stats == {
+            "held_iters": 0,
+            "release_timeout": 0,
+            "release_drain": 0,
+            "release_tokens": 0,
+            "max_hold": 0,
+        }
+
+        # Ratio-only (timeout=0) and timeout-only (ratio=0) record zero releases.
+        for timeout_iters, ratio in ((0, 1.0), (3, 0.0)):
+            ex = _make_batch_wait_executor(timeout_iters=timeout_iters, ratio=ratio)
+            req = _make_batch_wait_ctx(1)
+            assert _schedule_batch_wait(ex, [req], [gen]) == [req]
+            assert ex._batch_wait_stats["release_timeout"] == 0
+            assert ex._batch_wait_stats["release_tokens"] == 0
+
+    @pytest.mark.parametrize(
+        "flag", ["enable_attention_dp", "is_encoder_decoder"], ids=["adp", "encdec"]
+    )
+    def test_ineligible_modes_do_not_mutate_batch_wait_state(self, flag):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        setattr(executor, flag, True)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        assert ctx.py_batch_wait_iters == 0
+        assert executor._batch_wait_stats["release_drain"] == 0
 
     def test_stats_logged_on_rank_zero_only(self):
         executor = _make_batch_wait_executor(timeout_iters=3)
