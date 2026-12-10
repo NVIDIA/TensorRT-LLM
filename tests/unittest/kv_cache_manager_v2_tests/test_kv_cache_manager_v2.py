@@ -4369,8 +4369,10 @@ class TestSparseDataPath(unittest.TestCase):
                     chunks=chunks,
                     buffer_bytes=size,
                     write_back_granularity=grain,
+                    host_sparse_pool_quota=128 << 20,
                 )
                 cache = None
+                batch = None
                 try:
                     group = manager.get_layer_group_id(0)
                     pool = int(manager.get_mem_pool_base_address(LayerId(0), "key"))
@@ -4422,7 +4424,10 @@ class TestSparseDataPath(unittest.TestCase):
                         self.assertEqual(actual, bytes(expected))
                 finally:
                     if cache is not None:
+                        if batch is not None and batch.row_of(cache) is not None:
+                            batch.remove_kv_cache(cache)
                         cache.close()
+                    del batch
                     manager.shutdown()
 
     def test_partial_unit_settings_are_rejected_where_they_cannot_apply(self) -> None:
@@ -4546,6 +4551,7 @@ class TestSparseDataPath(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
+    @pytest.mark.no_xdist
     def test_leases_4_gib_apart_fetch_into_their_own_cells(self):
         """Two requests whose leases start 4 GiB apart in the cell arena.
 
@@ -10739,22 +10745,27 @@ class TestInitRatioConfig(unittest.TestCase):
         self.assertEqual(slots[attn_pg], 2)
         manager.shutdown()
 
+    @pytest.mark.no_xdist
     def test_constraints_floor_typical_step(self):
         """Constraints clamp the typical_step ratio from below."""
         typical = BatchDesc(kv_caches=[KVCacheDesc(capacity=4096, history_length=4000)] * 32)
         constraint = BatchDesc(kv_caches=[KVCacheDesc(capacity=256, history_length=128)] * 256)
         cfg_unconstrained = self._make_config(typical_step=typical)
         mgr_unconstrained = KVCacheManager(cfg_unconstrained)
-        ratio_unconstrained = _introspection.current_gpu_ratio(mgr_unconstrained)
+        try:
+            ratio_unconstrained = _introspection.current_gpu_ratio(mgr_unconstrained)
+        finally:
+            mgr_unconstrained.shutdown()
 
         cfg_constrained = self._make_config(typical_step=typical, constraints=[constraint])
         mgr_constrained = KVCacheManager(cfg_constrained)
-        ratio_constrained = _introspection.current_gpu_ratio(mgr_constrained)
+        try:
+            ratio_constrained = _introspection.current_gpu_ratio(mgr_constrained)
+        finally:
+            mgr_constrained.shutdown()
 
         self.assertGreater(ratio_constrained[0], ratio_unconstrained[0])
         self.assertAlmostEqual(sum(ratio_constrained), 1.0, places=6)
-        mgr_unconstrained.shutdown()
-        mgr_constrained.shutdown()
 
     def test_constraint_reserves_resume_headroom(self):
         """A full constraint batch must stay below the resume utilization gate."""
@@ -10781,6 +10792,7 @@ class TestInitRatioConfig(unittest.TestCase):
             kv_cache.close()
         manager.shutdown()
 
+    @pytest.mark.no_xdist
     def test_constraint_floor_overrides_infeasible_initial_pool_ratio(self):
         """A constraint's feasibility floor overrides an infeasible initial_pool_ratio.
 
@@ -10799,12 +10811,14 @@ class TestInitRatioConfig(unittest.TestCase):
             initial_pool_ratio=[0.8, 0.2],
         )
         manager = KVCacheManager(cfg)
-        ratio = _introspection.current_gpu_ratio(manager)
+        try:
+            ratio = _introspection.current_gpu_ratio(manager)
+        finally:
+            manager.shutdown()
 
         self.assertGreater(ratio[1], 0.2)
         self.assertLess(ratio[0], 0.8)
         self.assertAlmostEqual(sum(ratio), 1.0, places=6)
-        manager.shutdown()
 
     def test_initial_ratio_is_per_layer_group_when_hot_group_is_shared(self):
         config = KVCacheManagerConfig(
@@ -11105,6 +11119,7 @@ class TestInitRatioConfig(unittest.TestCase):
 
     # ----- scratch-aware capacity planning tests -----
 
+    @pytest.mark.no_xdist
     def test_typical_step_scratch_reduces_windowed_ratio(self):
         """With scratch reuse, windowed PG needs fewer slots during prefill.
 
@@ -11129,16 +11144,19 @@ class TestInitRatioConfig(unittest.TestCase):
             gpu_quota=big_quota, typical_step=step, enable_swa_scratch_reuse=True, **multi
         )
         mgr_no = KVCacheManager(cfg_no)
+        try:
+            ratio_no = _introspection.current_gpu_ratio(mgr_no)
+        finally:
+            mgr_no.shutdown()
         mgr_yes = KVCacheManager(cfg_yes)
-        ratio_no = _introspection.current_gpu_ratio(mgr_no)
-        ratio_yes = _introspection.current_gpu_ratio(mgr_yes)
+        try:
+            ratio_yes = _introspection.current_gpu_ratio(mgr_yes)
+        finally:
+            mgr_yes.shutdown()
 
         # With scratch: PG0 (windowed) needs far fewer slots.
         self.assertLess(ratio_yes[0], ratio_no[0])
         self.assertGreater(ratio_yes[1], ratio_no[1])
-
-        mgr_no.shutdown()
-        mgr_yes.shutdown()
 
     def test_constraint_with_scratch_accounts_for_scratch(self):
         """Constraint clamping uses scratch-aware slot counts.
