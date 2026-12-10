@@ -2573,10 +2573,6 @@ class OpenAIServer(_VideoRoutesMixin):
                 reasoning_parser=self.generator.args.reasoning_parser,
                 backend=self.generator.args.backend,
                 materialize_logit_bias=not self._takes_request_data())
-            # Rebuild response-format guidance once the prompt resolves thinking mode.
-            response_format_guided = (request.response_format is not None
-                                      and sampling_params.guided_decoding
-                                      is not None)
             if required_tool_grammar:
                 try:
                     _validate_required_tool_grammar_request(
@@ -2946,14 +2942,16 @@ class OpenAIServer(_VideoRoutesMixin):
                         "thinking": thinking,
                         "enable_thinking": thinking,
                     }
-                    if response_format_guided:
-                        sampling_params.guided_decoding = (
+                    if request.response_format is not None:
+                        resolved_guided = (
                             _response_format_to_guided_decoding_params(
                                 request.response_format,
                                 reasoning_parser=postproc_args.reasoning_parser,
                                 chat_template_kwargs=postproc_args.
                                 chat_template_kwargs,
                             ))
+                        if resolved_guided is not None:
+                            sampling_params.guided_decoding = resolved_guided
             if required_tool_grammar:
                 required_format = None
                 if thinking is not None:
