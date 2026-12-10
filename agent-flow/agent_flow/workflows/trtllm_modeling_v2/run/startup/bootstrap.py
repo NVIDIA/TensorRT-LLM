@@ -20,7 +20,7 @@ from agent_flow.prompts import dump_prompt_bundle
 from ...agents.prompts import PROMPTS_DIRNAME, build_trtllm_modeling_v2_prompts
 from ...agents.roles import packaged_skills
 from ...agents.turns import TURNS_DIRNAME
-from ...checks import gate_cli
+from ...checks import check_config, gate_cli, pytest_node, user_tests
 from ...infra.compute.environment import MAX_TMPDIR_LEN, shares_allocation_with_spool
 from ...infra.compute.executor import select_command_executor, shell_runner_for
 from ...infra.files import read_json, write_json_atomic
@@ -32,11 +32,12 @@ from ...operators.inventory import (
     surface_names,
     write_surface_file,
 )
-from ...spec.task_schema import assembly_units
+from ...spec import variants
+from ...spec.task_schema import TaskSchemaError, assembly_units, parse_parallel_segment
 from ..records.state import WorkflowState
 from ..validation import contract as contract_mod
 from ..validation import requirements as requirements_mod
-from . import agent_probe
+from . import agent_probe, e2e_tests
 from .preflight import (
     PreflightError,
     PreflightResult,
@@ -139,7 +140,10 @@ def _run_preflight(workflow, state: WorkflowState, log) -> bool:
         python=getattr(result.environment, "python", None),
         note=lambda said: workflow.journal.event("datasets", said),
     )
-    print_message(f"[bold green]✔ preflight[/bold green]\n{format_preflight_report(result)}", log)
+    print_message(
+        f"[bold green]✔ preflight[/bold green]\n{escape_markup(format_preflight_report(result))}",
+        log,
+    )
 
     # Where this run's commands land, decided once, from the resolved
     # environment. An explicitly injected runner still wins.
@@ -164,7 +168,19 @@ def _run_preflight(workflow, state: WorkflowState, log) -> bool:
         return False
     if not _check_processor(workflow, result, log):
         return False
+    if workflow.dry_run:
+        _preview_pytest(workflow, result, log)
     _note_coverage(workflow, log)
+    try:
+        e2e_tests.write(workflow, log)
+    except (TaskSchemaError, ValueError, RuntimeError, OSError) as exc:
+        print_message(
+            f"[bold red]✘ the target's e2e test could not be written: "
+            f"{escape_markup(str(exc))}[/bold red]",
+            log,
+        )
+        workflow.journal.section("e2e test not written", str(exc))
+        return False
 
     _take_survey(workflow, result, log)
 
@@ -201,6 +217,51 @@ def _cpu_probe_runner(workflow, result: PreflightResult):
             gpus="0",
         )
     )
+
+
+def _preview_pytest(workflow, result: PreflightResult, log) -> None:
+    """Expand declared pytest selectors in the run's interpreter before spending a model run."""
+    runner = _cpu_probe_runner(workflow, result)
+    task = workflow.task_data
+    workdir = workflow.workspace / "preflight"
+    for test in contract_mod.run_tests(task, result.world_size):
+        if not test.nodes:
+            continue
+        spec = (
+            check_config.variant_spec(task, test.feature, world_size=result.world_size)
+            if variants.is_variant(task, test.feature)
+            else task
+        )
+        for member in contract_mod.test_members(task, test, result.world_size):
+            nodes = [node for node in test.node_ids(member) if not node.endswith("]")]
+            if not nodes:
+                continue
+            environment = result.environment.at_width(
+                parse_parallel_segment(member)[1] or result.world_size
+            )
+            try:
+                env = user_tests.pytest_environment(
+                    environment,
+                    spec,
+                    test,
+                    member=member,
+                    features=gate_cli.features_for(task, test.feature),
+                    workdir=workdir,
+                )
+            except (OSError, ValueError, KeyError) as exc:
+                note = f"{test.feature}.{test.name}@{member}: collection unavailable, {exc}"
+                result.notes.append(note)
+                workflow.journal.event("pytest collection", note)
+                print_message(escape_markup(note), log)
+                continue
+            for node in nodes:
+                selected = pytest_node.collect_node(
+                    environment, task["trtllm_repo_path"], node, env, runner, min(test.timeout, 120)
+                )
+                note = f"{test.feature}.{test.name}@{member}: {node} selects {selected}"
+                result.notes.append(note)
+                workflow.journal.event("pytest collection", note)
+                print_message(escape_markup(note), log)
 
 
 def _check_processor(workflow, result: PreflightResult, log) -> bool:
@@ -309,9 +370,14 @@ def _note_coverage(workflow, log) -> None:
     The coverage (``requirements.py``) goes to ``coverage.yaml``. A feature no
     check covers is said here and stops nothing.
     """
-    workflow._contract = contract_mod.compile_contract(
-        workflow.task_data, workflow._gate_env().world_size
+    world_size = workflow._gate_env().world_size
+    workflow._contract = contract_mod.compile_contract(workflow.task_data, world_size)
+    workflow._landing_budget = contract_mod.landing_budget(
+        workflow.task_data, workflow._contract, world_size
     )
+    print_message(f"→ {escape_markup(workflow._landing_budget.summary_line())}", log)
+    for warning in workflow._landing_budget.warnings:
+        print_message(f"[bold yellow]⚠ {escape_markup(warning)}[/bold yellow]", log)
     coverage = workflow._coverage = requirements_mod.feature_checks(
         workflow.task_data, workflow._contract
     )
@@ -329,9 +395,13 @@ def _note_coverage(workflow, log) -> None:
 def _write_contract(workflow) -> None:
     """Write the contract compiled with the coverage, and say what it holds."""
     contract_mod.write_contract(workflow.workspace, workflow._contract)
+    rendered = workflow._contract.render()
+    budget = getattr(workflow, "_landing_budget", None)
+    if budget is not None:
+        rendered = f"{rendered}\n\n{budget.render()}"
     workflow.journal.section(
         f"contract: {len(workflow._contract.required())} required check(s)",
-        workflow._contract.render(),
+        rendered,
     )
     workflow.journal.section(
         "coverage: the checks behind each feature",

@@ -124,12 +124,23 @@ class HypothesisTestingParams:
     # An explicit threshold replaces the one computed from the reference row.
     threshold: Optional[float] = None
 
+    _explicit_threshold: bool = field(init=False, repr=False)
+
     def __post_init__(self) -> None:
+        self._explicit_threshold = self.threshold is not None
+        self.set_num_samples(self.num_samples)
+
+    def set_num_samples(self, count: int) -> None:
+        """Use the number of scored examples for the hypothesis test."""
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ValueError(
+                f"num_samples must be a positive integer, got {count!r}")
+        self.num_samples = count
         self.theta = compute_theta(self.num_samples,
                                    sigma=self.sigma,
                                    alpha=self.alpha,
                                    beta=self.beta)
-        if self.threshold is None:
+        if not self._explicit_threshold:
             self.threshold = compute_threshold(
                 self.num_samples,
                 self.ref_accuracy,
@@ -329,9 +340,15 @@ class AccuracyTask:
     EVALUATOR_CLS = None
     EVALUATOR_KWARGS = None
 
-    def __init__(self, model_name: str):
+    def __init__(self,
+                 model_name: str,
+                 *,
+                 reference: Optional[List[dict]] = None) -> None:
+        if reference is not None:
+            self.reference = reference
+            return
         with open(f"{self.REFERENCE_DIR}/{self.DATASET}.yaml") as f:
-            self.reference: List[dict] = yaml.safe_load(f).get(model_name, [])
+            self.reference = yaml.safe_load(f).get(model_name, [])
 
     def get_hypothesis_testing_params(self,
                                       **acc_specs) -> HypothesisTestingParams:
@@ -377,6 +394,10 @@ class AccuracyTask:
         """The evaluator's num_samples for a total sample count."""
         return num_samples
 
+    def total_num_samples(self, evaluator_num_samples: int) -> int:
+        """The total sample count for an evaluator's num_samples."""
+        return evaluator_num_samples
+
     def create_evaluator(
             self,
             num_samples: int,
@@ -385,8 +406,10 @@ class AccuracyTask:
 
         Creating it up front loads the dataset and evaluation harness while
         the GPUs are still idle; pass the result to `evaluate` as
-        `prepared_evaluator`. `num_samples` is the total sample count; the
-        evaluator receives `evaluator_num_samples(num_samples)`.
+        `prepared_evaluator`. `num_samples` is the total sample count; unless
+        `extra_evaluator_kwargs` sets `num_samples` explicitly (as the
+        evaluator's own limit), the evaluator receives
+        `evaluator_num_samples(num_samples)`.
         """
         assert self.EVALUATOR_CLS is not None
 
@@ -395,9 +418,10 @@ class AccuracyTask:
             evaluator_kwargs.update(self.EVALUATOR_KWARGS)
         if extra_evaluator_kwargs is not None:
             evaluator_kwargs.update(extra_evaluator_kwargs)
-        return self.EVALUATOR_CLS(
-            num_samples=self.evaluator_num_samples(num_samples),
-            **evaluator_kwargs)
+        if "num_samples" not in evaluator_kwargs:
+            evaluator_kwargs["num_samples"] = self.evaluator_num_samples(
+                num_samples)
+        return self.EVALUATOR_CLS(**evaluator_kwargs)
 
     def evaluate(self,
                  llm: PyTorchLLM,
@@ -439,6 +463,21 @@ class AccuracyTask:
                 spec_dec_algo=spec_dec_algo,
                 extra_acc_spec=extra_acc_spec)
 
+        evaluator_kwargs = dict(extra_evaluator_kwargs or {})
+        if is_integration_test:
+            evaluator_kwargs.pop("num_samples", None)
+            requested = None
+        else:
+            requested = evaluator_kwargs.get("num_samples")
+            if requested is not None:
+                if (isinstance(requested, bool)
+                        or not isinstance(requested, int) or requested < 1):
+                    raise ValueError(
+                        f"num_samples must be a positive integer, got {requested!r}"
+                    )
+                hypothesis_testing_params.set_num_samples(
+                    self.total_num_samples(requested))
+
         if sampling_params is None:
             sampling_params = SamplingParams(
                 max_tokens=self.MAX_OUTPUT_LEN,
@@ -449,11 +488,12 @@ class AccuracyTask:
             if sampling_params.truncate_prompt_tokens is None:
                 sampling_params.truncate_prompt_tokens = self.MAX_INPUT_LEN
 
-        evaluator_num_samples = self.evaluator_num_samples(
-            hypothesis_testing_params.num_samples)
+        evaluator_num_samples = (requested if requested is not None else
+                                 self.evaluator_num_samples(
+                                     hypothesis_testing_params.num_samples))
         if prepared_evaluator is None:
             prepared_evaluator = self.create_evaluator(
-                hypothesis_testing_params.num_samples, extra_evaluator_kwargs)
+                hypothesis_testing_params.num_samples, evaluator_kwargs)
         elif (hasattr(prepared_evaluator, "num_samples")
               and prepared_evaluator.num_samples != evaluator_num_samples):
             # E.g. a full-size evaluator in INTEGRATION_TEST mode would run every
@@ -468,6 +508,10 @@ class AccuracyTask:
             evaluate_kwargs.update(self.EVALUATE_KWARGS)
         score = prepared_evaluator.evaluate(llm, sampling_params, streaming,
                                             **evaluate_kwargs)
+
+        count = getattr(prepared_evaluator, "evaluated_samples", None)
+        if count is not None and count != hypothesis_testing_params.num_samples:
+            hypothesis_testing_params.set_num_samples(count)
 
         logger.info(
             f"Hypothesis testing report:\n{hypothesis_testing_params.report(score)}"
@@ -722,6 +766,9 @@ class MMMU(AccuracyTask):
             f"MMMU num_samples={num_samples} must split evenly across "
             f"{self.NUM_SUBJECTS} subjects")
         return max(num_samples // self.NUM_SUBJECTS, 1)
+
+    def total_num_samples(self, evaluator_num_samples: int) -> int:
+        return evaluator_num_samples * self.NUM_SUBJECTS
 
 
 class PassKeyRetrieval64k(AccuracyTask):

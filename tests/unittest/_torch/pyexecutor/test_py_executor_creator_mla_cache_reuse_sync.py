@@ -29,6 +29,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
 )
 from tensorrt_llm._torch.pyexecutor import py_executor_creator
 from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import (
     _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS,
@@ -985,6 +986,58 @@ def test_hybrid_force_chunk_uses_block_alignment_unit(monkeypatch):
     )
 
     assert ctx_chunk_configs == [(ContextChunkingPolicy.FORCE_CHUNK, 32)]
+
+
+class _DeclaredRecurrentKvCacheCreator(_DummyKvCacheCreator):
+    """Builds a recurrent-state manager of the kind a model declares while its model class
+    declares no recurrent state."""
+
+    estimate = False
+
+    def try_prepare_estimation(self, encoder_profile_scope=None):
+        return self.estimate
+
+    def build_managers(self, resources, estimating_kv_cache):
+        del estimating_kv_cache
+        manager = object.__new__(MambaHybridCacheManagerV2)
+        manager.enable_block_reuse = self._kv_cache_config.enable_block_reuse
+        manager.is_draft = False
+        manager._mamba_layer_mask = [True]
+        manager._record_branch_snapshots = False
+        manager._stream = self._execution_stream
+        resources[ResourceManagerType.KV_CACHE_MANAGER] = manager
+
+    def configure_kv_cache_capacity(self, executor):
+        """Skip capacity profiling (no-op)."""
+
+    def teardown_managers(self, resources):
+        resources.pop(ResourceManagerType.KV_CACHE_MANAGER)
+
+
+class _EstimatingDeclaredRecurrentKvCacheCreator(_DeclaredRecurrentKvCacheCreator):
+    estimate = True
+
+
+@pytest.mark.parametrize(
+    "creator_cls",
+    [_DeclaredRecurrentKvCacheCreator, _EstimatingDeclaredRecurrentKvCacheCreator],
+    ids=["final_build", "estimation_and_final_builds"],
+)
+def test_declared_recurrent_manager_is_chunked_at_snapshot_points(monkeypatch, creator_cls):
+    """The built manager forces the chunks, with the unit used for a declared recurrent state."""
+    ctx_chunk_configs = []
+    _run_create_py_executor(
+        monkeypatch,
+        sm_version=90,
+        kv_cache_quant_algo=QuantAlgo.NO_QUANT,
+        is_hybrid_linear_model=False,
+        ctx_chunk_configs=ctx_chunk_configs,
+        kv_cache_creator_cls=creator_cls,
+        is_mla_model=False,
+    )
+
+    assert len(ctx_chunk_configs) >= (2 if creator_cls.estimate else 1)
+    assert set(ctx_chunk_configs) == {(ContextChunkingPolicy.FORCE_CHUNK, 32)}
 
 
 @pytest.mark.parametrize("sm_version", _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS)
