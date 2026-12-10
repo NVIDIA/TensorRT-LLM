@@ -25,10 +25,11 @@ class NoauxTcOp(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
 
-    # deepseek-r1's router is the only caller: 256 experts in 8 groups, 4 groups
-    # kept, 8 experts per token, scaled by 2.5. The token counts are the ones
-    # the target produces -- one per decode step, and the chunk it splits a
-    # prefill into.
+    # Grouped DeepSeek-R1 routing (256 experts, 8 groups, top-4 groups, top-8,
+    # scale 2.5, bf16 logits) and ungrouped 512-expert routing (n_group=1,
+    # topk_group=1, topk=16, scale=3.998, fp32 and bf16 logits) across decode,
+    # speculative verify, chunked prefill, and full prefill token counts
+    # straddling the C++ SmallBatch crossover (tokens <= 256 vs > 256).
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="decode: one token through the full 256-expert router",
@@ -42,15 +43,172 @@ class NoauxTcOp(OpWrapper):
             why="a token count that is not a multiple of any tile",
             spec=dict(tokens=37, experts=256, n_group=8, topk_group=4, topk=8, scale=2.5),
         ),
+        Cell(
+            why="ungrouped 512e top16 fp32: decode single token (SmallBatch)",
+            spec=dict(
+                tokens=1,
+                experts=512,
+                n_group=1,
+                topk_group=1,
+                topk=16,
+                scale=3.998,
+                logits_dtype=torch.float32,
+            ),
+        ),
+        Cell(
+            why="ungrouped 512e top16 fp32: dflash 1x6 verify block (SmallBatch)",
+            spec=dict(
+                tokens=6,
+                experts=512,
+                n_group=1,
+                topk_group=1,
+                topk=16,
+                scale=3.998,
+                logits_dtype=torch.float32,
+            ),
+        ),
+        Cell(
+            why="ungrouped 512e top16 fp32: non-tile-aligned token count (SmallBatch)",
+            spec=dict(
+                tokens=37,
+                experts=512,
+                n_group=1,
+                topk_group=1,
+                topk=16,
+                scale=3.998,
+                logits_dtype=torch.float32,
+            ),
+        ),
+        Cell(
+            why="ungrouped 512e top16 fp32: max decode batch 64 (SmallBatch)",
+            spec=dict(
+                tokens=64,
+                experts=512,
+                n_group=1,
+                topk_group=1,
+                topk=16,
+                scale=3.998,
+                logits_dtype=torch.float32,
+            ),
+        ),
+        Cell(
+            why="ungrouped 512e top16 fp32: dflash 64x6 verify batch 384 (LargeBatch)",
+            spec=dict(
+                tokens=384,
+                experts=512,
+                n_group=1,
+                topk_group=1,
+                topk=16,
+                scale=3.998,
+                logits_dtype=torch.float32,
+            ),
+        ),
+        Cell(
+            why="ungrouped 512e top16 fp32: chunked prefill 512 tokens (LargeBatch)",
+            spec=dict(
+                tokens=512,
+                experts=512,
+                n_group=1,
+                topk_group=1,
+                topk=16,
+                scale=3.998,
+                logits_dtype=torch.float32,
+            ),
+        ),
+        Cell(
+            why="ungrouped 512e top16 fp32: max_seq_len prefill 5120 tokens (LargeBatch)",
+            spec=dict(
+                tokens=5120,
+                experts=512,
+                n_group=1,
+                topk_group=1,
+                topk=16,
+                scale=3.998,
+                logits_dtype=torch.float32,
+            ),
+        ),
+        Cell(
+            why="ungrouped 512e top16 fp32: max envelope prefill 8192 tokens (LargeBatch)",
+            spec=dict(
+                tokens=8192,
+                experts=512,
+                n_group=1,
+                topk_group=1,
+                topk=16,
+                scale=3.998,
+                logits_dtype=torch.float32,
+            ),
+        ),
+        Cell(
+            why="ungrouped 512e top16 bf16: decode batch 64 (SmallBatch)",
+            spec=dict(
+                tokens=64,
+                experts=512,
+                n_group=1,
+                topk_group=1,
+                topk=16,
+                scale=3.998,
+                logits_dtype=torch.bfloat16,
+            ),
+        ),
+        Cell(
+            why="ungrouped 512e top16 bf16: max envelope prefill 8192 tokens (LargeBatch)",
+            spec=dict(
+                tokens=8192,
+                experts=512,
+                n_group=1,
+                topk_group=1,
+                topk=16,
+                scale=3.998,
+                logits_dtype=torch.bfloat16,
+            ),
+        ),
     )
 
     note = """
+    Compiled-in C++ CUDA kernel (`torch.ops.trtllm.noaux_tc_op` registered via
+    `TORCH_LIBRARY_FRAGMENT`/`TORCH_LIBRARY_IMPL` in
+    `cpp/tensorrt_llm/thop/noAuxTcOp.cpp`, dispatching `tk::invokeNoAuxTc` ->
+    `deepseek_v3_topk_kernel` in `cpp/tensorrt_llm/kernels/noAuxTcKernels.cu`).
+
     The kernel evaluates sigmoid as `0.5 * tanh(x/2) + 0.5`, which saturates to
     exactly 1.0 at x >= ~17 and exactly 0.0 at x <= ~-18.5. `reference` uses the
     same form; the 1/(1+exp(-x)) form disagrees in the tails.
 
     Ties in the selection score are broken toward the lower expert id, which
     `reference` reproduces with a stable descending sort.
+
+    Ungrouped (`n_group == 1`) dispatches two compiled instantiations by token
+    count against `TLLM_NOAUX_TC_SMALL_BATCH_MAX_TOKENS` (default 256):
+    `SmallBatch=true` (<= 256 tokens, two-level parallel top-k using
+    `redux.sync.max.u32` on SM100+) and `SmallBatch=false` (> 256 tokens,
+    single-warp iterated `reduceTopK`). On sm_103 (152-SM GB300) at
+    `experts=512, n_group=1, topk_group=1, topk=16, scale=3.998`, both paths
+    launch one `deepseek_v3_topk_kernel<..., 512, false, 32, 4, SmallBatch>`
+    kernel per call and agree bit-for-bit across the 256/257 boundary. Across
+    all fp32 cells (`tokens in {1, 6, 37, 64, 384, 512, 5120, 8192}`), both
+    `topk_ids` and `topk_weights` are bit-exact against `reference` (0/131072
+    elements differ at 8192 tokens, max weight-sum error 7.153e-7 against
+    3.998). Across bf16 cells at `tokens=64` and `tokens=8192`, `topk_ids` is
+    bit-exact and `topk_weights` differs by at most 1 bf16 LSB (1/131072
+    elements at 8192 tokens, `max_rel=7.692e-3 < eps=7.81e-3`). CUDA graph
+    capture/replay at `tokens in {1, 6, 64, 384}` is bitwise equal to eager;
+    `tokens=0` returns empty `(0, topk)` outputs with no kernel launch.
+
+    Hard limits & index boundaries: `invokeNoAuxTc` checks loudly that
+    `num_experts <= 1024`, `topk <= 32` for `n_group <= 1`, and
+    `num_experts <= 256`, `experts_per_group <= 32`, `topk <= 8` for
+    `n_group > 1` (multi-group with `experts=512` raises `RuntimeError`).
+    Kernel row/element indexing uses `int64_t` (`tokenIdx * numExperts + e`,
+    `tokenIdx * topk`) with `gridDim.x = num_tokens` (CUDA limit `2^31 - 1`).
+    The `2^31`-element input boundary at `experts=512` sits at `tokens = 4,194,304`
+    (512x the 8192-token runtime envelope, where `8192 * 512 = 4,194,304`
+    elements is 0.2% of `2^31`).
+
+    Uncertified: `logits_dtype=torch.float16`; non-fp32 `bias` dtypes (`bf16`,
+    `fp16`); `experts` outside `{256, 512}` in `CELLS` (896 is covered on
+    `sm_100` by `test_kimi_k3_config`); `tokens > 8192` for `experts=512`;
+    non-default `TLLM_NOAUX_TC_SMALL_BATCH_MAX_TOKENS` overrides.
     """
 
     def __call__(
