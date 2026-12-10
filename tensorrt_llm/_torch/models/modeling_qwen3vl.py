@@ -514,8 +514,16 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
 
         processor = _qwen_processor_for_media(self.processor, proc_kwargs, images, videos)
         normalization = self._get_vision_normalization(mm_data, mm_processor_kwargs)
+        # Qwen3VLProcessor emits its own per-frame `<t><|vision_start|><|video_pad|>...<|vision_end|>`
+        # framing. Strip outer vision markers around `<|video_pad|>` so HF's replacement does not
+        # leave duplicate `<|vision_start|>` / `<|vision_end|>` tokens around the video.
+        processor_text = text
+        if videos and isinstance(text, str):
+            framed_video = f"{self._VISION_START}{self._VIDEO_PAD}{self._VISION_END}"
+            if framed_video in processor_text:
+                processor_text = processor_text.replace(framed_video, self._VIDEO_PAD, len(videos))
         processor_kwargs = dict(
-            text=[text],
+            text=[processor_text],
             images=images,
             videos=videos,
             padding=True,

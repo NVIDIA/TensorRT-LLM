@@ -1571,8 +1571,13 @@ def test_qwen_mixed_media_rescale(model, image_kind, video_kind):
     actual = processor._preprocess(
         prompt, {"image": [image], "video": [VideoData(video, metadata)]}, options
     )
+    expected_prompt = (
+        prompt.replace("<|vision_start|><|video_pad|><|vision_end|>", "<|video_pad|>")
+        if model == "qwen3"
+        else prompt
+    )
     expected = processor.processor(
-        text=[prompt],
+        text=[expected_prompt],
         images=[image],
         videos=[video],
         padding=True,
@@ -1587,6 +1592,14 @@ def test_qwen_mixed_media_rescale(model, image_kind, video_kind):
         "video_grid_thw",
     ):
         assert torch.equal(actual[key], expected[key])
+    if model == "qwen3":
+        ids = actual["input_ids"][0].tolist()
+        vs = processor.processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
+        ve = processor.processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
+        vp = processor.processor.tokenizer.convert_tokens_to_ids("<|video_pad|>")
+        first_vp = ids.index(vp)
+        assert ids[first_vp - 1] == vs
+        assert ids[-2:] != [ve, ve]
 
 
 @pytest.mark.cpu_only
