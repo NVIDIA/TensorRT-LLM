@@ -855,6 +855,81 @@ def test_prefill_releases_each_handoff_export_it_does_not_submit(
         )
 
 
+@pytest.mark.parametrize(
+    "source,failure,entry",
+    [
+        ("borrowed", "missing_features", "preprocess"),
+        ("borrowed", "decoder_prefix", "generate_async"),
+        ("local", "missing_features", "generate_async"),
+        ("local", "decoder_prefix", "preprocess"),
+    ],
+)
+def test_encoder_decoder_rejection_releases_each_export_once(monkeypatch, source, failure, entry):
+    """Release borrowed handoff and locally created exports once on encoder-decoder rejection."""
+    token_ids = [11, 12, 13]
+
+    def export(size, tag):
+        return {
+            "method_key": _SharedTensorRebuildMethodRegistry.REBUILD_CUDA,
+            "tensor_size": size,
+            "storage_handle": tag,
+            "storage_device": 0,
+        }
+
+    exports = [export([3, 1, len(token_ids)], "ids"), export([1, 1], "deltas")]
+    llm = object.__new__(BaseLLM)
+    llm._encode_only = False
+    llm.args = SimpleNamespace(
+        mm_encoder_only=False, return_perf_metrics=False, multimodal_config=None
+    )
+    llm.input_processor = SimpleNamespace(requires_encoder_features=failure == "missing_features")
+    llm._executor = Mock()
+    llm._executor.is_shutdown.return_value = False
+    llm._is_encoder_decoder_model = Mock(return_value=True)
+    llm._prepare_sampling_params = Mock(return_value=SamplingParams(max_tokens=1))
+    llm._get_decoder_prompt_token_ids = Mock(
+        side_effect=ValueError("decoder_start_token_id is required")
+    )
+    released = Mock()
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", released)
+    if source == "borrowed":
+        inputs = {"prompt_token_ids": token_ids}
+        handoff = DisaggregatedParams(
+            request_type="context_and_generation",
+            mrope_position_ids_handle=exports[0],
+            mrope_position_deltas_handle=exports[1],
+        )
+    else:
+        inputs = {"prompt": "image prompt", "multi_modal_data": {"image": [object()]}}
+        handoff = None
+        mrope = {
+            "mrope_position_ids": torch.zeros((3, 1, len(token_ids)), dtype=torch.long),
+            "mrope_position_deltas": torch.zeros((1, 1), dtype=torch.long),
+        }
+        monkeypatch.setattr(
+            "tensorrt_llm.llmapi.llm.create_input_processor_with_hash",
+            lambda proc, **kwargs: lambda inputs, sampling_params: (
+                token_ids,
+                {"multimodal_data": {"mrope_config": mrope}},
+            ),
+        )
+        export_iter = iter(exports)
+        monkeypatch.setattr(
+            SharedTensorContainer,
+            "from_tensor",
+            classmethod(
+                lambda cls, tensor: SimpleNamespace(dump_to_dict=lambda: next(export_iter))
+            ),
+        )
+
+    run = llm.preprocess if entry == "preprocess" else llm.generate_async
+    with pytest.raises(ValueError, match="encoder input|decoder_start_token_id"):
+        run(inputs, disaggregated_params=handoff)
+
+    assert not llm._executor.generate_async.called
+    assert sorted(id(call.args[0]) for call in released.call_args_list) == sorted(map(id, exports))
+
+
 def test_partial_release_failure_detaches_handles_before_openengine_abandon(
     video_handoff, monkeypatch
 ):

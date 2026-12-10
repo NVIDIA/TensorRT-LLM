@@ -1311,6 +1311,9 @@ class BaseLLM:
 
         multimodal_params = None
         prompt = None
+        # Only exports created here are released here; borrowed handoff
+        # exports stay with the caller's cleanup.
+        owns_exports = False
 
         # This branch is applicable for Encode --> Prefill handoff scenario,
         # in E/P/D/ and E/PD settings. Prefill worker executes this code path.
@@ -1437,6 +1440,7 @@ class BaseLLM:
                 else:
                     # Convert to shared tensor handle to reduce IPC overhead
                     multimodal_params.to_handle("multimodal_data")
+                    owns_exports = True
         else:
             raise TypeError(
                 f"The inputs must be type str or list of int, but got {type(inputs)}"
@@ -1454,7 +1458,7 @@ class BaseLLM:
                 # Feature-driven encoder but no features: reject now, before the
                 # request reaches the encoder step where feeding tokens as
                 # encoder input would fail the whole co-scheduled batch.
-                if multimodal_params is not None and not is_mm_disagg:
+                if owns_exports:
                     multimodal_params.release_handles()
                 raise ValueError(
                     "This encoder-decoder model takes its encoder input from "
@@ -1469,7 +1473,7 @@ class BaseLLM:
                     prompt_token_ids = self._get_decoder_prompt_token_ids(
                         sampling_params)
                 except BaseException:
-                    if multimodal_params is not None and not is_mm_disagg:
+                    if owns_exports:
                         multimodal_params.release_handles()
                     raise
 

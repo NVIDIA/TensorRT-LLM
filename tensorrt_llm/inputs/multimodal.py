@@ -1131,9 +1131,6 @@ class MultimodalParams:
         elif method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CPU:
             cpu_keys = {'tensor_size', 'storage_handle', 'manager_handle'}
             return cpu_keys.issubset(obj.keys())
-        elif method_key == _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL:
-            local_keys = {'local_token', 'producer_pid'}
-            return local_keys.issubset(obj.keys())
 
         return False
 
