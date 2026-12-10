@@ -13,11 +13,12 @@ import pickle
 import struct
 import threading
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import zmq
@@ -71,6 +72,7 @@ from tensorrt_llm.llmapi.engine_client.proxy import (
     GenerationExecutorProxy,
 )
 from tensorrt_llm.llmapi.llm import RequestOutput
+from tensorrt_llm.llmapi.llm_args import _RUNTIME_MEMORY_TYPES, TorchLlmArgs
 from tensorrt_llm.llmapi.thinking_budget import ThinkingBudgetLogitsProcessor
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -138,10 +140,10 @@ class _Worker:
     def stop_profile(self) -> None:
         self.profile = None
 
-    def sleep(self, tags: list[str] | None) -> None:
+    def sleep(self, tags: list[str]) -> None:
         self.admin_calls.append(("sleep", tags))
 
-    def wakeup(self, tags: list[str] | None) -> None:
+    def wakeup(self, tags: list[str]) -> None:
         self.admin_calls.append(("wakeup", tags))
 
 
@@ -283,13 +285,13 @@ def test_control_stats_retention(configured_limit: int | None) -> None:
     server.start()
     client = ZmqControlClient(addr, key)
     try:
-        expected = list(range(0 if configured_limit == -1 else 1, 1002))
         for consume in (False, True):
+            start = 0 if consume or configured_limit == -1 else 1
             response = client.call(
                 ControlMethod.GET_ITERATION_STATS,
                 control_pb2.GetIterationStatsRequest(consume=consume),
             )
-            assert [stat.iter for stat in response.stats] == expected
+            assert [stat.iter for stat in response.stats] == list(range(start, 1002))
         info = client.call(ControlMethod.GET_INFO, control_pb2.GetInfoRequest())
         assert info.capabilities.metrics.iteration_stats_max == (
             0 if configured_limit == -1 else 1001
@@ -297,6 +299,38 @@ def test_control_stats_retention(configured_limit: int | None) -> None:
     finally:
         client.close()
         server.close()
+
+
+def test_control_unread_stats_preserve_attention_dp_siblings() -> None:
+    worker = _Worker()
+    worker.engine.max_stats_len = 1
+    worker.stats = [{"iter": 7, "attentionDpRank": rank} for rank in range(2)]
+    server = ZmqControlServer(worker, get_unique_ipc_addr(), os.urandom(32))
+
+    history = server._get_iteration_stats(control_pb2.GetIterationStatsRequest())
+    assert [(row.iter, row.rank) for row in history.stats] == [(7, 1)]
+    first = server._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=1)
+    )
+    worker.stats = [{"iter": 8, "attentionDpRank": 0}]
+    rest = server._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [(row.iter, row.rank) for row in first.stats] == [(7, 0)]
+    assert [(row.iter, row.rank) for row in rest.stats] == [(7, 1), (8, 0)]
+
+
+@pytest.mark.parametrize("max_count", [0, 1])
+def test_control_preserves_large_native_kv_event_batch(max_count: int) -> None:
+    worker = _Worker()
+    count = 65537
+    worker.events = [worker_event(event_id)[0] for event_id in range(count)]
+    server = ZmqControlServer(worker, get_unique_ipc_addr(), os.urandom(32))
+    first = server._get_kv_events(control_pb2.GetKvEventsRequest(max_count=max_count))
+    rest = server._get_kv_events(control_pb2.GetKvEventsRequest())
+    assert len(first.events) == (max_count or count)
+    assert not first.truncated and not rest.truncated
+    assert [event.event_id for event in first.events] + [
+        event.event_id for event in rest.events
+    ] == list(range(count))
 
 
 def test_control_server_removes_ipc_path() -> None:
@@ -440,6 +474,112 @@ def test_control_call_timeout_in_queue(
     assert not load_called.is_set()
 
 
+def test_control_admin_is_fifo_while_reads_remain_responsive(
+    live_control: tuple[_Worker, str, bytes, ZmqControlClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker, addr, key, client = live_control
+    started, release = threading.Event(), threading.Event()
+
+    def stop_profile() -> None:
+        worker.admin_calls.append("stop started")
+        started.set()
+        assert release.wait(5)
+        worker.admin_calls.append("stop completed")
+
+    monkeypatch.setattr(worker, "stop_profile", stop_profile)
+    first = client.submit(
+        ControlMethod.ADMIN, control_pb2.AdminRequest(stop_profile=control_pb2.StopProfileCommand())
+    )
+    try:
+        assert started.wait(2)
+        with control._open_socket(zmq.DEALER) as socket:
+            socket.connect(addr)
+            for call_id, method, request in (
+                (
+                    1,
+                    ControlMethod.ADMIN,
+                    control_pb2.AdminRequest(sleep=control_pb2.SleepCommand(tags=["kv_cache"])),
+                ),
+                (2, ControlMethod.HEALTH, control_pb2.HealthRequest()),
+                (3, ControlMethod.GET_INFO, control_pb2.GetInfoRequest()),
+                (4, ControlMethod.GET_KV_CAPACITY, control_pb2.GetKvCapacityRequest()),
+                (5, ControlMethod.GET_LOAD, control_pb2.GetLoadRequest()),
+                (6, ControlMethod.GET_ITERATION_STATS, control_pb2.GetIterationStatsRequest()),
+                (7, ControlMethod.GET_KV_EVENTS, control_pb2.GetKvEventsRequest()),
+                (8, ControlMethod.GET_TRANSCEIVER_STATE, control_pb2.GetTransceiverStateRequest()),
+            ):
+                socket.send(
+                    pack_raw_frame(
+                        ChannelTag.CONTROL_MESSAGE,
+                        method,
+                        struct.pack("!Q", call_id) + request.SerializeToString(),
+                        key,
+                    )
+                )
+            for expected_id in range(2, 9):
+                assert socket.poll(1000)
+                _, call_id, body = control._unpack_control(socket.recv(), key)
+                assert call_id == expected_id and body.startswith(control._OK)
+            assert worker.admin_calls == ["stop started"] and not first.done()
+
+            release.set()
+            assert first.result(timeout=2).message == "ok"
+            assert socket.poll(1000)
+            method, call_id, body = control._unpack_control(socket.recv(), key)
+            assert (method, call_id) == (ControlMethod.ADMIN, 1) and body.startswith(control._OK)
+    finally:
+        release.set()
+    assert worker.admin_calls == ["stop started", "stop completed", ("sleep", ["kv_cache"])]
+
+
+def test_control_close_waits_for_admin_past_drain_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = _Worker()
+    addr, key = get_unique_ipc_addr(), os.urandom(32)
+    started, release, finished, grace_expired = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+
+    def stop_profile() -> None:
+        started.set()
+        assert release.wait(5)
+        finished.set()
+
+    def warning(message: str) -> None:
+        if "zmq_control_admin is still handling an RPC" in message:
+            grace_expired.set()
+
+    monkeypatch.setattr(worker, "stop_profile", stop_profile)
+    monkeypatch.setattr(control.logger, "warning", warning)
+    server = ZmqControlServer(worker, addr, key, drain_timeout=0.1)
+    server.start()
+    client = ZmqControlClient(addr, key)
+    try:
+        client.submit(
+            ControlMethod.ADMIN,
+            control_pb2.AdminRequest(stop_profile=control_pb2.StopProfileCommand()),
+        )
+        with ThreadPoolExecutor(max_workers=1) as calls:
+            try:
+                assert started.wait(2)
+                closing = calls.submit(server.close)
+                assert grace_expired.wait(2)
+                assert not closing.done() and not server._thread.is_alive()
+            finally:
+                release.set()
+            closing.result(timeout=2)
+            assert finished.is_set() and not server._admin_thread.is_alive()
+    finally:
+        release.set()
+        client.close()
+        server.close()
+
+
 class _RequestFrames:
     def __init__(self, key: bytes) -> None:
         self.hmac_key = key
@@ -484,6 +624,7 @@ def test_proxy_control_and_admin(
     proxy._connect_control(addr, key)
     try:
         assert proxy.rpc_client is None and proxy.peer_protocol_minor == 2
+        assert proxy._engine_max_seq_len == worker.max_seq_len
         assert proxy.get_kv_cache_capacity() == worker.get_kv_cache_capacity()
         load = proxy.get_kv_cache_load()
         assert load["timestampUnixNanos"] == 11101
@@ -510,11 +651,12 @@ def test_proxy_control_and_admin(
         assert future.result(timeout=2) is None
         assert proxy.collective_rpc("sleep") == [None]
         assert proxy.collective_rpc("wakeup", args=([],)) == [None]
+        default_tags = [tag.value for tag in _RUNTIME_MEMORY_TYPES]
         assert worker.admin_calls == [
             ("sleep", ["kv_cache"]),
             ("wakeup", ["kv_cache"]),
-            ("sleep", None),
-            ("wakeup", None),
+            ("sleep", default_tags),
+            ("wakeup", default_tags),
         ]
 
         with pytest.raises(ZmqControlError) as error:
@@ -582,12 +724,41 @@ def test_proxy_admin_callback_can_reenter_control(
     try:
         (future,) = proxy.collective_rpc("sleep", non_block=True)
         assert started.wait(2)
+        assert proxy.get_kv_cache_capacity() == worker.get_kv_cache_capacity()
+        assert not future.done()
         future.add_done_callback(lambda _: nested_result.put(proxy.get_kv_cache_capacity()))
         release.set()
         assert future.result(timeout=2) is None
         assert nested_result.get(timeout=2) == worker.get_kv_cache_capacity()
     finally:
         release.set()
+        proxy.shutdown()
+
+
+def test_proxy_negotiation_failure_closes_control_and_uses_legacy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Mock()
+    client.call.side_effect = TimeoutError("GET_INFO timed out")
+    monkeypatch.setattr(control, "ZmqControlClient", lambda *_: client)
+    proxy = _proxy("strict", os.urandom(32))
+    legacy = Mock()
+    legacy.fetch_kv_cache_capacity_async.return_value.remote.return_value = {"maxNumBlocks": 8}
+    legacy.fetch_stats_wait_async.return_value.remote.return_value = [{"iter": 1}]
+    legacy.sleep.return_value.remote.return_value = None
+    proxy.rpc_client = legacy
+    proxy._engine_max_seq_len = 128
+    try:
+        proxy._connect_control(get_unique_ipc_addr(), os.urandom(32))
+        client.close.assert_called_once()
+        assert proxy._proto_control_client is None and proxy._proto_admin_client is None
+        assert proxy.peer_protocol_minor == 1
+        assert proxy._engine_max_seq_len == 128
+        assert proxy.get_kv_cache_capacity() == {"maxNumBlocks": 8}
+        assert proxy.get_stats(0) == [{"iter": 1}]
+        assert proxy.collective_rpc("sleep", (["kv_cache"],)) == [None]
+        legacy.sleep.assert_called_once_with(["kv_cache"])
+    finally:
         proxy.shutdown()
 
 
@@ -854,6 +1025,176 @@ def test_frontend_snapshots_streaming_formatter_containers(
         proxy.shutdown()
 
 
+def test_legacy_postproc_worker_handle_input_remains_async() -> None:
+    response = ZmqStepResponse(
+        7, 7, ZmqStepResult(output_token_ids=[[11]], finish_reasons=[FinishReason.LENGTH])
+    )
+    mock_worker = SimpleNamespace(
+        _records={},
+        _record_creator=PostprocWorker.default_record_creator,
+        _tokenizer=None,
+        _post_processor_hook=None,
+    )
+    output, _, _, _ = asyncio.run(
+        PostprocWorker._handle_input(
+            mock_worker,
+            PostprocWorker.Input(response, SamplingParams(max_tokens=1), streaming=True),
+        )
+    )
+    assert output.token_ids == [11]
+
+
+def test_frontend_preserves_unformatted_multi_sequence_outputs() -> None:
+    proxy = _proxy("strict", os.urandom(32))
+    proxy.peer_protocol_minor = 2
+    proxy._configure_frontend_postproc(PostprocWorkerConfig(1))
+    try:
+        request = GenerationRequest(
+            [1],
+            SamplingParams(n=2, max_tokens=2, temperature=0.8, detokenize=False),
+            streaming=True,
+        )
+        result = proxy.submit(request)
+        for seq, token, final in [(1, 21, False), (0, 10, False), (1, 22, True)]:
+            response = ZmqStepResponse(
+                request.id,
+                request.id,
+                ZmqStepResult(
+                    sequence_index=seq,
+                    output_token_ids=[[token]],
+                    is_final=final,
+                    is_request_done=final,
+                    finish_reasons=[FinishReason.LENGTH if final else FinishReason.NOT_FINISHED],
+                ),
+            )
+            proxy.result_queue.put(response)
+            assert proxy.dispatch_result_task()
+        chunks = [result.queue.get(timeout=2) for _ in range(3)]
+        for chunk, expected in zip(
+            chunks,
+            [
+                [[], [21]],
+                [[10], [21]],
+                [[10], [21, 22]],
+            ],
+        ):
+            result._handle_response(chunk)
+            assert [output.token_ids for output in result.outputs] == expected
+        assert result.finished
+        assert result.outputs[0].token_ids_diff == []
+        assert result.outputs[1].token_ids_diff == [22]
+    finally:
+        proxy.shutdown()
+
+
+def test_frontend_snapshot_failure_retires_and_wakes_async_waiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import frontend_postproc
+
+    def fail_copy(*args: object) -> None:
+        raise RuntimeError("snapshot failed")
+
+    monkeypatch.setattr(frontend_postproc, "deepcopy", fail_copy)
+    proxy = _proxy("strict", os.urandom(32))
+    proxy._configure_frontend_postproc(PostprocWorkerConfig(1))
+
+    async def run() -> None:
+        result = proxy.submit(
+            GenerationRequest(
+                [1],
+                SamplingParams(max_tokens=2),
+                streaming=True,
+                postproc_params=PostprocParams(
+                    post_processor=lambda *_: {"snapshot": [1]},
+                    postproc_args=PostprocArgs(num_prompt_tokens=1),
+                ),
+            )
+        )
+        _dispatch(proxy, result.request_id, "a")
+        with pytest.raises(RequestError, match="snapshot failed"):
+            await asyncio.wait_for(result.aresult(), timeout=2)
+        assert not proxy._results
+
+    try:
+        asyncio.run(run())
+    finally:
+        proxy.shutdown()
+
+
+@pytest.mark.parametrize("engine_death", [True, False])
+def test_frontend_terminal_failure_bypasses_blocked_formatter(
+    monkeypatch: pytest.MonkeyPatch,
+    engine_death: bool,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import frontend_postproc
+
+    entered, release = threading.Event(), threading.Event()
+    discarded = Queue()
+
+    def formatter(record, args):
+        entered.set()
+        assert release.wait(5)
+        return "late result"
+
+    monkeypatch.setattr(frontend_postproc, "release_undelivered_response", discarded.put)
+    proxy = _proxy("strict", os.urandom(32))
+    proxy._configure_frontend_postproc(PostprocWorkerConfig(1))
+    pool = proxy._frontend_postproc_pool
+    assert pool is not None
+    monkeypatch.setattr(proxy, "_FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S", 0.05)
+
+    async def run() -> None:
+        active, queued, idle = [
+            proxy.submit(
+                GenerationRequest(
+                    [1],
+                    SamplingParams(max_tokens=2),
+                    postproc_params=PostprocParams(
+                        post_processor=formatter,
+                        postproc_args=PostprocArgs(num_prompt_tokens=1),
+                    ),
+                )
+            )
+            for _ in range(3)
+        ]
+        _dispatch(proxy, active.request_id, "a", final=True)
+        assert await asyncio.to_thread(entered.wait, 2)
+        _dispatch(proxy, queued.request_id, "b", final=True)
+
+        waiters = [asyncio.create_task(result.aresult()) for result in (active, queued, idle)]
+        if engine_death:
+            proxy._mark_engine_dead(RuntimeError("worker lost"))
+            match = "worker lost"
+        else:
+            await asyncio.wait_for(asyncio.to_thread(proxy.shutdown), timeout=2)
+            assert discarded.get(timeout=1).client_id == queued.request_id
+            match = "Frontend shut down"
+        for waiter in waiters:
+            with pytest.raises(EngineDeadError, match=match):
+                await asyncio.wait_for(waiter, timeout=2)
+        assert not proxy._results
+
+        release.set()
+        if engine_death:
+            await asyncio.to_thread(proxy.shutdown)
+        await asyncio.to_thread(pool._shards[0].thread.join, 2)
+        assert not pool._shards[0].thread.is_alive()
+        assert all(result.aqueue.empty() for result in (active, queued, idle))
+        discarded_ids = {discarded.get(timeout=1).client_id}
+        if engine_death:
+            discarded_ids.add(discarded.get(timeout=1).client_id)
+            assert queued.request_id in discarded_ids
+        assert active.request_id in discarded_ids
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+        proxy.shutdown()
+        pool._shards[0].thread.join(timeout=2)
+
+
 def test_non_streaming_formatter_waits_for_thinking_budget_terminal_step(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -898,47 +1239,71 @@ def test_non_streaming_formatter_waits_for_thinking_budget_terminal_step(
         proxy.shutdown()
 
 
+@pytest.mark.parametrize("peer_minor", [1, 2])
 def test_launcher_uses_frontend_postprocessing_when_strict(
     monkeypatch: pytest.MonkeyPatch,
+    peer_minor: int,
 ) -> None:
     from tensorrt_llm.llmapi.engine_client import proxy as proxy_module
 
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
     monkeypatch.setattr(proxy_module, "get_spawn_proxy_process_env", lambda: False)
-    monkeypatch.setattr(proxy_module, "MpiPoolSession", SimpleNamespace)
-    monkeypatch.setattr(proxy_module, "RPCClient", lambda *args, **kwargs: None)
+    session = SimpleNamespace(shutdown=Mock())
+    legacy = Mock()
+    monkeypatch.setattr(proxy_module, "MpiPoolSession", lambda **_: session)
+    monkeypatch.setattr(proxy_module, "RPCClient", lambda *args, **kwargs: legacy)
+    monkeypatch.setattr(control, "PROTOCOL_MINOR", peer_minor)
     monkeypatch.setattr(GenerationExecutorProxy, "_error_monitor_loop", lambda self: None)
 
     worker = _Worker()
     launched = {}
+    started_proxy = None
     server = None
 
     def start_worker(proxy, kwargs):
-        nonlocal server
+        nonlocal server, started_proxy
+        started_proxy = proxy
         launched.update(kwargs)
         server = ZmqControlServer(worker, kwargs["control_addr"], kwargs["hmac_key"])
         server.start()
+        done = Future()
+        done.set_result(None)
+        proxy.workers_started = True
+        proxy.mpi_futures = [done]
 
     monkeypatch.setattr(GenerationExecutorProxy, "_start_executor_workers", start_worker)
     config = PostprocWorkerConfig(num_postprocess_workers=2)
-    proxy = GenerationExecutorProxy({}, postproc_worker_config=config)
+    args = TorchLlmArgs.model_construct(gen_prompt_tail_tokens=1, max_seq_len=2048)
     try:
+        if peer_minor == 1:
+            with pytest.raises(ValueError, match=r"gen_prompt_tail_tokens.*protocol v1\.2"):
+                GenerationExecutorProxy({"llm_args": args}, postproc_worker_config=config)
+            assert started_proxy is not None
+            assert started_proxy._proto_control_client is None
+            assert not started_proxy.workers_started
+            session.shutdown.assert_called_once()
+            legacy.close.assert_called_once()
+            return
+        proxy = GenerationExecutorProxy({"llm_args": args}, postproc_worker_config=config)
         assert proxy.peer_protocol_minor == 2
+        assert proxy._engine_max_seq_len == 4096
         assert proxy.postproc_config is config and proxy.num_postprocess_workers == 2
         assert proxy._frontend_postproc_pool is not None
         assert proxy._request_sender is not None
         assert launched["postproc_worker_config"].num_postprocess_workers == 0
         assert proxy.get_kv_cache_capacity()["maxNumBlocks"] == 18
     finally:
-        proxy.shutdown()
-        proxy.request_queue.close()
-        proxy.result_queue.close()
-        proxy.worker_init_status_queue.close()
-        # The launcher's pre-shutdown exit hook retains the proxy.
-        # Release the closed queues before module globals are cleared.
-        del proxy.request_queue, proxy.result_queue, proxy.worker_init_status_queue
-        if server is not None:
-            server.close()
+        try:
+            if started_proxy is not None:
+                started_proxy.shutdown()
+                # Release closed queues before the launcher's registered
+                # exit hook releases the proxy during interpreter teardown.
+                del started_proxy.request_queue
+                del started_proxy.result_queue
+                del started_proxy.worker_init_status_queue
+        finally:
+            if server is not None:
+                server.close()
 
 
 def test_attached_frontend_installs_pool_and_control(

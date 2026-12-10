@@ -85,10 +85,13 @@ _AUTO_FALLBACK_LOGGED: set[tuple[str, str]] = set()
 class ProxyThinkingBudget:
     """Continue the classic proxy's wire requests under a stable GenerationResult."""
 
-    def __init__(
-        self, request: GenerationRequest, processor: ThinkingBudgetLogitsProcessor
-    ) -> None:
+    @staticmethod
+    def validate_request(request: GenerationRequest) -> None:
         sp = request.sampling_params
+        if sp.return_generation_logits:
+            raise StrictProtoWireError(
+                "thinking_token_budget does not support return_generation_logits"
+            )
         dp = request.disaggregated_params
         if (
             (dp is not None and dp.request_type != "aggregated")
@@ -104,6 +107,14 @@ class ProxyThinkingBudget:
         if sp.params_imply_top_p_decay_active(sp.top_p_decay):
             raise StrictProtoWireError("thinking_token_budget cannot continue top_p_decay state")
 
+    def __init__(
+        self,
+        request: GenerationRequest,
+        processor: ThinkingBudgetLogitsProcessor,
+        effective_max_tokens: int | None,
+    ) -> None:
+        self.validate_request(request)
+        sp = request.sampling_params
         self.request = copy(request)
         self.request.sampling_params = copy(sp)
         self.request.sampling_params.logits_processor = None
@@ -116,7 +127,7 @@ class ProxyThinkingBudget:
         self._pending_tokens: list[int] = []
         self._pending_logprobs: list = []
         self._prefix_len = len(sp._decoder_output_token_prefix)
-        self._max_tokens = sp.max_tokens
+        self._max_tokens = effective_max_tokens
         self._phase_max_tokens: int | None = None
         self._phase_offset = 0
         self._phase_cum_logprob = 0.0
@@ -192,7 +203,7 @@ class ProxyThinkingBudget:
         cutoff = bool(suffix)
         remaining = None
         if cutoff:
-            limit = self._max_tokens - self._prefix_len if self._max_tokens is not None else None
+            limit = self._max_tokens
             if self._phase_max_tokens is not None:
                 phase_limit = self._phase_offset + self._phase_max_tokens
                 limit = phase_limit if limit is None else min(limit, phase_limit)

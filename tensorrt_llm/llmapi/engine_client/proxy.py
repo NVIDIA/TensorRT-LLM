@@ -387,7 +387,10 @@ class GenerationExecutorProxy(GenerationExecutor):
     _shutdown_sentinel_error: Optional[BaseException] = None
     _frontend_postproc_pool: Optional["FrontendPostprocPool"] = None
     _proto_control_client: Optional["ZmqControlClient"] = None
+    _proto_admin_client: Optional["ZmqControlClient"] = None
     peer_protocol_minor: Optional[int] = None
+    _engine_max_seq_len: Optional[int] = None
+    _FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S = 5.0
 
     def __init__(
         self,
@@ -421,6 +424,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         _llm_args = worker_kwargs.get("llm_args", None)
         prompt_tail = (_llm_args.gen_prompt_tail_tokens if isinstance(
             _llm_args, TorchLlmArgs) else None)
+        self._engine_max_seq_len = getattr(_llm_args, "max_seq_len", None)
         super().__init__(
             num_postprocess_workers=postproc_worker_config.
             num_postprocess_workers,
@@ -530,8 +534,19 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         # Create RPC client after workers are started (worker starts RPC server)
         self.rpc_client = RPCClient(self.rpc_addr, hmac_key=self.hmac_key)
-        if self._control_addr is not None:
-            self._connect_control(self._control_addr, self.hmac_key)
+        try:
+            if self._control_addr is not None:
+                self._connect_control(self._control_addr, self.hmac_key)
+            _validate_serve_engine_prompt_tail(prompt_tail,
+                                               self._serve_engine_wire_mode,
+                                               self.peer_protocol_minor)
+        except (StrictProtoWireError, ValueError):
+            try:
+                self.shutdown()
+            except Exception as exc:  # noqa: BLE001 - preserve the negotiation error
+                logger.error(
+                    f"Shutdown after control negotiation failed: {exc}")
+            raise
 
         # Event used to wake the error monitor thread for a clean shutdown
         # instead of polling with sleep loops.
@@ -606,8 +621,10 @@ class GenerationExecutorProxy(GenerationExecutor):
             info = self._proto_control_client.call(ControlMethod.GET_INFO,
                                                    control_pb2.GetInfoRequest(),
                                                    timeout=1.0)
-        except (TimeoutError, ServeEngineZmqError, DecodeError,
+        except (OSError, RequestError, ServeEngineZmqError, DecodeError,
                 zmq.ZMQError) as exc:
+            self._proto_control_client.close()
+            self._proto_control_client = None
             logger.warning(
                 f"Unable to negotiate engine control protocol: {exc}")
             return
@@ -618,11 +635,29 @@ class GenerationExecutorProxy(GenerationExecutor):
             raise StrictProtoWireError(
                 f"Unsupported engine protocol major {info.server.version.major}"
             )
+        # The client serializes round trips on its DEALER socket. Keep admin
+        # round trips from blocking read-only RPCs in this frontend as well.
+        self._proto_admin_client = ZmqControlClient(addr, hmac_key)
         self.peer_protocol_minor = info.server.version.minor
+        if info.capabilities.model.max_seq_len:
+            self._engine_max_seq_len = info.capabilities.model.max_seq_len
 
-    def _close_frontend_services(self) -> None:
-        if self._frontend_postproc_pool is not None:
-            self._frontend_postproc_pool.shutdown()
+    def _close_frontend_services(self,
+                                 error: Optional[EngineDeadError] = None
+                                 ) -> None:
+        pool = self._frontend_postproc_pool
+        if pool is not None:
+            if error is None:
+                error = EngineDeadError(RuntimeError("Frontend shut down"))
+            pool.shutdown(timeout=self._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S,
+                          error=error)
+            # Requests with no responses yet never reached the pool.
+            for result in list(self._results.values()):
+                pool.fail(result, error, self._retire_postprocessed_result)
+            self._frontend_postproc_pool = None
+        if self._proto_admin_client is not None:
+            self._proto_admin_client.close()
+            self._proto_admin_client = None
         if self._proto_control_client is not None:
             self._proto_control_client.close()
             self._proto_control_client = None
@@ -737,14 +772,15 @@ class GenerationExecutorProxy(GenerationExecutor):
             return
         self._engine_dead = True
         dead_error = EngineDeadError(error)
+        pool = self._frontend_postproc_pool
         # Snapshot to avoid mutation-during-iteration; best-effort per result.
         # Use put() (not put_nowait()) so the async _SyncQueue path also wakes
         # the awaiting event loop, not just the sync Queue path.
         for result in list(self._results.values()):
             try:
-                if self._frontend_postproc_pool is not None:
-                    self._frontend_postproc_pool.submit(
-                        dead_error, result, self._retire_postprocessed_result)
+                if pool is not None:
+                    pool.fail(result, dead_error,
+                              self._retire_postprocessed_result)
                 else:
                     result.queue.put(dead_error)
             except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
@@ -1135,7 +1171,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         ``RuntimeError`` from ``_wait_profile_ack`` so the HTTP layer
         still sees worker rejections.
         """
-        if self._proto_control_client is not None:
+        if self._proto_admin_client is not None:
             from ...contracts.engine.v1.bindings import control_pb2
             from ...executor.zmq_wire.control import ControlMethod
 
@@ -1143,7 +1179,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                                                       num_steps=num_steps,
                                                       start_step=start_step,
                                                       activities=activities)
-            self._proto_control_client.call(
+            self._proto_admin_client.call(
                 ControlMethod.ADMIN,
                 control_pb2.AdminRequest(start_profile=command),
                 timeout=self._START_PROFILE_ACK_TIMEOUT_S)
@@ -1168,11 +1204,11 @@ class GenerationExecutorProxy(GenerationExecutor):
         onto ``_profile_control_executor`` so the calling thread never
         touches the ZMQ sockets.
         """
-        if self._proto_control_client is not None:
+        if self._proto_admin_client is not None:
             from ...contracts.engine.v1.bindings import control_pb2
             from ...executor.zmq_wire.control import ControlMethod
 
-            self._proto_control_client.call(
+            self._proto_admin_client.call(
                 ControlMethod.ADMIN,
                 control_pb2.AdminRequest(
                     stop_profile=control_pb2.StopProfileCommand()),
@@ -1960,7 +1996,18 @@ class GenerationExecutorProxy(GenerationExecutor):
                 wire_request.sampling_params.logits_processor = None
             else:
                 from .zmq_wire import ProxyThinkingBudget
-                thinking = ProxyThinkingBudget(request, processor)
+                sp = request.sampling_params
+                effective_max_tokens = sp.max_tokens
+                if effective_max_tokens is not None:
+                    effective_max_tokens -= len(sp._decoder_output_token_prefix)
+                if self._engine_max_seq_len:
+                    available = self._engine_max_seq_len - len(
+                        request.prompt_token_ids)
+                    effective_max_tokens = (
+                        available if effective_max_tokens is None else min(
+                            effective_max_tokens, available))
+                thinking = ProxyThinkingBudget(request, processor,
+                                               effective_max_tokens)
                 wire_request = thinking.request
             request._wire_generated_only = True
 
@@ -2054,8 +2101,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 ``wakeup``), or if ``unique_reply_rank`` or ``target_ranks``
                 are provided.
         """
-        if self._proto_control_client is not None and method in ("sleep",
-                                                                 "wakeup"):
+        if self._proto_admin_client is not None and method in ("sleep",
+                                                               "wakeup"):
             _check_collective_rpc_guard(self.model_world_size,
                                         unique_reply_rank,
                                         target_ranks,
@@ -2096,7 +2143,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         else:
             request = control_pb2.AdminRequest(wakeup=control_pb2.WakeupCommand(
                 **command_kwargs))
-        client = self._proto_control_client
+        client = self._proto_admin_client
         assert client is not None
         if not non_block:
             client.call(ControlMethod.ADMIN, request, timeout=180.0)
@@ -2625,14 +2672,13 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         finally:
             # Drain submitted postprocessing tasks, then fail requests whose
             # terminal reply did not arrive before the pool closed.
-            self._close_frontend_services()
+            error = EngineDeadError(RuntimeError("Attached frontend shut down"))
+            self._close_frontend_services(error)
             if hasattr(self, "_thinking_lock"):
                 with self._thinking_lock:
                     pending = list(self._results.values())
                     self._results.clear()
                     self._thinking_requests.clear()
-                error = EngineDeadError(
-                    RuntimeError("Attached frontend shut down"))
                 for result in pending:
                     try:
                         result.queue.put(error)

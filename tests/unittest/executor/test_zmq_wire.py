@@ -1694,7 +1694,12 @@ def test_single_beam_wire_appends_decoder_prefix_logprobs_once() -> None:
     ]
 
 
-def test_strict_proxy_continues_builtin_thinking_budget_without_pickle() -> None:
+@pytest.mark.parametrize(
+    ("max_seq_len", "return_logits"), [(None, False), (4, False), (None, True)]
+)
+def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
+    max_seq_len: int | None, return_logits: bool
+) -> None:
     import threading
     from queue import Queue
 
@@ -1721,6 +1726,7 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle() -> None
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
+            self._engine_max_seq_len = max_seq_len
             self._get_next_client_id = iter([101, 102]).__next__
             self._results = {}
             self._thinking_requests = {}
@@ -1762,22 +1768,33 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle() -> None
             assert self.dispatch_result_task()
 
     proxy = _Proxy()
-    result = proxy.submit(
-        GenerationRequest(
-            [1, 28],
-            sampling_params=SamplingParams(
-                end_id=2,
-                max_tokens=5,
-                logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [30, 31]),
-            ),
-        )
+    request = GenerationRequest(
+        [1, 28],
+        sampling_params=SamplingParams(
+            end_id=2,
+            max_tokens=5,
+            return_generation_logits=return_logits,
+            logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [30, 31]),
+        ),
     )
+    if return_logits:
+        with pytest.raises(StrictProtoWireError, match="return_generation_logits"):
+            proxy.submit(request)
+        assert not proxy.requests and not proxy._results
+        return
+    result = proxy.submit(request)
     (phase_one,) = proxy.requests
     assert phase_one.streaming and phase_one.sampling_params.logits_processor is None
     proxy.respond(101, [10, 12], FinishReason.NOT_FINISHED)
     assert len(proxy.requests) == 2
     assert proxy.requests[1].id == 101
     proxy.respond(101, [12], FinishReason.CANCELLED)
+    if max_seq_len is not None:
+        assert len(proxy.requests) == 2
+        assert result.result(timeout=2).outputs[0].token_ids == [10, 30]
+        assert result.outputs[0].finish_reason == "length"
+        assert not proxy._results and not proxy._thinking_requests
+        return
     phase_two = proxy.requests[2]
     assert phase_two.id == 102
     assert phase_two.prompt_token_ids == [1, 28, 10, 30, 31]

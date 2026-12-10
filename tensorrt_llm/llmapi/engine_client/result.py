@@ -622,8 +622,10 @@ class GenerationResultBase:
                                                0)
             self.ctx_first_begin = getattr(response, 'ctx_first_begin', -1)
             self.ctx_num_chunks = getattr(response, 'ctx_num_chunks', 0)
-            if isinstance(response.res, CompletionOutput):
-                # in streaming mode
+            if isinstance(response.res, PostprocWorker.SequenceOutputs):
+                for seq_idx, output in enumerate(response.res.outputs):
+                    self._outputs[seq_idx] = output
+            elif isinstance(response.res, CompletionOutput):
                 self._outputs[0] = response.res
             else:
                 self._outputs[0]._postprocess_result = response.res
@@ -657,7 +659,9 @@ class GenerationResultBase:
                     response.request_perf_metrics)
                 # On the non-streaming path, response.res is not a CompletionOutput, so
                 # token_ids/finish_reason must be carried separately and applied here.
-                if not isinstance(response.res, CompletionOutput):
+                if not isinstance(
+                        response.res,
+                    (CompletionOutput, PostprocWorker.SequenceOutputs)):
                     if response.finish_reason is not None:
                         self._outputs[0].finish_reason = response.finish_reason
                     if response.num_generated_tokens is not None:

@@ -954,6 +954,7 @@ def worker_main(
                 raise e
             finally:
                 if control_server is not None:
+                    # Drain control RPCs while the worker context still owns the engine.
                     control_server.close()
     finally:
         if is_leader and response_shm_token is not None:

@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from ...executor.request import GenerationRequest
     from ...executor.utils import ResponseWrapper
     from ...executor.zmq_wire.codec import ZmqStepResponse
-    from .result import DetokenizedGenerationResultBase
+    from .result import CompletionOutput, DetokenizedGenerationResultBase
 
 __all__ = [
     "PostprocWorker",
@@ -59,12 +59,12 @@ class PostprocProcessor:
             tokenizer_dir) if tokenizer_dir is not None else None
 
         # Build the user post-processing hook once, like the
-        # tokenizer above; threaded onto each record in ``_handle_input``.
+        # tokenizer above; threaded onto each record in ``_handle_record``.
         self._post_processor_hook = (
             load_post_processor_hook(post_processor_hook)
             if post_processor_hook else None)
 
-    def _handle_input(
+    def _handle_record(
         self, input: "PostprocWorker.Input", req_id: int,
         request: Optional["GenerationRequest"]
     ) -> tuple[Any, Optional[dict[str, float]], Any, Any] | None:
@@ -103,9 +103,10 @@ class PostprocProcessor:
             metrics_dict = record.metrics_dict
             perf_metrics = None
             disaggregated_params = None
-            if record.outputs:
-                perf_metrics = record.outputs[0].request_perf_metrics
-                disaggregated_params = record.outputs[0].disaggregated_params
+            outputs = record.outputs if record.postproc_params else record._outputs
+            if outputs:
+                perf_metrics = outputs[0].request_perf_metrics
+                disaggregated_params = outputs[0].disaggregated_params
             if postproc_params := record.postproc_params:
                 # Internal streaming can deliver several steps for a single
                 # non-streaming result. Detokenize each step, then format once.
@@ -115,9 +116,10 @@ class PostprocProcessor:
                 args.tokenizer = self._tokenizer
                 out = result_handler(record, args)
             else:
-                # This should only be called in streaming mode, and each time it
-                # produces a single output.
-                out = record.outputs[0]
+                # Keep the physical sequence order. record.outputs may sort
+                # and reindex best-of candidates for presentation.
+                out = (outputs[0] if len(outputs) == 1 else
+                       PostprocWorker.SequenceOutputs(tuple(outputs)))
 
             # TODO: Keep only the diff token_ids and text in streaming mode when
             # result_handler is not set
@@ -155,7 +157,7 @@ class PostprocProcessor:
             response_result = inp.rsp.result if is_llm_response(
                 inp.rsp) else None
             is_final = getattr(response_result, "is_final", True)
-            processed = self._handle_input(inp, client_id, request)
+            processed = self._handle_record(inp, client_id, request)
             if processed is None:
                 return None
             res, metrics, perf_metrics, disaggregated_params = processed
@@ -166,11 +168,12 @@ class PostprocProcessor:
             if record is not None and record._done:
                 is_final = True
             should_abort = record._aborted if record else False
-            finish_reason = record.outputs[0].finish_reason if (
-                record and record.outputs
-            ) else None  # pass this through for _handle_response
-            num_generated_tokens = len(record.outputs[0].token_ids) if (
-                record and record.outputs) else None
+            outputs = []
+            if record is not None:
+                outputs = record.outputs if record.postproc_params else record._outputs
+            finish_reason = outputs[0].finish_reason if outputs else None
+            num_generated_tokens = len(
+                outputs[0].token_ids) if outputs else None
             output = PostprocWorker.Output(
                 client_id=client_id,
                 res=res,
@@ -219,6 +222,9 @@ class PostprocWorker(PostprocProcessor):
         postproc_params: Optional[PostprocParams] = None
         disaggregated_params: Optional["DisaggregatedParams"] = None
         streaming: Optional[bool] = None
+
+    class SequenceOutputs(NamedTuple):
+        outputs: tuple["CompletionOutput", ...]
 
     class Output(NamedTuple):
         client_id: int
@@ -278,6 +284,12 @@ class PostprocWorker(PostprocProcessor):
             postproc_params=inp.postproc_params,
             streaming=inp.streaming,
             tokenizer=tokenizer)
+
+    async def _handle_input(
+        self, input: "PostprocWorker.Input"
+    ) -> tuple[Any, Optional[dict[str, float]], Any, Any] | None:
+        return PostprocProcessor._handle_record(self, input,
+                                                input.rsp.client_id, None)
 
     async def _batched_put(self):
         ''' Batched IPC send. '''

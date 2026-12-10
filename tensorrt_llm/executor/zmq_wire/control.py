@@ -14,6 +14,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from enum import IntEnum
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread, current_thread
 from typing import TYPE_CHECKING
 
@@ -257,13 +258,19 @@ class ZmqControlClient:
 class ZmqControlServer:
     """Rank-zero ControlService adapter and its ROUTER socket owner."""
 
-    def __init__(self, worker: BaseWorker, addr: str, hmac_key: bytes) -> None:
+    def __init__(
+        self, worker: BaseWorker, addr: str, hmac_key: bytes, *, drain_timeout: float = 60.0
+    ) -> None:
         self._worker = worker
         self._addr = addr
         self._hmac_key = hmac_key
         self._stop = Event()
         self._bound: Future[None] = Future()
         self._thread = Thread(target=self._run, name="zmq_control_server", daemon=True)
+        self._drain_timeout = drain_timeout
+        self._admin_requests: SimpleQueue[tuple[bytes, int, bytes] | None] = SimpleQueue()
+        self._admin_replies: SimpleQueue[tuple[bytes, bytes]] = SimpleQueue()
+        self._admin_thread = Thread(target=self._serve_admin, name="zmq_control_admin", daemon=True)
         self._started_at_unix_ms = time.time_ns() // 1_000_000
         stats_max = getattr(worker.llm_args, "iter_stats_max_iterations", None)
         if not stats_max:
@@ -272,26 +279,38 @@ class ZmqControlServer:
             stats_max = 1000
         maxlen = None if stats_max < 0 else stats_max
         self._stats: deque[stats_pb2.IterationStats] = deque(maxlen=maxlen)
-        self._unread_stats: deque[stats_pb2.IterationStats] = deque(maxlen=maxlen)
+        # Native retention is per rank. A pull can contain more rows than the
+        # history window, and a partial consume must retain the unread tail.
+        self._unread_stats: deque[stats_pb2.IterationStats] = deque()
         self._ipc_path: Path | None = None
-        self._kv_events: deque[stats_pb2.KvEvent] = deque(maxlen=65536)
+        self._kv_events: deque[stats_pb2.KvEvent] = deque()
 
     def start(self) -> None:
         self._thread.start()
         self._bound.result()
+        self._admin_thread.start()
 
     def close(self) -> None:
         self._stop.set()
         if self._thread.ident is not None:
-            self._thread.join(timeout=5.0)
-            if self._thread.is_alive():
-                logger.warning("Control server is still handling an RPC during shutdown")
+            self._join_for_shutdown(self._thread)
+        if self._admin_thread.ident is not None:
+            self._admin_requests.put(None)
+            self._join_for_shutdown(self._admin_thread)
         ipc_path, self._ipc_path = self._ipc_path, None
         if ipc_path is not None:
             try:
                 ipc_path.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning(f"Unable to remove control socket {ipc_path}: {exc}")
+
+    def _join_for_shutdown(self, thread: Thread) -> None:
+        thread.join(timeout=self._drain_timeout)
+        if thread.is_alive():
+            logger.warning(f"{thread.name} is still handling an RPC during worker shutdown")
+            # The worker still owns live engine resources until this call
+            # returns, including when a backend operation exceeds the grace period.
+            thread.join()
 
     def _run(self) -> None:
         try:
@@ -313,25 +332,41 @@ class ZmqControlServer:
 
     def _serve(self, socket: zmq.Socket) -> None:
         while not self._stop.is_set():
-            if not socket.poll(_POLL_MS):
+            while not self._stop.is_set():
+                try:
+                    identity, reply = self._admin_replies.get_nowait()
+                except Empty:
+                    break
+                self._send(socket, identity, reply)
+            if not socket.poll(_POLL_MS) or self._stop.is_set():
                 continue
             parts = socket.recv_multipart()
             if len(parts) != 2:
                 continue
             identity, raw = parts
-            reply = self._reply(raw)
-            if reply is not None:
-                try:
-                    socket.send_multipart([identity, reply], flags=zmq.DONTWAIT)
-                except zmq.Again:
-                    logger.debug("Control reply dropped because the client queue is full")
+            try:
+                method, call_id, payload = _unpack_control(raw, self._hmac_key)
+            except (FrameAuthError, FrameFormatError):
+                continue
+            if method == ControlMethod.ADMIN:
+                self._admin_requests.put((identity, call_id, payload))
+            else:
+                self._send(socket, identity, self._reply(method, call_id, payload))
 
-    def _reply(self, raw: bytes) -> bytes | None:
+    def _serve_admin(self) -> None:
+        while (item := self._admin_requests.get()) is not None and not self._stop.is_set():
+            identity, call_id, payload = item
+            reply = self._reply(ControlMethod.ADMIN, call_id, payload)
+            self._admin_replies.put((identity, reply))
+
+    @staticmethod
+    def _send(socket: zmq.Socket, identity: bytes, reply: bytes) -> None:
         try:
-            method, call_id, payload = _unpack_control(raw, self._hmac_key)
-        except (FrameAuthError, FrameFormatError):
-            return None
+            socket.send_multipart([identity, reply], flags=zmq.DONTWAIT)
+        except zmq.Again:
+            logger.debug("Control reply dropped because the client queue is full")
 
+    def _reply(self, method: int, call_id: int, payload: bytes) -> bytes:
         try:
             if method not in _METHOD_TYPES:
                 raise NotImplementedError(f"Unknown ControlService method {method}")
@@ -521,16 +556,12 @@ class ZmqControlServer:
 
     def _get_kv_events(self, request: control_pb2.GetKvEventsRequest) -> stats_pb2.KvEventBatch:
         worker = self._worker
-        events = worker.fetch_kv_cache_events()
-        truncated = len(self._kv_events) + len(events) > self._kv_events.maxlen
         self._kv_events.extend(
             kv_event_from_native(_as_dict(event, worker._kv_cache_events_serializer))
-            for event in events
+            for event in worker.fetch_kv_cache_events()
         )
         count = min(request.max_count or len(self._kv_events), len(self._kv_events))
-        return stats_pb2.KvEventBatch(
-            events=[self._kv_events.popleft() for _ in range(count)], truncated=truncated
-        )
+        return stats_pb2.KvEventBatch(events=[self._kv_events.popleft() for _ in range(count)])
 
     def _admin(self, request: control_pb2.AdminRequest) -> control_pb2.AdminResponse:
         worker = self._worker
@@ -545,10 +576,16 @@ class ZmqControlServer:
             )
         elif command == "stop_profile":
             worker.stop_profile()
-        elif command == "sleep":
-            worker.sleep(list(request.sleep.tags) or None)
-        elif command == "wakeup":
-            worker.wakeup(list(request.wakeup.tags) or None)
+        elif command in ("sleep", "wakeup"):
+            from ...llmapi.llm_args import _RUNTIME_MEMORY_TYPES
+
+            cmd = request.sleep if command == "sleep" else request.wakeup
+            # BaseWorker.wakeup filters the runtime defaults to currently parked tags.
+            tags = list(cmd.tags) or [tag.value for tag in _RUNTIME_MEMORY_TYPES]
+            if command == "sleep":
+                worker.sleep(tags)
+            else:
+                worker.wakeup(tags)
         else:
             raise NotImplementedError(f"Admin command {command!r} is unsupported")
         return control_pb2.AdminResponse(message="ok")
