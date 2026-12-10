@@ -2922,10 +2922,13 @@ def test_node_notice_count_crosses_a_real_node_group(impl) -> None:
     if not cpu_wake.node_wake_supported(impl):
         pytest.skip(f"needs Linux futexes, /dev/shm and the {impl} node wake implementation")
     leader, follower = _attached_group(impl)
+    waiter = None
     try:
         received = []
+        # The waiter's own bound is far past the join's, so only the publish's wake ends it in
+        # time: a missed wake leaves it waiting, and the timeout's recheck cannot pass for it.
         waiter = threading.Thread(
-            target=lambda: received.append(runtime._node_notice_decode(follower.wait(0, 5), 0))
+            target=lambda: received.append(runtime._node_notice_decode(follower.wait(0, 60), 0))
         )
         waiter.start()
         leader.publish(runtime._node_notice(0, True, 7))
@@ -2933,8 +2936,13 @@ def test_node_notice_count_crosses_a_real_node_group(impl) -> None:
         assert not waiter.is_alive()
         assert received == [(0, True, 7)]
     finally:
-        follower.close()
+        # The wait is on the follower's mapping: the leader's close wakes a waiter that is still
+        # there, and the mapping closes only once it has left.
         leader.close()
+        if waiter is not None:
+            waiter.join(10)
+        if waiter is None or not waiter.is_alive():
+            follower.close()
 
 
 class _ThreadedNodeGroup:
@@ -7032,7 +7040,8 @@ def _parked_on_word(thread: threading.Thread, address: int) -> bool:
     """Wait up to 5 s for ``thread`` to sleep in its futex wait on ``address``.
 
     A sleeping state alone does not tell (the thread may wait for the GIL), so its system call is
-    read; where it cannot be, the test is skipped.
+    read; where it cannot be for a live thread, the test is skipped. A thread that has exited
+    never parked: that fails the test.
     """
     import os
     import platform
@@ -7048,11 +7057,27 @@ def _parked_on_word(thread: threading.Thread, address: int) -> bool:
             with open(path) as syscall_file:
                 fields = syscall_file.read().split()
         except OSError:
+            if not thread.is_alive():
+                pytest.fail("The waiter exited before it parked")
             pytest.skip("cannot see the waiter park: its system call is unreadable")
         if fields[:2] == expected:
             return True
         time.sleep(0.001)
     return False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads the waiter's system call in /proc")
+def test_a_waiter_that_exits_before_it_parks_on_its_word_fails() -> None:
+    # A wait that returns at once (a regression) leaves no system call to read: a failure, not
+    # an unreadable park. Fail-before: it skipped.
+    thread = threading.Thread(target=lambda: None)
+    thread.start()
+    thread.join()
+    with pytest.raises(pytest.fail.Exception, match="exited before it parked"):
+        try:
+            _parked_on_word(thread, 0)
+        except pytest.skip.Exception as skipped:
+            pytest.fail(f"skipped, not failed: {skipped}")
 
 
 def _parked(thread: threading.Thread) -> bool:
