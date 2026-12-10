@@ -359,6 +359,8 @@ class DFlashForCausalLM(nn.Module):
     # family declares this once its acceptance length has been measured with
     # them; the others keep the unsplit fc and the unfused norms.
     _tp_fusions = False
+    # Whether this drafter's block decode fuses its all-reduces; see _block_fuses_reduces.
+    _fuses_reduces: Optional[bool] = None
 
     # Positions the worker will actually serve, published once by
     # DFlashDrafter._lazy_init_ctx_buffers before the first forward. A drafter
@@ -937,14 +939,24 @@ class DFlashForCausalLM(nn.Module):
     def _block_fuses_reduces(self) -> bool:
         """Whether the block decode fuses each all-reduce with the residual add and the RMSNorm after it: the TP
         fusions are on and every layer's o_proj and down projection reduce over the TP group. DFlash 2's block
-        convolutions sit between a projection and its norm, so those drafters keep the separate steps."""
-        if not self._tp_split or self.has_block_conv:
-            return False
-        return all(
-            getattr(layer.self_attn.o_proj, "all_reduce", None) is not None
-            and getattr(getattr(layer.mlp, "down_proj", None), "all_reduce", None) is not None
-            for layer in self.model.layers
-        )
+        convolutions sit between a projection and its norm, so those drafters keep the separate steps. So does
+        a backbone with a Gemma norm (``1 + weight``): the fused all-reduce applies the plain ``weight``.
+        Decided once per drafter, on first use."""
+        if self._fuses_reduces is None:
+            self._fuses_reduces = (
+                self._tp_split
+                and not self.has_block_conv
+                and not getattr(self.model.norm, "use_gemma", False)
+                and all(
+                    getattr(layer.self_attn.o_proj, "all_reduce", None) is not None
+                    and getattr(getattr(layer.mlp, "down_proj", None), "all_reduce", None)
+                    is not None
+                    and not getattr(layer.input_layernorm, "use_gemma", False)
+                    and not getattr(layer.post_attention_layernorm, "use_gemma", False)
+                    for layer in self.model.layers
+                )
+            )
+        return self._fuses_reduces
 
     def load_weights(self, weights: Dict, weight_mapper=None, **kwargs):
         """Load weights into the DFlash draft model.

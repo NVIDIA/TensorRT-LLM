@@ -2979,10 +2979,11 @@ class GQADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
     _tp_fusions = os.environ.get(GQA_TP_FUSIONS_ENV_VAR, "0") == "1"
 
     def _block_qkv(self, attn_mod, hidden: torch.Tensor) -> torch.Tensor:
-        # With the fusions only: without them this drafter's block decode is the inherited one, whatever
-        # the drafter GEMM switches say.
+        # With the fused block decode only: without it this drafter's block decode is the inherited one,
+        # whatever the drafter GEMM switches say.
         qkv = attn_mod.qkv_proj
-        out = draft_gemm(hidden, qkv.weight, "qkv") if self._tp_fusions and _plain(qkv) else None
+        fused = self._block_fuses_reduces()
+        out = draft_gemm(hidden, qkv.weight, "qkv") if fused and _plain(qkv) else None
         return out if out is not None else super()._block_qkv(attn_mod, hidden)
 
     def _block_o_proj_partial(self, attn_mod, attn_output: torch.Tensor) -> torch.Tensor:

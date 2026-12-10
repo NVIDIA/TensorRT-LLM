@@ -705,6 +705,93 @@ def test_block_decode_rejects_a_backbone_it_cannot_express(layers, expected):
         drafter._validate_gqa_shape()
 
 
+def _tp_reducing_backbone(gemma_norm: Optional[str] = None):
+    """A stand-in backbone whose o_proj and down projection reduce over the TP group; ``gemma_norm`` names the
+    one norm that is a Gemma norm."""
+
+    def norm(name):
+        return SimpleNamespace(use_gemma=name == gemma_norm)
+
+    reducing = SimpleNamespace(all_reduce=object())
+    layers = [
+        SimpleNamespace(
+            self_attn=SimpleNamespace(o_proj=reducing),
+            mlp=SimpleNamespace(down_proj=reducing),
+            input_layernorm=norm(f"input_layernorm_{idx}"),
+            post_attention_layernorm=norm(f"post_attention_layernorm_{idx}"),
+        )
+        for idx in range(2)
+    ]
+    return SimpleNamespace(layers=layers, norm=norm("norm"))
+
+
+@pytest.mark.parametrize(
+    "tp_split,block_conv,gemma_norm,expected",
+    [
+        (True, False, None, True),
+        (False, False, None, False),
+        (True, True, None, False),
+        (True, False, "input_layernorm_1", False),
+        (True, False, "post_attention_layernorm_0", False),
+        (True, False, "norm", False),
+    ],
+    ids=[
+        "fused",
+        "no_tp_split",
+        "block_conv",
+        "gemma_input_norm",
+        "gemma_post_attention_norm",
+        "gemma_final_norm",
+    ],
+)
+def test_block_decode_fuses_its_all_reduces_only_over_plain_norms(
+    tp_split, block_conv, gemma_norm, expected
+):
+    """The fused all-reduce applies the norm's ``weight``. A Gemma norm applies ``1 + weight``, so a drafter on
+    such a backbone keeps the separate steps. The decision is taken once per drafter."""
+    drafter = DFlashForCausalLM.__new__(DFlashForCausalLM)
+    drafter._tp_split = tp_split
+    drafter.attention_convs = object() if block_conv else None
+    drafter.model = _tp_reducing_backbone(gemma_norm)
+
+    assert drafter._block_fuses_reduces() is expected
+    drafter.model = None  # Decided once: the backbone is not read again.
+    assert drafter._block_fuses_reduces() is expected
+
+
+@pytest.mark.parametrize("fused", [False, True], ids=["separate_steps", "fused"])
+def test_gqa_dspark_block_qkv_takes_the_drafter_gemm_only_with_the_fused_block_decode(
+    monkeypatch, fused
+):
+    """Without the fused block decode the [q | k | v] projection is the module's own, whatever the drafter GEMM
+    switches say: TLLM_DSPARK_DRAFT_FP8=1 alone leaves this drafter's block decode as it was."""
+
+    class _Projection:
+        bias = None
+        has_any_quant = False
+        weight = torch.zeros(1, 1, dtype=torch.bfloat16)
+
+        def __call__(self, hidden):
+            return hidden - 1
+
+    roles = []
+
+    def draft_gemm(hidden, weight, role):
+        roles.append(role)
+        return hidden + 1
+
+    monkeypatch.setattr("tensorrt_llm._torch.models.modeling_dspark.draft_gemm", draft_gemm)
+    drafter = GQADSparkForCausalLM.__new__(GQADSparkForCausalLM)
+    drafter._fuses_reduces = fused
+
+    out = drafter._block_qkv(
+        SimpleNamespace(qkv_proj=_Projection()), torch.zeros(1, 1, dtype=torch.bfloat16)
+    )
+
+    assert roles == (["qkv"] if fused else [])
+    assert out.item() == (1.0 if fused else -1.0)
+
+
 @needs_gpu
 def test_plain_dflash_drafter_keeps_old_gates():
     """No-regression: a config WITHOUT dspark fields resolves to the exact

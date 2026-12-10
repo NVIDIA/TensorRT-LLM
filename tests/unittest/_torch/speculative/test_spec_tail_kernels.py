@@ -836,6 +836,25 @@ def test_store_kv_planes_matches_the_eager_page_writes(num_layers, fp8_pool, wit
         assert not any(pool.float().isnan().any() for pool in pools)
 
 
+def test_store_kv_planes_keeps_a_nan_as_the_eager_cast_does():
+    """A NaN stays a NaN in an FP8 pool (the bytes of ``to_draft_fp8``), it is not saturated."""
+    rows, heads, dim, page = 2, 1, 16, 4
+    k = torch.ones(rows, 1, heads, dim, device="cuda", dtype=torch.bfloat16)
+    v = torch.ones_like(k)
+    k[0, 0, 0, 3] = float("nan")
+    v[1, 0, 0, 5] = float("nan")
+    pages = torch.zeros(rows, dtype=torch.int64, device="cuda")
+    offsets = torch.arange(rows, dtype=torch.int64, device="cuda")
+    pool = torch.zeros(1, 2, heads, page, dim, device="cuda").to(torch.float8_e4m3fn)
+    ptrs = torch.tensor([pool.data_ptr()], dtype=torch.int64, device="cuda")
+
+    assert store_kv_planes(k, v, [pool], pages, offsets, pool_ptrs=ptrs) is None
+
+    for plane, new in ((0, k), (1, v)):
+        assert torch.equal(_raw(pool[pages, plane, :, offsets]), _raw(to_draft_fp8(new[:, 0])))
+    assert pool[0, 0, 0, 0, 3].float().isnan() and pool[0, 1, 0, 1, 5].float().isnan()
+
+
 @pytest.mark.parametrize("index_dtype", [torch.int64, torch.int32])
 def test_store_kv_planes_block_rows_and_query(index_dtype):
     """The block decode's use: K and V are views of the fused [q | k | v] rows, the pool is one
