@@ -1424,3 +1424,30 @@ class TestPpLoopDrainWiring:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class _InflightIds(set):
+    """The inflight set's insert/erase interface over a Python set."""
+
+    insert = set.add
+    erase = set.discard
+
+
+def test_pp_chunk_made_last_by_kv_reuse_is_inflight(monkeypatch):
+    """A chunk that ``prepare_resources`` makes the last one, through KV reuse, is inflight in its microbatch."""
+    exe = _make_pp_loop_executor(monkeypatch, agreement=(False,))
+    del exe._add_inflight_ids
+    exe.inflight_req_ids = _InflightIds()
+    batch = exe._pp_schedule_and_propagate.return_value[0]
+    batch.context_requests_last_chunk = []
+    batch.added_inflight_req_ids = []
+    promoted = MagicMock(request_id=7)
+    exe.resource_manager.prepare_resources.side_effect = (
+        lambda scheduled: scheduled.context_requests_last_chunk.append(promoted)
+    )
+
+    with pytest.raises(_ReachedForward):
+        PyExecutor._executor_loop_pp(exe)
+
+    assert batch.added_inflight_req_ids == [7]
+    assert exe.inflight_req_ids == {7}

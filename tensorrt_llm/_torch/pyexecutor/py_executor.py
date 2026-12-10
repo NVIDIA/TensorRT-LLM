@@ -5208,6 +5208,8 @@ class PyExecutor:
                     self._maybe_record_hang_diagnostic_phase(
                         "preparing_resources", scheduled_batch)
                     self.resource_manager.prepare_resources(scheduled_batch)
+                    # Track the chunks KV cache reuse just made last.
+                    self._add_inflight_ids(scheduled_batch)
 
                     if self.kv_cache_transceiver:
                         # Return the first token to the client
@@ -15380,21 +15382,29 @@ class PyExecutor:
         ``ResourceManager.maybe_fit_token_budget`` at its end -- and that can
         shrink a context request out of ``context_requests_last_chunk``. By
         removal time the batch no longer agrees with what was inserted here.
+
+        The same step can promote a chunk to the last one through KV cache
+        reuse, so the loop calls this again after ``prepare_resources``; a
+        repeated call adds only ids the batch has not added yet.
         """
-        added: List[int] = []
+        added = scheduled_requests.added_inflight_req_ids
+        already_added = set(added)
         for req in scheduled_requests.context_requests_last_chunk:
+            if req.request_id in already_added:
+                continue
             logger.debug(
                 f"Context request with ID {req.request_id} added to DECODER model inflight set"
             )
             self.inflight_req_ids.insert(req.request_id)
             added.append(req.request_id)
         for req in scheduled_requests.generation_requests:
+            if req.request_id in already_added:
+                continue
             logger.debug(
                 f"Generation request with ID {req.request_id} added to DECODER model inflight set"
             )
             self.inflight_req_ids.insert(req.request_id)
             added.append(req.request_id)
-        scheduled_requests.added_inflight_req_ids = added
 
     def _remove_inflight_ids(self, scheduled_requests: ScheduledRequests):
         """Remove the request IDs this batch added to self.inflight_req_ids.
