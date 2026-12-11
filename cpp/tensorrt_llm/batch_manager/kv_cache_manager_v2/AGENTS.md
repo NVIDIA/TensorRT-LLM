@@ -100,6 +100,7 @@ may have sliding-window and sink-token rules; SSM lifecycles represent a
 recurrent-state checkpoint. Both layer configs expose `reusePolicy`: `REQUIRED`
 constrains the prefix match, `OPTIONAL` offers state at the required endpoint for
 explicit selection on first resume, and `PRIVATE` never publishes reusable pages.
+Attention buffers with an effective `OPTIONAL` policy require a sliding window.
 A buffer may override its layer's default through `BufferConfig::reusePolicy`.
 This applies to attention and SSM buffers, so one model layer may span several
 lifecycle groups. Use `getBufferGroupId(layerId, role)` and `bufferGrouping()`
@@ -202,6 +203,31 @@ types/config/exceptions
 - `ACTIVE`: pages required by the request are locked at their intended storage
   levels and use the cache's CUDA stream.
 - `CLOSED`: resources are released; further use is invalid.
+- `UNMATERIALIZED`: discard sleep has released a suspended cache's pages while
+  preserving its logical state and block/beam layout. Only materialization or
+  disposal may change its storage; materialization returns it to `SUSPENDED`.
+  The manager permits discard only for stats-excluded caches with no committed
+  tokens, after user requests have drained. Reusable blocks are invalidated in
+  the same native transition. Ordinary suspend/resume preserves page contents.
+  Discard releases both GPU and HOST pool backing without migrating discarded
+  pages. HOST and GPU virtual addresses remain reserved throughout sleep.
+  Storage restores HOST pools before materializing cache pages and retains saved
+  capacities until every pool has been restored and host refill has completed.
+  Native callers can retry recoverable allocations with the same zero policy;
+  a failed host-fill latch or failed cache recovery requires a new manager.
+  Python serving controls do not expose native retries after a failed wake.
+  Wakeup uses ordinary page allocation and codec migration, with scratch slots
+  acquired by resume. Slot IDs may change. Consumers must refresh their KV and SSM
+  indices before execution; CUDA graphs read updated indices through stable
+  metadata buffers while GPU pool virtual addresses remain reserved.
+
+Manager-level sleep also suspends Batch members without ending their row or lease
+ownership. Only that internal transition permits suspended members; public
+per-cache lifecycle calls still reject membership. Batch restores the members'
+page-index and scratch bindings before publishing. Its sparse arenas use stable
+virtual mappings; preserving sleep saves their bounded working sets, including
+unflushed units, to temporary host storage. Discard sleep resets arena residency.
+Do not use normal Batch removal during sleep: it clears the lease's metadata.
 
 `commit()` finalizes full blocks. Its `isEnd=true` form is a terminal-memory
 contract: later writes to the request's KV memory are invalid, because final
@@ -210,6 +236,36 @@ live pages may be moved into the radix tree rather than copied.
 `stopCommitting()` is a distinct transition and must not call `commit()`:
 doing so would append the same tokens twice. It also releases stale held SWA
 pages and performs final commit-state bookkeeping.
+
+Cache creation records complete OPTIONAL endpoints, including partial pages, during the
+forward radix-tree walk. `optionalReuseMaxBacktrack` bounds selectable endpoints
+relative to the REQUIRED match `P`, defaulting to `P` only. Creation holds the
+union of pages needed by those endpoints. Callers
+select any endpoint in `reuse_status.endpoint_ranges` at first `resume()`. These
+half-open ranges permit different groups to share a partial recovery boundary. REQUIRED prefix reuse
+is unchanged; selected groups restore their lookback and receive private pages
+for the gap to that prefix. A partial recovery tail is copied into a private page
+at the selected group endpoint, even when GLOBAL matched farther ahead. A source
+page may cover more tokens than the selected match. Resume discards unused candidates before allocation
+and releases the selected candidate references after their page locks take over.
+Failed admission retains the selected state for retry.
+Declining an OPTIONAL group on retry releases its candidate holds and partial-copy
+retention borrows before allocation; REQUIRED and retained selections keep theirs.
+
+Selected OPTIONAL groups may start behind the REQUIRED history. Their initial
+histories survive capacity reservation, rollback, and suspend/resume. The normal
+post-forward history update advances them and reclaims stale pages using the
+same rules as REQUIRED groups. `resize(..., completeOptionalRecovery=true)`
+(Python `complete_optional_recovery=True`) explicitly completes recovery through
+the resulting history length, including at unchanged length, after all recovery
+KV accesses have been submitted on the cache stream. Capacity, history, and
+recovery state roll back together on page exhaustion. `commit()` also reports
+completed recovery. By default, `resize()` preserves recovery state even when
+updating the history marker before execution. The `history_length` setter is a
+convenience wrapper and rejects pending OPTIONAL recovery; use `resize()` to
+explicitly preserve or complete it. Complete recovery before entering decode.
+A failed model forward must close and re-create the cache before re-executing
+potentially modified state.
 
 ### Page status
 
@@ -243,7 +299,8 @@ KvCacheManager
 |- LifeCycleRegistry (value)
 |- StorageManager (shared)
 |- BlockRadixTree (shared)
-`- living KvCache registry (non-owning pointers)
+|- living KvCache registry (non-owning pointers)
+`- living Batch registry (non-owning pointers)
 
 KvCache
 |- KvCacheManager (shared; cache keeps manager alive)
@@ -265,6 +322,13 @@ Eviction controller
   `std::shared_ptr` for process-wide resources or references released outside
   that lock (for example, from Python). This overrides the generic `shared_ptr`
   advice in `CODING_GUIDELINES.md`.
+- Memory transitions and the living-Batch registry use the exclusive manager
+  API lock. Release preflight also takes it: page status checks temporarily
+  acquire non-atomic holder references. Python Batch bindings keep the manager
+  alive; native C++ callers must keep the manager alive until the Batch is destroyed.
+  The registry must not retain owning Batch references. Stop owner-thread cache
+  and Batch work before a memory transition; the API lock does not serialize all
+  owner-thread operations or GPU work.
 - Treat every ownership edge as intentional; do not replace weak edges with
   strong ones merely to simplify access.
 - `KvCache` keeps its `KvCacheManager` alive. The manager's registry of living
@@ -509,6 +573,12 @@ atomic, read without any lock by `StorageManager::anyRemoteLevelFailed()` /
 probes' check for newly failed levels, which then take the lock exclusively to
 unlink their pages before matching.
 
+The host-drop ring adds a third: `StorageManager::mHostDropMutex` guards its
+state. `drain_host_drops`, `release_host_drop_slots` and `host_drop_stats` take
+only that mutex, since a lossless eviction holds the API lock while it waits
+for released slots, so a consumer must not take the API lock between a drain
+and its release.
+
 **What the lock does and does not cover.** It protects state *shared between*
 `KvCache`s, not the fields of an individual one, and it is a guarantee about the
 bound (Python-visible) API only -- see "Where the guarantee applies" below.
@@ -700,11 +770,12 @@ readers a separate index rather than making the lock finer-grained.
   creating an `nb::object`, or changing Python reference counts.
 - **Every binding that can block on the API lock must release the GIL first.**
   This is a correctness requirement, not a throughput one. `KvCacheManager` calls
-  back into Python while holding the lock (the priority callback and the event
-  sink both do `nb::gil_scoped_acquire`), so a thread that waits for the lock
-  *while holding the GIL* deadlocks against a lock holder that is waiting for the
-  GIL. A binding that blocks with the GIL held also stops every other Python
-  thread for the duration of a `resize`, which is the opposite of the point.
+  back into Python while holding the lock (the priority callback, the event
+  sink and the host-drop hook all do `nb::gil_scoped_acquire`), so a thread
+  that waits for the lock *while holding the GIL* deadlocks against a lock
+  holder that is waiting for the GIL. A binding that blocks with the GIL held
+  also stops every other Python thread for the duration of a `resize`, which is
+  the opposite of the point.
 - Prefer `nb::call_guard<nb::gil_scoped_release>()` and bind the C++ method
   directly. The guard wraps only the registered function: nanobind converts the
   arguments before constructing it and the return value after destroying it, so

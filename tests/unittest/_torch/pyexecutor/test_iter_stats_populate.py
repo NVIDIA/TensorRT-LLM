@@ -258,10 +258,12 @@ def _build_fake_self(
     fake.active_requests = list(active_requests)
     fake.canceled_req_ids = list(canceled_ids)
     fake.inflight_req_ids = set(inflight_ids)
-    # Bind the real dummy-request predicate: a bare MagicMock auto-generates a
-    # child Mock for attribute access (always truthy when called), which would
-    # classify every request as dummy and zero out all per-request aggregates.
+    # Bind the real dummy-request predicate and GPU memory sampler: a bare MagicMock
+    # auto-generates child Mocks for attribute access.
+    from tensorrt_llm._torch.pyexecutor.py_executor import _GpuMemUsageSampler
+
     fake._is_stats_dummy_request = PyExecutor._is_stats_dummy_request
+    fake._gpu_mem_usage_sampler = _GpuMemUsageSampler()
     return fake
 
 
@@ -1131,7 +1133,11 @@ def test_attention_dp_fanout_preserves_rank_local_kv_snapshots(
         stats.kv_cache_stats = _make_kv_cache_snapshot(rank * 10)
         stats.cross_kv_cache_stats = _make_kv_cache_snapshot(rank * 10 + 30)
         expected.append(json.loads(stats.to_json_str()))
-        buffer.queue(stats, is_rank0=rank == 0)
+        buffer.queue(
+            stats,
+            is_rank0=rank == 0,
+            executor_loop={"kind": "loop", "per_iter": {"globalRank": rank, "numDummyRequests": 1}},
+        )
         # The queued payload must own primitive values, not native references.
         stats.kv_cache_stats.used_num_blocks = 99
         stats.kv_cache_stats.cache_hit_rate = 0.0
@@ -1152,6 +1158,10 @@ def test_attention_dp_fanout_preserves_rank_local_kv_snapshots(
         exported = json.loads(row)
         assert exported["attentionDpRank"] == rank
         assert exported["inflightBatchingStats"]["numGenRequests"] == rank + 1
+        if rank == 0:
+            assert exported["executorLoop"]["per_iter"] == {"globalRank": 0, "numDummyRequests": 1}
+        else:
+            assert "executorLoop" not in exported
         assert exported["kvCacheStats"] == expected[rank]["kvCacheStats"]
         # IterationStats JSON omits the cross-cache object; check the transported snapshot.
         cross = states[rank].iter_stats.cross_kv_cache_stats
@@ -1912,7 +1922,7 @@ def test_update_iter_stats_does_not_overwrite_construction_iter():
     through ``_update_iter_stats`` with a deliberately different live counter,
     and confirm the construction-time stamp survives.
     """
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, ScheduledBatchStats
 
     fake_self = _build_fake_self(queued_items=[], model_engine_iter_states={"num_ctx_tokens": 0})
     # Live counter is several loops ahead of when the batch was built; any
@@ -1936,12 +1946,14 @@ def test_update_iter_stats_does_not_overwrite_construction_iter():
             num_completed_requests=0,
             scheduled_batch=_StubScheduledBatch(),
             micro_batch_id=0,
+            scheduled_batch_stats=ScheduledBatchStats(num_paused_requests=3),
         )
 
     # If someone re-introduces ``stats.iter = self.iter_counter`` this becomes 999.
     assert stats.iter == 17
     assert fake_self._perf_metrics.latest_rank["captureIter"] == 999
     assert fake_self._perf_metrics.latest_rank["batchIter"] == 17
+    assert fake_self._perf_metrics.latest_rank["numPausedRequests"] == 3
 
 
 @pytest.mark.parametrize(
@@ -2047,3 +2059,56 @@ def test_queued_scan_skips_unreadable_active_request_state():
     ifb = stats.inflight_batching_stats
     assert ifb.num_queued_context_requests == 0
     assert ifb.num_queued_gen_requests == 0
+
+
+def test_update_iter_stats_uses_gpu_mem_usage_sampler(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_update_iter_stats`` delegates GPU memory queries to ``_gpu_mem_usage_sampler``."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+    from tensorrt_llm._torch.pyexecutor.py_executor import (
+        PyExecutor,
+        ScheduledBatchStats,
+        _GpuMemUsageSampler,
+    )
+
+    now = [100.0]
+    samples = iter([(200, 1000), (100, 1000)])
+    calls = 0
+
+    def fake_mem_get_info() -> tuple[int, int]:
+        nonlocal calls
+        calls += 1
+        return next(samples)
+
+    monkeypatch.setattr(py_executor_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "mem_get_info", fake_mem_get_info)
+
+    fake_self = _build_fake_self(queued_items=[], model_engine_iter_states={"num_ctx_tokens": 0})
+    fake_self._gpu_mem_usage_sampler = _GpuMemUsageSampler(refresh_interval_s=2.0)
+
+    def _run(iteration: int) -> IterationStats:
+        stats = IterationStats()
+        stats.inflight_batching_stats = InflightBatchingStats()
+        stats.iter = iteration
+        PyExecutor._update_iter_stats(
+            fake_self,
+            stats,
+            iter_latency_ms=10.0,
+            num_completed_requests=0,
+            scheduled_batch=_StubScheduledBatch(),
+            micro_batch_id=0,
+            scheduled_batch_stats=ScheduledBatchStats(num_ctx_tokens=0),
+        )
+        return stats
+
+    first = _run(0)
+    now[0] = 101.0
+    second = _run(1)
+    assert first.gpu_mem_usage == 800
+    assert second.gpu_mem_usage == 800
+    assert calls == 1
+
+    # Advancing past the refresh interval re-queries CUDA and updates gpu_mem_usage.
+    now[0] = 102.0
+    third = _run(2)
+    assert third.gpu_mem_usage == 900
+    assert calls == 2

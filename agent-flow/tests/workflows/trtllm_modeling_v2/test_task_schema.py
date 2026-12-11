@@ -36,7 +36,6 @@ def _valid_spec(tmp_path) -> dict:
             "env": {"TRTLLM_MODELING_V2": "require", "TMPDIR": "/scratch/tmp"},
         },
         "accuracy": {
-            "benchmark": "gsm8k",
             "reference_yaml": "tests/integration/defs/accuracy/references/gsm8k.yaml",
         },
     }
@@ -53,9 +52,16 @@ def test_every_problem_is_batched_into_one_message(tmp_path):
     del spec["arch"]
     del spec["environment"]
     spec["checkpoint_path"] = "/definitely/not/here"
-    # A disabled gate's fields are still validated.
-    spec["accuracy"]["serve"] = {"enabled": False, "max_tokens": True, "prompt": " "}
+    spec["accuracy"]["serve"] = {"enabled": False}
     spec["accuracy"]["score_pattern"] = "accuracy: [0-9.]+"
+    spec["accuracy"]["benchmark"] = "gsm8k"
+    spec["accuracy"]["benchmark_members"] = "tp1"
+    spec["accuracy"]["timeout"] = 3600
+    spec["accuracy"]["disagg"] = {"test": "tests/x.py::test_a"}
+    spec["accuracy"]["boot"] = {"timeout": 60}
+    spec["verification"] = {
+        "core": {"serve": {"enabled": False, "max_tokens": True, "prompt": " "}}
+    }
     with pytest.raises(task_schema.TaskSchemaError) as excinfo:
         task_schema.load_and_validate_task_yaml(_write(tmp_path, spec))
     message = str(excinfo.value)
@@ -63,9 +69,15 @@ def test_every_problem_is_batched_into_one_message(tmp_path):
         "arch",
         "environment",
         "non-existent path",
-        "accuracy.serve.max_tokens",
-        "accuracy.serve.prompt",
-        "'accuracy.score_pattern' needs a group around the score",
+        "verification.core.serve.max_tokens",
+        "verification.core.serve.prompt",
+        "'accuracy.score_pattern' is no longer read",
+        "'accuracy.boot.timeout' is no longer read",
+        "'accuracy.benchmark' is no longer read",
+        "'accuracy.benchmark_members' is no longer read",
+        "'accuracy.timeout' is no longer read",
+        "'accuracy.serve' is no longer read",
+        "'accuracy.disagg' is no longer read",
     ):
         assert expected in message
 
@@ -73,12 +85,12 @@ def test_every_problem_is_batched_into_one_message(tmp_path):
 def test_a_misspelled_key_is_refused_with_its_spelling_at_any_depth(tmp_path):
     # A misspelled `features` must not silently build core only.
     spec = _valid_spec(tmp_path) | {"feature": ["mtp"]}
-    spec["accuracy"]["toleranace"] = "x"
+    spec["accuracy"]["model_keyy"] = "org/model"
     with pytest.raises(task_schema.TaskSchemaError) as excinfo:
         task_schema.load_and_validate_task_yaml(_write(tmp_path, spec))
     assert "unknown key 'feature'" in str(excinfo.value)
     assert "did you mean 'features'" in str(excinfo.value)
-    assert "did you mean 'accuracy.tolerance'" in str(excinfo.value)
+    assert "did you mean 'accuracy.model_key'" in str(excinfo.value)
 
 
 def test_source_restriction_is_not_a_supported_production_task_option(tmp_path):
@@ -91,6 +103,18 @@ def test_source_restriction_is_not_a_supported_production_task_option(tmp_path):
     spec["perf"] = {"enabled": True}
     with pytest.raises(task_schema.TaskSchemaError, match="'perf' is not read: the flow has no"):
         task_schema.load_and_validate_task_yaml(_write(tmp_path, spec))
+
+
+def test_the_target_segments_are_package_names_and_the_architecture_one_names_sm(tmp_path):
+    spec = _valid_spec(tmp_path)
+    spec["target"] = {"arch_segment": "sm_10x", "parallel_segment": "default"}
+    assert load_and_validate_task_yaml(_write(tmp_path, spec))["target"]["arch_segment"] == "sm_10x"
+    spec["target"] = {"arch_segment": "gb300", "parallel_segment": "Default"}
+    with pytest.raises(task_schema.TaskSchemaError) as excinfo:
+        load_and_validate_task_yaml(_write(tmp_path, spec))
+    message = str(excinfo.value)
+    assert "'target.arch_segment' names the architectures" in message
+    assert "'target.parallel_segment' is a Python package directory name" in message
 
 
 DISAGG_LAUNCHER = tree_anchors.ANCHORS["disagg_launcher"].hint
@@ -140,6 +164,60 @@ def _derive(root: Path, goal: str | None = None, *, clean: bool = False, **site)
     )
 
 
+def test_native_mistral_metadata_drives_intake_and_model_loading(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.checks import check_config
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import preflight
+
+    checkpoint = tmp_path / "Mistral-Large"
+    checkpoint.mkdir()
+    native = {
+        "dim": 6144,
+        "n_layers": 72,
+        "n_heads": 64,
+        "n_kv_heads": 8,
+        "kv_lora_rank": 512,
+        "lerope": True,
+        "dsa": {"fp8_kv_cache": True},
+        "moe": {"num_experts": 128},
+        "mtp": {"n_layers": 3},
+        "vision_encoder": {},
+        "quantization_config": {"quant_algo": "MIXED_PRECISION"},
+    }
+    path = checkpoint / "params.json"
+    path.write_text(json.dumps(native))
+    facts = derive.inspect_checkpoint(checkpoint)
+    assert (facts.architecture, facts.draft_len, facts.towers, facts.kv_cache_quant_algo) == (
+        "MistralLarge4ForCausalLM",
+        3,
+        ("vision_config",),
+        "FP8",
+    )
+    assert preflight.check_checkpoint(checkpoint)["num_experts"] == 128
+    result = derive.derive_spec(
+        checkpoint, yaml.safe_load(_site(tmp_path).read_text()), derive.parse_goal("tp1")
+    )
+    assert result.llm_api_options and all(
+        v["checkpoint_format"] == "mistral" for v in result.llm_api_options.values()
+    )
+    assert (
+        check_config._unit_options({"checkpoint_path": str(checkpoint)}, "core")[
+            "checkpoint_format"
+        ]
+        == "mistral"
+    )
+    with pytest.raises(ValueError, match="requires checkpoint_format: mistral"):
+        check_config.checkpoint_options(
+            {"checkpoint_path": str(checkpoint)}, {"checkpoint_format": "hf"}
+        )
+    native["dim"] = 0
+    path.write_text(json.dumps(native))
+    with pytest.raises(preflight.PreflightError, match="positive integer"):
+        preflight.check_checkpoint(checkpoint)
+    (checkpoint / "config.json").write_text("{}")
+    assert preflight.check_checkpoint(checkpoint) == {}
+    assert not derive.inspect_checkpoint(checkpoint).native_mistral
+
+
 def test_the_goal_overrides_what_the_checkpoint_and_the_site_say(tmp_path):
     goal = (
         "-mtp multimodal:smoke tp1 dep4 isl=1024 osl=256 arch=sm_103 disagg@dep4 kv=bf16/fp8 "
@@ -150,11 +228,15 @@ def test_the_goal_overrides_what_the_checkpoint_and_the_site_say(tmp_path):
         defaults={"disagg": {"env": {"LLM_MODELS_ROOT": "/models"}}},
     )
     # The node id is named beside the tree's disaggregated launcher: asked for until it is found.
-    with pytest.raises(derive.DeriveError, match="accuracy.disagg.test"):
+    with pytest.raises(derive.DeriveError, match="existing disaggregated-serving pytest node"):
         _derive(tmp_path, goal, **site)
     launcher = tmp_path / "repo" / DISAGG_LAUNCHER
     launcher.parent.mkdir(parents=True)
     launcher.write_text("def launch_disaggregated_llm(config):\n    pass\n")
+    with pytest.raises(derive.DeriveError, match="existing disaggregated-serving pytest node"):
+        _derive(tmp_path, goal, clean=True, **site)
+    launcher.write_text("def test_hop():\n    pass\n")
+    site["defaults"]["disagg"]["pytest"] = f"{DISAGG_LAUNCHER}::test_hop"
     path = _derive(tmp_path, goal, clean=True, **site)
     spec = load_and_validate_task_yaml(path)
     assert spec["features"] == ["multimodal", "disagg"] and spec["arch"] == "sm_103"
@@ -171,9 +253,9 @@ def test_the_goal_overrides_what_the_checkpoint_and_the_site_say(tmp_path):
     assert "--kv_cache_dtype=fp8" not in spec["runtime"]["extra_flags"]
     assert spec["variants"]["kv_fp8"]["gates"] == ["accuracy"]
     assert spec["variants"]["kv_fp8"]["llm_api_options"] == {"kv_cache_config": {"dtype": "fp8"}}
-    assert spec["accuracy"]["disagg"] == {
+    assert spec["verification"]["disagg"]["e2e"] == {
         "env": {"LLM_MODELS_ROOT": "/models"},
-        "test": f"{DISAGG_LAUNCHER}::TestNewModel::test_auto_dtype",
+        "pytest": f"{DISAGG_LAUNCHER}::test_hop",
     }
     assert "--max_seq_len=1280" in spec["runtime"]["extra_flags"]
     # The batch holds the goal's concurrency, whatever the default says.
@@ -223,9 +305,9 @@ def test_a_unit_entry_under_acceptance_or_boot_names_a_unit_of_the_spec(tmp_path
 def test_a_spec_that_says_nothing_of_block_reuse_leaves_it_off(tmp_path):
     spec = load_and_validate_task_yaml(_write(tmp_path, _valid_spec(tmp_path)))
     assert spec["runtime"]["kv_cache_reuse"] is False
-    # So its core is gated as a derived spec's is: no boot beside its benchmark.
+    # So its core is gated as a derived spec's is: one e2e test, its boot prompts and benchmark.
     contract = contract_mod.compile_contract(spec, world_size=4)
-    assert [check.key for check in contract.checks] == ["core:accuracy[gsm8k]@tp1"]
+    assert [check.key for check in contract.checks] == ["core:e2e@tp1"]
 
 
 def test_core_keeps_reuse_and_chunking_off_and_each_named_one_is_its_own_variant(tmp_path):
@@ -275,3 +357,38 @@ def test_quantized_core_has_one_kv_dtype_source_and_structural_hybrid_hints(tmp_
         {"text_config": {"layer_types": ["linear_attention", "full_attention"]}}
     )
     assert derive.hybrid_marker({"architectures": ["Unseen"]}) is None
+
+
+@pytest.mark.parametrize(
+    ("architecture", "expected"),
+    [
+        ("GptOssForCausalLM", "gpt_oss"),
+        ("Qwen4ExpForConditionalGeneration", "qwen4_exp"),
+        ("Qwen3_5ForConditionalGeneration", "qwen3_5"),
+        ("Inkling2ForConditionalGeneration", "inkling2"),
+    ],
+)
+def test_derive_family_strips_conditional_generation_and_lm_suffixes(
+    architecture: str, expected: str
+) -> None:
+    assert task_schema.derive_family(architecture) == expected
+
+
+def test_derive_keeps_partial_deployment_for_schema_validation(tmp_path: Path) -> None:
+    partial = {"context": "/site/ctx.yaml", "generation": "/site/gen.yaml"}
+    questions: list[str] = []
+    entry = derive._disagg({"disagg": partial}, {}, lambda *args: args[1], questions)
+    assert not questions and entry == {"deployment": partial}
+    spec = yaml.safe_load(_site(tmp_path).read_text())
+    for key in ("defaults", "device"):
+        spec.pop(key)
+    spec.update(
+        checkpoint_path=str(_checkpoint(tmp_path)),
+        arch="sm_100",
+        parallel="tp1",
+        features=["disagg"],
+        accuracy={"model_key": "org/newmodel"},
+        verification={"disagg": {"e2e": entry}},
+    )
+    with pytest.raises(task_schema.TaskSchemaError, match="deployment.config"):
+        task_schema.load_and_validate_task_yaml(_write(tmp_path, spec))

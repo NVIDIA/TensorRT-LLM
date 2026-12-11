@@ -15,7 +15,7 @@ for the overall CBTS architecture.
 | `waives.py` | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
 | `tests_def.py` | `TestsDefRule` | `testdefonly` | `tests/**/*` (any file under tests/) |
 | `test_list.py` | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
-| `visual_gen.py` | `VisualGenRule` | `visualgenonly` | `examples/visual_gen/**`, `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, `tensorrt_llm/media/**`, `tensorrt_llm/visual_gen/**` (each excl. docs), and the exact VisualGen serve schema |
+| `visual_gen.py` | `VisualGenRule` | `visualgenonly` | `examples/visual_gen/**`, `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, `tensorrt_llm/media/**`, `tensorrt_llm/visual_gen/**` (each excl. docs), the exact VisualGen serve schema, `cpp/cmake/modules/modeling_v2.cmake` and `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version` |
 | `spec_dec.py` | `SpecDecRule` | `specdeconly` | `tensorrt_llm/_torch/speculative/**`, `tensorrt_llm/models/{eagle,medusa,redrafter}/**`, `examples/{eagle,medusa,redrafter,draft_target_model,ngram}/**`, `examples/llm-api/llm_speculative_decoding.py` (each excl. docs) |
 | `modeling_v2.py` | `ModelingV2Rule` | `modelingv2only` | `tensorrt_llm/_torch/modeling_v2/**`, `cpp/tensorrt_llm/modeling_v2/**`, `cpp/cmake/modules/modeling_v2.cmake` (excl. docs); per target or family for changes under `models/` and `catalog/<category>/`, from paths and imports |
 | `agent_flow.py` | `AgentFlowRule` | `agentflowonly` | `agent-flow/**` (excl. docs and out-of-scope metadata) → the single `CPU-AgentFlow-UnitTest` stage; not test-db-driven |
@@ -80,10 +80,10 @@ it does not infer a complete graph of runtime docstring consumers.
 ## WaivesRule
 
 Reads `+`/`-` lines from the diff, normalizes each to a test id, then for
-each id calls `YAMLIndex.find_match_for_waive` to walk the pytest parent
-chain (function → class → file → dir) until a YAML entry matches. The
-matched level becomes that block's Layer 3 filter prefix; stages whose
-`mako` matches the block's `condition` go into `affected_stages`.
+each id walks the pytest parent chain (function → class → file → dir).
+The first matching level in each test-db context becomes the Layer 3 filter
+prefix for that context's matching blocks. Stages whose `mako` matches a
+selected block's `condition` go into `affected_stages`.
 
 Outcomes:
 
@@ -276,7 +276,7 @@ Outcomes:
 
 ## VisualGenRule
 
-Path-only rule. Claims source files under `examples/visual_gen/`,
+Claims source files under `examples/visual_gen/`,
 `scripts/visualgen_eval/`, `tensorrt_llm/_torch/visual_gen/`,
 `tensorrt_llm/media/`, and `tensorrt_llm/visual_gen/` (excluding documentation,
 which `DocsRule` handles). It also claims the exact generated schema
@@ -290,7 +290,12 @@ used as test fixtures (e.g. `examples/visual_gen/cat_piano.png` and
 loaded by `tests/unittest/_torch/visual_gen/`), so edits to them must
 still force VG stages.
 
-Block selection — entry-pattern based only:
+A family in `_torch/visual_gen/modeling_v2/models/<family>/` with a `pipeline_registry.py` selects its routed suites under `visual_gen/modeling_v2/<family>/` and its mirrored unit tests. A family router or native family change runs the family. Changes under the Modeling V2 catalog also select the VisualGen targets that transitively import the entry.
+
+VisualGen native libraries build with `cpp/cmake/modules/modeling_v2.cmake` and link `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version`. A change to either selects the native CMake test and the consumers of every VisualGen native source, together with `ModelingV2Rule`'s selection under `testsonly`. A VisualGen V2 native source in a family without `pipeline_registry.py` selects every VG entry.
+
+Changes under `_torch/visual_gen/modeling_v2/catalog/` select the mirrored operation tests, the routed targets that import the operation directly or through helpers, and the CPU operation-contract checks. Changes to a routed family or target’s `ops/` also run the CPU contract checks. Changes to the shared `OpWrapper` base select every routed VisualGen family and its catalog consumers.
+
 VisualGen has no `condition.terms.backend` of its own; VG entries
 live in `backend: pytorch` and `backend: tensorrt` blocks. A block
 "belongs to VG" iff any of its `tests:` entries lives under a dedicated
@@ -313,15 +318,16 @@ and online benchmarks. PackageSanityCheck and PerfSanity remain enabled.
 
 The CPU suite must contain runnable API stability, serve-schema, lazy-server
 import, and lazy-model-zoo validation. The serving chat/completions examples and
-config-override precedence test must also resolve to stages scheduled in the trigger mode;
-OnDemand stages and optional
-pre-merge multi-GPU stages cannot satisfy this requirement. Missing or filtered
-required validation keeps `scope=None`. Public changes therefore get a wider
+config-override precedence test must also resolve to candidate stages, including
+Post-Merge, OnDemand and multi-GPU stages. The selector checks that validation
+exists and adds it to the candidate set; Groovy applies the user's execution
+scope downstream. Missing, unmapped or filtered required validation keeps
+`scope=None`. Public changes therefore get a wider
 test set than internal VG changes without requiring all unrelated GPU tests.
 
 Outcomes:
 
-- No VG source files in the diff → rule returns `None`.
+- No VG source, imported catalog or shared native build changes → rule returns `None`.
 - VG source touched, all internal (`examples/visual_gen/**`,
   `scripts/visualgen_eval/**`, or `tensorrt_llm/_torch/visual_gen/**`)
   → `scope=visualgenonly`;
@@ -355,7 +361,7 @@ markers in `_SPEC_ENTRY_PATTERNS`:
   `test_redrafter`, `test_ngram`, `test_draft_target_model`,
   `test_ad_speculative_decoding`, `unittest/_torch/speculative/`,
   `test_spec_decoding_metrics`, `test_llmapi_speculative_decoding`,
-  `speculative_decoding_bls`, `test_mtp`.
+  `speculative_decoding_bls`, `test_kimi_k3_specdec`, `test_mtp`.
 - MTP parametrize-id markers: `mtp_nextn` (filtered — see below),
   `_mtp` (covers `throughput_mtp`, `*_mtp1`, `*_mtp3` suffixes).
 
@@ -548,6 +554,7 @@ including at the repository root or under `scripts/` and `jenkins/`.
 | `scripts/bandit.yaml`, `jenkins/license_cpp.json` | External checks |
 | `legacy-files.txt`, `ruff-legacy.toml`, `ruff-legacy-baseline.json` | Legacy lint configuration |
 | `scripts/templates/precommit-legacy-files.j2`, `scripts/templates/pyproject-format-exclude.j2`, `scripts/templates/ruff-legacy.toml.j2` | Lint configuration templates |
+| `scripts/check_mock_interfaces.py`, `tests/test_common/interface_checks.py`, `tests/test_common/interface_checks.md` | Advisory mock-interface checks and documentation |
 
 `OUT_OF_SCOPE_PREFIXES` covers the complete root directories
 `.github/ISSUE_TEMPLATE/`, `.codex/`, `.claude/`, and `skills/`, including new
@@ -626,7 +633,7 @@ and `OUT_OF_SCOPE_DIRECTORY_FILENAMES` in `out_of_scope.py` list the policies.
 | `iter_diff_post_line_numbers(diff)` | testdef | Yields post-image line numbers for AST scope mapping; `-` lines anchor to the next surviving line. |
 | `iter_diff_added_post_line_numbers(diff)` | testdef | Same, but `+` lines only — for callers reading meaning off the post-image. |
 | `iter_diff_pre_image(diff)` | testdef | Yields `(sign, body)` reconstructing each hunk's pre-image (`-` + context); `("@", "")` marks a hunk boundary. |
-| `lookup_ids_into_block_filters` | waives, testlist | Runs `find_match_for_waive` over a set of test ids; returns block_filters and miss set. |
+| `lookup_ids_into_block_filters` | waives, testlist | Resolves test IDs to block filters and misses. Waives use per-context matching. |
 | `lookup_paths_into_block_filters` | testdef | Runs `find_match_for_path` over a set of anchors; returns block_filters and miss set. |
 | `resolve_affected_stages` | all narrowing rules | Maps `block_filters` keys to stage names via `stages_by_yaml_stem`. |
 | `stages_by_yaml_stem` | all rules | Builds `{yaml_stem: [Stage, ...]}` index from the parsed Groovy stages. |

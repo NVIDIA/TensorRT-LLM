@@ -1,0 +1,318 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU regressions for post-stress log, request and acceptance gates."""
+
+import ast
+import json
+import logging
+import math
+import os
+import sys
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import yaml
+from test_common.error_utils import is_benign_line
+
+pytestmark = pytest.mark.cpu_only
+_CONFIG_DIR = (
+    Path(__file__).resolve().parents[2] / "integration/defs/stress_test/disaggregated/configs"
+)
+
+
+@pytest.fixture
+def gates() -> SimpleNamespace:
+    # Execute the actual helpers without importing GPU-dependent integration fixtures.
+    definitions = Path(__file__).resolve().parents[2] / "integration" / "defs"
+    namespace = {
+        "os": os,
+        "Path": Path,
+        "json": json,
+        "deque": deque,
+        "logger": logging.getLogger(__name__),
+        "is_benign_line": is_benign_line,
+        "pytest": pytest,
+        "time": time,
+        "ThreadPoolExecutor": ThreadPoolExecutor,
+        "SimpleNamespace": SimpleNamespace,
+        "_Cluster": SimpleNamespace,
+        "math": math,
+        "yaml": yaml,
+        "dataclass": dataclass,
+    }
+    sources = {
+        "disaggregated/test_disaggregated.py": {
+            "_FATAL_LOG_PATTERNS",
+            "scan_logs_for_fatal_errors",
+            "print_first_fatal_log_context",
+        },
+        "stress_test/disaggregated/test_multinode.py": {
+            "_check_aiperf_request_counts",
+            "_check_accuracy",
+            "_Workload",
+            "_AccuracyConfig",
+            "_StressConfig",
+        },
+    }
+    for relative_path, names in sources.items():
+        path = definitions / relative_path
+        nodes = []
+        for node in ast.parse(path.read_text()).body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names:
+                nodes.append(node)
+            elif isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id in names for target in node.targets
+            ):
+                nodes.append(node)
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    return SimpleNamespace(**namespace)
+
+
+def test_recovered_autotuner_oom_is_not_fatal(
+    gates: SimpleNamespace, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    log_path = tmp_path / "worker.log"
+    log_path.write_text("[Autotuner] Single-pair run failed: CUDA out of memory\n")
+    processes = [SimpleNamespace(log_path=str(log_path))]
+    assert gates.scan_logs_for_fatal_errors(processes) == {}
+    gates.print_first_fatal_log_context(processes)
+    assert not caplog.records
+
+    with log_path.open("a") as log:
+        log.write("RuntimeError: CUDA out of memory\nHang detected on rank 0\n")
+    assert gates.scan_logs_for_fatal_errors(processes) == {
+        str(log_path): {"out of memory": 1, "Hang detected on rank": 1}
+    }
+    gates.print_first_fatal_log_context(processes)
+    assert "at line 2" in caplog.records[0].message
+
+
+@pytest.mark.parametrize(
+    ("cancelled", "successful", "errors", "failure"),
+    [
+        (5000, 45000, 0, None),
+        (9999, 40000, 1, None),
+        (49999, 1, 0, "1 successful requests"),
+        (10000, 39999, 1, "39999 successful requests"),
+        (2499, 47501, 0, "2499 cancelled requests"),
+    ],
+)
+def test_request_coverage(
+    gates: SimpleNamespace,
+    tmp_path: Path,
+    cancelled: int,
+    successful: int,
+    errors: int,
+    failure: str | None,
+) -> None:
+    cancellation = {"code": 499, "type": "RequestCancellationError"}
+    with (tmp_path / "profile_export.jsonl").open("w") as stream:
+        for count, error in (
+            (cancelled, cancellation),
+            (successful, None),
+            (errors, {"code": 500}),
+        ):
+            stream.write((json.dumps({"metrics": {}, "error": error}) + "\n") * count)
+    if failure is None:
+        gates._check_aiperf_request_counts(tmp_path, 2500, 40000)
+    else:
+        with pytest.raises(AssertionError, match=failure):
+            gates._check_aiperf_request_counts(tmp_path, 2500, 40000)
+
+
+def test_metadata_cancellations_are_not_successes(gates: SimpleNamespace, tmp_path: Path) -> None:
+    record = {"metrics": {}, "metadata": {"was_cancelled": True}}
+    (tmp_path / "profile_export.jsonl").write_text(json.dumps(record) + "\n")
+    with pytest.raises(AssertionError, match="0 successful requests"):
+        gates._check_aiperf_request_counts(tmp_path, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("average", "plain_tokens", "minimum", "expected", "failure", "completion_error"),
+    [
+        (None, 6, 1.7, None, "Missing speculative counters without non-speculative", False),
+        (3.4, 6, 1.7, None, "Missing speculative counters without non-speculative", False),
+        (1, 6, 1.7, 1.75, None, False),
+        (1, 6, 1.8, None, "Acceptance length 1.750 < 1.8", False),
+        (0, 1, 3.0, 3.0, None, False),
+        (None, 6, None, None, None, False),
+        (None, 6, None, None, "completion failed", True),
+    ],
+    ids=[
+        "unexplained-missing",
+        "unexplained-average",
+        "weighted-pass",
+        "weighted-fail",
+        "singleton",
+        "disabled",
+        "completion-failure",
+    ],
+)
+def test_accuracy_acceptance_gate(
+    gates: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    average: float | None,
+    plain_tokens: int,
+    minimum: float | None,
+    expected: float | None,
+    failure: str | None,
+    completion_error: bool,
+) -> None:
+    def create_completion(*, prompt: str, **kwargs: object) -> SimpleNamespace:
+        if completion_error:
+            raise OSError("completion failed")
+        speculative = prompt == "spec"
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    text="answer",
+                    finish_reason="stop",
+                    speculative_decoding={"num_spec_steps": 2, "total_accepted_draft_tokens": 6}
+                    if speculative and minimum is not None
+                    else None,
+                    avg_decoded_tokens_per_iter=average,
+                )
+            ],
+            usage=SimpleNamespace(
+                prompt_tokens=len(prompt), completion_tokens=8 if speculative else plain_tokens
+            ),
+        )
+
+    client = Mock(completions=SimpleNamespace(create=create_completion))
+    openai = Mock()
+    openai.return_value.__enter__ = Mock(return_value=client)
+    openai.return_value.__exit__ = Mock(return_value=False)
+    tokenizer = SimpleNamespace(encode=lambda prompt, **kwargs: list(prompt))
+
+    def evaluate(llm: SimpleNamespace, sampling_params: SimpleNamespace, **kwargs: object) -> float:
+        futures = [llm.generate_async(prompt, sampling_params) for prompt in ("spec", "plain")]
+        assert [future.result().outputs[0].text for future in futures] == ["answer", "answer"]
+        return 95.0
+
+    task = Mock()
+    task.EVALUATE_KWARGS = {}
+    task.METRIC_NAME = "accuracy"
+    task.ALPHA, task.BETA, task.SIGMA, task.HIGHER_IS_BETTER = 0.05, 0.2, 50, True
+    task.evaluate.side_effect = evaluate
+    evaluator = SimpleNamespace(
+        num_samples=2,
+        task_dict={"gsm8k": Mock(config=SimpleNamespace(generation_kwargs={}))},
+        evaluate=evaluate,
+    )
+    task.create_evaluator.return_value = evaluator
+
+    def sampling_params(**kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(top_p=1, seed=0, stop=None, add_special_tokens=True, **kwargs)
+
+    for name, attributes in {
+        "openai": {"OpenAI": openai},
+        "defs.accuracy.accuracy_core": {
+            "GSM8K": Mock(return_value=task),
+            "HypothesisTestingParams": Mock(
+                return_value=SimpleNamespace(threshold=90.0, report=Mock(), assert_passing=Mock())
+            ),
+        },
+        "tensorrt_llm.llmapi": {"SamplingParams": sampling_params},
+        "tensorrt_llm.llmapi.llm_args": {
+            "LlmArgs": Mock(return_value=SimpleNamespace(quant_config=SimpleNamespace()))
+        },
+        "tensorrt_llm.tokenizer": {
+            "load_hf_tokenizer": lambda *args: tokenizer,
+            "load_custom_tokenizer": Mock(),
+        },
+    }.items():
+        module = ModuleType(name)
+        module.__dict__.update(attributes)
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setitem(
+        gates._check_accuracy.__globals__,
+        "_worker_config",
+        lambda *args, **kwargs: {"max_batch_size": 2},
+    )
+    cluster = SimpleNamespace(
+        model_path="unused-model",
+        artifacts=tmp_path,
+        check=Mock(),
+        budget=SimpleNamespace(timeout=lambda phase: 60),
+        config=SimpleNamespace(
+            timeouts={"accuracy": 60},
+            stress=SimpleNamespace(concurrency=2, input_len_mean=8, output_len_mean=16),
+            accuracy=SimpleNamespace(
+                model_name="unused-model",
+                request_count=2,
+                max_retries=0,
+                quant_algo=None,
+                ref_accuracy=95.0,
+                threshold=90.0,
+                scores_filter=None,
+                min_acceptance_length=minimum,
+            ),
+        ),
+    )
+    if failure is not None:
+        with pytest.raises(OSError if completion_error else AssertionError, match=failure):
+            gates._check_accuracy(cluster, "http://unused")
+        assert not (tmp_path / "accuracy.json").exists()
+    else:
+        gates._check_accuracy(cluster, "http://unused")
+        summary = json.loads((tmp_path / "accuracy.json").read_text())
+        assert summary["score"] == 95.0
+        if minimum is None:
+            assert "acceptance_length" not in summary
+        else:
+            assert summary["acceptance_length"] == pytest.approx(expected)
+            assert summary["acceptance_request_count"] == 2
+            assert summary["non_speculative_request_count"] == 1
+    openai.assert_called_once_with(api_key="unused", base_url="http://unused/v1", max_retries=0)
+
+
+@pytest.mark.parametrize("path", sorted(_CONFIG_DIR.glob("*.yaml")), ids=lambda path: path.stem)
+def test_multinode_stress_yaml(gates: SimpleNamespace, path: Path) -> None:
+    config = gates._StressConfig.from_yaml(path)
+    assert config.accuracy.max_retries == 0
+    source = ast.parse((path.parent.parent / "test_multinode.py").read_text())
+    case = next(
+        node
+        for node in source.body
+        if isinstance(node, ast.FunctionDef) and node.name == f"test_{path.stem}"
+    )
+    timeout = next(
+        ast.literal_eval(marker.args[0])
+        for marker in case.decorator_list
+        if isinstance(marker, ast.Call)
+        and isinstance(marker.func, ast.Attribute)
+        and marker.func.attr == "timeout"
+    )
+    assert config.timeouts["case"] <= timeout
+
+
+@pytest.mark.parametrize("minimum", [0.9, -1, float("nan"), float("inf"), True, "3"])
+def test_invalid_acceptance_floor(gates: SimpleNamespace, minimum: object) -> None:
+    accuracy = yaml.safe_load((_CONFIG_DIR / "deepseek_v41_flash_1p1d_dep4.yaml").read_text())[
+        "accuracy"
+    ]
+    accuracy["min_acceptance_length"] = minimum
+    with pytest.raises(ValueError, match="min_acceptance_length must be finite and at least 1"):
+        gates._AccuracyConfig(**accuracy)
+
+
+@pytest.mark.parametrize("missing", ["speculative_config", "per_request_spec_decode_stats"])
+def test_acceptance_requires_generation_evidence(
+    gates: SimpleNamespace, tmp_path: Path, missing: str
+) -> None:
+    data = yaml.safe_load((_CONFIG_DIR / "deepseek_v41_flash_1p1d_dep4.yaml").read_text())
+    data["generation_config"][missing] = None
+    path = tmp_path / "invalid.yaml"
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(
+        ValueError, match="Acceptance checking requires speculation and per-request counters"
+    ):
+        gates._StressConfig.from_yaml(path)

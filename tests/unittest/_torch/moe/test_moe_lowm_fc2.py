@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The decode-sized CuTe DSL FC2 (decode_moe CUTE_FC2) after the FC1-only trtllm-gen runner vs the runner's own FC2
-cubin: bit-identical un-finalized outputs (gemm2 rows, expert weights, expanded -> permuted index), on the runner's
-routing or a route kernel's tables, eager and replayed in a CUDA graph."""
+cubin: bit-identical un-finalized outputs (gemm2 rows, expert weights, expanded -> permuted index), for the NVFP4 and
+the MXFP4 x MXFP8 runners, on the runner's routing or a route kernel's tables, eager and replayed in a CUDA graph."""
 
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -11,9 +11,13 @@ import pytest
 import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter
 
-pytestmark = pytest.mark.skipif(not is_blackwell_datacenter(), reason="needs SM 10.0 / 10.3")
+_SM107 = get_sm_version() == 107
+pytestmark = pytest.mark.skipif(
+    not (is_blackwell_datacenter() or _SM107), reason="FC2 requires SM100, SM103 or SM107"
+)
+_datacenter_fc2 = pytest.mark.skipif(_SM107, reason="requires the SM100/SM103 K64 FC2 cubins")
 
 _TILE = 8
 
@@ -125,14 +129,10 @@ def _assert_same_expert_rows(got, ref):
 
 
 def _bitwise_tactics(runner, m, shape):
-    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import cute_fc2_reproduces
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import fc2_cubin_tile_k
 
     cfg = runner.get_valid_configs(shape.top_k, shape.hidden, shape.inter, shape.local, m)
-    tactics = [
-        t
-        for t in cfg
-        if t[0] == _TILE and cute_fc2_reproduces(runner.get_gemm2_kernel_options(t[0], t[1]))
-    ]
+    tactics = [t for t in cfg if t[0] == _TILE and fc2_cubin_tile_k(runner, 0, list(t)) is not None]
     assert tactics, "no tile-8 tactic whose FC2 cubin the CuTe FC2 reproduces"
     return tactics
 
@@ -172,6 +172,7 @@ def test_fc2_cubin_selection_is_structural():
     assert not cute_fc2_reproduces({})
 
 
+@_datacenter_fc2
 def test_fc2_cubin_options_match_the_cubin_names():
     """Every FC2 cubin the runner offers reports the options its name encodes (tile, MMA shape, cluster, split-K,
     dtypes), so the options-based selection takes exactly the tile-8 M128 N8 K64 single-CTA cubins."""
@@ -222,6 +223,7 @@ def test_fc2_cubin_options_match_the_cubin_names():
     assert picked
 
 
+@_datacenter_fc2
 @pytest.mark.parametrize("kind", ["random", "signed_zeros", "full_sf"])
 @pytest.mark.parametrize(
     "m,shape",
@@ -256,6 +258,7 @@ def test_fc1_only_then_cute_fc2_is_bitwise(m, shape, kind):
         _assert_same_expert_rows(got, ref)
 
 
+@_datacenter_fc2
 def test_fc1_only_requires_unfinalized():
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import fc1_only_args
 
@@ -269,17 +272,31 @@ def test_fc1_only_requires_unfinalized():
         fc1_only_args(common)
 
 
-@pytest.mark.parametrize("decode_tuning", [True, False])
-def test_runner_forward_dispatch(decode_tuning, monkeypatch):
+@pytest.mark.parametrize(
+    "m,decode_tuning", [(16, True), (17, True)] if _SM107 else [(6, True), (6, False)]
+)
+def test_runner_forward_dispatch(m, decode_tuning, monkeypatch):
     """FP4BlockScaleMoERunner.forward with a tile-8 tactic: the CuTe FC2 where the model declares its decode kernels,
     the cubin otherwise; same bits either way."""
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
 
+    monkeypatch.setenv("TLLM_USE_FINE_GRAINED_SYNC", "0")
     runner = _runner()
-    m, shape = 6, _ALL_LOCAL
+    shape = _ALL_LOCAL._replace(local=192, local_picks=3) if _SM107 else _ALL_LOCAL
     ids, w, (xq, xsf, w13, w13s, clamp, w2, w2s, one, alpha2) = _inputs(m, shape, "random")
-    tactic = list(_bitwise_tactics(runner, m, shape)[0])
+    if _SM107:
+        configs = runner.get_valid_configs(shape.top_k, shape.hidden, shape.inter, shape.local, m)
+        tactics = [
+            [tile, config]
+            for tile, config in configs
+            if tile == _TILE
+            and runner.get_gemm2_kernel_name(tile, config) == decode_moe._SM107_FC2_CUBIN
+        ]
+        assert tactics, "the qualified SM107 FC2 cubin must be available"
+        tactic = tactics[0]
+    else:
+        tactic = list(_bitwise_tactics(runner, m, shape)[0])
     args = (
         shape.num_experts,
         shape.top_k,
@@ -316,11 +333,59 @@ def test_runner_forward_dispatch(decode_tuning, monkeypatch):
     ref = FP4BlockScaleMoERunner(*args).forward(inputs, tactic=tactic)
     called = []
     orig = decode_moe.run_cute_fc2
-    monkeypatch.setattr(decode_moe, "run_cute_fc2", lambda *a: called.append(1) or orig(*a))
-    got = FP4BlockScaleMoERunner(*args, decode_tuning=decode_tuning).forward(inputs, tactic=tactic)
+    monkeypatch.setattr(
+        decode_moe, "run_cute_fc2", lambda *a, **kw: called.append(1) or orig(*a, **kw)
+    )
+    settings = {"cute_fc2_rows": 16} if _SM107 else {"decode_tuning": decode_tuning}
+    got = FP4BlockScaleMoERunner(*args, **settings).forward(inputs, tactic=tactic)
     torch.cuda.synchronize()
-    assert bool(called) == decode_tuning
+    assert bool(called) == (decode_tuning and (not _SM107 or m <= 16))
     _assert_same_expert_rows(got, ref)
+
+
+def test_sm107_fc2_selector_rejects_incompatible_operands_and_cubin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+    monkeypatch.setattr(decode_moe, "get_sm_version", lambda: 107)
+
+    def cubin_name(tile, config):
+        return decode_moe._SM107_FC2_CUBIN if config == 0 else "other_cubin"
+
+    runner = SimpleNamespace(
+        get_gemm2_kernel_name=cubin_name,
+        get_gemm2_kernel_options=lambda tile, config: {"tileK": "256"},
+        uses_fine_grained_sync=lambda *args: False,
+    )
+    weights = torch.empty((192, 5120, 288), device="meta", dtype=torch.uint8)
+    args = dict(
+        hidden_states=torch.empty((16, 2560), device="meta", dtype=torch.uint8),
+        gemm2_weights=weights,
+        gemm2_weights_scale=torch.empty((192, 5120, 36), device="meta", dtype=torch.uint8),
+        gemm2_bias=None,
+        output2_scale_scalar=torch.empty(192, device="meta"),
+    )
+    monkeypatch.setattr(decode_moe, "_FC2_REPRODUCED", {})
+
+    def select(config=0, **overrides):
+        return decode_moe.cute_fc2_opt_in(
+            runner,
+            0,
+            [_TILE, config],
+            SimpleNamespace(**(args | overrides)),
+            top_k=6,
+            rows=16,
+            use_dp=False,
+            do_finalize=False,
+            output=None,
+            intermediate_size=576,
+        )
+
+    assert select() == 256
+    assert select(gemm2_weights=weights[:-1]) is None
+    assert select(output2_scale_scalar=None) is None
+    assert select(config=1) is None
 
 
 @pytest.mark.parametrize("prerouted", [False, True])
@@ -497,10 +562,12 @@ def test_cute_fc2_opt_in_matches_the_fc2_cubin(num_tokens, inter, local_offset, 
     from tensorrt_llm._torch.models.modeling_deepseekv41 import _MOE_CUTE_FC2_ROWS
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
 
+    monkeypatch.setenv("TLLM_USE_FINE_GRAINED_SYNC", "0")
     shape = _DSV41_EP_RANK._replace(inter=inter)
     inputs, table_kwargs = _dsv41_inputs(
         num_tokens, shape, local_offset, seed=num_tokens + local_offset
     )
+    assert table_kwargs
 
     def runner(cute_fc2_rows):
         return FP4BlockScaleMoERunner(
@@ -525,6 +592,7 @@ def test_cute_fc2_opt_in_matches_the_fc2_cubin(num_tokens, inter, local_offset, 
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = cute.forward(inputs, tactic=tactic, **table_kwargs)
+        assert len(calls) == 2
         new_inputs, new_tables = _dsv41_inputs(
             num_tokens, shape, local_offset, seed=100 + num_tokens
         )
@@ -537,3 +605,744 @@ def test_cute_fc2_opt_in_matches_the_fc2_cubin(num_tokens, inter, local_offset, 
         expected = cubin.forward(inputs, tactic=tactic, **table_kwargs)
         _assert_same_table_rows(captured, expected, table_kwargs, num_tokens, shape.top_k)
         calls.clear()
+
+
+# An MXFP4 x MXFP8 MoE (the DSpark draft MoE's format), all experts local: 768 intermediate columns take more K tiles
+# than the kernel's five K stages; the FC2 cubins' 256 / 512-column K tiles leave a zero-filled tail.
+_MX = _Shape(32, 32, 1024, 768, 4, 4)
+
+
+def _mx_inputs(m, shape):
+    """MxE4m3MxE2m1BlockScaleMoERunner inputs: MXFP8 activations, MXFP4 experts, and the top-k routes."""
+    torch.manual_seed(29 + shape.inter)
+    dev = "cuda"
+    e, hidden, inter = shape.local, shape.hidden, shape.inter
+
+    def ue8m0(*size):  # 2^-9 .. 2^8
+        return torch.randint(118, 136, size, dtype=torch.uint8, device=dev)
+
+    def packed(*size):
+        return torch.randint(0, 256, size, dtype=torch.uint8, device=dev)
+
+    x = torch.randn(m, hidden, device=dev).to(torch.float8_e4m3fn)
+    ids = torch.stack([torch.randperm(e, device=dev)[: shape.top_k] for _ in range(m)]).int()
+    w = torch.softmax(torch.randn(m, shape.top_k, device=dev), -1).to(torch.bfloat16)
+    return [
+        None, None, x, ue8m0(m * hidden // 32),
+        packed(e, 2 * inter, hidden // 2), ue8m0(e, 2 * inter, hidden // 32),
+        None, None, None, torch.full((e,), 10.0, device=dev),
+        packed(e, hidden, inter // 2), ue8m0(e, hidden, inter // 32), None,
+        w, ids,
+    ]  # fmt: skip
+
+
+@_datacenter_fc2
+@pytest.mark.parametrize("inter,valid_inter", [(640, 640), (768, 768), (768, 736)])
+@torch.inference_mode()
+def test_mx_cute_fc2_matches_the_fc2_cubin(inter, valid_inter, monkeypatch):
+    """The MXFP4 x MXFP8 runner's un-finalized calls (``mxe4m3_mxe2m1_block_scale_moe_runner_ext``) with
+    ``cute_fc2_rows``: the CuTe FC2 in ``mx`` mode after the FC1-only ``run_moe_ext``, bit for bit the FC2 cubin."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import MxE4m3MxE2m1BlockScaleMoERunner
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+    monkeypatch.setenv("TLLM_USE_FINE_GRAINED_SYNC", "0")
+    m, shape = 6, _MX._replace(inter=inter)
+    inputs = _mx_inputs(m, shape)
+    if valid_inter < inter:
+        # Keep the invalid FC2 weights nonzero to expose a missing K-tail mask.
+        inputs[10][..., valid_inter // 2 :].fill_(0x77)
+
+    def runner(cute_fc2_rows):
+        return MxE4m3MxE2m1BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, inter, None, valid_inter, 0, shape.local, None, 1, 0,
+            do_finalize=False, cute_fc2_rows=cute_fc2_rows,
+        )  # fmt: skip
+
+    cute, cubin = runner(16), runner(0)
+    kernel_runner = cute.get_runner()
+    tactics = [
+        list(t)
+        for t in kernel_runner.get_valid_configs(
+            shape.top_k, shape.hidden, inter, shape.local, m, shape.hidden, valid_inter
+        )
+        if t[0] == _TILE
+        and decode_moe.cute_fc2_reproduces(kernel_runner.get_gemm2_kernel_options(*t), mx=True)
+    ]
+    assert tactics, "no tile-8 tactic whose MXFP4 x MXFP8 FC2 cubin the CuTe FC2 reproduces"
+    calls = []
+    run_cute_fc2 = decode_moe.run_cute_fc2
+    monkeypatch.setattr(
+        decode_moe, "run_cute_fc2", lambda *a, **kw: calls.append(1) or run_cute_fc2(*a, **kw)
+    )
+    for tactic in tactics:
+        ref = cubin.forward(inputs, tactic=tactic)
+        assert not calls
+        got = cute.forward(inputs, tactic=tactic)
+        assert len(calls) == 1
+        calls.clear()
+        torch.cuda.synchronize()
+        _assert_same_expert_rows(got, ref)
+
+
+@_datacenter_fc2
+@pytest.mark.parametrize("local_experts", [2, 3, 16])
+@torch.no_grad()
+def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts):
+    from tensorrt_llm._torch.attention.kernels.blackwell.dspark.draft_routing import (
+        dspark_draft_route_mxfp8,
+    )
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        mxe4m3_mxe2m1_block_scale_moe_runner_ext as op,
+    )
+
+    monkeypatch.setenv("TLLM_USE_FINE_GRAINED_SYNC", "0")
+    m, offset = 5, 16
+    shape = _MX._replace(num_experts=128, local=local_experts, inter=512, top_k=3)
+    inputs = _mx_inputs(m, shape)
+    logits = torch.full((m, shape.num_experts), -12.0, device="cuda", dtype=torch.float32)
+    # Deliberately route position 0 to a remote expert for every token.
+    logits[:, [0, offset, offset + 1]] = torch.tensor([9.0, 5.0, 3.0], device="cuda")
+    bias = torch.zeros(shape.num_experts, device="cuda", dtype=torch.float32)
+    ids, weights, x, scale, tables = dspark_draft_route_mxfp8(
+        logits,
+        bias,
+        torch.randn(m, shape.hidden, device="cuda", dtype=torch.bfloat16),
+        shape.top_k,
+        _DSV41_ROUTED_SCALE,
+        torch.bfloat16,
+        local_experts=(offset, shape.local),
+        routing_tiles=(_TILE,),
+    )
+    assert tables is not None
+    inputs[2:4] = [x, scale.flatten()]
+    inputs[-2:] = [weights, ids]
+    args = (
+        *inputs[:13], shape.num_experts, shape.top_k, 1, 1, shape.inter, None, None,
+        offset, shape.local, _DSV41_ROUTED_SCALE, 2, 0,
+    )  # fmt: skip
+
+    def choose_tile(name, runners, tuning_config, input_tensors):
+        (runner,) = runners
+        tactic = next(t for t in runner.get_valid_tactics(input_tensors, None) if t[0] == _TILE)
+        return runner, list(tactic)
+
+    monkeypatch.setattr(AutoTuner.get(), "choose_one", choose_tile)
+    routes = dict(topk_weights=weights, topk_ids=ids)
+    table_kwargs = dict(routing_tables=tables, routing_tiles=[_TILE])
+    input_weights = weights.clone()
+    native = op(*args, False, **routes)
+    tabled = op(*args, False, **routes, **table_kwargs)
+    expected_local = (ids >= offset) & (ids < offset + shape.local)
+    assert expected_local.any() and not expected_local.all()
+    assert torch.equal(native[2] >= 0, expected_local)
+    if local_experts <= shape.top_k:
+        assert torch.equal(tabled[2], native[2])
+    else:
+        assert tabled[2].shape == (0, _TILE)
+    _assert_same_table_rows(tabled, native, table_kwargs, m, shape.top_k)
+    for result in (native, tabled):
+        assert result[1].shape == (0, shape.top_k)
+    torch.testing.assert_close(weights, input_weights, rtol=0, atol=0)
+    for kwargs in ({}, table_kwargs):
+        torch.library.opcheck(op, (*args, False), routes | kwargs, test_utils=("test_faketensor",))
+
+    (expected,) = op(*args, True, **routes)
+    if local_experts <= shape.top_k:
+        (fallback,) = op(*args, True, **routes, **table_kwargs)
+        torch.testing.assert_close(fallback, expected, rtol=0, atol=0)
+    output = torch.full_like(expected, float("nan"))
+    buffered = routes | dict(output=output)
+    # SchemaCheckMode uses allclose to detect mutations, but CUDA allclose
+    # cannot compare the FP8 activations. Only cast the comparison operands.
+    allclose = torch.allclose
+
+    def allclose_with_float8(actual, expected, *compare_args, **compare_kwargs):
+        if actual.dtype == expected.dtype == torch.float8_e4m3fn:
+            actual, expected = actual.float(), expected.float()
+        return allclose(actual, expected, *compare_args, **compare_kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "allclose", allclose_with_float8)
+        torch.library.opcheck(op, (*args, True), buffered, test_utils=("test_schema",))
+    (placeholder,) = op(*args, True, **buffered)
+    assert placeholder.numel() == 0
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 2, 6, 48])
+@torch.inference_mode()
+def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch):
+    """SM103 Low-M tcgen05 FC1 (compact M<=2 & 5-stage K512) + both FC2 variants (3-CTA/SM &
+    2-CTA/SM) match the TRTLLM-Gen cubin bit for bit, replay in CUDA graphs without collectives,
+    preserve Lamport sentinels, cover clamp=None / full_sf / local_offset / inter=1152 handoff,
+    and fail closed on non-SM103."""
+    import contextlib
+
+    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        FP4BlockScaleMoEInputs,
+        FP4BlockScaleMoERunner,
+    )
+    from tensorrt_llm._torch.kernels.blackwell import moe_lowm_fc2 as cute_fc2_mod
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_front import (
+        prerouted_table_sizes,
+        prerouted_table_views,
+    )
+    from tensorrt_llm._utils import get_sm_version
+
+    if get_sm_version() != 103 or not decode_moe.sm103_lowm_moe_supported():
+        pytest.skip("Requires SM103 (GB300) GPU with native low-M MoE kernels built")
+
+    monkeypatch.setenv("TLLM_USE_FINE_GRAINED_SYNC", "0")
+    shape = _DSV41_EP_RANK
+    inputs, table_kwargs = _dsv41_inputs(num_tokens, shape, local_offset=0, seed=500 + num_tokens)
+    # Use distinct per-expert FC1 scales and a binding clamp so swaps or clamp bugs fail.
+    g_scale = torch.Generator(device="cuda").manual_seed(1000 + num_tokens)
+    inputs[13] = torch.rand(shape.local, device="cuda", generator=g_scale) * 2e-3 + 2e-4
+    inputs[14] = torch.rand(shape.local, device="cuda", generator=g_scale) * 2e-3 + 2e-4
+    inputs[9] = torch.full((shape.local,), 0.5, device="cuda")
+    if num_tokens == 2:
+        # Force both tokens onto local experts 0..top_k-1 so compact M<=2 exercises its 2nd-row store.
+        inputs[-1] = (
+            torch.arange(shape.top_k, dtype=torch.int32, device="cuda")
+            .unsqueeze(0)
+            .expand(num_tokens, -1)
+            .contiguous()
+        )
+        table_kwargs = {}
+
+    tactic = list(_bitwise_tactics(_runner(), num_tokens, shape)[0])
+    cubin = FP4BlockScaleMoERunner(
+        shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
+        _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=0,
+    )  # fmt: skip
+    expected = cubin.forward(inputs, tactic=tactic, **table_kwargs)
+    args = FP4BlockScaleMoEInputs(*inputs)
+    tile_k = decode_moe.fc2_cubin_tile_k(cubin.get_runner(), 0, tactic)
+
+    # Verify both FC2 variants with SM103 FC1 (compact M<=2 / 5-stage K512) and Lamport sentinels.
+    lamport_rows = decode_moe.lamport_buffer_rows(
+        cubin.get_runner(), num_tokens, shape.hidden, shape.inter, shape.top_k, shape.local
+    )
+    for variant in (decode_moe.SM103_FC2_COMPACT_3CTA, decode_moe.SM103_FC2_PIPELINED_2CTA):
+        lamport_buf = torch.full(
+            (lamport_rows, shape.hidden), -1, dtype=torch.int16, device="cuda"
+        ).view(torch.bfloat16)
+        fc1_out = decode_moe.run_sm103_lowm_fc1(
+            args,
+            top_k=shape.top_k,
+            local_expert_offset=0,
+            local_num_experts=shape.local,
+            routing_tables=table_kwargs.get("routing_tables"),
+            routing_tiles=table_kwargs.get("routing_tiles", ()),
+            routing_max_ctas=0,
+            prerouted=None,
+            lamport_out=lamport_buf,
+        )
+        assert fc1_out[3].shape == (num_tokens, shape.top_k)
+        got = decode_moe.run_sm103_lowm_fc2(
+            fc1_out, args, lamport_buf, cubin_tile_k=tile_k, variant_override=variant
+        )
+        _assert_same_table_rows(got, expected, table_kwargs, num_tokens, shape.top_k)
+        if not table_kwargs:
+            perm = got[2].flatten()[: num_tokens * shape.top_k]
+            routed_rows = set(perm[perm >= 0].tolist())
+            unrouted = [r for r in range(got[0].shape[0]) if r not in routed_rows]
+            if unrouted:
+                assert torch.all(got[0][unrouted].view(torch.int16) == -1)
+
+    if num_tokens == 48:
+        # DeepSeek-V4.1 declares cute_fc2_rows=16, sm103_lowm_moe_rows=48: m=48 runs native SM103.
+        v41_runner = FP4BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
+            _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=16, sm103_lowm_moe_rows=48,
+        )  # fmt: skip
+        orig_fc1_48 = torch.ops.trtllm.sm103_lowm_moe_fc1
+        orig_fc2_48 = torch.ops.trtllm.sm103_lowm_moe_fc2
+        seen_48 = [0, 0]
+
+        def _spy_fc1_48(*a, **kw):
+            seen_48[0] += 1
+            return orig_fc1_48(*a, **kw)
+
+        def _spy_fc2_48(*a, **kw):
+            seen_48[1] += 1
+            return orig_fc2_48(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc1", _spy_fc1_48)
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc2", _spy_fc2_48)
+            got_48 = v41_runner.forward(inputs, tactic=tactic, **table_kwargs)
+        assert seen_48 == [1, 1]
+        _assert_same_table_rows(got_48, expected, table_kwargs, num_tokens, shape.top_k)
+
+    if num_tokens == 6:
+        from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoEDecodeOptions
+
+        # Default MoEDecodeOptions keeps every SM103 native path off.
+        stock_opts = MoEDecodeOptions()
+        assert stock_opts.sm103_lowm_moe_rows == 0
+        assert not stock_opts.sm103_lowm_route_quant
+        assert not stock_opts.sm103_fast_shared_fc1
+
+        # Without sm103_lowm_moe_rows, cute_fc2_rows=16 stays strictly on stock CuTe FC2.
+        stock_cute_runner = FP4BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
+            _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=16,
+        )  # fmt: skip
+        orig_fc1_op = torch.ops.trtllm.sm103_lowm_moe_fc1
+        orig_fc2_op = torch.ops.trtllm.sm103_lowm_moe_fc2
+        orig_cute_fc2 = cute_fc2_mod.moe_lowm_fc2
+        stock_native_calls = [0, 0, 0]
+
+        def _spy_stock_fc1(*a, **kw):
+            stock_native_calls[0] += 1
+            return orig_fc1_op(*a, **kw)
+
+        def _spy_stock_fc2(*a, **kw):
+            stock_native_calls[1] += 1
+            return orig_fc2_op(*a, **kw)
+
+        def _spy_stock_cute_fc2(*a, **kw):
+            stock_native_calls[2] += 1
+            return orig_cute_fc2(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc1", _spy_stock_fc1)
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc2", _spy_stock_fc2)
+            mp.setattr(cute_fc2_mod, "moe_lowm_fc2", _spy_stock_cute_fc2)
+            stock_out = stock_cute_runner.forward(inputs, tactic=tactic, **table_kwargs)
+        assert stock_native_calls == [0, 0, 1]
+        _assert_same_table_rows(stock_out, expected, table_kwargs, num_tokens, shape.top_k)
+
+        sm103_runner = FP4BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
+            _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=16, sm103_lowm_moe_rows=48,
+        )  # fmt: skip
+
+        # Verify collective-free deterministic FC2 dispatch under eager, autotune(), and capture
+        # with a fake 2-rank distributed state whose collectives raise.
+        from tensorrt_llm.mapping import Mapping
+
+        class _FakeRaisingDist:
+            def tp_cp_allgather(self, *_a, **_kw):
+                raise AssertionError("SM103 FC2 must not run tp_cp_allgather")
+
+            def tp_cp_broadcast(self, *_a, **_kw):
+                raise AssertionError("SM103 FC2 must not run tp_cp_broadcast")
+
+        fc2_variants = []
+
+        def _spy_fc2(*op_args, **op_kwargs):
+            fc2_variants.append(int(op_args[10]))
+            return orig_fc2_op(*op_args, **op_kwargs)
+
+        tuner = AutoTuner.get()
+        prev_mapping, prev_dist = tuner.mapping, tuner._dist
+        try:
+            tuner.setup_distributed_state(
+                Mapping(world_size=2, rank=0, tp_size=2), _FakeRaisingDist()
+            )
+            with monkeypatch.context() as mp:
+                mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc2", _spy_fc2)
+                eager_out = sm103_runner.forward(inputs, tactic=tactic, **table_kwargs)
+                with autotune(True, quiet=True):
+                    tuned_out = sm103_runner.forward(inputs, tactic=tactic, **table_kwargs)
+        finally:
+            tuner.setup_distributed_state(prev_mapping, prev_dist)
+        _assert_same_table_rows(eager_out, expected, table_kwargs, num_tokens, shape.top_k)
+        _assert_same_table_rows(tuned_out, expected, table_kwargs, num_tokens, shape.top_k)
+        assert len(fc2_variants) == 2 and fc2_variants[0] == fc2_variants[1]
+        expected_variant = fc2_variants[0]
+        # Verify signed-zero parity against the FC2 cubin at inter=576 (zero-filled K-tail)
+        # and inter=768 (both tile_k=256 exact and tile_k=512 zero-tail) for both FC2 variants.
+        sz_runner = _runner()
+        for sz_inter in (shape.inter, 768):
+            sz_shape = shape._replace(inter=sz_inter)
+            sz_ids, sz_w, sz_ins = _inputs(num_tokens, sz_shape, "signed_zeros")
+            sz_fc2_args = SimpleNamespace(
+                gemm2_weights=sz_ins[5],
+                gemm2_weights_scale=sz_ins[6],
+                output2_scale_scalar=sz_ins[8],
+            )
+            seen_tile_ks = set()
+            for sz_tactic in _bitwise_tactics(sz_runner, num_tokens, sz_shape):
+                sz_tk = decode_moe.fc2_cubin_tile_k(sz_runner, 0, list(sz_tactic))
+                if sz_tk in seen_tile_ks:
+                    continue
+                seen_tile_ks.add(sz_tk)
+                sz_common = _common(sz_shape, sz_ins, sz_ids, sz_w, list(sz_tactic))
+                sz_ref = sz_runner.run_moe(*sz_common)
+                sz_fc1 = sz_runner.run_moe_fc1(*decode_moe.fc1_only_args(sz_common))
+                for variant in (
+                    decode_moe.SM103_FC2_COMPACT_3CTA,
+                    decode_moe.SM103_FC2_PIPELINED_2CTA,
+                ):
+                    sz_got = decode_moe.run_sm103_lowm_fc2(
+                        sz_fc1,
+                        sz_fc2_args,
+                        None,
+                        cubin_tile_k=sz_tk,
+                        variant_override=variant,
+                    )
+                    _assert_same_expert_rows(sz_got, sz_ref)
+            assert seen_tile_ks
+
+        # Verify default FC2 variant selector cutoff at max_ctas=16 vs 17.
+        assert (
+            decode_moe._sm103_fc2_default_variant(16) == decode_moe.SM103_FC2_COMPACT_3CTA
+            and decode_moe._sm103_fc2_default_variant(17) == decode_moe.SM103_FC2_PIPELINED_2CTA
+        )
+        # Verify nonzero routing_max_ctas bound strictly sizes workspace and preserves parity.
+        if table_kwargs:
+            ti8 = list(table_kwargs["routing_tiles"]).index(decode_moe.TILE_N)
+            active_ctas = max(1, int(table_kwargs["routing_tables"][ti8, 4, 0].item()))
+            bounded_fc1 = decode_moe.run_sm103_lowm_fc1(
+                args,
+                top_k=shape.top_k,
+                local_expert_offset=0,
+                local_num_experts=shape.local,
+                routing_tables=table_kwargs["routing_tables"],
+                routing_tiles=table_kwargs["routing_tiles"],
+                routing_max_ctas=active_ctas,
+                prerouted=None,
+                lamport_out=None,
+            )
+            assert bounded_fc1[0].shape[0] == active_ctas * decode_moe.TILE_N
+            bounded_out = decode_moe.run_sm103_lowm_fc2(
+                bounded_fc1, args, None, cubin_tile_k=tile_k
+            )
+            _assert_same_table_rows(bounded_out, expected, table_kwargs, num_tokens, shape.top_k)
+
+        # Capture with sentinel-filled Lamport buffer: verify deterministic variant, precedes(), and replay.
+        lamport_buf = torch.full(
+            (lamport_rows, shape.hidden), -1, dtype=torch.int16, device="cuda"
+        ).view(torch.bfloat16)
+        capture_variants = []
+
+        def _spy_capture_fc2(*op_args, **op_kwargs):
+            capture_variants.append(int(op_args[10]))
+            return orig_fc2_op(*op_args, **op_kwargs)
+
+        graph = torch.cuda.CUDAGraph()
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc2", _spy_capture_fc2)
+            with torch.cuda.graph(graph):
+                captured = sm103_runner.forward(
+                    inputs, tactic=tactic, lamport_out=lamport_buf, **table_kwargs
+                )
+                ok_precedes, reason = decode_moe.precedes(captured[0])
+        assert capture_variants == [expected_variant]
+        assert ok_precedes, reason
+        assert decode_moe.rows_in_lamport(captured[0], lamport_buf)
+
+        new_inputs, new_tables = _dsv41_inputs(num_tokens, shape, local_offset=0, seed=900)
+        new_inputs[13] = inputs[13]
+        new_inputs[14] = inputs[14]
+        new_inputs[9] = inputs[9]
+        for dst, src in zip(inputs, new_inputs):
+            if dst is not None and dst.data_ptr() != src.data_ptr():
+                dst.copy_(src)
+        if table_kwargs:
+            table_kwargs["routing_tables"].copy_(new_tables["routing_tables"])
+        lamport_buf.view(torch.int16).fill_(-1)
+        graph.replay()
+        expected2 = cubin.forward(inputs, tactic=tactic, **table_kwargs)
+        _assert_same_table_rows(captured, expected2, table_kwargs, num_tokens, shape.top_k)
+
+        # Cover clamp=None (unclamped kHasClamp=false), full_sf w13 scales, and local_offset > 0.
+        unclamped_inputs = list(inputs)
+        unclamped_inputs[9] = None
+        g_full = torch.Generator(device="cuda").manual_seed(1777)
+        unclamped_inputs[5] = torch.randint(
+            0x00, 0x7F, inputs[5].shape, dtype=torch.uint8, device="cuda", generator=g_full
+        ).view(torch.float8_e4m3fn)
+        got_unclamped = sm103_runner.forward(unclamped_inputs, tactic=tactic, **table_kwargs)
+        ref_unclamped = cubin.forward(unclamped_inputs, tactic=tactic, **table_kwargs)
+        _assert_same_table_rows(got_unclamped, ref_unclamped, table_kwargs, num_tokens, shape.top_k)
+
+        off_inputs, off_tables = _dsv41_inputs(
+            num_tokens, shape, local_offset=shape.local, seed=612
+        )
+        off_cubin = FP4BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, shape.inter, shape.local, shape.local,
+            _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=0,
+        )  # fmt: skip
+        off_sm103 = FP4BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, shape.inter, shape.local, shape.local,
+            _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=16, sm103_lowm_moe_rows=48,
+        )  # fmt: skip
+        _assert_same_table_rows(
+            off_sm103.forward(off_inputs, tactic=tactic, **off_tables),
+            off_cubin.forward(off_inputs, tactic=tactic, **off_tables),
+            off_tables,
+            num_tokens,
+            shape.top_k,
+        )
+
+        # Cover inter=1152 (SM103 FC1 -> CuTe moe_lowm_fc2 handoff, since 1152 % 256 == 128).
+        shape_1152 = shape._replace(inter=1152)
+        in_1152, tb_1152 = _dsv41_inputs(num_tokens, shape_1152, local_offset=0, seed=715)
+        tactic_1152 = list(_bitwise_tactics(_runner(), num_tokens, shape_1152)[0])
+        cubin_1152 = FP4BlockScaleMoERunner(
+            shape_1152.num_experts, shape_1152.top_k, None, None, shape_1152.inter, 0,
+            shape_1152.local, _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=0,
+        )  # fmt: skip
+        handoff_runner = FP4BlockScaleMoERunner(
+            shape_1152.num_experts, shape_1152.top_k, None, None, shape_1152.inter, 0,
+            shape_1152.local, _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=16,
+            sm103_lowm_moe_rows=48,
+        )  # fmt: skip
+        orig_cute_fc2 = cute_fc2_mod.moe_lowm_fc2
+        handoff_counts = {"fc1": 0, "sm103_fc2": 0, "cute_fc2": 0}
+
+        def _count_fc1(*a, **kw):
+            handoff_counts["fc1"] += 1
+            return orig_fc1_op(*a, **kw)
+
+        def _count_sm103_fc2(*a, **kw):
+            handoff_counts["sm103_fc2"] += 1
+            return orig_fc2_op(*a, **kw)
+
+        def _count_cute_fc2(*a, **kw):
+            handoff_counts["cute_fc2"] += 1
+            return orig_cute_fc2(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc1", _count_fc1)
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc2", _count_sm103_fc2)
+            mp.setattr(cute_fc2_mod, "moe_lowm_fc2", _count_cute_fc2)
+            got_1152 = handoff_runner.forward(in_1152, tactic=tactic_1152, **tb_1152)
+        assert handoff_counts == {"fc1": 1, "sm103_fc2": 0, "cute_fc2": 1}
+        ref_1152 = cubin_1152.forward(in_1152, tactic=tactic_1152, **tb_1152)
+        _assert_same_table_rows(got_1152, ref_1152, tb_1152, num_tokens, shape_1152.top_k)
+
+        # Above cute_fc2_rows=16, inter=1152 (native FC2 ineligible) stays on stock cubins.
+        in_1152_24, tb_1152_24 = _dsv41_inputs(24, shape_1152, local_offset=0, seed=724)
+        tactic_1152_24 = list(_bitwise_tactics(_runner(), 24, shape_1152)[0])
+        handoff_counts.update({"fc1": 0, "sm103_fc2": 0, "cute_fc2": 0})
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc1", _count_fc1)
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc2", _count_sm103_fc2)
+            mp.setattr(cute_fc2_mod, "moe_lowm_fc2", _count_cute_fc2)
+            got_1152_24 = handoff_runner.forward(in_1152_24, tactic=tactic_1152_24, **tb_1152_24)
+        assert handoff_counts == {"fc1": 0, "sm103_fc2": 0, "cute_fc2": 0}
+        ref_1152_24 = cubin_1152.forward(in_1152_24, tactic=tactic_1152_24, **tb_1152_24)
+        _assert_same_table_rows(got_1152_24, ref_1152_24, tb_1152_24, 24, shape_1152.top_k)
+
+        # Misaligned 1-byte offset views of w31_sf / w2_sf must be rejected before bulk TMA launch.
+        bad_w31_sf = torch.empty(
+            args.gemm1_weights_scale.numel() + 16, dtype=torch.uint8, device="cuda"
+        )[1 : args.gemm1_weights_scale.numel() + 1].view(args.gemm1_weights_scale.shape)
+        bad_w2_sf = torch.empty(
+            args.gemm2_weights_scale.numel() + 16, dtype=torch.uint8, device="cuda"
+        )[1 : args.gemm2_weights_scale.numel() + 1].view(args.gemm2_weights_scale.shape)
+        with pytest.raises(RuntimeError, match="16-byte aligned"):
+            torch.ops.trtllm.sm103_lowm_moe_fc1(
+                args.hidden_states.view(torch.uint8),
+                args.hidden_states_scale.view(torch.uint8).reshape(num_tokens, -1).contiguous(),
+                torch.zeros((8,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                1,
+                args.gemm1_weights.view(torch.uint8),
+                bad_w31_sf,
+                args.output1_scale_scalar.contiguous(),
+                args.output1_scale_gate_scalar.contiguous(),
+                None,
+                torch.zeros((8, shape.inter // 2), dtype=torch.uint8, device="cuda"),
+                torch.zeros(((shape.inter // 64) * 32,), dtype=torch.uint8, device="cuda"),
+                False,
+                1,
+                3,
+                True,
+                -1,
+            )
+        with pytest.raises(RuntimeError, match="16-byte aligned"):
+            torch.ops.trtllm.sm103_lowm_moe_fc2(
+                torch.zeros((8, shape.inter // 2), dtype=torch.uint8, device="cuda"),
+                torch.zeros(((shape.inter // 64) * 32,), dtype=torch.uint8, device="cuda"),
+                args.gemm2_weights.view(torch.uint8),
+                bad_w2_sf,
+                args.output2_scale_scalar.contiguous(),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                1,
+                torch.zeros((8, shape.hidden), dtype=torch.bfloat16, device="cuda"),
+                0,
+                1,
+                True,
+                0,
+                False,
+            )
+        # Misaligned offset views of h_ws (1B off) and FC2 out (2B off) must be rejected before launch.
+        bad_h_ws = torch.empty(8 * (shape.inter // 2) + 8, dtype=torch.uint8, device="cuda")[
+            1 : 8 * (shape.inter // 2) + 1
+        ].view(8, shape.inter // 2)
+        with pytest.raises(RuntimeError, match="8-byte aligned"):
+            torch.ops.trtllm.sm103_lowm_moe_fc1(
+                args.hidden_states.view(torch.uint8),
+                args.hidden_states_scale.view(torch.uint8).reshape(num_tokens, -1).contiguous(),
+                torch.zeros((8,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                1,
+                args.gemm1_weights.view(torch.uint8),
+                args.gemm1_weights_scale.view(torch.uint8),
+                args.output1_scale_scalar.contiguous(),
+                args.output1_scale_gate_scalar.contiguous(),
+                None,
+                bad_h_ws,
+                torch.zeros(((shape.inter // 64) * 32,), dtype=torch.uint8, device="cuda"),
+                False,
+                1,
+                3,
+                True,
+                -1,
+            )
+        bad_fc2_out = torch.empty(8 * shape.hidden + 4, dtype=torch.bfloat16, device="cuda")[
+            1 : 8 * shape.hidden + 1
+        ].view(8, shape.hidden)
+        with pytest.raises(RuntimeError, match="8-byte aligned"):
+            torch.ops.trtllm.sm103_lowm_moe_fc2(
+                torch.zeros((8, shape.inter // 2), dtype=torch.uint8, device="cuda"),
+                torch.zeros(((shape.inter // 64) * 32,), dtype=torch.uint8, device="cuda"),
+                args.gemm2_weights.view(torch.uint8),
+                args.gemm2_weights_scale.view(torch.uint8),
+                args.output2_scale_scalar.contiguous(),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                1,
+                bad_fc2_out,
+                0,
+                1,
+                True,
+                0,
+                False,
+            )
+
+        # Negative boundary: m = SM103_LOWM_FC1_MAX_TOKENS + 1 (49) must decline SM103 FC1.
+        in_49, tb_49 = _dsv41_inputs(
+            decode_moe.SM103_LOWM_FC1_MAX_TOKENS + 1, shape, local_offset=0, seed=849
+        )
+        tactic_49 = list(_bitwise_tactics(_runner(), 49, shape)[0])
+        fc1_49_calls = 0
+
+        def _spy_fc1_49(*a, **kw):
+            nonlocal fc1_49_calls
+            fc1_49_calls += 1
+            return orig_fc1_op(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc1", _spy_fc1_49)
+            sm103_runner.forward(in_49, tactic=tactic_49, **tb_49)
+        assert fc1_49_calls == 0
+
+        # Cover caller-owned tile-8 prerouted path in _forward_decode against pure cubin FC1 + CuTe FC2.
+        pr_sizes = prerouted_table_sizes(num_tokens, shape.top_k, shape.local, decode_moe.TILE_N)
+        pr_flat = torch.zeros(sum(pr_sizes), dtype=torch.int32, device="cuda")
+        pr_views = prerouted_table_views(
+            pr_flat, num_tokens, shape.top_k, shape.local, decode_moe.TILE_N
+        )
+        e2p_pr, p2t_pr, cb_pr, cl_pr, nc_pr, padded_pr = pr_views
+        torch.ops.trtllm.sm103_build_tile8_tables(
+            inputs[-1].contiguous(), 0, shape.local, e2p_pr, p2t_pr, cb_pr, cl_pr, nc_pr, True
+        )
+        padded_pr.copy_(nc_pr * decode_moe.TILE_N)
+        prerouted_runner = FP4BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
+            _DSV41_ROUTED_SCALE, 1, False, 0, decode_tuning=True, sm103_lowm_moe_rows=48,
+        )  # fmt: skip
+        prerouted_ref_runner = FP4BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
+            _DSV41_ROUTED_SCALE, 1, False, 0, decode_tuning=True,
+        )  # fmt: skip
+        pr_args = (pr_views, inputs[-1], inputs[-2])
+        pr_fc1_calls = 0
+
+        def _spy_pr_fc1(*op_args, **op_kwargs):
+            nonlocal pr_fc1_calls
+            pr_fc1_calls += 1
+            return orig_fc1_op(*op_args, **op_kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc1", _spy_pr_fc1)
+            pr_got = prerouted_runner.forward(inputs, tactic=tactic, prerouted=pr_args)
+            pr_ref = prerouted_ref_runner.forward(inputs, tactic=tactic, prerouted=pr_args)
+        assert pr_fc1_calls == 1
+        valid_pr = e2p_pr >= 0
+        assert int(valid_pr.sum()) > 0
+        assert torch.equal(
+            pr_got[0][e2p_pr[valid_pr].long()].view(torch.int16),
+            pr_ref[0][e2p_pr[valid_pr].long()].view(torch.int16),
+        )
+
+        # Boundary: all routes map to remote experts (num_ctas == 0) must keep every Lamport sentinel.
+        remote_ids = torch.full(
+            (num_tokens, shape.top_k), shape.local, dtype=torch.int32, device="cuda"
+        )
+        remote_inputs = list(inputs)
+        remote_inputs[-1] = remote_ids
+        remote_args = FP4BlockScaleMoEInputs(*remote_inputs)
+        remote_lamport = torch.full(
+            (lamport_rows, shape.hidden), -1, dtype=torch.int16, device="cuda"
+        ).view(torch.bfloat16)
+        empty_fc1 = decode_moe.run_sm103_lowm_fc1(
+            remote_args,
+            top_k=shape.top_k,
+            local_expert_offset=0,
+            local_num_experts=shape.local,
+            routing_tables=None,
+            routing_tiles=(),
+            routing_max_ctas=0,
+            prerouted=None,
+            lamport_out=remote_lamport,
+        )
+        assert int(empty_fc1[7].item()) == 0
+        empty_out = decode_moe.run_sm103_lowm_fc2(
+            empty_fc1, remote_args, remote_lamport, cubin_tile_k=tile_k
+        )
+        assert torch.all(empty_out[0].view(torch.int16) == -1)
+
+        # Non-SM103 fail-closed & mixed-device / non-CUDA device probing check.
+        assert not decode_moe.sm103_lowm_moe_supported(torch.device("cpu"))
+        active_dev = [-1]
+
+        @contextlib.contextmanager
+        def _track_device(idx):
+            prev = active_dev[0]
+            active_dev[0] = idx
+            try:
+                yield
+            finally:
+                active_dev[0] = prev
+
+        try:
+            with monkeypatch.context() as mp:
+                decode_moe._sm103_lowm_moe_supported_for_device.cache_clear()
+                caps = {0: (10, 0), 1: (10, 3)}
+                mp.setattr(torch.cuda, "get_device_capability", lambda idx: caps[idx])
+                mp.setattr(torch.cuda, "device", _track_device)
+                mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_supported", lambda: active_dev[0] == 1)
+                assert not decode_moe.sm103_lowm_moe_supported(torch.device("cuda:0"))
+                assert decode_moe.sm103_lowm_moe_supported(torch.device("cuda:1"))
+                assert not decode_moe.sm103_lowm_fc1_applies(
+                    args,
+                    0,
+                    top_k=shape.top_k,
+                    local_num_experts=shape.local,
+                    routing_tables=None,
+                    routing_tiles=(),
+                    prerouted=None,
+                    use_dp=False,
+                    do_finalize=False,
+                    output=None,
+                )
+        finally:
+            decode_moe._sm103_lowm_moe_supported_for_device.cache_clear()
