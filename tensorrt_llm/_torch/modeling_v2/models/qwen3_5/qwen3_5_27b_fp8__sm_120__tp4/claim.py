@@ -65,11 +65,11 @@ def check_speculative(spec_config) -> None:
             f"max_draft_len={draft_len}; the target runs 1..{MAX_DRAFT_LEN} draft tokens"
         )
     if mode.is_dflash():
-        backend = getattr(spec_config, "attention_backend", "AUTO")
-        if backend not in ("AUTO", "VANILLA"):
+        backend = getattr(spec_config, "attention_backend", "VANILLA")
+        if backend != "VANILLA":
             raise NoTarget(
                 f"DFlash attention_backend={backend!r}; the drafter runs the contiguous-cache "
-                "attention (AUTO or VANILLA)"
+                "attention (VANILLA), which keeps its context outside the KV cache manager"
             )
 
 

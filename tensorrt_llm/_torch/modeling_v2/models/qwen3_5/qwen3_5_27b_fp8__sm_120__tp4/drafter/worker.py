@@ -14,13 +14,13 @@ from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
 from .model import Qwen3DFlashDrafter
 
-_BACKENDS = ("AUTO", "VANILLA")
+_BACKEND = "VANILLA"
 
 
 class Qwen3DFlashWorker(DFlashWorker):
     def __init__(self, spec_config, mapping, use_separate_draft_kv_cache: bool = False) -> None:
-        backend = getattr(spec_config, "attention_backend", "AUTO")
-        if backend not in _BACKENDS:
+        backend = getattr(spec_config, "attention_backend", _BACKEND)
+        if backend != _BACKEND:
             raise ValueError(
                 f"the Qwen3.6-27B DFlash drafter runs the contiguous-cache attention (VANILLA); "
                 f"speculative_config.attention_backend={backend!r}"

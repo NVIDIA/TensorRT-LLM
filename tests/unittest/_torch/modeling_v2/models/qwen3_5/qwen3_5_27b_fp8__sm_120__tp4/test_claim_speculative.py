@@ -14,7 +14,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4
 pytestmark = pytest.mark.cpu_only
 
 
-def _spec(kind, draft_len=3, backend="AUTO"):
+def _spec(kind, draft_len=3, backend="VANILLA"):
     mode = SimpleNamespace(
         name=kind,
         is_mtp_eagle_one_model=lambda: kind == "MTP_EAGLE_ONEMODEL",
@@ -45,11 +45,11 @@ def test_other_mode_declined():
         check_speculative(_spec("EAGLE3", 3))
 
 
-@pytest.mark.parametrize("backend", ["AUTO", "VANILLA"])
-def test_dflash_backend_admitted(backend):
-    check_speculative(_spec("DFLASH", 7, backend))
+def test_dflash_backend_admitted():
+    check_speculative(_spec("DFLASH", 7, "VANILLA"))
 
 
-def test_dflash_backend_declined():
+@pytest.mark.parametrize("backend", ["TRTLLM", "FA4"])
+def test_dflash_backend_declined(backend):
     with pytest.raises(NoTarget, match="attention_backend"):
-        check_speculative(_spec("DFLASH", 7, "TRTLLM"))
+        check_speculative(_spec("DFLASH", 7, backend))
