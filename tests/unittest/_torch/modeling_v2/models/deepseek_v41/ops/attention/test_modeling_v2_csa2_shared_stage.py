@@ -38,6 +38,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_shar
     csa2_shared_stage,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_context import (  # noqa: E501
+    csa2_sparse_context,
     csa2_sparse_context_o_a_input,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
@@ -331,6 +332,33 @@ def o_a_input_dequant(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     g, n, w = data.shape
     s = scale[:, :, :n].permute(0, 2, 1).repeat_interleave(128, dim=2)  # [g, n, w]
     return (data.float() * s).permute(1, 0, 2).reshape(n, g * w)
+
+
+@pytest.mark.parametrize(
+    "cell",
+    csa2_sparse_context.CELLS,
+    ids=[c.why[:44] for c in csa2_sparse_context.CELLS],
+)
+def test_sparse_context_cells(cell, certifying):  # noqa: F811
+    certifying(csa2_sparse_context)
+    args = _context_inputs(cell.spec, gen_for(cell))
+    with validating(csa2_sparse_context):
+        got = csa2_sparse_context(*args)
+    ref = csa2_sparse_context.reference(*args)
+    assert got.dtype == torch.bfloat16 and got.shape == ref.shape
+    assert _rel(got, ref) < 0.06, _rel(got, ref)
+
+
+def test_sparse_context_accepts_e4m3_q():
+    """`csa2_sparse_context` with E4M3 `q` (`q_scale=None`) allocates and returns bf16 output."""
+    cell = csa2_sparse_context.CELLS[0]
+    q, bank, idx, lens, _, bmm1, bmm2, sink = _context_inputs(cell.spec, gen_for(cell))
+    q_fp8 = q.to(torch.float8_e4m3fn).contiguous()
+    with validating(csa2_sparse_context):
+        got = csa2_sparse_context(q_fp8, bank, idx, lens, None, bmm1, bmm2, sink)
+    ref = csa2_sparse_context.reference(q_fp8, bank, idx, lens, None, bmm1, bmm2, sink)
+    assert got.dtype == torch.bfloat16 and got.shape == q.shape
+    assert _rel(got, ref) < 0.06, _rel(got, ref)
 
 
 @pytest.mark.parametrize(
