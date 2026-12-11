@@ -41,7 +41,7 @@ TensorRT-LLM **VisualGen** provides a unified inference stack for diffusion mode
 | `Lightricks/LTX-2` | Text-to-Video (with Audio), Image-to-Video (with Audio) |
 | `Lightricks/LTX-2.3` | Text-to-Video (with Audio), Video-to-Video (with Audio) |
 | `FastVideo/FastVideo-FastH3-8-Step-V2` | Text-to-Video (with Audio, 8-step distilled) |
-| `MiniMaxAI/MiniMax-H3-Image` | Text-to-Image (six-step distilled) |
+| `MiniMaxAI/MiniMax-H3-Image`\*\* | Text-to-Image (six-step distilled) |
 | `Qwen/Qwen-Image` | Text-to-Image |
 | `Qwen/Qwen-Image-2512` | Text-to-Image |
 | `Qwen/Qwen-Image-Layered` | Image-to-Image |
@@ -58,6 +58,8 @@ TensorRT-LLM **VisualGen** provides a unified inference stack for diffusion mode
 | `zai-org/GLM-Image` | Text-to-Image |
 
 \* The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) restricts use by territory. Obtain legal approval before downloading or running the weights.
+
+\*\* The [MiniMax-H3-Image license](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE) has territorial restrictions and requires prior written authorization for third-party hosted services. Obtain legal approval before using or serving these weights.
 
 
 Models are auto-detected from the checkpoint directory. Diffusers-format models are detected via `model_index.json` (or `modular_model_index.json` for modular pipelines); LTX-2 monolithic safetensors checkpoints are detected via embedded metadata. The `AutoPipeline` registry selects the appropriate pipeline class automatically.
@@ -188,7 +190,7 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
 
 The validated single-GPU eager profile uses the `TRTLLM` attention backend for
 the DiT and PyTorch SDPA for the text encoder. `trtllm-serve` image generation
-was verified on a GB100 GPU at 2048x2048 with six steps and seed 42; its output
+was verified on a B200 GPU at 2048x2048 with six steps and seed 42; its output
 was pixel-identical to eager generation through the Python API. `torch.compile`
 with the default `enable_fullgraph: false` is also supported. It is not
 pixel-equivalent to eager: the measured AlexNet LPIPS against eager was
@@ -210,14 +212,29 @@ Use the [image example](../../../examples/visual_gen/models/minimax_h3_image.py)
 with the [single-GPU config](../../../examples/visual_gen/configs/minimax-h3-image-bf16-1gpu.yaml)
 and a local [MiniMax-H3-Image checkpoint](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)
 that you are authorized to use. The checkpoint must include its tokenizer, text
-encoder and converted `transformer_diffusers/` and `vae_diffusers/` directories.
+encoder, `model_index.json` or `modular_model_index.json`, `transformer/config.json`,
+and converted `transformer_diffusers/` and `vae_diffusers/` directories.
 The MiniMax-H3 video checkpoint is not interchangeable.
 
 The validated configuration generates one 2048 × 2048 image from one prompt
-on one SM100 GPU. It uses six learned denoising steps and guidance scale 1.
+on one B200 GPU. It uses six learned denoising steps and guidance scale 1.
 Do not supply a negative prompt, reference media or a custom step count.
-Use eager execution without step caching or CUDA graphs. Allow room for the
+Do not enable step caching, CUDA graphs, CPU offloading or attention quantization.
+Only single-GPU execution is supported. Allow room for the
 model and decoder: warm inference reserved about 127 GiB on the tested GPU.
+
+`extra_params.min_generation_area` controls the minimum internal canvas area.
+Smaller requests are scaled proportionally, aligned to the patch grid, and resized
+to the requested dimensions after decoding; the internal canvas is not necessarily square.
+Both the requested output and aligned internal canvas are limited to 16,777,216 pixels
+to bound per-request allocations; this limit is not a guarantee that every such shape fits GPU memory.
+Without a YAML override, VisualGen enables `torch.compile` and uses `VANILLA` attention.
+To serve the explicit eager BF16 profile, run from the repository root:
+
+```bash
+trtllm-serve <approved-checkpoint> \
+  --visual_gen_args examples/visual_gen/configs/minimax-h3-image-bf16-1gpu.yaml
+```
 
 ## FLUX 3 Notes
 

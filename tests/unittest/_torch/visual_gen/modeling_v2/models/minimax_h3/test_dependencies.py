@@ -33,6 +33,7 @@ _VISUAL_GEN_SERVICES = {
     "pipeline_registry.register_pipeline",
     "sleep.PipelineSleepManager",
     "sleep.SleepRestoreMode",
+    "utils.classify_worker_error",
 }
 _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.autotuner.AutoTuner",

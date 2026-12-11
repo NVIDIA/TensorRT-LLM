@@ -11,7 +11,10 @@ from torch.nn import functional as F
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image.image_decoder import (
     MiniMaxH3ImageDecoder,
     _DecoderBlock,
+    _TileDecoder,
 )
+
+pytestmark = pytest.mark.cpu_only
 
 
 @torch.inference_mode()
@@ -61,6 +64,84 @@ class _TileContext(nn.Module):
         # Distinct tile contexts without a floating-point reduction whose order
         # depends on the strides of the input patch.
         return F.interpolate(z + z[..., :1, :1], scale_factor=16, mode="nearest")
+
+
+@torch.inference_mode()
+def test_real_rectangular_tile_decoder_matches_reference():
+    cfg = SimpleNamespace(
+        decoder_num_attention_heads=2,
+        decoder_attention_head_dim=8,
+        decoder_ffn_mult=2,
+        decoder_norm_eps=1e-5,
+        spatial_downsample_factors=[2],
+        out_channels=3,
+        latent_channels=2,
+        decoder_num_register_tokens=2,
+        decoder_num_layers=1,
+        decoder_rope_dim_ratio=0.5,
+        decoder_rope_theta=100.0,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(31)
+        model = _TileDecoder(cfg).eval()
+        block = model.transformer_blocks[0]
+        block.scale1.uniform_(0.25, 1)
+        block.scale2.uniform_(0.25, 1)
+        model.register_tokens.normal_()
+        z = torch.randn(1, 2, 2, 3)
+
+    # Construct coordinates and output pixel placement independently of the decoder.
+    rows = torch.stack([z[0, :, y, x] for y in range(2) for x in range(3)])[None]
+    tokens = torch.cat((model.proj_in(rows), model.register_tokens, torch.zeros(1, 1, 16)), 1)
+    coords = torch.tensor(
+        [(2 * (y + 0.5) / 2 - 1, 2 * (x + 0.5) / 3 - 1) for y in range(2) for x in range(3)]
+        + [(0, 0)] * 3
+    )
+    phase = coords * (2 * torch.pi)
+
+    def norm(x, weight=None):
+        value = x * (x.square().mean(-1, keepdim=True) + cfg.decoder_norm_eps).rsqrt()
+        return value if weight is None else value * weight
+
+    normalized = norm(tokens, block.norm1.weight)
+
+    def project(layer):
+        return layer(normalized).reshape(1, 9, 2, 8).transpose(1, 2)
+
+    def rotate(x):
+        x = norm(x)
+        left, right, tail = x.split((2, 2, 4), dim=-1)
+        return torch.cat(
+            (
+                left * phase.cos() - right * phase.sin(),
+                left * phase.sin() + right * phase.cos(),
+                tail,
+            ),
+            -1,
+        )
+
+    q, k = rotate(project(block.attn.to_q)), rotate(project(block.attn.to_k))
+    weights = (q @ k.transpose(-1, -2) / 8**0.5).softmax(-1)
+    attended = (weights @ project(block.attn.to_v)).transpose(1, 2).reshape(1, 9, 16)
+    tokens = tokens + block.scale1 * block.attn.to_out[0](attended)
+    ff = block.ff["net"]
+    up, gate = ff[0].proj(norm(tokens, block.norm2.weight)).chunk(2, -1)
+    tokens = tokens + block.scale2 * ff[2](up * F.silu(gate))
+    pixels = model.proj_out(
+        F.layer_norm(
+            tokens, (16,), model.norm_out.weight, model.norm_out.bias, cfg.decoder_norm_eps
+        )
+    )
+    expected = torch.empty(1, 3, 4, 6)
+    for y in range(2):
+        for x in range(3):
+            for c in range(3):
+                for dy in range(2):
+                    for dx in range(2):
+                        expected[0, c, 2 * y + dy, 2 * x + dx] = pixels[
+                            0, 3 * y + x, 4 * c + 2 * dy + dx
+                        ]
+    torch.testing.assert_close(model(z), expected, atol=2e-6, rtol=2e-5)
 
 
 @pytest.mark.parametrize(

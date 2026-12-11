@@ -16,4 +16,3 @@ layer-50 hidden states and generated images.
 
 There are no new V1 backend dependencies. Indirect dependencies through the H3
 family components and V2 catalogs are recorded in the family's dependency test.
-The public API, checkpoint names and example YAML paths are unchanged.

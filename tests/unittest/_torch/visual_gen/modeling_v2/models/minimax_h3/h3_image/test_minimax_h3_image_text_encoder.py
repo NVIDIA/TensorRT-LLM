@@ -17,6 +17,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image.text_
 from tensorrt_llm.mapping import Mapping
 
 
+@pytest.mark.cpu_only
 def test_conditioning_norm_rounds_before_scale():
     gen = torch.Generator().manual_seed(42)
     x = torch.randn(17, 128, generator=gen).bfloat16()
@@ -27,6 +28,7 @@ def test_conditioning_norm_rounds_before_scale():
     torch.testing.assert_close(_normalize(x, scale, 1e-6), expected, atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only
 def test_conditioning_rotary_rounds_each_product():
     gen = torch.Generator().manual_seed(7)
     x = torch.randn(11, 4, 128, generator=gen).bfloat16()
@@ -60,10 +62,12 @@ def test_image_text_encoder_matches_hf_layer50(tokens):
         },
     )
     config._attn_implementation = "sdpa"
-    # HF's auto_docstring wrapper confuses Pyrefly's constructor binding.
-    # pyrefly: ignore [missing-argument]
     reference = Qwen3VLTextModel(config)
-    reference = reference.to(device="cuda", dtype=torch.bfloat16).eval()
+    torch.nn.Module.to(reference, device="cuda", dtype=torch.bfloat16)
+    torch.nn.Module.eval(reference)
+    for name, parameter in reference.named_parameters():
+        if "norm" in name and name.endswith("weight"):
+            parameter.uniform_(0.5, 1.5)
     # Casting the randomly initialized model also rounds nonpersistent RoPE
     # frequencies; keep them in FP32 as in pretrained checkpoint loading.
     reference.rotary_emb = Qwen3VLTextRotaryEmbedding(config, device="cuda")

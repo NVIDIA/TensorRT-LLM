@@ -19,13 +19,12 @@ NUM_PDD_STEPS = len(SAMPLE_SIGMAS) - 1
 
 class ImagePDDSchedule:
     def __init__(self, device: torch.device) -> None:
-        # The released scheduler rounds through the data-ward time in FP32 and
-        # back. Directly casting the sigma knots changes the penultimate sigma.
+        # Match the released scheduler's data-ward time conversion in FP32.
         times = torch.tensor([1 - s for s in SAMPLE_SIGMAS], dtype=torch.float32)
         self.sigmas = (1 - times).to(device)
-        self.timesteps = 1 - self.sigmas[:-1]
 
     def step(self, index: int, latents: torch.Tensor, velocity: torch.Tensor) -> torch.Tensor:
+        """Advance packed [batch, image_tokens, channels] latents using one PDD head's velocity."""
         if not 0 <= index < NUM_PDD_STEPS:
             raise ValueError(f"PDD head index must be in [0, {NUM_PDD_STEPS}), got {index}")
         if latents.shape != velocity.shape:

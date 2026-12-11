@@ -38,9 +38,9 @@ from ..components.transformer import (
     takes_key_padding_mask,
     trunk_attention_for,
 )
+from ..ops.text_attention import text_causal_attention_available
 from ..packing import resolve_canvas_size
 from ..pipeline import H3PipelineBase
-from .ops.text_attention import text_causal_attention_available
 from .ref2va import load_references, prepare_references, validate_reference_order
 
 if TYPE_CHECKING:

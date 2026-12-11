@@ -43,6 +43,18 @@ def test_h3_family_registers_v2_pipeline_with_its_router() -> None:
     assert entry.router is route
 
 
+@pytest.mark.parametrize("family", ["MiniMaxH3ImagePipeline", "MiniMaxH3ImageModularPipeline"])
+def test_router_selects_image_checkpoint(tmp_path: Path, family: str) -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image.pipeline import (
+        MiniMaxH3ImagePipeline,
+    )
+
+    _checkpoint(tmp_path, family=family)
+    config = DiffusionPipelineConfig.from_pretrained(str(tmp_path))
+    assert PIPELINE_REGISTRY[family].router is route
+    assert AutoPipeline.resolve_class(config, str(tmp_path)) is MiniMaxH3ImagePipeline
+
+
 def test_router_warns_when_removed_v1_env_var_is_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

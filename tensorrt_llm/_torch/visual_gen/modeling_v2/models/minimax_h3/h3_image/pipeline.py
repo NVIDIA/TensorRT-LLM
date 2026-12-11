@@ -6,6 +6,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import torch
@@ -15,9 +16,15 @@ from transformers import Qwen2Tokenizer
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, ExtraParamSchema
-from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
+from tensorrt_llm._torch.visual_gen.utils import classify_worker_error
 
-from ..packing import MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD, unpatchify_video_tokens
+from ..packing import (
+    MINIMAX_H3_CANVAS_MULTIPLE,
+    MINIMAX_H3_PIXEL_MEAN,
+    MINIMAX_H3_PIXEL_STD,
+    patchify_video_latents,
+    unpatchify_video_tokens,
+)
 from .image_decoder import MiniMaxH3ImageDecoder
 from .packing import DEFAULT_MIN_AREA, MIN_AREA_RANGE, generation_canvas, text_image_positions
 from .schedule import NUM_PDD_STEPS, ImagePDDSchedule
@@ -25,26 +32,9 @@ from .text_encoder import MiniMaxH3ImageTextEncoder
 from .transformer import MiniMaxH3ImageTransformer2DModel
 
 
-@register_pipeline("MiniMaxH3ImageModularPipeline")
-@register_pipeline(
-    "MiniMaxH3ImagePipeline",
-    hf_ids=["MiniMaxAI/MiniMax-H3-Image"],
-    download_patterns=[
-        "model_index.json",
-        "modular_model_index.json",
-        "transformer/config.json",
-        "transformer_diffusers/*",
-        "vae_diffusers/*",
-        "text_encoder/*",
-        "tokenizer/*",
-        "scheduler/scheduler_config.json",
-        "LICENSE",
-    ],
-    doc="MiniMax-H3-Image text-to-image generation with six distilled PDD steps.",
-)
 class MiniMaxH3ImagePipeline(BasePipeline):
     @property
-    def default_generation_params(self):
+    def default_generation_params(self) -> dict[str, Any]:
         return dict(
             height=2048,
             width=2048,
@@ -55,7 +45,7 @@ class MiniMaxH3ImagePipeline(BasePipeline):
         )
 
     @property
-    def extra_param_specs(self):
+    def extra_param_specs(self) -> dict[str, ExtraParamSchema]:
         return {
             "min_generation_area": ExtraParamSchema(
                 type="int",
@@ -65,10 +55,26 @@ class MiniMaxH3ImagePipeline(BasePipeline):
             )
         }
 
-    def _init_transformer(self):
+    def _init_transformer(self) -> None:
         config = self.pipeline_config
-        if config.cuda_graph.enable or config.cache is not None:
-            raise ValueError("H3 image PDD requires eager steps without activation caching")
+        if config.cuda_graph.enable:
+            raise ValueError("MiniMax-H3-Image does not support cuda_graph_config.enable")
+        if config.cache is not None:
+            raise ValueError("MiniMax-H3-Image does not support cache_config")
+        if config.cpu_offload_config.enable:
+            raise ValueError("MiniMax-H3-Image does not support cpu_offload_config.enable")
+        mapping = config.visual_gen_mapping or config.mapping
+        if mapping.world_size != 1:
+            raise ValueError("MiniMax-H3-Image requires a single GPU for all parallel modes")
+        if config.attention.quant_attention_config is not None:
+            raise ValueError("MiniMax-H3-Image does not support quant_attention_config")
+        if config.attention.backend == "TRTLLM" and torch.cuda.get_device_capability() not in (
+            (10, 0),
+            (10, 3),
+        ):
+            raise NotImplementedError(
+                "MiniMax-H3-Image TRTLLM attention requires SM100 or SM103; use VANILLA"
+            )
         model = config.primary_model_config
         # The generic loader discovers transformer/config.json. This repository
         # also publishes converted weights under a *different* subfolder with
@@ -83,12 +89,18 @@ class MiniMaxH3ImagePipeline(BasePipeline):
             model = model.model_copy(update={"pretrained_config": cfg})
         self.transformer = MiniMaxH3ImageTransformer2DModel(model)
 
-    def load_transformer_weights(self, checkpoint_dir):
+    def load_transformer_weights(self, checkpoint_dir: str) -> dict[str, torch.Tensor]:
         return WeightLoader(components="transformer_diffusers").load_weights(
             checkpoint_dir, self.mapping
         )
 
-    def load_standard_components(self, checkpoint_dir, device, skip_components=None, **kwargs):
+    def load_standard_components(
+        self,
+        checkpoint_dir: str,
+        device: torch.device,
+        skip_components: set[str] | None = None,
+        **kwargs: Any,
+    ) -> None:
         skip = set(skip_components or ())
         if "tokenizer" not in skip:
             self.tokenizer = Qwen2Tokenizer.from_pretrained(
@@ -114,7 +126,7 @@ class MiniMaxH3ImagePipeline(BasePipeline):
             self.vae = decoder.to(device).eval()
         self.scheduler = ImagePDDSchedule(device)
 
-    def prepare_request(self, req):
+    def prepare_request(self, req: Any) -> None:
         p = req.params
         if p.num_frames not in (None, 1) or p.num_images_per_prompt != 1:
             raise ValueError("MiniMax-H3-Image generates a single image per request")
@@ -125,9 +137,37 @@ class MiniMaxH3ImagePipeline(BasePipeline):
         if p.image_reference or p.video_reference or p.audio_reference:
             raise ValueError("This MiniMax-H3-Image pipeline supports text-to-image only")
 
+    def classify_request_failure(self, exc: BaseException) -> str | None:
+        return classify_worker_error(exc)
+
+    @property
+    def default_warmup_resolutions(self) -> list[tuple[int, int]]:
+        return [(2048, 2048)]
+
+    @property
+    def default_warmup_num_frames(self) -> list[int]:
+        return [1]
+
+    @property
+    def default_warmup_steps(self) -> int:
+        return NUM_PDD_STEPS
+
+    def warmup_cache_key(self, height: int, width: int, num_frames: int = 1) -> tuple[int, int]:
+        return generation_canvas(height, width, DEFAULT_MIN_AREA)
+
+    def request_warmup_cache_key(self, req: Any) -> tuple[int, int]:
+        area = (req.params.extra_params or {}).get("min_generation_area")
+        return generation_canvas(
+            req.params.height, req.params.width, DEFAULT_MIN_AREA if area is None else area
+        )
+
+    def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
+        # Exercise all learned heads and varying packed text lengths before serving.
+        for prompt in ("warmup", " ".join(["warmup"] * 64)):
+            self.forward(prompt, height, width, 42)
+
     @torch.inference_mode()
-    def infer(self, req):
-        self.prepare_request(req)
+    def infer(self, req: Any) -> PipelineOutput:
         p = req.params
         prompt = req.prompt
         # The executor represents even one prompt as a list; forward is scalar.
@@ -135,12 +175,13 @@ class MiniMaxH3ImagePipeline(BasePipeline):
             if len(prompt) != 1:
                 raise ValueError("MiniMax-H3-Image requires exactly one prompt per request")
             prompt = prompt[0]
+        area = (p.extra_params or {}).get("min_generation_area")
         return self.forward(
             prompt,
             p.height,
             p.width,
             p.seed,
-            (p.extra_params or {}).get("min_generation_area", DEFAULT_MIN_AREA),
+            DEFAULT_MIN_AREA if area is None else area,
             p.max_sequence_length,
         )
 
@@ -153,7 +194,20 @@ class MiniMaxH3ImagePipeline(BasePipeline):
         seed: int,
         min_generation_area: int = DEFAULT_MIN_AREA,
         max_sequence_length: int = 4096,
-    ):
+    ) -> PipelineOutput:
+        """Generate one RGB image from a prompt using the six learned PDD heads.
+
+        Args:
+            prompt: Nonempty text conditioning.
+            height: Requested output height in pixels.
+            width: Requested output width in pixels.
+            seed: Seed for CPU-generated initial noise.
+            min_generation_area: Minimum internal canvas area before output resizing.
+            max_sequence_length: Maximum number of conditioning tokens.
+
+        Returns:
+            Output containing a uint8 image of shape [1, height, width, 3].
+        """
         if not isinstance(prompt, str) or not prompt:
             raise ValueError("Expected a single nonempty prompt string")
         if not 1 <= max_sequence_length <= 4096:
@@ -163,9 +217,11 @@ class MiniMaxH3ImagePipeline(BasePipeline):
         h, w = generation_canvas(height, width, min_generation_area)
         ids = self.tokenizer(prompt, add_special_tokens=False)["input_ids"][:max_sequence_length]
         text = self.text_encoder.encode(torch.tensor(ids, dtype=torch.long, device=self.device))
-        ph, pw = h // 32, w // 32
+        ph, pw = h // MINIMAX_H3_CANVAS_MULTIPLE, w // MINIMAX_H3_CANVAS_MULTIPLE
         positions = text_image_positions(len(ids), ph, pw, self.device)
-        context = self.transformer.prepare_static_context(text, positions)
+        context = self.prepare_transformer_inputs(
+            "prepare_static_context", encoder_hidden_states=text, position_ids=positions
+        )
         channels = self.transformer.config.in_channels
         noise = torch.randn(
             1,
@@ -176,15 +232,15 @@ class MiniMaxH3ImagePipeline(BasePipeline):
             dtype=torch.float32,
             device="cpu",
         )
-        rows = (
-            noise.view(1, channels, ph, 2, pw, 2)
-            .permute(0, 2, 4, 1, 3, 5)
-            .reshape(1, ph * pw, -1)
-            .to(self.device)
-        )
+        rows = patchify_video_latents(noise.unsqueeze(2), (1, 2, 2)).unsqueeze(0).to(self.device)
         timer.mark_denoise_start()
         for i, sigma in self._profile_denoise_steps(self.scheduler.sigmas[:-1]):
-            v = self.transformer(rows, timestep=sigma, static_context=context, pdd_step_index=i)
+            v = self.transformer(
+                rows,
+                timestep=sigma,
+                static_context=self.resolve_transformer_inputs(context),
+                pdd_step_index=i,
+            )
             rows = self.scheduler.step(i, rows, v)
         timer.mark_post_start()
         latents = unpatchify_video_tokens(rows, 1, ph * 2, pw * 2, channels, (1, 2, 2)).squeeze(2)
