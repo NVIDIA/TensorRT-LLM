@@ -5,11 +5,11 @@
 
 Use warm switching when two serving configurations need the same GPUs at different times. Each configuration runs in its own worker process or MPI job, with its own role, parallelism, endpoint and serving YAML. A switch parks the current workers, releases their configured GPU allocations, wakes the replacement workers and publishes their routes. The processes stay alive across the switch.
 
-This walkthrough switches one GPU from context (prefill) to generation (decode) and back. The public endpoint stays the same. To compare two decode parallelism configurations instead, use two generation templates. A group can also replace one multi-GPU job with several smaller jobs. List every member on each side and give simultaneously active members disjoint GPU UUIDs.
+One supervisor launches and monitors every worker in the deployment YAML. This walkthrough switches one GPU from context (prefill) to generation (decode) and back. The public endpoint stays the same. To compare two decode parallelism configurations instead, use two generation templates. A group can also replace one multi-GPU job with several smaller jobs. List every member on each side and give simultaneously active members disjoint GPU UUIDs.
 
 ## Set up a fleet and a shared GPU
 
-Start with a working [disaggregated serving deployment](disagg-serving.md#coordinator-and-worker-fleet). The example uses one host, persistent etcd on port 2379, a checkpoint that fits on one GPU per worker, and three GPUs. Keep a fixed context worker and a fixed generation worker running on the first two GPUs so requests can complete while the shared GPU changes roles.
+This example needs one host with three GPUs, persistent etcd on port 2379, and a checkpoint that fits on one GPU. The supervisor starts two fixed workers to keep both roles available and two warm workers that share GPU 2. For the frontend and service discovery setup, see [coordinator and worker fleet](disagg-serving.md#coordinator-and-worker-fleet).
 
 | GPU | Worker | Endpoint | When it serves |
 |---|---|---|---|
@@ -19,10 +19,10 @@ Start with a working [disaggregated serving deployment](disagg-serving.md#coordi
 | 2 | `decode` | `127.0.0.1:8102` | After the first switch |
 
 1. Give the frontend and all four workers the same `disagg_cluster.cluster_uri` (here `etcd://127.0.0.1:2379`) and `disagg_cluster.cluster_name`. Configure service discovery with a minimum of one context worker and one generation worker. If using signed etcd records, provision the same `record_auth_key` for all participants.
-2. Set `enable_warm_switching: true` in the frontend YAML. Provision the same `TRTLLM_RUNTIME_CONTROL_API_KEY` on the coordinator, supervisor and managed workers. Configure KV cache manager V2 and the Python NIXL transceiver on all communicating workers. For UCX, set `TRTLLM_NIXL_NUM_THREADS=0` on fixed workers. The supervisor starts managed workers with shared UCX progress by default.
+2. Set `enable_warm_switching: true` in the frontend YAML. Provision the same `TRTLLM_RUNTIME_CONTROL_API_KEY` on the coordinator, supervisor and managed workers. Configure KV cache manager V2 and the Python NIXL transceiver on all communicating workers. All four supervisor-managed workers use shared UCX progress by default. If other workers launched outside the supervisor communicate with them over UCX, set `TRTLLM_NIXL_NUM_THREADS=0` on those peers.
 3. Configure the frontend with `hostname: 127.0.0.1`, `port: 8000` and `num_workers: 2`. This starts an implicit coordinator with a TCP listener on port 7999 by default. Use the conversation router for context if existing sessions should retain their placement during soft drain. Set `perf_metrics_output_dir` on the frontend to a writable directory to record the actual worker pair for each request.
 
-For example, save the frontend configuration below as `frontend.yaml`. Copy its `disagg_cluster` block into each worker config. The fixed workers need the same model and compatible KV transfer settings as the managed workers.
+For example, save the frontend configuration below as `frontend.yaml`. Copy its `disagg_cluster` block into each worker config. All four workers use the same checkpoint and compatible KV transfer settings.
 
 ```yaml
 hostname: 127.0.0.1
@@ -45,14 +45,34 @@ generation_servers:
     type: load_balancing
 ```
 
-The supervisor reads one deployment YAML for all managed groups. It reports the `groups` and optional `policy` sections to the coordinator over the signed management API. The coordinator stores the declaration in the cluster's etcd namespace and uses it to recover after a restart. Repeating the same declaration is safe. A conflicting declaration in the same namespace is rejected. The worker commands and host allocation settings under `launch` stay on the supervisor. Warm switching defaults to disabled. The two fixed workers in this walkthrough belong to the existing fleet. To have the supervisor start those too, declare each as a separate group with one template, make it the primary, and give it its own GPU UUID and managed launch command.
+The supervisor reads one deployment YAML for all managed groups. It reports the `groups` and optional `policy` sections to the coordinator over the signed management API. The coordinator stores the declaration in the cluster's etcd namespace and uses it to recover after a restart. Repeating the same declaration is safe. A conflicting declaration in the same namespace is rejected. The worker commands and host allocation settings under `launch` stay on the supervisor. Warm switching defaults to disabled.
 
-## Configure the two managed workers
+## Declare all four workers in one topology
 
-Save the following as `topology.yaml`. The costs are illustrative. Replace **every** `GPU-SHARED` in this guide with GPU 2's physical UUID from `nvidia-smi -L`. Measure each profile's peak additional HBM at cold start and at wake, its residual HBM after parking, and its host memory and disk requirements before using the reports. All memory values are bytes. Calibrate one profile at a time on the target GPUs with the production model and KV limits. For each UUID, record free HBM before cold start, the minimum during initialization and graph capture, free HBM after parking, and the minimum while waking. The first drop gives the cold cost. The drop from parked to the wake minimum gives the wake cost. Allow a reserve for run-to-run variation.
+Save the following as `topology.yaml`. The costs are illustrative. Use `nvidia-smi -L` to replace `GPU-CTX`, `GPU-GEN` and `GPU-SHARED` throughout with the physical UUIDs of GPUs 0, 1 and 2. Each fixed worker is the sole primary of its own group. The `shared` group has two members and starts with `prefill` active. Measure each profile's peak additional HBM at cold start and at wake, its residual HBM after parking, and its host memory and disk requirements before using the reports. All memory values are bytes. Calibrate one profile at a time on the target GPUs with the production model and KV limits. For each UUID, record free HBM before cold start, the minimum during initialization and graph capture, free HBM after parking, and the minimum while waking. The first drop gives the cold cost. The drop from parked to the wake minimum gives the wake cost. Allow a reserve for run-to-run variation.
 
 ```yaml
 groups:
+  fixed-ctx:
+    primary: [ctx]
+    reserve_bytes: 2147483648
+    templates:
+      ctx:
+        address: 127.0.0.1:8201
+        role: context
+        cold_bytes: {GPU-CTX: 48318382080}
+        wake_bytes: {GPU-CTX: 42949672960}
+        parked_tags: [model_weights, model, kv_cache]
+  fixed-gen:
+    primary: [gen]
+    reserve_bytes: 2147483648
+    templates:
+      gen:
+        address: 127.0.0.1:8202
+        role: generation
+        cold_bytes: {GPU-GEN: 53687091200}
+        wake_bytes: {GPU-GEN: 51539607552}
+        parked_tags: [model_weights, model, kv_cache]
   shared:
     primary: [prefill]
     reserve_bytes: 2147483648
@@ -72,6 +92,16 @@ groups:
         wake_bytes: {GPU-SHARED: 51539607552}
         parked_tags: [model_weights, model, kv_cache]
 launch:
+  fixed-ctx:
+    ctx:
+      nodes: {localhost: {gpu_uuids: [GPU-CTX]}}
+      command: [trtllm-serve, /models/checkpoint, --host, 127.0.0.1, --port, '8201',
+                --server_role, CONTEXT, --enable_sleep_mode, --config, prefill.yaml]
+  fixed-gen:
+    gen:
+      nodes: {localhost: {gpu_uuids: [GPU-GEN]}}
+      command: [trtllm-serve, /models/checkpoint, --host, 127.0.0.1, --port, '8202',
+                --server_role, GENERATION, --enable_sleep_mode, --config, decode.yaml]
   shared:
     prefill:
       nodes: &shared_nodes
@@ -112,7 +142,7 @@ Here a parked worker keeps its process and backs the selected model allocations 
 
 ## Start all managed instances
 
-Run the fixed workers as part of your existing fleet. In this example they use ports 8201 and 8202. Start the frontend with its management listener on port 7999, then start one supervisor from the deployment directory. Keep the supervisor in the foreground under your process manager.
+Start the frontend in one terminal. Once its management listener is available on port 7999, run the supervisor command from the deployment directory in a second terminal. Keep the supervisor in the foreground under your process manager.
 
 ```bash
 trtllm-serve disaggregated -c frontend.yaml
@@ -124,7 +154,7 @@ export PUBLIC=http://127.0.0.1:8000
 python -m tensorrt_llm.commands.standby_launch --coordinator "$ADMIN" --topology topology.yaml
 ```
 
-The supervisor starts `decode`, waits for its initial park and checks the remaining HBM before it starts `prefill` on the same GPU. It monitors both processes. Groups on separate hosts with independent donor pools can initialize concurrently. Each group opens its primary route after startup succeeds.
+The supervisor starts `decode`, waits for its initial park and checks the remaining HBM before it starts `prefill` on the same GPU. The same supervisor starts the fixed CTX and GEN primaries on ports 8201 and 8202 and monitors all four processes. Groups on separate hosts with independent donor pools can initialize concurrently. Each group opens its primary route after startup succeeds.
 
 Run the status and switch commands in another terminal with `ADMIN`, `PUBLIC` and the control key set. Save this helper as `group-status.py` and run `python group-status.py` whenever you need the current revision, instances, routes or error.
 

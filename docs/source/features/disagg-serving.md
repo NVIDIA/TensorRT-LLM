@@ -438,7 +438,13 @@ A fleet worker fails fast if its coordinator is unreachable: on startup it probe
 
 ### Switching warm worker topologies
 
-An etcd-backed coordinator can move a GPU group between warm context and generation workers or between parallelism configurations for the same role. The [warm worker switching guide](warm-worker-switching.md) walks through starting a primary and a standby, switching in both directions, and verifying the worker pair that actually handled a request.
+Set `enable_warm_switching: true` in the disaggregated frontend YAML. After the coordinator management listener is available, start one supervisor for the entire worker fleet. For a listener on port 7999, run:
+
+```bash
+python -m tensorrt_llm.commands.standby_launch --coordinator http://127.0.0.1:7999 --topology topology.yaml
+```
+
+The supervisor reads the YAML, reports the topology to the coordinator and launches all declared members. The coordinator persists the declaration in etcd and publishes the active routes. The [four-worker walkthrough](warm-worker-switching.md) includes the complete topology, commands for switching a GPU between context and generation, and checks for the worker pair that served each request.
 
 ### DeepSeek-V4.1 DSpark context KV
 
