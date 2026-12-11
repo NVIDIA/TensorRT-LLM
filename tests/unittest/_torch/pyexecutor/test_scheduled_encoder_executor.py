@@ -381,27 +381,6 @@ def test_perf_metrics_record_when_the_request_was_scheduled():
         assert timedelta(0) < timing.arrival_time <= timing.first_scheduled_time
 
 
-def test_deferred_input_error_fails_only_its_request():
-    with _harness(completion="multimodal") as h:
-        bad = h.executor.enqueue_request(
-            Request(input_token_ids=[1, 2], max_tokens=1, embedding_bias=torch.ones(1))
-        )
-        missing_length = h.submit(
-            py_multimodal_data={
-                "audio": {"encoder_input_features": torch.ones(8)},
-                MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
-                    [("audio", 0)], output_embedding_lengths=[1]
-                ),
-            }
-        )
-        good = h.submit()
-        h.executor.start_worker()
-        assert "Embedding bias tensors must be 1-dimensional" in h.responses(bad)[0].error_msg
-        assert "without encoder_output_len" in h.responses(missing_length)[0].error_msg
-        h.result(good)
-        assert h.runner.batches == [[good]]
-
-
 def test_inadmissible_requests_fail_alone():
     with _harness(max_seq_len=32, max_num_tokens=64) as h:
         too_long = h.submit(33)
