@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Python wrappers around ``tensorrt_llm.bindings.internal.csa2_host_prep``.
 
-Provides native C++17 host helpers for CSA2 page-table mapping checks and
-attention host-length staging. Every wrapper declines cleanly (returning
+Provides native host helpers for CSA2 page tables and attention metadata.
+Every wrapper declines cleanly (returning
 ``None``, ``0``, or ``False``) when inputs do not match the expected contiguous
 CPU layout so the caller can fall back to its Python/NumPy path.
 """
@@ -17,9 +17,11 @@ import numpy as np
 
 __all__ = [
     "available",
+    "batch_last_pages",
     "host_lengths",
     "intervals_mapped",
     "page_check",
+    "shared_tables",
 ]
 
 _module: ModuleType | None = None
@@ -43,6 +45,57 @@ def _resolve_module() -> ModuleType | None:
 def available() -> bool:
     """Return whether the native ``csa2_host_prep`` submodule is available."""
     return _resolve_module() is not None
+
+
+def shared_tables(
+    lengths: tuple[int, ...], counts: Sequence[tuple[int, ...] | np.ndarray], window: int
+) -> tuple[np.ndarray, int, list[int]] | None:
+    """Pack context staging offsets and row totals, or return None on fallback.
+
+    Lengths follow context request order. Counts are owner-major rows in the same request
+    order. Both inputs are converted to contiguous CPU int64 arrays. The returned int64 matrix
+    has shape ``[owners + 1, 3 * requests + 2]``. Row zero is the SWA-only plan, followed by
+    the supplied owner order. Each row holds first-query indices, SWA offsets, and main offsets.
+    The scalar is the SWA row total and the list holds main row totals in matrix row order.
+    """
+    module = _resolve_module() if _available is None else _module
+    native = getattr(module, "shared_tables", None)
+    if native is None:
+        return None
+    try:
+        return native(
+            np.asarray(lengths, dtype=np.int64), np.asarray(counts, dtype=np.int64), window
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def batch_last_pages(
+    host: np.ndarray,
+    host_pool_of: np.ndarray,
+    pools: np.ndarray,
+    rows: np.ndarray,
+    inverse: np.ndarray,
+    width: int,
+    bad: int,
+    scratch: np.ndarray | None,
+) -> np.ndarray | None:
+    """Return exclusive last-mapped page bounds as int64 ``[specs, rows]``, or None.
+
+    The host table is contiguous CPU int32 ``[physical pools, storage rows, KV planes, columns]``.
+    Contiguous int32 vectors ``host_pool_of``, ``pools``, and ``rows`` map compact pools to host
+    pools, select distinct compact pools, and select host rows in batch order. Contiguous int64
+    ``inverse`` maps each requested spec to an index in ``pools``. Optional contiguous int32 scratch
+    ranges are ``[compact pools, batch rows, 2]`` with inclusive starts and exclusive ends.
+    """
+    module = _resolve_module() if _available is None else _module
+    native = getattr(module, "batch_last_pages", None)
+    if native is None:
+        return None
+    try:
+        return native(host, host_pool_of, pools, rows, inverse, width, bad, scratch)
+    except (TypeError, OverflowError):
+        return None
 
 
 def intervals_mapped(
