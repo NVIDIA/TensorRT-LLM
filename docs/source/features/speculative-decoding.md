@@ -582,6 +582,17 @@ and 4.59 GiB at TP2. The allocation reduces memory available for the KV cache.
 Look for the `stage-0 token table` log line to confirm that validation accepted
 the table.
 
+On SM103, the validated table can use a fused kernel that builds the block
+embeddings, RoPE phases and stage-0 attention inputs in a single launch. It
+preserves the BF16 table values and the validated FP32 RoPE arithmetic. Set
+`TRTLLM_DSPARK_STAGE0_PROLOGUE=0` to use the separate block preparation and
+table gather kernels with the same table.
+
+On SM103, set `TRTLLM_DSPARK_DRAFT_HEAD_NO_RESIDUAL=1` to omit the final
+residual write when the embedded DSpark draft head uses the fused TP MoE
+boundary. The normalized BF16 activation keeps the existing rounding order.
+The default is `0`.
+
 The first RL weight refit disables the enabled table and retires the
 one-generation speculative CUDA graphs that might read it. Those captures
 run eagerly for the rest of the process. Leave the table disabled to retain

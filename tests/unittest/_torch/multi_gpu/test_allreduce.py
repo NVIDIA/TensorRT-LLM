@@ -1268,10 +1268,25 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
 
         # The MoE-finalize input, with a cluster of CTAs per token (6 rows) and one CTA per token.
         for m in (6, 24):
-            parts, *args = _mhc_moe_inputs(m, 300 + m, rank)
-            want = reference(parts.finalize(), *args)
-            for g, w in zip(fused(parts, *args), want):
+            parts, res, post, comb, pre, weight = _mhc_moe_inputs(
+                m, 300 + m, rank)
+            want = reference(parts.finalize(), res, post, comb, pre, weight)
+            for g, w in zip(fused(parts, res, post, comb, pre, weight), want):
                 torch.testing.assert_close(g, w, rtol=0, atol=0)
+            empty, norm_only = mhc_allreduce_post_collapse_norm(
+                parts,
+                res,
+                post,
+                comb,
+                pre,
+                weight,
+                MHC_NORM_EPS,
+                lamport,
+                store_residual=False,
+            )
+            assert empty.shape == (0, *want[0].shape[1:])
+            assert torch.equal(norm_only.view(torch.int16),
+                               want[1].view(torch.int16))
 
         # Contiguous MoE views can have storage offsets that violate CuTe's alignment.
         def offset_copy(value):

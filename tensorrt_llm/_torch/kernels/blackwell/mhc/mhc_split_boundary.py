@@ -681,6 +681,7 @@ class MhcPostCollapseNormKernel:
         self.norm_eps = float(norm_eps)
         self.use_pdl = use_pdl
         self.post_update = post_update
+        self.store_residual = True
         # Keep the new residual in L2 for its readers (the coefficient half, the next boundary) and
         # read the previous one, whose last reader this kernel is, as first to evict.
         self.l2_residual = l2_residual
@@ -1354,20 +1355,23 @@ class MhcPostCollapseNormKernel:
                 res_bf[1, v] = acc1.to(BFloat16)
                 res_bf[2, v] = acc2.to(BFloat16)
                 res_bf[3, v] = acc3.to(BFloat16)
-            if const_expr(self.l2_residual):
-                last = l2_policy("evict_last")
-                row = (
-                    gResOut_v.iterator.toint()
-                    + (Int64(tok) * (HC * self.hidden) + Int64(vi) * VEC) * 2
-                )
-                for j in cutlass.range_constexpr(HC):
-                    r_words = cute.recast_tensor(res_bf[j, None], Int32)
-                    stg_v4_u32_l2(
-                        row + j * self.hidden * 2, [r_words[i] for i in range(VEC // 2)], last
+            if const_expr(self.store_residual):
+                if const_expr(self.l2_residual):
+                    last = l2_policy("evict_last")
+                    row = (
+                        gResOut_v.iterator.toint()
+                        + (Int64(tok) * (HC * self.hidden) + Int64(vi) * VEC) * 2
                     )
-            else:
-                for j in cutlass.range_constexpr(HC):
-                    cute.copy(store_bf16, res_bf[j, None], gResOut_v[tok, (None, j * vecs + vi)])
+                    for j in cutlass.range_constexpr(HC):
+                        r_words = cute.recast_tensor(res_bf[j, None], Int32)
+                        stg_v4_u32_l2(
+                            row + j * self.hidden * 2, [r_words[i] for i in range(VEC // 2)], last
+                        )
+                else:
+                    for j in cutlass.range_constexpr(HC):
+                        cute.copy(
+                            store_bf16, res_bf[j, None], gResOut_v[tok, (None, j * vecs + vi)]
+                        )
         else:
             for j in cutlass.range_constexpr(HC):
                 for v in cutlass.range_constexpr(VEC):
@@ -1597,6 +1601,7 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
         own_slot: bool = False,
         handover_warp: bool = False,
         l2_prefetch: bool = False,
+        store_residual: bool = True,
     ):
         super().__init__(
             hidden=hidden, norm_eps=norm_eps, use_pdl=use_pdl, post_update=True, quant=quant
@@ -1617,6 +1622,7 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
         self.own_slot = own_slot
         self.handover_warp = handover_warp and self.mbar_exchange
         self.l2_prefetch = l2_prefetch
+        self.store_residual = store_residual
 
     @cute.jit
     def __call__(
@@ -2210,3 +2216,10 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
                         while arrived != grid:
                             arrived = _ld_volatile_s32(flag_addr)
                         self._advance_state(flag, m, flag_addr, layout_addr)
+
+
+MhcAllReduceBoundaryKernel.ar_kernel.set_name_prefix(
+    MhcAllReduceBoundaryKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
