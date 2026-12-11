@@ -252,7 +252,9 @@ def plan_peer_offload(
         return cnt > 0 and 0.476 * (b - ev) > 25.0 + 0.015 * 0.476 * ev
 
     built = []
-    for g, sp in sorted(parts):
+    # Order whole-shipped parts before the at-most-one split part so the sender holds at most
+    # one live prefix gather at a time (staying within baseline context workspace reserve).
+    for g, sp in sorted(parts, key=lambda gp: (gp[1] > 0, gp[0])):
         kp, sh, ko = _split_pieces(ranks[sender][g], sp)
         k_tot = sum(p[2] for p in ranks[sender][g]) - ko
         rows_sh = sum(p[0] for p in sh)

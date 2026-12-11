@@ -205,8 +205,11 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 )
         from tensorrt_llm._torch.distributed.peer_offload_v2 import peer_offload_v2_reserved_bytes
 
+        # Reserve only before startup negotiation; once negotiated (allocated in VRAM or declined),
+        # do not double-count or shrink the KV budget.
+        negotiated = bool(getattr(model_config, "_peer_offload_negotiated", False))
         session = getattr(model_config, "_peer_offload_session", None)
-        if session is None or not session.is_allocated:
+        if not negotiated and (session is None or not session.is_allocated):
             reserve += peer_offload_v2_reserved_bytes(
                 mapping,
                 sparse_attention_config=getattr(model_config, "sparse_attention_config", None),

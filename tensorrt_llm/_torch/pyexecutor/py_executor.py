@@ -3544,6 +3544,11 @@ class PyExecutor:
         Drops the terminal model snapshot so the engines release their model
         state through their own finalizers, as before collective cleanup.
         """
+        peer_offload_session = getattr(self, "_peer_offload_session", None)
+        if peer_offload_session is not None:
+            # Non-collective path cannot barrier peers: retain IPC exports safely until exit.
+            peer_offload_session.close_collective(collective_safe=False)
+            self._peer_offload_session = None
         try:
             self.release_rank_local_caches()
         finally:
@@ -13909,7 +13914,11 @@ class PyExecutor:
         """Apply sampled results and route sampling errors to the executor."""
         peer_offload_session = getattr(self, "_peer_offload_session", None)
         if peer_offload_session is not None:
-            # Check post-forward mapped fault flag before committing sampled tokens.
+            # Wait for this batch's GPU work to finish before sampling the mapped host fault flag
+            # so a timeout occurring during GPU execution cannot commit sanitized tokens.
+            sampler_event = getattr(sample_state, "sampler_event", None)
+            if sampler_event is not None:
+                sampler_event.synchronize()
             peer_offload_session.check_fault()
         try:
             self.sampler.update_requests(sample_state, resource_manager)
