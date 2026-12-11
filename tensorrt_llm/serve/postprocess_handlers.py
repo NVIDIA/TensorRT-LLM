@@ -421,9 +421,10 @@ def _merge_calls_by_index(calls: List[ToolCallItem]) -> List[ToolCallItem]:
             merged[call.tool_index] = call
             continue
         arguments = first.parameters + call.parameters
-        merged[call.tool_index] = ToolCallItem(tool_index=call.tool_index,
-                                               name=first.name or call.name,
-                                               parameters=arguments)
+        merged[call.tool_index] = ToolCallItem(
+            tool_index=call.tool_index,
+            name=first.name if first.name is not None else call.name,
+            parameters=arguments)
     return list(merged.values())
 
 
