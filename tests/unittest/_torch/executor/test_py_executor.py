@@ -729,12 +729,14 @@ def test_getter_methods(mock_executor):
     assert mock_executor.get_waiting_queue_size() == 1
 
 
-def _make_executor_with_kv_cache_manager(kv_cache_manager):
+def _make_executor_with_kv_cache_manager(kv_cache_manager: object | None) -> PyExecutor:
     executor = PyExecutor.__new__(PyExecutor)
     executor.resource_manager = Mock()
     executor.resource_manager.resource_managers = {
         ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager
     }
+    executor.enable_attention_dp = False
+    executor._kv_connector_deadlines = {}
     return executor
 
 
@@ -1143,6 +1145,45 @@ class TestIdleDisaggLoopPacing:
         assert sleep.called is expect_sleep
 
 
+class TestDeferUnreadyGenReceivesGate:
+    """The coordinator defers unready receives only where the admission fence
+    can still be queued behind an in-flight forward and nothing else orders
+    the receive after it."""
+
+    @staticmethod
+    def _build(*, kv_manager_v2: bool, overlap: bool, pp_size: int, kv_connector: bool):
+        executor = object.__new__(PyExecutor)
+        executor.kv_cache_transceiver = Mock()
+        executor._is_kv_manager_v2 = kv_manager_v2
+        executor.disable_overlap_scheduler = not overlap
+        executor.dist = Mock(rank=0, tp_size=1, world_size=pp_size, pp_size=pp_size)
+        executor.kv_connector_manager = Mock() if kv_connector else None
+        return executor._build_disagg_coordinator()
+
+    @pytest.mark.parametrize("kv_connector", [False, True], ids=["no_connector", "connector"])
+    @pytest.mark.parametrize("pp_size", [1, 2], ids=["pp1", "pp2"])
+    @pytest.mark.parametrize("overlap", [True, False], ids=["overlap", "no_overlap"])
+    @pytest.mark.parametrize("kv_manager_v2", [True, False], ids=["v2", "v1"])
+    def test_defers_only_with_v2_overlap_pp1_and_no_connector(
+        self, kv_manager_v2: bool, overlap: bool, pp_size: int, kv_connector: bool
+    ) -> None:
+        coordinator = self._build(
+            kv_manager_v2=kv_manager_v2, overlap=overlap, pp_size=pp_size, kv_connector=kv_connector
+        )
+
+        assert isinstance(coordinator, DisaggTransferCoordinator)
+        expected = kv_manager_v2 and overlap and pp_size == 1 and not kv_connector
+        assert coordinator._defer_unready_gen_receives is expected
+
+    def test_unset_executor_attributes_keep_the_blocking_fence(self) -> None:
+        """An executor assembled without the scheduler and cache-manager
+        attributes falls back to the blocking fence."""
+        executor = object.__new__(PyExecutor)
+        executor.kv_cache_transceiver = Mock()
+
+        assert executor._build_disagg_coordinator()._defer_unready_gen_receives is False
+
+
 class TestDisaggTransferAdmissionPP:
     def test_pp_schedule_serializes_the_admission_decision(self) -> None:
         """Rank 0 admits right after scheduling; the admitted subset and the
@@ -1324,7 +1365,8 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
     executor._pause_recompute_paused_requests = Mock()
     executor._revert_ctx_alloc = Mock()
     executor.inflight_req_ids = set()
-    executor.kv_cache_manager = Mock()
+    # No store tier attached: KVCacheManagerV2.store_level keeps its default None.
+    executor.kv_cache_manager = Mock(store_level=None)
     executor.scheduler = Mock()
 
     canonical = _make_disagg_transfer_request(1, 32)
@@ -1674,6 +1716,49 @@ class TestExecutorLoopCleanup:
 
         assert stub.is_shutdown is True
         assert "notify_all" in stub._events
+
+    @staticmethod
+    def _with_request_broadcaster(stub, depth, drain_error=None):
+        broadcaster = Mock()
+        broadcaster.send_requests_queue = types.SimpleNamespace(
+            depth=depth, summary=lambda: "summary"
+        )
+
+        def drain():
+            stub._events.append("drain_requests")
+            if drain_error is not None:
+                raise drain_error
+            return depth
+
+        broadcaster.drain_pending_sends.side_effect = drain
+        stub.request_broadcaster = broadcaster
+        return broadcaster
+
+    def test_request_sends_drained_after_pp_waits_above_default_depth(self):
+        """A request-send queue deeper than one: the queued sends are awaited last."""
+        stub = _CleanupStub()
+        broadcaster = self._with_request_broadcaster(stub, depth=4)
+        stub._executor_loop_cleanup()
+
+        broadcaster.drain_pending_sends.assert_called_once_with()
+        assert stub._events.index("wait_pp_0") < stub._events.index("drain_requests")
+
+    def test_request_sends_not_drained_at_default_depth(self):
+        """Depth 1 (the default) keeps the old teardown."""
+        stub = _CleanupStub()
+        broadcaster = self._with_request_broadcaster(stub, depth=1)
+        stub._executor_loop_cleanup()
+
+        broadcaster.drain_pending_sends.assert_not_called()
+        assert "drain_requests" not in stub._events
+
+    def test_request_send_drain_exception_does_not_propagate(self):
+        stub = _CleanupStub()
+        self._with_request_broadcaster(stub, depth=2, drain_error=RuntimeError("bad handle"))
+        stub._executor_loop_cleanup()
+
+        assert stub.is_shutdown is True
+        assert "drain_requests" in stub._events
 
 
 _STATE_GENERATION_IN_PROGRESS = LlmRequestState.GENERATION_IN_PROGRESS
@@ -2518,8 +2603,14 @@ def _unfittable_rank(**kwargs):
     return stub, ScheduledRequests()
 
 
-def test_pad_empty_batch_adds_generation_dummy_to_scheduled_batch():
+@pytest.mark.parametrize("has_local_request", [False, True])
+def test_pad_empty_batch_adds_generation_dummy_to_scheduled_batch(has_local_request: bool) -> None:
     stub, scheduled_batch = _unfittable_rank()
+    if not has_local_request:
+        # Local cancellation of a connector load can empty this owner while
+        # peers still need forward (only a KV connector leaves an owner so).
+        stub.active_requests = []
+        stub.kv_connector_manager = object()
 
     _run_pad_empty(stub, scheduled_batch)
 
@@ -2528,10 +2619,21 @@ def test_pad_empty_batch_adds_generation_dummy_to_scheduled_batch():
     dummy = scheduled_batch.generation_requests[0]
     assert dummy.is_attention_dp_dummy is True
     assert dummy in stub.active_requests
-    # A generation dummy, not the context dummy the pre-schedule path would
-    # pick: this rank is empty precisely because it is short of KV cache.
+    # Post-schedule padding uses a generation dummy for both a starved owner
+    # and an owner left empty by cancellation.
     assert stub.add_dummy_calls[0]["is_gen"] is True
     assert stub.add_dummy_calls[0]["token_nums"] is None
+
+
+def test_pad_empty_batch_no_op_without_local_request_or_connector() -> None:
+    """Without a KV connector an owner with no local request is not padded here (the pareto base rule)."""
+    stub, scheduled_batch = _unfittable_rank()
+    stub.active_requests = []
+
+    _run_pad_empty(stub, scheduled_batch)
+
+    assert stub.add_dummy_calls == []
+    assert scheduled_batch.batch_size == 0
 
 
 def test_pad_empty_batch_no_op_when_batch_is_not_empty():
@@ -2555,14 +2657,16 @@ def test_pad_empty_batch_no_op_when_attention_dp_disabled():
     assert scheduled_batch.batch_size == 0
 
 
-def test_pad_empty_batch_no_op_when_rank_has_no_active_requests():
-    # The pre-schedule path already covers this case.
+def test_pad_empty_batch_no_op_when_no_rank_has_active_requests() -> None:
     stub, scheduled_batch = _unfittable_rank()
     stub.active_requests = []
+    stub.expected_num_active_requests = 0
 
     _run_pad_empty(stub, scheduled_batch)
 
     assert stub.add_dummy_calls == []
+    assert stub.active_requests == []
+    assert scheduled_batch.batch_size == 0
 
 
 def test_pad_empty_batch_respects_max_num_active_requests():
@@ -2779,8 +2883,9 @@ class TestPendingTransferResponseFlush:
         executor._terminate_request.assert_called_once_with(request)
 
     @staticmethod
-    def _make_executor_loop_stub():
+    def _make_executor_loop_stub() -> PyExecutor:
         executor = object.__new__(PyExecutor)
+        executor.enable_attention_dp = False
         executor.device_id = 0
         profiler = MagicMock()
         profiler.__enter__.return_value = Mock()

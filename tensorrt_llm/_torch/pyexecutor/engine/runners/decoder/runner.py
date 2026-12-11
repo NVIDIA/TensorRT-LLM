@@ -52,6 +52,12 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     ResourceManager,
     ResourceManagerType,
 )
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
+    DEFAULT_RUNTIME_HOOKS,
+    RuntimeHooks,
+    StepInputStager,
+    runtime_hooks_of,
+)
 from tensorrt_llm._torch.pyexecutor.sampler import SampleStateTensors
 from tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer import warmup_sampling_module
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
@@ -66,6 +72,7 @@ from tensorrt_llm._torch.speculative import (
     prepare_attn_metadata_for_draft_replay,
     restore_attn_metadata_after_draft_replay,
 )
+from tensorrt_llm._torch.speculative.block_verification import poll_block_verification_stats
 from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
 from tensorrt_llm._torch.speculative.utils import get_static_draft_len, resolve_draft_len
@@ -237,6 +244,11 @@ _NO_EXTRA_INPUTS = ExtraInputsCollector()
 class DecoderRunner(ScheduledModelRunner):
     """Run scheduled decoder generation with its own buffers, graphs and metadata."""
 
+    # Step-loop behaviour the model opted into (RuntimeHooks); all off unless it declares otherwise.
+    runtime_hooks: RuntimeHooks = DEFAULT_RUNTIME_HOOKS
+    # The model's step-input stager while it records this runner's writes, else None.
+    step_input_stager: StepInputStager | None = None
+
     # Optional execution paths that a subclass can turn off.
     _context_warmups_supported = True
     _context_graph_promotion_supported = True
@@ -265,6 +277,7 @@ class DecoderRunner(ScheduledModelRunner):
         kv_cache_manager_key: ResourceManagerType,
     ) -> None:
         self.model = model
+        self.runtime_hooks = runtime_hooks_of(self.model)
         self.input_processor = input_processor
         self._model_caller = model_caller
         self.mapping = mapping
@@ -1251,6 +1264,8 @@ class DecoderRunner(ScheduledModelRunner):
             # Helix CP does not support warmup with context requests.
             if self.mapping.has_cp_helix() and num_tokens != num_gen_tokens:
                 continue
+            if num_gen_tokens and self._config.context_only:
+                continue
             try:
                 with self._release_batch_context(
                     self._create_warmup_request(resource_manager, num_tokens, num_gen_tokens),
@@ -1362,6 +1377,8 @@ class DecoderRunner(ScheduledModelRunner):
             )
 
         for num_tokens, num_gen_requests in warmup_requests_configs:
+            if num_gen_requests and self._config.context_only:
+                continue
             warmup_request = self._create_warmup_request(
                 resource_manager, num_tokens=num_tokens, num_gen_requests=num_gen_requests
             )
@@ -1516,7 +1533,11 @@ class DecoderRunner(ScheduledModelRunner):
         )
 
         warmup_configs = [(curr_max_num_tokens, 0)]
-        if self.guided_decoder is None and not self.mapping.has_pp():
+        if (
+            self.guided_decoder is None
+            and not self.mapping.has_pp()
+            and not self._config.context_only
+        ):
             # Add generation request to warmup the autotuner cache.
             warmup_configs.append((1 + self._config.max_total_draft_tokens, 1))
 
@@ -2718,7 +2739,27 @@ class DecoderRunner(ScheduledModelRunner):
                 num_ctx_tokens = inputs["attn_metadata"].num_ctx_tokens
                 num_chunked_ctx_requests = inputs["attn_metadata"].num_chunked_ctx_requests
                 previous_batch_tokens = inputs["input_ids"].shape[0] - num_ctx_tokens
-                if inputs["position_ids"].ndim == 3:  # mrope: [3, 1, N]
+                # A model's applier (RuntimeHooks.overlap_offsets_applier) may issue both
+                # corrections of the generation rows below as one launch.
+                applier = self.runtime_hooks.overlap_offsets_applier
+                applied = (
+                    applier is not None
+                    and inputs["position_ids"].ndim == 2
+                    and hasattr(inputs["attn_metadata"], "kv_lens_cuda")
+                    and not (
+                        num_ctx_requests >= num_chunked_ctx_requests
+                        and num_chunked_ctx_requests > 0
+                    )
+                    and applier.apply(
+                        inputs["position_ids"][0, num_ctx_tokens:],
+                        self.previous_pos_id_offsets_cuda[:previous_batch_tokens],
+                        inputs["attn_metadata"].kv_lens_cuda[num_ctx_requests:num_seqs],
+                        self.previous_kv_lens_offsets_cuda[:num_gen_requests],
+                    )
+                )
+                if applied:
+                    pass
+                elif inputs["position_ids"].ndim == 3:  # mrope: [3, 1, N]
                     inputs["position_ids"][:, :, num_ctx_tokens:] += (
                         self.previous_pos_id_offsets_cuda[:previous_batch_tokens]
                     )
@@ -2727,7 +2768,9 @@ class DecoderRunner(ScheduledModelRunner):
                         :previous_batch_tokens
                     ]
 
-                if hasattr(inputs["attn_metadata"], "kv_lens_cuda"):
+                if applied:
+                    inputs["attn_metadata"].on_update_kv_lens()
+                elif hasattr(inputs["attn_metadata"], "kv_lens_cuda"):
                     if (
                         num_ctx_requests >= num_chunked_ctx_requests
                         and num_chunked_ctx_requests > 0
@@ -3260,10 +3303,20 @@ class DecoderRunner(ScheduledModelRunner):
         context_prompt_lookahead = None
         if spec_metadata is not None and spec_metadata.context_prompt_lookahead_tokens is not None:
             context_prompt_lookahead = []
+        # A manager that keeps only a drafter context window names, per context
+        # request, the first prompt position whose drafter context is written.
+        draft_context_keep = (
+            getattr(kv_cache_manager, "draft_context_keep_tokens", None)
+            if spec_metadata is not None
+            else None
+        )
+        draft_context_keep_from = [] if draft_context_keep is not None else None
 
         for request in scheduled_requests.context_requests:
             request_ids.append(request.py_request_id)
             draft_lens.append(0)
+            if draft_context_keep_from is not None:
+                draft_context_keep_from.append(max(0, request.prompt_len - draft_context_keep))
             begin_compute = request.context_current_position
             end_compute = begin_compute + request.context_chunk_size
             if context_prompt_lookahead is not None:
@@ -3872,7 +3925,9 @@ class DecoderRunner(ScheduledModelRunner):
                 previous_batch_indices, dtype=torch.int, pin_memory=prefer_pinned()
             )
             previous_slots = self.previous_batch_indices_cuda[:previous_batch_len]
-            previous_slots.copy_(previous_batch_indices_host, non_blocking=True)
+            stager = self.step_input_stager
+            if stager is None or not stager.copy(previous_slots, previous_batch_indices_host):
+                previous_slots.copy_(previous_batch_indices_host, non_blocking=True)
             return previous_slots
 
         num_tokens = len(input_ids)
@@ -3882,21 +3937,48 @@ class DecoderRunner(ScheduledModelRunner):
             f"total_num_tokens ({total_num_tokens}) should be less than or equal to max_num_tokens ({self._config.max_num_tokens})"  # noqa: E501
         )
         # if exist requests that do not have previous batch, copy input_ids and draft_tokens
+        stager = self.step_input_stager
         if num_tokens > 0:
             input_ids = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
-            self.input_ids_cuda[:num_tokens].copy_(input_ids, non_blocking=True)
+            if stager is None or not stager.copy(self.input_ids_cuda[:num_tokens], input_ids):
+                self.input_ids_cuda[:num_tokens].copy_(input_ids, non_blocking=True)
 
         if num_draft_tokens > 0:
             draft_tokens = torch.tensor(draft_tokens, dtype=torch.int, pin_memory=prefer_pinned())
-            self.draft_tokens_cuda[: len(draft_tokens)].copy_(draft_tokens, non_blocking=True)
+            if stager is None or not stager.copy(
+                self.draft_tokens_cuda[: len(draft_tokens)], draft_tokens
+            ):
+                self.draft_tokens_cuda[: len(draft_tokens)].copy_(draft_tokens, non_blocking=True)
         if self._config.is_spec_decode and len(num_accepted_draft_tokens) > 0:
             num_accepted_draft_tokens = torch.tensor(
                 num_accepted_draft_tokens, dtype=torch.int, pin_memory=prefer_pinned()
             )
-            self.num_accepted_draft_tokens_cuda[: len(num_accepted_draft_tokens)].copy_(
-                num_accepted_draft_tokens, non_blocking=True
+            if stager is None or not stager.copy(
+                self.num_accepted_draft_tokens_cuda[: len(num_accepted_draft_tokens)],
+                num_accepted_draft_tokens,
+            ):
+                self.num_accepted_draft_tokens_cuda[: len(num_accepted_draft_tokens)].copy_(
+                    num_accepted_draft_tokens, non_blocking=True
+                )
+        if (
+            next_draft_tokens_device is not None
+            and stager is not None
+            and stager.overlap_inputs(
+                self,
+                new_tokens_device=new_tokens_device,
+                new_tokens_lens_device=new_tokens_lens_device,
+                next_draft_tokens_device=next_draft_tokens_device,
+                previous_batch_indices=previous_batch_indices,
+                previous_pos_indices=previous_pos_indices,
+                num_tokens=num_tokens,
+                num_draft_tokens=num_draft_tokens,
+                tokens_per_gen_step=self.get_runtime_tokens_per_gen_step(runtime_draft_len),
+                num_extend_requests=len(extend_requests) - len(extend_dummy_requests),
             )
-        if next_draft_tokens_device is not None:
+        ):
+            # The stager recorded every write of the branch below.
+            pass
+        elif next_draft_tokens_device is not None:
             # Initialize these two values to zeros
             self.previous_pos_id_offsets_cuda *= 0
             self.previous_kv_lens_offsets_cuda *= 0
@@ -3930,9 +4012,13 @@ class DecoderRunner(ScheduledModelRunner):
                 previous_pos_indices_host = torch.tensor(
                     previous_pos_indices, dtype=torch.int, pin_memory=prefer_pinned()
                 )
-                self.previous_pos_indices_cuda[0:previous_batch_tokens].copy_(
-                    previous_pos_indices_host, non_blocking=True
-                )
+                if stager is None or not stager.copy(
+                    self.previous_pos_indices_cuda[0:previous_batch_tokens],
+                    previous_pos_indices_host,
+                ):
+                    self.previous_pos_indices_cuda[0:previous_batch_tokens].copy_(
+                        previous_pos_indices_host, non_blocking=True
+                    )
 
                 # The order of requests in a batch: [context requests, generation requests]
                 # generation requests: ['requests that do not have previous batch', 'requests that
@@ -4031,14 +4117,23 @@ class DecoderRunner(ScheduledModelRunner):
                 )
             final_position_ids = self.mrope_position_ids_cuda[:, :, :total_num_tokens]
         else:
-            self.position_ids_cuda[:total_num_tokens].copy_(host_position_ids, non_blocking=True)
+            if stager is None or not stager.copy(
+                self.position_ids_cuda[:total_num_tokens], host_position_ids
+            ):
+                self.position_ids_cuda[:total_num_tokens].copy_(
+                    host_position_ids, non_blocking=True
+                )
             final_position_ids = self.position_ids_cuda[:total_num_tokens].unsqueeze(0)
 
         if enable_spec_decode:
-            self.gather_ids_cuda[: len(gather_ids)].copy_(
+            if stager is None or not stager.copy(
+                self.gather_ids_cuda[: len(gather_ids)],
                 torch.tensor(gather_ids, dtype=torch.int, pin_memory=prefer_pinned()),
-                non_blocking=True,
-            )
+            ):
+                self.gather_ids_cuda[: len(gather_ids)].copy_(
+                    torch.tensor(gather_ids, dtype=torch.int, pin_memory=prefer_pinned()),
+                    non_blocking=True,
+                )
 
         if self.mapping.has_cp_helix():
             # A non-None owned-count list is what arms
@@ -4154,6 +4249,22 @@ class DecoderRunner(ScheduledModelRunner):
                 mapping=self.mapping,
                 dist=self.dist,
             )
+        # A breakable-graph batch that will not replay must not be padded
+        # either: the eager path runs attention on attn_metadata.num_tokens
+        # (real) tokens while the rest of the model body keeps the padded
+        # length, which breaks any op joining the two (e.g. an attention
+        # output gate). Replay is off the table during warmup (graphs are not
+        # captured yet, and capture/BCG-warmup batches are created at exactly
+        # the bucket sizes, so they lose nothing) and for multimodal batches
+        # (the forward gate routes them eagerly because their fused
+        # inputs_embeds cannot enter a captured graph). Multimodal batches
+        # cannot reach this under attention DP: the engine-init validation
+        # rejects BREAKABLE for multimodal models with attention DP enabled.
+        prefill_backend_for_padding = self._config.prefill_cuda_graph_backend
+        if prefill_backend_for_padding == PrefillCudaGraphBackend.BREAKABLE and (
+            is_dummy or multimodal_params_list
+        ):
+            prefill_backend_for_padding = PrefillCudaGraphBackend.DISABLED
         (padded_num_tokens, can_run_prefill_cuda_graph, attn_all_rank_num_tokens) = (
             get_padding_params(
                 total_num_tokens,
@@ -4161,7 +4272,7 @@ class DecoderRunner(ScheduledModelRunner):
                 attn_all_rank_num_tokens,
                 dist=self.dist,
                 enable_attention_dp=self._config.enable_attention_dp,
-                prefill_cuda_graph_backend=self._config.prefill_cuda_graph_backend,
+                prefill_cuda_graph_backend=prefill_backend_for_padding,
                 prefill_cuda_graph_num_tokens=self._config.prefill_cuda_graph_num_tokens,
             )
         )
@@ -4232,8 +4343,12 @@ class DecoderRunner(ScheduledModelRunner):
             ]
             if context_prompt_lookahead is not None:
                 spec_metadata.populate_context_prompt_lookahead(context_prompt_lookahead)
+            if draft_context_keep_from is not None:
+                spec_metadata.draft_context_keep_from = draft_context_keep_from
             # No-op for non 1-model
             spec_metadata.populate_sampling_params_for_one_model(scheduled_requests.all_requests())
+            # Engagement counters of block verification, for every one-model drafter.
+            poll_block_verification_stats()
             spec_metadata.prepare()
             # One-model rejection: one-hot the stale draft_probs rows of gen
             # requests that produced no draft tokens this step, so the (possibly
@@ -4568,21 +4683,55 @@ class DecoderRunner(ScheduledModelRunner):
                     execution_requests.generation_requests,
                 )
 
-            inputs, gather_ids, runtime_draft_len = self._prepare_inputs(
-                execution_requests,
-                kv_cache_manager,
-                attn_metadata,
-                spec_metadata,
-                new_tensors_device,
-                cache_indirection_buffer,
-                resource_manager,
-                can_run_graph,
-                execution_promoted_context_ids,
-                use_lora_graph=use_lora_graph,
-                enable_spec_decode=enable_spec_decode,
-                runtime_draft_len=runtime_draft_len,
-                is_dummy=is_dummy,
-            )
+            # When the model declares a step-input stager and it accepts this
+            # step, the device writes that _prepare_inputs routes through
+            # ``step_input_stager`` are recorded, and stager.end() issues them
+            # right after it. Contract: StepInputStagerSource and
+            # StepInputStager in runtime_hooks.py.
+            stager = None
+            stager_source = self.runtime_hooks.step_input_stager
+            if stager_source is not None:
+                # Static inputs staged for a replay that never ran are stale:
+                # only this step's window may tell the replay to skip its copies.
+                self.cuda_graph_runner.staged_static_inputs = None
+                stager = stager_source.begin_if_eligible(
+                    self,
+                    execution_requests,
+                    attn_metadata,
+                    spec_metadata,
+                    new_tensors_device,
+                    graph_replay=(
+                        can_run_graph
+                        and not self.cuda_graph_runner.is_warmup_only
+                        and not self.cuda_graph_runner.needs_capture(key)
+                    ),
+                    is_dummy=is_dummy,
+                    enable_spec_decode=enable_spec_decode,
+                    promoted=bool(execution_promoted_context_ids),
+                )
+            try:
+                inputs, gather_ids, runtime_draft_len = self._prepare_inputs(
+                    execution_requests,
+                    kv_cache_manager,
+                    attn_metadata,
+                    spec_metadata,
+                    new_tensors_device,
+                    cache_indirection_buffer,
+                    resource_manager,
+                    can_run_graph,
+                    execution_promoted_context_ids,
+                    use_lora_graph=use_lora_graph,
+                    enable_spec_decode=enable_spec_decode,
+                    runtime_draft_len=runtime_draft_len,
+                    is_dummy=is_dummy,
+                )
+            except BaseException:
+                if stager is not None:
+                    stager.discard()
+                raise
+            if stager is not None:
+                stager.end(inputs)
+                self.cuda_graph_runner.staged_static_inputs = stager.static_inputs()
             if execution_promoted_context_ids:
                 self.iter_states["num_ctx_requests"] = scheduled_requests.num_context_requests
                 self.iter_states["num_ctx_tokens"] = sum(
@@ -4614,10 +4763,19 @@ class DecoderRunner(ScheduledModelRunner):
                         return breakable_runner.capture_model_body(forward_step)
 
                     num_tokens = inputs["input_ids"].shape[0]
+                    # Multimodal batches must not replay: the fused
+                    # inputs_embeds is a fresh tensor each step, and BCG
+                    # replay drops the body's arguments and re-reads only the
+                    # capture-time static buffers, so the image embeddings
+                    # would silently never enter the graph.
+                    has_multimodal_inputs = inputs.get("inputs_embeds") is not None or bool(
+                        inputs.get("multimodal_params")
+                    )
                     can_run_breakable_graph = (
                         breakable_runner is not None
                         and get_per_request_prefill_cuda_graph_flag()
                         and not gather_context_logits
+                        and not has_multimodal_inputs
                         and breakable_runner.has_graph(num_tokens)
                     )
                     if can_run_breakable_graph and not breakable_runner.is_warming_up:

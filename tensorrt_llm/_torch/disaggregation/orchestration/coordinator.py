@@ -10,7 +10,7 @@ reached through the ``interfaces`` Protocols.
 
 import os
 import time
-from typing import TYPE_CHECKING, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm._torch.disaggregation.base.transfer import get_unique_rid
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
@@ -26,6 +26,8 @@ from .admission import DisaggTransferAdmissionController
 from .interfaces import ActiveRequestRegistry, ExecutorEffects
 
 if TYPE_CHECKING:
+    import torch
+
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
 
 
@@ -77,6 +79,10 @@ class DisaggTransferCoordinator:
     disaggregation is off.
     """
 
+    # Class-level default, so a coordinator assembled without ``__init__``
+    # keeps the blocking receive fence.
+    _defer_unready_gen_receives = False
+
     def __init__(
         self,
         *,
@@ -91,6 +97,7 @@ class DisaggTransferCoordinator:
         draft_kv_cache_manager=None,
         admission_controller: Optional[DisaggTransferAdmissionController] = None,
         is_kv_manager_v2: bool = False,
+        defer_unready_gen_receives: bool = False,
     ) -> None:
         self._transceiver = transceiver
         self._transfers = transfer_manager
@@ -114,6 +121,19 @@ class DisaggTransferCoordinator:
         self._timed_out_ctx_cancelled_ids: Set[int] = set()
         self._timed_out_gen_cancelled_ids: Set[int] = set()
         self._inflight_cancel_unsupported_logged = False
+        # When a forward is still in flight at admission, as under the overlap
+        # scheduler, an asynchronous receive whose admission readiness event
+        # has not completed is published by a later poll instead of blocking
+        # the executor thread on that event.
+        self._defer_unready_gen_receives = defer_unready_gen_receives
+        # Prepared generation requests awaiting publication, in admission
+        # order, each with the readiness event its cache admission recorded.
+        self._unpublished_gen_receives: Dict[
+            int, Tuple[LlmRequest, Optional["torch.cuda.Event"]]
+        ] = {}
+        # Finished receives whose reuse commit try_finish_gen_receive deferred,
+        # for commit_deferred_gen_receives.
+        self._deferred_reuse_commits: List[LlmRequest] = []
 
     # -- loop head -----------------------------------------------------------
 
@@ -209,6 +229,8 @@ class DisaggTransferCoordinator:
         """Poll receive-side transfers and their timeouts; rank-synchronized."""
         if not uses_async_gen_transfer():
             return
+        if self._defer_unready_gen_receives:
+            self._publish_ready_gen_receives()
         # Gen-transfer status performs cross-rank consensus internally. Enter
         # it symmetrically; ranks with no ready local future contribute an
         # empty ready set.
@@ -252,6 +274,22 @@ class DisaggTransferCoordinator:
         # context side.
         for req in self._transfers.requests_in_transfer().values():
             flag_if_timed_out(req, "context")
+            # Warn-only: a KV-connector save still holding the request after its
+            # send completed. Releasing here would free pages under the save.
+            hold_start = getattr(req, "py_kv_connector_hold_start_time", None)
+            if (
+                req.py_kv_transfer_start_time is None
+                and hold_start is not None
+                and not getattr(req, "py_kv_connector_hold_warned", False)
+            ):
+                held_ms = (time.monotonic() - hold_start) * 1000
+                if held_ms > timeout_ms:
+                    req.py_kv_connector_hold_warned = True
+                    logger.warning(
+                        f"KV connector save still holds context request {req.py_request_id} "
+                        f"{held_ms:.0f}ms after its KV send completed (> kv_transfer_timeout_ms="
+                        f"{timeout_ms}ms); pages stay pinned until the save finishes"
+                    )
         for req in self._registry.active_requests():
             if req.is_disagg_generation_transmission_in_progress:
                 flag_if_timed_out(req, "generation")
@@ -326,7 +364,19 @@ class DisaggTransferCoordinator:
         start their KV receive in the configured transfer mode."""
         if not admitted:
             return
+        # Pipelined status rounds (TRTLLM_DISAGG_GEN_STATUS_PIPELINED): receives may start now (every rank admits the
+        # same requests), so the rounds run again until one shows no receive on any rank.
+        note_admission = getattr(self._transceiver, "note_gen_admission", None)
+        if note_admission is not None:
+            note_admission()
+        defer_unready = self._defer_unready_gen_receives and uses_async_gen_transfer()
+        # Take the admission readiness events first, so preparing resources
+        # does not block this thread on them; publication polls them instead.
+        fences = self._take_receive_fences(admitted) if defer_unready else {}
+        trace = getattr(self._transceiver, "trace_admission", None)
+        t_prep0 = time.perf_counter()
         self._effects.prepare_gen_resources(admitted)
+        t_prep1 = time.perf_counter()
 
         # gen_only_no_context has no CTX worker, so mark each request as
         # transmission-complete immediately.
@@ -344,15 +394,83 @@ class DisaggTransferCoordinator:
             self._check_transfer_errors("generation requests")
             return
 
-        for req in admitted:
-            self._transceiver.request_and_receive_async(req)
-
-        if self._transceiver.kv_transfer_timeout_ms is not None:
+        if defer_unready:
             for req in admitted:
-                if req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS:
-                    req.py_kv_transfer_start_time = time.monotonic()
+                self._unpublished_gen_receives[req.py_request_id] = (
+                    req,
+                    fences.get(req.py_request_id),
+                )
+            self._publish_ready_gen_receives()
+            # A request still waiting leaves DISAGG_GENERATION_INIT as well, so
+            # every admitted request ends in the same state on every rank and
+            # the scheduler does not admit it again.
+            for req in admitted:
+                if req.py_request_id in self._unpublished_gen_receives:
+                    req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        else:
+            for req in admitted:
+                self._transceiver.request_and_receive_async(req)
+            self._stamp_gen_transfer_start(admitted)
+        if trace is not None:
+            # TRTLLM_DISAGG_GEN_HANDOFF_TRACE: host time of this admission (resources, then receive starts).
+            trace(admitted, t_prep1 - t_prep0, time.perf_counter() - t_prep1)
 
         self.reap_gen_receives(0)
+
+    def _take_receive_fences(
+        self, requests: List[LlmRequest]
+    ) -> Dict[int, Optional["torch.cuda.Event"]]:
+        """Take each request's admission readiness event from the cache manager."""
+        take = getattr(self._kv_cache_manager, "take_disagg_receive_ready", None)
+        if take is None:
+            return {}
+        return {req.py_request_id: take(req) for req in requests}
+
+    def publish_ready_gen_receives(self) -> None:
+        """Rank-local, non-blocking: start each admitted receive whose admission
+        readiness event has completed.
+
+        The overlap loop calls this once the previous forward is known to be
+        done, so a receive admitted while that forward was in flight starts then
+        instead of at the next iteration's poll. No collective runs here; the
+        rank-synchronized status poll stays in ``reap_gen_receives``.
+        """
+        if self._defer_unready_gen_receives and self._unpublished_gen_receives:
+            self._publish_ready_gen_receives()
+
+    def _publish_ready_gen_receives(self) -> None:
+        """Start the asynchronous receive of each waiting request whose
+        admission readiness event has completed.
+
+        RDMA cannot observe stream ordering, so a destination is published
+        only after the event its admission recorded. The event is polled,
+        never waited on, so the next forward's host work stays overlapped with
+        the GPU; and it is never re-recorded, since a newer event would also
+        cover every later forward.
+        """
+        published = []
+        for request_id, (req, ready) in list(self._unpublished_gen_receives.items()):
+            if req.state not in (
+                LlmRequestState.DISAGG_GENERATION_INIT,
+                LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+            ):
+                # Failed or finished before publication; nothing to start.
+                del self._unpublished_gen_receives[request_id]
+                continue
+            if ready is not None and not ready.query():
+                continue
+            del self._unpublished_gen_receives[request_id]
+            self._transceiver.request_and_receive_async(req)
+            published.append(req)
+        self._stamp_gen_transfer_start(published)
+
+    def _stamp_gen_transfer_start(self, requests: List[LlmRequest]) -> None:
+        """Start the transfer-timeout clock of each receive now in flight."""
+        if self._transceiver.kv_transfer_timeout_ms is None:
+            return
+        for req in requests:
+            if req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS:
+                req.py_kv_transfer_start_time = time.monotonic()
 
     def poll_progress_when_idle(self) -> None:
         """Reap completed context KV transfers so their blocks can be freed.
@@ -389,22 +507,45 @@ class DisaggTransferCoordinator:
             if req.is_disagg_generation_transmission_complete
         ]
 
-    def try_finish_gen_receive(self, request: LlmRequest) -> bool:
+    def try_finish_gen_receive(self, request: LlmRequest, defer_commit: bool = False) -> bool:
         """Close out a completed KV receive and hand the request to generation.
 
         Returns False, touching nothing, when the request is no longer
         transmission-complete (batch-level preparation may have failed and
         terminated it). Errors from the transfer side propagate.
+
+        With ``defer_commit``, the received blocks' reuse commit waits for
+        ``commit_deferred_gen_receives``: the request itself never reads the
+        reuse tree, so the executor runs the commit's host work after the
+        step's forward is launched.
         """
         if not request.is_disagg_generation_transmission_complete:
             return False
         request.state = LlmRequestState.GENERATION_IN_PROGRESS
         # commit_blocks_for_reuse requires the position to be at the prompt end.
         request.context_current_position = request.prompt_len
-        self._transceiver.commit_blocks_for_reuse(request)
+        if defer_commit:
+            self._deferred_reuse_commits.append(request)
+        else:
+            self._transceiver.commit_blocks_for_reuse(request)
         request.py_kv_transfer_start_time = None
         request.py_kv_transfer_timed_out = False
         return True
+
+    def commit_deferred_gen_receives(self) -> None:
+        """Commit the blocks of the receives ``try_finish_gen_receive`` deferred.
+
+        A request no longer in generation at its prompt end (it finished or
+        was terminated since) is skipped; a skipped commit only keeps its
+        blocks out of the reuse tree.
+        """
+        pending, self._deferred_reuse_commits = self._deferred_reuse_commits, []
+        for request in pending:
+            if (
+                request.state == LlmRequestState.GENERATION_IN_PROGRESS
+                and request.context_current_position == request.prompt_len
+            ):
+                self._transceiver.commit_blocks_for_reuse(request)
 
     def send_completed_context(self, requests: List[LlmRequest]) -> None:
         """Start async KV sends for finished context-only requests."""
@@ -475,6 +616,22 @@ class DisaggTransferCoordinator:
                 # Past the context phase: writing the error state here is safe.
                 request.state = LlmRequestState.DISAGG_TRANS_ERROR
             self.release_transfer(request)
+            if request_id in self._transfers.requests_in_transfer():
+                # The transceiver's send is settled. What still holds the request is
+                # another claim (a KV-connector save). Stop the KV-transfer clock and
+                # clear a timeout flag the send may have collected before it
+                # completed: otherwise a slow save is reported as a "KV cache
+                # transfer timeout" and the legacy timeout path below force-releases
+                # the connector's claim while its thread may still be reading the
+                # pages. The
+                # connector's save has no deadline on this (non-ADP) path, so a
+                # warn-only clock (check_transfer_timeouts) reports a hold that runs
+                # past kv_transfer_timeout_ms; it never releases the claim.
+                request.py_kv_transfer_start_time = None
+                request.py_kv_transfer_timed_out = False
+                if self._transceiver.kv_transfer_timeout_ms is not None:
+                    request.py_kv_connector_hold_start_time = time.monotonic()
+                    request.py_kv_connector_hold_warned = False
 
         # Releases above may have changed the set of requests in transfer.
         requests_in_transfer = self._transfers.requests_in_transfer()
@@ -507,6 +664,10 @@ class DisaggTransferCoordinator:
     @nvtx_range("reap_gen_receives")
     def reap_gen_receives(self, at_least: int = 0) -> None:
         """Poll receive-side transfers; rank-synchronized inside the transceiver."""
+        # Admitted receives this rank has not published yet count as in flight (pipelined status rounds' busy bit).
+        set_pending = getattr(self._transceiver, "set_gen_pending_publication", None)
+        if set_pending is not None:
+            set_pending(bool(getattr(self, "_unpublished_gen_receives", None)))
         gen_status = self._transceiver.check_gen_transfer_status(at_least)
         if gen_status.cancelled_requests:
             user_canceled_ids = set(self._registry.canceled_request_ids())
@@ -628,6 +789,7 @@ class DisaggTransferCoordinator:
         """Drop per-request cancellation bookkeeping once the request is freed."""
         self._timed_out_ctx_cancelled_ids.discard(request_id)
         self._timed_out_gen_cancelled_ids.discard(request_id)
+        self._unpublished_gen_receives.pop(request_id, None)
 
     @nvtx_range("cancel_timed_out_gen_transfers")
     def _cancel_timed_out_gen_transfers(self) -> None:
@@ -811,11 +973,17 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     def receive_gen_init(self, admitted: List[LlmRequest]) -> None:
         return None
 
+    def publish_ready_gen_receives(self) -> None:
+        return None
+
     def completed_gen_receives(self, scheduled_batch: "ScheduledRequests") -> List[LlmRequest]:
         return []
 
-    def try_finish_gen_receive(self, request: LlmRequest) -> bool:
+    def try_finish_gen_receive(self, request: LlmRequest, defer_commit: bool = False) -> bool:
         return False
+
+    def commit_deferred_gen_receives(self) -> None:
+        return None
 
     def prepare_context_schedulable(self, new_requests: List[LlmRequest]) -> None:
         return None

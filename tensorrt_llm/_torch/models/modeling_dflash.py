@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
+import math
 from dataclasses import replace
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -18,6 +19,7 @@ try:
     from ..custom_ops import flashinfer_apply_rope_with_cos_sin_cache_inplace as _flashinfer_rope
 except ImportError:
     _flashinfer_rope = None
+from ..modules.logit_soft_cap import soft_capped_logits
 from ..pyexecutor.config_utils import _is_sliding_attention_layer, get_layer_attention_window
 from ..speculative.dflash_attention import (
     dflash_trtllm_gen_unavailability_reason,
@@ -26,8 +28,15 @@ from ..speculative.dflash_attention import (
     get_dflash_paged_append,
     get_dflash_trtllm_gen_ops,
 )
+from ..speculative.dflash_kv_storage import is_storage_only_dtype, to_kv_storage
 from ..speculative.interface import SpeculativeDecodingMode
-from .modeling_utils import FUSED_MODULE_COMPONENTS, get_model_architecture, register_draft_model
+from ..utils import maybe_compile
+from .modeling_utils import (
+    FUSED_MODULE_COMPONENTS,
+    get_model_architecture,
+    register_draft_model,
+    remove_weights,
+)
 
 
 def dspark_layer_window_size(
@@ -50,11 +59,24 @@ def dspark_layer_window_size(
     draft queries to the most recent ``swa_window`` context tokens plus the
     (nearby) draft block. Full-attention layers and drafters that do not enable
     the window keep flash-attn's default ``(-1, -1)`` (no window).
+
+    A drafter that enables ``use_swa`` while declaring *no* layer as
+    ``sliding_attention`` means the window on every layer. That is how the
+    windowed DFlash 2 drafters are exported -- ``layer_types`` is all
+    ``full_attention`` and the window lives in ``dflash_config`` -- and it is
+    the resolution the reference serving path applies to them. Reading those
+    ``layer_types`` literally would serve a windowed drafter with full
+    attention and silently lose acceptance, so the per-layer filter applies
+    only when the checkpoint actually distinguishes sliding layers from full
+    ones.
     """
     if not use_swa:
         return (-1, -1)
+    any_sliding = layer_types is not None and any(
+        str(layer_type) == "sliding_attention" for layer_type in layer_types
+    )
     if (
-        layer_types is not None
+        any_sliding
         and layer_idx < len(layer_types)
         and layer_types[layer_idx] != "sliding_attention"
     ):
@@ -171,6 +193,37 @@ def dflash2_walk_candidate_paths(
         realized[:, step] = scores
         predecessor = scores.argmax(-1).view(batch, 1, 1)
     return realized
+
+
+def dflash2_sample_candidate_paths(
+    edge_scores: torch.Tensor,
+    sample_step: Callable[[int, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Sample the scored lattice, scoring each step under the candidate drawn before it.
+
+    The selector is trained on the true previous token, so sampled blocks must not chain
+    through the argmax like :func:`dflash2_walk_candidate_paths`.
+
+    Args:
+        edge_scores: ``[B, K, top_k, top_k]`` from :func:`dflash2_score_edges`.
+        sample_step: ``(step, [B, top_k] scores) -> ([B] index, [B, top_k] probs drawn from)``.
+    Returns:
+        ``[B, K]`` drawn candidate indices and their ``[B, K, top_k]`` distributions.
+    """
+    batch, num_steps, top_k, _ = edge_scores.shape
+    chosen = edge_scores.new_empty(batch, num_steps, dtype=torch.long)
+    proposal = edge_scores.new_empty(batch, num_steps, top_k)
+    # Step 0 replicates the anchor across the predecessor axis, so any row works.
+    predecessor = torch.zeros(batch, 1, 1, dtype=torch.long, device=edge_scores.device)
+    for step in range(num_steps):
+        scores = edge_scores[:, step].gather(1, predecessor.expand(-1, 1, top_k)).squeeze(1)
+        index, probs = sample_step(step, scores)
+        # A degenerate row may yield an out-of-range draw; keep the next gather in bounds.
+        index = index.long().clamp(0, top_k - 1)
+        chosen[:, step] = index
+        proposal[:, step] = probs
+        predecessor = index.view(batch, 1, 1)
+    return chosen, proposal
 
 
 class DFlash2BlockConv(nn.Module):
@@ -312,6 +365,57 @@ class DFlash2CandidateSelector(nn.Module):
             gate,
             anchor_token_ids,
         )
+
+
+def resolve_draft_logit_transform(dflash_config: Dict) -> tuple[float, Optional[float]]:
+    """Return the ``(multiplier, softcap)`` a drafter's ``dflash_config`` declares.
+
+    A DFlash drafter scores tokens through the target's lm_head. When the target
+    scales and soft-caps its own logits (``output_multiplier``, then
+    ``final_logit_softcapping``), its drafters are trained on logits transformed
+    the same way, and their ``dflash_config`` repeats the two values, as vLLM and
+    SGLang read them. ``(1.0, None)`` means no transform; a softcap of 0 means none.
+    """
+    multiplier = dflash_config.get("output_multiplier")
+    softcap = dflash_config.get("final_logit_softcapping")
+    return (
+        1.0 if multiplier is None else float(multiplier),
+        float(softcap) if softcap else None,
+    )
+
+
+@maybe_compile(dynamic=True)
+def block_upper_triangle_fixup(
+    out: torch.Tensor,
+    lse_log2: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    scale: float,
+    later: torch.Tensor,
+) -> torch.Tensor:
+    """Fold each query's later block keys into a causal TRTLLM-Gen block result.
+
+    The paged kernel attends a draft block causally, so query i misses block keys
+    j > i; ``later[i, j]`` marks the ones to attend here, merged by log-sum-exp (the
+    kernel's LSE is base 2). ``q``/``out`` are [B, block, Hkv, G, D], ``k``/``v``
+    [B, block, Hkv, D] and ``lse_log2`` [B, block, Hkv, G]. MLADSparkForCausalLM
+    keeps its own inline copy with bf16 scores, pinned bit-exact by its tests.
+    """
+    # fp32 scores, as in the kernel's accumulator: bf16 rounding before softmax costs accuracy.
+    scores = torch.einsum("bihgd,bjhd->bihgj", q.float(), k.float()) * scale
+    scores = scores.masked_fill(~later[:, None, None, :], float("-inf"))
+    # A query with no later key has an all -inf row: NaN probabilities, weight 0.
+    probs = torch.softmax(scores, dim=-1).nan_to_num().to(v.dtype)
+    out_later = torch.einsum("bihgj,bjhd->bihgd", probs, v)
+    weight = torch.sigmoid(scores.logsumexp(-1) - lse_log2.float() * math.log(2.0))
+    return torch.lerp(out.float(), out_later.float(), weight.unsqueeze(-1)).to(out.dtype)
+
+
+def _context_only_draft(*args, **kwargs):
+    raise RuntimeError(
+        "A context-only server's DFlash drafter keeps only its context store and cannot draft."
+    )
 
 
 class DFlashForCausalLM(nn.Module):
@@ -461,6 +565,7 @@ class DFlashForCausalLM(nn.Module):
         self.block_size = dflash_config.get(
             "block_size", getattr(pretrained_config, "block_size", None)
         )
+        self.logit_multiplier, self.logit_softcap = resolve_draft_logit_transform(dflash_config)
         if dflash_attention_backend == "AUTO":
             dflash_attention_backend = self._resolve_auto_attention_backend()
         self.dflash_attention_backend = dflash_attention_backend
@@ -506,7 +611,8 @@ class DFlashForCausalLM(nn.Module):
         logger.info(
             f"DFlash draft model initialized with mask_token_id: {self.mask_token_id}, "
             f"target_layer_ids: {self.target_layer_ids}, block_size: {self.block_size}, "
-            f"attention_backend: {self.dflash_attention_backend}"
+            f"attention_backend: {self.dflash_attention_backend}, "
+            f"logit_multiplier: {self.logit_multiplier}, logit_softcap: {self.logit_softcap}"
         )
 
         # Sliding-window block decode (use_swa / swa_window_size). Kept in the
@@ -528,6 +634,15 @@ class DFlashForCausalLM(nn.Module):
             dspark_layer_window_size(self._use_swa, self._swa_window, layer_types, i)
             for i in range(num_draft_layers)
         ]
+        # Logged because the window is resolved from three places at once
+        # (use_swa, swa_window_size, layer_types) and a wrong resolution costs
+        # acceptance without raising: a serve that believes it is windowed has
+        # no other way to check.
+        logger.info(
+            f"DFlash draft attention windows: use_swa={self._use_swa}, "
+            f"swa_window_size={self._swa_window}, layer_types={layer_types}, "
+            f"resolved window_size per layer: {self._layer_windows}"
+        )
 
         # DFlash 2 (https://inco.ai/blog/dflash2/) keeps the DFlash block decode
         # and adds per-sublayer convolutions plus a pairwise candidate selector.
@@ -747,6 +862,25 @@ class DFlashForCausalLM(nn.Module):
     def has_candidate_selector(self) -> bool:
         return self.candidate_selector is not None
 
+    def apply_draft_logit_transform(self, logits: torch.Tensor) -> torch.Tensor:
+        """Scale and soft-cap draft logits the way the drafter was trained.
+
+        The multiplier, then ``softcap * tanh(logits / softcap)``, in FP32 and in
+        place. Neither changes a position's argmax, but the DFlash 2 selector adds
+        these logits to its pairwise scores and draft sampling reads them as a
+        distribution, so both depend on the scale.
+        """
+        if self.logit_multiplier == 1.0 and self.logit_softcap is None:
+            return logits
+        if self.logit_softcap is None:
+            return logits.float().mul_(self.logit_multiplier)
+        # One pass instead of the widening and four elementwise kernels, bit for
+        # bit (``x * 1.0`` is ``x``). An FP32 ``logits`` is transformed in place.
+        in_place = logits.dtype == torch.float32 and logits.is_contiguous()
+        return soft_capped_logits(
+            logits, self.logit_multiplier, self.logit_softcap, out=logits if in_place else None
+        )
+
     def select_candidate_path(
         self,
         block_logits: torch.Tensor,
@@ -758,9 +892,8 @@ class DFlashForCausalLM(nn.Module):
         """Restrict each block position's logits to the selector's chosen path.
 
         Writes ``-inf`` into ``block_logits`` everywhere except each position's
-        candidates, which carry the score row the walk realized. Argmax
-        therefore reproduces the walk, and sampling a row samples the
-        selector's own proposal distribution.
+        candidates, which carry the score row the walk realized, so argmax
+        reproduces the walk. Sampled drafts use :meth:`sample_candidate_path`.
 
         Args:
             block_logits: ``[B, K, vocab_size]`` full-vocab destination.
@@ -777,6 +910,25 @@ class DFlashForCausalLM(nn.Module):
         block_logits.fill_(float("-inf"))
         block_logits.scatter_(-1, candidate_ids, realized_scores.to(block_logits.dtype))
         return block_logits
+
+    def sample_candidate_path(
+        self,
+        candidate_ids: torch.Tensor,
+        unary_logits: torch.Tensor,
+        block_hidden_states: torch.Tensor,
+        anchor_token_ids: torch.Tensor,
+        sample_step: Callable[[int, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Sample a block through the selector; see :func:`dflash2_sample_candidate_paths`.
+
+        Returns the ``[B, K]`` draft tokens and their ``[B, K, top_k]`` distributions over
+        ``candidate_ids``.
+        """
+        edge_scores = self.candidate_selector(
+            candidate_ids, unary_logits, block_hidden_states, anchor_token_ids
+        )
+        chosen, proposal = dflash2_sample_candidate_paths(edge_scores, sample_step)
+        return candidate_ids.gather(-1, chosen.unsqueeze(-1)).squeeze(-1), proposal
 
     def _post_attention_gate(self, attn_output, gate_input, attn_mod, num_heads, head_dim):
         """Hook applied to the block-attention output before o_proj.
@@ -1002,6 +1154,31 @@ class DFlashForCausalLM(nn.Module):
         self.draft_model_full.model.embed_tokens = target_model.model.embed_tokens
         self.draft_model_full.lm_head = target_model.lm_head
         self.lm_head = target_model.lm_head
+
+    def prune_for_context_only(self) -> int:
+        """Drop the weights a context-only server's drafter never reads; return the bytes freed.
+
+        Its context pass only fills the drafter's context store, so the stacked K/V projection and
+        the RoPE cache are built and kept, while the drafter layers, the DFlash 2 block
+        convolutions and the candidate selector go. A draft step raises afterwards.
+        """
+        self._build_fused_kv_buffers()
+        self._get_cos_sin_cache()
+        modules = [self.model.layers] + [
+            getattr(self, name, None)
+            for name in ("attention_convs", "mlp_convs", "candidate_selector")
+        ]
+        modules = [m for m in modules if isinstance(m, nn.Module)]
+        freed = sum(
+            t.numel() * t.element_size()
+            for m in modules
+            for t in (*m.parameters(), *m.buffers())
+            if t.is_cuda
+        )
+        for m in modules:
+            remove_weights(m)
+        self.dflash_forward = _context_only_draft
+        return freed
 
     def precompute_context_kv(
         self,
@@ -1309,30 +1486,6 @@ class DFlashForCausalLM(nn.Module):
             window_size = swa_window
         return causal, window_size
 
-    def validate_block_attention_windows(self) -> None:
-        """Refuse windows the TRTLLM block-decode kernel cannot apply.
-
-        TRTLLM-Gen only implements sliding windows for causal masks: flashinfer
-        rejects ``causal=False`` with any finite ``window_left`` outright. A
-        non-causal windowed layer must therefore run on VANILLA or FA4, which
-        take a two-sided window.
-        """
-        if self.dflash_attention_backend != "TRTLLM":
-            return
-        num_layers = getattr(self.config, "num_hidden_layers", None)
-        if num_layers is None:
-            num_layers = len(self.model.layers)
-        for layer_idx in range(num_layers):
-            causal, (window_left, _) = self._resolve_block_attention(layer_idx)
-            if causal or window_left < 0:
-                continue
-            raise ValueError(
-                f"DFlash draft layer {layer_idx} attends non-causally within a "
-                f"{window_left + 1}-token sliding window. The TRTLLM DFlash "
-                "attention backend does not support non-causal sliding-window "
-                "attention. Use attention_backend=VANILLA or FA4."
-            )
-
     def _prepare_dflash_trtllm_gen_buffers(
         self,
         dtype: torch.dtype,
@@ -1355,6 +1508,10 @@ class DFlashForCausalLM(nn.Module):
             rotary_embedding_dim=0,
             fp8_context_fmha=False,
         )
+        # The non-causal window's decode returns its LSE; flashinfer carves those
+        # softmax stats (round_up(q_len, 256) float2 per head and request) plus a
+        # 1 MiB guard off the front of the workspace.
+        workspace_bytes += 8 * num_heads * max_batch_size * 256 * -(-block_size // 256) + (1 << 20)
         device = torch.device(device)
         is_capturing = torch.cuda.is_current_stream_capturing()
         if self._dflash_trtllm_gen_device != device:
@@ -1682,12 +1839,16 @@ class DFlashForCausalLM(nn.Module):
             causal, window_size = self._resolve_block_attention(layer_idx)
             if self.dflash_attention_backend == "TRTLLM":
                 layer_cache = ctx_kv_cache[layer_idx]
+                # An FP8 draft pool (dflash_kv_storage) stores the block's K/V
+                # with the saturating cast every context write uses.
                 trtllm_gen_ops.append_paged_kv_cache(
-                    append_key=k_noise_bshd.reshape(
-                        -1, num_kv_heads_per_rank, head_dim
+                    append_key=to_kv_storage(
+                        k_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim),
+                        layer_cache.dtype,
                     ).contiguous(),
-                    append_value=v_noise_bshd.reshape(
-                        -1, num_kv_heads_per_rank, head_dim
+                    append_value=to_kv_storage(
+                        v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim),
+                        layer_cache.dtype,
                     ).contiguous(),
                     batch_indices=append_batch_indices,
                     positions=append_positions,
@@ -1701,7 +1862,13 @@ class DFlashForCausalLM(nn.Module):
                 q_flat = Q_bshd.reshape(-1, num_heads_per_rank, head_dim)
                 out_flat = out.reshape(-1, num_heads_per_rank, head_dim)
                 window_left = window_size[0]
-                if causal:
+                # A non-causal window runs causally here, then takes each query's
+                # later block keys from block_upper_triangle_fixup.
+                fixup = not causal and window_left >= 0
+                lse = None
+                if fixup:
+                    lse = torch.empty(q_flat.shape[:2], dtype=torch.float32, device=out.device)
+                if causal or fixup:
                     trtllm_gen_ops.batch_decode_with_kv_cache(
                         query=q_flat,
                         kv_cache=(layer_cache[:, 0], layer_cache[:, 1]),
@@ -1724,8 +1891,27 @@ class DFlashForCausalLM(nn.Module):
                         uses_shared_paged_kv_idx=True,
                         bmm1_scale_log2=None,
                         multi_ctas_kv_counter_buffer=self._dflash_trtllm_gen_counters,
+                        lse=lse,
                     )
+                    if fixup:
+                        grouped = (B, block_size, num_kv_heads_per_rank, gqa_group_size)
+                        offsets = self._dflash_block_offsets
+                        out = block_upper_triangle_fixup(
+                            out_flat.view(*grouped, head_dim),
+                            lse.view(grouped),
+                            Q_bshd.reshape(*grouped, head_dim),
+                            k_noise_bshd,
+                            v_noise_bshd,
+                            head_dim**-0.5,
+                            (offsets[None, :] > offsets[:, None]).tril(window_size[1]),
+                        )
                 else:
+                    if is_storage_only_dtype(layer_cache.dtype):
+                        raise NotImplementedError(
+                            f"DFlash layer {layer_idx}: the trtllm-gen context attention of an "
+                            "unwindowed non-causal block does not read a "
+                            f"{layer_cache.dtype} draft KV pool"
+                        )
                     cum_seq_lens_q = torch.arange(
                         0,
                         (B + 1) * block_size,

@@ -17,9 +17,10 @@ l0_gb300_multi_gpus:
   tests:
   # One ordered sequence in one job: the cases share module-global rank state.
   - unittest/_torch/modeling_v2/comm
-  - accuracy/test_modeling_v2_deepseek_v3.py::TestModelingV2DeepseekR10528Nvfp4Sm103Dep4::test_gsm8k_identity_vs_mtp3
-  - accuracy/test_modeling_v2_deepseek_v3.py::TestModelingV2DeepseekR10528Nvfp4Sm103Dep4::test_mtp3_acceptance[modeling_v2]
-  - accuracy/test_modeling_v2_deepseek_v3.py::TestModelingV2DeepseekR10528Nvfp4Sm103Dep4::test_mtp3_acceptance[stock]
+  - accuracy/modeling_v2/test_musespark_open.py::TestModelingV2MuseSparkOpenNvfp4Tep4::test_dflash2_gsm8k_and_acceptance
+  - accuracy/modeling_v2/test_deepseek_v3.py::TestModelingV2DeepseekR10528Nvfp4Sm103Dep4::test_gsm8k_identity_vs_mtp3
+  - accuracy/modeling_v2/test_deepseek_v3.py::TestModelingV2DeepseekR10528Nvfp4Sm103Dep4::test_mtp3_acceptance[modeling_v2]
+  - accuracy/modeling_v2/test_deepseek_v3.py::TestModelingV2DeepseekR10528Nvfp4Sm103Dep4::test_mtp3_acceptance[stock]
   # Covers tests/unittest/_torch/attention/. Two sub-trees moved in here from elsewhere
   # under tests/unittest/_torch/ and have no entry of their own on any list, so this entry
   # is what picks them up:
@@ -50,6 +51,27 @@ l0_gb300_multi_gpus:
   - unittest/_torch/moe/test_moe_routing.py
   - unittest/_torch/modeling -k "modeling_llama"
   - unittest/_torch/modeling -k "modeling_gpt_oss"
+  # MuseSparkOpen decode-path fusions (random weights, no checkpoint): router
+  # projection, sorted top-8 routing, attention norm+gate, attention->FFN
+  # boundary (Triton and GB300 CTA-cluster kernels), pre-expert NVFP4 quant,
+  # router/quant overlap, the fusion opt-out switches, and the finalize module's
+  # single-process import and input-validation contracts. The finalize+all-reduce
+  # parity, stress and lifecycle files are deliberately NOT listed: they require
+  # an external 4- or 8-rank MPI launch and every case skips under single-process
+  # pytest.
+  - unittest/_torch/modeling/test_musespark_open_router_projection.py
+  - unittest/_torch/modeling/test_musespark_open_full_routing.py
+  - unittest/_torch/modeling/test_musespark_open_norm_gate.py
+  - unittest/_torch/modeling/test_musespark_open_boundary_fusion.py
+  - unittest/_torch/modeling/test_musespark_open_cluster_boundary.py
+  - unittest/_torch/modeling/test_musespark_open_pre_expert_quant.py
+  - unittest/_torch/modeling/test_musespark_open_moe_prepare_overlap.py
+  - unittest/_torch/modeling/test_musespark_open_fusion_switches.py
+  - unittest/_torch/modeling/test_musespark_open_finalize_local.py
+  # Opt-in layout/contract gates for the shared fused RMSNorm FP4 helper and
+  # the FlashInfer MoE provider (from the same fusion stack).
+  - unittest/_torch/modules/fused_ops/test_rmsnorm_fp4_quant_opt_in.py
+  - unittest/_torch/moe/test_flashinfer_moe_scale_layout.py
   # Kimi K3 speculative decoding: exact kernel-level verify parity (random
   # weights, no checkpoint).
   - unittest/_torch/modules/kimi_kda/test_kimi_kda_verify_parity.py

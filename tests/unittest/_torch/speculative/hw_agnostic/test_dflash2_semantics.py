@@ -23,10 +23,13 @@ from tensorrt_llm._torch.models.modeling_dflash import (
     DFlashForCausalLM,
     _is_dflash2_architecture,
     dflash2_grouped_conv,
+    dflash2_sample_candidate_paths,
     dflash2_score_edges,
     dflash2_walk_candidate_paths,
+    resolve_draft_logit_transform,
 )
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 
 # ---------------------------------------------------------------------------
 # Two-tap dynamic depthwise convolution
@@ -438,6 +441,118 @@ def test_global_top_k_rejects_a_width_it_cannot_interpret():
         )
 
 
+# ---------------------------------------------------------------------------
+# Sampled drafts (rejection sampling)
+# ---------------------------------------------------------------------------
+
+
+def _sampling_metadata(slot_ids, num_contexts=0, device="cpu", mode=None):
+    batch_size = num_contexts + B
+    return SimpleNamespace(
+        request_temperatures=torch.ones(batch_size, device=device),
+        request_top_ks=torch.zeros(batch_size, dtype=torch.int32, device=device),
+        request_top_ps=torch.ones(batch_size, device=device),
+        request_min_ps=torch.zeros(batch_size, device=device),
+        batch_slot_ids=slot_ids,
+        draft_probs=torch.full((8, K, VOCAB), 7.0, device=device),
+        draft_probs_last_dim=0,
+        advanced_sampling_mode=mode,
+        rng_draft_slot=lambda step: step,
+    )
+
+
+def test_sampled_walk_scores_each_step_under_the_drawn_candidate():
+    generator = torch.Generator().manual_seed(21)
+    edge_scores = torch.randn(B, K, TOP_K, TOP_K, generator=generator)
+    rows = []
+
+    def argmin_step(step, scores):
+        rows.append(scores)
+        return scores.argmin(-1), F.one_hot(scores.argmin(-1), TOP_K).float()
+
+    chosen, proposal = dflash2_sample_candidate_paths(edge_scores, argmin_step)
+
+    predecessor = torch.zeros(B, dtype=torch.long)
+    for step in range(K):
+        torch.testing.assert_close(rows[step], edge_scores[torch.arange(B), step, predecessor])
+        predecessor = chosen[:, step]
+    torch.testing.assert_close(proposal, F.one_hot(chosen, TOP_K).float())
+
+
+def test_sample_dflash2_block_stores_each_draft_with_its_proposal():
+    """Each gen request's draft_probs rows hold the distribution its tokens were drawn from:
+    the selector row under the previous draw, zero off the candidates."""
+    selector = _selector()
+    wrapper = _dflash2_wrapper(candidate_selector=selector)
+    generator = torch.Generator().manual_seed(26)
+    gen_logits = torch.randn(B, K, VOCAB, generator=generator)
+    hidden_states = torch.randn(B, K, HID, generator=generator)
+    anchors = torch.randint(VOCAB, (B,), generator=generator)
+    slot_ids = torch.tensor([6, 2, 5, 3])  # slot 6 belongs to the context request
+    spec_metadata = _sampling_metadata(slot_ids, num_contexts=1)
+
+    def sampler(mode, scores, *params, seed, offset):  # CPU stand-in for the seeded sampler
+        probs = scores.softmax(-1)
+        return torch.multinomial(probs, 1, generator=generator).squeeze(-1), probs
+
+    with (
+        patch.object(DFlashWorker, "_rng_state_per_request", return_value=(None, None)),
+        patch.object(DFlashWorker, "_sample_from_logits_with_probs", staticmethod(sampler)),
+    ):
+        tokens, vocab_size = _worker()._sample_dflash2_block(
+            wrapper, gen_logits, hidden_states, anchors, spec_metadata, 1, 1 + B
+        )
+
+    unary, candidate_ids = torch.topk(gen_logits, TOP_K, dim=-1)
+    is_drawn = candidate_ids == tokens[..., None]
+    assert vocab_size == spec_metadata.draft_probs_last_dim == VOCAB
+    assert is_drawn.any(-1).all()
+    edge_scores = selector(candidate_ids, unary, hidden_states, anchors)
+    predecessors = F.pad(is_drawn.int().argmax(-1)[:, :-1], (1, 0))
+    rows = edge_scores.gather(2, predecessors[..., None, None].expand(-1, -1, 1, TOP_K))
+    expected = torch.zeros(B, K, VOCAB).scatter_(-1, candidate_ids, rows.squeeze(2).softmax(-1))
+    torch.testing.assert_close(spec_metadata.draft_probs[slot_ids[1:]], expected)
+    assert (spec_metadata.draft_probs[[0, 1, 4, 6, 7]] == 7.0).all()  # other slots untouched
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph capture needs CUDA")
+def test_sample_dflash2_block_captures_in_a_cuda_graph_with_nan_padding_rows():
+    selector = _selector().cuda()
+    wrapper = _dflash2_wrapper(candidate_selector=selector)
+    generator = torch.Generator().manual_seed(28)
+    gen_logits = torch.randn(B, K, VOCAB, generator=generator).cuda()
+    hidden_states = torch.randn(B, K, HID, generator=generator).cuda()
+    hidden_states[0] = float("nan")  # a CUDA-graph padding request
+    anchors = torch.randint(VOCAB, (B,), generator=generator).cuda()
+    slot_ids = torch.tensor([2, 5, 3], device="cuda")
+    spec_metadata = _sampling_metadata(slot_ids, device="cuda", mode=AdvancedSamplingMode.FULL)
+    rng = (torch.arange(1, B + 1, device="cuda"), torch.zeros(B, dtype=torch.int64, device="cuda"))
+
+    def sample_block():
+        return _worker()._sample_dflash2_block(
+            wrapper, gen_logits, hidden_states, anchors, spec_metadata, 0, B
+        )
+
+    graph = torch.cuda.CUDAGraph()
+    with patch.object(DFlashWorker, "_rng_state_per_request", return_value=rng):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            sample_block()  # warm up outside the graph
+        torch.cuda.current_stream().wait_stream(stream)
+        with torch.cuda.graph(graph):
+            tokens, _ = sample_block()
+    spec_metadata.draft_probs.fill_(7.0)
+    graph.replay()
+
+    _, candidate_ids = torch.topk(gen_logits, TOP_K, dim=-1)
+    stored = spec_metadata.draft_probs[slot_ids]
+    ones = torch.ones(B, K, device="cuda")
+    assert (candidate_ids == tokens[..., None]).any(-1).all()
+    torch.testing.assert_close(stored.sum(-1), ones)
+    torch.testing.assert_close(stored.gather(-1, candidate_ids).sum(-1), ones)
+
+
 def _bind_drafter(is_dflash2: bool, d2t):
     """Bind a drafter whose backbone carries ``d2t`` to a fresh worker."""
     worker = _worker()
@@ -550,19 +665,6 @@ def _mask_wrapper(
     return wrapper
 
 
-def _all_sliding_config(sliding_window, num_layers=2, **overrides):
-    config = dict(
-        is_causal=False,
-        num_hidden_layers=num_layers,
-        layer_types=["sliding_attention"] * num_layers,
-        sliding_window=sliding_window,
-        use_sliding_window=True,
-        max_window_layers=num_layers,
-    )
-    config.update(overrides)
-    return SimpleNamespace(**config)
-
-
 def test_released_drafter_attention_is_non_causal_and_symmetrically_windowed():
     """The released config declares is_causal=false with all-sliding layers;
     read as causal it would mask the block's own future positions."""
@@ -622,44 +724,96 @@ def test_is_causal_is_ignored_for_a_plain_dflash_drafter():
 
 
 # ---------------------------------------------------------------------------
-# TRTLLM block-decode backend: no non-causal sliding window
+# use_swa windows
 # ---------------------------------------------------------------------------
 
 
-def test_released_drafter_window_runs_on_two_sided_backends():
-    """VANILLA and FA4 hand both window bounds to their kernels."""
-    for backend in ("VANILLA", "FA4"):
-        _mask_wrapper(_all_sliding_config(2048), backend=backend).validate_block_attention_windows()
-
-
-def test_trtllm_backend_rejects_the_released_drafter_window():
-    """flashinfer's trtllm-gen context kernel refuses causal=False with any
-    finite window_left, so the released non-causal 2048 window cannot run."""
-    wrapper = _mask_wrapper(_all_sliding_config(2048), backend="TRTLLM")
-    with pytest.raises(ValueError, match="non-causally within a 2048-token sliding window"):
-        wrapper.validate_block_attention_windows()
-
-
-def test_trtllm_backend_accepts_causal_or_unwindowed_layers():
-    # A causal sliding window is supported by the kernel.
-    _mask_wrapper(
-        _all_sliding_config(4, is_causal=True), backend="TRTLLM"
-    ).validate_block_attention_windows()
-    # No window at all, either.
-    _mask_wrapper(
-        SimpleNamespace(num_hidden_layers=2, layer_types=["full_attention"] * 2),
-        backend="TRTLLM",
-    ).validate_block_attention_windows()
-
-
-def test_trtllm_window_check_reads_the_use_swa_override():
-    """A use_swa window replaces the checkpoint-inferred one in the block
-    decode, so the check must resolve the same window the forward uses."""
+def test_block_decode_window_reads_the_use_swa_override():
+    """A use_swa window replaces the checkpoint-inferred one in the block decode."""
     config = SimpleNamespace(num_hidden_layers=2, layer_types=["full_attention"] * 2)
     wrapper = _mask_wrapper(config, backend="TRTLLM", layer_windows=[(3, 3), (3, 3)])
     assert wrapper._resolve_block_attention(0) == (False, (3, 3))
-    with pytest.raises(ValueError, match="draft layer 0"):
-        wrapper.validate_block_attention_windows()
+
+
+# ---------------------------------------------------------------------------
+# Drafter logit transform: dflash_config output_multiplier, then
+# final_logit_softcapping, as the target applies to its own logits
+# ---------------------------------------------------------------------------
+
+# The Muse Spark Open target's transform, which its DFlash 2 drafters repeat.
+MUSESPARK_LOGIT_TRANSFORM = {
+    "output_multiplier": 0.17677669529663687,
+    "final_logit_softcapping": 20.0,
+}
+
+
+def _transform_wrapper(dflash_config):
+    wrapper = DFlashForCausalLM.__new__(DFlashForCausalLM)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.logit_multiplier, wrapper.logit_softcap = resolve_draft_logit_transform(dflash_config)
+    return wrapper
+
+
+def test_logit_transform_is_off_unless_the_config_declares_it():
+    assert resolve_draft_logit_transform({}) == (1.0, None)
+    assert resolve_draft_logit_transform({"final_logit_softcapping": 0}) == (1.0, None)
+    logits = torch.randn(3, VOCAB)
+    assert _transform_wrapper({}).apply_draft_logit_transform(logits) is logits
+
+
+def test_logit_transform_scales_then_soft_caps_in_fp32():
+    logits = torch.tensor([[-400.0, -30.0, 0.0, 30.0, 400.0]], dtype=torch.bfloat16)
+    transformed = _transform_wrapper(MUSESPARK_LOGIT_TRANSFORM).apply_draft_logit_transform(logits)
+    expected = 20.0 * torch.tanh(logits.float() * 0.17677669529663687 / 20.0)
+    assert transformed.dtype == torch.float32
+    torch.testing.assert_close(transformed, expected)
+    assert transformed.abs().max() < 20.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_logit_transform_on_cuda_is_the_torch_chain_bitwise(dtype):
+    # Every BF16 value (as BF16, or widened to an FP32 input that is transformed
+    # in place, as the built-in chain did).
+    bits = torch.arange(-(2**15), 2**15, dtype=torch.int32).to(torch.int16)
+    logits = bits.view(torch.bfloat16).reshape(64, 1024).cuda().to(dtype)
+    multiplier = MUSESPARK_LOGIT_TRANSFORM["output_multiplier"]
+    cap = MUSESPARK_LOGIT_TRANSFORM["final_logit_softcapping"]
+    expected = cap * torch.tanh(logits.float() * multiplier / cap)
+
+    transformed = _transform_wrapper(MUSESPARK_LOGIT_TRANSFORM).apply_draft_logit_transform(logits)
+
+    assert transformed.dtype == torch.float32
+    assert (transformed is logits) == (dtype == torch.float32)
+    nan = torch.isnan(expected)
+    assert torch.equal(torch.isnan(transformed), nan)
+    assert torch.equal(transformed[~nan].view(torch.int32), expected[~nan].view(torch.int32))
+
+
+def test_logit_transform_decides_the_selector_walk():
+    """The transform keeps every position's argmax, but the selector adds the
+    drafter logits to its pairwise scores, so their scale picks the path."""
+    # One request, one position, two candidates. The unary logits prefer
+    # candidate 0 by 2.0; the pairwise term favors candidate 1 by 1.0.
+    candidate_ids = torch.tensor([[[0, 1]]])
+    anchor = torch.tensor([2])
+    predecessor = torch.zeros(VOCAB, 1)
+    predecessor[2] = 1.0
+    successor = torch.zeros(VOCAB, 1)
+    successor[1] = 1.0
+    gate = torch.ones(1, 1, 1)
+    raw_unary = torch.tensor([[[10.0, 8.0]]])
+
+    def walk(unary):
+        scores = dflash2_score_edges(predecessor, successor, candidate_ids, unary, gate, anchor)
+        return int(dflash2_walk_candidate_paths(candidate_ids, scores)[0, 0].argmax())
+
+    transformed = _transform_wrapper(MUSESPARK_LOGIT_TRANSFORM).apply_draft_logit_transform(
+        raw_unary.clone()
+    )
+    assert int(transformed[0, 0].argmax()) == int(raw_unary[0, 0].argmax()) == 0
+    assert walk(raw_unary) == 0
+    assert walk(transformed) == 1
 
 
 # ---------------------------------------------------------------------------

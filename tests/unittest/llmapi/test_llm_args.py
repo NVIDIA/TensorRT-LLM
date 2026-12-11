@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 import math
 import re
 import tempfile
@@ -303,8 +304,17 @@ def test_rejection_sampling_still_gated_on_context_parallel():
 @pytest.mark.parametrize("backend",
                          ["DEFAULT", "UCX", "NIXL", "MOONCAKE", "MPI"])
 @pytest.mark.parametrize("dict_config", [False, True])
+@pytest.mark.parametrize("shared", ["0", None])
 def test_dflash_disagg_warns_about_degraded_acceptance(
-        tmp_path: Path, backend: str, dict_config: bool) -> None:
+        tmp_path: Path, backend: str, dict_config: bool, shared: str | None,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # Warns only when the draft KV is not shared with the target's manager
+    # (disagg_shares_draft_kv): unset, an AUTO/TRTLLM drafter shares it, so its
+    # prompt window travels with the target KV and acceptance is not degraded.
+    if shared is None:
+        monkeypatch.delenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", shared)
     speculative_config = DFlashDecodingConfig(max_draft_len=2,
                                               use_rejection_sampling=False)
     cache_transceiver_config = CacheTransceiverConfig(backend=backend)
@@ -321,8 +331,9 @@ def test_dflash_disagg_warns_about_degraded_acceptance(
     # Accepted, not rejected: the configuration runs, only acceptance suffers.
     assert isinstance(args.speculative_config, DFlashDecodingConfig)
     assert args.cache_transceiver_config.backend == backend
-    assert any("DFlash acceptance is degraded" in call.args[0]
-               for call in warning.call_args_list)
+    degraded = any("DFlash acceptance is degraded" in call.args[0]
+                   for call in warning.call_args_list)
+    assert degraded == (shared == "0")
 
 
 @pytest.mark.cpu_only
@@ -787,6 +798,31 @@ class TestModelDefaults:
         assert "enable_block_reuse" in error_str or "max_tokens" in error_str
 
 
+@pytest.fixture
+def tllm_caplog(caplog):
+    """Let ``caplog`` see tensorrt_llm logger records.
+
+    The TRT-LLM logger is a named Python logger with ``propagate = False`` and
+    a default minimum severity of "error", so caplog captures nothing unless
+    both are relaxed. Restored afterwards.
+    """
+    from tensorrt_llm.logger import logger as tllm_logger
+    py_logger = logging.getLogger(tllm_logger.PREFIX)
+    old_propagate = py_logger.propagate
+    old_py_level = py_logger.level
+    old_min_severity = tllm_logger._min_severity
+    py_logger.propagate = True
+    py_logger.setLevel(logging.WARNING)
+    tllm_logger._min_severity = "warning"
+    caplog.set_level(logging.WARNING, logger=tllm_logger.PREFIX)
+    try:
+        yield caplog
+    finally:
+        py_logger.propagate = old_propagate
+        py_logger.setLevel(old_py_level)
+        tllm_logger._min_severity = old_min_severity
+
+
 @pytest.mark.cpu_only
 class TestKvCacheManagerV2AutoResolution:
     """Test model preferences for the KV cache manager version."""
@@ -802,6 +838,16 @@ class TestKvCacheManagerV2AutoResolution:
         @classmethod
         def get_preferred_kv_cache_manager_version(cls, pretrained_config=None):
             return "V1"
+
+    class _RequireV2:
+
+        @classmethod
+        def get_preferred_kv_cache_manager_version(cls, pretrained_config=None):
+            return "V2"
+
+        @classmethod
+        def requires_kv_cache_manager_v2(cls, pretrained_config=None):
+            return True
 
     @pytest.mark.parametrize(
         "kind,dtype,checkpoint_dtype,backend,setting,expected",
@@ -917,6 +963,101 @@ class TestKvCacheManagerV2AutoResolution:
         _resolve_kv_cache_manager_v2_auto(llm_args, self._PreferV2)
 
         assert llm_args.kv_cache_config.use_kv_cache_manager_v2 is True
+
+    @staticmethod
+    def _warnings(caplog):
+        return [
+            r.getMessage() for r in caplog.records
+            if r.levelno >= logging.WARNING
+        ]
+
+    def test_disagg_demotion_warns(self, tllm_caplog):
+        """Arm 1 (disagg outside NIXL + Python transceiver) must be loud."""
+        llm_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            cache_transceiver_config=CacheTransceiverConfig(
+                backend="NIXL", transceiver_runtime="CPP"),
+        )
+        # TorchLlmArgs construction warns on its own (gpus_per_node); only the
+        # resolver call is under test.
+        tllm_caplog.clear()
+
+        assert _resolve_kv_cache_manager_v2_auto(llm_args,
+                                                 self._PreferV2) is False
+
+        messages = self._warnings(tllm_caplog)
+        assert len(messages) == 1, messages
+        message = messages[0]
+        assert "disaggregated-serving arm" in message
+        assert "_PreferV2" in message
+        assert "transceiver_runtime='CPP'" in message
+        assert "backend='NIXL'" in message
+        assert "kv_cache_config.use_kv_cache_manager_v2=True" in message
+
+    @pytest.mark.parametrize(
+        "cache_transceiver_config",
+        [
+            pytest.param(None, id="aggregated"),
+            pytest.param(CacheTransceiverConfig(backend="NIXL",
+                                                transceiver_runtime="PYTHON"),
+                         id="disagg-nixl-python"),
+        ],
+    )
+    def test_no_warning_when_v2_preference_is_kept(self, tllm_caplog,
+                                                   cache_transceiver_config):
+        """No demotion, no warning."""
+        llm_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            cache_transceiver_config=cache_transceiver_config)
+        tllm_caplog.clear()
+
+        assert _resolve_kv_cache_manager_v2_auto(llm_args,
+                                                 self._PreferV2) is True
+        assert self._warnings(tllm_caplog) == []
+
+    @pytest.mark.parametrize(
+        "cache_transceiver_config",
+        [
+            pytest.param(None, id="aggregated"),
+            pytest.param(CacheTransceiverConfig(backend="NIXL",
+                                                transceiver_runtime="PYTHON"),
+                         id="disagg-nixl-python"),
+        ],
+    )
+    def test_required_v2_resolves_on_supported_routes(
+            self,
+            cache_transceiver_config: CacheTransceiverConfig | None) -> None:
+        llm_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            cache_transceiver_config=cache_transceiver_config)
+
+        assert _resolve_kv_cache_manager_v2_auto(llm_args,
+                                                 self._RequireV2) is True
+        assert llm_args.kv_cache_config.use_kv_cache_manager_v2 is True
+
+    @pytest.mark.parametrize(("backend", "runtime"), [
+        pytest.param("NIXL", "CPP", id="nixl-cpp"),
+        pytest.param("UCX", "PYTHON", id="ucx-python"),
+    ])
+    def test_required_v2_refuses_incompatible_disagg(self, backend: str,
+                                                     runtime: str) -> None:
+        """A required V2 is refused on the demotion arm, never demoted."""
+        llm_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            cache_transceiver_config=CacheTransceiverConfig(
+                backend=backend, transceiver_runtime=runtime),
+        )
+
+        with pytest.raises(ValueError, match="requires KV cache manager v2"):
+            _resolve_kv_cache_manager_v2_auto(llm_args, self._RequireV2)
+
+    def test_required_v2_rejects_explicit_v1(self):
+        llm_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=False))
+
+        with pytest.raises(ValueError, match="use_kv_cache_manager_v2=False"):
+            _resolve_kv_cache_manager_v2_auto(llm_args, self._RequireV2)
 
     @pytest.mark.parametrize(("user_setting", "model_cls"), [
         pytest.param(False, _PreferV2, id="explicit-v1"),
@@ -4018,6 +4159,8 @@ def test_kv_cache_compression_config_dispatches_by_algorithm():
         "skip_rope_quantization": False,
         "nvfp4_residual_dim": 64,
         "scale_checkpoint_path": None,
+        "global_scale": "identity",
+        "uncompressed_layer_types": [],
     }
     assert not cold_config.changes_physical_kv_length
     assert cold_config.supports_block_reuse()

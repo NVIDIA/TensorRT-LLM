@@ -177,9 +177,12 @@ class BaseReasoningParser(ABC):
         raise NotImplementedError
 
     def finish(self) -> ReasoningParserResult:
-        """Called when the stream ends. Subclasses may override to flush
-        buffered state or reclassify accumulated content. The default
-        implementation returns an empty result."""
+        """Handle the end of the stream.
+
+        Subclasses may override to flush buffered state or reclassify
+        accumulated content. The default implementation returns an empty
+        result.
+        """
         return ReasoningParserResult()
 
 
@@ -210,8 +213,8 @@ class IdentityReasoningParser(BaseReasoningParser):
 @register_reasoning_parser("minimax_m2", reasoning_at_start=True)
 @register_reasoning_parser("minimax_m2_append_think", reasoning_at_start=True)
 class DeepSeekR1Parser(BaseReasoningParser):
-    """
-    Reasoning parser for DeepSeek-R1. Reasoning format: <think>(.*)</think>.
+    r"""Reasoning parser for DeepSeek-R1, format ``<think>(.*)</think>``.
+
     Since the latest official tokenizer_config.json initially adds "<think>\\n" at the end of the prompt
     (https://huggingface.co/deepseek-ai/DeepSeek-R1/blob/main/tokenizer_config.json),
     treat all the text before the </think> tag as `reasoning_content` and the text after as `content`.
@@ -577,6 +580,7 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "kimi_k3": "kimi_k3",
     "minimax_m3": "minimax_m3",
     "minimax_m3_vl": "minimax_m3",
+    "musespark_open_omni": "musespark",
 }
 
 _QWEN3_MODEL_TYPES = frozenset({
@@ -702,11 +706,13 @@ class NemotronV3ReasoningParser(DeepSeekR1Parser):
 
     def _maybe_swap_content(
             self, result: ReasoningParserResult) -> ReasoningParserResult:
-        """When force_nonempty_content is set and content is empty, move
-        reasoning_content into content so the response always has content.
+        """Move reasoning_content into content when content came out empty.
 
-        Whitespace-only content (e.g. a newline after the closing think tag) is
-        treated as empty so the swap still runs (NVBug 6060281)."""
+        Only when force_nonempty_content is set, so the response always has
+        content. Whitespace-only content (e.g. a newline after the closing
+        think tag) is treated as empty so the swap still runs
+        (NVBug 6060281).
+        """
         content = result.content or ""
         if self._force_nonempty_content and not content.strip(
         ) and result.reasoning_content:
@@ -715,15 +721,17 @@ class NemotronV3ReasoningParser(DeepSeekR1Parser):
         return result
 
     def parse_delta(self, delta_text: str) -> ReasoningParserResult:
-        """Wraps the parent parse_delta to also treat `<tool_call>` as an
-        implicit end-of-reasoning marker.  When the model omits `</think>`
-        before generating a tool call, the tag would otherwise be absorbed
-        into reasoning_content and the downstream tool parser would never
-        see it (NVBug 6082303).
+        """Treat `<tool_call>` as an implicit end-of-reasoning marker.
+
+        Wraps the parent parse_delta. When the model omits `</think>` before
+        generating a tool call, the tag would otherwise be absorbed into
+        reasoning_content and the downstream tool parser would never see it
+        (NVBug 6082303).
 
         `<tool_call>` is a special token that always arrives as a single
         atomic delta, so we only need to check `delta_text` (not the
-        parent's internal buffer)."""
+        parent's internal buffer).
+        """
         if (self.in_reasoning and self._tool_call_start in delta_text
                 and self.reasoning_end not in self._buffer):
             remaining = self._buffer
@@ -759,7 +767,8 @@ class NemotronV3ReasoningParser(DeepSeekR1Parser):
         as reasoning_content since we are still in reasoning mode.
 
         If the closing tag was already found (or reasoning was never
-        entered), flushes any remaining buffer as content."""
+        entered), flushes any remaining buffer as content.
+        """
         if self.in_reasoning and not self._found_closing_tag:
             remaining = self._buffer
             self._buffer = ""
@@ -1232,3 +1241,10 @@ class KimiK3ReasoningParser(BaseReasoningParser):
                 return ReasoningParserResult(content=remaining)
         # Header fragments and structural-gap text are dropped.
         return ReasoningParserResult()
+
+
+# Model-specific parsers live in tensorrt_llm.llmapi.reasoning; importing the
+# module runs its register_reasoning_parser decorators, and the name is
+# re-exported here so callers can import every parser from this module.
+from tensorrt_llm.llmapi.reasoning.musespark import (  # noqa: E402,F401  isort: skip
+    MuseSparkReasoningParser)

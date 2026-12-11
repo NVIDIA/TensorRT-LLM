@@ -26,6 +26,7 @@ import socket
 import subprocess  # nosec B404
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from importlib.util import find_spec
@@ -50,7 +51,8 @@ from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      apply_config_overrides,
                                                      parse_config_overrides)
 from tensorrt_llm.commands._serve_stability import stability_option
-from tensorrt_llm.commands.mooncake import mooncake_master, mooncake_pool_report
+from tensorrt_llm.commands.mooncake import (mooncake_donor, mooncake_master,
+                                            mooncake_pool_report)
 from tensorrt_llm.commands.utils import (collect_explicit_cli_keys,
                                          get_is_diffusion_only_model)
 from tensorrt_llm.executor.utils import MAX_NUM_FRONTENDS, LlmLauncherEnvs
@@ -524,6 +526,90 @@ def _provision_kv_cache_pool(llm_args: dict,
         yield
 
 
+# Every Nth periodic-GC tick logs at INFO; the others log at DEBUG.
+_SERVER_GC_INFO_EVERY_N_TICKS = 60
+
+
+def _start_periodic_gc_if_requested(
+        stop_event: Optional[threading.Event] = None
+) -> Optional[threading.Thread]:
+    """Start a periodic cyclic-GC thread when automatic GC is disabled.
+
+    ``TRTLLM_SERVER_DISABLE_GC=1`` turns off automatic cyclic GC so a
+    collection never pauses the event loop, but then reference cycles created
+    while serving (for example the Jinja render context of every chat template
+    render) are never freed. ``TRTLLM_SERVER_GC_COLLECT_INTERVAL_S`` (float
+    seconds; unset, empty or 0 means off) starts one daemon thread that runs
+    ``gc.collect(TRTLLM_SERVER_GC_COLLECT_GENERATION)`` (0..2, default 1) every
+    interval. It only acts when ``TRTLLM_SERVER_DISABLE_GC=1``; otherwise
+    automatic GC already reclaims cycles.
+
+    A tick frees the cycles in the collected generations that died before it.
+    Objects still alive at a tick are promoted to the next older generation;
+    with generation 1 that is the oldest one, which only a generation-2
+    collection revisits, so a cycle that dies after surviving a tick stays.
+
+    Args:
+        stop_event: Stops the thread when set. The server never sets it; the
+            thread is a daemon and ends with the process.
+
+    Returns:
+        The started thread, or None when the collector is off.
+
+    Raises:
+        ValueError: If either variable is set to an invalid value while
+            ``TRTLLM_SERVER_DISABLE_GC=1``; otherwise they are not read.
+    """
+    if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") != "1":
+        return None
+    interval_str = os.getenv("TRTLLM_SERVER_GC_COLLECT_INTERVAL_S", "").strip()
+    generation_str = os.getenv("TRTLLM_SERVER_GC_COLLECT_GENERATION",
+                               "").strip()
+    try:
+        interval_s = float(interval_str) if interval_str else 0.0
+    except ValueError:
+        interval_s = float("nan")
+    if not (0.0 <= interval_s < float("inf")):
+        raise ValueError(
+            "TRTLLM_SERVER_GC_COLLECT_INTERVAL_S must be a finite number of "
+            f"seconds >= 0 (0 = off), got {interval_str!r}")
+    if generation_str not in ("", "0", "1", "2"):
+        raise ValueError("TRTLLM_SERVER_GC_COLLECT_GENERATION must be 0, 1 or "
+                         f"2, got {generation_str!r}")
+    generation = int(generation_str) if generation_str else 1
+
+    if interval_s == 0.0:
+        return None
+    if stop_event is None:
+        stop_event = threading.Event()
+
+    def _collect_loop() -> None:
+        tick = 0
+        # Sleep first. GC is disabled only after the LLM and the server are
+        # built, so everything allocated before that went through automatic
+        # GC; the young generations fill only from what runs after it (the
+        # uvicorn start-up, then serving). An immediate collection would find
+        # almost nothing, and the first tick after one interval is as small as
+        # any later one.
+        while not stop_event.wait(interval_s):
+            start = time.perf_counter()
+            collected = gc.collect(generation)
+            elapsed_ms = (time.perf_counter() - start) * 1e3
+            tick += 1
+            is_info_tick = tick % _SERVER_GC_INFO_EVERY_N_TICKS == 0
+            log = logger.info if is_info_tick else logger.debug
+            log(f"Server GC: collected {collected} objects in "
+                f"{elapsed_ms:.1f} ms (gen {generation})")
+
+    thread = threading.Thread(target=_collect_loop,
+                              name="trtllm-serve-periodic-gc",
+                              daemon=True)
+    thread.start()
+    logger.info(f"Server GC: periodic collector enabled, every {interval_s} s, "
+                f"generation {generation} (automatic GC is disabled)")
+    return thread
+
+
 def launch_server(
         host: str,
         port: int,
@@ -645,6 +731,8 @@ def launch_server(
                 # Optionally disable GC (default: not disabled)
                 if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
                     gc.disable()
+                # Opt-in, only acts with TRTLLM_SERVER_DISABLE_GC=1.
+                _start_periodic_gc_if_requested()
 
                 _signal_frontend_ready(multi_frontend)
                 uvloop.run(server(host, port, sockets=[s]))
@@ -1452,15 +1540,19 @@ def serve(
             disagg_cluster_config = DisaggClusterConfig(
                 cluster_uri=disagg_cluster_uri)
 
-        if metadata_server_cfg is not None or disagg_cluster_config is not None:
-            assert (
-                server_role is not None
-            ), "server_role is required when metadata_server_cfg or disagg_cluster_config is provided"
+        # Resolve the role whenever it is given: standalone disaggregated
+        # workers pass --server_role without a metadata server or cluster
+        # config, and OpenAIServer expects a ServerRole, not the CLI string.
+        if server_role is not None:
             try:
                 server_role = ServerRole[server_role.upper()]
             except KeyError:
                 raise ValueError(f"Invalid server role: {server_role}. " \
                                 f"Must be one of: {', '.join([role.name for role in ServerRole])}")
+        if metadata_server_cfg is not None or disagg_cluster_config is not None:
+            assert (
+                server_role is not None
+            ), "server_role is required when metadata_server_cfg or disagg_cluster_config is provided"
         # Parse media_io_kwargs from JSON string to dict if provided
         parsed_media_io_kwargs = None
         if media_io_kwargs is not None:
@@ -2443,6 +2535,29 @@ def set_cuda_device():
     torch.cuda.set_device(device_id)
 
 
+def _shared_draft_kv_blocker(server_configs) -> Optional[str]:
+    """What keeps the context and generation servers from sharing draft KV, or None."""
+    with_spec = {
+        cfg.type
+        for cfg in server_configs if cfg.other_args.get("speculative_config")
+    }
+    # A world of context servers alone (e.g. DWDP context instances, whose
+    # generation servers run elsewhere) shares too.
+    roles = {cfg.type for cfg in server_configs}
+    if with_spec != roles or roles not in ({"ctx", "gen"}, {"ctx"}):
+        return ("speculative_config in context_servers and, if any, "
+                "generation_servers")
+    for cfg in server_configs:
+        spec = cfg.other_args["speculative_config"]
+        # AUTO, the default, resolves to the sharing TRTLLM backend for windowed
+        # drafters.
+        if (spec.get("decoding_type") not in ("DFlash", "DSpark") or
+                spec.get("attention_backend") not in (None, "AUTO", "TRTLLM")):
+            return ("speculative_config to be DFlash or DSpark with "
+                    "attention_backend AUTO or TRTLLM in both sections")
+    return None
+
+
 @click.command("disaggregated_mpi_worker")
 @stability_option(
     "-c",
@@ -2482,6 +2597,15 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
     from tensorrt_llm.llmapi.disagg_utils import split_world_comm
 
     disagg_cfg = parse_disagg_config_file(config_file)
+    blocker = _shared_draft_kv_blocker(disagg_cfg.server_configs)
+    shared_draft_kv = os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV")
+    if blocker is not None and shared_draft_kv == "1":
+        raise click.UsageError(
+            f"TRTLLM_DISAGG_SHARED_DRAFT_KV=1 requires {blocker}.")
+    # Every worker gets the same value; an explicit 0 keeps the draft KV
+    # private on all of them.
+    if shared_draft_kv != "0":
+        os.environ["TRTLLM_DISAGG_SHARED_DRAFT_KV"] = ("0" if blocker else "1")
 
     # Run a server with the underlying LLM invokes a RemoteMPISessionClient
     if os.environ.get(DisaggLauncherEnvs.
@@ -2730,8 +2854,11 @@ main = DefaultGroup(
         "mm_embedding_serve": serve_encoder,
         "embeddings": serve_embedding,
         # The part of a Mooncake pool that outlives and is shared by every
-        # server, and the report of what they collectively contributed to it.
+        # server, the memory a node with no connector lends it, the memory
+        # it lends servers that lend none (the store KV tier), and the report
+        # of what they collectively contributed to it.
         "mooncake_master": mooncake_master,
+        "mooncake_donor": mooncake_donor,
         "mooncake_pool_report": mooncake_pool_report,
     })
 

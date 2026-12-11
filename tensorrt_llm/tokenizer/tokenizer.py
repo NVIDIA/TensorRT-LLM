@@ -47,6 +47,8 @@ TOKENIZER_ALIASES = {
     "tensorrt_llm.tokenizer.deepseek_v4.DeepseekV4Tokenizer",
     "mistral_common":
     "tensorrt_llm._torch.models.checkpoints.mistral.tokenizer.MistralTokenizer",
+    "musespark_open":
+    "tensorrt_llm.tokenizer.musespark_open.MuseSparkOpenTokenizer",
 }
 
 TLLM_INCREMENTAL_DETOKENIZATION_BACKEND = os.environ.get(

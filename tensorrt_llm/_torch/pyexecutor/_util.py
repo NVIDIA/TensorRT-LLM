@@ -31,7 +31,8 @@ from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig, CapacitySchedulerPolicy, EagleDecodingConfig,
     KVEventsConfig, KvCacheCompressionConfig, KvCacheConfig, MTPDecodingConfig,
     MultimodalEncoderSchedulingPolicy, PeftCacheConfig, SchedulerConfig,
-    SparseAttentionConfig, SpeculativeConfig, TorchLlmArgs, WaitingQueuePolicy)
+    SparseAttentionConfig, SpeculativeConfig, TorchLlmArgs, WaitingQueuePolicy,
+    disagg_shares_draft_kv)
 # isort: on
 from tensorrt_llm._torch.peft.lora.config import (
     LoraConfig, get_default_trtllm_modules_to_hf_modules)
@@ -41,6 +42,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.quantization import QuantAlgo
 
+from .. import adp_groups
 from ..attention.backends import get_sparse_attn_kv_cache_manager
 from ..disaggregation.kv_cache_transceiver import (
     AttentionTypeCpp, create_kv_cache_transceiver,
@@ -51,6 +53,9 @@ from ..models.modeling_multimodal_mixin import MultimodalModelMixin
 from ..speculative import (draft_prompt_lookahead, get_num_extra_kv_tokens,
                            get_num_spec_layers, get_spec_decoder,
                            should_use_separate_draft_kv_cache)
+from ..speculative.dflash_kv_storage import (FP8_DRAFT_KV_ENV,
+                                             fp8_draft_kv_requested)
+from ..speculative.spec_sampler_base import SpecSampler
 from ..utils import is_gdn_replay_enabled
 from . import config_utils
 from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
@@ -63,7 +68,13 @@ from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .dwdp import DwdpManager
 from .guided_decoder import GuidedDecoder
-from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from .kv_cache import host_tier_memory
+from .kv_cache.kv_cache_manager_v2 import (FP8_DRAFT_COALESCING_GROUP,
+                                           KVCacheLayerOwner, KVCacheLayerSpec,
+                                           KVCacheManagerV2, Role,
+                                           _layer_buffer_coalescing_group,
+                                           _resolve_v2_max_attention_window_vec,
+                                           pp_dflash_context_enabled)
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            CppMambaHybridCacheManager,
                                            MambaHybridCacheManagerV2,
@@ -75,11 +86,13 @@ from .py_executor import PyExecutor
 from .resource_manager import (KVCacheCompressionManager, KVCacheManager,
                                PeftCacheManager, ResourceManager,
                                ResourceManagerType)
+from .runtime_hooks import runtime_hooks_of
 from .sampler import EarlyStopSampler, EarlyStopWithMMResult, TorchSampler
 from .scheduler import (BindCapacityScheduler, BindMicroBatchScheduler,
                         KVCacheV2Scheduler, MultimodalEagerEncoderScheduler,
                         MultimodalScheduler, SimpleScheduler,
                         SimpleUnifiedScheduler)
+from .scheduler.scheduler_v2 import _read_non_negative_int_env
 from .seq_slot_manager import SeqSlotManager
 
 GB = 1 << 30
@@ -685,6 +698,145 @@ def _derive_v2_layer_type_attention_windows(
     return derived_windows
 
 
+def _get_num_storage_pool_groups(layer_specs: Sequence[KVCacheLayerSpec],
+                                 tokens_per_block: int) -> int:
+    """Count the pool groups KVCacheManagerV2 creates for explicit layer specs.
+
+    Mirrors the grouping key of ``createStorageConfig``: a life cycle is a
+    distinct (window, sink blocks), its slot sizes are the sizes of its
+    coalesced buffers in descending order, and life cycles with the same slot
+    sizes share one pool group. This branch's KV bindings have no
+    per-layer reuse policy (main #19727), so it is not part of either key.
+    """
+    life_cycles: dict[tuple, dict[tuple[int, int], int]] = {}
+    for layer in layer_specs:
+        life_cycle = (layer.sliding_window_size,
+                      ceil_div(layer.num_sink_tokens or 0, tokens_per_block))
+        coalesced = life_cycles.setdefault(life_cycle, {})
+        for role in layer.buffer_roles:
+            group = _layer_buffer_coalescing_group(layer, role)
+            key = (group, layer.bytes_per_token(role) * tokens_per_block)
+            coalesced[key] = coalesced.get(key, 0) + 1
+    return len({
+        tuple(
+            sorted((size * count for (_, size), count in coalesced.items()),
+                   reverse=True))
+        for coalesced in life_cycles.values()
+    })
+
+
+@dataclasses.dataclass(frozen=True)
+class StageKvBytesPerToken:
+    """KV bytes per token of one rank's explicit layer layout, split by kind.
+
+    ``full`` covers the full-attention layers, whose bytes grow with the
+    context. ``sliding_target`` and ``sliding_draft`` cover the
+    sliding-window layers, which retain at most a window of tokens and share
+    the window's life cycle (and so one ``pool_ratio`` entry) when their
+    windows are equal. ``sliding_growth`` is the factor by which the draft
+    layers grow the window's bytes per token on this rank: at a fixed byte
+    share of the pool, the window's token capacity shrinks by that factor.
+    """
+
+    full: int
+    sliding_target: int
+    sliding_draft: int
+    sliding_windows: tuple[int, ...]
+    draft_layer_ids: tuple[int, ...]
+
+    @property
+    def sliding_growth(self) -> float:
+        if self.sliding_target == 0:
+            return 1.0
+        return (self.sliding_target + self.sliding_draft) / self.sliding_target
+
+
+def stage_kv_bytes_per_token(layer_specs: Sequence[KVCacheLayerSpec],
+                             max_seq_len: int) -> StageKvBytesPerToken:
+    """Summarize a rank-local layer layout as ``StageKvBytesPerToken``.
+
+    A layer is sliding when its window is set and shorter than
+    ``max_seq_len``, as in the manager's cost model.
+    """
+    full = sliding_target = sliding_draft = 0
+    windows = set()
+    draft_layer_ids = []
+    for layer in layer_specs:
+        is_draft = layer.owner is KVCacheLayerOwner.DRAFT
+        if is_draft:
+            draft_layer_ids.append(layer.global_layer_id)
+        window = layer.sliding_window_size
+        if window is None or window >= max_seq_len:
+            full += layer.bytes_per_token()
+            continue
+        windows.add(int(window))
+        if is_draft:
+            sliding_draft += layer.bytes_per_token()
+        else:
+            sliding_target += layer.bytes_per_token()
+    return StageKvBytesPerToken(
+        full=full,
+        sliding_target=sliding_target,
+        sliding_draft=sliding_draft,
+        sliding_windows=tuple(sorted(windows)),
+        draft_layer_ids=tuple(draft_layer_ids),
+    )
+
+
+def draft_inclusive_pool_ratio(pool_ratio: Optional[Sequence[float]],
+                               layer_specs: Sequence[KVCacheLayerSpec],
+                               max_seq_len: int,
+                               tokens_per_block: int) -> Optional[List[float]]:
+    """Rescale ``pool_ratio`` for draft layers that share target life cycles.
+
+    ``pool_ratio`` gives each life cycle a byte share of every cache tier, in
+    the order the manager registers life cycles: by first appearance in
+    ``layer_specs``. A configured ratio describes the target layers. Draft
+    layers whose window and sink match a target life cycle add their bytes to
+    its page, which grows that life cycle's bytes per token by ``g = (target +
+    draft) / target`` and shrinks its token capacity by ``g`` at the same byte
+    share.
+
+    The result scales each share by its ``g`` and renormalizes. The life
+    cycles' token capacities then keep the proportions the configured shares
+    give the target layers alone, and each gives up the same fraction of its
+    tokens to hold the draft bytes.
+
+    Returns ``None`` when nothing is to be rescaled: no ``pool_ratio``, no
+    draft bytes, a ``pool_ratio`` without exactly one entry per life cycle,
+    or a life cycle that holds draft layers only.
+    """
+    if pool_ratio is None:
+        return None
+    target_bytes: Dict[tuple, int] = {}
+    draft_bytes: Dict[tuple, int] = {}
+    for layer in layer_specs:
+        window = layer.sliding_window_size
+        if window is not None and window >= max_seq_len:
+            window = None
+        life_cycle = (window,
+                      ceil_div(layer.num_sink_tokens or 0, tokens_per_block))
+        target_bytes.setdefault(life_cycle, 0)
+        draft_bytes.setdefault(life_cycle, 0)
+        if layer.owner is KVCacheLayerOwner.DRAFT:
+            draft_bytes[life_cycle] += layer.bytes_per_token()
+        else:
+            target_bytes[life_cycle] += layer.bytes_per_token()
+    if len(pool_ratio) != len(target_bytes):
+        return None
+    if any(target == 0 for target in target_bytes.values()):
+        return None
+    if not any(draft_bytes.values()):
+        return None
+    weights = [
+        float(share) * (target + draft) / target
+        for share, target, draft in zip(pool_ratio, target_bytes.values(),
+                                        draft_bytes.values())
+    ]
+    total = sum(weights)
+    return [weight / total for weight in weights]
+
+
 def _get_num_pool_groups_for_estimation(
     model_config: object,
     max_seq_len: int,
@@ -860,6 +1012,8 @@ class KvCacheCreator:
         self._sparse_attention_config = sparse_attention_config
         self._tokens_per_block = tokens_per_block
         self._max_seq_len = max_seq_len
+        # Estimation can shrink _max_seq_len; cache ownership must stay fixed.
+        self._unification_max_seq_len = max_seq_len
         self._max_batch_size = max_batch_size
         self._net_max_seq_len = net_max_seq_len
         self._dummy_reqs = None
@@ -1002,6 +1156,11 @@ class KvCacheCreator:
                                 **extra_kwargs) -> CacheCost:
         kv_cache_config = (kv_cache_config if kv_cache_config is not None else
                            self._kv_cache_config)
+        if not is_draft and self._should_unify_dflash_kv_cache():
+            extra_kwargs = dict(extra_kwargs)
+            extra_kwargs[
+                "layer_specs"] = self._build_unified_dflash_layer_specs(
+                    kv_cache_config)
         if not is_draft:
             derived_windows = _derive_v2_layer_type_attention_windows(
                 kv_cache_config, manager_cls, model_config, self._max_seq_len)
@@ -1201,6 +1360,7 @@ class KvCacheCreator:
                         draft_kv_cache_config,
                         mapping=draft_mapping,
                         is_draft=True,
+                        joint_kv_cache_reuse=self._joint_kv_cache_reuse,
                         include_request_cost=include_request_cost))
             elif self._mapping.is_last_pp_rank():
                 # EAGLE3/MTP: draft layers only on last PP rank
@@ -1212,6 +1372,7 @@ class KvCacheCreator:
                         mapping=draft_mapping,
                         num_layers=self._get_num_draft_layers(),
                         is_draft=True,
+                        joint_kv_cache_reuse=self._joint_kv_cache_reuse,
                         include_request_cost=include_request_cost))
         return None
 
@@ -1316,7 +1477,8 @@ class KvCacheCreator:
             requests.append(request)
             remaining_tokens -= input_seq_len
         if self._mapping.enable_attention_dp:
-            requests = requests * self._mapping.tp_size
+            # One copy per attention-DP rank (per attention group with adp_groups).
+            requests = requests * adp_groups.dp_size(self._mapping)
         return requests
 
     def _create_dummy_encoder_inputs(self) -> List[MultimodalParams]:
@@ -1458,9 +1620,10 @@ class KvCacheCreator:
         # copies so each rank gets work during the estimation warmup. But the
         # scheduler distributes them evenly (1 per rank), so each rank's KV
         # cache only needs capacity for its own share, not all of them.
-        if self._mapping.enable_attention_dp and self._mapping.tp_size > 1:
-            num_cache_blocks = (num_cache_blocks + self._mapping.tp_size -
-                                1) // self._mapping.tp_size
+        # (Per attention group with adp_groups: the ranks of a group share one copy.)
+        dp = adp_groups.dp_size(self._mapping)
+        if self._mapping.enable_attention_dp and dp > 1:
+            num_cache_blocks = (num_cache_blocks + dp - 1) // dp
 
         # Max cuda graph warmup required tokens
         max_cuda_graph_bs = min(self._model_engine.batch_size,
@@ -1482,12 +1645,20 @@ class KvCacheCreator:
         # (distinct layer types without sliding windows).
         num_pool_groups = 1
         if self._is_kv_cache_manager_v2:
-            model_cfg = self._model_engine.model.model_config.pretrained_config
-            num_pool_groups = _get_num_pool_groups_for_estimation(
-                model_cfg,
-                self._model_engine.max_seq_len,
-                self._kv_cache_config.max_attention_window,
-            )
+            unified_layer_specs = self._build_unified_dflash_layer_specs(
+                self._kv_cache_config)
+            if unified_layer_specs:
+                # Target and draft layers can differ in page size and life
+                # cycle, so the group count comes from the combined layout.
+                num_pool_groups = _get_num_storage_pool_groups(
+                    unified_layer_specs, self._tokens_per_block)
+            else:
+                model_cfg = self._model_engine.model.model_config.pretrained_config
+                num_pool_groups = _get_num_pool_groups_for_estimation(
+                    model_cfg,
+                    self._model_engine.max_seq_len,
+                    self._kv_cache_config.max_attention_window,
+                )
         num_cache_blocks *= num_pool_groups
 
         # Dummy context requests use the configured maximum beam width. Scale
@@ -1884,6 +2055,21 @@ class KvCacheCreator:
             spec_dec_layer_mask = [True] * num_target_layers
 
         estimating_kv_cache = estimating_kv_cache and not self._skip_est
+        self._check_shared_draft_kv_request()
+        self._check_fp8_draft_kv_request()
+        unified_layer_specs = None
+        if self._should_unify_dflash_kv_cache():
+            unified_layer_specs = self._build_unified_dflash_layer_specs(
+                kv_cache_config)
+            logger.info(
+                f"{self._unified_drafter_name()}: target and draft KV layers "
+                "share one KV cache manager "
+                f"({len(unified_layer_specs)} layers, disagg={self._is_disagg})."
+            )
+            if self._pp_dflash_context_placement():
+                self._log_pp_dflash_stage_layout(unified_layer_specs)
+                kv_cache_config = self._pp_dflash_stage_kv_cache_config(
+                    kv_cache_config, unified_layer_specs)
         kv_cache_manager = _create_kv_cache_manager(
             model_engine=model_engine,
             kv_cache_manager_cls=kv_cache_manager_cls,
@@ -1908,7 +2094,16 @@ class KvCacheCreator:
             self._llm_args.kv_cache_config.kv_events_config,
             cold_page_codec_provider=cold_page_codec_provider,
             joint_kv_cache_reuse=self._joint_kv_cache_reuse,
+            layer_specs=unified_layer_specs,
         )
+        # The context server's drafter context store is on exactly under the last-stage
+        # placement; every stage keeps the same window (its plan of each context step's
+        # kept rows must match its neighbors'), and the manager guards reuse with it.
+        if (kv_cache_manager is not None and not estimating_kv_cache
+                and self._pp_dflash_context_placement()):
+            window = self._pp_dflash_draft_window(kv_cache_config)
+            if window is not None:
+                kv_cache_manager.enable_draft_context_window(window)
 
         if not self._skip_est:
             # KVCacheManager (Non-draft) modifies the max_seq_len field, update it to self
@@ -1947,6 +2142,8 @@ class KvCacheCreator:
         if self._speculative_config is None:
             # No drafter at all, so there is nothing to give a manager to.
             return False
+        if self._should_unify_dflash_kv_cache():
+            return False
         # Narrower than is_external_drafter(): PARD and DRAFT_TARGET_ONE_MODEL
         # never reach the arena this carve-out exists for.
         spec_dec_mode = self._speculative_config.spec_dec_mode
@@ -1971,6 +2168,462 @@ class KvCacheCreator:
                 self._mapping.pp_size)
             return False
         return should_use_separate_draft_kv_cache(self._speculative_config)
+
+    def _unified_drafter_attention_backend(self) -> Optional[str]:
+        """Resolved block-attention backend of a drafter that reads paged draft KV.
+
+        None for every other drafter. That includes the embedded DSpark draft,
+        whose context lives in a worker-owned rolling window.
+        """
+        spec_config = self._speculative_config
+        spec_dec_mode = spec_config.spec_dec_mode
+        if spec_dec_mode.is_dflash():
+            return spec_config.attention_backend
+        if (not spec_dec_mode.is_dspark()
+                or spec_config.draft_is_embedded_in_target):
+            return None
+        backend = spec_config.attention_backend
+        if backend == "AUTO":
+            # The drafter resolves AUTO against its own family and this build.
+            draft_model = getattr(self._model_engine.model, "draft_model", None)
+            backend = getattr(draft_model, "dflash_attention_backend", None)
+        return backend
+
+    def _unified_drafter_name(self) -> str:
+        return ("DSpark" if self._speculative_config.spec_dec_mode.is_dspark()
+                else "DFlash")
+
+    def _should_unify_dflash_kv_cache(self) -> bool:
+        """Whether this run can place target and DFlash or standalone DSpark
+        layers in one V2 manager.
+
+        A disaggregated worker shares as ``disagg_shares_draft_kv`` decides.
+        """
+        if self._dflash_unify_blocker() is not None:
+            return False
+        return not self._is_disagg or disagg_shares_draft_kv(
+            self._speculative_config)
+
+    def _check_dflash_cold_page_sharing(
+            self, cold_page_codec_provider: Optional[object]) -> None:
+        """Refuse a separate DFlash draft KV cache manager under cold-page compression.
+
+        Its pages would be encoded by a codec that knows only the target. A
+        TRTLLM drafter's layers in the target's manager stay lossless, and a
+        VANILLA or FA4 drafter has no draft manager.
+        """
+        spec_config = self._speculative_config
+        if (cold_page_codec_provider is None or spec_config is None
+                or not spec_config.spec_dec_mode.is_dflash()
+                or not self._should_create_separate_draft_kv_cache()):
+            return
+        reason = self._dflash_unify_blocker() or (
+            "the disaggregated worker does not share the draft KV "
+            "(TRTLLM_DISAGG_SHARED_DRAFT_KV)")
+        raise ValueError(
+            "Cold-page KV cache compression with a TRTLLM DFlash drafter needs "
+            "its KV layers in the target's KV cache manager, but they cannot "
+            f"share it: {reason}.")
+
+    def _check_shared_draft_kv_request(self) -> None:
+        """Fail at startup when disaggregated draft KV sharing is missing or cannot be honored."""
+        if (not self._is_disagg or self._speculative_config is None
+                or self._unified_drafter_attention_backend() is None):
+            return
+        if os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV") != "1":
+            # The drafter writes from column 0; a separate pool drops blocks at real positions.
+            if (self._unified_drafter_attention_backend() == "TRTLLM"
+                    and self._should_create_separate_draft_kv_cache()
+                    and self._get_draft_max_attention_window(
+                        self._unification_max_seq_len,
+                        self._kv_cache_config) is not None):
+                blocker = self._dflash_unify_blocker()
+                fix = (
+                    "use attention_backend VANILLA" if blocker else
+                    "set TRTLLM_DISAGG_SHARED_DRAFT_KV=1 on every worker, or "
+                    "use attention_backend VANILLA")
+                raise ValueError(
+                    f"{self._unified_drafter_name()} with attention_backend "
+                    "TRTLLM on a disaggregated worker must share its "
+                    "sliding-window draft KV with the target, but "
+                    f"{blocker or 'TRTLLM_DISAGG_SHARED_DRAFT_KV is not 1'}: "
+                    f"{fix}. A separate draft KV cache retires the blocks "
+                    "behind the window at a request's real position while a "
+                    "transferred request's drafter fills it from position 0, "
+                    "so acceptance length collapses once a request passes the "
+                    "window.")
+            return
+        blocker = self._dflash_unify_blocker()
+        if blocker is not None:
+            raise ValueError(
+                "TRTLLM_DISAGG_SHARED_DRAFT_KV=1 requires the target and draft "
+                f"KV layers to share one KV cache manager, but {blocker}.")
+
+    def _check_fp8_draft_kv_request(self) -> None:
+        """Fail at startup when FP8 draft KV is asked for where it cannot apply.
+
+        ``TRTLLM_DFLASH_FP8_DRAFT_KV=1`` changes only draft layers that share
+        the target's KV cache manager. Anywhere else it would do nothing, so a
+        misconfigured worker would serve BF16 draft KV under the FP8 setting.
+        """
+        if not fp8_draft_kv_requested() or self._should_unify_dflash_kv_cache():
+            return
+        reason = self._dflash_unify_blocker() or (
+            "the disaggregated worker does not share the draft KV "
+            "(TRTLLM_DISAGG_SHARED_DRAFT_KV)")
+        raise ValueError(self._fp8_draft_kv_refusal(reason))
+
+    @staticmethod
+    def _fp8_draft_kv_refusal(reason: str) -> str:
+        return (f"{FP8_DRAFT_KV_ENV}=1 needs the DFlash draft KV layers in the "
+                "target's KV cache manager with an FP8 target KV, but "
+                f"{reason}. Unset it on this worker.")
+
+    def _unified_draft_kv_dtype(self, target_dtype, draft_dtype,
+                                draft_k_only: bool,
+                                draft_global_ids: Sequence[int]) -> object:
+        """The storage dtype of the draft layers in the shared KV cache manager.
+
+        The drafter's own dtype unless ``TRTLLM_DFLASH_FP8_DRAFT_KV=1`` asks for
+        FP8 E4M3 (``speculative/dflash_kv_storage.py``), which takes an FP8
+        target KV and a BF16 drafter that stores K and V. Draft-owned FP8
+        buffers then form their own coalescing group in the manager.
+
+        Raises:
+            ValueError: when FP8 draft KV is asked for and cannot apply.
+        """
+        if not fp8_draft_kv_requested():
+            return draft_dtype
+        data_type = tensorrt_llm.bindings.DataType
+        if target_dtype != data_type.FP8:
+            reason = f"the target KV dtype is {target_dtype}, not FP8"
+        elif draft_k_only:
+            reason = "the drafter stores one latent per token, not K and V"
+        elif draft_dtype != data_type.BF16:
+            reason = f"the drafter KV dtype is {draft_dtype}, not BF16"
+        else:
+            if draft_global_ids:
+                logger.info_once(
+                    f"{self._unified_drafter_name()} draft KV layers "
+                    f"{list(draft_global_ids)} stored as fp8 e4m3 (scale 1.0, "
+                    "saturating), coalescing group "
+                    f"{FP8_DRAFT_COALESCING_GROUP}.",
+                    key="dflash_fp8_draft_kv")
+            return data_type.FP8
+        raise ValueError(self._fp8_draft_kv_refusal(reason))
+
+    def _pp_dflash_context_placement(self) -> bool:
+        """Whether all DFlash draft KV layers go on the last pipeline stage.
+
+        Only on a stage of a pipeline-parallel DFlash context server, as the
+        model construction decided (``pp_dflash_context_enabled``): a
+        disaggregated worker at pipeline_parallel_size > 1 whose drafter is
+        DFlash on the TRTLLM attention backend. Only the last stage runs the
+        drafter, so it holds all draft layers (global ids ``num_hidden_layers
+        + i``) and the other stages hold none. Each stage's global layers then
+        stay one contiguous range, which the cache transceiver's per-stage
+        layer ranges rely on.
+        """
+        if not pp_dflash_context_enabled():
+            return False
+        spec_config = self._speculative_config
+        return (self._is_disagg and self._mapping.pp_size > 1
+                and spec_config is not None
+                and spec_config.spec_dec_mode.is_dflash()
+                and spec_config.attention_backend == "TRTLLM")
+
+    def _log_pp_dflash_stage_layout(
+            self, layer_specs: Sequence[KVCacheLayerSpec]) -> None:
+        """Log this stage's draft layers and KV bytes per token by kind.
+
+        Under the last-stage placement only the last stage carries the draft
+        bytes. They grow its sliding-window bytes per token by
+        ``sliding_growth``; ``_pp_dflash_stage_kv_cache_config`` rescales a
+        configured ``pool_ratio`` for it.
+        """
+        stage = stage_kv_bytes_per_token(layer_specs, self._max_seq_len)
+        logger.info(
+            f"{self._unified_drafter_name()} on pipeline stage "
+            f"{self._mapping.pp_rank} of {self._mapping.pp_size}: draft KV "
+            f"layers {list(stage.draft_layer_ids)}, "
+            f"{len(layer_specs)} KV layers; KV bytes per token: full "
+            f"{stage.full}, sliding target {stage.sliding_target}, sliding "
+            f"draft {stage.sliding_draft} (windows "
+            f"{list(stage.sliding_windows)}, sliding growth "
+            f"{stage.sliding_growth:.3f}).")
+
+    def _pp_dflash_stage_kv_cache_config(
+            self, kv_cache_config: KvCacheConfig,
+            layer_specs: Sequence[KVCacheLayerSpec]) -> KvCacheConfig:
+        """This stage's KV cache config under the last-stage draft placement.
+
+        A configured ``pool_ratio`` is one byte split for every stage. On the
+        stage that holds the draft layers it would leave the sliding-window
+        life cycle ``sliding_growth`` times fewer tokens than the same share
+        gives a stage without them, and a prefix is reusable only as deep as
+        every stage still holds its window. That stage gets the share
+        ``draft_inclusive_pool_ratio`` derives instead, on every cache tier.
+        Other stages, the estimation pass (no ``pool_ratio``) and every run
+        without the placement keep ``kv_cache_config`` as given.
+        """
+        if not self._pp_dflash_context_placement():
+            return kv_cache_config
+        pool_ratio = draft_inclusive_pool_ratio(kv_cache_config.pool_ratio,
+                                                layer_specs, self._max_seq_len,
+                                                self._tokens_per_block)
+        if pool_ratio is None:
+            return kv_cache_config
+        logger.info(
+            f"{self._unified_drafter_name()} on pipeline stage "
+            f"{self._mapping.pp_rank}: pool_ratio "
+            f"{list(kv_cache_config.pool_ratio)} -> "
+            f"{[round(share, 6) for share in pool_ratio]} so the draft KV "
+            "layers keep the configured token split.")
+        return kv_cache_config.model_copy(update={"pool_ratio": pool_ratio})
+
+    def _pp_dflash_draft_window(
+            self, kv_cache_config: KvCacheConfig) -> Optional[int]:
+        """The drafter's attention window under the last-stage placement, or None.
+
+        Under the last-stage placement the context server writes only the drafter context
+        a generation server can read: the rows of this window below each prompt's end, plus
+        the reuse rewind and one block (``KVCacheManagerV2.enable_draft_context_window``).
+        None when a draft layer attends the whole sequence: then every row is read and written.
+        The window comes from the drafter's config, so every stage derives the same one.
+        """
+        num_draft_layers = self._get_num_draft_layers()
+        windows = _resolve_v2_max_attention_window_vec(
+            self._get_draft_max_attention_window(self._unification_max_seq_len,
+                                                 kv_cache_config),
+            self._unification_max_seq_len, list(range(num_draft_layers)))
+        if not windows or any(window is None for window in windows):
+            return None
+        return int(max(windows))
+
+    def _dflash_draft_local_ids(self, num_draft_layers: int) -> List[int]:
+        """Drafter layer indices whose KV this rank holds in the shared manager."""
+        if self._pp_dflash_context_placement():
+            if self._mapping.is_last_pp_rank():
+                return list(range(num_draft_layers))
+            return []
+        return list(self._mapping.pp_layers(num_draft_layers))
+
+    def _dflash_unify_blocker(self) -> Optional[str]:
+        """The reason target and drafter layers cannot share one manager, or None."""
+        spec_config = self._speculative_config
+        if spec_config is None:
+            return "speculative decoding is not enabled"
+        backend = self._unified_drafter_attention_backend()
+        if backend != "TRTLLM":
+            return f"the drafter attention_backend is {backend}, not TRTLLM"
+        if not spec_config._allow_separate_draft_kv_cache:
+            return "a separate draft KV cache is not allowed for this configuration"
+        if spec_config.draft_len_schedule is not None:
+            return "draft_len_schedule is set"
+        if self._draft_model_engine is not None:
+            return "the drafter runs as a separate draft model engine"
+        if self._draft_config is None:
+            return "there is no draft model config"
+        if (self._mapping.pp_size != 1
+                and not self._pp_dflash_context_placement()):
+            return f"pipeline_parallel_size is {self._mapping.pp_size}, not 1"
+        if self._mapping.cp_size != 1:
+            return f"context_parallel_size is {self._mapping.cp_size}, not 1"
+        if self._llm_args.attn_backend != "TRTLLM":
+            return f"the target attn_backend is {self._llm_args.attn_backend}, not TRTLLM"
+        if is_gemma4_hybrid(
+                self._model_engine.model.model_config.pretrained_config):
+            return "the target uses Gemma 4 hybrid attention"
+        compression_config = self._llm_args.kv_cache_compression_config
+        # Cold-page quantization encodes only the target's layers of a shared
+        # manager and keeps the drafter's lossless; other algorithms change
+        # what the target's KV holds.
+        if (compression_config is not None and compression_config.algorithm
+                != "quantization_for_cold_page"):
+            return (f"KV cache compression {compression_config.algorithm!r} "
+                    "is enabled")
+        # Specialized managers add cache roles and lifecycle protocols that an
+        # external drafter cannot yet describe. Keep their existing fallback.
+        if self._kv_cache_manager_cls is not KVCacheManagerV2:
+            return "the target does not use KVCacheManagerV2"
+        target_layout = self._dflash_kv_layout(
+            self._model_engine.model.model_config, self._model_engine.dtype)
+        draft_model_config = self._get_draft_kv_model_config()
+        draft_layout = self._dflash_kv_layout(
+            draft_model_config,
+            draft_model_config.pretrained_config.torch_dtype)
+        if target_layout is None or draft_layout is None:
+            logger.info_once(
+                f"{self._unified_drafter_name()}: a per-layer KV-head count is "
+                "not supported in a shared "
+                "target and draft KV cache; keeping a separate draft KV cache.",
+                key="dflash_per_layer_kv_heads_fallback")
+            return "the target or drafter has a per-layer KV-head count"
+        # The drafter's shared context block table indexes all its layers
+        # through one lifecycle; mixed windows need the separate manager.
+        num_draft_layers = int(
+            draft_model_config.pretrained_config.num_hidden_layers)
+        # With every draft layer on the last stage, the check covers all of
+        # them on every stage, so all stages reach the same decision.
+        draft_window_ids = (list(range(num_draft_layers))
+                            if self._pp_dflash_context_placement() else list(
+                                self._mapping.pp_layers(num_draft_layers)))
+        draft_windows = _resolve_v2_max_attention_window_vec(
+            self._get_draft_max_attention_window(self._unification_max_seq_len,
+                                                 self._kv_cache_config),
+            self._unification_max_seq_len, draft_window_ids)
+        if len(set(draft_windows)) > 1:
+            return "the draft layers use different attention windows"
+        if self._is_disagg and not self._dflash_disagg_layouts_compatible(
+                target_layout, draft_layout):
+            logger.info_once(
+                f"{self._unified_drafter_name()}: draft KV layout "
+                "(kv_heads, head_dim, dtype, k_only)="
+                f"{draft_layout} cannot be transferred with the target's "
+                f"{target_layout}; disaggregated serving keeps a separate "
+                "draft KV cache.",
+                key="dflash_disagg_draft_layout_fallback")
+            return (f"the draft KV layout {draft_layout} cannot be transferred "
+                    f"with the target's {target_layout} "
+                    "(kv_heads, head_dim, dtype, k_only)")
+        return None
+
+    @staticmethod
+    def _dflash_disagg_layouts_compatible(
+            target_layout: tuple[int, int, object, bool],
+            draft_layout: tuple[int, int, object, bool]) -> bool:
+        """Whether the transceiver can move draft layers with the target's.
+
+        Every view of a rank's page table carries its own KV-head count and byte
+        geometry, so the draft's head count (and hence its sharding or
+        replication across TP), head_dim and dtype may differ from the target's.
+        The K-only flag decides the buffer count per layer and must match. NVFP4
+        adds block-scale views whose heads are not resharded, so an NVFP4 side
+        is only paired with an identical dtype and head count.
+        """
+        target_heads, _, target_dtype, target_k_only = target_layout
+        draft_heads, _, draft_dtype, draft_k_only = draft_layout
+        if target_k_only != draft_k_only:
+            return False
+        nvfp4 = tensorrt_llm.bindings.DataType.NVFP4
+        if nvfp4 in (target_dtype, draft_dtype):
+            return target_dtype == draft_dtype and target_heads == draft_heads
+        return True
+
+    def _dflash_kv_layout(
+            self, model_config: ModelConfig,
+            fallback_dtype) -> Optional[tuple[int, int, object, bool]]:
+        """Rank-local (kv_heads, head_dim, dtype, k_only) of a model's KV layers.
+
+        Returns None when the KV-head count varies per layer.
+        """
+        config = model_config.pretrained_config
+        k_only = is_mla(config)
+        heads = 1 if k_only else getattr(config, "num_key_value_heads",
+                                         config.num_attention_heads)
+        if not isinstance(heads, int):
+            return None
+        head_dim = (config.kv_lora_rank + config.qk_rope_head_dim
+                    if k_only else getattr(config, "head_dim", None))
+        if not isinstance(head_dim, int):
+            head_dim = config.hidden_size // config.num_attention_heads
+        dtype = self._layer_spec_dtype(model_config, fallback_dtype)
+        # Attention DP replicates attention weights, so every rank holds all heads (or its attention group's share,
+        # adp_groups).
+        tp_size = adp_groups.attn_tp_size(self._mapping)
+        return ceil_div(heads, tp_size), head_dim, dtype, k_only
+
+    @staticmethod
+    def _layer_spec_dtype(model_config: ModelConfig, fallback_dtype) -> object:
+        quant_config = model_config.quant_config
+        if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache(
+        ):
+            return tensorrt_llm.bindings.DataType.FP8
+        if quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache(
+        ):
+            return tensorrt_llm.bindings.DataType.NVFP4
+        return str_dtype_to_binding(torch_dtype_to_str(fallback_dtype))
+
+    @staticmethod
+    def _layer_spec_roles(dtype, *, k_only: bool) -> tuple:
+        roles = [Role.KEY]
+        if not k_only:
+            roles.append(Role.VALUE)
+        if dtype == tensorrt_llm.bindings.DataType.NVFP4:
+            roles.append(Role.KEY_BLOCK_SCALE)
+            if not k_only:
+                roles.append(Role.VALUE_BLOCK_SCALE)
+        return tuple(roles)
+
+    def _build_unified_dflash_layer_specs(
+            self,
+            kv_cache_config: KvCacheConfig) -> tuple[KVCacheLayerSpec, ...]:
+        """Build the rank-local target+DFlash storage layout used by cost and allocation."""
+        if not self._should_unify_dflash_kv_cache():
+            return ()
+
+        target_model_config = self._model_engine.model.model_config
+        target_config = target_model_config.pretrained_config
+        target_layers = int(target_config.num_hidden_layers)
+        target_local_ids = list(self._mapping.pp_layers(target_layers))
+        target_heads, target_head_dim, target_dtype, target_k_only = (
+            self._dflash_kv_layout(target_model_config,
+                                   self._model_engine.dtype))
+        target_window_config = kv_cache_config.max_attention_window
+        if target_window_config is None:
+            target_window_config = _derive_v2_layer_type_attention_windows(
+                kv_cache_config,
+                self._kv_cache_manager_cls,
+                target_model_config,
+                self._max_seq_len,
+            )
+        target_windows = _resolve_v2_max_attention_window_vec(
+            target_window_config,
+            self._max_seq_len,
+            target_local_ids,
+        )
+
+        draft_model_config = self._get_draft_kv_model_config()
+        draft_config = draft_model_config.pretrained_config
+        draft_layers = int(draft_config.num_hidden_layers)
+        draft_local_ids = self._dflash_draft_local_ids(draft_layers)
+        draft_heads, draft_head_dim, draft_dtype, draft_k_only = (
+            self._dflash_kv_layout(draft_model_config,
+                                   draft_config.torch_dtype))
+        draft_dtype = self._unified_draft_kv_dtype(
+            target_dtype, draft_dtype, draft_k_only,
+            [target_layers + layer_id for layer_id in draft_local_ids])
+        draft_windows = _resolve_v2_max_attention_window_vec(
+            self._get_draft_max_attention_window(self._max_seq_len,
+                                                 kv_cache_config),
+            self._max_seq_len,
+            draft_local_ids,
+        )
+
+        specs = [
+            KVCacheLayerSpec(
+                global_layer_id=layer_id,
+                owner=KVCacheLayerOwner.TARGET,
+                dtype=target_dtype,
+                num_kv_heads=target_heads,
+                head_dim=target_head_dim,
+                buffer_roles=self._layer_spec_roles(target_dtype,
+                                                    k_only=target_k_only),
+                sliding_window_size=window,
+            ) for layer_id, window in zip(target_local_ids, target_windows)
+        ]
+        specs.extend(
+            KVCacheLayerSpec(
+                global_layer_id=target_layers + layer_id,
+                owner=KVCacheLayerOwner.DRAFT,
+                dtype=draft_dtype,
+                num_kv_heads=draft_heads,
+                head_dim=draft_head_dim,
+                buffer_roles=self._layer_spec_roles(draft_dtype,
+                                                    k_only=draft_k_only),
+                sliding_window_size=window,
+            ) for layer_id, window in zip(draft_local_ids, draft_windows))
+        return tuple(specs)
 
     def _joint_reuse_supported(self) -> bool:
         """Span half of the pairing decision; ``build_managers`` ANDs it with
@@ -2033,12 +2686,12 @@ class KvCacheCreator:
         if not (spec_dec_mode.is_dflash() or spec_dec_mode.is_dspark()):
             return effective_draft_config
         quant_config = getattr(effective_draft_config, "quant_config", None)
-        if quant_config is None or not quant_config.quant_mode.has_fp8_kv_cache(
+        if quant_config is None or not quant_config.quant_mode.has_kv_cache_quant(
         ):
             return effective_draft_config
         logger.info(
             "External drafter KV pool keeps the drafter dtype; dropping "
-            "the fp8 KV quant algo inherited from the target.")
+            "the KV quantization inherited from the target.")
         neutral_quant = copy.copy(quant_config)
         neutral_quant.kv_cache_quant_algo = None
         # QuantConfig.quant_mode and .layer_quant_mode are both cached_property
@@ -2365,6 +3018,94 @@ class KvCacheCreator:
             f"Cannot split KV cache max_gpu_total_bytes between target and "
             f"draft; bounding the draft to max_tokens={max_tokens}.")
         return bounded
+
+    # A decode batch replays a CUDA graph only when it lands on a covered
+    # size (padding rounds up to the nearest captured size; without padding
+    # the batch must match exactly). Warn only when the admissible
+    # concurrency exceeds the covered range by this factor: a small
+    # overshoot spends a small fraction of iterations off-graph, while the
+    # failure mode this guards against is a ceiling several times the
+    # covered range (measured: admitted ~86 vs covered 32 collapsed
+    # throughput ~5x on a windowed-target posture).
+    _CUDA_GRAPH_CAPTURE_WARN_FACTOR = 1.5
+
+    def _warn_if_admitted_concurrency_outruns_graph_capture(
+        self,
+        target_budget: Optional[int] = None,
+        draft_budget: Optional[int] = None,
+        target_kv: Optional[CacheCost] = None,
+        draft_kv: Optional[CacheCost] = None,
+    ) -> None:
+        """Warn when the engine admits decode batches far above the range
+        covered by captured CUDA graphs.
+
+        The configured concurrency (scheduler ``max_batch_size``, and any
+        KV-capacity ceiling a manager reports via a worst-case per-request
+        cost) can sit well past ``cuda_graph_config``'s capture range.
+        Decode batches above the covered range run in eager mode, whose
+        per-iteration latency is far higher than a graph replay, so the
+        added concurrency can cost throughput instead of buying it. Eager
+        decode is a legitimate choice at low offered load, so this warns and
+        names the knobs rather than refusing.
+        """
+        capture_sizes = getattr(self._model_engine, "_cuda_graph_batch_sizes",
+                                None)
+        padding = getattr(self._model_engine, "_cuda_graph_padding_enabled",
+                          None)
+        if (not isinstance(capture_sizes, (list, tuple)) or not capture_sizes
+                or not all(isinstance(s, int) for s in capture_sizes)):
+            # CUDA graphs disabled (all-eager is a deliberate posture) or the
+            # engine does not expose its capture set.
+            return
+        if padding is True:
+            # Padding rounds a decode batch up to the nearest captured size,
+            # so everything up to the largest capture replays a graph.
+            covered = max(capture_sizes)
+        else:
+            # Without padding a decode batch replays a graph only at an
+            # exactly captured size, so the reliably covered range is the
+            # dense {1..n} prefix of the capture set: above it, ragged
+            # decode batches almost never match (the default no-padding set
+            # is range(1, 32) + [32, 64, 128, ...], so raising
+            # max_batch_size alone does not extend coverage past 32).
+            covered = 0
+            for size in sorted(set(capture_sizes)):
+                if size != covered + 1:
+                    break
+                covered = size
+        if covered <= 0:
+            return
+        ceilings = []
+        if isinstance(self._max_batch_size, int) and self._max_batch_size > 0:
+            ceilings.append(self._max_batch_size)
+        for budget, cost in ((target_budget, target_kv), (draft_budget,
+                                                          draft_kv)):
+            # ``bytes_per_request`` is an optional CacheCost extension (a
+            # manager-reported worst-case per-request pool spend); absent, the
+            # scheduler max_batch_size is the only admission ceiling.
+            per_request = getattr(cost, "bytes_per_request", None)
+            if isinstance(per_request, int) and per_request > 0:
+                ceilings.append(max(0, budget - cost.intercept) // per_request)
+        if not ceilings:
+            return
+        admissible = min(ceilings)
+        if admissible <= self._CUDA_GRAPH_CAPTURE_WARN_FACTOR * covered:
+            return
+        logger.warning(
+            f"The engine admits up to ~{admissible} concurrent decode "
+            f"requests (scheduler max_batch_size={self._max_batch_size}, and "
+            f"any KV-capacity ceiling from worst-case per-request spend), but "
+            f"captured CUDA graphs only cover decode "
+            f"batches up to {covered} (largest capture "
+            f"{max(capture_sizes)}, enable_padding="
+            f"{bool(padding)}). Decode batches above {covered} run in eager "
+            f"mode with a large per-iteration latency penalty, which can "
+            f"cost more throughput than the added concurrency buys. Raise "
+            f"cuda_graph_config.max_batch_size (or add larger "
+            f"cuda_graph_config.batch_sizes) and set "
+            f"cuda_graph_config.enable_padding=True so ragged batches round "
+            f"up to a captured size, or lower max_batch_size if decode above "
+            f"{covered} concurrent requests is not intended.")
 
     def _split_kv_cache_budget_for_draft(
         self,
@@ -2719,21 +3460,21 @@ class KvCacheCreator:
 
     @classmethod
     def _drop_explicit_offload_tier_budgets(
-            cls, kv_cache_config: Optional[KvCacheConfig]
+        cls, kv_cache_config: Optional[KvCacheConfig], keep: Sequence[str] = ()
     ) -> Optional[KvCacheConfig]:
         """Return a copy of the config with explicit offload budgets unset.
 
         Host sizing then falls to the V2 auto host tier policy, which matches
         the tier to the manager's own device quota; V1 builds no secondary pool.
         The disk tier is V2 only and has no auto policy, so dropping its budget
-        leaves the tier out.
+        leaves the tier out. Budgets named in ``keep`` stay as configured.
         """
         if kv_cache_config is None:
             return kv_cache_config
         dropped = {
             attr: None
             for attr in cls._OFFLOAD_TIER_BUDGET_ATTRS
-            if getattr(kv_cache_config, attr)
+            if attr not in keep and getattr(kv_cache_config, attr)
         }
         if not dropped:
             return kv_cache_config
@@ -2770,11 +3511,23 @@ class KvCacheCreator:
         # requests, so an explicit offload tier would reserve capacity the probe
         # cannot fill. Encoder-decoder runs skip estimation, so dropping the
         # cross budgets is defensive.
+        # Opt-in (TRTLLM_KV_HOST_TIER_ESTIMATION_FINAL_SIZE=1): keep the
+        # configured host tier budget instead, so the estimation pass's
+        # page-locked host tier is no larger than the final one; off by default.
         if estimating_kv_cache:
+            keep_budgets = ()
+            if (host_tier_memory.estimation_final_size_enabled()
+                    and self_kv_cache_config.host_cache_size):
+                keep_budgets = ("host_cache_size", )
+                logger.info(
+                    f"{host_tier_memory.ESTIMATION_FINAL_SIZE_ENV}: the "
+                    "estimation pass keeps host_cache_size="
+                    f"{self_kv_cache_config.host_cache_size / (1 << 30):.2f}GiB"
+                )
             self_kv_cache_config = self._drop_explicit_offload_tier_budgets(
-                self_kv_cache_config)
+                self_kv_cache_config, keep=keep_budgets)
             cross_kv_cache_config = self._drop_explicit_offload_tier_budgets(
-                cross_kv_cache_config)
+                cross_kv_cache_config, keep=keep_budgets)
 
         # Split combined KV cache budgets before creating managers.
         has_draft = (
@@ -2799,6 +3552,12 @@ class KvCacheCreator:
                         budget_attr, self_kv_cache_config,
                         draft_kv_cache_config))
 
+        # Estimation managers are throwaway probes; the real build that
+        # follows runs the check against the same engine and scheduler
+        # settings.
+        if not estimating_kv_cache:
+            self._warn_if_admitted_concurrency_outruns_graph_capture()
+
         compression_config = self._llm_args.kv_cache_compression_config
         compression_manager = create_kv_cache_compression_manager(
             compression_config,
@@ -2809,6 +3568,7 @@ class KvCacheCreator:
         cold_page_codec_provider = (
             compression_manager if compression_manager is not None
             and compression_manager.provides_cold_page_codec else None)
+        self._check_dflash_cold_page_sharing(cold_page_codec_provider)
 
         kv_cache_manager = self._create_kv_cache_manager(
             self._model_engine,
@@ -3019,7 +3779,9 @@ def _create_kv_cache_manager(
         cold_page_codec_provider: Optional[object] = None,
         kv_events_config: Optional[KVEventsConfig] = None,
         joint_kv_cache_reuse: bool = False,
-        max_cuda_graph_batch_size: Optional[int] = None) -> KVCacheManager:
+        max_cuda_graph_batch_size: Optional[int] = None,
+        layer_specs: Optional[Sequence[KVCacheLayerSpec]] = None
+) -> KVCacheManager:
     """
     Returns:
         A KVCacheManager instance for the given model engine or model config
@@ -3194,6 +3956,7 @@ def _create_kv_cache_manager(
         manager_extra_kwargs["joint_kv_cache_reuse"] = joint_kv_cache_reuse
         manager_extra_kwargs[
             "disable_overlap_scheduler"] = disable_overlap_scheduler
+        manager_extra_kwargs["layer_specs"] = layer_specs
         # Vocab size also enables multimodal event decoding and its per-block
         # digest scan. Leave it unset for text-only engines. Without an engine
         # (e.g. separate one-model draft caches), preserve config resolution:
@@ -3674,8 +4437,13 @@ def validate_kv_cache_compression_compatibility(
             f"{guidance}")
     mode = spec_config.spec_dec_mode
     if config.algorithm == "quantization_for_cold_page":
-        supported = mode.is_mtp_eagle_one_model() or mode.is_eagle3_one_model()
-        guidance = "one-model MTP-EAGLE or EAGLE3"
+        # A VANILLA or FA4 DFlash drafter keeps its context K/V in worker-owned
+        # buffers, so the codec only ever sees target pages; a TRTLLM drafter's
+        # layers must share the target's manager, where the codec keeps them
+        # lossless (KvCacheCreator._check_dflash_cold_page_sharing).
+        supported = (mode.is_mtp_eagle_one_model()
+                     or mode.is_eagle3_one_model() or mode.is_dflash())
+        guidance = "one-model MTP-EAGLE or EAGLE3, or DFlash"
     else:
         supported = mode.is_mtp_one_model() or mode.is_eagle3_one_model()
         guidance = "one-model MTP or EAGLE3"
@@ -4344,7 +5112,11 @@ def instantiate_sampler(
     )
     if engine.spec_config is not None and engine.spec_config.spec_dec_mode.has_spec_decoder(
     ):
-        return get_spec_decoder(sampler_args, engine.spec_config)
+        sampler = get_spec_decoder(sampler_args, engine.spec_config)
+        store_writer = runtime_hooks_of(engine.model).sampler_store_writer
+        if store_writer is not None and isinstance(sampler, SpecSampler):
+            sampler.store_writer = store_writer
+        return sampler
 
     if mm_encoder_only:
         # NOTE: handle model outputs specially for mm encoder executor/engine.
@@ -4484,6 +5256,74 @@ def _try_infer_num_experts(model_config: ModelConfig) -> int:
     return num_experts
 
 
+# cuBLAS handles created before the cap when TRTLLM_TORCH_MEM_SAFETY_MARGIN_MB is
+# set; two covered every thread the executor started afterwards on GB300.
+_PREWARM_CUBLAS_HANDLES = 2
+
+
+def _prewarm_cublas_handles(count: int) -> None:
+    """Create ``count`` cuBLAS handles on the current device before PyTorch's cap is set.
+
+    PyTorch keeps one cuBLAS handle per (thread, device), created on the
+    thread's first BLAS call; ``cublasCreate`` allocates device memory outside
+    PyTorch's allocator. The executor loop runs on a thread started after
+    ``_adjust_torch_mem_fraction()``, which lets PyTorch grow into all but the
+    safety margin of the device, so the loop's first BLAS call can find no
+    device memory left (``CUBLAS_STATUS_ALLOC_FAILED``). Threads that exit
+    return their handles to PyTorch's pool, and a new thread takes a pooled
+    handle before it creates one. So ``count`` concurrent short-lived threads
+    leave ``count`` handles for later threads, already counted outside the cap.
+    """
+    import threading
+
+    device = torch.cuda.current_device()
+    barrier = threading.Barrier(count)
+    errors: List[BaseException] = []
+
+    def _create():
+        try:
+            torch.cuda.set_device(device)
+            # cuBLASLt calls use this same handle on CUDA.
+            torch.cuda.current_blas_handle()
+        except BaseException as e:  # reported by the caller
+            errors.append(e)
+        finally:
+            # Hold this thread's handle until every thread has its own.
+            try:
+                barrier.wait(timeout=120)
+            except threading.BrokenBarrierError:
+                pass
+
+    for attempt in range(2):
+        errors.clear()
+        barrier.reset()
+        free_before = torch.cuda.mem_get_info()[0]
+        reserved_before = torch.cuda.memory_reserved()
+        threads = [
+            threading.Thread(target=_create,
+                             name=f"trtllm_cublas_prewarm_{i}",
+                             daemon=True) for i in range(count)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if not errors:
+            outside = (free_before - torch.cuda.mem_get_info()[0]) - (
+                torch.cuda.memory_reserved() - reserved_before)
+            logger.info(
+                f"cuBLAS prewarm: {count} handle(s) "
+                f"ready in PyTorch's pool on device {device} before the "
+                f"PyTorch memory cap ({outside / 1024**2:.1f} MiB outside PyTorch)"
+            )
+            return
+        if attempt == 0:
+            # Room for the handles; the cap below is unchanged by this.
+            torch.cuda.empty_cache()
+    logger.warning(f"cuBLAS prewarm: could not create {count} cuBLAS "
+                   f"handle(s) on device {device}: {errors[0]!r}")
+
+
 def _adjust_torch_mem_fraction():
     # If true, adjust PyTorch CUDA memory fraction to correspond to the
     # total GPU memory minus the statically allocated engine memory.
@@ -4520,14 +5360,26 @@ def _adjust_torch_mem_fraction():
     #       effectively resets the allocator cache.
     if not _limit_torch_cuda_mem_fraction:
         return
+    # Objects created lazily after this point outside PyTorch's allocator
+    # (cuBLAS handles of threads started later, KV cache manager stream pools,
+    # lazily loaded kernels) must fit in the device memory PyTorch leaves:
+    # TRTLLM_TORCH_MEM_SAFETY_MARGIN_MB (unset or 0: the built-in 32 MiB). Setting
+    # it also creates the cuBLAS handles of those threads first, outside the cap.
+    margin_mb = _read_non_negative_int_env("TRTLLM_TORCH_MEM_SAFETY_MARGIN_MB",
+                                           0)
+    if margin_mb > 0:
+        _prewarm_cublas_handles(_PREWARM_CUBLAS_HANDLES)
     mem_reserved = torch.cuda.memory_reserved()
     mem_free, mem_total = torch.cuda.mem_get_info()
-    safety_margin = 32 * 1024**2
+    safety_margin = (margin_mb or 32) * 1024**2
     mem_torch_max = mem_free + mem_reserved - safety_margin
     mem_torch_fraction = mem_torch_max / mem_total
     logger.info(
         f"Setting PyTorch memory fraction to {mem_torch_fraction} ({mem_torch_max / 1024**3} GiB)"
     )
+    if margin_mb > 0:
+        logger.info(f"TRTLLM_TORCH_MEM_SAFETY_MARGIN_MB: {margin_mb} MiB "
+                    f"of device memory left outside PyTorch's cap")
     torch.cuda.set_per_process_memory_fraction(mem_torch_fraction)
 
 

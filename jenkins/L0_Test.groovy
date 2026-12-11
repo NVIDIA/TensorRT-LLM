@@ -3115,6 +3115,19 @@ String getTestReuseStagePattern(String stageName) {
 def MULTI_GPU_RUN_WITH_SINGLE = [
     // Add stage patterns here, e.g.:
     // "DGX_H100-2_GPUs-*",
+    // [MuseSpark CI trim] The branch's only GPU stage; see MUSESPARK_ONLY_STAGES.
+    "GB300-4_GPUs-PyTorch-MuseSpark-*",
+]
+
+// [MuseSpark CI trim] feat/musespark-open-agentx: every automatically selected
+// run (bare `/bot run`, with or without --disable-fail-fast) is narrowed to these
+// stages in launchTestJobs. Explicit --stage-list / --extra-stage still reach any
+// stage. Revert this block, the two MuseSpark stages and their test-db lists
+// before merging the branch back to main.
+@Field
+def MUSESPARK_ONLY_STAGES = [
+    "CPU-Generic-x86-MuseSpark-*",
+    "GB300-4_GPUs-PyTorch-MuseSpark-*",
 ]
 
 @Field
@@ -5648,12 +5661,45 @@ def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG
 }
 
 
+// Downloads the wheel at wheel_path under UPLOAD_PATH to a file on this node and checks it with
+// check_pip_install.py, which installs that file and downloads no wheel. The shared library
+// (trtllm-jenkins-shared-lib@main) publishes wheels to the primary location, artifactory.nvidia.com
+// ("aws") unless LLM_ARTIFACTS_PRIMARY says "urm", and aws needs a credential to read: an
+// unauthenticated wget of the urm URL gets HTTP 404. Port of the read side of main's #22195.
 def checkPipInstall(pipeline, wheel_path)
 {
-    def wheelArtifactLinks = "https://urm.nvidia.com/artifactory/${UPLOAD_PATH}/${wheel_path}"
+    def primary = env.LLM_ARTIFACTS_PRIMARY ?: "aws"
+    if (!(primary in ["aws", "urm"])) {
+        error("LLM_ARTIFACTS_PRIMARY must be 'aws' or 'urm', not '${primary}'")
+    }
+    def wheelUrl = trtllm_utils.llmArtifactsUrl(primary, "${UPLOAD_PATH}/${wheel_path}")
+    def readDir = "${pipeline.pwd(tmp: true)}/pip-install-wheel-${UUID.randomUUID().toString()}"
+    def wheelFile = "${readDir}/${wheel_path.tokenize('/').last()}"
+    def netrcPath = "${readDir}/artifactory-netrc"
+    pipeline.sh "mkdir -p '${readDir}'"
+    try {
+        def netrcOption = ""
+        if (primary == "aws") {
+            trtllm_utils.writeArtifactoryNetrc(netrcPath)
+            netrcOption = "--netrc-file '${netrcPath}'"
+        }
+        echo "Downloading ${wheelUrl} to ${wheelFile}"
+        // -q keeps curl from reading a curlrc. The header asks Artifactory to send the file itself
+        // rather than redirect to its CDN, which can reject the redirected download (HTTP 403).
+        trtllm_utils.llmExecStepWithRetry(pipeline, script: """
+            command -v curl >/dev/null 2>&1 || (apt-get update && apt-get install -y curl)
+            curl -q --fail --silent --show-error --location --connect-timeout 30 \
+                --speed-limit 1 --speed-time 300 ${netrcOption} \
+                -H 'X-JFrog-Download-Redirect-To: None' \
+                --output '${wheelFile}' '${wheelUrl}'
+            """)
+    } finally {
+        // No Artifactory credential stays on the node once code from the wheel runs.
+        pipeline.sh "rm -f '${netrcPath}'"
+    }
     trtllm_utils.llmExecStepWithRetry(pipeline, script: """
         cd ${LLM_ROOT}/tests/unittest && \
-        python3 check_pip_install.py --wheel_path ${wheelArtifactLinks}
+        python3 check_pip_install.py --wheel_path '${wheelFile}'
         """)
 }
 
@@ -6416,6 +6462,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
 
     x86TestConfigs = [
         "CPU-Generic-x86-1": ["cpu", "l0_cpu", 1, 1],
+        // [MuseSpark CI trim] cpu_only MuseSpark tests; see MUSESPARK_ONLY_STAGES.
+        "CPU-Generic-x86-MuseSpark-1": ["cpu", "l0_cpu_musespark", 1, 1],
         "DGX_H100-4_GPUs-CPP-1": ["dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
         "A10-PyTorch-1": ["a10", "l0_a10", 1, 3],
         "A10-PyTorch-2": ["a10", "l0_a10", 2, 3],
@@ -6599,6 +6647,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "GB200-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 1, 4, 1, false, true],
         "GB10-PyTorch-Post-Merge-1": ["gb10x-single", "l0_gb10", 1, 1],
         "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 1, 4, 1, true, false],
+        // [MuseSpark CI trim] Pre-merge MuseSpark GPU tests; see MUSESPARK_ONLY_STAGES.
+        "GB300-4_GPUs-PyTorch-MuseSpark-1": ["auto:gb300-x4", "l0_gb300_musespark", 1, 1, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 3, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 3, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 3, 4, 1, true, false],
@@ -7222,6 +7272,10 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // Start as a normal pre-merge job
     parallelJobsFiltered = parallelJobs - multiGpuJobs - postMergeJobs - onDemandJobs
 
+    // [MuseSpark CI trim] The MuseSpark GB300 stage is the branch's only GPU coverage,
+    // so it runs on every pre-merge /bot run, not just when a multi-GPU file changed.
+    parallelJobsFiltered += multiGpuJobs.findAll { stageMatchesAnyPattern(it.key, MUSESPARK_ONLY_STAGES) }
+
     // Check if the multi GPU related file has changed or not. If changed, add multi GPU test stages.
     if (testFilter[(MULTI_GPU_FILE_CHANGED)]) {
         parallelJobsFiltered += multiGpuJobs
@@ -7326,6 +7380,10 @@ def launchTestJobs(pipeline, testFilter, globalVars)
 
     // Keep manually triggered stages out of every automatic selection path.
     parallelJobsFiltered -= onDemandJobs
+
+    // [MuseSpark CI trim] Narrow the automatic selection to the MuseSpark stages.
+    parallelJobsFiltered = parallelJobsFiltered.findAll { stageMatchesAnyPattern(it.key, MUSESPARK_ONLY_STAGES) }
+    echo "[MuseSpark CI trim] Automatic stage selection narrowed to: ${parallelJobsFiltered.keySet()}"
 
     // Check --stage-list, only run the stages in stage-list. Supports wildcard '*'.
     if (testFilter[TEST_STAGE_LIST] != null) {

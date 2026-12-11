@@ -169,3 +169,146 @@ def test_flashinfer_quantized_kv_context_avoids_fp16_bf16_fallback(
 
         assert supported, reason
         assert reason == ""
+
+
+@pytest.mark.parametrize(
+    "env,batch,q_len,window_left,expected",
+    [
+        (None, 40, 8, -1, None),
+        ("0", 40, 8, -1, None),
+        ("8", 8, 8, -1, None),
+        ("8", 40, 8, 2047, None),
+        ("8", 40, None, -1, None),
+        ("8", 9, 8, -1, [(0, 4), (4, 9)]),
+        ("8", 40, 8, -1, [(0, 8), (8, 16), (16, 24), (24, 32), (32, 40)]),
+        ("4", 10, 8, -1, [(0, 3), (3, 6), (6, 10)]),
+    ],
+)
+def test_decode_launch_groups(
+    monkeypatch: pytest.MonkeyPatch, env, batch, q_len, window_left, expected
+) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha import flashinfer_trtllm_gen as fi
+
+    if env is None:
+        monkeypatch.delenv("TRTLLM_GEN_DECODE_SEQS_PER_LAUNCH", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_GEN_DECODE_SEQS_PER_LAUNCH", env)
+    fi._decode_seqs_per_launch.cache_clear()
+    rows = batch * (q_len or 1)
+    try:
+        groups = fi._decode_launch_groups(batch, q_len, rows, rows, window_left)
+    finally:
+        fi._decode_seqs_per_launch.cache_clear()
+    assert groups == expected
+    if groups is not None:
+        assert groups[0][0] == 0 and groups[-1][1] == batch
+        assert all(a < b for a, b in groups)
+        assert all(b == c for (_, b), (c, _) in zip(groups, groups[1:]))
+
+
+def test_decode_launch_groups_requires_exact_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha import flashinfer_trtllm_gen as fi
+
+    monkeypatch.setenv("TRTLLM_GEN_DECODE_SEQS_PER_LAUNCH", "4")
+    fi._decode_seqs_per_launch.cache_clear()
+    try:
+        assert fi._decode_launch_groups(16, 8, 16 * 8 - 1, 16 * 8, -1) is None
+        assert fi._decode_launch_groups(16, 8, 16 * 8, 16 * 8 + 8, -1) is None
+    finally:
+        fi._decode_seqs_per_launch.cache_clear()
+
+
+_FMHA_WORKSPACE_BYTES = 32 << 20
+
+
+@pytest.mark.parametrize(
+    "env,batch,kv_heads,head_dim,window_left,expected",
+    [
+        # Automatic: ~36 x sqrt(kv_heads) CTAs per sequence in whole waves of 152 SMs.
+        (None, 1, 16, 64, -1, 1),
+        (None, 6, 16, 64, -1, 6),
+        (None, 32, 16, 64, -1, 8),
+        (None, 8, 2, 64, -1, 3),
+        (None, 10, 2, 64, -1, 4),
+        ("auto", 16, 1, 64, -1, 4),
+        # A sliding window keeps the kernel's own split.
+        (None, 8, 16, 64, 2047, 1),
+        ("8", 8, 16, 64, 2047, 1),
+        # Forced, and capped by what the workspace holds for the head dim.
+        ("1", 32, 16, 64, -1, 1),
+        ("4", 1, 16, 64, -1, 4),
+        ("16", 32, 16, 64, -1, 8),
+        (None, 32, 16, 128, -1, 6),
+        (None, 32, 16, 256, -1, 3),
+    ],
+)
+def test_decode_sm_scale(
+    monkeypatch: pytest.MonkeyPatch, env, batch, kv_heads, head_dim, window_left, expected
+) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha import flashinfer_trtllm_gen as fi
+
+    if env is None:
+        monkeypatch.delenv("TRTLLM_GEN_DECODE_SM_SCALE", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_GEN_DECODE_SM_SCALE", env)
+    fi._decode_sm_scale_override.cache_clear()
+    try:
+        scale = fi._decode_sm_scale(
+            batch, kv_heads, head_dim, 152, _FMHA_WORKSPACE_BYTES, window_left
+        )
+    finally:
+        fi._decode_sm_scale_override.cache_clear()
+    assert scale == expected
+
+
+def test_decode_sm_scale_rejects_bad_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha import flashinfer_trtllm_gen as fi
+
+    monkeypatch.setenv("TRTLLM_GEN_DECODE_SM_SCALE", "eight")
+    fi._decode_sm_scale_override.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="TRTLLM_GEN_DECODE_SM_SCALE"):
+            fi._decode_sm_scale_override()
+    finally:
+        fi._decode_sm_scale_override.cache_clear()
+
+
+def test_flashinfer_decode_reads_sm_count() -> None:
+    """The split works only while flashinfer's decode reads its module's get_device_sm_count."""
+    import inspect
+
+    flashinfer_decode = pytest.importorskip("flashinfer.decode")
+    fn = inspect.unwrap(flashinfer_decode.trtllm_batch_decode_with_kv_cache)
+    assert fn.__globals__ is vars(flashinfer_decode)
+    assert "get_device_sm_count" in fn.__code__.co_names
+
+
+def test_trtllm_gen_decode_reports_scaled_sm_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    flashinfer_decode = pytest.importorskip("flashinfer.decode")
+    from tensorrt_llm._torch.attention.backends.fmha import flashinfer_trtllm_gen as fi
+
+    def real(device):
+        return 152
+
+    seen = []
+
+    def decode(**kwargs):
+        seen.append(flashinfer_decode.get_device_sm_count(None))
+        if kwargs.get("fail"):
+            raise RuntimeError("launch failed")
+
+    monkeypatch.setattr(flashinfer_decode, "get_device_sm_count", real)
+    monkeypatch.setattr(flashinfer_decode, "trtllm_batch_decode_with_kv_cache", decode)
+    fi._trtllm_gen_decode(6)
+    fi._trtllm_gen_decode(1)
+    with pytest.raises(RuntimeError):
+        fi._trtllm_gen_decode(4, fail=True)
+    assert seen == [6 * 152, 152, 4 * 152]
+    assert flashinfer_decode.get_device_sm_count is real
+
+    # A caller that replaced flashinfer for the call keeps its own SM count.
+    stand_in = SimpleNamespace(trtllm_batch_decode_with_kv_cache=decode)
+    monkeypatch.setattr(fi, "flashinfer", SimpleNamespace(decode=stand_in))
+    fi._trtllm_gen_decode(6)
+    assert seen[-1] == 152
+    assert flashinfer_decode.get_device_sm_count is real

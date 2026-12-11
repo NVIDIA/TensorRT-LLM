@@ -394,14 +394,6 @@ class BaseLLM:
                     f"Unknown backend: {backend!r}. Supported backends are "
                     "'pytorch'.")
 
-            # TRTLLM_MODELING_V2=require promises the run measured a modeling_v2
-            # target. Only the pytorch backend reaches the resolver that could
-            # select one, so on any other backend the promise would be broken
-            # silently -- the one failure that mode exists to prevent.
-            from .._torch._experimental.modeling_v2 import \
-                assert_backend_can_route
-            assert_backend_can_route(backend)
-
             # check the kwargs and raise ValueError directly
             valid_keys = set(
                 list(llm_args_cls.model_fields.keys()) +
@@ -1594,8 +1586,8 @@ class BaseLLM:
         spec_dec_mode = getattr(self.args.speculative_config, "spec_dec_mode",
                                 None)
         # use_one_engine() is exactly the set of modes get_spec_decoder hands to
-        # SpecSampler; the two-model modes keep TorchSampler, which implements
-        # all of these.
+        # SpecSampler; modes outside use_one_engine() (NGram, user-provided
+        # external drafters) keep TorchSampler, which implements all of these.
         if spec_dec_mode is None or not spec_dec_mode.use_one_engine():
             return
         # The module rather than the symbol: the fully-qualified import runs to
@@ -1614,6 +1606,15 @@ class BaseLLM:
 
     def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
                          is_gen_only: bool) -> None:
+
+        # A context_only server's DFlash drafter keeps only its context pass.
+        drafter = getattr(self.args.speculative_config, "decoding_type", None)
+        if (getattr(self.args, "context_only", False)
+                and drafter in ("DFlash", "DSpark")
+                and sampling_params.max_tokens != 1):
+            raise RequestError(
+                f"A context_only server's {drafter} drafter cannot draft, so "
+                "max_tokens must be 1.")
 
         # Check prompt length against max_num_tokens to filter illegal requests.
         # Skip check for gen-only requests.

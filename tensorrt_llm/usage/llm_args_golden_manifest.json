@@ -182,6 +182,11 @@
       "path": "checkpoint_io_policy"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "context_only"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "context_parallel_size"
@@ -226,7 +231,7 @@
         "num_tokens",
         "batch_size"
       ],
-      "capture_policy": "tuple[int|literal]",
+      "capture_policy": "list[tuple[int|literal]]",
       "kind": "categorical",
       "path": "cuda_graph_config.extra_model_inputs.shape"
     },
@@ -298,6 +303,16 @@
     {
       "capture_policy": "int",
       "kind": "value",
+      "path": "dwdp_config.num_copy_streams"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "dwdp_config.num_dense_slots"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
       "path": "dwdp_config.num_experts_per_worker"
     },
     {
@@ -309,6 +324,11 @@
       "capture_policy": "int",
       "kind": "value",
       "path": "dwdp_config.num_prefetch_experts"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "dwdp_config.num_prefetch_slots"
     },
     {
       "capture_policy": "bool",
@@ -425,7 +445,7 @@
         "num_tokens",
         "batch_size"
       ],
-      "capture_policy": "tuple[int|literal]",
+      "capture_policy": "list[tuple[int|literal]]",
       "kind": "categorical",
       "path": "encoder_cuda_graph_config.extra_model_inputs.shape"
     },
@@ -560,6 +580,15 @@
       "path": "kv_cache_compression_config.eviction_mode"
     },
     {
+      "allowed_values": [
+        "identity",
+        "fp8_block_amax"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "kv_cache_compression_config.global_scale"
+    },
+    {
       "capture_policy": "bool",
       "kind": "value",
       "path": "kv_cache_compression_config.normalize_scores"
@@ -585,6 +614,15 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "kv_cache_compression_config.skip_rope_quantization"
+    },
+    {
+      "allowed_values": [
+        "sliding_window",
+        "full_attention"
+      ],
+      "capture_policy": "list[literal]",
+      "kind": "categorical",
+      "path": "kv_cache_compression_config.uncompressed_layer_types"
     },
     {
       "capture_policy": "int",
@@ -831,6 +869,16 @@
       "path": "kv_connector_config.connector"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_connector_config.context_only"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_connector_config.control_grace_sec"
+    },
+    {
       "allowed_values": [
         "both",
         "producer",
@@ -845,6 +893,11 @@
       "capture_policy": "int",
       "kind": "value",
       "path": "kv_connector_config.mooncake_store.segment_size"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_connector_config.transfer_timeout_sec"
     },
     {
       "capture_policy": "list[int]|none",
@@ -954,6 +1007,16 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "mm_encoder_only"
+    },
+    {
+      "allowed_values": [
+        "off",
+        "auto",
+        "require"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "modeling_v2"
     },
     {
       "capture_policy": "int|none",

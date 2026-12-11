@@ -39,6 +39,7 @@ Example:
 """
 
 import math
+import os
 from functools import lru_cache
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -61,6 +62,7 @@ from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantMode
 
+from . import multi_instance_context as _multi_instance_context
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
 from .utils import (
@@ -232,6 +234,127 @@ def _get_multi_ctas_kv_counter_size(
         * _MULTI_CTAS_KV_COUNTER_ALIGNMENT
     )
     return aligned_num_counters * torch.int32.itemsize
+
+
+@lru_cache(maxsize=1)
+def _decode_seqs_per_launch() -> int:
+    """``TRTLLM_GEN_DECODE_SEQS_PER_LAUNCH``: at most this many sequences per decode FMHA launch.
+
+    Off (0) by default. The trtllm-gen generation kernel splits each sequence's KV over
+    ``SMs / (CTAs of one split)`` CTAs, so at large batches every sequence gets one CTA and
+    the launch lasts as long as one CTA streaming the longest sequence. Launching the batch
+    in groups of at most N sequences gives each group's sequences proportionally more KV splits.
+    """
+    value = os.environ.get("TRTLLM_GEN_DECODE_SEQS_PER_LAUNCH", "0").strip()
+    try:
+        return max(0, int(value))
+    except ValueError:
+        raise ValueError(
+            f"TRTLLM_GEN_DECODE_SEQS_PER_LAUNCH must be an integer, got {value!r}"
+        ) from None
+
+
+def _decode_launch_groups(
+    batch_size: int,
+    q_len_per_req: Optional[int],
+    num_query_rows: int,
+    num_output_rows: int,
+    window_left: int,
+) -> Optional[List[Tuple[int, int]]]:
+    """Near-equal ``[first, last)`` sequence ranges for grouped decode launches, or None.
+
+    Only unwindowed attention is grouped (a sliding window bounds every sequence's KV). Grouping
+    needs a fixed number of query rows per sequence that covers the query and output tensors
+    exactly; otherwise (or when off, or the batch fits in one group) it returns None.
+    """
+    limit = _decode_seqs_per_launch()
+    if (
+        limit < 2
+        or window_left >= 0
+        or batch_size <= limit
+        or not q_len_per_req
+        or num_query_rows != batch_size * q_len_per_req
+        or num_output_rows != num_query_rows
+    ):
+        return None
+    num_groups = -(-batch_size // limit)
+    bounds = [batch_size * g // num_groups for g in range(num_groups + 1)]
+    return list(zip(bounds[:-1], bounds[1:]))
+
+
+# Full-attention decode KV splits. The trtllm-gen generation kernel splits each sequence's KV over
+# smCount / (batch x kvHeads) CTAs, one per SM, which suits a batch of equal lengths; at long
+# context the launch lasts as long as the CTA streaming the longest sequence. Reporting k x the SM
+# count gives every sequence ~k x more splits in k waves. Each CTA has a fixed cost, so k follows
+# the batch and the KV heads per rank: ~36 x sqrt(kvHeads) CTAs per sequence in whole waves
+# (fitted on GB300 for Muse Spark Open decode at 1M context, head dim 64).
+_DECODE_SM_SCALE_MAX = 8
+_DECODE_CTAS_PER_SEQ = 36  # per sqrt(KV heads on the rank)
+# The partial O (16-bit) and softmax stats of up to smCount' CTAs, at most 128 query rows each,
+# are carved from the FMHA workspace: smCount' x 128 x (2 x headDimV + 8) bytes.
+_DECODE_PARTIAL_ROWS_PER_CTA = 128
+# The module whose ``get_device_sm_count`` a split launch swaps; captured before any caller can
+# replace ``flashinfer`` for a call.
+_FLASHINFER_DECODE = flashinfer.decode if IS_FLASHINFER_AVAILABLE else None
+
+
+@lru_cache(maxsize=1)
+def _decode_sm_scale_override() -> Optional[int]:
+    """``TRTLLM_GEN_DECODE_SM_SCALE``: one k for every full-attention decode launch.
+
+    Unset or ``auto`` (default) picks k per launch in :func:`_decode_sm_scale`; ``1`` keeps the
+    kernel's own split.
+    """
+    value = os.environ.get("TRTLLM_GEN_DECODE_SM_SCALE", "auto").strip().lower()
+    if value in ("", "auto"):
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        raise ValueError(
+            f"TRTLLM_GEN_DECODE_SM_SCALE must be 'auto' or an integer, got {value!r}"
+        ) from None
+
+
+def _decode_sm_scale(
+    batch_size: int,
+    num_kv_heads: int,
+    head_dim_v: int,
+    sm_count: int,
+    workspace_bytes: int,
+    window_left: int,
+) -> int:
+    """k such that one decode launch reports k x ``sm_count`` SMs to the trtllm-gen kernel.
+
+    Only unwindowed attention is split further (a sliding window bounds every sequence's KV), and
+    k is capped so that the partial results of k x ``sm_count`` CTAs fit in ``workspace_bytes``.
+    """
+    if window_left >= 0:
+        return 1
+    k = _decode_sm_scale_override()
+    if k is None:
+        k = math.ceil(_DECODE_CTAS_PER_SEQ * batch_size * math.sqrt(num_kv_heads) / sm_count)
+    cap = workspace_bytes // (sm_count * _DECODE_PARTIAL_ROWS_PER_CTA * (2 * head_dim_v + 8))
+    return max(1, min(_DECODE_SM_SCALE_MAX, cap, k))
+
+
+def _trtllm_gen_decode(sm_scale: int, **kwargs) -> None:
+    """flashinfer's trtllm-gen decode FMHA with ``sm_scale`` x the SM count reported to it.
+
+    flashinfer's decode takes no SM count: it reads ``get_device_sm_count`` from its module, which
+    is swapped for the call. When another caller has replaced ``flashinfer`` for this call (the
+    modeling_v2 decode stand-ins), that caller's SM count stands.
+    """
+    decode = flashinfer.decode
+    if sm_scale <= 1 or decode is not _FLASHINFER_DECODE:
+        decode.trtllm_batch_decode_with_kv_cache(**kwargs)
+        return
+    real = decode.get_device_sm_count
+    decode.get_device_sm_count = lambda device: sm_scale * real(device)
+    try:
+        decode.trtllm_batch_decode_with_kv_cache(**kwargs)
+    finally:
+        decode.get_device_sm_count = real
 
 
 def _get_bmm1_scale_log2(bmm1_scale: torch.Tensor) -> torch.Tensor:
@@ -814,11 +937,12 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             self._multi_processor_count = self._get_multi_processor_count(q.device)
 
         # One counter per head per decoder sequence; beam search expands each
-        # request into ``beam_width`` sequences.
+        # request into ``beam_width`` sequences. Full-attention decode launches may
+        # report up to _DECODE_SM_SCALE_MAX x the SM count (see _decode_sm_scale).
         required_counter_size = _get_multi_ctas_kv_counter_size(
             attn.num_heads,
             metadata.max_num_sequences or metadata.max_num_requests,
-            self._multi_processor_count,
+            self._multi_processor_count * _DECODE_SM_SCALE_MAX,
         )
         counter_buffer = self._multi_ctas_kv_counter_buffer
         if (
@@ -1003,29 +1127,48 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             if params.is_cross
             else AttentionMaskType(fwd.mask_type) == AttentionMaskType.causal
         )
-        flashinfer.prefill.trtllm_batch_context_with_kv_cache(
-            query=q_processed,
-            kv_cache=(kv_pool, kv_pool),
-            workspace_buffer=fmha_workspace,
-            block_tables=block_tables,
-            seq_lens=params.sequence_lengths,
-            max_q_len=max_q_len,
-            max_kv_len=max_kv_len,
-            bmm1_scale=ctx_bmm1_scale,
-            bmm2_scale=ctx_bmm2_scale,
-            batch_size=params.batch_size,
-            cum_seq_lens_q=cu_q_seqlens,
-            cum_seq_lens_kv=cu_kv_seqlens,
-            window_left=window_left,
-            out=params.output,
-            kv_layout=self._layout,
-            enable_pdl=self._enable_pdl,
-            sinks=fwd.attention_sinks,
-            kv_cache_sf=(kv_scale_pool, kv_scale_pool) if kv_scale_pool is not None else None,
-            uses_shared_paged_kv_idx=self.USE_SHARED_PAGED_KV_IDX,
-            causal=causal,
-            multi_ctas_kv_counter_buffer=self._get_multi_ctas_kv_counter_buffer(),
+        # TRTLLM_MULTI_INSTANCE_CONTEXT_FMHA=1 (off by default): a full-attention context call the
+        # multi-instance context FMHA serves runs there; every other call runs flashinfer's below.
+        ran_multi_instance = _multi_instance_context.requested() and (
+            _multi_instance_context.maybe_run_context(
+                params,
+                q_processed,
+                kv_pool,
+                block_tables,
+                bmm1_scale,
+                bmm2_scale,
+                cu_q_seqlens,
+                window_left,
+                fp8_context_fmha,
+                attention_chunk_size,
+                causal,
+                self._multi_processor_count,
+            )
         )
+        if not ran_multi_instance:
+            flashinfer.prefill.trtllm_batch_context_with_kv_cache(
+                query=q_processed,
+                kv_cache=(kv_pool, kv_pool),
+                workspace_buffer=fmha_workspace,
+                block_tables=block_tables,
+                seq_lens=params.sequence_lengths,
+                max_q_len=max_q_len,
+                max_kv_len=max_kv_len,
+                bmm1_scale=ctx_bmm1_scale,
+                bmm2_scale=ctx_bmm2_scale,
+                batch_size=params.batch_size,
+                cum_seq_lens_q=cu_q_seqlens,
+                cum_seq_lens_kv=cu_kv_seqlens,
+                window_left=window_left,
+                out=params.output,
+                kv_layout=self._layout,
+                enable_pdl=self._enable_pdl,
+                sinks=fwd.attention_sinks,
+                kv_cache_sf=(kv_scale_pool, kv_scale_pool) if kv_scale_pool is not None else None,
+                uses_shared_paged_kv_idx=self.USE_SHARED_PAGED_KV_IDX,
+                causal=causal,
+                multi_ctas_kv_counter_buffer=self._get_multi_ctas_kv_counter_buffer(),
+            )
 
         if params.is_cross:
             return
@@ -1164,17 +1307,13 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         )
         gen_bmm2_scale = bmm2_scale if fp8_context_fmha and bmm2_scale is not None else 1.0
 
-        flashinfer.decode.trtllm_batch_decode_with_kv_cache(
-            query=q_processed,
+        decode_kwargs = dict(
             kv_cache=(kv_pool, kv_pool),
             workspace_buffer=fmha_workspace,
-            block_tables=block_tables,
-            seq_lens=params.sequence_lengths,
             max_seq_len=max_kv_len,
             bmm1_scale=gen_bmm1_scale,
             bmm2_scale=gen_bmm2_scale,
             window_left=window_left,
-            out=params.output,
             sinks=fwd.attention_sinks,
             kv_layout=self._layout,
             enable_pdl=self._enable_pdl,
@@ -1191,6 +1330,44 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             ),
             multi_ctas_kv_counter_buffer=self._get_multi_ctas_kv_counter_buffer(),
         )
+
+        workspace_bytes = fmha_workspace.numel() * fmha_workspace.element_size()
+
+        def sm_scale(num_seqs: int) -> int:
+            return _decode_sm_scale(
+                num_seqs,
+                attn.num_kv_heads,
+                attn.head_dim,
+                self._multi_processor_count,
+                workspace_bytes,
+                window_left,
+            )
+
+        groups = _decode_launch_groups(
+            batch_beam, q_len_per_req, q_processed.size(0), params.output.size(0), window_left
+        )
+        if groups is None:
+            _trtllm_gen_decode(
+                sm_scale(batch_beam),
+                query=q_processed,
+                block_tables=block_tables,
+                seq_lens=params.sequence_lengths,
+                out=params.output,
+                **decode_kwargs,
+            )
+            return
+        # Sequences [first, last) of each group own token rows
+        # [first * q_len_per_req, last * q_len_per_req) of the query and the output.
+        for first, last in groups:
+            rows = slice(first * q_len_per_req, last * q_len_per_req)
+            _trtllm_gen_decode(
+                sm_scale(last - first),
+                query=q_processed[rows],
+                block_tables=block_tables[first:last],
+                seq_lens=params.sequence_lengths[first:last],
+                out=params.output[rows],
+                **decode_kwargs,
+            )
 
     def run_mla_generation(
         self,

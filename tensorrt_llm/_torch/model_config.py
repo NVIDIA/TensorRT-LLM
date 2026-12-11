@@ -29,6 +29,7 @@ import torch
 import transformers
 from transformers.utils import HF_MODULES_CACHE
 
+from tensorrt_llm._torch import adp_groups
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.pyexecutor.config_utils import (
     get_glm5_next_layer_masks, get_glm5_next_num_attention_layers,
@@ -307,6 +308,10 @@ class ModelConfig(Generic[TConfig]):
 
     # Multimodal model configuration, e.g. vision encoder CUDA graph buckets.
     multimodal_config: MultimodalConfig | None = None
+
+    # The modeling_v2 target class to build, or None for the built-in
+    # implementation. Set by the model loader, read by `_resolve_class`.
+    modeling_v2_target: Optional[type] = None
 
     def __setattr__(self, key, value):
         """
@@ -1440,7 +1445,10 @@ class ModelConfig(Generic[TConfig]):
 
         # Attention DP should not shard attention heads; use attn_tp_size=1 in that case
         # so downstream KV calculations see the full (non-partitioned) head count.
-        attn_tp_size = self.mapping.attn_tp_size if not self.mapping.enable_attention_dp else 1
+        # (or, with attention-DP groups, the group's attention TP: adp_groups).
+        attn_tp_size = (self.mapping.attn_tp_size
+                        if not self.mapping.enable_attention_dp else
+                        adp_groups.attn_tp_size(self.mapping))
         attn_cp_size = self.mapping.attn_cp_size
 
         def ceil_div(a, b):

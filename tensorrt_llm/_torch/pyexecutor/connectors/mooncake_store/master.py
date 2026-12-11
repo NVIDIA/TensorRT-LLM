@@ -31,6 +31,7 @@ exporting `MOONCAKE_CONFIG_PATH` for the ranks the LLM constructor spawns.
 import contextlib
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess  # nosec B404
@@ -87,6 +88,9 @@ LOG_TAIL_LINES = 20
 DEFAULT_MASTER_PORT = 50051
 DEFAULT_MASTER_METRICS_PORT = 9004
 DEFAULT_MASTER_EVICTION_RATIO = 0.05
+
+#: Extra command-line flags for the master binary, split like a shell would.
+MASTER_EXTRA_ARGS_ENV = "TRTLLM_MC_MASTER_EXTRA_ARGS"
 
 
 def _log_tail(path: str, lines: int = LOG_TAIL_LINES) -> str:
@@ -349,17 +353,25 @@ def resolve_device_name(protocol: str, configured: str, sysfs_root: Optional[str
 
     Which HCAs a node has is a property of the node rather than of the
     deployment, so detecting it keeps `protocol: rdma` portable across machine
-    types. Setting `device_name` overrides the detection.
+    types. Setting `mooncake_store.device_name` overrides the detection, which
+    matters where it picks wrong: on a RoCE fabric it finds no InfiniBand
+    device, and Mooncake's own discovery then takes every NIC, including ones
+    on planes the peers cannot reach.
     """
-    if configured or protocol != "rdma":
+    if protocol != "rdma":
+        return configured
+    if configured:
+        logger.warning(
+            f"mooncake-store: transferring over the configured RDMA devices {configured}"
+        )
         return configured
     detected = _highest_rate_ib_devices(sysfs_root)
     if not detected:
         logger.warning(
             "mooncake-store: protocol is rdma but no active InfiniBand device "
             f"was found under {sysfs_root or IB_SYSFS_ROOT}, so device_name is "
-            "left empty for Mooncake's own discovery. Set device_name to "
-            "choose explicitly."
+            "left empty for Mooncake's own discovery. Set "
+            "mooncake_store.device_name to choose explicitly."
         )
         return ""
     joined = ",".join(detected)
@@ -423,6 +435,9 @@ def _client_config(
         "role": StoreRole(pool.role).value,
         "transfer_batch_size": pool.transfer_batch_size,
         "stage_through_host": pool.stage_through_host,
+        "staging_buffer_bytes": pool.staging_buffer_bytes,
+        "async_load": pool.async_load,
+        "async_load_workers": pool.async_load_workers,
     }
     return config
 
@@ -454,8 +469,18 @@ def _launch_master(
     eviction_ratio: float = DEFAULT_MASTER_EVICTION_RATIO,
     binary: str = DEFAULT_MASTER_BINARY,
     timeout: float = DEFAULT_MASTER_TIMEOUT,
+    eviction_high_watermark_ratio: Optional[float] = None,
+    default_kv_lease_ttl_ms: Optional[int] = None,
+    glog_v: Optional[int] = None,
 ) -> LaunchedMaster:
-    """Start a master on this host and wait for it to answer."""
+    """Start a master on this host and wait for it to answer.
+
+    `eviction_high_watermark_ratio` (pool use above which the master evicts)
+    and `default_kv_lease_ttl_ms` (how long a read leases an object) are
+    passed on where given; otherwise the master's own defaults hold.
+    `glog_v` sets the master's log verbosity; None keeps GLOG_v of the
+    environment, else 1.
+    """
     resolved = shutil.which(binary)
     if resolved is None:
         raise FileNotFoundError(
@@ -475,13 +500,25 @@ def _launch_master(
     # per-RPC lines showing segments registering and keys moving, which the
     # run's capacity report joins against.
     env = dict(os.environ, GLOG_logtostderr="1")
-    env.setdefault("GLOG_v", "1")
+    if glog_v is None:
+        env.setdefault("GLOG_v", "1")
+    else:
+        env["GLOG_v"] = str(glog_v)
     command = [
         resolved,
         f"--rpc_port={rpc_port}",
         f"--metrics_port={metrics_port}",
         f"--eviction_ratio={eviction_ratio}",
     ]
+    if eviction_high_watermark_ratio is not None:
+        command.append(f"--eviction_high_watermark_ratio={eviction_high_watermark_ratio}")
+    if default_kv_lease_ttl_ms is not None:
+        command.append(f"--default_kv_lease_ttl={default_kv_lease_ttl_ms}")
+    # Flags this launcher does not model (for example
+    # `--eviction_high_watermark_ratio=0.93`) pass straight to the binary.
+    extra = os.environ.get(MASTER_EXTRA_ARGS_ENV, "").strip()
+    if extra:
+        command.extend(shlex.split(extra))
 
     logger.warning(f"mooncake-store: starting {' '.join(command)} on {host}")
     with open(log_path, "wb") as log_file:
@@ -560,12 +597,16 @@ def running_master(
     namespace: str = DEFAULT_NAMESPACE,
     binary: str = DEFAULT_MASTER_BINARY,
     timeout: float = DEFAULT_MASTER_TIMEOUT,
+    eviction_high_watermark_ratio: Optional[float] = None,
+    default_kv_lease_ttl_ms: Optional[int] = None,
+    glog_v: Optional[int] = None,
 ) -> Iterator[LaunchedMaster]:
     """Run a master, and publish the manifest describing the pool it owns.
 
     `pool_file` receives the manifest once the master answers, so servers can
     name a path instead of an address nobody knows until the scheduler has
-    placed this process. One is written to `run_dir` either way.
+    placed this process. One is written to `run_dir` either way. The eviction
+    watermark, the read lease and the log verbosity go to `_launch_master`.
     """
     os.makedirs(run_dir, exist_ok=True)
     master = _launch_master(
@@ -575,6 +616,9 @@ def running_master(
         eviction_ratio=eviction_ratio,
         binary=binary,
         timeout=timeout,
+        eviction_high_watermark_ratio=eviction_high_watermark_ratio,
+        default_kv_lease_ttl_ms=default_kv_lease_ttl_ms,
+        glog_v=glog_v,
     )
     manifest = PoolManifest(
         master_server_address=master.address,
@@ -793,7 +837,9 @@ def provision_pool(
         logger.warning(f"mooncake-store: joining the pool at {manifest.describe()}")
 
         config_path = os.path.join(run_dir, CLIENT_CONFIG_NAME)
-        config = _client_config(pool, manifest, resolve_device_name(manifest.protocol, ""))
+        config = _client_config(
+            pool, manifest, resolve_device_name(manifest.protocol, pool.device_name)
+        )
         claim_run_dir(run_dir, config["role"])
         # Renamed into place so a rank never reads half a config. The staging
         # name carries this process's pid so two writers, where a claim is

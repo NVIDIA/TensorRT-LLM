@@ -34,7 +34,8 @@ from ..attention.backends.interface import (AttentionMetadata,
 from ..attention.backends.utils import get_attention_backend
 from ..compilation.backend import Backend
 from ..distributed import Distributed
-from ..distributed.communicator import init_pp_comm
+from ..distributed.communicator import (check_pp_comm_capacity, init_pp_comm,
+                                        pp_comm_buffered)
 from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 from ..models.modeling_multimodal_mixin import MultimodalModelMixin
 from ..models.modeling_utils import DecoderModelForCausalLM, timing_metric
@@ -46,6 +47,7 @@ from ..speculative.utils import get_static_draft_len
 from ..utils import get_per_request_prefill_cuda_graph_flag, set_torch_compiling
 from .config_utils import is_hybrid_linear
 from .cuda_graph_runner import CUDAGraphRunner
+from .disagg_gen_prefetch import resolve_disagg_gen_prefetch_requests
 from .engine.cuda_graph import filter_cuda_graph_batch_sizes
 from .engine.lora import make_lora_model_config
 from .engine.model_call import ModelCaller
@@ -260,9 +262,15 @@ class PyTorchModelEngine(ModelEngine):
             )
 
         self.mapping = mapping
+        from ._util import is_disagg_enabled
         if mapping.has_pp():
-            init_pp_comm(mapping)
-        from ._util import (compute_max_num_sequences,
+            # A disaggregated server runs the buffered PP transport
+            # (distributed/pp_buffered.py); every other deployment keeps NCCL.
+            init_pp_comm(mapping,
+                         buffered=is_disagg_enabled(
+                             getattr(llm_args, "cache_transceiver_config",
+                                     None)))
+        from ._util import (compute_max_num_sequences, is_disagg_enabled,
                             resolved_kv_cache_manager_is_v2,
                             should_enable_adp_dummy_fixes,
                             should_enable_non_overlap_adp_forward_intent,
@@ -342,6 +350,8 @@ class PyTorchModelEngine(ModelEngine):
                 self.moe_load_balancer = moe_load_balancer
         else:
             self.model = model
+        if mapping.has_pp() and pp_comm_buffered():
+            self._check_pp_comm_capacity()
         self._validate_breakable_cuda_graph_compatibility()
         # In-graph sampling needs the full vocabulary: top-k / top-p over a
         # tensor-parallel shard would rank against a slice of the logits and
@@ -363,20 +373,33 @@ class PyTorchModelEngine(ModelEngine):
         self._enable_non_overlap_adp_forward_intent = (
             should_enable_non_overlap_adp_forward_intent(
                 mapping, llm_args.disable_overlap_scheduler))
+        kv_cache_manager_is_v2 = resolved_kv_cache_manager_is_v2(
+            llm_args.kv_cache_config, self.max_beam_width)
+        is_hybrid = is_hybrid_linear(pretrained_config)
+        has_mrope_delta_cache = resolve_mrope_position_deltas_cache(
+            self.model) is not None
         self._enable_overlap_headroom = should_enable_overlap_headroom(
             mapping,
             llm_args.disable_overlap_scheduler,
-            kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
-                llm_args.kv_cache_config, self.max_beam_width),
-            is_hybrid=is_hybrid_linear(pretrained_config),
-            has_mrope_delta_cache=resolve_mrope_position_deltas_cache(
-                self.model) is not None)
+            kv_cache_manager_is_v2=kv_cache_manager_is_v2,
+            is_hybrid=is_hybrid,
+            has_mrope_delta_cache=has_mrope_delta_cache)
+        # Seats for the generation requests a disaggregated worker admits
+        # beyond max_batch_size to prefetch their KV (0 unless opted in).
+        self.disagg_gen_prefetch_requests = resolve_disagg_gen_prefetch_requests(
+            is_disagg=is_disagg_enabled(
+                getattr(llm_args, "cache_transceiver_config", None)),
+            enable_attention_dp=mapping.enable_attention_dp,
+            has_pp=mapping.has_pp(),
+            is_hybrid=is_hybrid,
+            has_mrope_delta_cache=has_mrope_delta_cache,
+            kv_cache_manager_is_v2=kv_cache_manager_is_v2)
         self.max_num_seq_slots = compute_max_num_sequences(
             mapping,
             self.batch_size,
             llm_args.disable_overlap_scheduler,
             enable_overlap_headroom=self._enable_overlap_headroom,
-        )
+        ) + self.disagg_gen_prefetch_requests
         self.sparse_attention_config = self.model.model_config.sparse_attention_config
         # In case that some tests use stub models and override `_load_model`.
         if not hasattr(self.model, 'extra_attrs'):
@@ -752,6 +775,7 @@ class PyTorchModelEngine(ModelEngine):
             cuda_graph_specialize_lora=(
                 self.llm_args.lora_config is not None
                 and self.llm_args.lora_config.cuda_graph_specialize_lora),
+            context_only=self.llm_args.context_only,
             **extra_fields,
         )
 
@@ -1047,6 +1071,17 @@ class PyTorchModelEngine(ModelEngine):
         """True iff this engine drives a multimodal model."""
         return is_multimodal(self.model, self.input_processor)
 
+    def _check_pp_comm_capacity(self) -> None:
+        """Size check of the buffered PP transport against this model's largest
+        stage boundary; called only with that transport."""
+        config = getattr(self.model, "config", None)
+        hidden_size = getattr(config, "hidden_size", None)
+        if hidden_size is None:
+            return
+        dtype = getattr(config, "torch_dtype", None)
+        element_size = dtype.itemsize if isinstance(dtype, torch.dtype) else 2
+        check_pp_comm_capacity(self.max_num_tokens, hidden_size, element_size)
+
     def _validate_breakable_cuda_graph_compatibility(self) -> None:
         if self.llm_args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.BREAKABLE:
             return
@@ -1058,11 +1093,27 @@ class PyTorchModelEngine(ModelEngine):
                 and isinstance(decoder_model, DecoderModelForCausalLM)
                 and getattr(self.model, "mm_encoder", None) is None):
             return
+        # Multimodal models may opt in: only the decoder body is captured
+        # (the encoder and embedding fusion stay outside the graph), and the
+        # per-batch gate in the runner replays graphs only for batches with no
+        # multimodal inputs, so multimodal prefills run eagerly while
+        # text-only prefills get the captured graph. Attention DP is excluded:
+        # skipping prefill padding for a multimodal batch is a per-rank
+        # decision there and would diverge from the all-rank padding
+        # consensus in get_padding_params.
+        if (getattr(self.model, "supports_breakable_prefill_cuda_graph", False)
+                and isinstance(decoder_model, DecoderModelForCausalLM)
+                and not self.llm_args.enable_attention_dp):
+            return
         if (isinstance(self.model, MultimodalModelMixin) or isinstance(
                 self.input_processor, BaseMultimodalInputProcessor)):
             raise ValueError(
-                "breakable prefill CUDA graph does not support multimodal models"
-            )
+                "breakable prefill CUDA graph does not support this multimodal "
+                "model; set disable_mm_encoder=True to serve it text-only, or "
+                "have the model class declare "
+                "supports_breakable_prefill_cuda_graph = True if its decoder "
+                "body is safe to capture (multimodal prefill batches always "
+                "run eagerly)")
 
     def forward_multimodal_encoder_items(
         self,

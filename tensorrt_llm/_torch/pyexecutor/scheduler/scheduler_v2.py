@@ -15,18 +15,21 @@
 
 import enum
 import os
+import time
 from collections import Counter
 from typing import Callable, Optional
 
 from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
 from tensorrt_llm.logger import logger
 
+from ..kv_cache.disagg_gen_fit_gate import DisaggGenFitGate
 from ..llm_request import (
     LlmRequest,
     LlmRequestState,
     get_draft_token_length,
     rewind_context_after_cache_drop,
 )
+from ..pp_stage_agree import reserved_depth
 from .scheduler import (
     RequestList,
     RequestScheduler,
@@ -36,6 +39,52 @@ from .scheduler import (
     _is_forced_context_chunk_boundary,
     drop_decoder_context_requests_waiting_for_encoder_output,
 )
+
+# MCB (local diagnostics / experiment): TRTLLM_MCB_DIAG=1 counts, per scheduling pass, why pending
+# context requests were not scheduled (read by the executor's [MCB] pass line). TRTLLM_MCB_LOAD_AHEAD=1 starts
+# asynchronous connector prefix loads without charging the token budget (_mcb_try_load_ahead).
+_MCB_DIAG = os.environ.get("TRTLLM_MCB_DIAG", "0") == "1"
+_MCB_LOAD_AHEAD = os.environ.get("TRTLLM_MCB_LOAD_AHEAD", "0") == "1"
+MCB_LAST_PASS = {"c": None}
+
+# ---- KVRG: out-of-pages context retry gate (M3.1 port, default off) ----------------------------
+# With the KV pool full, phase 2 re-runs the reuse probe + claim (prepare_context, which under a
+# Mooncake store connector also runs the store lookup and its prefix reservation) and
+# resize_context for every waiting first-chunk context request on every pass, and each attempt
+# fails again. The gate remembers such a failure together with the pools' page counts (available
+# and evictable, every pool group, every cache level, target and draft pools) and replays the
+# stock outcome without the prepare/resize work until a count rises, the token budget or chunk
+# cap would give a smaller chunk than the failed one, or MAX_SKIP + (request id mod MAX_SKIP)
+# passes have gone by. A replayed failure has the stock side effects: an out-of-pages one still
+# calls preempt_for_pages exactly as stock does, and both kinds note the page refusal, so the
+# ContextPageBackoff (at the prefill-decode interval) sees the same refusals and
+# holds the same passes; a first chunk the backoff holds never reaches the gate. The gate
+# stands aside once the deadlock detector has counted half its threshold, and the MCB
+# load-ahead attempt (TRTLLM_MCB_LOAD_AHEAD) always runs for real. Chunked prefill only.
+# Ported from an earlier version where it is on
+# by default with the kill switch TRTLLM_M31_DISABLE_KVRG=1. Here:
+#   default                     off (stock path)
+#   TRTLLM_M31_KVRG=1           gate on
+#   TRTLLM_M31_KVRG_SHADOW=1    stock decisions; the gate is only counted (implies tracking)
+#   TRTLLM_M31_KVRG_MAX_SKIP    default 16
+# Scheduling only; no numerics. Decisions use state identical on every TP rank.
+# Log lines start with "[M31 KVRG]".
+_KVRG_LOG_EVERY_S = 60.0
+
+
+def _kvrg_mode_from_env() -> str:
+    if os.environ.get("TRTLLM_M31_KVRG_SHADOW", "").strip() == "1":
+        return "shadow"
+    if os.environ.get("TRTLLM_M31_KVRG", "").strip() == "1":
+        return "on"
+    return "off"
+
+
+def _kvrg_max_skip_from_env() -> int:
+    try:
+        return max(1, int(os.environ.get("TRTLLM_M31_KVRG_MAX_SKIP", "16")))
+    except ValueError:
+        return 16
 
 
 class ScheduleAction(enum.Enum):
@@ -147,12 +196,594 @@ class BudgetTracker:
         self._seen_peft_task_ids.add(lora_task_id)
 
 
+#: ShortestPrefillFirstOrder's aging factor; read only with shortest prefill first on.
+_AGING_FACTOR_ENV = "TRTLLM_SCHED_SHORTEST_PREFILL_AGING_FACTOR"
+
+
+def _read_non_negative_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError as err:
+        raise ValueError(f"{name} must be a non-negative integer, got {raw!r}") from err
+    if value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {raw!r}")
+    return value
+
+
+def _read_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError as err:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from err
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
+
+
+class PrefillDecodeInterval:
+    """Cadence that keeps context work off most decode steps.
+
+    Context chunks ride generation steps: every context token added to a step
+    lengthens it for every request decoding in it. Under steady arrivals, and
+    while a long uncached prompt is being chunked, that puts a context chunk
+    into back-to-back steps and stretches the step time of every decoding
+    request for as long as the burst lasts.
+
+    With ``interval`` N, once a pass admits context work the next N passes that
+    schedule generation requests admit none, so at most one context-carrying
+    step runs per N + 1 steps while requests decode. A pass that admits context
+    gets the whole remaining token budget, so arrivals that waited are merged
+    into that one step. When nothing decodes, context work is admitted at once:
+    there is no decoding request to protect, and holding it back would only
+    idle the device.
+
+    Executor filters that run after this scheduler (batch waiting, multimodal
+    encoder budgets, the context attended-KV cap) can withhold the context
+    requests a pass returned. The next pass detects that none of them ran and
+    withdraws the admission (see ``withdraw_if_not_run``), so such a filter
+    delays context work by its own rules only, not by an extra interval.
+
+    The state is a pure function of the sequence of scheduling decisions and
+    of the request states the executor leaves behind, so ranks that schedule
+    the same requests stay in lockstep.
+    """
+
+    def __init__(self, interval: int):
+        if interval <= 0:
+            raise ValueError(f"interval must be positive, got {interval}")
+        self.interval = interval
+        self._remaining = 0
+        # Context position of each request the last admitting pass returned,
+        # kept until the next pass has checked that they ran.
+        self._last_admitted: dict[int, int] = {}
+
+    @property
+    def remaining(self) -> int:
+        """Generation passes left before context work may be admitted again."""
+        return self._remaining
+
+    def defers_context(self, has_generation: bool) -> bool:
+        """Whether this pass must leave pending context work waiting."""
+        return has_generation and self._remaining > 0
+
+    def record_pass(self, scheduled_ctx: RequestList, has_generation: bool) -> None:
+        """Advance the cadence by one scheduling pass that returned *scheduled_ctx*."""
+        if scheduled_ctx:
+            self._remaining = self.interval
+            self._last_admitted = {
+                req.py_request_id: req.context_current_position for req in scheduled_ctx
+            }
+        elif has_generation and self._remaining > 0:
+            self._remaining -= 1
+
+    def withdraw_if_not_run(
+        self, active_requests: RequestList, context_init_state_value: int
+    ) -> bool:
+        """Undo the last admission if the executor ran none of its context requests.
+
+        Called once per pass, before the pass decides on context work. A context
+        request that ran has advanced its context position or left the context
+        state by then; one that the executor withheld is still a context request
+        at, or (after its admission was released) before, the position it was
+        admitted at. Only when every request of the last admission is found in
+        that state did no context step run, and the cadence is re-opened.
+        Returns whether it was.
+        """
+        last_admitted, self._last_admitted = self._last_admitted, {}
+        if not last_admitted:
+            return False
+        withheld = 0
+        for req in active_requests:
+            admitted_position = last_admitted.get(req.py_request_id)
+            if admitted_position is None:
+                continue
+            if (
+                req.state_value != context_init_state_value
+                or req.context_current_position > admitted_position
+            ):
+                return False
+            withheld += 1
+        if withheld != len(last_admitted):
+            return False
+        self._remaining = 0
+        return True
+
+
+class ContextPageBackoff:
+    """Stop retrying context admission that the KV pool keeps refusing.
+
+    Admitting a first context chunk is not a cheap check. ``prepare_context``
+    creates the request's cache and claims its reusable prefix, the resume
+    brings that prefix onto the GPU (onboarding pages that live on a lower
+    tier and evicting others to make room), and when the chunk's own pages
+    then do not fit, the whole claim is rolled back and freed. The cost grows
+    with the prompt, not with the chunk. With the pool near full, every
+    pending request repeats this on every pass and is refused every time, so
+    host time per step grows with the number of pending requests while no
+    context work is admitted.
+
+    With ``passes`` N, once a pass that schedules generation sees a context
+    admission refused for pages, the rest of that pass tries no more first
+    chunks, and the next N passes that schedule generation try none either.
+    One pass in N + 1 then probes whether pages have come back. Chunk
+    continuations of started prefills are always tried, and passes without
+    generation are never held: with nothing decoding, nothing else can use
+    the step. The scheduler sets N to its prefill-decode interval, so a
+    refused context step costs its slot like an admitted one.
+
+    The state is a pure function of the sequence of scheduling decisions, so
+    ranks that schedule the same requests stay in lockstep.
+    """
+
+    def __init__(self, passes: int):
+        if passes <= 0:
+            raise ValueError(f"passes must be positive, got {passes}")
+        self.passes = passes
+        self._remaining = 0
+
+    @property
+    def remaining(self) -> int:
+        """Generation passes left before first chunks are tried again."""
+        return self._remaining
+
+    def holds_first_chunks(self, has_generation: bool, refused_this_pass: bool) -> bool:
+        """Whether this pass must skip first-chunk context admission."""
+        return has_generation and (self._remaining > 0 or refused_this_pass)
+
+    def record_pass(self, has_generation: bool, refused_this_pass: bool) -> None:
+        """Advance the backoff by one scheduling pass."""
+        if not has_generation:
+            return
+        if refused_this_pass:
+            self._remaining = self.passes
+        elif self._remaining > 0:
+            self._remaining -= 1
+
+
+class _AdmissionDiagnostics:
+    """Opt-in host-time accounting of phase-2 context admission.
+
+    Logs, every ``log_passes`` scheduling passes, how many context admissions
+    were attempted and refused for pages, and where the host time of the
+    admission phase went. A pass slower than ``slow_pass_ms`` is also logged
+    on its own, at most ``max_slow_logs`` times per window.
+    """
+
+    _SECTIONS = ("prepare", "allocate", "release")
+
+    def __init__(self, log_passes: int = 1024, slow_pass_ms: float = 100.0, max_slow_logs: int = 4):
+        self.log_passes = log_passes
+        self.slow_pass_ms = slow_pass_ms
+        self.max_slow_logs = max_slow_logs
+        self._window: Counter = Counter()
+        self._pass: Counter = Counter()
+        self._pass_start = 0.0
+        self._slow_logged = 0
+
+    def wrap(self, name: str, fn: Callable) -> Callable:
+        """Return *fn* timed into section *name* of the current pass."""
+
+        def timed(*args, **kwargs):
+            start = time.perf_counter()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                self._pass[f"{name}_ms"] += (time.perf_counter() - start) * 1e3
+                self._pass[f"{name}_calls"] += 1
+
+        return timed
+
+    def begin_pass(self) -> None:
+        self._pass.clear()
+        self._pass_start = time.perf_counter()
+
+    def count(self, key: str, n: int = 1) -> None:
+        self._pass[key] += n
+
+    def end_pass(self, num_pending: int, num_scheduled_ctx: int) -> None:
+        pass_ms = (time.perf_counter() - self._pass_start) * 1e3
+        stats = self._pass
+        stats["phase2_ms"] = pass_ms
+        window = self._window
+        window["passes"] += 1
+        window.update(stats)
+        window["max_phase2_ms"] = max(window["max_phase2_ms"], pass_ms)
+        if stats["page_refused"]:
+            window["refused_passes"] += 1
+            window["refused_pass_ms"] += pass_ms
+        if pass_ms > self.slow_pass_ms:
+            window["slow_passes"] += 1
+            window["slow_pass_ms"] += pass_ms
+            if self._slow_logged < self.max_slow_logs:
+                self._slow_logged += 1
+                logger.info(
+                    f"[V2Scheduler] slow admission pass {pass_ms:.1f} ms: pending {num_pending}, "
+                    f"attempts {stats['attempts']}, page refusals {stats['page_refused']}, "
+                    f"admitted {num_scheduled_ctx}, held by backoff {stats['held']}, "
+                    + ", ".join(
+                        f"{s} {stats[s + '_calls']} calls {stats[s + '_ms']:.1f} ms"
+                        for s in self._SECTIONS
+                    )
+                )
+        if window["passes"] >= self.log_passes:
+            logger.info(
+                f"[V2Scheduler] admission diagnostics over {window['passes']} passes: "
+                f"attempts {window['attempts']}, page refusals {window['page_refused']} "
+                f"in {window['refused_passes']} passes ({window['refused_pass_ms']:.0f} ms), "
+                f"held by backoff {window['held']}, phase-2 total {window['phase2_ms']:.0f} ms, "
+                f"max {window['max_phase2_ms']:.1f} ms, passes > {self.slow_pass_ms:.0f} ms "
+                f"{window['slow_passes']} ({window['slow_pass_ms']:.0f} ms), "
+                + ", ".join(
+                    f"{s} {window[s + '_calls']} calls {window[s + '_ms']:.0f} ms"
+                    for s in self._SECTIONS
+                )
+            )
+            window.clear()
+            self._slow_logged = 0
+
+
+class ShortestPrefillFirstOrder:
+    """Order pending context requests shortest prefill first, aged by admitted context work.
+
+    A request's work is the part of its prompt that is not cached yet: its prompt length
+    minus the reusable prefix the KV cache manager reports, probed once; a request first seen
+    after it started prefilling counts its remaining context instead. Its key is the context
+    tokens the scheduler had admitted when the request reached the context state, plus the
+    aging factor F times that work. Pending context requests are tried in key order, ties in
+    arrival order.
+
+    Requests that arrive between the same two context admissions share the clock reading, so
+    the shortest goes first. An earlier request goes ahead of a later one once the context
+    tokens admitted between their arrivals exceed F times the difference in their work. A long
+    cold prompt that shorter ones keep crowding out therefore reaches the front once the
+    scheduler has admitted F times as many context tokens as it needs itself: from then on no
+    later arrival is tried ahead of it. The bound scales with each request's own work; F is the
+    order's only setting (``TRTLLM_SCHED_SHORTEST_PREFILL_AGING_FACTOR``, default
+    ``DEFAULT_AGING_FACTOR``). F = 0 tries pending context in arrival order and skips the
+    prefix probe; a larger F stays closer to pure shortest first and lets a long prompt wait
+    longer.
+
+    The clock counts the context tokens of the requests the scheduler returned, a function
+    of its decisions, so ranks that schedule the same requests order them alike.
+
+    The order may try a request that has not started prefilling ahead of one that has. The
+    scheduler therefore never lets the former preempt the latter for KV pages: arrival order
+    would have scheduled, and protected, the started request first.
+
+    The prefix probe is a radix walk over the prompt, so it runs at most once per request
+    and only when there is something to reorder.
+    """
+
+    #: Default F: how many times its own prefill work the scheduler admits for other requests
+    #: before a pending request stops being overtaken by later arrivals. 1 is the tightest
+    #: nonzero bound; in a closed-loop replay of a multi-turn agentic trace (aggregated,
+    #: interval 12) it raised p90 TTFT several-fold, because under load it degrades to arrival
+    #: order. 16 and 32 were unstable across replay variants; 64 kept shortest-first latencies.
+    DEFAULT_AGING_FACTOR = 64
+
+    def __init__(self, aging_factor: int = DEFAULT_AGING_FACTOR, store_aware: bool = True):
+        if aging_factor < 0:
+            raise ValueError(f"aging_factor must be non-negative, got {aging_factor}")
+        self._aging_factor = aging_factor
+        # Also count the prefix the KV connector's store (Mooncake) can supply, so
+        # a store hit is not ranked as a cold prompt.
+        # TLLM_CTX_SRPT_STORE_AWARE=0 ranks on the local cache only.
+        self.store_aware = store_aware
+        self._work = 0
+        self._arrival_work: dict[int, int] = {}
+        self._key: dict[int, int] = {}
+        # Uncached prefill work of each first chunk whose prefix was probed.
+        self._uncached: dict[int, int] = {}
+        # Requests prioritize() moved ahead: their work counts as zero.
+        self._prioritized: set[int] = set()
+        self._store_probe_counts = [0, 0, 0]  # probes, hits, store-only tokens
+        self._store_probe_last_log = time.monotonic()
+
+    @property
+    def aging_factor(self) -> int:
+        """F: the multiple of its own uncached work after which a request is no longer overtaken."""
+        return self._aging_factor
+
+    @property
+    def work(self) -> int:
+        """Context tokens the scheduler has admitted so far: the order's clock."""
+        return self._work
+
+    def describe(self) -> str:
+        """The order, for the scheduler's startup log."""
+        return (
+            f"shortest prefill first, aged by admitted context tokens (factor {self._aging_factor}), "
+            f"store_aware={self.store_aware}"
+        )
+
+    def _uncached_tokens(self, req: LlmRequest, kv_cache_manager) -> int:
+        if not req.is_first_context_chunk:
+            return req.context_remaining_length
+        if _MCB_LOAD_AHEAD and req.context_current_position > 0:
+            return req.context_remaining_length
+        reusable = kv_cache_manager.probe_context_reuse(req)
+        if self.store_aware:
+            store_end = self._store_prefix_end(req, reusable, kv_cache_manager)
+            if store_end is not None and (reusable is None or store_end > reusable):
+                reusable = store_end
+        if reusable is None:
+            return req.context_remaining_length
+        return max(req.prompt_len - reusable, 1)
+
+    def _key_of(self, req: LlmRequest, kv_cache_manager) -> int:
+        request_id = req.py_request_id
+        key = self._key.get(request_id)
+        if key is None:
+            key = self._arrival_work[request_id]
+            if self._aging_factor and request_id not in self._prioritized:
+                key += self._aging_factor * self.uncached_tokens(req, kv_cache_manager)
+            self._key[request_id] = key
+        return key
+
+    def uncached_tokens(self, req: LlmRequest, kv_cache_manager) -> int:
+        """The prefill work *req* is ranked by, its prefix probed at most once."""
+        if not req.is_first_context_chunk:
+            return req.context_remaining_length
+        request_id = req.py_request_id
+        work = self._uncached.get(request_id)
+        if work is None:
+            work = self._uncached[request_id] = self._uncached_tokens(req, kv_cache_manager)
+        return work
+
+    def _store_prefix_end(
+        self, req: LlmRequest, local_reusable: Optional[int], kv_cache_manager
+    ) -> Optional[int]:
+        """End of the prompt prefix the KV connector's store can supply *req*, or None.
+
+        Probed once per request (the estimate is cached), from the local depth.
+        The probe is side-effect free; without attention DP it is a leader
+        broadcast, which holds because every TP rank ranks the same pending
+        requests in the same order. Blocks stored later leave the rank
+        conservative, never ahead of what the allocation-time query will offer.
+        """
+        connector = getattr(kv_cache_manager, "kv_connector_manager", None)
+        may_serve = getattr(kv_cache_manager, "_connector_may_serve", None)
+        if (
+            connector is None
+            or may_serve is None
+            or getattr(req, "py_connector_allocation_reported", False)
+            or not may_serve(req)
+        ):
+            return None
+        local_end = max(local_reusable or 0, req.context_current_position)
+        offered = connector.probe_num_matched_tokens(req, local_end)
+        counts = self._store_probe_counts
+        counts[0] += 1
+        store_end = None
+        if offered:
+            store_end = min(local_end + offered, req.prompt_len - 1)
+            counts[1] += 1
+            counts[2] += store_end - local_end
+        now = time.monotonic()
+        if now - self._store_probe_last_log >= 60.0:
+            self._store_probe_last_log = now
+            logger.info(
+                f"ctx-srpt store probes: probed={counts[0]} with_hit={counts[1]} "
+                f"store_tokens={counts[2]}"
+            )
+        return store_end
+
+    def order(
+        self,
+        pending_ctx: RequestList,
+        active_requests: RequestList,
+        context_init_state_value: int,
+        kv_cache_manager,
+        reorder: bool,
+    ) -> RequestList:
+        """Account one scheduling pass and return *pending_ctx* in admission order.
+
+        *pending_ctx* holds the requests this pass may try; *active_requests*
+        all active requests, whose context requests take their clock reading on
+        the first pass they are seen, even when this pass does not reach them.
+        Requests in other states (encoder init) keep their relative order ahead
+        of the context requests. With ``reorder`` False the list is returned as
+        is and only the bookkeeping advances, which is all a pass that admits no
+        context work needs.
+        """
+        waiting_ids = {
+            r.py_request_id for r in active_requests if r.state_value == context_init_state_value
+        }
+        for request_id in self._arrival_work.keys() - waiting_ids:
+            del self._arrival_work[request_id]
+            self._key.pop(request_id, None)
+            self._uncached.pop(request_id, None)
+            self._prioritized.discard(request_id)
+        for request_id in waiting_ids - self._arrival_work.keys():
+            self._arrival_work[request_id] = self._work
+        context_reqs = [r for r in pending_ctx if r.state_value == context_init_state_value]
+        if not reorder or len(context_reqs) < 2:
+            return pending_ctx
+        # sorted() is stable, so equal keys keep arrival order.
+        ordered = sorted(context_reqs, key=lambda req: self._key_of(req, kv_cache_manager))
+        others = [r for r in pending_ctx if r.state_value != context_init_state_value]
+        return others + ordered
+
+    def record_admitted(self, context_tokens: int) -> None:
+        """Advance the clock by the context tokens of the requests this pass returned."""
+        self._work += context_tokens
+
+    def prioritize(self, request_id: int) -> None:
+        """Count a not-yet-started request's prefill work as zero in its key.
+
+        Its work counts as zero, so its key is the clock reading it arrived at:
+        it goes ahead of every request that arrived with it or later (ties keep
+        arrival order).
+        """
+        self._prioritized.add(request_id)
+        self._key.pop(request_id, None)
+
+    def is_estimated(self, req: LlmRequest) -> bool:
+        """Whether ranking *req* needs no prefix probe (none, or one already made)."""
+        return (
+            not self._aging_factor
+            or not req.is_first_context_chunk
+            or req.py_request_id in self._uncached
+        )
+
+    def peek_order(self, context_reqs: RequestList, kv_cache_manager) -> RequestList:
+        """The order the next reordering ``order`` call will give *context_reqs*.
+
+        Advances no clock. A key depends on the clock only through the reading a
+        request arrived at, which ``order`` takes the first pass it sees the
+        request; one not seen yet takes the current reading here, as the next
+        ``order`` call would. Its prefix is probed and memoized as ``order``
+        would, so the pass reuses the estimate.
+        """
+        for req in context_reqs:
+            self._arrival_work.setdefault(req.py_request_id, self._work)
+        if len(context_reqs) < 2:
+            return list(context_reqs)
+        return sorted(context_reqs, key=lambda req: self._key_of(req, kv_cache_manager))
+
+
+class _LookaheadEntry:
+    """A first context chunk whose admission lookahead has started."""
+
+    __slots__ = ("req", "resumed", "on_side_stream")
+
+    def __init__(self, req: LlmRequest):
+        self.req = req
+        # False while only the reuse claim is made (cache suspended).
+        self.resumed = False
+        # Resumed on the KV cache manager's side stream, not yet rejoined.
+        self.on_side_stream = False
+
+
+class ContextAdmissionLookahead:
+    """Prepare a context pass's first chunks during the generation steps before it.
+
+    Admitting a first context chunk is mostly host work that does not depend
+    on the step it lands in: ``prepare_context`` matches the prompt against
+    the radix tree and claims the reusable prefix, then resumes the claim onto
+    the GPU (eviction, onboarding copies, a lock on every page). Its cost grows
+    with the reused prefix rather than with the chunk. Under
+    ``PrefillDecodeInterval`` it all falls on the one pass that admits context,
+    while the generation steps before that pass leave the host waiting on the
+    device.
+
+    With ``passes`` N, in each of the N generation steps before a context pass
+    the executor calls ``KVCacheV2Scheduler.lookahead_admit_context`` once the
+    step's forward is queued. It predicts which first chunks the pass will
+    admit (the pass's own order and token budget) and runs their
+    ``prepare_context`` now, spending at most ``block_budget`` units per step:
+    a claim costs the request's prompt blocks, a resume twice its claimed
+    blocks, and a prefix probe the order needs its prompt blocks. A request
+    whose claim and resume do not both fit is claimed in one step and resumed
+    in a later one; the first piece of work in a step always runs, so a prompt
+    larger than the budget still advances one half per step. At the pass,
+    ``prepare_context`` finds the cache active and only settles the cursor.
+
+    Lookahead decides nothing about admission. The pass admits by its own
+    rules, and every prepared request it does not admit is released at the
+    end of that pass, as a failed admission would be. Prepared requests also
+    give way at once: a generation request short of pages, or a context
+    request the pass refuses for pages, releases the prepared requests the
+    pass has not reached yet and retries. No step prepares while the GPU pool
+    is above ``max_util_for_resume``.
+
+    A resume makes its cache's stream wait for the page copies it starts. On
+    the execution stream that wait falls on the next generation step. With
+    ``side_stream`` the resume runs on the KV cache manager's side stream
+    instead, and the cache rejoins the execution stream when its context pass
+    reaches it, so only that pass's forward waits for the copies.
+
+    Every input is a pure function of the scheduling decisions, the request
+    set and the KV cache manager's state, so ranks that schedule the same
+    requests stay in lockstep. Wall time is read for the summary log only.
+    """
+
+    # Work units per resumed block: the resume walks the claimed blocks
+    # several times (activate, migrate, lock), about twice the claim's walk.
+    RESUME_COST_PER_BLOCK = 2
+
+    def __init__(self, passes: int, block_budget: int, side_stream: bool = False):
+        if passes <= 0:
+            raise ValueError(f"passes must be positive, got {passes}")
+        if block_budget <= 0:
+            raise ValueError(f"block_budget must be positive, got {block_budget}")
+        self.passes = passes
+        self.block_budget = block_budget
+        self.side_stream = side_stream
+        # Request id -> entry, in the order lookahead started them.
+        self.held: dict[int, _LookaheadEntry] = {}
+        # Set when the KV pool refused a claim or resume ahead of the pass:
+        # retrying every step would repeat the refused work, so lookahead
+        # waits for the pass, which tries again by its own rules.
+        self.refused = False
+        self.stats: Counter = Counter()
+        self.engaged_logged = False
+
+    def in_window(self, remaining: int) -> bool:
+        """Whether a step leaving *remaining* interval passes is among the ``passes`` before one."""
+        return remaining < self.passes
+
+    def prune(self, active_ids: set[int], kv_cache_map) -> None:
+        """Forget requests that left, or whose cache something else released."""
+        for request_id in [
+            rid for rid in self.held if rid not in active_ids or rid not in kv_cache_map
+        ]:
+            del self.held[request_id]
+            self.stats["dropped"] += 1
+
+
 class KVCacheV2Scheduler(RequestScheduler):
     """Interleaved scheduler for KV Cache Manager V2.
 
     Merges capacity checking (KV cache allocation via resize()) and token budget
     assignment into one unified loop.
     """
+
+    # KVRG defaults keep the stock path for an instance built without __init__.
+    _kvrg_mode = "off"
+    _kvrg_track = False
+    _kvrg_bypass = False
+    _kvrg_iter = 0
+
+    # Per-request context chunk cap (TLLM_CTX_REQUEST_CHUNK_CAP); see __init__.
+    _ctx_request_chunk_cap: Optional[int] = None
+    _ctx_chunk_cap_eligible_share = False
+    _ctx_chunk_cap_this_pass: Optional[int] = None
+
+    # Context admission lookahead (TRTLLM_SCHED_LOOKAHEAD_ADMIT_PASSES); see __init__.
+    _admission_lookahead: Optional["ContextAdmissionLookahead"] = None
+    _lookahead_reached: "set[int] | frozenset[int]" = frozenset()
+
+    # Scheduling passes between two summaries of the prefill-decode interval.
+    _CONTEXT_ADMISSION_LOG_PASSES = 4096
+    # Size above which the opt-in prefix-skip caches are pruned.
+    _PREFIX_SKIP_STATE_MAX_ENTRIES = 4096
 
     def __init__(
         self,
@@ -260,6 +891,278 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Registered by PyExecutor; see set_async_transfer_manager.
         self._async_transfer_manager = None
 
+        # Opt-in (default off, TLLM_KV_DISAGG_GEN_FIT_GATE): the manager's
+        # size-aware generation-init fit gate. With it, generation-init
+        # admission keeps arrival order within a pass; see _schedule_loop.
+        fit_gate = getattr(kv_cache_manager, "disagg_gen_fit_gate", None)
+        self._disagg_gen_fit_gate = fit_gate if isinstance(fit_gate, DisaggGenFitGate) else None
+
+        # Opt-out escape hatch for the blocked-pending-context fast path (see
+        # _pending_ctx_certainly_blocked). On by default: the skip is decision-
+        # neutral by construction; the env var exists to measure it or rule it
+        # out in the field.
+        self._skip_blocked_pending_ctx = (
+            os.environ.get("TLLM_SCHEDULER_DISABLE_BLOCKED_CTX_SKIP", "0") != "1"
+        )
+
+        # Opt-in (default off) extensions of the prefix-aware skip. With all
+        # three unset, the skip behaves as described in
+        # _collect_contributed_blocks.
+        #
+        # TRTLLM_SCHED_PREFIX_SKIP_PENDING=1: a started context request that is
+        # not in flight this pass also registers the block it is about to
+        # commit, so a first chunk sharing that prefix waits for it instead of
+        # recomputing the shared prefix. Under the overlap executor a long
+        # prefill is in flight only every other pass, and with an admission
+        # order other than arrival order a duplicate can otherwise be tried
+        # ahead of its contributor. A request is deferred at most
+        # TRTLLM_SCHED_PREFIX_SKIP_MAX_DEFER_PASSES times before it is
+        # admitted; the count restarts once it is scheduled.
+        self._prefix_skip_pending = os.environ.get("TRTLLM_SCHED_PREFIX_SKIP_PENDING", "0") == "1"
+        self._prefix_skip_max_defer_passes = _read_non_negative_int_env(
+            "TRTLLM_SCHED_PREFIX_SKIP_MAX_DEFER_PASSES", 2048
+        )
+        self._prefix_skip_defer_passes: dict[int, int] = {}
+        # TRTLLM_SCHED_PREFIX_SKIP_KEY_CACHE=1: cache a started context
+        # request's first-new-block key on its committed token count. The key
+        # moves only when the request commits blocks, so a pass re-probes only
+        # the requests whose previous chunk landed. The key is advisory (it
+        # only gates deferrals). A deferred first chunk also keeps its key:
+        # while that key is still some contributor's next block, the first
+        # chunk is deferred again without re-walking its prompt.
+        self._prefix_skip_key_cache = (
+            os.environ.get("TRTLLM_SCHED_PREFIX_SKIP_KEY_CACHE", "0") == "1"
+        )
+        self._continuation_key_cache: dict[int, tuple[int, bytes | None]] = {}
+        self._deferred_first_block_key: dict[int, bytes] = {}
+        # TRTLLM_SCHED_PREFIX_SKIP_PRIORITIZE=1 (with
+        # TRTLLM_SCHED_SHORTEST_PREFILL_FIRST=1): once the skip defers a
+        # request, its shortest-prefill-first work counts as zero, so its key
+        # is its arrival clock reading alone. The estimate was
+        # taken before the contributor computed the shared prefix, so it
+        # overstates the work left and would queue the request behind short
+        # ones while the contributor's sliding-window pages at the divergence
+        # point age out.
+        self._prefix_skip_prioritize = (
+            os.environ.get("TRTLLM_SCHED_PREFIX_SKIP_PRIORITIZE", "0") == "1"
+        )
+        if self._prefix_skip_pending or self._prefix_skip_key_cache or self._prefix_skip_prioritize:
+            logger.info(
+                "KVCacheV2Scheduler prefix-aware skip: "
+                f"pending_contributors={self._prefix_skip_pending} "
+                f"(max_defer_passes={self._prefix_skip_max_defer_passes}), "
+                f"key_cache={self._prefix_skip_key_cache}, "
+                f"prioritize_deferred={self._prefix_skip_prioritize}"
+            )
+
+        # Context admission, off by default: PrefillDecodeInterval, with
+        # ContextPageBackoff at the same interval, and ShortestPrefillFirstOrder
+        # (arrival order without it).
+        interval = _read_non_negative_int_env("TRTLLM_SCHED_PREFILL_DECODE_INTERVAL", 0)
+        self._prefill_decode_interval = PrefillDecodeInterval(interval) if interval > 0 else None
+        self._ctx_page_backoff = ContextPageBackoff(interval) if interval > 0 else None
+        self._shortest_prefill_first = None
+        if os.environ.get("TRTLLM_SCHED_SHORTEST_PREFILL_FIRST", "0") == "1":
+            self._shortest_prefill_first = ShortestPrefillFirstOrder(
+                _read_non_negative_int_env(
+                    _AGING_FACTOR_ENV, ShortestPrefillFirstOrder.DEFAULT_AGING_FACTOR
+                ),
+                store_aware=os.environ.get("TLLM_CTX_SRPT_STORE_AWARE", "1").strip() != "0",
+            )
+        elif os.environ.get(_AGING_FACTOR_ENV, "").strip():
+            logger.warning(
+                f"{_AGING_FACTOR_ENV} is ignored: it applies only with "
+                "TRTLLM_SCHED_SHORTEST_PREFILL_FIRST=1"
+            )
+        self._context_admission_stats: Counter = Counter()
+        # Set by the context admission paths when the KV pool refused pages
+        # during the current pass.
+        self._ctx_page_refused = False
+        # Opt-in (default off) host-time accounting of context admission.
+        self._admission_diag = None
+        if os.environ.get("TRTLLM_SCHED_ADMISSION_DIAG", "0") == "1":
+            diag = _AdmissionDiagnostics(
+                log_passes=_read_non_negative_int_env("TRTLLM_SCHED_ADMISSION_DIAG_PASSES", 1024)
+                or 1024
+            )
+            self._prepare_context_pair = diag.wrap("prepare", self._prepare_context_pair)
+            self._try_allocate_context = diag.wrap("allocate", self._try_allocate_context)
+            self.release_context_admission = diag.wrap("release", self.release_context_admission)
+            self._admission_diag = diag
+        if self._admission_diag is not None:
+            logger.info("KVCacheV2Scheduler admission diagnostics on")
+        if self._prefill_decode_interval is not None or self._shortest_prefill_first is not None:
+            order = self._shortest_prefill_first
+            logger.info(
+                "KVCacheV2Scheduler context admission: "
+                f"{order.describe() if order is not None else 'arrival order'}, "
+                f"prefill_decode_interval={interval}"
+            )
+        # Opt-in (default off): prepare the caches of pending first context
+        # chunks on the last N passes the prefill-decode interval defers; see
+        # _prepare_context_ahead.
+        self._prepare_ahead_passes = 0
+        self._prepare_ahead_max_util = 0.0
+        self._prepared_ahead: dict[int, LlmRequest] = {}
+        self._prepared_ahead_tokens = 0
+        self._ahead_stopped = False
+        self._ahead_pass = 0
+        self._ahead_seen: dict[int, int] = {}
+        self._ahead_seeded: set[int] = set()
+        self._ahead_release: RequestList = []
+        self._ahead_stats: Counter = Counter()
+        ahead = _read_non_negative_int_env("TRTLLM_SCHED_PREPARE_AHEAD_PASSES", 0)
+        if ahead > 0:
+            if self._prepare_ahead_supported():
+                resume_gate = kv_cache_manager.impl.init_config.max_util_for_resume
+                raw = os.environ.get("TRTLLM_SCHED_PREPARE_AHEAD_MAX_UTIL", "").strip()
+                max_util = float(raw) if raw else 0.5 * resume_gate
+                if not 0.0 < max_util <= resume_gate:
+                    raise ValueError(
+                        "TRTLLM_SCHED_PREPARE_AHEAD_MAX_UTIL must be in (0, "
+                        f"max_util_for_resume={resume_gate}], got {raw!r}"
+                    )
+                self._prepare_ahead_passes = ahead
+                self._prepare_ahead_max_util = max_util
+                logger.info(
+                    f"KVCacheV2Scheduler context prepare-ahead: passes={ahead}, "
+                    f"max_util={max_util:.3f}"
+                )
+            else:
+                logger.warning(
+                    "TRTLLM_SCHED_PREPARE_AHEAD_PASSES is set but needs the prefill-decode "
+                    "interval, chunked prefill, ALL_REUSABLE block reuse and no draft, cross "
+                    "or connector KV manager; prepare-ahead stays off"
+                )
+
+        # Opt-in (default off): while several
+        # context requests can take a chunk, cap each one's chunk at
+        # max(TLLM_CTX_REQUEST_CHUNK_CAP, its even share of the budget still left among
+        # the requests still able to take a chunk this pass), so long prompts interleave
+        # with shorter ones instead of taking the whole step. A lone eligible request
+        # keeps the full budget; forced (snapshot) chunking is not capped.
+        # TLLM_CTX_CHUNK_CAP_ELIGIBLE_SHARE=0 divides the whole budget over every
+        # candidate instead.
+        self._ctx_request_chunk_cap = self._resolve_ctx_request_chunk_cap(
+            os.environ.get("TLLM_CTX_REQUEST_CHUNK_CAP", "")
+        )
+        self._ctx_chunk_cap_eligible_share = (
+            self._ctx_request_chunk_cap is not None
+            and os.environ.get("TLLM_CTX_CHUNK_CAP_ELIGIBLE_SHARE", "1").strip() != "0"
+        )
+        self._ctx_chunk_cap_this_pass: Optional[int] = None
+
+        # Opt-in (default off): the out-of-pages context retry gate; see KVRG above.
+        self._kvrg_mode = _kvrg_mode_from_env()
+        if self._kvrg_mode != "off":
+            self._kvrg_init()
+
+        # Opt-in (default off): prepare a context pass's first chunks during
+        # the generation steps before it; see ContextAdmissionLookahead.
+        self._admission_lookahead: Optional[ContextAdmissionLookahead] = None
+        # Ids of the requests the current pass's phase 2 has tried so far.
+        self._lookahead_reached: set[int] = set()
+        lookahead_passes = _read_non_negative_int_env("TRTLLM_SCHED_LOOKAHEAD_ADMIT_PASSES", 0)
+        if lookahead_passes > 0:
+            unsupported = self._admission_lookahead_unsupported()
+            if unsupported is not None:
+                logger.warning(
+                    f"KVCacheV2Scheduler context admission lookahead stays off: {unsupported}"
+                )
+            else:
+                block_budget = _read_positive_int_env("TRTLLM_SCHED_LOOKAHEAD_ADMIT_BLOCKS", 8192)
+                # The resumes run on the KV cache manager's side stream unless
+                # TRTLLM_SCHED_LOOKAHEAD_ADMIT_SIDE_STREAM=0.
+                self._admission_lookahead = ContextAdmissionLookahead(
+                    min(lookahead_passes, self._prefill_decode_interval.interval),
+                    block_budget,
+                    side_stream=os.environ.get("TRTLLM_SCHED_LOOKAHEAD_ADMIT_SIDE_STREAM", "1")
+                    != "0",
+                )
+                logger.info(
+                    "KVCacheV2Scheduler context admission lookahead: "
+                    f"passes={self._admission_lookahead.passes}, "
+                    f"block_budget={block_budget}, "
+                    f"side_stream={self._admission_lookahead.side_stream}"
+                )
+        if self._prepare_ahead_passes and self._admission_lookahead is not None:
+            # Both claim first-chunk caches ahead of the admitting pass and release the
+            # ones it does not use; run together they would hold the same requests twice.
+            logger.warning(
+                "TRTLLM_SCHED_PREPARE_AHEAD_PASSES and TRTLLM_SCHED_LOOKAHEAD_ADMIT_PASSES are "
+                "both set; context admission lookahead is used and prepare-ahead stays off"
+            )
+            self._prepare_ahead_passes = 0
+
+    def _resolve_ctx_request_chunk_cap(self, raw: str) -> Optional[int]:
+        try:
+            cap = int(raw) if raw.strip() else 0
+        except ValueError:
+            raise ValueError(f"TLLM_CTX_REQUEST_CHUNK_CAP must be an integer, got {raw!r}")
+        if cap <= 0:
+            return None
+        if not self.chunking_enabled:
+            logger.warning("TLLM_CTX_REQUEST_CHUNK_CAP is ignored: chunked prefill is disabled")
+            return None
+        unit = max(self.chunk_unit_size, 1)
+        cap = max(unit, cap // unit * unit)
+        logger.info(
+            f"KVCacheV2Scheduler: per-request context chunk cap {cap} tokens while other "
+            "context requests are pending (TLLM_CTX_REQUEST_CHUNK_CAP)"
+        )
+        return cap
+
+    def _ctx_chunk_cap_for_share(
+        self, remaining_budget: Optional[int], num_eligible: int
+    ) -> Optional[int]:
+        """The chunk cap of the next request, given the budget it shares with *num_eligible*."""
+        if self._ctx_request_chunk_cap is None or num_eligible <= 1:
+            return None
+        if remaining_budget is None:
+            return self._ctx_request_chunk_cap
+        unit = max(self.chunk_unit_size, 1)
+        share = remaining_budget // num_eligible // unit * unit
+        return max(self._ctx_request_chunk_cap, share)
+
+    def _admission_lookahead_unsupported(self) -> Optional[str]:
+        """Why context admission lookahead cannot run here, or None when it can."""
+        mgr = self.kv_cache_manager
+        if self._prefill_decode_interval is None:
+            return "it needs TRTLLM_SCHED_PREFILL_DECODE_INTERVAL to place the context pass"
+        if not self.chunking_enabled:
+            return "it needs chunked prefill"
+        if not mgr.enable_block_reuse:
+            return "block reuse is off, so there is no claim to prepare"
+        if not mgr.has_cache_tier_below_gpu:
+            return (
+                "without a cache tier below GPU, a pass short of pages preempts a started "
+                "request before lookahead could give its pages back"
+            )
+        if self._joint_draft_manager is not None:
+            return "joint target/draft KV reuse claims both pools at once"
+        if self.cross_kv_cache_manager is not None:
+            return "encoder-decoder cross KV is not supported"
+        if getattr(mgr, "kv_connector_manager", None) is not None:
+            return "a KV connector is attached"
+        if self.has_cp_helix:
+            return "helix context parallelism is not supported"
+        if self._kvrg_mode != "off":
+            return "the out-of-pages context retry gate (TRTLLM_M31_KVRG) replays refusals"
+        if getattr(type(mgr), "prepare_expect_snapshot_points", None) is not None:
+            return "recurrent-state snapshot points are not supported"
+        return None
+
+    @property
+    def admission_lookahead_enabled(self) -> bool:
+        """Whether the executor should call ``lookahead_admit_context``."""
+        return self._admission_lookahead is not None
+
+    def disable_admission_lookahead(self, reason: str) -> None:
+        """Turn lookahead off before any scheduling, for an executor that cannot drive it."""
+        if self._admission_lookahead is not None:
+            logger.warning(f"KVCacheV2Scheduler context admission lookahead stays off: {reason}")
+            self._admission_lookahead = None
+
     def set_async_transfer_manager(self, mgr) -> None:
         """Register the AsyncTransferManager the deadlock detector consults.
 
@@ -280,6 +1183,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         self, active_requests: RequestList, inflight_request_ids: set[int]
     ) -> SchedulerOutput:
         active_requests = drop_decoder_context_requests_waiting_for_encoder_output(active_requests)
+        if self._kvrg_track:
+            self._kvrg_iter += 1
         # Main scheduling loop
         (
             scheduled_encoder,
@@ -290,6 +1195,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             disagg_candidates,
             has_chunking,
         ) = self._schedule_loop(active_requests, inflight_request_ids)
+        if self._kvrg_track and self._kvrg_cnt:
+            self._kvrg_maybe_log()
+        if self.record_context_admission_order:
+            # Allocation order; the sort below reorders the batch.
+            self.last_context_admission_order = [req.request_id for req in scheduled_ctx]
 
         # Sort by LoRA task ID
         scheduled_encoder.sort(key=_get_lora_task_id)
@@ -317,6 +1227,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         scheduled_beam_width = 0
         has_chunking = False
 
+        if self._ahead_release:
+            # Before phase 1, so generation growth sees the pool it would
+            # have seen without prepare-ahead.
+            self._release_unadmitted_ahead()
+
         budget = BudgetTracker(
             self.max_num_tokens,
             self.max_num_requests,
@@ -341,6 +1256,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         req_it_end = len(requests_list)
         recompute_pause_state = _RecomputePauseState(req_it_end)
         req_it = 0
+        if self._admission_lookahead is not None:
+            self._lookahead_reached.clear()
 
         # Context requests are always deferred to a second phase so that
         # generation requests are fully accounted for in the budget before
@@ -361,6 +1278,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         for req in requests_list:
             if req.state_value == self._gen_to_complete_state_value:
                 budget.pre_claim_peft(req)
+
+        fit_gate = self._disagg_gen_fit_gate
+        if fit_gate is not None:
+            # Residents without an active cache get their pages back before any
+            # generation-init of this pass takes them.
+            fit_gate.begin_pass(self._residents_without_active_cache(requests_list))
 
         # --- Phase 1: generation / disagg only ---
         while req_it < req_it_end:
@@ -393,10 +1316,20 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if peft_pages is None:
                     break
 
+                # With the fit gate, a refused generation-init blocks every
+                # later one of this pass: a size-aware check that let shorter
+                # prompts past a refused one would favour short prompts.
+                if fit_gate is not None and fit_gate.pass_blocked:
+                    fit_gate.note_fifo_blocked()
+                    req_it += 1
+                    continue
+
                 action, tokens = self._try_schedule_disagg_gen_init(req, budget)
                 if action is ScheduleAction.STOP:
                     break
                 if action is ScheduleAction.SKIP:
+                    if fit_gate is not None:
+                        fit_gate.note_refused(req.py_request_id)
                     req_it += 1
                     continue
                 disagg_candidates.append(req)
@@ -458,6 +1391,9 @@ class KVCacheV2Scheduler(RequestScheduler):
 
             req_it += 1
 
+        if fit_gate is not None:
+            fit_gate.end_pass()
+
         # Requests whose pages were given up during this pass. A victim that is
         # itself a started context request still sits in pending_ctx, so
         # re-admitting it would spend the pages its own preemption released.
@@ -474,6 +1410,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             protected = {r.py_request_id for r in scheduled_gen}
             protected.update(r.py_request_id for r in scheduled_ctx)
             protected.add(req.py_request_id)
+            if self._shortest_prefill_first is not None and req.is_first_context_chunk:
+                protected.update(self._started_context_ids(requests_list))
             return self._try_preempt_for_pages(
                 requests_list, protected, inflight_request_ids, recompute_paused, preempted_ids
             )
@@ -481,6 +1419,24 @@ class KVCacheV2Scheduler(RequestScheduler):
         # --- Phase 2: schedule deferred context / encoder requests ---
         # Generation PEFT pages are now fully committed in the budget.
         #
+        # The prefill-decode interval may hold context requests back this
+        # pass; ShortestPrefillFirstOrder, when on, sets the order they are tried in.
+        if self._prepared_ahead and not self._ahead_pool_has_headroom():
+            # The pool rose past the prepare-ahead ceiling since these claims
+            # were taken: give them back before context admission reads it.
+            self._release_prepared_ahead()
+        has_generation = bool(scheduled_gen)
+        ctx_candidates, deferred_by_interval = self._admissible_pending_ctx(
+            pending_ctx, requests_list, has_generation
+        )
+        self._ctx_page_refused = False
+        backoff = self._ctx_page_backoff
+        diag = self._admission_diag
+        if self._kvrg_track:
+            self._kvrg_begin_phase2(pending_ctx)
+        if diag is not None:
+            diag.begin_pass()
+
         # Prefix-aware skip: when several first-chunk context requests would
         # contribute the same not-yet-cached block, admitting them together
         # makes every one of them recompute that prefix. Admit one, defer the
@@ -489,7 +1445,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # context requests running this iteration, or None when the skip cannot
         # fire at all and every probe below can be avoided.
         contributed_blocks = self._collect_contributed_blocks(
-            requests_list, pending_ctx, inflight_request_ids
+            requests_list, ctx_candidates, inflight_request_ids
         )
         # A deferral behind an in-flight contributor leaves nothing on any of
         # the scheduled lists, so the deadlock detector below would read the
@@ -497,18 +1453,75 @@ class KVCacheV2Scheduler(RequestScheduler):
         # is itself the progress in that case.
         deferred_behind_contributor = False
 
-        for req in pending_ctx:
+        # Per-request chunk cap (TLLM_CTX_REQUEST_CHUNK_CAP); None when unset.
+        ctx_left = None
+        if self._ctx_request_chunk_cap is not None:
+            ctx_left = sum(
+                req.state_value == self._context_init_state_value for req in ctx_candidates
+            )
+            if not self._ctx_chunk_cap_eligible_share:
+                self._ctx_chunk_cap_this_pass = self._ctx_chunk_cap_for_share(
+                    self.max_num_tokens, ctx_left
+                )
+                ctx_left = None
+
+        mcb = Counter() if _MCB_DIAG else None
+        self._mcb_pass = mcb
+        MCB_LAST_PASS["c"] = mcb
+        if mcb is not None:
+            mcb["cand"] = len(ctx_candidates)
+        for _mcb_i, req in enumerate(ctx_candidates):
             if budget.requests_full:
+                if mcb is not None:
+                    mcb["c_req_full"] += len(ctx_candidates) - _mcb_i
                 break
             # A radix probe cannot affect admission once the chunk token budget
             # is exhausted. Keep scanning: an encoder request may still fit.
+            # Checked before the admission-gate skip below because it is pure
+            # budget arithmetic (no manager call).
             if (
                 self.chunking_enabled
                 and req.state_value == self._context_init_state_value
                 and not self._has_context_chunk_budget(budget)
             ):
+                if (
+                    _MCB_LOAD_AHEAD
+                    and req.py_request_id not in preempted_ids
+                    and self._mcb_try_load_ahead(req, budget, scheduled_ctx)
+                ):
+                    has_chunking = has_chunking or not req.is_last_context_chunk
+                    if mcb is not None:
+                        mcb["la_sched"] += 1
+                    continue
+                if mcb is not None:
+                    mcb["c_no_budget"] += 1
                 continue
             if req.py_request_id in preempted_ids:
+                if mcb is not None:
+                    mcb["c_preempted"] += 1
+                continue
+            if (
+                backoff is not None
+                and req.state_value == self._context_init_state_value
+                and req.is_first_context_chunk
+                and backoff.holds_first_chunks(has_generation, self._ctx_page_refused)
+            ):
+                if diag is not None:
+                    diag.count("held")
+                if mcb is not None:
+                    mcb["c_backoff"] += 1
+                continue
+            # Fast path: a pending context request whose draft-mirror admission
+            # is certainly refused this iteration cannot be scheduled, so the
+            # prefix-reuse probe below (two O(prompt_len / tokens_per_block)
+            # radix walks) and the schedule attempt are pure overhead. Under a
+            # pending-context pile this loop otherwise re-pays that cost for
+            # every pending request every iteration (measured ~3.7 ms per
+            # pending request, ~1.2 s host time per iteration at ~250 pending).
+            # Decision-neutral by construction: see the helper's contract.
+            if self._pending_ctx_certainly_blocked(req):
+                if mcb is not None:
+                    mcb["c_blocked"] += 1
                 continue
             # Probe context requests before peft_pages_needed and before
             # _try_schedule_context so that a deferral costs nothing: KV pages
@@ -520,20 +1533,49 @@ class KVCacheV2Scheduler(RequestScheduler):
             if contributed_blocks is not None and (
                 req.state_value == self._context_init_state_value
             ):
-                first_new_block = self.kv_cache_manager.probe_first_new_block_key(req)
+                held_key = (
+                    self._deferred_first_block_key.get(req.py_request_id)
+                    if self._prefix_skip_key_cache and req.is_first_context_chunk
+                    else None
+                )
+                if held_key is not None and held_key in contributed_blocks:
+                    # Its next block is still a contributor's next block: no
+                    # block it could match has been committed since it was
+                    # last deferred.
+                    first_new_block = held_key
+                else:
+                    first_new_block = self._continuation_block_key(req)
                 if (
                     req.is_first_context_chunk
                     and first_new_block is not None
                     and first_new_block in contributed_blocks
+                    and (
+                        not self._prefix_skip_pending
+                        or self._prefix_skip_defer_passes.get(req.py_request_id, 0)
+                        < self._prefix_skip_max_defer_passes
+                    )
                 ):
                     logger.debug(
                         f"Deferring context request {req.py_request_id}: its first new "
                         "block is already contributed by a request that runs this iteration"
                     )
                     deferred_behind_contributor = True
+                    request_id = req.py_request_id
+                    if self._prefix_skip_pending:
+                        self._prefix_skip_defer_passes[request_id] = (
+                            self._prefix_skip_defer_passes.get(request_id, 0) + 1
+                        )
+                    if self._prefix_skip_prioritize and self._shortest_prefill_first is not None:
+                        self._shortest_prefill_first.prioritize(request_id)
+                    if self._prefix_skip_key_cache:
+                        self._deferred_first_block_key[request_id] = first_new_block
+                    if mcb is not None:
+                        mcb["c_contrib"] += 1
                     continue
             peft_pages = budget.peft_pages_needed(req)
             if peft_pages is None:
+                if mcb is not None:
+                    mcb["c_peft"] += 1
                 continue
             if req.state_value == self._encoder_init_state_value:
                 action, tokens = self._try_schedule_encoder(req, budget)
@@ -542,16 +1584,36 @@ class KVCacheV2Scheduler(RequestScheduler):
                 scheduled_encoder.append(req)
                 budget.commit(req, tokens, peft_pages)
             else:
+                if diag is not None:
+                    diag.count("attempts")
+                if ctx_left is not None:
+                    self._ctx_chunk_cap_this_pass = self._ctx_chunk_cap_for_share(
+                        budget.remaining_tokens, ctx_left
+                    )
+                    ctx_left -= 1
                 action, tokens, chunking_flag = self._try_schedule_context(
                     req, budget, preempt_for_pages
                 )
                 if action is ScheduleAction.STOP:
+                    if mcb is not None:
+                        mcb["c_stop"] += len(ctx_candidates) - _mcb_i
                     break
                 if action is ScheduleAction.SKIP:
+                    if mcb is not None:
+                        mcb["c_skip"] += 1
                     continue
                 has_chunking = has_chunking or chunking_flag
                 scheduled_ctx.append(req)
-                budget.commit(req, tokens, peft_pages)
+                mcb_async = (mcb is not None or _MCB_LOAD_AHEAD) and self._mcb_async_reserved(req)
+                if mcb is not None:
+                    mcb["s_ctx"] += 1
+                    mcb["s_tok"] += tokens
+                    if mcb_async:
+                        mcb["s_async"] += 1
+                        mcb["s_async_tok"] += tokens
+                # MCB load-ahead: a request whose prefix loads asynchronously is parked before the forward, so
+                # its chunk does not run this pass; leave the token budget to the others.
+                budget.commit(req, 0 if (_MCB_LOAD_AHEAD and mcb_async) else tokens, peft_pages)
                 # Register the block only once the request has cleared its
                 # budget and is committed. Registering earlier, inside the check
                 # above, would let a request that then fails to schedule defer
@@ -563,8 +1625,39 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # a request is only ever deferred behind a contributor that
                 # actually runs this iteration, so a deferral always leaves
                 # either inflight_request_ids or scheduled_ctx non-empty.
+                # TRTLLM_SCHED_PREFIX_SKIP_PENDING relaxes this to pending
+                # contributors and bounds each request's deferrals instead.
                 if first_new_block is not None:
                     contributed_blocks.add(first_new_block)
+
+        self._ctx_chunk_cap_this_pass = None
+        if backoff is not None:
+            backoff.record_pass(has_generation, self._ctx_page_refused)
+        if self._admission_lookahead is not None:
+            # Before the interval records this pass: it tells whether this
+            # pass was the one lookahead prepared for.
+            self._lookahead_after_pass(scheduled_ctx, has_generation)
+        if diag is not None:
+            diag.end_pass(len(ctx_candidates), len(scheduled_ctx))
+        if self._prepare_ahead_passes:
+            if deferred_by_interval:
+                self._prepare_context_ahead(pending_ctx, inflight_request_ids, budget)
+            else:
+                self._close_ahead_window(pending_ctx, scheduled_ctx)
+            self._log_ahead_stats()
+        if self._prefix_skip_pending or self._prefix_skip_key_cache:
+            self._forget_admitted_prefix_skip_state(scheduled_ctx, requests_list)
+        if self._prefill_decode_interval is not None:
+            self._record_context_admission(scheduled_ctx, has_generation, deferred_by_interval)
+        if self._shortest_prefill_first is not None:
+            self._shortest_prefill_first.record_admitted(
+                sum(
+                    req.context_chunk_size
+                    if self.chunking_enabled
+                    else req.context_remaining_length
+                    for req in scheduled_ctx
+                )
+            )
 
         self._detect_deadlock(
             active_requests,
@@ -591,6 +1684,553 @@ class KVCacheV2Scheduler(RequestScheduler):
             disagg_candidates,
             has_chunking,
         )
+
+    # ---- Context admission policies ----
+
+    def _admissible_pending_ctx(
+        self, pending_ctx: RequestList, active_requests: RequestList, has_generation: bool
+    ) -> tuple[RequestList, bool]:
+        """Pending requests phase 2 may try this pass, in the order to try them.
+
+        Returns the candidates, in ShortestPrefillFirstOrder when it is on and in
+        arrival order otherwise, and whether the prefill-decode interval held
+        context requests back.
+        """
+        interval = self._prefill_decode_interval
+        if interval is not None and interval.withdraw_if_not_run(
+            active_requests, self._context_init_state_value
+        ):
+            self._context_admission_stats["withdrawn"] += 1
+        defer = interval is not None and interval.defers_context(has_generation)
+        candidates = pending_ctx
+        if self._shortest_prefill_first is not None:
+            candidates = self._shortest_prefill_first.order(
+                pending_ctx,
+                active_requests,
+                self._context_init_state_value,
+                self.kv_cache_manager,
+                reorder=not defer,
+            )
+        if not defer:
+            return candidates, False
+        held = [r for r in candidates if r.state_value == self._context_init_state_value]
+        if not held:
+            return candidates, False
+        return [r for r in candidates if r.state_value != self._context_init_state_value], True
+
+    def _record_context_admission(
+        self, scheduled_ctx: RequestList, has_generation: bool, deferred: bool
+    ) -> None:
+        self._prefill_decode_interval.record_pass(scheduled_ctx, has_generation)
+        stats = self._context_admission_stats
+        stats["passes"] += 1
+        stats["deferred"] += int(deferred)
+        stats["context"] += int(bool(scheduled_ctx))
+        if stats["passes"] >= self._CONTEXT_ADMISSION_LOG_PASSES:
+            logger.info(
+                f"[V2Scheduler] prefill-decode interval "
+                f"{self._prefill_decode_interval.interval}: over {stats['passes']} passes, "
+                f"{stats['context']} admitted context work, "
+                f"{stats['deferred']} held pending context back, "
+                f"{stats['withdrawn']} admissions withdrawn because the executor did not "
+                "run them"
+            )
+            stats.clear()
+
+    # ---- Opt-in context prepare-ahead ----
+
+    def _prepare_ahead_supported(self) -> bool:
+        """Whether prepare-ahead can move admission work without changing it.
+
+        It runs on the passes the prefill-decode interval defers, and relies on
+        chunked admission skipping, not stopping at, a refused request. It
+        covers the target pool alone: draft, cross and connector admission have
+        side effects of their own. Under ``ALL_REUSABLE`` reuse, blocks enter
+        the radix tree as contexts run, and no context runs on a deferred pass.
+        """
+        from ..kv_cache.kv_cache_manager_v2 import BlockReusePolicy
+
+        kv_cache_manager = self.kv_cache_manager
+        return (
+            self._prefill_decode_interval is not None
+            and self.chunking_enabled
+            and self.draft_kv_cache_manager is None
+            and self.cross_kv_cache_manager is None
+            and kv_cache_manager.kv_connector_manager is None
+            and kv_cache_manager.enable_block_reuse
+            and kv_cache_manager.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE
+            and not self.has_cp_helix
+        )
+
+    def _ahead_pool_has_headroom(self) -> bool:
+        """Whether every GPU pool group is at or below the prepare-ahead ceiling.
+
+        Held claims must not change which generation growth fits on the
+        deferred passes, so the pool has to stay well below the resume gate
+        (``TRTLLM_SCHED_PREPARE_AHEAD_MAX_UTIL``, default half of it). Pages a
+        claim locks count as used, so this bounds the claims held ahead too.
+        """
+        from ..kv_cache.kv_cache_manager_v2 import GPU_LEVEL, _introspection
+
+        utilization = _introspection.storage_utilization(self.kv_cache_manager.impl, GPU_LEVEL)
+        peak = max(utilization, default=0.0)
+        stats = self._ahead_stats
+        stats["peak_util"] = max(stats["peak_util"], peak)
+        return peak <= self._prepare_ahead_max_util
+
+    def _release_prepared_ahead(self) -> None:
+        """Give back every cache prepared ahead; prepare no more until the window closes."""
+        self._ahead_stats["pressure_released"] += len(self._prepared_ahead)
+        self._ahead_release = list(self._prepared_ahead.values())
+        self._prepared_ahead = {}
+        self._prepared_ahead_tokens = 0
+        self._ahead_stopped = True
+        self._release_unadmitted_ahead()
+
+    def _prepare_context_ahead(
+        self, pending_ctx: RequestList, inflight_request_ids: set[int], budget: BudgetTracker
+    ) -> None:
+        """On a deferred pass, prepare the caches the next admitting pass will try.
+
+        ``_prepare_context_pair`` creates a first chunk's cache, claims its
+        reusable prefix and resumes the matched pages on the GPU, at a cost that
+        grows with the matched pages. On an admitting pass it runs for every
+        admitted request, before the step that carries the context work. On the
+        last ``_prepare_ahead_passes`` passes the interval defers, this runs it
+        for the pending first chunks in the order the admitting pass will try
+        them, a share per pass, until their uncached tokens fill this pass's
+        token budget. The admitting pass then finds those caches active, and its
+        own call claims nothing.
+
+        The pages held ahead are bounded by the pool: no claim is taken while a
+        GPU pool group is above ``_prepare_ahead_max_util``, and a claim that
+        takes one above it is undone at once. Held claims are given back when a
+        generation request does not fit, before anyone is evicted, and before
+        context admission whenever the pool has since risen past the ceiling
+        (``_release_prepared_ahead``).
+
+        Only when the work runs changes. The admitting pass decides what runs
+        exactly as before, and every cache it does not admit is released before
+        the next pass (``_close_ahead_window``). The claim is the one the
+        admitting pass would take: no context runs between the two passes, and
+        a request is prepared only after it has waited two passes, once the
+        cache of the turn it extends has closed. A shortest-prefill-first
+        estimate is computed before the claim, as the admitting pass would.
+        """
+        start = time.perf_counter()
+        passes_left = self._prefill_decode_interval.remaining
+        if passes_left > self._prepare_ahead_passes or self._ahead_stopped:
+            return
+        stats = self._ahead_stats
+        kv_cache_manager = self.kv_cache_manager
+        context_state = self._context_init_state_value
+        self._ahead_pass += 1
+        candidates = [
+            req
+            for req in pending_ctx
+            if req.state_value == context_state
+            and req.is_first_context_chunk
+            and not req.is_dummy
+            and req.request_id not in inflight_request_ids
+            and req.py_request_id not in kv_cache_manager.kv_cache_map
+        ]
+        seen = self._ahead_seen
+        self._ahead_seen = {
+            req.py_request_id: seen.get(req.py_request_id, self._ahead_pass) for req in candidates
+        }
+        candidates = [
+            req for req in candidates if self._ahead_pass - self._ahead_seen[req.py_request_id] >= 2
+        ]
+        token_budget = budget.remaining_tokens
+        slots = budget.max_num_requests - budget.num_requests - len(self._prepared_ahead)
+        if (
+            not candidates
+            or slots <= 0
+            or (token_budget is not None and self._prepared_ahead_tokens >= token_budget)
+        ):
+            stats["ahead_ms"] += (time.perf_counter() - start) * 1e3
+            return
+        if not self._ahead_pool_has_headroom():
+            stats["ceiling_passes"] += 1
+            stats["ahead_ms"] += (time.perf_counter() - start) * 1e3
+            return
+
+        spf = self._shortest_prefill_first
+        if spf is not None:
+            self._ahead_seeded.update(
+                req.py_request_id for req in candidates if req.py_request_id not in spf._uncached
+            )
+            # The order's key depends on the admitted-work clock, which does not
+            # advance between now and the admitting pass.
+            candidates = spf.peek_order(candidates, kv_cache_manager)
+        # Requests the admitting pass is expected to reach. Every one gets its
+        # estimate here, before any claim below.
+        predicted = 0
+        tokens = self._prepared_ahead_tokens
+        for req in candidates:
+            if predicted >= slots or (token_budget is not None and tokens >= token_budget):
+                break
+            predicted += 1
+            if spf is not None:
+                tokens += spf.uncached_tokens(req, kv_cache_manager)
+        quota = -(-predicted // passes_left)
+
+        for req in candidates[:quota]:
+            if token_budget is not None and self._prepared_ahead_tokens >= token_budget:
+                break
+            # The class methods: admission diagnostics time the admitting pass.
+            if not type(self)._prepare_context_pair(self, req):
+                type(self).release_context_admission(self, req)
+                stats["refused"] += 1
+                break
+            if not self._ahead_pool_has_headroom():
+                # This claim took a pool group past the ceiling: undo it and
+                # leave the rest to the admitting pass.
+                type(self).release_context_admission(self, req)
+                stats["rolled_back"] += 1
+                stats["ceiling_passes"] += 1
+                self._ahead_stopped = True
+                break
+            self._prepared_ahead[req.py_request_id] = req
+            self._prepared_ahead_tokens += req.context_remaining_length
+            stats["prepared"] += 1
+        stats["ahead_ms"] += (time.perf_counter() - start) * 1e3
+
+    def _close_ahead_window(self, pending_ctx: RequestList, scheduled_ctx: RequestList) -> None:
+        """After a pass that tried context work, undo what it did not use.
+
+        Caches prepared ahead that the pass did not admit are released at the
+        start of the next pass, before anything reads the pool. Estimates
+        computed ahead are dropped when the pass did not reorder, so they are
+        computed when the first pass that reorders reaches them.
+        """
+        self._ahead_stopped = False
+        if not (self._prepared_ahead or self._ahead_seeded):
+            return
+        scheduled_ids = {req.py_request_id for req in scheduled_ctx}
+        self._ahead_stats["admitted"] += len(scheduled_ids & self._prepared_ahead.keys())
+        self._ahead_release = [
+            req for rid, req in self._prepared_ahead.items() if rid not in scheduled_ids
+        ]
+        spf = self._shortest_prefill_first
+        if spf is not None and self._ahead_seeded:
+            context_state = self._context_init_state_value
+            if sum(1 for req in pending_ctx if req.state_value == context_state) < 2:
+                for request_id in self._ahead_seeded:
+                    spf._uncached.pop(request_id, None)
+                    spf._key.pop(request_id, None)
+        self._prepared_ahead = {}
+        self._prepared_ahead_tokens = 0
+        self._ahead_seeded = set()
+        self._ahead_seen = {}
+
+    def _release_unadmitted_ahead(self) -> None:
+        start = time.perf_counter()
+        context_state = self._context_init_state_value
+        kv_cache_map = self.kv_cache_manager.kv_cache_map
+        for req in self._ahead_release:
+            if (
+                req.state_value == context_state
+                and req.is_first_context_chunk
+                and req.py_request_id in kv_cache_map
+            ):
+                type(self).release_context_admission(self, req)
+                self._ahead_stats["released"] += 1
+        self._ahead_release = []
+        self._ahead_stats["release_ms"] += (time.perf_counter() - start) * 1e3
+
+    def _log_ahead_stats(self) -> None:
+        stats = self._ahead_stats
+        stats["passes"] += 1
+        if stats["passes"] < self._CONTEXT_ADMISSION_LOG_PASSES:
+            return
+        logger.info(
+            f"[V2Scheduler] context prepare-ahead over {stats['passes']} passes: "
+            f"{stats['prepared']} prepared ahead in {stats['ahead_ms']:.0f} ms on deferred "
+            f"passes, {stats['admitted']} admitted, {stats['released']} released unadmitted "
+            f"({stats['release_ms']:.0f} ms; {stats['pressure_released']} under pool "
+            f"pressure), {stats['refused']} refused, {stats['rolled_back']} rolled back at "
+            f"the ceiling; {stats['ceiling_passes']} passes stopped at the ceiling "
+            f"{self._prepare_ahead_max_util:.3f}, peak pool util {stats['peak_util']:.3f}"
+        )
+        stats.clear()
+
+    def _started_context_ids(self, requests: RequestList) -> set[int]:
+        """Ids of the context requests in *requests* that have started prefilling."""
+        return {
+            r.py_request_id
+            for r in requests
+            if r.state_value == self._context_init_state_value and not r.is_first_context_chunk
+        }
+
+    # ---- Context admission lookahead ----
+
+    def _prompt_blocks(self, req: LlmRequest) -> int:
+        return -(-req.prompt_len // self.tokens_per_block)
+
+    def lookahead_admit_context(
+        self,
+        active_requests: RequestList,
+        inflight_request_ids: set[int],
+        generation_requests: RequestList,
+        before_first_change: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Prepare the next context pass's first chunks ahead of it; see ContextAdmissionLookahead.
+
+        Called once per step after the step's forward is queued, with that
+        step's scheduled *generation_requests*. *before_first_change* runs once,
+        before the first call that changes KV cache state: admission rewrites
+        host page-index rows that a queued step's input copy may still read.
+        """
+        lookahead = self._admission_lookahead
+        if lookahead is None:
+            return
+        mgr = self.kv_cache_manager
+        pending = [
+            r
+            for r in active_requests
+            if r.state_value == self._context_init_state_value
+            and r.request_id not in inflight_request_ids
+        ]
+        lookahead.prune({r.py_request_id for r in pending}, mgr.kv_cache_map)
+        remaining = self._prefill_decode_interval.remaining
+        if not generation_requests or not lookahead.in_window(remaining) or lookahead.refused:
+            return
+        backoff = self._ctx_page_backoff
+        if backoff is not None and backoff.remaining > remaining:
+            # The backoff will still hold first chunks back at the pass.
+            return
+        predicted, spent = self._lookahead_predict_pass(pending, generation_requests)
+        held = lookahead.held
+        todo = [
+            r for r in predicted if r.py_request_id not in held or not held[r.py_request_id].resumed
+        ]
+        if not todo:
+            return
+
+        stats = lookahead.stats
+        start = time.perf_counter()
+        # A claim must leave a slot for every pending first chunk still
+        # without a cache, so the pass never runs short of slots for a request
+        # lookahead did not predict.
+        uncached = sum(
+            1
+            for r in pending
+            if r.is_first_context_chunk and r.py_request_id not in mgr.kv_cache_map
+        )
+        changed = False
+        for req in todo:
+            request_id = req.py_request_id
+            entry = held.get(request_id)
+            if entry is None:
+                if request_id in mgr.kv_cache_map:
+                    # A cache lookahead did not make (an admission the executor withheld).
+                    continue
+                cost = self._prompt_blocks(req)
+                if spent and spent + cost > lookahead.block_budget:
+                    break
+                if mgr.index_mapper.num_free_slots() < uncached:
+                    stats["slot_limited"] += 1
+                    break
+                if mgr._resume_gate_refuses():
+                    stats["gated"] += 1
+                    break
+                if not changed:
+                    changed = True
+                    if before_first_change is not None:
+                        before_first_change()
+                spent += cost
+                if not mgr.claim_context(req):
+                    lookahead.refused = True
+                    stats["claim_refused"] += 1
+                    break
+                uncached -= 1
+                entry = held[request_id] = _LookaheadEntry(req)
+                stats["claims"] += 1
+                stats["claimed_blocks"] += cost
+            committed = mgr.kv_cache_map[request_id].num_committed_tokens
+            cost = ContextAdmissionLookahead.RESUME_COST_PER_BLOCK * (
+                -(-committed // self.tokens_per_block)
+            )
+            if spent and spent + cost > lookahead.block_budget:
+                stats["split"] += 1
+                break
+            if mgr._resume_gate_refuses():
+                stats["gated"] += 1
+                break
+            if not changed:
+                changed = True
+                if before_first_change is not None:
+                    before_first_change()
+            spent += cost
+            if not self._lookahead_resume(req):
+                del held[request_id]
+                # The class's own method: an instance attribute may be the
+                # admission diagnostics' timed wrapper, which counts pass work.
+                type(self).release_context_admission(self, req)
+                lookahead.refused = True
+                stats["resume_refused"] += 1
+                break
+            entry.resumed = True
+            entry.on_side_stream = lookahead.side_stream
+            stats["prepared"] += 1
+            stats["prepared_tokens"] += committed
+            if not lookahead.engaged_logged:
+                lookahead.engaged_logged = True
+                logger.info(
+                    f"[V2Scheduler] context admission lookahead engaged: request {request_id} "
+                    f"prepared with {committed} cached tokens {remaining + 1} step(s) before "
+                    "its context pass"
+                )
+        if changed:
+            elapsed_ms = (time.perf_counter() - start) * 1e3
+            stats["steps"] += 1
+            stats["host_ms"] += elapsed_ms
+            stats["max_step_ms"] = max(stats["max_step_ms"], elapsed_ms)
+
+    def _lookahead_resume(self, req: LlmRequest) -> bool:
+        """Resume a claimed first chunk ahead of its pass, as the pass would."""
+        if not self._admission_lookahead.side_stream:
+            # The class's own method: an instance attribute may be the
+            # admission diagnostics' timed wrapper, which counts pass work.
+            return type(self)._prepare_context_pair(self, req)
+        # Joint draft reuse is unsupported with lookahead, so this is what
+        # _prepare_context_pair does: the target pool, then any unpaired mirror.
+        mgr = self.kv_cache_manager
+        if not mgr.prepare_context(req, resume_stream=mgr.side_stream()):
+            return False
+        return type(self)._admit_unpaired_draft(self, req)
+
+    def _lookahead_rejoin(self, request_id: int) -> None:
+        """Hand a cache resumed on the side stream back to the execution stream."""
+        entry = self._admission_lookahead.held.get(request_id)
+        if entry is not None and entry.on_side_stream:
+            entry.on_side_stream = False
+            self.kv_cache_manager.rejoin_execution_stream(entry.req)
+            self._admission_lookahead.stats["rejoined"] += 1
+
+    def _lookahead_predict_pass(
+        self, pending: RequestList, generation_requests: RequestList
+    ) -> tuple[RequestList, int]:
+        """The first chunks the coming context pass is expected to admit, in its order.
+
+        Replays the pass's order (shortest prefill first when enabled) and its
+        token and request budgets, with the generation requests of the current
+        step standing in for the pass's. Also returns the prompt blocks of the
+        prefix probes the order needed. Only the probes touch the KV cache
+        manager, and they are memoized for the pass as ``order`` would.
+        """
+        mgr = self.kv_cache_manager
+        spf = self._shortest_prefill_first
+        probe_blocks = 0
+        if spf is not None:
+            probe_blocks = sum(self._prompt_blocks(r) for r in pending if not spf.is_estimated(r))
+            ordered = spf.peek_order(pending, mgr)
+        else:
+            ordered = pending
+        tokens_left = self.max_num_tokens
+        if tokens_left is not None:
+            tokens_left -= sum(1 + get_draft_token_length(r) for r in generation_requests)
+        slots_left = self.max_num_requests - len(generation_requests)
+        force_chunk = self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
+        predicted: RequestList = []
+        for req in ordered:
+            if slots_left <= 0:
+                break
+            if tokens_left is not None and not (
+                tokens_left > 0 and (force_chunk or tokens_left >= self.chunk_unit_size)
+            ):
+                break
+            if spf is not None and spf.aging_factor:
+                need = spf.uncached_tokens(req, mgr)
+            else:
+                need = req.context_remaining_length
+            if tokens_left is not None:
+                take = min(need, tokens_left)
+                if take < need:
+                    take = (take // self.chunk_unit_size) * self.chunk_unit_size
+                tokens_left -= take
+            slots_left -= 1
+            if req.is_first_context_chunk:
+                predicted.append(req)
+        return predicted, probe_blocks
+
+    def _release_lookahead_admissions(self, keep: set[int]) -> bool:
+        """Release the resumed lookahead admissions outside *keep*.
+
+        Each is released as a failed admission is, leaving it as it would be
+        without lookahead. Claims that were not resumed hold no GPU pages and
+        stay. Once pages were given back, lookahead waits for the context pass:
+        preparing again would only take them back. Returns whether any GPU
+        pages were given back.
+        """
+        lookahead = self._admission_lookahead
+        if lookahead is None or not lookahead.held:
+            return False
+        released = False
+        for request_id, entry in list(lookahead.held.items()):
+            if request_id in keep or not entry.resumed:
+                continue
+            del lookahead.held[request_id]
+            if request_id in self.kv_cache_manager.kv_cache_map:
+                self.release_context_admission(entry.req)
+                lookahead.stats["released_for_pages"] += 1
+                released = True
+        if released:
+            lookahead.refused = True
+        return released
+
+    def _lookahead_after_pass(self, scheduled_ctx: RequestList, has_generation: bool) -> None:
+        """Settle lookahead admissions once their context pass has run.
+
+        A prepared request the pass admitted is done. One it did not admit is
+        released, as the pass releases a failed admission, so the next
+        lookahead starts it over against that pass's order.
+        """
+        lookahead = self._admission_lookahead
+        stats = lookahead.stats
+        stats["passes"] += 1
+        context_pass = not self._prefill_decode_interval.defers_context(has_generation)
+        if context_pass:
+            lookahead.refused = False
+        if context_pass and lookahead.held:
+            stats["context_passes"] += 1
+            scheduled_ids = {r.py_request_id for r in scheduled_ctx}
+            for request_id, entry in list(lookahead.held.items()):
+                if request_id in scheduled_ids:
+                    # Rejoined when the pass reached it; kept as a safeguard.
+                    self._lookahead_rejoin(request_id)
+                    stats["admitted_prepared" if entry.resumed else "admitted_claimed"] += 1
+                    del lookahead.held[request_id]
+                    continue
+                del lookahead.held[request_id]
+                if request_id in self.kv_cache_manager.kv_cache_map:
+                    self.release_context_admission(entry.req)
+                    stats["released_unadmitted"] += 1
+                else:
+                    stats["gone_at_pass"] += 1
+        if stats["passes"] >= self._CONTEXT_ADMISSION_LOG_PASSES:
+            steps = stats["steps"]
+            logger.info(
+                f"[V2Scheduler] context admission lookahead over {stats['passes']} passes "
+                f"({stats['context_passes']} with lookahead admissions): "
+                f"{stats['claims']} claims ({stats['claimed_blocks']} prompt blocks), "
+                f"{stats['prepared']} prepared ({stats['prepared_tokens']} cached tokens), "
+                f"{stats['split']} resumes deferred to a later step, "
+                f"{stats['rejoined']} rejoined from the side stream, "
+                f"admitted at their pass {stats['admitted_prepared']} prepared and "
+                f"{stats['admitted_claimed']} claimed only, "
+                f"released {stats['released_unadmitted']} unadmitted and "
+                f"{stats['released_for_pages']} for pages, "
+                f"{stats['gone_at_pass']} gone by the pass (refused there or finished), "
+                f"refused ahead {stats['claim_refused']} claims and "
+                f"{stats['resume_refused']} resumes, held back by the resume gate "
+                f"{stats['gated']} and by index slots {stats['slot_limited']}, dropped "
+                f"{stats['dropped']}; host {stats['host_ms']:.0f} ms in {steps} steps "
+                f"(mean {stats['host_ms'] / max(steps, 1):.1f} ms, "
+                f"max {stats['max_step_ms']:.1f} ms)"
+            )
+            stats.clear()
 
     # ---- Prefix-aware skip ----
 
@@ -665,6 +2305,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         produce an iteration scheduling nothing, which the deadlock detector
         would report as a hang.
 
+        With ``TRTLLM_SCHED_PREFIX_SKIP_PENDING=1`` every started continuation
+        qualifies, in flight or not, and each request's deferrals are bounded
+        by ``TRTLLM_SCHED_PREFIX_SKIP_MAX_DEFER_PASSES`` instead.
+
         Returns None when the skip provably cannot fire this iteration, which
         lets the caller avoid every probe: nothing else consumes the radix walk,
         so a probe that cannot change a decision is pure overhead.
@@ -679,7 +2323,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             for req in requests_list
             if req.state_value == self._context_init_state_value
             and not req.is_first_context_chunk
-            and req.request_id in inflight_request_ids
+            and (self._prefix_skip_pending or req.request_id in inflight_request_ids)
         ]
         if not in_flight and num_candidates < 2:
             # A lone candidate with nothing running can never be deferred: only
@@ -692,10 +2336,47 @@ class KVCacheV2Scheduler(RequestScheduler):
                 return None
         contributed = set()
         for req in in_flight:
-            key = self.kv_cache_manager.probe_first_new_block_key(req)
+            key = self._continuation_block_key(req)
             if key is not None:
                 contributed.add(key)
         return contributed
+
+    def _continuation_block_key(self, req: LlmRequest) -> bytes | None:
+        """``probe_first_new_block_key`` of *req*, cached on a started request's commits.
+
+        With ``TRTLLM_SCHED_PREFIX_SKIP_KEY_CACHE=1`` the key of a started
+        context request is reused while its committed token count is unchanged.
+        """
+        manager = self.kv_cache_manager
+        if not self._prefix_skip_key_cache or req.is_first_context_chunk:
+            return manager.probe_first_new_block_key(req)
+        request_id = req.py_request_id
+        kv_cache = manager.kv_cache_map.get(request_id)
+        stamp = None if kv_cache is None else kv_cache.num_committed_tokens
+        cached = self._continuation_key_cache.get(request_id)
+        if stamp is not None and cached is not None and cached[0] == stamp:
+            return cached[1]
+        key = manager.probe_first_new_block_key(req)
+        if stamp is not None:
+            if len(self._continuation_key_cache) > self._PREFIX_SKIP_STATE_MAX_ENTRIES:
+                self._continuation_key_cache.clear()
+            self._continuation_key_cache[request_id] = (stamp, key)
+        return key
+
+    def _forget_admitted_prefix_skip_state(
+        self, scheduled_ctx: RequestList, requests_list: RequestList
+    ) -> None:
+        """Drop the prefix-skip bookkeeping of requests admitted this pass."""
+        for req in scheduled_ctx:
+            self._deferred_first_block_key.pop(req.py_request_id, None)
+            self._prefix_skip_defer_passes.pop(req.py_request_id, None)
+        if len(self._deferred_first_block_key) > self._PREFIX_SKIP_STATE_MAX_ENTRIES:
+            self._deferred_first_block_key.clear()
+        if len(self._prefix_skip_defer_passes) > self._PREFIX_SKIP_STATE_MAX_ENTRIES:
+            live = {r.py_request_id for r in requests_list}
+            self._prefix_skip_defer_passes = {
+                k: v for k, v in self._prefix_skip_defer_passes.items() if k in live
+            }
 
     # ---- Per-type scheduling methods ----
 
@@ -728,6 +2409,21 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         return ScheduleAction.SCHEDULED, req_tokens
 
+    def _residents_without_active_cache(self, requests_list: RequestList) -> int:
+        """Started generation requests whose KV cache is not active (fit gate only).
+
+        Suspended (their pages evictable, so the fit gate counts them as free) or
+        given up; either way they need pages back before newer requests take them.
+        """
+        is_active = self.kv_cache_manager.is_request_active
+        return sum(
+            1
+            for req in requests_list
+            if req.is_generation_in_progress_state
+            and not req.is_generation_to_complete_state
+            and not is_active(req.py_request_id)
+        )
+
     def _try_schedule_disagg_gen_init(
         self, req: LlmRequest, budget: BudgetTracker
     ) -> tuple[ScheduleAction, int]:
@@ -741,9 +2437,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         Returns ``(action, tokens)``.  *tokens* is 0 because disagg requests
         don't participate in the forward pass token budget.
         """
-        # Cache-transceiver mode disables the separate one-model draft manager,
-        # so disagg generation init has no paired-reuse path. Supporting one
-        # would also require draft KV transfer and history_length=prompt_len.
+        # Only the target manager receives prompt KV. Drafters that need it
+        # under disagg keep their layers in that manager (MTP/Eagle fold them
+        # in; DFlash uses explicit draft layer specs). A separate draft manager
+        # gets no transfer and no paired-reuse path here.
         if not self.kv_cache_manager.prepare_disagg_gen_init(req):
             logger.debug("prepare_disagg_gen_init failed for request %s", req.py_request_id)
             return ScheduleAction.SKIP, 0
@@ -765,16 +2462,114 @@ class KVCacheV2Scheduler(RequestScheduler):
         A loading request remains outside the schedulable state range.
         """
         first_chunk = req.is_first_context_chunk
-        if self.chunking_enabled:
-            result = self._try_schedule_context_chunked(req, budget, preempt_for_pages)
+        # A PP stage-agreement reservation (pp_stage_agree.py) records
+        # whether its own admission was refused pages; nothing else does.
+        stage_reserved = first_chunk and reserved_depth(req) is not None
+        # KVRG replays a stock outcome that never holds a stage reservation, so a
+        # reserved first chunk always takes the stock path.
+        gate = (
+            self._kvrg_track
+            and self.chunking_enabled
+            and not self._kvrg_bypass
+            and not stage_reserved
+        )
+        if gate:
+            # KVRG: replay a failed first chunk's stock outcome while nothing it needs changed.
+            gated = self._kvrg_check(req, budget, preempt_for_pages)
+            if gated is not None:
+                return gated, 0, False
+            self._kvrg_fail_kind = None
+        if stage_reserved:
+            refused_before, self._ctx_page_refused = self._ctx_page_refused, False
+        if self._admission_lookahead is None:
+            result = self._try_schedule_context_once(req, budget, preempt_for_pages)
         else:
-            result = self._try_schedule_context_full(req, budget, preempt_for_pages)
+            result = self._try_schedule_context_after_lookahead(req, budget, preempt_for_pages)
 
         if first_chunk and result[0] is not ScheduleAction.SCHEDULED:
-            # Failed admission must not retain prefix-reuse holds. Suspension
-            # alone cannot release them when the last cache tier is full.
-            self.release_context_admission(req)
+            if stage_reserved:
+                # The reservation is a hold on purpose: every stage holds the
+                # agreed prefix until the chunk runs. Keep it, suspended, for a
+                # later pass; the stage agreement gives it back under pressure.
+                self._keep_stage_reservation(req, page_refused=self._ctx_page_refused)
+            else:
+                # Failed admission must not retain prefix-reuse holds. Suspension
+                # alone cannot release them when the last cache tier is full.
+                self.release_context_admission(req)
+        if stage_reserved:
+            self._ctx_page_refused = self._ctx_page_refused or refused_before
 
+        if gate:
+            self._kvrg_record(req, first_chunk, result[0])
+        return result
+
+    def context_pages_refused_last_pass(self) -> bool:
+        """Whether the KV pool refused a context admission in the last pass."""
+        return self._ctx_page_refused
+
+    def _keep_stage_reservation(self, req: LlmRequest, page_refused: bool = False) -> None:
+        """Put back a first chunk that failed admission but holds a stage reservation.
+
+        PP stage agreement only. The caches stay (suspended: a resumed
+        reservation gives its onboarded pages back to the eviction lists of the
+        upper tiers but keeps holding them), and the cursor returns to the
+        start, so a later pass resumes the reservation at the agreed depth.
+        ``page_refused`` (the pool refused it pages, not the token budget) is
+        left on the request for the stage agreement (``py_pp_page_refused``).
+        """
+        req.py_pp_page_refused = page_refused
+        if self.ctx_diag is not None and req.py_request_id in self.kv_cache_manager.kv_cache_map:
+            # Counted whether or not the cache is still active here: a resize
+            # refused pages has already suspended a first chunk's cache.
+            self.ctx_diag.reservation_suspended(page_refused)
+        for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            if manager is not None and req.py_request_id in manager.kv_cache_map:
+                manager.suspend_request(req)
+        self._clear_request_runtime_state(req)
+        rewind_context_after_cache_drop(req, self.tokens_per_block)
+
+    def _try_schedule_context_once(
+        self,
+        req: LlmRequest,
+        budget: BudgetTracker,
+        preempt_for_pages: Callable[[LlmRequest], bool],
+    ) -> tuple[ScheduleAction, int, bool]:
+        if self.chunking_enabled:
+            return self._try_schedule_context_chunked(req, budget, preempt_for_pages)
+        return self._try_schedule_context_full(req, budget, preempt_for_pages)
+
+    def _try_schedule_context_after_lookahead(
+        self,
+        req: LlmRequest,
+        budget: BudgetTracker,
+        preempt_for_pages: Callable[[LlmRequest], bool],
+    ) -> tuple[ScheduleAction, int, bool]:
+        """``_try_schedule_context_once``, with the pages lookahead took early given back.
+
+        Lookahead resumed some first chunks before this pass. If *req* is
+        refused for pages while any of them that this pass has not reached yet
+        still hold pages, those are released -- the state the pass would be in
+        without lookahead -- and *req* is tried once more.
+        """
+        self._lookahead_reached.add(req.py_request_id)
+        # From here on the pass treats a prepared cache as its own, on its stream.
+        self._lookahead_rejoin(req.py_request_id)
+        refused_before, self._ctx_page_refused = self._ctx_page_refused, False
+        result = self._try_schedule_context_once(req, budget, preempt_for_pages)
+        if (
+            result[0] is not ScheduleAction.SCHEDULED
+            and self._ctx_page_refused
+            and self._release_lookahead_admissions(keep=self._lookahead_reached)
+        ):
+            if req.is_first_context_chunk:
+                self.release_context_admission(req)
+            # The retry alone decides whether this request was refused for
+            # pages, for the backoff and the diagnostics alike.
+            self._ctx_page_refused = False
+            if self._admission_diag is not None:
+                self._admission_diag.count("page_refused", -1)
+            result = self._try_schedule_context_once(req, budget, preempt_for_pages)
+        self._ctx_page_refused = self._ctx_page_refused or refused_before
         return result
 
     def release_context_admission(self, req: LlmRequest) -> None:
@@ -790,6 +2585,130 @@ class KVCacheV2Scheduler(RequestScheduler):
             if manager is not None and req.py_request_id in manager.kv_cache_map:
                 manager.free_resources(req)
         rewind_context_after_cache_drop(req, self.tokens_per_block)
+
+    def adopt_context_chunk(self, req: LlmRequest, chunk_size: int) -> bool:
+        """Size and allocate a context chunk another pipeline rank scheduled.
+
+        Pages are allocated here rather than in ``prepare_resources``, so a chunk
+        this rank's own pass refused (or sized differently) has no pages behind
+        it until this runs. Same steps as ``_try_schedule_context_chunked``
+        after its budget arithmetic: create or resume the cache, then grow it to
+        cover the chunk (plus draft tokens on the last chunk).
+        """
+        if not self._prepare_context_pair(req):
+            return False
+        req.context_chunk_size = chunk_size
+        num_tokens = chunk_size
+        if req.is_last_context_chunk:
+            num_tokens += get_draft_token_length(req)
+        return self._try_allocate_context(req, num_tokens)
+
+    def adopt_first_context_chunk(self, req: LlmRequest, position: int, chunk_size: int) -> bool:
+        """Admit a first context chunk at the reuse depth another pipeline rank chose.
+
+        PP stage agreement only (``pp_stage_agree.py``). The first rank
+        admitted the chunk from ``position``, the depth every stage confirmed;
+        this rank must resume the request at the same position or it would run
+        its layers at other token positions than the hidden states it receives.
+        The request normally holds this rank's reservation at exactly
+        ``position`` (``reserve_first_context_chunk``), which is resumed here.
+        Otherwise -- no reservation, or one at another depth -- the cache is
+        dropped and the prefix claimed afresh, capped at ``position``. Then the
+        chunk is sized and allocated as ``adopt_context_chunk`` does.
+
+        Returns False when the cache or the chunk cannot be allocated.
+
+        Raises:
+            RuntimeError: this rank can reuse less than ``position`` tokens of
+                the prompt, so it cannot run the chunk.
+        """
+        from ..pp_stage_agree import set_reserved_depth, set_reuse_cap
+
+        if self.ctx_diag is not None:
+            self.ctx_diag.first_chunk_adopted(reserved_depth(req), position)
+        set_reuse_cap(req, position)
+        if not self._prepare_context_pair(req):
+            return False
+        reached = req.context_current_position
+        if reached != position:
+            if self.ctx_diag is not None:
+                self.ctx_diag.first_chunk_reclaimed()
+            self.release_context_admission(req)
+            set_reserved_depth(req, None)
+            if not self._prepare_context_pair(req):
+                return False
+            reached = req.context_current_position
+        if reached != position:
+            self.release_context_admission(req)
+            raise RuntimeError(
+                f"PP stage agreement: this rank can resume context request "
+                f"{req.py_request_id} at position {reached} only, but the first PP "
+                f"rank admitted its first chunk at the {position}-token prefix "
+                "every stage confirmed. This rank held no reservation at that "
+                "depth; the chunk cannot run here."
+            )
+        set_reserved_depth(req, None)
+        req.context_chunk_size = chunk_size
+        num_tokens = chunk_size
+        if req.is_last_context_chunk:
+            num_tokens += get_draft_token_length(req)
+        return self._try_allocate_context(req, num_tokens)
+
+    def reserve_first_context_chunk(self, req: LlmRequest, cap: Optional[int]) -> Optional[int]:
+        """Claim and hold the reusable prefix of a waiting first chunk, capped at ``cap``.
+
+        PP stage agreement only (``pp_stage_agree.py``). Drops any cache
+        the request holds, then creates its caches (target, and draft when
+        paired) with the reuse match capped at ``cap`` (None: uncapped) but does
+        not resume them: a created cache holds its matched prefix pages
+        without onboarding them (a held page is never dropped, though it can
+        still move to a lower cache tier), so the depth it returns stays
+        claimable until the chunk is admitted, which resumes it. The request's
+        cursor is left at its start.
+
+        Returns:
+            The depth the claim reached -- after the core pruned it to an
+            endpoint every life cycle has pages for -- or None when no cache
+            could be created now.
+        """
+        from ..pp_stage_agree import set_reserved_depth, set_reuse_cap
+
+        set_reserved_depth(req, None)
+        self.release_context_admission(req)
+        set_reuse_cap(req, cap)
+        if not self._prepare_context_pair(req, resume=False):
+            self.release_context_admission(req)
+            return None
+        depth = self.kv_cache_manager.kv_cache_map[req.py_request_id].num_committed_tokens
+        set_reserved_depth(req, depth)
+        return depth
+
+    def reservation_leaves_chunk_room(self, req: LlmRequest) -> bool:
+        """Whether the pools could still allocate ``req``'s first chunk with every
+        held page where it is.
+
+        PP stage agreement only: a follower stage that already holds a
+        reservation asks this after reserving ``req``'s prefix, and declines the
+        reservation when it is False (``PPStageAgreement.answer_proposals``).
+        The chunk is the largest one the request can get: the rest of its
+        prompt after the reserved depth, at most ``max_num_tokens``.
+        """
+        depth = reserved_depth(req) or 0
+        num_tokens = max(req.prompt_len - depth, 0)
+        if self.max_num_tokens is not None:
+            num_tokens = min(num_tokens, self.max_num_tokens)
+        num_tokens += get_draft_token_length(req)
+        for manager in (self.kv_cache_manager, self._joint_draft_manager):
+            if manager is None:
+                continue
+            has_room = getattr(manager, "has_room_for_context_tokens", None)
+            if has_room is not None and not has_room(num_tokens):
+                return False
+        return True
+
+    def adopt_generation_step(self, req: LlmRequest) -> bool:
+        """Grow a generation request's cache for a step another pipeline rank scheduled."""
+        return self._try_allocate_generation(req)
 
     def _try_schedule_context_full(
         self,
@@ -818,6 +2737,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # before budget check.
         if not self._prepare_context_pair(req):
             logger.debug(f"prepare_context failed for context request {req.py_request_id}")
+            self._note_page_refusal()
             return ScheduleAction.STOP, 0, False
 
         context_tokens = req.context_remaining_length
@@ -840,6 +2760,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             # prepare_context to resume it.
             if preempt_for_pages(req):
                 return ScheduleAction.STOP, 0, False
+            self._note_page_refusal()
             return ScheduleAction.SKIP, 0, False
 
         cross_action = self._try_schedule_cross_context(req)
@@ -848,6 +2769,65 @@ class KVCacheV2Scheduler(RequestScheduler):
             return cross_action, 0, False
 
         return ScheduleAction.SCHEDULED, req_tokens, False
+
+    def _mcb_async_reserved(self, req: LlmRequest) -> bool:
+        """MCB: whether *req* holds a connector prefix reservation that will load asynchronously (it is then
+        parked before the forward and computes nothing this pass)."""
+        connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
+        if connector is None or not getattr(connector, "prefix_reservations_enabled", False):
+            return False
+        reservation = connector.get_prefix_reservation(req)
+        return (
+            reservation is not None and reservation.is_async and reservation.end > reservation.start
+        )
+
+    def _mcb_try_load_ahead(
+        self, req: LlmRequest, budget: BudgetTracker, scheduled_ctx: RequestList
+    ) -> bool:
+        """MCB experiment (TRTLLM_MCB_LOAD_AHEAD=1): start the connector prefix load of a first-chunk request the
+        token budget cannot fit this pass. It is admitted against a fresh budget (pages for its prefix and one
+        chunk) and kept only when its prefix loads asynchronously, i.e. it is parked before the forward and
+        computes nothing this pass; it is charged no tokens. Anything else is rolled back like a failed first-chunk
+        admission (caches freed, cursor rewound), so the request stays pending exactly as before. Tried once per
+        request, never preempts."""
+        if (
+            not req.is_first_context_chunk
+            or getattr(req, "py_mcb_la_tried", False)
+            or getattr(req, "py_connector_skip_store", False)
+            or req.py_request_id in self.kv_cache_manager.kv_cache_map
+        ):
+            return False
+        req.py_mcb_la_tried = True
+        peft_pages = budget.peft_pages_needed(req)
+        if peft_pages is None:
+            return False
+        shadow = BudgetTracker(self.max_num_tokens, self.max_num_requests, self.peft_cache_manager)
+        # A load-ahead attempt is tried once per request, against a fresh budget: always for real (KVRG).
+        self._kvrg_bypass = True
+        try:
+            action, _, _ = self._try_schedule_context(req, shadow, lambda _r: False)
+        finally:
+            self._kvrg_bypass = False
+        if action is not ScheduleAction.SCHEDULED:
+            return False
+        if self._mcb_async_reserved(req):
+            scheduled_ctx.append(req)
+            budget.commit(req, 0, peft_pages)
+            return True
+        self.release_context_admission(req)
+        mcb = getattr(self, "_mcb_pass", None)
+        if mcb is not None:
+            mcb["la_rollback"] += 1
+        return False
+
+    def _note_page_refusal(self) -> None:
+        """Record that the KV pool refused a context admission this pass."""
+        self._ctx_page_refused = True
+        mcb = getattr(self, "_mcb_pass", None)
+        if mcb is not None:
+            mcb["page_refused"] += 1
+        if self._admission_diag is not None:
+            self._admission_diag.count("page_refused")
 
     def _has_context_chunk_budget(self, budget: BudgetTracker) -> bool:
         remaining = budget.remaining_tokens
@@ -883,6 +2863,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Prepare context (create _KVCache, block reuse, resume — no resize)
         if not self._prepare_context_pair(req):
             logger.debug(f"prepare_context failed for chunked context request {req.py_request_id}")
+            self._note_page_refusal()
+            self._kvrg_fail_kind = "prepare"
+            self._kvrg_fail_chunk = 0
             return ScheduleAction.SKIP, 0, False
 
         # Calculate chunk size from remaining budget
@@ -905,6 +2888,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if remaining_budget is not None
                 else budget_context_remaining
             )
+            if self._ctx_chunk_cap_this_pass is not None:
+                chunk_size = min(chunk_size, self._ctx_chunk_cap_this_pass)
 
         if self.max_context_length is not None:
             chunk_size = min(chunk_size, self.max_context_length)
@@ -912,6 +2897,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         chunk_size = min(
             chunk_size, remaining_budget if remaining_budget is not None else chunk_size
         )
+        kvrg_budget_chunk = chunk_size
 
         # Round down to chunk_unit_size boundary only when not hitting the end
         # or a checkpoint.
@@ -954,6 +2940,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             # Out of pages, as in _try_schedule_context_full.
             if preempt_for_pages(req):
                 return ScheduleAction.STOP, 0, False
+            self._note_page_refusal()
+            self._kvrg_fail_kind = "alloc"
+            self._kvrg_fail_chunk = kvrg_budget_chunk
             return ScheduleAction.SKIP, 0, False
 
         cross_action = self._try_schedule_cross_context(req)
@@ -978,11 +2967,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         draft_manager = self._joint_draft_manager
         if draft_manager is None:
             return None
+        # A cross-stage cap (PP stage agreement) bounds both pools' claim.
+        cap = getattr(req, "py_pp_reuse_cap", None)
         draft_match = draft_manager.probe_context_reuse(req)
         target_match = self.kv_cache_manager.probe_context_reuse(req)
         if draft_match is None or target_match is None:
-            return None
-        return min(draft_match, target_match)
+            return cap
+        common = min(draft_match, target_match)
+        return common if cap is None else min(common, cap)
 
     def _admit_unpaired_draft(self, req: LlmRequest) -> bool:
         """Create and resume an unpaired draft mirror as part of admitting *req*.
@@ -1006,12 +2998,76 @@ class KVCacheV2Scheduler(RequestScheduler):
             return True
         return draft_manager.admit_mirror(req)
 
-    def _prepare_context_pair(self, req: LlmRequest) -> bool:
-        """Prepare target/draft caches with one verified logical reuse depth."""
+    def _pending_ctx_certainly_blocked(self, req: LlmRequest) -> bool:
+        """Whether scheduling *req* this iteration is already known to fail.
+
+        Contract: this is a pure fast path. It returns True only when the full
+        phase-2 path for *req* would deterministically end in a SKIP with no
+        persistent side effects, so skipping the prefix-reuse probe and the
+        schedule attempt cannot change any scheduling decision or any state a
+        later decision depends on. When in doubt it returns False and the full
+        path runs.
+
+        The case it targets: an unpaired draft mirror (DFlash-style hidden-
+        state drafters) that reserves full prompt length per request pins the
+        draft pool at its ``max_util_for_resume`` gate, so every context
+        request beyond the admission ceiling stays pending with its
+        ``admit_mirror`` resume refused — yet the loop above re-pays two
+        O(prompt) radix walks and a doomed schedule attempt for each of them,
+        every iteration. Host step time then scales linearly with the pending
+        pile instead of with the scheduled batch.
+
+        Preconditions, each required for decision-neutrality:
+
+        * Chunked prefill only. On the non-chunked path a prepare failure
+          returns STOP and ends the loop after a single probe, so there is no
+          per-pending-request cost to save — and a ``continue`` here would
+          wrongly let later requests be attempted.
+        * Context request with an ACTIVE target cache. First-sight requests
+          must run the full path: their ``prepare_context`` claims reuse pages
+          (protecting them from eviction) and creates the mirror, both side
+          effects the skip must preserve. A suspended target must likewise be
+          given its resume attempt.
+        * ``mirror_admission_certainly_blocked``: the mirror exists, is
+          suspended, and the draft pool is above ``max_util_for_resume`` — the
+          exact gate ``admit_mirror``'s resume checks first, previewed without
+          side effects. Nothing between this check and where ``admit_mirror``
+          would run for *this* request can lower draft-pool utilization
+          (earlier pending requests have fully finished their attempts, and
+          the target-pool calls in between do not touch the draft pool), so
+          True here implies the refusal, and the full path's outcome — SKIP,
+          request stays pending — is reproduced for free.
+        """
+        if not self._skip_blocked_pending_ctx or not self.chunking_enabled:
+            return False
+        draft_manager = self.draft_kv_cache_manager
+        if draft_manager is None or self._joint_draft_manager is not None:
+            return False
+        if req.state_value != self._context_init_state_value:
+            return False
+        if not self.kv_cache_manager.has_active_cache(req):
+            return False
+        return draft_manager.mirror_admission_certainly_blocked(req)
+
+    def _prepare_context_pair(self, req: LlmRequest, resume: bool = True) -> bool:
+        """Prepare target/draft caches with one verified logical reuse depth.
+
+        ``resume=False`` (``reserve_first_context_chunk``, first chunks only)
+        creates the caches without resuming them and leaves the cursor and the
+        unpaired draft mirror alone.
+        """
         from ..kv_cache.kv_cache_manager_v2 import _settle_context_cursor
 
+        if resume:
+            claim = lambda manager, limit: manager.prepare_context_cache(req, limit)  # noqa: E731
+        else:
+            claim = lambda manager, limit: manager.prepare_context_cache(  # noqa: E731
+                req, limit, resume=False
+            )
         draft_manager = self._joint_draft_manager
         if draft_manager is None:
+            if not resume:
+                return self.kv_cache_manager.prepare_context(req, resume=False)
             if not self.kv_cache_manager.prepare_context(req):
                 return False
             if self._admit_unpaired_draft(req):
@@ -1036,11 +3092,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Both pools claim the depth paired above, so they normally agree first
         # time; the target claim still caps to the draft's in case an eviction
         # landed between the probe and the claim.
-        draft_reuse = draft_manager.prepare_context_cache(req, self._reuse_claim_limit(req))
+        draft_reuse = claim(draft_manager, self._reuse_claim_limit(req))
         if draft_reuse is None:
             self._free_kv_caches(req)
             return False
-        common_reuse = self.kv_cache_manager.prepare_context_cache(req, draft_reuse)
+        common_reuse = claim(self.kv_cache_manager, draft_reuse)
         if common_reuse is None:
             self._free_kv_caches(req)
             return False
@@ -1049,11 +3105,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             # The shorter re-claim can itself fall short, so drop straight to
             # no reuse rather than iterate against an eviction we do not own.
             draft_manager.free_resources(req)
-            draft_reuse = draft_manager.prepare_context_cache(req, common_reuse)
+            draft_reuse = claim(draft_manager, common_reuse)
             if draft_reuse != common_reuse:
                 self._free_kv_caches(req)
-                common_reuse = self.kv_cache_manager.prepare_context_cache(req, 0)
-                draft_reuse = draft_manager.prepare_context_cache(req, 0)
+                common_reuse = claim(self.kv_cache_manager, 0)
+                draft_reuse = claim(draft_manager, 0)
                 if common_reuse is None or draft_reuse is None:
                     self._free_kv_caches(req)
                     return False
@@ -1065,6 +3121,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                         f"{req.py_request_id}: target={common_reuse}, draft={draft_reuse}"
                     )
 
+        if not resume:
+            return True
         # No enable_block_reuse guard: reaching here means a paired draft pool
         # exists, and KvCacheCreator only pairs when block reuse is on.
         _settle_context_cursor(req, common_reuse, self.kv_cache_manager.tokens_per_block)
@@ -1358,6 +3416,20 @@ class KVCacheV2Scheduler(RequestScheduler):
             return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
 
         success = self._try_allocate_generation(req)
+        if not success and self._prepared_ahead:
+            # Caches prepared ahead of admission give their pages back before
+            # any running request is evicted for them.
+            self._release_prepared_ahead()
+            success = self._try_allocate_generation(req)
+
+        # First chunks resumed ahead of their context pass give their pages
+        # back before any started request is evicted for them.
+        if (
+            not success
+            and self._admission_lookahead is not None
+            and self._release_lookahead_admissions(keep=self._lookahead_reached)
+        ):
+            success = self._try_allocate_generation(req)
 
         if not success:
             if self.has_cp_helix:
@@ -1444,8 +3516,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             req.is_context_init_state and not req.is_first_context_chunk
         ) or req.is_generation_in_progress_state
 
-    def _suspend_request(self, req: LlmRequest) -> None:
+    def _suspend_request(self, req: LlmRequest, evicted: bool = False) -> None:
         """Suspend a request's KV cache in both main and draft managers.
+
+        ``evicted`` marks a suspension that frees pages for a generation step;
+        only the opt-in context-path counters (``ctx_diag``) read it.
 
         TODO: Also release PEFT resources (mark_request_done) for the
         suspended request so the C++ PeftCacheManager can evict its
@@ -1453,6 +3528,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         remains "active" on device, which could cause ensure_batch to
         fail if it needs to load a different adapter into a full cache.
         """
+        if (
+            self.ctx_diag is not None
+            and req.is_context_init_state
+            and self.kv_cache_manager.is_request_active(req.py_request_id)
+        ):
+            self.ctx_diag.context_suspended(not req.is_first_context_chunk, evicted)
         self._clear_request_runtime_state(req)
         self.kv_cache_manager.suspend_request(req)
         if self.draft_kv_cache_manager is not None:
@@ -1460,6 +3541,227 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     def _clear_request_runtime_state(self, req: LlmRequest) -> None:
         req.py_batch_idx = None
+
+    # ---- KVRG: out-of-pages context retry gate (see the module header) ----
+
+    def _kvrg_init(self) -> None:
+        self._kvrg_track = True
+        self._kvrg_max_skip = _kvrg_max_skip_from_env()
+        self._kvrg_iter = 0
+        # py_request_id -> (page counts after the failure, budget chunk of the failed attempt
+        # (0: prepare failure), "alloc" | "prepare", pass of the attempt)
+        self._kvrg_fail: dict = {}
+        self._kvrg_sig_cache = None
+        self._kvrg_fail_kind = None
+        self._kvrg_fail_chunk = 0
+        self._kvrg_retry_reason: dict = {}
+        self._kvrg_shadow_ids: set = set()
+        self._kvrg_cnt = Counter()
+        self._kvrg_tot = Counter()
+        self._kvrg_last_log = time.monotonic()
+        try:
+            from tensorrt_llm._utils import mpi_rank
+
+            self._kvrg_rank = int(mpi_rank())
+        except Exception:  # noqa: BLE001
+            self._kvrg_rank = -1
+        sig_len = -1
+        try:
+            sig_len = len(self._kvrg_signature())
+            why = None if sig_len > 0 else "no pool reports page counts"
+        except Exception as exc:  # noqa: BLE001
+            why = f"{type(exc).__name__}: {exc}"
+        self._kvrg_sig_cache = None
+        if why is not None:
+            self._kvrg_track = False
+            logger.warning(
+                f"[M31 KVRG] disabled rank={self._kvrg_rank}: page counts unavailable ({why})"
+            )
+        if not self.chunking_enabled:
+            logger.warning("[M31 KVRG] has no effect without chunked prefill")
+        logger.info(
+            f"[M31 KVRG] engaged rank={self._kvrg_rank} pid={os.getpid()} mode={self._kvrg_mode} "
+            f"active={int(self._kvrg_track)} maxskip={self._kvrg_max_skip} "
+            f"chunked={int(self.chunking_enabled)} "
+            f"page_backoff={self._ctx_page_backoff.passes if self._ctx_page_backoff else 0} "
+            f"draft={int(self.draft_kv_cache_manager is not None)} counts={sig_len} "
+            f"stall_bypass={self._DEADLOCK_STALL_ITERS // 2}"
+        )
+
+    def _kvrg_signature(self) -> tuple:
+        """(available, evictable) page counts of every pool group at every cache level, target
+        then draft pool. Both, because a finished request's pages can turn into reusable cached
+        pages (evictable) rather than free ones; a rise in either ends the gate for everyone."""
+        sig = self._kvrg_sig_cache
+        if sig is None:
+            vals = []
+            for mgr in (self.kv_cache_manager, self.draft_kv_cache_manager):
+                impl = getattr(mgr, "impl", None) if mgr is not None else None
+                if impl is None:
+                    continue
+                for level in range(len(impl.cache_tier_list)):
+                    for st in impl.get_storage_statistics(level):
+                        vals.append(int(st.available))
+                        vals.append(int(st.evictable))
+            sig = self._kvrg_sig_cache = tuple(vals)
+        return sig
+
+    def _kvrg_begin_phase2(self, pending_ctx: RequestList) -> None:
+        self._kvrg_sig_cache = None  # phase 1 grew the generation requests
+        self._kvrg_retry_reason.clear()
+        self._kvrg_shadow_ids.clear()
+        if self._kvrg_fail:
+            live = {r.py_request_id for r in pending_ctx}
+            for rid in [rid for rid in self._kvrg_fail if rid not in live]:
+                del self._kvrg_fail[rid]
+        if pending_ctx:
+            self._kvrg_cnt["phase2_waiting"] += 1
+            self._kvrg_cnt["pending_sum"] += len(pending_ctx)
+
+    def _kvrg_holds_cache(self, rid: int) -> bool:
+        for mgr in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            if mgr is not None and rid in getattr(mgr, "kv_cache_map", ()):
+                return True
+        return False
+
+    def _kvrg_check(
+        self,
+        req: LlmRequest,
+        budget: "BudgetTracker",
+        preempt_for_pages: Callable[[LlmRequest], bool],
+    ) -> Optional[ScheduleAction]:
+        """The stock outcome to replay without the prepare/resize work, or None to attempt."""
+        rid = req.py_request_id
+        ent = self._kvrg_fail.get(rid)
+        if ent is None:
+            return None
+        sig_rec, chunk_rec, kind_rec, it_rec = ent
+        reason = None
+        if not req.is_first_context_chunk or self._kvrg_holds_cache(rid):
+            reason = "state"
+        elif self._stalled_schedules >= self._DEADLOCK_STALL_ITERS // 2:
+            # Near a deadlock declaration every pass is a real attempt, as in stock.
+            reason = "stall"
+        elif self._kvrg_iter - it_rec >= self._kvrg_max_skip + (rid % self._kvrg_max_skip):
+            reason = "cap"
+        else:
+            if chunk_rec:
+                limit = budget.remaining_tokens
+                cap = self._ctx_chunk_cap_this_pass
+                if cap is not None:
+                    limit = cap if limit is None else min(limit, cap)
+                if limit is not None and limit < chunk_rec:
+                    reason = "chunk"
+            if reason is None:
+                try:
+                    sig = self._kvrg_signature()
+                except Exception:  # noqa: BLE001
+                    sig = None
+                if (
+                    sig is None
+                    or len(sig) != len(sig_rec)
+                    or any(a > b for a, b in zip(sig, sig_rec))
+                ):
+                    reason = "rise"
+        if reason is not None:
+            self._kvrg_cnt["retry_" + reason] += 1
+            self._kvrg_retry_reason[rid] = reason
+            return None
+        if self._kvrg_mode != "on":
+            self._kvrg_cnt["shadow_gated"] += 1
+            self._kvrg_shadow_ids.add(rid)
+            return None
+        self._kvrg_cnt["gated"] += 1
+        self._kvrg_cnt["gated_" + kind_rec] += 1
+        if kind_rec == "alloc" and preempt_for_pages(req):
+            # Stock reaches the out-of-pages branch and preempts the same victim; it ends the
+            # pass and the next pass attempts for real.
+            self._kvrg_sig_cache = None
+            self._kvrg_cnt["gated_preempt"] += 1
+            del self._kvrg_fail[rid]
+            return ScheduleAction.STOP
+        # As the stock attempt would: the pool refused it (ContextPageBackoff, MCB, diagnostics).
+        self._note_page_refusal()
+        return ScheduleAction.SKIP
+
+    def _kvrg_record(self, req: LlmRequest, first_chunk: bool, action: ScheduleAction) -> None:
+        rid = req.py_request_id
+        self._kvrg_sig_cache = None  # the attempt may have changed the pool
+        kind, self._kvrg_fail_kind = self._kvrg_fail_kind, None
+        cnt = self._kvrg_cnt
+        cnt["attempts"] += 1
+        shadow_hit = rid in self._kvrg_shadow_ids
+        reason = self._kvrg_retry_reason.pop(rid, None)
+        old = self._kvrg_fail.get(rid)
+        if action is ScheduleAction.SCHEDULED:
+            if old is not None:
+                del self._kvrg_fail[rid]
+                cnt["retry_ok"] += 1
+                cnt["retry_ok_" + (reason or ("shadow" if shadow_hit else "none"))] += 1
+            if shadow_hit:
+                cnt["shadow_miss"] += 1
+            return
+        if not first_chunk or kind is None:
+            self._kvrg_fail.pop(rid, None)
+            return
+        cnt["fails"] += 1
+        cnt["fail_" + kind] += 1
+        if shadow_hit and old is not None:
+            return  # shadow: the gate would not have attempted; keep its last real record
+        try:
+            sig = self._kvrg_signature()
+        except Exception:  # noqa: BLE001
+            self._kvrg_fail.pop(rid, None)
+            return
+        self._kvrg_fail[rid] = (
+            sig,
+            self._kvrg_fail_chunk if kind == "alloc" else 0,
+            kind,
+            self._kvrg_iter,
+        )
+
+    def _kvrg_maybe_log(self) -> None:
+        now = time.monotonic()
+        elapsed = now - self._kvrg_last_log
+        first = not self._kvrg_tot and self._kvrg_cnt["gated"] + self._kvrg_cnt["shadow_gated"] > 0
+        if elapsed < _KVRG_LOG_EVERY_S and not first:
+            return
+        self._kvrg_last_log = now
+        w = self._kvrg_cnt
+        self._kvrg_tot.update(w)
+        t = self._kvrg_tot
+        keys = (
+            "phase2_waiting",
+            "attempts",
+            "fails",
+            "fail_alloc",
+            "fail_prepare",
+            "gated",
+            "gated_alloc",
+            "gated_prepare",
+            "gated_preempt",
+            "shadow_gated",
+            "shadow_miss",
+            "retry_rise",
+            "retry_chunk",
+            "retry_cap",
+            "retry_stall",
+            "retry_state",
+            "retry_ok",
+        )
+        pw = max(1, w["phase2_waiting"])
+        logger.info(
+            f"[M31 KVRG] summary rank={self._kvrg_rank} mode={self._kvrg_mode} it={self._kvrg_iter} "
+            f"window_s={elapsed:.0f} pending_mean={w['pending_sum'] / pw:.2f} "
+            f"tracked={len(self._kvrg_fail)} "
+            + " ".join(f"{k}={w[k]}" for k in keys)
+            + " | total "
+            + " ".join(
+                f"{k}={t[k]}"
+                for k in ("attempts", "fails", "gated", "shadow_gated", "shadow_miss", "retry_ok")
+            )
+        )
+        self._kvrg_cnt = Counter()
 
     def _try_preempt_for_pages(
         self,
@@ -1503,6 +3805,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 continue
 
             if not self._preempt_or_defer(victim, recompute_paused):
+                # Parked until its connector saves retire; it may still be ahead in this pass.
+                preempted_ids.add(victim.py_request_id)
                 return False
             logger.debug(
                 f"[V2Scheduler] Preempting request {victim.py_request_id} "
@@ -1519,6 +3823,22 @@ class KVCacheV2Scheduler(RequestScheduler):
     # PEFT budget, IndexMapper slots) clear long before.
     _DEADLOCK_STALL_ITERS = 1000
 
+    # First chunks the PP stage agreement (pp_stage_agree.py) held out of
+    # this pass after a full sweep found none admissible alone; the deadlock
+    # check counts them as context candidates. Set by the first PP rank only.
+    stage_held_context_candidates = 0
+
+    # Per-stage counters of the context path (disaggregated PP server,
+    # pp_ctx_diag.py), set by the executor; None counts nothing.
+    ctx_diag = None
+
+    # With the PP stage agreement (pp_stage_agree.py): set on the first
+    # PP rank, which then records the ids of the context requests of each pass
+    # in the order their chunks were allocated (last_context_admission_order),
+    # before the batch is sorted, for the other ranks to adopt in that order.
+    record_context_admission_order = False
+    last_context_admission_order: list[int] | None = None
+
     # States in which an in-flight KV transfer still owns pages it is about to
     # release: a context-only request sending its cache after prefill, one
     # whose send landed and which the executor has yet to reap, and a
@@ -1530,6 +3850,27 @@ class KVCacheV2Scheduler(RequestScheduler):
             LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value,
         }
     )
+
+    def pages_return_pending(self, active_requests: RequestList) -> bool:
+        """Whether pages held now come back without a scheduling decision.
+
+        A KV transfer in flight, a connector load in flight or a preemption
+        awaiting the connector's saves: the cases in which ``_detect_deadlock``
+        does not count a pass that reclaimed nothing. The PP stage agreement
+        (``pp_stage_agree.py``) uses it the same way: such a pass is not
+        a stalled one.
+        """
+        return (
+            any(self._has_pending_connector_load(r) for r in active_requests)
+            or self.kv_cache_manager.has_pending_preemption()
+            or any(
+                req.state_value in self._TRANSFER_HOLDING_STATE_VALUES for req in active_requests
+            )
+            or (
+                self._async_transfer_manager is not None
+                and self._async_transfer_manager.has_any_inflight_requests()
+            )
+        )
 
     def _detect_deadlock(
         self,
@@ -1563,10 +3904,13 @@ class KVCacheV2Scheduler(RequestScheduler):
             and r.request_id not in inflight_request_ids
             and not self._has_pending_connector_load(r)
         )
-        num_ctx_candidates = sum(
-            1
-            for r in pending_ctx
-            if r.py_request_id not in preempted_ids and r.request_id not in inflight_request_ids
+        num_ctx_candidates = (
+            sum(
+                1
+                for r in pending_ctx
+                if r.py_request_id not in preempted_ids and r.request_id not in inflight_request_ids
+            )
+            + self.stage_held_context_candidates
         )
         if num_gen_candidates == 0 and num_ctx_candidates == 0:
             # Legitimately idle: nothing to schedule.
@@ -1766,6 +4110,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 "deferred until its connector saves retire"
             )
             return False
+        if self.ctx_diag is not None and req.is_context_init_state:
+            self.ctx_diag.context_preempted(not req.is_first_context_chunk)
         self._clear_request_runtime_state(req)
         if self.draft_kv_cache_manager is not None:
             self.draft_kv_cache_manager.free_resources(req)
@@ -1804,7 +4150,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"[V2Scheduler] Evicting request {victim.py_request_id} "
                 f"(state={victim.state.name}) to free pages for request {req.py_request_id}"
             )
-            self._suspend_request(victim)
+            self._suspend_request(victim, evicted=True)
             evicted.append(victim)
             req_it_end = victim_idx
 

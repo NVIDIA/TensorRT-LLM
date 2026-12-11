@@ -43,6 +43,7 @@ from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.executor import CppExecutorError
 from tensorrt_llm.executor.postproc_worker import PostprocArgs, PostprocParams
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
+from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
 from tensorrt_llm.inputs import prompt_inputs
@@ -196,7 +197,35 @@ class _MsgspecRoute(APIRoute):
         return route_handler
 
 
-TIMEOUT_KEEP_ALIVE = 5  # seconds.
+# Idle HTTP keep-alive timeout for the uvicorn listener, in seconds.
+#
+# Clients that hold a pool of idle connections and reuse the oldest one first do
+# not probe it before sending, so whenever the server closes an idle connection
+# first the next request goes out on a half-closed socket and fails with
+# "Connection reset by peer". Keeping the server's timeout well above the client's
+# idle window keeps that race shut -- the same rule the disaggregated coordinator
+# applies internally by holding its client timeout below the server's.
+#
+# 5 s was uvicorn's generic web-server default, inherited unexamined; it suits a
+# server facing many anonymous short-lived clients, which is the inverse of this
+# workload. It is also below common proxy and load-balancer idle timeouts, which
+# makes the server rather than the proxy the one that closes first. 3600 is the
+# value this project's own documentation gives operators and its benchmark
+# configurations set.
+#
+# The cost is one file descriptor and a timer per retained idle connection, bounded
+# by the client's pool rather than by this number. One caveat: with more than one
+# serve frontend, connections are load-balanced across frontends at accept time and
+# keep-alive pins each to the frontend that accepted it, so a long timeout freezes
+# that assignment for the connection's life instead of re-randomizing on re-dial.
+#
+# TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT overrides it, as ``server_keep_alive_timeout`` does for
+# the disaggregated server: a non-negative integer; unset or empty keeps 3600.
+_KEEP_ALIVE_ENV = "TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT"
+TIMEOUT_KEEP_ALIVE = int(os.getenv(_KEEP_ALIVE_ENV) or 3600)  # seconds.
+if TIMEOUT_KEEP_ALIVE < 0:
+    raise ValueError(f"{_KEEP_ALIVE_ENV} must be a non-negative integer, "
+                     f"got {TIMEOUT_KEEP_ALIVE}")
 
 _warned_unresolvable_thinking = False
 
@@ -614,6 +643,19 @@ class OpenAIServer(_VideoRoutesMixin):
             thread_name_prefix="trtllm_media_load",
         )
         BaseMediaIO.set_executor(self._media_load_executor)
+        # /metrics reads iteration stats with a blocking call that waits up to
+        # 2 s. A dedicated thread keeps those waits off the default executor,
+        # which request handling also uses; get_iteration_stats runs at most
+        # one read on it at a time.
+        self._metrics_stats_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="trtllm_metrics_stats",
+        )
+        self._metrics_stats_read: Optional[asyncio.Future] = None
+        # Whether a scrape is awaiting the last read, and whether a scrape has
+        # returned its stats.
+        self._metrics_stats_read_waiting = False
+        self._metrics_stats_read_consumed = True
 
         model_dir = Path(model)
         if model_dir.exists() and model_dir.is_dir():
@@ -764,6 +806,10 @@ class OpenAIServer(_VideoRoutesMixin):
             if self.resource_governor is not None:
                 self.resource_governor.close()
             self.generator.shutdown()
+            # A stats read still in flight fails fast now that the executor is
+            # down; the /metrics handler already treats that as no stats.
+            self._metrics_stats_executor.shutdown(wait=False,
+                                                  cancel_futures=True)
 
         self.app = FastAPI(lifespan=lifespan)
         self.app.router.route_class = _MsgspecRoute
@@ -1671,6 +1717,11 @@ class OpenAIServer(_VideoRoutesMixin):
                 stats.append(stat)
             return JSONResponse(content=stats)
 
+        # Without iteration stats the engine produces none, so there is
+        # nothing to wait for.
+        if not getattr(self.generator.args, "enable_iter_perf_stats", True):
+            return JSONResponse(content=[])
+
         # When the background collector loop is active it is the sole
         # consumer of the engine stats queue; serve /metrics from the tee
         # buffer it populates so we do not race it for queue items. Racing
@@ -1683,9 +1734,43 @@ class OpenAIServer(_VideoRoutesMixin):
             return JSONResponse(content=stats)
 
         # Legacy path: no background collector -> read the queue directly.
-        stats = []
-        async for stat in self.generator.get_stats_async(2):
-            stats.append(stat)
+        # The read waits up to 2 s for stats inside a blocking executor call,
+        # so it runs on the metrics thread; on the event loop it would stall
+        # every response being streamed for as long as it waits.
+        # One read at a time: a scrape that arrives while a read is in flight
+        # returns no stats instead of queueing behind it, so scraping an idle
+        # server faster than one read per 2 s cannot build a backlog. A read
+        # drains the queue and hands everything to its own scrape, so when two
+        # scrapers poll at once, one of them regularly gets an empty list.
+        read = self._metrics_stats_read
+        if read is not None and (not read.done()
+                                 or self._metrics_stats_read_waiting):
+            # In flight, or finished with its scrape about to take the stats.
+            return JSONResponse(content=[])
+        if (read is None or self._metrics_stats_read_consumed
+                or read.cancelled()):
+            read = asyncio.get_running_loop().run_in_executor(
+                self._metrics_stats_executor, self.generator.get_stats, 2)
+            self._metrics_stats_read = read
+            self._metrics_stats_read_consumed = False
+        # Otherwise the last read finished after its scrape went away, and
+        # this scrape takes the stats it drained rather than losing them.
+        self._metrics_stats_read_waiting = True
+        try:
+            # Shielded so a scrape that goes away leaves the read running
+            # until its thread finishes, and its stats for the next scrape.
+            stats = await asyncio.shield(read)
+        except RPCError as e:
+            # The executor is unreachable, e.g. while it shuts down.
+            logger.debug(f"Failed to fetch iteration stats: {e}")
+            stats = []
+        except Exception:
+            # The read failed; the next scrape starts a new one.
+            self._metrics_stats_read_consumed = True
+            raise
+        finally:
+            self._metrics_stats_read_waiting = False
+        self._metrics_stats_read_consumed = True
         return JSONResponse(content=stats)
 
     async def get_energy_metrics(self) -> JSONResponse:
@@ -1815,8 +1900,15 @@ class OpenAIServer(_VideoRoutesMixin):
 
                 # Drain all available iteration stats and log each one to Prometheus.
                 try:
-                    async for llm_stat in self.generator.get_stats_async(
-                            timeout=0.5):
+                    # The fetch blocks for up to its timeout, so it runs on the
+                    # metrics thread, which /metrics leaves idle while this loop
+                    # owns the queue.  On the IPC proxy the async form is a
+                    # synchronous RPC, so awaiting it on the serving event loop
+                    # stalled every streaming response up to ~0.5 s per cycle and
+                    # delivered its tokens in one burst (#20815).
+                    for llm_stat in await asyncio.get_running_loop(
+                    ).run_in_executor(self._metrics_stats_executor,
+                                      self.generator.get_stats, 0.5):
                         self.metrics_collector.log_iteration_stats(llm_stat)
                         # Tee into the /metrics snapshot buffer so the HTTP
                         # handler can serve without competing for the engine
@@ -3870,6 +3962,9 @@ class OpenAIServer(_VideoRoutesMixin):
                                 port=port,
                                 log_level="info",
                                 timeout_keep_alive=TIMEOUT_KEEP_ALIVE)
+        if os.getenv(_KEEP_ALIVE_ENV):
+            logger.info(f"HTTP keep-alive timeout: {TIMEOUT_KEEP_ALIVE}s "
+                        f"({_KEEP_ALIVE_ENV})")
         server = create_uvicorn_server(config)
 
         async def _register_after_serving():

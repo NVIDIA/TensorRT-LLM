@@ -18,6 +18,7 @@ All KVCacheManagerV2, LlmRequest, and PeftCacheManager objects are mocked.
 No GPU required.
 """
 
+import itertools
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -28,6 +29,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import ShortestPrefillFirstOrder
 from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
 
 pytestmark = pytest.mark.cpu_only
@@ -90,12 +92,13 @@ def test_resume_restores_page_buffers_and_sparse_metadata_row(sparse: bool) -> N
 @pytest.mark.parametrize("is_draft", [False, True])
 def test_sparse_metadata_publishes_after_preparation(is_draft: bool) -> None:
     manager = object.__new__(KVCacheManagerV2)
+    manager.impl = Mock()
     order = Mock()
     manager._disagg_receive_ready = {}
     manager.is_draft = is_draft
     manager._stream = Mock(cuda_stream=123)
     manager.sparse_metadata_batch = Mock()
-    manager.kv_connector_manager = Mock()
+    manager.kv_connector_manager = Mock(capacity_only=False)
     manager._prepare_draft_resources = order.prepare_draft
     manager._run_kv_connector_hooks = order.connector
     order.attach_mock(manager.sparse_metadata_batch.record_read, "record_read")
@@ -115,10 +118,11 @@ def test_sparse_metadata_republishes_after_connector_acceptance() -> None:
     manager.kv_connector_manager = Mock()
     manager._connector_reservations_enabled = Mock(return_value=True)
     manager._accept_connector_prefix_reservations = order.accept
+    manager._on_allocation_stream = set()
     order.attach_mock(manager.kv_connector_manager.build_scheduler_output, "report")
     order.attach_mock(manager.sparse_metadata_batch.record_read, "record_read")
     order.attach_mock(manager.sparse_metadata_batch.publish, "publish")
-    scheduled = Mock()
+    scheduled = Mock(context_requests=[])
     manager.report_batch_to_connector(scheduled)
     assert order.mock_calls == [
         call.accept(scheduled),
@@ -383,6 +387,10 @@ def make_ctx_request(
     req.encoder_output_len = encoder_output_len
     req.py_encoder_output_ready_event = None
     req.py_skip_cross_kv_projection = False
+    # The scheduler reads these with getattr defaults, so a bare Mock would answer
+    # with a truthy Mock: no pipeline stage reuse cap and no stage reservation.
+    req.py_pp_reuse_cap = None
+    req.py_pp_reserved_depth = None
     return req
 
 
@@ -499,6 +507,15 @@ def make_kv_cache_manager(
     # admission; a real manager answers False when either step fails.
     mgr.admit_mirror.side_effect = lambda req: True
     mgr._resume_and_restore.return_value = True
+    # Side-effect-free previews used by the blocked-pending-context fast path.
+    # ``has_active_cache`` uses a containment check so it does not trip the
+    # auto-creating map; ``mirror_admission_certainly_blocked`` defaults to
+    # False (its one-sided "don't know" answer), under which the fast path
+    # never fires and every other test sees today's full scheduling path.
+    mgr.has_active_cache.side_effect = lambda req: (
+        req.py_request_id in mgr.kv_cache_map and mgr.kv_cache_map[req.py_request_id].is_active
+    )
+    mgr.mirror_admission_certainly_blocked.side_effect = lambda req: False
 
     def create_kv_cache(request_id, *_args, **_kwargs):
         kv_cache = Mock(capacity=0)
@@ -2954,6 +2971,154 @@ class TestDisagg:
         assert prepare_count[0] == 4  # <-- proves the overflow
 
 
+class TestDisaggGenFitGate:
+    """Scheduler side of the opt-in generation-init fit gate (TLLM_KV_DISAGG_GEN_FIT_GATE).
+
+    The manager's ``prepare_disagg_gen_init`` runs the size-aware check; the scheduler keeps
+    generation-init admission in arrival order within a pass. The gate itself is covered in
+    ``test_disagg_gen_fit_gate.py``.
+    """
+
+    @staticmethod
+    def _pool_manager(gate, used, total, need_by_id):
+        """A manager whose prepare_disagg_gen_init checks the gate against a page pool."""
+        pool = {"used": list(used)}
+
+        def prepare(req):
+            need = need_by_id[req.request_id]
+            if gate is not None and not gate.check(
+                pool["used"], need, total, request_id=req.py_request_id
+            ):
+                return False
+            # The allocation itself fails when the pool cannot hold the request.
+            if any(u + n > t for u, n, t in zip(pool["used"], need, total)):
+                return False
+            pool["used"] = [u + n for u, n in zip(pool["used"], need)]
+            if gate is not None:
+                gate.note_admitted(req.py_request_id)
+            return True
+
+        mgr = make_kv_cache_manager(prepare_disagg_gen_init_fn=prepare)
+        mgr.disagg_gen_fit_gate = gate
+        return mgr, pool
+
+    @staticmethod
+    def _gate():
+        from tensorrt_llm._torch.pyexecutor.kv_cache.disagg_gen_fit_gate import DisaggGenFitGate
+
+        return DisaggGenFitGate(0.99, log_every_passes=0)
+
+    def test_off_skips_past_a_refused_gen_init(self):
+        """Gate off (default): a refused generation-init does not hold back later ones."""
+        mgr = make_kv_cache_manager(prepare_disagg_gen_init_fn=lambda req: req.request_id != 0)
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        # A Mock manager answers any attribute; only a real gate turns the FIFO on.
+        assert sched._disagg_gen_fit_gate is None
+        reqs = [make_disagg_request(i) for i in range(3)]
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.fitting_disagg_gen_init_requests) == [1, 2]
+        assert mgr.prepare_disagg_gen_init.call_count == 3
+
+    def test_fifo_stops_later_gen_inits_in_the_pass(self):
+        gate = self._gate()
+        need = {0: [1, 40], 1: [1, 400], 2: [1, 10], 3: [1, 5]}
+        mgr, pool = self._pool_manager(gate, used=[0, 600], total=[100, 1_000], need_by_id=need)
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        assert sched._disagg_gen_fit_gate is gate
+        reqs = [make_disagg_request(i) for i in range(4)]
+        out = sched.schedule_request(reqs, set())
+        # Request 1 does not fit; 2 and 3 would, but must not overtake it.
+        assert ids(out.fitting_disagg_gen_init_requests) == [0]
+        assert [c.args[0].request_id for c in mgr.prepare_disagg_gen_init.call_args_list] == [
+            0,
+            1,
+        ]
+        assert pool["used"] == [1, 640]
+        assert gate.stats["fit_refused"] == 1
+        assert gate.stats["fifo_blocked"] == 2
+        assert gate.stats["fifo_blocked_passes"] == 1
+        assert not gate.pass_blocked
+
+    def test_generation_requests_are_not_blocked(self):
+        gate = self._gate()
+        need = {0: [1, 400], 1: [1, 10]}
+        mgr, _ = self._pool_manager(gate, used=[0, 600], total=[100, 1_000], need_by_id=need)
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        reqs = [
+            make_gen_request(10),
+            make_disagg_request(0),
+            make_gen_request(11),
+            make_disagg_request(1),
+            make_gen_request(12),
+        ]
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.fitting_disagg_gen_init_requests) == []
+        assert ids(out.generation_requests) == [10, 11, 12]
+        assert gate.stats["fifo_blocked"] == 1
+
+    def test_next_pass_starts_unblocked(self):
+        gate = self._gate()
+        need = {1: [1, 300], 2: [1, 10]}
+        mgr, pool = self._pool_manager(gate, used=[0, 700], total=[100, 1_000], need_by_id=need)
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        reqs = [make_disagg_request(1), make_disagg_request(2)]
+        assert ids(sched.schedule_request(reqs, set()).fitting_disagg_gen_init_requests) == []
+        # Residents finished: the long prompt goes first, then the short one.
+        pool["used"] = [0, 400]
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.fitting_disagg_gen_init_requests) == [1, 2]
+        assert gate.stats["passes"] == 2
+        assert gate.stats["fifo_blocked_passes"] == 1
+
+    def test_refusal_for_any_reason_blocks_the_pass(self):
+        """An index-slot, resume-gate or resize refusal keeps later gen-inits waiting too."""
+        gate = self._gate()
+        mgr = make_kv_cache_manager(prepare_disagg_gen_init_fn=lambda req: req.request_id != 0)
+        mgr.disagg_gen_fit_gate = gate
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        out = sched.schedule_request([make_disagg_request(i) for i in range(3)], set())
+        assert ids(out.fitting_disagg_gen_init_requests) == []
+        assert mgr.prepare_disagg_gen_init.call_count == 1
+        assert gate.stats["fifo_blocked"] == 2
+
+    def test_a_never_fitting_head_does_not_stall_later_gen_inits(self):
+        """A gen-init needing more pages than the pool has fails its allocation every pass;
+        it must not hold back every later gen-init forever."""
+        gate = self._gate()
+        need = {0: [1, 1_200], 1: [1, 10], 2: [1, 10]}
+        mgr, pool = self._pool_manager(gate, used=[0, 0], total=[100, 1_000], need_by_id=need)
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        reqs = [make_disagg_request(i) for i in range(3)]
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.fitting_disagg_gen_init_requests) == [1, 2]
+        for _ in range(5):
+            out = sched.schedule_request([reqs[0]], set())
+            assert ids(out.fitting_disagg_gen_init_requests) == []
+        assert pool["used"] == [2, 20]
+        assert gate.stats["never_admissible"] == 6
+        assert gate.stats["fifo_blocked"] == 0
+
+    def test_suspended_resident_blocks_gen_inits_until_it_resumes(self):
+        """A started generation request whose cache is suspended gets its pages back before
+        any newer gen-init takes them."""
+        gate = self._gate()
+        need = {0: [1, 10], 1: [1, 10]}
+        mgr, pool = self._pool_manager(gate, used=[0, 100], total=[100, 1_000], need_by_id=need)
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        mgr.kv_cache_map[10].is_active = False
+        reqs = [make_disagg_request(0), make_gen_request(10), make_disagg_request(1)]
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.fitting_disagg_gen_init_requests) == []
+        mgr.prepare_disagg_gen_init.assert_not_called()
+        assert gate.stats["resident_blocked"] == 2
+        assert gate.stats["resident_blocked_passes"] == 1
+        # Resumed: the next pass admits in arrival order.
+        mgr.kv_cache_map[10].is_active = True
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.fitting_disagg_gen_init_requests) == [0, 1]
+        assert pool["used"] == [2, 120]
+
+
 # ===========================================================================
 # Chunked Context
 # ===========================================================================
@@ -4666,3 +4831,1643 @@ def test_parked_connector_load_keeps_kv_pressure_retryable() -> None:
     output = scheduler.schedule_request([loading, generation], set())
     assert output.generation_requests == []
     assert output.recompute_paused_requests == []
+
+
+class TestBlockedPendingCtxFastPath:
+    """The blocked-pending-context fast path (``_pending_ctx_certainly_blocked``).
+
+    A pending context request whose unpaired draft-mirror admission is
+    certainly refused (mirror exists, is suspended, draft pool above
+    ``max_util_for_resume``) cannot be scheduled this iteration, so the
+    prefix-reuse probe and the schedule attempt are skipped for it. The
+    contract under test: the skip is decision-neutral — every scheduling
+    outcome is identical with the fast path on and off; only the per-pending-
+    request work disappears. Preconditions that make it safe (chunked prefill
+    only, target cache active, unpaired pool only) each get a test proving the
+    full path still runs when they do not hold.
+    """
+
+    @staticmethod
+    def _managers(keys=None, blocked=frozenset(), cached=frozenset()):
+        """Target manager with the prefix skip live, plus an unpaired draft.
+
+        ``blocked``: request ids whose mirror admission is certainly refused
+        (the preview answers True and ``admit_mirror`` refuses — consistent,
+        as the preview's one-sidedness demands). ``cached``: request ids that
+        already hold an ACTIVE target cache from an earlier iteration.
+        """
+        keys = keys or {}
+        mgr = make_kv_cache_manager(
+            enable_block_reuse=True,
+            block_reuse_policy=BlockReusePolicy.ALL_REUSABLE,
+            first_new_block_fn=lambda req: keys.get(req.request_id),
+        )
+        for req_id in cached:
+            mgr.kv_cache_map[req_id]  # auto-creates an ACTIVE entry
+        draft_mgr = make_kv_cache_manager()
+        draft_mgr.mirror_admission_certainly_blocked.side_effect = (
+            lambda req: req.py_request_id in blocked
+        )
+        draft_mgr.admit_mirror.side_effect = lambda req: req.py_request_id not in blocked
+        return mgr, draft_mgr
+
+    @staticmethod
+    def _chunked_scheduler(mgr, draft_mgr, **kwargs):
+        kwargs.setdefault("max_num_tokens", 64)
+        kwargs.setdefault("ctx_chunk_config", (None, 8))
+        return make_scheduler(mgr, draft_kv_cache_manager=draft_mgr, **kwargs)
+
+    def test_blocked_requests_are_neither_probed_nor_attempted(self):
+        """The saved work: no radix probe, no prepare, no doomed admission."""
+        mgr, draft_mgr = self._managers(
+            keys={0: b"blockA", 1: b"blockB"}, blocked={0, 1}, cached={0, 1}
+        )
+        sched = self._chunked_scheduler(mgr, draft_mgr)
+        reqs = [make_ctx_request(0, 128), make_ctx_request(1, 128)]
+
+        out = sched.schedule_request(reqs, set())
+
+        assert ids(out.context_requests) == []
+        mgr.probe_first_new_block_key.assert_not_called()
+        mgr.prepare_context.assert_not_called()
+        draft_mgr.admit_mirror.assert_not_called()
+
+    def test_kill_switch_restores_the_full_path(self, monkeypatch):
+        """With the env opt-out the blocked requests pay the full path again —
+        and end just as unscheduled, which is the identity the skip relies on."""
+        monkeypatch.setenv("TLLM_SCHEDULER_DISABLE_BLOCKED_CTX_SKIP", "1")
+        mgr, draft_mgr = self._managers(
+            keys={0: b"blockA", 1: b"blockB"}, blocked={0, 1}, cached={0, 1}
+        )
+        sched = self._chunked_scheduler(mgr, draft_mgr)
+        reqs = [make_ctx_request(0, 128), make_ctx_request(1, 128)]
+
+        out = sched.schedule_request(reqs, set())
+
+        assert ids(out.context_requests) == []
+        assert draft_mgr.admit_mirror.call_count == 2
+        assert mgr.probe_first_new_block_key.call_count == 2
+
+    def test_decisions_identical_on_a_synthetic_pending_pile(self, monkeypatch):
+        """Fix on vs off over a mixed pile: same schedule, fewer probes."""
+
+        def run(disable_fast_path):
+            if disable_fast_path:
+                monkeypatch.setenv("TLLM_SCHEDULER_DISABLE_BLOCKED_CTX_SKIP", "1")
+            else:
+                monkeypatch.delenv("TLLM_SCHEDULER_DISABLE_BLOCKED_CTX_SKIP", raising=False)
+            keys = {i: bytes([i]) for i in range(6)}
+            mgr, draft_mgr = self._managers(keys=keys, blocked={0, 2, 4}, cached={0, 2, 4})
+            sched = self._chunked_scheduler(mgr, draft_mgr, max_num_tokens=512)
+            reqs = [make_ctx_request(i, 128) for i in range(6)] + [
+                make_gen_request(6),
+                make_gen_request(7),
+            ]
+            out = sched.schedule_request(reqs, set())
+            return out, mgr
+
+        out_off, mgr_off = run(disable_fast_path=True)
+        out_on, mgr_on = run(disable_fast_path=False)
+
+        assert ids(out_on.context_requests) == ids(out_off.context_requests) == [1, 3, 5]
+        assert ids(out_on.generation_requests) == ids(out_off.generation_requests) == [6, 7]
+        assert ids(out_on.paused_requests) == ids(out_off.paused_requests) == []
+        # The whole point: the blocked half of the pile is no longer probed.
+        assert mgr_off.probe_first_new_block_key.call_count == 6
+        assert mgr_on.probe_first_new_block_key.call_count == 3
+
+    def test_gate_open_schedules_from_a_fresh_probe(self):
+        """No stale state: once admission unblocks, the request is scheduled
+        off a probe issued THAT iteration — the dedup deferral still fires."""
+        mgr, draft_mgr = self._managers(
+            keys={0: b"blockA", 1: b"blockA"}, blocked={0, 1}, cached={0, 1}
+        )
+        # Token budget for both prompts: with the default 64, request 0's
+        # chunk exhausts the budget and the budget-exhaustion fast path
+        # (same decision, no probe) would skip request 1 before the dedup
+        # deferral this test is about ever sees its probe.
+        sched = self._chunked_scheduler(mgr, draft_mgr, max_num_tokens=192)
+        reqs = [make_ctx_request(0, 128), make_ctx_request(1, 128)]
+
+        assert ids(sched.schedule_request(reqs, set()).context_requests) == []
+        mgr.probe_first_new_block_key.assert_not_called()
+
+        # Draft pool drained below the gate: admission works again.
+        draft_mgr.mirror_admission_certainly_blocked.side_effect = lambda req: False
+        draft_mgr.admit_mirror.side_effect = lambda req: True
+
+        out = sched.schedule_request(reqs, set())
+
+        # Both were probed afresh; the shared first new block defers request 1.
+        assert ids(out.context_requests) == [0]
+        assert mgr.probe_first_new_block_key.call_count == 2
+
+    def test_first_sight_request_is_not_skipped(self):
+        """No target cache yet: the full path must run, because its
+        prepare_context claims reuse pages and creates the mirror."""
+        mgr, draft_mgr = self._managers(keys={0: b"blockA", 1: b"blockB"}, blocked={0}, cached={1})
+        sched = self._chunked_scheduler(mgr, draft_mgr)
+
+        out = sched.schedule_request([make_ctx_request(0, 128), make_ctx_request(1, 128)], set())
+
+        assert ids(out.context_requests) == [1]
+        # Request 0 took the full path (probe + prepare + refused admission).
+        assert mgr.prepare_context.call_count == 2
+        draft_mgr.admit_mirror.assert_any_call(out.context_requests[0])
+        assert draft_mgr.admit_mirror.call_count == 2
+
+    def test_suspended_target_is_not_skipped(self):
+        """A suspended target must keep its resume attempt (prepare_context)."""
+        mgr, draft_mgr = self._managers(keys={0: b"blockA"}, blocked={0}, cached={0})
+        mgr.kv_cache_map[0].is_active = False
+        sched = self._chunked_scheduler(mgr, draft_mgr)
+
+        out = sched.schedule_request([make_ctx_request(0, 128)], set())
+
+        assert ids(out.context_requests) == []
+        mgr.prepare_context.assert_called_once()
+
+    def test_non_chunked_mode_takes_the_full_path(self):
+        """Without chunking a blocked prepare is a STOP, not a SKIP; the fast
+        path must not turn that break into a continue."""
+        mgr, draft_mgr = self._managers(keys={0: b"blockA", 1: b"blockB"}, blocked={0}, cached={0})
+        sched = make_scheduler(mgr, draft_kv_cache_manager=draft_mgr, max_num_tokens=1024)
+
+        out = sched.schedule_request([make_ctx_request(0, 128), make_ctx_request(1, 128)], set())
+
+        # Request 0's refused admission STOPs the loop; request 1 is not
+        # attempted — exactly as before the fast path existed.
+        assert ids(out.context_requests) == []
+        mgr.prepare_context.assert_called_once()
+        draft_mgr.admit_mirror.assert_called_once()
+
+    def test_joint_draft_pool_never_consults_the_preview(self):
+        """The joint pairing admits through its own calls; the fast path is an
+        unpaired-pool optimization and must stay out of the way."""
+        mgr = make_kv_cache_manager(enable_joint_kv_cache_reuse=True)
+        for req_id in (0,):
+            mgr.kv_cache_map[req_id]
+        draft_mgr = make_kv_cache_manager()
+        draft_mgr.mirror_admission_certainly_blocked.side_effect = lambda req: True
+        sched = make_scheduler(
+            mgr,
+            draft_kv_cache_manager=draft_mgr,
+            max_num_tokens=64,
+            ctx_chunk_config=(None, 8),
+        )
+
+        sched.schedule_request([make_ctx_request(0, 128)], set())
+
+        draft_mgr.mirror_admission_certainly_blocked.assert_not_called()
+
+    def test_no_draft_pool_never_consults_the_target(self):
+        """Without a draft pool there is no admission gate to preview: pending
+        context requests schedule exactly as before."""
+        mgr, _ = self._managers(keys={0: b"blockA"}, cached={0})
+        sched = make_scheduler(mgr, max_num_tokens=64, ctx_chunk_config=(None, 8))
+
+        out = sched.schedule_request([make_ctx_request(0, 128)], set())
+
+        assert ids(out.context_requests) == [0]
+        mgr.mirror_admission_certainly_blocked.assert_not_called()
+
+
+class TestMirrorAdmissionPreview:
+    """Real-class tests for the KVCacheManagerV2 preview helpers.
+
+    ``has_active_cache`` and ``mirror_admission_certainly_blocked`` are pure
+    functions of ``kv_cache_map`` and the pool-utilization gate preview, so
+    they are exercised on a bare instance without constructing pools. The
+    per-cache objects are mocked the way BOTH backends present them (the C++
+    nanobind ``_KVCache`` exposes ``is_active`` but no python-side gate
+    method, which is exactly why the preview lives on the manager and asks
+    the storage, not the cache object).
+    """
+
+    @staticmethod
+    def _bare_manager(kv_cache_map, gate_refuses=False):
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.kv_cache_map = kv_cache_map
+        mgr._resume_gate_refuses = lambda: gate_refuses
+        return mgr
+
+    @staticmethod
+    def _req(request_id):
+        req = Mock()
+        req.py_request_id = request_id
+        return req
+
+    @staticmethod
+    def _cache(is_active):
+        cache = Mock()
+        cache.is_active = is_active
+        return cache
+
+    def test_no_cache(self):
+        mgr = self._bare_manager({}, gate_refuses=True)
+        assert mgr.has_active_cache(self._req(0)) is False
+        assert mgr.mirror_admission_certainly_blocked(self._req(0)) is False
+
+    def test_active_cache(self):
+        """An active mirror admits as a no-op, so it is never 'blocked'."""
+        mgr = self._bare_manager({0: self._cache(is_active=True)}, gate_refuses=True)
+        assert mgr.has_active_cache(self._req(0)) is True
+        assert mgr.mirror_admission_certainly_blocked(self._req(0)) is False
+
+    def test_suspended_cache_blocked_only_while_the_gate_refuses(self):
+        refused = self._bare_manager({0: self._cache(is_active=False)}, gate_refuses=True)
+        allowed = self._bare_manager({0: self._cache(is_active=False)}, gate_refuses=False)
+        assert refused.mirror_admission_certainly_blocked(self._req(0)) is True
+        assert allowed.mirror_admission_certainly_blocked(self._req(0)) is False
+        # Suspended is never 'active', whatever the gate says.
+        assert refused.has_active_cache(self._req(0)) is False
+
+    def test_resume_gate_preview_matches_the_resume_comparison(self):
+        """``_resume_gate_refuses`` = max(GPU utilization) > impl threshold —
+        the exact comparison ``resume()`` opens with on both backends, with
+        the threshold read from the impl's own config."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.impl = Mock()
+        mgr.impl.init_config.max_util_for_resume = 0.95
+
+        with patch(
+            "tensorrt_llm.runtime.kv_cache_manager_v2._introspection.storage_utilization"
+        ) as util:
+            util.return_value = [0.20, 0.96]
+            assert mgr._resume_gate_refuses() is True
+            util.return_value = [0.20, 0.95]  # at the gate is NOT above it
+            assert mgr._resume_gate_refuses() is False
+            util.return_value = []  # no pool groups: C++ treats as 0.0
+            assert mgr._resume_gate_refuses() is False
+            util.assert_called_with(mgr.impl, 0)
+
+
+# ===========================================================================
+# Opt-in context admission: prefill-decode interval and shortest prefill first
+# ===========================================================================
+
+
+_INTERVAL_ENV = "TRTLLM_SCHED_PREFILL_DECODE_INTERVAL"
+_SPF_ENV = "TRTLLM_SCHED_SHORTEST_PREFILL_FIRST"
+_AGING_ENV = "TRTLLM_SCHED_SHORTEST_PREFILL_AGING_FACTOR"
+
+
+@pytest.fixture
+def admission_env(monkeypatch):
+    for name in (_INTERVAL_ENV, _SPF_ENV, _AGING_ENV):
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def _admit_chunk(req):
+    """Advance a mock context request past the chunk it was just given."""
+    req.context_current_position += req.context_chunk_size
+    req.context_remaining_length -= req.context_chunk_size
+    req.is_first_context_chunk = False
+
+
+class TestPrefillDecodeIntervalPolicy:
+    def test_off_by_default(self, admission_env):
+        sched = make_scheduler(make_kv_cache_manager())
+        assert sched._prefill_decode_interval is None
+        assert sched._shortest_prefill_first is None
+        gen = make_gen_request(0)
+        for request_id in (1, 2, 3):
+            ctx = make_ctx_request(request_id, context_remaining_length=100)
+            out = sched.schedule_request([gen, ctx], set())
+            assert ids(out.context_requests) == [request_id]
+            assert ids(out.generation_requests) == [0]
+
+    def test_zero_disables(self, admission_env):
+        admission_env.setenv(_INTERVAL_ENV, "0")
+        assert make_scheduler(make_kv_cache_manager())._prefill_decode_interval is None
+
+    @pytest.mark.parametrize("value", ["-1", "two", "1.5"])
+    def test_invalid_value_rejected(self, admission_env, value):
+        admission_env.setenv(_INTERVAL_ENV, value)
+        with pytest.raises(ValueError, match=_INTERVAL_ENV):
+            make_scheduler(make_kv_cache_manager())
+
+    @pytest.mark.parametrize("interval", [1, 2, 5])
+    def test_one_context_step_per_interval_while_decoding(self, admission_env, interval):
+        admission_env.setenv(_INTERVAL_ENV, str(interval))
+        sched = make_scheduler(make_kv_cache_manager())
+        gen = make_gen_request(0)
+        next_id = 1
+        pending = make_ctx_request(next_id, context_remaining_length=100)
+        admitted_passes = []
+        for step in range(3 * (interval + 1)):
+            out = sched.schedule_request([gen, pending], set())
+            # Decoding never waits on the cadence.
+            assert ids(out.generation_requests) == [0]
+            if out.context_requests:
+                assert ids(out.context_requests) == [pending.request_id]
+                admitted_passes.append(step)
+                next_id += 1
+                pending = make_ctx_request(next_id, context_remaining_length=100)
+        assert admitted_passes == [0, interval + 1, 2 * (interval + 1)]
+
+    def test_context_admitted_at_once_when_nothing_decodes(self, admission_env):
+        admission_env.setenv(_INTERVAL_ENV, "8")
+        sched = make_scheduler(make_kv_cache_manager())
+        gen = make_gen_request(0)
+        out = sched.schedule_request([gen, make_ctx_request(1, 100)], set())
+        assert ids(out.context_requests) == [1]
+        assert sched._prefill_decode_interval.remaining == 8
+        # No generation request: there is no decode to protect.
+        out = sched.schedule_request([make_ctx_request(2, 100)], set())
+        assert ids(out.context_requests) == [2]
+        assert sched._prefill_decode_interval.remaining == 8
+
+    def test_only_generation_passes_count(self, admission_env):
+        admission_env.setenv(_INTERVAL_ENV, "2")
+        sched = make_scheduler(make_kv_cache_manager())
+        gen = make_gen_request(0)
+        sched.schedule_request([gen, make_ctx_request(1, 100)], set())
+        assert sched._prefill_decode_interval.remaining == 2
+        # Generation passes without pending context still count down.
+        sched.schedule_request([gen], set())
+        assert sched._prefill_decode_interval.remaining == 1
+        # An empty pass (nothing to run) does not.
+        sched.schedule_request([], set())
+        assert sched._prefill_decode_interval.remaining == 1
+        out = sched.schedule_request([gen, make_ctx_request(2, 100)], set())
+        assert ids(out.context_requests) == []
+        assert sched._prefill_decode_interval.remaining == 0
+        out = sched.schedule_request([gen, make_ctx_request(2, 100)], set())
+        assert ids(out.context_requests) == [2]
+
+    def test_chunk_continuations_are_paced(self, admission_env):
+        admission_env.setenv(_INTERVAL_ENV, "2")
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        sched = make_scheduler(mgr, max_num_tokens=257, ctx_chunk_config=(None, 64))
+        gen = make_gen_request(0)
+        long_ctx = make_ctx_request(1, context_remaining_length=1000, is_last_context_chunk=False)
+        chunk_passes = []
+        for step in range(9):
+            out = sched.schedule_request([gen, long_ctx], set())
+            assert ids(out.generation_requests) == [0]
+            if out.context_requests:
+                # The admitted pass gets the whole remaining budget.
+                assert long_ctx.context_chunk_size == 256
+                chunk_passes.append(step)
+                _admit_chunk(long_ctx)
+        assert chunk_passes == [0, 3, 6]
+
+    def test_held_context_is_not_allocated(self, admission_env):
+        admission_env.setenv(_INTERVAL_ENV, "4")
+        mgr = make_kv_cache_manager()
+        sched = make_scheduler(mgr)
+        gen = make_gen_request(0)
+        sched.schedule_request([gen, make_ctx_request(1, 100)], set())
+        mgr.prepare_context.reset_mock()
+        mgr.resize_context.reset_mock()
+        held = make_ctx_request(2, 100)
+        out = sched.schedule_request([gen, held], set())
+        assert ids(out.context_requests) == []
+        mgr.prepare_context.assert_not_called()
+        mgr.resize_context.assert_not_called()
+
+    def test_holding_context_is_not_a_stall(self, admission_env):
+        admission_env.setenv(_INTERVAL_ENV, "64")
+        sched = make_scheduler(make_kv_cache_manager())
+        gen = make_gen_request(0)
+        sched.schedule_request([gen, make_ctx_request(1, 100)], set())
+        for _ in range(64):
+            out = sched.schedule_request([gen, make_ctx_request(2, 100)], set())
+            assert ids(out.context_requests) == []
+        assert sched._stalled_schedules == 0
+
+    def test_summary_logged_and_reset(self, admission_env):
+        admission_env.setenv(_INTERVAL_ENV, "1")
+        sched = make_scheduler(make_kv_cache_manager())
+        sched._CONTEXT_ADMISSION_LOG_PASSES = 4
+        gen = make_gen_request(0)
+        with patch("tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.logger") as log:
+            for request_id in (1, 2, 2, 3):
+                sched.schedule_request([gen, make_ctx_request(request_id, 100)], set())
+        log.info.assert_called_once()
+        message = log.info.call_args.args[0]
+        assert (
+            "over 4 passes, 2 admitted context work, 2 held pending context back, "
+            "0 admissions withdrawn" in message
+        )
+        assert not sched._context_admission_stats
+
+
+def _reuse_settling_manager(reuse_by_id, **kwargs):
+    """Manager whose prefix probe and prepare agree on each request's reuse."""
+
+    def prepare_context(req, reuse_limit=None):
+        if req.is_first_context_chunk:
+            reused = reuse_by_id.get(req.py_request_id, 0)
+            req.context_remaining_length = req.prompt_len - reused
+        return True
+
+    mgr = make_kv_cache_manager(prepare_context_fn=prepare_context, **kwargs)
+    mgr.probe_context_reuse.side_effect = lambda req: reuse_by_id.get(req.py_request_id, 0)
+    return mgr
+
+
+@pytest.fixture
+def unit_aging(admission_env):
+    """Shortest prefill first aged by exactly each request's own work, so the bounds show at
+    small sizes."""
+    admission_env.setenv(_SPF_ENV, "1")
+    admission_env.setenv(_AGING_ENV, "1")
+
+
+class TestShortestPrefillFirstPolicy:
+    """Pending context is tried shortest prefill first, aged by admitted context tokens."""
+
+    @pytest.mark.parametrize(
+        "env", [{}, {_SPF_ENV: "1", _AGING_ENV: "0"}], ids=["without_opt_in", "zero_factor"]
+    )
+    def test_arrival_order(self, admission_env, env):
+        for name, value in env.items():
+            admission_env.setenv(name, value)
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=150)
+        out = sched.schedule_request([make_ctx_request(1, 1000), make_ctx_request(2, 100)], set())
+        # FCFS: the long prompt does not fit and ends admission.
+        assert ids(out.context_requests) == []
+        mgr.probe_context_reuse.assert_not_called()
+
+    def test_on_with_opt_in(self, admission_env):
+        admission_env.setenv(_SPF_ENV, "1")
+        sched = make_scheduler(make_kv_cache_manager())
+        assert isinstance(sched._shortest_prefill_first, ShortestPrefillFirstOrder)
+        assert sched._shortest_prefill_first.work == 0
+        assert (
+            sched._shortest_prefill_first.aging_factor
+            == ShortestPrefillFirstOrder.DEFAULT_AGING_FACTOR
+            == 64
+        )
+
+    @pytest.mark.parametrize("factor", [0, 1, 8, 64, 256])
+    def test_aging_factor_from_env(self, admission_env, factor):
+        admission_env.setenv(_SPF_ENV, "1")
+        admission_env.setenv(_AGING_ENV, str(factor))
+        sched = make_scheduler(_reuse_settling_manager({2: 950}), max_num_tokens=120)
+        assert sched._shortest_prefill_first.aging_factor == factor
+        sched.schedule_request([make_ctx_request(1, 100), make_ctx_request(2, 1000)], set())
+        assert sched._shortest_prefill_first._key == {1: 100 * factor, 2: 50 * factor}
+
+    def test_aging_factor_in_startup_log(self, admission_env):
+        admission_env.setenv(_SPF_ENV, "1")
+        admission_env.setenv(_AGING_ENV, "16")
+        with patch("tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.logger") as log:
+            make_scheduler(make_kv_cache_manager())
+        infos = [c.args[0] for c in log.info.call_args_list]
+        assert any("context admission:" in m and "(factor 16)" in m for m in infos)
+
+    @pytest.mark.parametrize("value", ["-1", "two", "1.5"])
+    def test_invalid_aging_factor_rejected(self, admission_env, value):
+        admission_env.setenv(_SPF_ENV, "1")
+        admission_env.setenv(_AGING_ENV, value)
+        with pytest.raises(ValueError, match=_AGING_ENV):
+            make_scheduler(make_kv_cache_manager())
+
+    def test_aging_factor_ignored_without_opt_in(self, admission_env):
+        admission_env.setenv(_AGING_ENV, "8")
+        with patch("tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.logger") as log:
+            sched = make_scheduler(make_kv_cache_manager())
+        assert sched._shortest_prefill_first is None
+        warnings = [c.args[0] for c in log.warning.call_args_list]
+        assert any(f"{_AGING_ENV} is ignored" in w for w in warnings)
+
+    def test_shortest_uncached_prompt_first(self, admission_env):
+        admission_env.setenv(_SPF_ENV, "1")
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=150)
+        out = sched.schedule_request([make_ctx_request(1, 1000), make_ctx_request(2, 100)], set())
+        assert ids(out.context_requests) == [2]
+
+    def test_order_uses_the_reusable_prefix(self, admission_env):
+        admission_env.setenv(_SPF_ENV, "1")
+        # Request 2 has the longer prompt but only 50 uncached tokens.
+        mgr = _reuse_settling_manager({2: 950})
+        sched = make_scheduler(mgr, max_num_tokens=120)
+        out = sched.schedule_request([make_ctx_request(1, 100), make_ctx_request(2, 1000)], set())
+        assert ids(out.context_requests) == [2]
+
+    def test_ties_keep_arrival_order(self, admission_env):
+        admission_env.setenv(_SPF_ENV, "1")
+        sched = make_scheduler(_reuse_settling_manager({}), max_num_tokens=150)
+        out = sched.schedule_request([make_ctx_request(3, 100), make_ctx_request(1, 100)], set())
+        assert ids(out.context_requests) == [3]
+
+    def test_started_prefill_ranks_by_remaining_context(self, admission_env):
+        admission_env.setenv(_SPF_ENV, "1")
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=200, ctx_chunk_config=(None, 64))
+        started = make_ctx_request(
+            1, context_remaining_length=300, prompt_len=5000, is_first_context_chunk=False
+        )
+        fresh = make_ctx_request(2, context_remaining_length=150)
+        out = sched.schedule_request([started, fresh], set())
+        assert ids(out.context_requests)[0] == 2
+        assert fresh.context_chunk_size == 150
+        # The started request is ranked by what it has left, without a probe.
+        assert [c.args[0].py_request_id for c in mgr.probe_context_reuse.call_args_list] == [2]
+
+    def test_probe_runs_once_per_request(self, admission_env):
+        admission_env.setenv(_SPF_ENV, "1")
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=50)
+        waiting = [make_ctx_request(1, 300), make_ctx_request(2, 200)]
+        for _ in range(3):
+            assert ids(sched.schedule_request(waiting, set()).context_requests) == []
+        assert mgr.probe_context_reuse.call_count == 2
+        # Bookkeeping is dropped once a request is no longer pending.
+        sched.schedule_request([waiting[1]], set())
+        assert set(sched._shortest_prefill_first._arrival_work) == {2}
+
+    def test_clock_counts_admitted_context_tokens(self, admission_env):
+        admission_env.setenv(_SPF_ENV, "1")
+        sched = make_scheduler(
+            _reuse_settling_manager({}), max_num_tokens=192, ctx_chunk_config=(None, 64)
+        )
+        long_ctx = make_ctx_request(1, context_remaining_length=5000, is_last_context_chunk=False)
+        sched.schedule_request([long_ctx, make_ctx_request(2, 64)], set())
+        assert sched._shortest_prefill_first.work == 64 + 128
+
+    @pytest.mark.parametrize(
+        "factor, expected",
+        [("1", [[2], [3], [4], [1]]), ("8", [[2], [3], [4], [5]]), (None, [[2], [3], [4], [5]])],
+        ids=["factor_1", "factor_8", "default_factor"],
+    )
+    def test_later_arrivals_overtake_until_admitted_work_covers_the_gap(
+        self, admission_env, factor, expected
+    ):
+        admission_env.setenv(_SPF_ENV, "1")
+        if factor is not None:
+            admission_env.setenv(_AGING_ENV, factor)
+        sched = make_scheduler(_reuse_settling_manager({}), max_num_tokens=410)
+        long_ctx = make_ctx_request(1, 400)
+        admitted = []
+        for request_id in (2, 3, 4, 5):
+            out = sched.schedule_request([long_ctx, make_ctx_request(request_id, 100)], set())
+            admitted.append(ids(out.context_requests))
+        # Request 1's key is 0 + F * 400. The k-th 100-token arrival's is 100 * (k - 1) + F * 100,
+        # so request 1 is overtaken until F * 300 tokens have been admitted. With F = 1 the
+        # fourth arrival ties and the earlier request wins.
+        assert admitted == expected
+
+    def test_prompt_that_keeps_progressing_reaches_the_front(self, admission_env, unit_aging):
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=192, ctx_chunk_config=(None, 64))
+        long_ctx = make_ctx_request(1, context_remaining_length=5000, is_last_context_chunk=False)
+        for step in range(27):
+            short = make_ctx_request(100 + step, 64)
+            out = sched.schedule_request([long_ctx, short], set())
+            if step < 26:
+                # 192 * step + 64 < 5000: the short arrival goes first and the long prompt
+                # takes the rest of the budget.
+                assert ids(out.context_requests) == [1, short.py_request_id]
+                assert short.context_chunk_size == 64
+                assert long_ctx.context_chunk_size == 128
+            else:
+                # The scheduler has admitted 4992 context tokens since request 1 arrived:
+                # a 64-token arrival's key (5056) is past its 5000.
+                assert ids(out.context_requests) == [1]
+                assert long_ctx.context_chunk_size == 192
+            _admit_chunk(long_ctx)
+
+    def test_prompt_crowded_out_reaches_the_front(self, admission_env, unit_aging):
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=128, ctx_chunk_config=(None, 64))
+        long_ctx = make_ctx_request(1, context_remaining_length=5000, is_last_context_chunk=False)
+        admitted = []
+        for step in range(40):
+            out = sched.schedule_request([long_ctx, make_ctx_request(100 + step, 128)], set())
+            admitted.append(ids(out.context_requests))
+        # Each 128-token arrival takes the whole budget while its key, 128 * (step + 1),
+        # is below request 1's 5000: 39 passes. Then request 1 goes first.
+        assert admitted[:39] == [[100 + step] for step in range(39)]
+        assert admitted[39] == [1]
+
+    def test_requests_held_by_the_interval_share_a_clock_reading(self, admission_env):
+        admission_env.setenv(_SPF_ENV, "1")
+        admission_env.setenv(_INTERVAL_ENV, "2")
+        sched = make_scheduler(_reuse_settling_manager({}), max_num_tokens=211)
+        gen = make_gen_request(0)
+        out = sched.schedule_request([gen, make_ctx_request(9, 100)], set())
+        assert ids(out.context_requests) == [9]
+        long_ctx, short = make_ctx_request(1, 200), make_ctx_request(2, 100)
+        for _ in range(2):
+            out = sched.schedule_request([gen, long_ctx, short], set())
+            assert ids(out.context_requests) == []
+        out = sched.schedule_request([gen, long_ctx, short], set())
+        # No context tokens were admitted while both waited, so neither aged:
+        # the shorter one goes first.
+        assert ids(out.context_requests) == [2]
+
+    def test_prompt_passed_over_leads_later_arrivals(self, admission_env, unit_aging):
+        admission_env.setenv(_INTERVAL_ENV, "1")
+        sched = make_scheduler(_reuse_settling_manager({}), max_num_tokens=150)
+        gen = make_gen_request(0)
+        mid = make_ctx_request(1, 140)
+        out = sched.schedule_request([gen, mid, make_ctx_request(2, 100)], set())
+        assert ids(out.context_requests) == [2]
+        later = make_ctx_request(3, 100)
+        assert ids(sched.schedule_request([gen, mid, later], set()).context_requests) == []
+        out = sched.schedule_request([gen, mid, later], set())
+        # Request 3 arrived after the step that admitted 100 tokens: its key is
+        # 100 + 100, past request 1's 0 + 140.
+        assert ids(out.context_requests) == [1]
+
+
+class TestPrefillDecodeIntervalWithheldContext:
+    """Context the executor withholds after scheduling does not arm the interval."""
+
+    def test_withheld_admission_is_withdrawn(self, admission_env):
+        admission_env.setenv(_INTERVAL_ENV, "4")
+        sched = make_scheduler(make_kv_cache_manager())
+        gen = make_gen_request(0)
+        ctx = make_ctx_request(1, 100)
+        out = sched.schedule_request([gen, ctx], set())
+        assert ids(out.context_requests) == [1]
+        # The executor dropped it (e.g. batch waiting): same state and position.
+        out = sched.schedule_request([gen, ctx], set())
+        assert ids(out.context_requests) == [1]
+        assert sched._prefill_decode_interval.remaining == 4
+        assert sched._context_admission_stats["withdrawn"] == 1
+
+    def test_released_admission_is_withdrawn(self, admission_env):
+        admission_env.setenv(_INTERVAL_ENV, "4")
+        sched = make_scheduler(make_kv_cache_manager())
+        gen = make_gen_request(0)
+        ctx = make_ctx_request(1, 100)
+        ctx.context_current_position = 64  # where its reused prefix ended
+        sched.schedule_request([gen, ctx], set())
+        # Releasing the admission rewinds the request to a fresh prefix match.
+        ctx.context_current_position = 0
+        out = sched.schedule_request([gen, ctx], set())
+        assert ids(out.context_requests) == [1]
+
+    def test_admission_that_ran_a_chunk_is_kept(self, admission_env):
+        admission_env.setenv(_INTERVAL_ENV, "4")
+        sched = make_scheduler(make_kv_cache_manager(), ctx_chunk_config=(None, 64))
+        gen = make_gen_request(0)
+        ctx = make_ctx_request(1, context_remaining_length=5000, is_last_context_chunk=False)
+        sched.schedule_request([gen, ctx], set())
+        _admit_chunk(ctx)
+        out = sched.schedule_request([gen, ctx], set())
+        assert ids(out.context_requests) == []
+        assert sched._prefill_decode_interval.remaining == 3
+        assert sched._context_admission_stats["withdrawn"] == 0
+
+    def test_admission_that_finished_prefill_is_kept(self):
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import PrefillDecodeInterval
+
+        interval = PrefillDecodeInterval(4)
+        ctx = make_ctx_request(1, 100)
+        interval.record_pass([ctx], has_generation=True)
+        ctx.state_value = GEN_IN_PROGRESS
+        assert not interval.withdraw_if_not_run([ctx], CONTEXT_INIT)
+        assert interval.remaining == 4
+
+    def test_partly_withheld_admission_is_kept(self):
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import PrefillDecodeInterval
+
+        interval = PrefillDecodeInterval(4)
+        ran = make_ctx_request(1, 100)
+        withheld = make_ctx_request(2, 100)
+        interval.record_pass([ran, withheld], has_generation=True)
+        ran.state_value = GEN_IN_PROGRESS
+        assert not interval.withdraw_if_not_run([ran, withheld], CONTEXT_INIT)
+        assert interval.remaining == 4
+        # With every admitted request withheld the admission is withdrawn.
+        ran.state_value = CONTEXT_INIT
+        interval.record_pass([ran, withheld], has_generation=True)
+        assert interval.withdraw_if_not_run([ran, withheld], CONTEXT_INIT)
+        assert interval.remaining == 0
+
+    def test_admission_is_checked_only_once(self, admission_env):
+        admission_env.setenv(_INTERVAL_ENV, "4")
+        sched = make_scheduler(make_kv_cache_manager())
+        gen = make_gen_request(0)
+        ctx = make_ctx_request(1, 100)
+        sched.schedule_request([gen, ctx], set())
+        sched.schedule_request([gen], set())
+        # A later pass that finds the request unchanged must not reopen the
+        # cadence: the check belongs to the pass right after the admission.
+        out = sched.schedule_request([gen, ctx], set())
+        assert ids(out.context_requests) == []
+
+
+class TestShortestPrefillFirstBounds:
+    @pytest.mark.parametrize("spf", [False, True])
+    def test_newcomer_short_of_pages_does_not_preempt_started_prefill(self, admission_env, spf):
+        if spf:
+            admission_env.setenv(_SPF_ENV, "1")
+        mgr = make_kv_cache_manager(
+            resize_context_fn=lambda req, n: req.py_request_id != 2,
+            has_cache_tier_below_gpu=False,
+        )
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        started = make_ctx_request(1, 300, prompt_len=5000, is_first_context_chunk=False)
+        newcomer = make_ctx_request(2, 100)
+        out = sched.schedule_request([started, newcomer], set())
+        assert ids(out.context_requests) == [1]
+        assert ids(out.recompute_paused_requests) == []
+        mgr.preempt_request.assert_not_called()
+
+    def test_started_prefill_may_still_preempt_under_spf(self, admission_env):
+        admission_env.setenv(_SPF_ENV, "1")
+        mgr = make_kv_cache_manager(
+            resize_context_fn=lambda req, n: req.py_request_id != 1,
+            has_cache_tier_below_gpu=False,
+        )
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        started = make_ctx_request(1, 300, prompt_len=5000, is_first_context_chunk=False)
+        newer_started = make_ctx_request(2, 600, prompt_len=5000, is_first_context_chunk=False)
+        out = sched.schedule_request([started, newer_started], set())
+        # The protection applies to requests that have not started prefilling;
+        # between started requests the usual newest-first preemption holds.
+        assert ids(out.recompute_paused_requests) == [2]
+
+
+# ===========================================================================
+# Context page backoff and opt-in admission diagnostics
+# ===========================================================================
+
+
+_DIAG_ENV = "TRTLLM_SCHED_ADMISSION_DIAG"
+_DIAG_PASSES_ENV = "TRTLLM_SCHED_ADMISSION_DIAG_PASSES"
+
+
+@pytest.fixture
+def backoff_env(admission_env):
+    for name in (_DIAG_ENV, _DIAG_PASSES_ENV):
+        admission_env.delenv(name, raising=False)
+    return admission_env
+
+
+def _refusing_manager(refused_ids):
+    """Manager whose pool refuses the context pages of every id in *refused_ids*."""
+    return make_kv_cache_manager(
+        resize_context_fn=lambda req, n: req.py_request_id not in refused_ids
+    )
+
+
+def _resize_attempts(mgr):
+    return [c.args[0].py_request_id for c in mgr.resize_context.call_args_list]
+
+
+class TestContextPageBackoff:
+    """The page backoff follows the prefill-decode interval."""
+
+    def test_off_without_interval_retries_every_pass(self, backoff_env):
+        mgr = _refusing_manager({1, 2})
+        sched = make_scheduler(mgr)
+        assert sched._ctx_page_backoff is None
+        assert sched._admission_diag is None
+        gen = make_gen_request(0)
+        pending = [make_ctx_request(1, 100), make_ctx_request(2, 100)]
+        for _ in range(3):
+            out = sched.schedule_request([gen, *pending], set())
+            assert ids(out.generation_requests) == [0]
+            assert ids(out.context_requests) == []
+        assert _resize_attempts(mgr) == [1, 2] * 3
+
+    @pytest.mark.parametrize("interval", [1, 3, 12])
+    def test_backoff_passes_equal_the_interval(self, backoff_env, interval):
+        backoff_env.setenv(_INTERVAL_ENV, str(interval))
+        assert make_scheduler(make_kv_cache_manager())._ctx_page_backoff.passes == interval
+
+    @pytest.mark.parametrize("interval", [1, 3])
+    def test_refusal_holds_first_chunks_for_an_interval(self, backoff_env, interval):
+        backoff_env.setenv(_INTERVAL_ENV, str(interval))
+        mgr = _refusing_manager({1, 2})
+        sched = make_scheduler(mgr)
+        gen = make_gen_request(0)
+        pending = [make_ctx_request(1, 100), make_ctx_request(2, 100)]
+        attempted_passes = []
+        for step in range(2 * (interval + 1)):
+            before = len(mgr.resize_context.call_args_list)
+            out = sched.schedule_request([gen, *pending], set())
+            # Decoding never waits on the backoff.
+            assert ids(out.generation_requests) == [0]
+            assert ids(out.context_requests) == []
+            attempts = _resize_attempts(mgr)[before:]
+            if attempts:
+                # The first refusal ends first-chunk admission for the pass.
+                assert attempts == [1]
+                attempted_passes.append(step)
+        # Nothing is admitted, so the interval itself never arms: the refused
+        # step costs the slot through the backoff.
+        assert attempted_passes == [0, interval + 1]
+
+    def test_admission_resumes_once_pages_return(self, backoff_env):
+        backoff_env.setenv(_INTERVAL_ENV, "2")
+        refused = {1}
+        mgr = _refusing_manager(refused)
+        sched = make_scheduler(mgr)
+        gen = make_gen_request(0)
+        ctx = make_ctx_request(1, 100)
+        assert ids(sched.schedule_request([gen, ctx], set()).context_requests) == []
+        refused.clear()
+        assert ids(sched.schedule_request([gen, ctx], set()).context_requests) == []
+        assert ids(sched.schedule_request([gen, ctx], set()).context_requests) == []
+        assert ids(sched.schedule_request([gen, ctx], set()).context_requests) == [1]
+        assert sched._ctx_page_backoff.remaining == 0
+
+    def test_successful_admission_arms_only_the_interval(self, backoff_env):
+        backoff_env.setenv(_INTERVAL_ENV, "4")
+        sched = make_scheduler(_refusing_manager(set()))
+        gen = make_gen_request(0)
+        out = sched.schedule_request([gen, make_ctx_request(1, 100)], set())
+        assert ids(out.context_requests) == [1]
+        assert sched._ctx_page_backoff.remaining == 0
+        assert sched._prefill_decode_interval.remaining == 4
+
+    def test_chunk_continuations_are_not_held(self, backoff_env):
+        backoff_env.setenv(_INTERVAL_ENV, "4")
+        mgr = _refusing_manager({2})
+        sched = make_scheduler(mgr, max_num_tokens=1000, ctx_chunk_config=(None, 64))
+        gen = make_gen_request(0)
+        refused = make_ctx_request(2, 100)
+        sched.schedule_request([gen, refused], set())
+        assert sched._ctx_page_backoff.remaining == 4
+        started = make_ctx_request(
+            1, context_remaining_length=500, prompt_len=5000, is_first_context_chunk=False
+        )
+        fresh = make_ctx_request(3, 100)
+        out = sched.schedule_request([gen, started, fresh], set())
+        assert ids(out.context_requests) == [1]
+        assert 3 not in _resize_attempts(mgr)
+
+    def test_not_held_without_generation(self, backoff_env):
+        backoff_env.setenv(_INTERVAL_ENV, "4")
+        mgr = _refusing_manager({1})
+        sched = make_scheduler(mgr)
+        gen = make_gen_request(0)
+        sched.schedule_request([gen, make_ctx_request(1, 100)], set())
+        assert sched._ctx_page_backoff.remaining == 4
+        # Nothing decodes: the step has no other use, so admission is tried.
+        out = sched.schedule_request([make_ctx_request(2, 100)], set())
+        assert ids(out.context_requests) == [2]
+        assert sched._ctx_page_backoff.remaining == 4
+
+    def test_held_context_is_not_a_stall(self, backoff_env):
+        backoff_env.setenv(_INTERVAL_ENV, "64")
+        sched = make_scheduler(_refusing_manager({1}))
+        gen = make_gen_request(0)
+        for _ in range(64):
+            sched.schedule_request([gen, make_ctx_request(1, 100)], set())
+        assert sched._stalled_schedules == 0
+
+
+class TestAdmissionDiagnostics:
+    def test_window_summary_counts_attempts_and_refusals(self, backoff_env):
+        backoff_env.setenv(_DIAG_ENV, "1")
+        backoff_env.setenv(_DIAG_PASSES_ENV, "3")
+        mgr = _refusing_manager({1})
+        sched = make_scheduler(mgr)
+        gen = make_gen_request(0)
+        with patch("tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.logger") as log:
+            for request_id in (2, 3, 4):
+                sched.schedule_request(
+                    [gen, make_ctx_request(1, 100), make_ctx_request(request_id, 10)], set()
+                )
+        summaries = [
+            c.args[0] for c in log.info.call_args_list if "admission diagnostics" in c.args[0]
+        ]
+        assert len(summaries) == 1
+        assert "over 3 passes: attempts 6, page refusals 3 in 3 passes" in summaries[0]
+        assert "allocate 6 calls" in summaries[0]
+        assert "prepare 6 calls" in summaries[0]
+
+    def test_diagnostics_do_not_change_decisions(self, backoff_env):
+        def run():
+            mgr = _refusing_manager({1})
+            sched = make_scheduler(mgr)
+            gen = make_gen_request(0)
+            return [
+                ids(
+                    sched.schedule_request(
+                        [gen, make_ctx_request(1, 100), make_ctx_request(r, 10)], set()
+                    ).context_requests
+                )
+                for r in (2, 3, 4)
+            ]
+
+        plain = run()
+        backoff_env.setenv(_DIAG_ENV, "1")
+        assert run() == plain
+
+
+class TestPrefixSkipExtensions:
+    """Opt-in extensions of the prefix-aware skip (TRTLLM_SCHED_PREFIX_SKIP_*).
+
+    All default off; with them unset the skip behaves as TestPrefixAwareSkip pins.
+    """
+
+    _ENVS = (
+        "TRTLLM_SCHED_PREFIX_SKIP_PENDING",
+        "TRTLLM_SCHED_PREFIX_SKIP_MAX_DEFER_PASSES",
+        "TRTLLM_SCHED_PREFIX_SKIP_KEY_CACHE",
+        "TRTLLM_SCHED_PREFIX_SKIP_PRIORITIZE",
+        "TRTLLM_SCHED_SHORTEST_PREFILL_FIRST",
+    )
+
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch):
+        for name in self._ENVS:
+            monkeypatch.delenv(name, raising=False)
+
+    @staticmethod
+    def _manager(keys):
+        return make_kv_cache_manager(
+            enable_block_reuse=True,
+            block_reuse_policy=BlockReusePolicy.ALL_REUSABLE,
+            first_new_block_fn=lambda req: keys.get(req.request_id),
+        )
+
+    @staticmethod
+    def _pending_contributor_and_duplicate():
+        # req 0 has started its prefill (a continuation) but is not in flight this pass;
+        # req 1 is a first chunk whose first new block is the one req 0 commits next, and is
+        # tried first (as after a shortest-prefill-first reorder). By default req 0 registers
+        # its block only once it is scheduled, which is too late for req 1.
+        req0 = make_ctx_request(0, 500, prompt_len=1000, is_first_context_chunk=False)
+        req1 = make_ctx_request(1, 500)
+        return [req1, req0]
+
+    def test_defaults_off(self):
+        sched = make_scheduler(self._manager({}))
+        assert not sched._prefix_skip_pending
+        assert not sched._prefix_skip_key_cache
+        assert not sched._prefix_skip_prioritize
+
+    def test_pending_contributor_not_registered_by_default(self):
+        mgr = self._manager({0: b"blockA", 1: b"blockA"})
+        sched = make_scheduler(mgr, max_num_tokens=10000)
+        out = sched.schedule_request(self._pending_contributor_and_duplicate(), set())
+        assert ids(out.context_requests) == [1, 0]
+
+    def test_pending_contributor_defers_duplicate(self, monkeypatch):
+        monkeypatch.setenv("TRTLLM_SCHED_PREFIX_SKIP_PENDING", "1")
+        mgr = self._manager({0: b"blockA", 1: b"blockA"})
+        sched = make_scheduler(mgr, max_num_tokens=10000)
+        out = sched.schedule_request(self._pending_contributor_and_duplicate(), set())
+        assert ids(out.context_requests) == [0]
+        assert sched._prefix_skip_defer_passes == {1: 1}
+
+    def test_pending_deferrals_are_bounded(self, monkeypatch):
+        monkeypatch.setenv("TRTLLM_SCHED_PREFIX_SKIP_PENDING", "1")
+        monkeypatch.setenv("TRTLLM_SCHED_PREFIX_SKIP_MAX_DEFER_PASSES", "2")
+        mgr = self._manager({0: b"blockA", 1: b"blockA"})
+        sched = make_scheduler(mgr, max_num_tokens=10000)
+        reqs = self._pending_contributor_and_duplicate()
+        admitted = [ids(sched.schedule_request(reqs, set()).context_requests) for _ in range(3)]
+        assert admitted == [[0], [0], [1, 0]]
+        # Admission forgets the request's deferral count.
+        assert 1 not in sched._prefix_skip_defer_passes
+
+    def test_key_cache_probes_a_continuation_once_per_commit(self, monkeypatch):
+        monkeypatch.setenv("TRTLLM_SCHED_PREFIX_SKIP_KEY_CACHE", "1")
+        mgr = self._manager({0: b"blockA", 1: b"blockB", 2: b"blockC"})
+        mgr.kv_cache_map[0] = Mock(is_active=True, num_committed_tokens=128)
+        sched = make_scheduler(mgr, max_num_tokens=10000)
+        req0 = make_ctx_request(0, 500, prompt_len=1000, is_first_context_chunk=False)
+        reqs = [req0, make_ctx_request(1, 100), make_ctx_request(2, 100)]
+
+        def probes_of_req0():
+            return sum(1 for c in mgr.probe_first_new_block_key.call_args_list if c.args[0] is req0)
+
+        sched.schedule_request(reqs, {0})
+        sched.schedule_request(reqs, {0})
+        assert probes_of_req0() == 1
+        mgr.kv_cache_map[0].num_committed_tokens = 192  # its chunk landed: the key may move
+        sched.schedule_request(reqs, {0})
+        assert probes_of_req0() == 2
+
+    def test_key_cache_keeps_the_deferred_first_chunk_key(self, monkeypatch):
+        monkeypatch.setenv("TRTLLM_SCHED_PREFIX_SKIP_KEY_CACHE", "1")
+        mgr = self._manager({0: b"blockA", 1: b"blockA"})
+        sched = make_scheduler(mgr, max_num_tokens=10000)
+        req0 = make_ctx_request(0, 500, prompt_len=1000, is_first_context_chunk=False)
+        req1 = make_ctx_request(1, 500)
+        assert ids(sched.schedule_request([req0, req1], {0}).context_requests) == []
+        assert sched._deferred_first_block_key == {1: b"blockA"}
+        probes = mgr.probe_first_new_block_key.call_count
+        # Still behind the same contributor block: deferred again without re-probing req 1.
+        sched.schedule_request([req0, req1], {0})
+        assert not any(
+            c.args[0] is req1 for c in mgr.probe_first_new_block_key.call_args_list[probes:]
+        )
+
+    def test_prioritize_zeroes_the_deferred_work(self, monkeypatch):
+        monkeypatch.setenv("TRTLLM_SCHED_SHORTEST_PREFILL_FIRST", "1")
+        monkeypatch.setenv("TRTLLM_SCHED_PREFIX_SKIP_PRIORITIZE", "1")
+        mgr = self._manager({0: b"blockA", 1: b"blockA"})
+        sched = make_scheduler(mgr, max_num_tokens=10000)
+        req0 = make_ctx_request(0, 500, prompt_len=1000, is_first_context_chunk=False)
+        req1 = make_ctx_request(1, 900)
+        sched.schedule_request([req0, req1], {0})
+        spf = sched._shortest_prefill_first
+        assert 1 in spf._prioritized
+        # Its work counts as zero: the key is the clock reading it arrived at.
+        assert spf._key_of(req1, mgr) == spf._arrival_work[1]
+
+    def test_prioritize_without_spf_is_inert(self, monkeypatch):
+        monkeypatch.setenv("TRTLLM_SCHED_PREFIX_SKIP_PRIORITIZE", "1")
+        mgr = self._manager({0: b"blockA", 1: b"blockA"})
+        sched = make_scheduler(mgr, max_num_tokens=10000)
+        req0 = make_ctx_request(0, 500, prompt_len=1000, is_first_context_chunk=False)
+        out = sched.schedule_request([req0, make_ctx_request(1, 900)], {0})
+        assert ids(out.context_requests) == []
+
+
+# ===========================================================================
+# Opt-in KVRG: out-of-pages context retry gate
+# ===========================================================================
+
+
+_KVRG_ENV = "TRTLLM_M31_KVRG"
+_KVRG_SHADOW_ENV = "TRTLLM_M31_KVRG_SHADOW"
+_KVRG_MAX_SKIP_ENV = "TRTLLM_M31_KVRG_MAX_SKIP"
+
+
+class _Stats:
+    def __init__(self, available, evictable=0):
+        self.available = available
+        self.evictable = evictable
+
+
+def _with_page_counts(mgr, counts):
+    """Give the mock a pool-statistics surface the gate reads: one level, one pool group."""
+    mgr.impl = Mock()
+    mgr.impl.cache_tier_list = [0]
+    mgr.impl.get_storage_statistics.side_effect = lambda level: [_Stats(*counts)]
+    return mgr
+
+
+@pytest.fixture
+def kvrg_env(backoff_env):
+    for name in (_KVRG_ENV, _KVRG_SHADOW_ENV, _KVRG_MAX_SKIP_ENV):
+        backoff_env.delenv(name, raising=False)
+    return backoff_env
+
+
+def _chunked(mgr, **kwargs):
+    return make_scheduler(mgr, max_num_tokens=1000, ctx_chunk_config=(None, 64), **kwargs)
+
+
+class TestKVRetryGate:
+    def test_off_by_default_retries_every_pass(self, kvrg_env):
+        counts = [10, 0]
+        mgr = _with_page_counts(_refusing_manager({1}), counts)
+        sched = _chunked(mgr)
+        assert sched._kvrg_mode == "off" and not sched._kvrg_track
+        ctx = make_ctx_request(1, 500)
+        for _ in range(4):
+            assert ids(sched.schedule_request([ctx], set()).context_requests) == []
+        assert _resize_attempts(mgr) == [1] * 4
+        assert mgr.prepare_context.call_count == 4
+
+    def test_replays_a_refusal_until_pages_rise(self, kvrg_env):
+        kvrg_env.setenv(_KVRG_ENV, "1")
+        counts = [10, 0]
+        refused = {1}
+        mgr = _with_page_counts(_refusing_manager(refused), counts)
+        sched = _chunked(mgr)
+        assert sched._kvrg_track
+        ctx = make_ctx_request(1, 500)
+        for _ in range(4):
+            assert ids(sched.schedule_request([ctx], set()).context_requests) == []
+        # One real attempt; the next three passes replay it without prepare/resize.
+        assert _resize_attempts(mgr) == [1]
+        assert mgr.prepare_context.call_count == 1
+        assert sched._kvrg_cnt["gated"] + sched._kvrg_tot["gated"] == 3
+        # A page count rises: the next pass attempts for real, and succeeds.
+        counts[0] = 11
+        refused.clear()
+        assert ids(sched.schedule_request([ctx], set()).context_requests) == [1]
+        assert _resize_attempts(mgr) == [1, 1]
+        assert sched._kvrg_fail == {}
+
+    def test_evictable_rise_also_ends_the_gate(self, kvrg_env):
+        kvrg_env.setenv(_KVRG_ENV, "1")
+        counts = [10, 0]
+        mgr = _with_page_counts(_refusing_manager({1}), counts)
+        sched = _chunked(mgr)
+        ctx = make_ctx_request(1, 500)
+        sched.schedule_request([ctx], set())
+        sched.schedule_request([ctx], set())
+        counts[1] = 1
+        sched.schedule_request([ctx], set())
+        assert _resize_attempts(mgr) == [1, 1]
+
+    def test_cap_forces_a_real_attempt(self, kvrg_env):
+        kvrg_env.setenv(_KVRG_ENV, "1")
+        kvrg_env.setenv(_KVRG_MAX_SKIP_ENV, "4")
+        mgr = _with_page_counts(_refusing_manager({1}), [10, 0])
+        sched = _chunked(mgr)
+        ctx = make_ctx_request(1, 500)  # id 1: cap = 4 + 1 % 4 = 5 passes
+        attempted = []
+        for step in range(12):
+            before = len(mgr.resize_context.call_args_list)
+            sched.schedule_request([ctx], set())
+            if _resize_attempts(mgr)[before:]:
+                attempted.append(step)
+        assert attempted == [0, 5, 10]
+
+    def test_a_smaller_chunk_is_attempted(self, kvrg_env):
+        kvrg_env.setenv(_KVRG_ENV, "1")
+        mgr = _with_page_counts(_refusing_manager({1}), [10, 0])
+        sched = _chunked(mgr)
+        ctx = make_ctx_request(1, 500)
+        sched.schedule_request([ctx], set())  # refused at a 500-token chunk
+        # Another context request takes 512 tokens first: request 1 could only get a smaller chunk now.
+        other = make_ctx_request(2, 512)
+        sched.schedule_request([other, ctx], set())
+        assert _resize_attempts(mgr) == [1, 2, 1]
+        assert sched._kvrg_cnt["retry_chunk"] + sched._kvrg_tot["retry_chunk"] == 1
+
+    def test_replayed_refusals_drive_the_page_backoff_like_stock(self, kvrg_env):
+        """With generation running, the backoff holds the same passes and decides the same outputs."""
+        outputs = {}
+        for mode in ("off", "on"):
+            if mode == "on":
+                kvrg_env.setenv(_KVRG_ENV, "1")
+            # The backoff runs at the prefill-decode interval.
+            kvrg_env.setenv(_INTERVAL_ENV, "2")
+            mgr = _with_page_counts(_refusing_manager({1, 2}), [10, 0])
+            sched = _chunked(mgr)
+            gen = make_gen_request(0)
+            pending = [make_ctx_request(1, 300), make_ctx_request(2, 300)]
+            seq = []
+            for _ in range(9):
+                out = sched.schedule_request([gen, *pending], set())
+                seq.append(
+                    (
+                        ids(out.generation_requests),
+                        ids(out.context_requests),
+                        sched._ctx_page_backoff.remaining,
+                    )
+                )
+            outputs[mode] = (seq, len(_resize_attempts(mgr)))
+        assert outputs["on"][0] == outputs["off"][0]
+        assert outputs["on"][1] < outputs["off"][1]
+
+    def test_shadow_mode_keeps_stock_decisions_and_counts(self, kvrg_env):
+        kvrg_env.setenv(_KVRG_SHADOW_ENV, "1")
+        mgr = _with_page_counts(_refusing_manager({1}), [10, 0])
+        sched = _chunked(mgr)
+        assert sched._kvrg_mode == "shadow" and sched._kvrg_track
+        ctx = make_ctx_request(1, 500)
+        for _ in range(4):
+            sched.schedule_request([ctx], set())
+        assert _resize_attempts(mgr) == [1] * 4
+        assert sched._kvrg_cnt["shadow_gated"] + sched._kvrg_tot["shadow_gated"] == 3
+
+    def test_disables_itself_without_page_counts(self, kvrg_env):
+        kvrg_env.setenv(_KVRG_ENV, "1")
+        mgr = _refusing_manager({1})
+        mgr.impl = Mock()
+        mgr.impl.cache_tier_list = []
+        sched = _chunked(mgr)
+        assert not sched._kvrg_track
+        ctx = make_ctx_request(1, 500)
+        for _ in range(3):
+            sched.schedule_request([ctx], set())
+        assert _resize_attempts(mgr) == [1] * 3
+
+    def test_stall_bypass_attempts_every_pass(self, kvrg_env):
+        kvrg_env.setenv(_KVRG_ENV, "1")
+        mgr = _with_page_counts(_refusing_manager({1}), [10, 0])
+        sched = _chunked(mgr)
+        ctx = make_ctx_request(1, 500)
+        sched.schedule_request([ctx], set())
+        sched._stalled_schedules = sched._DEADLOCK_STALL_ITERS // 2
+        sched.schedule_request([ctx], set())
+        assert _resize_attempts(mgr) == [1, 1]
+
+
+# ===========================================================================
+# Started prefills and first chunks
+# ===========================================================================
+
+
+@pytest.fixture
+def started_prefill_env(monkeypatch):
+    for name in (
+        _INTERVAL_ENV,
+        _SPF_ENV,
+        _AGING_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def _started(request_id, remaining, prompt_len=500_000, last=False):
+    return make_ctx_request(
+        request_id,
+        context_remaining_length=remaining,
+        prompt_len=prompt_len,
+        is_first_context_chunk=False,
+        is_last_context_chunk=last,
+    )
+
+
+def _crowded_long_prefill(sched, passes):
+    """Run *passes* passes of one long started prompt plus one new short arrival each.
+
+    Returns, per pass, the admitted request ids and the long prompt's chunk
+    size (0 when it got no tokens).
+    """
+    long_ctx = _started(1, remaining=4096)
+    history = []
+    for request_id in range(2, 2 + passes):
+        long_ctx.context_chunk_size = 0
+        out = sched.schedule_request([long_ctx, make_ctx_request(request_id, 128)], set())
+        admitted = ids(out.context_requests)
+        history.append((admitted, long_ctx.context_chunk_size if 1 in admitted else 0))
+        if 1 in admitted:
+            _admit_chunk(long_ctx)
+    return history
+
+
+class TestStartedPrefills:
+    def test_shortest_prefill_first_lets_short_arrivals_ahead(self, started_prefill_env):
+        """Shortest prefill first: every short arrival goes ahead and the long
+        started prompt only gets what is left of the budget."""
+        started_prefill_env.setenv(_SPF_ENV, "1")
+        sched = make_scheduler(
+            _reuse_settling_manager({}), max_num_tokens=192, ctx_chunk_config=(None, 64)
+        )
+        history = _crowded_long_prefill(sched, 8)
+        assert len(history) == 8
+        assert all(chunk == 64 for _, chunk in history)
+
+    def test_first_chunk_ahead_in_order_runs_before_a_started_prompt(self, started_prefill_env):
+        """At aging factor 0 shortest prefill first keeps arrival order, which here puts a
+        first chunk ahead of a started prompt."""
+        started_prefill_env.setenv(_SPF_ENV, "1")
+        started_prefill_env.setenv(_AGING_ENV, "0")
+        sched = make_scheduler(
+            _reuse_settling_manager({}), max_num_tokens=128, ctx_chunk_config=(None, 64)
+        )
+        fresh = make_ctx_request(2, 8192)
+        started = _started(1, remaining=640)
+        out = sched.schedule_request([fresh, started], set())
+        assert ids(out.context_requests) == [2]
+
+
+# ===========================================================================
+# Opt-in context admission lookahead
+# ===========================================================================
+
+
+_LOOKAHEAD_ENV = "TRTLLM_SCHED_LOOKAHEAD_ADMIT_PASSES"
+_LOOKAHEAD_BLOCKS_ENV = "TRTLLM_SCHED_LOOKAHEAD_ADMIT_BLOCKS"
+_LOOKAHEAD_SIDE_STREAM_ENV = "TRTLLM_SCHED_LOOKAHEAD_ADMIT_SIDE_STREAM"
+_SIDE_STREAM = 0x5EED
+
+
+@pytest.fixture
+def lookahead_env(kvrg_env):
+    for name in (_LOOKAHEAD_ENV, _LOOKAHEAD_BLOCKS_ENV):
+        kvrg_env.delenv(name, raising=False)
+    # Resumes on the execution stream: the side-stream tests set or clear this themselves.
+    kvrg_env.setenv(_LOOKAHEAD_SIDE_STREAM_ENV, "0")
+    kvrg_env.setenv(_INTERVAL_ENV, "4")
+    kvrg_env.setenv(_SPF_ENV, "1")
+    return kvrg_env
+
+
+def _lookahead_manager(reuse_by_id, free_slots=100, **kwargs):
+    """Manager whose claim makes a suspended cache that the next prepare resumes."""
+    mgr = _reuse_settling_manager(reuse_by_id, enable_block_reuse=True, **kwargs)
+    settle = mgr.prepare_context.side_effect
+    mgr.calls = []
+
+    def claim_context(req):
+        mgr.calls.append(("claim", req.py_request_id))
+        cache = Mock(is_active=False)
+        cache.num_committed_tokens = reuse_by_id.get(req.py_request_id, 0)
+        mgr.kv_cache_map[req.py_request_id] = cache
+        return True
+
+    def prepare_context(req, reuse_limit=None, resume_stream=None):
+        side = resume_stream is not None
+        mgr.calls.append(("prepare_on_side_stream" if side else "prepare", req.py_request_id))
+        cache = mgr.kv_cache_map[req.py_request_id]
+        if not cache.is_active:
+            cache.cuda_stream = resume_stream if side else "execution"
+        cache.is_active = True
+        return settle(req, reuse_limit)
+
+    def rejoin_execution_stream(req):
+        mgr.calls.append(("rejoin", req.py_request_id))
+        mgr.kv_cache_map[req.py_request_id].cuda_stream = "execution"
+
+    def free_resources(req):
+        mgr.calls.append(("free", req.py_request_id))
+        mgr.kv_cache_map.pop(req.py_request_id, None)
+
+    mgr.claim_context.side_effect = claim_context
+    mgr.prepare_context.side_effect = prepare_context
+    mgr.free_resources.side_effect = free_resources
+    mgr.rejoin_execution_stream.side_effect = rejoin_execution_stream
+    mgr.side_stream.return_value = _SIDE_STREAM
+    mgr.index_mapper.num_free_slots.return_value = free_slots
+    mgr._resume_gate_refuses.return_value = False
+    return mgr
+
+
+def _steps_to_pass(sched, mgr, active):
+    """Run the generation steps of one interval with lookahead; return what each did.
+
+    Ends with the next ``schedule_request`` being the context pass.
+    """
+    steps = []
+    while True:
+        out = sched.schedule_request(active, set())
+        assert ids(out.context_requests) == []
+        first = len(mgr.calls)
+        sched.lookahead_admit_context(active, set(), out.generation_requests)
+        steps.append(mgr.calls[first:])
+        if sched._prefill_decode_interval.remaining == 0:
+            return steps
+
+
+class TestContextAdmissionLookahead:
+    def _scheduler(self, mgr, max_num_tokens=1024):
+        sched = make_scheduler(mgr, max_num_tokens=max_num_tokens, ctx_chunk_config=(None, 64))
+        gen = make_gen_request(0)
+        # Admitting a context starts the interval: four generation passes follow.
+        assert ids(sched.schedule_request([gen, make_ctx_request(1, 100)], set()).context_requests)
+        return sched, gen
+
+    def test_off_by_default(self, lookahead_env):
+        sched = make_scheduler(_lookahead_manager({}), ctx_chunk_config=(None, 64))
+        assert not sched.admission_lookahead_enabled
+
+    @pytest.mark.parametrize(
+        "missing", ["interval", "chunked_prefill", "block_reuse", "cache_tier_below_gpu"]
+    )
+    def test_stays_off_where_it_cannot_run(self, lookahead_env, missing):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "2")
+        if missing == "interval":
+            lookahead_env.delenv(_INTERVAL_ENV)
+        mgr = _lookahead_manager({}, has_cache_tier_below_gpu=missing != "cache_tier_below_gpu")
+        mgr.enable_block_reuse = missing != "block_reuse"
+        chunking = None if missing == "chunked_prefill" else (None, 64)
+        assert not make_scheduler(mgr, ctx_chunk_config=chunking).admission_lookahead_enabled
+
+    def test_stays_off_with_the_out_of_pages_retry_gate(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "2")
+        lookahead_env.setenv(_KVRG_ENV, "1")
+        mgr = _lookahead_manager({})
+        assert not make_scheduler(mgr, ctx_chunk_config=(None, 64)).admission_lookahead_enabled
+
+    @pytest.mark.parametrize("raw", ["0", "-1", "many"])
+    def test_refuses_a_block_budget_below_one(self, lookahead_env, raw):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "2")
+        lookahead_env.setenv(_LOOKAHEAD_BLOCKS_ENV, raw)
+        with pytest.raises(
+            ValueError, match=f"{_LOOKAHEAD_BLOCKS_ENV} must be a positive integer, got '{raw}'"
+        ):
+            make_scheduler(_lookahead_manager({}), ctx_chunk_config=(None, 64))
+        lookahead_env.delenv(_LOOKAHEAD_BLOCKS_ENV)
+        sched = make_scheduler(_lookahead_manager({}), ctx_chunk_config=(None, 64))
+        assert sched._admission_lookahead.block_budget == 8192
+
+    def test_predicts_the_pass_order_and_probes_each_prompt_once(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "1")
+        mgr = _lookahead_manager({2: 0, 3: 960})
+        # One chunk of room at the pass: the shortest uncached prompt takes it.
+        sched, gen = self._scheduler(mgr, max_num_tokens=1 + 64)
+        cold, warm = make_ctx_request(2, 1000), make_ctx_request(3, 1000)
+        steps = _steps_to_pass(sched, mgr, [gen, cold, warm])
+        assert steps[-1] == [("claim", 3), ("prepare", 3)]
+        out = sched.schedule_request([gen, cold, warm], set())
+        assert ids(out.context_requests) == [3]
+        # The pass ranks by the estimates lookahead probed.
+        probed = [c.args[0].py_request_id for c in mgr.probe_context_reuse.call_args_list]
+        assert sorted(probed) == [2, 3]
+
+    def test_arrival_order_without_aging_needs_no_probe(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "1")
+        lookahead_env.setenv(_AGING_ENV, "0")
+        mgr = _lookahead_manager({2: 0, 3: 960})
+        sched, gen = self._scheduler(mgr, max_num_tokens=1 + 64)
+        first, second = make_ctx_request(2, 1000), make_ctx_request(3, 1000)
+        steps = _steps_to_pass(sched, mgr, [gen, first, second])
+        assert steps[-1] == [("claim", 2), ("prepare", 2)]
+        assert ids(sched.schedule_request([gen, first, second], set()).context_requests) == [2]
+        mgr.probe_context_reuse.assert_not_called()
+
+    def test_prepares_in_the_steps_before_the_pass_and_the_pass_admits(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "2")
+        mgr = _lookahead_manager({2: 960})
+        sched, gen = self._scheduler(mgr)
+        ctx = make_ctx_request(2, context_remaining_length=1000)
+        steps = _steps_to_pass(sched, mgr, [gen, ctx])
+        # Only the two steps before the pass act; claim and resume fit one step.
+        assert steps == [[], [], [("claim", 2), ("prepare", 2)], []]
+        out = sched.schedule_request([gen, ctx], set())
+        assert ids(out.context_requests) == [2]
+        assert ctx.context_remaining_length == 40
+        assert mgr.calls.count(("claim", 2)) == 1
+        assert not sched._admission_lookahead.held
+        assert sched._admission_lookahead.stats["admitted_prepared"] == 1
+
+    def test_over_budget_claim_and_resume_split_across_steps(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "3")
+        # Claim 16 prompt blocks, resume 2 x 15 reused blocks: 46 > 20.
+        lookahead_env.setenv(_LOOKAHEAD_BLOCKS_ENV, "20")
+        mgr = _lookahead_manager({2: 960})
+        sched, gen = self._scheduler(mgr)
+        ctx = make_ctx_request(2, context_remaining_length=1000)
+        steps = _steps_to_pass(sched, mgr, [gen, ctx])
+        assert steps == [[], [], [("claim", 2)], [("prepare", 2)]]
+        assert sched._admission_lookahead.stats["split"] == 1
+
+    def test_waits_for_the_input_copy_before_the_first_change_only(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "4")
+        mgr = _lookahead_manager({2: 960})
+        sched, gen = self._scheduler(mgr)
+        ctx = make_ctx_request(2, context_remaining_length=1000)
+        waits = []
+        for _ in range(4):
+            out = sched.schedule_request([gen, ctx], set())
+            sched.lookahead_admit_context(
+                [gen, ctx], set(), out.generation_requests, lambda: waits.append(len(mgr.calls))
+            )
+        # Once, right before the claim; the later steps change nothing.
+        assert len(waits) == 1 and mgr.calls[waits[0]] == ("claim", 2)
+
+    def test_request_the_pass_does_not_admit_is_released(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "2")
+        mgr = _lookahead_manager({2: 0, 3: 0})
+        sched, gen = self._scheduler(mgr, max_num_tokens=256)
+        first, second = make_ctx_request(2, 64), make_ctx_request(3, 64)
+        _steps_to_pass(sched, mgr, [gen, first, second])
+        assert sorted(sched._admission_lookahead.held) == [2, 3]
+        sched.max_num_tokens = 1 + 64  # the pass turns out to fit only one
+        out = sched.schedule_request([gen, first, second], set())
+        assert ids(out.context_requests) == [2]
+        assert ("free", 3) in mgr.calls and 3 not in mgr.kv_cache_map
+        assert second.context_current_position == 0
+        assert not sched._admission_lookahead.held
+
+    def test_generation_short_of_pages_takes_them_back_before_evicting(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "4")
+        mgr = _lookahead_manager({2: 960}, can_evict=True)
+        sched, gen = self._scheduler(mgr)
+        ctx = make_ctx_request(2, context_remaining_length=1000)
+        out = sched.schedule_request([gen, ctx], set())
+        sched.lookahead_admit_context([gen, ctx], set(), out.generation_requests)
+        assert sched._admission_lookahead.held[2].resumed
+        # The decoding request now needs the pages the prepared request holds.
+        mgr.try_allocate_generation.side_effect = lambda req: 2 not in mgr.kv_cache_map
+        out = sched.schedule_request([gen, ctx], set())
+        assert ids(out.generation_requests) == [0]
+        assert out.paused_requests == []
+        assert ("free", 2) in mgr.calls
+        assert sched._admission_lookahead.stats["released_for_pages"] == 1
+
+    def test_context_refused_for_pages_retries_after_unreached_lookahead_gives_way(
+        self, lookahead_env
+    ):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "2")
+        mgr = _lookahead_manager({2: 960, 3: 0})
+        sched, gen = self._scheduler(mgr)
+        prepared = make_ctx_request(2, context_remaining_length=1000)
+        _steps_to_pass(sched, mgr, [gen, prepared])
+        # A short request arriving just before the pass is tried first and
+        # fits only once the prepared request's pages are back.
+        late = make_ctx_request(3, context_remaining_length=30)
+        mgr.resize_context.side_effect = lambda req, n: not (
+            req.py_request_id == 3 and mgr.kv_cache_map.get(2, Mock(is_active=False)).is_active
+        )
+        out = sched.schedule_request([gen, prepared, late], set())
+        assert sorted(ids(out.context_requests)) == [2, 3]
+        assert sched._admission_lookahead.stats["released_for_pages"] == 1
+
+    def test_nothing_prepared_above_the_resume_gate_or_short_of_index_slots(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "4")
+        for mgr in (_lookahead_manager({}), _lookahead_manager({}, free_slots=1)):
+            if mgr.index_mapper.num_free_slots() > 1:
+                mgr._resume_gate_refuses.return_value = True
+            sched, gen = self._scheduler(mgr)
+            active = [gen, make_ctx_request(2, 64), make_ctx_request(3, 64)]
+            for _ in range(4):
+                out = sched.schedule_request(active, set())
+                sched.lookahead_admit_context(active, set(), out.generation_requests)
+            assert not any(call[0] == "claim" for call in mgr.calls)
+
+    def test_ranks_with_the_same_requests_make_the_same_calls(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "3")
+        lookahead_env.setenv(_LOOKAHEAD_BLOCKS_ENV, "24")
+
+        def run(clock):
+            mgr = _lookahead_manager({2: 960, 3: 320, 4: 0})
+            sched, gen = self._scheduler(mgr)
+            active = [gen] + [make_ctx_request(r, 1000) for r in (2, 3, 4)]
+            with patch(
+                "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.time.perf_counter", clock
+            ):
+                for _ in range(12):
+                    out = sched.schedule_request(active, set())
+                    sched.lookahead_admit_context(active, set(), out.generation_requests)
+                    for req in out.context_requests:
+                        active.remove(req)
+            return mgr.calls
+
+        fast, slow = itertools.count(0, 1e-6), itertools.count(0, 1.0)
+        assert run(lambda: next(fast)) == run(lambda: next(slow))
+
+    def test_generation_give_back_holds_lookahead_until_the_pass(self, lookahead_env):
+        lookahead_env.setenv(_INTERVAL_ENV, "10")
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "4")
+        mgr = _lookahead_manager({2: 960}, can_evict=True)
+        sched, gen = self._scheduler(mgr)
+        ctx = make_ctx_request(2, context_remaining_length=1000)
+        # Decoding stays short of pages while request 2 holds a cache.
+        mgr.try_allocate_generation.side_effect = lambda req: 2 not in mgr.kv_cache_map
+        while True:
+            out = sched.schedule_request([gen, ctx], set())
+            if ids(out.context_requests):
+                break
+            assert out.paused_requests == []
+            sched.lookahead_admit_context([gen, ctx], set(), out.generation_requests)
+        # One claim and one give-back in the whole window, then the pass admits it.
+        assert ids(out.context_requests) == [2]
+        assert mgr.calls.count(("claim", 2)) == 1
+        stats = sched._admission_lookahead.stats
+        assert stats["released_for_pages"] == 1 and stats["claims"] == 1
+        assert not sched._admission_lookahead.refused
+
+    def test_successful_retry_is_not_a_page_refusal(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "2")
+        lookahead_env.setenv(_DIAG_ENV, "1")
+        mgr = _lookahead_manager({2: 960, 3: 0})
+        sched, gen = self._scheduler(mgr)
+        prepared = make_ctx_request(2, context_remaining_length=1000)
+        _steps_to_pass(sched, mgr, [gen, prepared])
+        late = make_ctx_request(3, context_remaining_length=30)
+        mgr.resize_context.side_effect = lambda req, n: not (
+            req.py_request_id == 3 and mgr.kv_cache_map.get(2, Mock(is_active=False)).is_active
+        )
+        out = sched.schedule_request([gen, prepared, late], set())
+        assert sorted(ids(out.context_requests)) == [2, 3]
+        assert sched._admission_lookahead.stats["released_for_pages"] == 1
+        # As without lookahead: nothing was refused, so nothing backs off.
+        assert sched._ctx_page_backoff.remaining == 0
+        assert sched._admission_diag._window["page_refused"] == 0
+
+    def test_side_stream_resume_rejoins_before_the_pass_uses_the_cache(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "2")
+        lookahead_env.setenv(_LOOKAHEAD_SIDE_STREAM_ENV, "1")
+        mgr = _lookahead_manager({2: 960})
+        sched, gen = self._scheduler(mgr)
+        ctx = make_ctx_request(2, context_remaining_length=1000)
+        steps = _steps_to_pass(sched, mgr, [gen, ctx])
+        assert steps == [[], [], [("claim", 2), ("prepare_on_side_stream", 2)], []]
+        assert mgr.kv_cache_map[2].cuda_stream == _SIDE_STREAM
+        first = len(mgr.calls)
+        out = sched.schedule_request([gen, ctx], set())
+        assert ids(out.context_requests) == [2]
+        # Back on the execution stream before the pass prepares or resizes it.
+        assert mgr.calls[first:][:2] == [("rejoin", 2), ("prepare", 2)]
+        assert mgr.kv_cache_map[2].cuda_stream == "execution"
+        assert sched._admission_lookahead.stats["rejoined"] == 1
+
+    def test_side_stream_on_by_default(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "2")
+        lookahead_env.delenv(_LOOKAHEAD_SIDE_STREAM_ENV)
+        mgr = _lookahead_manager({2: 960})
+        sched, gen = self._scheduler(mgr)
+        ctx = make_ctx_request(2, context_remaining_length=1000)
+        steps = _steps_to_pass(sched, mgr, [gen, ctx])
+        assert sched._admission_lookahead.side_stream
+        assert steps == [[], [], [("claim", 2), ("prepare_on_side_stream", 2)], []]
+        first = len(mgr.calls)
+        out = sched.schedule_request([gen, ctx], set())
+        assert ids(out.context_requests) == [2]
+        assert mgr.calls[first:][:2] == [("rejoin", 2), ("prepare", 2)]
+        assert mgr.kv_cache_map[2].cuda_stream == "execution"
+
+    def test_side_stream_off_with_zero(self, lookahead_env):
+        lookahead_env.setenv(_LOOKAHEAD_ENV, "2")
+        lookahead_env.setenv(_LOOKAHEAD_SIDE_STREAM_ENV, "0")
+        mgr = _lookahead_manager({2: 960})
+        sched, gen = self._scheduler(mgr)
+        ctx = make_ctx_request(2, context_remaining_length=1000)
+        steps = _steps_to_pass(sched, mgr, [gen, ctx])
+        assert steps == [[], [], [("claim", 2), ("prepare", 2)], []]
+        sched.schedule_request([gen, ctx], set())
+        assert not sched._admission_lookahead.side_stream
+        assert ("rejoin", 2) not in mgr.calls
+        mgr.side_stream.assert_not_called()

@@ -24,15 +24,22 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
+from tensorrt_llm._torch.pyexecutor._util import _get_num_storage_pool_groups
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_cache_v2_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     BlockReusePolicy,
+    KVCacheLayerOwner,
+    KVCacheLayerSpec,
     KVCacheManagerV2,
     Role,
     _extend_swa_windows_for_reuse,
+    _get_generation_kv_capacity,
+    _get_kv_alloc_extra_tokens,
     _KVCacheManagerInitStatus,
     _swa_endpoint_priority,
+    _SwaBranchCell,
+    _SwaEndpointRetirer,
     _sync_kv_cache_manager_init_status,
     _update_kv_cache_draft_token_location,
 )
@@ -41,6 +48,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, Res
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
+from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.bindings.internal.batch_manager import CacheType, LinearCacheType
 from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.llmapi.llm_args import (
@@ -52,6 +60,7 @@ from tensorrt_llm.llmapi.llm_args import (
     PARDDecodingConfig,
 )
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.quantization import QuantMode
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BAD_PAGE_INDEX,
     DEFAULT_BEAM_INDEX,
@@ -70,6 +79,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheManager,
     KVCacheManagerConfig,
     LayerId,
+    PageIndexMode,
     ReuseScope,
     SsmLayerConfig,
     _introspection,
@@ -100,6 +110,65 @@ def test_swa_endpoint_priority(
 ) -> None:
     priority = _swa_endpoint_priority(prompt, 32, rewind)
     assert priority(ordinal, AttnLifeCycle(window, sinks)) == expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "fork,ordinal,expected",
+    [
+        (0, 330, 0),  # no fork recorded: intermediate page stays priority 0
+        (12608, 329, 70),  # first block overlapping [fork - window - block, fork)
+        (12608, 328, 0),
+        (12608, 393, 70),  # block holding fork - 1
+        (12608, 394, 0),  # at/after the fork: not part of the shared prefix window
+    ],
+)
+def test_swa_endpoint_priority_fork_point(fork: int, ordinal: int, expected: int) -> None:
+    priority = _swa_endpoint_priority(40000, 32, 1024, [fork])
+    assert priority(ordinal, AttnLifeCycle(2048, 0)) == expected
+    assert priority(ordinal, AttnLifeCycle(None, 0)) == 35
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("conversation_id", ["conv-1", None])
+def test_swa_branch_snapshot_needs_a_conversation_id(conversation_id: str | None) -> None:
+    """Under the SWA endpoint retire, only a new conversation records its fork point."""
+    retirer = _SwaEndpointRetirer(1, [2048], 32, 1024)
+    manager = object.__new__(KVCacheManagerV2)
+    manager._swa_retirer = retirer
+    manager.tokens_per_block = 32
+    branch = _SwaBranchCell()
+    manager._swa_pending_branch = (7, branch)
+    request = SimpleNamespace(
+        py_request_id=7,
+        is_dummy_request=False,
+        prompt_len=8192,
+        py_conversation_params=(
+            ConversationParams(conversation_id=conversation_id) if conversation_id else None
+        ),
+    )
+    # The prompt left the reuse tree at 4100 tokens; reuse reached only 1024.
+    kv_cache = Mock(num_committed_tokens=1024)
+    kv_cache._get_num_reusable_tokens_before_pruning.return_value = 4100
+
+    manager._record_branch_snapshot_point(request, kv_cache, 8191)
+
+    assert manager._swa_pending_branch is None
+    if conversation_id is None:
+        assert not retirer.is_new_conversation(request)
+        assert branch.point is None
+        assert retirer._branch_points == {}
+        assert retirer.counters["branch_skip_no_conversation_id"] == 1
+        # Base priorities: the window ending at the fork stays at 0.
+        priority = _swa_endpoint_priority(8192, 32, 1024, branch=branch)
+        assert priority(127, AttnLifeCycle(2048, 0)) == 0
+    else:
+        assert retirer.is_new_conversation(request)
+        assert branch.point == 4096
+        assert retirer._branch_points == {7: 4096}
+        assert retirer.counters["branch_snapshots_taken"] == 1
+        priority = _swa_endpoint_priority(8192, 32, 1024, branch=branch)
+        assert priority(127, AttnLifeCycle(2048, 0)) == 70
 
 
 @pytest.mark.cpu_only
@@ -246,6 +315,167 @@ def test_swa_endpoint_priority_steers_real_eviction(with_callback: bool) -> None
         core.shutdown()
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "env,rewind,is_dummy,expected",
+    [
+        ({}, 1024, False, None),
+        ({"TRTLLM_KV_SWA_DEMOTE_ANCHORS": "1"}, 1024, False, 1),
+        (
+            {"TRTLLM_KV_SWA_DEMOTE_ANCHORS": "1", "TRTLLM_KV_SWA_DEMOTE_PRIORITY": "0"},
+            1024,
+            False,
+            0,
+        ),
+        ({"TRTLLM_KV_SWA_DEMOTE_ANCHORS": "1"}, 1024, True, None),  # no callback for dummies
+    ],
+)
+def test_create_kv_cache_swa_demote_anchors(
+    env: dict, rewind: int, is_dummy: bool, expected
+) -> None:
+    manager = object.__new__(KVCacheManagerV2)
+    manager._swa_endpoint_rewind = rewind
+    manager.block_reuse_policy = BlockReusePolicy.ALL_REUSABLE
+    manager.enable_block_reuse = True
+    manager.is_draft = False
+    manager.tokens_per_block = 32
+    manager.kv_cache_map = {}
+    manager.index_mapper = Mock()
+    manager.index_mapper.num_free_slots.return_value = 1
+    manager.max_beam_width = 1
+    manager.num_pools = 0
+    manager.impl = Mock()
+    manager.impl.create_kv_cache.return_value.beam_width = 1
+    with patch.dict(os.environ, env, clear=False):
+        enabled = kv_cache_v2_module._swa_demote_anchors_enabled()
+        manager._swa_demote_anchors = enabled and rewind > 0
+        manager._swa_demote_prio = kv_cache_v2_module._swa_demote_priority() if enabled else None
+    manager._swa_demote_stats = [0, 0, 0]
+
+    kv = manager._create_kv_cache(0, None, None, is_dummy=is_dummy, expected_prompt_length=8192)
+
+    if expected is None:
+        kv.set_superseded_anchor_priority.assert_not_called()
+    else:
+        kv.set_superseded_anchor_priority.assert_called_once_with(expected)
+        kv.superseded_anchor_priority = expected
+        kv.num_demoted_anchor_pages = 3
+        manager._note_swa_demote(kv)
+        assert manager._swa_demote_stats == [1, 1, 3]
+
+
+@pytest.mark.cpu_only
+def test_swa_demote_priority_bounds() -> None:
+    with patch.dict(os.environ, {"TRTLLM_KV_SWA_DEMOTE_PRIORITY": "35"}):
+        with pytest.raises(ValueError):
+            kv_cache_v2_module._swa_demote_priority()
+
+
+def _release_prompt(core: KVCacheManager, prompt: list[int], priority_callback, demote=None) -> int:
+    """_commit_released_prompt with an optional superseded-anchor priority; returns the demoted count."""
+    cache = core.create_kv_cache(None, prompt, custom_priority_callback=priority_callback)
+    assert cache.superseded_anchor_priority is None
+    if demote is not None:
+        cache.set_superseded_anchor_priority(demote)
+        assert cache.superseded_anchor_priority == demote
+    try:
+        assert cache.resume(CudaStream(torch.cuda.current_stream().cuda_stream))
+        assert cache.resize(len(prompt))
+        uncommitted = prompt[cache.num_committed_tokens :]
+        if uncommitted:
+            cache.commit(uncommitted)
+    finally:
+        cache.close()
+    torch.cuda.synchronize()
+    return cache.num_demoted_anchor_pages
+
+
+@pytest.mark.parametrize("demote", [True, False], ids=["demote", "baseline"])
+def test_swa_superseded_anchor_demotion_steers_real_eviction(demote: bool) -> None:
+    """Closing a request that extended past a reused endpoint window demotes that window.
+
+    Window 8, rewind 4, endpoint callback. X (4 blocks, released first) and A
+    (4 blocks) each leave block 0 at priority 0 and an endpoint window (blocks
+    1-3) at 70. B = A + 4 blocks reuses A and leaves its own window (blocks 5-7)
+    at 70 and block 4 at 0. With demotion, B's close() moves A's blocks 1-3 to
+    priority 1 (still resident and reusable); B's and X's windows keep 70. Bounded
+    pressure of 4 evictions then takes the three priority-0 pages plus:
+
+    * with demotion: A's block 1 (lowest remaining priority), X fully kept;
+    * baseline: X's block 1 (oldest endpoint page, LRU), A fully kept.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    torch.cuda.synchronize()
+    tpb = TOKENS_PER_BLOCK
+    window_size, rewind_tokens = 2 * tpb, tpb
+    core = KVCacheManager(
+        KVCacheManagerConfig(
+            tokens_per_block=tpb,
+            cache_tiers=[GpuCacheTierConfig(quota=2 << 20)],
+            layers=[
+                AttentionLayerConfig(
+                    layer_id=LayerId(0),
+                    buffers=[
+                        BufferConfig(role=Role.KEY, size=65536),
+                        BufferConfig(role=Role.VALUE, size=65536),
+                    ],
+                    sliding_window_size=window_size,
+                )
+            ],
+        )
+    )
+
+    def cb(prompt_length: int):
+        return _swa_endpoint_priority(prompt_length, tpb, rewind_tokens)
+
+    prompt_x = [5000 + i for i in range(4 * tpb)]
+    prompt_a = list(range(4 * tpb))
+    prompt_b = prompt_a + [1000 + i for i in range(4 * tpb)]
+    pins = []
+    try:
+        assert _release_prompt(core, prompt_x, cb(len(prompt_x)), 1 if demote else None) == 0
+        assert _release_prompt(core, prompt_a, cb(len(prompt_a)), 1 if demote else None) == 0
+        lc = _introspection.swa_life_cycle_ids(core)[0]
+        _, pa = _introspection.reuse_match_page_priorities(core, ReuseScope(), prompt_a, lc)
+        assert [p[0] for p in pa] == [0, 70, 70, 70]
+        n = _release_prompt(core, prompt_b, cb(len(prompt_b)), 1 if demote else None)
+        assert n == (3 if demote else 0)
+
+        _, pb = _introspection.reuse_match_page_priorities(core, ReuseScope(), prompt_b, lc)
+        _, px = _introspection.reuse_match_page_priorities(core, ReuseScope(), prompt_x, lc)
+        assert all(p is not None and p[1] == 0 and p[2] for p in pb + px), "resident, scheduled"
+        assert [p[0] for p in pb] == [0] + [1 if demote else 70] * 3 + [0, 70, 70, 70]
+        assert [p[0] for p in px] == [0, 70, 70, 70]
+        # Demotion changes eviction order only: the demoted window is still reusable.
+        assert core.probe_reuse(input_tokens=prompt_a + [9999]) == len(prompt_a)
+
+        stream = CudaStream(torch.cuda.current_stream().cuda_stream)
+        free_pages = core.get_storage_statistics()[0].free
+        for _ in range(free_pages + 4):
+            pin = core.create_kv_cache()
+            pins.append(pin)
+            assert pin.resume(stream)
+            assert pin.resize(tpb)
+
+        _, pa = _introspection.reuse_match_pages(core, ReuseScope(), prompt_a, lc)
+        _, px = _introspection.reuse_match_pages(core, ReuseScope(), prompt_x, lc)
+        _, pb = _introspection.reuse_match_pages(core, ReuseScope(), prompt_b, lc)
+        assert pa[0] is None and px[0] is None and pb[4] is None, "priority-0 pages go first"
+        assert all(p is not None for p in pb[5:]), "the current endpoint window is kept"
+        if demote:
+            assert pa[1] is None and all(p is not None for p in pa[2:])
+            assert all(p is not None for p in px[1:])
+        else:
+            assert px[1] is None and all(p is not None for p in px[2:])
+            assert all(p is not None for p in pa[1:])
+    finally:
+        for pin in pins:
+            pin.close()
+        core.shutdown()
+
+
 class _CacheTierInitError(Exception):
     pass
 
@@ -309,6 +539,7 @@ def _make_cache_config_for_test(
     assert len(max_attention_window_vec) == len(pp_layers)
 
     cache_manager = object.__new__(KVCacheManagerV2)
+    cache_manager.layer_specs = None
     cache_manager.max_beam_width = 1
     cache_manager.kv_cache_type = kv_cache_type
     cache_manager.dtype = dtype
@@ -353,6 +584,8 @@ def _make_manager_for_cache_tier_test(
     joint_reuse: bool = False,
     mapping: Mapping | None = None,
     vocab_size: int | None = 16,
+    dtype: DataType = DataType.HALF,
+    layer_specs: list[KVCacheLayerSpec] | None = None,
 ) -> tuple[KVCacheManagerV2, Mock]:
     impl_constructor = Mock(side_effect=impl_side_effect)
     if mapping is None:
@@ -416,7 +649,8 @@ def _make_manager_for_cache_tier_test(
             max_seq_len=MAX_SEQ_LEN,
             max_batch_size=1,
             mapping=mapping,
-            dtype=DataType.HALF,
+            dtype=dtype,
+            layer_specs=layer_specs,
             spec_config=spec_config,
             is_draft=is_draft,
             is_disagg=is_disagg,
@@ -625,6 +859,316 @@ def test_zero_size_layers_are_removed_before_pool_allocation(
             assert torch.all(buffer[0] == global_layer_id)
     finally:
         manager.shutdown()
+
+
+@pytest.mark.parametrize("kv_first", [False, True], ids=["key-first", "kv-first"])
+@pytest.mark.parametrize("kv_layout", ["NHD", "HND"])
+def test_mixed_role_coalesced_pool_preserves_slot_stride(kv_first: bool, kv_layout: str) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    key_layer_id, kv_layer_id = 0, 1
+    key_spec = KVCacheLayerSpec(
+        global_layer_id=key_layer_id,
+        owner=KVCacheLayerOwner.TARGET,
+        dtype=DataType.HALF,
+        num_kv_heads=2,
+        head_dim=8,
+        buffer_roles=(Role.KEY,),
+    )
+    kv_spec = replace(key_spec, global_layer_id=kv_layer_id, buffer_roles=(Role.KEY, Role.VALUE))
+    layer_specs = [kv_spec, key_spec] if kv_first else [key_spec, kv_spec]
+    manager = KVCacheManagerV2(
+        KvCacheConfig(
+            max_gpu_total_bytes=16 << 20,
+            host_cache_size=0,
+            enable_block_reuse=False,
+            enable_swa_scratch_reuse=False,
+        ),
+        CacheType.SELF,
+        num_layers=2,
+        num_kv_heads=2,
+        head_dim=8,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=MAX_SEQ_LEN,
+        max_batch_size=1,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        dtype=DataType.HALF,
+        layer_specs=layer_specs,
+    )
+    try:
+        key_local_id = manager.layer_offsets[key_layer_id]
+        kv_local_id = manager.layer_offsets[kv_layer_id]
+        pool_id = manager.layer_to_pool_mapping_dict[key_local_id]
+        assert manager.layer_to_pool_mapping_dict[kv_local_id] == pool_id
+        assert manager.num_pools == 1
+        assert manager.get_layer_page_index_scale(key_layer_id) == 3
+        assert manager.get_layer_page_index_scale(kv_layer_id) == 3
+
+        key_buffer = manager.get_buffers(key_layer_id, kv_layout=kv_layout)
+        kv_buffer = manager.get_buffers(kv_layer_id, kv_layout=kv_layout)
+        page_stride = manager.impl.get_page_stride(kv_local_id, Role.KEY)
+        key_base = manager.impl.get_mem_pool_base_address(
+            kv_local_id, Role.KEY, PageIndexMode.SHARED
+        )
+        value_base = manager.impl.get_mem_pool_base_address(
+            kv_local_id, Role.VALUE, PageIndexMode.SHARED
+        )
+        page_shape = (TOKENS_PER_BLOCK, 2, 8) if kv_layout == "NHD" else (2, TOKENS_PER_BLOCK, 8)
+        assert kv_buffer.shape[1:] == (2, *page_shape)
+        assert kv_buffer.stride(0) * kv_buffer.element_size() == 3 * page_stride
+        # Slot 1 begins three physical pages later, even though this layer
+        # exposes only two roles. Reversing the specs also exercises a base
+        # pointer offset within the coalesced slot.
+        assert kv_buffer[1, 0].data_ptr() == key_base + 3 * page_stride
+        assert kv_buffer[1, 1].data_ptr() == value_base + 3 * page_stride
+        assert key_buffer.stride(0) * key_buffer.element_size() == page_stride
+
+        request_id = 7
+        cache = manager._create_kv_cache(request_id, None, None)
+        assert cache.resume(manager._stream.cuda_stream)
+        assert cache.resize(3 * TOKENS_PER_BLOCK, 0)
+        raw_slots = [int(slot) for slot in cache.get_base_page_indices(pool_id)[: cache.num_blocks]]
+        assert len(raw_slots) == 3
+        assert any(slot % 2 == 1 for slot in raw_slots)
+        for layer_id, buffer, expected in (
+            (key_layer_id, key_buffer, [3 * slot for slot in raw_slots]),
+            (kv_layer_id, kv_buffer, raw_slots),
+        ):
+            batch_indices = manager.get_batch_cache_indices([request_id], layer_idx=layer_id)
+            flat_indices = manager.get_batch_cache_indices_flat(
+                [request_id], [len(raw_slots)], layer_idx=layer_id
+            ).tolist()
+            assert batch_indices == [expected]
+            assert flat_indices == expected
+            local_id = manager.layer_offsets[layer_id]
+            for indices in (batch_indices[0], flat_indices):
+                for slot, index in zip(raw_slots, indices):
+                    for role_index, role in enumerate(manager.get_layer_buffer_roles(layer_id)):
+                        role_base = manager.impl.get_mem_pool_base_address(
+                            local_id, role, PageIndexMode.SHARED
+                        )
+                        assert (
+                            buffer[index, role_index].data_ptr()
+                            == role_base + 3 * slot * page_stride
+                        )
+
+        # Give each role and slot a distinct value. Writing an odd K/V slot
+        # must preserve the K-only page and both neighboring K/V slots.
+        for ordinal, slot in enumerate(raw_slots):
+            key_buffer[3 * slot, 0].fill_(10 + ordinal)
+        for ordinal, slot in enumerate(raw_slots):
+            kv_buffer[slot, 0].fill_(20 + ordinal)
+            kv_buffer[slot, 1].fill_(30 + ordinal)
+        for ordinal, slot in enumerate(raw_slots):
+            assert torch.all(key_buffer[3 * slot, 0] == 10 + ordinal)
+            assert torch.all(kv_buffer[slot, 0] == 20 + ordinal)
+            assert torch.all(kv_buffer[slot, 1] == 30 + ordinal)
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("grouped", [True, False], ids=["shared-table", "per-layer"])
+def test_dflash_block_tables_with_fp8_target_and_bf16_draft(
+    monkeypatch: pytest.MonkeyPatch, grouped: bool
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    if not grouped:
+        monkeypatch.setattr(KVCacheManagerV2, "_get_attention_op_pool_groups", lambda self: None)
+    torch.cuda.init()
+    target = KVCacheLayerSpec(
+        global_layer_id=0,
+        owner=KVCacheLayerOwner.TARGET,
+        dtype=DataType.FP8,
+        num_kv_heads=2,
+        head_dim=8,
+        buffer_roles=(Role.KEY, Role.VALUE),
+    )
+    # Equal byte sizes coalesce the FP8 target and BF16 draft pages, placing
+    # the draft's K buffer at a nonzero offset within each physical slot.
+    draft = replace(
+        target,
+        global_layer_id=1,
+        owner=KVCacheLayerOwner.DRAFT,
+        dtype=DataType.BF16,
+        num_kv_heads=1,
+    )
+    manager = KVCacheManagerV2(
+        KvCacheConfig(
+            max_gpu_total_bytes=16 << 20,
+            host_cache_size=0,
+            enable_block_reuse=False,
+            enable_swa_scratch_reuse=False,
+        ),
+        CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=target.num_kv_heads,
+        head_dim=target.head_dim,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=MAX_SEQ_LEN,
+        max_batch_size=2,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        dtype=DataType.FP8,
+        layer_specs=[target, draft],
+    )
+    try:
+        # Same-size pages share one physical pool: one shared table, or one per layer.
+        assert manager._use_per_layer_page_tables != grouped
+        assert manager.num_attention_op_pools == (1 if grouped else 2)
+        request_ids = [7, 9]
+        for request_id, num_blocks in zip(request_ids, (2, 3)):
+            cache = manager._create_kv_cache(request_id, None, None)
+            assert cache.resume(manager._stream.cuda_stream)
+            assert cache.resize(num_blocks * TOKENS_PER_BLOCK, 0)
+
+        worker = object.__new__(DFlashWorker)
+        worker._ctx_unified_cache = True
+        pool = worker._managed_ctx_pool(
+            manager, 1, draft.num_kv_heads, draft.head_dim, torch.bfloat16, 2
+        )
+        assert pool is not None
+        assert worker._init_ctx_block_tables(
+            manager, pool, len(request_ids), 1, draft.num_kv_heads, draft.head_dim, TOKENS_PER_BLOCK
+        )
+        # Per-layer tables carry the draft K buffer's offset; a shared one maps it.
+        assert (worker._ctx_block_offset > 0) != grouped
+
+        block_offsets = torch.empty(
+            (manager.num_attention_op_pools, len(request_ids), 2, manager.max_blocks_per_seq),
+            dtype=torch.int32,
+            device="cuda",
+        )
+        manager.copy_batch_block_offsets(
+            block_offsets, request_ids, beam_width=1, num_contexts=0, num_seqs=len(request_ids)
+        )
+        metadata = SimpleNamespace(kv_cache_block_offsets=block_offsets)
+        assert worker._refresh_ctx_block_tables(metadata, len(request_ids))
+
+        expected = manager.get_batch_cache_indices(request_ids, layer_idx=draft.global_layer_id)
+        for row, indices in enumerate(expected):
+            assert len(indices) == (2, 3)[row]
+            assert worker._ctx_block_tables[row, : len(indices)].tolist() == indices
+    finally:
+        manager.shutdown()
+
+
+def test_nvfp4_scale_indices_with_mixed_bf16_storage() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    nvfp4 = KVCacheLayerSpec(
+        global_layer_id=0,
+        owner=KVCacheLayerOwner.TARGET,
+        dtype=DataType.NVFP4,
+        num_kv_heads=4,
+        head_dim=128,
+        buffer_roles=(Role.KEY, Role.VALUE, Role.KEY_BLOCK_SCALE, Role.VALUE_BLOCK_SCALE),
+    )
+    bf16 = replace(
+        nvfp4,
+        global_layer_id=1,
+        owner=KVCacheLayerOwner.DRAFT,
+        dtype=DataType.BF16,
+        num_kv_heads=1,
+        buffer_roles=(Role.KEY, Role.VALUE),
+    )
+    manager = KVCacheManagerV2(
+        KvCacheConfig(
+            max_gpu_total_bytes=16 << 20,
+            host_cache_size=0,
+            enable_block_reuse=False,
+            enable_swa_scratch_reuse=False,
+        ),
+        CacheType.SELF,
+        num_layers=2,
+        num_kv_heads=4,
+        head_dim=128,
+        tokens_per_block=32,
+        max_seq_len=128,
+        max_batch_size=1,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        dtype=DataType.NVFP4,
+        layer_specs=[nvfp4, bf16],
+    )
+    try:
+        assert manager.num_pools == 1
+        (group,) = manager.impl.pool_group_descs
+        assert len(group.pools) == 3
+        assert group.num_slots > 1
+        slots = [1, int(group.num_slots) - 1]
+        for offset, (data_role, scale_role) in enumerate(
+            ((Role.KEY, Role.KEY_BLOCK_SCALE), (Role.VALUE, Role.VALUE_BLOCK_SCALE))
+        ):
+            data_converter = manager.impl.get_page_index_converter(0, data_role)
+            scale_converter = manager.impl.get_page_index_converter(0, scale_role)
+            pages = data_converter(slots, PageIndexMode.PER_LAYER)
+            assert pages == [2 * slot + offset for slot in slots]
+            assert scale_converter(slots, PageIndexMode.PER_LAYER) == pages
+
+            scale_base = manager.impl.get_mem_pool_base_address(
+                0, scale_role, PageIndexMode.PER_LAYER
+            )
+            scale_pool = next(pool for pool in group.pools if pool.base_address == scale_base)
+            page_bytes = manager.impl.get_page_stride(0, scale_role)
+            # Attention reuses data indices for scales, including at the final slot.
+            for slot, page in zip(slots, pages):
+                address = scale_base + page * page_bytes
+                assert address == scale_base + slot * scale_pool.slot_bytes + offset * page_bytes
+                assert address + page_bytes <= scale_base + group.num_slots * scale_pool.slot_bytes
+    finally:
+        manager.shutdown()
+
+
+def test_mixed_nvfp4_bf16_pool_pointer_views() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    bf16 = torch.empty((2, 1, 32, 128), dtype=torch.bfloat16, device="cuda")
+    nvfp4 = torch.empty((2, 1, 32, 64), dtype=torch.uint8, device="cuda")
+    scales = torch.empty((2, 1, 32, 8), dtype=torch.float8_e4m3fn, device="cuda")
+    pointers = torch.tensor(
+        [
+            [[nvfp4.data_ptr(), scales.data_ptr()], [0, 0]],
+            # A nonzero scale pointer must be ignored for the BF16 layer.
+            [[bf16.data_ptr(), scales.data_ptr()], [0, 0]],
+        ],
+        dtype=torch.int64,
+        device="cpu",
+    )
+    mapping = torch.tensor([[0, 0], [1, 0]], dtype=torch.int32, device="cpu")
+    block_offsets = torch.zeros((2, 1, 2, 1), dtype=torch.int32, device="cuda")
+    for table, layer_id, quant_mode, expected_data, expected_scales in (
+        (pointers, 1, 0, bf16, None),
+        (pointers, 0, int(QuantMode.NVFP4_KV_CACHE), nvfp4, scales),
+        (pointers[:, :, 0].contiguous(), 1, 0, bf16, None),
+    ):
+        data, blocks, block_scales = thop.build_trtllm_gen_kv_cache_metadata(
+            host_kv_cache_pool_pointers=table,
+            host_kv_cache_pool_mapping=mapping,
+            kv_cache_block_offsets=block_offsets,
+            layer_idx=layer_id,
+            num_kv_heads=1,
+            tokens_per_block=32,
+            head_dim=128,
+            kv_factor=2,
+            total_num_blocks=2,
+            kv_cache_quant_mode=quant_mode,
+            batch_start=0,
+            batch_size=1,
+            dtype=torch.bfloat16,
+        )
+        assert data.data_ptr() == expected_data.data_ptr()
+        assert data.shape == expected_data.shape
+        assert data.dtype == expected_data.dtype
+        assert blocks.data_ptr() == block_offsets[layer_id].data_ptr()
+        if expected_scales is None:
+            assert block_scales is None
+        else:
+            assert block_scales is not None
+            assert block_scales.data_ptr() == expected_scales.data_ptr()
+            assert block_scales.shape == expected_scales.shape
 
 
 def test_zero_size_filter_preserves_ssm_and_nonempty_extra_buffers() -> None:
@@ -986,6 +1530,7 @@ def test_prepare_context_cache_records_lookup_without_mutating_cursor(
     manager.is_estimating_kv_cache = False
     manager._has_cp_helix = False
     manager.kv_cache_map = {} if fresh_cache else {request.py_request_id: kv_cache}
+    manager._on_allocation_stream = set()
     manager._stream = SimpleNamespace(cuda_stream=Mock())
     manager._context_reuse_tokens = Mock(return_value=[10, 11, 12])
     manager._create_kv_cache = Mock(return_value=kv_cache)
@@ -1294,6 +1839,119 @@ def test_cold_codec_provider_receives_draft_role() -> None:
     )
 
     assert codec_provider.create_cold_page_codec.call_args.kwargs["is_draft"] is True
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "manager_dtype,layer_dtype",
+    [
+        (DataType.HALF, DataType.BF16),
+        (DataType.BF16, DataType.HALF),
+        (DataType.HALF, DataType.FP8),
+    ],
+)
+def test_cold_codec_provider_receives_layer_spec_dtype(
+    manager_dtype: DataType, layer_dtype: DataType
+) -> None:
+    codec_provider = Mock()
+    layer = KVCacheLayerSpec(
+        global_layer_id=0,
+        owner=KVCacheLayerOwner.TARGET,
+        dtype=layer_dtype,
+        num_kv_heads=1,
+        head_dim=1,
+        buffer_roles=(Role.KEY,),
+    )
+    manager, _ = _make_manager_for_cache_tier_test(
+        KvCacheConfig(max_gpu_total_bytes=16 << 20),
+        [Mock()],
+        cold_page_codec_provider=codec_provider,
+        dtype=manager_dtype,
+        layer_specs=[layer],
+    )
+
+    assert manager.dtype == manager_dtype
+    codec_provider.create_cold_page_codec.assert_called_once()
+    assert codec_provider.create_cold_page_codec.call_args.kwargs["runtime_dtype"] == layer_dtype
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("manager_dtype", [DataType.HALF, DataType.BF16])
+def test_cold_codec_provider_receives_legacy_manager_dtype(manager_dtype: DataType) -> None:
+    codec_provider = Mock()
+    _make_manager_for_cache_tier_test(
+        KvCacheConfig(max_gpu_total_bytes=16 << 20),
+        [Mock()],
+        cold_page_codec_provider=codec_provider,
+        dtype=manager_dtype,
+    )
+
+    codec_provider.create_cold_page_codec.assert_called_once()
+    assert codec_provider.create_cold_page_codec.call_args.kwargs["runtime_dtype"] == manager_dtype
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "layer_dtypes", [(DataType.BF16, DataType.HALF), (DataType.BF16, DataType.FP8)]
+)
+def test_cold_codec_provider_rejects_mixed_layer_spec_dtypes(
+    layer_dtypes: tuple[DataType, DataType],
+) -> None:
+    codec_provider = Mock()
+    layer_specs = [
+        KVCacheLayerSpec(
+            global_layer_id=layer_id,
+            owner=KVCacheLayerOwner.TARGET,
+            dtype=layer_dtype,
+            num_kv_heads=1,
+            head_dim=1,
+            buffer_roles=(Role.KEY,),
+        )
+        for layer_id, layer_dtype in enumerate(layer_dtypes)
+    ]
+    with pytest.raises(NotImplementedError, match="mixed-dtype KV-cache layer specs"):
+        _make_manager_for_cache_tier_test(
+            KvCacheConfig(max_gpu_total_bytes=16 << 20),
+            [Mock()],
+            cold_page_codec_provider=codec_provider,
+            layer_specs=layer_specs,
+        )
+
+    codec_provider.create_cold_page_codec.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_cold_codec_provider_keeps_draft_layers_lossless() -> None:
+    """A drafter's layers may differ in dtype from the target's: they stay lossless."""
+    codec_provider = Mock()
+    layer_specs = [
+        KVCacheLayerSpec(
+            global_layer_id=layer_id,
+            owner=owner,
+            dtype=layer_dtype,
+            num_kv_heads=1,
+            head_dim=1,
+            buffer_roles=(Role.KEY,),
+        )
+        for layer_id, (owner, layer_dtype) in enumerate(
+            [
+                (KVCacheLayerOwner.TARGET, DataType.FP8),
+                (KVCacheLayerOwner.TARGET, DataType.FP8),
+                (KVCacheLayerOwner.DRAFT, DataType.BF16),
+            ]
+        )
+    ]
+    _make_manager_for_cache_tier_test(
+        KvCacheConfig(max_gpu_total_bytes=16 << 20),
+        [Mock()],
+        cold_page_codec_provider=codec_provider,
+        layer_specs=layer_specs,
+    )
+
+    codec_provider.create_cold_page_codec.assert_called_once()
+    kwargs = codec_provider.create_cold_page_codec.call_args.kwargs
+    assert kwargs["runtime_dtype"] == DataType.FP8
+    assert kwargs["lossless_layers"] == frozenset({2})
 
 
 def test_extra_tokens_are_in_context_capacity() -> None:
@@ -1608,6 +2266,7 @@ class _ContextRequest:
     context_current_position: int = 0
     py_connector_served_position: int = 0
     py_num_connector_matched_tokens: int = 0
+    py_connector_allocation_reported: bool = False
     prepopulated_prompt: tuple[int, int] | None = None
     multimodal_hashes: None = None
     multimodal_positions: None = None
@@ -2472,8 +3131,12 @@ def _make_admission_manager(
     manager.is_estimating_kv_cache = is_estimating_kv_cache
     manager._spec_recompute_tail = 0
     manager._disagg_transfer_overwrites_whole_cached_prefix = lambda: overwrites_whole_cached_prefix
+    manager._allocation_stream = None
+    manager._on_allocation_stream = set()
+    manager._allocation_ready = {}
     manager._resume_and_restore = lambda _req_id, _kv_cache: True
     kv_cache = SimpleNamespace(
+        is_active=False,
         num_committed_tokens=7,
         enable_swa_scratch_reuse=True,
         drop_cached_token_attribution=Mock(),
@@ -2668,6 +3331,8 @@ def _index_mapper_capacity_for(
     is_disagg: bool = False,
     num_reserved_index_slots: int = 1,
     disable_overlap_scheduler: bool = True,
+    prefetch_requests: str = "",
+    prioritize_first_token: str = "",
 ) -> tuple[int, int, int]:
     """Construct a manager and return the three sizes it derives.
 
@@ -2678,6 +3343,11 @@ def _index_mapper_capacity_for(
     would be an out-of-bounds write. The third is the published admission bound
     that ``validate_seq_slot_pool_covers_admission`` checks the seat pool against
     at startup, and it is the capacity minus the reserved dummy slots.
+
+    ``prefetch_requests`` and ``prioritize_first_token`` are the values of
+    ``TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS`` and
+    ``TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN`` during construction; both are
+    pinned (unset by default) so an exported value cannot change the result.
     """
     module = "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2"
     fake_impl = Mock()
@@ -2701,7 +3371,12 @@ def _index_mapper_capacity_for(
         # Pin both diagnostics off: the guard page would add an index slot.
         patch.dict(
             os.environ,
-            {"TRTLLM_KV_GUARD_PAGE": "", "TRTLLM_KV_FRESH_PAGE_FILL": ""},
+            {
+                "TRTLLM_KV_GUARD_PAGE": "",
+                "TRTLLM_KV_FRESH_PAGE_FILL": "",
+                "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS": prefetch_requests,
+                "TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN": prioritize_first_token,
+            },
         ),
         patch(f"{module}.IndexMapper") as index_mapper_cls,
         patch(f"{module}.KVCacheManagerPy", Mock(return_value=fake_impl)),
@@ -2787,6 +3462,57 @@ def test_index_mapper_capacity_covers_the_overlapping_cohorts(
     assert capacity == expected
     assert page_table_capacity == expected
     assert max_admissible_sequences == expected - reserved
+
+
+# (max_batch_size, pp_size, disable_overlap_scheduler, is_disagg, prefetch,
+#  prioritize_first_token, expected capacity) with one reserved slot.
+#
+# TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS=N adds N leases on top of the formula
+# above, for a non-PP disaggregated manager only.
+_PREFETCH_INDEX_MAPPER_CAPACITY_CASES = [
+    pytest.param(2, 1, False, True, "1", "", 6, id="disagg_overlap_on_n1"),
+    pytest.param(2, 1, True, True, "2", "", 7, id="disagg_overlap_off_n2"),
+    pytest.param(1, 1, False, True, "1", "", 4, id="disagg_b1_n1"),
+    pytest.param(2, 1, False, True, "0", "", 5, id="disagg_n0_unchanged"),
+    pytest.param(2, 1, False, False, "1", "", 5, id="aggregated_unchanged"),
+    pytest.param(2, 4, True, True, "1", "", 17, id="pp4_disagg_unchanged"),
+    # The scheduler option that lets a first-token request go ahead of a
+    # running decode turns prefetch off, here as in the seat pool.
+    pytest.param(2, 1, False, True, "1", "1", 5, id="prioritize_first_token_unchanged"),
+]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "max_batch_size,pp_size,disable_overlap_scheduler,is_disagg,prefetch,prioritize,expected",
+    _PREFETCH_INDEX_MAPPER_CAPACITY_CASES,
+)
+def test_index_mapper_capacity_adds_the_disagg_gen_prefetch_leases(
+    max_batch_size: int,
+    pp_size: int,
+    disable_overlap_scheduler: bool,
+    is_disagg: bool,
+    prefetch: str,
+    prioritize: str,
+    expected: int,
+) -> None:
+    capacity, page_table_capacity, max_admissible_sequences = _index_mapper_capacity_for(
+        max_batch_size=max_batch_size,
+        pp_size=pp_size,
+        is_disagg=is_disagg,
+        disable_overlap_scheduler=disable_overlap_scheduler,
+        prefetch_requests=prefetch,
+        prioritize_first_token=prioritize,
+    )
+    assert capacity == expected
+    assert page_table_capacity == expected
+    assert max_admissible_sequences == expected - 1
+
+
+@pytest.mark.cpu_only
+def test_index_mapper_rejects_an_invalid_prefetch_setting() -> None:
+    with pytest.raises(ValueError, match="TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS"):
+        _index_mapper_capacity_for(max_batch_size=2, is_disagg=True, prefetch_requests="-1")
 
 
 @pytest.mark.parametrize(
@@ -2902,6 +3628,7 @@ def _make_fresh_fill_manager(
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     manager = object.__new__(KVCacheManagerV2)
     manager._fresh_page_fill = fill_value
+    manager.layer_specs = None
     manager._fresh_pages_filled = {}
     manager._fresh_fill_announced = True
     manager.kv_cache_map = {1: kv_cache}
@@ -3197,6 +3924,7 @@ def test_warmup_zeroing_preserves_guard_page(monkeypatch: pytest.MonkeyPatch) ->
 
     manager = object.__new__(KVCacheManagerV2)
     manager.layer_offsets = {0: 0}
+    manager.layer_specs = None
     manager.layer_to_pool_mapping_dict = {0: 0}
     manager.get_buffers = lambda layer_idx, kv_layout="NHD": buffer
     manager._guard_page_by_layer = {0: guard_page}
@@ -3378,3 +4106,181 @@ def test_window_crossing_survives_unreadable_page_indices(monkeypatch) -> None:
 
     assert len(fake_logger.messages) == 1
     assert "unavailable" in fake_logger.messages[0]
+
+
+@pytest.mark.parametrize(
+    "target_dtype,target_layers,draft_windows",
+    [
+        (DataType.BF16, 2, [None]),
+        (DataType.FP8, 2, [None]),
+        (DataType.FP8, 3, [128]),
+        (DataType.BF16, 2, [128]),
+    ],
+    ids=["bf16_same_window", "fp8_same_window", "fp8_windowed_draft", "bf16_windowed_draft"],
+)
+def test_storage_pool_group_count_matches_manager(
+    target_dtype, target_layers, draft_windows
+) -> None:
+    """The estimator's pool-group count is what the manager creates."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    target = KVCacheLayerSpec(
+        global_layer_id=0,
+        owner=KVCacheLayerOwner.TARGET,
+        dtype=target_dtype,
+        num_kv_heads=8,
+        head_dim=128,
+        buffer_roles=(Role.KEY, Role.VALUE),
+    )
+    layer_specs = [replace(target, global_layer_id=i) for i in range(target_layers)]
+    layer_specs += [
+        replace(
+            target,
+            global_layer_id=target_layers + i,
+            owner=KVCacheLayerOwner.DRAFT,
+            dtype=DataType.BF16,
+            sliding_window_size=window,
+        )
+        for i, window in enumerate(draft_windows)
+    ]
+    kv_cache_config = KvCacheConfig(
+        enable_block_reuse=False,
+        max_gpu_total_bytes=64 << 20,
+        host_cache_size=0,
+        enable_swa_scratch_reuse=False,
+    )
+    manager = KVCacheManagerV2(
+        kv_cache_config,
+        CacheType.SELF,
+        num_layers=len(layer_specs),
+        num_kv_heads=8,
+        head_dim=128,
+        tokens_per_block=32,
+        max_seq_len=1024,
+        max_batch_size=2,
+        max_num_tokens=128,
+        mapping=Mapping(),
+        dtype=target_dtype,
+        layer_specs=layer_specs,
+    )
+    try:
+        assert _get_num_storage_pool_groups(layer_specs, 32) == len(manager.impl.pool_group_descs)
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("disagg", [False, True], ids=["aggregated", "disaggregated"])
+def test_shared_draft_pages_cover_the_drafter_block_after_a_decode_resize(disagg: bool) -> None:
+    """The drafter appends its block after the context, so its pages must reach it.
+
+    After a decode step accepts every draft token the context is ``prompt + K +
+    1`` long and the drafter's block follows it. The prompt is chosen so that
+    this furthest write is the first position of a third page.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    max_draft_len = 7
+    block_width = max_draft_len + 1
+    tokens_per_block = 32
+    prompt_len = 49
+    target = KVCacheLayerSpec(
+        global_layer_id=0,
+        owner=KVCacheLayerOwner.TARGET,
+        dtype=DataType.FP8,
+        num_kv_heads=8,
+        head_dim=128,
+        buffer_roles=(Role.KEY, Role.VALUE),
+    )
+    draft_layer = 2
+    layer_specs = [
+        target,
+        replace(target, global_layer_id=1),
+        replace(
+            target, global_layer_id=draft_layer, owner=KVCacheLayerOwner.DRAFT, dtype=DataType.BF16
+        ),
+    ]
+    manager = KVCacheManagerV2(
+        KvCacheConfig(
+            enable_block_reuse=False,
+            max_gpu_total_bytes=64 << 20,
+            host_cache_size=0,
+            enable_swa_scratch_reuse=False,
+        ),
+        CacheType.SELF,
+        num_layers=len(layer_specs),
+        num_kv_heads=8,
+        head_dim=128,
+        tokens_per_block=tokens_per_block,
+        max_seq_len=1024,
+        max_batch_size=2,
+        mapping=Mapping(),
+        dtype=DataType.FP8,
+        layer_specs=layer_specs,
+        spec_config=DFlashDecodingConfig(max_draft_len=max_draft_len, speculative_model="draft"),
+        vocab_size=4096,
+        enable_stats=False,
+    )
+    request = _ContextRequest(
+        1,
+        list(range(prompt_len)),
+        prompt_len,
+        "conversation",
+        use_conversation_params=False,
+        is_disagg_generation_init_state=disagg,
+    )
+    try:
+        if disagg:
+            request.py_draft_tokens = []
+            request.is_disagg_generation_transmission_complete = False
+            request.context_phase_params = None
+            assert manager.prepare_disagg_gen_init(request)
+            request.is_disagg_generation_init_state = False
+        else:
+            _run_context(manager, request)
+        generation = SimpleNamespace(
+            py_request_id=request.py_request_id,
+            py_beam_width=1,
+            py_draft_tokens=[0] * max_draft_len,
+            state=LlmRequestState.GENERATION_IN_PROGRESS,
+            is_dummy_request=False,
+            is_disagg_generation_transmission_complete=False,
+            context_phase_params=None,
+            max_beam_num_tokens=prompt_len + 1,
+        )
+        assert manager.try_allocate_generation(generation)
+
+        furthest_write_end = prompt_len + max_draft_len + 1 + block_width
+        pages = manager.get_batch_cache_indices([request.py_request_id], layer_idx=draft_layer)[0]
+        assert len(pages) * tokens_per_block >= furthest_write_end
+    finally:
+        manager.free_resources(request)
+        manager.shutdown()
+
+
+def test_cost_headroom_counts_the_drafter_block_only_for_shared_layers() -> None:
+    """The budget charges the allocation headroom, not the position-side count."""
+    from tensorrt_llm._torch.speculative import get_num_extra_kv_tokens
+
+    max_draft_len = 7
+    spec_config = DFlashDecodingConfig(max_draft_len=max_draft_len, speculative_model="draft")
+    target = KVCacheLayerSpec(
+        global_layer_id=0,
+        owner=KVCacheLayerOwner.TARGET,
+        dtype=DataType.BF16,
+        num_kv_heads=8,
+        head_dim=128,
+        buffer_roles=(Role.KEY, Role.VALUE),
+    )
+    draft = replace(target, global_layer_id=1, owner=KVCacheLayerOwner.DRAFT)
+
+    _, own = _get_generation_kv_capacity(spec_config, is_draft=False, layer_specs=[target])
+    _, shared = _get_generation_kv_capacity(
+        spec_config, is_draft=False, layer_specs=[target, draft]
+    )
+
+    # The block is K + 1 = 8 wide against K - 1 = 6 extra positions.
+    assert shared - own == (max_draft_len + 1) - (max_draft_len - 1)
+    assert _get_kv_alloc_extra_tokens(spec_config, [target, draft]) == max_draft_len + 1
+    assert get_num_extra_kv_tokens(spec_config) == max_draft_len - 1

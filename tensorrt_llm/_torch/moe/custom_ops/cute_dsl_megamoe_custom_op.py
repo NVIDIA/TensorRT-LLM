@@ -524,6 +524,7 @@ def _megamoe_problem_key(
     combine_format: str,
     swiglu_alpha: Optional[float] = None,
     swiglu_beta: Optional[float] = None,
+    skip_topk_reduce: bool = False,
 ) -> Tuple:
     return (
         int(sm_version),
@@ -543,6 +544,7 @@ def _megamoe_problem_key(
         str(combine_format),
         None if swiglu_alpha is None else float(swiglu_alpha),
         None if swiglu_beta is None else float(swiglu_beta),
+        bool(skip_topk_reduce),
     )
 
 
@@ -1694,7 +1696,30 @@ if IS_MEGAMOE_OP_AVAILABLE:
         else:
             _evict_latched_tuning_workspaces()
 
-    def query_megamoe_kernel_properties(
+    def reset_megamoe_workspace_state() -> None:
+        """TEST/BENCH ONLY: drop ALL process-global MegaMoE workspace state.
+
+        PRECONDITION: every CUDA graph that replayed a MegaMoE launch is
+        destroyed and nothing will launch on the dropped workspaces. Fence /
+        captured-ptr sets are cleared TOGETHER with the buffer caches (stale
+        entries on recycled addresses would ABA-skip the fence or false-positive
+        the capture guard). Must run in lockstep on ALL EP ranks.
+        """
+        global _ACTIVE_MEGAMOE_PROFILING_SCRATCH
+        global _ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY
+        global _MEGAMOE_GRAPH_CAPTURE_SEEN
+        _ACTIVE_MEGAMOE_PROFILING_SCRATCH = None
+        _ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY = None
+        _MEGAMOE_PROFILING_SCRATCH_CACHE.clear()
+        _MEGAMOE_SYMM_PROVIDER_CACHE.clear()
+        _MEGAMOE_LOCAL_WORKSPACE_CACHE.clear()
+        _MEGAMOE_TUNING_WORKSPACE_KEYS.clear()
+        _MEGAMOE_FENCED_KEYS.clear()
+        _MEGAMOE_FENCED_KEY_WS_REFS.clear()
+        _MEGAMOE_CAPTURED_SHARED_PTRS.clear()
+        _MEGAMOE_GRAPH_CAPTURE_SEEN = False
+
+    def _probe_megamoe_default_kernel(
         *,
         world_size: int,
         num_topk: int,
@@ -1712,8 +1737,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
         situ_linear_beta: Optional[float] = None,
         in_kernel_fc2_reduce: bool = False,
         combine_format: str = "bf16",
-    ) -> Tuple[int, bool]:
-        """Probe workspace size and direct-input support of the default kernel."""
+    ):
+        """Construct (host-only, no compile) the kernel the runtime would
+        launch for this problem, for workspace-layout / size probing."""
 
         sm_version = get_sm_version()
         use_default_tactic = tactic is None
@@ -1825,8 +1851,125 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # The probe MUST build the SAME kernel that runs (same combine_format):
         # otherwise the provider carves an undersized shared region and the
         # combine staging writes OOB (single-rank IMA; EP>1 looks like a hang).
+        return probe
+
+    def query_megamoe_kernel_properties(**probe_kwargs) -> Tuple[int, bool]:
+        """Probe workspace size and direct-input support of the default kernel.
+
+        Accepts :func:`_probe_megamoe_default_kernel` keyword arguments.
+        """
+        probe = _probe_megamoe_default_kernel(**probe_kwargs)
         _, shared_bytes = probe.get_workspace_sizes()
         return int(shared_bytes), isinstance(probe, RubinInferenceGenphaseMegaMoE)
+
+    def query_megamoe_shared_workspace_bytes(
+        *,
+        world_size: int,
+        num_topk: int,
+        num_experts_per_rank: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        expand_intermediate_size_per_partition: int,
+        max_tokens_per_rank: int,
+        tactic: Optional[Tuple] = None,
+        apply_topk_in_fc1: bool = True,
+        gate_up_clamp: Optional[float] = None,
+        act_alpha: Optional[float] = None,
+        act_beta: Optional[float] = None,
+        in_kernel_fc2_reduce: bool = False,
+        combine_format: str = "bf16",
+    ) -> int:
+        """Shared-workspace byte count usable for ANY topk-application route
+        of this problem shape.
+
+        TEST/BENCH sizing helper (the backend uses
+        :func:`query_megamoe_kernel_properties`, which sizes for its one
+        fixed route). Callers of this helper allocate ONE buffer and launch
+        both ``apply_topk_in_fc1`` routes over it, but the kernel registers
+        its ``fc1_topk_scores`` plane in the SHARED workspace only when
+        folding, so the two routes need different byte counts: return the
+        max over both so neither launch overruns (the kernel only ever
+        addresses its own leading layout; an oversized tail is inert).
+        A route that is not constructible for this config just drops out of
+        the max.
+        """
+
+        def _shared_bytes(fold: bool) -> int:
+            probe = _probe_megamoe_default_kernel(
+                world_size=world_size,
+                num_topk=num_topk,
+                num_experts_per_rank=num_experts_per_rank,
+                hidden_size=hidden_size,
+                intermediate_size_per_partition=intermediate_size_per_partition,
+                expand_intermediate_size_per_partition=expand_intermediate_size_per_partition,
+                max_tokens_per_rank=max_tokens_per_rank,
+                tactic=tactic,
+                apply_topk_in_fc1=fold,
+                gate_up_clamp=gate_up_clamp,
+                situ_beta=act_alpha,
+                situ_linear_beta=act_beta,
+                in_kernel_fc2_reduce=in_kernel_fc2_reduce,
+                combine_format=combine_format,
+            )
+            _, shared = probe.get_workspace_sizes()
+            return int(shared)
+
+        nbytes = _shared_bytes(bool(apply_topk_in_fc1))
+        try:
+            nbytes = max(nbytes, _shared_bytes(not apply_topk_in_fc1))
+        except ValueError:
+            pass
+        return nbytes
+
+    def query_megamoe_combine_quant_region(
+        *,
+        world_size: int,
+        num_topk: int,
+        num_experts_per_rank: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        expand_intermediate_size_per_partition: int,
+        max_tokens_per_rank: int,
+        combine_format: str = "bf16",
+    ) -> Tuple[int, int]:
+        """Return ``(byte_offset, byte_size)`` of the per-topk combine staging
+        (the kernel's ``pre_reduced_activation`` plane) inside the shared
+        workspace.
+
+        Deferred finalize (``skip_topk_reduce``) exposes this region to the
+        caller as a ``(max_tokens_per_rank, num_topk, hidden)`` torch view.
+        The region offset is tactic-invariant for a fixed route (every
+        workspace region depends only on world_size / num_experts_per_rank /
+        num_topk / max_tokens_per_rank / hidden / combine_format -- see
+        ``DeviceWorkspace.finalize``), so a default-tactic probe kernel
+        yields the offsets of every deferred launch. The probe pins the
+        deferred route explicitly: form-A only (form-B,
+        ``in_kernel_fc2_reduce``, never materializes the plane) and
+        ``apply_topk_in_fc1=False`` (folding adds a shared
+        ``fc1_topk_scores`` plane that would shift this offset; the backend
+        forces the non-folding route whenever deferred finalize is on).
+        """
+        if combine_format != "bf16":
+            raise ValueError(
+                f"deferred finalize exposes the combine staging undequantized "
+                f"and therefore requires the bf16 combine format; got "
+                f"{combine_format!r}."
+            )
+        probe = _probe_megamoe_default_kernel(
+            world_size=world_size,
+            num_topk=num_topk,
+            num_experts_per_rank=num_experts_per_rank,
+            hidden_size=hidden_size,
+            intermediate_size_per_partition=intermediate_size_per_partition,
+            expand_intermediate_size_per_partition=expand_intermediate_size_per_partition,
+            max_tokens_per_rank=max_tokens_per_rank,
+            apply_topk_in_fc1=False,
+            in_kernel_fc2_reduce=False,
+            combine_format=combine_format,
+        )
+        region_name = probe.token_comm.pre_reduced_activation_region
+        workspace = probe._device_workspace
+        return int(workspace.offset(region_name)), int(workspace.nbytes(region_name))
 
     def _megamoe_autotune_num_tokens(shapes: List[torch.Size]) -> int:
         """Shape-derivation rule: the activation token count (input[0] dim0)
@@ -1879,6 +2022,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             situ_linear_beta: Optional[float] = None,
             in_kernel_fc2_reduce: bool = False,
             combine_format: str = "bf16",
+            skip_topk_reduce: bool = False,
             tactic_autotune: bool = False,
         ) -> None:
             super().__init__()
@@ -1928,6 +2072,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # combine wire format: bf16 / 32e4m3xe8m0 (fp8) / 16e2m1xbf16 (fp4);
             # quantized changes the shared_workspace size, so part of unique_id.
             self.combine_format = str(combine_format)
+            # Deferred finalize: skip the standalone TopkReduce and leave the
+            # per-(token, topk) combine_quant staging as the kernel's output.
+            # Codegen-time (changes the launch graph) -> part of unique_id, so
+            # deferred and default runs never share compiled kernels/tactics.
+            self.skip_topk_reduce = bool(skip_topk_reduce)
             # Tactic-autotune opt-in (default OFF). Does NOT change the
             # generated kernel, so deliberately EXCLUDED from unique_id /
             # _tactic_cache_key: opted-in and opted-out runs share caches.
@@ -1958,6 +2107,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 situ_linear_beta=self.situ_linear_beta,
                 in_kernel_fc2_reduce=self.in_kernel_fc2_reduce,
                 combine_format=self.combine_format,
+                skip_topk_reduce=self.skip_topk_reduce,
             )
 
         def get_valid_tactics(
@@ -2195,6 +2345,15 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 apply_topk_in_fc1=self.apply_topk_in_fc1,
                 swiglu_alpha=self.swiglu_alpha,
                 swiglu_beta=self.swiglu_beta,
+                # ``skip_topk_reduce`` is deliberately NOT forwarded: the
+                # cutedsl_megamoe kernels have no such knob, so a deferred
+                # launch runs the same form-A kernel, reduce included. The
+                # deferred contract still holds -- the separate TopkReduce
+                # only READS the pre-reduced plane the caller consumes (see
+                # query_megamoe_combine_quant_region) -- at the cost of a
+                # redundant reduce + combine_output write. The flag splits
+                # unique_id so deferred and default runs never share tactics
+                # or workspaces.
                 gate_up_clamp=self.gate_up_clamp,
                 situ_beta=self.situ_beta,
                 situ_linear_beta=self.situ_linear_beta,
@@ -2546,6 +2705,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         act_beta: Optional[float] = None,
         in_kernel_fc2_reduce: bool = False,
         combine_format: str = "bf16",
+        skip_topk_reduce: bool = False,
         tactic_autotune: bool = False,
         num_tokens: int = -1,
     ) -> None:
@@ -2570,6 +2730,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
         accumulation order). Both write ``combine_output`` with shape
         ``(T, 1, hidden)``. Perf knobs come from the tactic, not op
         arguments.
+
+        ``skip_topk_reduce`` (deferred finalize, form-A + bf16 wire only)
+        drops the TopkReduce tail: ``combine_output`` is left untouched and
+        the caller consumes the per-(token, topk) ``combine_quant`` staging
+        inside ``shared_workspace`` directly (locate it with
+        :func:`query_megamoe_combine_quant_region`).
 
         ``act_alpha`` / ``act_beta`` select the activation: both None
         runs SwiGLU, both set runs SiTU with the gate-side and linear-side
@@ -2607,6 +2773,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             situ_linear_beta=act_beta,
             in_kernel_fc2_reduce=in_kernel_fc2_reduce,
             combine_format=combine_format,
+            skip_topk_reduce=skip_topk_reduce,
             tactic_autotune=tactic_autotune,
         )
         inputs = [
@@ -2723,6 +2890,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         act_beta: Optional[float] = None,
         in_kernel_fc2_reduce: bool = False,
         combine_format: str = "bf16",
+        skip_topk_reduce: bool = False,
         tactic_autotune: bool = False,
         num_tokens: int = -1,
     ) -> None:

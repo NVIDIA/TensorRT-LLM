@@ -1582,6 +1582,48 @@ def main(*,
 
     if install:
         install_editable_package(venv_python)
+        apply_flashinfer_patches(str(venv_python))
+
+
+# apply-flashinfer-patches.py exits with this when FlashInfer is not installed
+# for the interpreter it ran under, which is the one outcome that is not a
+# failure. Every other non-zero exit means the headers are not what the build
+# thinks they are.
+FLASHINFER_ABSENT = 4
+
+
+def apply_flashinfer_patches(python: str):
+    """Re-apply the in-tree FlashInfer header patches after an install.
+
+    FlashInfer compiles its attention kernels from headers that ship inside the
+    installed package, so the fixes in ``flashinfer-patches`` live in that
+    package rather than in this tree, and any install that (re)places FlashInfer
+    reverts them. Running this here is what keeps them from silently
+    disappearing. The script is idempotent and drops the compiled-kernel cache
+    only when it actually changes a header.
+
+    A missing or unimportable FlashInfer is not a build failure -- plenty of
+    builds never install it -- so that case reports and moves on. Anything else
+    fails the build: patch applies a hunk at a time, so a rejected patch leaves
+    some headers stock and others changed, and a build that reported success
+    over that would ship kernels nobody can account for.
+    """
+    script = Path(__file__).resolve(
+    ).parent.parent / "flashinfer-patches" / "apply-flashinfer-patches.py"
+    if not script.is_file():
+        raise RuntimeError(
+            f"{script} is missing, so this build cannot apply the FlashInfer "
+            f"header patches it is supposed to carry")
+    done = run(f'"{python}" "{script}"', shell=True, check=False)
+    if done.returncode == FLASHINFER_ABSENT:
+        print("FlashInfer is not installed; its header patches were skipped.")
+        return
+    if done.returncode != 0:
+        raise RuntimeError(
+            f"applying the FlashInfer header patches failed "
+            f"(rc={done.returncode}). The installed headers may be half "
+            f"patched; '{script} --check' reports the state and '--revert' "
+            f"restores the stock text. See {script.parent}/README.md")
 
 
 def add_arguments(parser: ArgumentParser):
