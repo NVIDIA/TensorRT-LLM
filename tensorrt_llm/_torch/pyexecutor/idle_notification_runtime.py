@@ -399,7 +399,11 @@ def _zmq_queue_limits() -> dict[int, int]:
 
     A follower's bound queue accepts a new peer whenever the leader's
     connection is down, and ZeroMqQueue checks a frame's HMAC only when it is
-    read, so the limits bound what any peer can queue there. The leader puts
+    read. The limits bound each frame's size and the number of whole messages
+    queued, not a multipart message, which ZeroMQ queues frame by frame until it
+    is complete: a peer without the key that reaches a follower's listener can
+    grow its queue with one unending message, and HMAC rejects a message only
+    once it is complete. The leader puts
     one frame at a time on a follower's queue: the setup hello, then one notice
     per idle epoch, each fenced by the next idle vote's allgather. One queued
     frame therefore holds every legitimate backlog. The largest legitimate
