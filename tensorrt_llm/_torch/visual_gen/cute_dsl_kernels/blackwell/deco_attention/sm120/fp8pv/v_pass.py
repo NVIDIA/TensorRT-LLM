@@ -101,6 +101,7 @@ def _vscan_gs(
     SK: Int32,
     H: Int32,
     VP: Int32,
+    head_groups: cutlass.Constexpr,
     cta: Int32,
     ncta: Int32,
     tid: Int32,
@@ -109,7 +110,7 @@ def _vscan_gs(
 ):
     """Scan all of V for max|v - vbar|, grid-stride, and write slot cta.
     Item = (batch, tile, head, 8-channel chunk, 16-key group), the 8 groups of a tile in lanes 8 j .. 8 j + 7: a warp
-    takes 32 consecutive items, so its lanes run the same iterations."""
+    takes 32 consecutive items, so its lanes run the same iterations. head_groups: as in stage_rows."""
     T = (SK + 127) >> 7
     nitems = B * T * H * 128
     mx = Float32(0.0)
@@ -124,7 +125,9 @@ def _vscan_gs(
         k0 = tt * 128 + 16 * grp
         nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk)
-        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hh, SK, VP) + Int64(cc * 16)
+        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hh // head_groups, SK, VP) + Int64(
+            cc * 16
+        )
         # with lengths: a tile without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or tt * 128 < nk
         if live:
@@ -185,6 +188,7 @@ def _vpass(
     SK: Int32,
     H: Int32,
     VP: Int32,
+    head_groups: cutlass.Constexpr,
     T: Int32,
     ntiles: Int32,
     pid: Int32,
@@ -204,6 +208,7 @@ def _vpass(
         SK,
         H,
         VP,
+        head_groups,
         T,
         ntiles,
         tid,
@@ -253,9 +258,11 @@ def basis_kernel(
     *,
     rank: cutlass.Constexpr,
     separate: cutlass.Constexpr,
+    head_groups: cutlass.Constexpr,
 ):
     """Run the basis launch of the FP8-PV kernel: basis_cta with the scan and the pass of the smoothed V. ut_q_p,
-    ut_k_p, those from rows_q_p to weight_k, rows_mode, rank and separate: the arguments of its eigenproblems."""
+    ut_k_p, those from rows_q_p to weight_k, rows_mode, rank and separate: the arguments of its eigenproblems.
+    head_groups: the Q heads per head of k and v, which hold H / head_groups heads (_eig, stage_rows)."""
     basis_cta(
         q_p,
         k_p,
@@ -272,7 +279,9 @@ def basis_kernel(
         (ut_q_p, ut_k_p, rows_q_p, rows_k_p, NQ, NK, neig, weight_q, weight_k, rows_mode),
         grams,
         FUSED,
-        lambda cta, tid, sb: _vscan_gs(v_p, vmax_p, B, SK, H, VP, cta, nspare, tid, sb, lens_p),
+        lambda cta, tid, sb: _vscan_gs(
+            v_p, vmax_p, B, SK, H, VP, head_groups, cta, nspare, tid, sb, lens_p
+        ),
         # thread = (8-channel chunk, 16-key group), the groups of a chunk in lanes 8 j .. 8 j + 7
         lambda ntiles, tid, sb: vscan_tiles(
             v_p,
@@ -280,6 +289,7 @@ def basis_kernel(
             SK,
             H,
             VP,
+            head_groups,
             T,
             ntiles,
             tid,
@@ -289,11 +299,27 @@ def basis_kernel(
             _tile_fold,
         ),
         lambda ntiles, pid, tid, sb: _vpass(
-            v_p, v8_p, vmean_p, v8s_p, flags_p, done_p, SK, H, VP, T, ntiles, pid, tid, sb, lens_p
+            v_p,
+            v8_p,
+            vmean_p,
+            v8s_p,
+            flags_p,
+            done_p,
+            SK,
+            H,
+            VP,
+            head_groups,
+            T,
+            ntiles,
+            pid,
+            tid,
+            sb,
+            lens_p,
         ),
         lens_p,
         rank,
         separate,
+        head_groups,
     )
 
 
@@ -313,10 +339,12 @@ def v_kernel(
     nitems: Int32,
     ncta: Int32,
     lens_p,
+    *,
+    head_groups: cutlass.Constexpr,
 ):
     """Run the V pass as its own launch, one 128-key tile of one (batch, head) per iteration; lens_p as in _vpass.
     Thread = (16-key group, 8-channel chunk), the groups of the tile in lanes 8 j .. 8 j + 7: 16 x 16 bytes
-    per thread."""
+    per thread. head_groups: as in stage_rows."""
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
     smem = SmemAllocator()
@@ -344,7 +372,7 @@ def v_kernel(
         nk = valid_len(lens_p, bb, SK)
         cnt = cnt_s if cutlass.const_expr(lens_p is None) else key_count(k0, nk)
         kb = cutlass.min(k0, SK - 1)
-        base = tok_addr(v_p, bb, kb, hh, SK, VP) + Int64(cc * 16)
+        base = tok_addr(v_p, bb, kb, hh // head_groups, SK, VP) + Int64(cc * 16)
         live = cutlass.const_expr(lens_p is None) or tile * 128 < nk
         if live:
             wv = cute.make_rmem_tensor((64,), Uint32)

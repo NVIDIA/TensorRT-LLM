@@ -150,6 +150,7 @@ def _vscan_gs(
     SK: Int32,
     H: Int32,
     VP: Int32,
+    head_groups: cutlass.Constexpr,
     cta: Int32,
     ncta: Int32,
     tid: Int32,
@@ -157,7 +158,7 @@ def _vscan_gs(
     lens_p,
 ):
     """max|v - vbar| over all of V, grid-stride: item = (batch, 16-key group, head, 8-channel chunk). Writes slot
-    cta. lens_p: as in _vscan."""
+    cta. lens_p: as in _vscan. head_groups: as in stage_rows."""
     NG = (SK + 15) >> 4
     nitems = B * NG * H * 16
     mx = Float32(0.0)
@@ -171,7 +172,7 @@ def _vscan_gs(
         k0 = gg * 16
         nk = valid_len(lens_p, bb, SK)
         cnt = cutlass.min(nk - k0, 16)
-        base = tok_addr(v_p, bb, k0, hh, SK, VP) + Int64(cc * 16)
+        base = tok_addr(v_p, bb, k0, hh // head_groups, SK, VP) + Int64(cc * 16)
         # with lengths: a 16-key group without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or k0 < nk
         if live:
@@ -211,6 +212,7 @@ def _vpass(
     SK: Int32,
     H: Int32,
     VP: Int32,
+    head_groups: cutlass.Constexpr,
     T: Int32,
     ntiles: Int32,
     pid: Int32,
@@ -233,6 +235,7 @@ def _vpass(
         SK,
         H,
         VP,
+        head_groups,
         T,
         ntiles,
         tid,
@@ -280,10 +283,12 @@ def basis_kernel(
     *,
     rank: cutlass.Constexpr,
     separate: cutlass.Constexpr,
+    head_groups: cutlass.Constexpr,
 ):
     """The basis launch of the NVFP4-PV kernel: basis_cta with the scan and the pass of V'. ut_q_p, ut_k_p,
     those from rows_q_p to weight_k, rows_mode, rank and separate: the arguments of its eigenproblems. lens_p,
-    rows_mode: None, or the global address of the valid prefix lengths and the rows mode of the eigensolver."""
+    rows_mode: None, or the global address of the valid prefix lengths and the rows mode of the eigensolver.
+    head_groups: the Q heads per head of k and v, which hold H / head_groups heads (_eig, stage_rows)."""
     basis_cta(
         q_p,
         k_p,
@@ -300,7 +305,9 @@ def basis_kernel(
         (ut_q_p, ut_k_p, rows_q_p, rows_k_p, NQ, NK, neig, weight_q, weight_k, rows_mode),
         grams,
         FUSED,
-        lambda cta, tid, sb: _vscan_gs(v_p, vmax_p, B, SK, H, VP, cta, nspare, tid, sb, lens_p),
+        lambda cta, tid, sb: _vscan_gs(
+            v_p, vmax_p, B, SK, H, VP, head_groups, cta, nspare, tid, sb, lens_p
+        ),
         # thread = (16-key group, 8-channel chunk); the mean of a lane's group is over its own keys
         lambda ntiles, tid, sb: vscan_tiles(
             v_p,
@@ -308,6 +315,7 @@ def basis_kernel(
             SK,
             H,
             VP,
+            head_groups,
             T,
             ntiles,
             tid,
@@ -319,11 +327,12 @@ def basis_kernel(
             ),
         ),
         lambda ntiles, pid, tid, sb: _vpass(
-            v_p, img_p, v4s_p, done_p, SK, H, VP, T, ntiles, pid, tid, sb, lens_p
+            v_p, img_p, v4s_p, done_p, SK, H, VP, head_groups, T, ntiles, pid, tid, sb, lens_p
         ),
         lens_p,
         rank,
         separate,
+        head_groups,
     )
 
 
@@ -341,10 +350,12 @@ def v_kernel(
     nitems: Int32,
     ncta: Int32,
     lens_p,
+    *,
+    head_groups: cutlass.Constexpr,
 ):
     """One 128-key tile of one (batch, head) per iteration: thread (group of 16 keys, 8-channel chunk) loads
     16 x 16 bytes; V' codes and scales are transposed through smem ([e][chunk][64 B] / [channel][8 B]). lens_p: as in
-    _vpass."""
+    _vpass. head_groups: as in stage_rows."""
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
     smem = SmemAllocator()
@@ -371,7 +382,9 @@ def v_kernel(
         k0 = tile * 128 + 16 * grp
         nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk)
-        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hh, SK, VP) + Int64(cc * 16)
+        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hh // head_groups, SK, VP) + Int64(
+            cc * 16
+        )
         img = img_p + Int64(item) * STAGE
         live = cutlass.const_expr(lens_p is None) or tile * 128 < nk
         if live:

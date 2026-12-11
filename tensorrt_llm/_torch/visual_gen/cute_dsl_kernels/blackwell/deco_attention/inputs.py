@@ -372,6 +372,7 @@ def _modality_gram_kernel(
     budget,
     seq_len,
     heads: tl.constexpr,
+    groups: tl.constexpr,
     head_dim: tl.constexpr,
     stride_b,
     stride_s,
@@ -389,7 +390,7 @@ def _modality_gram_kernel(
     non_visual_count = tl.load(non_visual_counts + sample)
     visual_count = tl.minimum(tl.load(valid_counts + sample) - non_visual_count, budget)
     rows = row_indices + sample * seq_len
-    x += batch * stride_b + head * stride_h
+    x += batch * stride_b + (head // groups) * stride_h
     block = tl.program_id(1)
     left = (block // (head_dim // tile)) * tile + tl.arange(0, tile)
     right = (block % (head_dim // tile)) * tile + tl.arange(0, tile)
@@ -435,6 +436,9 @@ def modality_grams(
 ) -> torch.Tensor:
     """Return raw FP32 Q and K Grams in input coordinates, contiguous [2,B,H,128,128].
 
+    q is [B,S,H,128]. k is [B,S,Hkv,128] with H a multiple of Hkv, and the K Gram of head h is that of head
+    h // (H / Hkv) of k.
+
     For each operand and sample, take up to its row budget of valid visual tokens (tag 0)
     and every valid text/audio token (positive tags). Their mean outer products have weights
     visual_weight and 1 - visual_weight. A sole group has weight 1 and an empty sample yields
@@ -442,8 +446,16 @@ def modality_grams(
     """
     if type(visual_weight) not in (int, float) or not 0.0 <= visual_weight <= 1.0:
         raise ValueError(f"visual_weight must be a number between 0 and 1, got {visual_weight!r}")
-    if q.ndim != 4 or q.shape[-1] != HEAD_DIM or q.shape != k.shape:
-        raise ValueError(f"q and k must both have shape [B,S,H,{HEAD_DIM}]")
+    if (
+        q.ndim != 4
+        or k.ndim != 4
+        or q.shape[-1] != HEAD_DIM
+        or (q.shape[0], q.shape[1], q.shape[3]) != (k.shape[0], k.shape[1], k.shape[3])
+        or (q.shape[2] != k.shape[2] and (k.shape[2] == 0 or q.shape[2] % k.shape[2]))
+    ):
+        raise ValueError(
+            f"q must have shape [B,S,H,{HEAD_DIM}] and k [B,S,Hkv,{HEAD_DIM}] with H a multiple of Hkv"
+        )
     if not q.is_cuda or k.device != q.device or q.dtype != torch.bfloat16 or k.dtype != q.dtype:
         raise ValueError("q and k must be bfloat16 tensors on the same CUDA device")
     batch, seq_len, heads, dim = q.shape
@@ -477,6 +489,7 @@ def modality_grams(
                 min(budget, seq_len),
                 seq_len,
                 heads,
+                heads // x.shape[2],
                 dim,
                 stride_b,
                 stride_s,
