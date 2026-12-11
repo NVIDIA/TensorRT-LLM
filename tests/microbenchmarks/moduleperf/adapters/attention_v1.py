@@ -15,10 +15,11 @@
 
 """V1 attention adapter routes (GQA/MLA).
 
-``v1_gqa`` measures one ``TrtllmAttention.forward`` call over a fused QKV
-operand and a KVCacheManagerV2-backed paged cache.  ``v1_mla`` measures the
-DeepSeek decode boundary ``mla_rope_generation -> forward`` over the latent
-SELFKONLY cache.
+Each sample measures one whole production attention forward. ``v1_gqa`` runs
+LlamaAttention's QKV projection, RoPE, paged TRTLLM attention and output
+projection. ``v1_mla`` runs DeepseekV3Attention's Q/KV down and up projections,
+RMSNorms, RoPE, TRTLLM decode over the latent cache and output projection.
+These module timings are not comparable to the old backend-only timings.
 
 Isolation contract matches the P0 attention adapter and the design plan.
 Attention backend/FMHA JIT, autotuner, CUPTI, CUDA graph and allocator state
@@ -31,9 +32,10 @@ harness nor reuses its ``ATTN_INPROC`` variable.
 from __future__ import annotations
 
 import dataclasses
+from importlib import import_module
 from typing import Any, Callable, Iterable, Mapping
 
-from ..inputs.synthetic import input_seed
+from ..inputs.synthetic import input_seed, stable_seed
 from ..recipes.v1_attention import (
     GQA_IMPL,
     MLA_IMPL,
@@ -53,18 +55,15 @@ from ..specs import (
     case_spec_from_row,
     make_run_spec,
 )
-from .base import (
-    InputPack,
-    ModuleAdapterBase,
-    ModuleAdapterSkip,
-    ModuleHandle,
-    version_incompatible_errors_as_skip,
-)
+from .base import InputPack, ModuleAdapterBase, ModuleAdapterSkip, ModuleHandle
 
-_ALLOWED_IMPLS = {GQA_IMPL, MLA_IMPL}
+_PRODUCTION_ATTENTION = {
+    GQA_IMPL: ("tensorrt_llm._torch.models.modeling_llama", "LlamaAttention"),
+    MLA_IMPL: ("tensorrt_llm._torch.models.modeling_deepseekv3", "DeepseekV3Attention"),
+}
+_ALLOWED_IMPLS = frozenset(_PRODUCTION_ATTENTION)
 _ALLOWED_PRIORITY_GROUPS = PRIORITY_GROUPS
 _MLA_COLUMNS = (
-    "hidden_size",
     "q_lora_rank",
     "kv_lora_rank",
     "qk_nope_head_dim",
@@ -72,6 +71,22 @@ _MLA_COLUMNS = (
 )
 #: Sparse-attention indexer columns; only ``v2_module`` recipes measure them.
 _INDEXER_COLUMNS = ("index_n_heads", "index_head_dim", "index_topk")
+
+
+def _import_production_attention(impl: str) -> type:
+    module_path, class_name = _PRODUCTION_ATTENTION[impl]
+    try:
+        production = import_module(module_path)
+    except ModuleNotFoundError as exc:
+        if exc.name and (exc.name == module_path or module_path.startswith(f"{exc.name}.")):
+            raise ModuleAdapterSkip(f"version_incompatible: missing {module_path}") from exc
+        raise
+    try:
+        return getattr(production, class_name)
+    except AttributeError as exc:
+        raise ModuleAdapterSkip(
+            f"version_incompatible: missing {module_path}.{class_name}"
+        ) from exc
 
 
 def _clean(value: object) -> str:
@@ -212,7 +227,7 @@ def _validate_route_fields(row: Mapping[str, str], impl: str, family: str) -> No
 
 
 class AttentionV1Adapter(ModuleAdapterBase):
-    """Adapter contract implementation for V1 ``TrtllmAttention`` routes."""
+    """Adapter contract for whole V1 GQA and MLA modules."""
 
     name = "attention_v1"
     module = "attention"
@@ -249,6 +264,9 @@ class AttentionV1Adapter(ModuleAdapterBase):
             phase=case.phase,
         )
         workload = _normalized_workload(recipe_config)
+        # Keep the existing candidate identity for GQA rows whose width is derived.
+        if not recipe_config.is_mla and workload_input.get("hidden_size") is not None:
+            workload["hidden_size"] = recipe_config.hidden_size
         config = _normalized_config(
             recipe_config,
             cuda_graph=bool(case.config.get("cuda_graph", False)),
@@ -279,9 +297,8 @@ class AttentionV1Adapter(ModuleAdapterBase):
             prune_reason=";".join(reasons) if reasons else None,
         )
 
-    @version_incompatible_errors_as_skip
     def build(self, run: RunSpec, ctx: RunContext) -> ModuleHandle:
-        """Build the backend, V2 KV-cache fixture and prepared metadata."""
+        """Build the whole production module and its paged KV-cache fixture."""
         if run.prune_reason:
             raise ModuleAdapterSkip(f"pruned candidate must not build: {run.prune_reason}")
         # ``requested_config`` is the adapter contract's candidate identity and
@@ -294,7 +311,16 @@ class AttentionV1Adapter(ModuleAdapterBase):
             impl=run.case.impl,
             phase=run.case.phase,
         )
-        fixture = build_fixture(recipe_config, device=ctx.device)
+        attention_class = _import_production_attention(recipe_config.impl)
+        weight_seed = stable_seed(
+            "moduleperf-v1-attention-weights", run.candidate_id, ctx.random_seed
+        )
+        fixture = build_fixture(
+            recipe_config,
+            attention_class=attention_class,
+            device=ctx.device,
+            weight_seed=weight_seed,
+        )
         measured = fixture.introspection()
         actual_config = dict(measured)
         introspection: dict[str, Any] = dict(measured)
@@ -315,12 +341,11 @@ class AttentionV1Adapter(ModuleAdapterBase):
             "enable_attention_dp": None,
         }
         return ModuleHandle(
-            module=fixture.backend,
+            module=fixture.module,
             state={"fixture": fixture, "recipe_config": recipe_config},
             introspection=introspection,
         )
 
-    @version_incompatible_errors_as_skip
     def make_inputs(self, run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:
         """Materialize deterministic operands outside the measured region."""
         seed = input_seed(run.candidate_id, int(getattr(ctx, "random_seed", 0)), rank=int(ctx.rank))
@@ -335,78 +360,26 @@ class AttentionV1Adapter(ModuleAdapterBase):
         )
         return InputPack(tensors=tensors, metadata=metadata, seed=seed)
 
-    @version_incompatible_errors_as_skip
     def run(self, handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
-        """Return the zero-argument callable measured by the shared runner."""
+        """Return one production attention forward for the shared runner."""
+        from tensorrt_llm._torch.utils import model_extra_attrs
+
         fixture = handle.state["fixture"]
-        backend = handle.module
+        module = handle.module
         metadata = fixture.metadata
+        extra_attrs = fixture.extra_attrs
+        position_ids = inputs.tensors["position_ids"]
+        hidden_states = inputs.tensors["hidden_states"]
 
-        if fixture.config.is_mla:
-            from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
-
-            fused_q = inputs.tensors["fused_q"]
-            q_pe = inputs.tensors["q_pe"]
-            latent_cache = inputs.tensors["latent_cache"]
-            cu_q_seqlens = inputs.tensors["cu_q_seqlens"]
-            cu_kv_seqlens = inputs.tensors["cu_kv_seqlens"]
-            fmha_scheduler_counter = inputs.tensors["fmha_scheduler_counter"]
-            mla_bmm1_scale = inputs.tensors["mla_bmm1_scale"]
-            mla_bmm2_scale = inputs.tensors["mla_bmm2_scale"]
-            quant_q_buffer = inputs.tensors["quant_q_buffer"]
-
-            def timed_mla_call() -> Any:
-                # Timed-boundary and argument order copy the validated harness
-                # at attention_perf_harness.py:886-916.  The rope call mutates
-                # fused_q/latent_cache and appends the same static slots on
-                # every iteration; that is the intended single-step decode
-                # structure, while forward remains the second measured call.
-                backend.mla_rope_generation(
-                    fused_q,
-                    q_pe,
-                    latent_cache,
-                    metadata,
-                    cu_q_seqlens,
-                    cu_kv_seqlens,
-                    fmha_scheduler_counter,
-                    mla_bmm1_scale,
-                    mla_bmm2_scale,
-                    quant_q_buffer,
-                )
-                return backend.forward(
-                    fused_q,
-                    None,
-                    None,
-                    metadata,
-                    attention_input_type=AttentionInputType.generation_only,
-                    latent_cache=latent_cache,
-                    q_pe=q_pe,
-                    cu_q_seqlens=cu_q_seqlens,
-                    cu_kv_seqlens=cu_kv_seqlens,
-                    fmha_scheduler_counter=fmha_scheduler_counter,
-                    mla_bmm1_scale=mla_bmm1_scale,
-                    mla_bmm2_scale=mla_bmm2_scale,
-                    quant_q_buffer=quant_q_buffer,
+        def timed_call() -> Any:
+            with model_extra_attrs(extra_attrs):
+                return module.forward(
+                    position_ids=position_ids,
+                    hidden_states=hidden_states,
+                    attn_metadata=metadata,
                 )
 
-            return timed_mla_call
-
-        from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
-
-        qkv = inputs.tensors["qkv"]
-
-        def timed_gqa_call() -> Any:
-            # Validated fused-QKV forward invocation copied from
-            # attention_perf_harness.py:918-933.
-            return backend.forward(
-                qkv,
-                None,
-                None,
-                metadata,
-                attention_mask=PredefinedAttentionMask.CAUSAL,
-            )
-
-        return timed_gqa_call
+        return timed_call
 
     def reset(self, handle: ModuleHandle) -> None:
         """Shut down the adapter-owned KV manager and release tensor references."""

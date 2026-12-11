@@ -13,16 +13,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU-only validation, normalization and pruning tests for attention_v1."""
+"""CPU-only config, dispatch and validation tests for the whole attention modules."""
 
 from __future__ import annotations
 
+import csv
 import re
+import sys
+from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from moduleperf.adapters import attention_v1
 from moduleperf.adapters.attention_v1 import AttentionV1Adapter
-from moduleperf.adapters.base import ModuleAdapterSkip
+from moduleperf.adapters.base import InputPack, ModuleAdapterSkip, ModuleHandle
+from moduleperf.recipes import v1_attention
 from moduleperf.specs import ATTENTION_CSV_COLUMNS, RunContext, make_run_spec, measured_token_count
 
 pytestmark = pytest.mark.cpu_only
@@ -148,10 +154,18 @@ def test_mla_generation_row_normalizes_latent_geometry_and_yarn_defaults():
     assert "__tok1__" in run.candidate_id
 
 
-def test_mla_fp8_kv_cache_is_a_supported_harness_path():
+def test_mla_fp8_kv_cache_is_supported():
     adapter = AttentionV1Adapter()
     case = adapter.validate_row(_mla_row(kv_cache_dtype="fp8", quant_mode="128"))
     assert next(iter(adapter.expand(case))).prune_reason is None
+
+
+def test_mla_fp16_activations_are_pruned_by_the_production_bmm_constraint():
+    adapter = AttentionV1Adapter()
+    case = adapter.validate_row(_mla_row(dtype="float16"))
+    assert (
+        "v1_mla_float16_activation_not_supported" in next(iter(adapter.expand(case))).prune_reason
+    )
 
 
 @pytest.mark.parametrize(
@@ -234,7 +248,7 @@ def test_sparse_indexer_columns_are_rejected_by_v1_routes(column):
     ("overrides", "match"),
     [
         ({"attention_family": "mla"}, "v1_gqa requires attention_family"),
-        ({"hidden_size": "1024"}, "hidden_size is not applicable to v1_gqa"),
+        ({"kv_lora_rank": "512"}, "kv_lora_rank is not applicable to v1_gqa"),
         ({"v_head_dim": "32"}, "v_head_dim .* must equal head_dim"),
         ({"num_contexts": "1"}, "num_contexts must be batch_size"),
         ({"quant_mode": "128"}, "quant_mode=128 is inconsistent"),
@@ -252,23 +266,8 @@ def test_mla_head_dim_is_logical_qk_width_not_backend_latent_width():
         adapter.validate_row(_mla_row(head_dim="576"))
 
 
-def test_build_uses_requested_config_candidate_identity(monkeypatch):
-    adapter = AttentionV1Adapter()
-    case = adapter.validate_row(_row())
-    run = make_run_spec(case, {"num_heads": 8})
-    captured = []
-
-    def fake_build_fixture(config, *, device):
-        captured.append((config, device))
-        return SimpleNamespace(
-            backend=object(),
-            introspection=lambda: {"impl": config.impl, "num_heads": config.num_heads},
-            weight_layout="unit-layout",
-            layout_version="unit-layout/v1",
-        )
-
-    monkeypatch.setattr("moduleperf.adapters.attention_v1.build_fixture", fake_build_fixture)
-    ctx = RunContext(
+def _run_context() -> RunContext:
+    return RunContext(
         rank=0,
         world_size=1,
         device="cuda:0",
@@ -278,61 +277,236 @@ def test_build_uses_requested_config_candidate_identity(monkeypatch):
         work_dir="/tmp",
         env={},
     )
-    handle = adapter.build(run, ctx)
+
+
+def _smoke_rows() -> list[dict[str, str]]:
+    with (Path(__file__).parents[1] / "cases" / "smoke_attention.csv").open(newline="") as csv_file:
+        return list(csv.DictReader(csv_file))
+
+
+@pytest.mark.parametrize("row", _smoke_rows(), ids=lambda row: row["case_id"])
+def test_smoke_rows_build_hf_configs_and_packed_inputs_on_cpu(row):
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    adapter = AttentionV1Adapter()
+    case = adapter.validate_row(row)
+    run = next(iter(adapter.expand(case)))
+    assert run.prune_reason is None
+    config = v1_attention.config_from_mappings(
+        {}, run.requested_config, impl=case.impl, phase=case.phase
+    )
+    hf_config = v1_attention.build_hf_config(config)
+    assert hf_config.torch_dtype == torch.bfloat16
+    assert hf_config.num_hidden_layers == 1
+    assert hf_config.max_position_embeddings == int(row["max_position_embeddings"])
+    rope = hf_config.rope_scaling
+    rope_theta = (rope or {}).get("rope_theta", getattr(hf_config, "rope_theta", None))
+    assert rope_theta == float(row["rope_theta"])
+    if case.impl == "v1_mla":
+        assert isinstance(hf_config, transformers.DeepseekV3Config)
+        assert hf_config.hidden_size == 1024
+        assert hf_config.num_attention_heads == hf_config.num_key_value_heads == 8
+        assert config.num_kv_heads == 1
+        assert config.latent_dim == 576
+        assert hf_config.q_lora_rank == 1536
+        assert hf_config.kv_lora_rank == 512
+        assert hf_config.qk_nope_head_dim == hf_config.v_head_dim == 128
+        assert hf_config.qk_rope_head_dim == 64
+        assert rope["rope_type"] == "yarn"
+        for name in (
+            "factor",
+            "beta_fast",
+            "beta_slow",
+            "mscale",
+            "mscale_all_dim",
+            "original_max_position_embeddings",
+        ):
+            assert rope[name] == float(row[f"rope_{name}"])
+        expected_positions = [40]
+    else:
+        assert isinstance(hf_config, transformers.LlamaConfig)
+        assert hf_config.hidden_size == 256
+        assert hf_config.num_attention_heads == 4
+        assert hf_config.num_key_value_heads == 2
+        assert hf_config.head_dim == 64
+        expected_positions = list(range(16)) if case.phase == "context" else [40, 40]
+
+    fixture = SimpleNamespace(config=config, device=torch.device("cpu"))
+    tensors, shapes = v1_attention.make_input_tensors(fixture, 123)
+    assert set(tensors) == {"hidden_states", "position_ids"}
+    assert tensors["hidden_states"].shape == (len(expected_positions), hf_config.hidden_size)
+    assert shapes == {
+        "hidden_states_shape": list(tensors["hidden_states"].shape),
+        "position_ids_shape": [1, len(expected_positions)],
+    }
+    assert tensors["position_ids"].dtype == torch.int32
+    assert tensors["position_ids"].tolist() == [expected_positions]
+    repeat, _ = v1_attention.make_input_tensors(fixture, 123)
+    assert torch.equal(tensors["hidden_states"], repeat["hidden_states"])
+
+
+def test_gqa_explicit_hidden_size_is_preserved():
+    pytest.importorskip("transformers")
+    pytest.importorskip("torch")
+    adapter = AttentionV1Adapter()
+    run = next(iter(adapter.expand(adapter.validate_row(_row(hidden_size="768")))))
+    config = v1_attention.config_from_mappings(
+        {}, run.requested_config, impl="v1_gqa", phase="context"
+    )
+    hf_config = v1_attention.build_hf_config(config)
+    assert hf_config.hidden_size == 768
+    assert hf_config.head_dim == 64
+
+
+def test_build_uses_requested_config_candidate_identity(monkeypatch):
+    adapter = AttentionV1Adapter()
+    case = adapter.validate_row(_row())
+    run = make_run_spec(case, {"num_heads": 8})
+    captured = []
+
+    module = object()
+
+    def fake_build_fixture(config, *, attention_class, device, weight_seed):
+        captured.append((config, device, weight_seed))
+        return SimpleNamespace(
+            module=module,
+            introspection=lambda: {"impl": config.impl, "num_heads": config.num_heads},
+            weight_layout="unit-layout",
+            layout_version="unit-layout/v1",
+        )
+
+    monkeypatch.setattr(attention_v1, "_import_production_attention", lambda impl: object)
+    monkeypatch.setattr(attention_v1, "build_fixture", fake_build_fixture)
+    handle = adapter.build(run, _run_context())
     assert captured[0][0].num_heads == 8
+    assert captured[0][0].hidden_size == 512
     assert captured[0][1] == "cuda:0"
+    assert handle.module is module
     assert handle.introspection["actual_config"]["num_heads"] == 8
+    adapter.build(run, _run_context())
+    assert captured[0][2] == captured[1][2]
 
 
-@pytest.mark.parametrize("exc_type", (ImportError, AttributeError))
-def test_build_runtime_api_mismatch_becomes_version_incompatible_skip(
-    monkeypatch, tmp_path, exc_type
+@pytest.mark.parametrize(
+    ("row_factory", "module_path", "class_name"),
+    [
+        (_row, "tensorrt_llm._torch.models.modeling_llama", "LlamaAttention"),
+        (_mla_row, "tensorrt_llm._torch.models.modeling_deepseekv3", "DeepseekV3Attention"),
+    ],
+)
+def test_binds_production_class_and_propagates_constructor_typeerror(
+    monkeypatch, row_factory, module_path, class_name
 ):
+    torch = pytest.importorskip("torch")
     adapter = AttentionV1Adapter()
-    case = adapter.validate_row(_row())
-    run = make_run_spec(case)
-    message = "unit runtime API is absent from this wheel"
+    run = next(iter(adapter.expand(adapter.validate_row(row_factory()))))
 
-    def fake_build_fixture(config, *, device):
-        raise exc_type(message)
+    class RenamedConstructorArg(torch.nn.Module):
+        def __init__(self, *, renamed_config, layer_idx, aux_stream_dict=None):
+            pytest.fail("The old model_config keyword should not bind")
 
-    monkeypatch.setattr("moduleperf.adapters.attention_v1.build_fixture", fake_build_fixture)
-    ctx = RunContext(
-        rank=0,
-        world_size=1,
-        device="cuda:0",
-        act_dtype=None,
-        random_seed=0,
-        isolation="subprocess",
-        work_dir=str(tmp_path),
-        env={},
+    def fake_import(name):
+        assert name == module_path
+        return SimpleNamespace(**{class_name: RenamedConstructorArg})
+
+    def cpu_build_fixture(config, *, attention_class, device, weight_seed):
+        assert attention_class is RenamedConstructorArg
+        return v1_attention._construct_attention(  # pylint: disable=protected-access
+            attention_class, SimpleNamespace(), config, torch.device("cpu")
+        )
+
+    monkeypatch.setattr(attention_v1, "import_module", fake_import)
+    monkeypatch.setattr(attention_v1, "build_fixture", cpu_build_fixture)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: object())
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm._torch.utils",
+        SimpleNamespace(AuxStreamType=SimpleNamespace(Attention="attention")),
     )
-    with pytest.raises(ModuleAdapterSkip) as caught:
-        adapter.build(run, ctx)
-    assert str(caught.value) == f"version_incompatible:{exc_type.__name__}: {message}"
+    with pytest.raises(TypeError, match="unexpected keyword argument 'model_config'"):
+        adapter.build(run, _run_context())
 
 
-def test_build_runtime_logic_error_is_not_converted_to_skip(monkeypatch, tmp_path):
+@pytest.mark.parametrize("missing_class", [False, True], ids=["module", "class"])
+def test_only_absent_production_target_is_version_incompatible(monkeypatch, missing_class):
     adapter = AttentionV1Adapter()
-    case = adapter.validate_row(_row())
-    run = make_run_spec(case)
+    run = next(iter(adapter.expand(adapter.validate_row(_row()))))
 
-    def fake_build_fixture(config, *, device):
-        raise RuntimeError("unit genuine construction bug")
+    def fake_import(name):
+        if missing_class:
+            return SimpleNamespace()
+        raise ModuleNotFoundError(name=name)
 
-    monkeypatch.setattr("moduleperf.adapters.attention_v1.build_fixture", fake_build_fixture)
-    ctx = RunContext(
-        rank=0,
-        world_size=1,
-        device="cuda:0",
-        act_dtype=None,
-        random_seed=0,
-        isolation="subprocess",
-        work_dir=str(tmp_path),
-        env={},
+    monkeypatch.setattr(attention_v1, "import_module", fake_import)
+    with pytest.raises(ModuleAdapterSkip, match="version_incompatible: missing .*modeling_llama"):
+        adapter.build(run, _run_context())
+
+
+def test_transitive_import_error_is_not_converted_to_skip(monkeypatch):
+    adapter = AttentionV1Adapter()
+    run = next(iter(adapter.expand(adapter.validate_row(_row()))))
+
+    def fake_import(name):
+        raise ModuleNotFoundError("missing transitive dependency", name="production_dependency")
+
+    monkeypatch.setattr(attention_v1, "import_module", fake_import)
+    with pytest.raises(ImportError, match="transitive dependency"):
+        adapter.build(run, _run_context())
+
+
+@pytest.mark.parametrize("exc_type", (ImportError, AttributeError, RuntimeError))
+def test_build_runtime_api_errors_are_not_converted_to_skip(monkeypatch, exc_type):
+    adapter = AttentionV1Adapter()
+    run = next(iter(adapter.expand(adapter.validate_row(_row()))))
+
+    def fake_build_fixture(*args, **kwargs):
+        raise exc_type("unit genuine construction or weight loading bug")
+
+    monkeypatch.setattr(attention_v1, "_import_production_attention", lambda impl: object)
+    monkeypatch.setattr(attention_v1, "build_fixture", fake_build_fixture)
+    with pytest.raises(exc_type, match="construction or weight loading bug"):
+        adapter.build(run, _run_context())
+
+
+def test_timed_call_uses_one_production_forward_and_propagates_keyword_changes(monkeypatch):
+    events = []
+    expected_attrs = {"attention_metadata": object()}
+    positions, hidden, metadata, output = (object() for _ in range(4))
+
+    @contextmanager
+    def model_extra_attrs(attrs):
+        assert attrs is expected_attrs
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    def forward(*, position_ids, hidden_states, attn_metadata):
+        events.append("forward")
+        assert (position_ids, hidden_states, attn_metadata) == (positions, hidden, metadata)
+        return output
+
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm._torch.utils",
+        SimpleNamespace(model_extra_attrs=model_extra_attrs),
     )
-    with pytest.raises(RuntimeError, match="unit genuine construction bug"):
-        adapter.build(run, ctx)
+    fixture = SimpleNamespace(metadata=metadata, extra_attrs=expected_attrs)
+    module = SimpleNamespace(forward=forward)
+    handle = ModuleHandle(module=module, state={"fixture": fixture}, introspection={})
+    inputs = InputPack(
+        tensors={"position_ids": positions, "hidden_states": hidden}, metadata={}, seed=0
+    )
+    timed_call = AttentionV1Adapter().run(handle, inputs)
+    assert events == []
+    assert timed_call() is output
+    assert events == ["enter", "forward", "exit"]
+
+    module.forward = lambda *, position_ids, renamed_hidden_states, attn_metadata: None
+    with pytest.raises(TypeError, match="unexpected keyword argument 'hidden_states'"):
+        timed_call()
+    assert events == ["enter", "forward", "exit", "enter", "exit"]
 
 
 def test_closed_row_shape_is_enforced_without_cuda_import():
