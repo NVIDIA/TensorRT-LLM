@@ -49,6 +49,7 @@ from _pytest.mark import ParameterSet
 # is harmless.
 from test_common import disagg_timeout as _disagg_timeout
 from test_common import session_prefetcher_hooks as _prefetch_hooks
+from test_common import split_by_model as _split_by_model
 
 from .perf.gpu_clock_lock import GPUClockLock
 from .perf.session_data_writer import SessionDataWriter
@@ -887,6 +888,7 @@ def get_device_memory():
 
 def pytest_addoption(parser):
     _get_s3_output().add_options(parser)
+    _split_by_model.add_option(parser)
     parser.addoption(
         "--test-list",
         "-F",
@@ -1188,6 +1190,7 @@ def pytest_collection_modifyitems(session, config, items):
 
 def pytest_configure(config):
     _prefetch_hooks.pytest_configure(config)
+    _split_by_model.install_if_enabled(config)
     os.environ.setdefault("TRTLLM_NO_USAGE_STATS", "1")
 
     # avoid thread leak of tqdm's TMonitor

@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ci_test_runner import SetupError  # noqa: E402
 from ci_test_runner.commands import append_target_files  # noqa: E402
 from ci_test_runner.console import format_duration, print_banner  # noqa: E402
+from ci_test_runner.durations import stage_family, write_stage_durations  # noqa: E402
 from ci_test_runner.execution import (  # noqa: E402
     RunOutcome,
     run_isolated_tests,
@@ -85,7 +86,8 @@ def parse_args(argv=None):
         "--durations-path",
         default=None,
         help="Path to per-cluster .test_durations file for least_duration splitting. "
-        "Overrides the default .test_durations when set.",
+        "Overrides the default .test_durations when set; the durations .test_durations_by_stage "
+        "records for the stage's family take precedence over both.",
     )
     return parser.parse_args(argv)
 
@@ -106,14 +108,32 @@ def run(args):
     if not collection_targets and "-CPP-" in stage_name:
         collection_targets = [os.path.join(working_dir, "cpp")]
 
+    durations_path = args.durations_path
+    follower_factor = None
+    stage_durations, recorded, listed = write_stage_durations(
+        working_dir, stage_name, args.durations_path, output_dir, args.test_db_list
+    )
+    if stage_durations:
+        print(
+            f"Balancing shards by the durations stage family {stage_family(stage_name)} "
+            f"recorded for {recorded} of its {listed} tests"
+        )
+        durations_path = stage_durations
+        # These durations come from the family's own runs, in which a test that follows a test of
+        # its model in its shard already ran after it, so the split counts it at its recorded time.
+        follower_factor = 1.0
+
     regular_list, isolate_list, regular_count, isolate_count, cbts_empty = render_test_list(
         args.test_db_list,
         working_dir,
         args.splits,
         args.group,
-        args.durations_path,
+        durations_path,
         collection_targets,
         output_dir=output_dir,
+        # Every single-node stage keeps the tests of one model in one shard, back to back.
+        split_by_model=True,
+        follower_factor=follower_factor,
     )
     if regular_count == 0 and isolate_count == 0:
         if cbts_empty:

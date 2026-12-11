@@ -215,8 +215,18 @@ class Distributed(ABC):
         self.mapping = mapping
 
     @staticmethod
-    @lru_cache(maxsize=None)
     def get(mapping: Mapping) -> "Distributed":
+        # Mapping equality compares only the parallel layout, but callers also
+        # read the attention-DP state from dist.mapping. Key the cache on that
+        # state as well, so a process that builds several executors with the
+        # same layout gets an instance whose mapping matches its own.
+        return Distributed._get(mapping, mapping.enable_attention_dp,
+                                mapping.enable_lm_head_tp_in_adp,
+                                mapping.helix_repurposed_cp_size)
+
+    @staticmethod
+    @lru_cache(maxsize=None)
+    def _get(mapping: Mapping, *attention_dp_state) -> "Distributed":
         if mpi_disabled():
             return TorchDist(mapping)
         else:

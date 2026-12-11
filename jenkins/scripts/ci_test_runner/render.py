@@ -69,6 +69,8 @@ def _collect_shard_tests(
     output_dir,
     cbts_test_list=None,
     cbts_shard_result=None,
+    split_by_model=True,
+    follower_factor=None,
 ):
     """Return the test ids that pytest-split assigns to this shard."""
     env = {
@@ -90,6 +92,11 @@ def _collect_shard_tests(
         f"--group={group}",
         f"--output-dir={collection_dir}",
     ]
+    if split_by_model:
+        # Keeps the tests of one model in one shard, back to back (tests/test_common/split_by_model.py).
+        collect_cmd.append("--split-by-model")
+        if follower_factor is not None:
+            collect_cmd.append(f"--split-by-model-follower-factor={follower_factor:g}")
     if durations_path:
         collect_cmd.append(f"--durations-path={durations_path}")
     if cbts_test_list:
@@ -138,6 +145,8 @@ def render_test_list(
     durations_path=None,
     pytest_targets=None,
     output_dir=None,
+    split_by_model=True,
+    follower_factor=None,
 ):
     """Split the test-db list into this shard's regular and isolated test lists.
 
@@ -153,6 +162,11 @@ def render_test_list(
         pytest_targets: Optional positional pytest node IDs. --test-list filters
             after collection, so these keep collection from importing unrelated
             test modules.
+        split_by_model: Keep the tests of one model in one shard, back to back. Every shard of a
+            test list must pass the same value, since each shard computes the whole split.
+        follower_factor: With split_by_model, the share of its recorded duration that a test
+            following a test of its model counts; None keeps the split's default. Every shard of
+            a test list must pass the same value.
 
     Returns:
         Tuple of (regular_list_path, isolate_list_path, regular_count, isolate_count,
@@ -194,6 +208,8 @@ def render_test_list(
         collection_output_dir,
         cbts_test_list if cbts_test_list.is_file() else None,
         cbts_shard_result,
+        split_by_model,
+        follower_factor,
     )
     intentional_cbts_empty = False
     if cbts_test_list.is_file() and cbts_shard_result.is_file():
