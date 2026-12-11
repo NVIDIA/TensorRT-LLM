@@ -1084,3 +1084,19 @@ class TestSecondsUntilReorder:
         assert queue.seconds_until_reorder() is None  # only the unstamped request waits
         queue.prepend_request(first)  # put back with its arrival
         assert queue.seconds_until_reorder() == pytest.approx(3.0)
+
+    def test_a_request_popped_before_it_aged_no_longer_counts(self):
+        """The oldest stamped request is popped before it ages, and its arrival entry stays at the
+        front of the arrival heap; a later stamped request still waits, so the next reordering is
+        when that one ages."""
+        queue = AgingPriorityWaitingQueue(max_wait_s=60.0)
+        queue.set_now(10.0)
+        queue.add_requests(
+            [
+                create_aging_request_item(1, 0.9, 2.0),  # the oldest, and first to pop
+                create_aging_request_item(2, 0.1, 5.0),  # it ages at 65
+            ]
+        )
+        assert queue.seconds_until_reorder() == pytest.approx(52.0)
+        assert queue.pop_request().id == 1
+        assert queue.seconds_until_reorder() == pytest.approx(55.0)

@@ -2006,7 +2006,8 @@ class TestBroadcasterClock:
 
     def test_sync_clock_records_this_ranks_time_of_rank0s_read(self, monkeypatch):
         """``rank0_local`` is this rank's time.monotonic() when it took ``rank0_now``: rank 0's own
-        read, and the receipt elsewhere, on the count's header and on the single round alike."""
+        read, and the receipt elsewhere, on the count's header and on the single round alike, and
+        again on each later broadcast."""
         from tensorrt_llm._torch.pyexecutor import request_utils
 
         # The local clock moves on during each collective, so only a read after the receipt
@@ -2014,9 +2015,9 @@ class TestBroadcasterClock:
         clock = {"now": 70.0}
         monkeypatch.setattr(request_utils, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
 
-        def received(value):
+        def received(value, at=77.0):
             def collective(*args, **kwargs):
-                clock["now"] = 77.0
+                clock["now"] = at
                 return value(*args, **kwargs) if callable(value) else value
 
             return collective
@@ -2043,6 +2044,11 @@ class TestBroadcasterClock:
         b = RequestBroadcaster(other, self._hang_detector(), sync_clock=True)
         b.broadcast([])
         assert (b.rank0_now, b.rank0_local) == (pytest.approx(1.0), 77.0)
+        # The next broadcast takes both again: a later read of rank 0's, received later here.
+        clock["now"] = 80.0
+        other.broadcast_int64.side_effect = received([0, 3_000_000, -1], at=88.0)
+        b.broadcast([])
+        assert (b.rank0_now, b.rank0_local) == (pytest.approx(3.0), 88.0)
 
         clock["now"] = 70.0
         single = self._dist(rank=1)

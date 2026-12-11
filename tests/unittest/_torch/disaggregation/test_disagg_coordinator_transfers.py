@@ -1540,6 +1540,58 @@ def test_the_fetch_registers_the_waiting_queues_next_reordering(monkeypatch, pac
     assert registered == ([(4.0, broadcaster.rank0_local)] if paces else [])
 
 
+@pytest.mark.parametrize("paces", [False, True], ids=["fixed_sleep", "paces_on_progress"])
+def test_the_preemption_step_registers_its_next_forced_resume(monkeypatch, paces) -> None:
+    """The production fetch's GEN preemption step registers its next forced resume as a deadline
+    of the executor's own pacing waits, where the pacing may wait: rank 0's clock observation
+    plus the resume's delay and the wake margin, under the executor's token. With the fixed sleep
+    there is nothing to register. Fail-before: only a source check covered this registration, so
+    one that an earlier return skipped passed."""
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    class Popped(Exception):
+        """The fetch went on past its preemption step."""
+
+    def pop(*args):
+        raise Popped
+
+    deadlines = []
+    monkeypatch.setattr(
+        py_executor,
+        "TRANSFER_PROGRESS",
+        SimpleNamespace(wake_by=lambda due, owner, slot: deadlines.append((due, owner, slot))),
+    )
+    executor = object.__new__(PyExecutor)
+    executor.enable_attention_dp = False
+    executor.dist = SimpleNamespace(rank=0, tp_size=1, world_size=1)
+    executor._kv_load_tracker = SimpleNamespace(begin_step=lambda *args: None)
+    executor._kv_cache_capacity = None
+    executor.adp_router = SimpleNamespace(exclude_retiring_requests=False)
+    executor.kv_cache_transceiver = None
+    executor._fetch_and_enqueue_requests = lambda *args, **kwargs: None
+    executor._cancel_queued_requests = lambda waiting_queue: None
+    executor._get_request_admission_capacity = lambda: 8
+    executor.scheduler = SimpleNamespace(set_gen_paused_ids=lambda paused, resumed: None)
+    executor.request_broadcaster = SimpleNamespace(rank0_now=50.0, rank0_local=100.0)
+    executor._gen_preemption = SimpleNamespace(
+        step=lambda active, now, capacity, total, waiting_queue: total,
+        paused_ids=set(),
+        resumed_ids=set(),
+        seconds_until_resume=lambda: 2.0,
+        maybe_log=lambda: None,
+    )
+    executor._paces_on_transfer_progress = paces
+    executor._pace_group_eligible = False
+    executor._pacing_owner = owner = object()
+    executor._pop_from_waiting_queue = pop
+
+    with pytest.raises(Popped):
+        executor._fetch_new_requests(Mock(), [])
+
+    margin = py_executor._CLOCK_WAKE_MARGIN_S
+    assert deadlines == ([(pytest.approx(102.0 + margin), owner, "clock")] if paces else [])
+
+
 @pytest.mark.parametrize("queued", [False, True], ids=["queue_empty", "request_queued"])
 def test_pace_idle_does_not_delay_a_queued_request(monkeypatch, queued) -> None:
     """A request already in the request queue is work the next iteration
