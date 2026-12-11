@@ -388,7 +388,21 @@
     },
     "DeCoQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. Both terms use one shared basis estimated from sampled\nQ/K rows. V is smoothed over blocks of keys and quantized to fp8, or to nvfp4 on SM120.",
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are Hadamard-rotated (with optional fused K-smoothing and RMS\nequalization) and carry compensation channels for the first-order quantization error of the\nscores, using a shared or separate basis estimated from sampled Q/K rows. V is smoothed over\nblocks of keys and quantized to fp8, or to nvfp4 on SM120.",
+      "not": {
+        "properties": {
+          "qk_dtype": {
+            "const": "mxfp8"
+          },
+          "v_dtype": {
+            "const": "nvfp4"
+          }
+        },
+        "required": [
+          "qk_dtype",
+          "v_dtype"
+        ]
+      },
       "properties": {
         "algorithm": {
           "const": "deco_attention",

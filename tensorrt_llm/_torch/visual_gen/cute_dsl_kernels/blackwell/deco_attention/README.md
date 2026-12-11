@@ -111,10 +111,11 @@ attention(operands, out, rescale_threshold=2.0)
   directions, the K-residual term that of K on r_k directions; 0 drops a term. Up to 64 channels in all the QK has
   192 channels, above it 256; channels the terms do not fill are zero blocks. The attention kernels do not depend
   on how the channels are divided between the terms.
-- **Bases.** VisualGen self-attention uses the kernel default, `bases="shared"`. It takes the leading r_q
-  and r_k eigenvectors of Gq / tr(Gq) + Gk / tr(Gk). For kernel experiments, pass `bases="separate"` to
-  both `workspace_size` and `prepare`. This takes the Q-residual directions from Gk and the K-residual
-  directions from Gq. Two active terms need two eigensolves. A single active term uses the other operand's basis.
+- **Bases.** `bases="shared"` (the default) takes the leading r_q and r_k eigenvectors of
+  Gq / tr(Gq) + Gk / tr(Gk). `bases="separate"` (configured via `basis="separate"` in
+  `DeCoQuantAttentionConfig` or passed to both `workspace_size` and `prepare`) takes the
+  Q-residual directions from Gk and the K-residual directions from Gq. Two active terms need
+  two eigensolves. A single active term uses the other operand's basis.
   A Gram matrix whose trace is below `MIN_GRAM_TRACE` (2^-100, `constants.py`) counts as
   zero, as that of zero rows does: it leaves the sum, and a term whose sum is zero takes an orthonormal set that
   follows no token. Rows that small give scores too small to move a softmax weight, so the term has nothing to

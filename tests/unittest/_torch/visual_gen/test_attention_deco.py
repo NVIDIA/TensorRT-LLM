@@ -2008,7 +2008,8 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
             err = float((o_mc[:, q_tile].float() - ref_mc[:, q_tile]).norm() / ref_mc[:, q_tile].norm())
             assert err < limit, f"cluster_m=2 {qk_dtype} {rank} tile {q_tile}: {err}"
 
-    # 5. Edge blocks on MXFP8: all-zero Q and far-anchor constant Q = K = 8192 both match uniform V.
+    # 5. Edge blocks on MXFP8: all-zero Q, mid-range [2^24, 2^27) anchor Q=K=1500, and far-anchor
+    # constant Q = K = 8192 all stay finite and match uniform V.
     v_nc = (torch.randn((1, 512, 2, 128), device=device) + 1.0).bfloat16()
     v_unif = v_nc.float().mean(dim=1, keepdim=True).expand_as(v_nc)
     ws_edge = torch.empty(
@@ -2018,6 +2019,7 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
     )
     for q_edge, k_edge in (
         (torch.zeros_like(v_nc), torch.randn_like(v_nc)),
+        (torch.full_like(v_nc, 1500.0), torch.full_like(v_nc, 1500.0)),
         (torch.full_like(v_nc, 8192.0), torch.full_like(v_nc, 8192.0)),
     ):
         o_edge = torch.empty_like(v_nc)
@@ -2044,14 +2046,10 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
     tags = torch.zeros(q.shape[1], dtype=torch.int64, device=device)
     tags[-128:] = 1  # spans tokens 904..1031: sample 0 (0..799) visual-only, sample 1 (0..959) mixed
     sm_limits = {
-        ("nvfp4", (0, 0)): 0.25,
-        ("nvfp4", (32, 32)): 0.14,
         ("mxfp8", (0, 0)): 0.06,
         ("mxfp8", (16, 16)): 0.05,
     }
     for qk_dtype, rank, basis_kind in (
-        ("nvfp4", (0, 0), "shared"),
-        ("nvfp4", (32, 32), "separate"),
         ("mxfp8", (0, 0), "shared"),
         ("mxfp8", (16, 16), "separate"),
     ):
@@ -2123,12 +2121,15 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
 
 def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> None:
     """Fused qk_smoothing and separate bases work on every supported DeCo GPU family (SM100/103/107
-    and SM120) across all offered PV formats, rank (0, 0) and compensated, tagged and untagged."""
+    and SM120) across all offered PV formats, rank (0, 0) and compensated, tagged, untagged,
+    unmasked tail (S % 128 != 0), and constant-offset K channel."""
     device = require_deco_kernels("fp8")
     num_heads = 2
     q, k, v = _random_qkv(2, 1032, num_heads, device, q_scale=2.0)
     q[..., 51] *= 0.02
     k[..., 51] = k[..., 51] * 8.0 + 120.0
+    # Near-constant large-offset K channel to guard against negative FP32 diagonal cancellation (H2).
+    k[..., 7] = 120.5
     lens = (800, 960)
     mask = torch.arange(q.shape[1], device=device)[None] < torch.tensor(lens, device=device)[:, None]
     tags = torch.zeros(q.shape[1], dtype=torch.int64, device=device)
@@ -2141,11 +2142,15 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
         ).transpose(1, 2)
         for b, n in enumerate(lens)
     ]
+    ref_full = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2).float(), k.transpose(1, 2).float(), v.transpose(1, 2).float()
+    ).transpose(1, 2)
     for v_dtype in deco_backend.supported_v_dtypes():
-        for rank, basis_kind, use_tags in (
-            ((0, 0), "shared", False),
-            ((32, 32), "separate", True),
-            ((32, 32), "separate", False),
+        for rank, basis_kind, use_tags, use_mask in (
+            ((0, 0), "shared", False, True),
+            ((32, 32), "separate", True, True),
+            ((32, 32), "separate", False, True),
+            ((32, 32), "separate", False, False),
         ):
             cfg_off = DeCoQuantAttentionConfig(
                 v_dtype=v_dtype, q_channels=rank[0], k_channels=rank[1], basis=basis_kind
@@ -2157,13 +2162,30 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
                 basis=basis_kind,
                 qk_smoothing=True,
             )
-            kw = dict(key_padding_mask=mask, token_tags=tags if use_tags else None)
+            kw = dict(
+                key_padding_mask=mask if use_mask else None,
+                token_tags=tags if use_tags else None,
+            )
             out_off = _backend(num_heads, cfg_off).forward(q, k, v, **kw)
             out_on = _backend(num_heads, cfg_on).forward(q, k, v, **kw)
             abs_limit = 0.22 if v_dtype == "nvfp4" else (0.15 if rank == (0, 0) else 0.11)
-            for b, n in enumerate(lens):
-                assert torch.equal(out_on[b, n:], torch.zeros_like(out_on[b, n:]))
-                err_off = float((out_off[b : b + 1, :n].float() - refs[b]).norm() / refs[b].norm())
-                err_on = float((out_on[b : b + 1, :n].float() - refs[b]).norm() / refs[b].norm())
-                assert err_on < 0.5 * err_off, f"{v_dtype} {rank} {basis_kind} tags={use_tags}: {err_off}->{err_on}"
-                assert err_on < abs_limit, f"{v_dtype} {rank} {basis_kind} tags={use_tags}: {err_on} >= {abs_limit}"
+            if use_mask:
+                for b, n in enumerate(lens):
+                    assert torch.equal(out_on[b, n:], torch.zeros_like(out_on[b, n:]))
+                    err_off = float(
+                        (out_off[b : b + 1, :n].float() - refs[b]).norm() / refs[b].norm()
+                    )
+                    err_on = float(
+                        (out_on[b : b + 1, :n].float() - refs[b]).norm() / refs[b].norm()
+                    )
+                    assert err_on < 0.5 * err_off, (
+                        f"{v_dtype} {rank} {basis_kind} tags={use_tags}: {err_off}->{err_on}"
+                    )
+                    assert err_on < abs_limit, (
+                        f"{v_dtype} {rank} {basis_kind} tags={use_tags}: {err_on} >= {abs_limit}"
+                    )
+            else:
+                err_off = float((out_off.float() - ref_full).norm() / ref_full.norm())
+                err_on = float((out_on.float() - ref_full).norm() / ref_full.norm())
+                assert err_on < 0.5 * err_off, f"unmasked {v_dtype} {rank}: {err_off}->{err_on}"
+                assert err_on < abs_limit, f"unmasked {v_dtype} {rank}: {err_on} >= {abs_limit}"

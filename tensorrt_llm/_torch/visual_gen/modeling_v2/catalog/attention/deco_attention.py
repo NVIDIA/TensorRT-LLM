@@ -116,7 +116,7 @@ def _launch(
     if key_padding_mask is not None:
         token_counts = key_padding_mask.to(q.device).sum(dim=1, dtype=torch.int32)
     rank = kernels.rank_pair((recipe.q_channels, recipe.k_channels), qk=recipe.qk_dtype)
-    rows, grams = kernels.basis_inputs(
+    rows, grams, k_mean = kernels.smoothing_basis_inputs(
         q,
         k,
         rank,
@@ -126,20 +126,9 @@ def _launch(
         q_rate=recipe.q_sample_rate,
         k_rate=recipe.k_sample_rate,
         min_rows=recipe.min_sample_rows,
+        qk=recipe.qk_dtype,
         qk_smoothing=recipe.qk_smoothing,
     )
-    k_mean = None
-    if recipe.qk_smoothing and grams is not None:
-        km_tokens = key_padding_mask
-        if token_counts is not None:
-            positions = torch.arange(seq_len, dtype=torch.int32, device=q.device)
-            km_tokens = positions < token_counts[:, None]
-        min_rows = min(recipe.min_sample_rows, seq_len)
-        k_budget = min(
-            seq_len,
-            kernels.sample_count(seq_len, rank, recipe.k_sample_rate, min_rows),
-        )
-        k_mean = kernels.modality_k_mean(k, token_tags, km_tokens, k_rows=k_budget)
     with torch.cuda.device(q.device):
         num_bytes = kernels.workspace_size(
             batch_size,
@@ -171,14 +160,15 @@ def _launch(
 
 
 class DeCoAttention(OpWrapper):
-    """Self-attention on NVFP4 Q/K that corrects the first-order score quantization error, with V
-    smoothed over key blocks and quantized to ``recipe.v_dtype``.
+    """Self-attention on ``recipe.qk_dtype`` Q/K (NVFP4 or MXFP8) that corrects the first-order
+    score quantization error, with V smoothed over key blocks and quantized to ``recipe.v_dtype``.
 
     ``key_padding_mask`` ``[B, S]`` is read as each sample's count of leading tokens; padded rows
     get no attention weight and return zero. With ``token_tags`` ``[S]`` (0 video, positive text
-    or audio, negative padding), the two compensation terms share a basis computed from the Grams
-    of sampled video rows and all valid text and audio rows. Video gets weight 0.7 when both
-    groups are present. ``recipe`` sets the channels and sampling budgets.
+    or audio, negative padding), the compensation bases (shared or separate per ``recipe.basis``)
+    and optional ``recipe.qk_smoothing`` K mean are estimated from sampled video rows and all valid
+    text and audio rows. Video gets weight 0.7 when both groups are present. ``recipe`` sets the
+    channels, basis mode, smoothing switch, and sampling budgets.
     A self-attention call the kernels do not take (``deco_attention_ineligible_reason``) runs
     unquantized with the same padding semantics.
     """
@@ -193,6 +183,21 @@ class DeCoAttention(OpWrapper):
         Cell(
             "FP8 V with per-sample padding",
             dict(v_dtype="fp8", tokens=8448, padding=(256, 0)),
+        ),
+        Cell(
+            "MXFP8 Q/K with per-sample padding and modality tags",
+            dict(qk_dtype="mxfp8", v_dtype="fp8", tokens=8448, padding=(256, 0)),
+        ),
+        Cell(
+            "Separate compensation bases with fused Q/K smoothing and modality tags",
+            dict(
+                qk_dtype="nvfp4",
+                v_dtype="fp8",
+                tokens=8448,
+                padding=(256, 0),
+                basis="separate",
+                qk_smoothing=True,
+            ),
         ),
         Cell(
             "Shorter sequence with per-sample padding runs unquantized",

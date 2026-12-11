@@ -31,10 +31,12 @@ from .inputs import (
     basis_inputs,
     capture_graph,
     modality_grams,
+    modality_grams_and_k_mean,
     modality_k_mean,
     rank_pair,
     sample_count,
     sample_rows,
+    smoothing_basis_inputs,
 )
 from .target import default_rank
 
@@ -47,6 +49,7 @@ __all__ = [
     "max_comp_channels",
     "min_seq_len",
     "modality_grams",
+    "modality_grams_and_k_mean",
     "modality_k_mean",
     "prepare",
     "pv_formats",
@@ -55,6 +58,7 @@ __all__ = [
     "rescale_thresholds",
     "sample_count",
     "sample_rows",
+    "smoothing_basis_inputs",
     "token_rows",
     "workspace_size",
 ]

@@ -26,6 +26,7 @@ import functools
 import importlib
 from types import ModuleType
 
+import cutlass
 from cutlass import Arch
 from cutlass.cutlass_dsl import BaseDSL
 
@@ -49,10 +50,6 @@ _TMEM_LD_RED = _archs("sm_103a", "sm_107a")
 _REDUX_F32 = _archs("sm_100a", "sm_103a", "sm_107a")
 # the tcgen05 targets -> their name without the feature suffix, which CuTe's TMEM helpers take
 _NAMES = {a: name for name in ("sm_100", "sm_103", "sm_107") for a in _archs(name + "a")}
-# Opt-in dynamic shared-memory limit per CTA (bytes) on each tcgen05 target.
-_MAX_SMEM_OPTIN = {
-    **dict.fromkeys(_archs("sm_100a", "sm_103a", "sm_107a"), 227 * 1024),
-}
 # Kernel family and per-QK-format default compensation channels per term for each supported target.
 _TARGETS = {
     **dict.fromkeys(_archs("sm_100a", "sm_103a"), ("tcgen05", {"nvfp4": 32, "mxfp8": 16})),
@@ -108,7 +105,9 @@ def arch_name() -> str:
 
 def max_smem_optin() -> int:
     """Return the opt-in shared-memory limit per CTA (bytes) on the current tcgen05 target."""
-    return _MAX_SMEM_OPTIN[arch()]
+    if hasattr(cutlass, "memory") and hasattr(cutlass.memory, "get_smem_capacity_in_bytes"):
+        return cutlass.memory.get_smem_capacity_in_bytes(arch_name())
+    return cutlass.utils.get_smem_capacity_in_bytes(arch_name())
 
 
 def has_k96_fp4_mma() -> bool:

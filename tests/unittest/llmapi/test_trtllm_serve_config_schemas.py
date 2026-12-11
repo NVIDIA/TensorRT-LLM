@@ -766,6 +766,7 @@ _DECO_FIELD_CASES = [
     ({"basis": "separate", "qk_smoothing": True}, True),
     ({"basis": "unknown"}, False),
     ({"qk_smoothing": "yes"}, False),
+    ({"qk_dtype": "mxfp8", "v_dtype": "nvfp4"}, False),
 ]
 
 

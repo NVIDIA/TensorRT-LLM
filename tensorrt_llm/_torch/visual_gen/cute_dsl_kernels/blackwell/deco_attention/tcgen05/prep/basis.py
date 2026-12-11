@@ -248,7 +248,7 @@ def _load_grams(st, grams, bh, gram_weight, smoothing=None):
             )
             d_i, k_i = st.sTau[st.tidx], st.sD[st.tidx]
             qtrace = warp_sum(ga_diag * d_i * d_i)
-            ktrace = warp_sum((gk_diag - m * m) * k_i * k_i)
+            ktrace = warp_sum(cute.arch.fmax(gk_diag - m * m, zero) * k_i * k_i)
             if st.lane == 0:
                 sRed[st.warp] = qtrace
                 sRed[8 + st.warp] = ktrace
@@ -278,18 +278,19 @@ def _load_grams(st, grams, bh, gram_weight, smoothing=None):
             if cutlass.const_expr(smoothing is None):
                 words = tuple(f2u(u2f(qv[e]) * iq + u2f(kv[e]) * ik) for e in range(4))
             else:
+                zero = Float32(0.0)
                 d_i, k_i, m_i = st.sTau[row], st.sD[row], st.sE[row]
                 col = st.lane * 16
                 d_j = load_vector(sptr(Float32, st.taub + col, 16), 4)
                 k_j = load_vector(sptr(Float32, st.ddb + col, 16), 4)
                 m_j = load_vector(sptr(Float32, st.eeb + col, 16), 4)
-                words = tuple(
-                    f2u(
-                        u2f(qv[e]) * (d_i * d_j[e]) * iq
-                        + (u2f(kv[e]) - m_i * m_j[e]) * (k_i * k_j[e]) * ik
+                words = []
+                for e in cutlass.range_constexpr(4):
+                    gk_c = u2f(kv[e]) - m_i * m_j[e]
+                    gk_c = Float32(
+                        cutlass.select_(row == st.lane * 4 + e, cute.arch.fmax(gk_c, zero), gk_c)
                     )
-                    for e in range(4)
-                )
+                    words.append(f2u(u2f(qv[e]) * (d_i * d_j[e]) * iq + gk_c * (k_i * k_j[e]) * ik))
             store_vector(sptr(Uint32, dst, 16), words)
     cute.arch.sync_threads()
 
@@ -457,7 +458,7 @@ def _gram(
             )
             d_i, k_i = st.sTau[st.tidx], st.sD[st.tidx]
             dga = dga * d_i * d_i
-            dgb = (dgb - (k_sum + k_sum) * m + rows_k_count * m * m) * k_i * k_i
+            dgb = cute.arch.fmax(dgb - (k_sum + k_sum) * m + rows_k_count * m * m, zero) * k_i * k_i
         sa = warp_sum(dga)
         sb = warp_sum(dgb)
         if st.lane == 0:
@@ -481,6 +482,7 @@ def _gram(
     # swizzle, which the paired-row loads undo before VH takes its reflector layout.
     if st.tidx < 128:
         if cutlass.const_expr(smoothing is not None):
+            zero = Float32(0.0)
             d_i, k_i, m_i, s_i = st.sTau[st.tidx], st.sD[st.tidx], st.sE[st.tidx], st.sE2[st.tidx]
         for c32 in cutlass.range_constexpr(4):
             ga = ld_tmem_f32_x32_wait(gm + tl + 32 * c32)
@@ -498,6 +500,11 @@ def _gram(
                     words = []
                     for e in cutlass.range_constexpr(4):
                         g = gk[c4 * 4 + e] - s_i * m_j[e] - m_i * s_j[e] + rows_k_count * m_i * m_j[e]
+                        g = Float32(
+                            cutlass.select_(
+                                st.tidx == (c32 * 32 + c4 * 4 + e), cute.arch.fmax(g, zero), g
+                            )
+                        )
                         g = g * (k_i * k_j[e])
                         words.append(f2u(ga[c4 * 4 + e] * (d_i * d_j[e]) * ia + g * ib))
                 store_vector(sptr(Uint32, dst, 16), words)

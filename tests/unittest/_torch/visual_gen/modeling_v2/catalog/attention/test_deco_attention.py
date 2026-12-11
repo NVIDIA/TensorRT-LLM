@@ -25,21 +25,6 @@ def _relative_error(out: torch.Tensor, ref: torch.Tensor) -> float:
             dict(v_dtype="fp8", tokens=8448, padding=(256, 0), untagged_rate=1 / 256),
             id="untagged-per-sample-padding-1over256",
         ),
-        pytest.param(
-            dict(qk_dtype="mxfp8", v_dtype="fp8", tokens=8448, padding=(256, 0)),
-            id="mxfp8-qk-per-sample-padding",
-        ),
-        pytest.param(
-            dict(
-                qk_dtype="nvfp4",
-                v_dtype="fp8",
-                tokens=8448,
-                padding=(256, 0),
-                basis="separate",
-                qk_smoothing=True,
-            ),
-            id="separate-basis-qk-smoothing-tagged",
-        ),
     ],
 )
 def test_deco_attention(spec, require_deco_kernels):
@@ -99,6 +84,7 @@ def test_deco_attention(spec, require_deco_kernels):
         if "token_tags" in kwargs:
             assert prepare.call_args.kwargs["rows"] is None
             assert prepare.call_args.kwargs["grams"] is not None
+            assert (prepare.call_args.kwargs["k_mean"] is not None) is qk_smoothing
         else:
             rows = provider.sample_rows(
                 tokens, q.device, tokens=tokens_mask, rate=untagged_rate, min_rows=64

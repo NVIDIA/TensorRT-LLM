@@ -33,7 +33,6 @@ scan starts beside the eigensolver CTAs and ends with a wait for them, so the pl
 Without an eigensolver launch the V scan is a plain launch after the clear launch.
 """
 
-import functools
 from collections.abc import Callable
 
 import cuda.bindings.driver as cuda
@@ -45,13 +44,20 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack
 
 from ... import target
-from ...constants import DEFAULT_QK, HEAD_DIM, KEY_TILE, key_tiles, qk_channels, qk_scale_atoms
-from ...inputs import Compensation, hadamard
+from ...constants import (
+    DEFAULT_QK,
+    HEAD_DIM,
+    KEY_TILE,
+    TRANSFORM_BYTES,
+    key_tiles,
+    qk_channels,
+    qk_scale_atoms,
+)
+from ...inputs import Compensation, hadamard, hadamard_t
 from ...runtime import Basis, Layout, compiled, num_sms, pdl_enabled, token_pitches
 from ..prep.basis import (
     EIG_THREADS,
     GMAX_WORDS,
-    TRANSFORM_BYTES,
     clear_kernel,
     eig_directions,
     eig_kernel,
@@ -248,12 +254,6 @@ def _ffi_tensor(t: torch.Tensor) -> cute.Tensor:
     )
 
 
-@functools.cache
-def _transposed_rotation(device: torch.device) -> torch.Tensor:
-    """Return the transposed Hadamard rotation, contiguous, built once per device."""
-    return hadamard(device).t().contiguous()
-
-
 # the operands of a call that the host function takes after q, k, v, the rows and the rotation, in its order
 _HOST_OPERANDS = ("q4", "k4", "q_sf", "k_sf", "score_scale", "v8", "v_mean", "v8_scale")
 
@@ -369,7 +369,7 @@ def run(
     lens_addr = 0 if lens is None else lens.data_ptr()
     records_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
     k_mean_addr = k_mean.data_ptr() if (qk_smoothing and k_mean is not None) else 0
-    rot_t_addr = _transposed_rotation(dev).data_ptr() if qk_smoothing else 0
+    rot_t_addr = hadamard_t(dev).data_ptr() if qk_smoothing else 0
     pdl = pdl_enabled()
     config = (rank, separate, eig, two_row_sets, rows_mode, pdl, grams is not None, qk, qk_smoothing)
     values = (gram_weight, rows_k_addr, ut_k_addr, lens_addr, records_addr, k_mean_addr, rot_t_addr)

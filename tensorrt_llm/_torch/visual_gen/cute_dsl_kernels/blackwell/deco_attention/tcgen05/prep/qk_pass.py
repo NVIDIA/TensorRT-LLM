@@ -992,12 +992,14 @@ def _prescaled(x, am0, am1):
     return xs, am0 * pre, am1 * pre
 
 
-def _centered(x, addr):
-    """Return the 32 values x minus the 32 FP32 values at shared address addr, and the absmax of each 16-value half."""
+def _centered(x, addr, live):
+    """Return the 32 values x minus the 32 FP32 values at shared address addr on live rows (unchanged on tail/padded
+    rows), and the absmax of each 16-value half. Caller keeps the enclosing branch warp-uniform for tcgen05.st."""
+    zero = Float32(0.0)
     xs = []
     for j in range(0, 32, 4):
         c = load_vector(sptr(Float32, addr + j * 4, 16), 4)
-        xs += [x[j + e] - c[e] for e in range(4)]
+        xs += [x[j + e] - Float32(cutlass.select_(live, c[e], zero)) for e in range(4)]
     return xs, absmax(xs[0:16]), absmax(xs[16:32])
 
 
@@ -1025,10 +1027,14 @@ def _math_warps_mxf8(st, codes, scales):
         if kind == 0:
             x, am0, am1 = _prescaled(x, am0, am1)
             st_tmem_16x32bx2_f32_x32_wait(xr, x)
+        tok = sblk * 128 + row
+        live = tok < st.S
+        if cutlass.const_expr(st.lens is not None):
+            live = live & (tok < valid_len(st.lens, b, st.S))
         if cutlass.const_expr(st.qk_smoothing):
             if kind == 1:
                 slot = cute.arch.load(sptr(Int32, st.slot_base + (i & 7) * 4), Int32)
-                x, am0, am1 = _centered(x, st.c_base + slot * 512 + cq * 128)
+                x, am0, am1 = _centered(x, st.c_base + slot * 512 + cq * 128, live)
                 st_tmem_16x32bx2_f32_x32_wait(xr, x)
         ue8m0, ws, dq = quant32_mxf8_dq_knownmax(x, am0, am1)
         mbar_wait_bounded(st.bars + 8 * B_AEMPTY, (i + 1) & 1)
@@ -1036,10 +1042,6 @@ def _math_warps_mxf8(st, codes, scales):
         st_tmem_16x32bx2_f32_x32_wait(st.tm + tl + TM_DQ + n_pair * 64, dq)
         tcgen05_fence(Tcgen05Fence.BEFORE_THREAD_SYNC)
         _warp_arrive(st, B_AFULL)
-        tok = sblk * 128 + row
-        live = tok < st.S
-        if cutlass.const_expr(st.lens is not None):
-            live = live & (tok < valid_len(st.lens, b, st.S))
         code_base, scale_base, row0 = _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h)
         if tok < st.S:
             dst = code_base + row0 + thr_off + Int64(cq * 32)
@@ -1086,10 +1088,14 @@ def _math_warps(st, codes, scales, gmax):
         if kind == 0:
             x, am0, am1 = _prescaled(x, am0, am1)
             st_tmem_16x32bx2_f32_x32_wait(xr, x)
+        tok = sblk * 128 + row
         if cutlass.const_expr(st.qk_smoothing):
             if kind == 1:
+                live_row = tok < st.S
+                if cutlass.const_expr(st.lens is not None):
+                    live_row = live_row & (tok < valid_len(st.lens, b, st.S))
                 slot = cute.arch.load(sptr(Int32, st.slot_base + (i & 7) * 4), Int32)
-                x, am0, am1 = _centered(x, st.c_base + slot * 512 + cq * 128)
+                x, am0, am1 = _centered(x, st.c_base + slot * 512 + cq * 128, live_row)
                 st_tmem_16x32bx2_f32_x32_wait(xr, x)
         sc0, w0, w1, dq0 = quant16_dq_knownmax(x[0:16], am0)
         sc1, w2, w3, dq1 = quant16_dq_knownmax(x[16:32], am1)
@@ -1098,7 +1104,6 @@ def _math_warps(st, codes, scales, gmax):
         st_tmem_16x32bx2_f32_x32_wait(st.tm + tl + TM_DQ + n_pair * 64, dq0 + dq1)
         tcgen05_fence(Tcgen05Fence.BEFORE_THREAD_SYNC)
         _warp_arrive(st, B_AFULL)
-        tok = sblk * 128 + row
         if cutlass.const_expr(st.lens is not None):
             # a token past the valid prefix of its batch element: zero block scales, outside the maxima
             live = tok < valid_len(st.lens, b, st.S)

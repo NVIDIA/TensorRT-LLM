@@ -460,6 +460,12 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
                 f"(channels={self.qk.channels}, split={self.split}) exceeds {target.arch_name()} "
                 f"opt-in limit {smem_limit} B"
             )
+        if cutlass.const_expr(smem_bytes + 1024 > 256 * 1024):
+            raise ValueError(
+                f"shared memory of {smem_bytes} B for {type(self.qk).__name__} "
+                f"(channels={self.qk.channels}, split={self.split}) exceeds the 256 KiB range "
+                "addressed by the kernel's 14-bit shared-memory descriptors"
+            )
         # shared memory offsets of the means MMA operands and the v_mean ring's empty barriers
         offs = self.shared_storage._offsets
         assert offs["load_q_mbar_ptr"] == 0  # the base the MMA warp offsets from

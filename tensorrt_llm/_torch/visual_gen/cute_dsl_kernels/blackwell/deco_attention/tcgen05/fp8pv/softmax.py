@@ -53,18 +53,15 @@ from ...common.expmath import (
     tree_sum,
 )
 from ...common.mem import sptr, store_vector
-from ...constants import COMP_CHANNELS, E4M3_MAX, HEAD_DIM, SUBNORMAL_ULPS
+from ...constants import SUBNORMAL_ULPS
 from ..tmem import ld_tmem_f32, st_tmem_f32
 
 # The score-scale floor of this family: log2 of the smallest multiplier of the raw scores the landing takes exactly,
 # a power of two from 1 / SUBNORMAL_ULPS up (I-ExpCast above); the preparation raises the score scale to at least it.
 MIN_SCORE_LOG2 = -(SUBNORMAL_ULPS.bit_length() - 1)
-# A far anchor is an anchor at least this many log2 units from zero: one last place of it is worth 16 log2 units or
-# more, and the addend of the landing cannot hold the bias next to it. A masking step lands its row by distances.
-FAR_ANCHOR_LOG2 = 16 * 2**23
-# The raw scores stay below this magnitude: the channels of the widest QK build, each the product of two NVFP4
-# values (at most 6 times an E4M3 scale). A score scale that brings it to a far anchor makes every step a masking step.
-RAW_SCORE_BOUND = (HEAD_DIM + 2 * COMP_CHANNELS) * (6 * E4M3_MAX) ** 2
+# A far anchor is an anchor at least 2^16 log2 units from zero (matching sm120's ONE_FMA_ANCHOR_LIMIT): above this
+# magnitude the subnormal anchor bias loses precision, so softmax_step lands the row by explicit origin subtraction.
+FAR_ANCHOR_LOG2 = 2.0**16
 
 
 class SoftmaxRole:
@@ -164,14 +161,15 @@ class SoftmaxRole:
         # the addend takes the subnormal multiplier of the exp, and 15 is the exponent bias of the f16 pattern: the
         # anchor score maps exactly onto s_P = 2^p_prescale_log2 (exact in the P format)
         anchor_bias = subnormal_anchor_bias(row_max_safe, scale_sub, self.p_prescale_log2)
-        if whether_apply_mask or self.is_mxfp8:
-            far = cute.math.absf(row_max_safe) * score_scale >= Float32(FAR_ANCHOR_LOG2)
-            if cute.arch.vote_ballot_sync(far) != 0:
-                origin = Float32(cutlass.select_(far, row_max_safe, Float32(0.0)))
-                for i in cutlass.range_constexpr(cute.size(tTMEM_LOADrS)):
-                    tTMEM_LOADrS[i] = tTMEM_LOADrS[i] - origin
-                bias = Float32((15 + self.p_prescale_log2) * SUBNORMAL_ULPS * 2.0**-149)
-                anchor_bias = Float32(cutlass.select_(far, bias, anchor_bias))
+        far = (row_max_safe - row_max_safe == Float32(0.0)) & (
+            cute.math.absf(row_max_safe) * score_scale >= Float32(FAR_ANCHOR_LOG2)
+        )
+        if cute.arch.vote_ballot_sync(far) != 0:
+            origin = Float32(cutlass.select_(far, row_max_safe, Float32(0.0)))
+            for i in cutlass.range_constexpr(cute.size(tTMEM_LOADrS)):
+                tTMEM_LOADrS[i] = tTMEM_LOADrS[i] - origin
+            bias = Float32((15 + self.p_prescale_log2) * SUBNORMAL_ULPS * 2.0**-149)
+            anchor_bias = Float32(cutlass.select_(far, bias, anchor_bias))
         self.exp_cast(
             tTMEM_LOADrS,
             tTMEM_STORErS_x4,
@@ -456,10 +454,6 @@ class SoftmaxRole:
             else:
                 if seqlen_k % self.qk_mma_tiler[1] != 0:
                     n_unmasked = n_kv_tiles - 1
-            if f2u(scale_sub) >= Uint32(
-                math.floor(FAR_ANCHOR_LOG2 / RAW_SCORE_BOUND * SUBNORMAL_ULPS)
-            ):
-                n_unmasked = Int32(0)
             value_args_ = (mask_len, score_scale, o_done_ptr, p_tail_stage_ptr, thr_inc, scale_sub)
             for i in cutlass.range(0, n_unmasked, 1, unroll=1):
                 cS_iter = cute.domain_offset((0, (kv_begin + i) * self.qk_mma_tiler[1]), cS)

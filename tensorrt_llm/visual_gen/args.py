@@ -269,10 +269,22 @@ DeCoSampleRate = Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)]
 class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
     """DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).
 
-    nvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order
-    quantization error of the scores. Both terms use one shared basis estimated from sampled
-    Q/K rows. V is smoothed over blocks of keys and quantized to fp8, or to nvfp4 on SM120.
+    nvfp4 or mxfp8 Q/K are Hadamard-rotated (with optional fused K-smoothing and RMS
+    equalization) and carry compensation channels for the first-order quantization error of the
+    scores, using a shared or separate basis estimated from sampled Q/K rows. V is smoothed over
+    blocks of keys and quantized to fp8, or to nvfp4 on SM120.
     """
+
+    class Config(BaseQuantAttentionConfig.Config):
+        json_schema_extra = {
+            "not": {
+                "properties": {
+                    "qk_dtype": {"const": "mxfp8"},
+                    "v_dtype": {"const": "nvfp4"},
+                },
+                "required": ["qk_dtype", "v_dtype"],
+            }
+        }
 
     algorithm: Literal["deco_attention"] = Field(
         "deco_attention",
@@ -368,6 +380,11 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
 
     @model_validator(mode="after")
     def _validate_deco_attention(self) -> "DeCoQuantAttentionConfig":
+        if self.qk_dtype == "mxfp8" and self.v_dtype == "nvfp4":
+            raise ValueError(
+                "DeCo-Attention does not support qk_dtype='mxfp8' with v_dtype='nvfp4': "
+                "mxfp8 Q/K requires v_dtype='fp8', and v_dtype='nvfp4' requires qk_dtype='nvfp4'."
+            )
         max_channels = _DECO_MAX_COMPENSATION_CHANNELS[self.qk_dtype]
         half = max_channels // 2
         q_channels = half if self.q_channels is None else self.q_channels

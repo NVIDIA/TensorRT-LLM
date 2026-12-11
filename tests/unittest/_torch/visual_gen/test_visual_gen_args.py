@@ -460,6 +460,13 @@ class TestAttentionConfigQuantValidation:
                 None,
                 "at most 64 compensation channels",
             ),
+            (
+                "CUTEDSL",
+                100,
+                dict(algorithm="deco_attention", qk_dtype="mxfp8", v_dtype="nvfp4"),
+                None,
+                "does not support qk_dtype='mxfp8' with v_dtype='nvfp4'",
+            ),
         ],
         ids=[
             "sage_int8_on_sm103",
@@ -495,6 +502,7 @@ class TestAttentionConfigQuantValidation:
             "deco_wide_term_with_unset_partner",
             "deco_mxfp8_too_many_channels",
             "deco_mxfp8_wide_term_with_unset_partner",
+            "deco_mxfp8_with_nvfp4_v",
         ],
     )
     def test_algorithm_config_rejections(self, backend, sm_ver, quant, sparse, match):

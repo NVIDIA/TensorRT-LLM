@@ -242,7 +242,7 @@ class DeCoAttention(AttentionBackend):
 
         q, k, v = map(_as_kernel_input, (q, k, v))
         config = self.quant_attention_config
-        rows, grams = kernels.basis_inputs(
+        rows, grams, k_mean = kernels.smoothing_basis_inputs(
             q,
             k,
             self._rank,
@@ -252,20 +252,9 @@ class DeCoAttention(AttentionBackend):
             q_rate=config.q_sample_rate,
             k_rate=config.k_sample_rate,
             min_rows=config.min_sample_rows,
+            qk=config.qk_dtype,
             qk_smoothing=config.qk_smoothing,
         )
-        k_mean = None
-        if config.qk_smoothing and grams is not None:
-            km_tokens = key_padding_mask
-            if valid_lengths is not None:
-                positions = torch.arange(seq_len, dtype=torch.int32, device=q.device)
-                km_tokens = positions < valid_lengths[:, None]
-            min_rows = min(config.min_sample_rows, seq_len)
-            k_budget = min(
-                seq_len,
-                kernels.sample_count(seq_len, self._rank, config.k_sample_rate, min_rows),
-            )
-            k_mean = kernels.modality_k_mean(k, token_tags, km_tokens, k_rows=k_budget)
         with torch.cuda.device(q.device):
             num_bytes = kernels.workspace_size(
                 batch_size,
