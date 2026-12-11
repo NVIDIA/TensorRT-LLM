@@ -3114,6 +3114,13 @@ class OpenAIServer(_VideoRoutesMixin):
 
             if pre_tokenized_prompt is not None:
                 mm_data, mm_embeddings = await mm_coroutines
+            if mm_data or mm_embeddings:
+                # Multimodal input processors expand placeholders into Python lists;
+                # convert a pre-tokenized int32 ndarray so list elements stay Python ints.
+                token_ids = prompt.get("prompt_token_ids") if isinstance(
+                    prompt, dict) else None
+                if isinstance(token_ids, _np.ndarray):
+                    prompt["prompt_token_ids"] = token_ids.tolist()
             if mm_data:
                 self._attach_multimodal_data(prompt, request, mm_data,
                                              mm_item_order)

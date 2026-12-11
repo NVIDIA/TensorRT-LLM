@@ -175,6 +175,24 @@ def test_translation_without_a_causal_window_keeps_full_attention():
     assert config["layer_types"] == ["full_attention"] * 5
 
 
+def test_translation_respects_explicit_is_causal_precedence():
+    non_causal = translate_speculators_dspark_config(
+        dict(SPECULATORS_CONFIG, is_causal=False, sliding_window_non_causal=False)
+    )
+    assert non_causal["is_causal"] is False
+    assert non_causal["use_sliding_window"] is False
+    assert non_causal["sliding_window"] is None
+    assert non_causal["layer_types"] == ["full_attention"] * 5
+
+    causal = translate_speculators_dspark_config(
+        dict(SPECULATORS_CONFIG, is_causal=True, sliding_window_non_causal=True)
+    )
+    assert causal["is_causal"] is True
+    assert causal["use_sliding_window"] is True
+    assert causal["sliding_window"] == 2048
+    assert causal["layer_types"] == ["sliding_attention"] * 5
+
+
 @pytest.mark.parametrize(
     "aux_layer_ids",
     [

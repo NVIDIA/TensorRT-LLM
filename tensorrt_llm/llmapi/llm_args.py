@@ -4822,8 +4822,11 @@ def translate_speculators_dspark_config(config_dict: dict) -> dict:
       ``target_layer_ids`` name the 0-indexed layer whose output is, so each id
       is one less.
     - Non-causal sliding windows are dropped (the drafter attention backends
-      reject them); causal windows (``sliding_window_non_causal is False`` with
-      ``use_sliding_window`` and ``sliding_window``) are preserved.
+      reject them); causal windows (explicit ``is_causal=True``, or
+      ``sliding_window_non_causal is False`` when ``is_causal`` is not set,
+      with ``use_sliding_window`` and ``sliding_window``) are preserved.
+      An explicit ``is_causal`` takes precedence over ``sliding_window_non_causal``
+      and is forwarded on the translated config.
     - The checkpoint's ``block_size`` is not carried over: the runtime block
       follows ``max_draft_len``.
 
@@ -4857,7 +4860,15 @@ def translate_speculators_dspark_config(config_dict: dict) -> dict:
         key: layer[key]
         for key in _SPECULATORS_BACKBONE_KEYS if key in layer
     }
-    causal_swa = (config_dict.get("sliding_window_non_causal") is False
+    explicit_is_causal = config_dict.get("is_causal")
+    if explicit_is_causal is None:
+        explicit_is_causal = layer.get("is_causal")
+    if explicit_is_causal is not None:
+        declares_causal_window = bool(explicit_is_causal)
+    else:
+        declares_causal_window = (config_dict.get("sliding_window_non_causal")
+                                  is False)
+    causal_swa = (declares_causal_window
                   and bool(layer.get("use_sliding_window"))
                   and layer.get("sliding_window") is not None)
     translated.update(
@@ -4875,6 +4886,8 @@ def translate_speculators_dspark_config(config_dict: dict) -> dict:
             layer, num_layers, causal_swa),
         dflash_config=dflash_config,
     )
+    if explicit_is_causal is not None:
+        translated["is_causal"] = bool(explicit_is_causal)
     if causal_swa:
         translated["sliding_window_non_causal"] = False
     rope_theta = (layer.get("rope_parameters") or {}).get("rope_theta")

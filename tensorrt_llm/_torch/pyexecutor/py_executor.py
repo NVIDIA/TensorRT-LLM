@@ -1719,7 +1719,12 @@ class PyExecutor:
                     "RuntimeHooks.conversation_adp_router_cls must be a "
                     f"ConversationAwareADPRouter subclass, got {conv_router_cls!r}"
                 )
-            self.adp_router = conv_router_cls.from_config(
+            from_config = getattr(conv_router_cls, "from_config", None)
+            if not callable(from_config):
+                raise TypeError(
+                    "RuntimeHooks.conversation_adp_router_cls must define a "
+                    f"from_config classmethod, got {conv_router_cls!r}")
+            self.adp_router = from_config(
                 dist=self.dist,
                 has_seq_slot_headroom=model_engine.enable_overlap_headroom,
                 kv_cache_manager=self.kv_cache_manager,
