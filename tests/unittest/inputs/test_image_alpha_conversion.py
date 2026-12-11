@@ -103,6 +103,13 @@ def test_plain_rgb_image_is_returned_unchanged() -> None:
     assert convert_image_mode(image, "RGB") is image
 
 
+def test_rgb_pil_input_to_load_image_is_a_copy() -> None:
+    image = Image.new("RGB", (2, 2), _OPAQUE)
+
+    assert load_image(image, format="pil") is not image
+    assert asyncio.run(async_load_image(image, format="pil")) is not image
+
+
 def test_loaded_gif_with_a_transparent_index_is_white() -> None:
     buffer = BytesIO()
     _palette_with_transparent_index().save(buffer, format="GIF", transparency=0)
