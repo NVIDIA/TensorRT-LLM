@@ -2473,6 +2473,24 @@ def test_fast_path_expand_timed_video_writes_timestamps():
 
 
 @pytest.mark.cpu_only
+def test_typed_vision_delimiter_stays_out_of_the_item():
+    """A VISION_START or VISION_END typed next to an image or a video is text."""
+    from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
+
+    proc = _make_minimax_m3_vl_fast_path_processor()
+    image = [_VS_TOK, _IMG_TOK, _IMG_TOK, _VE_TOK]
+    video = [_VS_TOK, _VID_TOK, _VE_TOK, _VS_TOK, _VID_TOK, _VE_TOK]
+    # VISION_END typed directly before the image, VISION_START directly after
+    # the video of two brackets.
+    ids = [100, _VE_TOK, *image, 200, *video, _VS_TOK, 300]
+    refs = [("image", 0), ("video", 0)]
+    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[2, 2])
+    _, layout = proc.find_mm_item_positions(ids, refs, metadata)
+    assert layout.multimodal_positions == [2, 7]
+    assert layout.multimodal_lengths == [4, 6]
+
+
+@pytest.mark.cpu_only
 def test_fast_path_expand_rejects_mixed_image_and_video():
     """The model fast path requires a single modality."""
     proc = _make_minimax_m3_vl_fast_path_processor()

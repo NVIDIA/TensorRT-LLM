@@ -390,11 +390,14 @@ class BaseMultimodalInputProcessor(ABC):
         also where it touches another declared item. A framing token outside
         the bounds, such as one typed into the text, stays text.
 
+        An empty sequence declares a side that has no token: the item starts
+        at its first embedding slot, or ends at its last one.
+
         A declaration must meet these conditions, which the search does not
         check:
 
         - Every declared token is also in ``get_mm_special_token_ids()``.
-        - Each sequence is non-empty.
+        - An empty sequence is the only sequence of its side.
         - No item starts or ends with a framed part that holds no embedding
           slot. Leave such a modality undeclared.
         - The item order and the lengths that the processor publishes describe
@@ -585,7 +588,8 @@ class BaseMultimodalInputProcessor(ABC):
                     # The item runs from one declared opening directly before
                     # its first embedding slot to one declared closing directly
                     # after its last one. A framing token outside these bounds,
-                    # such as one typed into the text, is not a part of it.
+                    # such as one typed into the text, is not a part of it. An
+                    # empty declared sequence matches at the slot itself.
                     openings, closings = framing[ref[0]]
                     begin, end = int(slots[0]), int(slots[-1]) + 1
                     heads = {

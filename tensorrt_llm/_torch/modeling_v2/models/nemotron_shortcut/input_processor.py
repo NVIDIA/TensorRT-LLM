@@ -330,6 +330,16 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
     def get_mm_special_token_ids(self) -> torch.Tensor:
         return torch.tensor(self._token_ids[1:])
 
+    def get_mm_framing_token_ids(self):
+        # An image and a video start at their first patch, with no opening
+        # token, and close with the image end token of the last block. With
+        # EVS a video holds embedding slots only, so it has no closing either.
+        end = [self._token_ids[2]]
+        return {
+            "image": ([[]], [end]),
+            "video": ([[]], [[] if self.video_pruning_rate else end]),
+        }
+
     def get_num_tokens_per_image(self, *, image: ImageInput, **kwargs: Any) -> int:
         h, w = self._resized(image)
         return h // self.unit * (w // self.unit + 1)

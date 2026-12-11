@@ -1495,6 +1495,24 @@ _AUDIO = ("audio", 0)
                 ([9, 9, 10], {}, None),
             )
         ],
+        # An empty declared sequence is a side without a token: the item starts
+        # at its first slot or ends at its last one, and a framing token typed
+        # directly next to it stays text.
+        (
+            [9, 7, 7, 8, 7, 9, 8, 2],
+            [_IMAGE],
+            [3],
+            {"framing": {"image": ([[]], [[9]])}},
+            [(_IMAGE, [(1, 5)])],
+        ),
+        (
+            [7, 9, 8, 7, 7, 9],
+            [_IMAGE, _IMAGE_1],
+            [1, 2],
+            {"framing": {"image": ([[]], [[9]])}},
+            [(_IMAGE, [(0, 2)]), (_IMAGE_1, [(3, 3)])],
+        ),
+        ([6, 6, 9, 2], [_VIDEO], None, {"framing": {"video": ([[]], [[]])}}, [(_VIDEO, [(0, 2)])]),
     ],
 )
 def test_item_spans_from_expanded_prompt(ids, refs, counts, options, expected):

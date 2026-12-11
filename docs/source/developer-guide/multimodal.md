@@ -160,9 +160,11 @@ the processor gave no run counts. An item of a declared modality then runs
 from one opening directly before its first embedding slot to one closing
 directly after its last one, also where it touches another declared item. A
 framing token outside the bounds, such as one that the caller typed into the
-text, stays text and is not a part of the item. A declaration must meet four
-conditions, which the search does not check. Every declared token is also in
-`get_mm_special_token_ids()`. Each sequence is non-empty. No item starts or
+text, stays text and is not a part of the item. An empty sequence declares a
+side that has no token: the item starts at its first embedding slot, or ends
+at its last one. A declaration must meet four conditions, which the search
+does not check. Every declared token is also in `get_mm_special_token_ids()`.
+An empty sequence is the only sequence of its side. No item starts or
 ends with a framed part that holds no embedding slot. The item order and the
 lengths that the processor publishes describe the items in the order it
 expanded them. An item is not placed when no declared opening stands directly
@@ -179,7 +181,12 @@ counts. A framing token that stands apart from those parts is then one run
 too many, and the request is not placed; one typed directly after a video is
 still a part of its last run. Step3.7-VL declares `<patch_start>` and
 `<im_start>` as the openings of an image, whose patch blocks are optional,
-and `<im_end>` as its closing. The default declares none.
+and `<im_end>` as its closing. The Hugging Face Mistral processor declares an
+image without an opening that closes with `[IMG_END]`. MiniMax M3 VL declares
+its vision start and end tokens for images and videos. Nemotron Shortcut
+declares images and videos without an opening that close with the image end
+token; with EVS a video holds embedding slots only and has no closing
+either. The default declares none.
 
 `BaseMultimodalInputProcessor.find_mm_item_positions` maps the media items to
 their token runs in the expanded prompt. It returns `None` when the available
