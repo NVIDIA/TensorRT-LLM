@@ -19,7 +19,7 @@ def test_dspark_decode_graph_advances_and_snapshots_each_step():
     position_offsets = torch.zeros_like(ids)
     kv_len = torch.zeros(1, dtype=torch.int32, device="cuda")
     kv_offsets = torch.zeros_like(kv_len)
-    hook_positions = torch.empty_like(positions)
+    lookback_positions = torch.empty_like(positions)
     result = DecodeGraphOutputs(
         tokens=torch.empty_like(ids),
         next_tokens=torch.empty_like(ids),
@@ -31,28 +31,25 @@ def test_dspark_decode_graph_advances_and_snapshots_each_step():
     def decode():
         positions.add_(position_offsets)
         kv_len.add_(kv_offsets)
+        lookback_positions.copy_(positions)
         torch.add(ids, 1, out=result.next_tokens)
         torch.add(ids, 10, out=result.tokens)
         torch.add(ids[:2], 20, out=result.draft_tokens)
         torch.remainder(ids[:1], 2, out=result.accepted)
         result.accepted.add_(1)
 
-    def refresh():
-        torch.add(positions, bindings.position_offsets, out=hook_positions)
-
     # Warm the CUDA operators before capturing, then launch the regular first step.
     warmup = torch.cuda.Stream()
     warmup.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(warmup):
         decode()
-        refresh()
     torch.cuda.current_stream().wait_stream(warmup)
 
     child = torch.cuda.CUDAGraph(keep_graph=True)
     with torch.cuda.graph(child):
         decode()
     child.replay()
-    chain = DSparkDecodeGraph(child, bindings, result, refresh, followups=7)
+    chain = DSparkDecodeGraph(child, bindings, result, followups=7)
     try:
         chain.replay()
         expected = [
@@ -61,7 +58,7 @@ def test_dspark_decode_graph_advances_and_snapshots_each_step():
         ]
         assert chain.rows.tolist() == expected
         assert positions.tolist() == [10, 10, 10]
-        assert hook_positions.tolist() == positions.tolist()
+        assert lookback_positions.tolist() == positions.tolist()
         assert kv_len.item() == 10
         assert drafts.tolist() == [30, 31]
     finally:

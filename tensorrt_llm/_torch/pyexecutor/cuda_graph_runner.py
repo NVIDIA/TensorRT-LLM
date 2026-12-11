@@ -1729,26 +1729,24 @@ class CUDAGraphRunner:
                 and key.is_all_greedy_sample and not key.temperature_only
                 and key.ragged_verify_bucket is None and not key.use_lora_graph)
 
-    def prepare_multistep_chain(self, inputs, outputs, refresh, tensors,
-                                followups: int, history_rows: tuple[int, ...]):
+    def prepare_multistep_chain(self, inputs, outputs, tensors, followups: int):
         """Prepare a bounded chain for the last replay without launching additional work."""
         from ..speculative.dspark_decode_graph import DSparkDecodeGraph
 
         key = self.last_multistep_replay_key
-        if (key is None or key not in self.graphs
+        if (key is None or key not in self.graphs or self._pre_replay_hooks
                 or key in self._hostfunc_graph_keys
                 or key in self._step_input_prologue_keys
                 or key in self._prologue_copiers):
             return None
-        signature = (key, followups, history_rows, *(tensor.data_ptr()
-                                                     for tensor in tensors))
+        signature = (key, followups, *(tensor.data_ptr() for tensor in tensors))
         if signature != self._multistep_chain_signature:
             self._close_multistep_chain()
             self._multistep_chain_signature = signature
             self._multistep_chain_key = key
             try:
                 self._multistep_chain = DSparkDecodeGraph(
-                    self.graphs[key], inputs, outputs, refresh, followups)
+                    self.graphs[key], inputs, outputs, followups)
             except (AttributeError, RuntimeError, ValueError) as error:
                 logger.warning(
                     f"DSpark multi-step CUDA graph unavailable: {error}")

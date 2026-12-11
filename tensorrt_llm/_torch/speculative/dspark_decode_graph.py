@@ -63,7 +63,6 @@ class DSparkDecodeGraph:
         decode: torch.cuda.CUDAGraph,
         inputs: DecodeGraphInputs,
         outputs: DecodeGraphOutputs,
-        refresh: Callable[[], None],
         followups: int,
     ) -> None:
         self.rows = torch.empty(
@@ -71,7 +70,6 @@ class DSparkDecodeGraph:
         )
         self._inputs = inputs
         self._outputs = outputs
-        self._refresh = refresh
         self._parent = None
         self._exec = None
         stream = torch.cuda.Stream()
@@ -86,11 +84,7 @@ class DSparkDecodeGraph:
                     graph.capture_end()
             return graph
 
-        def advance() -> None:
-            inputs.advance(outputs)
-            refresh()
-
-        advance_graph = capture(advance)
+        advance_graph = capture(lambda: inputs.advance(outputs))
         snapshots = [capture(lambda row=row: outputs.snapshot(row)) for row in self.rows.unbind()]
         self._children = (advance_graph, decode, *snapshots)
         parent = _checked(driver.cuGraphCreate(0))
