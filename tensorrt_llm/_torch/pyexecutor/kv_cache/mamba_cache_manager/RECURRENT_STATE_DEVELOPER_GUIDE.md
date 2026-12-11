@@ -41,7 +41,7 @@ it for these questions:
 
 | Question | Reader |
 |---|---|
-| Cached declaration on a `ModelConfig` | `ModelConfig.get_recurrent_state_spec` / `get_model_config_recurrent_state_spec` (`models/modeling_utils.py`); prefers `modeling_v2_target.get_recurrent_state_spec` when it returns a declaration, otherwise falls back to the architecture class registered for `pretrained_config` or the Modeling V2 `@recurrent_state_specs` routing registry when no built-in class is registered (applying `modeling_v2_target.transform_recurrent_state_spec` if defined), and invalidates automatically when `pretrained_config`, `quant_config`, `modeling_v2_target`, the resolved architecture class, or any field tracked by `_recurrent_spec_cache_fingerprint` changes |
+| Cached declaration on a `ModelConfig` | `ModelConfig.get_recurrent_state_spec` / `get_model_config_recurrent_state_spec` (`models/modeling_utils.py`); prefers `modeling_v2_target.get_recurrent_state_spec` when it returns a declaration, otherwise falls back to the architecture class registered for `pretrained_config` or the Modeling V2 `@recurrent_state_specs` routing registry when no built-in class is registered (applying `modeling_v2_target.transform_recurrent_state_spec` if defined). The cache invalidates when the config objects, target, resolved provider for the outer or nested config, or a field tracked by `_recurrent_spec_cache_fingerprint` changes |
 | Single-rank V2 base geometry and pre-allocation layout | `resolve_mamba_base_geometry`, `resolve_mamba_layer_masks`, and `resolve_mamba_state_layout` (`mamba_cache_manager/common.py`) |
 | Legacy cache parameters (V1 managers, compatibility) | `extract_mamba_kv_cache_params` (`pyexecutor/config_utils.py`), which reuses `ModelConfig.get_recurrent_state_spec()` when given a `ModelConfig`; see "Single-rank geometry and cache parameters of a declaration" below |
 | Number of attention layers and of recurrent layers | `ModelConfig.get_num_attention_layers` and `ModelConfig.get_num_mamba_layers` |
@@ -217,6 +217,10 @@ base planes:
 ## What a family provides
 
 Everything lives in the family's model file and family module.
+
+When a declaration reads a new config field, extend `_RECURRENT_SPEC_FINGERPRINT_FIELDS` in
+`model_config.py` and cover any new nested config path in `_recurrent_spec_cache_fingerprint`.
+Add a fixture to `test_recurrent_state_spec.py` that exercises the new dependency.
 
 | Provided | Answers |
 |---|---|

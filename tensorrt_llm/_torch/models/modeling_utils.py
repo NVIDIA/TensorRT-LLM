@@ -1447,6 +1447,18 @@ def resolve_model_class(pretrained_config: Any) -> Optional[type]:
     return get_registered_model_class(architectures[0])
 
 
+def _resolve_recurrent_state_spec_provider(
+    pretrained_config: Any
+) -> Optional[Callable[..., Optional['RecurrentStateSpec']]]:
+    model_cls = resolve_model_class(pretrained_config)
+    if model_cls is not None:
+        return getattr(model_cls, 'get_recurrent_state_spec', None)
+
+    from ..modeling_v2._router_index import _get_recurrent_state_spec_provider
+
+    return _get_recurrent_state_spec_provider(pretrained_config)
+
+
 def resolve_recurrent_state_spec(
     pretrained_config: Any,
     *,
@@ -1458,13 +1470,7 @@ def resolve_recurrent_state_spec(
     family without a built-in model declares the state in its routing module.
     ``None`` means that neither source declares recurrent state.
     """
-    model_cls = resolve_model_class(pretrained_config)
-    if model_cls is None:
-        from tensorrt_llm._torch.modeling_v2 import \
-            modeling_v2_recurrent_state_spec
-        return modeling_v2_recurrent_state_spec(pretrained_config,
-                                                quant_config=quant_config)
-    get_spec = getattr(model_cls, 'get_recurrent_state_spec', None)
+    get_spec = _resolve_recurrent_state_spec_provider(pretrained_config)
     if get_spec is None:
         return None
     return get_spec(pretrained_config, quant_config=quant_config)

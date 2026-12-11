@@ -930,6 +930,125 @@ def test_model_config_invalidates_cached_none_after_register_auto_model(monkeypa
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("wrapper", "modeling_v2"),
+    [(False, True), (True, True), (True, False)],
+    ids=["modeling-v2", "minicpm-modeling-v2", "minicpm-built-in"],
+)
+def test_recurrent_spec_cache_refreshes_after_provider_registration(
+    monkeypatch, wrapper, modeling_v2
+):
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+    from tensorrt_llm._torch.models.modeling_nemotron_h import NemotronHForCausalLM
+
+    architecture = "LateRegisteredRecurrentStateProvider"
+    text_config = _text_config("nemotron", architecture=architecture)
+    config = text_config
+    if wrapper:
+        config = _wrapper_config("MiniCPMV4_6ForConditionalGeneration", mirrored=False)
+        config.text_config = text_config
+    quant_config = QuantConfig()
+    model_config = ModelConfig(pretrained_config=config, quant_config=quant_config)
+    assert model_config.get_recurrent_state_spec() is None
+    assert model_config.get_num_mamba_layers() == 0
+
+    if modeling_v2:
+        monkeypatch.setattr(
+            _router_index, "_RECURRENT_STATE_SPECS", _router_index._RECURRENT_STATE_SPECS.copy()
+        )
+        _router_index.recurrent_state_specs(architecture)(
+            NemotronHForCausalLM.get_recurrent_state_spec
+        )
+    else:
+        monkeypatch.setitem(MODEL_CLASS_MAPPING, architecture, NemotronHForCausalLM)
+
+    fresh_config = ModelConfig(pretrained_config=config, quant_config=quant_config)
+    fresh_spec = fresh_config.get_recurrent_state_spec()
+    assert fresh_spec is not None
+    assert model_config.get_recurrent_state_spec() == fresh_spec
+    assert model_config.get_num_mamba_layers() == fresh_config.get_num_mamba_layers() == 2
+
+
+class _ConfigReads(SimpleNamespace):
+    def __init__(self, config: SimpleNamespace):
+        self._reads: set[str] = set()
+        super().__init__(
+            **{
+                name: _ConfigReads(value) if isinstance(value, SimpleNamespace) else value
+                for name, value in vars(config).items()
+            }
+        )
+
+    def __getattribute__(self, name: str):
+        if not name.startswith("_"):
+            self._reads.add(name)
+        return super().__getattribute__(name)
+
+    def _accessed_fields(self, prefix: str = ""):
+        values = vars(self)
+        for name in sorted(self._reads):
+            if name in ("text_config", "llm_config") and name not in values:
+                continue
+            path = f"{prefix}{name}"
+            yield self, name, path
+            child = values.get(name)
+            if isinstance(child, _ConfigReads):
+                yield from child._accessed_fields(f"{path}.")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "config",
+    [pytest.param(_text_config(family), id=family) for family in _TEXT_MODELS]
+    + [pytest.param(_wrapper_config(arch, mirrored=False), id=arch) for arch in _WRAPPERS],
+)
+def test_recurrent_spec_fingerprint_covers_declaration_fields(config, monkeypatch):
+    from tensorrt_llm._torch.model_config import _recurrent_spec_cache_fingerprint
+
+    tracked = _ConfigReads(config)
+    quant_config = QuantConfig()
+    assert resolve_recurrent_state_spec(tracked, quant_config=quant_config) is not None
+    fields = list(tracked._accessed_fields())
+    assert fields
+    original = _recurrent_spec_cache_fingerprint(tracked, quant_config)
+
+    for owner, name, path in fields:
+        with monkeypatch.context() as patch:
+            replacement = ["UnknownRecurrentArchitecture"] if name == "architectures" else object()
+            patch.setattr(owner, name, replacement, raising=False)
+            assert _recurrent_spec_cache_fingerprint(tracked, quant_config) != original, path
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("family", "field", "value"),
+    [
+        ("nemotron", "conv_kernel", 5),
+        ("gdn", "linear_conv_kernel_dim", 5),
+        ("qwen4", "ple_conv_kernel_size", 3),
+        ("kimi", "linear_attn_config", {"short_conv_kernel_size": 5}),
+        ("glm", "linear_attn_config", {"short_conv_kernel_size": 5}),
+        ("shortcut", "gdp_conv_kernel", 5),
+    ],
+)
+def test_recurrent_spec_cache_refreshes_after_family_geometry_change(family, field, value):
+    config = _text_config(family)
+    quant_config = QuantConfig()
+    model_config = ModelConfig(pretrained_config=config, quant_config=quant_config)
+    original = model_config.get_recurrent_state_spec()
+
+    current_value = getattr(config, field)
+    if isinstance(current_value, dict):
+        current_value.update(value)
+    else:
+        setattr(config, field, value)
+
+    expected = resolve_recurrent_state_spec(config, quant_config=quant_config)
+    assert expected is not None and expected != original
+    assert model_config.get_recurrent_state_spec() == expected
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("family", sorted(_MANAGER_LAYOUT))
 @pytest.mark.parametrize(
     "mapping",

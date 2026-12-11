@@ -2732,20 +2732,18 @@ class ModelConfig(Generic[TConfig]):
 
         Resolved lazily with ``self.quant_config`` and ``self.modeling_v2_target``,
         and invalidated whenever ``pretrained_config``, ``quant_config``,
-        ``modeling_v2_target``, the resolved architecture class, or any field
+        ``modeling_v2_target``, a resolved declaration provider, or any field
         tracked by ``_recurrent_spec_cache_fingerprint`` changes.
         """
         # Imported lazily: the model registry imports this module.
-        from tensorrt_llm._torch.models.modeling_utils import (
-            _resolve_model_config_recurrent_state_spec, resolve_model_class)
+        from tensorrt_llm._torch.models.modeling_utils import \
+            _resolve_model_config_recurrent_state_spec
 
         pretrained = self.pretrained_config
         quant = self.quant_config
         target = getattr(self, "modeling_v2_target", None)
-        model_cls = (resolve_model_class(pretrained)
-                     if pretrained is not None else None)
         fingerprint = _recurrent_spec_cache_fingerprint(pretrained, quant,
-                                                        target, model_cls)
+                                                        target)
         cached = getattr(self, "_recurrent_state_spec_cache", None)
         if (cached is not None and cached[0] is pretrained
                 and cached[1] is quant and cached[2] == fingerprint):
@@ -2813,19 +2811,18 @@ def _recurrent_spec_cache_fingerprint(
     pretrained_config: Any,
     quant_config: Optional[QuantConfig],
     modeling_v2_target: Optional[type] = None,
-    resolved_model_cls: Optional[type] = None,
 ) -> tuple:
     """Value fingerprint for in-place mutations on the same config objects."""
-    if pretrained_config is None:
-        return (None, None, None, modeling_v2_target, resolved_model_cls)
+    from tensorrt_llm._torch.models.modeling_utils import \
+        _resolve_recurrent_state_spec_provider
+
     text_cfg = getattr(pretrained_config, "text_config", None)
     llm_cfg = getattr(pretrained_config, "llm_config", None)
-    inner = text_cfg if text_cfg is not None else llm_cfg
 
     def _config_fields(cfg: Any) -> Optional[tuple]:
         if cfg is None:
             return None
-        return tuple(
+        return (_resolve_recurrent_state_spec_provider(cfg), ) + tuple(
             _freeze_fingerprint_value(getattr(cfg, field_name, None))
             for field_name in _RECURRENT_SPEC_FINGERPRINT_FIELDS)
 
@@ -2833,9 +2830,9 @@ def _recurrent_spec_cache_fingerprint(
         getattr(quant_config, "mamba_ssm_cache_dtype", None)
         if quant_config is not None else None,
         _config_fields(pretrained_config),
-        _config_fields(inner),
+        _config_fields(text_cfg),
+        _config_fields(llm_cfg),
         modeling_v2_target,
-        resolved_model_cls,
     )
 
 
