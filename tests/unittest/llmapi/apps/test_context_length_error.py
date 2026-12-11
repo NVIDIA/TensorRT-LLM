@@ -203,7 +203,16 @@ def test_disagg_route_other_upstream_errors_unchanged():
 
 _MSG = context_length_exceeded_message(max_context_length=8, num_prompt_tokens=9)
 
-_RAW_REQUEST = SimpleNamespace(state=SimpleNamespace(no_client_connection=True), headers={})
+
+async def _empty_json():
+    return {}
+
+
+_RAW_REQUEST = SimpleNamespace(
+    state=SimpleNamespace(no_client_connection=True),
+    headers={},
+    json=_empty_json,
+)
 
 
 class _Executor:
@@ -353,7 +362,11 @@ async def _rejected_by_the_context_worker(req, hooks):
     raise _context_worker_rejection()
 
 
-_RAW_ROUTE_REQUEST = SimpleNamespace(state=SimpleNamespace(server_arrival_time=0.0), headers={})
+_RAW_ROUTE_REQUEST = SimpleNamespace(
+    state=SimpleNamespace(server_arrival_time=0.0),
+    headers={},
+    json=_empty_json,
+)
 
 
 def _disagg_route(server: OpenAIDisaggServer, entry_point, request_type):
