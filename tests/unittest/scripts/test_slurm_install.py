@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
 import json
 import os
 import re
@@ -2067,6 +2068,7 @@ def test_slurm_install_sanity_package_mode(
         ARTIFACT_PATH,
         res["wheel_artifact"],
     ]
+    assert [call["netrc_present"] for call in res["fetch_calls"]] == [True, True]
     assert not res["netrc_exists"]
     assert not res["netrc_seen_after_download"]
     assert "artifactory.nvidia.com/artifactory/ubuntu" in res["sources_list"]
@@ -2106,6 +2108,7 @@ def test_slurm_install_sanity_image_mode_skips_wheel_install(tmp_path: Path) -> 
     res = _run_slurm_sanity_install(tmp_path, sanity_mode="image")
     assert res["returncode"] == 0, res["output"]
     assert len(res["fetch_calls"]) == 1
+    assert [call["netrc_present"] for call in res["fetch_calls"]] == [True]
     assert not res["netrc_exists"]
     assert not res["netrc_seen_after_download"]
     assert res["check_pip"] is None
@@ -2172,6 +2175,11 @@ def test_l0_gh200_stages_migrated_to_aihub_gb200() -> None:
     assert "toEnrootImageUri(targetDockerImage)" in sbatch_body
     assert "'PIP_INDEX_URL'" in sbatch_body
     assert "def extraExportMap = sbatchOverrides?.extraEnv ?: [:]" in sbatch_body
+    assert re.search(
+        r'if \(isSanityJob && cluster\.containerRuntime\.toString\(\) == "ENROOT"\) \{\s*'
+        r'mounts \+= ",umount:/etc/localtime"',
+        sbatch_body,
+    )
     assert (
         "if (!isSanityJob || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
         in sbatch_body
@@ -2180,7 +2188,7 @@ def test_l0_gh200_stages_migrated_to_aihub_gb200() -> None:
     assert "unknownStateGuard" in sbatch_body
     assert "missingNetrcGuard" in sbatch_body
     netrc_helper = _groovy_function_body(lines, "shouldCopySanityNetrc")
-    assert "Utils.bashWrappedRemoteCmd(netrcCheckScript)" in netrc_helper
+    assert "Utils.bashWrappedRemoteCmd(netrcCheckCommand)" in netrc_helper
     sanity_helper = _groovy_function_body(lines, "runSanityTestOnSlurm")
     assert '"system_gpu_count=${slurmGpuCount}"' in sanity_helper
     assert (
@@ -2193,8 +2201,50 @@ def test_l0_gh200_stages_migrated_to_aihub_gb200() -> None:
         'LLM_WHEEL_DOCKER_IMAGE = env.wheelDockerImage ?: globalVars["LLM_SBSA_WHEEL_DOCKER_IMAGE"]'
         in launch_body
     )
-    assert '"auto:gb200-x4"' in launch_body
+    block = re.search(r"aarch64SanityCheckConfigs = \[(.*?)\n    \]", launch_body, re.S)
+    assert block
+    entries = re.findall(r'"(PY312-[^"]+)": \[(.*?)\n        \]', block[1], re.S)
+    assert {name for name, _ in entries} == {"PY312-UB2404", "PY312-DLFW"}
+    for _, entry in entries:
+        assert re.search(r'"auto:gb200-x4",\s*4,\s*$', entry)
     assert launch_body.index("parallelJobs += sanityCheckJobs") < launch_body.index(
         "multiGpuJobs = parallelJobs.findAll"
     )
     assert 'slurmPlatform: "auto:gb200-x4"' in code
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [(None, "copy"), ("RUNNING", "skip"), ("COMPLETED", "skip"), ("FAILED", "copy"), ("", "skip")],
+)
+def test_sanity_netrc_check_through_tcsh(tmp_path: Path, state: str | None, expected: str) -> None:
+    tcsh = shutil.which("tcsh")
+    if not tcsh:
+        pytest.skip("tcsh is required to check the Slurm login shell")
+    helper = _groovy_function_body(_l0_test_code_lines(), "shouldCopySanityNetrc")
+    script_match = re.search(r'netrcCheckScript = """(.*?)"""\.stripIndent\(\)', helper, re.S)
+    assert script_match
+    script = script_match[1].replace("${jobWorkspace}", str(tmp_path)).replace("\\$", "$")
+    script = script.replace("\\\\n", "\\n")
+    encoded = base64.b64encode(script.encode()).decode()
+    command_match = re.search(r'def netrcCheckCommand = "(.*?)"', helper)
+    assert command_match
+    command = command_match[1].replace(
+        "${netrcCheckScript.bytes.encodeBase64().toString()}", encoded
+    )
+    if state is not None:
+        (tmp_path / "slurm_job_id.txt").write_text("123\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "sacct", f"#!/bin/bash\nprintf '%s\\n' '{state or ''}'\n")
+    _write_executable(bin_dir / "scontrol", "#!/bin/bash\nexit 0\n")
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}")
+    proc = subprocess.run(
+        [tcsh, "-f", "-c", f"bash -c {shlex.quote(command)}"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == expected

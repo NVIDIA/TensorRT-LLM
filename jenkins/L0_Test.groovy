@@ -2358,9 +2358,11 @@ def shouldCopySanityNetrc(pipeline, Map remote, String jobWorkspace) {
             *) echo skip ;;
         esac
     fi""".stripIndent()
+    // tcsh rejects literal newlines inside the remote command's quoted argument.
+    def netrcCheckCommand = "echo ${netrcCheckScript.bytes.encodeBase64().toString()} | base64 -d | bash"
     def netrcAction = Utils.exec(
         pipeline,
-        script: Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd(netrcCheckScript)),
+        script: Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd(netrcCheckCommand)),
         returnStdout: true,
         numRetries: 3
     ).trim()
@@ -2714,6 +2716,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Generate Job Launch Script
                 def mounts = getMountListForSlurmTest(cluster, true).join(",")
+                if (isSanityJob && cluster.containerRuntime.toString() == "ENROOT") {
+                    // tzdata must be able to replace localtime while installing Python.
+                    mounts += ",umount:/etc/localtime"
+                }
                 // Request one Slurm segment for multi-node disaggregated/aggregated perf-sanity
                 // and SingleNvlinkDomain stages; the cluster defines its topology constraints.
                 String[] taskArgs = getNodeArgs(nodeCount, gpuCount, disaggMultiNodeMode || aggMultiNodeMode || singleNvlinkDomainMode)
