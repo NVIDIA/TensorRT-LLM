@@ -1914,7 +1914,8 @@ def create_input_processor_with_hash(
     Args:
         input_processor: The input processor to wrap.
         hash_lib: hasher to use (default: blake3)
-        encoder_cache_enabled: Accepted for compatibility with existing callers.
+        encoder_cache_enabled: Ignored: items are identified with the encoder
+            cache on or off. Kept so that a caller that passes it still works.
 
     Returns:
         A wrapped processor that modifies prompts before processing.
