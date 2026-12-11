@@ -2078,8 +2078,7 @@ def create_input_processor_with_hash(
                     for m, values in hashes.items()
                     for i, digest in enumerate(values)
                 }
-            except (TypeError, ValueError, OSError, OverflowError,
-                    RuntimeError) as error:
+            except Exception as error:
                 # Reported once the processor accepted the request and its
                 # items were placed. The request then runs without an identity.
                 hashing_error = error

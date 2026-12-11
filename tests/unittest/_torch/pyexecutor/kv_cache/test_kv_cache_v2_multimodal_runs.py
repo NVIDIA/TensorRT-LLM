@@ -190,14 +190,12 @@ def test_augment_tokens_for_block_reuse_skips_out_of_slice_runs(monkeypatch):
 
 @pytest.mark.parametrize("manager_cls", [KVCacheManagerV2, MambaHybridCacheManagerV2])
 def test_unkeyed_context_advances_private_history(manager_cls):
+    # A digest with its item span and no exact runs, as admission accepts it.
     request = _make_request(
         list(range(8)),
         multimodal_hashes=[_HASH_INTS],
         multimodal_positions=[1],
         multimodal_lengths=[4],
-        multimodal_item_run_cu_offsets=[0, 1],
-        multimodal_run_positions=None,
-        multimodal_run_lengths=None,
     )
     request.expect_snapshot_points = [request.prompt_len]
     cache = Mock(is_active=True, num_committed_tokens=0)

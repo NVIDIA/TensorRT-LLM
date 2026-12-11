@@ -1162,7 +1162,7 @@ class BaseLLM:
             if (disaggregated_params.multimodal_positions is None
                     and (multimodal_params is None
                          or multimodal_params.multimodal_input is None) and
-                (disaggregated_params.multimodal_hashes
+                (disaggregated_params.multimodal_hashes is not None
                  or layout is not None and layout.multimodal_positions)):
                 disaggregated_params = replace(disaggregated_params,
                                                multimodal_positions=[],

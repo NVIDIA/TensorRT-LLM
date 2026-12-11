@@ -745,7 +745,7 @@ def test_reject_mixed_media_representations(modality, caller, decoded, kinds, re
         wrapped({"prompt": "two items", "multi_modal_data": {modality: items}}, None)
 
 
-def test_unplaceable_media_is_rejected_before_hashing() -> None:
+def test_unplaceable_media_is_rejected_even_if_hashing_fails() -> None:
     class Processor(_KwargsHashFakeProcessor):
         media_tokens = True
         hash_error = False
@@ -756,14 +756,16 @@ def test_unplaceable_media_is_rejected_before_hashing() -> None:
 
         def get_mm_item_hash_inputs(self, *args) -> list[dict]:
             if self.hash_error:
-                raise ValueError("geometry unavailable")
+                # Any error of the hook counts, not only a value error.
+                raise KeyError("geometry unavailable")
             return super().get_mm_item_hash_inputs(*args)
 
     processor = Processor()
     wrapped = create_input_processor_with_hash(processor)
     inputs = {"prompt": "unused", "multi_modal_data": {"image": [np.array([1], dtype=np.uint8)]}}
-    # Items missing from the prompt are rejected. The span check comes first,
-    # so a hashing error cannot turn the rejection into a private request.
+    # Items missing from the prompt are rejected. Hashing runs first, but its
+    # error is reported after the span check, so it cannot turn the rejection
+    # into a private request.
     processor.media_tokens, processor.hash_error = False, True
     with pytest.raises(
         ValueError, match=r"Processor cannot place the media items \[\('image', 0\)\]"

@@ -673,6 +673,9 @@ def test_decode_binds_context_hashes_without_a_layout():
     # text between its runs.
     assert submit(handoff, prepared=False) == [1, 5]
     assert submit(unverified, prepared=False) == []
+    # An empty hash list still marks a handoff of media.
+    assert submit(replace(unverified, multimodal_hashes=[]),
+                  prepared=False) == []
     # Spans that differ are rejected, with block reuse on or off.
     differing = replace(handoff, multimodal_positions=[1, 4])
     with pytest.raises(ValueError, match="processed prompt"):
