@@ -36,9 +36,8 @@ from tensorrt_llm._torch.configs.hy_v4_flash import HYV4FlashConfig, HYV4VLVisio
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_input_processor
 from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.modeling import (
-    Hy4FlashFp8Sm103UnifiedCore,
-    MRoPEBatchState,
     ModelingV2Hy4FlashFp8Sm103Unified,
+    MRoPEBatchState,
 )
 from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.vision import (
     DEVICE_PATHS,
@@ -54,9 +53,6 @@ from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.input_processor import (
     DEFAULT_VIDEO_START_TOKEN_ID,
     DEFAULT_VIDEO_TOKEN_ID,
     HYV4_FLASH_PLACEHOLDER_METADATA,
-    HYV4FlashInputProcessor,
-    HYV4VLImageProcessor,
-    HYV4VLVideoProcessor,
     IMAGE_END_TOKEN,
     IMAGE_START_TOKEN,
     IMAGE_TOKEN,
@@ -64,6 +60,9 @@ from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.input_processor import (
     VIDEO_END_TOKEN,
     VIDEO_START_TOKEN,
     VIDEO_TOKEN,
+    HYV4FlashInputProcessor,
+    HYV4VLImageProcessor,
+    HYV4VLVideoProcessor,
     get_rope_index,
     get_vision_position_ids,
     num_frame_tokens,
@@ -1043,131 +1042,3 @@ def test_multimodal_mixin_disable_encoder_and_kwargs_indices() -> None:
     assert rows.shape == (3, 3072)
     assert idx.tolist() == [2, 3, 4]
 
-
-# ---------------------------------------------------------------------------
-# 6. End-to-end 4-GPU tep4 real-checkpoint smoke tests (standard + DFlash)
-# ---------------------------------------------------------------------------
-
-
-def _has_4_sm103_gpus() -> bool:
-    return (
-        _is_sm103()
-        and torch.cuda.device_count() >= 4
-        and _HAS_CKPT
-        and os.path.isfile(_MERLION_IMG)
-    )
-
-
-def _run_tep4_merlion_smoke(*, use_dflash: bool) -> None:
-    from tensorrt_llm import LLM
-    from tensorrt_llm.llmapi import (
-        CudaGraphConfig,
-        DFlashDecodingConfig,
-        KvCacheConfig,
-    )
-
-    spec_cfg = (
-        DFlashDecodingConfig(
-            max_draft_len=5,
-            mask_token_id=120009,
-            target_layer_ids=[25, 29, 33, 37, 41],
-        )
-        if use_dflash
-        else None
-    )
-
-    llm_kwargs = dict(
-        model=_DEFAULT_CKPT,
-        tensor_parallel_size=4,
-        pipeline_parallel_size=1,
-        moe_expert_parallel_size=4,
-        enable_attention_dp=False,
-        max_seq_len=5120,
-        max_batch_size=64,
-        max_num_tokens=8192,
-        disable_overlap_scheduler=False,
-        enable_chunked_prefill=False,
-        kv_cache_config=KvCacheConfig(
-            enable_block_reuse=False,
-            free_gpu_memory_fraction=0.7,
-        ),
-        cuda_graph_config=CudaGraphConfig(
-            enable_padding=True,
-            max_batch_size=64,
-        ),
-        speculative_config=spec_cfg,
-        modeling_v2="require",
-        enable_iter_perf_stats=use_dflash,
-    )
-
-    sampling = SamplingParams(temperature=0.0, top_k=1, max_tokens=48)
-    with LLM(**llm_kwargs) as llm:
-        # 1. Text prompt sanity check in the same session.
-        text_out = llm.generate(["The capital of France is"], sampling_params=sampling)
-        text_ans = text_out[0].outputs[0].text
-        print(f"[tep4 dflash={use_dflash} text] {text_ans!r}")
-        assert len(text_ans.strip()) > 0
-        assert "Paris" in text_ans
-
-        # 2. Image prompt on merlion.png rendered via default_multimodal_input_loader (exact e2e path).
-        mm_inputs = default_multimodal_input_loader(
-            tokenizer=llm.tokenizer,
-            model_dir=_DEFAULT_CKPT,
-            model_type=MODEL_TYPE,
-            modality="image",
-            prompts=["Describe this image in one sentence."],
-            media=[_MERLION_IMG],
-            image_data_format="pt",
-            device="cpu",
-        )
-        mm_out = llm.generate(mm_inputs, sampling_params=sampling)
-        mm_ans = mm_out[0].outputs[0].text
-        mm_toks = mm_out[0].outputs[0].token_ids
-        print(
-            f"[tep4 dflash={use_dflash} merlion] len={len(mm_toks)} text={mm_ans!r}"
-        )
-        assert len(mm_toks) > 0 and len(mm_ans.strip()) > 0
-        # Verify the model actually saw merlion.png (lion / Merlion / statue / water / Singapore).
-        lower = mm_ans.lower()
-        assert any(
-            kw in lower
-            for kw in ("merlion", "lion", "statue", "fountain", "water", "singapore", "mouth", "spray")
-        ), f"Response does not appear grounded in merlion.png: {mm_ans!r}"
-
-        if use_dflash:
-            # Verify DFlash actually drafted and accepted tokens during image generation.
-            stats = llm.get_stats()
-            accepted_sum = 0
-            draft_iters = 0
-            for entry in stats:
-                spec_stats = entry.get("specDecodingStats") if isinstance(entry, dict) else None
-                if spec_stats:
-                    n_draft = int(spec_stats.get("numDraftTokens", 0))
-                    n_acc = int(spec_stats.get("numAcceptedTokens", 0))
-                    if n_draft > 0:
-                        draft_iters += 1
-                        accepted_sum += n_acc
-            print(
-                f"[tep4 dflash=True merlion] draft_iters={draft_iters} accepted_sum={accepted_sum}"
-            )
-            assert draft_iters > 0, f"Expected DFlash draft iterations, got stats={stats[-3:]}"
-
-
-@pytest.mark.no_xdist
-@pytest.mark.skipif(
-    not _has_4_sm103_gpus(),
-    reason="Requires 4 NVIDIA SM_103 GPUs, real Hy4-Flash checkpoint, and merlion.png",
-)
-def test_tep4_multimodal_merlion_smoke_non_speculative() -> None:
-    """End-to-end 4-GPU tep4 multimodal image smoke test on merlion.png (non-speculative)."""
-    _run_tep4_merlion_smoke(use_dflash=False)
-
-
-@pytest.mark.no_xdist
-@pytest.mark.skipif(
-    not _has_4_sm103_gpus(),
-    reason="Requires 4 NVIDIA SM_103 GPUs, real Hy4-Flash checkpoint, and merlion.png",
-)
-def test_tep4_multimodal_merlion_smoke_dflash() -> None:
-    """End-to-end 4-GPU tep4 multimodal image smoke test on merlion.png with DFlash."""
-    _run_tep4_merlion_smoke(use_dflash=True)

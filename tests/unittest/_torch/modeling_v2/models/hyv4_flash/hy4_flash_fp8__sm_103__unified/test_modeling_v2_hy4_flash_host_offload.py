@@ -682,15 +682,23 @@ def test_engram_host_table_cuda_graph_capture_uva_gather(mode: str, tokens: int)
 # ---------------------------------------------------------------------------
 
 
+def _find_repo_root() -> Path:
+    return next(p for p in Path(__file__).resolve().parents if (p / "tensorrt_llm").is_dir())
+
+
 def _launch_two_rank_scenario(scenario: str, timeout_s: float = 180.0) -> list[dict]:
     """Spawn 2 isolated rank processes (cuda:0 and cuda:1) with TLLM_DISABLE_MPI=1 and NCCL PG."""
     port = _pick_free_tcp_port()
     run_id = uuid.uuid4().hex[:12]
+    repo_root = _find_repo_root()
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    pythonpath = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else str(repo_root)
     with tempfile.TemporaryDirectory(prefix="hy4f-ho-") as tmpdir:
         out_paths = [os.path.join(tmpdir, f"rank{r}.json") for r in range(2)]
         procs: list[subprocess.Popen] = []
         base_env = {
             **os.environ,
+            "PYTHONPATH": pythonpath,
             "TLLM_DISABLE_MPI": "1",
             "MASTER_ADDR": "127.0.0.1",
             "MASTER_PORT": str(port),
@@ -746,7 +754,14 @@ def _launch_two_rank_scenario(scenario: str, timeout_s: float = 180.0) -> list[d
             if rc != 0
         ]
         assert not failures, "\n---\n".join(failures)
-        return [json.loads(Path(p).read_text()) for p in out_paths]
+        results = [json.loads(Path(p).read_text()) for p in out_paths]
+        resolved_root = repo_root.resolve()
+        for res in results:
+            mod_file = Path(res["engram_host_table_file"]).resolve()
+            assert mod_file.is_relative_to(resolved_root), (
+                f"Worker rank {res['rank']} imported {mod_file} outside repo root {resolved_root}"
+            )
+        return results
 
 
 @pytest.mark.no_xdist
@@ -926,6 +941,7 @@ def _run_worker(scenario: str, rank: int, world: int, run_id: str, out_path: str
 
                 report = {
                     "rank": rank,
+                    "engram_host_table_file": str(Path(eht.__file__).resolve()),
                     "numa_node": eht.device_numa_node(dev),
                     "mode": ht.mode,
                     "resident_on_host": ht.resident_on_host(),
@@ -980,6 +996,7 @@ def _run_worker(scenario: str, rank: int, world: int, run_id: str, out_path: str
                 hf_bit_exact = bool(torch.equal(got_rt, _hf_fp8_round_trip(ref_bf16)))
                 report = {
                     "rank": rank,
+                    "engram_host_table_file": str(Path(eht.__file__).resolve()),
                     "mode": ht.mode,
                     "resident_on_host": ht.resident_on_host(),
                     "hbm_alloc_delta_bytes": int(alloc_after - alloc_before),

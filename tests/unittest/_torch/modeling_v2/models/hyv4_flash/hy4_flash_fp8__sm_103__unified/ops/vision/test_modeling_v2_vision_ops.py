@@ -1,13 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU certification test for hy4_flash_fp8__sm_103__unified ops/vision/vit_patch_merger.
-
-Drives every cell in ``op.CELLS`` through ``certifying(op)`` against the IEEE FP32
-``op.reference`` (distribution metrics + row-scaled ULP band), verifies bitwise identity
-against the HuggingFace ``HYV4VLVisionPatchMerger`` module forward, runs wrong-variant
-negative controls with measured separation, proves exact per-row ``image_newline`` layout
-and spatial/frame isolation, and demonstrates every unguarded silent wrong answer before
-verifying ``is_valid`` refuses it.
+"""GPU certification tests for Hy4-Flash target-local vision ops:
+- ``ops/vision/vit_patch_embed``
+- ``ops/vision/vit_patch_merger``
 """
 
 from __future__ import annotations
@@ -19,23 +14,379 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.vision.vit_patch_embed import (  # noqa: E501
+    HIDDEN_SIZE,
+    NUM_CHANNELS,
+    NUM_POSITIONS,
+    PATCH_SIZE,
+    POSITION_EDGE,
+    vit_patch_embed,
+)
 from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.vision.vit_patch_merger import (  # noqa: E501
     CKPT_IN_HIDDEN_SIZE,
     CKPT_MERGE_HIDDEN_SIZE,
     CKPT_OUT_HIDDEN_SIZE,
     CKPT_RMS_NORM_EPS,
     CKPT_SPATIAL_MERGE_SIZE,
-    vit_patch_merger as op,
+    vit_patch_merger,
 )
 
-__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
+__extra_import_path__ = ["../../../../.."]
 from _validating import (  # noqa: E402,F401 — path above; fixture resolved by name
     assert_within_ulp,
     certifying,
     validating,
 )
 
-assert torch.cuda.is_available(), "vit_patch_merger requires a CUDA device"
+assert torch.cuda.is_available(), "vision op tests require a CUDA device"
+
+
+# ---------------------------------------------------------------------------
+# Shared helper
+# ---------------------------------------------------------------------------
+
+
+def _distribution_metrics(
+    out: torch.Tensor, ref: torch.Tensor
+) -> tuple[float, float, float, float]:
+    out_f = out.float().reshape(-1)
+    ref_f = ref.float().reshape(-1)
+    diff = (out_f - ref_f).abs()
+    cos = F.cosine_similarity(out_f.unsqueeze(0), ref_f.unsqueeze(0)).item()
+    rel_l2 = (diff.norm() / ref_f.norm().clamp_min(1e-12)).item()
+    p999 = (
+        torch.quantile(diff, 0.999).item()
+        if diff.numel() <= 16_000_000
+        else diff.kthvalue(max(1, int(0.999 * diff.numel()))).values.item()
+    )
+    max_abs = diff.max().item()
+    return cos, rel_l2, p999, max_abs
+
+
+# ---------------------------------------------------------------------------
+# 1. vit_patch_embed helpers & tests
+# ---------------------------------------------------------------------------
+
+
+class _HFHYV4VLVisionPatchEmbedMirror(nn.Module):
+    """Verbatim mirror of HF PR #50903 ``HYV4VLVisionPatchEmbed`` (no 2D RoPE)."""
+
+    def __init__(self, device: torch.device, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.num_channels = NUM_CHANNELS
+        self.embed_dim = HIDDEN_SIZE
+        self.patch_size = PATCH_SIZE
+        self.position_edge = POSITION_EDGE
+        self.interpolate_mode = "bilinear"
+        self.patch_embedding = nn.Conv2d(
+            in_channels=NUM_CHANNELS,
+            out_channels=HIDDEN_SIZE,
+            kernel_size=PATCH_SIZE,
+            stride=PATCH_SIZE,
+            bias=True,
+            device=device,
+            dtype=dtype,
+        )
+        self.position_embedding = nn.Embedding(
+            NUM_POSITIONS, HIDDEN_SIZE, device=device, dtype=dtype
+        )
+
+    def interpolate_pos_encoding(
+        self, embeddings: torch.Tensor, height: int, width: int
+    ) -> torch.Tensor:
+        positions = torch.arange(1, self.position_edge**2 + 1, device=embeddings.device)
+        patch_pos_embed = self.position_embedding(positions).reshape(
+            1, self.position_edge, self.position_edge, self.embed_dim
+        )
+        patch_pos_embed = patch_pos_embed.permute(0, 3, 1, 2).float()
+        scale_h = (int(height) + 0.1) / self.position_edge
+        scale_w = (int(width) + 0.1) / self.position_edge
+        patch_pos_embed = F.interpolate(
+            patch_pos_embed,
+            scale_factor=(scale_h, scale_w),
+            mode=self.interpolate_mode,
+            align_corners=False,
+        )
+        return (
+            patch_pos_embed.permute(0, 2, 3, 1)
+            .reshape(1, -1, self.embed_dim)
+            .to(embeddings.dtype)
+        )
+
+    def forward(
+        self, pixel_values: torch.Tensor, grid_thw: list[list[int]] | torch.Tensor
+    ) -> torch.Tensor:
+        num_patches = pixel_values.shape[0]
+        pixel_values = pixel_values.reshape(
+            1, num_patches, self.num_channels, self.patch_size, self.patch_size
+        )
+        batch_size, sequence_len, channel, height, width = pixel_values.shape
+        target_dtype = self.patch_embedding.weight.dtype
+        pixel_values = pixel_values.reshape(batch_size * sequence_len, channel, height, width)
+        patch_embeds = self.patch_embedding(pixel_values.to(dtype=target_dtype))
+        embeddings = patch_embeds.flatten(-2).squeeze(-1)
+        embeddings = embeddings.reshape(batch_size, sequence_len, -1).squeeze(0)
+
+        position_embeddings_list = []
+        for t, h, w in grid_thw:
+            position_embeddings_list.append(
+                self.interpolate_pos_encoding(embeddings, h, w).squeeze(0).repeat(int(t), 1)
+            )
+        position_embeddings = torch.concat(position_embeddings_list, dim=0)
+        return (embeddings + position_embeddings).unsqueeze(0)
+
+
+def _build_embed_inputs(
+    spec: dict, seed: int
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    tuple[tuple[int, int, int], ...] | torch.Tensor,
+]:
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    grids = spec["grids"]
+    num_patches = sum(t * h * w for t, h, w in grids)
+    patch_numel = NUM_CHANNELS * PATCH_SIZE * PATCH_SIZE
+    pixel_dtype = spec["pixel_dtype"]
+    if spec["pixel_layout"] == "4d":
+        pixel_values = torch.randn(
+            num_patches, NUM_CHANNELS, PATCH_SIZE, PATCH_SIZE, generator=g, device="cuda"
+        ).to(pixel_dtype)
+    else:
+        pixel_values = torch.randn(num_patches, patch_numel, generator=g, device="cuda").to(
+            pixel_dtype
+        )
+
+    weight_std = (1.0 / patch_numel) ** 0.5
+    patch_weight = (
+        torch.randn(
+            HIDDEN_SIZE, NUM_CHANNELS, PATCH_SIZE, PATCH_SIZE, generator=g, device="cuda"
+        )
+        * weight_std
+    ).to(torch.bfloat16)
+    patch_bias = (torch.randn(HIDDEN_SIZE, generator=g, device="cuda") * 0.05).to(torch.bfloat16)
+    position_weight = (
+        torch.randn(NUM_POSITIONS, HIDDEN_SIZE, generator=g, device="cuda") * 0.25
+    ).to(torch.bfloat16)
+    position_weight[0].fill_(1234.0)
+
+    grid_arg: tuple[tuple[int, int, int], ...] | torch.Tensor = (
+        torch.tensor(grids, dtype=torch.long) if spec["grid_as_tensor"] else grids
+    )
+    return pixel_values, patch_weight, patch_bias, position_weight, grid_arg
+
+
+@pytest.mark.parametrize(
+    "cell", vit_patch_embed.CELLS, ids=[c.why[:64] for c in vit_patch_embed.CELLS]
+)
+def test_vit_patch_embed_certified_cells(cell, certifying) -> None:  # noqa: F811
+    """Every certified cell matches HF HYV4VLVisionPatchEmbed bitwise and agrees closely
+    with the true-FP32 first-principles reference."""
+    certifying(vit_patch_embed)
+    pixel_values, patch_weight, patch_bias, position_weight, grid_arg = _build_embed_inputs(
+        cell.spec, seed=cell.seed_base() % 2**31
+    )
+
+    out = vit_patch_embed(pixel_values, patch_weight, patch_bias, position_weight, grid_arg)
+    ref = vit_patch_embed.reference(
+        pixel_values, patch_weight, patch_bias, position_weight, grid_arg
+    )
+
+    expected_patches = sum(t * h * w for t, h, w in cell.spec["grids"])
+    assert out.shape == (expected_patches, HIDDEN_SIZE)
+    assert out.dtype == torch.bfloat16
+    assert out.is_contiguous()
+    assert torch.isfinite(out).all()
+
+    cos, rel_l2, p999, _ = _distribution_metrics(out, ref)
+    assert cos >= 0.99999, f"cosine similarity {cos} below 0.99999"
+    assert rel_l2 <= 5e-3, f"relative L2 {rel_l2:.3e} above 5e-3"
+    assert p999 <= 2.5e-2, f"p99.9 abs error {p999:.3e} above 2.5e-2"
+
+    hf_module = _HFHYV4VLVisionPatchEmbedMirror(
+        device=patch_weight.device, dtype=patch_weight.dtype
+    )
+    with torch.no_grad():
+        hf_module.patch_embedding.weight.copy_(patch_weight)
+        hf_module.patch_embedding.bias.copy_(patch_bias)
+        hf_module.position_embedding.weight.copy_(position_weight)
+        hf_pixels = pixel_values.reshape(expected_patches, -1)
+        hf_out = hf_module(hf_pixels, grid_arg).squeeze(0)
+
+    assert torch.equal(out.view(torch.int16), hf_out.view(torch.int16)), (
+        "vit_patch_embed must be bit-identical to HF HYV4VLVisionPatchEmbed"
+    )
+
+
+def test_vit_patch_embed_cls_row_zero_is_ignored(certifying) -> None:  # noqa: F811
+    """Changing row 0 (unused CLS token) of position_weight must not affect the output."""
+    certifying(vit_patch_embed)
+    spec = dict(
+        grids=((1, 16, 24),),
+        pixel_layout="2d",
+        pixel_dtype=torch.bfloat16,
+        grid_as_tensor=False,
+    )
+    pixels, pw, pb, pos_w, grids = _build_embed_inputs(spec, seed=777)
+    pos_w_nan_cls = pos_w.clone()
+    pos_w_nan_cls[0].fill_(float("nan"))
+
+    out_a = vit_patch_embed(pixels, pw, pb, pos_w, grids)
+    out_b = vit_patch_embed(pixels, pw, pb, pos_w_nan_cls, grids)
+    ref = vit_patch_embed.reference(pixels, pw, pb, pos_w, grids)
+
+    assert torch.equal(out_a.view(torch.int16), out_b.view(torch.int16))
+    cos, rel_l2, _, _ = _distribution_metrics(out_a, ref)
+    assert cos >= 0.99998 and rel_l2 <= 6e-3
+
+
+def test_vit_patch_embed_negative_controls_detect_wrong_interpolation_variants() -> None:
+    """Wrong positional interpolation variants produce large separation from our certified band."""
+    for grids in (((1, 128, 64),), ((1, 32, 48),)):
+        spec = dict(
+            grids=grids,
+            pixel_layout="2d",
+            pixel_dtype=torch.bfloat16,
+            grid_as_tensor=False,
+        )
+        pixels, pw, pb, pos_w, _ = _build_embed_inputs(spec, seed=2026 + grids[0][1])
+        ref = vit_patch_embed.reference(pixels, pw, pb, pos_w, grids)
+        out = vit_patch_embed(pixels, pw, pb, pos_w, grids)
+        _, good_rel_l2, _, _ = _distribution_metrics(out, ref)
+
+        _, h, w = grids[0]
+        patches = pixels.reshape(-1, NUM_CHANNELS, PATCH_SIZE, PATCH_SIZE)
+        conv_out = F.conv2d(patches, pw, pb, stride=(PATCH_SIZE, PATCH_SIZE)).flatten(1)
+        pos_grid = (
+            pos_w[1:]
+            .reshape(1, POSITION_EDGE, POSITION_EDGE, HIDDEN_SIZE)
+            .permute(0, 3, 1, 2)
+            .float()
+        )
+
+        wrong_size_pos = (
+            F.interpolate(pos_grid, size=(h, w), mode="bilinear", align_corners=False)
+            .permute(0, 2, 3, 1)
+            .reshape(h * w, HIDDEN_SIZE)
+            .to(torch.bfloat16)
+        )
+        _, ctrl_size_rel_l2, _, _ = _distribution_metrics(conv_out + wrong_size_pos, ref)
+
+        wrong_ac_pos = (
+            F.interpolate(
+                pos_grid,
+                scale_factor=((h + 0.1) / POSITION_EDGE, (w + 0.1) / POSITION_EDGE),
+                mode="bilinear",
+                align_corners=True,
+            )
+            .permute(0, 2, 3, 1)
+            .reshape(h * w, HIDDEN_SIZE)
+            .to(torch.bfloat16)
+        )
+        _, ctrl_ac_rel_l2, _, _ = _distribution_metrics(conv_out + wrong_ac_pos, ref)
+
+        wrong_cls_grid = (
+            pos_w[:-1]
+            .reshape(1, POSITION_EDGE, POSITION_EDGE, HIDDEN_SIZE)
+            .permute(0, 3, 1, 2)
+            .float()
+        )
+        wrong_cls_pos = (
+            F.interpolate(
+                wrong_cls_grid,
+                scale_factor=((h + 0.1) / POSITION_EDGE, (w + 0.1) / POSITION_EDGE),
+                mode="bilinear",
+                align_corners=False,
+            )
+            .permute(0, 2, 3, 1)
+            .reshape(h * w, HIDDEN_SIZE)
+            .to(torch.bfloat16)
+        )
+        _, ctrl_cls_rel_l2, _, _ = _distribution_metrics(conv_out + wrong_cls_pos, ref)
+
+        assert ctrl_size_rel_l2 > good_rel_l2 * 10.0
+        assert ctrl_ac_rel_l2 > good_rel_l2 * 10.0
+        assert ctrl_cls_rel_l2 > 1e-1
+
+
+def test_vit_patch_embed_reference_conv_flatten_matches_fp32_conv2d() -> None:
+    """Verify reference's flattened matmul matches true-FP32 F.conv2d on 4D patches."""
+    spec = dict(
+        grids=((1, 8, 8),),
+        pixel_layout="4d",
+        pixel_dtype=torch.bfloat16,
+        grid_as_tensor=False,
+    )
+    pixels_4d, pw, pb, pos_w, grids = _build_embed_inputs(spec, seed=42)
+    pos_zero = torch.zeros_like(pos_w)
+
+    ref_mat = vit_patch_embed.reference(pixels_4d, pw, pb, pos_zero, grids)
+    with true_fp32_matmul():
+        prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+        torch.backends.cudnn.allow_tf32 = False
+        try:
+            ref_conv = (
+                F.conv2d(pixels_4d.float(), pw.float(), pb.float(), stride=(PATCH_SIZE, PATCH_SIZE))
+                .flatten(1)
+                .to(torch.bfloat16)
+            )
+        finally:
+            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+    torch.testing.assert_close(ref_mat, ref_conv, rtol=1e-2, atol=1e-2)
+    cos, rel_l2, _, _ = _distribution_metrics(ref_mat, ref_conv)
+    assert cos >= 0.999999 and rel_l2 <= 5e-4
+
+
+def test_vit_patch_embed_is_valid_guards_measured_silent_failures() -> None:
+    """Demonstrate each silent failure unguarded, then verify validating(vit_patch_embed) refuses."""
+    spec = dict(
+        grids=((1, 2, 2),),
+        pixel_layout="2d",
+        pixel_dtype=torch.bfloat16,
+        grid_as_tensor=False,
+    )
+    pixels, pw, pb, pos_w, grids = _build_embed_inputs(spec, seed=99)
+
+    whole_img = torch.randn(1, NUM_CHANNELS, 32, 32, device="cuda", dtype=torch.bfloat16)
+    scrambled = vit_patch_embed(whole_img, pw, pb, pos_w, ((1, 2, 2),))
+    assert scrambled.shape == (4, HIDDEN_SIZE)
+    with validating(vit_patch_embed), pytest.raises(ValueError, match="each row must be one patch"):
+        vit_patch_embed(whole_img, pw, pb, pos_w, ((1, 2, 2),))
+
+    broadcast_a = vit_patch_embed(pixels[:1], pw, pb, pos_w, ((1, 2, 2),))
+    assert broadcast_a.shape == (4, HIDDEN_SIZE)
+    with validating(vit_patch_embed), pytest.raises(ValueError, match="patch count"):
+        vit_patch_embed(pixels[:1], pw, pb, pos_w, ((1, 2, 2),))
+
+    broadcast_b = vit_patch_embed(pixels, pw, pb, pos_w, ((1, 1, 1),))
+    assert broadcast_b.shape == (4, HIDDEN_SIZE)
+    with validating(vit_patch_embed), pytest.raises(ValueError, match="patch count"):
+        vit_patch_embed(pixels, pw, pb, pos_w, ((1, 1, 1),))
+
+    pos_no_cls = pos_w[1:].contiguous()
+    truncated = vit_patch_embed(pixels, pw, pb, pos_no_cls, grids)
+    assert truncated.shape == (4, HIDDEN_SIZE)
+    with validating(vit_patch_embed), pytest.raises(ValueError, match="perfect square"):
+        vit_patch_embed(pixels, pw, pb, pos_no_cls, grids)
+
+    pos_narrow = pos_w[:, :1].contiguous()
+    narrow_out = vit_patch_embed(pixels, pw, pb, pos_narrow, grids)
+    assert narrow_out.shape == (4, HIDDEN_SIZE)
+    with validating(vit_patch_embed), pytest.raises(ValueError, match="position_weight"):
+        vit_patch_embed(pixels, pw, pb, pos_narrow, grids)
+
+    dropped = vit_patch_embed(pixels, pw, pb, pos_w, ((1, 2, 2), (0, 4, 4)))
+    assert dropped.shape == (4, HIDDEN_SIZE)
+    with validating(vit_patch_embed), pytest.raises(ValueError, match="must be positive"):
+        vit_patch_embed(pixels, pw, pb, pos_w, ((1, 2, 2), (0, 4, 4)))
+
+
+# ---------------------------------------------------------------------------
+# 2. vit_patch_merger helpers & tests
+# ---------------------------------------------------------------------------
 
 
 class _HFHYV4VLRMSNorm(nn.Module):
@@ -104,7 +455,7 @@ class _HFHYV4VLVisionPatchMerger(nn.Module):
         return hidden_states.reshape(1, -1, channels)
 
 
-def _build(
+def _build_merger_inputs(
     spec: dict,
     seed: int,
 ) -> tuple[
@@ -128,8 +479,6 @@ def _build(
     eps = spec["eps"]
     total_patches = sum(t * h * w for t, h, w in grids)
 
-    # Realistic ViT post-block activation and weight magnitudes (~O(1) activations,
-    # Xavier-scaled conv weights ~0.02 so both projections stay well-conditioned).
     hidden_states = torch.randn(total_patches, in_ch, generator=g, device="cuda").to(dtype)
     proj_conv_weight = (
         torch.randn(mid_ch, in_ch, s, s, generator=g, device="cuda") * 0.02
@@ -169,26 +518,12 @@ def _build(
     )
 
 
-def _distribution_metrics(
-    out: torch.Tensor, ref: torch.Tensor
-) -> tuple[float, float, float, float]:
-    out_f = out.float().reshape(-1)
-    ref_f = ref.float().reshape(-1)
-    diff = (out_f - ref_f).abs()
-    cos = F.cosine_similarity(out_f.unsqueeze(0), ref_f.unsqueeze(0)).item()
-    rel_l2 = (diff.norm() / ref_f.norm().clamp_min(1e-12)).item()
-    # torch.quantile caps input at 2^24 elements; subsample strided view only when above cap.
-    flat = diff if diff.numel() <= 16_000_000 else diff[::2]
-    p999 = torch.quantile(flat, 0.999).item()
-    max_abs = diff.max().item()
-    return cos, rel_l2, p999, max_abs
-
-
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:64] for c in op.CELLS])
-def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest fixture
-    """Every certified cell matches IEEE FP32 ``op.reference`` within derived BF16 bounds."""
-    certifying(op)
-    args = _build(cell.spec, seed=cell.seed_base() % 2**31)
+@pytest.mark.parametrize(
+    "cell", vit_patch_merger.CELLS, ids=[c.why[:64] for c in vit_patch_merger.CELLS]
+)
+def test_vit_patch_merger_certified_cells(cell, certifying) -> None:  # noqa: F811
+    """Every certified cell matches IEEE FP32 ``vit_patch_merger.reference`` within derived BF16 bounds."""
+    certifying(vit_patch_merger)
     (
         hidden_states,
         proj_conv_weight,
@@ -199,9 +534,9 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest fix
         grids,
         norm_weight,
         eps,
-    ) = args
+    ) = _build_merger_inputs(cell.spec, seed=cell.seed_base() % 2**31)
 
-    out = op(
+    out = vit_patch_merger(
         hidden_states,
         proj_conv_weight,
         proj_conv_bias,
@@ -212,7 +547,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest fix
         norm_weight=norm_weight,
         rms_norm_eps=eps,
     )
-    ref = op.reference(
+    ref = vit_patch_merger.reference(
         hidden_states,
         proj_conv_weight,
         proj_conv_bias,
@@ -231,11 +566,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest fix
     assert out.is_contiguous()
     assert torch.isfinite(out).all()
 
-    # Derived band for two sequential BF16 projections (inner dim 4608 -> GELU -> 3072) plus
-    # optional BF16-rounded RMSNorm: each BF16 intermediate introduces ~0.5-1 BF16 ULP
-    # (2^-8 = 3.91e-3) relative error; across all 11 CELLS on SM_103, measured max_rel_l2 is
-    # 4.854e-3 (1.24 ULP) and worst row-scaled element error is 2.46 ULP.
-    cos, rel_l2, p999, max_abs = _distribution_metrics(out, ref)
+    cos, rel_l2, p999, _ = _distribution_metrics(out, ref)
     assert cos >= 0.99995, f"cosine similarity {cos:.6f} below 0.99995"
     assert rel_l2 <= 8e-3, f"relative L2 {rel_l2:.3e} above 8e-3"
     assert p999 <= 3e-2, f"p99.9 abs error {p999:.3e} above 3e-2"
@@ -259,10 +590,10 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest fix
         "mixed-images-and-video",
     ],
 )
-def test_bitwise_parity_with_hf_patch_merger(grids, certifying) -> None:  # noqa: F811
+def test_vit_patch_merger_bitwise_parity_with_hf_patch_merger(grids, certifying) -> None:  # noqa: F811
     """Output is bit-identical to HuggingFace ``HYV4VLVisionPatchMerger`` across single-image,
     rectangular, multi-frame video, and multi-item batches."""
-    certifying(op)
+    certifying(vit_patch_merger)
     spec = dict(
         grids=grids,
         in_channels=CKPT_IN_HIDDEN_SIZE,
@@ -284,7 +615,7 @@ def test_bitwise_parity_with_hf_patch_merger(grids, certifying) -> None:  # noqa
         grids,
         norm_weight,
         eps,
-    ) = _build(spec, seed=1001 + len(grids))
+    ) = _build_merger_inputs(spec, seed=1001 + len(grids))
 
     hf_merger = _HFHYV4VLVisionPatchMerger().to(device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
@@ -295,7 +626,6 @@ def test_bitwise_parity_with_hf_patch_merger(grids, certifying) -> None:  # noqa
         hf_merger.proj_out.bias.copy_(proj_out_bias)
         hf_merger.image_newline.copy_(image_newline)
 
-    # HF HYV4VLVisionModel forward: [1, N, C] split by t*h*w, per-item patch_merger(item, (h, w)).
     split_sizes = [t * h * w for t, h, w in grids]
     split_items = torch.split(hidden_states.unsqueeze(0), split_sizes, dim=1)
     hf_out = torch.cat(
@@ -303,7 +633,7 @@ def test_bitwise_parity_with_hf_patch_merger(grids, certifying) -> None:  # noqa
         dim=1,
     ).squeeze(0)
 
-    out = op(
+    out = vit_patch_merger(
         hidden_states,
         proj_conv_weight,
         proj_conv_bias,
@@ -314,7 +644,7 @@ def test_bitwise_parity_with_hf_patch_merger(grids, certifying) -> None:  # noqa
         norm_weight=norm_weight,
         rms_norm_eps=eps,
     )
-    ref = op.reference(
+    ref = vit_patch_merger.reference(
         hidden_states,
         proj_conv_weight,
         proj_conv_bias,
@@ -330,11 +660,9 @@ def test_bitwise_parity_with_hf_patch_merger(grids, certifying) -> None:  # noqa
     assert_within_ulp(out, ref, element_ulp=4.0, rms_ulp=2.0)
 
 
-def test_wrong_variant_negative_controls(certifying) -> None:  # noqa: F811
-    """Negative controls prove our comparison band cleanly separates wrong implementations:
-    (1) tanh-approximated GELU vs exact GELU (measured on amplified pre-activations),
-    (2) omitted pre-RMSNorm, (3) swapped (H, W) grid axes, (4) transposed spatial patch order."""
-    certifying(op)
+def test_vit_patch_merger_wrong_variant_negative_controls(certifying) -> None:  # noqa: F811
+    """Negative controls prove our comparison band cleanly separates wrong implementations."""
+    certifying(vit_patch_merger)
     spec = dict(
         grids=((1, 24, 40),),
         in_channels=CKPT_IN_HIDDEN_SIZE,
@@ -356,11 +684,10 @@ def test_wrong_variant_negative_controls(certifying) -> None:  # noqa: F811
         grids,
         norm_weight,
         eps,
-    ) = _build(spec, seed=2026)
+    ) = _build_merger_inputs(spec, seed=2026)
 
-    # Scale hidden_states by 5x so omitting RMSNorm changes output scale dramatically.
     hidden_scaled = (hidden_states.float() * 5.0).to(torch.bfloat16)
-    out = op(
+    out = vit_patch_merger(
         hidden_scaled,
         proj_conv_weight,
         proj_conv_bias,
@@ -371,7 +698,7 @@ def test_wrong_variant_negative_controls(certifying) -> None:  # noqa: F811
         norm_weight=norm_weight,
         rms_norm_eps=eps,
     )
-    ref = op.reference(
+    ref = vit_patch_merger.reference(
         hidden_scaled,
         proj_conv_weight,
         proj_conv_bias,
@@ -385,8 +712,7 @@ def test_wrong_variant_negative_controls(certifying) -> None:  # noqa: F811
     _, good_rel_l2, _, _ = _distribution_metrics(out, ref)
     assert good_rel_l2 <= 8e-3
 
-    # Control 1: omitting before_rms fails by >100x.
-    no_norm_out = op(
+    no_norm_out = vit_patch_merger(
         hidden_scaled,
         proj_conv_weight,
         proj_conv_bias,
@@ -400,8 +726,7 @@ def test_wrong_variant_negative_controls(certifying) -> None:  # noqa: F811
     _, no_norm_rel_l2, _, _ = _distribution_metrics(no_norm_out, ref)
     assert no_norm_rel_l2 > 1.0, f"expected omitted norm rel_l2 > 1.0, got {no_norm_rel_l2:.3e}"
 
-    # Control 2: swapping (h, w) produces a different token count and layout.
-    swapped_out = op(
+    swapped_out = vit_patch_merger(
         hidden_scaled,
         proj_conv_weight,
         proj_conv_bias,
@@ -414,9 +739,8 @@ def test_wrong_variant_negative_controls(certifying) -> None:  # noqa: F811
     )
     assert swapped_out.shape[0] != out.shape[0]
 
-    # Control 3: transposing the 2x2 conv kernel (kh <-> kw) breaks parity by >100x.
     bad_w = proj_conv_weight.transpose(2, 3).contiguous()
-    bad_kernel_out = op(
+    bad_kernel_out = vit_patch_merger(
         hidden_scaled,
         bad_w,
         proj_conv_bias,
@@ -432,8 +756,6 @@ def test_wrong_variant_negative_controls(certifying) -> None:  # noqa: F811
         f"expected transposed 2x2 kernel rel_l2 > 0.5, got {bad_kernel_rel_l2:.3e}"
     )
 
-    # Control 4: tanh-approximated GELU vs exact GELU (measured on square 16x16 with
-    # pre-activations around +-2 where tanh GELU and exact GELU diverge measurably in FP32).
     x_probe = torch.linspace(-3.0, 3.0, 4608, device="cuda", dtype=torch.float32)
     gelu_exact = F.gelu(x_probe, approximate="none")
     gelu_tanh = F.gelu(x_probe, approximate="tanh")
@@ -441,10 +763,12 @@ def test_wrong_variant_negative_controls(certifying) -> None:  # noqa: F811
     assert gelu_diff > 4e-4, f"expected exact vs tanh GELU gap > 4e-4, got {gelu_diff:.3e}"
 
 
-def test_image_newline_positions_and_spatial_isolation(certifying) -> None:  # noqa: F811
+def test_vit_patch_merger_image_newline_positions_and_spatial_isolation(
+    certifying,  # noqa: F811
+) -> None:
     """Verify exact ``image_newline`` placement at the end of every merged row in every frame
     and confirm zero cross-image / cross-frame leakage."""
-    certifying(op)
+    certifying(vit_patch_merger)
     grids = ((1, 6, 8), (2, 4, 6))
     spec = dict(
         grids=grids,
@@ -467,9 +791,9 @@ def test_image_newline_positions_and_spatial_isolation(certifying) -> None:  # n
         grids,
         norm_weight,
         eps,
-    ) = _build(spec, seed=3030)
+    ) = _build_merger_inputs(spec, seed=3030)
 
-    out = op(
+    out = vit_patch_merger(
         hidden_states,
         proj_conv_weight,
         proj_conv_bias,
@@ -480,7 +804,7 @@ def test_image_newline_positions_and_spatial_isolation(certifying) -> None:  # n
         norm_weight=norm_weight,
         rms_norm_eps=eps,
     )
-    ref = op.reference(
+    ref = vit_patch_merger.reference(
         hidden_states,
         proj_conv_weight,
         proj_conv_bias,
@@ -493,7 +817,6 @@ def test_image_newline_positions_and_spatial_isolation(certifying) -> None:  # n
     )
     assert_within_ulp(out, ref, element_ulp=4.0, rms_ulp=2.0)
 
-    # Check every row's final token equals image_newline bitwise.
     offset = 0
     for t, h, w in grids:
         mh, mw = h // 2, w // 2
@@ -508,10 +831,8 @@ def test_image_newline_positions_and_spatial_isolation(certifying) -> None:  # n
         offset += item_len
     assert offset == out.shape[0]
 
-    # Spatial / batch isolation: running each grid item independently matches the batched call
-    # bitwise.
     p0 = 1 * 6 * 8
-    out_0 = op(
+    out_0 = vit_patch_merger(
         hidden_states[:p0],
         proj_conv_weight,
         proj_conv_bias,
@@ -522,7 +843,7 @@ def test_image_newline_positions_and_spatial_isolation(certifying) -> None:  # n
         norm_weight=norm_weight,
         rms_norm_eps=eps,
     )
-    out_1 = op(
+    out_1 = vit_patch_merger(
         hidden_states[p0:],
         proj_conv_weight,
         proj_conv_bias,
@@ -537,8 +858,8 @@ def test_image_newline_positions_and_spatial_isolation(certifying) -> None:  # n
     assert torch.equal(out[out_0.shape[0] :].view(torch.int16), out_1.view(torch.int16))
 
 
-def test_is_valid_guards_measured_silent_failures() -> None:
-    """Demonstrate each silent wrong answer unguarded, then verify ``validating(op)`` rejects it."""
+def test_vit_patch_merger_is_valid_guards_measured_silent_failures() -> None:
+    """Demonstrate each silent wrong answer unguarded, then verify ``validating(vit_patch_merger)`` rejects it."""
     spec = dict(
         grids=((1, 4, 4),),
         in_channels=CKPT_IN_HIDDEN_SIZE,
@@ -560,11 +881,10 @@ def test_is_valid_guards_measured_silent_failures() -> None:
         grids,
         norm_weight,
         eps,
-    ) = _build(spec, seed=4040)
+    ) = _build_merger_inputs(spec, seed=4040)
 
-    # 1. Indivisible spatial dim (h=5 with s=2): unguarded F.conv2d silently drops the last row!
     odd_hidden = torch.randn(1 * 5 * 4, CKPT_IN_HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16)
-    silent_odd = op(
+    silent_odd = vit_patch_merger(
         odd_hidden,
         proj_conv_weight,
         proj_conv_bias,
@@ -576,8 +896,11 @@ def test_is_valid_guards_measured_silent_failures() -> None:
         rms_norm_eps=eps,
     )
     assert silent_odd.shape == (2 * 3, CKPT_OUT_HIDDEN_SIZE), "expected silent drop of row 5"
-    with validating(op), pytest.raises(ValueError, match="divisible by spatial_merge_size"):
-        op(
+    with (
+        validating(vit_patch_merger),
+        pytest.raises(ValueError, match="divisible by spatial_merge_size"),
+    ):
+        vit_patch_merger(
             odd_hidden,
             proj_conv_weight,
             proj_conv_bias,
@@ -589,8 +912,7 @@ def test_is_valid_guards_measured_silent_failures() -> None:
             rms_norm_eps=eps,
         )
 
-    # 2. 3D hidden_states on single grid: unguarded reshape silently collapses to 2D.
-    silent_3d = op(
+    silent_3d = vit_patch_merger(
         hidden_states.unsqueeze(0),
         proj_conv_weight,
         proj_conv_bias,
@@ -602,8 +924,8 @@ def test_is_valid_guards_measured_silent_failures() -> None:
         rms_norm_eps=eps,
     )
     assert silent_3d.ndim == 2
-    with validating(op), pytest.raises(ValueError, match="hidden_states must be 2D"):
-        op(
+    with validating(vit_patch_merger), pytest.raises(ValueError, match="hidden_states must be 2D"):
+        vit_patch_merger(
             hidden_states.unsqueeze(0),
             proj_conv_weight,
             proj_conv_bias,
@@ -615,16 +937,18 @@ def test_is_valid_guards_measured_silent_failures() -> None:
             rms_norm_eps=eps,
         )
 
-    # 3. Non-1x1 proj_out_weight (2x2 instead of 1x1): unguarded conv silently shrinks (2x2 -> 1x1).
-    bad_proj_out = torch.randn(
-        CKPT_OUT_HIDDEN_SIZE,
-        CKPT_MERGE_HIDDEN_SIZE,
-        2,
-        2,
-        device="cuda",
-        dtype=torch.bfloat16,
-    ) * 0.02
-    silent_shrink = op(
+    bad_proj_out = (
+        torch.randn(
+            CKPT_OUT_HIDDEN_SIZE,
+            CKPT_MERGE_HIDDEN_SIZE,
+            2,
+            2,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        * 0.02
+    )
+    silent_shrink = vit_patch_merger(
         hidden_states,
         proj_conv_weight,
         proj_conv_bias,
@@ -636,8 +960,8 @@ def test_is_valid_guards_measured_silent_failures() -> None:
         rms_norm_eps=eps,
     )
     assert silent_shrink.shape == (1 * 2, CKPT_OUT_HIDDEN_SIZE), "expected silent spatial shrink"
-    with validating(op), pytest.raises(ValueError, match="1x1 conv"):
-        op(
+    with validating(vit_patch_merger), pytest.raises(ValueError, match="1x1 conv"):
+        vit_patch_merger(
             hidden_states,
             proj_conv_weight,
             proj_conv_bias,
@@ -649,9 +973,8 @@ def test_is_valid_guards_measured_silent_failures() -> None:
             rms_norm_eps=eps,
         )
 
-    # 4. Non-square proj_conv_weight (2x1): unguarded stride=1 overlaps vertically.
     bad_proj_conv = proj_conv_weight[:, :, :, :1].contiguous()
-    silent_nonsq = op(
+    silent_nonsq = vit_patch_merger(
         hidden_states,
         bad_proj_conv,
         proj_conv_bias,
@@ -663,8 +986,8 @@ def test_is_valid_guards_measured_silent_failures() -> None:
         rms_norm_eps=eps,
     )
     assert silent_nonsq.shape == (3 * 5, CKPT_OUT_HIDDEN_SIZE)
-    with validating(op), pytest.raises(ValueError, match="square kernel"):
-        op(
+    with validating(vit_patch_merger), pytest.raises(ValueError, match="square kernel"):
+        vit_patch_merger(
             hidden_states,
             bad_proj_conv,
             proj_conv_bias,
@@ -676,9 +999,8 @@ def test_is_valid_guards_measured_silent_failures() -> None:
             rms_norm_eps=eps,
         )
 
-    # 5. Multi-dimensional image_newline with matching numel: unguarded reshape flattens silently.
     bad_nl = image_newline.reshape(2, CKPT_OUT_HIDDEN_SIZE // 2)
-    silent_nl = op(
+    silent_nl = vit_patch_merger(
         hidden_states,
         proj_conv_weight,
         proj_conv_bias,
@@ -690,8 +1012,8 @@ def test_is_valid_guards_measured_silent_failures() -> None:
         rms_norm_eps=eps,
     )
     assert silent_nl.shape == (2 * 3, CKPT_OUT_HIDDEN_SIZE)
-    with validating(op), pytest.raises(ValueError, match="image_newline must be 1D"):
-        op(
+    with validating(vit_patch_merger), pytest.raises(ValueError, match="image_newline must be 1D"):
+        vit_patch_merger(
             hidden_states,
             proj_conv_weight,
             proj_conv_bias,
@@ -703,9 +1025,8 @@ def test_is_valid_guards_measured_silent_failures() -> None:
             rms_norm_eps=eps,
         )
 
-    # 6. Broadcastable wrong-shape norm_weight ([1]): unguarded multiply silently broadcasts.
     bad_norm_w = torch.ones(1, device="cuda", dtype=torch.bfloat16)
-    silent_nw = op(
+    silent_nw = vit_patch_merger(
         hidden_states,
         proj_conv_weight,
         proj_conv_bias,
@@ -717,8 +1038,8 @@ def test_is_valid_guards_measured_silent_failures() -> None:
         rms_norm_eps=eps,
     )
     assert silent_nw.shape == (2 * 3, CKPT_OUT_HIDDEN_SIZE)
-    with validating(op), pytest.raises(ValueError, match="norm_weight must be 1D"):
-        op(
+    with validating(vit_patch_merger), pytest.raises(ValueError, match="norm_weight must be 1D"):
+        vit_patch_merger(
             hidden_states,
             proj_conv_weight,
             proj_conv_bias,
@@ -730,9 +1051,8 @@ def test_is_valid_guards_measured_silent_failures() -> None:
             rms_norm_eps=eps,
         )
 
-    # 7. Non-positive rms_norm_eps on zero inputs silently produces NaN/Inf.
     zero_hidden = torch.zeros_like(hidden_states)
-    silent_nan = op(
+    silent_nan = vit_patch_merger(
         zero_hidden,
         proj_conv_weight,
         proj_conv_bias,
@@ -744,8 +1064,8 @@ def test_is_valid_guards_measured_silent_failures() -> None:
         rms_norm_eps=-1e-5,
     )
     assert torch.isnan(silent_nan).any()
-    with validating(op), pytest.raises(ValueError, match="rms_norm_eps must be > 0"):
-        op(
+    with validating(vit_patch_merger), pytest.raises(ValueError, match="rms_norm_eps must be > 0"):
+        vit_patch_merger(
             zero_hidden,
             proj_conv_weight,
             proj_conv_bias,
@@ -758,7 +1078,7 @@ def test_is_valid_guards_measured_silent_failures() -> None:
         )
 
 
-def test_loud_torch_validation_errors() -> None:
+def test_vit_patch_merger_loud_torch_validation_errors() -> None:
     """Conditions PyTorch rejects loudly without needing ``is_valid``."""
     spec = dict(
         grids=((1, 4, 4),),
@@ -781,11 +1101,10 @@ def test_loud_torch_validation_errors() -> None:
         grids,
         norm_weight,
         eps,
-    ) = _build(spec, seed=5050)
+    ) = _build_merger_inputs(spec, seed=5050)
 
-    # Patch count mismatch on single grid and multi-grid.
     with pytest.raises(RuntimeError):
-        op(
+        vit_patch_merger(
             hidden_states[:12],
             proj_conv_weight,
             proj_conv_bias,
@@ -797,7 +1116,7 @@ def test_loud_torch_validation_errors() -> None:
             rms_norm_eps=eps,
         )
     with pytest.raises(RuntimeError):
-        op(
+        vit_patch_merger(
             hidden_states,
             proj_conv_weight,
             proj_conv_bias,
@@ -808,9 +1127,8 @@ def test_loud_torch_validation_errors() -> None:
             norm_weight=norm_weight,
             rms_norm_eps=eps,
         )
-    # Wrong input channel count.
     with pytest.raises(RuntimeError):
-        op(
+        vit_patch_merger(
             hidden_states[:, :512].contiguous(),
             proj_conv_weight,
             proj_conv_bias,
@@ -821,9 +1139,8 @@ def test_loud_torch_validation_errors() -> None:
             norm_weight=None,
             rms_norm_eps=eps,
         )
-    # Activation / weight dtype mismatch.
     with pytest.raises(RuntimeError):
-        op(
+        vit_patch_merger(
             hidden_states.half(),
             proj_conv_weight,
             proj_conv_bias,
