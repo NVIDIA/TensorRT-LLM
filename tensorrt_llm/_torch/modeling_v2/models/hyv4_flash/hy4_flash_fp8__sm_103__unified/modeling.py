@@ -52,15 +52,19 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.mapping import Mapping as ParallelMapping
 
+from ..input_processor import HYV4FlashInputProcessor
 from ..routing import hy4_flash_model_refused
+from . import vision as _vision
 from . import weights as _weights
 from .dfly import Hy4FlashDFlyDrafter
+from .vision import Hy4FlashVisionTower
 from .ops.activation.sigmoid_gate_mul import sigmoid_gate_mul
 from .ops.attention.flashinfer_sparse_mla import (
     DEFAULT_SOFTMAX_SCALE,
@@ -290,6 +294,124 @@ class EngramHistorySlots:
         self._prev_reqs = len(slots)
 
 
+class MRoPEBatchState:
+    """CUDA-graph-safe per-request 3D MRoPE context coordinates and decode position deltas.
+
+    Populated outside CUDA graph capture in ``prepare_request_inputs``:
+    - Context requests carry ``mrope_config["mrope_position_ids"]`` (``[3, 1, L]``) in
+      ``ctx_mrope_ids`` for eager 3D MRoPE prefill / chunked prefill.
+    - Every request's scalar ``mrope_position_deltas`` (0 for text-only and dummy rows) is cached
+      by ``py_request_id`` and written asynchronously into the static CUDA buffer ``req_delta`` so
+      both standard decode (``gen_width=1``) and DFly2 spec-verify (``gen_width=draft_len+1``)
+      replay inside captured CUDA graphs with exact shifted RoPE positions.
+    """
+
+    def __init__(self, device: torch.device, max_slots: int = _INITIAL_MAX_SLOTS) -> None:
+        self.device = device
+        self._capacity = max(512, int(max_slots))
+        self.req_delta = torch.zeros((self._capacity,), dtype=torch.int32, device=device)
+        self._rid_to_delta: dict[int, int] = {}
+        self._prev_deltas: Optional[list[int]] = None
+        self._prev_reqs: int = 0
+        self._device_has_nonzero: bool = False
+        self.ctx_mrope_ids: Optional[list[Optional[torch.Tensor]]] = None
+
+    def reserve(self, needed: int) -> None:
+        target = max(needed + 16, self._capacity)
+        if target <= self._capacity:
+            return
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"MRoPEBatchState cannot grow from {self._capacity} to {target} "
+                "during CUDA graph capture"
+            )
+        old_cap = self._capacity
+        new_delta = torch.zeros((target,), dtype=torch.int32, device=self.device)
+        new_delta[:old_cap].copy_(self.req_delta[:old_cap])
+        self.req_delta = new_delta
+        self._capacity = target
+        self._prev_deltas = None
+
+    def release(self, request_id: int) -> None:
+        self._rid_to_delta.pop(request_id, None)
+        self._prev_deltas = None
+
+    def consume_ctx_mrope(self) -> Optional[list[Optional[torch.Tensor]]]:
+        ctx = self.ctx_mrope_ids
+        self.ctx_mrope_ids = None
+        return ctx
+
+    def on_step(self, scheduled_requests, kvm) -> None:
+        if kvm is not None:
+            max_bs = int(getattr(kvm, "max_batch_size", 0) or 0)
+            if max_bs > 0:
+                self.reserve(max_bs)
+
+        ctx_reqs = list(scheduled_requests.context_requests)
+        gen_reqs = list(scheduled_requests.generation_requests)
+
+        # Always refresh context MRoPE list (handles multi-chunk prefill on the same request_id).
+        if ctx_reqs:
+            ctx_ids: list[Optional[torch.Tensor]] = []
+            has_any = False
+            for req in ctx_reqs:
+                mm_data = getattr(req, "py_multimodal_data", None)
+                mrope_cfg = mm_data.get("mrope_config") if isinstance(mm_data, dict) else None
+                pos_ids = (
+                    mrope_cfg.get("mrope_position_ids") if isinstance(mrope_cfg, dict) else None
+                )
+                if pos_ids is not None:
+                    has_any = True
+                ctx_ids.append(pos_ids)
+            self.ctx_mrope_ids = ctx_ids if has_any else None
+        else:
+            self.ctx_mrope_ids = None
+
+        reqs = ctx_reqs + gen_reqs
+        deltas: list[int] = []
+        for req in reqs:
+            if getattr(req, "is_dummy", False):
+                deltas.append(0)
+                continue
+            rid = req.py_request_id
+            delta = self._rid_to_delta.get(rid)
+            if delta is None:
+                mm_data = getattr(req, "py_multimodal_data", None)
+                mrope_cfg = mm_data.get("mrope_config") if isinstance(mm_data, dict) else None
+                raw_delta = (
+                    mrope_cfg.get("mrope_position_deltas")
+                    if isinstance(mrope_cfg, dict)
+                    else None
+                )
+                if raw_delta is not None:
+                    if isinstance(raw_delta, torch.Tensor):
+                        delta = int(raw_delta.reshape(-1)[0].item())
+                    else:
+                        delta = int(raw_delta)
+                    self._rid_to_delta[rid] = delta
+                else:
+                    delta = 0
+            deltas.append(delta)
+
+        if deltas != self._prev_deltas:
+            n_write = max(len(deltas), self._prev_reqs)
+            if n_write > self.req_delta.shape[0]:
+                self.reserve(n_write)
+            if n_write > 0:
+                if any(d != 0 for d in deltas):
+                    host_deltas = np.zeros(n_write, dtype=np.int32)
+                    host_deltas[: len(deltas)] = deltas
+                    self.req_delta[:n_write].copy_(
+                        torch.from_numpy(host_deltas).to(self.device, non_blocking=True)
+                    )
+                    self._device_has_nonzero = True
+                elif self._device_has_nonzero:
+                    self.req_delta[:n_write].zero_()
+                    self._device_has_nonzero = False
+            self._prev_deltas = list(deltas)
+            self._prev_reqs = len(deltas)
+
+
 class _MlaWorkspace:
     """Shared TRTLLM-GEN workspace (>=32 MiB) and multi-CTA counter buffer."""
 
@@ -360,6 +482,7 @@ class Hy4FlashPrefillTarget:
             attn_metadata,
             input_ids,
             position_ids,
+            inputs_embeds=inputs_embeds,
             is_decode=False,
             gen_width=gen_width,
             defer_engram_commit=defer_engram_commit,
@@ -389,6 +512,7 @@ class Hy4FlashDecodeTarget:
             attn_metadata,
             input_ids,
             position_ids,
+            inputs_embeds=inputs_embeds,
             is_decode=True,
             gen_width=gen_width,
             defer_engram_commit=defer_engram_commit,
@@ -444,6 +568,7 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
 
     def __init__(self, model_config: ModelConfig) -> None:
         super().__init__(model_config)
+        self.pretrained_config = model_config.pretrained_config
         self.dims = Hy4FlashDims.from_config(model_config.pretrained_config, model_config.mapping)
         device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
         self._device = device
@@ -481,6 +606,7 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
         self.engram_primes: Optional[torch.Tensor] = None
         self.engram_head_offsets: Optional[torch.Tensor] = None
         self.engram_slots = EngramHistorySlots(device=device)
+        self.mrope_state = MRoPEBatchState(device=device)
 
         # RoPE cos/sin caches & indexer inv_freq (populated in post_load_weights)
         self.sparse_cos_sin: Optional[torch.Tensor] = None
@@ -547,12 +673,138 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
             return self._decode_target
         return self._prefill_target
 
+    def resolve_context_position_ids(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: Optional[torch.Tensor],
+        position_ids: Optional[torch.Tensor],
+        kwargs: Mapping[str, Any],
+        *,
+        gen_width: int = 1,
+    ) -> Optional[torch.Tensor]:
+        """Resolve 3D MRoPE ``[3, T]`` positions for context / mixed batches before target dispatch.
+
+        Returns ``position_ids`` unchanged on decode-only steps (zero host work inside CUDA graphs)
+        and on pure-text batches (preserving the 1D RoPE fast path).
+        """
+        num_contexts = int(getattr(attn_metadata, "num_contexts", 0))
+        if num_contexts == 0:
+            return position_ids
+        if position_ids is not None and (
+            (position_ids.ndim == 3 and position_ids.shape[0] == 3)
+            or (position_ids.ndim == 2 and position_ids.shape[0] == 3)
+        ):
+            self.mrope_state.consume_ctx_mrope()
+            return position_ids
+
+        ctx_mrope = self.mrope_state.consume_ctx_mrope()
+        if ctx_mrope is None:
+            # Fallback for direct unit-test forwards called without prepare_request_inputs.
+            mm_params = kwargs.get("multimodal_params") or []
+            if mm_params and len(mm_params) == num_contexts:
+                fallback: list[Optional[torch.Tensor]] = []
+                has_any = False
+                seq_lens_fb = [int(x) for x in attn_metadata.seq_lens[:num_contexts].tolist()]
+                cursor_fb = 0
+                flat_ids = input_ids.reshape(-1) if input_ids is not None else None
+                for r_idx, params in enumerate(mm_params):
+                    data = getattr(params, "multimodal_data", None) or {}
+                    mrope_cfg = data.get("mrope_config") or {}
+                    pos_ids = mrope_cfg.get("mrope_position_ids")
+                    slen = seq_lens_fb[r_idx]
+                    if pos_ids is None and flat_ids is not None:
+                        img_grid = (data.get("image") or {}).get("image_grid_thw")
+                        vid_grid = (data.get("video") or {}).get("video_grid_thw")
+                        if img_grid is not None or vid_grid is not None:
+                            seq_slice = flat_ids[cursor_fb : cursor_fb + slen].detach().cpu()
+                            pos_ids, _ = HYV4FlashInputProcessor.get_rope_index(
+                                self.pretrained_config,
+                                seq_slice,
+                                image_grid_thw=img_grid,
+                                video_grid_thw=vid_grid,
+                            )
+                    if pos_ids is not None:
+                        has_any = True
+                    fallback.append(pos_ids)
+                    cursor_fb += slen
+                if has_any:
+                    ctx_mrope = fallback
+
+        if not ctx_mrope:
+            return position_ids
+
+        num_seqs = int(attn_metadata.num_seqs)
+        seq_lens = [int(x) for x in attn_metadata.seq_lens[:num_seqs].tolist()]
+        cached = [
+            int(c) for c in attn_metadata.kv_cache_params.num_cached_tokens_per_seq[:num_seqs]
+        ]
+        num_ctx_tokens = sum(seq_lens[:num_contexts])
+        num_gens = num_seqs - num_contexts
+        num_tokens = (
+            int(input_ids.reshape(-1).shape[0])
+            if input_ids is not None
+            else (num_ctx_tokens + num_gens * gen_width)
+        )
+        dev = (
+            input_ids.device
+            if input_ids is not None
+            else (position_ids.device if position_ids is not None else self._device)
+        )
+
+        resolved = torch.empty((3, num_tokens), dtype=torch.int32, device=dev)
+        cursor = 0
+        for r_idx in range(num_contexts):
+            slen = seq_lens[r_idx]
+            c_len = cached[r_idx]
+            pos_3d = ctx_mrope[r_idx] if r_idx < len(ctx_mrope) else None
+            if pos_3d is not None:
+                seg = pos_3d[:, 0, c_len : c_len + slen]
+                if seg.device != dev or seg.dtype != torch.int32:
+                    seg = seg.to(device=dev, dtype=torch.int32, non_blocking=True)
+                resolved[:, cursor : cursor + slen].copy_(seg)
+            else:
+                text_pos = torch.arange(c_len, c_len + slen, dtype=torch.int32, device=dev)
+                resolved[:, cursor : cursor + slen].copy_(text_pos.unsqueeze(0).expand(3, -1))
+            cursor += slen
+
+        if num_gens > 0 and cursor < num_tokens:
+            gen_tokens = num_tokens - cursor
+            needed_arange = max(num_seqs, gen_width)
+            if needed_arange > self._arange_i32.shape[0]:
+                self._arange_i32 = torch.arange(needed_arange, dtype=torch.int32, device=dev)
+            if gen_width == 1 and gen_tokens == num_gens:
+                gen_req = self._arange_i32[:num_gens] + num_contexts
+            else:
+                gen_req = (
+                    (self._arange_i32[:num_gens] + num_contexts)
+                    .unsqueeze(1)
+                    .expand(num_gens, gen_width)
+                    .reshape(gen_tokens)
+                )
+            if position_ids is not None:
+                gen_base = position_ids.reshape(-1)[cursor:num_tokens].to(
+                    device=dev, dtype=torch.int32
+                )
+            else:
+                gen_kv_lens = attn_metadata.kv_lens_cuda[num_contexts:num_seqs].to(torch.int32)
+                gen_base = (
+                    gen_kv_lens.unsqueeze(1)
+                    - gen_width
+                    + self._arange_i32[:gen_width].unsqueeze(0)
+                ).reshape(gen_tokens)
+            gen_deltas = self.mrope_state.req_delta.index_select(0, gen_req)
+            gen_pos = (gen_base + gen_deltas).clamp(min=0)
+            resolved[:, cursor:num_tokens].copy_(gen_pos.unsqueeze(0).expand(3, -1))
+
+        return resolved
+
     def _build_step(
         self,
         attn_metadata: AttentionMetadata,
-        input_ids: torch.Tensor,
+        input_ids: Optional[torch.Tensor],
         position_ids: Optional[torch.Tensor],
         *,
+        inputs_embeds: Optional[torch.Tensor] = None,
         is_decode: bool,
         gen_width: int = 1,
         defer_engram_commit: bool = False,
@@ -560,9 +812,14 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
         capture_gather_ids: Optional[torch.Tensor] = None,
     ) -> _StepInputs:
         d = self.dims
-        ids = input_ids.reshape(-1)
-        num_tokens = int(ids.shape[0])
-        dev = ids.device
+        ids = input_ids.reshape(-1) if input_ids is not None else None
+        if ids is not None:
+            num_tokens = int(ids.shape[0])
+            dev = ids.device
+        else:
+            assert inputs_embeds is not None
+            num_tokens = int(inputs_embeds.shape[0])
+            dev = inputs_embeds.device
 
         ctx_end_positions: Optional[torch.Tensor] = None
         if is_decode:
@@ -663,12 +920,20 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
                         g_host.extend(range(num_ctx_tokens, num_tokens))
                     capture_gather_ids = torch.tensor(g_host, dtype=torch.int64, device=dev)
 
-        if position_ids is None:
-            rope_positions = kv_positions.clamp(min=0)
-        elif position_ids.ndim == 2 and position_ids.shape[0] == 3:
-            rope_positions = position_ids[:, :num_tokens].clamp(min=0).contiguous()
+        if position_ids is not None and position_ids.ndim == 3 and position_ids.shape[0] == 3:
+            rope_positions = (
+                position_ids[:, 0, :num_tokens].clamp(min=0).to(torch.int32).contiguous()
+            )
+        elif position_ids is not None and position_ids.ndim == 2 and position_ids.shape[0] == 3:
+            rope_positions = position_ids[:, :num_tokens].clamp(min=0).to(torch.int32).contiguous()
         else:
-            rope_positions = position_ids.reshape(-1)[:num_tokens].clamp(min=0).contiguous()
+            req_deltas = self.mrope_state.req_delta.index_select(0, req_indices)
+            if position_ids is None:
+                rope_positions = (kv_positions + req_deltas).clamp(min=0)
+            else:
+                rope_positions = (
+                    position_ids.reshape(-1)[:num_tokens].to(torch.int32) + req_deltas
+                ).clamp(min=0).contiguous()
 
         if not is_decode and num_tokens > 0 and not torch.cuda.is_current_stream_capturing():
             max_p = int(rope_positions.max().item())
@@ -706,10 +971,11 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
             bad_first = (raw_swa_len <= 0) | (swa_indices[:, 0] < 0)
             swa_indices[:, 0] = torch.where(bad_first, 0, swa_indices[:, 0])
 
-        # Precompute Engram n-gram hashes once for all 4 Engram layers.
+        # Precompute Engram n-gram hashes once for all 4 Engram layers (visual tokens
+        # [image_token_id=120120, video_token_id=120124] are masked to zero in engram_hash_lookback).
         engram_hash_ids = None
         engram_mask = None
-        if d.engram_layer_ids_0based and num_tokens > 0:
+        if d.engram_layer_ids_0based and num_tokens > 0 and ids is not None:
             safe_pos = kv_positions.clamp(min=0)
             engram_hash_ids, engram_mask = engram_hash_lookback(
                 ids,
@@ -1102,7 +1368,7 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
 
         for layer_idx in range(d.num_layers):
             lw: LayerWeights = self.layers[layer_idx]
-            if lw.engram is not None:
+            if lw.engram is not None and step.engram_hash_ids is not None:
                 # Engram updates hidden_streams prior to attn iHC pre-mapping.
                 assert pending_mlp_out is None
                 hidden_streams = self._run_engram(lw, hidden_streams, step)
@@ -1235,7 +1501,8 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
 
 
 class ModelingV2Hy4FlashFp8Sm103Unified(
-    DecoderModelForCausalLM[Hy4FlashFp8Sm103UnifiedCore, PretrainedConfig]
+    DecoderModelForCausalLM[Hy4FlashFp8Sm103UnifiedCore, PretrainedConfig],
+    MultimodalModelMixin,
 ):
     """Outer ModelingV2 shell for ``HYV4FlashForConditionalGeneration`` on SM_103."""
 
@@ -1280,6 +1547,62 @@ class ModelingV2Hy4FlashFp8Sm103Unified(
             if self.spec_config is not None
             else None
         )
+        # 27-layer SigLIP2-like vision encoder + 2x2 RMSNorm/MLP merger (skipped when disabled).
+        disable_mm_encoder = bool(getattr(model_config, "disable_mm_encoder", False))
+        vision_cfg = getattr(model_config.pretrained_config, "vision_config", None)
+        self.vision_tower: Optional[Hy4FlashVisionTower] = (
+            Hy4FlashVisionTower(
+                vision_cfg,
+                dtype=torch.bfloat16,
+                device=core.embed_tokens.device,
+            )
+            if (not disable_mm_encoder and vision_cfg is not None)
+            else None
+        )
+        self._vit_weights_loaded: bool = False
+        self._mm_token_ids_value: tuple[int, int] = (
+            core.dims.image_token_id,
+            core.dims.video_token_id,
+        )
+        self._mm_token_ids_cache: Optional[torch.Tensor] = None
+
+    @property
+    def language_model(self) -> nn.Module:
+        return self
+
+    @property
+    def mm_encoder(self) -> Optional[Hy4FlashVisionTower]:
+        return self.vision_tower
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.model.embed_tokens.dtype
+
+    @property
+    def embedding_dim(self) -> int:
+        return self.model.dims.hidden_size
+
+    @property
+    def embedding_dtype(self) -> torch.dtype:
+        return self.model.embed_tokens.dtype
+
+    @property
+    def multimodal_token_ids(self) -> torch.Tensor:
+        """In-vocab visual placeholder token IDs ``[image_token_id, video_token_id]``."""
+        if self._mm_token_ids_cache is None:
+            self._mm_token_ids_cache = torch.tensor(self._mm_token_ids_value, dtype=torch.int32)
+        return self._mm_token_ids_cache
+
+    @property
+    def multimodal_data_device_paths(self) -> list[str]:
+        """``multimodal_data`` tensor paths moved to CUDA; ``*_grid_thw`` stay on host."""
+        return list(_vision.DEVICE_PATHS)
+
+    def encode_multimodal_inputs(self, multimodal_params) -> torch.Tensor:
+        return _vision.encode_multimodal_params(self.vision_tower, multimodal_params)
+
+    def validate_multimodal_request_data(self, mm_data: dict) -> None:
+        _vision.validate_multimodal_request_data(self.vision_tower, mm_data)
 
     def set_guided_decoder(self, guided_decoder) -> bool:
         del guided_decoder
@@ -1299,6 +1622,10 @@ class ModelingV2Hy4FlashFp8Sm103Unified(
         self.model.post_load_weights()
         if self.dfly is not None:
             self.dfly.post_load()
+        if self.vision_tower is not None:
+            self.vision_tower.post_load_weights()
+            if self.vision_tower.device.type == "cuda" and self._vit_weights_loaded:
+                self.vision_tower.warm_up()
 
     def forward(
         self,
@@ -1311,7 +1638,43 @@ class ModelingV2Hy4FlashFp8Sm103Unified(
         lora_params: Optional[dict] = None,
         **kwargs,
     ):
-        if self.dfly is None or spec_metadata is None:
+        # Apply multimodal embedding scatter and 3D MRoPE context position resolution BEFORE
+        # branching to self.dfly so image/video prompts work identically with and without DFlash.
+        vision_tower = getattr(self, "vision_tower", None)
+        mm_result = _vision.multimodal_embeds(
+            vision_tower,
+            kwargs,
+            input_ids=input_ids,
+            mm_token_ids=(
+                self.model.dims.image_token_id,
+                self.model.dims.video_token_id,
+            ),
+        )
+        if mm_result is not None:
+            mm_rows, mm_token_indices = mm_result
+            if inputs_embeds is None:
+                if input_ids is None:
+                    raise ValueError(
+                        "Multimodal forward requires input_ids or inputs_embeds"
+                    )
+                inputs_embeds = F.embedding(
+                    input_ids.reshape(-1), self.model.embed_tokens
+                )
+            else:
+                inputs_embeds = inputs_embeds.to(torch.bfloat16).clone()
+            inputs_embeds.index_copy_(0, mm_token_indices, mm_rows.to(inputs_embeds.dtype))
+
+        is_dfly_step = self.dfly is not None and spec_metadata is not None
+        gen_width = int(spec_metadata.runtime_draft_len) + 1 if is_dfly_step else 1
+        position_ids = self.model.resolve_context_position_ids(
+            attn_metadata,
+            input_ids,
+            position_ids,
+            kwargs,
+            gen_width=gen_width,
+        )
+
+        if not is_dfly_step:
             return super().forward(
                 attn_metadata=attn_metadata,
                 input_ids=input_ids,
@@ -1324,7 +1687,6 @@ class ModelingV2Hy4FlashFp8Sm103Unified(
         if input_ids is None:
             raise ValueError("DFly2 speculative forward requires input_ids")
         draft_len = int(spec_metadata.runtime_draft_len)
-        gen_width = draft_len + 1
         num_contexts = int(getattr(attn_metadata, "num_contexts", 0))
         raw_gather = getattr(spec_metadata, "gather_ids", None)
         gather_ids = (
@@ -1358,20 +1720,24 @@ class ModelingV2Hy4FlashFp8Sm103Unified(
     ) -> None:
         del promoted_context_request_ids
         stream = self.model._fwd_stream
+        kvm = getattr(attn_metadata, "kv_cache_manager", None)
         with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
             self.model.engram_slots.on_step(
                 scheduled_requests,
-                getattr(attn_metadata, "kv_cache_manager", None),
+                kvm,
                 self.model.engram_lookup_table,
                 self.model.dims.engram_pad_id,
             )
+            self.model.mrope_state.on_step(scheduled_requests, kvm)
 
     def prepare_disagg_generation_request(self, request) -> None:
-        """Clear any stale Engram slot for a transferred request so ``on_step`` seeds its prompt tail."""
+        """Clear any stale Engram/MRoPE state for a transferred request so ``on_step`` seeds fresh."""
         self.model.engram_slots.release(request.py_request_id)
+        self.model.mrope_state.release(request.py_request_id)
 
     def release_request_state(self, request_id: int) -> None:
         self.model.engram_slots.release(request_id)
+        self.model.mrope_state.release(request_id)
 
 
 __all__ = [
@@ -1379,5 +1745,6 @@ __all__ = [
     "Hy4FlashDecodeTarget",
     "Hy4FlashFp8Sm103UnifiedCore",
     "Hy4FlashPrefillTarget",
+    "MRoPEBatchState",
     "ModelingV2Hy4FlashFp8Sm103Unified",
 ]

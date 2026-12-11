@@ -1367,10 +1367,16 @@ def load_checkpoint_into_model(model, checkpoint_dir: str) -> None:
 
     loaded: set[str] = set()
     dfly = getattr(model, "dfly", None)
+    vision_tower = getattr(model, "vision_tower", None)
+    vit_tensors: dict[str, torch.Tensor] = {}
     for filename in sorted(file_to_keys):
         shard_path = os.path.join(checkpoint_dir, filename)
         with safe_open(shard_path, framework="pt", device="cpu") as sf:
             for key in file_to_keys[filename]:
+                if key.startswith("vit."):
+                    if vision_tower is not None:
+                        vit_tensors[key] = sf.get_tensor(key)
+                    continue
                 _load_one_key(
                     key=key,
                     get_tensor=lambda k=key, f=sf: f.get_tensor(k),
@@ -1392,6 +1398,11 @@ def load_checkpoint_into_model(model, checkpoint_dir: str) -> None:
             f"(first 10: {missing[:10]})"
         )
 
+    vit_loaded = 0
+    if vision_tower is not None:
+        vit_loaded = vision_tower.load_vit_weights(vit_tensors, strict=True)
+        model._vit_weights_loaded = True
+
     _finalize_engram_hash_tables(core)
     if dims.rank == 0:
         modes = [
@@ -1399,10 +1410,11 @@ def load_checkpoint_into_model(model, checkpoint_dir: str) -> None:
             for l0 in dims.engram_layer_ids_0based
         ]
         dfly_tag = f", dfly_layers={dfly.num_layers}" if dfly is not None else ""
+        vit_tag = f", vit_tensors={vit_loaded}" if vision_tower is not None else ", vit=disabled"
         logger.info(
-            f"[hy4_flash_fp8__sm_103__unified] loaded {len(loaded)} tensors "
+            f"[hy4_flash_fp8__sm_103__unified] loaded {len(loaded) + vit_loaded} tensors "
             f"(world={dims.world_size}, attn_tp={dims.attn_tp}, attn_dp={dims.attn_dp}, "
-            f"moe_tp={dims.moe_tp}, moe_ep={dims.moe_ep}{dfly_tag}; "
+            f"moe_tp={dims.moe_tp}, moe_ep={dims.moe_ep}{dfly_tag}{vit_tag}; "
             f"engram host tables: {', '.join(modes)})"
         )
 
@@ -1413,8 +1425,14 @@ def load_state_dict_into_model(model, weights: Mapping[str, torch.Tensor]) -> No
     dims: Hy4FlashDims = core.dims
     lm_head_weight = model.lm_head.weight
     dfly = getattr(model, "dfly", None)
+    vision_tower = getattr(model, "vision_tower", None)
+    vit_tensors: dict[str, torch.Tensor] = {}
     loaded: set[str] = set()
     for key, tensor in weights.items():
+        if key.startswith("vit."):
+            if vision_tower is not None:
+                vit_tensors[key] = tensor
+            continue
         _load_one_key(
             key=key,
             get_tensor=lambda t=tensor: t,
@@ -1433,6 +1451,9 @@ def load_state_dict_into_model(model, weights: Mapping[str, torch.Tensor]) -> No
         raise RuntimeError(
             f"hy4_flash load_weights missing {len(missing)} required keys (first 10: {missing[:10]})"
         )
+    if vision_tower is not None and vit_tensors:
+        vision_tower.load_vit_weights(vit_tensors, strict=True)
+        model._vit_weights_loaded = True
     _finalize_engram_hash_tables(core)
 
 
@@ -1457,4 +1478,6 @@ def load_dummy_weights(model) -> None:
             core._lookup_table_loaded = True
             for l0 in dims.engram_layer_ids_0based:
                 core.layers[l0].engram.host_table.fill_zeros()
+    if getattr(model, "vision_tower", None) is not None:
+        model._vit_weights_loaded = True
     _finalize_engram_hash_tables(core)

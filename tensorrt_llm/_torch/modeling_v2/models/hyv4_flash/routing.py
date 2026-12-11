@@ -18,7 +18,7 @@ from tensorrt_llm.llmapi.llm_args import (
 )
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from ..._router_index import NoTarget, engine_kv_cache_quant_algo, input_processor_for, routes
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -282,3 +282,19 @@ def route(
     from .hy4_flash_fp8__sm_103__unified.modeling import ModelingV2Hy4FlashFp8Sm103Unified
 
     return ModelingV2Hy4FlashFp8Sm103Unified
+
+
+@input_processor_for("HYV4FlashForConditionalGeneration")
+def input_processor_class(config) -> type:
+    """Return ``HYV4FlashInputProcessor`` and register ``hy_v4_flash`` placeholder metadata.
+
+    The driver process resolves the input processor without building a ModelCore.
+    """
+    del config
+    from .input_processor import (
+        HYV4FlashInputProcessor,
+        register_hyv4_flash_placeholder_metadata,
+    )
+
+    register_hyv4_flash_placeholder_metadata(__name__)
+    return HYV4FlashInputProcessor

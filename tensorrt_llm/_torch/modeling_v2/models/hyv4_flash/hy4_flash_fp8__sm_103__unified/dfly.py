@@ -637,7 +637,9 @@ class Hy4FlashDFlyDrafter(nn.Module):
 
         target_hidden = verify_hidden.index_select(0, source_in_gathered)
         rope_1d = (
-            step.rope_positions[0] if step.rope_positions.ndim == 2 else step.rope_positions
+            step.rope_positions.amax(dim=0)
+            if step.rope_positions.ndim == 2
+            else step.rope_positions
         )
         gathered_rope = rope_1d if gather_ids is None else rope_1d.index_select(0, gather_ids)
         draft_base_pos = gathered_rope.index_select(0, source_in_gathered).to(torch.int64) + 1

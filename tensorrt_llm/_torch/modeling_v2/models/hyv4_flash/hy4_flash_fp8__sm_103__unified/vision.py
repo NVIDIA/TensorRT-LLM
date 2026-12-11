@@ -63,8 +63,10 @@ __all__ = [
     "VIT_CHECKPOINT_PREFIX",
     "WARM_UP_GRIDS",
     "Hy4FlashVisionTower",
+    "encode_multimodal_params",
     "load_vit_state_dict_from_checkpoint",
     "multimodal_embeds",
+    "validate_multimodal_request_data",
 ]
 
 #: Checkpoint tensor prefix for all 441 vision tower weights.
@@ -870,75 +872,190 @@ def _tower_rows(
     return first_emitted_row, tower(packed_px, selected_grids)
 
 
+def encode_multimodal_params(
+    tower: Optional[Hy4FlashVisionTower],
+    multimodal_params: Sequence[Any],
+) -> torch.Tensor:
+    """Encode a sequence of ``MultimodalParams`` via ``tower`` into a single ``[R, 3072]`` tensor.
+
+    Used by ``MultimodalModelMixin.encode_multimodal_inputs`` (including KV-cache memory profiling
+    where ``get_dummy_mm_data`` supplies image/video payloads without ``mrope_config``).
+    """
+    if tower is None:
+        raise RuntimeError("Hy4FlashVisionTower is None (disable_mm_encoder=True)")
+    rows: List[torch.Tensor] = []
+    for params in multimodal_params:
+        data = getattr(params, "multimodal_data", None) or {}
+        if data.get("image") is None and data.get("video") is None:
+            continue
+        items = _items_in_prompt_order(params, data)
+        if not items:
+            continue
+        total = sum(
+            t * num_frame_tokens(h, w, tower.spatial_merge_size) for _, _, (t, h, w) in items
+        )
+        rows.append(_tower_rows(tower, items, 0, total)[1])
+    if not rows:
+        return torch.empty((0, tower.out_hidden_size), dtype=tower.dtype, device=tower.device)
+    return rows[0] if len(rows) == 1 else torch.cat(rows, dim=0)
+
+
+def validate_multimodal_request_data(
+    tower: Optional[Hy4FlashVisionTower],
+    mm_data: Mapping[str, Any],
+) -> None:
+    """Admission-time validation for a Hy4-Flash multimodal request payload."""
+    if not mm_data:
+        return
+    has_media = mm_data.get("image") is not None or mm_data.get("video") is not None
+    has_precomputed = mm_data.get("multimodal_embedding") is not None
+    if has_media and not has_precomputed and tower is None:
+        raise ValueError(
+            "Hy4-Flash received raw image/video input while the vision encoder is disabled "
+            "(disable_mm_encoder=True)"
+        )
+    merge_size = tower.spatial_merge_size if tower is not None else VIT_SPATIAL_MERGE_SIZE
+    for modality, (px_key, grid_key) in MEDIA_KEYS.items():
+        bucket = mm_data.get(modality)
+        if not isinstance(bucket, Mapping):
+            continue
+        raw_grid = bucket.get(grid_key)
+        if raw_grid is None:
+            continue
+        grids = _normalize_grids(raw_grid, spatial_merge_size=merge_size)
+        for t, h, w in grids:
+            if h * w > VISION_CALL_MAX_PATCHES:
+                raise ValueError(
+                    f"Hy4-Flash {modality} frame {h}x{w}={h * w} patches exceeds "
+                    f"VISION_CALL_MAX_PATCHES={VISION_CALL_MAX_PATCHES}"
+                )
+        px = bucket.get(px_key)
+        if px is not None:
+            expected_patches = sum(t * h * w for t, h, w in grids)
+            if int(px.shape[0]) != expected_patches:
+                raise ValueError(
+                    f"Hy4-Flash {modality} {px_key} has {int(px.shape[0])} patches, "
+                    f"expected {expected_patches} from {grid_key}"
+                )
+
+
+def _runtime_cached_mm_tokens(runtime: Any) -> int:
+    """Read past/cached multimodal token count from ``MultimodalRuntimeData`` or test doubles."""
+    val = getattr(runtime, "num_cached_mm_tokens", None)
+    if val is not None:
+        return int(val)
+    return int(getattr(runtime, "total_mm_tokens_in_past", 0))
+
+
 def multimodal_embeds(
     tower: Optional[Hy4FlashVisionTower],
     kwargs: Mapping[str, Any],
+    *,
+    input_ids: Optional[torch.Tensor] = None,
+    mm_token_ids: Optional[Sequence[int]] = None,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     """Run ``tower`` on media requests in ``kwargs['multimodal_params']`` and return
     ``(visual_embeds [R, 3072], mm_token_indices [R])``, or ``None`` for text-only steps.
 
     Supports chunked prefill by encoding only frames overlapping the current chunk and caching
     frame-aligned boundary rows on ``params.multimodal_data[_TOWER_ROWS_KEY]``.
+    Prefers executor-shipped ``kwargs['mm_token_indices']`` (sync-free CPU precomputation via
+    ``model.multimodal_token_ids``), falling back to ``runtime.mm_token_indices`` or
+    ``input_ids`` lookup for direct unit-test calls.
     """
     mm_params = kwargs.get("multimodal_params") or []
     if not mm_params:
         return None
 
     rows: List[torch.Tensor] = []
-    indices: List[torch.Tensor] = []
+    runtime_indices: List[torch.Tensor] = []
     for params in mm_params:
         data = getattr(params, "multimodal_data", None) or {}
-        if data.get("image") is None and data.get("video") is None:
+        precomputed = data.get("multimodal_embedding")
+        has_media = data.get("image") is not None or data.get("video") is not None
+        if precomputed is None and not has_media:
             continue
-        mrope_ids = (data.get("mrope_config") or {}).get("mrope_position_ids")
-        if mrope_ids is None or mrope_ids.ndim != 3 or mrope_ids.shape[0] != _POSITION_AXES:
-            raise ValueError(
-                f"Hy4-Flash media request requires mrope_config.mrope_position_ids of shape "
-                f"[{_POSITION_AXES}, 1, L]; got "
-                f"{None if mrope_ids is None else tuple(mrope_ids.shape)}"
-            )
+
         runtime = getattr(params, "multimodal_runtime", None)
         if runtime is not None and int(runtime.num_mm_tokens_in_chunk) == 0:
             continue
-        if tower is None:
-            raise RuntimeError("Hy4FlashVisionTower is None on a multimodal request")
 
-        items = _items_in_prompt_order(params, data)
-        total = sum(
-            t * num_frame_tokens(h, w, tower.spatial_merge_size) for _, _, (t, h, w) in items
-        )
-        if runtime is None:
-            rows.append(_tower_rows(tower, items, 0, total)[1])
+        if precomputed is not None:
+            emb = precomputed
+            if isinstance(emb, (list, tuple)):
+                emb = emb[0] if len(emb) == 1 else torch.cat(list(emb), dim=0)
+            if runtime is not None:
+                want_start = _runtime_cached_mm_tokens(runtime)
+                want_end = want_start + int(runtime.num_mm_tokens_in_chunk)
+                emb = emb[want_start:want_end]
+            rows.append(emb)
         else:
-            want_start = int(runtime.total_mm_tokens_in_past)
-            want_end = want_start + int(runtime.num_mm_tokens_in_chunk)
-            cached = data.get(_TOWER_ROWS_KEY)
-            chunk_rows: Optional[torch.Tensor] = None
-            if cached is not None:
-                c_start, c_rows = cached
-                c_end = c_start + int(c_rows.shape[0])
-                if c_start <= want_start and want_end <= c_end:
-                    chunk_rows = c_rows[want_start - c_start : want_end - c_start]
-                    if want_end >= c_end:
+            mrope_ids = (data.get("mrope_config") or {}).get("mrope_position_ids")
+            if mrope_ids is None or mrope_ids.ndim != 3 or mrope_ids.shape[0] != _POSITION_AXES:
+                raise ValueError(
+                    f"Hy4-Flash media request requires mrope_config.mrope_position_ids of shape "
+                    f"[{_POSITION_AXES}, 1, L]; got "
+                    f"{None if mrope_ids is None else tuple(mrope_ids.shape)}"
+                )
+            if tower is None:
+                raise RuntimeError("Hy4FlashVisionTower is None on a multimodal request")
+
+            items = _items_in_prompt_order(params, data)
+            total = sum(
+                t * num_frame_tokens(h, w, tower.spatial_merge_size) for _, _, (t, h, w) in items
+            )
+            if runtime is None:
+                rows.append(_tower_rows(tower, items, 0, total)[1])
+            else:
+                want_start = _runtime_cached_mm_tokens(runtime)
+                want_end = want_start + int(runtime.num_mm_tokens_in_chunk)
+                cached = data.get(_TOWER_ROWS_KEY)
+                chunk_rows: Optional[torch.Tensor] = None
+                if cached is not None:
+                    c_start, c_rows = cached
+                    c_end = c_start + int(c_rows.shape[0])
+                    if c_start <= want_start and want_end <= c_end:
+                        chunk_rows = c_rows[want_start - c_start : want_end - c_start]
+                        if want_end >= c_end:
+                            data.pop(_TOWER_ROWS_KEY, None)
+                if chunk_rows is None:
+                    emitted_start, emitted = _tower_rows(tower, items, want_start, want_end)
+                    emitted_end = emitted_start + int(emitted.shape[0])
+                    chunk_rows = emitted[want_start - emitted_start : want_end - emitted_start]
+                    if emitted_end > want_end:
+                        data[_TOWER_ROWS_KEY] = (emitted_start, emitted)
+                    else:
                         data.pop(_TOWER_ROWS_KEY, None)
-            if chunk_rows is None:
-                emitted_start, emitted = _tower_rows(tower, items, want_start, want_end)
-                emitted_end = emitted_start + int(emitted.shape[0])
-                chunk_rows = emitted[want_start - emitted_start : want_end - emitted_start]
-                if emitted_end > want_end:
-                    data[_TOWER_ROWS_KEY] = (emitted_start, emitted)
-                else:
-                    data.pop(_TOWER_ROWS_KEY, None)
-            rows.append(chunk_rows)
+                rows.append(chunk_rows)
 
         if runtime is not None and getattr(runtime, "mm_token_indices", None) is not None:
-            indices.append(runtime.mm_token_indices)
+            runtime_indices.append(runtime.mm_token_indices)
 
     if not rows:
         return None
     packed_rows = rows[0] if len(rows) == 1 else torch.cat(rows, dim=0)
-    if indices:
-        packed_idx = indices[0] if len(indices) == 1 else torch.cat(indices, dim=0)
+
+    kw_indices = kwargs.get("mm_token_indices")
+    if kw_indices is not None:
+        packed_idx = kw_indices.to(device=packed_rows.device, dtype=torch.long)
+    elif runtime_indices:
+        packed_idx = (
+            runtime_indices[0] if len(runtime_indices) == 1 else torch.cat(runtime_indices, dim=0)
+        ).to(device=packed_rows.device, dtype=torch.long)
+    elif input_ids is not None and mm_token_ids is not None:
+        flat_ids = input_ids.reshape(-1)
+        mask = torch.zeros_like(flat_ids, dtype=torch.bool)
+        for tid in mm_token_ids:
+            mask |= flat_ids == int(tid)
+        packed_idx = torch.nonzero(mask, as_tuple=False).reshape(-1).to(
+            device=packed_rows.device, dtype=torch.long
+        )
     else:
         packed_idx = torch.arange(packed_rows.shape[0], dtype=torch.long, device=packed_rows.device)
+
+    if packed_idx.shape[0] != packed_rows.shape[0]:
+        raise ValueError(
+            f"Hy4-Flash multimodal placeholder count ({packed_idx.shape[0]}) does not match "
+            f"vision tower output rows ({packed_rows.shape[0]})"
+        )
     return packed_rows, packed_idx

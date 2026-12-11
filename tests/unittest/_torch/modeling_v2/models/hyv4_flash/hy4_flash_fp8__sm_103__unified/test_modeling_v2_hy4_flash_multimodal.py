@@ -33,7 +33,15 @@ import torch.nn.functional as F
 from PIL import Image
 
 from tensorrt_llm._torch.configs.hy_v4_flash import HYV4FlashConfig, HYV4VLVisionConfig
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_input_processor
+from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.modeling import (
+    Hy4FlashFp8Sm103UnifiedCore,
+    MRoPEBatchState,
+    ModelingV2Hy4FlashFp8Sm103Unified,
+)
 from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.vision import (
+    DEVICE_PATHS,
     Hy4FlashVisionTower,
     load_vit_state_dict_from_checkpoint,
     multimodal_embeds,
@@ -62,11 +70,23 @@ from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.input_processor import (
     smart_resize_image,
     smart_resize_video,
 )
-from tensorrt_llm.inputs import ContentFormat
-from tensorrt_llm.inputs.multimodal import MULTIMODAL_ENCODER_ITEM_METADATA_KEY
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
+from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
+from tensorrt_llm.inputs import ContentFormat, default_multimodal_input_loader
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalRuntimeData,
+)
 from tensorrt_llm.inputs.multimodal_data import VideoData
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.sampling_params import SamplingParams
+
+_REPO_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "../../../../../../..")
+)
+_MERLION_IMG = os.path.join(_REPO_ROOT, "tests/integration/test_input_files/merlion.png")
 
 _DEFAULT_CKPT = os.environ.get(
     "HY4_FLASH_CHECKPOINT",
@@ -819,3 +839,335 @@ def test_vision_tower_real_checkpoint_parity_against_hf_pr50903() -> None:
     )
     assert cos_m >= 0.9999, f"Mixed batch cosine too low: {cos_m}"
     assert rel_l2_m <= 2.0e-2, f"Mixed batch rel_l2 too high: {rel_l2_m}"
+
+
+# ---------------------------------------------------------------------------
+# 5. Routing, MultimodalModelMixin, MRoPEBatchState, and Engram masking tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.cpu_only
+def test_routing_registers_input_processor_and_placeholder_metadata() -> None:
+    cfg = HYV4FlashConfig(architectures=["HYV4FlashForConditionalGeneration"])
+    cls = modeling_v2_input_processor(cfg)
+    assert cls is HYV4FlashInputProcessor
+    assert MULTIMODAL_PLACEHOLDER_REGISTRY.is_valid(MODEL_TYPE, "image")
+    assert MULTIMODAL_PLACEHOLDER_REGISTRY.is_valid(MODEL_TYPE, "video")
+
+    if _HAS_CKPT and os.path.isfile(_MERLION_IMG):
+        loaded = default_multimodal_input_loader(
+            tokenizer=None,
+            model_dir=_DEFAULT_CKPT,
+            model_type=MODEL_TYPE,
+            modality="image",
+            prompts=["Describe this image in one sentence."],
+            media=[_MERLION_IMG],
+            image_data_format="pt",
+            device="cpu",
+        )
+        assert len(loaded) == 1
+        entry = loaded[0]
+        assert IMAGE_TOKEN in entry["prompt"]
+        assert IMAGE_START_TOKEN in entry["prompt"]
+        assert IMAGE_END_TOKEN in entry["prompt"]
+        assert "image" in entry["multi_modal_data"]
+        assert len(entry["multi_modal_data"]["image"]) == 1
+
+
+@pytest.mark.cpu_only
+def test_mrope_batch_state_and_context_resolution_cpu() -> None:
+    """Verify MRoPEBatchState delta tracking, chunked ctx refresh, and 3D context slicing."""
+    state = MRoPEBatchState(device=torch.device("cpu"))
+    cfg = HYV4FlashConfig()
+
+    # Prompt: 3 text + 15 image (grid [1,6,8] -> 3*(4+1)=15) + 2 text = 20 tokens.
+    seq = (
+        [10, 11, DEFAULT_IMAGE_START_TOKEN_ID]
+        + [DEFAULT_IMAGE_TOKEN_ID] * num_frame_tokens(6, 8, 2)
+        + [DEFAULT_IMAGE_END_TOKEN_ID, 20]
+    )
+    assert len(seq) == 20
+    pos_3d, deltas = get_rope_index(
+        cfg,
+        torch.tensor([seq], dtype=torch.long),
+        image_grid_thw=torch.tensor([[1, 6, 8]], dtype=torch.long),
+    )
+    delta_val = int(deltas[0, 0].item())
+    assert delta_val == int(pos_3d.max().item()) + 1 - 20
+    assert delta_val < 0
+
+    req_img = SimpleNamespace(
+        py_request_id=7,
+        is_dummy=False,
+        py_multimodal_data={
+            "mrope_config": {
+                "mrope_position_ids": pos_3d,
+                "mrope_position_deltas": deltas.to(torch.int32),
+            }
+        },
+    )
+    req_txt = SimpleNamespace(py_request_id=8, is_dummy=False, py_multimodal_data=None)
+    req_dummy = SimpleNamespace(py_request_id=9, is_dummy=True, py_multimodal_data=None)
+
+    # Chunk 1 of image context + text context.
+    sched_ctx1 = SimpleNamespace(context_requests=[req_img, req_txt], generation_requests=[])
+    state.on_step(sched_ctx1, kvm=None)
+    assert state.req_delta[:2].tolist() == [delta_val, 0]
+    ctx1 = state.consume_ctx_mrope()
+    assert ctx1 is not None and len(ctx1) == 2
+    assert ctx1[0] is pos_3d and ctx1[1] is None
+    assert state.consume_ctx_mrope() is None
+
+    # Chunk 2 on the SAME request_id must still refresh ctx_mrope_ids!
+    state.on_step(sched_ctx1, kvm=None)
+    ctx2 = state.consume_ctx_mrope()
+    assert ctx2 is not None and ctx2[0] is pos_3d
+
+    # Decode step (after strip_mm_data_for_generation cleared pixel payloads) with dummy padding.
+    req_img_gen = SimpleNamespace(py_request_id=7, is_dummy=False, py_multimodal_data=None)
+    sched_gen = SimpleNamespace(
+        context_requests=[], generation_requests=[req_img_gen, req_txt, req_dummy]
+    )
+    state.on_step(sched_gen, kvm=None)
+    assert state.consume_ctx_mrope() is None
+    assert state.req_delta[:3].tolist() == [delta_val, 0, 0]
+
+    # Standard decode (gen_width=1) and DFlash spec-verify (gen_width=6) position shift.
+    for gen_width in (1, 6):
+        req_idx = torch.arange(3, dtype=torch.int32).unsqueeze(1).expand(3, gen_width).reshape(-1)
+        kv_pos = (
+            torch.tensor([20, 10, 0], dtype=torch.int32).unsqueeze(1)
+            + torch.arange(gen_width, dtype=torch.int32).unsqueeze(0)
+        ).reshape(-1)
+        rope_pos = (kv_pos + state.req_delta.index_select(0, req_idx)).clamp(min=0)
+        expected_img = [20 + k + delta_val for k in range(gen_width)]
+        expected_txt = [10 + k for k in range(gen_width)]
+        assert rope_pos[:gen_width].tolist() == expected_img
+        assert rope_pos[gen_width : 2 * gen_width].tolist() == expected_txt
+
+    # Releasing request clears cached delta and zeroes device buffer on subsequent text-only step.
+    state.release(7)
+    state.on_step(SimpleNamespace(context_requests=[], generation_requests=[req_txt]), kvm=None)
+    assert state.req_delta[:3].tolist() == [0, 0, 0]
+
+
+@pytest.mark.skipif(not _is_sm103(), reason="Requires NVIDIA SM_103 (GB300) GPU")
+def test_multimodal_mixin_disable_encoder_and_kwargs_indices() -> None:
+    """Verify MultimodalModelMixin contract, disable_mm_encoder, and kwargs mm_token_indices."""
+    assert issubclass(ModelingV2Hy4FlashFp8Sm103Unified, DecoderModelForCausalLM)
+    assert issubclass(ModelingV2Hy4FlashFp8Sm103Unified, MultimodalModelMixin)
+
+    # Reduced-layer synthetic config with disable_mm_encoder=True must build no vision_tower.
+    cfg = HYV4FlashConfig(
+        text_config={
+            "num_hidden_layers": 2,
+            "engram_layer_ids": [2, 12, 22, 32],
+            "engram_layer_head_vocab_sizes": {
+                "2": [[101] * 8, [103] * 8],
+                "12": [[101] * 8, [103] * 8],
+                "22": [[101] * 8, [103] * 8],
+                "32": [[101] * 8, [103] * 8],
+            },
+        },
+        vision_config={"num_hidden_layers": 1},
+    )
+    mapping = Mapping(
+        world_size=4,
+        rank=0,
+        tp_size=4,
+        moe_ep_size=4,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+    )
+    mc_disabled = ModelConfig(
+        pretrained_config=cfg,
+        mapping=mapping,
+        disable_mm_encoder=True,
+    )
+    mc_disabled.quant_config.quant_algo = QuantAlgo.FP8_BLOCK_SCALES
+
+    model_disabled = ModelingV2Hy4FlashFp8Sm103Unified(mc_disabled)
+    assert model_disabled.vision_tower is None
+    assert model_disabled.mm_encoder is None
+    assert model_disabled.language_model is model_disabled
+    assert model_disabled.multimodal_token_ids.tolist() == [
+        DEFAULT_IMAGE_TOKEN_ID,
+        DEFAULT_VIDEO_TOKEN_ID,
+    ]
+    assert model_disabled.multimodal_data_device_paths == list(DEVICE_PATHS)
+    with pytest.raises(ValueError, match="disable_mm_encoder"):
+        model_disabled.validate_multimodal_request_data({"image": {"image_grid_thw": [[1, 4, 4]]}})
+
+    # With disable_mm_encoder=False, vision_tower is constructed and exposed as mm_encoder.
+    mc_enabled = ModelConfig(
+        pretrained_config=cfg,
+        mapping=mapping,
+        disable_mm_encoder=False,
+    )
+    mc_enabled.quant_config.quant_algo = QuantAlgo.FP8_BLOCK_SCALES
+    model_enabled = ModelingV2Hy4FlashFp8Sm103Unified(mc_enabled)
+    assert isinstance(model_enabled.vision_tower, Hy4FlashVisionTower)
+    assert model_enabled.mm_encoder is model_enabled.vision_tower
+    del model_disabled, model_enabled
+
+    # Verify multimodal_embeds reads kwargs["mm_token_indices"] and MultimodalRuntimeData.num_cached_mm_tokens.
+    vcfg = HYV4VLVisionConfig(num_hidden_layers=1)
+    tower = Hy4FlashVisionTower(vcfg, dtype=torch.bfloat16, device="cuda")
+    with torch.no_grad():
+        for p in tower.parameters():
+            p.fill_(0.01)
+    tower.post_load_weights()
+
+    # Grid [1, 4, 4] -> 2 * (2 + 1) = 6 visual rows inside a 10-token prompt at positions [2..7].
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+    pv = torch.zeros((16, 768), dtype=torch.bfloat16, device="cuda")
+    mrope_ids = torch.zeros((3, 1, 10), dtype=torch.long, device="cuda")
+    mm_data = {
+        "image": {"pixel_values": pv, "image_grid_thw": grid},
+        "mrope_config": {"mrope_position_ids": mrope_ids},
+    }
+    mask = torch.tensor([0, 0, 1, 1, 1, 1, 1, 1, 0, 0], dtype=torch.int64)
+    cumsum = torch.cumsum(mask, dim=0)
+    # Chunk [0, 5) contains 3 visual tokens at indices [2, 3, 4].
+    rt = MultimodalRuntimeData(past_seen_token_num=0, chunk_end_pos=5, embed_mask_cumsum=cumsum)
+    assert rt.num_cached_mm_tokens == 0
+    assert rt.num_mm_tokens_in_chunk == 3
+    kw_idx = torch.tensor([2, 3, 4], dtype=torch.int64, device="cuda")
+    rows, idx = multimodal_embeds(
+        tower,
+        {
+            "multimodal_params": [SimpleNamespace(multimodal_data=mm_data, multimodal_runtime=rt)],
+            "mm_token_indices": kw_idx,
+        },
+    )
+    assert rows.shape == (3, 3072)
+    assert idx.tolist() == [2, 3, 4]
+
+
+# ---------------------------------------------------------------------------
+# 6. End-to-end 4-GPU tep4 real-checkpoint smoke tests (standard + DFlash)
+# ---------------------------------------------------------------------------
+
+
+def _has_4_sm103_gpus() -> bool:
+    return (
+        _is_sm103()
+        and torch.cuda.device_count() >= 4
+        and _HAS_CKPT
+        and os.path.isfile(_MERLION_IMG)
+    )
+
+
+def _run_tep4_merlion_smoke(*, use_dflash: bool) -> None:
+    from tensorrt_llm import LLM
+    from tensorrt_llm.llmapi import (
+        CudaGraphConfig,
+        DFlashDecodingConfig,
+        KvCacheConfig,
+    )
+
+    spec_cfg = (
+        DFlashDecodingConfig(
+            max_draft_len=5,
+            mask_token_id=120009,
+            target_layer_ids=[25, 29, 33, 37, 41],
+        )
+        if use_dflash
+        else None
+    )
+
+    llm_kwargs = dict(
+        model=_DEFAULT_CKPT,
+        tensor_parallel_size=4,
+        pipeline_parallel_size=1,
+        moe_expert_parallel_size=4,
+        enable_attention_dp=False,
+        max_seq_len=5120,
+        max_batch_size=64,
+        max_num_tokens=8192,
+        disable_overlap_scheduler=False,
+        enable_chunked_prefill=False,
+        kv_cache_config=KvCacheConfig(
+            enable_block_reuse=False,
+            free_gpu_memory_fraction=0.7,
+        ),
+        cuda_graph_config=CudaGraphConfig(
+            enable_padding=True,
+            max_batch_size=64,
+        ),
+        speculative_config=spec_cfg,
+        modeling_v2="require",
+        enable_iter_perf_stats=use_dflash,
+    )
+
+    sampling = SamplingParams(temperature=0.0, top_k=1, max_tokens=48)
+    with LLM(**llm_kwargs) as llm:
+        # 1. Text prompt sanity check in the same session.
+        text_out = llm.generate(["The capital of France is"], sampling_params=sampling)
+        text_ans = text_out[0].outputs[0].text
+        print(f"[tep4 dflash={use_dflash} text] {text_ans!r}")
+        assert len(text_ans.strip()) > 0
+        assert "Paris" in text_ans
+
+        # 2. Image prompt on merlion.png rendered via default_multimodal_input_loader (exact e2e path).
+        mm_inputs = default_multimodal_input_loader(
+            tokenizer=llm.tokenizer,
+            model_dir=_DEFAULT_CKPT,
+            model_type=MODEL_TYPE,
+            modality="image",
+            prompts=["Describe this image in one sentence."],
+            media=[_MERLION_IMG],
+            image_data_format="pt",
+            device="cpu",
+        )
+        mm_out = llm.generate(mm_inputs, sampling_params=sampling)
+        mm_ans = mm_out[0].outputs[0].text
+        mm_toks = mm_out[0].outputs[0].token_ids
+        print(
+            f"[tep4 dflash={use_dflash} merlion] len={len(mm_toks)} text={mm_ans!r}"
+        )
+        assert len(mm_toks) > 0 and len(mm_ans.strip()) > 0
+        # Verify the model actually saw merlion.png (lion / Merlion / statue / water / Singapore).
+        lower = mm_ans.lower()
+        assert any(
+            kw in lower
+            for kw in ("merlion", "lion", "statue", "fountain", "water", "singapore", "mouth", "spray")
+        ), f"Response does not appear grounded in merlion.png: {mm_ans!r}"
+
+        if use_dflash:
+            # Verify DFlash actually drafted and accepted tokens during image generation.
+            stats = llm.get_stats()
+            accepted_sum = 0
+            draft_iters = 0
+            for entry in stats:
+                spec_stats = entry.get("specDecodingStats") if isinstance(entry, dict) else None
+                if spec_stats:
+                    n_draft = int(spec_stats.get("numDraftTokens", 0))
+                    n_acc = int(spec_stats.get("numAcceptedTokens", 0))
+                    if n_draft > 0:
+                        draft_iters += 1
+                        accepted_sum += n_acc
+            print(
+                f"[tep4 dflash=True merlion] draft_iters={draft_iters} accepted_sum={accepted_sum}"
+            )
+            assert draft_iters > 0, f"Expected DFlash draft iterations, got stats={stats[-3:]}"
+
+
+@pytest.mark.no_xdist
+@pytest.mark.skipif(
+    not _has_4_sm103_gpus(),
+    reason="Requires 4 NVIDIA SM_103 GPUs, real Hy4-Flash checkpoint, and merlion.png",
+)
+def test_tep4_multimodal_merlion_smoke_non_speculative() -> None:
+    """End-to-end 4-GPU tep4 multimodal image smoke test on merlion.png (non-speculative)."""
+    _run_tep4_merlion_smoke(use_dflash=False)
+
+
+@pytest.mark.no_xdist
+@pytest.mark.skipif(
+    not _has_4_sm103_gpus(),
+    reason="Requires 4 NVIDIA SM_103 GPUs, real Hy4-Flash checkpoint, and merlion.png",
+)
+def test_tep4_multimodal_merlion_smoke_dflash() -> None:
+    """End-to-end 4-GPU tep4 multimodal image smoke test on merlion.png with DFlash."""
+    _run_tep4_merlion_smoke(use_dflash=True)
