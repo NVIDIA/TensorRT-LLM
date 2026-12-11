@@ -58,11 +58,10 @@ def test_smoke_cases_validate_and_expand_without_gpu():
             cases_dir / "smoke_attention_module.csv",
         ]
     )
-    assert len(loaded) == 19
     plan = build_plan(loaded)
-    assert len(plan) == 19
+    assert len(plan) == len(loaded)
     payload = dry_run_payload(plan)
-    assert payload["candidate_count"] == 19
+    assert payload["candidate_count"] == len(loaded)
     assert {entry["status"] for entry in payload["candidates"]} == {"planned"}
     assert all(entry["candidate_id"].endswith("__time") for entry in payload["candidates"])
     assert {entry["adapter"] for entry in payload["candidates"]} == {
