@@ -172,7 +172,8 @@ def _vscan_gs(
         k0 = gg * 16
         nk = valid_len(lens_p, bb, SK)
         cnt = cutlass.min(nk - k0, 16)
-        base = tok_addr(v_p, bb, k0, hh // head_groups, SK, VP) + Int64(cc * 16)
+        hv = hh // head_groups
+        base = tok_addr(v_p, bb, k0, hv, SK, VP) + Int64(cc * 16)
         # with lengths: a 16-key group without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or k0 < nk
         if live:
@@ -213,7 +214,7 @@ def _vpass(
     H: Int32,
     VP: Int32,
     head_groups: cutlass.Constexpr,
-    T: Int32,
+    TK: Int32,
     ntiles: Int32,
     pid: Int32,
     tid: Int32,
@@ -236,7 +237,7 @@ def _vpass(
         H,
         VP,
         head_groups,
-        T,
+        TK,
         ntiles,
         tid,
         sb,
@@ -266,7 +267,7 @@ def basis_kernel(
     QP: Int32,
     KP: Int32,
     VP: Int32,
-    T: Int32,
+    TK: Int32,
     BH: Int32,
     nspare: Int32,
     rows_q_p: Int64,
@@ -288,7 +289,7 @@ def basis_kernel(
     """The basis launch of the NVFP4-PV kernel: basis_cta with the scan and the pass of V'. ut_q_p, ut_k_p,
     those from rows_q_p to weight_k, rows_mode, rank and separate: the arguments of its eigenproblems. lens_p,
     rows_mode: None, or the global address of the valid prefix lengths and the rows mode of the eigensolver.
-    head_groups: the Q heads per head of k and v, which hold H / head_groups heads (_eig, stage_rows)."""
+    head_groups: the Q heads per head of k and v (chain.make_host)."""
     basis_cta(
         q_p,
         k_p,
@@ -299,7 +300,7 @@ def basis_kernel(
         H,
         QP,
         KP,
-        T,
+        TK,
         BH,
         nspare,
         (ut_q_p, ut_k_p, rows_q_p, rows_k_p, NQ, NK, neig, weight_q, weight_k, rows_mode),
@@ -316,7 +317,7 @@ def basis_kernel(
             H,
             VP,
             head_groups,
-            T,
+            TK,
             ntiles,
             tid,
             sb,
@@ -327,7 +328,7 @@ def basis_kernel(
             ),
         ),
         lambda ntiles, pid, tid, sb: _vpass(
-            v_p, img_p, v4s_p, done_p, SK, H, VP, head_groups, T, ntiles, pid, tid, sb, lens_p
+            v_p, img_p, v4s_p, done_p, SK, H, VP, head_groups, TK, ntiles, pid, tid, sb, lens_p
         ),
         lens_p,
         rank,
@@ -345,7 +346,7 @@ def v_kernel(
     SK: Int32,
     H: Int32,
     VP: Int32,
-    T: Int32,
+    TK: Int32,
     nspare: Int32,
     nitems: Int32,
     ncta: Int32,
@@ -375,16 +376,15 @@ def v_kernel(
     item_lo = (cta * nitems) // ncta
     item_hi = ((cta + 1) * nitems) // ncta
     for item in cutlass.range(item_lo, item_hi, unroll=1):
-        bh = item // T
-        tile = item - bh * T
+        bh = item // TK
+        tile = item - bh * TK
         bb = bh // H
         hh = bh - bb * H
         k0 = tile * 128 + 16 * grp
         nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk)
-        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hh // head_groups, SK, VP) + Int64(
-            cc * 16
-        )
+        hv = hh // head_groups
+        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hv, SK, VP) + Int64(cc * 16)
         img = img_p + Int64(item) * STAGE
         live = cutlass.const_expr(lens_p is None) or tile * 128 < nk
         if live:

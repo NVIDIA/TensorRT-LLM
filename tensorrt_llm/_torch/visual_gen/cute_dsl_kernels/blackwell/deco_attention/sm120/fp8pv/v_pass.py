@@ -111,8 +111,8 @@ def _vscan_gs(
     """Scan all of V for max|v - vbar|, grid-stride, and write slot cta.
     Item = (batch, tile, head, 8-channel chunk, 16-key group), the 8 groups of a tile in lanes 8 j .. 8 j + 7: a warp
     takes 32 consecutive items, so its lanes run the same iterations. head_groups: as in stage_rows."""
-    T = (SK + 127) >> 7
-    nitems = B * T * H * 128
+    TK = (SK + 127) >> 7
+    nitems = B * TK * H * 128
     mx = Float32(0.0)
     for it in cutlass.range(cta * EIG_THREADS + tid, nitems, ncta * EIG_THREADS, unroll=1):
         grp = it & 7
@@ -120,14 +120,13 @@ def _vscan_gs(
         rest = it >> 7
         hh = rest % H
         rest = rest // H
-        tt = rest % T
-        bb = rest // T
+        tt = rest % TK
+        bb = rest // TK
         k0 = tt * 128 + 16 * grp
         nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk)
-        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hh // head_groups, SK, VP) + Int64(
-            cc * 16
-        )
+        hv = hh // head_groups
+        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hv, SK, VP) + Int64(cc * 16)
         # with lengths: a tile without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or tt * 128 < nk
         if live:
@@ -136,7 +135,7 @@ def _vscan_gs(
     store_slot(mx, tid, sb, vmax_p, cta)
 
 
-def _encode_tile(v8_p, vmean_p, flags_p, i8, SK, H, T, lens_p, wv, sv, bh, tt, k0, cnt, tid_h):
+def _encode_tile(v8_p, vmean_p, flags_p, i8, SK, H, TK, lens_p, wv, sv, bh, tt, k0, cnt, tid_h):
     """Encode one tile of the V pass in the basis launch (vpass_tiles) for the thread (group tid_h % 8, quad tid_h / 8).
 
     * v_mean = vbar / v8_scale (exact) in the row of the thread's group, the E4M3 (V - vbar) / v8_scale of its 16 keys
@@ -151,7 +150,7 @@ def _encode_tile(v8_p, vmean_p, flags_p, i8, SK, H, T, lens_p, wv, sv, bh, tt, k
     cnt = cnt_s if lens_p is None else cnt
     mf = tile_mean([sv[e] for e in range(4)], cnt)
     mean_dst = (
-        vmean_p + ((Int64(bh) * Int64(T * 8) + Int64(tt * 8 + grp)) * 128 + Int64(cq * 4)) * 2
+        vmean_p + ((Int64(bh) * Int64(TK * 8) + Int64(tt * 8 + grp)) * 128 + Int64(cq * 4)) * 2
     )
     mean_words = [bf16x2(mf[2 * e] * i8, mf[2 * e + 1] * i8) for e in range(2)]
     store_vector(gptr(Uint32, mean_dst, 8), mean_words, cop="cs")
@@ -174,7 +173,7 @@ def _encode_tile(v8_p, vmean_p, flags_p, i8, SK, H, T, lens_p, wv, sv, bh, tt, k
         st_global_cs_b32_pred(v8a, pk, Int32(kk < cnt_s))
         bad = bad | e4m3_nan(pk)
         v8a = v8a + v8st
-    flag_tile(flags_p, bh, tt, T, bad)
+    flag_tile(flags_p, bh, tt, TK, bad)
 
 
 @cute.jit
@@ -189,7 +188,7 @@ def _vpass(
     H: Int32,
     VP: Int32,
     head_groups: cutlass.Constexpr,
-    T: Int32,
+    TK: Int32,
     ntiles: Int32,
     pid: Int32,
     tid: Int32,
@@ -209,13 +208,13 @@ def _vpass(
         H,
         VP,
         head_groups,
-        T,
+        TK,
         ntiles,
         tid,
         sb,
         lens_p,
         lambda wv, sv, tile, bh, tt, k0, cnt, nk, tid_h: _encode_tile(
-            v8_p, vmean_p, flags_p, i8, SK, H, T, lens_p, wv, sv, bh, tt, k0, cnt, tid_h
+            v8_p, vmean_p, flags_p, i8, SK, H, TK, lens_p, wv, sv, bh, tt, k0, cnt, tid_h
         ),
     )
 
@@ -241,7 +240,7 @@ def basis_kernel(
     QP: Int32,
     KP: Int32,
     VP: Int32,
-    T: Int32,
+    TK: Int32,
     BH: Int32,
     nspare: Int32,
     rows_q_p: Int64,
@@ -262,7 +261,7 @@ def basis_kernel(
 ):
     """Run the basis launch of the FP8-PV kernel: basis_cta with the scan and the pass of the smoothed V. ut_q_p,
     ut_k_p, those from rows_q_p to weight_k, rows_mode, rank and separate: the arguments of its eigenproblems.
-    head_groups: the Q heads per head of k and v, which hold H / head_groups heads (_eig, stage_rows)."""
+    head_groups: the Q heads per head of k and v (chain.make_host)."""
     basis_cta(
         q_p,
         k_p,
@@ -273,7 +272,7 @@ def basis_kernel(
         H,
         QP,
         KP,
-        T,
+        TK,
         BH,
         nspare,
         (ut_q_p, ut_k_p, rows_q_p, rows_k_p, NQ, NK, neig, weight_q, weight_k, rows_mode),
@@ -290,7 +289,7 @@ def basis_kernel(
             H,
             VP,
             head_groups,
-            T,
+            TK,
             ntiles,
             tid,
             sb,
@@ -309,7 +308,7 @@ def basis_kernel(
             H,
             VP,
             head_groups,
-            T,
+            TK,
             ntiles,
             pid,
             tid,
@@ -334,7 +333,7 @@ def v_kernel(
     SK: Int32,
     H: Int32,
     VP: Int32,
-    T: Int32,
+    TK: Int32,
     nspare: Int32,
     nitems: Int32,
     ncta: Int32,
@@ -358,13 +357,13 @@ def v_kernel(
     warp = tid >> 5
     grp = lane & 7
     cc = (lane >> 3) + 4 * warp
-    SP16 = T * 8
+    SP16 = TK * 8
     rstride = Int64(VP)
     item_lo = (cta * nitems) // ncta
     item_hi = ((cta + 1) * nitems) // ncta
     for item in cutlass.range(item_lo, item_hi, unroll=1):
-        bh = item // T
-        tile = item - bh * T
+        bh = item // TK
+        tile = item - bh * TK
         bb = bh // H
         hh = bh - bb * H
         k0 = tile * 128 + 16 * grp
@@ -372,7 +371,8 @@ def v_kernel(
         nk = valid_len(lens_p, bb, SK)
         cnt = cnt_s if cutlass.const_expr(lens_p is None) else key_count(k0, nk)
         kb = cutlass.min(k0, SK - 1)
-        base = tok_addr(v_p, bb, kb, hh // head_groups, SK, VP) + Int64(cc * 16)
+        hv = hh // head_groups
+        base = tok_addr(v_p, bb, kb, hv, SK, VP) + Int64(cc * 16)
         live = cutlass.const_expr(lens_p is None) or tile * 128 < nk
         if live:
             wv = cute.make_rmem_tensor((64,), Uint32)
@@ -416,6 +416,6 @@ def v_kernel(
                     hi = Uint32(cutlass.select_(kk < cnt, hi, Uint32(0)))
                 st_global_cs_b32_v2_pred(v8b + Int64(H) * 128 * kk, lo, hi, Int32(kk < cnt_s))
                 bad = bad | e4m3_nan(lo) | e4m3_nan(hi)
-            flag_tile(flags_p, bh, tile, T, bad)
+            flag_tile(flags_p, bh, tile, TK, bad)
         # the threads of the CTA start the next item together
         cute.arch.sync_threads()

@@ -77,7 +77,7 @@ def _launch_chain(
     gmax, ut_q, ut_k, q_sfv, k_sfv = scratch
     QP, KP, VP = pitches
     v_grid, qgrid, egrid, v_counted = grids
-    rank, separate, eig, two_row_sets, rows_mode, pdl, grams, groups = config
+    rank, separate, eig, two_row_sets, rows_mode, pdl, grams, head_groups = config
     # the shape of the call, and the sizes of its launches that follow from it
     B, SQ, H = (Int32(n) for n in q.shape[:3])
     SK = Int32(k.shape[1])
@@ -109,15 +109,17 @@ def _launch_chain(
             lens,
         )
         eig_kernel(
-            *eig_args, eig_directions(rank), rows_mode, two_row_sets, separate, grams, groups
+            *eig_args, eig_directions(rank), rows_mode, two_row_sets, separate, grams, head_groups
         ).launch(
             grid=(BH * (2 if separate else 1), 1, 1),
             block=(EIG_THREADS, 1, 1),
             use_pdl=pdl,
             stream=stream,
         )
-    vs = v_scan_kernel(v, v_mean, gmax, SK, H, VP, NBK, v_units, v_counted, lens, with_lens, groups)
-    ve = v_encode_kernel(v, v8, v_mean, gmax, SK, H, VP, NBK, v_units, lens, with_lens, groups)
+    vs = v_scan_kernel(
+        v, v_mean, gmax, SK, H, VP, NBK, v_units, v_counted, lens, with_lens, head_groups
+    )
+    ve = v_encode_kernel(v, v8, v_mean, gmax, SK, H, VP, NBK, v_units, lens, with_lens, head_groups)
     vs.launch(
         grid=(v_grid, 1, 1),
         block=(V_THREADS, 1, 1),
@@ -147,7 +149,9 @@ def _launch_chain(
         op, _gemm_view(k), a_layout, (128, 128, 128), tiled_mma
     )
     qk_args = (tiled_mma, tma_q, tma_k, hadamard, ut_q, ut_k, q4, k4, q_sfv, k_sfv, gmax)
-    qkp = qk_kernel(*qk_args, SQ, SK, H, NB, NBK, ntiles, lens, rank, with_lens, separate, groups)
+    qkp = qk_kernel(
+        *qk_args, SQ, SK, H, NB, NBK, ntiles, lens, rank, with_lens, separate, head_groups
+    )
     qkp.launch(grid=(qgrid, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
     encode_kernel(
         q_sfv, k_sfv, q_sf, k_sf, gmax, score_scale, BH * NB, BH * NBK, v8_scale, min_prod, rank
@@ -157,7 +161,7 @@ def _launch_chain(
 def _make_host(config: tuple) -> Callable:
     """Return the host function that launches the chain of a configuration on its `stream` argument.
 
-    * config: (rank, separate, eig, two_row_sets, rows_mode, pdl, grams, groups).
+    * config: (rank, separate, eig, two_row_sets, rows_mode, pdl, grams, head_groups).
         - rank: (r_q, r_k), the channels of the compensation terms. separate: each term has a basis of its own, ut_q
           (the Q-residual term's) and the one at the address ut_k (else both read ut_q); the eigensolver then writes
           both from the address of ut_q.
@@ -170,8 +174,8 @@ def _make_host(config: tuple) -> Callable:
           (the default draw) or takes them as given.
         - pdl: the launches of the chain follow each other as programmatic dependents.
         - grams: rows_q carries both FP32 Gram matrices for the eigensolver.
-        - groups: the Q heads per head of k and v, which hold H / groups heads: the eigensolver, the V scan and
-          encode and the Q/K pass read head h // groups of them for head h. Every operand keeps H heads.
+        - head_groups: the Q heads per K/V head. k and v hold H / head_groups heads, and the eigensolver, the V scan
+          and encode and the Q/K pass read their head h // head_groups for head h of q. Every operand keeps H heads.
     * The score prescale log2(e) / sqrt(128) is folded into Q' (QPRE), so the multiplier of the raw scores in log2
       units is the score scale (group scale product / 128) itself, a power of two; the encode launch raises it to at
       least 2^MIN_SCORE_LOG2, the floor of the attention's landing (softmax.py), by shrinking the Q' / K' block scales.
@@ -289,7 +293,7 @@ def run(
 ) -> None:
     """Fill the operands of a call (buffers: the buffers of the call, the layout of this package) from raw BF16 q, k, v.
 
-    * q is [B, SQ, H, 128]; k and v are [B, SK, H / groups, 128], and head h of q attends their head h // groups.
+    * q is [B, SQ, H, 128]; k and v are [B, SK, H / head_groups, 128] (head_groups: _make_host).
     * Operands: see layout. score_scale is the multiplier of the raw scores in log2 units, a power of two of at
       least 2^MIN_SCORE_LOG2 (_make_host); v8 and v_mean (row j: the mean of block j) are over v8_scale (v_pass.py).
     * lens: None, or the int32 valid prefix lengths [B] on the device, which the kernels read in place.

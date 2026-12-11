@@ -215,11 +215,7 @@ def _multi_launch_call(device: torch.device, v_dtype: str = "fp8") -> tuple[int,
             assert main_units == units and pieces == 1, (plan, sms)
         return 1, seq_len, num_heads, seq_len - 256 * tail_units + 100
     seq_len, num_heads = 3072, sms // 4 + 1
-    tiles = seq_len // 128
-    if v_dtype == "fp8":
-        plan = _split_plan("sm120.fp8pv")(tiles * num_heads, tiles, sms)
-    else:
-        plan = _split_plan("sm120.nvfp4pv")(1, seq_len, seq_len, num_heads, sms)
+    plan = _split_plan(f"sm120.{v_dtype}pv")(1, seq_len, seq_len, num_heads, sms)
     whole_units, split_units, _ = plan
     assert whole_units > 0 and split_units > 0 and 4 * num_heads > sms, (plan, sms)
     return 1, seq_len, num_heads, seq_len // 2 - 156
@@ -246,10 +242,7 @@ def _split_cross_call(device: torch.device, v_dtype: str = "fp8") -> tuple[int, 
         assert plan == ((4, 0, 2) if tuning.tuning().kv_split else (4, 4, 1)), (plan, sms)
         return seq_len, seq_len_kv, num_heads
     seq_len, seq_len_kv, num_heads = 200, 3073, sms // 4 + 1
-    if v_dtype == "fp8":
-        plan = _split_plan("sm120.fp8pv")(2 * num_heads, 25, sms)
-    else:
-        plan = _split_plan("sm120.nvfp4pv")(1, seq_len, seq_len_kv, num_heads, sms)
+    plan = _split_plan(f"sm120.{v_dtype}pv")(1, seq_len, seq_len_kv, num_heads, sms)
     whole_units, split_units, _ = plan
     assert whole_units == 0 and split_units == 2 * num_heads and 4 * num_heads > sms, (plan, sms)
     return seq_len, seq_len_kv, num_heads

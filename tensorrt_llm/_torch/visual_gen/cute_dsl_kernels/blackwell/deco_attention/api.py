@@ -275,8 +275,10 @@ def workspace_size(
 ) -> int:
     """Return the bytes of workspace that one call of this shape, rank and bases needs on `device`, whose SM count
     sets the launch plans: the operands, the scratch of the preparation and the scratch of the attention.
-    heads is the head count of q, also when k and v hold fewer heads.
-    seq_len_kv is the sequence length of k and v in cross-attention. None takes seq_len."""
+
+    * heads: the head count of q, also when k and v hold fewer heads.
+    * seq_len_kv: the sequence length of k and v in cross-attention. None takes seq_len.
+    """
     family, pv = _family(pv)
     rank, bases, _ = _terms(rank, bases)
     if seq_len_kv is None:

@@ -372,7 +372,7 @@ def _modality_gram_kernel(
     budget,
     seq_len,
     heads: tl.constexpr,
-    groups: tl.constexpr,
+    head_groups: tl.constexpr,
     head_dim: tl.constexpr,
     stride_b,
     stride_s,
@@ -390,7 +390,7 @@ def _modality_gram_kernel(
     non_visual_count = tl.load(non_visual_counts + sample)
     visual_count = tl.minimum(tl.load(valid_counts + sample) - non_visual_count, budget)
     rows = row_indices + sample * seq_len
-    x += batch * stride_b + (head // groups) * stride_h
+    x += batch * stride_b + (head // head_groups) * stride_h
     block = tl.program_id(1)
     left = (block // (head_dim // tile)) * tile + tl.arange(0, tile)
     right = (block % (head_dim // tile)) * tile + tl.arange(0, tile)
@@ -450,7 +450,7 @@ def modality_grams(
         q.ndim != 4
         or k.ndim != 4
         or q.shape[-1] != HEAD_DIM
-        or (q.shape[0], q.shape[1], q.shape[3]) != (k.shape[0], k.shape[1], k.shape[3])
+        or q.shape[:2] + q.shape[3:] != k.shape[:2] + k.shape[3:]
         or (q.shape[2] != k.shape[2] and (k.shape[2] == 0 or q.shape[2] % k.shape[2]))
     ):
         raise ValueError(

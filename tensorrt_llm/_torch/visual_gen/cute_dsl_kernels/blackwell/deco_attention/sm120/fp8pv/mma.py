@@ -282,7 +282,7 @@ def load_q(
     hh,
     SQ,
     H,
-    nT,
+    nQ,
 ):
     """Return the Q' fragments and scale words of rows g, g + 8 of warp wp in tile qt, clamped to the last query."""
     r0 = wp * 16 + g
@@ -307,7 +307,7 @@ def load_q(
     rs = r0 + (lane & 1) * 8
     qsf_addr = (
         qsf_ptr.toint()
-        + Int64((bb * H + hh) * nT + qt) * SF_BYTES
+        + Int64((bb * H + hh) * nQ + qt) * SF_BYTES
         + (rs % 32) * 16
         + (rs // 32) * 4
     )

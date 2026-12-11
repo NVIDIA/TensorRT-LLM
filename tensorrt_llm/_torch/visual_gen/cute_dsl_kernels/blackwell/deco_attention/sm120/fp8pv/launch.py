@@ -39,9 +39,11 @@ from .layout import EP, K_STEPS, KA_BYTES, KT, LEN_BYTES, NTHR, QT, SF_BYTES, SM
 MAX_SPLIT = 6  # key-range pieces per unit of the split tail, at most
 
 
-def split_plan(units: int, nT: int, nsm: int) -> tuple[int, int, int]:
-    """Return (whole units, split units, pieces per unit); the last units % nsm + nsm // 2 units run as pieces."""
-    parts = min(MAX_SPLIT, nT // 2)
+def split_plan(B: int, SQ: int, SK: int, H: int, nsm: int) -> tuple[int, int, int]:
+    """Return (whole units, split units, pieces per unit). The units (query tile, head, batch) are equal; the last
+    units % nsm + nsm // 2 of them (nsm: the SM count of the device) run as pieces of the key tiles."""
+    units = (SQ + QT - 1) // QT * H * B
+    parts = min(MAX_SPLIT, (SK + KT - 1) // KT // 2)
     tail = min(units, units % nsm + nsm // 2)
     if parts < 2:
         return units, 0, 1
@@ -173,7 +175,7 @@ def merge_launch(
 
 def scratch(B: int, SQ: int, SK: int, H: int, nsm: int) -> Layout:
     """Return the scratch of the attention, name -> (dtype, shape), which every call writes before it reads it."""
-    _, n_tail, parts = split_plan((SQ + QT - 1) // QT * H * B, (SK + KT - 1) // KT, nsm)
+    _, n_tail, parts = split_plan(B, SQ, SK, H, nsm)
     return {"partial": (torch.float32, (max(1, n_tail * parts * PART_N * NTHR),))}
 
 
@@ -217,7 +219,7 @@ def run(
 
         compiled(_compiled, key, make)(*ptrs, lens_ptr, *sizes, stream)
 
-    plan = split_plan((SQ + QT - 1) // QT * H * B, (SK + KT - 1) // KT, num_sms(dev))
+    plan = split_plan(B, SQ, SK, H, num_sms(dev))
     partial = gmem_ptr(cutlass.Float32, buffers["partial"], 16)
     flags = gmem_ptr(cutlass.Int32, buffers["v_flags"], 16)
     launch(attn_launch, [*ptrs, partial, flags], (SQ, SK, H, B, *plan), rescale_threshold)

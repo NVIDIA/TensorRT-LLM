@@ -50,7 +50,7 @@ from ..ptx.shared import (
     st_global_b32_v2_hint,
 )
 from ..valid_len import valid_len
-from .basis import row_addr, tok_addr
+from .basis import of_side, row_addr, tok_addr
 
 QK_THREADS = 256
 # block scales of a key tile of Q' or K': one per token and 16 channels, in the atom layout of the QK MMA
@@ -200,20 +200,12 @@ def _item_coords(item, T, TK, BH, H):
     return side * BH + bh, tile, side, bh, bb, bh - bb * H
 
 
-def _side_pitch(pitches, side):
-    """The token pitch (bytes) of the side's tensor: pitches = (that of q, that of k)."""
-    return Int64(cutlass.select_(side != 0, pitches[1], pitches[0]))
-
-
-def _side_len(seqs, side):
-    """The sequence length of the side's tensor: seqs = (that of q, that of k)."""
-    return Int32(cutlass.select_(side != 0, seqs[1], seqs[0]))
-
-
 def _rows_base(qk, pitches, head_groups, side, bb, hh, rg, S, t):
-    base = Int64(cutlass.select_(side != 0, qk[1], qk[0]))
-    head = Int32(cutlass.select_(side != 0, hh // head_groups, hh))
-    return tok_addr(base, bb, rg, head, S, _side_pitch(pitches, side)) + t * 8
+    """The address of rows rg, rg + 8 of the side's tensor: qk, pitches = (those of q, those of k)."""
+    head = of_side(Int32, (hh, hh // head_groups), side)
+    return (
+        tok_addr(of_side(Int64, qk, side), bb, rg, head, S, of_side(Int64, pitches, side)) + t * 8
+    )
 
 
 def _load_rows(afn, base, rstride, rg, nv, live=None):
@@ -297,8 +289,7 @@ def qk_kernel(
       element on are then read as zeros (zero codes and block scales, outside the group maxima), and a tile
       without a valid token is left as it is.
     * tile_pitch: None, or K' goes to tile images.
-    * head_groups: the Q heads per head of k, which holds H / head_groups heads: the k tile of head h reads head
-      h // head_groups.
+    * head_groups: the Q heads per head of k (chain.make_host): the k tile of head h reads head h // head_groups.
     * rank, separate: the channels of the two compensation terms and whether each has a basis of its own.
     * ut_q_p, ut_k_p: the basis of the Q-residual term and that of the K-residual term, FP32
       [B H][directions][128] with the leading direction last; with bases "shared" the one address, twice.
@@ -367,13 +358,21 @@ def qk_kernel(
     if item_lo < item_hi:
         _, tile0, side0, _, bb0, hh0 = _item_coords(item_lo, T, TK, BH, H)
         rg0 = tile0 * 128 + warp * 16 + g
-        nv0 = valid_len(lens_p, bb0, _side_len(seqs, side0))
+        nv0 = valid_len(lens_p, bb0, of_side(Int32, seqs, side0))
         _load_rows(
             afn,
             _rows_base(
-                (q_p, k_p), pitches, head_groups, side0, bb0, hh0, rg0, _side_len(seqs, side0), t
+                (q_p, k_p),
+                pitches,
+                head_groups,
+                side0,
+                bb0,
+                hh0,
+                rg0,
+                of_side(Int32, seqs, side0),
+                t,
             ),
-            _side_pitch(pitches, side0),
+            of_side(Int64, pitches, side0),
             rg0,
             nv0,
         )
@@ -381,19 +380,27 @@ def qk_kernel(
         for i in cutlass.range_constexpr(32):
             af[i] = afn[i]
         bhs, tile, side, bh, bb, hh = _item_coords(item, T, TK, BH, H)
-        seq = _side_len(seqs, side)
+        seq = of_side(Int32, seqs, side)
         # prefetch the next item's rows (zeros past the range / past the sequence)
         nitem = item + 1
         _, ntile, nside, _, nbb, nhh = _item_coords(nitem, T, TK, BH, H)
         nrg = ntile * 128 + warp * 16 + g
         nok = Int32(nitem < item_hi)
-        nvn = valid_len(lens_p, cutlass.min(nbb, B - 1), _side_len(seqs, nside))
+        nvn = valid_len(lens_p, cutlass.min(nbb, B - 1), of_side(Int32, seqs, nside))
         _load_rows(
             afn,
             _rows_base(
-                (q_p, k_p), pitches, head_groups, nside, nbb, nhh, nrg, _side_len(seqs, nside), t
+                (q_p, k_p),
+                pitches,
+                head_groups,
+                nside,
+                nbb,
+                nhh,
+                nrg,
+                of_side(Int32, seqs, nside),
+                t,
             ),
-            _side_pitch(pitches, nside),
+            of_side(Int64, pitches, nside),
             nrg,
             nvn,
             nok,
