@@ -194,7 +194,7 @@ def test_disjoint_owner_callbacks_and_metadata(
 ) -> None:
     for rank, count in enumerate(request_counts):
         manager = _manager(rank)
-        cache = MagicMock(spec=KVCacheManagerV2)
+        cache = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
         cache.get_page_indices_by_layer_group.return_value = [[17 + rank]]
         batch = ScheduledRequests()
         manager.scheduler.get_num_new_matched_tokens.return_value = (4, False)
@@ -268,7 +268,7 @@ def test_dummy_requests_never_reach_storage(forbid_connector_collectives: None) 
     batch = ScheduledRequests()
     batch.context_requests_last_chunk = [dummy]
     batch.generation_requests = [dummy]
-    cache = MagicMock(spec=KVCacheManagerV2)
+    cache = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
     output_manager = KvCacheConnectorSchedulerOutputManager()
     output = output_manager.build_scheduler_output(batch, AsyncRequests({}, {}), cache)
     assert not output.new_requests and not output.cached_requests
@@ -325,7 +325,7 @@ def test_tp_manager_skips_dummy_requests(
     batch = ScheduledRequests()
     batch.context_requests_last_chunk = [dummy]
     batch.generation_requests = [dummy]
-    cache = MagicMock(spec=KVCacheManagerV2)
+    cache = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
     output_manager = KvCacheConnectorSchedulerOutputManager()
     output = output_manager.build_scheduler_output(batch, AsyncRequests({}, {}), cache)
     assert not output.new_requests and not output.cached_requests
@@ -380,7 +380,7 @@ def test_async_padding_preserves_connector_plan() -> None:
     _configure_recovery_controls(executor)
     executor.kv_connector_manager = manager
     executor.enable_attention_dp = True
-    cache = MagicMock(spec=KVCacheManagerV2)
+    cache = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
     cache.report_batch_to_connector.side_effect = lambda batch: (
         manager.set_scheduler_output(SchedulerOutput())
     )
@@ -428,7 +428,7 @@ def test_async_without_dummy_keeps_prepared_batch(
     ready, pending = _request(10), _request(11)
     batch = ScheduledRequests()
     batch.context_requests_last_chunk = [ready, pending]
-    cache = MagicMock(spec=KVCacheManagerV2)
+    cache = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
     cache.get_page_indices_by_layer_group.return_value = [[5, 6]]
     for req in batch.context_requests:
         manager.get_num_new_matched_tokens(req, 0)
@@ -571,7 +571,7 @@ def test_adp_recovery_failure_reaches_ready_peer_without_reallocation(
         manager.update_state_after_alloc(req, [5, 6])
         batch = ScheduledRequests()
         batch.context_requests_last_chunk = [req]
-        cache = MagicMock(spec=KVCacheManagerV2)
+        cache = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
         cache.get_page_indices_by_layer_group.return_value = [[5, 6]]
         manager.build_scheduler_output(batch, cache)
 
@@ -972,7 +972,7 @@ def test_pending_transfer_deadline_across_iterations(
         batch.context_requests_last_chunk = [request]
         if rank and batch_kind == "mixed":
             batch.context_requests_last_chunk.append(_request(12))
-        cache = MagicMock(spec=KVCacheManagerV2)
+        cache = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
         cache.get_page_indices_by_layer_group.return_value = [[5, 6]]
         manager.build_scheduler_output(batch, cache)
         executor = object.__new__(PyExecutor)
@@ -1546,7 +1546,7 @@ def test_prefix_load_recovery_lifetime(
     manager.scheduler.reserve_prefix.return_value = (4, is_async)
     request = _request(7)
     executor.active_requests = [request]
-    executor.kv_cache_manager = MagicMock(spec=KVCacheManagerV2)
+    executor.kv_cache_manager = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
     executor.kv_cache_manager.get_page_indices_by_layer_group.return_value = [[2, 3]]
     executor.resource_manager = MagicMock()
     executor.resource_manager.get_resource_manager.return_value = None
@@ -1613,7 +1613,6 @@ def test_prefix_load_recovery_lifetime(
     executor._prepare_and_schedule_batch = MagicMock(return_value=(batch, None))
     executor.is_benchmark_disagg = False
     executor._check_benchmark_disagg_gate = MagicMock(return_value=(True, False))
-    executor._terminate_requests = MagicMock()
     executor._pause_requests = MagicMock()
     executor._can_queue = can_queue
     executor._finalize_adp_dummy_allocation = finalize
@@ -1753,7 +1752,7 @@ def test_failed_sync_load_restarts_the_request_and_pads_the_batch(
     executor = object.__new__(PyExecutor)
     _configure_recovery_controls(executor)
     executor.kv_connector_manager = manager
-    executor.kv_cache_manager = MagicMock(spec=KVCacheManagerV2)
+    executor.kv_cache_manager = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
     executor.resource_manager = MagicMock()
     executor.resource_manager.get_resource_manager.return_value = None
     padded = []
@@ -1795,7 +1794,7 @@ def test_failed_async_load_restarts_the_parked_request(
     executor = object.__new__(PyExecutor)
     _configure_recovery_controls(executor)
     executor.kv_connector_manager = manager
-    executor.kv_cache_manager = MagicMock(spec=KVCacheManagerV2)
+    executor.kv_cache_manager = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
     spec_manager = MagicMock()
     executor.resource_manager = MagicMock()
     executor.resource_manager.get_resource_manager.return_value = spec_manager
@@ -1821,7 +1820,7 @@ def test_failed_async_load_in_adp_recovery_loop_is_not_resumed(
     failed, ready = _request(10), _request(11)
     batch = ScheduledRequests()
     batch.context_requests_last_chunk = [failed, ready]
-    cache = MagicMock(spec=KVCacheManagerV2)
+    cache = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
     cache.get_page_indices_by_layer_group.return_value = [[5, 6]]
     for req in batch.context_requests:
         manager.get_num_new_matched_tokens(req, 0)
@@ -1883,7 +1882,7 @@ def test_restart_of_the_only_parked_request_ends_the_wait(
     manager.update_state_after_alloc(req, [5, 6])
     batch = ScheduledRequests()
     batch.context_requests_last_chunk = [req]
-    cache = MagicMock(spec=KVCacheManagerV2)
+    cache = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
     cache.get_page_indices_by_layer_group.return_value = [[5, 6]]
     manager.build_scheduler_output(batch, cache)
 

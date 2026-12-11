@@ -121,6 +121,20 @@ def test_serve_env_endpoint_validation_and_dispatch(
     assert res_grpc.exit_code != 0
     assert "TLLM_ENGINE_ENDPOINT cannot be combined with --grpc" in res_grpc.output
 
+    res_oe_load = runner.invoke(
+        serve_mod.serve,
+        [
+            str(tmp_path),
+            "--grpc",
+            "--grpc-protocol",
+            "openengine",
+            "--openengine-enable-load-metrics",
+        ],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_oe_load.exit_code != 0
+    assert "--openengine-enable-load-metrics" in res_oe_load.output
+
     res_hook = runner.invoke(
         serve_mod.serve,
         [str(tmp_path), "--post_processor_hook", "my.mod:hook"],

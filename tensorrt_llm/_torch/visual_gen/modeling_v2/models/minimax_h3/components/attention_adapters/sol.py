@@ -19,6 +19,7 @@ from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
 
 from .....catalog.attention import KeyPadding
 from .base import H3AdapterBase
+from .runtime import H3AttentionRuntime
 from .skip_softmax_threshold import normalize_sol_params
 
 
@@ -80,9 +81,10 @@ class H3SolAttention(H3AdapterBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3SolAttention:
         """Construct ``H3SolAttention`` from a model config."""
-        del layer_idx, module_name
+        del layer_idx, module_name, runtime
         sparse = config.attention.sparse_attention_config
         assert isinstance(sparse, SolAttentionConfig)
         return cls(

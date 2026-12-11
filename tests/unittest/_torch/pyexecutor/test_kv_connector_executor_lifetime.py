@@ -49,6 +49,7 @@ def _executor() -> PyExecutor:
     executor.kv_connector_manager.defer_load_termination.return_value = False
     executor.kv_connector_manager.has_outstanding_save.return_value = False
     executor.kv_connector_manager.has_pending_loads.return_value = False
+    executor.kv_connector_manager.has_pending_load.return_value = False
     executor.kv_connector_manager.get_finished.return_value = []
     executor.kv_connector_manager.take_finished_load_terminations.return_value = []
     executor.kv_cache_manager = Mock()
@@ -60,6 +61,8 @@ def _executor() -> PyExecutor:
     executor.kv_cache_transceiver = None
     executor.active_requests = []
     executor.canceled_req_ids = []
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
     executor.waiting_queue = Mock()
     executor.dist = SimpleNamespace(rank=0, tp_size=1, world_size=1)
     executor.enable_attention_dp = False
@@ -75,6 +78,10 @@ def _request(request_id: int = 1) -> SimpleNamespace:
     request = SimpleNamespace(
         request_id=request_id,
         py_request_id=request_id,
+        py_request_termination_requested=False,
+        py_request_terminated=False,
+        py_request_resources_released=False,
+        py_request_pp_termination_agreed=False,
         state=LlmRequestState.CONTEXT_INIT,
         is_child=False,
         is_dummy_request=False,
