@@ -785,8 +785,12 @@ def _run_distilled_loop(model, device) -> torch.Tensor:
 
 
 def test_static_fp8_gen_attention_runs_on_deco(
-    require_deco_kernels, deco_recipe, monkeypatch: pytest.MonkeyPatch, _cleanup_gpu
-):
+    require_deco_kernels,
+    deco_recipe,
+    deco_reference,
+    monkeypatch: pytest.MonkeyPatch,
+    _cleanup_gpu,
+) -> None:
     """The GEN attention of the static FP8 topology reaches the DeCo-Attention kernels with its
     grouped K/V heads and the keys of the text before those of the generated tokens (no
     checkpoint). The output of the backend follows the scores: its error against FP32 SDPA
@@ -850,17 +854,7 @@ def test_static_fp8_gen_attention_runs_on_deco(
     (q, k, v, attn_out) = backend_calls[0]
     assert q.shape == q_shape and k.shape == v.shape == (1, text_len + gen_len, *und_shape[2:])
     assert torch.equal(k[:, :text_len], k_und) and torch.equal(v[:, :text_len], v_und)
-    k, v = (x.float().repeat_interleave(num_heads // num_kv_heads, dim=2) for x in (k, v))
-    ref = torch.nn.functional.scaled_dot_product_attention(
-        q.float().transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-    ).transpose(1, 2)
-
-    def relative_error(x: torch.Tensor) -> float:
-        return (torch.linalg.vector_norm(x.float() - ref) / torch.linalg.vector_norm(ref)).item()
-
-    error, uniform = relative_error(attn_out), relative_error(v.mean(dim=1, keepdim=True))
-    print(f"[static fp8 GEN attention on DeCo] error={error:.4e}, uniform weights={uniform:.4e}")
-    assert error < max(0.5 * uniform, 0.02)
+    deco_reference.assert_follows_the_scores(attn_out, q, k, v)
 
 
 class TestDistilledSamplingWithStaticFp8:
