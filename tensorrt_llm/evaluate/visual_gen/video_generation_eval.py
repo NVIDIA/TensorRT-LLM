@@ -41,7 +41,7 @@ def _generate_artifact(
     if evaluator == "rmse":
         from .rmse import save_latents
 
-        save_latents(item, path)
+        save_latents(item, path, params)
     else:
         item.save(path)
 

@@ -4,17 +4,20 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 if TYPE_CHECKING:
+    from tensorrt_llm.visual_gen import VisualGenParams
     from tensorrt_llm.visual_gen.output import VisualGenOutput
 
 
-def save_latents(output: VisualGenOutput, path: Path) -> None:
+def save_latents(output: VisualGenOutput, path: Path, params: VisualGenParams) -> None:
     """Save an output requested with ``extra_params.output_type=latent``.
 
     Explicit latent keys distinguish these artifacts from decoded media saved
@@ -26,7 +29,30 @@ def save_latents(output: VisualGenOutput, path: Path) -> None:
         if (tensor := getattr(output, name)) is not None
     }
     _validate_latents(tensors, path)
-    save_file(tensors, str(path))
+    metadata = {
+        "height": str(params.height),
+        "width": str(params.width),
+        "num_frames": str(params.num_frames),
+        "fps": str(params.frame_rate),
+    }
+    _validate_metadata(metadata, path)
+    save_file(tensors, str(path), metadata=metadata)
+
+
+def _validate_metadata(metadata: dict[str, str], path: Path) -> dict[str, int | float]:
+    values = {}
+    for key in ("height", "width", "num_frames", "fps"):
+        try:
+            value = float(metadata[key]) if key == "fps" else int(metadata[key])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{path}: missing or invalid latent metadata {key}; "
+                "regenerate with save_latents(output, path, params)"
+            ) from exc
+        if value <= 0 or not math.isfinite(value):
+            raise ValueError(f"{path}: latent metadata {key} must be positive and finite")
+        values[key] = value
+    return values
 
 
 def _validate_latents(tensors: dict[str, torch.Tensor], path: Path) -> None:
@@ -51,6 +77,15 @@ def score_latent_files(candidate: Path, reference: Path) -> dict[str, float]:
     _validate_latents(expected, reference)
     if actual.keys() != expected.keys():
         raise ValueError(f"Latent modalities differ: {candidate} versus {reference}")
+    with safe_open(str(candidate), framework="pt", device="cpu") as file:
+        actual_metadata = _validate_metadata(file.metadata() or {}, candidate)
+    with safe_open(str(reference), framework="pt", device="cpu") as file:
+        reference_metadata = _validate_metadata(file.metadata() or {}, reference)
+    if actual_metadata != reference_metadata:
+        raise ValueError(
+            f"Latent metadata mismatch: {candidate} {actual_metadata} versus "
+            f"{reference} {reference_metadata}"
+        )
     scores = {}
     for name, baseline in expected.items():
         tensor = actual[name]

@@ -351,6 +351,13 @@ saved from normal decoded outputs are not valid latent baselines. Both sides
 must contain the same modalities and exact shapes; no resizing or truncation is
 performed. Empty tensors and nonfinite values are rejected.
 
+Each latent file also stores the original generation parameters `height`,
+`width`, `num_frames`, and `fps` in its safetensors metadata header. All four
+must match before scoring, even when packed tensor shapes are identical.
+These are the resolved input settings, not model-internal adjustments such as
+frame-count rounding. Files without this metadata must be regenerated with
+`save_latents(output, path, params)`; the CLI supplies it automatically.
+
 To generate both H3 BF16 reference latents and dynamic FP8 target latents
 automatically, use the RMSE command in
 [Generate references and targets](#generate-references-and-targets). There is no
@@ -414,7 +421,7 @@ try:
         output = generator.generate([prompt], params)[0]
         if output.error:
             raise RuntimeError(output.error)
-        save_latents(output, reference_dir / f"{index:04d}.safetensors")
+        save_latents(output, reference_dir / f"{index:04d}.safetensors", params)
 finally:
     generator.close()
 ```

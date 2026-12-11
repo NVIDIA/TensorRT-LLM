@@ -836,18 +836,26 @@ def test_pixel_options_reject_lpips_settings(tmp_path, metric):
         evaluators.build_video_evaluator(metric, {"net": "alex"}, tmp_path, ["0"])
 
 
+_LATENT_METADATA = {"height": "32", "width": "64", "num_frames": "124", "fps": "24"}
+
+
+def _save_latent_fixture(tensors, path):
+    from safetensors.torch import save_file
+
+    save_file(tensors, path, metadata=_LATENT_METADATA)
+
+
 def test_latent_rmse_modalities_and_precision(tmp_path):
     import torch
-    from safetensors.torch import save_file
 
     from tensorrt_llm.evaluate.visual_gen.rmse import score_latent_files
 
     reference, candidate = tmp_path / "ref.safetensors", tmp_path / "test.safetensors"
-    save_file(
+    _save_latent_fixture(
         {"video_latent": torch.zeros(2, dtype=torch.bfloat16), "audio_latent": torch.ones(3)},
         str(reference),
     )
-    save_file(
+    _save_latent_fixture(
         {
             "video_latent": torch.tensor([3.0, 4.0], dtype=torch.bfloat16),
             "audio_latent": torch.full((3,), 3.0),
@@ -872,26 +880,24 @@ def test_latent_rmse_modalities_and_precision(tmp_path):
 )
 def test_latent_rmse_rejects_invalid_pairs(tmp_path, bad, message):
     import torch
-    from safetensors.torch import save_file
 
     from tensorrt_llm.evaluate.visual_gen.rmse import score_latent_files
 
     reference, candidate = tmp_path / "ref.safetensors", tmp_path / "test.safetensors"
-    save_file({"video_latent": torch.zeros(2)}, str(reference))
-    save_file({key: torch.tensor(value) for key, value in bad.items()}, str(candidate))
+    _save_latent_fixture({"video_latent": torch.zeros(2)}, str(reference))
+    _save_latent_fixture({key: torch.tensor(value) for key, value in bad.items()}, str(candidate))
     with pytest.raises(ValueError, match=message):
         score_latent_files(candidate, reference)
 
 
 def test_cli_generates_latents_for_rmse(tmp_path, monkeypatch):
     import torch
-    from safetensors.torch import save_file
 
     from tensorrt_llm.visual_gen import VisualGenParams
 
     baseline = tmp_path / "baseline"
     baseline.mkdir()
-    save_file(
+    _save_latent_fixture(
         {"video_latent": torch.zeros(2), "audio_latent": torch.ones(2)},
         str(baseline / "0000.safetensors"),
     )
@@ -899,7 +905,7 @@ def test_cli_generates_latents_for_rmse(tmp_path, monkeypatch):
     prompts.write_text("A fox")
     options = tmp_path / "rmse.yaml"
     options.write_text("reference_dir: baseline\n")
-    params = VisualGenParams()
+    params = VisualGenParams(height=32, width=64, num_frames=124, frame_rate=24)
     closed = []
 
     def generate(**kwargs):
@@ -986,7 +992,7 @@ def test_reference_generation_two_passes(tmp_path, monkeypatch, evaluator, retai
 
         return SimpleNamespace(
             generate=generate, close=lambda: events.append(("close", model))
-        ), VisualGenParams()
+        ), VisualGenParams(height=32, width=64, num_frames=124, frame_rate=24)
 
     monkeypatch.setattr(cli, "build_visual_generator", build)
     if evaluator == "lpips":
@@ -1056,7 +1062,7 @@ def test_reference_generation_cleans_up_on_failure(tmp_path, monkeypatch, failur
 
         return SimpleNamespace(
             generate=generate, close=lambda: closed.append(phase)
-        ), VisualGenParams()
+        ), VisualGenParams(height=32, width=64, num_frames=124, frame_rate=24)
 
     def metric(*args, **kwargs):
         def evaluate(*args):
@@ -1167,13 +1173,14 @@ def test_latent_rmse_promotes_before_squaring(tmp_path):
     import math
 
     import torch
-    from safetensors.torch import save_file
 
     from tensorrt_llm.evaluate.visual_gen.rmse import score_latent_files
 
     reference, candidate = tmp_path / "ref.safetensors", tmp_path / "test.safetensors"
-    save_file({"video_latent": torch.zeros(1)}, str(reference))
-    save_file({"video_latent": torch.full((1,), 1e20, dtype=torch.float32)}, str(candidate))
+    _save_latent_fixture({"video_latent": torch.zeros(1)}, str(reference))
+    _save_latent_fixture(
+        {"video_latent": torch.full((1,), 1e20, dtype=torch.float32)}, str(candidate)
+    )
     score = score_latent_files(candidate, reference)["video_latent_rmse"]
     assert math.isfinite(score)
     assert score == pytest.approx(1e20)
@@ -1182,7 +1189,6 @@ def test_latent_rmse_promotes_before_squaring(tmp_path):
 @pytest.mark.parametrize("first_has_audio", [False, True])
 def test_cli_rejects_cross_prompt_modality_changes(tmp_path, first_has_audio):
     import torch
-    from safetensors.torch import save_file
 
     baseline, target = tmp_path / "baseline", tmp_path / "target"
     baseline.mkdir()
@@ -1192,7 +1198,7 @@ def test_cli_rejects_cross_prompt_modality_changes(tmp_path, first_has_audio):
         if has_audio:
             tensors["audio_latent"] = torch.ones(2)
         for directory in (baseline, target):
-            save_file(tensors, str(directory / f"{index:04d}.safetensors"))
+            _save_latent_fixture(tensors, str(directory / f"{index:04d}.safetensors"))
     prompts = tmp_path / "prompts.json"
     prompts.write_text(
         json.dumps([{"id": "first", "prompt": "A fox"}, {"id": "second", "prompt": "A cat"}])
@@ -1260,3 +1266,54 @@ def test_reference_generation_rejects_external_workers_before_loading(
     assert "external multi-rank torchrun/srun" in result.output
     assert "reference_dir" in result.output
     assert not (tmp_path / "media").exists()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"height": "64", "width": "32"},
+        {"num_frames": "141"},
+        {"fps": "30"},
+    ],
+)
+def test_latent_rmse_rejects_metadata_mismatch_with_same_tensor_shape(tmp_path, changes):
+    import torch
+    from safetensors.torch import save_file
+
+    from tensorrt_llm.evaluate.visual_gen.rmse import score_latent_files
+
+    reference, candidate = tmp_path / "ref.safetensors", tmp_path / "test.safetensors"
+    tensors = {"video_latent": torch.ones(1, 16, 8)}
+    _save_latent_fixture(tensors, str(reference))
+    save_file(tensors, str(candidate), metadata={**_LATENT_METADATA, **changes})
+    with pytest.raises(ValueError, match="Latent metadata mismatch"):
+        score_latent_files(candidate, reference)
+
+
+@pytest.mark.parametrize("metadata", [None, {}, {**_LATENT_METADATA, "fps": "nan"}])
+def test_latent_rmse_rejects_missing_or_invalid_metadata(tmp_path, metadata):
+    import torch
+    from safetensors.torch import save_file
+
+    from tensorrt_llm.evaluate.visual_gen.rmse import score_latent_files
+
+    reference, candidate = tmp_path / "ref.safetensors", tmp_path / "test.safetensors"
+    tensors = {"video_latent": torch.ones(2)}
+    _save_latent_fixture(tensors, str(reference))
+    save_file(tensors, str(candidate), metadata=metadata)
+    with pytest.raises(ValueError, match="latent metadata"):
+        score_latent_files(candidate, reference)
+
+
+def test_save_latents_records_generation_metadata(tmp_path):
+    import torch
+    from safetensors import safe_open
+
+    from tensorrt_llm.evaluate.visual_gen.rmse import save_latents
+    from tensorrt_llm.visual_gen import VisualGenParams
+
+    params = VisualGenParams(height=32, width=64, num_frames=124, frame_rate=24)
+    path = tmp_path / "video.safetensors"
+    save_latents(SimpleNamespace(video=torch.ones(2), audio=None), path, params)
+    with safe_open(str(path), framework="pt") as file:
+        assert file.metadata() == {**_LATENT_METADATA, "fps": str(params.frame_rate)}
