@@ -13,12 +13,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pynvml
+import pytest
+import torch
 
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
+
+
+@pytest.fixture(autouse=True)
+def nvml_cuda_mapping(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(uuid=str(i)))
+    monkeypatch.setattr(
+        pynvml, "nvmlDeviceGetHandleByUUID", lambda uuid: int(uuid.removeprefix("GPU-"))
+    )
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetIndex", lambda handle: handle)
+
+
+def test_reordered_device_queries_its_own_links_and_skips_its_physical_index(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda i: SimpleNamespace(uuid="GPU-1")
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda i: "NVIDIA H200")
+    monkeypatch.setattr(MnnvlMemory, "_ensure_nvml_initialized", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetCount", lambda: 2)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByIndex", lambda i: i)
+    peers = []
+    monkeypatch.setattr(
+        pynvml,
+        "nvmlDeviceGetTopologyCommonAncestor",
+        lambda a, b: peers.append((a, b)) or pynvml.NVML_TOPOLOGY_NODE,
+    )
+    assert not MnnvlMemory._is_pcie_nvl_sku(0)
+    assert peers == [(1, 0)]
+    monkeypatch.setattr(pynvml, "NVML_NVLINK_MAX_LINKS", 1)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetNvLinkCapability", lambda *args: True)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetNvLinkState", lambda handle, link: handle == 0)
+    assert not MnnvlMemory.support_nvlink(0)
 
 
 def setup_function() -> None:
