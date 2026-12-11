@@ -196,7 +196,7 @@ def _create(
     Args:
         mode: ``"expert"`` (expert DWDP alone), ``"attached"`` (dense DWDP attached to it) or
             ``"standalone"`` (dense DWDP alone).
-        kv_cache: ``"estimated"``, ``"not_estimated"`` or ``"none"`` (a model without one).
+        kv_cache: ``"estimated"`` or ``"not_estimated"``.
         real_dense_manager: Standalone, the creator builds a real ``DenseDwdpManager``, whose
             setup only logs; the model engine logs the SM reserve it is built with.
         copy_mode: Standalone, ``dwdp_config.copy_mode``.
@@ -221,13 +221,18 @@ def _create(
 
     def kv_cache_creator(**_kwargs: object) -> SimpleNamespace:
         return SimpleNamespace(
-            try_prepare_estimation=lambda: kv_cache == "estimated",
+            try_prepare_estimation=lambda encoder_profile_scope=None: kv_cache == "estimated",
+            release_encoder_profile_output=lambda: None,
+            # The serving phase is rebuilt: this test pins the DWDP hand-off, not in-place expansion.
+            can_reuse_kv_cache_manager_after_estimation=lambda _resources, _max_seq_len: False,
             build_managers=lambda _resources, estimating: log.append(
                 ("build_managers", estimating)
             ),
             # Ends the profiling phase, as KvCacheCreator.configure_kv_cache_capacity does.
             configure_kv_cache_capacity=lambda executor: executor.release_resources(),
             teardown_managers=lambda _resources: None,
+            # The startup rollback calls it first, so a failure reports its own error.
+            close_remote_donor=lambda _error=None: None,
         )
 
     def create_py_executor_instance(**kwargs: object) -> PyExecutor:
@@ -235,6 +240,7 @@ def _create(
         log.append(("executor", *given))
         executor = object.__new__(PyExecutor)  # with what the creator and _prime_dwdp read
         executor._metrics, executor.start_worker = {}, lambda: None
+        executor._resources_released = False
         executor.peft_cache_config = kwargs["peft_cache_config"]
         executor.dwdp_manager, executor.dense_dwdp_manager = given
 
@@ -242,12 +248,14 @@ def _create(
             """Log the managers ``PyExecutor.release_resources`` would exit."""
             log.append(("release", executor.dwdp_manager, executor.dense_dwdp_manager))
             executor.dwdp_manager = executor.dense_dwdp_manager = None
+            executor._resources_released = True
 
         def rebind_resources(resources: SimpleNamespace) -> None:
             """Bind the serving phase's managers, as ``_initialize_execution`` does."""
             log.append("rebind")
             executor.dwdp_manager = resources.dwdp_manager
             executor.dense_dwdp_manager = resources.dense_dwdp_manager
+            executor._resources_released = False
 
         executor.release_resources = release_resources
         executor.rebind_resources = rebind_resources
@@ -265,7 +273,6 @@ def _create(
         engine = _DummyModelEngine(
             attn_runtime_features=attn_runtime_features, kv_cache_quant_algo=QuantAlgo.NO_QUANT
         )
-        engine.model.model_config.is_generation = kv_cache != "none"
         return engine
 
     dense_mode = {"attached": DenseMode.ATTACHED, "standalone": DenseMode.STANDALONE}.get(mode)
@@ -278,12 +285,12 @@ def _create(
         create_py_executor_instance=create_py_executor_instance,
         create_py_executor_resources=create_py_executor_resources,
         ModelEngine=model_engine,
-        _load_config_and_create_checkpoint_loader=lambda llm_args, _dir: (llm_args, None),
+        _load_config_and_create_checkpoint_loader=lambda llm_args, _dir: (llm_args, None, True),
         _get_mapping=lambda _: Mapping(),
         dwdp_global_rank=lambda: 0,
         get_calibrator=_DummyCalibrator,
         is_mla=lambda _: True,
-        is_hybrid_linear=lambda _: False,
+        declares_recurrent_state=lambda _: False,
         get_sm_version=lambda: 100,
     )
     for name, fake in fakes.items():
@@ -293,6 +300,7 @@ def _create(
         mem_get_info=lambda: (2 << 30, 4 << 30),
         empty_cache=lambda: None,
         reset_peak_memory_stats=lambda: None,
+        current_device=lambda: 0,
         memory_stats=lambda: {"allocated_bytes.all.current": 0},
         Stream=lambda: SimpleNamespace(cuda_stream=123),
     )
@@ -320,7 +328,7 @@ def _create(
     return log, manager
 
 
-@pytest.mark.parametrize("kv_cache", ["estimated", "not_estimated", "none"])
+@pytest.mark.parametrize("kv_cache", ["estimated", "not_estimated"])
 @pytest.mark.parametrize("mode", ["expert", "attached", "standalone"])
 def test_only_the_serving_phase_gets_the_manager(
     monkeypatch: pytest.MonkeyPatch, mode: str, kv_cache: str
@@ -348,7 +356,6 @@ def test_only_the_serving_phase_gets_the_manager(
             "rebind",
         ],
         "not_estimated": ["setup", final_kv_cache],
-        "none": ["setup"],
     }[kv_cache]
     if kv_cache != "estimated":
         expected.append(("executor", *given))
@@ -372,7 +379,7 @@ def test_expert_dwdp_accepts_a_tactic_naming_an_implementation_with_dwdp(
     monkeypatch: pytest.MonkeyPatch, tactic: str
 ) -> None:
     """A tactic leaves moe_config.backend at AUTO, so the tactic is what the launch checks."""
-    log, _ = _create(monkeypatch, "expert", "none", moe_backend="AUTO", moe_tactic=tactic)
+    log, _ = _create(monkeypatch, "expert", "not_estimated", moe_backend="AUTO", moe_tactic=tactic)
 
     assert "setup" in log
 

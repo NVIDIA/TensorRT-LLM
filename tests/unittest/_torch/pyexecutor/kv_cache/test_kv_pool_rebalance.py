@@ -43,7 +43,9 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheEventManager, OutOfPagesError
 
 pytestmark = pytest.mark.cpu_only
@@ -94,6 +96,7 @@ def _make_executor(
 
     # Gate inputs.
     exe.enable_kv_pool_rebalance = enable_kv_pool_rebalance
+    exe._sleeping_memory_tags = set()
     exe.dist = MagicMock(pp_size=pp_size, tp_size=tp_size, cp_size=cp_size)
     exe.enable_attention_dp = enable_attention_dp
     exe.disable_overlap_scheduler = disable_overlap_scheduler
@@ -231,6 +234,15 @@ class TestCanPauseForRebalance:
     def test_flag_off_returns_false(self):
         exe = _make_executor(enable_kv_pool_rebalance=False)
         assert PyExecutor._can_pause_for_rebalance(exe) is False
+
+    def test_sleeping_memory_blocks_rebalance_until_restored(self) -> None:
+        """Released KV backing prevents rebalance until the sleep tag is cleared."""
+        exe = _make_executor(rebalance_check_interval=1)
+        exe._sleeping_memory_tags = {ExecutorMemoryType.KV_CACHE}
+        assert PyExecutor._can_pause_for_rebalance(exe) is False
+
+        exe._sleeping_memory_tags.clear()
+        assert PyExecutor._can_pause_for_rebalance(exe) is True
 
     def test_pp_size_gt_one_is_allowed(self):
         """PP no longer short-circuits the gate.
@@ -509,6 +521,7 @@ class TestConsumePreviousBatch:
             [(rank + 1, responses[rank])] if rank in batch_ranks else [] for rank in range(2)
         ]
         transcripts: list[list[str]] = [[], []]
+        publication_order: list[list[str]] = [[], []]
         batch_order: list[list[str]] = [[], []]
         expected_batch_order = [
             ["generation", "response", "resources"] if rank in batch_ranks else ["response"]
@@ -541,9 +554,7 @@ class TestConsumePreviousBatch:
             exe.dist.world_size = 2
             exe.dist.mapping.tp_group = [0, 1]
             exe.gather_all_responses = False
-            exe.responses = {}
-            exe.response_cv = MagicMock()
-            exe.result_wait_queues = {}
+            exe._response_channel = ResponseChannel()
             exe._pending_transfer_responses = []
             exe._pending_response_terminations = []
             exe._merged_transfer_flush = None
@@ -592,6 +603,15 @@ class TestConsumePreviousBatch:
                 assert batch_order[rank] == ["generation", "response"]
                 batch_order[rank].append("resources")
 
+            def enqueue_responses(local_responses: list) -> None:
+                PyExecutor._enqueue_responses(exe, local_responses)
+                publication_order[rank].append("enqueued")
+
+            def terminate_request(terminated: object) -> None:
+                assert terminated is request
+                publication_order[rank].append("terminated")
+
+            exe._terminate_request.side_effect = terminate_request
             exe.dist.tp_gather.side_effect = gather_responses
             manager = object.__new__(KVCacheManagerV2)
             manager.event_manager = KVCacheEventManager(
@@ -612,13 +632,16 @@ class TestConsumePreviousBatch:
             exe._process_previous_batch = MagicMock(
                 wraps=MethodType(PyExecutor._process_previous_batch, exe)
             )
+            exe._publish_responses_and_terminate = MethodType(
+                PyExecutor._publish_responses_and_terminate, exe
+            )
+            exe._terminate_requests = MethodType(PyExecutor._terminate_requests, exe)
             exe._handle_responses = MethodType(PyExecutor._handle_responses, exe)
             exe._create_request_response = MethodType(PyExecutor._create_request_response, exe)
-            exe._enqueue_responses = MethodType(PyExecutor._enqueue_responses, exe)
+            exe._enqueue_responses = enqueue_responses
             exe._gather_and_publish_responses = MethodType(
                 PyExecutor._gather_and_publish_responses, exe
             )
-            exe._publish_responses = MethodType(PyExecutor._publish_responses, exe)
             exe._add_kv_cache_events = MethodType(PyExecutor._add_kv_cache_events, exe)
             return exe
 
@@ -629,8 +652,14 @@ class TestConsumePreviousBatch:
         expected_calls = ["transfer", "response"] + (["events"] if enable_events else [])
         assert transcripts == [expected_calls, expected_calls]
         assert batch_order == expected_batch_order
-        assert executors[0].responses == {rank + 1: [responses[rank]] for rank in batch_ranks}
-        assert executors[1].responses == {}
+        assert publication_order == [
+            ["enqueued", "enqueued"] + (["terminated"] if rank in batch_ranks else [])
+            for rank in range(2)
+        ]
+        assert executors[0]._response_channel.responses == {
+            rank + 1: [responses[rank]] for rank in batch_ranks
+        }
+        assert executors[1]._response_channel.responses == {}
         for rank, exe in enumerate(executors):
             assert exe.previous_batch is None
             assert exe._pending_transfer_responses == []
@@ -1184,10 +1213,11 @@ def _make_pp_loop_executor(monkeypatch, *, num_micro_batches=2, agreement=(True,
     exe._pending_recompute_pause_ids = set()
     # The loop wraps forward+sample in ``_step_scope()``, which reads this to
     # decide whether to open a profiler range. False keeps it at nullcontext.
-    exe._profile_enabled = False
+    exe._profile_controller = MagicMock(enabled=False)
 
     # Rebalance state uses the executor's global KV manager gate.
     exe._is_kv_manager_v2 = True
+    exe._reset_scheduler_failure_state()
     exe._pp_rebalance_drain_iters = None
     exe.pp_multi_stream_sample = False
     exe._can_pause_for_rebalance = MagicMock(return_value=True)

@@ -27,6 +27,10 @@ class TransferRequest(SimpleNamespace):
     def __init__(self, rid: int, **overrides) -> None:
         defaults = dict(
             py_request_id=rid,
+            py_request_termination_requested=False,
+            py_request_terminated=False,
+            py_request_resources_released=False,
+            py_request_pp_termination_agreed=False,
             request_id=rid,
             parent_request_id=None,
             is_child=False,
@@ -40,6 +44,7 @@ class TransferRequest(SimpleNamespace):
             is_attention_dp_dummy=False,
             is_finished=False,
             py_decoding_iter=1,
+            py_draft_tokens=[],
             py_gen_first_emitted=True,
             is_disagg_context_complete_state=False,
             is_disagg_context_transmission_state=False,
@@ -48,6 +53,10 @@ class TransferRequest(SimpleNamespace):
             py_multimodal_params=None,
             py_disaggregated_params=None,
             cached_tokens=0,
+            py_per_pos_drafted=[],
+            py_per_pos_accepted=[],
+            py_total_draft_tokens=0,
+            py_total_accepted_draft_tokens=0,
             response=None,
         )
         defaults.update(overrides)
@@ -61,6 +70,10 @@ class TransferRequest(SimpleNamespace):
     @property
     def is_generation_only_request(self) -> bool:
         return not self.is_context_only_request
+
+    @property
+    def is_disagg_generation_transmission_complete(self) -> bool:
+        return self.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
 
 
 class CoordinatorHarness:
@@ -120,6 +133,7 @@ class CoordinatorHarness:
             admission_controller=admission_controller,
             is_kv_manager_v2=is_kv_manager_v2,
             defer_unready_gen_receives=defer_unready_gen_receives,
+            enable_transfer_metrics=True,
         )
 
     def send(self, *requests: TransferRequest) -> None:

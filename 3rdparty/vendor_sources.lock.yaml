@@ -15,23 +15,23 @@ vendors:
   flashinfer-prims-ts:
     url: https://github.com/yuxianq/flashinfer.git
     branch: trtllm-prims-ts-dev-20261107
-    commit: 2ffd3f8b2c2d163237c95bdf40e7a065a99cd544
+    commit: 9497c8892c3484fb4cc51badc41cc2b3ba58d39d
     source: flashinfer/attention/prims_ts
     destination: tensorrt_llm/_torch/attention/backends/prims_ts
     include:
     - '**/*.py'
     patch: 3rdparty/vendor_patches/flashinfer-prims-ts.patch
-    patch_digest: sha256:5e19fc304c3152e940fa1a6b29b4e6a2ca10c0a73770f2648fbdda7576a8a73c
-    digest: sha256-tree-v1:61ef68ca3a7d0a4df92c4dd5146e6c26c0a3fffa1a6a0664c4d4e4a9a7cf6e0d
+    patch_digest: sha256:4adc569a2d626c14cf4e232060dd97bcbdce42b913f5caedf571bddbdd1e2d1f
+    digest: sha256-tree-v1:cf6c481398cddacd00ab7b579a9760b87d17b84111de39109e2a6c9db7733ade
   openengine-proto:
     url: https://github.com/ai-dynamo/openengine.git
-    tag: v0.1.0
-    commit: b5f2bd93721f7b888d3e2440679e0ae7012939d1
+    tag: v0.2.0
+    commit: 475dcf2e332c4f9975dcdf7f65838cbabd5acc31
     source: proto/openengine/v1
     destination: tensorrt_llm/grpc/openengine/proto/openengine/v1
     include:
     - '*.proto'
-    digest: sha256-tree-v1:54c95724673b50dee9f27ba72f98ed13b3009209f858f80e044ccd13974770f4
+    digest: sha256-tree-v1:c6093919c372399915634b7d96b94d569162f6c24b9d7ceccd0a17073440409a
   sana-sol-attn:
     url: https://github.com/NVlabs/Sana.git
     branch: sol-engine

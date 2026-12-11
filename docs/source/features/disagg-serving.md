@@ -102,6 +102,14 @@ The disaggregated server generates this ID itself as a **snowflake** — a self-
 
 Global disaggregated IDs occupy the range `[1 << 40, 2**63)`; worker-local and warm-up request IDs occupy the disjoint range `[0, 1 << 40)`, so the two never collide. If a client supplies its own positive `disagg_request_id`, that value is used verbatim and must be globally unique; when unset, the server mints a snowflake ID as above.
 
+If a request to a worker fails, the disaggregated server handles it as follows:
+
+- **Context requests** are retried under a new ID, up to `max_retries` times (up to 5 for a connection reset or server disconnect). A streaming request that a worker answers with an error status is not retried.
+- **Generation requests** are re-sent, with the same ID, only if they cannot have reached the generation server (connection refused, or reset while being written). Any later failure fails the request, because the generation server may already hold the one-shot KV-cache handoff.
+- **Streams** that fail before the first chunk get an HTTP error status for chat and completions, and an `error` event for Responses and Anthropic Messages.
+
+Set `TRTLLM_DISAGG_NO_RETRY=1` to disable retries. A context request whose frontend-affinity port refuses the connection still moves once to the shared port.
+
 ## Usage
 
 ### Dynamo
@@ -149,6 +157,9 @@ cache_transceiver_config:
   max_tokens_in_buffer: <int>
   kv_transfer_timeout_ms: <int>
   kv_cache_bounce_size_mb: <int>
+  nixl_progress_thread_delay_us: <int>
+  nixl_num_workers: <int>
+  enable_nixl_numa_affinity: <bool>
 ```
 
 `backend` selects the communication library used to transfer the KV cache. Set it to `NIXL`, which transfers over RDMA / NVLink. The field has no default — if it is left unset, the worker still starts, but it brings up no cache transceiver and rejects the disaggregated requests it is then routed. Set the same value on the context and the generation worker.
@@ -156,6 +167,26 @@ cache_transceiver_config:
 `max_tokens_in_buffer` is best left unset. It bounds how many KV transfers a generation worker admits concurrently, and the built-in default is derived from the model's maximum sequence length, so a small hand-written value only throttles the transfer path.
 
 `kv_transfer_timeout_ms` bounds the KV transfer wait. The default is `60000`. In ownership-enabled configurations, expiry cancels logical work but does not itself authorize releasing memory that a transfer may still access.
+
+Native multimodal encoder outputs can be published and consumed independently of
+serving protocols. The current path is validated for single-rank Qwen3-VL
+image encoding. `tensorrt_llm._torch.disaggregation.encoder_output` defines the
+input context, encoded-media reference, and local output ownership helpers.
+`NixlEncoderCache` in `encoder_nixl` transfers outputs across hosts using NIXL;
+the caller supplies the peer-transfer callback. Consumers validate the original
+input and model identity before preparing native `MultimodalParams`.
+A claimed output is single-use. Unclaimed outputs can be released idempotently;
+uncertain transfers quarantine their buffers until process exit; normal close
+does not reclaim them.
+Receive quotas bound in-flight and quarantined transfers, not tensors retained
+by successfully admitted generation requests.
+
+Single-rank context workers keep polling pending native sends during shutdown.
+Ordinary idle workers retain their configured polling interval.
+With the C++ transceiver, setting `kv_transfer_timeout_ms: null` removes the
+transfer deadline; an orphaned send can then keep shutdown waiting indefinitely.
+The sender-future polling interval does not impose an overall deadline. Use a
+finite transfer timeout when a bounded transfer wait is required.
 
 ```{warning}
 The C++ cache transceiver (`transceiver_runtime: CPP`, or `null`) is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period. Use the Python transceiver, the default, with `backend: NIXL` and KV cache manager V2 on both the context and the generation worker.
@@ -176,6 +207,14 @@ By default, only writes with at least 1024 descriptors averaging at most 16 KiB 
 The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
 
 `agent_bounce_buffer_enable` is deprecated and ignored. Remove it from existing configs.
+
+#### NIXL transfer agent tuning (Python transceiver)
+
+The following `cache_transceiver_config` fields configure the C++ NIXL bindings agent (`TRTLLM_USE_PY_NIXL_KVCACHE=0`) used by the Python (v2) transceiver (`transceiver_runtime: PYTHON`). They are ignored with a warning when explicitly set on the deprecated C++ transceiver or pure-Python NIXL agent.
+
+- `nixl_progress_thread_delay_us` (default `null`, range `0..2147483647`): sets the event-wait timeout (in microseconds) for the disaggregated transceiver's NIXL progress thread. When `null` (default), it resolves to `2000` us on UCX and `0` us on LIBFABRIC. On UCX, a positive delay arms UCX worker event fds and waits in `poll()` for `ceil(delay_us / 1000)` ms — armed worker events wake immediately and active status checks progress UCX directly without waiting for the progress thread, eliminating idle CPU spin-polling. On LIBFABRIC, the progress thread sleeps for the full duration after each idle pass, so `null` keeps `0` us on LIBFABRIC/EFA and an explicit positive value logs a warning. Set to `0` for zero-timeout spin-polling; scoped per agent so remote-cache NIXL agents in the same process keep `0` us polling.
+- `nixl_num_workers` (default `null`, range `1..256`): sets the number of **shared** UCX workers for the C++ NIXL transfer agent (added on top of dedicated `TRTLLM_NIXL_NUM_THREADS` workers when `num_threads > 0` so shared workers are never clamped to 1). Ignored with a one-time warning on non-UCX backends such as LIBFABRIC. When `null`, it falls back to `TRTLLM_NIXL_NUM_WORKERS` (raw total UCX worker count) if set, otherwise the backend default (`1` shared worker). An explicit positive integer overrides `TRTLLM_NIXL_NUM_WORKERS`.
+- `enable_nixl_numa_affinity` (default `false`): opt-in NUMA pinning for `nixlAgent` and backend initialization to the host NUMA node local to the rank's GPU, intersected with the calling thread's existing CPU affinity mask (fail-closed if disjoint). Only takes effect when worker-level NUMA affinity is opted out (`TLLM_NUMA_AWARE_WORKER_AFFINITY=0`); when worker-level affinity is active (unset or `1`), the worker affinity policy already governs thread placement and setting this flag to `true` logs a one-time warning and has no effect.
 
 #### KV transfer lifecycle enforcement (PACT)
 
@@ -269,9 +308,10 @@ The disaggregated server also serves `/v1/responses`, with both `context_first` 
 - A request with `previous_response_id` is rejected with a 400, because a stored response lives in one worker's memory and a later request may reach another worker. Send the earlier turns in `input` instead.
 - `store` is ignored: nothing is persisted, and the server logs a warning once when a client asks for it.
 
-One limitation applies to `/v1/responses` on every server, disaggregated or not:
+Two limitations apply to `/v1/responses` on every server, disaggregated or not:
 
-- `parallel_tool_calls: false`, and a `tool_choice` other than `auto` or `none` on non-Harmony models, are accepted but not enforced. The server logs a warning once.
+- A `tool_choice` other than `auto` or `none` on non-Harmony models is accepted but not enforced. The server logs a warning once.
+- `parallel_tool_calls: false` ends generation after the first tool call only when the tool parser declares the text that ends one call, as the DeepSeek DSML parsers (`deepseek_v32`, `deepseek_v4`, `deepseek_v41`) do. With other tool parsers, and on Harmony models, it is accepted but not enforced, and the server logs a warning once.
 
 #### Launching disaggregated servers on SLURM clusters
 
@@ -300,7 +340,7 @@ A single disaggregated server process is itself a single-threaded orchestrator a
 
 The two roles split as follows:
 
-- **Coordinator** — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (`/select`, `/finish`, `/renew`, `/cluster_info`, `/health`, `/version`, and `/output_length` for [output-length prediction](#generation-admission-by-predicted-output-length)). The API has no authentication: any client that reaches the coordinator's port can reserve and release servers, and through `/output_length` record arbitrary in-range reply lengths, with or without a conversation ID. Such records change the named conversation's later predictions and also train the global models (median, ridge, trees) that predict every request, so they change the generation priority of all clients' requests, and the effect outlasts them (the ridge statistics cover all history). Keep the port reachable only from the fleet workers.
+- **Coordinator** — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (`/select`, `/finish`, `/renew`, `/cluster_info`, `/health`, `/version`, and `/output_length` for [output-length prediction](#generation-admission-by-predicted-output-length)). The API has no authentication: any client that reaches the coordinator's port can reserve and release servers, and through `/output_length` record arbitrary in-range reply lengths, with or without a conversation ID. Such records change the named conversation's later predictions and also train the global models (median, ridge, trees) that predict every request, so they change the generation priority of all clients' requests, and the effect outlasts them (the ridge statistics cover all history). Keep the port reachable only from the fleet workers. The coordinator writes per-request access log lines (for `/select`, `/finish`, `/renew`, `/health`, and its other routes on both its Unix-socket and TCP listeners) only when debug logging is enabled for the `serve` module in the process running the coordinator: set `TLLM_LOG_LEVEL_BY_MODULE=debug:serve` there, or start that process with `--log_level debug` (`TLLM_LOG_LEVEL`, when set, takes precedence over `--log_level`, and a `TLLM_LOG_LEVEL_BY_MODULE` entry for `serve` takes precedence over both; when `disagg_coordinator_url` is set, apply this to the external coordinator process).
 - **Fleet workers** — `num_workers` stateless disaggregated servers that share the public port via `SO_REUSEPORT` (each worker is its own process binding the same port, so the kernel load-balances incoming connections across them by 4-tuple hash). Each holds a lightweight delegating client: it computes the routing key locally (e.g. block hashes) and delegates the placement decision to the coordinator over HTTP. Workers own no routing state, so routing stays globally consistent no matter which worker terminates a connection. Each worker also gets a distinct `process_id` for the [global request ID](#unique-global-request-id).
 
 This is controlled by two fields in the disaggregated config:
@@ -392,6 +432,45 @@ generation_servers:
 ```{note}
 A fleet worker fails fast if its coordinator is unreachable: on startup it probes the coordinator's `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request.
 ```
+
+### DeepSeek-V4.1 DSpark context KV
+
+For ordinary native KV transfer, enable the same DSpark configuration on both
+context and generation workers, with KV cache manager V2 and the Python/NIXL
+transceiver:
+
+```yaml
+context_servers:
+  speculative_config: &dspark
+    decoding_type: DSpark
+    max_draft_len: 5
+  cache_transceiver_config: &transceiver
+    backend: NIXL
+    transceiver_runtime: PYTHON
+generation_servers:
+  speculative_config: *dspark
+  cache_transceiver_config: *transceiver
+```
+
+The context worker computes draft KV, and generation reads those pages directly
+from the target's KV cache manager after transfer. With decoder bounded replay,
+the pages are request-private and context rebuilds the retained draft window
+after a prefix hit. With decoder bounded replay disabled, the draft pages
+can participate in prefix reuse.
+
+Launch context ranks with `--server_role context`, or set
+`TRTLLM_DISAGG_ROLE=context` before creating a context worker in Python or when
+launching the ranks separately. Without an MoE load balancer
+(`moe_config.load_balancer`), context workers omit the draft head and MoE weights.
+Context workers skip DSpark confidence scheduling. Generation workers can enable
+it with a cost table calibrated for their topology and CUDA graph sizes.
+
+With `bounded_replay_on_generation: false` (the default), a generation-only
+DSpark configuration leaves the prompt's draft KV unset. Native transfer rejects
+the mismatched layout at handoff. To migrate, enable the same DSpark configuration
+on both roles or disable it on both, and run the same TensorRT-LLM release on every
+worker. Restart generation workers after updating the context workers because
+generation caches the failed handshake per context endpoint.
 
 ### DeepSeek-V4.1 context decoder weights
 
@@ -536,17 +615,34 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 
 * `TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP`: If set to `1`, the generation worker will not overlap KV cache transfer with model inference. The default value is `0`.
 
+* `TLLM_BENCHMARK_REQ_QUEUES_SIZE`: Gen-only benchmark fill gate on the generation worker. `0`
+  (default) disables it; a scalar `C` holds decoding once, until `C` requests are admitted and their
+  KV transfers are complete. The first decode batch can still be partial. A schedule `C1,C2,...`
+  runs one stage per entry, and `C/N` sets a fill target `C` with a request budget `N`
+  (`0 < C <= N`, default `N = C`); unlike scalar `8`, `8/8` is a one-stage schedule with a budget.
+  Fill targets are clamped to the executor's admission capacity. Each stage gates its initial fill
+  once and advances after its budget is admitted and all requests have drained, so the client must
+  send exactly the declared requests in order; a request that fails before reaching the generation
+  worker shifts later stages, and a stage left short of its fill target ends the worker after
+  `TRTLLM_BENCHMARK_DISAGG_FILL_STALL_SEC`. A schedule requires `n=1` requests and one generation
+  worker without pipeline parallelism; attention DP and context parallelism are untested. Stage
+  transitions are logged as `[BENCH-STAGE]`. Under Slurm, set it inside the container (`env
+  TLLM_BENCHMARK_REQ_QUEUES_SIZE=64,128 ...`); `srun --export` splits comma-separated values.
+
 * `TRTLLM_NIXL_KVCACHE_BACKEND`: Selects the transport NIXL itself uses. Valid values are `UCX` (default) and `LIBFABRIC`; an unsupported value logs a warning and falls back to `UCX`. `LIBFABRIC` additionally requires a NIXL build carrying the libfabric plugin — see the [disaggregated serving examples](source:examples/disaggregated/README.md).
 
 * `TRTLLM_GPU_KEEPALIVE`: If set to `1`, a generation worker that is waiting at the benchmark fill gate (`TLLM_BENCHMARK_REQ_QUEUES_SIZE`) keeps a resident warp on every SM in ~100 ms chunks instead of idling through the wait, so GPU-activity metrics do not read idle while the context tier fills it. The work is drained when the gate opens and never overlaps a forward pass. The default value is `0`.
 
 There are some other useful environment variables that may help when encountering failures or performance issues.
 
-* `NCCL_GRAPH_MIXING_SUPPORT`: TensorRT-LLM now initializes common NCCL communicators with graph
-  mixing support off by default to reduce launch overhead for CUDA graph-captured NCCL operations.
-  This assumes the communicator is not used by parallel graph launches or by uncaptured NCCL calls
-  while a graph launch is outstanding. Set `NCCL_GRAPH_MIXING_SUPPORT=1` to restore NCCL's default
-  graph mixing behavior if your workload needs it. For more details, see the
+* `NCCL_GRAPH_MIXING_SUPPORT`: Controls NCCL support for overlapping CUDA-graph-captured NCCL
+  launches with parallel graph launches or uncaptured NCCL calls on the same communicator.
+  Unset or `1` (default) allows graph mixing on common TensorRT-LLM NCCL communicators because
+  serving workloads can capture multiple CUDA graphs and mix captured graphs with eager
+  collectives. Setting `0` disables graph mixing and can reduce captured-graph NCCL launch
+  overhead, but is safe only when no uncaptured NCCL call or parallel graph launch on an
+  unserialized stream can overlap an outstanding graph launch (generation-only serving does not
+  by itself guarantee nonoverlapping launches). For more details, see the
   [NCCL_GRAPH_MIXING_SUPPORT documentation](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-graph-mixing-support).
 
 * `UCX_MAX_RNDV_RAILS`: With the default value 2, UCX attempts to use two InfiniBand (IB) NIC devices per GPU for Rendezvous (RNDV) transfers. When both the context and generation instances enable tensor- and expert-parallel (TEP), multiple TP ranks may transfer KV cache concurrently. Because each TP rank can use up to two NIC devices, some NIC devices can be shared across GPUs, causing contention and reduced throughput. Setting UCX_MAX_RNDV_RAILS=1 can reduce contention in this case.
@@ -640,9 +736,11 @@ A. Yes, TRT-LLM supports using GPU direct RDMA for inter-node KV cache transfer.
 
 *Q. How do I debug a suspected hang from overlapping NCCL graph operations?*
 
-A. TensorRT-LLM turns graph mixing support off by default for common NCCL communicators. To check if
-a hang might be related to NCCL graph mixing support, set `NCCL_GRAPH_MIXING_SUPPORT=1` to restore
-NCCL's default graph mixing behavior.
+A. Common NCCL communicators allow graph mixing by default (`NCCL_GRAPH_MIXING_SUPPORT` unset or
+`1`). If `NCCL_GRAPH_MIXING_SUPPORT=0` is set in your environment, unset it or set
+`NCCL_GRAPH_MIXING_SUPPORT=1` to check whether disabling graph mixing caused the hang
+(generation-only serving does not by itself guarantee nonoverlapping graph and non-graph
+launches).
 
 *Q. What causes the substantial bandwidth fluctuations in kvCache transfers, especially during the first few requests following service initialization?*
 
@@ -650,10 +748,162 @@ A. The communication for kvCache transfer between executors are established dyna
 
 *Q. When my servers are running on different NVLink domains, some servers hang or have a lower performance. How to fix that?*
 
-A. NVLink domain can be found with `nvidia-smi -q` in the `Fabric.ClusterUUID` field. A few UCX environment variables can be adjusted when your servers have different NVLink domains:
+A. NVLink domain can be found with `nvidia-smi -q` in the `Fabric.ClusterUUID` field. Compare that field and not `Fabric.CliqueId`, which sits next to it in the same output: `CliqueId` identifies a clique within a domain and can be equal on nodes whose `ClusterUUID`s differ, so comparing it reports two separate domains as one and skips the settings below. A few UCX environment variables can be adjusted when your servers have different NVLink domains:
 
 * `UCX_CUDA_IPC_ENABLE_MNNVL`: Set to `n`. This also can reduce UCX timeout error messages like `UCX  ERROR   cuMemImportFromShareableHandle failed: invalid resource handle`, although these errors don't necessarily cause your trtllm-serve to fail.
 
 * `UCX_NET_DEVICES`: Check if this is set correctly, or unset this variable to allow UCX to use all possible devices.
 
 * `UCX_RNDV_SCHEME`: Set to `get_zcopy` or `put_zcopy` on GB200 for better performance. The default value is `auto`.
+
+*Q. My context and generation servers fail during executor initialization with `Assertion failed: status == NIXL_SUCCESS`. What is wrong?*
+
+A. Look further up the log for these lines:
+
+```
+W ucx_utils.cpp  N NVIDIA GPU(s) were detected, but UCX CUDA support was not found! GPU memory is not supported.
+E ucx_utils.cpp  VRAM memory is detected as host by UCX. UCX is likely not configured with CUDA/ROCm support. VRAM registration cannot proceed.
+E nixl_agent.cpp registerMem: registration failed for the specified or all potential backends
+```
+
+This means UCX has no CUDA transport available, so the NIXL agent cannot register the KV cache in device memory. The usual cause is a `UCX_TLS` value that excludes the CUDA transports — for example `UCX_TLS=tcp`. Check it with `env | grep UCX` inside the container: some images set their own `UCX_TLS` and `UCX_NET_DEVICES` defaults from the entrypoint or profile, and those override anything passed through `srun --export`. Re-export the values inside the container command, after the profile has run, so they win:
+
+```bash
+export UCX_TLS=cuda_ipc,cuda_copy,sm,self,tcp
+export UCX_NET_DEVICES=eth0
+```
+
+These values let UCX reach other nodes over TCP only. On InfiniBand or RoCE clusters, also add the RDMA transport to `UCX_TLS` (for example `rc`; `ucx_info -d` inside the container lists the transports the node offers) and the RDMA devices to `UCX_NET_DEVICES`, or inter-node KV transfers fall back to TCP.
+
+Set `UCX_NET_DEVICES` to named devices rather than `all`. See the next entry for why.
+
+`examples/disaggregated/slurm/cache_transceiver_test/` sweeps these variables and reports the transport UCX actually selected, which is the quickest way to find a working combination on a new cluster.
+
+*Q. My servers fail during executor initialization with `Failed to create NIXL backend: UCX`. What is wrong?*
+
+A. Look for a UCX bind error just above it:
+
+```
+E sock.c        bind(fd=N addr=fdcd:...:ee4%0:0) failed: Cannot assign requested address
+E ucp_worker.c  uct_iface_open(tcp/<iface>) failed: Input/output error
+RuntimeError: Failed to create NIXL backend: UCX
+```
+
+UCX could not open one of the interfaces it was told to use, and creating the UCX worker failed. NIXL treats that as fatal, so the worker dies. The same bind error is often present and harmless in aggregated serving logs, where nothing depends on that UCX worker.
+
+The usual cause is `UCX_NET_DEVICES=all`, or leaving it unset so UCX defaults to all devices. A node can expose interfaces that are not usable from inside the container — for example virtual-function or bridge interfaces carrying only an IPv6 link-local address, which cannot be bound. List them with `ip -o addr` or `ls /sys/class/net` inside the container and set `UCX_NET_DEVICES` to the bindable interfaces you need (commonly `eth0`). On InfiniBand or RoCE nodes, also list the RDMA devices (for example `mlx5_0:1`): `UCX_NET_DEVICES` filters every transport, the RDMA ones included.
+
+Note this is the opposite of the advice for the different-NVLink-domain case above, which suggests unsetting `UCX_NET_DEVICES`. Prefer a named interface, and only widen the selection if a transfer needs a device that is excluded.
+
+Do not try to fix this by dropping `tcp` from `UCX_TLS`, even when the context and generation servers are on the same node and the KV transfer itself only needs `cuda_ipc`. The NIXL agent handshake requires a network transport, so a CUDA-only value such as `cuda_ipc,cuda_copy,sm,self` fails the same way.
+
+*Q. My servers fail during executor initialization with `Assertion failed: status == NIXL_SUCCESS` and NIXL reports that the UCX backend does not exist. What is wrong?*
+
+A. This assertion fires on the result of `getPluginParams`, before any backend is created, so by default it prints no reason. Re-run with `NIXL_LOG_LEVEL=DEBUG` to see why the plugin did not load:
+
+```
+nixl_plugin_manager.cpp Failed to load plugin from <path>/libplugin_UCX.so:
+                        /usr/local/ucx/lib/libucp.so.0: file too short
+nixl_plugin_manager.cpp Failed to load plugin 'UCX' from any directory
+nixl_agent.cpp          getPluginParams: backend 'UCX' not found
+```
+
+Here the container's UCX shared libraries were unreadable — in one case truncated to zero bytes on a single node, while the same image was intact elsewhere — so `dlopen` of the NIXL UCX plugin failed. Without the debug log this is indistinguishable from a NIXL build that has no UCX support at all.
+
+Check the libraries before concluding the backend is missing:
+
+```bash
+ls -lL /usr/local/ucx/lib/libucp.so.0
+python3 -c "import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec('tensorrt_llm').origin).parent / 'libs' / 'ucx')"
+```
+
+TensorRT-LLM ships its own complete UCX under `tensorrt_llm/libs/ucx`. If the system copy is damaged, prepend the bundled directory so the plugin resolves against a good copy. The command finds the package without importing it, because importing `tensorrt_llm` prints a version banner to stdout, which the command substitution would capture:
+
+```bash
+export LD_LIBRARY_PATH=$(python3 -c "import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec('tensorrt_llm').origin).parent / 'libs' / 'ucx')"):$LD_LIBRARY_PATH
+```
+
+Because a node can be broken in isolation, a NIXL failure that appears on only one of several otherwise identical nodes is worth checking here first, before spending a full weight load on an environment change.
+
+
+### Native NIXL agent recovery
+
+Agent recovery is automatic for the Python transceiver with C++ NIXL over UCX,
+bounce buffers disabled, and ownership enforcement disabled. Multi-rank recovery uses
+the MPI executor containment path; other launchers retain their existing path.
+It requires bindings that
+expose `TransferStatus.release`; older bindings log
+`NIXL agent recovery requires rebuilt request-release bindings` and retain the
+legacy path. Released terminal peer errors other than `NIXL_ERR_REMOTE_DISCONNECT` remain request
+scoped; an unretirable native handle fences the local agent and starts recovery.
+When a released transfer fails with `NIXL_ERR_REMOTE_DISCONNECT`, the sender keeps
+recovery peer-local: once active transfers to that peer drain, it defers the peer to
+invalidate and reload its retained descriptor with capped exponential backoff
+(`1 s` to `60 s`) and single-flight probing (at most one probe write in flight per
+disconnected rank and per generation instance). With more than one sender thread
+(`TRTLLM_KV_TRANSFER_NUM_THREADS` > 1), while a disconnected generation rank's probe
+write is in flight, writes to that rank, or to another disconnected rank of the same
+generation instance, that run on another sender thread fail at once with
+`is probing after disconnect`; healthy sibling ranks continue unaffected. With one
+sender thread, nothing is refused for probing, because writes run one at a time.
+
+From a generation instance's second disconnect or post-disconnect reload failure
+onward, the sender also holds further probes for disconnected ranks of that instance
+for `9 × wait_s` (uncapped; up to `9 × kv_transfer_timeout_ms` after a probe that
+times out, e.g. 9 minutes at the 60 s default). Disconnect counts, deferrals, and
+active instance holds are preserved across local-agent rebuilds—the rebuild skips
+replaying disconnected ranks until their backoff and hold pass—and clear once a probe
+write succeeds or when every disconnected rank of the instance registers a new
+descriptor. While a generation rank is unreachable over RDMA, each probe is a real KV
+or AUX write that blocks one of the context rank's sender threads
+(`TRTLLM_KV_TRANSFER_NUM_THREADS`, default 1) until it fails. With several such
+generation instances, probes take about a tenth of a sender thread per instance once
+their holds apply, and more right after the outage starts. Sends queued behind them,
+including sends to healthy generation instances, fail once they pass
+`kv_transfer_timeout_ms`. A probe that outlasts `kv_transfer_timeout_ms` also fences
+and rebuilds the local agent, which fails the context rank's in-flight sends.
+
+If replaying or loading a peer's metadata fails, healthy peers remain available. The
+sender retains the failed descriptor and retries it on a later request (at most once
+per second per peer outside disconnect backoff), without requiring the receiver to
+send a new registration message. After three counted load failures for one peer, the
+sender rebuilds its local agent and replays every eligible retained descriptor,
+because a failed load can leave state that blocks later loads of the same peer on
+that agent. For a disconnected rank, a failed reload counts toward that three-failure
+threshold only if the rank has sent a message (`REGISTER_RANK_INFO` or `REQUEST_DATA`)
+since its disconnect or its previous failed reload; unheard reload failures stay
+peer-local under disconnect backoff without resetting the count, so the counted
+failures need not be consecutive.
+
+The fence closes new send and receive admission. Pending GEN admissions remain
+queued and return speculative allocations while the agent recovers. New CTX
+prefills also wait; the existing idle poll keeps admission state progressing. Existing
+transfer outcome exchanges propagate failed request IDs and agent availability
+across the ranks sharing a request. Failure cancellation uses the existing
+session cancellation protocol; request resources remain held until every
+participating rank reports physical retirement. Internal failures remain errors,
+including when a user cancellation arrives during retirement.
+
+An interrupted `IN_PROGRESS` handle is not retired by destroying its agent.
+Recovery polls it to a terminal native result before teardown. If the configured
+KV transfer timeout expires, the existing retirement fatal handler retains the
+unresolved memory roots and terminates the executor. Multi-rank MPI recovery requires
+an MPI executor communicator with `MPI_THREAD_MULTIPLE`; startup validates this
+on every rank and warns that MPI/launcher termination can affect other executors
+sharing the job.
+
+The recovery loop checks the deadline between teardown, construction and memory
+registration stages and does not publish a replacement that completed late.
+These checks do not interrupt a blocked native call; there is no additional
+watchdog thread.
+
+Scheduler admission failure consensus is batched every 64 scheduling passes for
+model-parallel replicas, adding at most 63 passes after local stall detection.
+Rank-local attention-DP requests do not add a TP vote. Requests whose transfers
+still hold memory remain visible to the scheduler's capacity-stall hold probe.
+Each stall window selects one newest eligible KV holder (or one newest pending
+context if none holds KV), including starved contexts. After three agreed
+failure rounds without a successful model forward on a real request, the executor escalates
+through its existing event-loop failure containment instead of rejecting new
+requests indefinitely. A successful real-request forward resets that round count;
+rejected candidates, empty batches, padding dummies and warmup do not.

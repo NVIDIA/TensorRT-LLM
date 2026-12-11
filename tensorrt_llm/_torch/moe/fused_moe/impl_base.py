@@ -143,6 +143,7 @@ def apply_moe_impl_construction_state(
     # same None it saw when ``reduce_results`` was False, rather than an
     # AttributeError from a completely different-looking place.
     module.all_reduce = None
+    module.dummy_all_reduce = None
     module.enable_dummy_allreduce = os.environ.get("TRTLLM_ENABLE_DUMMY_ALLREDUCE", "0") == "1"
 
     # Same defaults ``MoE.__init__`` used when ``init_load_balancer=False``.
@@ -166,6 +167,22 @@ def apply_moe_impl_construction_state(
     # ``expert_size_per_partition`` set just above. An impl built directly --
     # as unit tests and microbenchmarks do -- has no other installer.
     install_activation_params(module)
+
+
+def moe_tune_max_num_tokens(
+    model_config: ModelConfig, num_slots: int, experts_per_token: int
+) -> int:
+    """The largest token count a MoE leaf's autotuner profiles.
+
+    The best tactic converges once each expert sees ~16k tokens, well into the
+    compute-bound domain, so profiling stops there; it also never exceeds what a
+    forward can present (``max_num_tokens * dp_size``) or ``moe_max_num_tokens``.
+    """
+    return min(
+        model_config.moe_max_num_tokens,
+        16384 * num_slots // experts_per_token,
+        model_config.max_num_tokens * model_config.mapping.dp_size,
+    )
 
 
 class MoEImplBase(
@@ -288,6 +305,11 @@ class MoEImplBase(
     #: Cleared to make the scheduler route without ``try_fused_route_quant``: e.g. a benchmark that
     #: replaces ``routing_method.apply``, which the fused launch would bypass.
     fused_route_quant_enabled = True
+
+    #: Whether ``try_fused_route_quant`` also serves a layer whose replica plan remaps the routes
+    #: after routing: the launch returns the expert IDs for the planner, and ``run_moe`` takes the
+    #: remapped slots with the launch's weights, activation and scales.
+    replica_plan_fuses_route_quant = False
 
     def try_fused_route(
         self, x: "Fp4QuantizedTensor", router_logits: "torch.Tensor"

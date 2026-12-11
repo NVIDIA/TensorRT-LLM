@@ -58,13 +58,14 @@ int64_t sumSlotBytes(StorageManager const& storage, CacheLevel level, LifeCycleI
 // KvCache constructor
 // ---------------------------------------------------------------------------
 
-KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<BlockRadixTree::ReuseMatch> reuseMatch,
-    std::optional<RequestIdType> mId, PriorityCb priorityCb, std::optional<int> expectedPromptLength,
-    std::optional<bool> textOnly, bool enableRequestStats,
-    std::optional<executor::KvCacheRetentionConfig> retentionConfig, bool isPrefetch)
+KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<LocalityDomainId> localityDomainId,
+    std::optional<BlockRadixTree::ReuseMatch> reuseMatch, std::optional<RequestIdType> mId, PriorityCb priorityCb,
+    std::optional<int> expectedPromptLength, std::optional<bool> textOnly, bool enableRequestStats,
+    std::optional<executor::KvCacheRetentionConfig> retentionConfig, bool isPrefetch, int optionalReuseMaxBacktrack)
     : id(mId)
     , mManager(manager.shared_from_this())
     , mReuseScope(std::move(reuseScope))
+    , mLocalityDomainId(localityDomainId)
     , mPriorityCb(priorityCb ? std::move(priorityCb) : [](BlockOrdinal, LifeCycleId) { return kPriorityDefault; })
     , mRetentionConfig(std::move(retentionConfig))
     , mStatus(Status::SUSPENDED)
@@ -77,6 +78,7 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<B
     , mNumReusableTokensBeforeHybridPruning(
           reuseMatch.has_value() ? reuseMatch->numReusableTokensBeforeHybridPruning : 0)
     , mNumReusableTokensBeforePruning(reuseMatch.has_value() ? reuseMatch->numReusableTokensBeforePruning : 0)
+    , mNumReusableTokensBeforeAlignment(reuseMatch.has_value() ? reuseMatch->numReusableTokensBeforeAlignment : 0)
     , mEnableRequestStats(enableRequestStats)
     , mNumCommittedBlocks(0)
     , mTokensPerBlock(manager.tokensPerBlock())
@@ -129,7 +131,9 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<B
         _setupForReuse(*reuseMatch, !isPrefetch);
     }
 
-    _collectReuseCandidates();
+    _collectReuseCandidates(
+        reuseMatch ? reuseMatch->optionalEndpointRanges : TypedVec<LifeCycleId, std::vector<HalfOpenRange<int>>>{},
+        optionalReuseMaxBacktrack);
     _refreshGenerationAllocReady();
 
     mAvgHistoryLength.update(static_cast<double>(mHistoryLength));
@@ -141,25 +145,34 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<B
 
 KvCache::~KvCache()
 {
+    // A closed cache that no Batch holds has nothing to release, so it skips the API lock and cannot
+    // deadlock with a lossless host-drop eviction waiting on this thread. close() already took it out
+    // of the living caches.
+    if (mClosed.load(std::memory_order_acquire) && mBatch == nullptr)
+    {
+        return;
+    }
+    // A sleep transition may already be visiting this cache, even if another manager has poisoned KVCM2.
+    OptionalGilRelease const gilRelease;
+    auto const apiLock = mManager->lockExclusive();
     KVCM2_POISON_ON_EXCEPT(
         [this]()
         {
-            // close() takes the exclusive API lock. When Python drops the last reference nanobind
-            // runs this from tp_dealloc with the GIL held, which deadlocks against a lock holder
-            // waiting on the GIL to run a Python callback. Drop the GIL first if we happen to
-            // hold it.
-            OptionalGilRelease const gilRelease;
             // Before close(), so a Batch never holds a row pointing at a half-torn cache.
             if (mBatch != nullptr)
             {
                 mBatch->_detach(*this);
             }
             // close() records the finish event that fences the page release. With no context to
-            // push, close() fails and poisons KVCM2. It is still attempted: the poison is what
-            // keeps the manager from walking this cache's registry entry once the cache is freed.
+            // push, close() fails and poisons KVCM2.
             CudaContextScope const context(mManager->cudaContext());
             close();
         });
+    if (Poison::poisoned())
+    {
+        // close() skipped or failed its cleanup. Forget the observer without touching pages.
+        mManager->unregisterKvCache(this);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -233,92 +246,136 @@ StorageManager* KvCache::storageManager() const
     return &mManager->storage();
 }
 
-void KvCache::_collectReuseCandidates()
+bool KvCache::_recoversGroup(LifeCycleId lc) const
 {
-    auto const end = numCommittedTokens();
+    return lc < mGroupHistoryLengths.size() && mGroupHistoryLengths[lc] >= 0;
+}
+
+void KvCache::_collectReuseCandidates(
+    TypedVec<LifeCycleId, std::vector<HalfOpenRange<int>>> const& endpointRanges, int maxBacktrack)
+{
+    int const prefix = numCommittedTokens();
+    HalfOpenRange<int> const selectable{std::max(1, prefix - maxBacktrack), prefix + 1};
     auto const& lifeCycles = mManager->lifeCycles();
     mOptionalCandidates.resize(lifeCycles.size());
     for (LifeCycleId lc{0}; lc < lifeCycles.size(); ++lc)
     {
         auto const* attention = std::get_if<AttnLifeCycle>(&lifeCycles[lc]);
         auto const policy = reusePolicy(lifeCycles[lc]);
-        ReuseGroupStatus status{lc, policy, end, end > 0 && policy == ReusePolicy::REQUIRED, {}};
-        if (status.complete)
+        ReuseGroupStatus status{lc, policy, prefix, prefix > 0 && policy == ReusePolicy::REQUIRED, {}, {}};
+        if (attention && policy == ReusePolicy::OPTIONAL)
         {
-            if (!attention)
+            if (lc < endpointRanges.size())
             {
-                status.coverage.emplace_back(end, end); // Exact recurrent-state endpoint.
-            }
-            else
-            {
-                auto stale = getStaleRange(lifeCycles[lc], end, mTokensPerBlock);
-                if (stale.beg > BlockOrdinal{0})
+                for (auto const& range : endpointRanges[lc])
                 {
-                    status.coverage.emplace_back(0, std::min(end, stale.beg.value() * mTokensPerBlock));
+                    auto const clipped = intersect(range, selectable);
+                    if (!clipped.empty())
+                        status.endpointRanges.push_back(clipped);
                 }
-                if (stale.end.value() * mTokensPerBlock < end)
+            }
+            status.complete = !status.endpointRanges.empty();
+            status.endpoint = status.complete ? status.endpointRanges.back().end - 1 : 0;
+            // Windows advance monotonically. Hold their union once, including sinks,
+            // so any advertised endpoint survives until OPTIONAL selection at resume.
+            std::vector<HalfOpenRange<BlockOrdinal>> ranges;
+            for (auto const& [first, end] : status.endpointRanges)
+            {
+                auto const stale = getStaleRange(lifeCycles[lc], first, mTokensPerBlock);
+                if (ranges.empty())
+                    ranges.push_back({BlockOrdinal{0}, stale.beg});
+                ranges.front().end
+                    = std::max(ranges.front().end, getStaleRange(lifeCycles[lc], end - 1, mTokensPerBlock).beg);
+                // Single-token windows on single-token blocks have no historical tail.
+                if (mTokensPerBlock == 1 && attention->windowSize == 1)
+                    continue;
+                HalfOpenRange<BlockOrdinal> const window{stale.end, BlockOrdinal{divUp(end - 1, mTokensPerBlock)}};
+                if (window.beg <= ranges.back().end)
+                    ranges.back().end = std::max(ranges.back().end, window.end);
+                else if (window.beg < window.end)
+                    ranges.push_back(window);
+            }
+            for (auto const& range : ranges)
+            {
+                for (auto ordinal = range.beg; ordinal < range.end; ++ordinal)
                 {
-                    status.coverage.emplace_back(stale.end.value() * mTokensPerBlock, end);
+                    auto const& block = mBlocks[ordinal].treeBlock;
+                    auto* page = block->getPage(lc);
+                    TLLM_CHECK_DEBUG(page && !block->isOrphan() && page->numTokensInBlock > 0);
+                    mOptionalCandidates[lc].emplace_back(ordinal, page->hold());
                 }
             }
         }
-        // OPTIONAL checks coverage at the REQUIRED endpoint without shortening it.
-        // Use the ordinary SWA live ranges, including sinks and multi-page windows.
-        if (attention && allowsCheckpoint(*attention) && end > 0 && end % mTokensPerBlock == 0 && attention->windowSize)
+        else if (attention && policy == ReusePolicy::SINK_REQUIRED_ONLY && prefix > 0 && attention->windowSize)
         {
-            auto const stale = getStaleRange(lifeCycles[lc], end, mTokensPerBlock);
+            // The sinks were claimed with the prefix match; only the window at the prefix is a candidate.
+            auto const stale = getStaleRange(lifeCycles[lc], prefix, mTokensPerBlock);
             auto& candidates = mOptionalCandidates[lc];
             status.complete = true;
-            auto collectRange = [&](BlockOrdinal beg, BlockOrdinal limit)
+            for (auto ordinal = stale.end; ordinal < BlockOrdinal{prefix / mTokensPerBlock}; ++ordinal)
             {
-                for (auto ordinal = beg; ordinal < limit; ++ordinal)
+                auto const& block = mBlocks[ordinal].treeBlock;
+                auto* page = block && !block->isOrphan() ? block->getPage(lc) : nullptr;
+                if (!page || page->numTokensInBlock < mTokensPerBlock)
                 {
-                    auto const& block = mBlocks[ordinal].treeBlock;
-                    auto* page = block && !block->isOrphan() ? block->getPage(lc) : nullptr;
-                    if (!page || page->numTokensInBlock < mTokensPerBlock)
-                    {
-                        status.complete = false;
-                        return;
-                    }
-                    candidates.emplace_back(ordinal, page->hold());
+                    status.complete = false;
+                    break;
                 }
-                if (beg < limit)
-                {
-                    status.coverage.emplace_back(beg.value() * mTokensPerBlock, limit.value() * mTokensPerBlock);
-                }
-            };
-            if (policy == ReusePolicy::SINK_REQUIRED_ONLY)
-            {
-                // SINK_REQUIRED_ONLY claimed its sinks with the prefix match; only its window is a candidate.
-                if (stale.beg > BlockOrdinal{0})
-                {
-                    status.coverage.emplace_back(0, stale.beg.value() * mTokensPerBlock);
-                }
+                candidates.emplace_back(ordinal, page->hold());
             }
-            else
+            // A partial window tail is copied before the request appends to it.
+            BlockOrdinal const tail{prefix / mTokensPerBlock};
+            if (status.complete && prefix % mTokensPerBlock != 0 && tail >= stale.end)
             {
-                collectRange(BlockOrdinal{0}, stale.beg);
+                auto const& block = mBlocks[tail].treeBlock;
+                auto* page = block && !block->isOrphan() ? block->getPage(lc) : nullptr;
+                if (page && page->numTokensInBlock >= prefix - tail.value() * mTokensPerBlock)
+                {
+                    candidates.emplace_back(tail, page->hold());
+                }
+                else
+                {
+                    status.complete = false;
+                }
             }
             if (status.complete)
             {
-                collectRange(stale.end, BlockOrdinal{end / mTokensPerBlock});
+                status.endpointRanges.emplace_back(prefix, prefix + 1);
             }
-            if (!status.complete)
+            else
             {
                 candidates.clear();
-                status.coverage.clear();
             }
         }
-        if (!attention && policy == ReusePolicy::OPTIONAL && end > 0)
+        else if (status.complete)
         {
-            BlockOrdinal const ordinal{(end - 1) / mTokensPerBlock};
+            status.endpointRanges.emplace_back(prefix, prefix + 1);
+        }
+        if (status.complete)
+        {
+            int const end = status.endpoint;
+            if (!attention)
+                status.coverage.emplace_back(end, end);
+            else
+            {
+                auto const stale = getStaleRange(lifeCycles[lc], end, mTokensPerBlock);
+                if (stale.beg > BlockOrdinal{0})
+                    status.coverage.emplace_back(0, std::min(end, stale.beg.value() * mTokensPerBlock));
+                if (stale.end.value() * mTokensPerBlock < end)
+                    status.coverage.emplace_back(stale.end.value() * mTokensPerBlock, end);
+            }
+        }
+        if (!attention && policy == ReusePolicy::OPTIONAL && prefix > 0)
+        {
+            BlockOrdinal const ordinal{(prefix - 1) / mTokensPerBlock};
             auto const& block = mBlocks[ordinal].treeBlock;
             auto* page = block && !block->isOrphan() ? block->getPage(lc) : nullptr;
-            if (page && page->numTokensInBlock == end - ordinal.value() * mTokensPerBlock)
+            if (page && page->numTokensInBlock == prefix - ordinal.value() * mTokensPerBlock)
             {
                 mOptionalCandidates[lc].emplace_back(ordinal, page->hold());
                 status.complete = true;
-                status.coverage.emplace_back(end, end);
+                status.endpointRanges.emplace_back(prefix, prefix + 1);
+                status.coverage.emplace_back(prefix, prefix);
             }
         }
         mReuseStatus.push_back(std::move(status));
@@ -332,63 +389,97 @@ bool KvCache::_needsFreshPrefixPages(LifeCycleId lc) const
         == mSelectedOptionalGroups.end();
 }
 
-void KvCache::_selectOptionalGroups(std::vector<LifeCycleId> const& groups)
+void KvCache::_selectOptionalGroups(std::map<LifeCycleId, int> const& endpoints)
 {
     auto const isOptional = [](ReusePolicy policy)
     { return policy == ReusePolicy::OPTIONAL || policy == ReusePolicy::SINK_REQUIRED_ONLY; };
-    // Validate everything before touching the previous attempt's mappings.
-    for (auto lc : groups)
+    // Validate before touching mappings retained by a failed admission.
+    for (auto const& [lc, endpoint] : endpoints)
     {
-        if (lc < LifeCycleId{0} || lc >= mOptionalCandidates.size() || !isOptional(mReuseStatus[lc.value()].policy)
-            || !mReuseStatus[lc.value()].complete)
-        {
-            throw std::invalid_argument("Selected OPTIONAL group has no reusable state at the claimed prefix");
-        }
+        if (lc < LifeCycleId{0} || lc >= mOptionalCandidates.size())
+            throw std::invalid_argument("Invalid OPTIONAL reuse group");
+        auto const& status = mReuseStatus[lc.value()];
+        if (!isOptional(status.policy) || !status.complete
+            || !std::any_of(status.endpointRanges.begin(), status.endpointRanges.end(),
+                [&](auto const& range) { return range.contains(endpoint); }))
+            throw std::invalid_argument("Selected OPTIONAL endpoint has no reusable state");
     }
-    for (auto lc : mSelectedOptionalGroups)
+    auto const previousGroups = std::move(mSelectedOptionalGroups);
+    mSelectedOptionalGroups.clear();
+    for (auto lc : previousGroups)
     {
-        if (mManager->lifeCycles().isSsm(lc))
+        if (endpoints.count(lc) == 0)
         {
-            mSsmBlocks[kDefaultBeamIndex][lc] = std::monostate{};
+            mOptionalPartialCopyRetentionHolds.erase(lc);
         }
+        if (mManager->lifeCycles().isSsm(lc))
+            mSsmBlocks[kDefaultBeamIndex][lc] = std::monostate{};
         else
-        {
             for (auto const& [ordinal, holder] : mOptionalCandidates[lc])
                 mBlocks[ordinal].pages[kDefaultBeamIndex][lc] = std::monostate{};
-        }
     }
-    for (auto lc : groups)
+    mGroupHistoryLengths.clear();
+    for (auto const& [lc, endpoint] : endpoints)
     {
-        bool const newlySelected = std::find(mSelectedOptionalGroups.begin(), mSelectedOptionalGroups.end(), lc)
-            == mSelectedOptionalGroups.end();
-        auto const stale = _getStaleRange(mHistoryLength, mManager->lifeCycles()[lc]);
-        for (auto const& [ordinal, holder] : mOptionalCandidates[lc])
+        if (endpoint < numCommittedTokens())
         {
-            bool const isSsm = mManager->lifeCycles().isSsm(lc);
-            if (isSsm || !stale.contains(ordinal))
+            if (mGroupHistoryLengths.empty())
+                mGroupHistoryLengths.resize(mManager->lifeCycles().size(), -1);
+            mGroupHistoryLengths[lc] = endpoint;
+        }
+        bool const isSsm = mManager->lifeCycles().isSsm(lc);
+        bool const newlySelected = std::find(previousGroups.begin(), previousGroups.end(), lc) == previousGroups.end();
+        auto const stale = getStaleRange(mManager->lifeCycles()[lc], endpoint, mTokensPerBlock);
+        auto& candidates = mOptionalCandidates[lc];
+        candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                             [&](auto const& candidate)
+                             {
+                                 return candidate.first >= BlockOrdinal{divUp(endpoint, mTokensPerBlock)}
+                                 || (!isSsm && stale.contains(candidate.first));
+                             }),
+            candidates.end());
+        for (auto const& [ordinal, holder] : candidates)
+        {
+            TLLM_CHECK_DEBUG(dynamicPointerCast<CommittedPage>(holder->page)->numTokensInBlock
+                >= std::min(mTokensPerBlock, endpoint - ordinal.value() * mTokensPerBlock));
+            if (newlySelected)
             {
-                if (newlySelected)
+                bool const partialCopy
+                    = !isSsm && endpoint % mTokensPerBlock != 0 && ordinal == BlockOrdinal{endpoint / mTokensPerBlock};
+                if (partialCopy)
+                {
+                    // Exclude this candidate's own holder when checking for other consumers.
+                    mOptionalPartialCopyRetentionHolds.emplace(lc, holder->page->borrowRetentionForCopy());
+                }
+                if (!partialCopy || !holder->page->hasRetentionConsumers())
                 {
                     auto const retention = getRetention(ordinal);
                     holder->page->claimRetention(retention.retentionPriority, retention.durationMs);
                 }
-                auto& target
-                    = isSsm ? mSsmBlocks[kDefaultBeamIndex][lc] : mBlocks[ordinal].pages[kDefaultBeamIndex][lc];
-                target = holder;
             }
+            auto& target = isSsm ? mSsmBlocks[kDefaultBeamIndex][lc] : mBlocks[ordinal].pages[kDefaultBeamIndex][lc];
+            target = holder;
         }
+        auto& status = mReuseStatus[lc.value()];
+        status.endpoint = endpoint;
+        status.endpointRanges = {{endpoint, endpoint + 1}};
+        status.coverage.clear();
+        if (isSsm)
+            status.coverage.emplace_back(endpoint, endpoint);
+        else if (stale.beg > BlockOrdinal{0})
+            status.coverage.emplace_back(0, std::min(endpoint, stale.beg.value() * mTokensPerBlock));
+        if (!isSsm && stale.end.value() * mTokensPerBlock < endpoint)
+            status.coverage.emplace_back(stale.end.value() * mTokensPerBlock, endpoint);
+        mSelectedOptionalGroups.push_back(lc);
     }
-    mSelectedOptionalGroups = groups;
-    std::sort(mSelectedOptionalGroups.begin(), mSelectedOptionalGroups.end());
-    mSelectedOptionalGroups.erase(
-        std::unique(mSelectedOptionalGroups.begin(), mSelectedOptionalGroups.end()), mSelectedOptionalGroups.end());
     for (LifeCycleId lc{0}; lc < mOptionalCandidates.size(); ++lc)
     {
-        if (std::find(groups.begin(), groups.end(), lc) == groups.end() && isOptional(mReuseStatus[lc.value()].policy))
+        if (endpoints.count(lc) == 0 && isOptional(mReuseStatus[lc.value()].policy))
         {
             mOptionalCandidates[lc].clear();
             mReuseStatus[lc.value()].complete = false;
             mReuseStatus[lc.value()].coverage.clear();
+            mReuseStatus[lc.value()].endpointRanges.clear();
         }
     }
 }
@@ -435,6 +526,8 @@ std::vector<KvCache::ActivePage> KvCache::_activePages() const
             for (BeamIndex bi{0}; bi < block.pages.size(); ++bi)
             {
                 bool const isNull = blockPageIsNull(block.pages[bi][lcId]);
+                if (isNull && mNeverResumed && _recoversGroup(lcId))
+                    continue;
                 TLLM_CHECK_DEBUG(!isNull);
                 if (!isNull)
                     result.push_back({ord, bi, lcId});
@@ -452,6 +545,8 @@ std::vector<KvCache::ActivePage> KvCache::_activePages() const
             for (BeamIndex bi{0}; bi < block.pages.size(); ++bi)
             {
                 bool const isScratch = blockPageIsNull(block.pages[bi][lcId]);
+                if (isScratch && mNeverResumed && _recoversGroup(lcId))
+                    continue; // Recovery writes are allocated after source activation.
                 TLLM_CHECK_DEBUG(!isScratch || scratchRange.contains(ord));
                 if (!isScratch)
                     result.push_back({ord, bi, lcId});
@@ -525,7 +620,8 @@ void KvCache::activate()
     }
 }
 
-bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<LifeCycleId>> optionalReuseGroups)
+bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<LifeCycleId>> optionalReuseGroups,
+    std::optional<std::map<LifeCycleId, int>> optionalReuseEndpoints)
 {
     KVCM2_API_GUARD();
     TLLM_CHECK(mStatus == Status::SUSPENDED);
@@ -545,9 +641,24 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     auto const apiLock = mManager->lockExclusive();
     if (mNeverResumed)
     {
-        _selectOptionalGroups(optionalReuseGroups.value_or(std::vector<LifeCycleId>{}));
+        if (optionalReuseGroups && optionalReuseEndpoints)
+            throw std::invalid_argument("Specify OPTIONAL groups or explicit endpoints, not both");
+        auto selected = optionalReuseEndpoints.value_or(std::map<LifeCycleId, int>{});
+        if (optionalReuseGroups)
+        {
+            for (auto lc : *optionalReuseGroups)
+            {
+                if (lc < LifeCycleId{0} || lc >= mOptionalCandidates.size())
+                    throw std::invalid_argument("Invalid OPTIONAL reuse group");
+                if (mReuseStatus[lc.value()].endpoint != numCommittedTokens())
+                    throw std::invalid_argument(
+                        "OPTIONAL groups require state at the REQUIRED prefix; use explicit endpoints for recovery");
+                selected[lc] = numCommittedTokens();
+            }
+        }
+        _selectOptionalGroups(selected);
     }
-    else if (optionalReuseGroups.has_value())
+    else if (optionalReuseGroups.has_value() || optionalReuseEndpoints.has_value())
     {
         throw std::invalid_argument("OPTIONAL reuse selection is only valid before the first resume");
     }
@@ -555,7 +666,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     // Check utilization against threshold.
     auto const utilizations = mManager->storage().getUtilization(kHotLevel);
     float const utilization = utilizations.empty() ? 0.f : *std::max_element(utilizations.begin(), utilizations.end());
-    if (utilization > mManager->config().maxUtilForResume)
+    if (!mResumeAfterSleep && utilization > mManager->config().maxUtilForResume)
     {
         return false;
     }
@@ -578,9 +689,12 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
             auto const stale = _getStaleRange(mHistoryLength, mManager->lifeCycles()[lc]);
             for (auto const& [ordinal, holder] : mOptionalCandidates[lc])
             {
-                if (!stale.contains(ordinal))
+                if (!stale.contains(ordinal) && !blockPageIsNull(mBlocks[ordinal].pages[kDefaultBeamIndex][lc]))
                 {
-                    ++byLevel.full.at(holder->page->cacheLevel);
+                    auto& counts = ordinal < BlockOrdinal{mReuseStatus[lc.value()].endpoint / mTokensPerBlock}
+                        ? byLevel.full
+                        : byLevel.partial;
+                    ++counts.at(holder->page->cacheLevel);
                 }
             }
         }
@@ -589,6 +703,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     // Pre-allocate GPU slots for deferred copies (partial blocks + SSM) and scratch slots
     // before locking, so we never end up in a state where pages are locked but we can't allocate.
     TypedVec<LifeCycleId, std::optional<Slot>> deferredSlots(numLc);
+    TypedVec<LifeCycleId, std::optional<BlockOrdinal>> deferredOrdinals(numLc);
     TypedVec<LifeCycleId, std::vector<BlockOrdinal>> privateOrdinals(numLc);
     TypedVec<LifeCycleId, std::vector<Slot>> privateSlots(numLc);
     auto releasePrivateSlots = FuncGuard(
@@ -632,7 +747,19 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
         {
             bool isSsm = mManager->lifeCycles().isSsm(lc);
             auto const& lifeCycle = mManager->lifeCycles()[lc];
-            if (_needsFreshPrefixPages(lc))
+            if (_recoversGroup(lc))
+            {
+                int const endpoint = mGroupHistoryLengths[lc];
+                for (BlockOrdinal ord{divUp(endpoint, mTokensPerBlock)}; ord < mBlocks.size(); ++ord)
+                    privateOrdinals[lc].push_back(ord);
+                numSlotsNeeded[lc] += static_cast<SlotCount>(privateOrdinals[lc].size());
+                if (endpoint % mTokensPerBlock != 0)
+                {
+                    deferredOrdinals[lc] = BlockOrdinal{endpoint / mTokensPerBlock};
+                    numSlotsNeeded[lc] += 1;
+                }
+            }
+            else if (_needsFreshPrefixPages(lc))
             {
                 auto const stale = _getStaleRange(mHistoryLength, lifeCycle);
                 // [0, stale.beg) are the sinks. SINK_REQUIRED_ONLY claimed them with the prefix match; only its
@@ -650,9 +777,10 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
                 }
                 numSlotsNeeded[lc] += static_cast<SlotCount>(privateOrdinals[lc].size());
             }
-            if (isSsm || copiesPartialTail(lc))
+            if (!_recoversGroup(lc) && (isSsm || copiesPartialTail(lc)))
             {
                 // Every SSM policy needs one writable state slot, independent of prefix length.
+                deferredOrdinals[lc] = BlockOrdinal{std::max(0, numCommittedTokens() - 1) / mTokensPerBlock};
                 numSlotsNeeded[lc] += 1;
             }
         }
@@ -678,7 +806,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
             { _recordDroppedPages(pages, cacheLevel); };
             if (anyResident)
             {
-                tmpSlots = storageMgr.newGpuSlots(numSlotsNeeded, migrationRecorder, dropRecorder);
+                tmpSlots = storageMgr.newGpuSlots(numSlotsNeeded, migrationRecorder, dropRecorder, localityDomainId());
             }
         }
         catch (OutOfPagesError const&)
@@ -692,8 +820,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
         {
             if (!tmpSlots[lc].empty())
             {
-                // Mirrors Python: `if self._never_resumed and (... SsmLifeCycle or has_partial):`
-                bool needsDeferred = mNeverResumed && (mManager->lifeCycles().isSsm(lc) || copiesPartialTail(lc));
+                bool const needsDeferred = deferredOrdinals[lc].has_value();
                 for (size_t i = 0; i < privateOrdinals[lc].size(); ++i)
                 {
                     privateSlots[lc].push_back(std::move(tmpSlots[lc].back()));
@@ -808,6 +935,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
             if (!deferredSlots[lcIdx].has_value())
                 continue;
             auto& newSlot = *deferredSlots[lcIdx];
+            auto const sourceOrdinal = *deferredOrdinals[lcIdx];
 
             BlockPage* sourcePage = nullptr;
             if (mManager->lifeCycles().isSsm(lcIdx))
@@ -818,7 +946,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
             }
             else
             {
-                sourcePage = &mBlocks[lastOrdinal].pages[beamIdx][lcIdx];
+                sourcePage = &mBlocks[sourceOrdinal].pages[beamIdx][lcIdx];
             }
             auto* lock = std::get_if<SharedPageLock>(sourcePage);
             TLLM_CHECK_DEBUG(lock && lock->isValid());
@@ -830,7 +958,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
             storageMgr.copySlotData(lcIdx, kHotLevel, sourceLevel, newSlot.slotId(), lock->page()->slotId(), cudaStr);
             if ((!mManager->lifeCycles().isSsm(lcIdx)) && (recordManagerStats || recordRequestStats))
             {
-                bool const changed = mPendingStats.recordAllocationRange(lcIdx, lastOrdinal, lastOrdinal + 1,
+                bool const changed = mPendingStats.recordAllocationRange(lcIdx, sourceOrdinal, sourceOrdinal + 1,
                     /*beamWidth=*/1, /*countAsMissed=*/!hasPartialReuseSource, /*countAsGeneration=*/false,
                     recordManagerStats, recordRequestStats);
                 if (changed)
@@ -877,8 +1005,8 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
             }
             else
             {
-                targetBp = &mBlocks[lastOrdinal].pages[beamIdx][lcIdx];
-                blockOrdinal = lastOrdinal;
+                blockOrdinal = *deferredOrdinals[lcIdx];
+                targetBp = &mBlocks[blockOrdinal].pages[beamIdx][lcIdx];
             }
 
             auto newPage = makeShared<UncommittedPage>(*this, blockOrdinal, lcIdx, kHotLevel, beamIdx);
@@ -902,9 +1030,10 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     {
         for (auto const& [lc, byLevel] : optionalReusedByLevel)
         {
-            int const reused = static_cast<int>(countsByLevelTotal(byLevel.full));
+            int const full = static_cast<int>(countsByLevelTotal(byLevel.full));
+            int const partial = static_cast<int>(countsByLevelTotal(byLevel.partial));
             if (mPendingStats.recordReuse(
-                    lc, reused, 0, byLevel, _shouldRecordManagerStats(), _shouldRecordRequestStats()))
+                    lc, full, partial, byLevel, _shouldRecordManagerStats(), _shouldRecordRequestStats()))
             {
                 mManager->markStatsDirty(id);
             }
@@ -927,11 +1056,13 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     mOptionalCandidates.clear();
     // Deferred copies survive a failed decode admission and must not be repeated on retry.
     mPartialCopyRetentionHolds.clear();
+    mOptionalPartialCopyRetentionHolds.clear();
     // A new cache is SUSPENDED until this resume() activates it, so only one that had
     // already resumed counts as a preemption recovery.
     bool const firstActivation = mNeverResumed;
     mNeverResumed = false;
     mStatus = Status::ACTIVE;
+    mResumeAfterSleep = false;
     if (!firstActivation && _shouldRecordStats())
     {
         mManager->recordRequestResumed();
@@ -943,6 +1074,10 @@ bool KvCache::prefetch(CacheLevel target)
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
+    if (mStatus == Status::UNMATERIALIZED)
+    {
+        throw LogicError("Cannot prefetch while cache memory is released");
+    }
     TLLM_CHECK_DEBUG(mStatus == Status::SUSPENDED);
     auto& storageMgr = mManager->storage();
     CacheLevel const numTiers = storageMgr.numCacheLevels();
@@ -978,7 +1113,7 @@ bool KvCache::prefetch(CacheLevel target)
             for (auto const& page : pagesByDestination[destination])
                 allPages.at(page->lifeCycle).at(page->cacheLevel).push_back(page);
 
-            int64_t const diskBlocksMigrated = storageMgr.prefetch(destination, allPages);
+            int64_t const diskBlocksMigrated = storageMgr.prefetch(destination, allPages, localityDomainId());
             if (diskBlocksMigrated > 0 && _shouldRecordManagerStats())
                 mManager->recordDiskPrefetchBlocks(diskBlocksMigrated);
         }
@@ -1040,6 +1175,120 @@ void KvCache::suspend()
     }
 }
 
+void KvCache::releaseMemory()
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = mManager->lockExclusive();
+    TLLM_CHECK_WITH_INFO(mStatus == Status::SUSPENDED && numCommittedTokens() == 0,
+        "Releasing cache pages requires a suspended cache with no committed tokens");
+    stopCommitting();
+    mOptionalCandidates.clear();
+    for (auto const& ap : _activePages())
+    {
+        auto& bp = ap.ordinal == kBadBlockOrdinal ? mSsmBlocks[ap.beamIdx][ap.lcId]
+                                                  : mBlocks[ap.ordinal].pages[ap.beamIdx][ap.lcId];
+        auto const page = blockPageGetPage(bp);
+        TLLM_CHECK_DEBUG(page && !page->isCommitted());
+        bp = UnmaterializedPage{page->cacheLevel};
+    }
+    mStatus = Status::UNMATERIALIZED;
+    TLLM_CHECK_DEBUG(_checkSanity());
+}
+
+void KvCache::materializeMemory(std::vector<KvCache*> const& caches)
+{
+    KVCM2_API_GUARD();
+    if (caches.empty())
+    {
+        return;
+    }
+    auto const apiLock = caches.front()->mManager->lockExclusive();
+    auto& storage = caches.front()->mManager->storage();
+    TypedVec<CacheLevel, TypedVec<LifeCycleId, SlotCount>> counts(
+        storage.numCacheLevels(), TypedVec<LifeCycleId, SlotCount>(storage.numLifeCycles(), 0));
+
+    struct ReleasedPage
+    {
+        KvCache* cache;
+        ActivePage descriptor;
+        BlockPage* target;
+    };
+
+    std::vector<ReleasedPage> released;
+    for (auto* cache : caches)
+    {
+        TLLM_CHECK_WITH_INFO(cache->mStatus == Status::UNMATERIALIZED, "Cache pages have not been released");
+        for (auto const& ap : cache->_activePages())
+        {
+            auto& bp = ap.ordinal == kBadBlockOrdinal ? cache->mSsmBlocks[ap.beamIdx][ap.lcId]
+                                                      : cache->mBlocks[ap.ordinal].pages[ap.beamIdx][ap.lcId];
+            ++counts[std::get<UnmaterializedPage>(bp).level][ap.lcId];
+            released.push_back({cache, ap, &bp});
+        }
+    }
+
+    struct PendingPage
+    {
+        BlockPage* target;
+        SharedPtr<PageHolder> holder;
+    };
+
+    std::vector<PendingPage> pending;
+    pending.reserve(released.size());
+    // Cold initialization borrows a hot slot, so finish it for every cache before allocating hot pages.
+    for (CacheLevel level{storage.numCacheLevels()}; level > kHotLevel;)
+    {
+        --level;
+        auto slots = storage.newSlots(level, counts[level]);
+        auto releaseSlots = FuncGuard(
+            [&]()
+            {
+                for (LifeCycleId lc{0}; lc < slots.size(); ++lc)
+                {
+                    for (auto& slot : slots[lc])
+                    {
+                        if (slot.hasValidSlot())
+                        {
+                            storage.releaseSlot(lc, level, std::move(slot));
+                        }
+                    }
+                }
+            });
+        for (auto const& entry : released)
+        {
+            if (std::get<UnmaterializedPage>(*entry.target).level != level)
+            {
+                continue;
+            }
+            auto const& ap = entry.descriptor;
+            auto& slot = slots[ap.lcId].back();
+            if (level != kHotLevel)
+            {
+                storage.initializeColdSlot(ap.lcId, level, slot);
+            }
+            auto page = makeShared<UncommittedPage>(*entry.cache, ap.ordinal, ap.lcId, level, ap.beamIdx);
+            page->setSlot(slot);
+            pending.push_back({entry.target, page->hold()});
+            slots[ap.lcId].pop_back();
+        }
+    }
+    // Publish only after allocation and eviction registration succeed. Temporary holders remove
+    // their eviction entries and release their slots on failure, leaving every placeholder intact.
+    for (auto const& entry : pending)
+    {
+        storage.scheduleForEviction(*entry.holder->page);
+    }
+    for (auto& entry : pending)
+    {
+        *entry.target = std::move(entry.holder);
+    }
+    for (auto* cache : caches)
+    {
+        cache->mStatus = Status::SUSPENDED;
+        TLLM_CHECK_DEBUG(cache->_checkSanity());
+    }
+}
+
 void KvCache::close()
 {
     // Disposal, not work -- see KvCacheManager::shutdown(), including why the latch is read under
@@ -1096,8 +1345,10 @@ void KvCache::close()
         {
             _invalidateBasePageIndices(numBlocks);
         }
+        mGroupHistoryLengths.clear();
     }
     mStatus = Status::CLOSED;
+    mClosed.store(true, std::memory_order_release);
     _onPageStorageChanged();
     mManager->unregisterKvCache(this);
 }
@@ -1264,7 +1515,8 @@ void KvCache::_recordMigratedSlots(
 
 void KvCache::_recordDroppedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
 {
-    if (!_shouldRecordManagerStats() || pages.empty())
+    if (!_shouldRecordManagerStats() || pages.empty()
+        || mManager->storage().cacheTier(cacheLevel) != CacheTier::HOST_MEM)
     {
         return;
     }
@@ -1338,6 +1590,7 @@ void KvCache::_clearBlocks(bool keepPageIndices)
 {
     mPendingSsmSnapshot.reset();
     mPartialCopyRetentionHolds.clear();
+    mOptionalPartialCopyRetentionHolds.clear();
     // Drop last block first (mirrors Python: while self._blocks: self._blocks.pop()).
     while (!mBlocks.empty())
     {
@@ -1391,7 +1644,7 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
         Slot newSlot;
         try
         {
-            auto slots = storageMgr.newSlotsForPoolGroup(lvl, pgIdx, 1);
+            auto slots = storageMgr.newSlotsForPoolGroup(lvl, pgIdx, 1, {}, {}, localityDomainId());
             newSlot = std::move(slots[0]);
         }
         catch (OutOfPagesError const&)
@@ -1603,10 +1856,8 @@ void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, 
     std::vector<LifeCycleId> attachedLcs;
     for (auto const& [lcIdx, attn] : mManager->lifeCycles().attentionLifeCycles())
     {
-        // REQUIRED attaches every partial block; SINK_REQUIRED_ONLY only a partial sink block.
-        bool const requiredSink
-            = attn->reusePolicy == ReusePolicy::SINK_REQUIRED_ONLY && ordinal < BlockOrdinal{attn->numSinkBlocks};
-        if (!requiresPrefixCoverage(*attn) && !requiredSink)
+        // Publish partial pages for REQUIRED, OPTIONAL, and SINK_REQUIRED_ONLY reuse.
+        if (isPrivateLifeCycle(*attn))
         {
             continue;
         }
@@ -1649,10 +1900,14 @@ void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, 
 // resize
 // ---------------------------------------------------------------------------
 
-bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLength)
+bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLength, bool completeOptionalRecovery)
 {
     KVCM2_API_GUARD();
     auto const lock = mManager->lockExclusive();
+    if (mStatus == Status::UNMATERIALIZED)
+    {
+        throw LogicError("Cannot resize while cache memory is released");
+    }
     TLLM_CHECK_DEBUG(mStatus == Status::ACTIVE);
     TLLM_CHECK_DEBUG(mBlocks.size() == BlockOrdinal{divUp(mCapacity, mTokensPerBlock)});
 
@@ -1686,8 +1941,12 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
             {
                 continue;
             }
-            int const unitTokens = mTokensPerBlock / mManager->sparseCacheUnitsPerPage(lc);
+            int const unitTokens = mManager->sparseCacheUnitTokens(lc);
             crosses = std::min(newHist, mCapacity) / unitTokens > mHistoryLength / unitTokens;
+            if (mManager->sparseCacheIncludesPartialUnits(lc))
+            {
+                crosses = std::min(newHist, mCapacity) > mHistoryLength;
+            }
         }
         if (crosses)
         {
@@ -1709,6 +1968,8 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
         TLLM_CHECK_WITH_INFO(!bound.has_value() || newCap - newHist <= *bound,
             "capacity - history_length exceeds what the sparse cache can hold in flight");
     }
+
+    bool const advanceGroupHistory = !mGroupHistoryLengths.empty() && completeOptionalRecovery;
 
     // Scratch reuse: enforce constraint.
     bool enableScratch = mEnableSwaScratchReuse;
@@ -1738,6 +1999,13 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                 }
             }
         }
+        if (advanceGroupHistory)
+        {
+            auto backupHolders = _unlockStaleBlocks(newHist, /*advanceGroupHistory=*/true);
+            mGroupHistoryLengths.clear();
+            for (auto const& backup : backupHolders)
+                backup.holder->page->claimRetention(std::nullopt, std::nullopt);
+        }
         _subtractPendingAllocationRange(newNumBlocks, mBlocks.size());
         {
             auto scope = recordEventScope();
@@ -1760,7 +2028,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
     }
 
     bool const recordGenerationAllocStats = mGenerationAllocReady && newCap > mCapacity;
-    if (!enableScratch && _canShortcutCapacity(newCap) && _canShortcutHistoryLength(newHist))
+    if (!advanceGroupHistory && !enableScratch && _canShortcutCapacity(newCap) && _canShortcutHistoryLength(newHist))
     {
         mCapacity = newCap;
         _publishHistoryLength(newHist);
@@ -1785,7 +2053,16 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
 
     _checkPageIndexBufferCapacity(newNumBlocks);
 
-    auto backupHolders = _unlockStaleBlocks(newHist);
+    auto backupHolders = _unlockStaleBlocks(newHist, advanceGroupHistory);
+    TypedVec<LifeCycleId, int> oldGroupHistories;
+    if (advanceGroupHistory)
+        oldGroupHistories = std::exchange(mGroupHistoryLengths, {});
+    auto restoreGroupHistories = FuncGuard(
+        [&]()
+        {
+            if (advanceGroupHistory)
+                mGroupHistoryLengths = std::move(oldGroupHistories);
+        });
 
     if (newNumBlocks < oldNumBlocks)
     {
@@ -1854,7 +2131,8 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                 DropRecorder const dropRecorder
                     = [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
                 { _recordDroppedPages(pages, cacheLevel); };
-                newSlots = mManager->storage().newGpuSlots(allocCounts, migrationRecorder, dropRecorder);
+                newSlots
+                    = mManager->storage().newGpuSlots(allocCounts, migrationRecorder, dropRecorder, localityDomainId());
             }
             catch (OutOfPagesError const&)
             {
@@ -2012,6 +2290,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
         // Leaving the attention window ends the retention interval without changing priority.
         backup.holder->page->claimRetention(std::nullopt, std::nullopt);
     }
+    restoreGroupHistories.cancel();
     mCapacity = newCap;
     _publishHistoryLength(newHist);
     _refreshGenerationAllocReady();
@@ -2031,11 +2310,12 @@ void KvCache::setCapacity(int cap)
         throw OutOfPagesError("Not enough pages in GPU memory");
 }
 
-void KvCache::setHistoryLength(int hist)
+void KvCache::setHistoryLength(int historyLength)
 {
-    bool success = resize(std::nullopt, hist);
-    TLLM_CHECK(success);
-    (void) success;
+    if (!mGroupHistoryLengths.empty())
+        throw LogicError("Pending OPTIONAL recovery requires resize() to explicitly preserve or complete recovery");
+    if (!resize(std::nullopt, historyLength))
+        throw OutOfPagesError("Not enough pages to advance history");
 }
 
 bool KvCache::_canShortcutCapacity(int newCap) const
@@ -2108,6 +2388,10 @@ void KvCache::setBeamWidth(BeamIndex beamWidth)
         return;
     if (mStatus == Status::CLOSED)
         throw LogicError("Cannot change beam_width after close()");
+    if (mStatus == Status::UNMATERIALIZED)
+    {
+        throw LogicError("Cannot change beam_width while cache memory is released");
+    }
     auto const apiLock = mManager->lockExclusive();
     if (mManager->enablePartialCommit())
         throw AssertionError("beam_width changes are not supported with partial commit");
@@ -2199,7 +2483,7 @@ void KvCache::_appendBeams(BeamIndex oldBeamWidth, BeamIndex newBeamWidth)
               CacheLevel dstLevel) { _recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
     DropRecorder const dropRecorder = [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
     { _recordDroppedPages(pages, cacheLevel); };
-    auto newSlots = storage.newGpuSlots(slotCounts, migrationRecorder, dropRecorder);
+    auto newSlots = storage.newGpuSlots(slotCounts, migrationRecorder, dropRecorder, localityDomainId());
 
     // Page-index rows must exist before locking the copied pages because lock()
     // immediately publishes the page index through updateBasePageIndex().
@@ -2285,13 +2569,19 @@ void KvCache::_appendBeams(BeamIndex oldBeamWidth, BeamIndex newBeamWidth)
 
 HalfOpenRange<BlockOrdinal> KvCache::_getStaleRange(int historyLength, LifeCycle const& lc) const
 {
+    if (!mGroupHistoryLengths.empty())
+    {
+        auto const group = mManager->lifeCycles().getId(lc);
+        if (_recoversGroup(group))
+            historyLength = std::min(historyLength, mGroupHistoryLengths[group]);
+    }
     return kv_cache_manager_v2::getStaleRange(lc, historyLength, mTokensPerBlock);
 }
 
-std::vector<KvCache::StaleBackup> KvCache::_unlockStaleBlocks(int newHistoryLength)
+std::vector<KvCache::StaleBackup> KvCache::_unlockStaleBlocks(int newHistoryLength, bool advanceGroupHistory)
 {
     std::vector<StaleBackup> ret;
-    if (newHistoryLength == mHistoryLength)
+    if (newHistoryLength == mHistoryLength && !advanceGroupHistory)
         return ret;
 
     auto scope = recordEventScope();
@@ -2310,7 +2600,8 @@ std::vector<KvCache::StaleBackup> KvCache::_unlockStaleBlocks(int newHistoryLeng
             continue;
 
         auto oldRange = _getStaleRange(mHistoryLength, lc);
-        auto newRange = _getStaleRange(newHistoryLength, lc);
+        auto newRange = advanceGroupHistory ? getStaleRange(lc, newHistoryLength, mTokensPerBlock)
+                                            : _getStaleRange(newHistoryLength, lc);
 
         BlockOrdinal unlockStart = std::max(oldRange.end, newRange.beg);
         BlockOrdinal unlockEnd = std::min(mBlocks.size(), newRange.end);
@@ -2323,7 +2614,9 @@ std::vector<KvCache::StaleBackup> KvCache::_unlockStaleBlocks(int newHistoryLeng
             // aligned checkpoint. Keep its entire live window until publication.
             int const alignedEnd = newHistoryLength / mTokensPerBlock * mTokensPerBlock;
             bool const keepAlignedCheckpoint = allowsCheckpoint(alc) && ord < BlockOrdinal{alignedEnd / mTokensPerBlock}
-                && !_getStaleRange(alignedEnd, lc).contains(ord);
+                && !(advanceGroupHistory ? getStaleRange(lc, alignedEnd, mTokensPerBlock)
+                                         : _getStaleRange(alignedEnd, lc))
+                        .contains(ord);
             bool holdForCommit = !isPrivateLifeCycle(alc) && (!mManager->commitMinSnapshot() || keepAlignedCheckpoint)
                 && !isCommitted && (mCommitState == CommitState::ALLOWED);
 
@@ -2715,8 +3008,12 @@ void KvCache::_commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
     }
 
     // Update history before mutating the committed-token state so an invalid growth leaves commit() retryable.
-    if (mCommitState != CommitState::VIRTUAL_STOP && mHistoryLength < numCommitted)
-        setHistoryLength(numCommitted);
+    if (mCommitState != CommitState::VIRTUAL_STOP
+        && (mHistoryLength < numCommitted || (mHistoryLength == numCommitted && !mGroupHistoryLengths.empty())))
+    {
+        if (!resize(std::nullopt, numCommitted, /*completeOptionalRecovery=*/true))
+            throw OutOfPagesError("Not enough pages to advance history");
+    }
 
     // Append tokens to committed list.
     mCommittedTokens.insert(mCommittedTokens.end(), tokens.begin(), tokens.end());
@@ -3469,6 +3766,12 @@ bool KvCache::_checkSanity() const
                 bool const requiredSink = attn && attn->reusePolicy == ReusePolicy::SINK_REQUIRED_ONLY
                     && ordinal < BlockOrdinal{attn->numSinkBlocks};
                 bool const isPrivate = !requiresPrefixCoverage(lcs[lc]) && !requiredSink;
+                if (mNeverResumed && _recoversGroup(lc)
+                    && ordinal >= BlockOrdinal{divUp(mGroupHistoryLengths[lc], mTokensPerBlock)})
+                {
+                    TLLM_CHECK_DEBUG(blockPageIsNull(bp));
+                    continue;
+                }
                 if (_needsFreshPrefixPages(lc) && mNeverResumed && !requiredSink)
                 {
                     TLLM_CHECK_DEBUG(blockPageIsNull(bp));
@@ -3499,6 +3802,10 @@ bool KvCache::_checkSanity() const
                 {
                     TLLM_CHECK_DEBUG(scratchRange.contains(ordinal));
                 }
+                else if (mStatus == Status::UNMATERIALIZED)
+                {
+                    TLLM_CHECK_DEBUG(std::holds_alternative<UnmaterializedPage>(bp));
+                }
                 else
                 {
                     // A prior speculative reservation can retain a normal page
@@ -3509,7 +3816,7 @@ bool KvCache::_checkSanity() const
                         && ((mStatus == Status::ACTIVE) == std::holds_alternative<SharedPageLock>(bp)));
                 }
 
-                if (!blockPageIsNull(bp))
+                if (!blockPageIsNull(bp) && mStatus != Status::UNMATERIALIZED)
                 {
                     auto page = blockPageGetPage(bp);
                     auto const* attention = std::get_if<AttnLifeCycle>(&lcs[lc]);
@@ -3534,6 +3841,11 @@ bool KvCache::_checkSanity() const
         for (BeamIndex bi{0}; bi < mBeamWidth; ++bi)
         {
             auto const& bp = mSsmBlocks[bi][lcId];
+            if (mStatus == Status::UNMATERIALIZED)
+            {
+                TLLM_CHECK_DEBUG(mNeverResumed ? blockPageIsNull(bp) : std::holds_alternative<UnmaterializedPage>(bp));
+                continue;
+            }
             if (!blockPageIsNull(bp))
             {
                 if (mNeverResumed)

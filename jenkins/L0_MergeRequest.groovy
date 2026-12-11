@@ -52,116 +52,31 @@ SCAN_ROOT = "scan"
 ARTIFACT_PATH = env.artifactPath ? env.artifactPath : "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/${BUILD_NUMBER}"
 UPLOAD_PATH = env.uploadPath ? env.uploadPath : "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/${BUILD_NUMBER}"
 
-// Build artifacts (build_info.txt, packaged builds, waive_list/) are published to the
-// primary location and read from it first; LLM_ARTIFACTS_PRIMARY ("aws", the default, or "urm")
-// selects it. Reads fall back to the other location only when a file is absent.
-LLM_ARTIFACTS_LOCATIONS = [
-    aws: [root: "https://artifactory.nvidia.com/artifactory", repo: "sw-tensorrt-llm-generic-local"],
-    urm: [root: "https://urm.nvidia.com/artifactory", repo: "sw-tensorrt-generic"],
-]
-
-def llmArtifactsPrimary()
-{
-    def primary = env.LLM_ARTIFACTS_PRIMARY ?: "aws"
-    if (!(primary in ["aws", "urm"])) {
-        error("LLM_ARTIFACTS_PRIMARY must be 'aws' or 'urm', not '${primary}'")
-    }
-    return primary
-}
-
-def llmArtifactsLayoutPath(String legacyPath)
-{
-    def layoutPath = legacyPath.replaceFirst(/^sw-tensorrt-generic(-local)?\//, "")
-    if (!layoutPath.startsWith("llm-artifacts/")) {
-        error("Not an llm-artifacts path: ${legacyPath}")
-    }
-    return layoutPath
-}
-
-def llmArtifactsRepoPath(String location, String legacyPath)
-{
-    return "${LLM_ARTIFACTS_LOCATIONS[location].repo}/${llmArtifactsLayoutPath(legacyPath)}"
-}
-
-def llmArtifactsUrl(String location, String legacyPath)
-{
-    return "${LLM_ARTIFACTS_LOCATIONS[location].root}/${llmArtifactsRepoPath(location, legacyPath)}"
-}
-
-// The host name of a location.
-def llmArtifactsHost(String location)
-{
-    return LLM_ARTIFACTS_LOCATIONS[location].root.replaceFirst(/^[a-z]+:\/\//, "").replaceFirst(/[:\/].*$/, "")
-}
-
-// The link to an output that people open in a browser. artifactory.nvidia.com answers a direct
-// link from a browser with a password prompt, so its links open the native browser, which signs
-// people in with the company sign-in; urm serves direct links.
-def llmArtifactsBrowseUrl(String location, String legacyPath)
-{
-    if (location == "aws") {
-        return "https://${llmArtifactsHost('aws')}/ui/native/${llmArtifactsRepoPath('aws', legacyPath)}"
-    }
-    return llmArtifactsUrl(location, legacyPath)
-}
+// Everything under llm-artifacts/ is published to and read from artifactory.nvidia.com alone, the
+// location that the shared library names "aws". The library holds the locations and maps the
+// legacy paths above to them (trtllm_utils.llmArtifacts*); the read helper,
+// jenkins/scripts/fetch_build_artifact.sh, maps them the same way.
 
 // Credential with which the read helper reads from artifactory.nvidia.com: the publishing
-// credential, the one the pipelines publish build artifacts and test results with.
-LLM_ARTIFACTS_CREDENTIALS_ID = "aws-artifactory-credentials"
+// credential, the one the pipelines publish build artifacts and test results with and that
+// trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc.
+LLM_ARTIFACTS_CREDENTIALS_ID = trtllm_utils.llmArtifactsLocation("aws").credential
 
-// Writes a netrc for artifactory.nvidia.com with LLM_ARTIFACTS_CREDENTIALS_ID, readable only by its
-// owner. The shell's printf builtin moves the secret from the bound variables into the file, so it
-// never appears on a command line or in the trace. Callers remove the file in a finally block.
-def writeArtifactoryNetrc(String netrcPath)
+// The exit status of jenkins/scripts/read_test_results.sh when a listing failed or a name could
+// not be read.
+READ_INCOMPLETE = 1
+// The names of the archives under test-results/ that hold a stage attempt's results: its final
+// archive and its checkpoint. An extended regular expression, as read_test_results.sh takes it.
+TEST_RESULT_ARCHIVE_ERE = '^results-.*\\.tar\\.gz$'
+
+// The upload target of a folder of this run's outputs, such as "test-results".
+def testResultsDirTarget(String directory)
 {
-    withCredentials([usernamePassword(credentialsId: LLM_ARTIFACTS_CREDENTIALS_ID,
-            usernameVariable: 'ARTIFACTORY_USER', passwordVariable: 'ARTIFACTORY_PASSWORD')]) {
-        withEnv(["ARTIFACTORY_NETRC=${netrcPath}"]) {
-            sh(label: "Write Artifactory netrc", script: '''
-                set +x
-                umask 077
-                printf 'machine artifactory.nvidia.com login %s password %s\\n' "$ARTIFACTORY_USER" "$ARTIFACTORY_PASSWORD" > "$ARTIFACTORY_NETRC"
-            ''')
-        }
-    }
+    return "${trtllm_utils.llmArtifactsRepoPath('aws', UPLOAD_PATH)}/${directory}/"
 }
 
-// Exit codes of jenkins/scripts/fetch_build_artifact.sh that this pipeline acts on, by the
-// names the helper gives them. tests/unittest/scripts/test_fetch_build_artifact.py checks
-// that they match.
-FETCH_ABSENT = 2
-FETCH_REJECTED = 3
-FETCH_TRANSFER_FAILED = 4
-
-// readRunTestResults stops reading after this many reads in a row are rejected or fail in transfer.
-TEST_RESULT_READ_FAILURES_BEFORE_STOP = 3
-
-// Where test results go. While urm is in service, everything under test-results/ is published to
-// urm, the required copy, and replicated to aws whenever aws is the primary location; during a
-// rollback to urm there is no replica. rerun_reports/ and cbts-coverage/ go to the primary alone.
-// This function alone decides the targets of a test-results/ output: the locations in upload
-// order, where a failed upload to the required one fails a step as it always has, and a failed
-// upload to a replica marks only the stage unstable. jenkins/scripts/fetch_build_artifact.sh
-// relies on urm coming first: while urm is the primary, it asks urm alone about test results.
-def testResultTargets(String primary)
-{
-    if (primary == "aws") {
-        return [[location: "urm", replica: false], [location: "aws", replica: true]]
-    }
-    return [[location: "urm", replica: false]]
-}
-
-// The upload target of a folder of this run's outputs, such as "test-results", on a location.
-def testResultsDirTarget(String location, String directory)
-{
-    if (location == "aws") {
-        return "${llmArtifactsRepoPath('aws', UPLOAD_PATH)}/${directory}/"
-    }
-    return "${UPLOAD_PATH}/${directory}/"
-}
-
-// Marks the current stage UNSTABLE and leaves the build result alone, as every step that only
-// loses a copy or a read of test results does.
+// Marks the current stage UNSTABLE and leaves the build result alone, as the steps that fail to
+// read a run's test results do.
 def markStageUnstable(String reason)
 {
     catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
@@ -169,40 +84,11 @@ def markStageUnstable(String reason)
     }
 }
 
-// Uploads filePattern to a folder of this run's outputs, such as "test-results", on each of
-// targets in order (see testResultTargets). The required target's upload fails the step when
-// requiredFailureFails, and then no replica is tried; otherwise its failure is logged. A replica's
-// failure is logged with the link to the required copy, when that upload succeeded, and marks the
-// stage unstable. Returns the locations that received the file.
-def uploadTestResult(String filePattern, String directory, List targets, boolean requiredFailureFails = true)
+// Uploads filePattern to a folder of this run's outputs, such as "test-results". A failed upload
+// fails the step.
+def uploadTestResult(String filePattern, String directory)
 {
-    def name = filePattern.tokenize("/")[-1]
-    def required = targets.find { !it.replica }
-    def uploaded = []
-    for (target in targets) {
-        try {
-            trtllm_utils.uploadArtifacts(filePattern, testResultsDirTarget(target.location, directory), target.location)
-            uploaded << target.location
-        } catch (InterruptedException e) {
-            throw e
-        } catch (Exception e) {
-            if (!target.replica && requiredFailureFails) {
-                throw e
-            }
-            if (target.replica) {
-                def requiredCopy = "the ${required.location} upload failed too"
-                if (required.location in uploaded) {
-                    requiredCopy = "${required.location} copy: " +
-                        llmArtifactsUrl(required.location, "${UPLOAD_PATH}/${directory}/${name}")
-                }
-                echo "[test-results] replica upload of ${name} to ${llmArtifactsHost(target.location)} failed; ${requiredCopy}"
-                markStageUnstable("Replica upload of ${name} to ${llmArtifactsHost(target.location)} failed: ${e}")
-            } else {
-                echo "[test-results] upload of ${name} to ${target.location} failed (non-fatal): ${e}"
-            }
-        }
-    }
-    return uploaded
+    trtllm_utils.uploadArtifacts(filePattern, testResultsDirTarget(directory), "aws")
 }
 
 // GitLab project id for TRT-LLM repo, used to set GitLab status. Only needed when triggering by timer or by hand.
@@ -218,14 +104,14 @@ def getContainerURIs()
 {
     // available tags can be found in: https://artifactory.nvidia.com/artifactory/sw-tensorrt-llm-docker-local/tensorrt-llm/
     // [base_image_name]-[arch]-[os](-[python_version])-[trt_version]-[torch_install_type]-[stage]-[date]-[mr_id]
-    tagProps = readProperties file: "${LLM_ROOT}/jenkins/current_image_tags.properties", interpolate: true
-    uris = [:]
-    keys = [
+    def tagProps = readProperties file: "${LLM_ROOT}/jenkins/current_image_tags.properties", interpolate: true
+    def uris = [:]
+    def keys = [
         "LLM_DOCKER_IMAGE",
         "LLM_SBSA_DOCKER_IMAGE",
         "LLM_SBSA_WHEEL_DOCKER_IMAGE",
-        "LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE",
-        "LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"
+        "LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE",
+        "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE"
     ]
     for (key in keys) {
         uris[key] = tagProps[key]
@@ -242,6 +128,7 @@ RELEASE_CHECK_CHOICE = env.releaseCheckChoice ? env.releaseCheckChoice : STAGE_C
 BUILD_CHECK_CHOICE = env.buildCheckChoice ? env.buildCheckChoice : STAGE_CHOICE_NORMAL
 X86_TEST_CHOICE = env.x86TestChoice ? env.x86TestChoice : STAGE_CHOICE_NORMAL
 SBSA_TEST_CHOICE = env.SBSATestChoice ? env.SBSATestChoice : STAGE_CHOICE_NORMAL
+OSS_COMPLIANCE_CHECK_CHOICE = env.ossComplianceCheckChoice ? env.ossComplianceCheckChoice : STAGE_CHOICE_NORMAL
 
 // "Fail Fast" feature is enabled by default for the pre-merge pipeline.
 // "Fail Fast" feature is always disabled for the post-merge pipeline.
@@ -258,7 +145,7 @@ def trimForStageList(stageNameList)
     if (stageNameList == null) {
         return null
     }
-    trimedList = []
+    def trimedList = []
     stageNameList.each { stageName ->
         trimedList.add(stageName.trim().replaceAll('\\\\', ''))
     }
@@ -338,7 +225,7 @@ def CBTS_COVERAGE = "cbts_coverage"
 def DISABLE_CBTS = "disable_cbts"
 @Field
 def INFRA_DRY_RUN = "infra_dry_run"
-// Kill switch for CBTS per-test coverage; official post-merge pipeline only, single-GPU stages only in Phase 1.
+// CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
 // Version-controlled Tier 2 application policy. Coverage decisions are evaluated
@@ -439,9 +326,13 @@ def TRTLLM_VERSION_OVERRIDE = "trtllm_version_override"
 @Field
 def RUN_MODE = "run_mode"
 @Field
+def CHANGED_FILE_LIST_FETCH_FAILED = "changed_file_list_fetch_failed"
+@Field
 def BUILD_BRANCH = "build_branch"
 @Field
 def MAINTENANCE_ENTRIES = "maintenance_entries"
+@Field
+def STORED_WHEEL_BUILD = "stored_wheel_build"
 @Field
 def BOLT_CONSUME_BUILD = "bolt_consume_build"
 // The one BOLT profile bundle every consumer in this pipeline applies. Resolved
@@ -477,9 +368,9 @@ def BOLT_PRODUCER_TRIPLE = "aarch64-linux-gnu"
 // independent questions, and answering the second from the first made the
 // x86_64 path behave differently depending on whether the pin happened to
 // resolve -- an unresolvable pin is non-fatal by design, so x86_64 would then
-// go on to stage llvm-bolt and request a bundle that does not exist before
-// giving up. Both consumers are launched for both architectures off this one
-// map, so the scope has to travel with it.
+// go on to request a bundle that does not exist before giving up. Both
+// consumers are launched for both architectures off this one map, so the scope
+// has to travel with it.
 //
 // Adding a triple here also needs a per-triple pin: BOLT_PROFILE_REF names one
 // bundle under one promote directory, so a second architecture reading it would
@@ -494,10 +385,6 @@ def JOB_TYPE = "job_type"
 // apply consistent stage scheduling; null otherwise.
 @Field
 def POST_MERGE_BUILD_NUMBER = "post_merge_build_number"
-// The primary location of build artifacts (see llmArtifactsPrimary), passed to every child job.
-// Child jobs run on other Jenkins controllers, whose own LLM_ARTIFACTS_PRIMARY can differ.
-@Field
-def LLM_ARTIFACTS_PRIMARY_KEY = "llm_artifacts_primary"
 // Release scripts repository (nspect.py, kitmaker_wheel.py) as [url: ..., commit: ...],
 // resolved once in setupPipelineEnvironment from the TRTLLM_RELEASE_REPO credential and
 // jenkins/ci_versions.properties.
@@ -512,6 +399,7 @@ def globalVars = [
     (TARGET_BRANCH): gitlabParamsFromBot.get('target_branch', 'main'),
     (TRTLLM_VERSION_OVERRIDE): null,
     (RUN_MODE): runMode,
+    (CHANGED_FILE_LIST_FETCH_FAILED): false,
     (MAINTENANCE_ENTRIES): [reason: "", patterns: []],
     (RELEASE_TARGET): runMode == "nightly_release" ?
         normalizeReleaseTargets(gitlabParamsFromBot.get(RELEASE_TARGET, null)) : [],
@@ -540,6 +428,15 @@ globalVars[BOLT_CONSUME_BUILD] = resolveBoltConsume(
         gitlabParamsFromBot.get(BOLT_CONSUME, false).toString() == "true"),
     globalVars[TARGET_BRANCH],
     globalVars[BOLT_PUBLISH_VARIANT])
+// Builds for bot-triggered GitHub PR runs pack the wheel without compression. That
+// wheel reaches the test stages only inside the build tarball, which is compressed as
+// a whole, so deflating the wheel as well only slows the build. This is opt-in, so
+// every other run type -- post-merge, nightly release, image builds and any type added
+// later -- keeps the default for a wheel that may leave the pipeline. A PR run that
+// requests an image build keeps it too, because the image installs the wheel.
+globalVars[STORED_WHEEL_BUILD] = globalVars[GITHUB_PR_API_URL] ?
+    (!imageBuildRequested && !isBoltReleasePipeline() &&
+        !(env.JOB_NAME ==~ /.*BuildDockerImageSanityTest.*/)) : false
 if (runMode == "nightly_release") {
     globalVars[TRTLLM_VERSION_OVERRIDE] = params.version
 }
@@ -558,7 +455,7 @@ boolean enableUpdateGitlabStatus =
     testFilter[TEST_BACKEND] == null
 
 
-def createKubernetesPodConfig(image, type, arch = "amd64")
+def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
 {
     def targetCould = "kubernetes-cpu"
     def selectors = """
@@ -567,8 +464,10 @@ def createKubernetesPodConfig(image, type, arch = "amd64")
     def containerConfig = ""
     def nodeLabelPrefix = ""
 
-    def archSuffix = arch == "arm64" ? "arm" : "amd"
-    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/custom_jnlp_images_${archSuffix}_linux:jdk17"
+    def jnlpImageName = arch == "arm64" ?
+        "custom_jnlp_images_arm_linux:jdk17" :
+        "custom_jnlp_images_amd_linux:jdk17-java4shell-fix"
+    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/${jnlpImageName}"
 
     switch(type)
     {
@@ -662,7 +561,7 @@ def createKubernetesPodConfig(image, type, arch = "amd64")
         """.stripIndent(),
     ]
 
-    return podConfig
+    return ciNodePolicy.apply(podConfig, [pipeline: "L0_MergeRequest", stage: stageName])
 }
 
 def echoNodeAndGpuInfo(pipeline, stageName)
@@ -670,6 +569,19 @@ def echoNodeAndGpuInfo(pipeline, stageName)
     String hostNodeName = sh(script: 'echo $HOST_NODE_NAME', returnStdout: true)
     String gpuUuids = pipeline.sh(script: "nvidia-smi -q | grep \"GPU UUID\" | awk '{print \$4}' | tr '\n' ',' || true", returnStdout: true)
     pipeline.echo "HOST_NODE_NAME = ${hostNodeName} ; GPU_UUIDS = ${gpuUuids} ; STAGE_NAME = ${stageName}"
+}
+
+// Checks LLM_REPO out into LLM_ROOT with LFS files left as pointers, for pods that
+// read only scripts, configs, test lists and Python sources. GitSCM runs git in the
+// jnlp container; these are the settings `git lfs install --skip-smudge` writes, so
+// an LFS filter installed in that image cannot download the objects during checkout.
+def checkoutSourceWithoutLfs(String ref)
+{
+    container("jnlp") {
+        sh "git config --global filter.lfs.smudge 'git-lfs smudge --skip -- %f'"
+        sh "git config --global filter.lfs.process 'git-lfs filter-process --skip'"
+    }
+    trtllm_utils.checkoutSource(LLM_REPO, ref, LLM_ROOT, true, false)
 }
 
 def setupPipelineEnvironment(pipeline, testFilter, globalVars)
@@ -680,11 +592,11 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
     // NB: getContainerURIs reads files in ${LLM_ROOT}/jenkins/
     if (env.gitlabMergeRequestLastCommit) {
         env.gitlabCommit = env.gitlabMergeRequestLastCommit
-        trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+        checkoutSourceWithoutLfs(env.gitlabCommit)
     } else {
-        branch = env.gitlabBranch ? env.gitlabBranch : "main"
-        trtllm_utils.checkoutSource(LLM_REPO, branch, LLM_ROOT, true, true)
-        checkoutCommit = sh (script: "cd ${LLM_ROOT} && git rev-parse HEAD",returnStdout: true).trim()
+        def branch = env.gitlabBranch ? env.gitlabBranch : "main"
+        checkoutSourceWithoutLfs(branch)
+        def checkoutCommit = sh (script: "cd ${LLM_ROOT} && git rev-parse HEAD",returnStdout: true).trim()
         env.gitlabCommit = checkoutCommit
     }
     if (params.program_version_name) {
@@ -719,7 +631,7 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(ONLY_ONE_GROUP_CHANGED)] = getOnlyOneGroupChanged(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
-        // Decide CBTS coverage eligibility here so L0_Test only consumes the propagated flag.
+        // L0_Test applies stage eligibility after the pipeline-level gate.
         testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
     }
     pipeline.echo("CBTS coverage eligible: ${testFilter[(CBTS_COVERAGE)]}")
@@ -786,8 +698,9 @@ def mergeWaiveList(pipeline, globalVars)
     sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
 
     // Get TOT waive list
-    LLM_TOT_ROOT = "llm-tot"
-    targetBranch = env.gitlabTargetBranch ? env.gitlabTargetBranch : globalVars[TARGET_BRANCH]
+    def LLM_TOT_ROOT = "llm-tot"
+    // Post-merge runs set only gitlabBranch; GitHub PR runs leave it unset and use the bot's target_branch.
+    def targetBranch = env.gitlabTargetBranch ?: (env.gitlabBranch ?: globalVars[TARGET_BRANCH])
     echo "Target branch: ${targetBranch}"
 
     def targetBranchTOTCommit = ""
@@ -818,6 +731,7 @@ def mergeWaiveList(pipeline, globalVars)
         }
         return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
     }
+    def snapshotTime = new Date().format("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", TimeZone.getTimeZone('UTC'))
 
     try {
         // Get waive list diff in current MR
@@ -834,11 +748,13 @@ def mergeWaiveList(pipeline, globalVars)
             --diff-file=diff_content.txt \
             --output-file=waives.txt
         """
-        def primary = llmArtifactsPrimary()
-        def waiveListTarget = primary == "aws" ?
-            "${llmArtifactsRepoPath('aws', UPLOAD_PATH)}/waive_list/" : "${UPLOAD_PATH}/waive_list/"
-        trtllm_utils.uploadArtifacts("waives*.txt", waiveListTarget, primary)
-        def waiveListUrl = llmArtifactsUrl(primary, "${UPLOAD_PATH}/waive_list/waives.txt")
+        // Failed stages only trust waives recorded after this TOT download.
+        writeFile file: "waives_TOT_initial_${env.gitlabCommit}.txt",
+            text: "# snapshot-time: ${snapshotTime}\n" +
+                "# target-branch: ${targetBranch}\n" +
+                "# target-branch-commit: ${targetBranchTOTCommit ?: 'unknown'}\n" + readFile(waiveTot)
+        trtllm_utils.uploadArtifacts("waives*.txt", testResultsDirTarget("waive_list"), "aws")
+        def waiveListUrl = trtllm_utils.llmArtifactsUrl("aws", "${UPLOAD_PATH}/waive_list/waives.txt")
         echo "New merged test waive list: ${waiveListUrl}"
     } catch (InterruptedException e) {
         throw e
@@ -906,8 +822,8 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
 
 def preparation(pipeline, testFilter, globalVars)
 {
-    image = "artifactory.pdx.nvidia.com/docker-remote/buildpack-deps:trixie-scm"
-    setupPipelineSpec = createKubernetesPodConfig(image, "package")
+    def image = "artifactory.pdx.nvidia.com/docker-remote/buildpack-deps:trixie-scm"
+    def setupPipelineSpec = createKubernetesPodConfig(image, "package", "amd64", "Setup Environment")
     trtllm_utils.launchKubernetesPod(pipeline, setupPipelineSpec, "trt-llm", {
         def targetBranchInfo = [:]
         stage("Setup Environment") {
@@ -944,11 +860,8 @@ def preparation(pipeline, testFilter, globalVars)
                     "date=${new Date().format('yyyy-MM-dd HH:mm:ss z', TimeZone.getTimeZone('UTC'))}\n" +
                     "jenkins_url=${env.BUILD_URL}"
                 writeFile file: 'build_info.txt', text: buildInfo
-                def primary = llmArtifactsPrimary()
-                def buildInfoTarget = primary == "aws" ?
-                    "${llmArtifactsRepoPath('aws', UPLOAD_PATH)}/" : "${UPLOAD_PATH}/"
-                trtllm_utils.uploadArtifacts("build_info.txt", buildInfoTarget, primary)
-                def buildInfoUrl = llmArtifactsUrl(primary, "${UPLOAD_PATH}/build_info.txt")
+                trtllm_utils.uploadArtifacts("build_info.txt", trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/"), "aws")
+                def buildInfoUrl = trtllm_utils.llmArtifactsUrl("aws", "${UPLOAD_PATH}/build_info.txt")
                 pipeline.echo "Build info: ${buildInfoUrl}"
             } catch (InterruptedException e) {
                 throw e
@@ -975,7 +888,7 @@ def preparation(pipeline, testFilter, globalVars)
 
 def launchReleaseCheck(pipeline, globalVars)
 {
-    stages = {
+    def stages = {
         trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y python3-pip")
         sh "pip3 config set global.break-system-packages true"
         sh "git config --global --add safe.directory \"*\""
@@ -989,11 +902,17 @@ def launchReleaseCheck(pipeline, globalVars)
             trtllm_utils.checkoutSource(SCAN_REPO, SCAN_COMMIT, SCAN_ROOT, false, true)
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${SCAN_ROOT} && pip3 install -e .")
             try {
-                ignoreList = [
+                def ignoreList = [
                     "*/.git/*",
                     "*/3rdparty/*",
                     "*/cpp/tensorrt_llm/deep_ep/nvshmem_src_*.txz",
                     "*/examples/scaffolding/contrib/mcp/weather/weather.py",
+                    // Grafana's log datasource identifier and the config key that names it.
+                    "*/examples/serve/grafana/README.md",
+                    "*/examples/serve/grafana/dashboard.py",
+                    "*/examples/serve/grafana/example.config.json",
+                    "*/examples/serve/grafana/templates/logs.json",
+                    "*/tests/unittest/metrics/test_grafana_dashboard.py",
                     "*/tensorrt_llm_internal_cutlass_kernels_static.tar.xz",
                     "*/triton_kernels/*.py"
                 ]
@@ -1013,8 +932,9 @@ def launchReleaseCheck(pipeline, globalVars)
                     error "Release Check failed (warn-only): ${e.getMessage()}"
                 }
             } finally {
-                trtllm_utils.uploadArtifacts("${LLM_ROOT}/scan.log", "${UPLOAD_PATH}/guardwords-scan-results/")
-                echo "Guardwords Scan Results: https://urm.nvidia.com/artifactory/${UPLOAD_PATH}/guardwords-scan-results/scan.log"
+                def scanLogDir = "${UPLOAD_PATH}/guardwords-scan-results/"
+                trtllm_utils.uploadArtifacts("${LLM_ROOT}/scan.log", trtllm_utils.llmArtifactsRepoPath("aws", scanLogDir), "aws")
+                echo "Guardwords Scan Results: ${trtllm_utils.llmArtifactsBrowseUrl('aws', scanLogDir + 'scan.log')}"
             }
         }
 
@@ -1061,8 +981,8 @@ def launchReleaseCheck(pipeline, globalVars)
     }
 
     def image = "artifactory.pdx.nvidia.com/docker-remote/golang:1.23"
-    stageName = "Release-Check"
-    trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(image, "package"), "trt-llm", {
+    def stageName = "Release-Check"
+    trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(image, "package", "amd64", stageName), "trt-llm", {
         stage("[${stageName}] Run") {
             if (RELEASE_CHECK_CHOICE == STAGE_CHOICE_SKIP) {
                 echo "Release Check job is skipped due to Jenkins configuration"
@@ -1101,15 +1021,17 @@ def launchTestListCheck(pipeline, globalVars)
 {
     def key = "Check-Test-List"
     def image = globalVars["LLM_DOCKER_IMAGE"]
-    trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(image, "package"), "trt-llm", {
+    trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(image, "package", "amd64", key), "trt-llm", {
         stage("[${key}] Run") {
-            echoNodeAndGpuInfo(pipeline, key)
-            sh "git config --global --add safe.directory \"*\""
-            trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, false, true)
+            timeout(time: 30, unit: 'MINUTES') {
+                echoNodeAndGpuInfo(pipeline, key)
+                sh "git config --global --add safe.directory \"*\""
+                trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, false, true)
 
-            def llmPath = sh(script: "realpath ${LLM_ROOT}", returnStdout: true).trim()
-            sh "NVIDIA_TRITON_SERVER_VERSION=26.09 LLM_ROOT=${llmPath} LLM_BACKEND_ROOT=${llmPath}/triton_backend " +
-               "python3 ${llmPath}/scripts/check_test_list.py --l0 --qa --waive --validate --parity --check-duplicate-waives"
+                def llmPath = sh(script: "realpath ${LLM_ROOT}", returnStdout: true).trim()
+                sh "NVIDIA_TRITON_SERVER_VERSION=26.11 LLM_ROOT=${llmPath} LLM_BACKEND_ROOT=${llmPath}/triton_backend " +
+                   "python3 -u ${llmPath}/scripts/check_test_list.py --l0 --qa --waive"
+            }
         }
     })
 }
@@ -1184,7 +1106,10 @@ def getGithubMRChangedFile(pipeline, githubPrApiUrl, function, filePath="") {
             pageId += 1
             def rawDataJson = pipeline.sh(
                 script: """
-                    curl --header "Authorization: Bearer \${GITHUB_API_TOKEN}" \
+                    curl --silent --fail \
+                         --connect-timeout 10 --max-time 60 \
+                         --retry 3 --retry-delay 5 --retry-all-errors --retry-max-time 120 \
+                         --header "Authorization: Bearer \${GITHUB_API_TOKEN}" \
                          --url "${githubPrApiUrl}/files?page=${pageId}&per_page=20"
                 """,
                 returnStdout: true
@@ -1407,6 +1332,7 @@ def getMergeRequestChangedFileList(pipeline, globalVars) {
     } catch (Exception e) {
         pipeline.echo("Get merge request changed file list failed. Error: ${e.toString()}")
         globalVars[CACHED_CHANGED_FILE_LIST] = []
+        globalVars[CHANGED_FILE_LIST_FETCH_FAILED] = true
         return globalVars[CACHED_CHANGED_FILE_LIST]
     }
 }
@@ -1509,18 +1435,6 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         return null
     }
 
-    // CBTS only activates on bare `/bot run`. If the user specified any
-    // stage-selection flag, defer entirely to their explicit choice.
-    def triggeredFlags = _cbtsTriggeredUserFlags(testFilter)
-    if (!triggeredFlags.isEmpty()) {
-        pipeline.echo("CBTS: deferring — user-specified /bot run flag(s): ${triggeredFlags.join(', ')}")
-        if (_cbtsEnsureCliDependencies(pipeline)) {
-            _cbtsReportDecision(pipeline, globalVars, "deferred",
-                                "user flags: ${triggeredFlags.join(', ')}", null)
-        }
-        return null
-    }
-
     def changedFiles = getMergeRequestChangedFileList(pipeline, globalVars).unique()
     if (!changedFiles) {
         pipeline.echo("CBTS: deferring — no changed files detected")
@@ -1529,7 +1443,7 @@ def getCbtsResult(pipeline, testFilter, globalVars)
 
     try {
         if (!_cbtsEnsureCliDependencies(pipeline)) {
-            pipeline.echo("CBTS: falling back to full run because CLI dependencies are unavailable")
+            pipeline.echo("CBTS: falling back to command-selected stages because CLI dependencies are unavailable")
             return null
         }
         def coveragePilotEligible = false
@@ -1556,7 +1470,6 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         def inputJson = groovy.json.JsonOutput.toJson([
             changed_files: changedFiles,
             diffs: diffs,
-            post_merge: testFilter[(IS_POST_MERGE)] ?: false,
         ])
         def inputPath = "${LLM_ROOT}/cbts_input.json"
         writeFile file: inputPath, text: inputJson
@@ -1618,7 +1531,10 @@ def getCbtsResult(pipeline, testFilter, globalVars)
                 }
                 // Tar/upload from the workspace: rtUpload patterns are workspace-relative; /tmp uploads 0 files.
                 sh "tar czf ${LLM_ROOT}/cbts_test_db.tar.gz -C ${LLM_ROOT} ${archiveFiles.join(' ')}"
-                trtllm_utils.uploadArtifacts("${LLM_ROOT}/cbts_test_db.tar.gz", "${UPLOAD_PATH}/cbts/")
+                trtllm_utils.uploadArtifacts("${LLM_ROOT}/cbts_test_db.tar.gz",
+                    trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/cbts/"), "aws")
+                // Set only once the archive is published: the test stages read the archive
+                // by this path, in its legacy form, through the read helper.
                 result.cbts_test_db_artifact_path = "${UPLOAD_PATH}/cbts/cbts_test_db.tar.gz"
                 pipeline.echo("CBTS Layer 3: uploaded cbts_test_db to ${result.cbts_test_db_artifact_path}")
             } catch (InterruptedException e) {
@@ -1655,7 +1571,7 @@ def getCbtsResult(pipeline, testFilter, globalVars)
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
-        pipeline.echo("CBTS failed, falling back to full run: ${e}")
+        pipeline.echo("CBTS failed, falling back to command-selected stages: ${e}")
         return null
     }
 }
@@ -1707,25 +1623,21 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
                 pilotEligible, "PR identity unavailable for coverage DB pin")
         }
 
-        // artifact.py reads build_info.txt and the coverage archives with
-        // jenkins/scripts/fetch_build_artifact.sh, which looks in the primary location first and
-        // authenticates to aws with this netrc. It holds the publishing credential, the one the
+        // artifact.py reads the coverage DB pin, build_info.txt, and the coverage archives with
+        // jenkins/scripts/fetch_build_artifact.sh, which reads from artifactory.nvidia.com and
+        // authenticates to it with this netrc. It holds the publishing credential, the one the
         // pipelines publish build artifacts and test results with.
-        // When artifactory.nvidia.com is the primary location and rejects the credential, the
-        // helper prints a message naming it, artifact.py exits 1, and the coverage tier declines
-        // like after any other failure; a rejection while it is the secondary counts as a failed
-        // read, and artifact.py skips that build.
-        // While artifactory.nvidia.com is the primary location (the default) and is down or
-        // unreachable, every read there fails after the helper's retries. artifact.py skips each
-        // build whose read fails, so the coverage tier declines only after --resolve-pin has tried
-        // each recent build, or after --prepare has tried the pinned one. Setup Environment, which
-        // runs this before any build starts, waits for those reads; build_commit in artifact.py
-        // says how long each takes and what changes after a rollback to urm.
-        def artifactsPrimary = llmArtifactsPrimary()
+        // When artifactory.nvidia.com rejects the credential, the helper prints a message naming
+        // it, artifact.py exits 1, and the coverage tier declines like after any other failure.
+        // While artifactory.nvidia.com is down or unreachable, every read there fails after the
+        // helper's retries. --resolve-pin reads the pin first, so the coverage tier declines as
+        // soon as that one read has failed, before any build is tried. When the pin's read
+        // answers and a later read fails, artifact.py skips each build whose read fails. Setup
+        // Environment, which runs this before any build starts, waits for those reads;
+        // build_commit in artifact.py says how long each takes.
         artifactoryNetrc = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
-        writeArtifactoryNetrc(artifactoryNetrc)
+        trtllm_utils.writeArtifactoryNetrc(artifactoryNetrc)
         def artifactEnv = [
-            "LLM_ARTIFACTS_PRIMARY=${artifactsPrimary}",
             "ARTIFACTORY_NETRC=${artifactoryNetrc}",
             "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",
         ]
@@ -1767,8 +1679,8 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
 
         if (pinPlan.pin_upload_required) {
             try {
-                trtllm_utils.uploadArtifacts(
-                    "${LLM_ROOT}/${pinPlan.pin_path}", pinPlan.pin_target)
+                trtllm_utils.uploadArtifacts("${LLM_ROOT}/${pinPlan.pin_path}",
+                    trtllm_utils.llmArtifactsRepoPath("aws", pinPlan.pin_target), "aws")
                 pipeline.echo("CBTS audit: pinned coverage DB build ${pinPlan.build} " +
                               "for PR head ${prHead}")
             } catch (InterruptedException e) {
@@ -1906,19 +1818,6 @@ def _cbtsMatchesAnyPattern(String filePath, List patterns)
     return patterns.any { filePath ==~ _cbtsGlobToRegex(it) }
 }
 
-// Returns user-set stage-selection flags that should force CBTS to defer.
-// IS_POST_MERGE and orthogonal flags (REUSE_*, DEBUG_MODE, DETAILED_LOG, ...)
-// are intentionally absent.
-def _cbtsTriggeredUserFlags(testFilter)
-{
-    def deferFlags = [
-        ENABLE_SKIP_TEST, TEST_STAGE_LIST, EXTRA_STAGE_LIST, GPU_TYPE_LIST,
-        TEST_BACKEND, ADD_MULTI_GPU_TEST, ONLY_MULTI_GPU_TEST, DISABLE_MULTI_GPU_TEST,
-    ]
-    return deferFlags.findAll { testFilter[it] }
-                     .collect { "${it}=${testFilter[it]}" }
-}
-
 // Parse CBTS JSON stdout into a map. `scope == null` → no decision; caller
 // logs reasons and defers.
 def _cbtsParseSelectionResult(String text)
@@ -1942,8 +1841,8 @@ def _cbtsParseSelectionResult(String text)
     ]
 }
 
-// Returns true when the PR touches any file that requires @NVIDIA/trt-llm-oss-compliance review
-// (mirrors the patterns in .github/CODEOWNERS under "OSS Compliance & Legal").
+// Returns true when the PR touches dependency manifests, third-party trees, or license files
+// relevant to the pre-merge PLC source-code scan.
 def getOssComplianceFileChanged(pipeline, globalVars)
 {
     def isOfficialPostMergeJob = (env.JOB_NAME ==~ /.*PostMerge.*/)
@@ -1957,31 +1856,36 @@ def getOssComplianceFileChanged(pipeline, globalVars)
         "LICENSE",
         "setup.py",
         "pyproject.toml",
+        "constraints.txt",
         "requirements.txt",
         "requirements-dev.txt",
+        "requirements-grpc-smg.txt",
+        "requirements-build-openengine.txt",
         "cpp/CMakeLists.txt",
-        ".github/CODEOWNERS",
-        "jenkins/license_cpp.json",
-        "tensorrt_llm/usage/llm_args_golden_manifest.json",
     ] as Set
 
-    // Prefix matches (directory trees and glob-style prefixes from CODEOWNERS)
+    // Prefix matches for third-party trees and attribution files
     def prefixes = [
         "ATTRIBUTIONS-",
         "cpp/cmake/",
         "3rdparty/",
         "triton_kernels/",
-        "docker/common/",
-        "tensorrt_llm/usage/",
     ]
 
     def changedFileList = getMergeRequestChangedFileList(pipeline, globalVars)
     if (!changedFileList || changedFileList.isEmpty()) {
+        if (globalVars[CHANGED_FILE_LIST_FETCH_FAILED]) {
+            pipeline.echo("Changed-file retrieval failed. Conservatively enabling OSS compliance check.")
+            return true
+        }
         return false
     }
 
     def matched = changedFileList.find { file ->
-        exactFiles.contains(file) || prefixes.any { prefix -> file.startsWith(prefix) }
+        exactFiles.contains(file) ||
+        file.endsWith("/requirements.txt") ||
+        file.endsWith("/pyproject.toml") ||
+        prefixes.any { prefix -> file.startsWith(prefix) }
     }
     if (matched) {
         pipeline.echo("OSS compliance file changed: ${matched}")
@@ -2010,13 +1914,14 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/batch_manager/",
         "cpp/tensorrt_llm/executor/",
         "cpp/tensorrt_llm/kernels/communicationKernels/",
+        "cpp/tensorrt_llm/kernels/cudaAsyncOps.cuh",
         "cpp/tensorrt_llm/kernels/customAllReduceKernels.cu",
         "cpp/tensorrt_llm/kernels/customAllReduceKernels.h",
-        "cpp/tensorrt_llm/kernels/fmhaDispatcher.cpp",
-        "cpp/tensorrt_llm/kernels/fmhaDispatcher.h",
         "cpp/tensorrt_llm/kernels/gptKernels.cu",
         "cpp/tensorrt_llm/kernels/gptKernels.h",
         "cpp/tensorrt_llm/kernels/moe/communication/",
+        // MegaMoE CuTe DSL staging kernels and ops: the 4-GPU padding-row drop test (l0_dgx_b200).
+        "cpp/tensorrt_llm/kernels/moe/cuteDsl/",
         "cpp/tensorrt_llm/kernels/moe/loadBalance/",
         "cpp/tensorrt_llm/kernels/moe/utils/moeAlignKernels",
         "cpp/tensorrt_llm/kernels/moeCommKernelsCommon.h",
@@ -2026,8 +1931,6 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/kernels/unfusedAttentionKernels.cu",
         "cpp/tensorrt_llm/kernels/unfusedAttentionKernels.h",
         "cpp/tensorrt_llm/kernels/userbuffers/",
-        "cpp/tensorrt_llm/kernels/xqaDispatcher.cpp",
-        "cpp/tensorrt_llm/kernels/xqaDispatcher.h",
         "cpp/tensorrt_llm/nanobind/",
         "cpp/tensorrt_llm/runtime/ipcUtils.cpp",
         "cpp/tensorrt_llm/runtime/ncclCommunicator.cpp",
@@ -2036,6 +1939,9 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/runtime/worldConfig.cpp",
         "cpp/tensorrt_llm/thop/allgatherOp.cpp",
         "cpp/tensorrt_llm/thop/allreduceOp.cpp",
+        "cpp/tensorrt_llm/thop/moe/cuteDsl/",
+        "cpp/tensorrt_llm/thop/moe/loadBalance/",
+        "cpp/tensorrt_llm/thop/phasedFmha",
         "cpp/tensorrt_llm/thop/reducescatterOp.cpp",
         "cpp/tests/unit_tests/multi_gpu/",
         "jenkins/L0_Test.groovy",
@@ -2054,11 +1960,14 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/_torch/kernels/blackwell/gemm_twoshot_allreduce_norm.py",
         "tensorrt_llm/_torch/kernels/blackwell/mnnvl_",
         "tensorrt_llm/_torch/kernels/blackwell/tp2_allreduce_norm.py",
+        "tensorrt_llm/_torch/memory/monitor/ranks.py",
         "tensorrt_llm/_torch/models/modeling_llama.py",
         "tensorrt_llm/_torch/models/modeling_qwen3_next.py",
         "tensorrt_llm/_torch/moe/",
         "tensorrt_llm/_torch/pyexecutor/_util.py",
         "tensorrt_llm/_torch/pyexecutor/cuda_graph_runner.py",
+        // Writes the per-forward live-row word that MegaMoE's padding-row drop reads.
+        "tensorrt_llm/_torch/pyexecutor/engine/runners/decoder/runner.py",
         // KVCM2 remote tier: its fabric-transport tests run only on GB300 (l0_gb300).
         "tensorrt_llm/_torch/pyexecutor/kv_cache/remote_donor.py",
         "tensorrt_llm/_torch/pyexecutor/model_engine.py",
@@ -2077,23 +1986,27 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/bench/benchmark/visual_gen.py",
         "tensorrt_llm/evaluate/json_mode_eval.py",
         "tensorrt_llm/evaluate/mmlu.py",
+        "tensorrt_llm/disaggregated_params.py",
         "tensorrt_llm/executor/",
         "tensorrt_llm/functional.py",
         "tensorrt_llm/inputs/registry.py",
         "tensorrt_llm/inputs/tokenization.py",
         "tensorrt_llm/llmapi/disagg_utils.py",
+        "tensorrt_llm/llmapi/engine_client/",
         "tensorrt_llm/llmapi/mgmn_leader_node.py",
         "tensorrt_llm/llmapi/mgmn_worker_node.py",
-        "tensorrt_llm/llmapi/mpi_session.py",
         "tensorrt_llm/llmapi/trtllm-llmapi-launch",
         "tensorrt_llm/mapping.py",
         "tensorrt_llm/models/llama/",
         "tensorrt_llm/parameter.py",
         "tensorrt_llm/serve/__init__.py",
+        "tensorrt_llm/serve/_base/",
+        "tensorrt_llm/serve/api/ops/",
         "tensorrt_llm/serve/cluster_storage.py",
         "tensorrt_llm/serve/disagg_auto_scaling.py",
         "tensorrt_llm/serve/extensions/",
         "tensorrt_llm/serve/metadata_server.py",
+        "tensorrt_llm/serve/middleware/",
         "tensorrt_llm/serve/openai_client.py",
         "tensorrt_llm/serve/openai_disagg_server.py",
         "tensorrt_llm/serve/openai_disagg_service.py",
@@ -2126,7 +2039,10 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/integration/test_lists/test-db/l0_rtx_pro_6000.yml",
         "tests/unittest/_torch/attention/multi_gpu/",
         "tests/unittest/_torch/multi_gpu/",
+        "tests/unittest/_torch/moe/halo_r_reference.py",
         "tests/unittest/_torch/moe/multi_gpu/",
+        "tests/unittest/_torch/moe/test_megamoe_before_launch.py",
+        "tests/unittest/_torch/moe/test_megamoe_live_rows_gpu.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
         "tests/unittest/_torch/visual_gen/multi_gpu/",
@@ -2143,6 +2059,10 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
 
     def changedFileList = getMergeRequestChangedFileList(pipeline, globalVars)
     if (!changedFileList || changedFileList.isEmpty()) {
+        if (globalVars[CHANGED_FILE_LIST_FETCH_FAILED]) {
+            pipeline.echo("Changed-file retrieval failed. Conservatively enabling multi-GPU tests.")
+            return true
+        }
         return false
     }
 
@@ -2188,7 +2108,7 @@ def getOnlyOneGroupChanged(pipeline, testFilter, globalVars) {
                 "tensorrt_llm/scaffolding/",
                 "tests/unittest/_torch/",
                 "tests/unittest/scaffolding/",
-                "tests/unittest/llmapi/test_llm_pytorch.py",
+                "tests/unittest/llmapi/test_llm_pytorch",
                 "tests/unittest/llmapi/test_llm_multi_gpu_pytorch.py",
                 "tests/integration/defs/accuracy/test_llm_api_pytorch.py",
                 "tests/integration/defs/disaggregated/",
@@ -2233,176 +2153,132 @@ def getOnlyOneGroupChanged(pipeline, testFilter, globalVars) {
     return ""
 }
 
-// Runs body with the read helper, jenkins/scripts/fetch_build_artifact.sh from the run's commit,
-// and passes it the helper's path. The helper reads from the primary location first and
-// authenticates to aws with a netrc that holds the publishing credential, the one the pipelines
-// publish test results with. The netrc exists only while body runs. A failure to set up the
-// helper, or of body, is logged and marks the stage unstable.
+// Runs body with the scripts that read a run's test results, from the run's commit:
+// jenkins/scripts/read_test_results.sh and the read helper it calls,
+// jenkins/scripts/fetch_build_artifact.sh. body gets both paths. The helper authenticates to
+// artifactory.nvidia.com with a netrc that holds the publishing credential, the one the
+// pipelines publish test results with. The netrc exists only while body runs. A failure to set
+// up the scripts, or of body, is logged and marks the stage unstable.
 def withTestResultsReader(Closure body)
 {
     def readerDir = "${pwd(tmp: true)}/test-results-reader-${UUID.randomUUID().toString()}"
     def netrcPath = "${readerDir}/artifactory-netrc"
     try {
-        // The alpine container has no git. The pod's jnlp container fetches the helper into the
+        // The alpine container has no git. The pod's jnlp container fetches the scripts into the
         // workspace's temporary directory, which both containers mount.
         container('jnlp') {
             trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "jenkins/scripts/fetch_build_artifact.sh", readerDir)
+            trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "jenkins/scripts/read_test_results.sh", readerDir)
         }
-        writeArtifactoryNetrc(netrcPath)
+        trtllm_utils.writeArtifactoryNetrc(netrcPath)
         withEnv([
-            "LLM_ARTIFACTS_PRIMARY=${llmArtifactsPrimary()}",
             "ARTIFACTORY_NETRC=${netrcPath}",
             "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",
         ]) {
-            body("${readerDir}/fetch_build_artifact.sh")
+            body("${readerDir}/read_test_results.sh", "${readerDir}/fetch_build_artifact.sh")
         }
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
         markStageUnstable("Reading this run's test results failed: ${e}")
     } finally {
-        sh(label: "Remove the read helper and its netrc", script: "rm -rf '${readerDir}'")
+        sh(label: "Remove the test-results reader and its netrc", script: "rm -rf '${readerDir}'")
     }
 }
 
-// Reads this run's test results into the current directory with the read helper: lists
-// ${UPLOAD_PATH}/test-results on both locations, keeps the names that keep accepts, and reads each
-// name once by the read rule, which serves the primary's copy, and the secondary's when the
-// primary lacks it. While urm is the primary, the helper asks urm alone, for the listing and for
-// each read. Logs what each location holds and how many names it read, and marks the stage
-// unstable when a listing failed or a name could not be read. Stops reading after
-// TEST_RESULT_READ_FAILURES_BEFORE_STOP reads in a row were rejected or failed in transfer, since
-// the rest would only wait out the helper's retries.
-def readRunTestResults(String helper, Closure keep)
+// Reads this run's test results into the current directory with read_test_results.sh. The script
+// lists ${UPLOAD_PATH}/test-results and keeps the names that match nameEre and not excludeEre
+// (extended regular expressions; an empty excludeEre drops nothing). It reads every final archive,
+// and a stage attempt's checkpoint only where its final archive could not be read or is not a
+// valid archive. The script logs what it listed and what it read. This
+// marks the stage unstable when the script reports that a listing failed, a name could not be
+// read, or a file it read is not a valid archive, and fails on any other status, which
+// withTestResultsReader turns into an unstable stage.
+def readRunTestResults(String reader, String helper, String nameEre, String excludeEre = "")
 {
-    def primary = llmArtifactsPrimary()
-    def secondary = primary == "aws" ? "urm" : "aws"
-    def workDir = "${pwd(tmp: true)}/test-results-read-${UUID.randomUUID().toString()}"
-    // writeFile runs as the agent's user, which may not be the user of this container's shell, so
-    // the agent creates the directory that both write into.
-    writeFile(file: "${workDir}/listing", text: "")
-    def listStatus = sh(label: "List this run's test results", returnStatus: true,
-        script: "bash '${helper}' --list '${UPLOAD_PATH}/test-results' > '${workDir}/listing'")
-    // Each line is "<location> <name>".
-    def entries = readFile("${workDir}/listing").readLines().findAll { it }
-    def kept = [(primary): [] as Set, (secondary): [] as Set]
-    def names = [] as Set
-    for (entry in entries) {
-        def separator = entry.indexOf(" ")
-        def location = separator > 0 ? entry.substring(0, separator) : ""
-        def name = separator > 0 ? entry.substring(separator + 1) : ""
-        if (kept.containsKey(location) && name && keep(name)) {
-            kept[location] << name
-            names << name
-        }
+    def command = "bash '${reader}' '${helper}' '${UPLOAD_PATH}/test-results' . '${nameEre}'"
+    if (excludeEre) {
+        command += " '${excludeEre}'"
     }
-    def read = []
-    if (names) {
-        writeFile(file: "${workDir}/names", text: names.join("\n") + "\n")
-        sh(label: "Read this run's test results", script: """
-            : > '${workDir}/read'
-            failures=0
-            while IFS= read -r name; do
-                if bash '${helper}' '${UPLOAD_PATH}/test-results/'"\$name" "\$name"; then
-                    printf '%s\\n' "\$name" >> '${workDir}/read'
-                    failures=0
-                else
-                    case \$? in
-                        ${FETCH_REJECTED}|${FETCH_TRANSFER_FAILED}) failures=\$((failures + 1)) ;;
-                        *) failures=0 ;;
-                    esac
-                    if [ "\$failures" -ge ${TEST_RESULT_READ_FAILURES_BEFORE_STOP} ]; then
-                        echo "[test-results] \$failures reads in a row failed; not reading the remaining names"
-                        break
-                    fi
-                fi
-            done < '${workDir}/names'
-        """)
-        read = readFile("${workDir}/read").readLines().findAll { it }
-    }
-    sh "rm -rf '${workDir}'"
-    if (primary == "urm") {
-        echo "[test-results] listed ${kept[primary].size()} on urm, aws not asked while urm is the primary; " +
-            "read ${read.size()} of ${names.size()}"
-    } else {
-        def onlyPrimary = kept[primary].findAll { !(it in kept[secondary]) }
-        def onlySecondary = kept[secondary].findAll { !(it in kept[primary]) }
-        echo "[test-results] listed ${kept[primary].size()} on ${primary} and ${kept[secondary].size()} on ${secondary}: " +
-            "${names.size()} names, ${onlyPrimary.size()} only on ${primary}, ${onlySecondary.size()} only on ${secondary}; " +
-            "read ${read.size()} of ${names.size()}"
-    }
-    if (!(listStatus in [0, FETCH_ABSENT])) {
-        markStageUnstable("Listing this run's test results failed (fetch_build_artifact.sh exited ${listStatus}, " +
-            "see its message above); some may be missing.")
-    } else if (read.size() < names.size()) {
-        markStageUnstable("Read ${read.size()} of ${names.size()} test-result archives; see the messages of " +
-            "fetch_build_artifact.sh above.")
+    def status = sh(label: "Read this run's test results", returnStatus: true, script: command)
+    if (status == READ_INCOMPLETE) {
+        markStageUnstable("Some of this run's test results could not be listed or read; see the messages of " +
+            "read_test_results.sh above.")
+    } else if (status != 0) {
+        error("read_test_results.sh exited ${status}; see its message above.")
     }
 }
 
-// Upload sqlite-only early coverage after single-GPU finishes, before multi-GPU starts; non-fatal.
+// Upload sqlite-only post-merge coverage after single-GPU finishes, before multi-GPU starts; non-fatal.
 def uploadArchCoverage(String arch, pipeline, testFilter) {
-    if (!testFilter[(CBTS_COVERAGE)]) {
+    if (!testFilter[(CBTS_COVERAGE)] || !testFilter[(IS_POST_MERGE)]) {
         return
     }
     // The results archives of SBSA stages; every other one is x86_64.
-    def sbsaArchive = /results-(GH200|GB10|GB200|GB300|CPU-Generic-arm)-.*\.tar\.gz/
+    def sbsaArchiveEre = '^results-(GH200|GB10|GB200|GB300|CPU-Generic-arm)-.*\\.tar\\.gz$'
+    boolean interruptionWasActualInsideTimeout = false
     try {
         timeout(time: 15, unit: 'MINUTES') {
-            def podSpec = createKubernetesPodConfig("", "agent")
-            trtllm_utils.launchKubernetesPod(pipeline, podSpec, "alpine", {
-                stage("Upload Single-GPU Coverage (${arch})") {
-                    sh "rm -rf cov && mkdir -p cov"
-                    trtllm_utils.llmExecStepWithRetry(pipeline, script: "apk add --no-cache curl bash python3 py3-pip")
-                    trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
-                    withTestResultsReader { helper ->
-                        readRunTestResults(helper, { name ->
-                            name ==~ /results-.*\.tar\.gz/ && (name ==~ sbsaArchive) == (arch == "SBSA")
-                        })
+            try {
+                def podSpec = createKubernetesPodConfig("", "agent", "amd64", "Upload Single-GPU Coverage (${arch})")
+                trtllm_utils.launchKubernetesPod(pipeline, podSpec, "alpine", {
+                    stage("Upload Single-GPU Coverage (${arch})") {
+                        sh "rm -rf cov && mkdir -p cov"
+                        trtllm_utils.llmExecStepWithRetry(pipeline, script: "apk add --no-cache curl bash python3 py3-pip")
+                        trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
+                        withTestResultsReader { reader, helper ->
+                            if (arch == "SBSA") {
+                                readRunTestResults(reader, helper, sbsaArchiveEre)
+                            } else {
+                                readRunTestResults(reader, helper, TEST_RESULT_ARCHIVE_ERE, sbsaArchiveEre)
+                            }
+                        }
+                        sh "find . -name 'results-*.tar.gz' -type f -exec tar -zxvf {} \\; || true"
+                        sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
+                        def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').replaceAll("\\s","").toInteger()
+                        if (fileCount > 0) {
+                            checkoutSourceWithoutLfs(env.gitlabCommit)
+                            // This is minimal alpine pod, install the libraries needed by CBTS utilities manually
+                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
+                            sh """
+                                PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts \
+                                python3 -m cbts.command coverage collection pystart-report \
+                                    --glob 'cov/.cbtscov.*.sqlite' \
+                                    --out-sqlite cov/cbts_touchmap.sqlite
+                            """
+                            sh "cd cov && tar czf cbts_pystart_report_${arch}.tar.gz cbts_touchmap.sqlite"
+                            trtllm_utils.uploadArtifacts("cov/cbts_pystart_report_${arch}.tar.gz",
+                                testResultsDirTarget("cbts-coverage"), "aws")
+                            echo "CBTS early coverage (${arch}): " +
+                                trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report_${arch}.tar.gz")
+                        } else {
+                            echo "CBTS Single-GPU coverage (${arch}): no data files found, skipping."
+                        }
                     }
-                    sh "find . -name 'results-*.tar.gz' -type f -exec tar -zxvf {} \\; || true"
-                    sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
-                    def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').replaceAll("\\s","").toInteger()
-                    if (fileCount > 0) {
-                        trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
-                        // This is minimal alpine pod, install the libraries needed by CBTS utilities manually
-                        trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
-                        sh """
-                            PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts \
-                            python3 -m cbts.command coverage collection pystart-report \
-                                --glob 'cov/.cbtscov.*.sqlite' \
-                                --out-sqlite cov/cbts_touchmap.sqlite
-                        """
-                        sh "cd cov && tar czf cbts_pystart_report_${arch}.tar.gz cbts_touchmap.sqlite"
-                        def primary = llmArtifactsPrimary()
-                        trtllm_utils.uploadArtifacts("cov/cbts_pystart_report_${arch}.tar.gz",
-                            testResultsDirTarget(primary, "cbts-coverage"), primary)
-                        echo "CBTS early coverage (${arch}): " +
-                            llmArtifactsBrowseUrl(primary, "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report_${arch}.tar.gz")
-                    } else {
-                        echo "CBTS early coverage (${arch}): no data files found, skipping."
-                    }
-                }
-            })
+                })
+            } catch (FlowInterruptedException e) {
+                interruptionWasActualInsideTimeout = e.isActualInterruption()
+                throw e
+            }
         }
     } catch (FlowInterruptedException e) {
-        // The 15-minute timeout above is non-fatal; user aborts and upstream
-        // pipeline interruptions must keep propagating.
-        if (e.causes.any { it.class.simpleName == 'ExceededTimeout' }) {
-            echo "CBTS early coverage upload (${arch}) timed out after 15 min (non-fatal): skipping."
+        // Jenkins marks this timeout non-actual only after leaving its own block.
+        if (interruptionWasActualInsideTimeout && !e.isActualInterruption() &&
+            e.causes && e.causes.every { it.class.simpleName == 'ExceededTimeout' }) {
+            echo "CBTS Single-GPU coverage upload (${arch}) timed out after 15 min (non-fatal): skipping."
         } else {
             throw e
         }
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
-        echo "CBTS early coverage upload (${arch}) failed (non-fatal): ${e.toString()}"
+        echo "CBTS Single-GPU coverage upload (${arch}) failed (non-fatal): ${e.toString()}"
     }
 }
 
 def collectTestResults(pipeline, testFilter, globalVars)
 {
-    collectResultPodSpec = createKubernetesPodConfig("", "agent")
+    def collectResultPodSpec = createKubernetesPodConfig("", "agent", "amd64", "Collect Test Result")
     trtllm_utils.launchKubernetesPod(pipeline, collectResultPodSpec, "alpine", {
         // 1. Serial: download tarballs, extract, and run junit
         stage ("Collect Test Result") {
@@ -2410,16 +2286,17 @@ def collectTestResults(pipeline, testFilter, globalVars)
 
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "apk add --no-cache curl bash")
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "apk add python3")
-            // Every stage attempt's final archive and leftover checkpoint.
-            withTestResultsReader { helper ->
-                readRunTestResults(helper, { name -> name ==~ /results-.*\.tar\.gz/ })
+            // Every stage attempt's final archive, and a leftover checkpoint only where its final
+            // archive could not be read or is not a valid archive.
+            withTestResultsReader { reader, helper ->
+                readRunTestResults(reader, helper, TEST_RESULT_ARCHIVE_ERE)
             }
             sh "ls -l | grep \"tar.gz\" || true"
 
             sh "find . -name results-\\*.tar.gz -type f -exec tar -zxvf {} \\; || true"
-            trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+            checkoutSourceWithoutLfs(env.gitlabCommit)
 
-            junit(testResults: '**/results*.xml', allowEmptyResults : true)
+            junit(testResults: '**/results*.xml', allowEmptyResults : true, keepProperties: true)
 
             // Pre-install shared dependencies for parallel tasks
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "apk add py3-pip")
@@ -2428,7 +2305,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
         } // Collect test result stage
 
-        // 2. Parallel: Rerun Report, Test Coverage, and AI Failure Analysis
+        // Process reports and run agent-side failure analysis concurrently.
         def parallelTasks = [:]
         parallelTasks["Rerun Report"] = {
             try {
@@ -2454,11 +2331,8 @@ def collectTestResults(pipeline, testFilter, globalVars)
                 """
                 if (fileExists("rerun/rerun_report.html")) {
                     try {
-                        def primary = llmArtifactsPrimary()
-                        def uploaded = uploadTestResult("rerun/rerun_report.html", "test-results", testResultTargets(primary), false)
-                        if (primary in uploaded) {
-                            echo "Rerun report: ${llmArtifactsBrowseUrl(primary, "${UPLOAD_PATH}/test-results/rerun_report.html")}"
-                        }
+                        uploadTestResult("rerun/rerun_report.html", "test-results")
+                        echo "Rerun report: ${trtllm_utils.llmArtifactsBrowseUrl('aws', "${UPLOAD_PATH}/test-results/rerun_report.html")}"
                     } catch (Exception e) {
                         echo "Failed to upload rerun report: ${e.toString()}"
                     }
@@ -2491,7 +2365,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
                         echo "CBTS coverage skipped: no PY_START data files."
                         return
                     }
-                    // Merge into the indexed touch DB, a per-file HTML report, and the coverage rate.
+                    // Merge into the indexed touch DB and the summary consumed by web/history readers.
                     sh """
                         PYTHONPATH=llm/jenkins/scripts/cbts \
                         python3 -m cbts.command coverage collection pystart-report \
@@ -2502,10 +2376,9 @@ def collectTestResults(pipeline, testFilter, globalVars)
                     """
                     // Upload compressed only: the guardword scanner byte-matches raw files but not archives.
                     sh "cd cov && tar czf cbts_pystart_report.tar.gz cbts_touchmap.sqlite cbts_report"
-                    def primary = llmArtifactsPrimary()
-                    trtllm_utils.uploadArtifacts("cov/cbts_pystart_report.tar.gz", testResultsDirTarget(primary, "cbts-coverage"), primary)
+                    trtllm_utils.uploadArtifacts("cov/cbts_pystart_report.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
                     echo "CBTS coverage (touch DB + report): " +
-                        llmArtifactsBrowseUrl(primary, "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz")
+                        trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz")
                 } // Test coverage
             }
             catch (InterruptedException e)
@@ -2534,8 +2407,26 @@ def collectTestResults(pipeline, testFilter, globalVars)
                                 prNumber = prMatch[0][1]
                             }
                         }
-                        def analysis = trtllm_utils.analyzePipelineFailureWithAgent(
-                            pipeline, env.JOB_NAME, env.BUILD_NUMBER, prNumber)
+                        def message = "Analyze the build failure in \"${env.JOB_NAME}\" run #${env.BUILD_NUMBER}."
+                        if (prNumber) {
+                            message += " This build was triggered by GitHub PR #${prNumber} in the NVIDIA/TensorRT-LLM repository."
+                        }
+                        writeFile file: 'ai_failure_analysis_request.json',
+                            text: groovy.json.JsonOutput.toJson([input_message: message])
+                        def requestStatus = sh(returnStatus: true, label: 'Request AI failure analysis on agent', script: '''
+                            exec curl --silent --show-error --fail --location \\
+                                --connect-timeout 15 --max-time 540 \\
+                                --header 'Content-Type: application/json' \\
+                                --data-binary @ai_failure_analysis_request.json \\
+                                --output ai_failure_analysis_response.json \\
+                                --write-out 'Agent response code: %{http_code}\\n' \\
+                                https://traci-deploy-backend.prd.astra.nvidia.com/generate
+                        ''')
+                        def analysis = requestStatus == 0 ?
+                            readJSON(file: 'ai_failure_analysis_response.json', returnPojo: true).value : null
+                        if (requestStatus != 0) {
+                            echo "AI failure analysis request failed (curl exit ${requestStatus})."
+                        }
                         if (analysis) {
                             def bucket = 'sw-tensorrt-ci-analysis'
                             def key = "${env.JOB_NAME}/${env.BUILD_NUMBER}/failure_analysis.html"
@@ -2633,6 +2524,20 @@ def isBoltReleasePipeline()
     return (env.JOB_NAME ==~ /.*PostMerge.*/) || runMode == "nightly_release"
 }
 
+// Tells whether e, a FlowInterruptedException, is the expiry of the caller's own timeout step: one
+// of limitMinutes that the caller entered at startMs, a System.currentTimeMillis() value, or null
+// when it entered none. The expiry of a timeout step that encloses the caller's carries the same
+// cause, so the two are told apart by time: the caller's step cannot expire before its limit has
+// passed. From then on, an enclosing step that expires as well counts as the caller's; it still
+// fails the steps that run under it a minute after its own expiry.
+def ownTimeoutExpired(e, startMs, int limitMinutes)
+{
+    if (startMs == null || System.currentTimeMillis() - startMs < limitMinutes * 60000L) {
+        return false
+    }
+    return e.causes.any { it.class.simpleName == 'ExceededTimeout' }
+}
+
 // Pick the single BOLT profile bundle this pipeline will use, and pin it.
 //
 // Without a pin every consumer resolves `latest` independently, at whatever
@@ -2646,30 +2551,63 @@ def isBoltReleasePipeline()
 // drift is acceptable and its behaviour must not change), and returning "" leaves
 // every consumer on exactly today's path.
 //
-// Best-effort by design. A branch with nothing promoted, or a bundle too old to
-// carry the label, yields "" and the pipeline runs unpinned rather than failing
-// -- an unresolvable pin is a reason to keep the old behaviour, not to break the
-// build.
+// Best-effort by design. A branch with nothing promoted, a bundle too old to
+// carry the label, or a profile store that cannot be read in time yields "" and
+// the pipeline runs unpinned rather than failing -- an unresolvable pin is a
+// reason to keep the old behaviour, not to break the build.
 def resolveBoltProfileRef(String branch, String triple = "aarch64-linux-gnu")
 {
     if (!isBoltReleasePipeline()) {
         return ""
     }
     def ref = ""
+    // artifactory.sh reads the profile store through the read helper, which takes the
+    // credential from the environment. The netrc exists only around the lookup.
+    def netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
+    def refPath = "${pwd(tmp: true)}/bolt-profile-ref-${UUID.randomUUID().toString()}"
+    // The lookup's time limit, and the time at which its timeout step is entered.
+    def lookupMinutes = 5
+    def lookupStartMs = null
     try {
-        ref = sh(returnStdout: true, script: """
-            bash ${LLM_ROOT}/scripts/bolt/internal/artifactory.sh \
-                 resolve-latest ${branch} ${triple} 2>/dev/null || true
-        """).trim()
+        trtllm_utils.writeArtifactoryNetrc(netrcPath)
+        def status = null
+        withEnv([
+            "ARTIFACTORY_NETRC=${netrcPath}",
+            "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",
+        ]) {
+            // The read helper has no overall time limit, and this runs before any job launches,
+            // so a stalled lookup would hold the entire pipeline rather than fall back to
+            // unpinned.
+            lookupStartMs = System.currentTimeMillis()
+            timeout(time: lookupMinutes, unit: 'MINUTES') {
+                status = sh(returnStatus: true, script: """
+                    bash ${LLM_ROOT}/scripts/bolt/internal/artifactory.sh \
+                         resolve-latest '${branch}' '${triple}' > '${refPath}'
+                """)
+            }
+        }
+        if (status != 0) {
+            echo "BOLT profile pin: the profile store could not be read (artifactory.sh exited ${status}, " +
+                "see its message above); running unpinned."
+            return ""
+        }
+        ref = readFile(refPath).trim()
+    } catch (FlowInterruptedException e) {
+        // The lookup's own time limit falls back to unpinned. An abort and the expiry of a timeout
+        // that encloses the lookup must keep propagating: swallowing one would turn a cancelled
+        // pipeline into an unpinned pipeline that carries on and launches every build job.
+        if (ownTimeoutExpired(e, lookupStartMs, lookupMinutes)) {
+            echo "BOLT profile pin: the lookup timed out after ${lookupMinutes} min; running unpinned."
+            return ""
+        }
+        throw e
     } catch (InterruptedException e) {
-        // Aborts and timeouts reach here as FlowInterruptedException, which
-        // extends InterruptedException. Letting the catch below swallow one
-        // would turn a cancelled pipeline into an unpinned pipeline that
-        // carries on and launches every build job.
         throw e
     } catch (Exception e) {
         echo "BOLT profile pin: resolve failed (${e.message}); running unpinned."
         return ""
+    } finally {
+        sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}' '${refPath}'")
     }
     if (!ref) {
         echo "BOLT profile pin: nothing promoted for ${branch}/${triple}; running unpinned."
@@ -2731,10 +2669,14 @@ def getPLCRepoUrlKey()
     return repoUrlKey
 }
 
-def findCachedPLCSourceScanResult(commit) {
+def findCachedPLCSourceScanResult(commit, scanMode) {
     def plcJobUrl = "${trtllm_utils.resolveCurrentJenkinsBaseUrl(this)}/job/LLM/job/helpers/job/PLCScanningSetup"
+    // Omit --scan-mode for pre_merge (the script's default) so older helper
+    // revisions without --scan-mode still reuse pre-merge builds, while
+    // release mode passes --scan-mode release and misses on older helpers.
+    def scanModeArg = scanMode == "pre_merge" ? "" : " --scan-mode ${scanMode}"
     def exitCode = sh(
-        script: "python3 ${LLM_ROOT}/jenkins/scripts/find_plc_build.py --commit ${commit} --jenkins-base ${plcJobUrl} > find_plc_build.json",
+        script: "python3 ${LLM_ROOT}/jenkins/scripts/find_plc_build.py --commit ${commit} --jenkins-base ${plcJobUrl}${scanModeArg} > find_plc_build.json",
         returnStatus: true
     )
     if (exitCode != 0) {
@@ -2750,7 +2692,6 @@ def launchJob(pipeline, jobName, reuseBuild, enableFailFast, globalVars, additio
     // In particular, CACHED_CHANGED_FILE_LIST can become very large and may
     // trigger "Argument list too long" when passed to downstream jobs.
     def globalVarsToPass = globalVars.findAll { key, value -> key != CACHED_CHANGED_FILE_LIST }
-    globalVarsToPass[LLM_ARTIFACTS_PRIMARY_KEY] = llmArtifactsPrimary()
     String globalVarsJson = writeJSON returnText: true, json: globalVarsToPass
     parameters += [
         'enableFailFast': enableFailFast,
@@ -2772,6 +2713,7 @@ def launchJob(pipeline, jobName, reuseBuild, enableFailFast, globalVars, additio
         jobName = jobName.substring(1)
     } else {
         def pos = env.JOB_NAME.lastIndexOf("/")
+        def jobDir
         if (pos != -1) {
             jobDir = env.JOB_NAME.substring(0, pos + 1)
         } else {
@@ -2825,7 +2767,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
     def buildAllDockerImages = false
     def dockerImagesOnly = false
     def runContainerScanning = false
-    stages = [
+    def stages = [
         "Release-Check": {
             script {
                 if (testFilter[INFRA_DRY_RUN]) {
@@ -2862,6 +2804,11 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
         "OSS-Compliance-Check": {
             script {
                 stage("[OSS-Compliance-Check] Run") {
+                    if (OSS_COMPLIANCE_CHECK_CHOICE == STAGE_CHOICE_SKIP) {
+                        echo "OSS Compliance Check is skipped due to Jenkins configuration"
+                        jUtils.markStageSkippedForConditional(STAGE_NAME)
+                        return
+                    }
                     // Nightly releases always scan; merge requests scan only when compliance files change.
                     def isNightlyRelease = runMode == "nightly_release"
                     if (!isNightlyRelease && !testFilter[(OSS_COMPLIANCE_FILE_CHANGED)]) {
@@ -2881,15 +2828,16 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                         // the top-level pipeline agent (createKubernetesPodConfig("", "agent")) is
                         // a bare alpine container with neither, so run the lookup in a "package"
                         // pod instead (same image used by preparation()'s mergeWaiveList.py call).
+                        def scanMode = isNightlyRelease ? 'release' : 'pre_merge'
                         def cached
                         def packageImage = "urm.nvidia.com/docker/buildpack-deps:trixie-scm"
-                        trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(packageImage, "package"), "trt-llm", {
+                        trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(packageImage, "package", "amd64", "OSS-Compliance-Check"), "trt-llm", {
                             trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
-                            cached = findCachedPLCSourceScanResult(env.gitlabCommit)
+                            cached = findCachedPLCSourceScanResult(env.gitlabCommit, scanMode)
                         })
                         def handleResult
                         if (cached) {
-                            echo "Commit ${env.gitlabCommit} unchanged since a prior PLC source-code scan; reusing its result: ${cached.result}"
+                            echo "Commit ${env.gitlabCommit} unchanged since a prior PLC source-code scan (${scanMode}); reusing its result: ${cached.result}"
                             echo "Reused PLC scan pipeline: ${cached.url}"
                             handleResult = cached.result
                         } else {
@@ -2900,7 +2848,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                                 string(name: 'forkOwner', value: ''),
                                 string(name: 'postMergePipelineName', value: ''),
                                 string(name: 'postMergeBuildNumber', value: ''),
-                                string(name: 'scanMode', value: isNightlyRelease ? 'release' : 'pre_merge'),
+                                string(name: 'scanMode', value: scanMode),
                                 string(name: 'runSourceCodeScanning', value: 'true'),
                                 string(name: 'runContainerOssScanning', value: 'false'),
                                 string(name: 'runContainerMalwareScanning', value: 'false'),
@@ -2945,7 +2893,6 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                 stage(testStageName) {
                     def additionalParameters = [
                         'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
-                        'wheelDockerImagePy310': globalVars["LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE"],
                         'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
                         // Re-BOLT the packed tarball with the target branch's promoted
                         // profile bundle so the tests below exercise bolted binaries.
@@ -2974,7 +2921,6 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                 if (testFilter[INFRA_DRY_RUN]) {
                     def imageParameters = [
                         'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
-                        'wheelDockerImagePy310': globalVars["LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE"],
                         'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
                     ]
                     launchInfraDryRunTestJob(pipeline, "x86_64", testFilter, globalVars, imageParameters)
@@ -3009,7 +2955,6 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                         def additionalParameters = [
                             'testFilter': testFilterJson,
                             'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
-                            'wheelDockerImagePy310': globalVars["LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE"],
                             'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
                         ]
 
@@ -3100,7 +3045,6 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                         def additionalParameters = [
                             'testFilter': testFilterJson,
                             'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
-                            'wheelDockerImagePy310': globalVars["LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE"],
                             'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
                         ]
 
@@ -3535,7 +3479,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
     }
 
     def alwaysFailFastStages = ["Release-Check", "Check-Test-List"] as Set
-    parallelJobs = stages.collectEntries{key, value -> [key, {
+    def parallelJobs = stages.collectEntries{key, value -> [key, {
         script {
             stage(key) {
                 if (enableFailFast || key in alwaysFailFastStages) {

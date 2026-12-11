@@ -74,6 +74,11 @@ Page::~Page()
         });
 }
 
+std::optional<LocalityDomainId> Page::localityDomainId() const
+{
+    return hasValidSlot() ? manager->localityDomainOf(cacheLevel, lifeCycle, slotId()) : std::nullopt;
+}
+
 PageStatus Page::status() const noexcept
 {
     auto h = holder.lock();
@@ -157,6 +162,13 @@ CommittedPage::CommittedPage(
 
 CommittedPage::~CommittedPage()
 {
+    // A committed host page leaving outside last-level eviction is handed off while its block link and slot still
+    // hold the data. Like every Block access here, it is skipped once KVCM2 is poisoned.
+    if (cacheLevel != kHotLevel && block != nullptr && hasValidSlot() && !hostDropHandled
+        && (manager->hostDropAsync() || manager->hasHostDropHook()))
+    {
+        KVCM2_POISON_ON_EXCEPT([this]() { manager->handOffDestroyedPage(*this); });
+    }
     if (block != nullptr)
     {
         // unlinkPage nulls storage[lc]->block (i.e. our member), so capture
@@ -564,8 +576,9 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
         for (auto const& page : pages)
             if (page->cacheLevel != kHotLevel)
                 ++requirements[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
-        storeMgr->prepareFreeSlots(kHotLevel, requirements, migrationRecorder, dropRecorder);
-        storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder);
+        storeMgr->prepareFreeSlots(
+            kHotLevel, requirements, migrationRecorder, dropRecorder, kvCache.localityDomainId());
+        storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder, kvCache.localityDomainId());
     }
 
     // Wait for all ready events on KvCache's stream (deduplicated).

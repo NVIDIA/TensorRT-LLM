@@ -78,6 +78,12 @@ The device value reported at iter `N` is the device step time of iter `N-1` (dev
 
 If the mean cannot be parsed for a `gen_only` run, `check_test_failure` raises `RuntimeError` and no data is uploaded. Other modes omit the five columns instead of failing: there the family is diagnostic and throughput still gates, so hard-failing would make every `e2e` case on every cluster red on log-scrape plumbing rather than on performance.
 
+#### `d_warmup_time`, `d_{ctx,gen}_<i>_warmup_time`
+
+Seconds from a server's launch until its `/health` first returns 200, so weight loading and the executor warmup are included; the client warmup requests are not. An aggregated row (also `ctx_only`) has one `d_warmup_time`; a disaggregated row has one field per worker (`d_ctx_0_warmup_time`, ..., `d_gen_0_warmup_time`, ...). They are uploaded only: not in `MINIMIZE_METRICS`, so they get no baseline and never gate.
+
+`test_e2e` uploads them for multi-node cases only (disaggregated, or a server with more GPUs than a node), which CI runs alone in their stage. A single-node stage runs several cases in one process, and each reuses the compile and tuning caches of the cases before it, so `test_warmup[<aggregated, ctx_only or gen_only_no_context id>]` measures single-node servers instead: it drops the checkpoint's page cache, starts the server with empty cache directories (`HOME`, `XDG_CACHE_HOME`, `TMPDIR` and every cache path the job sets, such as `TLLM_AUTOTUNER_CACHE_PATH`), records the same field and stops the server without running a client. Its rows are named `<server>-warmup` and carry `b_warmup_only`. CI runs it for the GB300 key models every 4th post-merge build (`l0_gb300_multi_gpus_perf_sanity_warmup`).
+
 ### Match Keys
 
 Match keys are the fields that identify a test case when looking up its history to
@@ -222,6 +228,7 @@ There are two modes for perf sanity tests: aggregated (aggr) and disaggregated (
 **File Naming**: `xxx.yaml` where words are connected by `_` (underscore), not `-` (hyphen). The suffix indicates the GPU target:
 - B200 configs: `xxx_blackwell.yaml` (e.g., `deepseek_r1_fp4_v2_blackwell.yaml`)
 - GB200 configs: `xxx_grace_blackwell.yaml` (e.g., `deepseek_r1_fp4_v2_grace_blackwell.yaml`)
+- GR100 (Rubin) configs: `xxx_rubin.yaml` (e.g., `qwen3_8_flash_next_fp4_rubin.yaml`)
 - Multi-node: add `_2_nodes` before the GPU suffix (e.g., `deepseek_r1_fp4_v2_2_nodes_grace_blackwell.yaml`)
 
 **Server Config Rules**:
@@ -489,12 +496,12 @@ The official post-merge pipeline runs every perf-sanity stage once every N build
 
 | Cases | N |
 |-------|---|
-| Key models: DeepSeek-V4.1-Flash, Kimi-K3, MiniMax-M3, GLM-5.3-Flash and Mistral Large 4 (all modes) | 2 |
-| Every other perf-sanity case | 4 |
+| Key models: DeepSeek-V4.1-Flash, Mistral Large 4, Kimi-K3 modeling_v2, and MiniMax-M3 modeling_v2 | 2 |
+| Every other perf-sanity case (including V1 cases of MiniMax-M3, Kimi-K3, and GLM-5.3-Flash) | 4 |
 
 The cadence is encoded in the stage name: `Stage-k_of_N` runs when the parent `BUILD_NUMBER % N == k % N`. For example, `-1_of_4` runs at remainder 1, `-2_of_4` at remainder 2, and `-4_of_4` at remainder 0. Stages without this suffix are not filtered by build number.
 
-`buildStageConfigs()` accepts a name template such as `Stage-{split}_of_4`. With three actual pytest splits, it generates only `-1_of_4`, `-2_of_4`, and `-3_of_4`; the fourth slot launches no stage of that list. Shard IDs larger than N wrap modulo N, so `-3_of_2` runs with `-1_of_2`. A stage with a single split is a literal stage entry that names its slot `k`, chosen so that every build carries a similar GPU load; each DeepSeek-V4-Pro `e2e` stage takes the slot of the `gen_only_no_context` stage of the same config. A test list holds cases of one frequency: where key-model and other cases share a topology, the key-model cases are in a `_key_models` list with a `-KeyModels-` stage.
+`buildStageConfigs()` accepts a name template such as `Stage-{split}_of_4`. With three actual pytest splits, it generates only `-1_of_4`, `-2_of_4`, and `-3_of_4`; the fourth slot launches no stage of that list. Shard IDs larger than N wrap modulo N, so `-3_of_2` runs with `-1_of_2`. A stage with a single split is a literal stage entry that names its slot `k`, chosen so that every build carries a similar GPU load. A test list holds cases of one frequency: where key-model and other cases share a topology, the key-model cases are in a `_key_models` list with a `-KeyModels-` stage.
 
 Post-merge perf-sanity stages (stages whose names contain both `PerfSanity` and `Post-Merge`) run automatically only in the official post-merge pipeline. In any other pipeline, including a PR's `/bot run --post-merge`, such a stage runs only when `--stage-list` or `--extra-stage` names it. A PR's `/bot run --post-merge` still runs the pre-merge perf-sanity stages, as a plain `/bot run` does.
 
@@ -587,6 +594,10 @@ A disaggregated test runs **four srun steps** within a single multi-node SLURM j
 | Benchmark client | `BENCHMARK` | No | Runs benchmark pytest, single process |
 
 All four srun steps share the same `srunArgs` array, but `--mpi=pmix` is added **only** to the CTX/GEN worker srun commands in `slurm_launch_draft.sh` (not in srunArgs). This prevents unwanted MPI initialization in the disagg server and benchmark processes. See the MPI/PMI section in `jenkins/scripts/perf/README.md` for details.
+
+### Single-node runs
+
+A disagg config with `hardware.single_node: true` runs all of its workers on one node. `jenkins/scripts/perf/local/submit.py` then requests one node and one pytest task without `DISAGG_SERVING_TYPE`, and the test starts every role itself: each ctx and gen worker runs on its own slice of the visible GPUs (`CUDA_VISIBLE_DEVICES`), the disagg server runs alongside them, and the benchmark runs in the pytest process. A plain `pytest` run on one node takes the same path. The test is skipped when the node has fewer GPUs than the workers need. Only e2e without DWDP is supported. Configs without the flag keep the per-role SLURM launch, even when their workers would fit on one node.
 
 ## Quick Reference for AI Agents
 

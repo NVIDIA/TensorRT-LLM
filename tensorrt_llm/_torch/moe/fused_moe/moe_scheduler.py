@@ -42,6 +42,7 @@ exchange runs:
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
@@ -50,9 +51,10 @@ import torch
 
 from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
+from tensorrt_llm._torch.moe import live_rows
 from tensorrt_llm._torch.moe.expert_statistic import ExpertStatistic
 from tensorrt_llm._torch.route_capture import get_active_route_capture  # R3
-from tensorrt_llm._torch.utils import EventType, Fp4QuantizedTensor
+from tensorrt_llm._torch.utils import EventType, Fp4QuantizedTensor, get_moe_graph_padding
 from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
 from tensorrt_llm.tools.layer_wise_benchmarks.calibrator import Mode as CalibratorMode
@@ -155,6 +157,36 @@ class MoEForwardHooks:
         callback, self.post_routing = self.post_routing, None
         if callback is not None:
             callback()
+
+
+def _mask_prefill_padding_routes(
+    slots: torch.Tensor, padding: torch.Tensor, row_offset: Optional[int]
+) -> torch.Tensor:
+    if row_offset is None:
+        # Empty DP chunks still participate in collectives, but send no tokens.
+        return torch.full_like(slots, -1)
+    end = row_offset + slots.shape[0]
+    if row_offset < 0 or end > padding.shape[0]:
+        raise ValueError("MoE chunk exceeds the BCG padding mask")
+    return slots.masked_fill(padding[row_offset:end, None], -1)
+
+
+def _get_supported_graph_padding(moe: "ConfigurableMoE") -> Optional[torch.Tensor]:
+    padding = get_moe_graph_padding()
+    if padding is None:
+        return None
+    if (
+        moe.backend.capabilities.supports_graph_padding_trim
+        and moe.comm is not None
+        and moe.comm.supports_graph_padding_trim
+    ):
+        return padding
+    logger.warning_once(
+        f"BCG padding trim is unsupported for {type(moe.backend).__name__}/"
+        f"{type(moe.comm).__name__}; padding tokens will still be computed.",
+        key=("moe_graph_padding", type(moe.backend), type(moe.comm)),
+    )
+    return None
 
 
 def routes_padding_nowhere(moe) -> bool:
@@ -740,6 +772,13 @@ class ExternalCommMoEScheduler(MoEScheduler):
             token_selected_experts = None
             token_final_scales = None
 
+        # Exclude padding from EPLB without changing Router Replay's logical routes.
+        graph_padding = _get_supported_graph_padding(moe)
+        if graph_padding is not None and token_selected_experts is not None:
+            token_selected_experts = _mask_prefill_padding_routes(
+                token_selected_experts, graph_padding, row_offset
+            )
+
         # ========== Step 3: EPLB - Update statistics and route ==========
         if moe.layer_load_balancer and token_selected_experts is not None:
             # Only a fused-comm backend's routing launch counts its own picks (routes_counted).
@@ -759,15 +798,34 @@ class ExternalCommMoEScheduler(MoEScheduler):
             )
 
             token_selected_slots = moe._load_balancer_route(token_selected_experts, moe.use_dp)
+            # EPLB remapping can replace masked padding routes before statistics run.
+            if (
+                graph_padding is not None
+                and token_selected_slots is not None
+                and token_selected_slots is not token_selected_experts
+            ):
+                token_selected_slots = _mask_prefill_padding_routes(
+                    token_selected_slots, graph_padding, row_offset
+                )
         else:
             token_selected_slots = token_selected_experts
 
         if token_selected_slots is not None:
             ExpertStatistic.set_layer(moe.layer_idx)
             ExpertStatistic.maybe_add_info(moe.num_slots, token_selected_slots)
+        pre_replay_slots = token_selected_slots
         token_selected_slots = get_calibrator().maybe_collect_or_replay_slots(
             moe.num_slots, token_selected_slots
         )
+        # Calibration replay can replace masked routes.
+        if (
+            graph_padding is not None
+            and token_selected_slots is not None
+            and token_selected_slots is not pre_replay_slots
+        ):
+            token_selected_slots = _mask_prefill_padding_routes(
+                token_selected_slots, graph_padding, row_offset
+            )
         if (
             unrouted_rows is not None
             and token_selected_slots is not None
@@ -1092,9 +1150,14 @@ class ExternalCommMoEScheduler(MoEScheduler):
 
         # A backend that reuses its buffers across calls can have only one chunk
         # in flight, and each chunk's output is gone once the next one runs.
-        reuses_buffers = moe.backend.input_requirement.run_moe_reuses_buffers
+        # A backend whose grid must be co-resident cannot overlap two chunks.
+        input_requirement = moe.backend.input_requirement
+        reuses_buffers = input_requirement.run_moe_reuses_buffers
         use_multi_stream = (
-            not moe.enable_alltoall and moe.aux_stream is not None and not reuses_buffers
+            not moe.enable_alltoall
+            and moe.aux_stream is not None
+            and not reuses_buffers
+            and not input_requirement.run_moe_requires_coresident_grid
         )
 
         # ========== Setup auxiliary stream ==========
@@ -1379,6 +1442,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
             recv_expert_count=recv_expert_count,
             deep_ep_expert_capacity=deep_ep_expert_capacity,
             use_deep_ep_direct_metadata=use_deep_ep_direct_metadata,
+            compact_dispatch_output=moe.comm is not None and moe.comm.dispatch_output_is_compact(),
         )
 
 
@@ -1408,6 +1472,13 @@ class FusedCommMoEScheduler(MoEScheduler):
     9. No multi-stream chunk overlap.
     10. Reject a backend declaring ``input_requirement.run_moe_reuses_buffers``:
         chunk outputs are kept, never copied, so such a backend would alias.
+    11. A launch that reads the forward's live-row word (``moe/live_rows.py``;
+        the MegaMoE CuteDSL route staging does, for kernels whose top-k reduce
+        masks dropped routes) must cover the rank's whole forward, rows
+        request-major with padding last: launches over one
+        of several chunks run inside ``live_rows.part_of_the_forward()``, and
+        under Helix CP + attention DP the engine registers no word. EPLB
+        statistics still count the dropped rows.
 
     ``repeat_idx`` advancement is done by ``ConfigurableMoE.forward_impl``
     after this scheduler returns. The scheduler must not rotate
@@ -1507,19 +1578,22 @@ class FusedCommMoEScheduler(MoEScheduler):
             routing_aux_chunks = _split_rows(
                 _leading_rows(routing_aux, x_real.shape[0]), all_rank_chunk_size_list[ep_rank]
             )
-        outputs = self._run_chunks(
-            x_chunks,
-            rl_chunks,
-            input_ids_chunks,
-            num_chunks=num_chunks,
-            x_real=x_real,
-            rl_real=rl_real,
-            all_rank_chunk_size_list=all_rank_chunk_size_list,
-            had_meta=had_meta,
-            output_dtype=output_dtype,
-            do_finalize=do_finalize,
-            routing_aux_chunks=routing_aux_chunks,
-        )
+        # With more than one chunk, each chunk's launches cover part of the forward's rows.
+        part = live_rows.part_of_the_forward() if num_chunks > 1 else contextlib.nullcontext()
+        with part:
+            outputs = self._run_chunks(
+                x_chunks,
+                rl_chunks,
+                input_ids_chunks,
+                num_chunks=num_chunks,
+                x_real=x_real,
+                rl_real=rl_real,
+                all_rank_chunk_size_list=all_rank_chunk_size_list,
+                had_meta=had_meta,
+                output_dtype=output_dtype,
+                do_finalize=do_finalize,
+                routing_aux_chunks=routing_aux_chunks,
+            )
         if not outputs:
             cast_dtype = output_dtype if output_dtype is not None else x.dtype
             return x.new_empty((0, x.shape[1]), dtype=cast_dtype)
@@ -1655,8 +1729,10 @@ class FusedCommMoEScheduler(MoEScheduler):
     ) -> List[torch.Tensor]:
         """Drive the per-chunk kernel launches, padding zero-token chunks.
 
-        Stage hooks + AllReduce only fire at the (first|last) chunk of the
-        (first|last) repeat, matching the external-comm path. The
+        Standard EPLB stage hooks and statistics AllReduce only fire at the
+        (first|last) chunk of the (first|last) repeat, matching the
+        external-comm path. A per-layer dynamic EPLB layer instead plans every
+        chunk and releases that chunk's replica plan after its kernel. The
         ``idx_chunk >= len(x_chunks)`` branch only triggers when
         ``real_local == 0`` (this rank has no tokens but peers do): class
         invariant 7 says launch every chunk on every EP rank so the in-kernel
@@ -1687,6 +1763,10 @@ class FusedCommMoEScheduler(MoEScheduler):
                 [lst[idx_chunk] for lst in all_rank_chunk_size_list] if had_meta else None
             )
 
+            # Bracket the whole chunk, not ``run_moe``: overrides of ``_forward_chunk`` (e.g. the
+            # GLM Rubin direct stage) launch the kernel themselves on some ranks only.
+            if moe.enable_dummy_allreduce:
+                moe.dummy_allreduce()
             out_chunk = self._forward_chunk(
                 x_chunk,
                 rl_chunk,
@@ -1699,9 +1779,29 @@ class FusedCommMoEScheduler(MoEScheduler):
                 row_offset=row_offset,
                 routing_aux=routing_aux_chunk,
             )
+            if moe.enable_dummy_allreduce:
+                moe.dummy_allreduce()
             row_offset += x_chunk.shape[0]
             outputs.append(out_chunk)
         return outputs
+
+    def _may_fuse_route_quant(
+        self, routing_aux: Optional[torch.Tensor], uses_replica_plan: Optional[bool] = None
+    ) -> bool:
+        """Whether the backend may be offered ``try_fused_route_quant`` for this chunk.
+
+        A fused result stands for ``routing_method.apply`` plus ``quantize_input``. It cannot take
+        an auxiliary routing input, and a replica plan remaps the routes after routing unless the
+        backend's fused launch hands the planner the expert IDs (``replica_plan_fuses_route_quant``).
+        Rewrites after the launch (a load balancer's slots, the perfect router, REPLAY calibration)
+        are covered by the backends' restaging of the rewritten ids. ``_try_fused_route_quant``
+        then applies the backend-independent conditions.
+        """
+        if uses_replica_plan is None:
+            uses_replica_plan = self.moe._load_balancer_uses_replica_plan()
+        return routing_aux is None and (
+            not uses_replica_plan or self.moe.backend.replica_plan_fuses_route_quant
+        )
 
     def _forward_chunk(
         self,
@@ -1731,12 +1831,17 @@ class FusedCommMoEScheduler(MoEScheduler):
         ``start_wait_gpu_stage`` -> routing -> ``done_wait_gpu_stage`` ->
         ``update_statistic(ignore_allreduce=False)`` -> ``route`` ->
         quantize -> ``run_moe`` -> ``start_set_cpu_stage`` ->
-        ``done_set_cpu_stage``. ``start/done_set_cpu_stage`` are placed
-        AFTER ``run_moe``; otherwise dynamic-EPLB weight migration would
-        race with the fused kernel using those weights. A per-layer dynamic
-        EPLB layer has no CPU stage and no host statistics: it only gets
-        ``route`` and the post-``run_moe`` ``start_set_cpu_stage``, which
-        releases its replica plan.
+        ``done_set_cpu_stage``. The statistic AllReduce runs on the load
+        balancer's auxiliary stream under multi-stream and the fused kernel
+        must not run alongside it: the scheduler joins it before ``run_moe``,
+        except for a backend that declares ``takes_before_launch`` (CuteDSL),
+        whose ``run_moe`` joins it (``MoERunContext.before_launch``) after its
+        staging, right before the fused launch.
+        ``start/done_set_cpu_stage`` are placed AFTER ``run_moe``; otherwise
+        dynamic-EPLB weight migration would race with the fused kernel using
+        those weights. A per-layer dynamic EPLB layer has no CPU stage and no
+        host statistics: it only gets ``route`` and the post-``run_moe``
+        ``start_set_cpu_stage``, which releases its replica plan.
         """
         moe = self.moe
         assert not moe.apply_router_weight_on_input, (
@@ -1781,12 +1886,17 @@ class FusedCommMoEScheduler(MoEScheduler):
         # a fused route+quant launch can write straight into that bucket.
         set_adaptive = getattr(moe.backend, "set_adaptive_launch_tokens", None)
         if set_adaptive is not None:
-            set_adaptive(max(all_rank_num_tokens) if all_rank_num_tokens else None)
+            set_adaptive(
+                max(all_rank_num_tokens) if all_rank_num_tokens else None,
+                output_dtype=output_dtype,
+            )
 
         # ----- routing -----
         # int32 matches the EPLB stats kernel contract used by the external-comm
         # path; the fused-comm backend casts to int64 internally. A replica plan
-        # remaps the routes after routing, so its layers route separately.
+        # remaps the routes after routing, so its layers route separately unless
+        # the backend's fused launch hands the planner the expert IDs.
+        fuses_route_quant = not uses_replica_plan or moe.backend.replica_plan_fuses_route_quant
         fused_result = (
             self._try_fused_route_quant(
                 x_chunk_real,
@@ -1794,7 +1904,7 @@ class FusedCommMoEScheduler(MoEScheduler):
                 routing_aux,
                 moe._warmup_placement_route_counters(row_offset),
             )
-            if num_tokens > 0 and not uses_replica_plan
+            if num_tokens > 0 and fuses_route_quant
             else None
         )
         if (
@@ -1848,6 +1958,8 @@ class FusedCommMoEScheduler(MoEScheduler):
         # as expert IDs; otherwise the recorded routes are the slots routed to.
         # With the load balancer off, slots are expert IDs, so one recording
         # drives both arms.
+        statistic_allreduce_pending = False
+        fused_prepare = getattr(moe.backend, "supports_fused_prepare", lambda: False)()
         if uses_replica_plan:
             token_selected_experts = _record_routes(moe, token_selected_experts, moe.num_experts)
             token_selected_slots = moe._load_balancer_route(token_selected_experts, moe.use_dp)
@@ -1860,10 +1972,13 @@ class FusedCommMoEScheduler(MoEScheduler):
                     )
             maps_expert_slots = getattr(moe.backend, "maps_expert_slots", False)
             if moe.layer_load_balancer and not maps_expert_slots:
+                statistic_allreduce_pending = True
                 moe._load_balancer_done_wait_gpu_stage(is_first_call)
                 # ignore_allreduce=False: the fused kernel has no side channel
                 # for an external stats gather. The base helper runs its own
-                # EP-wide AllReduce, gated to is_last_call=True.
+                # EP-wide AllReduce, gated to is_last_call=True, on the load
+                # balancer's auxiliary stream under multi-stream; it is joined
+                # before the fused launch (see MoE compute below).
                 moe._load_balancer_update_statistic(
                     token_selected_experts,
                     is_first_call,
@@ -1883,7 +1998,7 @@ class FusedCommMoEScheduler(MoEScheduler):
         # ----- quantize / prepare -----
         if fused_result is not None:
             moe_input, x_sf = fused_result.x, fused_result.x_sf
-        elif getattr(moe.backend, "supports_fused_prepare", lambda: False)():
+        elif fused_prepare:
             # MegaMoE can fuse BF16->MXFP8 quantization with the SymmBuffer
             # topk copies, so keep the original activations and let run_moe
             # prepare its workspace.
@@ -1902,6 +2017,18 @@ class FusedCommMoEScheduler(MoEScheduler):
             )
 
         # ----- MoE compute -----
+        # The fused kernel waits for the other ranks inside the kernel, so it
+        # must not run alongside the statistic allreduce on the load
+        # balancer's auxiliary stream (eager or replayed). A backend that
+        # takes ``before_launch`` (CuteDSL) issues the wait after its staging,
+        # which then overlaps the allreduce too; for any other backend the
+        # wait is issued here.
+        before_launch = None
+        if statistic_allreduce_pending:
+            if getattr(moe.backend, "takes_before_launch", False):
+                before_launch = moe._load_balancer_wait_for_statistic_allreduce
+            else:
+                moe._load_balancer_wait_for_statistic_allreduce()
         # ``token_selected_slots`` is in [0, num_slots), matching the kernel's
         # ``num_experts`` template parameter (SymmBuffer / weights sized to
         # num_slots in quantization.py).
@@ -1915,6 +2042,7 @@ class FusedCommMoEScheduler(MoEScheduler):
                 x_sf=x_sf,
                 output_dtype=output_dtype,
                 replica_plan=replica_plan,
+                before_launch=before_launch,
             )
         )
 

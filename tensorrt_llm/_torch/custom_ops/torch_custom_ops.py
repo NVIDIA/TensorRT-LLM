@@ -35,9 +35,10 @@ from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.utils import fp8_quantize
 
-from ..autotuner import (AutoTuner, ConstraintSpec, DistributedTuningStrategy,
-                         DynamicTensorSpec, OptimizationProfile, TunableRunner,
-                         TuningConfig, autotune)
+from ..autotuner import (AutoTuner, BuildStrategy, ConstraintSpec,
+                         DistributedTuningStrategy, DynamicTensorSpec,
+                         OptimizationProfile, TunableRunner, TuningConfig,
+                         autotune)
 from ..cublaslt_utils import IS_CUBLASLT_AVAILABLE
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE)
@@ -47,6 +48,7 @@ from .fast_custom_op import fast_custom_op
 from .mxfp8_gemm import MXFP8_DEFAULT_BACKENDS, MXFP8GemmUnifiedRunner
 
 if IS_FLASHINFER_AVAILABLE:
+    from flashinfer import SfLayout
     from flashinfer import autotune as _flashinfer_autotune
     from flashinfer import mm_mxfp8 as _flashinfer_mm_mxfp8
     from flashinfer import mxfp8_quantize as _flashinfer_mxfp8_quantize
@@ -676,6 +678,12 @@ class MXFP8GemmRunner(TunableRunner):
         """Return the generic fallback followed by every compiled tactic."""
         return [-1, *range(self.mxfp8_gemm_runner.get_num_configs())]
 
+    def tactic_name(self, tactic: int) -> Optional[str]:
+        """The CUTLASS config of a native tactic; "fallback" for -1."""
+        if tactic == -1:
+            return "fallback"
+        return self.mxfp8_gemm_runner.get_config_name(int(tactic))
+
     @classmethod
     def sync_all_tactic_caches(cls, tuner: AutoTuner) -> None:
         """Register every profiled MXFP8 tactic in the native serving cache."""
@@ -879,7 +887,8 @@ class FlashInferMXFP8GemmRunner(TunableRunner):
 
 
 def _choose_mxfp8_tactic(custom_op: str,
-                         runner: TunableRunner,
+                         runner: Union[MXFP8GemmUnifiedRunner,
+                                       MXFP8QuantizeRunner],
                          inputs: List[torch.Tensor],
                          tune: Optional[bool] = None):
     """Pick this token bucket's tactic; ``tune`` profiles on a cache miss (None: inside
@@ -887,7 +896,8 @@ def _choose_mxfp8_tactic(custom_op: str,
     if tune is None:
         from ..modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
         tune = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get()
-    with autotune(tune_mode=tune, skip_dynamic_tuning_buckets=True):
+    # One tuning context per call of the op: its start and end log at debug level.
+    with autotune(tune_mode=tune, skip_dynamic_tuning_buckets=True, quiet=True):
         _, tactic = AutoTuner.get().choose_one(custom_op, [runner],
                                                runner.tuning_config, inputs)
     return tactic
@@ -2304,15 +2314,16 @@ class fp8SwapABGemmRunner(TunableRunner):
     # and inference falls back to a slower uncompiled path.
     # `exclude_from_cache=True` keeps the in-process cache working but
     # ensures the tuning (and the JIT warmup it triggers) repeats on
-    # every process startup. `share_jit_builds=True` lets the ranks split
-    # those builds, instead of each running them on its thread pool, when
-    # they share JIT builds (TLLM_JIT_SHARE_DIR).
+    # every process startup. `build_strategy=BuildStrategy.SHARED` lets the
+    # ranks split those builds, instead of each running them on its thread
+    # pool, when they share JIT builds (TLLM_JIT_SHARE_DIR, or by default the
+    # launch's directory on each node).
     tuning_config = TuningConfig(
         dynamic_tensor_specs=(DynamicTensorSpec(
             0, 0, deep_gemm_jit_warmup_buckets), ),
         exclude_from_cache=True,
         parallel_jit_warmup=_DEEP_GEMM_JIT_WARMUP_THREADS,
-        share_jit_builds=True,
+        build_strategy=BuildStrategy.SHARED,
     )
 
     def __init__(self, output_dtype: torch.dtype, disable_ue8m0_cast: bool,
@@ -2368,7 +2379,7 @@ class Fp8PrequantizedSwapABGemmRunner(TunableRunner):
             1, 0, lambda input_shapes: input_shapes[0][0]), ),
         exclude_from_cache=True,
         parallel_jit_warmup=_DEEP_GEMM_JIT_WARMUP_THREADS,
-        share_jit_builds=True,
+        build_strategy=BuildStrategy.SHARED,
     )
 
     def __init__(self, output_dtype: torch.dtype,
@@ -3307,6 +3318,14 @@ def _(inputs: List[torch.Tensor], outputs: List[torch.Tensor],
     return None
 
 
+@torch.library.register_fake("trtllm::release_nccl_window_tensor_scope_leases")
+def _fake_release_nccl_window_tensor_scope_leases(
+    inputs: List[torch.Tensor],
+    outputs: List[torch.Tensor],
+) -> None:
+    return None
+
+
 # These operations modify host-side allocator state. Ordered effects keep the
 # runtime boundaries in AOT graphs without marking model tensors as mutable.
 _NCCL_WINDOW_EFFECT_HANDLES = (
@@ -3761,19 +3780,19 @@ def _fp4_quantize_dispatch(input: torch.Tensor, input_scale: torch.Tensor,
         assert not sf_use_ue8m0, (
             "FlashInfer FP4 tactic does not support sf_use_ue8m0=True; "
             "force the TRTLLM tactic.")
+        sf_layout = (SfLayout.layout_128x4
+                     if is_sf_swizzled_layout else SfLayout.layout_linear)
         act_fp4, act_sf = _flashinfer_nvfp4_quantize(
             input,
             input_scale,
-            do_shuffle=is_sf_swizzled_layout,
+            sfLayout=sf_layout,
+            do_shuffle=False,
             sf_vec_size=scaling_vector_size,
             enable_pdl=get_env_enable_pdl(),
         )
-        # FlashInfer returns 2D act_sf [M_padded, sf_cols] but downstream
-        # (nvfp4_gemm) and the TRTLLM kernel expect 1D flat. Reshape to match.
-        # Use swizzled_layout=True since the C++ kernel always pads M to 128.
         _, expected_sf_shape = fp4_utils.get_fp4_shape(input.shape,
                                                        scaling_vector_size,
-                                                       True)
+                                                       is_sf_swizzled_layout)
         act_sf = act_sf.reshape(expected_sf_shape)
         return act_fp4, act_sf
     else:
@@ -3901,17 +3920,11 @@ def _(
     sf_use_ue8m0: bool = False,
     is_sf_swizzled_layout: bool = True,
 ) -> List[torch.Tensor]:
-    """Fake implementation for torch.compile support.
-
-    Note: The underlying TRTLLM C++ kernel always pads M to 128 for scale
-    factors regardless of the swizzled_layout flag, so we use
-    swizzled_layout=True in get_fp4_shape to match the actual output size.
-    We also reshape FlashInfer's output to match in _fp4_quantize_dispatch.
-    """
-    del sf_use_ue8m0, is_sf_swizzled_layout
+    """Fake implementation for torch.compile support."""
+    del sf_use_ue8m0
     output_shape, scale_shape = fp4_utils.get_fp4_shape(input.shape,
                                                         scaling_vector_size,
-                                                        True)
+                                                        is_sf_swizzled_layout)
 
     return [
         input.new_empty(output_shape, dtype=torch.uint8),
@@ -3922,12 +3935,30 @@ def _(
 class Fp8PerTokenQuantTactic(enum.IntEnum):
     """FP8 per-token quantization backend selection."""
 
-    TRTLLM = -1
+    TRTLLM = 0
     VECTORIZED = 1
+    WARP_PDL = 2
+
+
+# Saved tactic IDs are only valid for these ordered definitions.
+_FP8_QUANT_TACTIC_SET = tuple((t.name, int(t)) for t in Fp8PerTokenQuantTactic)
+
+
+def _fp8_warp_quant_eligible(x: torch.Tensor) -> bool:
+    """Whether the tuner offers WARP_PDL for ``x``.
+
+    The warp kernel reads whole 16-byte vectors; on any other width the launcher
+    runs the vectorized kernel instead. With one warp per row and 8 rows per CTA,
+    WARP_PDL is offered only from 16 rows (2 CTAs) per SM. The launcher also falls
+    back on an unaligned pointer, which the tuner cannot see.
+    """
+    rows = x.numel() // x.shape[-1]
+    sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count
+    return x.shape[-1] % (16 // x.element_size()) == 0 and rows >= 16 * sm_count
 
 
 class Fp8PerTokenQuantRunner(TunableRunner):
-    """Profiles TRT-LLM vs vectorized FP8 per-token activation quantization kernels."""
+    """Profiles the TRTLLM, VECTORIZED and WARP_PDL FP8 per-token quantization kernels."""
 
     tuning_config = TuningConfig(
         dynamic_tensor_specs=(DynamicTensorSpec(0, 0, ()), ),
@@ -3935,7 +3966,8 @@ class Fp8PerTokenQuantRunner(TunableRunner):
     )
 
     def unique_id(self):
-        return ()
+        # Saved tactic IDs are only valid for this tactic set.
+        return (_FP8_QUANT_TACTIC_SET, )
 
     def get_valid_tactics(
         self,
@@ -3943,41 +3975,50 @@ class Fp8PerTokenQuantRunner(TunableRunner):
         profile: OptimizationProfile,
         **kwargs,
     ) -> List[int]:
-        return [
+        tactics = [
             Fp8PerTokenQuantTactic.TRTLLM, Fp8PerTokenQuantTactic.VECTORIZED
         ]
+        if _fp8_warp_quant_eligible(inputs[0]):
+            tactics.append(Fp8PerTokenQuantTactic.WARP_PDL)
+        return tactics
 
     def forward(
         self,
         inputs: List[torch.Tensor],
-        tactic: int = Fp8PerTokenQuantTactic.TRTLLM,
+        tactic: int = -1,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         x = inputs[0]
-        if tactic == Fp8PerTokenQuantTactic.VECTORIZED:
-            qx, scale = torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(x)
-        else:
+        if tactic == Fp8PerTokenQuantTactic.WARP_PDL:
+            qx, scale = torch.ops.tensorrt_llm.warp_per_token_fp8_quant(x)
+        elif tactic == Fp8PerTokenQuantTactic.TRTLLM:
             qx, scale = torch.ops.tensorrt_llm.quantize_e4m3_activation(x)
+        else:  # VECTORIZED, or -1: no profile for this token count
+            qx, scale = torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(x)
         return qx, scale.float()
 
 
 @fast_custom_op("trtllm::tunable_fp8_per_token_quant", mutates_args=())
 def tunable_fp8_per_token_quant(x: torch.Tensor) -> List[torch.Tensor]:
-    """FP8 per-token quantization with autotuning between TRT-LLM and vectorized kernels.
+    """FP8 per-token quantization autotuned across TRTLLM, VECTORIZED and WARP_PDL.
 
-    During warmup, the AutoTuner profiles both backends and caches the fastest
-    one per input shape. Subsequent calls use the cached selection.
+    A token count the warmup did not profile runs VECTORIZED (the AutoTuner's -1).
+    TRTLLM_FP8_QUANT_TACTIC=trtllm|vectorized|warp_pdl forces a tactic (any other
+    value raises ValueError); TRTLLM_ENABLE_PDL=0 disables PDL for the warp kernel.
 
     Returns:
         [qx, scale] — fp8_e4m3fn tensor + float32 per-token scales [..., 1]
     """
     runner = Fp8PerTokenQuantRunner()
 
-    # TRTLLM_FP8_QUANT_TACTIC=trtllm|vectorized forces a specific kernel.
-    forced = os.environ.get("TRTLLM_FP8_QUANT_TACTIC", "").lower()
-    if forced == "trtllm":
-        best_tactic = Fp8PerTokenQuantTactic.TRTLLM
-    elif forced == "vectorized":
-        best_tactic = Fp8PerTokenQuantTactic.VECTORIZED
+    forced = os.environ.get("TRTLLM_FP8_QUANT_TACTIC", "")
+    if forced:
+        try:
+            best_tactic = Fp8PerTokenQuantTactic[forced.upper()]
+        except KeyError:
+            accepted = ", ".join(t.name.lower() for t in Fp8PerTokenQuantTactic)
+            raise ValueError(
+                f"TRTLLM_FP8_QUANT_TACTIC={forced!r} is not a tactic; use one of "
+                f"{accepted}, or leave it unset to autotune") from None
     else:
         tuner = AutoTuner.get()
         _, best_tactic = tuner.choose_one(

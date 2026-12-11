@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Complete never-activated CTX cancellation through native request/result objects.
+"""Complete never-activated cancellation through native request/result objects.
 
 The queue, fetch path and response handling are real. Admission, rank transport
 and model/resource work are controlled boundaries; these CPU tests do not
 qualify in-flight transfer cancellation or GPU/NIXL retirement.
 """
 
-import threading
+import datetime
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -20,6 +20,8 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, executor_request_to_llm_request
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue, WaitingQueue
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import PriorityWaitingQueue
 from tensorrt_llm.bindings.executor import (
@@ -32,6 +34,12 @@ from tensorrt_llm.bindings.executor import (
 
 pytestmark = pytest.mark.cpu_only
 
+ALL_REQUEST_TYPES = (
+    RequestType.REQUEST_TYPE_CONTEXT_ONLY,
+    RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+    RequestType.REQUEST_TYPE_GENERATION_ONLY,
+)
+
 
 def _request(
     *,
@@ -42,7 +50,7 @@ def _request(
     beams: int = 1,
     streaming: bool = False,
 ) -> Request:
-    """Create accepted CTX input with native beam and sequence configuration."""
+    """Create accepted input with native beam and sequence configuration."""
     return Request(
         input_token_ids=[1, 2, 3],
         max_tokens=4,
@@ -77,9 +85,7 @@ def executor() -> PyExecutor:
     engine.waiting_queue = FCFSWaitingQueue()
     engine._pending_transfer_responses = []
     engine._pending_response_terminations = []
-    engine.response_cv = threading.Condition()
-    engine.responses = {}
-    engine.result_wait_queues = {}
+    engine._response_channel = ResponseChannel()
     engine.enable_attention_dp = False
     engine.gather_all_responses = False
     engine.kv_connector_manager = None
@@ -109,6 +115,7 @@ def executor() -> PyExecutor:
     engine._terminate_request = Mock(side_effect=AssertionError("unactivated request teardown"))
     engine.resource_manager = Mock(spec=["free_resources"])
     engine.sampler = Mock(spec=["release_request"])
+    engine._num_embeddings = 1234
     return engine
 
 
@@ -123,7 +130,7 @@ def _assert_no_resource_cleanup(executor: PyExecutor) -> None:
 
 def _results(executor: PyExecutor, request_id: int) -> list[LlmResponse]:
     """Read responses already delivered by cancellation, without driving another batch."""
-    responses = executor.responses[request_id]
+    responses = executor._response_channel.responses[request_id]
     for response in responses:
         assert not response.has_error()
         if isinstance(response.result._result, bytes):
@@ -179,25 +186,26 @@ def test_duplicate_cancel_preserves_other_waiters_and_cancel_ids(
     surviving_order = [item.id for item in executor.waiting_queue if item.id != 2]
     executor.canceled_req_ids = [2, 2, 999]
 
-    executor._cancel_queued_context_requests(executor.waiting_queue)
+    executor._cancel_queued_requests(executor.waiting_queue)
     executor.canceled_req_ids.append(2)
-    executor._cancel_queued_context_requests(executor.waiting_queue)
+    executor._cancel_queued_requests(executor.waiting_queue)
 
     assert [item.id for item in executor.waiting_queue] == surviving_order
     assert executor.canceled_req_ids == [999, 2]
     assert len(_results(executor, 2)) == 1
-    assert len(executor.responses[2]) == 1
+    assert len(executor._response_channel.responses[2]) == 1
     _assert_no_resource_cleanup(executor)
 
 
+@pytest.mark.parametrize("request_type", ALL_REQUEST_TYPES)
 @pytest.mark.parametrize(
     "sequences,beams,streaming", [(1, 1, False), (1, 1, True), (3, 1, False), (1, 2, False)]
 )
 def test_cancel_preserves_native_sequence_and_client_identity(
-    executor: PyExecutor, sequences: int, beams: int, streaming: bool
+    executor: PyExecutor, request_type: RequestType, sequences: int, beams: int, streaming: bool
 ) -> None:
     request_id = executor.executor_request_queue.enqueue_request(
-        _request(sequences=sequences, beams=beams, streaming=streaming)
+        _request(request_type=request_type, sequences=sequences, beams=beams, streaming=streaming)
     )
     executor.executor_request_queue.enqueue_cancel_request(request_id)
     assert executor._fetch_new_requests(executor.waiting_queue, []) == []
@@ -225,7 +233,7 @@ def test_cancel_delivers_all_sequences_before_removing_result_route(executor: Py
 
     def record_delivery(client_id: int, response: LlmResponse) -> None:
         """Observe the registered route while each sequence response is enqueued."""
-        assert executor.result_wait_queues[request_id] is route
+        assert executor._response_channel.result_wait_queues[request_id] is route
         assert client_id == 101
         delivered.append(response)
 
@@ -235,14 +243,14 @@ def test_cancel_delivers_all_sequences_before_removing_result_route(executor: Py
 
     assert len(delivered) == 3
     assert [response.result.is_final for response in delivered] == [False, False, True]
-    assert request_id not in executor.result_wait_queues
+    assert request_id not in executor._response_channel.result_wait_queues
     _assert_no_resource_cleanup(executor)
 
 
 def test_cancel_uses_request_id_when_client_id_is_absent(executor: PyExecutor) -> None:
     executor.waiting_queue.add_request(RequestQueueItem(7, _request(client_id=None)))
     executor.canceled_req_ids = [7]
-    executor._cancel_queued_context_requests(executor.waiting_queue)
+    executor._cancel_queued_requests(executor.waiting_queue)
     (response,) = _results(executor, 7)
     assert response.client_id == response.request_id == 7
 
@@ -256,7 +264,7 @@ def test_activation_winner_stays_on_existing_cancel_path(executor: PyExecutor) -
     )
     executor.active_requests = [active]
     executor.canceled_req_ids = [1]
-    executor._cancel_queued_context_requests(executor.waiting_queue)
+    executor._cancel_queued_requests(executor.waiting_queue)
     assert executor.active_requests == [active]
     assert not active.is_finished
     assert executor.canceled_req_ids == [1]
@@ -268,7 +276,7 @@ def test_completed_result_is_not_replaced_when_queue_entry_is_absent(executor: P
     original = LlmResponse(request_id=1, client_id=101, error_msg="prior failure")
     executor._pending_transfer_responses = [(1, original)]
     executor.canceled_req_ids = [1]
-    executor._cancel_queued_context_requests(executor.waiting_queue)
+    executor._cancel_queued_requests(executor.waiting_queue)
     assert executor._pending_transfer_responses == [(1, original)]
     assert executor.canceled_req_ids == [1]
     _assert_no_resource_cleanup(executor)
@@ -282,35 +290,51 @@ def test_queued_result_does_not_flush_unrelated_retirement(executor: PyExecutor)
     executor.waiting_queue.add_request(RequestQueueItem(1, _request()))
     executor.canceled_req_ids = [1]
 
-    executor._cancel_queued_context_requests(executor.waiting_queue)
+    executor._cancel_queued_requests(executor.waiting_queue)
 
     assert len(_results(executor, 1)) == 1
-    assert 2 not in executor.responses
+    assert 2 not in executor._response_channel.responses
     assert executor._pending_transfer_responses == [(2, original)]
     assert executor._pending_response_terminations == [retained]
     executor._terminate_request.assert_not_called()
 
 
-def test_non_context_requests_and_connector_path_are_unchanged(executor: PyExecutor) -> None:
+@pytest.mark.parametrize("connector", [False, True])
+def test_every_queued_request_type_is_answered(executor: PyExecutor, connector: bool) -> None:
+    """No queued entry leaves the queue on cancellation without a terminal response."""
     entries = [
-        RequestQueueItem(1, _request()),
-        RequestQueueItem(2, _request(request_type=RequestType.REQUEST_TYPE_GENERATION_ONLY)),
-        RequestQueueItem(3, _request(request_type=RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION)),
+        RequestQueueItem(i, _request(request_type=t)) for i, t in enumerate(ALL_REQUEST_TYPES, 1)
     ]
     executor.waiting_queue.add_requests(entries)
-    executor.canceled_req_ids = [1, 2, 3]
-    executor.kv_connector_manager = object()
-    executor._cancel_queued_context_requests(executor.waiting_queue)
-    assert list(executor.waiting_queue) == entries
-    assert executor.canceled_req_ids == [1, 2, 3]
-    assert executor._pending_transfer_responses == []
-
-    executor.kv_connector_manager = None
-    executor._cancel_queued_context_requests(executor.waiting_queue)
-    assert list(executor.waiting_queue) == entries[1:]
-    assert executor.canceled_req_ids == [2, 3]
-    assert len(_results(executor, 1)) == 1
+    executor.canceled_req_ids = [entry.id for entry in entries]
+    # Connectors first see a request at allocation, so a queued entry has no connector state.
+    executor.kv_connector_manager = object() if connector else None
+    executor._cancel_queued_requests(executor.waiting_queue)
+    assert not executor.waiting_queue
+    assert executor.canceled_req_ids == []
+    for entry in entries:
+        (response,) = _results(executor, entry.id)
+        assert response.result is not None
+        assert response.result.is_final
+        assert response.result.finish_reasons == [FinishReason.CANCELLED]
     _assert_no_resource_cleanup(executor)
+
+
+def test_cancel_keeps_queued_arrival_time(executor: PyExecutor) -> None:
+    """Perf metrics of a queued cancellation report the request's arrival, not the cancel."""
+    request = _request(request_type=RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION, sequences=2)
+    request.output_config = OutputConfig(exclude_input_from_output=True, return_perf_metrics=True)
+    request_id = executor.executor_request_queue.enqueue_request(
+        ExecutorRequest(request, PythonRequestInputs(arrival_time=123.0))
+    )
+    executor.executor_request_queue.enqueue_cancel_request(request_id)
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    responses = _results(executor, request_id)
+    assert len(responses) == 2
+    for response in responses:
+        assert response.result is not None
+        metrics = response.result.request_perf_metrics
+        assert metrics.timing_metrics.arrival_time == datetime.timedelta(seconds=123)
 
 
 @pytest.mark.parametrize(
@@ -339,7 +363,7 @@ def test_replicated_queue_cancellation_preserves_response_collective(
     executor.waiting_queue.add_request(RequestQueueItem(1, _request()))
     executor.canceled_req_ids = [1]
 
-    executor._cancel_queued_context_requests(executor.waiting_queue)
+    executor._cancel_queued_requests(executor.waiting_queue)
 
     assert not executor.waiting_queue
     assert executor.canceled_req_ids == []

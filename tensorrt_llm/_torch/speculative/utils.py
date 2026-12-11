@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
 from ..pyexecutor.config_utils import (is_glm5_next, is_nemotron_hybrid,
+                                       is_nemotron_shortcut,
                                        match_nemotron_h_layer_types)
 from ..pyexecutor.sampler import TorchSampler
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
@@ -37,7 +38,9 @@ from .pard import PARDSpecMetadata, PARDWorker
 from .sa_worker import SASpecMetadata, SAWorker
 from .save_hidden_state import (SaveHiddenStatesResourceManager,
                                 SaveHiddenStatesSpecMetadata)
-from .spec_sampler_base import SpecSampler
+from .spec_sampler_base import (SpecSampler, logit_edits_unsupported_reason,
+                                penalty_unsupported_reason,
+                                verifies_through_edit_pass)
 from .suffix_automaton import SuffixAutomatonManager
 
 _GEMMA4_SHARED_KV_TARGET_ARCHITECTURES = (
@@ -352,7 +355,12 @@ def get_spec_metadata(spec_config,
     # Set here rather than in each branch below: every one-model mode needs it and
     # the per-mode constructors are easy to miss one of.
     if metadata is not None:
-        metadata.enable_penalty = getattr(spec_config, "enable_penalty", False)
+        # The pass enable_penalty turns on only reaches the workers that verify
+        # through it; elsewhere it stays off, so no step runs it and no workspace
+        # is allocated for requests admission rejects anyway.
+        metadata.enable_penalty = bool(
+            getattr(spec_config, "enable_penalty", False)
+            and verifies_through_edit_pass(spec_config))
         # advanced_sampling_mode has exactly that property, and getting it wrong fails
         # silently rather than loudly: SpecSampler.validate_request reads the mode off the
         # *config* to decide whether a min_p request is admitted, while the buffer fill
@@ -361,6 +369,7 @@ def get_spec_metadata(spec_config,
         # dispatcher routes to a backend that takes no min_p argument -- so the filter is
         # dropped with nothing raised. One assignment here keeps them in step.
         metadata.advanced_sampling_mode = spec_config.advanced_sampling_mode
+        metadata.rejection_sample_method = spec_config.rejection_sample_method
         if num_seq_slots is not None:
             metadata.num_seq_slots = num_seq_slots
         metadata.temperature_only_graphs = temperature_only_graphs
@@ -714,15 +723,16 @@ def get_spec_decoder(
         # A tree's rows are nodes whose prefix is their root path instead, and
         # sibling branches must not penalize each other -- so tree modes are not
         # supported yet and are rejected at admission rather than mispenalized.
-        penalty_supported = not _is_effective_dynamic_tree(spec_config)
+        # Likewise the workers that verify outside the pass that applies them.
         fused_sampling = (spec_config.advanced_sampling_mode.is_fused)
         return SpecSampler(
             sampler_args,
             enable_penalty=spec_config.enable_penalty,
-            penalty_supported=penalty_supported,
+            penalty_unsupported_reason=penalty_unsupported_reason(spec_config),
             fused_sampling=fused_sampling,
             watermark_unsupported_reason=_watermark_unsupported_reason(
-                spec_config, sampler_args.watermark_config))
+                spec_config, sampler_args.watermark_config),
+            logit_edits_unsupported=logit_edits_unsupported_reason(spec_config))
     raise ValueError(
         f"Unsupported speculative decoding mode: {spec_config.spec_dec_mode}")
 
@@ -814,14 +824,21 @@ def get_spec_worker(spec_config,
         return PARDWorker(spec_config, mapping, use_separate_draft_kv_cache)
     if spec_dec_mode.is_dflash():
         return DFlashWorker(spec_config, mapping, use_separate_draft_kv_cache)
-    # DSpark splits by deployment form, mirroring the draft-model side. The
-    # embedded DeepSeek-V4-Pro draft needs DSv4DSparkWorker, whose rolling-window
-    # plumbing reads V4-draft-only attributes (num_stages, write_context_windows,
-    # forward_batched). A standalone drafter is DFlash lineage and is served by
-    # DSparkWorker, which adds only the Markov bias and the shift_label
-    # slot convention on top of DFlashWorker.
+    # Embedded DSpark uses captured target hidden states with V4 rolling
+    # windows or V4.1 CSA2 draft pages. Standalone DSpark extends DFlashWorker
+    # with the Markov bias, shift_label slot convention, and confidence state.
     if spec_dec_mode.is_dspark():
         if spec_config.draft_is_embedded_in_target:
+            if spec_config.use_ancestral_draft_sampling:
+                raise ValueError(
+                    "use_ancestral_draft_sampling=True is not supported with a "
+                    "drafter embedded in the target checkpoint.")
+            if getattr(getattr(model_config, "sparse_attention_config", None),
+                       "algorithm", None) == "csa2":
+                from .dspark_v41 import DSv41DSparkWorker
+
+                return DSv41DSparkWorker(spec_config, mapping,
+                                         use_separate_draft_kv_cache)
             return DSv4DSparkWorker(spec_config, mapping,
                                     use_separate_draft_kv_cache)
         return DSparkWorker(spec_config, mapping, use_separate_draft_kv_cache)
@@ -953,6 +970,10 @@ def update_spec_config_from_model_config(spec_config,
             num_nextn_predict_layers = getattr(model_config,
                                                "mtp_num_hidden_layers", None)
         if num_nextn_predict_layers is None:
+            num_nextn_predict_layers = 1
+        if (num_nextn_predict_layers > 0 and is_nemotron_shortcut(model_config)
+                and getattr(model_config, "mtp_use_repeated_layer", False)):
+            # Each prediction depth reuses the same physical checkpoint layer.
             num_nextn_predict_layers = 1
     if (draft_nextn is None and num_nextn_predict_layers == 0
             and spec_config.uses_replacement_heads):

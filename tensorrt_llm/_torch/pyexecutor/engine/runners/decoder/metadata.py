@@ -12,7 +12,6 @@ import torch
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import BaseMambaCacheManager
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager,
     KVCacheManager,
@@ -48,9 +47,15 @@ if TYPE_CHECKING:
     from .inputs import DecoderInputBuffers
 
 
-def resolve_mamba_metadata_cls(model: torch.nn.Module) -> type[Mamba2Metadata]:
-    """Resolve the model-specific Mamba metadata class with a default."""
-    return getattr(model, "mamba_metadata_cls", None) or Mamba2Metadata
+def resolve_mamba_metadata_cls(
+    model: torch.nn.Module, kv_cache_manager: object | None = None
+) -> type[Mamba2Metadata]:
+    """Resolve the Mamba metadata class: the model's, else the cache manager's, else the default."""
+    return (
+        getattr(model, "mamba_metadata_cls", None)
+        or getattr(kv_cache_manager, "mamba_metadata_cls", None)
+        or Mamba2Metadata
+    )
 
 
 class DecoderMetadata:
@@ -59,6 +64,7 @@ class DecoderMetadata:
     # Step-loop behaviour the model opted into (RuntimeHooks); all off unless it declares otherwise.
     runtime_hooks: RuntimeHooks = DEFAULT_RUNTIME_HOOKS
     _host_uploader: HostUploader | None = None
+    keep_steady_growth_blocks: bool = False
 
     def __init__(
         self,
@@ -115,18 +121,49 @@ class DecoderMetadata:
             else None,
             kv_cache_manager=kv_cache_manager,
             draft_kv_cache_manager=draft_kv_cache_manager,
+            max_total_draft_tokens=self._config.max_total_draft_tokens,
             enable_ragged_verification=self._ragged_verification_enabled,
         )
-        if isinstance(kv_cache_manager, BaseMambaCacheManager):
+        if kv_cache_manager is not None and kv_cache_manager.keeps_recurrent_state:
             self.attn_metadata.mamba_chunk_size = getattr(
                 config, "chunk_size", self.attn_metadata.mamba_chunk_size
             )
-        self.attn_metadata.mamba_metadata_cls = resolve_mamba_metadata_cls(self.model)
+        self.attn_metadata.mamba_metadata_cls = resolve_mamba_metadata_cls(
+            self.model, kv_cache_manager
+        )
         if isinstance(self.attn_metadata, TrtllmAttentionMetadata):
             self.attn_metadata.host_uploader = self._host_uploader
         self._arm_msa_policy(kv_cache_manager)
+        self._arm_draft_block_offset_guard(draft_kv_cache_manager)
+        if self.keep_steady_growth_blocks and isinstance(kv_cache_manager, KVCacheManagerV2):
+            # The steady decode prepare re-reads a page table whenever its pages change.
+            kv_cache_manager.keep_growth_blocks()
 
         return self.attn_metadata
+
+    def _arm_draft_block_offset_guard(
+        self, draft_kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
+    ) -> None:
+        """Turn on the separate draft KV cache's unchanged block-table skip the model opted into."""
+        if not self.runtime_hooks.skip_unchanged_draft_block_offsets:
+            return
+        if not isinstance(draft_kv_cache_manager, KVCacheManagerV2) or not hasattr(
+            draft_kv_cache_manager, "skip_unchanged_draft_block_offsets"
+        ):
+            return
+        if draft_kv_cache_manager.mixed_precision_high_layers and getattr(
+            self.attn_metadata, "mixed_precision_block_offsets_redirect", False
+        ):
+            # The cold-page window rewrites the draft block offsets in place, so a skipped copy
+            # would leave redirected offsets behind.
+            logger.warning(
+                "The unchanged draft block-offset skip stays off: mixed-precision attention "
+                "redirects the draft block offsets in place."
+            )
+            return
+        draft_kv_cache_manager.skip_unchanged_draft_block_offsets = True
+        if self.runtime_hooks.patch_unchanged_draft_block_offsets:
+            draft_kv_cache_manager.patch_unchanged_draft_block_offsets = True
 
     def _arm_msa_policy(self, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None) -> None:
         """Hand the model's MiniMax-M3 MSA preparation choices to the metadata and the KV cache."""
@@ -164,6 +201,16 @@ class DecoderMetadata:
         )
         self.spec_metadata.skip_greedy_rng_upload = self.runtime_hooks.skip_greedy_rng_upload
         self.spec_metadata.pack_rng_uploads = self.runtime_hooks.pack_spec_rng_uploads
+        self.spec_metadata.skip_verify_row_gather = self.runtime_hooks.skip_verify_row_gather
+        self.spec_metadata.tail_bookkeep = self.runtime_hooks.spec_tail_bookkeep
+        # Per-model opt-ins: set on this model's metadata and spec worker, never process-wide.
+        self.spec_metadata.context_onehot_index_fill = self.runtime_hooks.context_onehot_index_fill
+        if self.runtime_hooks.dspark_ancestral_override:
+            enable = getattr(
+                getattr(self.model, "spec_worker", None), "enable_ancestral_override", None
+            )
+            if enable is not None:
+                enable()
         if self.runtime_hooks.pack_spec_rng_uploads:
             logger.info(
                 "Sampled-step Philox uploads: written by the steady MTP stager on its steps, "
@@ -204,6 +251,10 @@ class DecoderMetadata:
             return
 
         metadata = getattr(self, "attn_metadata", None)
+        if not getattr(metadata, "needs_ragged_compressor_warmup", True):
+            # Dense metadata has no KV compressor, so no such helpers to compile. Metadata
+            # that does not say so is held to the contract below.
+            return
         required_attributes = (
             "_compute_compressed_mask",
             "_compute_gen_compressed_position_ids",
@@ -327,14 +378,28 @@ def get_spec_managers(
 
 
 def supports_temperature_only_graphs(config: DecoderRunnerConfig, mapping: Mapping | None) -> bool:
-    """Whether the MTP-Eagle fast paths' decode CUDA graphs can capture the temperature-only variant."""
+    """Whether the decode CUDA graphs can capture the temperature-only variant: the spec worker
+    draws temperature-only target tokens on the LM head's vocabulary shard, on the MTP-Eagle fast
+    paths or through the stock workers' vocab-parallel selection."""
     # It draws the sampled rows on vocabulary-sharded logits without the watermark, so a
-    # watermark configuration keeps the ordinary sampler.
+    # watermark configuration keeps the ordinary sampler. With rejection sampling or penalties
+    # (deploy-time switches of the spec config) no batch selects it (_temperature_only), so
+    # capturing it would only add a warmup pass per shape.
+    spec_config = config.spec_config
     return (
         config.cuda_graph_config is not None
-        and config.spec_decode_fast_paths
         and config.watermark_config is None
-        and supports_sharded_target_sampling(config.spec_config, mapping)
+        and not config.guided_decoding_enabled
+        and spec_config is not None
+        and not spec_config.use_rejection_sampling
+        and not spec_config.enable_penalty
+        and (
+            config.spec_samples_sharded_temperature
+            or (
+                config.spec_decode_fast_paths
+                and supports_sharded_target_sampling(config.spec_config, mapping)
+            )
+        )
     )
 
 
@@ -522,6 +587,7 @@ def set_spec_metadata_all_rank_num_tokens(
     spec_all_rank_num_tokens: list[int],
     all_rank_num_seqs: list[int],
     all_rank_num_gens: list[int] | None = None,
+    all_rank_draft_lens: list[int] | None = None,
 ) -> None:
     # Eagle3 / MTP-eagle one-model use subseq_all_rank_num_tokens for
     # draft loop iterations i>0 (per-sequence counts, since each
@@ -538,6 +604,10 @@ def set_spec_metadata_all_rank_num_tokens(
     # chunk loop identical across EP ranks.
     if all_rank_num_gens is not None:
         spec_metadata.all_rank_num_gens = all_rank_num_gens
+    # Each rank picks its draft length from its own batch, so a rank whose
+    # schedule turned speculation off still has to know whether a peer drafts.
+    if all_rank_draft_lens is not None:
+        spec_metadata.all_rank_draft_lens = all_rank_draft_lens
     if (
         spec_metadata.spec_dec_mode.is_mtp_eagle_one_model()
         or spec_metadata.spec_dec_mode.is_eagle3_one_model()

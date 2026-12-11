@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import collections
 import os
 import unittest
 from collections.abc import Iterator
@@ -14,11 +15,11 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancer, MoeLoadBalancerIterContext, SingleLayerMoeLoadBalancer,
-    get_moe_load_balancer, maybe_create_moe_load_balancer,
-    moe_load_balancer_add_single_layer)
-from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
+    _tensor_to_weight, get_moe_load_balancer, maybe_create_moe_load_balancer,
+    moe_load_balancer_add_single_layer, moe_load_balancer_mode)
+from tensorrt_llm.llmapi.llm_args import (MoeLoadBalancerConfig,
+                                          MoePerLayerDynamicLoadBalancerConfig)
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 
 class TestMoeLoadBalancer(unittest.TestCase):
@@ -492,97 +493,201 @@ def mock_runtime() -> Iterator[MagicMock]:
         yield runtime
 
 
+_EP4 = dict(world_size=4, rank=1, tp_size=4, moe_ep_size=4)
+
+# (architecture, mapping kwargs, load-balancer config, the mode the engine
+# runs). The standard-mode and no-balancer cases, which
+# maybe_create_moe_load_balancer can build here with the runtime mocked.
+_STANDARD_MODE_CASES = [
+    pytest.param("DeepseekV3ForCausalLM",
+                 _EP4,
+                 MoeLoadBalancerConfig(num_slots=288),
+                 "static",
+                 id="static"),
+    pytest.param("DeepseekV3ForCausalLM",
+                 _EP4,
+                 MoeLoadBalancerConfig(num_slots=288, layer_updates_per_iter=2),
+                 "online",
+                 id="online"),
+    pytest.param("DeepseekV3ForCausalLM",
+                 _EP4,
+                 None,
+                 None,
+                 id="no-load-balancer-config"),
+    pytest.param("DeepseekV3ForCausalLM",
+                 dict(world_size=4,
+                      rank=1,
+                      tp_size=4,
+                      moe_tp_size=4,
+                      moe_ep_size=1),
+                 MoeLoadBalancerConfig(num_slots=256),
+                 None,
+                 id="one-ep-rank"),
+    pytest.param("LlamaForCausalLM",
+                 _EP4,
+                 MoeLoadBalancerConfig(num_slots=288),
+                 None,
+                 id="architecture-not-balanced"),
+]
+
+
+def _balancer_model_config(arch, mapping, load_balancer):
+    pretrained_config = PretrainedConfig()
+    pretrained_config.architectures = [arch]
+    return ModelConfig(pretrained_config=pretrained_config,
+                       mapping=mapping,
+                       moe_load_balancer=load_balancer)
+
+
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("updates", [0, 2])
-def test_nemotron_vl_decoder_inherits_eplb_and_registers_moe(
-        updates: int, mock_runtime: MagicMock) -> None:
-    from tensorrt_llm._torch.models.modeling_nemotron_h_multimodal import \
-        NemotronHMultimodalModel
-    from tensorrt_llm._torch.moe.fused_moe import (RenormalizeMoeRoutingMethod,
-                                                   SimpleActivation)
-    from tensorrt_llm._torch.moe.fused_moe.configurable_moe import \
-        ConfigurableMoE
-    from tensorrt_llm._torch.moe.fused_moe.cutlass import \
-        TrtllmCutlassW4a16Nvfp4Impl
-    from tensorrt_llm._torch.utils import ActivationType
+@pytest.mark.parametrize(
+    "arch, mapping_kwargs, load_balancer, expected", _STANDARD_MODE_CASES + [
+        pytest.param("DeepseekV3ForCausalLM",
+                     _EP4,
+                     MoePerLayerDynamicLoadBalancerConfig(num_slots=288),
+                     "per_layer_dynamic",
+                     id="per-layer-dynamic"),
+    ])
+def test_moe_load_balancer_mode(arch, mapping_kwargs, load_balancer,
+                                expected) -> None:
+    mapping = Mapping(**mapping_kwargs)
+    model_config = _balancer_model_config(arch, mapping, load_balancer)
 
-    text_config = PretrainedConfig(architectures=["NemotronHForCausalLM"],
-                                   vocab_size=32)
-    model_config = ModelConfig(
-        pretrained_config=PretrainedConfig(
-            architectures=["NemotronH_Omni_Reasoning_V3"],
-            llm_config=text_config,
-            img_context_token_id=1,
-            video_context_token_id=2,
-            sound_config=None,
-        ),
-        mapping=Mapping(world_size=4,
-                        rank=1,
-                        tp_size=4,
-                        moe_ep_size=4,
-                        enable_attention_dp=True),
-        quant_config=QuantConfig(quant_algo=QuantAlgo.W4A16_NVFP4),
-        moe_backend="CUTLASS",
-        moe_load_balancer=MoeLoadBalancerConfig(num_slots=16,
-                                                layer_updates_per_iter=updates),
-        skip_create_weights_in_init=True,
-    )
+    assert moe_load_balancer_mode(model_config, mapping) == expected
+    assert moe_load_balancer_mode(model_config, None) is None
 
-    def create_decoder(decoder_config: ModelConfig) -> torch.nn.Module:
-        assert decoder_config.pretrained_config.architectures == [
-            "NemotronHForCausalLM"
-        ]
-        assert decoder_config.moe_load_balancer is not model_config.moe_load_balancer
-        assert decoder_config.moe_load_balancer.num_local_slots == 4
-        assert decoder_config.moe_load_balancer.slot_start == 4
-        assert decoder_config.moe_load_balancer.slot_end == 8
-        assert get_moe_load_balancer() is balancer
-        decoder = torch.nn.Module()
-        decoder.config = decoder_config.pretrained_config
-        decoder.moe = ConfigurableMoE(
-            routing_method=RenormalizeMoeRoutingMethod(top_k=2),
-            num_experts=8,
-            hidden_size=128,
-            intermediate_size=128,
-            dtype=torch.bfloat16,
-            model_config=decoder_config,
-            moe_cls=TrtllmCutlassW4a16Nvfp4Impl,
-            activation=SimpleActivation(ActivationType.Relu2),
-            layer_idx=0,
-        )
-        return decoder
 
-    with (
-            patch("torch.cuda.Stream"),
-            patch("torch.cuda.Event"),
-            patch("tensorrt_llm._torch.distributed.AllReduce",
-                  return_value=torch.nn.Identity()),
-            patch.object(ConfigurableMoE,
-                         "_create_comm_strategy_auto",
-                         return_value=None),
-            patch(
-                "tensorrt_llm._torch.models.modeling_nemotron_h_multimodal."
-                "AutoModelForCausalLM.from_config",
-                side_effect=create_decoder,
-            ) as decoder_factory,
-            maybe_create_moe_load_balancer(model_config, model_config.mapping)
-            as balancer,
-    ):
-        try:
-            model = NemotronHMultimodalModel(model_config)
-            decoder_factory.assert_called_once()
-            mock_runtime.return_value.add_layer.assert_called_once_with(8, 2, 4)
-            assert len(balancer.single_layer_load_balancers) == 1
-            layer_balancer = balancer.single_layer_load_balancers[0]
-            assert model.llm.moe.layer_load_balancer is layer_balancer
-            assert model.llm.moe.backend.layer_load_balancer is layer_balancer
-            assert model.llm.moe.backend.expert_size_per_partition == 4
-            assert model.llm.moe.backend.initial_local_expert_ids == [
-                2, 3, 4, 5
-            ]
-        finally:
-            balancer.shutdown()
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch, mapping_kwargs, load_balancer, expected",
+                         _STANDARD_MODE_CASES)
+def test_maybe_create_moe_load_balancer_follows_the_mode(
+        arch, mapping_kwargs, load_balancer, expected,
+        mock_runtime: MagicMock) -> None:
+    """The loader creates a balancer exactly where the mode says EPLB runs."""
+    mapping = Mapping(**mapping_kwargs)
+    model_config = _balancer_model_config(arch, mapping, load_balancer)
+
+    with maybe_create_moe_load_balancer(model_config, mapping) as balancer:
+        if expected is None:
+            assert balancer is None
+        else:
+            try:
+                assert isinstance(balancer, MoeLoadBalancer)
+                assert balancer.is_static_routing() == (expected == "static")
+            finally:
+                balancer.shutdown()
     assert get_moe_load_balancer() is None
+
+
+@pytest.mark.cpu_only
+def test_shutdown_stops_cpp_before_closing_host_weights(
+        mock_runtime: MagicMock) -> None:
+    """The C++ load balancer shuts down before the host weights its updates read are closed."""
+    balancer = MoeLoadBalancer(ep_rank=0, ep_size=4, layer_updates_per_iter=2)
+    # Every rank reports that it is safe to shut down.
+    balancer.shared_mpi_comm.allgather.return_value = [True]
+    layer = MagicMock(spec=SingleLayerMoeLoadBalancer)
+    balancer.single_layer_load_balancers.append(layer)
+    order = []
+    mock_runtime.return_value.shutdown.side_effect = lambda: order.append(
+        "C++ shutdown")
+    layer.py_pre_shutdown_cleanup.side_effect = lambda: order.append(
+        "host weights closed")
+
+    assert balancer.shutdown()
+    assert order == ["C++ shutdown", "host weights closed"]
+
+
+class TestTensorToWeight(unittest.TestCase):
+    """_tensor_to_weight describes a tensor as a (height, width, pitch) copy."""
+
+    def test_2d_contiguous(self):
+        t = torch.zeros(6, 10, dtype=torch.bfloat16)
+        mw = _tensor_to_weight(t)
+        self.assertEqual((mw.height, mw.width, mw.pitch), (6, 20, 20))
+        self.assertEqual(mw.weight_ptr, t.data_ptr())
+
+    def test_2d_row_strided_keeps_pitch(self):
+        t = torch.zeros(6, 16, dtype=torch.bfloat16)[:, :10]
+        mw = _tensor_to_weight(t)
+        self.assertEqual((mw.height, mw.width, mw.pitch), (6, 20, 32))
+
+    def test_3d_contiguous_collapses_leading_dims(self):
+        # TRTLLM-Gen BlockMajorK expert weight: [K / block_k, Mn, block_k].
+        t = torch.zeros(4, 8, 64, dtype=torch.bfloat16)
+        mw = _tensor_to_weight(t)
+        self.assertEqual((mw.height, mw.width, mw.pitch), (32, 128, 128))
+        self.assertEqual(mw.weight_ptr, t.data_ptr())
+
+    def test_3d_non_contiguous_rejected(self):
+        t = torch.zeros(8, 4, 64, dtype=torch.bfloat16).permute(1, 0, 2)
+        self.assertFalse(t.is_contiguous())
+        with self.assertRaises(AssertionError):
+            _tensor_to_weight(t)
+
+
+@pytest.mark.parametrize("capturing", [False, True], ids=["eager", "graph"])
+def test_statistic_allreduce_event_orders_changed_data_on_replay(
+        monkeypatch: pytest.MonkeyPatch, capturing: bool) -> None:
+    """wait_for_statistic_allreduce orders the consumer after this replay's auxiliary-stream
+    result, eager and in a CUDA graph."""
+    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import EventType
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires real CUDA streams and events")
+    main, aux = torch.cuda.Stream(), torch.cuda.Stream()
+    source = torch.zeros(4, dtype=torch.int32, device="cuda")
+    observed = torch.empty_like(source)
+    layer = SingleLayerMoeLoadBalancer.__new__(SingleLayerMoeLoadBalancer)
+    layer.func_called_count = collections.defaultdict(int)
+    layer.func_called_count["done_wait_gpu_stage"] = 1
+    layer.updates_enabled = True
+    layer.aux_stream = aux
+    layer.local_statistic_tensor = torch.empty_like(source)
+    layer.statistic_flag_tensor = torch.empty_like(source)
+    layer.single_layer_load_balancer_ptr = 0
+    layer.event_dict = {EventType.Main: torch.cuda.Event()}
+    layer.statistic_allreduce_event = torch.cuda.Event()
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.moe.fused_moe.moe_load_balancer.do_multi_stream",
+        lambda: True)
+    # Replace only statistic/distributed endpoints; stream/event ordering is real.
+    monkeypatch.setattr(torch.ops.trtllm,
+                        "moe_hierarchical_statistic_local_device",
+                        lambda ids, local, *args: local.copy_(ids))
+    monkeypatch.setattr(torch.ops.trtllm, "moe_hierarchical_statistic_update",
+                        lambda reduced, result, ptr: result.copy_(reduced))
+
+    def allreduce(local: torch.Tensor) -> torch.Tensor:
+        # Make an unordered consumer run before the auxiliary result is written.
+        torch.cuda._sleep(1_000_000)
+        return local * 2
+
+    def forward() -> None:
+        layer.update_statistic_with_local_ids(source, True, True, allreduce)
+        layer.wait_for_statistic_allreduce()
+        observed.copy_(layer.statistic_flag_tensor)
+        # Close the capture fork after the consumer, even if its wait regresses.
+        main.wait_stream(aux)
+
+    main.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(main):
+        forward()
+    main.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    if capturing:
+        with torch.cuda.graph(graph, stream=main):
+            forward()
+    for value in (3, 17):
+        with torch.cuda.stream(main):
+            source.fill_(value)
+            layer.statistic_flag_tensor.fill_(-1)
+            if capturing:
+                graph.replay()
+            else:
+                forward()
+        main.synchronize()
+        assert torch.equal(observed, torch.full_like(observed, 2 * value))
 
 
 if __name__ == '__main__':

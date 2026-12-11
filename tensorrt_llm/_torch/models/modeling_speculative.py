@@ -30,6 +30,7 @@ from ..modules.embedding import Embedding, LMHead, get_masked_input_and_mask
 from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import (Linear, TensorParallelMode, WeightMode,
                               WeightsLoadingConfig)
+from ..modules.logits_processor import LogitsProcessor
 from ..modules.rms_norm import RMSNorm
 from ..moe.fused_moe import moe_load_balancer_set_repeated_for_next_layer
 from ..pyexecutor.dwdp import get_global_dwdp_manager
@@ -1559,40 +1560,16 @@ def _draft_moe_selection(
     *,
     load_balancer: Optional[MoeLoadBalancerConfigType],
 ) -> Optional[MoESelection]:
-    """The MoE selection a draft model or MTP layers make for themselves, or
-    None when they inherit the target's.
+    """``MoESelection.for_draft`` for the target ``model_config``.
 
-    ``speculative_config.moe_tactic`` pins, else
-    ``speculative_config.moe_backend`` selects. With neither the draft
-    inherits the target's literal, unless ``moe_config.tactic`` pins the
-    target: that tactic names implementations of the target's experts, so the
-    draft resolves AUTO for its own weights. AUTO never resolves to VANILLA
-    and no tactic names it, so this default never changes the expert weight
-    layout of Nemotron-H embedded MTP, which goes through the target's
-    checkpoint weight mapper.
-
-    Args:
-        model_config: The target's config.
-        spec_config: The speculative config, read for ``moe_tactic`` and
-            ``moe_backend``.
-        load_balancer: The EPLB config the draft's MoE layers register into
-            when they share the target's balancer, else None. An AUTO
-            selection resolves under it as the target's does
-            (``auto_moe_backend_for_load_balancer``). Every caller passes it,
-            so that each draft path states whether it shares the balancer.
+    ``load_balancer`` is the EPLB config the draft's MoE layers register into
+    when they share the target's balancer, else None. Every caller passes it,
+    so that each draft path states whether it shares the balancer.
     """
-    moe_tactic = getattr(spec_config, "moe_tactic", None)
-    if moe_tactic is not None:
-        return MoESelection(tactic=moe_tactic)
-    moe_backend = getattr(spec_config, "moe_backend", None)
-    if moe_backend is None:
-        if model_config.moe_tactic is None:
-            return None
-        # A tactic admits no other backend, so moe_config.backend is AUTO.
-        moe_backend = "AUTO"
-    if moe_backend == "AUTO":
-        moe_backend = auto_moe_backend_for_load_balancer(load_balancer)
-    return MoESelection(backend=moe_backend)
+    target_pinned = model_config.moe_tactic is not None
+    return MoESelection.for_draft(spec_config,
+                                  target_pinned=target_pinned,
+                                  load_balancer=load_balancer)
 
 
 def _draft_loader_moe_kwargs(
@@ -2005,6 +1982,34 @@ def hidden_extra_attrs(extra_attrs: Dict, keys: Tuple[str,
         extra_attrs.update(saved)
 
 
+def _key_exchange_max_rows(model_config: ModelConfig) -> int:
+    """Rows the TP key exchange of a one-model speculative worker is sized for.
+
+    The exchange takes the target rows (at most ``tokens_per_gen_step`` per
+    request: one per context request, the verified window per generation
+    request, PARD's 2K) and the draft rows (one per request and draft step, K
+    per request for a block drafter); a launch with more rows takes the NCCL
+    path of the same decision. Bounded by ``max_num_tokens``; without a known
+    batch bound (only Eagle and MTP configs carry ``_max_batch_size``), sized
+    by ``max_num_tokens``.
+    """
+    spec_config = model_config.spec_config
+    max_rows = model_config.max_num_tokens
+    max_batch_size = getattr(spec_config, "_max_batch_size", None)
+    if max_batch_size:
+        max_rows = min(max_rows,
+                       max_batch_size * spec_config.tokens_per_gen_step)
+    return max_rows
+
+
+def _logits_processor_supports_fused_target_head(
+        logits_processor: object) -> bool:
+    """Whether ``logits_processor`` invokes ``lm_head(x)`` once on a 2-D
+    ``[rows, hidden]`` input and returns its output untouched (no post-projection edits)."""
+    return (type(logits_processor) is LogitsProcessor or bool(
+        getattr(logits_processor, "supports_fused_target_head", False)))
+
+
 class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                                   Generic[TModel, TConfig]):
 
@@ -2044,6 +2049,13 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         them where they are validated."""
         return False
 
+    @classmethod
+    def supports_ragged_verification(cls, model_config: ModelConfig) -> bool:
+        """Whether this target verifies a different number of draft tokens for
+        each request of a step, which DSpark confidence scheduling relies on.
+        A model enables it for the configurations where it is validated."""
+        return False
+
     def __init__(self,
                  model: TModel,
                  model_config: ModelConfig[TConfig],
@@ -2078,7 +2090,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                 from ..distributed import ll_exchange
                 key_exchange = ll_exchange.create_tp_key_exchange(
                     model_config.mapping,
-                    model_config.max_num_tokens,
+                    _key_exchange_max_rows(model_config),
                     fast_gumbel=self.spec_decode_fast_gumbel,
                     argmax_row_split=self.spec_decode_argmax_row_split)
             # Only create draft_model for modes MTP, Eagle3 (not SA)
@@ -2199,6 +2211,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                 key_exchange=key_exchange,
                 spec_decode_fast_paths=self.spec_decode_fast_paths)
             if self.spec_worker is not None:
+                self._enable_vocab_parallel_argmax(model_config, key_exchange)
                 # Cache the static draft->target vocab map now that the draft
                 # model is loaded, so workers read self._d2t instead of probing
                 # draft_model.model.d2t on every forward.
@@ -2207,6 +2220,72 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                 self.epilogue.append(self.spec_worker)
         self.layer_idx = -1
 
+    def _enable_vocab_parallel_argmax(self, model_config: ModelConfig,
+                                      key_exchange) -> None:
+        """Let the spec worker take its greedy target and draft tokens from
+        vocabulary-sharded logits (cross-rank argmax, no logits all-gather)
+        where the worker and the LM head allow it, unless
+        ``TLLM_SPEC_VOCAB_PARALLEL_ARGMAX=0``.
+
+        Collective over the TP group: the decision depends only on the
+        configuration, which every rank shares, and the key exchange is
+        built by every rank in step."""
+        from ..speculative.vocab_parallel import (is_vocab_sharded_lm_head,
+                                                  vocab_parallel_argmax_enabled)
+        mapping = model_config.mapping
+        if not (vocab_parallel_argmax_enabled()
+                and self.spec_worker.verifies_on_target_shard
+                and not mapping.has_pp() and mapping.cp_size == 1
+                and is_vocab_sharded_lm_head(self.lm_head)):
+            return
+        if key_exchange is None:
+            from ..distributed import ll_exchange
+            key_exchange = ll_exchange.create_tp_key_exchange(
+                mapping, _key_exchange_max_rows(model_config))
+        self.spec_worker.enable_vocab_parallel_argmax(self.lm_head,
+                                                      key_exchange)
+
+    @property
+    def spec_samples_sharded_temperature(self) -> bool:
+        """Whether the spec worker captures a dedicated ``temperature_only`` CUDA graph variant:
+        either sampling temperature-only batches from vocabulary shards (stock ``LogitsProcessor``)
+        or drawing directly in a replicated fused Gumbel-Max target head (stock or opt-in
+        ``supports_fused_target_head`` processor).
+        Configuration only: identical on every rank."""
+        return self.spec_worker is not None and (
+            (self.spec_worker.samples_sharded_temperature
+             and type(self.logits_processor) is LogitsProcessor) or
+            (self.spec_worker.samples_fused_target_temperature
+             and _logits_processor_supports_fused_target_head(
+                 self.logits_processor)))
+
+    def prewarm_decode_kernels(self, max_num_tokens: int,
+                               verify_batches: bool) -> int:
+        """Pre-compile reachable fused Blackwell LM-head kernels before serving."""
+        if (self.model_config.mapping is not None
+                and not self.model_config.mapping.is_last_pp_rank()):
+            return 0
+        max_batch_size = getattr(self.model_config, "max_batch_size", None)
+        max_requests = min(max_num_tokens, max_batch_size or max_num_tokens)
+        compiled = 0
+        if verify_batches and self.spec_worker is not None:
+            try:
+                compiled += self.spec_worker.prewarm_fused_heads(
+                    self.lm_head, max_num_tokens, max_requests=max_requests)
+            except Exception as e:
+                logger.warning(
+                    f"Fused target head prewarm skipped: {type(e).__name__}: {e}"
+                )
+        draft_head = getattr(self.spec_worker, "draft_head", None)
+        if draft_head is not None and hasattr(draft_head, "prewarm_fused_gemm"):
+            try:
+                compiled += draft_head.prewarm_fused_gemm(max_requests)
+            except Exception as e:
+                logger.warning(
+                    f"MXFP8DraftHead persistent GEMM prewarm skipped: {type(e).__name__}: {e}"
+                )
+        return compiled
+
     def setup_aliases(self) -> None:
         if (self.draft_model is not None
                 and getattr(self.draft_model, "shares_target_kv_cache", False)):
@@ -2214,19 +2293,34 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
 
     def cache_derived_state(self) -> None:
         super().cache_derived_state()
+        if self.spec_worker is not None:
+            # Fused BF16 LM head + argmax + key exchange for greedy draft
+            # steps, from the current draft LM head weights.
+            self.spec_worker.build_fused_draft_head(self.draft_model)
         spec_config = self.spec_config
         if (self.spec_worker is not None and spec_config is not None
                 and spec_config.spec_dec_mode.is_mtp_eagle_one_model()
                 and spec_config.draft_lm_head_dtype == "mxfp8"):
+            from ..modules.bf16_draft_head import is_plain_mtp_shared_head
             from ..modules.mxfp8_draft_head import build_mxfp8_draft_head
 
             # Rebuilt from the current BF16 weights (idempotent on reloads),
-            # from the LM head the draft passes project with.
-            draft_lm_head = getattr(self.draft_model, "lm_head", None)
+            # from the LM head the draft passes project with. Decline when the
+            # draft shared_head applies preprocessing (e.g. DeepSeek-V4 HCHead+norm)
+            # that MXFP8DraftHead would bypass.
             self.spec_worker.draft_head = None
-            self.spec_worker.draft_head = build_mxfp8_draft_head(
-                self.lm_head if draft_lm_head is None else draft_lm_head,
-                self.model_config.mapping, self.spec_worker.key_exchange)
+            mtp_layers = getattr(self.draft_model, "mtp_layers", None)
+            if mtp_layers and not all(
+                    is_plain_mtp_shared_head(layer.shared_head)
+                    for layer in mtp_layers):
+                logger.warning(
+                    "draft_lm_head_dtype=mxfp8 ignored: draft shared_head requires preprocessing"
+                )
+            else:
+                draft_lm_head = getattr(self.draft_model, "lm_head", None)
+                self.spec_worker.draft_head = build_mxfp8_draft_head(
+                    self.lm_head if draft_lm_head is None else draft_lm_head,
+                    self.model_config.mapping, self.spec_worker.key_exchange)
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
@@ -2242,10 +2336,19 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
     def _verify_logits(
             self, hidden_states: torch.Tensor, attn_metadata: AttentionMetadata,
             spec_metadata: SpecMetadata) -> Tuple[torch.Tensor, bool]:
-        """The target logits the worker verifies, and whether they are this rank's vocabulary
-        columns, which the worker samples without the head's gather."""
-        rows = hidden_states[spec_metadata.gather_ids]
+        """The target logits the worker verifies (or a ``[rows, 0]`` sentinel when target tokens
+        were computed in a fused argmax/Gumbel epilogue), and whether they are this rank's
+        vocabulary columns."""
+        gather_ids = spec_metadata.gather_ids
+        if (spec_metadata.skip_verify_row_gather
+                and attn_metadata.num_contexts == 0
+                and gather_ids.shape[0] == hidden_states.shape[0]):
+            # A generation-only step gathers every row in order.
+            rows = hidden_states
+        else:
+            rows = hidden_states[gather_ids]
         worker = self.spec_worker
+        assert worker is not None
         vocab_sharded = worker.takes_vocab_sharded_target_logits(
             attn_metadata, spec_metadata)
         if not vocab_sharded and not worker.reads_lm_head_dtype_logits:
@@ -2258,10 +2361,17 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                 spec_metadata,
                 self.draft_model,
             ), False
+        if vocab_sharded:
+            head = worker.vocab_sharded_head(self.lm_head, spec_metadata)
+        elif (_logits_processor_supports_fused_target_head(
+                self.logits_processor) and worker.takes_fused_target_head(
+                    self.lm_head, attn_metadata, spec_metadata)):
+            head = worker.fused_target_head(self.lm_head, spec_metadata)
+        else:
+            head = self.lm_head
         logits = self.logits_processor.forward(
             rows,
-            worker.vocab_sharded_head(self.lm_head, spec_metadata)
-            if vocab_sharded else self.lm_head,
+            head,
             attn_metadata,
             True,
             keep_lm_head_dtype=worker.reads_lm_head_dtype_logits,

@@ -18,7 +18,6 @@ per rank over a ``FakeDistGroup``.
 import copy
 import datetime
 import json
-import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -36,6 +35,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
 from tensorrt_llm._torch.pyexecutor.adp_iter_stats import ADPIterStatsBuffer
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmResponse
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.request_utils import partition_context_for_helix
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
@@ -150,7 +150,7 @@ def test_async_receive_starts_every_request_then_polls_status_once(clock, timeou
     assert h.effects.failed == []
 
 
-@pytest.mark.parametrize("outcome", ["complete", "error"])
+@pytest.mark.parametrize("outcome", ["complete", "error", "native_complete_after_cancel"])
 def test_async_receive_that_settles_immediately_is_reaped_in_the_same_call(outcome) -> None:
     """The trailing status poll picks up a receive that settled as soon as it
     started, so its completion or failure is applied without waiting for the
@@ -161,18 +161,24 @@ def test_async_receive_that_settles_immediately_is_reaped_in_the_same_call(outco
 
     def start_and_settle(request):
         start(request)
-        h.transceiver.finish_recv(request, outcome)
+        if outcome == "native_complete_after_cancel":
+            request.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+            h.registry.canceled = [request.py_request_id]
+        else:
+            h.transceiver.finish_recv(request, outcome)
 
     h.transceiver.request_and_receive_async = start_and_settle
-
     h.coordinator.receive_gen_init([req])
 
-    if outcome == "complete":
-        assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
-        assert h.effects.failed == []
-    else:
+    if outcome == "error":
         assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
         assert h.effects.failed == [(_GEN_ERROR_MSG, [req], False)]
+        assert h.coordinator.transfer_outcomes == (0, 1, 0)
+    else:
+        assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+        assert h.effects.failed == []
+        h.coordinator.reap_gen_receives()
+        assert h.coordinator.transfer_outcomes == (1, 0, 0)
 
 
 def test_sync_receive_drains_every_request_before_the_rank_local_error_check(sync_mode) -> None:
@@ -226,7 +232,7 @@ def test_sync_receive_failure_under_multi_rank_adp_waits_for_the_synced_vote(syn
 
 
 def _cp_dist(
-    peer_failed_ids, *, enable_attention_dp=False, tp_size=1, pp_size=1
+    peer_failed_ids, *, peer_timeouts=None, enable_attention_dp=False, tp_size=1, pp_size=1
 ) -> SimpleNamespace:
     """Dist stub for CP rank 0 of N = len(peer_failed_ids) + 1 CP ranks.
 
@@ -237,8 +243,9 @@ def _cp_dist(
     errors fail at once."""
 
     def cp_allgather(ids, *, small_payload=False):
-        dist.gathered.append(list(ids))
-        return [ids, *peer_failed_ids]
+        dist.gathered.append(ids)
+        timeouts = peer_timeouts if peer_timeouts is not None else [[] for _ in peer_failed_ids]
+        return [ids, *zip(peer_failed_ids, timeouts)]
 
     cp_size = len(peer_failed_ids) + 1
     world_size = tp_size * cp_size * pp_size if enable_attention_dp else 1
@@ -265,7 +272,7 @@ def test_sync_receive_that_failed_on_a_cp_peer_fails_here_too(sync_mode) -> None
 
     h.coordinator.receive_gen_init([first, second])
 
-    assert dist.gathered == [[]]
+    assert dist.gathered == [([], [])]
     assert first.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
     assert second.state == LlmRequestState.DISAGG_TRANS_ERROR
     assert h.effects.failed == [(_GEN_ERROR_MSG, [second], False)]
@@ -279,9 +286,25 @@ def test_sync_receive_failure_here_is_shared_with_cp_peers(sync_mode) -> None:
 
     h.coordinator.receive_gen_init([failing, received])
 
-    assert dist.gathered == [[1]]
+    assert dist.gathered == [([1], [])]
     assert received.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
     assert h.effects.failed == [(_GEN_ERROR_MSG, [failing], False)]
+
+
+@pytest.mark.parametrize("local_timeout", [False, True])
+def test_sync_receive_counts_cp_timeout_on_both_ranks(sync_mode, local_timeout) -> None:
+    peer_timeouts = [[]] if local_timeout else [[1]]
+    dist = _cp_dist(peer_timeouts, peer_timeouts=peer_timeouts)
+    h = CoordinatorHarness(dist=dist)
+    req = _gen_init(h, 1)
+    if local_timeout:
+        h.transceiver.script_sync_recv(req, "error")
+        req.py_kv_transfer_timed_out = True
+
+    h.coordinator.receive_gen_init([req])
+
+    assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert h.coordinator.transfer_outcomes == (0, 0, 1)
 
 
 def test_sync_receive_failed_on_a_cp_peer_under_adp_reaches_the_synced_vote(sync_mode) -> None:
@@ -321,7 +344,7 @@ def test_sync_receive_failure_gather_under_attention_dp_follows_pp_scheduling(
 
     h.coordinator.receive_gen_init([req])
 
-    assert dist.gathered == ([[]] if gathers else [])
+    assert dist.gathered == ([([], [])] if gathers else [])
     assert req.state == (
         LlmRequestState.DISAGG_TRANS_ERROR
         if gathers
@@ -480,7 +503,7 @@ def test_forgotten_deferred_receive_is_never_published() -> None:
     req = _gen_init(h, 1)
     h.coordinator.receive_gen_init([req])
 
-    h.coordinator.forget_request(1)
+    h.coordinator.forget_request(req)
     fence._answers = [True]
     h.coordinator.poll_gen_transfers()
 
@@ -565,6 +588,7 @@ class _GenRequest(TransferRequest):
             decoding_iter=0,
             py_decoding_iter=0,
             py_draft_tokens=None,
+            py_spec_sampling_params=None,
             py_beam_width=1,
             py_seq_slot=None,
             context_phase_params=SimpleNamespace(first_gen_tokens=[40 + rid], draft_tokens=None),
@@ -670,13 +694,15 @@ def test_try_finish_gen_receive_declines_requests_that_did_not_complete(state) -
 
 
 def _executor_over(coordinator: DisaggTransferCoordinator, events: list) -> PyExecutor:
-    """Bare executor whose receive tail runs for real over ``coordinator``.
+    """Build an executor that runs the receive tail over ``coordinator``.
 
     Seq-slot preparation, sampler setup, each finish attempt and the
     first-token logprobs step append to ``events`` in call order; the two
     batch-level steps record the request states they observed.
     """
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor._disagg_coordinator = coordinator
 
     def record_batch(name):
@@ -754,6 +780,46 @@ def test_receive_tail_prepares_the_batch_before_finishing_each_request() -> None
     executor._handle_errors.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "rejection, ctx_drafts, expected, onehot, temperature",
+    [
+        (False, [5], [5, 0, 0], False, 1.0),  # a narrower context server: padded
+        (True, [5, 6, 7], [5, 6, 7], True, 1.0),  # rejection: drafts kept on the one-hot row
+        (True, [5], [5, 0, 0], True, 0.0),  # rejection, greedy request: drafts kept, padded
+    ],
+)
+def test_receive_tail_sets_the_first_draft_tokens(
+    rejection, ctx_drafts, expected, onehot, temperature
+) -> None:
+    """The first step's draft tokens of a received request, through the receive tail: the
+    context server's drafts padded to this server's width. Under rejection sampling they are
+    verified against the one-hot placeholder row (no proposal row exists on this server),
+    which is exact for any fixed draft token."""
+    h = CoordinatorHarness()
+    events = []
+    executor = _executor_over(h.coordinator, events)
+    executor.enable_spec_decode = True
+    executor.model_engine = SimpleNamespace(
+        spec_config=SimpleNamespace(use_rejection_sampling=rejection), max_total_draft_tokens=3
+    )
+    request = _GenRequest(
+        1,
+        events=events,
+        context_phase_params=SimpleNamespace(first_gen_tokens=[41], draft_tokens=ctx_drafts),
+        # Read under rejection sampling to tell a greedy request from a sampled one.
+        sampling_config=SimpleNamespace(
+            temperature=temperature, top_k=None, top_p=None, min_p=None, seed=None
+        ),
+    )
+    _received(h, request)
+
+    executor._prepare_disagg_gen_transmission_complete(_batch(request))
+
+    assert request.py_draft_tokens == expected
+    assert getattr(request, "py_needs_onehot_draft_probs", False) is onehot
+    assert request.new_tokens == [(41, 0)]
+
+
 @pytest.mark.parametrize("coordinator_kind", ["real", "noop"])
 def test_receive_tail_does_nothing_without_a_completed_receive(coordinator_kind) -> None:
     """With nothing to finish the batch-level preparation is skipped and no
@@ -761,6 +827,7 @@ def test_receive_tail_does_nothing_without_a_completed_receive(coordinator_kind)
     that reports itself complete but whose receive this coordinator never
     started is not visited, and the no-op coordinator reports nothing."""
     events = []
+    receiving = None
     if coordinator_kind == "real":
         h = CoordinatorHarness()
         coordinator = h.coordinator
@@ -873,8 +940,10 @@ class _ClosingRequest(_GenRequest):
 def _closing_executor(
     coordinator: DisaggTransferCoordinator, active, attention_dp=False, max_seq_len=64, cp_size=1
 ) -> PyExecutor:
-    """Bare executor over ``coordinator`` whose response and termination sinks are mocks."""
+    """Build an executor with mock response and termination sinks."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor._disagg_coordinator = coordinator
     executor.active_requests = list(active)
     executor.enable_attention_dp = attention_dp
@@ -1194,9 +1263,7 @@ def _flushing_executor(coordinator: DisaggTransferCoordinator, active) -> PyExec
         rank=0, cp_size=1, mapping=SimpleNamespace(tp_group=[0], has_cp_helix=lambda: False)
     )
     executor.gather_all_responses = False
-    executor.response_cv = threading.Condition()
-    executor.responses = {}
-    executor.result_wait_queues = {}
+    executor._response_channel = ResponseChannel()
     executor._maybe_record_hang_diagnostic_phase = Mock()
     executor._disagg_pp_termination_handler = None
     executor._prefetched_request_ids = set()
@@ -1234,7 +1301,7 @@ def test_close_out_of_a_native_request_responds_and_releases_once(
     executor._flush_pending_transfer_responses()
     executor._flush_pending_transfer_responses()
 
-    (response,) = executor.responses[1]
+    (response,) = executor._response_channel.responses[1]
     assert response.result.is_final
     result = response.result.get_result()
     assert result.output_token_ids == [[100]]
@@ -1250,7 +1317,7 @@ def _closed_out_response(request: LlmRequest) -> LlmResponse:
     executor = _flushing_executor(CoordinatorHarness().coordinator, [request])
     executor._finish_gen_requests_ended_by_first_token()
     executor._flush_pending_transfer_responses()
-    (response,) = executor.responses[request.py_request_id]
+    (response,) = executor._response_channel.responses[request.py_request_id]
     return response
 
 
@@ -1361,7 +1428,7 @@ def _stats_executor(coordinator: DisaggTransferCoordinator, active) -> PyExecuto
         get_request_queue=lambda: SimpleNamespace(queue=[])
     )
 
-    def update_iter_stats(stats, _iter_latency_ms, num_completed_requests, *_args):
+    def update_iter_stats(stats, _iter_latency_ms, num_completed_requests, *_args, **_kwargs):
         stats.num_completed_requests = num_completed_requests
         return stats
 
@@ -1469,6 +1536,10 @@ def _adp_stats_rank(
     stats for ``pending_iters``; fanned-out rows reach ``_append_stats_rows``,
     a mock."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
+    executor.enable_iter_perf_stats = executor.enable_attention_dp = True
+
     executor.disable_overlap_scheduler = True
     executor.dist = group.rank(rank)
     executor.dist.has_cp_helix = helix_cp

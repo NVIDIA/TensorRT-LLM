@@ -33,6 +33,7 @@ import pytest
 import torch
 from aiohttp import web
 from click.testing import CliRunner
+from httpx import ASGITransport, AsyncClient
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
 from transformers import LlamaConfig, LlamaForCausalLM
 
@@ -83,23 +84,36 @@ def test_speculative_config_info():
     }
 
 
+@pytest.mark.parametrize(
+    "llm_args, expected_metadata",
+    [
+        (
+            EAGLE3_ARGS,
+            {
+                "speculative_config": {
+                    "spec_enabled": "true",
+                    "spec_method": "Eagle3",
+                    "spec_num_tokens": "3",
+                    "spec_draft_model": "draft",
+                }
+            },
+        ),
+        (NO_SPEC_ARGS, {"speculative_config": None}),
+        (None, None),
+    ],
+)
 @pytest.mark.asyncio
-async def test_get_model_speculative_metadata(tmp_path: Path) -> None:
+async def test_get_model_speculative_metadata(tmp_path: Path, llm_args, expected_metadata) -> None:
     with isolated_serve_env(tmp_path) as serve_env:
         server = serve_env.build_openai_server(AggConfig())
-        server.generator.args.speculative_config = EAGLE3_ARGS.speculative_config
-
-        response = await server.get_model()
+        server.generator.args = llm_args
+        async with AsyncClient(
+            transport=ASGITransport(app=server.app), base_url="http://test"
+        ) as client:
+            response = await client.get("/v1/models")
 
         assert response.status_code == 200
-        metadata = json.loads(response.body)["data"][0]["metadata"]
-        assert metadata is not None
-        assert metadata["speculative_config"] == {
-            "spec_enabled": "true",
-            "spec_method": "Eagle3",
-            "spec_num_tokens": "3",
-            "spec_draft_model": "draft",
-        }
+        assert response.json()["data"][0]["metadata"] == expected_metadata
 
 
 def _models_payload(args):

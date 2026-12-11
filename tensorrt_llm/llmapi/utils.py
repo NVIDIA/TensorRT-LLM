@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import asyncio
 import collections
 import ctypes
@@ -229,41 +231,78 @@ class DisabledTqdm(tqdm):
         super().__init__(*args, **kwargs)
 
 
+def split_hf_repo_subfolder(model: str) -> Tuple[str, Optional[str]]:
+    """Split ``owner/repo/sub/dir`` into the repo id and the subfolder.
+
+    A model that ships a component in a subfolder of its repository, such as a
+    speculative drafter, names it as ``owner/repo/<subfolder>``. Anything that
+    is not a relative path of at least three parts is returned unchanged.
+    """
+    parts = model.split("/")
+    if (len(parts) < 3 or model.startswith((".", "/")) or not all(parts)
+            or any(part in (".", "..") for part in parts)):
+        return model, None
+    return "/".join(parts[:2]), "/".join(parts[2:])
+
+
 def download_hf_model(model: str, revision: Optional[str] = None) -> Path:
-    ignore_patterns = ["original/**/*"]
+    """Download a HuggingFace repo, or only ``<subfolder>`` of ``owner/repo/<subfolder>``.
+
+    Returns the local directory of the repo, or of the subfolder.
+    """
+    repo_id, subfolder = split_hf_repo_subfolder(model)
+    if subfolder is None:
+        download_kwargs = {"ignore_patterns": ["original/**/*"]}
+    else:
+        download_kwargs = {"allow_patterns": [f"{subfolder}/*"]}
     logger.info(f"Downloading model {model} from HuggingFace")
     with get_file_lock(model):
         hf_folder = snapshot_download(
-            model,
+            repo_id,
             local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
-            ignore_patterns=ignore_patterns,
             revision=revision,
-            tqdm_class=DisabledTqdm)
+            tqdm_class=DisabledTqdm,
+            **download_kwargs)
     logger.info(f"Finished downloading model {model} from HuggingFace")
-    return Path(hf_folder)
+    model_dir = Path(hf_folder)
+    if subfolder is not None:
+        model_dir = model_dir / subfolder
+        if not model_dir.is_dir():
+            raise FileNotFoundError(
+                f"HuggingFace repo {repo_id} has no subfolder {subfolder!r}.")
+    return model_dir
 
 
 def download_hf_partial(model: str,
                         allow_patterns: List[str],
                         revision: Optional[str] = None) -> Path:
-    """Download a partial model from HuggingFace.
+    """Download a partial model from HuggingFace, preserving ``owner/repo/<subfolder>`` support.
 
     Args:
-        model: The model name or path.
-        revision: The revision to use for the model.
+        model: The model name or path (optionally ``owner/repo/<subfolder>``).
         allow_patterns: The patterns to allow for the model.
+        revision: The revision to use for the model.
 
     Returns:
-        The path to the downloaded model.
+        The path to the downloaded model (or subfolder when specified).
     """
-    with get_file_lock(model):
+    repo_id, subfolder = split_hf_repo_subfolder(model)
+    effective_patterns = ([f"{subfolder}/{p}" for p in allow_patterns]
+                          if subfolder is not None else allow_patterns)
+    with get_file_lock(repo_id):
         hf_folder = snapshot_download(
-            model,
+            repo_id,
             local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
             revision=revision,
-            allow_patterns=allow_patterns,
+            allow_patterns=effective_patterns,
             tqdm_class=DisabledTqdm)
-    return Path(hf_folder)
+    model_dir = Path(hf_folder)
+    if subfolder is not None:
+        model_dir = model_dir / subfolder
+        if not model_dir.is_dir():
+            raise FileNotFoundError(
+                f"HuggingFace repo {repo_id} has no subfolder {subfolder!r}.")
+    return model_dir
 
 
 def download_hf_pretrained_config(model: str,
@@ -761,6 +800,17 @@ def _reapply_current_thread_affinity_to_all_threads() -> tuple[int, int]:
             f"starting executor threads: {e}.")
         return 0, 0
     return _set_affinity_all_threads(cpus)
+
+
+def worker_affinity_managed() -> bool:
+    """Whether TensorRT-LLM manages its worker threads' CPU affinity.
+
+    False when ``TLLM_NUMA_AWARE_WORKER_AFFINITY`` is set to anything but 1 (the
+    user configures affinity, e.g. with numactl or a container cpuset). Every
+    affinity change of a worker -- ``configure_cpu_affinity`` and the executor
+    thread pinning a model opts into -- follows this one decision.
+    """
+    return os.environ.get("TLLM_NUMA_AWARE_WORKER_AFFINITY") in (None, "1")
 
 
 def configure_cpu_affinity(device_id: int) -> None:

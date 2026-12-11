@@ -15,12 +15,13 @@
 
 import re
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Dict, List, Literal
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
 import torch
 from transformers import PretrainedConfig
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, is_sm_120f
@@ -771,8 +772,11 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
     supported_encoder_attention_backends = Qwen3VLModelBase.supported_encoder_attention_backends
 
     supports_encoder_cache = True
+    supports_multimodal_breakable_cuda_graph = True
     # The inner Qwen3.5 decoder implements them (see Qwen3NextForCausalLM).
     model_specific_llm_args = Qwen3NextForCausalLM.model_specific_llm_args
+    # The inner decoder's GDN layers read it.
+    mamba_metadata_cls = Qwen3NextForCausalLM.mamba_metadata_cls
 
     @classmethod
     def get_model_defaults(cls, llm_args):
@@ -793,6 +797,22 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
     ) -> Literal["PYTHON"]:
         """Match the hybrid text decoder's Python disaggregated route."""
         return "PYTHON"
+
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional[QuantConfig] = None,
+    ) -> "RecurrentStateSpec":
+        """Return the hybrid text decoder's declaration, read from ``text_config``."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return Qwen3NextForCausalLM.get_recurrent_state_spec(text_config, quant_config=quant_config)
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the hybrid text decoder's cache manager class."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return Qwen3NextForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
         kwargs["vision_model_class"] = Qwen3VisionModel
@@ -817,6 +837,15 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
         return super().prepare_mrope_config(
             multimodal_params, num_generation_requests, None, **kwargs
         )
+
+    def prepare_breakable_cuda_graph_inputs(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+        prepared_inputs = super().prepare_breakable_cuda_graph_inputs(inputs)
+        # The Qwen3.5 body never reads these. Without a cos/sin table the MRoPE deltas
+        # appear only while a media request decodes, so keeping them would send those
+        # mixed batches eager. MTP takes `orig_input_ids` from the outer model's kwargs.
+        prepared_inputs.pop("mrope_config", None)
+        prepared_inputs.pop("orig_input_ids", None)
+        return prepared_inputs
 
     def load_weights(
         self,

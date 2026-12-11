@@ -65,6 +65,7 @@ public:
     std::optional<NodeRef> nodeRef; // present → scheduled for eviction
     //! Dedupes the pages of one batched call: the StorageManager::nextVisitStamp() of the last call that took it.
     uint64_t visitStamp = 0;
+    bool hostDropHandled{false}; //!< Set once eviction has handed this page off, so its destruction does not again.
 
     Page(StorageManager* mgr, LifeCycleId lc, CacheLevel level, Priority prio);
 
@@ -86,6 +87,9 @@ public:
     FuncGuard<std::function<void()>> borrowRetentionForCopy();
 
     PageStatus status() const noexcept;
+
+    // Locality domain whose memory backs this page's slot; nullopt off a localized GPU tier.
+    [[nodiscard]] std::optional<LocalityDomainId> localityDomainId() const;
 
     bool scheduledForEviction() const noexcept
     {

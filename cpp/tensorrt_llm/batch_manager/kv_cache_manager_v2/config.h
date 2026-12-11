@@ -40,6 +40,8 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 struct GpuCacheTierConfig
 {
     size_t quota = 0; // bytes
+    // Place KV pages in per-locality-domain physical memory when the device exposes locality domains.
+    bool enableLocalityDomains = false;
 
     [[nodiscard]] CacheTier tier() const noexcept
     {
@@ -204,6 +206,7 @@ enum class ReusePolicy
     //! Commit reusable pages without constraining the REQUIRED prefix match. The caller selects
     //! available groups at resume; missing or unselected groups use fresh pages for recomputation.
     //! These pages may be evicted independently without removing the REQUIRED prefix.
+    //! Attention buffers require a sliding window.
     OPTIONAL = 2,
     //! REQUIRED for sink blocks, OPTIONAL for the sliding window: sinks constrain the prefix match and are
     //! claimed with it; the window is selected at resume, and ReuseGroupStatus::complete describes it.
@@ -278,6 +281,10 @@ struct BufferConfig
     //! place buffers of one attention or SSM layer in different lifecycle groups.
     std::optional<ReusePolicy> reusePolicy;
 
+    //! Smallest contiguous token group within each sparse chunk. Zero keeps whole-unit
+    //! write-back. Token-major buffers use one; a four-token swizzle uses four.
+    int sparseWriteBackGranularity = 0;
+
     [[nodiscard]] ReusePolicy effectiveReusePolicy(ReusePolicy layerPolicy) const noexcept
     {
         return reusePolicy.value_or(layerPolicy);
@@ -345,6 +352,12 @@ struct SparseCacheConfig
     //! layer that says nothing never shares, and no explicit id may name a layer that said
     //! nothing. Layers that do share must agree on the rest of this config.
     std::optional<int> selectionId;
+
+    //! Cache a growing block before its last token is written. On first reservation,
+    //! restore its existing prefix from host memory; each flush writes back only the tokens
+    //! appended since the previous one, in the buffer's sparseWriteBackGranularity groups.
+    //! False for compressed representations whose unit is produced only when complete.
+    bool includePartialUnits = false;
 
     //! The id this layer's selection goes by, which is its own when it named none.
     [[nodiscard]] int effectiveSelectionId(LayerId layerId) const noexcept
@@ -696,6 +709,11 @@ struct KVCacheManagerConfig
     //
     // Applied inside the match so a single tree walk yields the usable depth.
     int reuseMatchBackoff = 0;
+
+    // Each match candidate is rounded down to a multiple of this after backoff and before
+    // coverage validation. Must divide tokensPerBlock: whole-block KV connectors use
+    // tokensPerBlock, and 1 keeps token-granular reuse.
+    int reuseMatchAlignment = 1;
 
     // Constraint-based memory partitioning.
     std::vector<BatchDesc> constraints;   // batches that must always be supportable

@@ -21,13 +21,17 @@
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/copyEngine.h"
 #include "kv_cache_manager_v2/exceptions.h"
+#include "kv_cache_manager_v2/localityDomain.h"
 #include "kv_cache_manager_v2/page.h"
 #include "kv_cache_manager_v2/stagingBuffer.h"
 #include "kv_cache_manager_v2/storage/remoteMem.h"
 #include "kv_cache_manager_v2/utils/copyUtils.h"
+#include "kv_cache_manager_v2/utils/cudaContextScope.h"
 #include "kv_cache_manager_v2/utils/funcGuard.h"
 #include "kv_cache_manager_v2/utils/hostMem.h"
 #include "kv_cache_manager_v2/utils/math.h"
+#include "kv_cache_manager_v2/utils/optionalGilRelease.h"
+#include "kv_cache_manager_v2/utils/staticHostMem.h"
 #include "tensorrt_llm/common/logger.h"
 
 #include "tensorrt_llm/common/assert.h"
@@ -36,12 +40,14 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <set>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -293,8 +299,10 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     std::unique_ptr<IKvCacheColdPageCodec> coldPageCodec, std::optional<SwaScratchReuseConfig> swaScratchReuse,
     std::optional<BatchDesc> const& typicalBatch, std::vector<BatchDesc> const& constraints,
     std::optional<std::vector<float>> const& initialPoolRatio, std::shared_ptr<EventSink> eventSink,
-    float maxUtilForResume, Priority coldTierOffloadMinPriority, std::optional<BatchDesc> const& coldTypicalBatch)
-    : mLifeCycles(lifeCycles)
+    float maxUtilForResume, Priority coldTierOffloadMinPriority, std::optional<BatchDesc> const& coldTypicalBatch,
+    bool enableStats)
+    : mEnableStats(enableStats)
+    , mLifeCycles(lifeCycles)
     , mEventSink(std::move(eventSink))
     , mColdTierOffloadMinPriority(coldTierOffloadMinPriority)
     , mHotPoolGroupMapping(config.lifeCycleGrouping())
@@ -383,9 +391,31 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         sparsePools.push_back(std::move(sparse));
     }
 
+    auto const& gpuTierConfig = std::get<GpuCacheTierConfig>(config.cacheTiers[kHotLevel]);
     size_t const gpuQuota = cacheTierQuota(config.cacheTiers[kHotLevel]);
-    mGpuPhysMemAllocator
-        = std::make_unique<PooledPhysMemAllocator>(tierAllocationGranularity(CacheTier::GPU_MEM, gpuQuota));
+    size_t const gpuTierGranularity = tierAllocationGranularity(CacheTier::GPU_MEM, gpuQuota);
+    mNumLocalityDomains = resolveNumLocalityDomains(gpuTierConfig.enableLocalityDomains);
+    if (mNumLocalityDomains > 1)
+    {
+        // Each domain can strand up to one partial chunk per pool group. A slot size with a small power-of-two
+        // factor makes that chunk large; past this bound the split wastes more memory than locality is worth.
+        size_t chunkBytes = 0;
+        for (auto const& slotSizeList : slotSizeLists)
+        {
+            chunkBytes += localityDomainChunkSlots(slotSizeList, gpuTierGranularity)
+                * std::accumulate(slotSizeList.begin(), slotSizeList.end(), size_t{0});
+        }
+        size_t const maxChunkBytes = std::max(gpuQuota / mNumLocalityDomains / 16, 64 * gpuTierGranularity);
+        if (chunkBytes > maxChunkBytes)
+        {
+            TLLM_LOG_WARNING(
+                "KVCacheManagerV2: locality domains disabled; the slot sizes need %zu MiB chunks per domain, above "
+                "the %zu MiB limit",
+                chunkBytes >> 20, maxChunkBytes >> 20);
+            mNumLocalityDomains = 1;
+        }
+    }
+    mGpuPhysMemAllocator = std::make_unique<PooledPhysMemAllocator>(gpuTierGranularity, mNumLocalityDomains);
     size_t const gpuGranularity = mGpuPhysMemAllocator->physMemSize();
 
     // Constraints are hot-level feasibility floors. They are scaled by
@@ -472,7 +502,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                                                                   : defaultHostSparsePoolQuota(config.cacheTiers);
     // From the descriptors: the level's storage does not exist yet.
     auto gpuSlotCounts = computeSlotCountForLevel(config.cacheTiers[kHotLevel], slotSizeLists, hotRatio, mHotMinSlots,
-        gpuGranularity, _secondaryBudget(sparsePools, hostMemSizeGranularity(), mHostSparsePoolQuota), mFixedSlots);
+        gpuGranularity, _secondaryBudget(sparsePools, hostMemSizeGranularity(), mHostSparsePoolQuota), mFixedSlots,
+        mNumLocalityDomains);
     mLevels.emplace_back(lifeCycleGrouping(kHotLevel), kHotLevel, config.cacheTiers[kHotLevel], slotDescList(kHotLevel),
         gpuSlotCounts, mGpuPhysMemAllocator.get(), HostMemBackingOptions{}, mHostSparsePoolQuota);
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(); ++pgIdx)
@@ -625,6 +656,15 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             config.cacheTiers[level], coldSlotSizeLists, coldRatio, coldMinSlots, gpuGranularity);
         auto* gpuPhysMemAllocator
             = cacheTierOf(config.cacheTiers[level]) == CacheTier::GPU_MEM ? mGpuPhysMemAllocator.get() : nullptr;
+        // The shared allocator would place this tier per domain while allocation always targets
+        // domain 0 on non-hot levels, stranding the other domains' share.
+        if (gpuPhysMemAllocator != nullptr && mNumLocalityDomains > 1)
+        {
+            throw std::invalid_argument(
+                "Locality domains are supported only when the GPU tier is the hot tier; "
+                "cache tier "
+                + std::to_string(level.value()) + " is a GPU tier");
+        }
         mLevels.emplace_back(lifeCycleGrouping(level), level, config.cacheTiers[level], slotDescList(level), slotCounts,
             gpuPhysMemAllocator, tierBackingOptions(config.cacheTiers[level], gpuGranularity, config.hostMemBacking),
             std::nullopt, remoteClientFor(config.cacheTiers[level]));
@@ -818,6 +858,12 @@ void StorageManager::dropPagesOfFailedRemoteLevels()
 StorageManager::~StorageManager()
 {
     KVCM2_POISON_ON_EXCEPT([this]() { destroy(); });
+    if (Poison::poisoned())
+    {
+        // destroy() was skipped or abandoned: a consumer may still read drained ring slots and ring copies may still
+        // be queued, so the ring and what they use are leaked with the rest of the teardown.
+        _leakHostDropResources();
+    }
 }
 
 void StorageManager::destroy()
@@ -853,6 +899,7 @@ void StorageManager::destroy()
     }
     mRemoteClients.clear();
     releaseAllRetainedCopies(/*level=*/std::nullopt);
+    _releaseHostDropResources();
     for (auto& lvl : mLevels)
     {
         TLLM_CHECK_DEBUG(lvl.storage);
@@ -915,13 +962,77 @@ void StorageManager::runRemoteTransfer(RemoteMemClient& client, bool write, std:
 // newSlots
 // ---------------------------------------------------------------------------
 
+LocalityDomainId StorageManager::resolveLocalityDomain(
+    CacheLevel level, std::optional<LocalityDomainId> localityDomainId) const
+{
+    if (level != kHotLevel || mNumLocalityDomains == 1)
+    {
+        return LocalityDomainId{0};
+    }
+    TLLM_CHECK_WITH_INFO(localityDomainId.has_value(), "locality_domain_id is required on a localized GPU tier");
+    TLLM_CHECK_WITH_INFO(*localityDomainId >= 0 && *localityDomainId < mNumLocalityDomains,
+        "locality_domain_id %d out of range for %d locality domain(s)", localityDomainId->value(), mNumLocalityDomains);
+    return *localityDomainId;
+}
+
+std::optional<LocalityDomainId> StorageManager::localityDomainFilter(
+    CacheLevel level, std::optional<LocalityDomainId> localityDomainId) const
+{
+    if (level != kHotLevel || mNumLocalityDomains == 1)
+    {
+        return std::nullopt;
+    }
+    return resolveLocalityDomain(level, localityDomainId);
+}
+
+bool StorageManager::localityDomainHint(CacheLevel level) const
+{
+    return level == kHotLevel && mNumLocalityDomains > 1;
+}
+
+SlotCount StorageManager::allocatableSlots(CacheLevel level, PoolGroupBase const& pg, LocalityDomainId domain) const
+{
+    if (!localityDomainHint(level))
+    {
+        return pg.numFreeSlots(domain);
+    }
+    SlotCount total = 0;
+    for (LocalityDomainId d{0}; d < pg.numLocalityDomains(); ++d)
+    {
+        total += pg.numFreeSlots(d);
+    }
+    return total;
+}
+
+std::vector<Slot> StorageManager::allocatePreferring(
+    CacheLevel level, PoolGroupBase& pg, SlotCount numSlots, LocalityDomainId domain)
+{
+    if (!localityDomainHint(level))
+    {
+        return pg.allocateMultiple(numSlots, domain);
+    }
+    std::vector<Slot> slots = pg.allocateMultiple(std::min(numSlots, pg.numFreeSlots(domain)), domain);
+    for (LocalityDomainId d{0}; d < pg.numLocalityDomains(); ++d)
+    {
+        SlotCount const missing = numSlots - slotCountValueFromSize(slots.size());
+        if (d == domain || missing == 0)
+        {
+            continue;
+        }
+        auto more = pg.allocateMultiple(std::min(missing, pg.numFreeSlots(d)), d);
+        std::move(more.begin(), more.end(), std::back_inserter(slots));
+    }
+    return slots;
+}
+
 TypedVec<LifeCycleId, std::vector<Slot>> StorageManager::newSlots(CacheLevel level,
     TypedVec<LifeCycleId, SlotCount> const& numSlotsPerLc, MigrationRecorder const& migrationRecorder,
-    DropRecorder const& dropRecorder)
+    DropRecorder const& dropRecorder, std::optional<LocalityDomainId> localityDomainId)
 {
     auto const& grouping = lifeCycleGrouping(level);
     TLLM_CHECK_DEBUG(numSlotsPerLc.size() == numLifeCycles());
     auto& storage = *mLevels.at(level).storage;
+    LocalityDomainId const domain = resolveLocalityDomain(level, localityDomainId);
 
     // Aggregate by pool group.
     TypedVec<PoolGroupIndex, SlotCount> pgNumSlots(numPoolGroups(level), 0);
@@ -939,7 +1050,7 @@ TypedVec<LifeCycleId, std::vector<Slot>> StorageManager::newSlots(CacheLevel lev
     bool needMore = false;
     for (PoolGroupIndex pgIdx{0}; pgIdx < pgNumSlots.size(); ++pgIdx)
     {
-        if (pgNumSlots[pgIdx] > storage.numFreeSlots(pgIdx))
+        if (pgNumSlots[pgIdx] > storage.numFreeSlots(pgIdx, domain))
         {
             needMore = true;
             break;
@@ -948,13 +1059,13 @@ TypedVec<LifeCycleId, std::vector<Slot>> StorageManager::newSlots(CacheLevel lev
 
     if (needMore)
     {
-        prepareFreeSlots(level, pgNumSlots, migrationRecorder, dropRecorder);
+        prepareFreeSlots(level, pgNumSlots, migrationRecorder, dropRecorder, localityDomainId);
     }
 
     // A14: post-condition — free-slot counts satisfy requirements.
     for (PoolGroupIndex pgIdx{0}; pgIdx < pgNumSlots.size(); ++pgIdx)
     {
-        TLLM_CHECK_DEBUG_WITH_INFO(pgNumSlots[pgIdx] <= storage.numFreeSlots(pgIdx),
+        TLLM_CHECK_DEBUG_WITH_INFO(pgNumSlots[pgIdx] <= allocatableSlots(level, poolGroup(level, pgIdx), domain),
             "Free slot count does not satisfy requirement after prepareFreeSlots");
     }
 
@@ -965,7 +1076,7 @@ TypedVec<LifeCycleId, std::vector<Slot>> StorageManager::newSlots(CacheLevel lev
         for (LifeCycleId lcId{0}; lcId < ret.size(); ++lcId)
         {
             PoolGroupIndex pg = grouping[lcId];
-            ret[lcId] = storage.allocateMultiple(pg, numSlotsPerLc[lcId]);
+            ret[lcId] = allocatePreferring(level, poolGroup(level, pg), numSlotsPerLc[lcId], domain);
         }
     }
     catch (...)
@@ -983,27 +1094,799 @@ TypedVec<LifeCycleId, std::vector<Slot>> StorageManager::newSlots(CacheLevel lev
 
 TypedVec<LifeCycleId, std::vector<Slot>> StorageManager::newGpuSlots(
     TypedVec<LifeCycleId, SlotCount> const& numSlotsPerLc, MigrationRecorder const& migrationRecorder,
-    DropRecorder const& dropRecorder)
+    DropRecorder const& dropRecorder, std::optional<LocalityDomainId> localityDomainId)
 {
-    return newSlots(kHotLevel, numSlotsPerLc, migrationRecorder, dropRecorder);
+    return newSlots(kHotLevel, numSlotsPerLc, migrationRecorder, dropRecorder, localityDomainId);
 }
 
 std::vector<Slot> StorageManager::newSlotsForPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount numSlots,
-    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder)
+    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder,
+    std::optional<LocalityDomainId> localityDomainId)
 {
     if (numSlots < 0)
     {
         throw LogicError("StorageManager::newSlotsForPoolGroup: numSlots must be non-negative");
     }
     auto& storage = *mLevels.at(level).storage;
-    if (numSlots > storage.numFreeSlots(pgIdx))
+    LocalityDomainId const domain = resolveLocalityDomain(level, localityDomainId);
+    if (numSlots > storage.numFreeSlots(pgIdx, domain))
     {
         TypedVec<PoolGroupIndex, SlotCount> requirements(numPoolGroups(level), 0);
         requirements.at(pgIdx) = numSlots;
-        prepareFreeSlots(level, requirements, migrationRecorder, dropRecorder);
+        prepareFreeSlots(level, requirements, migrationRecorder, dropRecorder, localityDomainId);
     }
-    TLLM_CHECK_DEBUG(numSlots <= storage.numFreeSlots(pgIdx));
-    return storage.allocateMultiple(pgIdx, numSlots);
+    TLLM_CHECK_DEBUG(numSlots <= allocatableSlots(level, poolGroup(level, pgIdx), domain));
+    return allocatePreferring(level, poolGroup(level, pgIdx), numSlots, domain);
+}
+
+namespace
+{
+
+//! A failed host-drop hand-off is logged for the first kHostDropErrorLogFirst failures, then every
+//! kHostDropErrorLogEvery-th.
+constexpr int64_t kHostDropErrorLogFirst = 20;
+constexpr int64_t kHostDropErrorLogEvery = 10000;
+//! The ring has at least this many slots, whatever size is requested.
+constexpr size_t kHostDropMinRingSlots = 16;
+//! Ring slots are aligned to host pages.
+constexpr size_t kHostDropSlotAlignment = 4096;
+//! Page-index pairs one launch of the copy kernel takes.
+constexpr size_t kHostDropMaxPairsPerLaunch = 16384;
+
+void logHostDropError(char const* where, int64_t count, char const* what)
+{
+    if (count <= kHostDropErrorLogFirst || count % kHostDropErrorLogEvery == 0)
+    {
+        TLLM_LOG_WARNING(
+            "KV cache host-drop hand-off failed in %s (#%lld): %s", where, static_cast<long long>(count), what);
+    }
+}
+
+int64_t steadyNowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+//! `page` as a committed page, or null.
+CommittedPage const* asCommitted(Page const& page) noexcept
+{
+    return page.isCommitted() ? static_cast<CommittedPage const*>(&page) : nullptr;
+}
+
+std::string blockKey(CommittedPage const& page)
+{
+    auto const& key = page.block->key;
+    return std::string(reinterpret_cast<char const*>(key.data()), key.size());
+}
+
+bool sameLosslessConfig(HostDropLosslessConfig const& a, HostDropLosslessConfig const& b) noexcept
+{
+    return a.enabled == b.enabled && a.maxWaitS == b.maxWaitS && a.minChunk == b.minChunk;
+}
+
+} // namespace
+
+void StorageManager::_handOffDroppedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level)
+{
+    try
+    {
+        std::vector<HostDropRecord> records;
+        records.reserve(pages.size());
+        for (auto const& page : pages)
+        {
+            auto const* committed = asCommitted(*page);
+            if (committed == nullptr || committed->block == nullptr || !page->hasValidSlot())
+            {
+                continue;
+            }
+            // The copy that brought the page here may still be in flight.
+            page->readyEvent.synchronize();
+            PoolGroupIndex const pgIdx = getPoolGroupIndex(level, page->lifeCycle);
+            auto const memAddress = std::get<MemAddress>(slotAddress(level, pgIdx, page->slotId(), PoolIndex{0}));
+            records.push_back(HostDropRecord{.key = blockKey(*committed),
+                .lifeCycle = static_cast<int32_t>(page->lifeCycle.value()),
+                .numTokens = static_cast<int32_t>(committed->numTokensInBlock),
+                .address = static_cast<uint64_t>(memAddress),
+                .bytes = static_cast<uint64_t>(slotSize(level, pgIdx).at(PoolIndex{0}))});
+        }
+        if (!records.empty())
+        {
+            mHostDropHook(records);
+            mHostDropStats.handed += static_cast<int64_t>(records.size());
+        }
+    }
+    catch (std::exception const& error)
+    {
+        // A failed hand-off only costs a later pool miss; eviction must go on.
+        logHostDropError("eviction", ++mHostDropStats.errors, error.what());
+    }
+}
+
+void StorageManager::_handOffEvictedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level, bool mayWait)
+{
+    _handOffPages(pages, level, mayWait);
+    if (!hostDropAsync() && !mHostDropHook)
+    {
+        return;
+    }
+    // The pages the drop prunes with it leave the cache too; hand them off in the same eviction, by level.
+    std::map<CacheLevel, std::vector<SharedPtr<Page>>> prunedByLevel;
+    try
+    {
+        for (auto& page : _pagesPrunedWith(pages))
+        {
+            CacheLevel const pageLevel = page->cacheLevel;
+            prunedByLevel[pageLevel].push_back(std::move(page));
+        }
+    }
+    catch (std::exception const& error)
+    {
+        logHostDropError("eviction", ++mHostDropStats.errors, error.what());
+        return;
+    }
+    for (auto const& [prunedLevel, pruned] : prunedByLevel)
+    {
+        _handOffPages(pruned, prunedLevel, mayWait);
+    }
+}
+
+void StorageManager::_handOffPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level, bool mayWait)
+{
+    if (cacheTier(level) == CacheTier::HOST_MEM)
+    {
+        if (hostDropAsync())
+        {
+            try
+            {
+                std::vector<Page*> rawPages;
+                rawPages.reserve(pages.size());
+                for (auto const& page : pages)
+                {
+                    rawPages.push_back(page.get());
+                }
+                _queueHostDrops(rawPages, level, mayWait);
+            }
+            catch (std::exception const& error)
+            {
+                logHostDropError("eviction", ++mHostDropStats.errors, error.what());
+            }
+        }
+        else if (mHostDropHook)
+        {
+            _handOffDroppedPages(pages, level);
+        }
+    }
+    for (auto const& page : pages)
+    {
+        page->hostDropHandled = true;
+    }
+}
+
+std::vector<SharedPtr<Page>> StorageManager::_pagesPrunedWith(std::vector<SharedPtr<Page>> const& pages) const
+{
+    // Mirrors ~CommittedPage: if Block::unlinkRemovesSubtree(), the block's subtree is detached and freed.
+    std::vector<SharedPtr<Page>> pruned;
+    std::vector<Block const*> pending;
+    for (auto const& page : pages)
+    {
+        auto const* committed = asCommitted(*page);
+        if (committed == nullptr || committed->block == nullptr || committed->block->isOrphan()
+            || !Block::unlinkRemovesSubtree(*committed->block, mLifeCycles.getLifeCycle(page->lifeCycle)))
+        {
+            continue;
+        }
+        pending.push_back(committed->block);
+    }
+    std::unordered_set<Block const*> visited;
+    while (!pending.empty())
+    {
+        Block const* block = pending.back();
+        pending.pop_back();
+        if (!visited.insert(block).second)
+        {
+            continue;
+        }
+        for (Page* const page : block->storage)
+        {
+            if (page != nullptr && page->isCommitted() && !page->hostDropHandled && page->cacheLevel != kHotLevel
+                && page->hasValidSlot() && page->status() == PageStatus::DROPPABLE && page->scheduledForEviction()
+                && cacheTier(page->cacheLevel) == CacheTier::HOST_MEM)
+            {
+                pruned.push_back(page->sharedFromThis());
+            }
+        }
+        for (auto const& [key, child] : block->next)
+        {
+            pending.push_back(child.get());
+        }
+    }
+    return pruned;
+}
+
+HostDropRingInfo StorageManager::setUpHostDropRing(
+    size_t ringBytes, bool preferKernel, HostDropLosslessConfig const& lossless)
+{
+    TLLM_CHECK_WITH_INFO(
+        std::isfinite(lossless.maxWaitS) && lossless.maxWaitS > 0 && lossless.maxWaitS <= kHostDropMaxWaitS,
+        "setUpHostDropRing: lossless maxWaitS must be finite and in (0, %g] s, got %g", kHostDropMaxWaitS,
+        lossless.maxWaitS);
+    std::lock_guard<std::mutex> lock(mHostDropMutex);
+    if (mHostDropRing)
+    {
+        TLLM_CHECK_WITH_INFO(ringBytes == mHostDropRequest.ringBytes && preferKernel == mHostDropRequest.preferKernel
+                && sameLosslessConfig(lossless, mHostDropRequest.config),
+            "setUpHostDropRing: the ring is already set up with other arguments");
+    }
+    else
+    {
+        size_t slotBytes = 0;
+        for (CacheLevel level{0}; level < mLevels.size(); ++level)
+        {
+            if (cacheTier(level) != CacheTier::HOST_MEM)
+            {
+                continue;
+            }
+            for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(level); ++pgIdx)
+            {
+                slotBytes = std::max(slotBytes, slotSize(level, pgIdx).at(PoolIndex{0}));
+            }
+        }
+        TLLM_CHECK_WITH_INFO(slotBytes > 0, "setUpHostDropRing: no host-memory cache level");
+        slotBytes = (slotBytes + kHostDropSlotAlignment - 1) / kHostDropSlotAlignment * kHostDropSlotAlignment;
+        size_t const numSlots = std::max(ringBytes / slotBytes, kHostDropMinRingSlots);
+        // Built in locals and published only after the last allocation succeeded: a failed call leaves nothing
+        // behind, and a retry starts afresh.
+        CUcontext context = nullptr;
+        cuCheck(cuCtxGetCurrent(&context));
+        auto stream = std::make_unique<CachedCudaStream>();
+        auto copier = std::make_unique<BatchedPageCopier>();
+        bool const kernel
+            = preferKernel && copier->kernelEnabled() && copier->pageIndexLocation() == PageIndexLocation::kDevice;
+        auto pairs
+            = kernel ? allocateDeviceMemory<PageIndexPair>(kHostDropMaxPairsPerLaunch) : CudaUniqPtr<PageIndexPair>{};
+        // The ring first: it is the allocation a request too large fails, and the slot tables scale with it.
+        auto ring = std::make_unique<StaticHostMem>(numSlots * slotBytes);
+        std::vector<int32_t> freeSlots;
+        freeSlots.reserve(numSlots);
+        for (size_t i = numSlots; i > 0; --i)
+        {
+            freeSlots.push_back(static_cast<int32_t>(i - 1));
+        }
+        std::vector<HostDropSlotState> slotState(numSlots, HostDropSlotState::kFree);
+
+        mHostDropCtx = context;
+        mHostDropStream = std::move(stream);
+        mHostDropCopier = std::move(copier);
+        mHostDropKernel = kernel;
+        mHostDropPairsDev = std::move(pairs);
+        mHostDropPairsCap = kernel ? kHostDropMaxPairsPerLaunch : 0;
+        mHostDropRing = std::move(ring);
+        mHostDropSlotBytes = slotBytes;
+        mHostDropFree = std::move(freeSlots);
+        mHostDropSlotState = std::move(slotState);
+        mHostDropRequest
+            = HostDropRingRequest{.ringBytes = ringBytes, .preferKernel = preferKernel, .config = lossless};
+        mHostDropLossless = lossless.enabled;
+        mHostDropMaxWaitNs
+            = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(lossless.maxWaitS))
+                  .count();
+        mHostDropMinChunk = std::clamp<size_t>(lossless.minChunk, 1, std::max<size_t>(1, numSlots / 2));
+        mHostDropWaitSpans.clear();
+        mHostDropClosing = false;
+        mHostDropAsync.store(true, std::memory_order_release);
+        TLLM_LOG_INFO("KV cache host-drop ring: %zu slots x %zu B, copy=%s, lossless=%s", numSlots, slotBytes,
+            mHostDropKernel ? "kernel" : "hostfn", mHostDropLossless ? "on" : "off");
+    }
+    return HostDropRingInfo{.address = static_cast<uint64_t>(mHostDropRing->address()),
+        .slotBytes = static_cast<uint64_t>(mHostDropSlotBytes),
+        .numSlots = static_cast<int64_t>(mHostDropSlotState.size()),
+        .kernelCopy = mHostDropKernel};
+}
+
+std::vector<HostDropRingRecord> StorageManager::drainHostDrops(size_t maxRecords)
+{
+    std::vector<HostDropRingRecord> out;
+    std::lock_guard<std::mutex> lock(mHostDropMutex);
+    // A poisoned copy records no completion event, so its batch would read as complete too early.
+    if (mHostDropCtx == nullptr || mHostDropClosing || Poison::poisoned())
+    {
+        return out;
+    }
+    // Event queries need the ring's context, and the consumer's thread may have none or another one current. The
+    // scope restores the caller's context on every return path.
+    CudaContextScope const context(mHostDropCtx);
+    if (!context.usable())
+    {
+        return out;
+    }
+    // The batches are picked and `out` sized first, so nothing below can throw once a batch leaves the queue: a
+    // drained record always reaches the caller.
+    size_t ready = 0;
+    size_t total = 0;
+    for (auto const& batch : mHostDropQueue)
+    {
+        if (total > 0 && total + batch.records.size() > maxRecords)
+        {
+            break;
+        }
+        if (!batch.consumerDone.queryComplete())
+        {
+            break;
+        }
+        total += batch.records.size();
+        ++ready;
+    }
+    out.reserve(total);
+    for (size_t i = 0; i < ready; ++i)
+    {
+        for (auto& r : mHostDropQueue.front().records)
+        {
+            mHostDropSlotState[static_cast<size_t>(r.slot)] = HostDropSlotState::kDrained;
+            out.push_back(std::move(r));
+        }
+        mHostDropQueue.pop_front();
+    }
+    return out;
+}
+
+void StorageManager::returnUndeliveredHostDrops(std::vector<HostDropRingRecord> const& records)
+{
+    int64_t returned = 0;
+    {
+        std::lock_guard<std::mutex> lock(mHostDropMutex);
+        for (auto const& record : records)
+        {
+            auto const index = static_cast<size_t>(record.slot);
+            if (index < mHostDropSlotState.size() && mHostDropSlotState[index] == HostDropSlotState::kDrained)
+            {
+                mHostDropSlotState[index] = HostDropSlotState::kFree;
+                mHostDropFree.push_back(record.slot);
+                ++returned;
+            }
+        }
+    }
+    mHostDropStats.handed -= returned;
+    mHostDropStats.ringFull += returned;
+    mHostDropSlotsFreed.notify_all();
+}
+
+void StorageManager::releaseHostDropSlots(std::vector<int32_t> const& slots)
+{
+    {
+        std::lock_guard<std::mutex> lock(mHostDropMutex);
+        if (mHostDropClosing)
+        {
+            // The ring is going away or gone: a consumer that finishes after teardown started may still return the
+            // slots it drained, and anything else is ignored rather than raised on its thread.
+            for (int32_t const slot : slots)
+            {
+                auto const index = static_cast<size_t>(slot);
+                if (slot >= 0 && index < mHostDropSlotState.size()
+                    && mHostDropSlotState[index] == HostDropSlotState::kDrained)
+                {
+                    mHostDropSlotState[index] = HostDropSlotState::kFree;
+                }
+            }
+        }
+        else
+        {
+            // Every slot is checked before any is released. A slot released twice, or before it was drained, would
+            // give two dropped pages one slot, and the consumer would store one page's KV under the other's key.
+            std::vector<bool> releasing(mHostDropSlotState.size(), false);
+            for (int32_t const slot : slots)
+            {
+                TLLM_CHECK_WITH_INFO(slot >= 0 && static_cast<size_t>(slot) < mHostDropSlotState.size(),
+                    "releaseHostDropSlots: %d is not a ring slot", slot);
+                auto const index = static_cast<size_t>(slot);
+                TLLM_CHECK_WITH_INFO(mHostDropSlotState[index] == HostDropSlotState::kDrained && !releasing[index],
+                    "releaseHostDropSlots: slot %d was not drained, or is released twice", slot);
+                releasing[index] = true;
+            }
+            for (int32_t const slot : slots)
+            {
+                mHostDropSlotState[static_cast<size_t>(slot)] = HostDropSlotState::kFree;
+                mHostDropFree.push_back(slot);
+            }
+        }
+    }
+    mHostDropSlotsFreed.notify_all();
+}
+
+void StorageManager::_releaseHostDropResources()
+{
+    mHostDropAsync.store(false, std::memory_order_release);
+    {
+        // Close the ring first: a consumer still at work would otherwise keep draining, and holding, slots for as
+        // long as this waits. Records it has not drained are dropped.
+        std::lock_guard<std::mutex> lock(mHostDropMutex);
+        mHostDropClosing = true;
+        int64_t undrained = 0;
+        for (auto const& batch : mHostDropQueue)
+        {
+            undrained += static_cast<int64_t>(batch.records.size());
+        }
+        mHostDropStats.handed -= undrained;
+        mHostDropStats.ringFull += undrained;
+    }
+    // A lossless hand-off waiting for slots sees the ring going away and stops staging.
+    mHostDropSlotsFreed.notify_all();
+    // The consumer that releases slots may be a Python thread.
+    OptionalGilRelease const gilRelease;
+    std::unique_lock<std::mutex> lock(mHostDropMutex);
+    if (mHostDropRing)
+    {
+        // Drained slots may still be read. The slot table stays, so a late release of a leaked ring's slot is a no-op.
+        auto const heldByConsumer = [&]
+        { return std::count(mHostDropSlotState.begin(), mHostDropSlotState.end(), HostDropSlotState::kDrained); };
+        auto const maxWait = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::duration<double>(kHostDropTeardownMaxWaitS));
+        if (!mHostDropSlotsFreed.wait_for(lock, maxWait, [&] { return heldByConsumer() == 0; }))
+        {
+            TLLM_LOG_WARNING(
+                "KV cache host-drop ring: %lld slots still held by the consumer at shutdown; leaking the ring",
+                static_cast<long long>(heldByConsumer()));
+            static_cast<void>(mHostDropRing.release());
+        }
+    }
+    if (mHostDropStream)
+    {
+        mHostDropStream->synchronize();
+        mHostDropStream.reset();
+    }
+    mHostDropQueue.clear();
+    mHostDropPairsDev.reset();
+    mHostDropCopier.reset();
+    mHostDropRing.reset();
+    mHostDropFree.clear();
+    mHostDropCtx = nullptr;
+}
+
+void StorageManager::_leakHostDropResources() noexcept
+{
+    mHostDropAsync.store(false, std::memory_order_release);
+    static_cast<void>(mHostDropRing.release());
+    static_cast<void>(mHostDropStream.release());
+    static_cast<void>(mHostDropPairsDev.release());
+    static_cast<void>(mHostDropCopier.release());
+}
+
+int64_t StorageManager::_hostDropWaitBudgetNs(int64_t atNs)
+{
+    int64_t const intervalStart = atNs - 2 * mHostDropMaxWaitNs;
+    while (!mHostDropWaitSpans.empty() && mHostDropWaitSpans.front().second <= intervalStart)
+    {
+        mHostDropWaitSpans.pop_front();
+    }
+    int64_t used = 0;
+    for (auto const& [start, end] : mHostDropWaitSpans)
+    {
+        used += end - std::max(start, intervalStart);
+    }
+    return std::max<int64_t>(0, mHostDropMaxWaitNs - used);
+}
+
+void StorageManager::_waitForHostDropSlots(std::unique_lock<std::mutex>& lock, size_t want)
+{
+    // Every wait is charged to one budget over a sliding interval of 2 x maxWait. A wait may take only what is left
+    // of it at its start; the interval ending with this wait then holds this wait and earlier waits that fell inside
+    // the interval ending at its start, so no interval of 2 x maxWait ever holds more than maxWait of waiting.
+    int64_t const start = steadyNowNs();
+    int64_t const budget = _hostDropWaitBudgetNs(start);
+    if (budget <= 0)
+    {
+        return;
+    }
+    mHostDropStats.waits += 1;
+    bool const ready = mHostDropSlotsFreed.wait_for(lock, std::chrono::nanoseconds(budget),
+        [&] { return mHostDropFree.size() >= want || !mHostDropAsync.load(std::memory_order_acquire); });
+    int64_t const end = steadyNowNs();
+    mHostDropWaitSpans.emplace_back(start, end);
+    mHostDropStats.waitNs += end - start;
+    if (!ready)
+    {
+        mHostDropStats.timeouts += 1;
+    }
+}
+
+void StorageManager::_queueHostDrops(std::vector<Page*> const& pages, CacheLevel level, bool mayWait)
+{
+    // The slots are released right after this returns. Each copy is queued behind its page's ready event, which then
+    // becomes the copy's completion, so the slot's next owner waits for it in-stream and nothing is awaited here.
+    //
+    // With a lossless ring, the pages are staged in chunks queued as separate batches, so the consumer can release a
+    // chunk's slots while the call waits for the next; _waitForHostDropSlots bounds the wait.
+    struct Item
+    {
+        Page* page;
+        CommittedPage const* committed;
+        PoolGroupIndex pgIdx;
+        size_t bytes;
+        int32_t slot;
+    };
+
+    std::vector<Item> items;
+    bool launched = false;
+
+    // Takes the last free ring slot for a hand-off. The caller holds mHostDropMutex and has checked one is free.
+    auto const takeSlot = [&]()
+    {
+        int32_t const slot = mHostDropFree.back();
+        mHostDropFree.pop_back();
+        mHostDropSlotState.at(static_cast<size_t>(slot)) = HostDropSlotState::kStaged;
+        return slot;
+    };
+
+    // Copies `items` into their ring slots behind each page's ready event and queues them for the consumer as one
+    // batch. On return the slots belong to the batch and `items` is empty.
+    auto const stageItems = [&]()
+    {
+        if (items.empty())
+        {
+            return;
+        }
+        CUstream const stream = mHostDropStream->handle();
+        std::vector<CUevent> waits;
+        waits.reserve(items.size());
+        for (auto const& item : items)
+        {
+            waits.push_back(item.page->readyEvent.handle());
+        }
+        streamWaitEvents(reinterpret_cast<CudaStream>(stream), std::move(waits));
+        MemAddress const ringBase = mHostDropRing->address();
+        std::vector<PoolGroupIndex> groups;
+        for (auto const& item : items)
+        {
+            if (std::find(groups.begin(), groups.end(), item.pgIdx) == groups.end())
+            {
+                groups.push_back(item.pgIdx);
+            }
+        }
+        for (PoolGroupIndex const pgIdx : groups)
+        {
+            std::vector<size_t> idx;
+            for (size_t i = 0; i < items.size(); ++i)
+            {
+                if (items[i].pgIdx == pgIdx)
+                {
+                    idx.push_back(i);
+                }
+            }
+            size_t const bytes = items[idx.front()].bytes;
+            if (mHostDropKernel)
+            {
+                MemAddress const srcBase = std::get<MemAddress>(slotAddress(level, pgIdx, SlotId{0}, PoolIndex{0}));
+                auto const pairsDev = reinterpret_cast<CUdeviceptr>(mHostDropPairsDev.get());
+                size_t off = 0;
+                while (off < idx.size())
+                {
+                    size_t const n = std::min(idx.size() - off, mHostDropPairsCap);
+                    std::vector<PageIndexPair> pairs(n);
+                    for (size_t j = 0; j < n; ++j)
+                    {
+                        auto const& item = items[idx[off + j]];
+                        pairs[j] = PageIndexPair{
+                            .dst = item.slot, .src = static_cast<int32_t>(toSizeT(item.page->slotId()))};
+                    }
+                    copyToDeviceSyncSource(pairsDev, pairs.data(), n, stream);
+                    PoolCopyArgs args{};
+                    args.dstBase = static_cast<CUdeviceptr>(ringBase);
+                    args.srcBase = static_cast<CUdeviceptr>(srcBase);
+                    args.dstStride = mHostDropSlotBytes;
+                    args.srcStride = bytes;
+                    args.bytesPerPage = static_cast<uint32_t>(bytes);
+                    args.pairs = mHostDropPairsDev.get();
+                    args.numPairs = static_cast<uint32_t>(n);
+                    launched = true;
+                    mHostDropCopier->launch(args, CopyDirection::kH2D, stream);
+                    off += n;
+                }
+            }
+            else
+            {
+                std::vector<CopyTask> tasks;
+                tasks.reserve(idx.size());
+                for (size_t const i : idx)
+                {
+                    auto const& item = items[i];
+                    tasks.push_back(CopyTask{MemAddress(ringBase + static_cast<size_t>(item.slot) * mHostDropSlotBytes),
+                        slotAddress(level, pgIdx, item.page->slotId(), PoolIndex{0})});
+                }
+                launched = true;
+                mCopyEngine->transfer(CacheTier::HOST_MEM, CacheTier::HOST_MEM, bytes, tasks, stream);
+            }
+        }
+        CachedCudaEvent const done(reinterpret_cast<CudaStream>(stream));
+        HostDropBatch batch{.consumerDone = CachedCudaEvent(reinterpret_cast<CudaStream>(stream)), .records = {}};
+        if (Poison::poisoned())
+        {
+            // The handler below synchronizes the stream and takes the chunk's slots back.
+            throw LogicError("KVCM2 is poisoned: a host-drop ring copy has no completion event");
+        }
+        batch.records.reserve(items.size());
+        for (auto const& item : items)
+        {
+            item.page->readyEvent = done;
+            batch.records.push_back(HostDropRingRecord{.key = blockKey(*item.committed),
+                .lifeCycle = static_cast<int32_t>(item.page->lifeCycle.value()),
+                .numTokens = static_cast<int32_t>(item.committed->numTokensInBlock),
+                .slot = item.slot,
+                .bytes = static_cast<uint64_t>(item.bytes)});
+        }
+        {
+            std::lock_guard<std::mutex> lock(mHostDropMutex);
+            mHostDropQueue.push_back(std::move(batch));
+        }
+        mHostDropStats.handed += static_cast<int64_t>(items.size());
+        items.clear();
+        launched = false;
+    };
+
+    try
+    {
+        items.reserve(pages.size());
+        int64_t ringFull = 0;
+        if (!mHostDropLossless || !mayWait)
+        {
+            {
+                std::lock_guard<std::mutex> lock(mHostDropMutex);
+                for (auto* page : pages)
+                {
+                    auto const* committed = asCommitted(*page);
+                    if (committed == nullptr || committed->block == nullptr || !page->hasValidSlot())
+                    {
+                        continue;
+                    }
+                    PoolGroupIndex const pgIdx = getPoolGroupIndex(level, page->lifeCycle);
+                    size_t const bytes = slotSize(level, pgIdx).at(PoolIndex{0});
+                    if (bytes > mHostDropSlotBytes || mHostDropFree.empty())
+                    {
+                        ++ringFull;
+                        continue;
+                    }
+                    items.push_back(
+                        Item{.page = page, .committed = committed, .pgIdx = pgIdx, .bytes = bytes, .slot = takeSlot()});
+                }
+            }
+            mHostDropStats.ringFull += ringFull;
+            stageItems();
+            return;
+        }
+
+        struct Pending
+        {
+            Page* page;
+            CommittedPage const* committed;
+            PoolGroupIndex pgIdx;
+            size_t bytes;
+        };
+
+        std::vector<Pending> todo;
+        todo.reserve(pages.size());
+        for (auto* page : pages)
+        {
+            auto const* committed = asCommitted(*page);
+            if (committed == nullptr || committed->block == nullptr || !page->hasValidSlot())
+            {
+                continue;
+            }
+            PoolGroupIndex const pgIdx = getPoolGroupIndex(level, page->lifeCycle);
+            size_t const bytes = slotSize(level, pgIdx).at(PoolIndex{0});
+            if (bytes > mHostDropSlotBytes)
+            {
+                ++ringFull; // no ring slot can ever hold it
+                continue;
+            }
+            todo.push_back(Pending{.page = page, .committed = committed, .pgIdx = pgIdx, .bytes = bytes});
+        }
+        size_t next = 0;
+        while (next < todo.size())
+        {
+            size_t const left = todo.size() - next;
+            size_t const want = std::min(left, mHostDropMinChunk);
+            bool mustWait = false;
+            {
+                std::lock_guard<std::mutex> lock(mHostDropMutex);
+                mustWait = mHostDropAsync.load(std::memory_order_acquire) && mHostDropFree.size() < want
+                    && _hostDropWaitBudgetNs(steadyNowNs()) > 0;
+            }
+            if (mustWait)
+            {
+                // Declared after the GIL release, so the lock is dropped before the GIL is taken back.
+                OptionalGilRelease const gilRelease;
+                std::unique_lock<std::mutex> lock(mHostDropMutex);
+                _waitForHostDropSlots(lock, want);
+            }
+            {
+                // Free slots are taken even while paused, never once the ring is going away.
+                std::lock_guard<std::mutex> lock(mHostDropMutex);
+                if (mHostDropAsync.load(std::memory_order_acquire))
+                {
+                    size_t const n = std::min(left, mHostDropFree.size());
+                    for (size_t j = 0; j < n; ++j)
+                    {
+                        auto const& p = todo[next + j];
+                        items.push_back(Item{.page = p.page,
+                            .committed = p.committed,
+                            .pgIdx = p.pgIdx,
+                            .bytes = p.bytes,
+                            .slot = takeSlot()});
+                    }
+                }
+            }
+            if (items.empty())
+            {
+                // The waiting budget is spent, or the ring is going away: drop the rest without a hand-off.
+                ringFull += static_cast<int64_t>(left);
+                break;
+            }
+            next += items.size();
+            stageItems();
+        }
+        mHostDropStats.ringFull += ringFull;
+    }
+    catch (std::exception const& error)
+    {
+        // Never give a slot to its next owner while a copy may still write it: finish the stream first, then give back
+        // the slots of the chunk that was not queued (queued chunks belong to the consumer). If the stream cannot be
+        // shown idle, those slots stay out of circulation (staged, with no batch to drain them) until teardown.
+        CUresult const idle
+            = launched && mHostDropStream ? cuStreamSynchronize(mHostDropStream->handle()) : CUDA_SUCCESS;
+        if (idle == CUDA_SUCCESS)
+        {
+            std::lock_guard<std::mutex> lock(mHostDropMutex);
+            for (auto const& item : items)
+            {
+                mHostDropSlotState.at(static_cast<size_t>(item.slot)) = HostDropSlotState::kFree;
+                mHostDropFree.push_back(item.slot);
+            }
+        }
+        else
+        {
+            TLLM_LOG_ERROR("KV cache host-drop ring: synchronizing a failed copy returned %d; quarantining %zu slots",
+                static_cast<int>(idle), items.size());
+        }
+        logHostDropError("ring copy", ++mHostDropStats.errors, error.what());
+    }
+}
+
+void StorageManager::handOffDestroyedPage(Page& page)
+{
+    // Runs inside ~CommittedPage: no shared pointers to the page may be taken here.
+    try
+    {
+        auto const* committed = asCommitted(page);
+        CacheLevel const level = page.cacheLevel;
+        if (committed == nullptr || committed->block == nullptr || !page.hasValidSlot()
+            || cacheTier(level) != CacheTier::HOST_MEM)
+        {
+            return;
+        }
+        if (hostDropAsync())
+        {
+            // The destructor may run on any thread, so it never waits for ring slots.
+            _queueHostDrops({&page}, level, /*mayWait=*/false);
+            return;
+        }
+        if (!mHostDropHook)
+        {
+            return;
+        }
+        page.readyEvent.synchronize();
+        PoolGroupIndex const pgIdx = getPoolGroupIndex(level, page.lifeCycle);
+        auto const memAddress = std::get<MemAddress>(slotAddress(level, pgIdx, page.slotId(), PoolIndex{0}));
+        std::vector<HostDropRecord> records{HostDropRecord{.key = blockKey(*committed),
+            .lifeCycle = static_cast<int32_t>(page.lifeCycle.value()),
+            .numTokens = static_cast<int32_t>(committed->numTokensInBlock),
+            .address = static_cast<uint64_t>(memAddress),
+            .bytes = static_cast<uint64_t>(slotSize(level, pgIdx).at(PoolIndex{0}))}};
+        mHostDropHook(records);
+        mHostDropStats.handed += 1;
+    }
+    catch (std::exception const& error)
+    {
+        logHostDropError("page destruction", ++mHostDropStats.errors, error.what());
+    }
 }
 
 Address StorageManager::slotAddress(CacheLevel level, PoolGroupIndex pgIdx, SlotId slotId, PoolIndex poolIdx) const
@@ -1373,12 +2256,57 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
     }
 }
 
+void StorageManager::recordMigration(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId lifeCycle, size_t numPages)
+{
+    if (!mEnableStats || srcLevel == dstLevel)
+    {
+        return;
+    }
+    // Restore is attributed to the receiving hotter level; eviction to the departing level.
+    CacheLevel const level = dstLevel < srcLevel ? dstLevel : srcLevel;
+    auto& stats = mMovementStats[{level, getPoolGroupIndex(level, lifeCycle)}];
+    auto& count = dstLevel < srcLevel ? stats.restoredBlocks : stats.evictedBlocks;
+    count += static_cast<int64_t>(numPages);
+}
+
+void StorageManager::recordDroppedPages(std::vector<SharedPtr<Page>> const& pages, bool belowPriorityThreshold)
+{
+    if (!mEnableStats || pages.empty())
+    {
+        return;
+    }
+    // These batches are already grouped by physical pool (or a single lifecycle).
+    auto const level = pages.front()->cacheLevel;
+    auto const poolGroup = getPoolGroupIndex(level, pages.front()->lifeCycle);
+    TLLM_CHECK_DEBUG(std::all_of(pages.begin(), pages.end(),
+        [&](auto const& page)
+        { return page->cacheLevel == level && getPoolGroupIndex(level, page->lifeCycle) == poolGroup; }));
+    auto& stats = mMovementStats[{level, poolGroup}];
+    auto& count = belowPriorityThreshold ? stats.priorityDroppedBlocks : stats.capacityDroppedBlocks;
+    count += static_cast<int64_t>(pages.size());
+}
+
+void StorageManager::recordDroppedPage(Page const& page, bool belowPriorityThreshold)
+{
+    if (!mEnableStats)
+    {
+        return;
+    }
+    auto& stats = mMovementStats[{page.cacheLevel, getPoolGroupIndex(page.cacheLevel, page.lifeCycle)}];
+    auto& count = belowPriorityThreshold ? stats.priorityDroppedBlocks : stats.capacityDroppedBlocks;
+    ++count;
+}
+
 void StorageManager::copySlotData(LifeCycleId lifeCycle, CacheLevel dstLevel, CacheLevel srcLevel, SlotId dstSlotId,
     SlotId srcSlotId, CUstream stream)
 {
     LayerGroupId const batchingLayerGroupId = getMigrationBatchingLayerGroupId(dstLevel, srcLevel, lifeCycle);
     PageIndexPair const pageIndex{slotIdToPageIndexValue(dstSlotId), slotIdToPageIndexValue(srcSlotId)};
     submitMigrationBatch(dstLevel, srcLevel, batchingLayerGroupId, &pageIndex, 1, stream);
+    if (dstLevel < srcLevel)
+    {
+        recordMigration(dstLevel, srcLevel, batchingLayerGroupId, 1);
+    }
 }
 
 CacheTier StorageManager::cacheTier(CacheLevel level) const
@@ -1697,6 +2625,48 @@ void StorageManager::writeThroughToDisk(CacheLevel hostLevel, std::vector<Shared
     }
 }
 
+std::optional<LocalityDomainId> StorageManager::localityDomainOf(CacheLevel level, LifeCycleId lc, SlotId slot) const
+{
+    return mLevels.at(level).storage->poolGroup(getPoolGroupIndex(level, lc)).localityDomainOf(slot);
+}
+
+void StorageManager::initializeColdSlot(LifeCycleId lc, CacheLevel level, Slot& destination)
+{
+    TLLM_CHECK(level != kHotLevel);
+    PoolGroupIndex const hotGroup = getPoolGroupIndex(kHotLevel, lc);
+    auto slots = newSlotsForPoolGroup(kHotLevel, hotGroup, 1);
+    auto source = std::move(slots.front());
+    auto releaseSource = FuncGuard([&]() { releaseSlot(lc, kHotLevel, std::move(source)); });
+    TemporaryCudaStream stream({source.readyEvent.handle(), destination.readyEvent.handle()});
+    auto finish = FuncGuard(
+        [&]()
+        {
+            auto event = stream.takeFinishEvent();
+            source.readyEvent = event;
+            destination.readyEvent = event;
+        });
+    {
+        auto scope = stream.enter();
+        auto const sizes = slotSize(kHotLevel, hotGroup);
+        for (PoolIndex pool{0}; pool < sizes.size(); ++pool)
+        {
+            auto const address = std::get<MemAddress>(slotAddress(kHotLevel, hotGroup, source.slotId(), pool));
+            if (poolMedium(kHotLevel, hotGroup, pool) == CacheTier::HOST_MEM)
+            {
+                source.readyEvent.synchronize();
+                std::fill_n(reinterpret_cast<std::byte*>(address), sizes[pool], std::byte{0});
+            }
+            else
+            {
+                cuCheck(cuMemsetD8Async(static_cast<CUdeviceptr>(address), 0, sizes[pool], stream.get()));
+            }
+        }
+        copySlotData(lc, level, kHotLevel, destination.slotId(), source.slotId(), stream.get());
+    }
+    finish.run();
+    destination.readyEvent.synchronize();
+}
+
 // ---------------------------------------------------------------------------
 // isEvictable
 // ---------------------------------------------------------------------------
@@ -1831,7 +2801,8 @@ void StorageManager::excludeFromEviction(Page& page)
 // ---------------------------------------------------------------------------
 
 void StorageManager::prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& requirements,
-    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder)
+    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder,
+    std::optional<LocalityDomainId> localityDomainId)
 {
     refreshRetention();
     dropPagesOfFailedRemoteLevels();
@@ -1839,7 +2810,35 @@ void StorageManager::prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex,
     {
         try
         {
-            _prepareFreeSlots(level, requirements, migrationRecorder, dropRecorder);
+            std::optional<LocalityDomainId> spillDomainId = localityDomainId;
+            if (localityDomainHint(level) && localityDomainId.has_value())
+            {
+                // Evict the domain's own pages before taking another domain's slots, so pages land remote only once the
+                // domain is full of live pages.
+                LocalityDomainId const domain = resolveLocalityDomain(level, localityDomainId);
+                auto const& storage = *mLevels.at(level).storage;
+                auto const& ctrl = mLevels.at(level).controller;
+                TypedVec<PoolGroupIndex, SlotCount> local(requirements.size(), 0);
+                bool evictLocal = false;
+                bool spill = false;
+                for (PoolGroupIndex pgIdx{0}; pgIdx < requirements.size(); ++pgIdx)
+                {
+                    SlotCount const free = storage.numFreeSlots(pgIdx, domain);
+                    local.at(pgIdx) = std::min(requirements.at(pgIdx), free + ctrl.numEvictablePages(pgIdx, domain));
+                    evictLocal = evictLocal || local.at(pgIdx) > free;
+                    spill = spill || requirements.at(pgIdx) > local.at(pgIdx);
+                }
+                if (evictLocal)
+                {
+                    _prepareFreeSlots(level, local, migrationRecorder, dropRecorder, domain);
+                }
+                if (!spill)
+                {
+                    return;
+                }
+                spillDomainId = std::nullopt;
+            }
+            _prepareFreeSlots(level, requirements, migrationRecorder, dropRecorder, spillDomainId);
             return;
         }
         catch (RemoteMemError const&)
@@ -1877,7 +2876,8 @@ std::vector<CacheLevel> StorageManager::takeNewlyFailedRemoteLevels()
 }
 
 void StorageManager::_prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& requirements,
-    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder)
+    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder,
+    std::optional<LocalityDomainId> localityDomainId)
 {
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>> goals(numCacheLevels());
     for (CacheLevel lvl{0}; lvl < goals.size(); ++lvl)
@@ -1891,16 +2891,16 @@ void StorageManager::_prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex
 
     PagesByLifeCycle fallenPages(numLifeCycles());
     std::vector<SharedPtr<Page>> keepAlive;
-    _prepareFreeSlots(goals, level, fallenPages, keepAlive, migrationRecorder, dropRecorder);
+    _prepareFreeSlots(goals, level, fallenPages, keepAlive, migrationRecorder, dropRecorder, localityDomainId);
 }
 
-void StorageManager::forceEvict(
-    CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& minNumPages, DropRecorder const& dropRecorder)
+void StorageManager::forceEvict(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& minNumPages,
+    DropRecorder const& dropRecorder, std::optional<LocalityDomainId> localityDomainId)
 {
     // Declared before the rollback guard, so that the pages they hold outlive it on failure.
     PagesByLifeCycle fallen(numLifeCycles());
     std::vector<SharedPtr<Page>> keepAlive;
-    auto evicted = mLevels.at(level).controller.evict(minNumPages);
+    auto evicted = mLevels.at(level).controller.evict(minNumPages, localityDomainFilter(level, localityDomainId));
     auto rescheduleEvictedPagesOnFailure = makeEvictionRollbackGuard(evicted);
 
     if (isLastLiveLevel(level))
@@ -1913,6 +2913,15 @@ void StorageManager::forceEvict(
                 TLLM_CHECK_DEBUG_WITH_INFO(page->status() == PageStatus::DROPPABLE, "Corrupted eviction controller");
             }
         }
+        // Forced eviction (resize, defragmentation) hands its host drops off like the capacity eviction that follows
+        // it in shrinkPoolGroup, but never waits for ring slots: a full ring drops them and counts them in ringFull.
+        for (auto const& pages : evicted)
+        {
+            if (level != kHotLevel && !pages.empty())
+            {
+                _handOffEvictedPages(pages, level, /*mayWait=*/false);
+            }
+        }
         if (dropRecorder)
         {
             for (auto const& pages : evicted)
@@ -1922,6 +2931,10 @@ void StorageManager::forceEvict(
                     dropRecorder(pages, level);
                 }
             }
+        }
+        for (auto const& pages : evicted)
+        {
+            recordDroppedPages(pages);
         }
         rescheduleEvictedPagesOnFailure.cancel();
         return;
@@ -1953,7 +2966,8 @@ void StorageManager::forceEvict(
 
 void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>>& goals,
     CacheLevel lvlId, PagesByLifeCycle& fallenPages, std::vector<SharedPtr<Page>>& keepAlive,
-    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder)
+    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder,
+    std::optional<LocalityDomainId> localityDomainId)
 {
     TypedVec<LifeCycleId, std::vector<SharedPtr<Page>>> belowOffloadThreshold(numLifeCycles());
     auto restoreBelowThreshold = FuncGuard(
@@ -2019,6 +3033,15 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
     // A failed remote level counts as full with nothing to evict: pages fall past it, or drop after the last level.
     bool const isFailed = remoteLevelFailed(lvlId);
     auto const& grouping = poolGroupMapping(lvlId);
+    // No domain on a localized tier: free and evict across every domain.
+    bool const anyDomain = !localityDomainId.has_value() && localityDomainHint(lvlId);
+    LocalityDomainId const domain = anyDomain ? LocalityDomainId{0} : resolveLocalityDomain(lvlId, localityDomainId);
+    std::optional<LocalityDomainId> const domainFilter
+        = anyDomain ? std::nullopt : localityDomainFilter(lvlId, localityDomainId);
+    auto const freeSlots = [&](PoolGroupIndex pgIdx) {
+        return anyDomain ? allocatableSlots(lvlId, poolGroup(lvlId, pgIdx), domain)
+                         : storage.numFreeSlots(pgIdx, domain);
+    };
 
     auto countPages = [&](PoolGroupIndex pgIdx, PagesByLifeCycle const& pagesByLifeCycle)
     {
@@ -2156,8 +3179,8 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
     {
         SlotCount const goal = goals.at(lvlId).at(pgIdx);
         SlotCount const fallen = countPages(pgIdx, fallenPages);
-        SlotCount const oldFree = isFailed ? 0 : storage.numFreeSlots(pgIdx);
-        SlotCount const evictableCount = isFailed ? 0 : ctrl.numEvictablePages(pgIdx);
+        SlotCount const oldFree = isFailed ? 0 : freeSlots(pgIdx);
+        SlotCount const evictableCount = isFailed ? 0 : ctrl.numEvictablePages(pgIdx, domainFilter);
         SlotCount const required = goal + fallen;
         SlotCount const shortage = required > oldFree ? required - oldFree : 0;
         numToEvict.at(pgIdx) = std::min(shortage, evictableCount);
@@ -2194,7 +3217,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         }
     }
 
-    auto evicted = ctrl.evict(numToEvict);
+    auto evicted = ctrl.evict(numToEvict, domainFilter);
     auto rescheduleEvictedPagesOnFailure = makeEvictionRollbackGuard(evicted);
     TypedVec<LifeCycleId, std::vector<SharedPtr<Page>>> acceptedPages(numLifeCycles());
 
@@ -2233,10 +3256,25 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         }
     };
 
+    if (isLast && lvlId != kHotLevel)
+    {
+        // Every pool group's drops, and the pages they prune, are handed off before any group is cleared: clearing a
+        // full-attention page prunes its subtree, which unlinks pages popped into a later group.
+        std::vector<SharedPtr<Page>> dropped;
+        for (auto const& ev : evicted)
+        {
+            dropped.insert(dropped.end(), ev.begin(), ev.end());
+        }
+        if (!dropped.empty())
+        {
+            _handOffEvictedPages(dropped, lvlId, /*mayWait=*/true);
+        }
+    }
+
     for (PoolGroupIndex pgIdx{0}; pgIdx < evicted.size(); ++pgIdx)
     {
         auto& ev = evicted.at(pgIdx);
-        SlotCount const oldFree = isFailed ? 0 : storage.numFreeSlots(pgIdx);
+        SlotCount const oldFree = isFailed ? 0 : freeSlots(pgIdx);
         SlotCount const numEvicted = slotCountValueFromSize(ev.size());
         SlotCount freeAfterEviction{};
 
@@ -2249,9 +3287,10 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
             {
                 dropRecorder(ev, lvlId);
             }
+            recordDroppedPages(ev);
             ev.clear();
 
-            freeAfterEviction = isFailed ? 0 : storage.numFreeSlots(pgIdx);
+            freeAfterEviction = isFailed ? 0 : freeSlots(pgIdx);
             TLLM_CHECK_DEBUG(freeAfterEviction >= numEvicted + oldFree);
             TLLM_CHECK_DEBUG_WITH_INFO(
                 countPages(pgIdx, heldPages) <= freeAfterEviction, "held_pages count exceeds new free slot count");
@@ -2278,6 +3317,20 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                     accepted.end(), std::make_move_iterator(held.begin()), std::make_move_iterator(held.end()));
                 held.clear();
                 auto& rejected = fallenPages.at(lifeCycle);
+                // Host pages the level below could not take are destroyed with `rejected`. Hand them off here, in the
+                // eviction, so a lossless ring waits for slots for them too.
+                std::map<CacheLevel, std::vector<SharedPtr<Page>>> rejectedHostPages;
+                for (auto const& page : rejected)
+                {
+                    if (page->cacheLevel != kHotLevel && cacheTier(page->cacheLevel) == CacheTier::HOST_MEM)
+                    {
+                        rejectedHostPages[page->cacheLevel].push_back(page);
+                    }
+                }
+                for (auto const& [fromLevel, pages] : rejectedHostPages)
+                {
+                    _handOffEvictedPages(pages, fromLevel, /*mayWait=*/true);
+                }
                 if (dropRecorder && !rejected.empty() && !isLastLevel(lvlId))
                 {
                     // Above failed trailing levels these droppable pages would have been migrated down: count them
@@ -2292,6 +3345,10 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                     {
                         dropRecorder(pages, fromLevel);
                     }
+                }
+                for (auto const& page : rejected)
+                {
+                    recordDroppedPage(*page);
                 }
                 rejected.clear();
             }
@@ -2317,7 +3374,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
     if (!isLast)
     {
         sortFallenPagesByPriority(fallenPages);
-        _prepareFreeSlots(goals, lvlId + 1, fallenPages, keepAlive, migrationRecorder, dropRecorder);
+        _prepareFreeSlots(goals, lvlId + 1, fallenPages, keepAlive, migrationRecorder, dropRecorder, localityDomainId);
     }
 
     TLLM_CHECK_DEBUG_WITH_INFO(
@@ -2349,7 +3406,8 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         for (auto& [batchKey, pages] : migrationBatches)
         {
             CacheLevel const srcLevel = batchKey.first;
-            _batchedMigrate(lvlId, srcLevel, pages, /*updateSrc=*/true, migrationRecorder);
+            _batchedMigrate(
+                lvlId, srcLevel, pages, /*updateSrc=*/true, migrationRecorder, /*defrag=*/false, localityDomainId);
             if (mDiskWriteThrough && srcLevel == kHotLevel)
             {
                 writeThroughToDisk(lvlId, pages);
@@ -2370,6 +3428,10 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         for (auto const& pages : belowOffloadThreshold)
             if (!pages.empty())
                 dropRecorder(pages, kHotLevel);
+    for (auto const& pages : belowOffloadThreshold)
+    {
+        recordDroppedPages(pages, true);
+    }
     restoreBelowThreshold.cancel();
 }
 
@@ -2397,7 +3459,7 @@ LayerGroupId StorageManager::getMigrationBatchingLayerGroupId(
 
 std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstLevel, CacheLevel srcLevel,
     std::vector<SharedPtr<Page>> const& srcPages, bool updateSrc, MigrationRecorder const& migrationRecorder,
-    bool defrag)
+    bool defrag, std::optional<LocalityDomainId> dstLocalityDomainId)
 {
     TLLM_CHECK_DEBUG(defrag || dstLevel != srcLevel);
     if (srcPages.empty())
@@ -2428,6 +3490,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         }));
     auto& srcPoolGroup = poolGroup(srcLevel, srcPgIdx);
     auto& dstPoolGroup = poolGroup(dstLevel, dstPgIdx);
+    LocalityDomainId const dstDomain = resolveLocalityDomain(dstLevel, dstLocalityDomainId);
 
     // Keep-disk-copy: pages with a retained copy at dstLevel take that slot back and are not copied.
     std::vector<Slot> dstSlots(srcPages.size());
@@ -2448,7 +3511,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                     ++numUsable;
                 }
             }
-            if (dstPoolGroup.numFreeSlots() < numSlots - numUsable)
+            if (allocatableSlots(dstLevel, dstPoolGroup, dstDomain) < numSlots - numUsable)
             {
                 throw OutOfPagesError("Not enough free slots for migration");
             }
@@ -2462,11 +3525,11 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 }
             }
         }
-        if (dstPoolGroup.numFreeSlots() < numNewSlots)
+        if (allocatableSlots(dstLevel, dstPoolGroup, dstDomain) < numNewSlots)
         {
             throw OutOfPagesError("Not enough free slots for migration");
         }
-        auto freshSlots = dstPoolGroup.allocateMultiple(numNewSlots);
+        auto freshSlots = allocatePreferring(dstLevel, dstPoolGroup, numNewSlots, dstDomain);
         // A15: allocated slot count must match the request.
         TLLM_CHECK_DEBUG_WITH_INFO(slotCountValueFromSize(freshSlots.size()) == numNewSlots, "dst_slots size mismatch");
         std::size_t nextFresh = 0;
@@ -2598,6 +3661,10 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                     scheduleForEviction(*srcPages.at(i));
             }
         }
+        if (updateSrc && !defrag)
+        {
+            recordMigration(dstLevel, srcLevel, batchingLayerGroupId, srcPages.size());
+        }
         mDiskCopyCounters.reused += static_cast<uint64_t>(numSlots - numNewSlots);
         return updateSrc ? std::nullopt : std::optional<std::vector<Slot>>{std::move(dstSlots)};
     }
@@ -2605,6 +3672,8 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
     {
         for (auto& s : dstSlots)
         {
+            // exchangeSlot transfers successful destinations into pages. An
+            // event-sink or later migration failure must release only leftovers.
             if (s.hasValidSlot())
             {
                 dstPoolGroup.release(std::move(s));
@@ -2618,8 +3687,8 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
 // batchedMigrate
 // ---------------------------------------------------------------------------
 
-void StorageManager::batchedMigrate(
-    CacheLevel dstLevel, std::vector<SharedPtr<Page>> const& pages, MigrationRecorder const& migrationRecorder)
+void StorageManager::batchedMigrate(CacheLevel dstLevel, std::vector<SharedPtr<Page>> const& pages,
+    MigrationRecorder const& migrationRecorder, std::optional<LocalityDomainId> dstLocalityDomainId)
 {
     std::map<MigrationBatchKey, std::vector<SharedPtr<Page>>> groups;
     uint64_t const visit = nextVisitStamp();
@@ -2635,12 +3704,14 @@ void StorageManager::batchedMigrate(
     }
     for (auto& [key, group] : groups)
     {
-        _batchedMigrate(dstLevel, key.first, group, /*updateSrc=*/true, migrationRecorder);
+        _batchedMigrate(
+            dstLevel, key.first, group, /*updateSrc=*/true, migrationRecorder, /*defrag=*/false, dstLocalityDomainId);
     }
 }
 
-int64_t StorageManager::prefetch(
-    CacheLevel dstLevel, TypedVec<LifeCycleId, TypedVec<CacheLevel, std::vector<SharedPtr<Page>>>> const& pages)
+int64_t StorageManager::prefetch(CacheLevel dstLevel,
+    TypedVec<LifeCycleId, TypedVec<CacheLevel, std::vector<SharedPtr<Page>>>> const& pages,
+    std::optional<LocalityDomainId> dstLocalityDomainId)
 {
     TypedVec<PoolGroupIndex, SlotCount> numSlotsToMigrate(numPoolGroups(dstLevel), 0);
     int64_t diskBlocksMigrated = 0;
@@ -2685,7 +3756,7 @@ int64_t StorageManager::prefetch(
         }
     }
 
-    prepareFreeSlots(dstLevel, numSlotsToMigrate);
+    prepareFreeSlots(dstLevel, numSlotsToMigrate, {}, {}, dstLocalityDomainId);
     std::map<MigrationBatchKey, std::vector<SharedPtr<Page>>> migrationGroups;
     for (LifeCycleId lifeCycle{0}; lifeCycle < pages.size(); ++lifeCycle)
     {
@@ -2704,7 +3775,8 @@ int64_t StorageManager::prefetch(
     for (auto& [migrationPath, migrationPages] : migrationGroups)
     {
         CacheLevel const srcLevel = migrationPath.first;
-        _batchedMigrate(dstLevel, srcLevel, migrationPages, /*updateSrc=*/true);
+        _batchedMigrate(
+            dstLevel, srcLevel, migrationPages, /*updateSrc=*/true, {}, /*defrag=*/false, dstLocalityDomainId);
         // Per batch, after it landed: the pages are already grouped by source level, so this costs
         // nothing per page and never credits a batch that did not run.
         if (cacheTier(srcLevel) == CacheTier::DISK)
@@ -2785,6 +3857,7 @@ MemAddress StorageManager::getMemPoolBaseAddress(PoolGroupIndex pgIdx, PoolIndex
 TypedVec<PoolGroupIndex, PoolGroupDesc> StorageManager::poolGroupDescs() const
 {
     auto const& descList = slotDescList(kHotLevel);
+    auto const& gpuStorage = static_cast<GpuCacheLevelStorage const&>(*mLevels[kHotLevel].storage);
     TypedVec<PoolGroupIndex, PoolGroupDesc> result;
     result.reserve(descList.size());
     for (PoolGroupIndex pgIdx{0}; pgIdx < descList.size(); ++pgIdx)
@@ -2795,9 +3868,11 @@ TypedVec<PoolGroupIndex, PoolGroupDesc> StorageManager::poolGroupDescs() const
         for (PoolIndex poolIdx{0}; poolIdx < slotSizeList.size(); ++poolIdx)
         {
             pools.push_back(PoolDesc{poolIdx, getMemPoolBaseAddress(pgIdx, poolIdx), slotSizeList.at(poolIdx),
-                poolMedium(kHotLevel, pgIdx, poolIdx)});
+                poolMedium(kHotLevel, pgIdx, poolIdx), gpuStorage.mappedRanges(pgIdx, poolIdx)});
         }
-        result.push_back(PoolGroupDesc{pgIdx, numSlots(pgIdx, kHotLevel), descList.at(pgIdx), std::move(pools)});
+        // Localized groups have unmapped holes between domains, so the slot count is the index bound.
+        result.push_back(
+            PoolGroupDesc{pgIdx, gpuStorage.slotIndexUpperBound(pgIdx), descList.at(pgIdx), std::move(pools)});
     }
     return result;
 }
@@ -2807,26 +3882,53 @@ SlotCount StorageManager::numSlots(PoolGroupIndex pgIdx, CacheLevel level) const
     return mLevels.at(level).storage->numSlots(pgIdx);
 }
 
-StorageStatistics StorageManager::getStatistics(CacheLevel level, PoolGroupIndex pgIdx) const
+SlotCount StorageManager::slotIndexUpperBound(PoolGroupIndex pgIdx, CacheLevel level) const
+{
+    return mLevels.at(level).storage->slotIndexUpperBound(pgIdx);
+}
+
+std::vector<HalfOpenRange<SlotCount>> StorageManager::slotRanges(PoolGroupIndex pgIdx, CacheLevel level) const
+{
+    return mLevels.at(level).storage->slotRanges(pgIdx);
+}
+
+StorageStatistics StorageManager::getStatistics(
+    CacheLevel level, PoolGroupIndex pgIdx, std::optional<LocalityDomainId> localityDomainId) const
 {
     auto const& lvl = mLevels.at(level);
-    SlotCount freeSlots = lvl.storage->numFreeSlots(pgIdx);
-    SlotCount totalSlots = lvl.storage->numSlots(pgIdx);
-    SlotCount evictable = lvl.controller.numEvictablePages(pgIdx);
+    auto const domainFilter
+        = localityDomainId.has_value() ? localityDomainFilter(level, localityDomainId) : std::nullopt;
+    SlotCount freeSlots = 0;
+    SlotCount totalSlots = 0;
+    for (LocalityDomainId domain{0}; domain < lvl.storage->numLocalityDomains(); ++domain)
+    {
+        if (domainFilter.has_value() && domain != *domainFilter)
+            continue;
+        freeSlots += lvl.storage->numFreeSlots(pgIdx, domain);
+        totalSlots += lvl.storage->numSlots(pgIdx, domain);
+    }
+    SlotCount evictable = lvl.controller.numEvictablePages(pgIdx, domainFilter);
     // Retained disk copies are duplicates the level releases when it needs the room. They are reported apart from
     // evictable pages; available() counts both.
     SlotCount retainedCopies = mNumRetainedCopies.at(level).at(pgIdx);
     auto sizes = lvl.storage->slotSize(pgIdx);
-    return StorageStatistics{sizes, totalSlots, freeSlots, evictable, retainedCopies};
+    auto const it = mMovementStats.find({level, pgIdx});
+    return StorageStatistics{.slotSizes = sizes,
+        .total = totalSlots,
+        .free = freeSlots,
+        .evictable = evictable,
+        .retainedCopies = retainedCopies,
+        .movement = it == mMovementStats.end() ? StorageMovementStatistics{} : it->second};
 }
 
-TypedVec<PoolGroupIndex, float> StorageManager::getUtilization(CacheLevel level) const
+TypedVec<PoolGroupIndex, float> StorageManager::getUtilization(
+    CacheLevel level, std::optional<LocalityDomainId> localityDomainId) const
 {
     TypedVec<PoolGroupIndex, float> result;
     result.reserve(numPoolGroups(level));
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(level); ++pgIdx)
     {
-        auto const s = getStatistics(level, pgIdx);
+        auto const s = getStatistics(level, pgIdx, localityDomainId);
         TLLM_CHECK_WITH_INFO(s.total > 0, "getUtilization: pool group %d at level %d has zero capacity",
             static_cast<int>(pgIdx.value()), static_cast<int>(level.value()));
         result.push_back(static_cast<float>(s.unavailable()) / static_cast<float>(s.total));
@@ -2854,26 +3956,327 @@ float StorageManager::getOverallUtilization(CacheLevel level) const
 // expandPoolGroup
 // ---------------------------------------------------------------------------
 
-void StorageManager::expandPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots)
+void StorageManager::expandPoolGroup(
+    CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots, LocalityDomainId localityDomainId)
 {
     auto& pg = poolGroup(level, pgIdx);
-    TLLM_CHECK_DEBUG(newNumSlots > pg.numSlots());
-    pg.resizePools(newNumSlots);
-    pg.slotAllocator().expand(newNumSlots);
+    TLLM_CHECK_WITH_INFO(newNumSlots > pg.numSlots(localityDomainId),
+        "expandPoolGroup: target %d is not above the current %d slots of locality domain %d",
+        static_cast<int>(newNumSlots), static_cast<int>(pg.numSlots(localityDomainId)), localityDomainId.value());
+    pg.resizePools(newNumSlots, localityDomainId);
+    pg.slotAllocator(localityDomainId).expand(newNumSlots);
+}
+
+void StorageManager::validateReleaseMemory(
+    std::set<Page const*> const& requiredPages, std::set<Page const*> const& retiringPages) const
+{
+    _planSleepOffload(requiredPages, retiringPages);
+}
+
+StorageManager::SleepOffloadPlan StorageManager::_planSleepOffload(
+    std::set<Page const*> const& requiredPages, std::set<Page const*> const& retiringPages) const
+{
+    auto pages = requiredPages;
+    // Include held pages outside a living cache, without changing eviction ownership.
+    for (auto const& level : mLevels)
+    {
+        for (PoolGroupIndex group{0}; group < level.numPoolGroups(); ++group)
+        {
+            auto next = level.controller.pageGenerator(group);
+            while (auto const* page = next())
+            {
+                if ((*page)->status() == PageStatus::HELD)
+                {
+                    pages.insert(page->get());
+                }
+            }
+        }
+    }
+    TypedVec<CacheLevel, TypedVec<LifeCycleId, SlotCount>> required(
+        numCacheLevels(), TypedVec<LifeCycleId, SlotCount>(numLifeCycles(), 0));
+    std::map<std::pair<CacheLevel, PoolGroupIndex>, SlotCount> reclaimable;
+    // Each unreserved disk copy occupies a separate slot that prepareFreeSlots can reclaim.
+    for (auto const& copy : mRetainedCopies)
+    {
+        if (!copy.reserved)
+        {
+            ++reclaimable[{copy.level, copy.pgIdx}];
+        }
+    }
+    for (auto const* page : retiringPages)
+    {
+        pages.erase(page);
+        // Held/locked primary slots are distinct from both droppable pages and retained disk copies.
+        TLLM_CHECK_DEBUG(page->status() != PageStatus::DROPPABLE);
+        if (page->hasValidSlot() && cacheTier(page->cacheLevel) != CacheTier::GPU_MEM)
+        {
+            ++reclaimable[{page->cacheLevel, getPoolGroupIndex(page->cacheLevel, page->lifeCycle)}];
+        }
+    }
+    for (auto const* page : pages)
+    {
+        if (page->hasValidSlot() && cacheTier(page->cacheLevel) == CacheTier::GPU_MEM)
+        {
+            ++required.at(page->cacheLevel).at(page->lifeCycle);
+        }
+    }
+    TypedVec<LifeCycleId, SlotCount> remaining(numLifeCycles(), 0);
+    SleepOffloadPlan plan(numCacheLevels(), TypedVec<LifeCycleId, SlotCount>(numLifeCycles(), 0));
+    for (CacheLevel level{0}; level < numCacheLevels(); ++level)
+    {
+        if (cacheTier(level) == CacheTier::GPU_MEM)
+        {
+            for (LifeCycleId lc{0}; lc < numLifeCycles(); ++lc)
+            {
+                remaining[lc] += required[level][lc];
+            }
+            continue;
+        }
+        if (remoteLevelFailed(level))
+        {
+            continue;
+        }
+        auto const& destination = mLevels.at(level);
+        for (PoolGroupIndex group{0}; group < destination.numPoolGroups(); ++group)
+        {
+            SlotCount available = destination.storage->numFreeSlots(group) + reclaimable[{level, group}];
+            auto next = destination.controller.pageGenerator(group);
+            while (auto const* page = next())
+            {
+                if ((*page)->status() == PageStatus::DROPPABLE)
+                {
+                    ++available;
+                }
+            }
+            for (LifeCycleId lc : poolGroupMapping(level).lifeCycles(group))
+            {
+                SlotCount const accepted = std::min(remaining[lc], available);
+                plan[level][lc] = accepted;
+                remaining[lc] -= accepted;
+                available -= accepted;
+            }
+        }
+    }
+    if (std::any_of(remaining.begin(), remaining.end(), [](SlotCount count) { return count != 0; }))
+    {
+        throw OutOfPagesError("KV sleep requires more offload capacity for held pages; GPU backing is unchanged");
+    }
+    return plan;
+}
+
+void StorageManager::_offloadForSleep()
+{
+    auto const plan = _planSleepOffload({}, {});
+    std::vector<SharedPtr<Page>> protectedPages;
+    PagesByLifeCycle pending(numLifeCycles());
+    for (auto const& level : mLevels)
+    {
+        for (PoolGroupIndex group{0}; group < level.numPoolGroups(); ++group)
+        {
+            auto next = level.controller.pageGenerator(group);
+            while (auto const* page = next())
+            {
+                if ((*page)->status() == PageStatus::HELD)
+                {
+                    protectedPages.push_back(*page);
+                    if (level.cacheTier == CacheTier::GPU_MEM)
+                    {
+                        pending[(*page)->lifeCycle].push_back(*page);
+                    }
+                }
+            }
+        }
+    }
+    // Keep resident and newly placed held pages out of ordinary eviction while
+    // reusable pages compete for the remaining slots. Restore eligibility on failure too.
+    auto restoreEviction = FuncGuard(
+        [&]()
+        {
+            for (auto const& page : protectedPages)
+            {
+                if (page->hasValidSlot() && !page->scheduledForEviction())
+                {
+                    scheduleForEviction(*page);
+                }
+            }
+        });
+    for (auto const& page : protectedPages)
+    {
+        excludeFromEviction(*page);
+    }
+
+    for (CacheLevel level{0}; level < numCacheLevels(); ++level)
+    {
+        if (cacheTier(level) == CacheTier::GPU_MEM)
+        {
+            continue;
+        }
+        TypedVec<PoolGroupIndex, SlotCount> required(numPoolGroups(level), 0);
+        for (LifeCycleId lc{0}; lc < numLifeCycles(); ++lc)
+        {
+            required[getPoolGroupIndex(level, lc)] += plan[level][lc];
+        }
+        if (std::all_of(required.begin(), required.end(), [](SlotCount count) { return count == 0; }))
+        {
+            continue;
+        }
+        prepareFreeSlots(level, required);
+        for (LifeCycleId lc{0}; lc < numLifeCycles(); ++lc)
+        {
+            SlotCount remaining = plan[level][lc];
+            auto& pages = pending[lc];
+            while (remaining != 0)
+            {
+                TLLM_CHECK(!pages.empty() && pages.front()->cacheLevel < level);
+                CacheLevel const source = pages.front()->cacheLevel;
+                std::vector<SharedPtr<Page>> batch;
+                while (remaining != 0 && !pages.empty() && pages.front()->cacheLevel == source)
+                {
+                    batch.push_back(std::move(pages.front()));
+                    pages.pop_front();
+                    --remaining;
+                }
+                _batchedMigrate(level, source, batch, /*updateSrc=*/true);
+            }
+        }
+    }
+    TLLM_CHECK(std::all_of(pending.begin(), pending.end(), [](auto const& pages) { return pages.empty(); }));
+
+    // Only droppable GPU pages remain in the eviction queues. Keep their normal
+    // priority and offload-threshold policy without displacing any held page.
+    for (CacheLevel level{0}; level < numCacheLevels(); ++level)
+    {
+        if (cacheTier(level) != CacheTier::GPU_MEM)
+        {
+            continue;
+        }
+        TypedVec<PoolGroupIndex, SlotCount> counts(numPoolGroups(level), 0);
+        for (PoolGroupIndex group{0}; group < counts.size(); ++group)
+        {
+            counts[group] = mLevels.at(level).controller.numEvictablePages(group);
+        }
+        forceEvict(level, counts);
+    }
+    restoreEviction.run();
+}
+
+void StorageManager::releaseMemory(bool discard)
+{
+    TLLM_CHECK_WITH_INFO(!mSleepingPoolSlots.has_value(), "Cache memory is already released");
+    TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>> slotCounts(numCacheLevels());
+    if (!discard)
+    {
+        _offloadForSleep();
+    }
+    for (CacheLevel level{0}; level < numCacheLevels(); ++level)
+    {
+        auto& lvl = mLevels.at(level);
+        if (lvl.cacheTier != CacheTier::GPU_MEM && !(discard && lvl.cacheTier == CacheTier::HOST_MEM))
+        {
+            continue;
+        }
+        slotCounts[level] = lvl.storage->slotCountList();
+        for (PoolGroupIndex pgIdx{0}; pgIdx < slotCounts[level].size(); ++pgIdx)
+        {
+            if (poolGroup(level, pgIdx).slotAllocator().numOccupiedSlots() != 0)
+            {
+                throw ResourceBusyError("Cache memory still has held pages; GPU backing has not been released");
+            }
+        }
+    }
+    // Complete codec copies before any source buffer is unmapped.
+    cuCheck(cuCtxSynchronize());
+    mSleepingPoolSlots = slotCounts;
+    for (CacheLevel level{0}; level < slotCounts.size(); ++level)
+    {
+        for (PoolGroupIndex pgIdx{0}; pgIdx < slotCounts[level].size(); ++pgIdx)
+        {
+            if (slotCounts[level][pgIdx] != 0)
+            {
+                auto& pg = poolGroup(level, pgIdx);
+                auto& allocator = pg.slotAllocator();
+                allocator.prepareForShrink(0);
+                TLLM_CHECK(allocator.finishShrink());
+                pg.resizePools(0);
+            }
+        }
+    }
+    mGpuPhysMemAllocator->clear();
+}
+
+void StorageManager::materializeMemory(bool zero)
+{
+    TLLM_CHECK_WITH_INFO(mSleepingPoolSlots.has_value(), "Cache memory is not released");
+    auto const& slotCounts = *mSleepingPoolSlots;
+    for (auto const tier : {CacheTier::HOST_MEM, CacheTier::GPU_MEM})
+    {
+        for (CacheLevel level{0}; level < slotCounts.size(); ++level)
+        {
+            if (mLevels.at(level).cacheTier != tier)
+            {
+                continue;
+            }
+            for (PoolGroupIndex pgIdx{0}; pgIdx < slotCounts[level].size(); ++pgIdx)
+            {
+                auto const capacity = slotCounts[level][pgIdx];
+                // Completed groups survive a retry; individual pools also keep successful allocations.
+                if (poolGroup(level, pgIdx).numSlots() < capacity)
+                {
+                    expandPoolGroup(level, pgIdx, capacity);
+                }
+                // Surface host commit/pinning failure during wake, not during
+                // the first serving allocation. Keep saved capacities on failure.
+                poolGroup(level, pgIdx).waitUsable();
+                // Repeat GPU zeroing on retry if an earlier attempt failed after expansion.
+                if (zero && tier == CacheTier::GPU_MEM && capacity != 0)
+                {
+                    auto const& sizes = slotSize(level, pgIdx);
+                    for (PoolIndex poolIdx{0}; poolIdx < sizes.size(); ++poolIdx)
+                    {
+                        if (poolMedium(level, pgIdx, poolIdx) == CacheTier::GPU_MEM)
+                        {
+                            auto const address = mLevels.at(level).storage->getBaseAddress(pgIdx, poolIdx, SlotId{0});
+                            auto const bytes = slotCountToSizeT(capacity) * sizes[poolIdx];
+                            cuCheck(cuMemsetD8(static_cast<CUdeviceptr>(address), 0, bytes));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (zero)
+    {
+        // Pool memset must finish before nonblocking codec streams initialize retained cold pages.
+        cuCheck(cuCtxSynchronize());
+    }
+    mSleepingPoolSlots.reset();
 }
 
 // ---------------------------------------------------------------------------
 // shrinkPoolGroup — mirrors Python _storage_manager.py::shrink_pool_group
 // ---------------------------------------------------------------------------
 
-void StorageManager::shrinkPoolGroup(
-    CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots, std::vector<SharedPtr<Page>> const& persistentPages)
+void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots,
+    std::vector<SharedPtr<Page>> const& persistentPages, LocalityDomainId localityDomainId)
 {
     refreshRetention();
     auto& pg = poolGroup(level, pgIdx);
-    auto& allocator = pg.slotAllocator();
+    auto& allocator = pg.slotAllocator(localityDomainId);
     auto& ctrl = mLevels.at(level).controller;
-    TLLM_CHECK_DEBUG(newNumSlots < pg.numSlots());
+    TLLM_CHECK_WITH_INFO(newNumSlots < pg.numSlots(localityDomainId),
+        "shrinkPoolGroup: target %d is not below the current %d slots of locality domain %d",
+        static_cast<int>(newNumSlots), static_cast<int>(pg.numSlots(localityDomainId)), localityDomainId.value());
+    // Only this domain's pages and local slot indices matter; slot ids are global and interleaved.
+    std::optional<LocalityDomainId> const domainFilter
+        = pg.numLocalityDomains() == 1 ? std::nullopt : std::optional<LocalityDomainId>{localityDomainId};
+    auto const inScope
+        = [&](Page const& page) { return !domainFilter.has_value() || page.localityDomainId() == domainFilter; };
+    auto const overflows = [&](Page const& page)
+    {
+        auto const local = allocator.localIndexOf(page.slotId());
+        TLLM_CHECK_DEBUG(local.has_value());
+        return local.value_or(LocalSlotIndex{0}) >= newNumSlots;
+    };
 
     // A16: persistent_pages preconditions.
     TLLM_CHECK_DEBUG_WITH_INFO(
@@ -2890,18 +4293,20 @@ void StorageManager::shrinkPoolGroup(
     {
         allocator.prepareForShrink(newNumSlots);
         allocator.finishShrink();
-        pg.resizePools(newNumSlots);
+        pg.resizePools(newNumSlots, localityDomainId);
         return;
     }
 
-    // Find overflow pages: scheduled pages with slot_id >= newNumSlots.
+    // Find overflow pages: scheduled pages of this domain whose local index >= newNumSlots.
     auto gen = ctrl.pageGenerator(pgIdx);
     std::deque<std::pair<SlotCount, SharedPtr<Page>>> overflowSlots;
     {
         SlotCount idx = 0;
         while (auto const* page = gen())
         {
-            if ((*page)->slotId() >= newNumSlots)
+            if (!inScope(**page))
+                continue;
+            if (overflows(**page))
                 overflowSlots.emplace_back(idx, *page);
             ++idx;
         }
@@ -2911,7 +4316,7 @@ void StorageManager::shrinkPoolGroup(
     std::vector<SharedPtr<Page>> overflowPersistent;
     for (auto const& p : persistentPages)
     {
-        if (p->slotId() >= newNumSlots)
+        if (inScope(*p) && overflows(*p))
             overflowPersistent.push_back(p);
     }
     SlotCount numOverflowPersistent = slotCountValueFromSize(overflowPersistent.size());
@@ -2942,7 +4347,7 @@ void StorageManager::shrinkPoolGroup(
     // Force-evict the required pages.
     TypedVec<PoolGroupIndex, SlotCount> evictReqs(numPoolGroups(level), 0);
     evictReqs[pgIdx] = minNumEvicted;
-    forceEvict(level, evictReqs);
+    forceEvict(level, evictReqs, {}, domainFilter);
 
     // Remaining overflow pages to defragment.
     std::vector<SharedPtr<Page>> overflowPages;
@@ -2956,15 +4361,16 @@ void StorageManager::shrinkPoolGroup(
     TypedVec<PoolGroupIndex, SlotCount> reqs(numPoolGroups(level), 0);
     reqs[pgIdx] = slotCountValueFromSize(overflowPages.size());
     // The eviction order captured above must remain stable through defragmentation.
-    _prepareFreeSlots(level, reqs, MigrationRecorder{}, DropRecorder{});
+    _prepareFreeSlots(level, reqs, MigrationRecorder{}, DropRecorder{}, domainFilter);
 
     // A17: all overflow pages must be at the expected cache level.
     TLLM_CHECK_DEBUG_WITH_INFO(std::all_of(overflowPages.begin(), overflowPages.end(),
                                    [level](auto const& p) { return p->cacheLevel == level; }),
         "Overflow page cache level mismatch");
 
-    // Defragment: migrate overflow pages to free slots within the same level.
-    _batchedMigrate(level, level, overflowPages, /*updateSrc=*/true, MigrationRecorder{}, /*defrag=*/true);
+    // Defragment: migrate overflow pages to free slots within the same level and domain.
+    _batchedMigrate(
+        level, level, overflowPages, /*updateSrc=*/true, MigrationRecorder{}, /*defrag=*/true, domainFilter);
 
     // A18: post-defrag overflow assertion — overflow slot count matches expectations.
     TLLM_CHECK_DEBUG_WITH_INFO(allocator.numOverflowSlots() == allocator.numActiveSlots() - allocator.targetCapacity(),
@@ -2972,7 +4378,7 @@ void StorageManager::shrinkPoolGroup(
 
     // Finalize shrink and resize pools.
     allocator.finishShrink();
-    pg.resizePools(newNumSlots);
+    pg.resizePools(newNumSlots, localityDomainId);
 }
 
 // ---------------------------------------------------------------------------
@@ -2984,10 +4390,21 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages)
 {
     auto& lvlStorage = *mLevels.at(level).storage;
-    auto oldNumSlots = lvlStorage.slotCountList();
-    size_t quota = newQuota.has_value()
-        ? roundUp(newQuota.value(), lvlStorage.poolSizeGranularity(lvlStorage.cacheTier()))
-        : lvlStorage.roundedNumBytes(lvlStorage.cacheTier());
+    size_t const granularity = lvlStorage.poolSizeGranularity(lvlStorage.cacheTier());
+    int const numDomains = lvlStorage.numLocalityDomains();
+    size_t quota;
+    if (numDomains > 1)
+    {
+        // Slot counts and the feasibility floor are per domain. The share is taken from the
+        // requested quota before any rounding, as construction does, so init and resize agree.
+        size_t const requested = newQuota.value_or(lvlStorage.roundedNumBytes(lvlStorage.cacheTier()));
+        quota = roundDown(requested / static_cast<size_t>(numDomains), granularity);
+    }
+    else
+    {
+        quota = newQuota.has_value() ? roundUp(newQuota.value(), granularity)
+                                     : lvlStorage.roundedNumBytes(lvlStorage.cacheTier());
+    }
     // Chargeable, not total: a rebalance that charged host bytes to the device budget would
     // under-size the level and evict live pages to reach it.
     size_t minQuota = minQuotaForLevel(level);
@@ -3008,30 +4425,61 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
     auto newNumSlots = slotCountsForLevel(level, quota, ratioList);
     for (PoolGroupIndex pgIdx{0}; level == kHotLevel && pgIdx < newNumSlots.size(); ++pgIdx)
     {
-        TLLM_CHECK_DEBUG(!mFixedSlots[pgIdx] || newNumSlots[pgIdx] == oldNumSlots[pgIdx]);
+        for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
+        {
+            TLLM_CHECK_DEBUG(!mFixedSlots[pgIdx] || newNumSlots[pgIdx] == lvlStorage.numSlots(pgIdx, localityDomainId));
+        }
     }
 
     TLLM_CHECK_DEBUG(isLastLevel(level) || persistentPages == nullptr);
 
+    // Domains are resized one at a time and a failure leaves the already resized ones at the new
+    // capacity, so each (pool group, domain) pair is compared against its own current capacity:
+    // a retry then only touches the pairs that are still off target.
     // Shrink first.
     for (PoolGroupIndex pgIdx{0}; pgIdx < newNumSlots.size(); ++pgIdx)
     {
-        if (newNumSlots[pgIdx] >= oldNumSlots[pgIdx])
-            continue;
+        bool shrinks = false;
+        for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
+        {
+            shrinks = shrinks || newNumSlots[pgIdx] < lvlStorage.numSlots(pgIdx, localityDomainId);
+        }
         // Shrinking moves or frees this group's slots. Retained copies are duplicates, so drop them rather than
         // relocate them; groups that keep or grow their size keep their copies.
-        releaseRetainedCopies(level, pgIdx, numRetainedCopies(level, pgIdx));
+        if (shrinks)
+        {
+            releaseRetainedCopies(level, pgIdx, numRetainedCopies(level, pgIdx));
+        }
         std::vector<SharedPtr<Page>> pages;
         if (persistentPages)
             pages = (*persistentPages)[pgIdx];
-        shrinkPoolGroup(level, pgIdx, newNumSlots[pgIdx], pages);
+        for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
+        {
+            if (newNumSlots[pgIdx] >= lvlStorage.numSlots(pgIdx, localityDomainId))
+                continue;
+            if (numDomains == 1)
+            {
+                shrinkPoolGroup(level, pgIdx, newNumSlots[pgIdx], pages, localityDomainId);
+                continue;
+            }
+            // The persistent list spans every domain, but each shrink only keeps its own.
+            std::vector<SharedPtr<Page>> domainPages;
+            for (auto const& page : pages)
+            {
+                if (page->localityDomainId() == std::optional<LocalityDomainId>{localityDomainId})
+                    domainPages.push_back(page);
+            }
+            shrinkPoolGroup(level, pgIdx, newNumSlots[pgIdx], domainPages, localityDomainId);
+        }
     }
     // Then expand.
     for (PoolGroupIndex pgIdx{0}; pgIdx < newNumSlots.size(); ++pgIdx)
     {
-        if (newNumSlots[pgIdx] <= oldNumSlots[pgIdx])
-            continue;
-        expandPoolGroup(level, pgIdx, newNumSlots[pgIdx]);
+        for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
+        {
+            if (newNumSlots[pgIdx] > lvlStorage.numSlots(pgIdx, localityDomainId))
+                expandPoolGroup(level, pgIdx, newNumSlots[pgIdx], localityDomainId);
+        }
     }
     if (lvlStorage.cacheTier() == CacheTier::GPU_MEM)
     {
@@ -3363,10 +4811,17 @@ TypedVec<LifeCycleId, size_t> StorageManager::slotsToBytes(TypedVec<LifeCycleId,
 TypedVec<PoolGroupIndex, SlotCount> StorageManager::computeSlotCountForLevel(CacheTierConfig const& tierConfig,
     TypedVec<PoolGroupIndex, TypedVec<PoolIndex, size_t>> const& slotSizeLists,
     TypedVec<PoolGroupIndex, float> const& ratio, TypedVec<PoolGroupIndex, SlotCount> const& minSlots,
-    size_t gpuPhysMemSize, std::optional<SecondaryPoolBudget> const& secondBudget, FixedSlotCounts const& fixedSlots)
+    size_t gpuPhysMemSize, std::optional<SecondaryPoolBudget> const& secondBudget, FixedSlotCounts const& fixedSlots,
+    int numLocalityDomains)
 {
     size_t quota = cacheTierQuota(tierConfig);
     size_t const granularity = tierCommitUnit(tierConfig, gpuPhysMemSize);
+    if (cacheTierOf(tierConfig) == CacheTier::GPU_MEM && numLocalityDomains > 1)
+    {
+        // Each domain rounds its own backing up to the granularity, so the slot count is sized
+        // per domain from an equal share of the quota rather than split after sizing.
+        quota = roundDown(quota / static_cast<size_t>(numLocalityDomains), granularity);
+    }
     quota = std::max(minQuotaForLevel(slotSizeLists, granularity, minSlots, secondBudget), roundUp(quota, granularity));
     return CacheLevelStorage::ratioToSlotCountList(
         quota, slotSizeLists, ratio, granularity, minSlots, secondBudget, fixedSlots);

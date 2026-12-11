@@ -166,8 +166,8 @@ from tensorrt_llm.sampling_params import SamplingParams
 @optgroup.option(
     "--image_data_format",
     type=click.Choice(["pt", "pil"]),
-    default="pt",
-    help="Format of the image data for multimodal models.",
+    default=None,
+    help="Defaults to PIL for images and NumPy for videos.",
 )
 @optgroup.option(
     "--data_device",
@@ -327,7 +327,7 @@ def throughput_command(
     logger.info("Preparing to run throughput benchmark...")
 
     # Parameters from CLI
-    image_data_format: str = params.get("image_data_format", "pt")
+    image_data_format: str | None = params.get("image_data_format")
     data_device: str = params.get("data_device", "cpu")
     no_skip_tokenizer_init: bool = params.get("no_skip_tokenizer_init", False)
     custom_tokenizer: str = params.get("custom_tokenizer", None)
@@ -342,7 +342,8 @@ def throughput_command(
             "is submitted to the engine at once, so there is no point at which "
             "the deadline can be applied and the full dataset would run. Pass "
             "--concurrency N.")
-    tokenizer = initialize_tokenizer(options.checkpoint_path, custom_tokenizer)
+    tokenizer = initialize_tokenizer(options.checkpoint_path, custom_tokenizer,
+                                     options.checkpoint_format)
 
     # Extract throughput-specific options not handled by GeneralExecSettings
     max_batch_size = params.get("max_batch_size")
@@ -457,6 +458,8 @@ def throughput_command(
 
         llm = get_llm(runtime_config, kwargs)
         startup_metrics = llm.startup_metrics
+        engine_config = (llm._executor.get_engine_config()
+                         if llm._executor else {})
 
         eos_id = resolve_end_id(llm.args, tokenizer.eos_token_id,
                                 options.eos_id)
@@ -523,7 +526,8 @@ def throughput_command(
                                        logger,
                                        kwargs,
                                        options.streaming,
-                                       startup_metrics=startup_metrics)
+                                       startup_metrics=startup_metrics,
+                                       engine_config=engine_config)
         # Generate reports for statistics, output tokens, and request info.
         generate_json_report(options.report_json,
                              report_utility.get_statistics_dict)

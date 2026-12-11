@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
@@ -32,10 +33,13 @@ from tensorrt_llm._torch.attention.backends.vanilla import VanillaAttention
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
+from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
+    _NO_EXTRA_INPUTS,
     DecoderInputBuffers,
     DecoderInputPreparer,
     HostInputs,
+    HostLists,
     _get_context_prompt_lookahead_token,
     _zero_fill_row_spans,
 )
@@ -46,6 +50,10 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, Res
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
+from tensorrt_llm._torch.utils import (
+    get_per_request_prefill_cuda_graph_flag,
+    set_per_request_prefill_cuda_graph_flag,
+)
 from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
@@ -58,7 +66,7 @@ from tensorrt_llm.llmapi import (
     SADecodingConfig,
     SamplingParams,
 )
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig, PrefillCudaGraphBackend
 from tensorrt_llm.mapping import CpType, Mapping
 
 if TYPE_CHECKING:
@@ -77,8 +85,69 @@ _SIDE_STREAM_DELAY_CYCLES = 2_000_000_000
 _ORDER_NOT_EXERCISED = "the delayed stream finished before the other stream read"
 
 
-def _input_preparer(*, spec_config: DecodingBaseConfig | None = None) -> DecoderInputPreparer:
-    return input_preparer(decoder_config(is_spec_decode=False, spec_config=spec_config), model=None)
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("extend_as_context", [False, True])
+def test_bulk_verifying_prefix_matches_per_request_packing(extend_as_context: bool) -> None:
+    host = HostInputs(
+        use_mrope=False,
+        mrope_dummy_seq_slot=0,
+        extra_inputs=_NO_EXTRA_INPUTS,
+        context_prompt_lookahead=None,
+    )
+    host.lists.input_ids.extend([10, 11])
+    host.lists.position_ids.extend([0, 1])
+    host.lists.gather_ids.append(1)
+    host.lists.sequence_lengths.append(2)
+    host.lists.prompt_lengths.append(2)
+    host.lists.request_ids.append(99)
+    host.lists.num_cached_tokens_per_seq.append(0)
+    for previous, slot, length, compressed in ((9, 5, 17, 3), (4, 2, 41, 7), (None, 0, 9, 0)):
+        host.lists.extend_requests.append(
+            SimpleNamespace(
+                py_request_id=100 + slot,
+                py_batch_idx=previous,
+                py_seq_slot=slot,
+                max_beam_num_tokens=length,
+                py_num_compressed_tokens=compressed,
+                py_prompt_len=length - 2,
+                py_needs_onehot_draft_probs=slot == 5,
+                is_dummy=previous is None,
+                is_cuda_graph_dummy=previous is None,
+                is_attention_dp_dummy=False,
+                py_draft_tokens=[1, 2, 3],
+                py_draft_tokens_effective_len=None,
+                py_verify_len=None,
+            )
+        )
+    per_request = deepcopy(host)
+    per_request.extra_inputs = _NO_EXTRA_INPUTS
+    preparer = object.__new__(DecoderInputPreparer)
+    preparer._config = SimpleNamespace(attention_backend="TRTLLM")
+    preparer._dspark_trims_submitted_tokens = False
+    spec_config = SimpleNamespace(
+        is_linear_tree=True,
+        spec_dec_mode=SimpleNamespace(extend_ctx=lambda _: extend_as_context),
+    )
+
+    def pack(inputs: HostInputs) -> None:
+        preparer._pack_extend_requests(
+            inputs, frozenset(), object(), 4, spec_config, enable_spec_decode=True
+        )
+
+    pack(host)
+    with patch.object(DecoderInputPreparer, "_pack_verifying_prefix", return_value=0):
+        pack(per_request)
+
+    assert host.lists == per_request.lists
+    assert host.previous_batch_token_start == per_request.previous_batch_token_start == 0
+    assert host.previous_batch_tokens_per_request == per_request.previous_batch_tokens_per_request
+    assert host.lists.previous_batch_indices == [9, 4]
+    assert host.lists.padding_gen_slots == [5]
+    assert not host.lists.extend_requests[0].py_needs_onehot_draft_probs
+
+
+def _input_preparer(**config_changes: Any) -> DecoderInputPreparer:
+    return input_preparer(decoder_config(is_spec_decode=False, **config_changes), model=None)
 
 
 @pytest.mark.cpu_only
@@ -136,6 +205,42 @@ def test_input_preparer_without_config_keeps_confidence_disabled() -> None:
     assert inputs._dspark_device_windows is False
     assert inputs.previous_verify_lens is None
     assert inputs.has_previous_device_draft is False
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("chunked_prefill", [False, True])
+def test_pack_context_requests_orders_by_locality_domain(chunked_prefill: bool) -> None:
+    inputs = DecoderInputPreparer(
+        buffers=None,
+        config=None,
+        mapping=Mapping(),
+        dist=None,
+        model=None,
+        get_runtime_tokens_per_gen_step=None,
+        iter_states={},
+        lora=None,
+        use_beam_search=False,
+        steady_gen_cache_supported=True,
+        attention_runtime_features=AttentionRuntimeFeatures(chunked_prefill=chunked_prefill),
+    )
+    requests = [SimpleNamespace(py_locality_domain_id=1), SimpleNamespace(py_locality_domain_id=0)]
+    scheduled = Mock(num_context_requests=0, context_requests=[] if chunked_prefill else requests)
+    scheduled.reset_context_requests.side_effect = lambda _: setattr(
+        scheduled, "context_requests", []
+    )
+    host = SimpleNamespace(
+        lists=HostLists(),
+        extra_inputs=None,
+        context_prompt_lookahead=None,
+        locality_domain_reorder=True,
+    )
+
+    inputs._pack_context_requests(host, scheduled)
+
+    if chunked_prefill:
+        scheduled.reset_context_requests.assert_not_called()
+    else:
+        scheduled.reset_context_requests.assert_called_once_with([requests[1], requests[0]])
 
 
 @contextlib.contextmanager
@@ -237,6 +342,64 @@ class TestCachedKvTokenLogging(unittest.TestCase):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("stages_inputs", [False, True])
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
+    stages_inputs: bool, multimodal: bool
+) -> None:
+    """Multimodal batches replay a breakable prefill graph only when replay refreshes the
+    body inputs; a runner on the plain text body keeps them eager, as before."""
+    preparer = object.__new__(DecoderInputPreparer)
+    preparer._config = SimpleNamespace(
+        enable_attention_dp=False,
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+        prefill_cuda_graph_num_tokens=[8],
+        use_mrope=False,
+    )
+    preparer.model = None
+    preparer.mapping = None
+    preparer.dist = None
+    preparer._buffers = SimpleNamespace(
+        input_ids_cuda=torch.ones(16, dtype=torch.int),
+        position_ids_cuda=torch.ones(16, dtype=torch.int),
+    )
+    preparer.breakable_cuda_graph_runner = SimpleNamespace(
+        is_capturing=False,
+        is_warming_up=False,
+        is_capturing_break_graphs=False,
+        captured_num_tokens=[8],
+        has_graph=lambda num_tokens: num_tokens == 8,
+        stages_inputs=stages_inputs,
+    )
+    host = SimpleNamespace(
+        total_num_tokens=5,
+        num_ctx_requests=1,
+        remote_tail_modes=set(),
+        lists=SimpleNamespace(
+            multimodal_params_list=[object()] if multimodal else [],
+            prompt_embeds_src_rows=[],
+        ),
+    )
+    attn_metadata = SimpleNamespace(padded_num_tokens=None)
+    incoming_flag = get_per_request_prefill_cuda_graph_flag()
+    try:
+        preparer._pad_inputs(
+            host,
+            SimpleNamespace(attention_dp_phase=None, context_requests=[]),
+            attn_metadata,
+            None,
+            False,
+            is_dummy=False,
+        )
+        replays = stages_inputs or not multimodal
+        assert host.virtual_num_tokens == (8 if replays else 5)
+        assert attn_metadata.padded_num_tokens == (8 if replays else None)
+        assert get_per_request_prefill_cuda_graph_flag() is replays
+    finally:
+        set_per_request_prefill_cuda_graph_flag(incoming_flag)
+
+
+@pytest.mark.cpu_only
 def test_context_prompt_lookahead_stops_at_prompt_boundary() -> None:
     """An internal chunk hands back the next prompt token; the last one does not.
 
@@ -276,32 +439,36 @@ def test_zero_fill_row_spans_without_spans_is_noop() -> None:
 
 class DecoderInputPreparerTestCase(unittest.TestCase):
     def test_prepare_inputs_returns_steady_gen_fast_inputs(self) -> None:
-        inputs = _input_preparer()
-        inputs.guided_decoder = Mock()
-        inputs._can_use_steady_gen_fast_prepare = Mock(return_value=True)
-        fast_inputs = PreparedInputs({"prepared": True})
-        inputs._apply_steady_gen_fast_prepare = Mock(return_value=fast_inputs)
-        batch = ScheduledRequests()
-        new_tokens = torch.zeros(1)
+        for backend in PrefillCudaGraphBackend:
+            for maybe_graph in (False, True):
+                with self.subTest(backend=backend, maybe_graph=maybe_graph):
+                    inputs = _input_preparer(prefill_cuda_graph_backend=backend)
+                    inputs.guided_decoder = Mock()
+                    inputs._can_use_steady_gen_fast_prepare = Mock(return_value=True)
+                    fast_inputs = PreparedInputs({"prepared": True})
+                    inputs._apply_steady_gen_fast_prepare = Mock(return_value=fast_inputs)
+                    batch = ScheduledRequests()
+                    new_tokens = torch.zeros(1)
 
-        result = inputs.prepare_inputs(
-            batch,
-            Mock(),
-            Mock(),
-            new_tensors_device=SimpleNamespace(new_tokens=new_tokens),
-            enable_spec_decode=False,
-            runtime_draft_len=3,
-            is_dummy=True,
-        )
+                    result = inputs.prepare_inputs(
+                        batch,
+                        Mock(),
+                        Mock(),
+                        new_tensors_device=SimpleNamespace(new_tokens=new_tokens),
+                        maybe_graph=maybe_graph,
+                        enable_spec_decode=False,
+                        runtime_draft_len=3,
+                        is_dummy=True,
+                    )
 
-        self.assertIs(result.kwargs, fast_inputs.kwargs)
-        self.assertEqual(result.runtime_draft_len, 3)
-        inputs.guided_decoder.add_batch.assert_called_once_with(
-            batch, new_tokens=new_tokens, runtime_draft_len=3, is_cuda_graph=False
-        )
-        inputs._can_use_steady_gen_fast_prepare.assert_called_once_with(
-            batch, new_tokens, None, None, True
-        )
+                    self.assertIs(result.kwargs, fast_inputs.kwargs)
+                    self.assertEqual(result.runtime_draft_len, 3)
+                    inputs.guided_decoder.add_batch.assert_called_once_with(
+                        batch, new_tokens=new_tokens, runtime_draft_len=3, is_cuda_graph=maybe_graph
+                    )
+                    inputs._can_use_steady_gen_fast_prepare.assert_called_once_with(
+                        batch, new_tokens, None, None, True
+                    )
 
     def test_prepare_inputs_single_cp_rank_ignores_cp_type(self) -> None:
         for cp_type in (CpType.ULYSSES, CpType.RING):
@@ -613,9 +780,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         self.assertEqual(kernel_path[0][:num_tokens].tolist(), expected_input_ids.tolist())
 
     def test_staged_speculative_overlap_inputs_match_per_buffer_copies(self) -> None:
-        """One slab upload and one staging launch write the same inputs as the
-        per-buffer copies: a context row, a request without a previous step,
-        requests verifying in-flight drafts in permuted slots, and a dummy."""
+        """Compare both staged and early-packed overlap inputs with direct copies."""
         model_engine, kv_cache_manager = self.enterContext(
             create_model_engine_and_kvcache(spec_config=SADecodingConfig(max_draft_len=3))
         )
@@ -652,9 +817,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             ),
         )
 
-        def batch() -> ScheduledRequests:
-            context = _create_request_with_tokens(list(range(100, 107)), 1)
-            context.py_seq_slot = 0
+        def batch(include_context: bool) -> ScheduledRequests:
             fresh = _create_request_with_tokens([50, 51, 52, 53, 54], 2)
             fresh.py_seq_slot = 1
             fresh.py_draft_tokens = [7, 8, 9]
@@ -669,8 +832,13 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             dummy.py_draft_tokens = [1, 1, 1]
             dummy.is_cuda_graph_dummy = True
             scheduled = ScheduledRequests()
-            scheduled.context_requests_last_chunk = [context]
-            scheduled.generation_requests = [fresh, *verifying, dummy]
+            if include_context:
+                context = _create_request_with_tokens(list(range(100, 107)), 1)
+                context.py_seq_slot = 0
+                scheduled.context_requests_last_chunk = [context]
+                scheduled.generation_requests = [fresh, *verifying, dummy]
+            else:
+                scheduled.generation_requests = [fresh, verifying[0], dummy]
             return scheduled
 
         # The gather ids take their cached upload on both paths.
@@ -684,8 +852,13 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         )
         # The staging runs for models that opt in (RuntimeHooks.stage_decode_inputs).
         preparer._host_uploader = HostUploader()
-        results = []
-        for staging in (True, False):
+
+        def prepare(
+            *,
+            staging: bool = False,
+            include_context: bool = True,
+            pack: step_inputs.StepInputPack | None = None,
+        ) -> dict[str, torch.Tensor]:
             preparer._spec_overlap_staging = staging
             preparer._staged_previous_batch_indices = None
             preparer._staged_previous_pos_indices = None
@@ -695,29 +868,36 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 max_num_requests=8, max_num_tokens=64, kv_cache_manager=kv_cache_manager
             )
             attn_metadata.is_cuda_graph = False
-            inputs = preparer.prepare_inputs(
-                scheduled_requests=batch(),
-                kv_cache_manager=kv_cache_manager,
-                attn_metadata=attn_metadata,
-                new_tensors_device=previous,
-                resource_manager=resource_manager,
-                enable_spec_decode=True,
-                runtime_draft_len=tokens_per_step - 1,
-                is_dummy=False,
-            ).kwargs
+            with step_inputs.active(pack):
+                step_inputs.begin()
+                inputs = preparer.prepare_inputs(
+                    scheduled_requests=batch(include_context),
+                    kv_cache_manager=kv_cache_manager,
+                    attn_metadata=attn_metadata,
+                    new_tensors_device=previous,
+                    resource_manager=resource_manager,
+                    enable_spec_decode=True,
+                    runtime_draft_len=tokens_per_step - 1,
+                    is_dummy=False,
+                ).kwargs
+                if pack is not None:
+                    pending = {dst for dst, _, _ in pack.h2d}
+                    self.assertIn(buffers.input_ids_cuda.data_ptr(), pending)
+                    self.assertIn(buffers.draft_tokens_cuda.data_ptr(), pending)
+                step_inputs.flush()
             torch.cuda.synchronize()
-            results.append(
-                {
-                    "input_ids": inputs["input_ids"].cpu(),
-                    "position_ids": inputs["position_ids"].cpu(),
-                    "gather_ids": preparer._gather_ids_buffer.tensor.cpu(),
-                    "draft_tokens": buffers.draft_tokens_cuda[:9].cpu(),
-                    "previous_slots": buffers.previous_batch_indices_cuda[:2].cpu(),
-                    "position_offsets": buffers.previous_pos_id_offsets_cuda.cpu(),
-                    "kv_lens_offsets": buffers.previous_kv_lens_offsets_cuda.cpu(),
-                }
-            )
-        staged, plain = results
+            return {
+                "input_ids": inputs["input_ids"].cpu(),
+                "position_ids": inputs["position_ids"].cpu(),
+                "gather_ids": preparer._gather_ids_buffer.tensor.cpu(),
+                "draft_tokens": buffers.draft_tokens_cuda[:9].cpu(),
+                "previous_slots": buffers.previous_batch_indices_cuda[:2].cpu(),
+                "position_offsets": buffers.previous_pos_id_offsets_cuda.cpu(),
+                "kv_lens_offsets": buffers.previous_kv_lens_offsets_cuda.cpu(),
+            }
+
+        staged = prepare(staging=True)
+        plain = prepare()
         for name, expected in plain.items():
             self.assertTrue(torch.equal(staged[name], expected), name)
         # The verifying rows take the previous step's tokens and corrections.
@@ -727,6 +907,27 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         self.assertEqual(
             staged["kv_lens_offsets"][:4].tolist(),
             [0, lens[4].item() - tokens_per_step, lens[2].item() - tokens_per_step, 0],
+        )
+
+        class EarlyPack(step_inputs.StepInputPack):
+            issue_after_prepare = True
+
+        decode_plain = prepare(include_context=False)
+        decode_packed = prepare(
+            include_context=False, pack=EarlyPack(buffers.input_ids_cuda.device)
+        )
+        for name, expected in decode_plain.items():
+            self.assertTrue(torch.equal(decode_packed[name], expected), name)
+        # The first request is uploaded from the host, the second comes from
+        # the previous step, and the trailing graph padding is cleared.
+        self.assertEqual(decode_packed["input_ids"][:4].tolist(), [54, 7, 8, 9])
+        self.assertEqual(
+            decode_packed["input_ids"][4:8].tolist(), previous.new_tokens[:, 4, 0].tolist()
+        )
+        self.assertEqual(decode_packed["input_ids"][8:].tolist(), [0] * tokens_per_step)
+        self.assertEqual(decode_packed["draft_tokens"][:3].tolist(), [7, 8, 9])
+        self.assertEqual(
+            decode_packed["draft_tokens"][3:6].tolist(), previous.next_draft_tokens[4].tolist()
         )
 
     @skip_ray
