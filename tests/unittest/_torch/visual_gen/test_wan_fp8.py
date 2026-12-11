@@ -913,21 +913,27 @@ def test_pipeline_config_keys(wan_checkpoint: str) -> None:
     default_args = VisualGenArgs(model=wan_checkpoint)
     loader = PipelineLoader(default_args, device="cpu")
     assert loader._resolve_pipeline_config(wan_checkpoint) == {
+        "enable_fp8_block_fusions": None,
         "enable_fp8_lossy_attention": False,
         "fp8_cross_attention_q_amax": "",
     }
 
     args = VisualGenArgs(model=wan_checkpoint, pipeline_config={"enable_fp8_lossy_attention": True})
     resolved = PipelineLoader(args, device="cpu")._resolve_pipeline_config(wan_checkpoint)
-    assert resolved == {"enable_fp8_lossy_attention": True, "fp8_cross_attention_q_amax": ""}
+    assert resolved == {
+        "enable_fp8_block_fusions": None,
+        "enable_fp8_lossy_attention": True,
+        "fp8_cross_attention_q_amax": "",
+    }
     config = DiffusionPipelineConfig.from_pretrained(
         wan_checkpoint, args=args, pipeline_config=resolved, device="cpu"
     )
     assert config.extra_attrs["enable_fp8_lossy_attention"] is True
 
+    # The earlier opt-in key still loads; the model ignores it with a warning.
     args = VisualGenArgs(model=wan_checkpoint, pipeline_config={"enable_fp8_block_fusions": True})
-    with pytest.raises(ValueError, match="Unknown pipeline_config keys"):
-        PipelineLoader(args, device="cpu")._resolve_pipeline_config(wan_checkpoint)
+    resolved = PipelineLoader(args, device="cpu")._resolve_pipeline_config(wan_checkpoint)
+    assert resolved["enable_fp8_block_fusions"] is True
 
     # A quoted "false" is rejected instead of being read as true.
     args = VisualGenArgs(

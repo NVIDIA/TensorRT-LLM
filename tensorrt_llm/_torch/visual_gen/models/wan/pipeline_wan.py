@@ -129,7 +129,10 @@ _WAN_TWO_TRANSFORMER_OFFLOAD_STAGES = (
     # fp8_cross_attention_q_amax: optional JSON of calibrated cross-attention Q maxima for
     # enable_fp8_lossy_attention (see load_cross_attention_q_amax); without it the Q scale comes
     # from the RMSNorm bound.
+    # enable_fp8_block_fusions: deprecated no-op kept so earlier configs still load; the fusions
+    # are always on, and setting the key logs a warning.
     defaults={
+        "enable_fp8_block_fusions": None,
         "enable_fp8_lossy_attention": False,
         "fp8_cross_attention_q_amax": "",
     },
