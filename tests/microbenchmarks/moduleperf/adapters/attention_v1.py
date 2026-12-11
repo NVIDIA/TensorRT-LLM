@@ -13,14 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""V1 attention adapter routes (GQA/MLA; DSA declarations only).
+"""V1 attention adapter routes (GQA/MLA).
 
 ``v1_gqa`` measures one ``TrtllmAttention.forward`` call over a fused QKV
 operand and a KVCacheManagerV2-backed paged cache.  ``v1_mla`` measures the
 DeepSeek decode boundary ``mla_rope_generation -> forward`` over the latent
-SELFKONLY cache.  ``v1_dsa`` rows are schema-valid declarations but are always
-pruned in this implementation: the full MLA module, indexer and DeepGEMM path
-are explicitly outside this P1 adapter.
+SELFKONLY cache.
 
 Isolation contract matches the P0 attention adapter and the design plan.
 Attention backend/FMHA JIT, autotuner, CUPTI, CUDA graph and allocator state
@@ -37,7 +35,6 @@ from typing import Any, Callable, Iterable, Mapping
 
 from ..inputs.synthetic import input_seed
 from ..recipes.v1_attention import (
-    DSA_IMPL,
     GQA_IMPL,
     MLA_IMPL,
     RECIPE_KEY,
@@ -64,7 +61,7 @@ from .base import (
     version_incompatible_errors_as_skip,
 )
 
-_ALLOWED_IMPLS = {GQA_IMPL, MLA_IMPL, DSA_IMPL}
+_ALLOWED_IMPLS = {GQA_IMPL, MLA_IMPL}
 _ALLOWED_PRIORITY_GROUPS = PRIORITY_GROUPS
 _MLA_COLUMNS = (
     "hidden_size",
@@ -73,7 +70,8 @@ _MLA_COLUMNS = (
     "qk_nope_head_dim",
     "qk_rope_head_dim",
 )
-_DSA_COLUMNS = ("index_n_heads", "index_head_dim", "index_topk")
+#: Sparse-attention indexer columns; only ``v2_module`` recipes measure them.
+_INDEXER_COLUMNS = ("index_n_heads", "index_head_dim", "index_topk")
 
 
 def _clean(value: object) -> str:
@@ -202,18 +200,15 @@ def _validate_route_fields(row: Mapping[str, str], impl: str, family: str) -> No
     if impl == GQA_IMPL:
         if family not in {"gqa", "custom"}:
             raise ValueError(f"v1_gqa requires attention_family gqa or custom, got {family!r}")
-        for column in _MLA_COLUMNS + _DSA_COLUMNS:
+        for column in _MLA_COLUMNS + _INDEXER_COLUMNS:
             if _nonzero_column_present(row, column):
                 raise ValueError(f"{column} is not applicable to v1_gqa")
     elif impl == MLA_IMPL:
         if family not in {"mla", "custom"}:
             raise ValueError(f"v1_mla requires attention_family mla or custom, got {family!r}")
-        for column in _DSA_COLUMNS:
+        for column in _INDEXER_COLUMNS:
             if _nonzero_column_present(row, column):
                 raise ValueError(f"{column} is DSA-only and is not supported by v1_mla")
-    elif impl == DSA_IMPL:
-        if family not in {"dsa", "custom"}:
-            raise ValueError(f"v1_dsa requires attention_family dsa or custom, got {family!r}")
 
 
 class AttentionV1Adapter(ModuleAdapterBase):
@@ -240,16 +235,9 @@ class AttentionV1Adapter(ModuleAdapterBase):
             or {
                 GQA_IMPL: "gqa",
                 MLA_IMPL: "mla",
-                DSA_IMPL: "dsa",
             }[case.impl]
         )
         _validate_route_fields(row, case.impl, family)
-
-        if case.impl == DSA_IMPL:
-            # DSA rows are useful product-CSV declarations but never reach
-            # build in this adapter.  Keep the core schema normalization only;
-            # expand() supplies the mandatory machine-readable prune reason.
-            return dataclasses.replace(case, recipe=recipe)
 
         workload_input = dict(case.workload)
         workload_input["attention_family"] = family
@@ -275,13 +263,6 @@ class AttentionV1Adapter(ModuleAdapterBase):
 
     def expand(self, case: CaseSpec) -> Iterable[RunSpec]:
         """Emit one planned candidate, preserving unsupported rows as pruned."""
-        if case.impl == DSA_IMPL:
-            yield make_run_spec(
-                case,
-                prune_reason=("v1_dsa_out_of_scope_requires_full_mla_module_indexer_and_deepgemm"),
-            )
-            return
-
         recipe_config = config_from_mappings(
             case.workload,
             case.config,

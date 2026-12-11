@@ -13,7 +13,9 @@ from pathlib import Path
 import pytest
 from moduleperf.specs import (
     ATTENTION_CSV_COLUMNS,
+    ATTENTION_IMPLS,
     MOE_CSV_COLUMNS,
+    MOE_IMPLS,
     case_spec_from_attention_row,
     case_spec_from_moe_row,
     load_case_rows,
@@ -40,9 +42,9 @@ def _moe_row(**overrides):
         "priority_group": "smoke",
         "module": "moe",
         "phase": "moe",
-        "impl": "v2_op",
-        "model": "fp4_block_scale_moe_runner",
-        "recipe": "v2_moe_fp4",
+        "impl": "v2_module",
+        "model": "deepseek_v4_1_flash",
+        "recipe": "deepseek_v41_moe_module",
         "world_size": "1",
         "simulated_parallel": "true",
         "num_tokens": "64",
@@ -72,12 +74,12 @@ def _attention_row(**overrides):
         "enabled": "true",
         "priority_group": "smoke",
         "module": "attention",
-        "impl": "v2_op",
-        "model": "thop_attention",
-        "recipe": "v2_thop_attention",
+        "impl": "v1_gqa",
+        "model": "small_gqa",
+        "recipe": "v1_attention",
         "world_size": "1",
         "phase": "context",
-        "attention_family": "thop_standard",
+        "attention_family": "gqa",
         "batch_size": "2",
         "seq_len": "8",
         "num_cached_tokens": "0",
@@ -109,7 +111,7 @@ def test_moe_row_normalization_and_candidate_id_contract():
     assert case.world_size == 1
     assert measured_token_count(case) == 64
     requested = requested_config_for_case(case)
-    assert requested["impl"] == "v2_op"
+    assert requested["impl"] == "v2_module"
     assert requested["num_tokens"] == 64
     assert "timing" not in requested
     assert "isolation" not in requested
@@ -117,7 +119,7 @@ def test_moe_row_normalization_and_candidate_id_contract():
     digest = short_config_hash(requested)
     candidate = make_candidate_id(case, requested)
     assert re.fullmatch(
-        r"moe__v2_op__fp4_block_scale_moe_runner__ws1__tok64__[0-9a-f]{12}__time",
+        r"moe__v2_module__deepseek_v4_1_flash__ws1__tok64__[0-9a-f]{12}__time",
         candidate,
     )
     assert candidate.endswith(f"__{digest}__time")
@@ -167,6 +169,21 @@ def test_attention_lock_clock_is_normalized_into_timing():
     assert case.timing["lock_clock"] is True
 
 
+def test_impl_closed_sets_are_v1_and_v2_module_only():
+    assert MOE_IMPLS == {"v1_configurable", "v2_module"}
+    assert ATTENTION_IMPLS == {"v1_gqa", "v1_mla", "v2_module"}
+    with pytest.raises(ValueError, match="impl"):
+        case_spec_from_moe_row(_moe_row(impl="v2_unknown"))
+    with pytest.raises(ValueError, match="impl"):
+        case_spec_from_attention_row(_attention_row(impl="v2_unknown"))
+
+
+def test_moe_isolation_defaults_to_subprocess_only_for_v2_module():
+    assert case_spec_from_moe_row(_moe_row(isolation="")).config["isolation"] == "subprocess"
+    v1 = case_spec_from_moe_row(_moe_row(impl="v1_configurable", isolation=""))
+    assert v1.config["isolation"] == "inproc"
+
+
 def test_quant_closed_set_is_enforced():
     with pytest.raises(ValueError, match="QuantAlgo"):
         case_spec_from_moe_row(_moe_row(quant="NOT_A_QUANT"))
@@ -183,42 +200,12 @@ def test_closed_csv_loading_accepts_smoke_files():
     root = Path(__file__).resolve().parents[1] / "cases"
     module, rows = load_case_rows(root / "smoke_moe.csv")
     assert module == "moe"
-    assert len(rows) == 8
+    assert len(rows) == 2
     module, rows = load_case_rows(root / "smoke_attention.csv")
     assert module == "attention"
-    assert len(rows) == 9
+    assert len(rows) == 3
     for row in rows:
         assert row.row["case_id"].endswith("_time")
-
-
-_PAIRED = re.compile(r"paired v2_subgraph case_id: (\w+)")
-#: Columns a module row and its paired subgraph row do not have to share.
-_UNPAIRED_COLUMNS = {"case_id", "impl", "recipe", "notes", "owner", "e2e_case_id", "priority_group"}
-
-
-@pytest.mark.parametrize("module_csv", ["smoke_moe_module.csv", "smoke_attention_module.csv"])
-def test_module_rows_name_their_paired_subgraph_row_and_every_difference(module_csv):
-    root = Path(__file__).resolve().parents[1] / "cases"
-    subgraph = {}
-    for name in ("smoke_moe.csv", "smoke_moe_subgraph.csv", "smoke_attention_subgraph.csv"):
-        with (root / name).open(newline="") as f:
-            subgraph.update(
-                {r["case_id"]: r for r in csv.DictReader(f) if r["impl"] == "v2_subgraph"}
-            )
-    with (root / module_csv).open(newline="") as f:
-        rows = list(csv.DictReader(f))
-    assert rows
-    for row in rows:
-        match = _PAIRED.search(row["notes"])
-        assert match, f"{row['case_id']}: notes must name the paired v2_subgraph case_id"
-        paired = subgraph.get(match.group(1))
-        assert paired is not None, f"{row['case_id']}: no v2_subgraph row {match.group(1)}"
-        assert paired["model"] == row["model"] and paired["module"] == row["module"]
-        for column, value in row.items():
-            if column not in _UNPAIRED_COLUMNS and value != paired[column]:
-                assert f"{column} {value} vs {paired[column]}" in row["notes"], (
-                    f"{row['case_id']}: notes must record that {column} differs from the pair"
-                )
 
 
 def test_closed_csv_loading_rejects_extra_column(tmp_path):

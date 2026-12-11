@@ -24,7 +24,7 @@ import types
 from pathlib import Path
 
 import pytest
-from moduleperf.adapters.attention_subgraph import AttentionModuleAdapter, AttentionSubgraphAdapter
+from moduleperf.adapters.attention_module import AttentionModuleAdapter
 from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.recipes import subgraph
 from moduleperf.recipes.production import glm5_next_attention as prod
@@ -46,7 +46,6 @@ MLA_SOURCE = (
     / "layers"
     / "mla.py"
 )
-SUBGRAPH_CSV = ROOT / "cases" / "smoke_attention_subgraph.csv"
 
 
 def _row(**overrides: str) -> dict[str, str]:
@@ -82,24 +81,18 @@ def test_import_is_cpu_only():
     subprocess.run([sys.executable, "-c", code], cwd=ROOT.parent, check=True)
 
 
-def test_csv_row_matches_the_subgraph_row():
+def test_csv_row_matches_the_attention_schema():
     with CSV_PATH.open(newline="") as handle:
         assert tuple(next(csv.reader(handle))) == tuple(ATTENTION_CSV_COLUMNS)
-    with SUBGRAPH_CSV.open(newline="") as handle:
-        base = next(
-            r for r in csv.DictReader(handle) if r["recipe"] == "glm5_next_sparse_mla_decode"
-        )
     row = _row()
-    assert row["case_id"] == base["case_id"].replace("v2_subgraph", "v2_module")
+    assert row["case_id"] == (
+        "attention__v2_module__glm5_next_sparse_mla_decode_b8_kv8k__generation__time"
+    )
     assert (row["impl"], row["recipe"], row["world_size"]) == (
         "v2_module",
         prod.RECIPE.name,
         "1",
     )
-    skip = {"case_id", "impl", "recipe", "notes"}
-    assert {k: v for k, v in row.items() if k not in skip} == {
-        k: v for k, v in base.items() if k not in skip
-    }
 
 
 def test_row_validates_with_provenance_and_stages():
@@ -109,11 +102,6 @@ def test_row_validates_with_provenance_and_stages():
     assert tuple(case.provenance["stages"]) == prod.RECIPE.stages
     assert registered_stages(case) == list(prod.RECIPE.stages)
     assert case.timing["cuda_graph"] is True
-
-
-def test_v2_subgraph_adapter_rejects_the_production_recipe():
-    with pytest.raises(ValueError, match="impl=v2_module"):
-        AttentionSubgraphAdapter().validate_row(_row(impl="v2_subgraph"))
 
 
 @pytest.mark.parametrize(
@@ -136,7 +124,7 @@ def test_non_production_geometry_is_rejected(overrides, match):
         _case(**overrides)
 
 
-def test_step_plan_matches_the_subgraph_recipe_lengths():
+def test_step_plan_lengths():
     plan = prod.step_plan(_case())
     assert plan["batch"] == 8
     assert plan["kv_lens"] == [8192 - b % 4 for b in range(8)]

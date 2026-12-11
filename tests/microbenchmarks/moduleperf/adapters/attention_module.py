@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""V2 attention subgraph adapter: a dispatcher over per-family recipes.
+"""V2 attention module adapter: a dispatcher over per-family production-module recipes.
 
 A CSV ``recipe`` value is resolved through :mod:`moduleperf.recipes.subgraph`,
-which imports the recipe module on first lookup; row validation and dry runs
+which imports the production recipe modules on first lookup; row validation and dry runs
 stay CPU-only.  ``run()`` returns the whole measured chain and
 ``stage_callables()`` the per-stage slices in ``RECIPE.stages`` order.
 
@@ -52,6 +52,15 @@ def recipe_names() -> tuple[str, ...]:
 
 def _impl_for(name: str) -> Any:
     return load_impl("attention", name)
+
+
+def torch_device(torch: Any, device: object) -> Any:
+    """``torch.device`` of a run context's ``device`` (None: the current CUDA device; int: that index)."""
+    if device is None:
+        return torch.device("cuda")
+    if isinstance(device, int):
+        return torch.device("cuda", device)
+    return torch.device(device)
 
 
 def weight_seed(run: RunSpec, ctx: RunContext, recipe: SubgraphRecipe) -> int:
@@ -106,23 +115,18 @@ def complete_introspection(
     return merged
 
 
-class AttentionSubgraphAdapter(ModuleAdapterBase):
-    """Dispatch ``impl=v2_subgraph`` attention rows to their family recipe."""
+class AttentionModuleAdapter(ModuleAdapterBase):
+    """Dispatch ``impl=v2_module`` attention rows to the family's production attention module."""
 
-    name = "attention_subgraph"
+    name = "attention_module"
     module = "attention"
-    impl = "v2_subgraph"
+    impl = "v2_module"
 
     def validate_row(self, row: Mapping[str, str]) -> CaseSpec:
         case = super().validate_row(row)
         if case.impl != self.impl:
             raise ValueError(f"{self.name} requires impl={self.impl}, got {case.impl!r}")
         impl = _impl_for(case.recipe)
-        if impl.RECIPE.impl != self.impl:
-            raise ValueError(
-                f"recipe {impl.RECIPE.name!r} is registered for impl={impl.RECIPE.impl}; "
-                f"{self.name} measures impl={self.impl}"
-            )
         dtype = case.config.get("dtype")
         if dtype not in _DTYPES:
             raise ValueError(f"{case.recipe} measures bfloat16 activations, got dtype={dtype!r}")
@@ -178,16 +182,11 @@ class AttentionSubgraphAdapter(ModuleAdapterBase):
             torch.cuda.empty_cache()
 
 
-class AttentionModuleAdapter(AttentionSubgraphAdapter):
-    """Dispatch ``impl=v2_module`` attention rows to the family's production attention module."""
-
-    name = "attention_module"
-    impl = "v2_module"
-
-
 __all__ = [
     "AttentionModuleAdapter",
-    "AttentionSubgraphAdapter",
     "complete_introspection",
+    "inputs_seed",
     "recipe_names",
+    "torch_device",
+    "weight_seed",
 ]

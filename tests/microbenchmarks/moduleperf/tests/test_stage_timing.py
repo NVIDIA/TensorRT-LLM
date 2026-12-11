@@ -190,7 +190,7 @@ def test_execute_plan_threads_stage_timing(monkeypatch, tmp_path):
     assert seen == [False]
 
 
-def test_subgraph_rows_default_to_registered_stage_boundary(monkeypatch, tmp_path):
+def test_recipe_rows_default_to_registered_stage_boundary(monkeypatch, tmp_path):
     from moduleperf.recipes import subgraph
 
     recipe = subgraph.SubgraphRecipe(
@@ -202,7 +202,7 @@ def test_subgraph_rows_default_to_registered_stage_boundary(monkeypatch, tmp_pat
         weight_layout_source="unit",
     )
     monkeypatch.setitem(subgraph._RECIPES, recipe.name, recipe)
-    case = dataclasses.replace(_case(), impl="v2_subgraph", recipe=recipe.name)
+    case = dataclasses.replace(_case(), impl="v2_module", recipe=recipe.name)
     row = worker.make_terminal_result(
         make_run_spec(case),
         _ctx(tmp_path),
@@ -258,8 +258,8 @@ def test_run_candidate_resets_env_leaked_by_adapter_inproc(monkeypatch, tmp_path
     assert "MODULEPERF_UNIT_LEAK" in row["instrumentation"]["inproc_reset"]["env_restored"]
 
 
-_MAPPED_CASE_ID = "moe__fp4_block_scale__prod_glm_5_3_flash__moe__time"
-_MAPPED_TARGET = "glm_5_3_flash_nvfp4__sm_10x__tp4"
+_MAPPED_CASE_ID = "moe__inkling2_router_experts__small_tep4__moe_module__time"
+_MAPPED_TARGET = "inkling_2_small_nvfp4__sm_103__tep4"
 
 
 def test_e2e_case_id_prefers_csv_cell_then_map(tmp_path):
@@ -318,6 +318,18 @@ def test_e2e_map_targets_are_existing_modeling_v2_targets():
         assert target in targets, f"{case_id} -> {target} is not a modeling_v2 target"
 
 
+def test_e2e_map_keys_are_existing_case_rows():
+    import csv
+
+    cases = Path(e2e_map.E2E_MAP_PATH).parent / "cases"
+    case_ids = set()
+    for path in cases.rglob("*.csv"):
+        with path.open(newline="", encoding="utf-8") as handle:
+            case_ids.update(row["case_id"] for row in csv.DictReader(handle))
+    stale = sorted(set(e2e_map.load_e2e_map()) - case_ids)
+    assert not stale, f"e2e_map.csv names case ids with no case row: {stale}"
+
+
 def test_e2e_map_rejects_duplicates(tmp_path):
     path = tmp_path / "map.csv"
     path.write_text("case_id,e2e_case_id,notes\na__time,t1,\na__time,t2,\n", encoding="utf-8")
@@ -326,13 +338,12 @@ def test_e2e_map_rejects_duplicates(tmp_path):
 
 
 def test_adapter_row_validators_share_spec_priority_groups():
-    from moduleperf.adapters import attention_op, attention_v1, moe_op
+    from moduleperf.adapters import attention_v1, moe_module
     from moduleperf.specs import PRIORITY_GROUPS
 
     assert "p2" in PRIORITY_GROUPS
-    assert attention_op._ALLOWED_PRIORITY_GROUPS is PRIORITY_GROUPS
     assert attention_v1._ALLOWED_PRIORITY_GROUPS is PRIORITY_GROUPS
-    assert moe_op.PRIORITY_GROUPS is PRIORITY_GROUPS
+    assert moe_module.PRIORITY_GROUPS is PRIORITY_GROUPS
 
 
 def _register_unit_recipe(monkeypatch, stages):
@@ -347,7 +358,7 @@ def _register_unit_recipe(monkeypatch, stages):
         weight_layout_source="unit",
     )
     monkeypatch.setitem(subgraph._RECIPES, recipe.name, recipe)
-    return dataclasses.replace(_case(), impl="v2_subgraph", recipe=recipe.name)
+    return dataclasses.replace(_case(), impl="v2_module", recipe=recipe.name)
 
 
 def test_stage_names_must_match_registered_recipe_stages(monkeypatch, tmp_path):
@@ -464,9 +475,9 @@ def test_registered_stages_resolve_without_prior_recipe_import():
         "import sys\n"
         "from types import SimpleNamespace as S\n"
         "from moduleperf.runner.report import default_measured_boundary as b\n"
-        "assert b(S(impl='v2_subgraph', module='moe', recipe='beam_router_experts_nvfp4'))"
+        "assert b(S(impl='v2_module', module='moe', recipe='glm5_next_moe_module'))"
         " == ['router', 'experts']\n"
-        "assert b(S(impl='v2_subgraph', module='attention', recipe='minimax_m3_sparse_decode'))"
+        "assert b(S(impl='v2_module', module='attention', recipe='deepseek_v41_attention_module'))"
         " == ['indexer', 'attention']\n"
         "assert 'torch' not in sys.modules and 'tensorrt_llm' not in sys.modules\n"
     )

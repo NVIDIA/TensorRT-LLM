@@ -62,25 +62,36 @@ from __future__ import annotations
 
 import functools
 import importlib
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
-from moduleperf.adapters.moe_op import (
+from moduleperf.adapters.moe_module import (
     _parallel_mapping,
     _rank_parallel,
     _stable_seed,
     _tokens_for_rank,
+    _validate_parallel_geometry,
 )
-from moduleperf.recipes import v2_deepseek_v41_moe as _ref
 from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
 
 RECIPE_NAME = "deepseek_v41_moe_module"
-QUANT = _ref.QUANT
+QUANT = "NVFP4"
 LAYOUT_VERSION = "deepseek_v41_nvfp4_dep2_production_loader/v1"
-_TARGET = _ref._TARGET
-_PKG = _ref._PKG
+SF_VEC = 16
+FC1_GROUP = 64
+FFN_QUANT_MIN_ROWS = 1024
+_TARGET = "tensorrt_llm/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep2"
+_PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
+
+# The on-disk target dir ``flash_nvfp4__sm_103__dep2`` drops the model-name
+# prefix (``flash`` instead of ``deepseek_v4_1_flash``), so module-perf-sync's
+# ``checkpoint_matches`` heuristic cannot associate it with "DeepSeek v4.1 Flash"
+# (it matches ``<model>__sm_<token>__<layout>``).  Declare the canonical
+# checkpoint name the scan can match; the imports below still use the real dir.
+_CHECKPOINT = "deepseek_v4_1_flash_nvfp4__sm_103__dep2"
+
 _TARGET_PKG = f"{_PKG}.flash_nvfp4__sm_103__dep2"
 _MODELING_MODULE = f"{_TARGET_PKG}.modeling"
 _WEIGHTS_MODULE = f"{_TARGET_PKG}.weights"
@@ -116,20 +127,164 @@ RECIPE = register(
     )
 )
 
+#: (input_scale, weight_scale_2) per projection: the Beam NVFP4 recipe's magnitudes, positive
+#: finite fp32 so the synthetic runner call stays in range. FC1 fuses gate|up with one weight
+#: scalar, so ws1 == ws3 and no block-scale folding is needed.
+PROJECTION_SCALARS: Mapping[str, tuple[float, float]] = {
+    "fc1": (0.0123, 2.0**-9),
+    "fc2": (0.0625, 1.25e-3),
+}
+
+
+@dataclass(frozen=True)
+class DeepseekV41MoeGeometry:
+    key: str
+    hidden_size: int
+    intermediate_size: int
+    num_experts: int
+    top_k: int
+    n_shared_experts: int
+    routed_scaling_factor: float
+    swiglu_limit: float
+    scoring_func: str
+    norm_topk_prob: bool
+    geometry_source: str
+
+
+DEEPSEEK_V41_MODEL_GEOMETRIES: dict[str, DeepseekV41MoeGeometry] = {
+    "deepseek_v4_1_flash": DeepseekV41MoeGeometry(
+        key="deepseek_v4_1_flash",
+        hidden_size=5120,
+        intermediate_size=2304,
+        num_experts=384,
+        top_k=6,
+        n_shared_experts=1,
+        routed_scaling_factor=1.5,
+        swiglu_limit=10.0,
+        scoring_func="sqrtsoftplus",
+        norm_topk_prob=True,
+        geometry_source=(
+            "tensorrt_llm/_torch/configs/deepseek_v41.py (DeepseekV41TextConfig defaults) and "
+            "tensorrt_llm/_torch/modeling_v2/models/deepseek_v41/routing.py:35 "
+            "(_SHAPE = (40, 5120, 384, 1280))"
+        ),
+    ),
+}
+
+
+def get_geometry(model: str) -> DeepseekV41MoeGeometry:
+    try:
+        return DEEPSEEK_V41_MODEL_GEOMETRIES[model]
+    except KeyError as exc:
+        known = ", ".join(sorted(DEEPSEEK_V41_MODEL_GEOMETRIES))
+        raise ValueError(
+            f"unknown DeepSeek-V4.1-Flash MoE model key {model!r}; known keys: {known}"
+        ) from exc
+
+
+def validate_layout_geometry(hidden_size: int, intermediate_size: int) -> None:
+    """The no-padding alignment requirements of ``cute_dsl_moe_layout``'s transforms."""
+    if hidden_size <= 0 or intermediate_size <= 0:
+        raise ValueError("hidden_size and intermediate_size must be positive")
+    if hidden_size % 2 != 0 or intermediate_size % 2 != 0:
+        raise ValueError("hidden_size and intermediate_size must be even for E2M1 packing")
+    if hidden_size % SF_VEC != 0 or intermediate_size % SF_VEC != 0:
+        raise ValueError("hidden_size and intermediate_size must be multiples of 16")
+    if (2 * intermediate_size) % (2 * FC1_GROUP) != 0:
+        raise ValueError(
+            f"2 * intermediate_size must be a multiple of {2 * FC1_GROUP} for the FC1 interleave"
+        )
+    if hidden_size % 128 != 0:
+        raise ValueError("hidden_size must be a multiple of 128 for the FC2 swizzle")
+    if (hidden_size // SF_VEC) % 4 != 0 or (intermediate_size // SF_VEC) % 4 != 0:
+        raise ValueError("hidden_size / 16 and intermediate_size / 16 must be multiples of 4")
+
+
+def _random_e4m3_scale_bits(shape: Sequence[int], device: Any, generator: Any) -> Any:
+    """Power-of-two E4M3 block scales, ``2**U{-2..0}``, as ``float8_e4m3fn``."""
+    import torch
+
+    exponents = torch.randint(
+        -2, 1, tuple(shape), dtype=torch.int32, device=device, generator=generator
+    )
+    return torch.exp2(exponents.float()).to(torch.float8_e4m3fn).contiguous()
+
+
+def experts_path(num_tokens: int) -> str:
+    """The ``_Layer._ffn`` branch a step of ``num_tokens`` rows takes (``modeling.py:585``)."""
+    return "fused" if num_tokens >= FFN_QUANT_MIN_ROWS else "fallback"
+
+
+def case_experts_path(case: CaseSpec) -> str:
+    """The branch every rank takes; each rank's row count picks it (``modeling.py:585``)."""
+    per_rank = case.workload.get("per_rank_num_tokens")
+    counts = list(per_rank) if per_rank is not None else [case.workload["num_tokens"]]
+    paths = {experts_path(int(n)) for n in counts}
+    if len(paths) != 1:
+        raise ValueError(
+            f"per-rank row counts {counts} take different _Layer._ffn branches "
+            f"(fused from {FFN_QUANT_MIN_ROWS} rows); use counts on one side"
+        )
+    return paths.pop()
+
 
 def specialize(case: CaseSpec) -> CaseSpec:
-    """The reference recipe's geometry and branch specialization, under this recipe's identity."""
-    if case.config["backend"] not in {"", RECIPE_NAME}:
+    """Pin the production geometry and the ``_Layer._ffn`` branch onto the case."""
+    config = dict(case.config)
+    if config["backend"] not in {"", RECIPE_NAME}:
         raise ValueError(f"v2_module backend must be empty or {RECIPE_NAME!r}")
-    base = _ref.specialize(replace(case, config={**case.config, "backend": ""}))
-    config = {**base.config, "backend": RECIPE_NAME, "op_name": RECIPE_NAME}
-    provenance = {**base.provenance, "chain": chain_provenance(config["experts_path"])}
-    return replace(base, config=config, provenance=provenance)
+    if (config["routing_mode"] or "native") != "native" or config["expert_pattern"]:
+        raise ValueError(
+            "the DeepSeek-V4.1-Flash chain measures its native routing; use routing_mode=native"
+        )
+    geometry = get_geometry(case.model)
+    _validate_parallel_geometry(config, geometry, allow_tp=False)
+    config.update(
+        {
+            "backend": RECIPE_NAME,
+            "op_name": RECIPE_NAME,
+            "routing_mode": "native",
+            "routed_scaling_factor": geometry.routed_scaling_factor,
+            "swiglu_limit": geometry.swiglu_limit,
+            "scoring_func": geometry.scoring_func,
+            "norm_topk_prob": geometry.norm_topk_prob,
+            "local_num_experts": geometry.num_experts // config["moe_ep_size"],
+            "local_intermediate_size": geometry.intermediate_size // config["moe_tp_size"],
+            "experts_path": case_experts_path(case),
+        }
+    )
+    workload = dict(case.workload)
+    workload.update(
+        {
+            "hidden_size": geometry.hidden_size,
+            "intermediate_size": geometry.intermediate_size,
+            "num_experts": geometry.num_experts,
+            "top_k": geometry.top_k,
+        }
+    )
+    provenance = dict(case.provenance)
+    provenance["geometry_source"] = geometry.geometry_source
+    provenance["chain"] = chain_provenance(config["experts_path"])
+    return replace(case, config=config, workload=workload, provenance=provenance)
 
 
 def validate(case: CaseSpec) -> None:
-    _ref.validate(case)
     config = case.config
+    if config["moe_ep_size"] != 2:
+        raise ValueError(
+            "the dep2 target splits the 384 experts two ways (routing.py); moe_ep_size must be 2"
+        )
+    if config["moe_tp_size"] != 1:
+        raise ValueError(
+            "the dep2 target runs attention data-parallel with moe_tp_size 1 (routing.py); "
+            "moe_tp_size must be 1"
+        )
+    validate_layout_geometry(case.workload["hidden_size"], case.workload["intermediate_size"])
+    # The shared expert's FP8 128x128 tiles need the intermediate on a whole 128-block.
+    if case.workload["intermediate_size"] % 128 != 0:
+        raise ValueError(
+            f"shared expert intermediate {case.workload['intermediate_size']} is not a whole 128-block"
+        )
     if config["simulated_parallel"] or case.world_size != config["moe_ep_size"]:
         raise ValueError(
             "the production dep2 MoE runs its real expert all-to-all: world_size must equal "
@@ -171,7 +326,24 @@ def weight_provenance() -> dict[str, Any]:
         "routed_codes": "uniform uint8 (two E2M1 per byte)",
         "routed_block_scales": "power-of-two E4M3",
         "shared_codes": "randn cast to float8_e4m3fn, block-32 power-of-two scales",
-        "projection_scalars": {k: list(v) for k, v in _ref.PROJECTION_SCALARS.items()},
+        "projection_scalars": {k: list(v) for k, v in PROJECTION_SCALARS.items()},
+    }
+
+
+def build_router_weights(
+    *, geometry: DeepseekV41MoeGeometry, seed: int, device: Any
+) -> dict[str, Any]:
+    """Replicated router gate weight bf16 ``[E, H]`` and correction bias fp32 ``[E]``."""
+    import torch
+
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    weight = (torch.randn(geometry.num_experts, geometry.hidden_size, generator=gen) * 0.015).to(
+        torch.bfloat16
+    )
+    bias = torch.randn(geometry.num_experts, generator=gen) * 0.05
+    return {
+        "gate_weight": weight.to(device=device).contiguous(),
+        "gate_bias": bias.to(device=device, dtype=torch.float32).contiguous(),
     }
 
 
@@ -210,10 +382,10 @@ def synthetic_expert_checkpoint(
     """
     import torch
 
-    isc1, ws13 = _ref.PROJECTION_SCALARS["fc1"]
-    isc2, ws2 = _ref.PROJECTION_SCALARS["fc2"]
+    isc1, ws13 = PROJECTION_SCALARS["fc1"]
+    isc2, ws2 = PROJECTION_SCALARS["fc2"]
     h, i = geometry.hidden_size, geometry.intermediate_size
-    sf = _ref.SF_VEC
+    sf = SF_VEC
     gen = torch.Generator(device=device).manual_seed(seed)
     out: dict[str, Any] = {}
     for e in range(geometry.num_experts):
@@ -227,11 +399,11 @@ def synthetic_expert_checkpoint(
             out[f"{q}{w}.weight"] = torch.randint(
                 0, 256, (i, h // 2), dtype=torch.uint8, device=device, generator=gen
             )
-            out[f"{q}{w}.weight_scale"] = _ref._random_e4m3_scale_bits((i, h // sf), device, gen)
+            out[f"{q}{w}.weight_scale"] = _random_e4m3_scale_bits((i, h // sf), device, gen)
         out[f"{q}w2.weight"] = torch.randint(
             0, 256, (h, i // 2), dtype=torch.uint8, device=device, generator=gen
         )
-        out[f"{q}w2.weight_scale"] = _ref._random_e4m3_scale_bits((h, i // sf), device, gen)
+        out[f"{q}w2.weight_scale"] = _random_e4m3_scale_bits((h, i // sf), device, gen)
     return out
 
 
@@ -260,7 +432,7 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
 
     case = run.case
     config = case.config
-    geometry = _ref.get_geometry(case.model)
+    geometry = get_geometry(case.model)
     ep_rank, tp_rank = _rank_parallel(config, ctx.rank, ctx.world_size)
     modeling = importlib.import_module(_MODELING_MODULE)
     weights_mod = importlib.import_module(_WEIGHTS_MODULE)
@@ -288,7 +460,7 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
             f"expects {config['local_num_experts']} from {ep_rank * config['local_num_experts']}"
         )
 
-    router = _ref.build_router_weights(geometry=geometry, seed=seeds["router"], device=device)
+    router = build_router_weights(geometry=geometry, seed=seeds["router"], device=device)
     moe.gate_weight.data.copy_(router["gate_weight"])
     moe.gate_bias.data.copy_(router["gate_bias"])
     checkpoint = synthetic_shared_checkpoint(geometry=geometry, seed=seeds["shared"], device=device)
@@ -367,7 +539,7 @@ def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: Any) -> InputPack:
         "all_rank_num_tokens": list(handle.state["all_rank_num_tokens"]),
         "activation_layout": {"x": "bf16_rows"},
         "routing": {"mode": "native_router", "router": "_Moe._route_quant"},
-        "experts_path": _ref.experts_path(num_tokens),
+        "experts_path": experts_path(num_tokens),
     }
     tensors = {"x": x.to(torch.bfloat16).to(ctx.device).contiguous()}
     return InputPack(tensors=tensors, metadata=metadata, seed=seed)

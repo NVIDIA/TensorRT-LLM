@@ -27,25 +27,16 @@ from typing import Any, Mapping
 
 _ADAPTER_PATHS: Mapping[str, str] = {
     "moe_v1": "moduleperf.adapters.moe_v1:MoeV1Adapter",
-    "moe_op": "moduleperf.adapters.moe_op:MoeOpAdapter",
-    "moe_subgraph": "moduleperf.adapters.moe_subgraph:MoeSubgraphAdapter",
-    "moe_module": "moduleperf.adapters.moe_subgraph:MoeV2ModuleAdapter",
+    "moe_module": "moduleperf.adapters.moe_module:MoeV2ModuleAdapter",
     "attention_v1": "moduleperf.adapters.attention_v1:AttentionV1Adapter",
-    "attention_op": "moduleperf.adapters.attention_op:AttentionOpAdapter",
-    "attention_subgraph": "moduleperf.adapters.attention_subgraph:AttentionSubgraphAdapter",
-    "attention_module": "moduleperf.adapters.attention_subgraph:AttentionModuleAdapter",
+    "attention_module": "moduleperf.adapters.attention_module:AttentionModuleAdapter",
 }
 
 _IMPL_TO_ADAPTER: Mapping[tuple[str, str], str] = {
     ("moe", "v1_configurable"): "moe_v1",
-    ("moe", "v2_op"): "moe_op",
-    ("moe", "v2_subgraph"): "moe_subgraph",
     ("moe", "v2_module"): "moe_module",
     ("attention", "v1_gqa"): "attention_v1",
     ("attention", "v1_mla"): "attention_v1",
-    ("attention", "v1_dsa"): "attention_v1",
-    ("attention", "v2_op"): "attention_op",
-    ("attention", "v2_subgraph"): "attention_subgraph",
     ("attention", "v2_module"): "attention_module",
 }
 

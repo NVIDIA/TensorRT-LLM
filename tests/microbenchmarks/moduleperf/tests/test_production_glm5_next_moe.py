@@ -35,7 +35,7 @@ from types import SimpleNamespace
 
 import pytest
 from moduleperf.adapters.base import InputPack, ModuleHandle
-from moduleperf.adapters.moe_subgraph import MoeV2ModuleAdapter, MoeV2SubgraphAdapter
+from moduleperf.adapters.moe_module import MoeV2ModuleAdapter
 from moduleperf.recipes import subgraph
 from moduleperf.recipes.production import glm5_next_moe as recipe
 
@@ -47,8 +47,6 @@ _REPO = Path(__file__).resolve().parents[4]
 _TARGET = _REPO / recipe._TARGET
 _CASES = Path(__file__).resolve().parents[1] / "cases"
 _CSV = _CASES / "smoke_moe_module.csv"
-_SOURCE_CSV = _CASES / "smoke_moe_subgraph.csv"
-_SOURCE_CASE = "moe__glm5_next_router_experts_fp8__tp4_rank0_t4__moe__time"
 _FFN_NAMES = ("GatedWeights", "MoeWeights", "_load_gated", "load_moe", "MoeLayer")
 
 
@@ -237,24 +235,22 @@ def test_production_recipe_is_registered_as_v2_module():
     assert recipe.RECIPE_NAME in subgraph.recipes(module="moe")
 
 
-def test_production_csv_is_the_source_row_on_four_real_ranks():
-    source = next(r for r in _rows(_SOURCE_CSV) if r["case_id"] == _SOURCE_CASE)
+def test_production_csv_row_runs_on_four_real_ranks():
     (row,) = _module_rows()
-    assert list(row) == list(source)
-    assert row["case_id"] == _SOURCE_CASE.replace("__moe__time", "__moe_module__time")
+    assert row["case_id"] == "moe__glm5_next_router_experts_fp8__tp4_rank0_t4__moe_module__time"
     assert (row["impl"], row["recipe"]) == ("v2_module", recipe.RECIPE_NAME)
     assert (row["world_size"], row["simulated_parallel"]) == ("4", "false")
-    same = (
-        "model",
-        "num_tokens",
-        "moe_ep_size",
-        "moe_tp_size",
-        "quant",
-        "dtype",
-        "warmup",
-        "iters",
-    )
-    assert {k: row[k] for k in same} == {k: source[k] for k in same}
+    assert {
+        k: row[k] for k in ("model", "num_tokens", "moe_ep_size", "moe_tp_size", "quant", "dtype")
+    } == {
+        "model": "glm_5_3_flash",
+        "num_tokens": "4",
+        "moe_ep_size": "1",
+        "moe_tp_size": "4",
+        "quant": "FP8_BLOCK_SCALES",
+        "dtype": "bfloat16",
+    }
+    assert (row["warmup"], row["iters"]) == ("3", "12")
 
 
 def test_production_row_specializes_to_tp4_decode_moe():
@@ -269,11 +265,6 @@ def test_production_row_specializes_to_tp4_decode_moe():
     assert case.workload["intermediate_size"] == 2048
     assert (case.workload["num_experts"], case.workload["top_k"]) == (288, 8)
     assert case.provenance["chain"]["production"].endswith("layers.ffn.MoeLayer.partial")
-
-
-def test_v2_subgraph_adapter_rejects_the_production_recipe():
-    with pytest.raises(ValueError, match="impl=v2_module"):
-        MoeV2SubgraphAdapter().validate_row(_row(impl="v2_subgraph"))
 
 
 @pytest.mark.parametrize(

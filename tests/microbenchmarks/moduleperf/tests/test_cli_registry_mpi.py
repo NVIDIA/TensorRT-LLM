@@ -34,37 +34,41 @@ pytestmark = pytest.mark.cpu_only
 def test_registry_imports_all_adapter_stubs_cleanly():
     assert adapter_names() == (
         "attention_module",
-        "attention_op",
-        "attention_subgraph",
         "attention_v1",
         "moe_module",
-        "moe_op",
-        "moe_subgraph",
         "moe_v1",
     )
     for name in adapter_names():
         cls = get_adapter_class(name)
         assert cls.__name__.lower().startswith(("moe", "attention"))
-    assert adapter_name_for_impl("moe", "v2_op") == "moe_op"
-    assert adapter_name_for_impl("attention", "v2_op") == "attention_op"
+    assert adapter_name_for_impl("moe", "v1_configurable") == "moe_v1"
+    assert adapter_name_for_impl("moe", "v2_module") == "moe_module"
+    assert adapter_name_for_impl("attention", "v1_gqa") == "attention_v1"
     assert adapter_name_for_impl("attention", "v1_mla") == "attention_v1"
+    assert adapter_name_for_impl("attention", "v2_module") == "attention_module"
 
 
 def test_smoke_cases_validate_and_expand_without_gpu():
     cases_dir = Path(__file__).resolve().parents[1] / "cases"
-    loaded = load_cases([cases_dir / "smoke_moe.csv", cases_dir / "smoke_attention.csv"])
-    assert len(loaded) == 17
+    loaded = load_cases(
+        [
+            cases_dir / "smoke_moe.csv",
+            cases_dir / "smoke_attention.csv",
+            cases_dir / "smoke_moe_module.csv",
+            cases_dir / "smoke_attention_module.csv",
+        ]
+    )
+    assert len(loaded) == 16
     plan = build_plan(loaded)
-    assert len(plan) == 17
+    assert len(plan) == 16
     payload = dry_run_payload(plan)
-    assert payload["candidate_count"] == 17
+    assert payload["candidate_count"] == 16
     assert {entry["status"] for entry in payload["candidates"]} == {"planned"}
     assert all(entry["candidate_id"].endswith("__time") for entry in payload["candidates"])
     assert {entry["adapter"] for entry in payload["candidates"]} == {
-        "moe_op",
-        "moe_subgraph",
+        "moe_module",
         "moe_v1",
-        "attention_op",
+        "attention_module",
         "attention_v1",
     }
 
@@ -171,22 +175,12 @@ def test_duplicate_case_ids_across_input_files_fail_with_sources(tmp_path):
 
 
 def test_case_id_ci_invocation_selects_one_row_before_world_size_validation(tmp_path, capsys):
-    smoke = Path(__file__).resolve().parents[1] / "cases" / "smoke_moe.csv"
+    smoke = Path(__file__).resolve().parents[1] / "cases" / "smoke_moe_module.csv"
     with open(smoke, newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
     selected = dict(rows[0])
     multi_rank = dict(rows[1])
-    multi_rank.update(
-        {
-            "case_id": "moe__inkling2_router_experts_nvfp4__small_ws4_smoke__moe__time",
-            "world_size": "4",
-            "simulated_parallel": "false",
-            "num_tokens": "64",
-            "per_rank_num_tokens": "[64, 64, 64, 64]",
-            "moe_ep_size": "4",
-            "moe_tp_size": "1",
-        }
-    )
+    assert selected["world_size"] != multi_rank["world_size"]
     case_file = tmp_path / "mixed_world_size.csv"
     with open(case_file, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(MOE_CSV_COLUMNS))
@@ -200,7 +194,7 @@ def test_case_id_ci_invocation_selects_one_row_before_world_size_validation(tmp_
             "--case_id",
             selected["case_id"],
             "--world_size",
-            "1",
+            selected["world_size"],
             "--output_file",
             str(tmp_path / "results.json"),
             "--dry_run",
@@ -218,24 +212,14 @@ def test_case_id_ci_invocation_selects_one_row_before_world_size_validation(tmp_
 def test_subprocess_only_multi_rank_invocation_uses_candidate_group_controller(
     monkeypatch, tmp_path
 ):
-    smoke = Path(__file__).resolve().parents[1] / "cases" / "smoke_moe.csv"
+    smoke = Path(__file__).resolve().parents[1] / "cases" / "smoke_moe_module.csv"
     with open(smoke, newline="", encoding="utf-8") as handle:
         row = next(
             dict(item)
             for item in csv.DictReader(handle)
-            if item["case_id"] == "moe__inkling2_router_experts_nvfp4__ep4_rank0_t64__moe__time"
+            if item["case_id"] == "moe__inkling2_router_experts__small_tep4__moe_module__time"
         )
-    row.update(
-        {
-            "case_id": "moe__inkling2_router_experts_nvfp4__small_ws4_smoke__moe__time",
-            "world_size": "4",
-            "simulated_parallel": "false",
-            "num_tokens": "64",
-            "per_rank_num_tokens": "[64, 64, 64, 64]",
-            "moe_ep_size": "4",
-            "moe_tp_size": "1",
-        }
-    )
+    assert (row["world_size"], row["isolation"] or "subprocess") == ("4", "subprocess")
     case_file = tmp_path / "ws4.csv"
     with open(case_file, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(MOE_CSV_COLUMNS))

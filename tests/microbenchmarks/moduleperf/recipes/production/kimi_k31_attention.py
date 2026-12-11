@@ -48,10 +48,9 @@ import importlib
 import inspect
 from typing import Any, Mapping
 
-from .. import v2_kimi_k31_attention as op_recipe
 from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
 
-MODEL = op_recipe.MODEL
+MODEL = "kimi_k31_pro_mxfp4__sm_10x__default"
 _PACKAGE = "tensorrt_llm._torch.modeling_v2.models.kimi_k31"
 _TARGET = f"{_PACKAGE}.{MODEL}"
 LAYER_IDX = 0
@@ -76,7 +75,41 @@ RECIPE = register(
     )
 )
 
-GEOMETRY: Mapping[str, Any] = op_recipe.GEOMETRY
+#: One TP1 rank of the production model (routing.py _SHAPE, config.py DSA_INDEXER, dsa_attention.py).
+GEOMETRY: Mapping[str, Any] = {
+    "num_heads": 128,  # padded_attention_heads(96) at TP1
+    "num_kv_heads": 1,
+    "head_dim": 576,  # kv_lora_rank + qk_rope_head_dim
+    "v_head_dim": 512,  # kv_lora_rank
+    "hidden_size": 7168,
+    "q_lora_rank": 1536,
+    "kv_lora_rank": 512,
+    "qk_nope_head_dim": 128,
+    "qk_rope_head_dim": 64,
+    "index_n_heads": 32,
+    "index_head_dim": 128,
+    "index_topk": 2048,
+    "tokens_per_block": 64,
+    "indices_block_size": 1,
+    "q_scaling": 1.0,
+}
+
+#: ``GEOMETRY`` keys a row must state exactly.
+_EXACT = (
+    "num_heads",
+    "num_kv_heads",
+    "head_dim",
+    "v_head_dim",
+    "hidden_size",
+    "q_lora_rank",
+    "kv_lora_rank",
+    "qk_nope_head_dim",
+    "qk_rope_head_dim",
+    "index_n_heads",
+    "index_head_dim",
+    "index_topk",
+    "tokens_per_block",
+)
 
 #: The one-layer K3.1 text config (layer 1, 1-indexed, is the DSA MLA layer).
 TEXT_CONFIG: Mapping[str, Any] = {
@@ -126,16 +159,52 @@ _CUSTOM_OP_CALLS = ("k31_mla_dsa_proj(", "mla_dsa_attn_inplace(")
 
 
 def validate(case: Any) -> None:
-    """Accept the op recipe's generation rows (TP1 rank of the general target)."""
-    op_recipe.validate(case)
+    """Accept generation rows that state the production TP1-rank geometry of the general target."""
+    if case.model != MODEL:
+        raise ValueError(f"{RECIPE.name} requires model={MODEL}, got {case.model!r}")
+    if case.phase != "generation":
+        raise ValueError(f"{RECIPE.name} times the decode path; phase must be generation")
+    if case.world_size != 1:
+        raise ValueError(f"{RECIPE.name} runs one rank's heads with world_size=1")
+    for key in _EXACT:
+        got = case_value(case, key)
+        if got != GEOMETRY[key]:
+            raise ValueError(
+                f"{RECIPE.name} requires {key}={GEOMETRY[key]} (TP1 rank), got {got!r}"
+            )
+    if case_value(case, "predicted_tokens_per_seq") != 1:
+        raise ValueError(f"{RECIPE.name} decodes one token per request")
+    if int(case_value(case, "num_cached_tokens") or 0) < GEOMETRY["index_topk"]:
+        raise ValueError(
+            f"{RECIPE.name} needs num_cached_tokens >= {GEOMETRY['index_topk']} so the indexer "
+            "selects the top-k (shorter rows take the identity table and skip the indexer)"
+        )
+    if case_value(case, "kv_cache_dtype") not in (None, "fp8"):
+        raise ValueError(f"{RECIPE.name} uses the target's FP8 latent KV cache")
     if case_value(case, "dtype") not in (None, "bfloat16"):
         raise ValueError(f"{RECIPE.name} runs the BF16 attention projections; dtype=bfloat16")
 
 
 def step_plan(case: Any) -> dict[str, Any]:
     """Host-side shape of the decode step and its KV cache (CPU-only)."""
-    plan = op_recipe.step_plan(case)
-    tpb = GEOMETRY["tokens_per_block"]
+    g = GEOMETRY
+    batch = int(case_value(case, "batch_size"))
+    kv_len = int(case_value(case, "num_cached_tokens")) + 1
+    tpb = g["tokens_per_block"]
+    pages_per_request = -(-kv_len // tpb)
+    max_context_len = -(-kv_len // 256) * 256  # logits row stride (whole 256-key splits)
+    plan = {
+        "batch": batch,
+        "rows": batch,
+        "kv_len": kv_len,
+        "pages_per_request": pages_per_request,
+        "num_pages": batch * pages_per_request,
+        "max_context_len": max_context_len,
+        "max_seq_len": kv_len,
+        "stride_factor": tpb,  # page_index_scale 1 * tokens_per_block
+        "layer_id": 0,
+        "bmm1": g["qk_nope_head_dim"] + g["qk_rope_head_dim"],
+    }
     plan["cached_tokens"] = plan["kv_len"] - 1
     # Room for the step's pages on top of the requests' history (the hybrid pool places well
     # under max_tokens, see test_modeling_v2_dsa_indexer.create_dsa_cache_manager).
@@ -216,9 +285,8 @@ def build(run: Any, ctx: Any) -> Any:
     from tensorrt_llm.models.modeling_utils import QuantConfig
     from tensorrt_llm.quantization.mode import QuantAlgo
 
-    from ...adapters.attention_subgraph import weight_seed
+    from ...adapters.attention_module import torch_device, weight_seed
     from ...adapters.base import ModuleHandle
-    from ..v2_thop_attention import _torch_device
 
     target = importlib.import_module(f"{_TARGET}.modeling")
     loader = importlib.import_module(f"{_TARGET}.weights")
@@ -227,7 +295,7 @@ def build(run: Any, ctx: Any) -> Any:
     check_composition(target, graph_ops)
     hooks = target.KimiK31ForConditionalGeneration.runtime_hooks
 
-    device = _torch_device(torch, ctx.device)
+    device = torch_device(torch, ctx.device)
     torch.cuda.set_device(device)
     plan = step_plan(run.case)
     batch, kv_len = plan["batch"], plan["kv_len"]
@@ -358,7 +426,7 @@ def build(run: Any, ctx: Any) -> Any:
 def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     import torch
 
-    from ...adapters.attention_subgraph import inputs_seed
+    from ...adapters.attention_module import inputs_seed
     from ...adapters.base import InputPack
 
     s = handle.state

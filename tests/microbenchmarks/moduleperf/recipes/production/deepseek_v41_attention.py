@@ -57,7 +57,47 @@ import types
 from typing import Any
 
 from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
-from ..v2_deepseek_v41_attention import _EXACT, GEOMETRY, MODEL
+
+MODEL = "flash_nvfp4__sm_103__dep"
+
+#: One attention-DP rank of the production model (config.py / limits.py / routing.py).
+GEOMETRY: dict[str, Any] = {
+    "num_heads": 64,
+    "num_kv_heads": 1,
+    "head_dim": 512,
+    "v_head_dim": 512,
+    "hidden_size": 5120,
+    "q_lora_rank": 1280,
+    "kv_lora_rank": 448,
+    "qk_nope_head_dim": 448,
+    "qk_rope_head_dim": 64,
+    "o_lora_rank": 1024,
+    "o_groups": 8,
+    "index_n_heads": 32,
+    "index_head_dim": 128,
+    "index_topk": 512,
+    "tokens_per_block": 128,
+    "sliding_window": 128,
+    "ratio": 2,
+    "layer_id": 2,
+}
+
+#: ``GEOMETRY`` keys a row must state exactly.
+_EXACT = (
+    "num_heads",
+    "num_kv_heads",
+    "head_dim",
+    "v_head_dim",
+    "hidden_size",
+    "q_lora_rank",
+    "kv_lora_rank",
+    "qk_nope_head_dim",
+    "qk_rope_head_dim",
+    "index_n_heads",
+    "index_head_dim",
+    "index_topk",
+    "tokens_per_block",
+)
 
 PRODUCTION = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep"
 CONFIG_JSON = (
@@ -271,12 +311,11 @@ def build(run: Any, ctx: Any) -> Any:
     from tensorrt_llm._torch.utils import AuxStreamType
     from tensorrt_llm.mapping import Mapping
 
-    from ...adapters.attention_subgraph import weight_seed
+    from ...adapters.attention_module import torch_device, weight_seed
     from ...adapters.base import ModuleHandle
-    from ..v2_thop_attention import _torch_device
 
     prod = _production()
-    device = _torch_device(torch, ctx.device)
+    device = torch_device(torch, ctx.device)
     cfg = text_config()
     mapping = Mapping(world_size=1, tp_size=1, rank=0, enable_attention_dp=True)
     attn = prod.attention._Attention(cfg, LAYER, mapping).to(device)
@@ -361,7 +400,7 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     from tensorrt_llm._torch.metadata import KVCacheParams
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 
-    from ...adapters.attention_subgraph import inputs_seed
+    from ...adapters.attention_module import inputs_seed
     from ...adapters.base import InputPack
 
     s, case = handle.state, run.case

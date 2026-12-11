@@ -25,7 +25,7 @@ from typing import NamedTuple
 
 import pytest
 from moduleperf.adapters.base import InputPack, ModuleHandle
-from moduleperf.adapters.moe_subgraph import MoeV2ModuleAdapter, MoeV2SubgraphAdapter, _impl
+from moduleperf.adapters.moe_module import MoeV2ModuleAdapter, _impl
 from moduleperf.recipes.production import kimi_k31_helix8_moe as recipe
 from moduleperf.recipes.subgraph import get_recipe, recipes
 from moduleperf.runner.report import registered_stages
@@ -89,11 +89,6 @@ def test_case_csv_validates_and_specializes(case_id, cuda_graph):
     assert list(case.provenance["chain"]["excluded"]) == []
     assert registered_stages(case) == list(_STAGES)
     assert run.case is case
-
-
-def test_v2_subgraph_adapter_rejects_the_production_recipe():
-    with pytest.raises(ValueError, match="impl=v2_module"):
-        MoeV2SubgraphAdapter().validate_row(_row(impl="v2_subgraph"))
 
 
 @pytest.mark.parametrize(

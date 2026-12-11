@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 from moduleperf.adapters.base import InputPack, ModuleHandle
-from moduleperf.adapters.moe_subgraph import MoeV2ModuleAdapter
+from moduleperf.adapters.moe_module import MoeV2ModuleAdapter
 from moduleperf.recipes.production import minimax_m3_1_flash_moe as recipe
 from moduleperf.recipes.subgraph import ChainStage, get_recipe
 from moduleperf.runner.report import registered_stages

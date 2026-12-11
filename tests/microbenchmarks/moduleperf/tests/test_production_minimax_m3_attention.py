@@ -25,7 +25,7 @@ import types
 from pathlib import Path
 
 import pytest
-from moduleperf.adapters import attention_subgraph as dispatch
+from moduleperf.adapters import attention_module as dispatch
 from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.adapters.registry import create_adapter_for_impl
 from moduleperf.recipes import subgraph
@@ -36,7 +36,6 @@ pytestmark = pytest.mark.cpu_only
 
 ROOT = Path(__file__).resolve().parents[1]
 CSV_PATH = ROOT / "cases" / "smoke_attention_module.csv"
-SUBGRAPH_CSV = ROOT / "cases" / "smoke_attention_subgraph.csv"
 
 
 def _row(**overrides: str) -> dict[str, str]:
@@ -78,24 +77,20 @@ def test_lookup_is_cpu_only():
     subprocess.run([sys.executable, "-c", code], cwd=ROOT.parent, check=True)
 
 
-def test_csv_header_and_shapes_match_the_subgraph_row():
+def test_csv_header_and_row_identity():
     from moduleperf.specs import ATTENTION_CSV_COLUMNS
 
     with CSV_PATH.open(newline="") as handle:
         assert tuple(next(csv.reader(handle))) == tuple(ATTENTION_CSV_COLUMNS)
-    with SUBGRAPH_CSV.open(newline="") as handle:
-        base = next(r for r in csv.DictReader(handle) if r["recipe"] == "minimax_m3_sparse_decode")
     row = _row()
-    assert row["case_id"] == base["case_id"].replace("v2_subgraph", "v2_module")
+    assert (
+        row["case_id"] == "attention__v2_module__minimax_m3_sparse_decode_b8_kv8k__generation__time"
+    )
     assert (row["impl"], row["recipe"], row["world_size"]) == (
         "v2_module",
         m3.RECIPE.name,
         "1",
     )
-    skip = {"case_id", "impl", "recipe", "notes"}
-    assert {k: v for k, v in row.items() if k not in skip} == {
-        k: v for k, v in base.items() if k not in skip
-    }
 
 
 def test_v2_module_row_validates_and_reports_production_stages():
@@ -106,11 +101,6 @@ def test_v2_module_row_validates_and_reports_production_stages():
     assert tuple(case.provenance["stages"]) == m3.RECIPE.stages
     assert case.provenance["weight_semantics"] == "production_loader_synthetic"
     assert registered_stages(case) == list(m3.RECIPE.stages)
-
-
-def test_v2_subgraph_adapter_rejects_the_production_recipe():
-    with pytest.raises(ValueError, match="impl=v2_module"):
-        dispatch.AttentionSubgraphAdapter().validate_row(_row(impl="v2_subgraph"))
 
 
 @pytest.mark.parametrize(

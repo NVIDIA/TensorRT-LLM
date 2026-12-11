@@ -221,25 +221,13 @@ def test_mla_context_and_non_yarn_rows_are_pruned_not_dropped():
     assert "v1_mla_requires_yarn_rope_recipe" in next(iter(adapter.expand(no_yarn))).prune_reason
 
 
-def test_v1_dsa_is_schema_valid_but_always_pruned_as_out_of_scope():
+@pytest.mark.parametrize("column", ["index_n_heads", "index_head_dim", "index_topk"])
+def test_sparse_indexer_columns_are_rejected_by_v1_routes(column):
     adapter = AttentionV1Adapter()
-    row = _row(
-        case_id="attention__v1_dsa__unit_ctx__context__time",
-        impl="v1_dsa",
-        model="unit_dsa",
-        attention_family="dsa",
-        hidden_size="1024",
-        q_lora_rank="1536",
-        kv_lora_rank="512",
-        qk_nope_head_dim="128",
-        qk_rope_head_dim="64",
-        index_n_heads="8",
-        index_head_dim="128",
-        index_topk="64",
-    )
-    case = adapter.validate_row(row)
-    run = next(iter(adapter.expand(case)))
-    assert run.prune_reason == ("v1_dsa_out_of_scope_requires_full_mla_module_indexer_and_deepgemm")
+    with pytest.raises(ValueError, match=f"{column} is not applicable to v1_gqa"):
+        adapter.validate_row(_row(**{column: "8"}))
+    with pytest.raises(ValueError, match=f"{column} is DSA-only and is not supported by v1_mla"):
+        adapter.validate_row(_mla_row(**{column: "8"}))
 
 
 @pytest.mark.parametrize(
