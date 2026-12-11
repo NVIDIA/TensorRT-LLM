@@ -382,6 +382,9 @@ _ENGRAM_CONTEXT_MIN_TOKENS = 256
 # MoE calls of up to this many rows (decode sizes, where the 8-row FC2 cubin tiles run in rounds) take the CuTe DSL
 # FC2 (MoEDecodeOptions.cute_fc2_rows).
 _MOE_CUTE_FC2_ROWS = 16
+# On SM103, native low-M tcgen05 FC1/FC2 kernels serve un-finalized attention-TP MoE calls up to this many rows
+# (MoEDecodeOptions.sm103_lowm_moe_rows).
+_MOE_SM103_LOWM_ROWS = 48
 
 
 @dataclass(frozen=True)
@@ -1212,6 +1215,16 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         eager_on_graph(apply)(residual)
         return residual
 
+    def _can_skip_attn_bf16(self, attn_metadata, kwargs: dict) -> bool:
+        """Whether SWA/REUSE attention consumes only ``hidden_states_mxfp8`` (safe to omit BF16)."""
+        return (
+            getattr(attn_metadata, "num_ctx_tokens", None) == 0
+            and kwargs.get("row_split") is None
+            and kwargs.get("live_rows") is None
+            and not is_in_breakable_cuda_graph()
+            and self.self_attn.layer.mode in (CSA2Mode.SWA, CSA2Mode.REUSE)
+        )
+
     def _mhc_split(
         self,
         num_tokens: int,
@@ -1410,6 +1423,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # The entry boundary (split or single-pass) also emits the MXFP8 input of the fused
         # query/SWA projection.
         layer_input_mxfp8 = None
+        skip_bf16 = False
         if split:
             entry_allreduce = None
             x_prev = None
@@ -1424,6 +1438,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 else:
                     x_prev = hc_state.reduced_x_prev()
             mxfp8 = self.self_attn.takes_mxfp8_input_for(residual.shape[0])
+            skip_bf16 = mxfp8 and self._can_skip_attn_bf16(attn_metadata, kwargs)
             boundary = self.hc_attn.split_hc_lagged(
                 x_prev,
                 residual,
@@ -1436,6 +1451,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 events=self._mhc_attn_events,
                 allreduce=entry_allreduce,
                 mxfp8=mxfp8,
+                skip_bf16=skip_bf16,
                 # The split FFN boundary reads these coefficients after its dependency wait.
                 coefficients_release_after_wait=ffn_split,
                 # The attention's o_b projection then reads its weights from L2.
@@ -1448,6 +1464,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             # Previous layer's post update + this boundary in one fused pair; `residual`
             # becomes the materialized stream that this layer's post_mapping needs.
             mxfp8 = self.self_attn.takes_mxfp8_input_for(residual.shape[0])
+            skip_bf16 = mxfp8 and self._can_skip_attn_bf16(attn_metadata, kwargs)
             boundary = self.hc_attn.fused_hc_lagged(
                 hc_state.reduced_x_prev(),
                 residual,
@@ -1457,6 +1474,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 norm_weight=self.input_layernorm.weight,
                 norm_eps=self.input_layernorm.variance_epsilon,
                 mxfp8=mxfp8,
+                skip_bf16=skip_bf16,
             )
             residual, attn_pre, post_mix, comb_mix, layer_input = boundary[:5]
             if mxfp8 and boundary[5] is not None:
@@ -1467,6 +1485,11 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 pre_mix,
                 norm_weight=self.input_layernorm.weight,
                 norm_eps=self.input_layernorm.variance_epsilon,
+            )
+        if skip_bf16:
+            assert attn_metadata.num_ctx_tokens == 0, (
+                "skip_bf16 passes a stale BF16 layer_input and is only safe when "
+                "attn_metadata.num_ctx_tokens == 0"
             )
         capture_done = None
         if capture_rows is not None:
@@ -1675,6 +1698,9 @@ class DeepseekV41Model(DeepseekV4Model):
             MoEDecodeOptions.of(model_config.extra_attrs),
             cute_fc2_rows=0 if get_sm_version() == 107 and not sm107_moe else _MOE_CUTE_FC2_ROWS,
             one_cluster_route=True,
+            sm103_lowm_moe_rows=_MOE_SM103_LOWM_ROWS,
+            sm103_lowm_route_quant=True,
+            sm103_fast_shared_fc1=True,
         )
         # Batch-1 attention-TP workers split each MoE call's experts over the two EP ranks.
         model_config.extra_attrs["moe_dynamic_ep"] = True
@@ -2019,6 +2045,7 @@ class DeepseekV41Model(DeepseekV4Model):
             max_seq_len=getattr(attn_metadata.kv_cache_manager, "max_seq_len", None),
             padded_num_tokens=padded_num_tokens,
             **({"token_mask": token_mask[:real_num_tokens]} if token_mask is not None else {}),
+            **({} if refresh else {"graph_shape": getattr(attn_metadata, "is_cuda_graph", False)}),
         )
         if not refresh and self._engram_adp_exchange is not None:
             # The forward's first exchanged lookup sends every layer's rows in one launch.

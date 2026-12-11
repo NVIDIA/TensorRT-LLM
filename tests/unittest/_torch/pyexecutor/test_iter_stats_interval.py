@@ -404,7 +404,10 @@ def _kv_update_fake(kv_interval: int):
     fake.resource_manager.resource_managers.get.return_value = kv_cache_manager
     fake._kv_iter_stats_interval = kv_interval
     fake._last_kv_iter_stats_fetch_iter = None
+    from tensorrt_llm._torch.pyexecutor.py_executor import _GpuMemUsageSampler
+
     fake._is_stats_dummy_request = PyExecutor._is_stats_dummy_request
+    fake._gpu_mem_usage_sampler = _GpuMemUsageSampler()
     return fake, kv_cache_manager
 
 

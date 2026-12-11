@@ -50,10 +50,13 @@ from ..disaggregated_params import DisaggregatedParams
 from ..executor import (DetokenizedGenerationResultBase, GenerationExecutor,
                         GenerationResult, IterationResult, LoRARequest,
                         PostprocWorkerConfig, PromptAdapterRequest)
-from ..executor.postproc_worker import PostprocParams
-from ..executor.postprocessor_hook import (PostProcessorHook,
-                                           load_post_processor_hook)
-from ..executor.request import DEFAULT_REQUEST_PRIORITY
+from ..executor._load_balance_env import (LAUNCH_QUEUES_ENV,
+                                          configure_moe_launch_queues)
+from ..executor.mpi_session import MpiPoolSession, external_mpi_comm_available
+from ..executor.request import DEFAULT_REQUEST_PRIORITY, PostprocParams
+from ..executor.startup_checks import (check_architecture_registered,
+                                       check_quantization_compute_capability,
+                                       check_visible_gpus)
 from ..executor.utils import (RequestError, create_mpi_comm_session,
                               get_spawn_proxy_process_env)
 from ..inputs import (GenerationInputs, PromptInputs, TokensPrompt,
@@ -65,17 +68,14 @@ from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
 from ..logger import logger
 from ..sampling_params import LogitsProcessor, SamplingParams
 from ..scheduling_params import SchedulingParams
-from ._load_balance_env import LAUNCH_QUEUES_ENV, configure_moe_launch_queues
+from .engine_client.postprocessor_hook import (PostProcessorHook,
+                                               load_post_processor_hook)
 from .llm_args import (ENCODER_RUNNER_MANAGED_INPUTS,
                        TORCH_LLMARGS_EXPLICIT_DOCSTRING,
                        TORCH_LLMARGS_REMOVED_ARGS, ExecutorMemoryType,
                        MoeConfig, RuntimeMemoryStatus, TorchLlmArgs,
                        validate_token_encoder_bucket_config)
 from .llm_utils import CachedModelLoader, KvCacheRetentionConfig, ModelLoader
-from .mpi_session import MpiPoolSession, external_mpi_comm_available
-from .startup_checks import (check_architecture_registered,
-                             check_quantization_compute_capability,
-                             check_visible_gpus)
 from .thinking_budget import add_thinking_budget_logits_processor
 from .tokenizer import TokenizerBase
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
@@ -425,6 +425,10 @@ class BaseLLM:
     """The base class for all LLM classes.
     """
 
+    _is_attached_frontend: bool = False
+    _is_remote_engine_frontend: bool = False
+    _tokenizer_dir: Optional[Path] = None
+
     def __init__(self,
                  model: Union[str, Path],
                  tokenizer: Optional[Union[str, Path, TokenizerBase,
@@ -456,6 +460,35 @@ class BaseLLM:
             # Rebalance validation and launch-queue setup read process state.
             # Apply caller overrides before either one observes that state.
             self._process_env_overrides(env_overrides)
+            # Resolve remote/attached frontend mode immediately after applying
+            # env_overrides so TorchLlmArgs validators do not probe local GPUs
+            # via torch.cuda.device_count() on CPU-only remote frontends.
+            attach_env = os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
+            endpoint_env = os.getenv("TLLM_ENGINE_ENDPOINT")
+            if attach_env and endpoint_env is not None:
+                raise ValueError(
+                    "TLLM_EXECUTOR_ATTACH_INFO and TLLM_ENGINE_ENDPOINT cannot "
+                    "be set at the same time.")
+            self._is_remote_engine_frontend = endpoint_env is not None
+            self._is_attached_frontend = bool(
+                attach_env) or self._is_remote_engine_frontend
+            if self._is_remote_engine_frontend:
+                from .engine_client.grpc_proxy import validate_engine_endpoint
+
+                # Reject a malformed endpoint before any tokenizer or model download.
+                validate_engine_endpoint(endpoint_env)
+            if self._is_remote_engine_frontend and kwargs.get(
+                    "gpus_per_node") is None:
+                # Always set it to the whole parallel world so validation never probes
+                # GPUs; invalid sizes are still rejected by the args validators.
+                try:
+                    world_size = (
+                        int(tensor_parallel_size) *
+                        int(kwargs.get("pipeline_parallel_size") or 1) *
+                        int(kwargs.get("context_parallel_size") or 1))
+                except (TypeError, ValueError):
+                    world_size = 1
+                kwargs["gpus_per_node"] = max(1, world_size)
             if kwargs.get("backend") == "pytorch":
                 # This must precede TorchLlmArgs validators and GPU probes.
                 moe_config = kwargs.get("moe_config")
@@ -551,10 +584,9 @@ class BaseLLM:
             load_post_processor_hook(_post_processor_path)
             if _post_processor_path else None)
 
-        # Attached serving frontends connect to an already-running worker:
-        # they must not spawn an MPI session (see GenerationExecutor.create).
-        self._is_attached_frontend = os.getenv(
-            "TLLM_EXECUTOR_ATTACH_INFO") is not None
+        # Attached serving frontends and external gRPC engine frontends connect
+        # to an already-running engine: they must not spawn an MPI session or
+        # probe local GPUs (see GenerationExecutor.create).
         if self.args.parallel_config.is_multi_gpu and not self._is_attached_frontend:
             if os.getenv("RAY_LOCAL_WORLD_SIZE") is None:
                 # An LLM that creates its own MPI pool spawns every rank on this
@@ -587,6 +619,32 @@ class BaseLLM:
             self._encoder_executor = None
 
             self._hf_model_dir: Optional[Path] = None
+            tok_raw = (str(tokenizer).strip() if isinstance(
+                tokenizer, (str, Path)) else "")
+            self._tokenizer_dir: Optional[Path] = (Path(tok_raw)
+                                                   if tok_raw else None)
+            if (self._is_remote_engine_frontend
+                    and self._tokenizer_dir is not None
+                    and not self._tokenizer_dir.is_dir() and "/" in tok_raw
+                    and not tok_raw.startswith((".", "/"))):
+                try:
+                    from .llm_utils import _REMOTE_METADATA_PATTERNS
+                    from .utils import download_hf_partial
+                    tok_patterns = list(_REMOTE_METADATA_PATTERNS)
+                    if self.args.trust_remote_code:
+                        tok_patterns.append("*.py")
+                    tok_rev = self.args.tokenizer_revision or self.args.revision
+                    cached_tok_dir = download_hf_partial(
+                        tok_raw,
+                        allow_patterns=tok_patterns,
+                        revision=tok_rev,
+                    )
+                    if cached_tok_dir.is_dir():
+                        self._tokenizer_dir = cached_tok_dir
+                except Exception as exc:
+                    logger.warning(
+                        f"Failed to download tokenizer metadata for {tok_raw!r}: {exc}"
+                    )
             self._hf_model_config = None
             # The EOS token id or ids config.json names, for a tokenizer and
             # a generation_config.json that name none.
@@ -1644,7 +1702,7 @@ class BaseLLM:
             timeout (float, optional): Max wait time in seconds when retrieving stats from queue. Defaults to 2.
 
         Returns:
-            tensorrt_llm.executor.result.IterationResult: An async iterable object containing runtime stats.
+            tensorrt_llm.llmapi.engine_client.result.IterationResult: An async iterable object containing runtime stats.
         """
         if self._encode_only:
             raise RuntimeError(
@@ -1697,7 +1755,7 @@ class BaseLLM:
             timeout (float, optional): Max wait time in seconds when retrieving events from queue. Defaults to 2.
 
         Returns:
-            tensorrt_llm.executor.result.IterationResult: An async iterable object containing runtime events.
+            tensorrt_llm.llmapi.engine_client.result.IterationResult: An async iterable object containing runtime events.
         """
         if self._encode_only:
             raise RuntimeError(
@@ -1776,7 +1834,9 @@ class BaseLLM:
         if sampling_params._stream_interval is None:
             sampling_params._stream_interval = getattr(self.args,
                                                        "stream_interval", 1)
-        sampling_params.return_perf_metrics = sampling_params.return_perf_metrics or self.args.return_perf_metrics
+        if not sampling_params.return_perf_metrics and self.args.return_perf_metrics:
+            sampling_params.return_perf_metrics = True
+            sampling_params._return_perf_metrics_from_llm_args = True
         return sampling_params
 
     def _get_decoder_prompt_token_ids(
@@ -1873,6 +1933,10 @@ class BaseLLM:
 
     def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
                          is_gen_only: bool) -> None:
+        if self._is_remote_engine_frontend:
+            # The frontend's own limits describe no engine; the gRPC proxy
+            # validates each request against the engine's capabilities.
+            return
 
         # Check prompt length against max_num_tokens to filter illegal requests.
         # Skip check for gen-only requests.
@@ -1896,7 +1960,8 @@ class BaseLLM:
         model_loader = CachedModelLoader(
             self.args,
             mpi_session=self.mpi_session,
-            is_attached_frontend=self._is_attached_frontend)
+            is_attached_frontend=self._is_attached_frontend,
+            metadata_only_download=self._is_remote_engine_frontend)
         self._hf_model_dir = model_loader()
 
     def _try_load_tokenizer(self) -> Optional[TokenizerBase]:
@@ -1907,6 +1972,9 @@ class BaseLLM:
             assert isinstance(self.args.tokenizer, TokenizerBase)
             return self.args.tokenizer
 
+        model_source = self._hf_model_dir if (
+            self._is_remote_engine_frontend
+            and self._hf_model_dir is not None) else self.args.model
         # TODO smor- need to refine what is the desired behavior if lora is enabled
         # in terms of the tokenizer initialization process
         if (hasattr(self.args, "backend") and self.args.backend == "pytorch"
@@ -1920,15 +1988,15 @@ class BaseLLM:
                         trust_remote_code=self.args.trust_remote_code,
                         use_fast=self.args.tokenizer_mode != 'slow')
                     if tokenizer is None:
-                        tokenizer_path = self.args.model
+                        tokenizer_path = model_source
                     else:
                         return tokenizer
                 except Exception:
-                    tokenizer_path = self.args.model
+                    tokenizer_path = model_source
             else:
-                tokenizer_path = self.args.model
+                tokenizer_path = model_source
         else:
-            tokenizer_path = self.args.model
+            tokenizer_path = model_source
         return ModelLoader.load_hf_tokenizer(
             tokenizer_path,
             trust_remote_code=self.args.trust_remote_code,
@@ -1947,7 +2015,10 @@ class BaseLLM:
 
     def _try_load_generation_config(
             self) -> Optional[transformers.GenerationConfig]:
-        return ModelLoader.load_hf_generation_config(self.args.model)
+        model_source = self._hf_model_dir if (
+            self._is_remote_engine_frontend
+            and self._hf_model_dir is not None) else self.args.model
+        return ModelLoader.load_hf_generation_config(model_source)
 
     def _try_load_generation_config_explicit_values(self) -> dict[str, Any]:
         if self.args.backend != "pytorch" or self.args.generation_config != "auto":
@@ -1957,6 +2028,9 @@ class BaseLLM:
 
     def _try_load_hf_model_config(
             self) -> Optional[transformers.PretrainedConfig]:
+        model_source = self._hf_model_dir if (
+            self._is_remote_engine_frontend
+            and self._hf_model_dir is not None) else self.args.model
         kwargs = {}
         # A Mistral-Large-4 checkpoint keeps its config in params.json, which
         # the Mistral-native format reads; every other checkpoint keeps the HF
@@ -1966,10 +2040,10 @@ class BaseLLM:
                                  CheckpointFormat.MISTRAL_LARGE_3):
             from .._torch.models.checkpoints.mistral.config_loader import \
                 is_mistral_large4_checkpoint
-            if is_mistral_large4_checkpoint(self.args.model):
+            if is_mistral_large4_checkpoint(model_source):
                 kwargs["checkpoint_format"] = checkpoint_format
         return ModelLoader.load_hf_model_config(
-            self.args.model,
+            model_source,
             trust_remote_code=self.args.trust_remote_code,
             **kwargs)
 
@@ -2429,9 +2503,12 @@ class _TorchLLM(BaseLLM):
         self._generation_config_explicit_values = self._try_load_generation_config_explicit_values(
         )
         # The checkpoint's quantization config is merged by now; fail before
-        # any worker loads weights.
-        check_quantization_compute_capability(self.args)
-        check_architecture_registered(self.args, self._hf_model_config)
+        # any worker loads weights. Skip local GPU / TRT-LLM model-registry
+        # checks when attaching to an external trtllm.engine.v1 server, which
+        # may run on a different host/GPU and serve custom architectures.
+        if not self._is_remote_engine_frontend:
+            check_quantization_compute_capability(self.args)
+            check_architecture_registered(self.args, self._hf_model_config)
 
         # Multimodal special handling:
         # 1. Default load_tokenizer may fail because MM has different tokenizer configuration. Hence we initialize it inside input processor
@@ -2457,6 +2534,9 @@ class _TorchLLM(BaseLLM):
         self._encode_only = (self.args.encode_only is True)
 
         if self._encode_only:
+            if self._is_remote_engine_frontend:
+                raise ValueError("encode_only=True is not supported with "
+                                 "TLLM_ENGINE_ENDPOINT.")
             # Create ONLY the EncoderExecutor — skip decoder infrastructure.
             from tensorrt_llm._torch.pyexecutor.py_executor_creator import \
                 create_encoder_executor
@@ -2500,6 +2580,7 @@ class _TorchLLM(BaseLLM):
             is_llm_executor=True,
             hf_model_dir=self._hf_model_dir,
             tokenizer=self.tokenizer,
+            tokenizer_dir=self._tokenizer_dir,
             llm_args=self.args)
 
     def _validate_args_for_torch_backend(self, kwargs: dict) -> None:

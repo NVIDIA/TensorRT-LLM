@@ -29,7 +29,6 @@ from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import enable_parent_moe_graph
 from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     ResourceManager,
     ResourceManagerType,
@@ -387,11 +386,19 @@ class DecoderWarmup:
         )
         # Warm here, not in AllReduce.__init__, to scope it to the LLM executor's graph capture.
         warmup_named_allreduce_topologies(self.model)
+        # A model's sparse attention warmup scope (RuntimeHooks.sparse_attention.warmup_scope) closes after the timed
+        # warmup: what it runs on exit is not one of the warmup timer's phases.
+        sparse_classes = runtime_hooks_of(self.model).sparse_attention
+        if sparse_classes is not None and sparse_classes.warmup_scope is not None:
+            scope = sparse_classes.warmup_scope(self)
+        else:
+            scope = contextlib.nullcontext()
         # Retain a partial summary when a phase raises. The memory-profiling warmup is
         # KernelBuilder's build mode: as calls reach new shapes, ops build their kernels on
         # worker processes before they go on, and the workers stop when the pass ends.
         try:
             with (
+                scope,
                 self._warmup_timer,
                 KernelBuilder.get().warmup_pass(self._warmup_timer.purpose),
             ):
@@ -528,7 +535,7 @@ class DecoderWarmup:
             self._context_warmups_supported
             and not self.mapping.has_cp_helix()
             and self.guided_decoder is None
-            and not isinstance(kv_cache_manager, MambaHybridCacheManager)
+            and not kv_cache_manager.keeps_recurrent_state
         )
         # Helix ranks on a disaggregated generation server and decode-only
         # workers never run a context batch, so every phase below warms up
@@ -547,7 +554,7 @@ class DecoderWarmup:
             and not generation_only
             # Aggregated Helix warms prefill in the autotuner warmup instead.
             and not self.mapping.has_cp_helix()
-            and not isinstance(kv_cache_manager, MambaHybridCacheManager)
+            and not kv_cache_manager.keeps_recurrent_state
         )
 
         log_mem_snapshot("warmup/before_warmup")
@@ -627,10 +634,10 @@ class DecoderWarmup:
             log_mem_snapshot("warmup/after_autotuner")
             # Pre-JIT Mamba SSD multi-seq + HAS_INITSTATES=True Triton kernels
             # for Mamba hybrid models. Runs regardless of enable_autotuner,
-            # since MambaHybridCacheManager skips _general_warmup and the
-            # default autotuner shape is single-seq / no-initstates. Safe
-            # no-op for non-Mamba models. It runs context requests, which a
-            # generation-only worker never serves.
+            # since a cache that keeps recurrent state skips _general_warmup
+            # and the default autotuner shape is single-seq / no-initstates.
+            # Safe no-op for non-Mamba models. It runs context requests, which
+            # a generation-only worker never serves.
             if not generation_only:
                 with (
                     self._warmup_timer.phase(
@@ -653,10 +660,13 @@ class DecoderWarmup:
         with self._warmup_timer.phase("fp8_low_m_gemms"):
             self._prewarm_fp8_low_m_gemms()
         with self._warmup_timer.phase("cuda_graph_capture"):
-            # KV-cache estimation always uses both passes, so the KV-cache size ignores the switch.
+            # KV-cache estimation always uses both passes, so the KV-cache size ignores the
+            # single-pass switch. TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 drops the eager
+            # forward each shape runs right before its capture, in this executor and the other.
             self._graphs.warmup_and_capture(
                 resource_manager,
                 allow_single_pass=not getattr(kv_cache_manager, "is_estimating_kv_cache", False),
+                warm_up_before_capture=not self._graphs.skip_capture_warmup_requested,
             )
         log_mem_snapshot("warmup/after_cuda_graph_capture")
         with self._warmup_timer.phase("prims_ts_dense_mla_prewarm"):
@@ -1350,9 +1360,10 @@ class DecoderWarmup:
         else:
             logger.debug("Skipped TRTLLM-Gen FMHA JIT warmup for Ctx kernels")
 
-        # Kimi K3 / Kimi Linear are warmed by ``_run_mamba_hybrid_warmup``, not
-        # here: they always run on a ``MambaHybridCacheManager``, so neither
-        # warmup flag is set and the context and mixed configs never run.
+        # A cache that keeps recurrent state has neither warmup flag set, so
+        # only the generation shape above runs here and the context and mixed
+        # configs are skipped; ``_run_mamba_hybrid_warmup`` compiles the prefill
+        # kernels of Kimi K3 / Kimi Linear.
 
         if self.guided_decoder is None and supports_generation and can_run_general_warmup:
             # The cute_dsl_mla FMHA lib now only support the generation-only batch, we need to
@@ -1756,7 +1767,7 @@ class DecoderWarmup:
 
         Mamba hybrid models (e.g. Nemotron 3 Super 120B, Nemotron-Nano-12B-v2)
         skip ``_general_warmup`` because ``can_run_general_warmup`` is False
-        when the KV cache manager is a ``MambaHybridCacheManager``. The default
+        when the KV cache manager keeps recurrent state. The default
         ``_run_autotuner_warmup`` then issues a single ``least_requests=True``
         prefill = 1 sequence with ``num_cached_tokens_per_seq = 0``, which only
         compiles the ``num_seqs == 1`` / ``HAS_INITSTATES=False`` variants of
@@ -1797,7 +1808,7 @@ class DecoderWarmup:
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
-        if kv_cache_manager is None or not isinstance(kv_cache_manager, MambaHybridCacheManager):
+        if kv_cache_manager is None or not kv_cache_manager.keeps_recurrent_state:
             return
 
         token_num_upper_bound = min(
@@ -2117,6 +2128,11 @@ class DecoderWarmup:
         self, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
     ) -> None:
         """Compile the MSA indexer's KV-split proxy variants, which no warmup forward plans."""
+        sparse_classes = runtime_hooks_of(self.model).sparse_attention
+        if sparse_classes is not None and sparse_classes.indexer_prewarm is not None:
+            # The model's own sparse attention classes prewarm their own kernels.
+            sparse_classes.indexer_prewarm(self, kv_cache_manager)
+            return
         from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
             MiniMaxM3KVCacheManagerV2,
         )
