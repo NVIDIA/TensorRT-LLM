@@ -151,7 +151,7 @@ class _VideoRoutesMixin:
     """
 
     if TYPE_CHECKING:
-        create_error_response: Callable[..., JSONResponse]
+        create_error_response: Callable[..., Response]
 
     async def openai_video_generation_sync(self, raw_request: Request) -> Response:
         """Synchronous video generation endpoint.
