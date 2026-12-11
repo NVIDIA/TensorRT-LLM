@@ -2767,9 +2767,10 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
             assert torch.equal(got_s, rs)
             torch.testing.assert_close(got_out, ref_out, atol=0, rtol=0)
         # Cold CUDA graph capture falls back cleanly when grouped_output_mxfp8 is not yet compiled.
-        saved_compiled = dict(projection._COMPILED)
-        projection._COMPILED.clear()
-        try:
+        empty_cache: dict = {}
+        with monkeypatch.context() as patch:
+            patch.setattr(projection, "_COMPILED", empty_cache)
+            patch.setattr(projection.GroupedOutputMXFP8Runner, "kernel_cache", empty_cache)
             cold_graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(cold_graph):
                 cold_captured = run(True)
@@ -2779,8 +2780,6 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
             cold_graph.replay()
             torch.cuda.synchronize()
             cold_out = cold_captured.clone()
-        finally:
-            projection._COMPILED.update(saved_compiled)
         with monkeypatch.context() as patch:
             patch.setattr(model, "_o_a_mxfp8_scale", None)
             cold_ref = run(False)

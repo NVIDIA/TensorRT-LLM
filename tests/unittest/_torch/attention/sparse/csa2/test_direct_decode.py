@@ -634,15 +634,16 @@ def test_sm103_h8_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     sf = torch.empty(16384, device="cuda", dtype=torch.uint8)
     with pytest.raises(ValueError, match="either output or out_mxfp8"):
         _run(case2, output=torch.empty_like(q), query_rope=qr, out_mxfp8=(f8, sf))
-    if torch.cuda.get_device_capability(dev) == (10, 3):
-        monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
-        assert direct_decode.h8_sm103_supported(dev.index)
+    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+    if direct_decode.h8_sm103_supported(dev.index):
         assert fn(8, 128, 512, dev) == direct_decode.H8_MAX_ROWS
+        with pytest.raises(ValueError, match="shape \\(1, 2, 4096\\)"):
+            _run(case2, query_rope=qr, out_mxfp8=(f8.view(-1), sf))
         be_ok = _backend(8, CSA2Layout((1,), (0,), (0,), index_topk=512, window_size=128), 0)
-        be_bad = _backend(8, CSA2Layout((1,), (0,), (0,), index_topk=256, window_size=128), 0)
+        be_bad = _backend(8, CSA2Layout((1,), (0,), (0,), index_topk=400, window_size=128), 0)
         assert be_ok.direct_decode_serves(64, 0, 512, dev)
-        assert not be_bad.direct_decode_serves(64, 0, 256, dev)
-        assert be_bad.direct_decode_serves(16, 0, 256, dev)
+        assert not be_bad.direct_decode_serves(64, 0, 512, dev)
+        assert be_bad.direct_decode_serves(16, 0, 512, dev)
         with monkeypatch.context() as patch:
             patch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
             assert fn(8, 128, 512, dev) == mxr
@@ -661,10 +662,64 @@ def test_sm103_h8_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
             w12 = torch.ones(1280, device="cuda", dtype=torch.bfloat16)
             projection.rms_norm_mxfp8(x12, w12, 1e-6)
             assert called[0] == 0
+    else:
+        assert fn(8, 128, 512, dev) == mxr
+        with pytest.raises(ValueError, match="out_mxfp8 requires SM103 8-head geometry"):
+            _run(case2, query_rope=qr, out_mxfp8=(f8, sf))
     monkeypatch.setattr(direct_decode, "h8_sm103_supported", lambda _idx: False)
     assert fn(8, 128, 512, dev) == mxr
     with pytest.raises(ValueError, match="out_mxfp8 requires SM103 8-head geometry"):
         _run(case2, query_rope=qr, out_mxfp8=(f8, sf))
+
+
+@torch.inference_mode()
+def test_sm103_h8_backend_explicit_widths_and_reuse_handoff() -> None:
+    """Layout-free backend checks actual explicit widths (>16 rows) and Full->Reuse hands off rows."""
+    _require_sm103()
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
+        CSA2ForwardState,
+        CSA2Layout,
+    )
+
+    attn = _backend(8)
+    narrow = _case(24, 8, 64, 512, mapped=True, seed=131, main_stride=288)
+    tile_n = CSA2TrtllmMetadata.for_query_tile(narrow[0], 512, staging_dtype=torch.float8_e4m3fn)
+    args_n = _generation_args(narrow)
+    assert not attn.direct_decode_applies(narrow[0].flatten(1), tile_n, args_n)
+    attn.forward(narrow[0].flatten(1), None, None, tile_n, forward_args=args_n)
+    assert torch.isfinite(args_n.output).all()
+
+    wide = _case(24, 8, 128, 512, mapped=True, seed=132, main_stride=288)
+    tile_w = CSA2TrtllmMetadata.for_query_tile(wide[0], 512, staging_dtype=torch.float8_e4m3fn)
+    args_w = _generation_args(wide)
+    assert attn.direct_decode_applies(wide[0].flatten(1), tile_w, args_w)
+    attn.forward(wide[0].flatten(1), None, None, tile_w, forward_args=args_w)
+    _assert_close_to_fp32(args_w.output.view_as(wide[0]), _reference(wide))
+
+    # Full -> Reuse handoff above 16 rows publishes direct_rows so Reuse ignores mutated main_pool.
+    layout = CSA2Layout((1, 1), (0,), (0,), index_topk=512, window_size=128)
+    full_attn = _backend(8, layout=layout, layer_idx=0)
+    reuse_attn = _backend(8, layout=layout, layer_idx=1)
+    source = CSA2TrtllmMetadata(max_num_requests=24, max_num_tokens=24)
+    source.num_contexts = 0
+    source.reset_routing()
+    state = CSA2ForwardState(metadata=source, swa_kv=wide[0].new_empty((24, 512)))
+    tile_f = CSA2TrtllmMetadata.for_query_tile(wide[0], 512, staging_dtype=torch.float8_e4m3fn)
+    args_f = _generation_args(wide)
+    args_f.sparse_backend_args.state = state
+    full_attn.prepare_sparse_inputs = lambda _q, _m, fa: fa.sparse_backend_args
+    reuse_attn.prepare_sparse_inputs = lambda _q, _m, fa: fa.sparse_backend_args
+    full_attn.forward(wide[0].flatten(1), None, None, tile_f, forward_args=args_f)
+    full_out = args_f.output.view_as(wide[0]).clone()
+    assert source.csa2_direct_rows is not None and source.csa2_direct_rows[0] == 0
+
+    wide[3].zero_()
+    tile_r = CSA2TrtllmMetadata.for_query_tile(wide[0], 512, staging_dtype=torch.float8_e4m3fn)
+    args_r = _generation_args(wide)
+    args_r.sparse_backend_args.state = state
+    reuse_attn.forward(wide[0].flatten(1), None, None, tile_r, forward_args=args_r)
+    assert torch.equal(_bits(args_r.output.view_as(wide[0])), _bits(full_out))
 
 
 @pytest.mark.parametrize("rows", [1, 24, 48, 64])

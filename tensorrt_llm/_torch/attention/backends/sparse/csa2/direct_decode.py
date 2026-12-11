@@ -2803,6 +2803,11 @@ def direct_sparse_decode(
     if h8_geo and h8_take and h8_sm103_enabled(dev_idx):
         if out_mxfp8 is not None and query_rope is None:
             raise ValueError("CSA2 direct decode out_mxfp8 needs query_rope=(positions, cos_sin)")
+        if out_mxfp8 is not None and out_mxfp8[0].shape != (1, rows, 4096):
+            raise ValueError(
+                f"CSA2 direct decode out_mxfp8[0] must have shape (1, {rows}, 4096), "
+                f"got {tuple(out_mxfp8[0].shape)}"
+            )
         m_a = (main_pool, main_indices) if has_main else (None, None)
         o_a = (None, *out_mxfp8) if out_mxfp8 is not None else (output, None, None)
         t_a = (table, int(page_size), int(max_positions), requests, visible)
