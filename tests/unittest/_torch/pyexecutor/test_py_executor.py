@@ -6429,6 +6429,7 @@ def _prepared_gen_request(rid: int, py_result: PyResult, **disagg_params) -> typ
     }
     request = make_llm_request_stub(
         py_request_id=rid,
+        is_child=False,
         py_decoding_iter=1,
         py_batch_idx=None,
         py_result=py_result,
@@ -6661,12 +6662,20 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     assert executor._terminate_request.call_count == 1
 
 
-def test_early_and_final_tokens_stay_in_order_across_return_sequences() -> None:
+@pytest.mark.parametrize("gen_only", [False, True], ids=["aggregated-overlap", "gen-only"])
+def test_early_and_final_tokens_stay_in_order_across_return_sequences(gen_only: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import _import_first_gen_tokens
     from tensorrt_llm.bindings import executor as native
 
     executor = _streaming_response_executor()
+    executor.disable_overlap_scheduler = False
     parent = LlmRequest(
         request_id=42,
+        llm_request_type=(
+            LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+            if gen_only
+            else LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION
+        ),
         input_tokens=[1, 2, 3],
         max_new_tokens=2,
         sampling_config=native.SamplingConfig(beam_width=1, num_return_sequences=2),
@@ -6678,10 +6687,20 @@ def test_early_and_final_tokens_stay_in_order_across_return_sequences() -> None:
     executor.active_requests = [parent, child]
     for request, token in ((parent, 10), (child, 20)):
         request.state = LlmRequestState.GENERATION_IN_PROGRESS
-        request.add_new_tokens([token])
+        if gen_only:
+            request.context_phase_params = native.ContextPhaseParams(
+                [token], request.py_request_id, None, None, None, None
+            )
+            _import_first_gen_tokens(request, beam_width=1)
+        else:
+            request.add_new_tokens([token])
         request.py_decoding_iter = 1
-    batch = types.SimpleNamespace(all_requests=lambda: [parent, child])
-    executor._emit_first_token_responses(batch)
+    batch = ScheduledRequests()
+    batch.generation_requests = [parent, child]
+    if gen_only:
+        executor._handle_first_token_response(batch)
+    else:
+        executor._emit_first_token_responses(batch)
 
     for request, token in ((parent, 11), (child, 21)):
         request.add_new_tokens([token])

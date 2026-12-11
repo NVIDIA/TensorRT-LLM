@@ -15887,7 +15887,7 @@ class PyExecutor:
                     req, include_latest_logits=self._has_prepended_logits(req))
                 if response is None:
                     continue
-                new_responses.append((req.py_request_id, response))
+                new_responses.append((_root_request_id(req), response))
 
         if (ride_transfer_flush and self.enable_attention_dp
                 and self.dist.world_size != 1):
