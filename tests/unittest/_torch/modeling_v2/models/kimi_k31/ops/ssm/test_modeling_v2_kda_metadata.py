@@ -100,18 +100,33 @@ def test_matches_the_engine_kimi_k3_mamba_metadata(seed: int) -> None:
 
     rng = random.Random(seed)
     max_batch_size = rng.choice([3, 4, 8, 16])
-    family = KdaMetadata(max_batch_size=max_batch_size, chunk_size=128, max_num_tokens=4096)
-    engine = KimiK3MambaMetadata(max_batch_size=max_batch_size, chunk_size=128, max_num_tokens=4096)
-    # One manager (or none) for all of a seed's batches, as an engine keeps one: the slot pointer stays stable.
-    manager = _ReplayCacheManager(max_batch_size) if rng.random() < 0.5 else None
+
+    def draw_batch(num_contexts: int, num_generation: int) -> tuple[list[int], int, list[int]]:
+        lengths = [rng.randint(1, 4096 // max_batch_size) for _ in range(num_contexts)]
+        return (
+            lengths,
+            num_generation,
+            rng.sample(range(4 * max_batch_size), num_contexts + num_generation),
+        )
+
+    random_batches = []
     for _ in range(4):
         num_contexts = rng.randint(0, max_batch_size)
         num_generation = rng.randint(0 if num_contexts else 1, max_batch_size - num_contexts)
-        lengths = [rng.randint(1, 4096 // max_batch_size) for _ in range(num_contexts)]
-        slots = rng.sample(range(4 * max_batch_size), num_contexts + num_generation)
-        if manager is not None:
-            manager.set_slots(slots)
-        for metadata in (family, engine):
-            metadata.prepare(_make_mixed_batch(lengths, num_generation, manager))
-        torch.cuda.synchronize()
-        _assert_same_state(family, engine)
+        random_batches.append(draw_batch(num_contexts, num_generation))
+    # Fixed shapes: generation only, and one context request that puts the generation slots 4 bytes off a 16-byte
+    # boundary of the slot buffer.
+    batches = [draw_batch(0, max_batch_size), draw_batch(1, max_batch_size - 1)] + random_batches
+    # One manager (or none) for all of a pass's batches, as an engine keeps one: the slot pointer stays stable.
+    for manager in (None, _ReplayCacheManager(max_batch_size)):
+        family = KdaMetadata(max_batch_size=max_batch_size, chunk_size=128, max_num_tokens=4096)
+        engine = KimiK3MambaMetadata(
+            max_batch_size=max_batch_size, chunk_size=128, max_num_tokens=4096
+        )
+        for lengths, num_generation, slots in batches:
+            if manager is not None:
+                manager.set_slots(slots)
+            for metadata in (family, engine):
+                metadata.prepare(_make_mixed_batch(lengths, num_generation, manager))
+            torch.cuda.synchronize()
+            _assert_same_state(family, engine)
