@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.cache_manager import (
@@ -225,6 +226,10 @@ def _shutdown_manager(manager, monkeypatch):
         manager._ple_speculative_records = {42: object()}
         manager._qsa_speculative_records = {42: object()}
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.shutdown",
+        bound=True,
+    )
     def check_before_pool_shutdown():
         assert manager.intermediate_state_indices is None
         assert manager.intermediate_ssm_states is None
@@ -1481,7 +1486,12 @@ def test_kda_pool_allocation_includes_replay_in_native_quota(
     total_quota = 1 << 20
     if quota_source in ("max_tokens", "both"):
         monkeypatch.setattr(
-            KVCacheManagerV2, "_get_quota_from_max_tokens", lambda self, tokens: tokens * 64
+            KVCacheManagerV2,
+            "_get_quota_from_max_tokens",
+            mock_target(
+                "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+                "_get_quota_from_max_tokens"
+            )(lambda self, max_tokens: max_tokens * 64),
         )
         # The replay pool is not one of the ratio-sized pools the resume headroom scales.
         ratio_sized_quota = manager._get_quota_from_max_tokens(16384)
@@ -1536,17 +1546,25 @@ def test_kda_pool_allocation_includes_replay_in_native_quota(
 
 
 @pytest.mark.cpu_only
-def test_fixed_regions_stay_outside_the_resume_headroom(monkeypatch):
+def test_fixed_regions_stay_outside_the_resume_headroom():
     """The GPU quota scales the ratio-sized pools by 1 / max_util_for_resume and adds the fixed regions as they are;
     the inverse that aligns token capacity across ranks takes the fixed regions out first."""
     manager = object.__new__(KVCacheManagerV2)
-    monkeypatch.setattr(
-        KVCacheManagerV2, "_get_quota_from_max_tokens", lambda self, tokens: tokens * 64
-    )
-    monkeypatch.setattr(
-        KVCacheManagerV2, "_get_max_tokens_from_quota", lambda self, quota: quota // 64
-    )
-    monkeypatch.setattr(KVCacheManagerV2, "_fixed_region_quota", lambda self: 1000)
+    manager._get_quota_from_max_tokens = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2._get_quota_from_max_tokens",
+        bound=True,
+    )(lambda max_tokens: max_tokens * 64)
+    manager._get_max_tokens_from_quota = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2._get_max_tokens_from_quota",
+        bound=True,
+    )(lambda quota: quota // 64)
+    manager._fixed_region_quota = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2._fixed_region_quota",
+        bound=True,
+    )(lambda: 1000)
     quota = manager._gpu_quota_for_max_tokens(100, 0.5)
     assert quota == 100 * 64 * 2 + 1000
     assert manager._max_tokens_for_gpu_quota(quota, 0.5) == 100
@@ -1559,7 +1577,11 @@ def test_external_cache_reservation_rejects_unusable_quota(monkeypatch, resize_s
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as module
 
     manager = object.__new__(KVCacheManagerV2)
-    manager._get_external_cache_bytes = lambda cache: 128
+    manager._get_external_cache_bytes = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2._get_external_cache_bytes",
+        bound=True,
+    )(lambda cache: 128)
     cache = Mock()
     cache.get_quota.return_value = 1024
     cache.resize.return_value = resize_succeeds
@@ -1600,7 +1622,11 @@ def test_external_cache_reservation_handles_native_minimum_and_rounding(
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as module
 
     manager = object.__new__(KVCacheManagerV2)
-    manager._get_external_cache_bytes = lambda cache: cache.quota
+    manager._get_external_cache_bytes = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2._get_external_cache_bytes",
+        bound=True,
+    )(lambda cache: cache.quota)
 
     class Pool:
         quota = gpu_quota

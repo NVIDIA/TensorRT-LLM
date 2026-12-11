@@ -20,11 +20,11 @@ No GPU required.
 
 from collections import deque
 from types import SimpleNamespace
-from unittest.mock import Mock, PropertyMock, call, patch
+from unittest.mock import DEFAULT, Mock, PropertyMock, call, patch
 
 import pytest
 import torch
-from test_common.interface_checks import verify_instance
+from test_common.interface_checks import mock_target
 from test_common.llm_request_stubs import make_llm_request_mock
 
 from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay, encoder_replay_tokens
@@ -58,16 +58,14 @@ def _manager_for_release(request_id: int, is_draft: bool = False) -> tuple[KVCac
     manager.impl = Mock()
     manager.index_mapper = Mock()
     manager.num_pools = 1
-    manager.sparse_metadata_batch = None
     manager.is_draft = is_draft
     manager.kv_connector_manager = None
     manager.is_estimating_kv_cache = False
-    verify_instance(
-        manager,
-        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2",
-        members=("is_estimating_kv_cache", "kv_connector_manager"),
-    )
     manager.conversation_manager = None
+    manager.event_manager = None
+    manager._kept_growth_slack = {}
+    manager._locality_domain_load = [0]
+    manager._locality_domain_pending = [0]
     manager._early_freed_index_requests = set()
     manager._deferred_closes = deque()
     manager._pending_preemption = {}
@@ -541,8 +539,14 @@ def make_kv_cache_manager(
     # and both feed _spec_recompute_tail/is_draft into the reuse-claim cap.
     mgr._spec_recompute_tail = 0
     mgr.is_draft = False
-    mgr.context_replay_tokens.side_effect = lambda req: (
-        encoder_replay_tokens(req) if isinstance(req.py_ced_replay, EncoderReplay) else None
+    mgr.context_replay_tokens.side_effect = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "context_replay_tokens",
+        bound=True,
+    )(
+        lambda req: (
+            encoder_replay_tokens(req) if isinstance(req.py_ced_replay, EncoderReplay) else None
+        )
     )
     mgr.can_evict = can_evict
     mgr._has_cp_helix = False
@@ -554,26 +558,61 @@ def make_kv_cache_manager(
     mgr.can_share_inflight_prefix = False
     mgr.kv_cache_map = _KVCacheMap()
     mgr.prepare_context.side_effect = prepare_context_fn or (lambda req, reuse_limit=None: True)
-    mgr.prepare_context_cache.side_effect = lambda req, reuse_limit=None: 0
+    mgr.prepare_context_cache.side_effect = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "prepare_context_cache",
+        bound=True,
+    )(lambda req, reuse_limit=None: 0)
     # The real cap, so it follows _spec_recompute_tail (zero: no cap).
-    mgr.context_reuse_claim_limit.side_effect = lambda req: (
-        KVCacheManagerV2.context_reuse_claim_limit(mgr, req)
-    )
+    mgr.context_reuse_claim_limit.side_effect = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "context_reuse_claim_limit",
+        bound=True,
+    )(lambda req: (KVCacheManagerV2.context_reuse_claim_limit(mgr, req)))
     # The backoff lives in KVCacheManagerV2; the scheduler only clips the two
     # already-backed-off probe depths against each other.
     mgr.reuse_match_backoff = 0
-    mgr.probe_context_reuse.side_effect = lambda req: None
+    mgr.probe_context_reuse.side_effect = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "probe_context_reuse",
+        bound=True,
+    )(lambda req: None)
     mgr.probe_connector_prefix.return_value = None
     mgr.resize_context.side_effect = resize_context_fn or (lambda req, n: True)
-    mgr.try_allocate_draft_context.side_effect = lambda req, n: True
+    mgr.try_allocate_draft_context.side_effect = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "try_allocate_draft_context",
+        bound=True,
+    )(lambda req, num_tokens: True)
     mgr.prepare_disagg_gen_init.side_effect = prepare_disagg_gen_init_fn or (lambda req: True)
     mgr.try_allocate_generation.side_effect = try_allocate_generation_fn or (lambda req: True)
     # An unpaired draft pool is created-and-resumed through this during
     # admission; a real manager answers False when either step fails.
-    mgr.admit_mirror.side_effect = lambda req: True
+    mgr.admit_mirror.side_effect = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.admit_mirror",
+        bound=True,
+    )(lambda req: True)
     mgr._resume_and_restore.return_value = True
 
-    def create_kv_cache(request_id, *_args, **_kwargs):
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_create_kv_cache",
+        bound=True,
+    )
+    def create_kv_cache(
+        request_id,
+        lora_task_id,
+        input_tokens,
+        *,
+        cache_salt=None,
+        is_dummy=False,
+        enable_request_stats=False,
+        expected_prompt_length=None,
+        kv_cache_retention_config=None,
+        custom_priority_callback=None,
+        locality_domain_id=None,
+        optional_reuse_max_backtrack=0,
+    ):
         kv_cache = Mock(capacity=0)
         kv_cache.resize.return_value = True
         mgr.kv_cache_map[request_id] = kv_cache
@@ -581,17 +620,31 @@ def make_kv_cache_manager(
 
     mgr._create_kv_cache.side_effect = create_kv_cache
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "suspend_request",
+        bound=True,
+    )
     def suspend_request(req):
         if can_evict:
             mgr.kv_cache_map[req.py_request_id].is_active = False
 
     mgr.suspend_request.side_effect = suspend_request
-    mgr.is_request_active.side_effect = lambda req_id: mgr.kv_cache_map[req_id].is_active
+    mgr.is_request_active.side_effect = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "is_request_active",
+        bound=True,
+    )(lambda request_id: mgr.kv_cache_map[request_id].is_active)
     # The default here has a cache tier below GPU, which leaves preemption off.
     mgr.has_cache_tier_below_gpu = has_cache_tier_below_gpu
     # Whether a suspended request still has pages on GPU to give back.
     mgr.has_evictable_gpu_pages.return_value = gpu_evictable
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "preempt_request",
+        bound=True,
+    )
     def preempt_request(req):
         """Release the pages now, as the real one does with no connector.
 
@@ -1699,6 +1752,7 @@ class TestKVPagesLostToAFailedRemoteLevel:
 
     def test_the_executor_fails_lost_requests_under_the_multimodal_scheduler(self):
         """MultimodalScheduler forwards the wrapped scheduler's lost requests to PyExecutor._schedule."""
+        from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
         from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import MultimodalScheduler
 
         class StopAfterLost(RuntimeError):
@@ -1713,16 +1767,22 @@ class TestKVPagesLostToAFailedRemoteLevel:
         executor = object.__new__(PyExecutor)
         executor.model_engine = None
         executor.dense_dwdp_manager = None
-        verify_instance(
-            executor,
-            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor",
-            members=("model_engine", "dense_dwdp_manager"),
-        )
         executor.active_requests = requests
         executor.inflight_req_ids = set()
         executor.kv_cache_manager = mgr
-        executor._maybe_record_hang_diagnostic_phase = Mock()
-        executor._cancelled_disagg_model_request_ids = Mock(return_value=set())
+        executor._maybe_record_hang_diagnostic_phase = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._maybe_record_hang_diagnostic_phase",
+                bound=True,
+            )(lambda phase, scheduled_requests=None, forward_completion="keep": DEFAULT)
+        )
+        executor._cancelled_disagg_model_request_ids = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._cancelled_disagg_model_request_ids",
+                bound=True,
+            )(lambda: DEFAULT),
+            return_value=set(),
+        )
         executor.scheduler = MultimodalScheduler(
             inner,
             max_batch_size=8,
@@ -1732,7 +1792,20 @@ class TestKVPagesLostToAFailedRemoteLevel:
             bytes_per_encoder_embedding=2,
             retain_cache_entries=False,
         )
-        executor._handle_errors = Mock(side_effect=StopAfterLost)
+
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors", bound=True
+        )
+        def stop_after_lost(
+            error_msg: str | None = None,
+            *,
+            requests: list[LlmRequest] | None = None,
+            charge_budget: bool = True,
+            fatal_is_collective_aligned: bool = False,
+        ) -> None:
+            raise StopAfterLost
+
+        executor._handle_errors = Mock(side_effect=stop_after_lost)
 
         with pytest.raises(StopAfterLost):
             PyExecutor._schedule(executor)
@@ -3346,15 +3419,18 @@ class TestPEFT:
         engine = object.__new__(PyExecutor)
         engine.model_engine = None
         engine.dense_dwdp_manager = None
-        verify_instance(
-            engine,
-            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor",
-            members=("model_engine", "dense_dwdp_manager"),
-        )
         engine.scheduler = make_scheduler(mgr, peft_cache_manager=peft)
         engine.kv_cache_manager = mgr
-        engine._maybe_record_hang_diagnostic_phase = Mock()
-        engine._get_ctx_mla_kv_len_cap = lambda: None
+        engine._maybe_record_hang_diagnostic_phase = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._maybe_record_hang_diagnostic_phase",
+                bound=True,
+            )(lambda phase, scheduled_requests=None, forward_completion="keep": DEFAULT)
+        )
+        engine._get_ctx_mla_kv_len_cap = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._get_ctx_mla_kv_len_cap",
+            bound=True,
+        )(lambda: None)
         engine.is_encoder_decoder = False
         engine.enable_attention_dp = False
         engine.enable_batch_waiting = False
@@ -3373,7 +3449,11 @@ class TestPEFT:
             scheduled_requests=SimpleNamespace(context_requests=[held]),
             sample_state=None,
         )
-        engine._cancelled_disagg_model_request_ids = lambda: set() if pending_termination else {0}
+        engine._cancelled_disagg_model_request_ids = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:"
+            "PyExecutor._cancelled_disagg_model_request_ids",
+            bound=True,
+        )(lambda: set() if pending_termination else {0})
 
         # Repeated passes cannot make the retained adapter evictable. Exercise
         # the real scheduler and PEFT budget, not only its input list.
@@ -5893,17 +5973,26 @@ def test_connector_credit_admits_another_request(chunked: bool) -> None:
     def run_with_offer(offered_tokens: int) -> tuple[object, list[int], Mock]:
         mgr = make_kv_cache_manager(tokens_per_block=32, enable_block_reuse=True)
         mgr.is_draft = False
-        connector = Mock(prefix_reservations_enabled=True, capacity_only=False)
+        connector = Mock(prefix_reservations_enabled=True)
+        connector.capacity_only = False
         connector.should_add_sequence.return_value = True
         connector.get_prefix_reservation.return_value = None
-        connector.reserve_prefix.side_effect = lambda req, local_end: (
-            SimpleNamespace(start=local_end, end=local_end + offered_tokens)
-            if offered_tokens
-            else None
+        connector.reserve_prefix.side_effect = mock_target(
+            "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector:KvCacheConnectorManager."
+            "reserve_prefix",
+            bound=True,
+        )(
+            lambda request, local_end: (
+                SimpleNamespace(start=local_end, end=local_end + offered_tokens)
+                if offered_tokens
+                else None
+            )
         )
-        connector.trim_prefix_reservation.side_effect = lambda req, start, end: SimpleNamespace(
-            start=start, end=end
-        )
+        connector.trim_prefix_reservation.side_effect = mock_target(
+            "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector:KvCacheConnectorManager."
+            "trim_prefix_reservation",
+            bound=True,
+        )(lambda request, start, end: SimpleNamespace(start=start, end=end))
         mgr.kv_connector_manager = connector
         for name in (
             "_connector_reservations_enabled",
@@ -6054,8 +6143,8 @@ def test_rewind_context_after_cache_drop_handles_empty_rank_local_prompt(
         context_current_position=4,
         context_chunk_size=2,
         estimated_reusable_tokens=4,
-        py_ctx_pre_resize_cap=16,
     )
+    request.py_ctx_pre_resize_cap = 16
     request.set_prepopulated_prompt_len = Mock(side_effect=set_prepopulated_prompt_len)
 
     rewind_context_after_cache_drop(request, 32)

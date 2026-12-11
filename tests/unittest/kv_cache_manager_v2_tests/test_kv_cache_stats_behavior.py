@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
@@ -319,6 +320,7 @@ def test_v2_resume_restores_offsets_only_after_execution_stream_ready(
     manager = object.__new__(KVCacheManagerV2)
     execution_stream = object()
     manager._stream = SimpleNamespace(cuda_stream=execution_stream)
+    manager._allocation_stream = None
     manager._on_allocation_stream = set()
     calls: list[str] = []
 
@@ -328,10 +330,16 @@ def test_v2_resume_restores_offsets_only_after_execution_stream_ready(
         return resume_succeeds
 
     kv_cache = SimpleNamespace(is_active=is_active, resume=resume)
+    expected_cache = kv_cache
 
-    def restore(request_id: int, actual_cache: object) -> None:
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_restore_page_index_bufs",
+        bound=True,
+    )
+    def restore(request_id: int, kv_cache: object) -> None:
         assert request_id == 17
-        assert actual_cache is kv_cache
+        assert kv_cache is expected_cache
         calls.append("restore")
 
     manager._restore_page_index_bufs = restore

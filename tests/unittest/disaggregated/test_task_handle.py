@@ -51,6 +51,8 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TaskStatus,
     TxSession,
 )
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 
 pytestmark = pytest.mark.cpu_only
@@ -643,9 +645,14 @@ def test_a_fetch_the_cancel_beat_reports_the_peers_cancel_rather_than_a_failure(
     session = _receiving_over(receiver, 19)
     assert session.status is SessionStatus.CANCELLED
     worker = SimpleNamespace(create_rx_session=lambda request: session)
-    request = SimpleNamespace(
-        py_disaggregated_params=DisaggregatedParams(disagg_request_id=19), request_id=19
+    request = LlmRequest(
+        request_id=19,
+        max_new_tokens=1,
+        input_tokens=[0],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
     )
+    request.py_disaggregated_params = DisaggregatedParams(disagg_request_id=19)
 
     attempt = PeerFetch(worker, request).fetch(CacheExtent(name=19, local=_sole_piece()))
 

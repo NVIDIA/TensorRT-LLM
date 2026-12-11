@@ -8,17 +8,21 @@ import inspect
 import os
 import random
 import threading
+from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from unittest.mock import DEFAULT
 
 import aiohttp
 import msgpack
 import numpy as np
 import pytest
 from llmapi.apps.render_helpers import use_harmony_vocab
+from test_common.interface_checks import mock_target
 from utils.llm_data import llm_datasets_root, llm_models_root
 
+from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.llmapi.disagg_utils import RouterConfig
 from tensorrt_llm.runtime.kv_cache_hash import (hash_v1_block_key,
                                                 truncate_sha256_hash_to_int64)
@@ -32,6 +36,7 @@ from tensorrt_llm.serve.openai_protocol import (ChatCompletionRequest,
                                                 DisaggregatedParams,
                                                 FunctionDefinition,
                                                 ResponsesRequest)
+from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.responses_utils import request_preprocess
 from tensorrt_llm.serve.router import (CONVERSATION_CONTENT_STRIDE,
                                        COORDINATOR_SELECT_MAX_ATTEMPTS,
@@ -2609,8 +2614,6 @@ async def test_gpt_oss_router_tokens_match_chat_harmony_server_input(
     from tensorrt_llm.serve.chat_tokenization import \
         tokenize_harmony_chat_request
     from tensorrt_llm.serve.harmony_adapter import get_harmony_adapter
-    from tensorrt_llm.serve.openai_server import OpenAIServer
-
     router = KvCacheAwareRouter(server_role=None,
                                 servers=["server1"],
                                 use_tokens=False,
@@ -2643,7 +2646,15 @@ async def test_gpt_oss_router_tokens_match_chat_harmony_server_input(
 
     server = OpenAIServer.__new__(OpenAIServer)
     server.allow_request_chat_template = False
-    server.await_disconnected = mock.AsyncMock()
+
+    @mock_target(
+        "tensorrt_llm.serve.openai_server:OpenAIServer.await_disconnected",
+        bound=True)
+    async def await_disconnected_side_effect(raw_request, promise):
+        return DEFAULT
+
+    server.await_disconnected = mock.AsyncMock(
+        side_effect=await_disconnected_side_effect)
     server.generator = SimpleNamespace(
         args=SimpleNamespace(num_postprocess_workers=0),
         generate_async=mock.MagicMock(return_value=promise),
@@ -2652,6 +2663,11 @@ async def test_gpt_oss_router_tokens_match_chat_harmony_server_input(
     server.model_config = SimpleNamespace(vocab_size=1000)
     server.tokenizer = SimpleNamespace(tokenizer=SimpleNamespace(
         vocab_size=1000))
+    server.metrics_collector = None
+    server._collect_perf_metrics = False
+    server._iteration_stats_collector_task = None
+    server._iteration_stats_wakeup_event = asyncio.Event()
+    server._adjusted_steady_clock = AdjustedSteadyClock()
 
     with mock.patch.object(router,
                            "_get_tokenizer",
@@ -2720,8 +2736,6 @@ def test_gpt_oss_router_respects_disable_harmony_adapter(
 @pytest.mark.asyncio
 async def test_chat_harmony_preserves_original_tool_conversion_error() -> None:
     """Harmony diagnostics must not rerun the conversion that already failed."""
-    from tensorrt_llm.serve.openai_server import OpenAIServer
-
     original_error = RuntimeError("original tool conversion failure")
     diagnostic_error = RuntimeError("diagnostic tool conversion failure")
 
@@ -2749,8 +2763,27 @@ async def test_chat_harmony_preserves_original_tool_conversion_error() -> None:
     server = OpenAIServer.__new__(OpenAIServer)
     server.allow_request_chat_template = False
     server.harmony_adapter = mock.MagicMock()
+    server.generator = SimpleNamespace(args=SimpleNamespace(
+        num_postprocess_workers=0))
+    server.model_config = SimpleNamespace(vocab_size=1000)
+    server.tokenizer = SimpleNamespace(tokenizer=SimpleNamespace(
+        vocab_size=1000))
+    server.metrics_collector = None
+    server._collect_perf_metrics = False
+    server._iteration_stats_collector_task = None
+    server._iteration_stats_wakeup_event = asyncio.Event()
+    server._adjusted_steady_clock = AdjustedSteadyClock()
+
+    @staticmethod
+    def create_error_response(
+        message: str,
+        err_type: str = "BadRequestError",
+        status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
+    ) -> str:
+        return str(original_error)
+
     server.create_error_response = mock.MagicMock(
-        return_value=str(original_error))
+        side_effect=create_error_response)
 
     response = await server.chat_harmony(request, raw_request=None)
 

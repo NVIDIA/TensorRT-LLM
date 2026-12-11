@@ -36,15 +36,18 @@ isolation -- it is spread across three points inside
 
 from contextlib import nullcontext
 from types import MethodType
-from unittest.mock import MagicMock, call
+from typing import NoReturn
+from unittest.mock import DEFAULT, MagicMock, call
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheEventManager, OutOfPagesError
 
@@ -97,7 +100,10 @@ def _make_executor(
     # Gate inputs.
     exe.enable_kv_pool_rebalance = enable_kv_pool_rebalance
     exe._sleeping_memory_tags = set()
-    exe.dist = MagicMock(pp_size=pp_size, tp_size=tp_size, cp_size=cp_size)
+    exe.dist = MagicMock()
+    exe.dist.pp_size = pp_size
+    exe.dist.tp_size = tp_size
+    exe.dist.cp_size = cp_size
     exe.enable_attention_dp = enable_attention_dp
     exe.disable_overlap_scheduler = disable_overlap_scheduler
     exe.enable_kv_cache_events = False
@@ -125,12 +131,21 @@ def _make_executor(
 
     # Bind the real agreement helper so _maybe_rebalance_kv_pools exercises it
     # rather than getting a truthy MagicMock back.
-    exe._agreed_need_adjustment = lambda: PyExecutor._agreed_need_adjustment(exe)
+    exe._agreed_need_adjustment = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._agreed_need_adjustment",
+        bound=True,
+    )(lambda: PyExecutor._agreed_need_adjustment(exe))
 
     # Same for the suspend/adjust/resume core, which both the inline path and
     # the PP drain delegate to.
-    exe._rebalance_kv_pools_now = lambda: PyExecutor._rebalance_kv_pools_now(exe)
-    exe._pp_ring_is_quiescent = lambda: PyExecutor._pp_ring_is_quiescent(exe)
+    exe._rebalance_kv_pools_now = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._rebalance_kv_pools_now",
+        bound=True,
+    )(lambda: PyExecutor._rebalance_kv_pools_now(exe))
+    exe._pp_ring_is_quiescent = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pp_ring_is_quiescent",
+        bound=True,
+    )(lambda: PyExecutor._pp_ring_is_quiescent(exe))
 
     # KV cache manager (resource-manager wrapper).
     exe.kv_cache_manager = MagicMock()
@@ -165,10 +180,16 @@ def _make_executor(
     # Bind the padding-dummy helpers to their real implementations so that
     # _maybe_rebalance_kv_pools tests exercise the actual path rather than
     # MagicMock stand-ins supplied by spec=PyExecutor.
-    exe._suspend_padding_dummies_for_rebalance = (
-        lambda mgr: PyExecutor._suspend_padding_dummies_for_rebalance(exe, mgr)
-    )
-    exe._resume_padding_dummies_after_rebalance = (
+    exe._suspend_padding_dummies_for_rebalance = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:"
+        "PyExecutor._suspend_padding_dummies_for_rebalance",
+        bound=True,
+    )(lambda mgr: PyExecutor._suspend_padding_dummies_for_rebalance(exe, mgr))
+    exe._resume_padding_dummies_after_rebalance = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:"
+        "PyExecutor._resume_padding_dummies_after_rebalance",
+        bound=True,
+    )(
         lambda mgr, suspended: PyExecutor._resume_padding_dummies_after_rebalance(
             exe, mgr, suspended
         )
@@ -590,9 +611,16 @@ class TestConsumePreviousBatch:
                 transcripts[rank].append("events")
                 return [[], []]
 
-            def update_generation_resources(scheduled_requests, *args) -> None:
+            @mock_target(
+                "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+                "update_resources",
+                bound=True,
+            )
+            def update_generation_resources(
+                scheduled_batch, attn_metadata=None, kv_cache_dtype_byte_size=None
+            ) -> None:
                 assert previous_batch is not None
-                assert scheduled_requests is previous_batch.scheduled_requests
+                assert scheduled_batch is previous_batch.scheduled_requests
                 assert batch_order[rank] == []
                 batch_order[rank].append("generation")
 
@@ -705,10 +733,23 @@ class TestConsumePreviousBatch:
         exe._update_v2_generation_resources = MethodType(
             PyExecutor._update_v2_generation_resources, exe
         )
-        exe._process_previous_batch = lambda: PyExecutor._process_previous_batch(exe)
-        exe._add_kv_cache_events = lambda: PyExecutor._add_kv_cache_events(exe)
+        exe._process_previous_batch = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._process_previous_batch",
+            bound=True,
+        )(lambda current_batch=None: PyExecutor._process_previous_batch(exe))
+        exe._add_kv_cache_events = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._add_kv_cache_events",
+            bound=True,
+        )(lambda: PyExecutor._add_kv_cache_events(exe))
 
-        def update_generation_resources(*args) -> None:
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+            "update_resources",
+            bound=True,
+        )
+        def update_generation_resources(
+            scheduled_batch, attn_metadata=None, kv_cache_dtype_byte_size=None
+        ) -> None:
             exe._handle_responses.assert_not_called()
             manager.event_manager.add_created_event([2])
 
@@ -1204,7 +1245,10 @@ def _make_pp_loop_executor(monkeypatch, *, num_micro_batches=2, agreement=(True,
 
     profiler = MagicMock()
     profiler.__enter__.return_value = MagicMock()
-    exe._profiler = MagicMock(return_value=profiler)
+    exe._profiler = MagicMock(
+        return_value=profiler,
+        side_effect=lambda: DEFAULT,
+    )
     exe.hang_detector = MagicMock()
     exe.device_id = 0
     exe.enable_iter_perf_stats = False
@@ -1217,26 +1261,72 @@ def _make_pp_loop_executor(monkeypatch, *, num_micro_batches=2, agreement=(True,
 
     # Rebalance state uses the executor's global KV manager gate.
     exe._is_kv_manager_v2 = True
-    exe._reset_scheduler_failure_state()
     exe._pp_rebalance_drain_iters = None
     exe.pp_multi_stream_sample = False
-    exe._can_pause_for_rebalance = MagicMock(return_value=True)
-    exe._agreed_need_adjustment = MagicMock(side_effect=list(agreement))
+    exe.sample_stream = None
+    exe._can_pause_for_rebalance = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._can_pause_for_rebalance",
+            bound=True,
+        )(lambda: DEFAULT),
+        return_value=True,
+    )
+    balance_votes = iter(agreement)
+    exe._agreed_need_adjustment = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._agreed_need_adjustment",
+            bound=True,
+        )(lambda: next(balance_votes)),
+    )
     # The suspend/adjust/resume core is covered by its own tests; here we only
     # care that the loop reaches it, and on which iteration.
-    exe._rebalance_kv_pools_now = MagicMock()
+    exe._rebalance_kv_pools_now = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._rebalance_kv_pools_now",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
 
     # Per-iteration no-ops.
-    exe._handle_control_request = MagicMock()
-    exe._pad_attention_dp_dummy_request = MagicMock()
+    exe._handle_control_request = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_control_request",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
+    exe._pad_attention_dp_dummy_request = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_attention_dp_dummy_request",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     # No tentative attention-DP dummy is pending, so a skipped microbatch's
     # rollback (_finalize_adp_dummy_allocation(False)) is a no-op.
     exe._pending_adp_dummy_request = None
-    exe._revert_unexecuted_alloc = MagicMock()
-    exe._add_inflight_ids = MagicMock()
-    exe._handle_dynamic_draft_len = MagicMock()
+    exe._revert_unexecuted_alloc = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._revert_unexecuted_alloc",
+            bound=True,
+        )(lambda scheduled_batch: DEFAULT)
+    )
+    exe._add_inflight_ids = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._add_inflight_ids", bound=True
+        )(lambda scheduled_requests: DEFAULT)
+    )
+    exe._handle_dynamic_draft_len = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_dynamic_draft_len",
+            bound=True,
+        )(lambda scheduled_batch: DEFAULT)
+    )
     exe.resource_manager = MagicMock()
-    exe.wait_on_pp_send_handles = MagicMock()
+    exe.wait_on_pp_send_handles = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.wait_on_pp_send_handles",
+            bound=True,
+        )(lambda send_handles, microbatch_id: DEFAULT)
+    )
     exe.kv_cache_transceiver = None
     # Empty: an idle iteration finds no deferred recompute pause, so it needs no
     # PP termination handler.
@@ -1261,6 +1351,10 @@ def _make_pp_loop_executor(monkeypatch, *, num_micro_batches=2, agreement=(True,
     # *failure* rather than a hang.
     iterations = []
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_activate_new_requests",
+        bound=True,
+    )
     def _fetch_new_requests():
         iterations.append(1)
         if len(iterations) > 8 * num_micro_batches:
@@ -1276,20 +1370,30 @@ def _make_pp_loop_executor(monkeypatch, *, num_micro_batches=2, agreement=(True,
     scheduled_batch.num_generation_requests = 0
     scheduled_batch.encoder_requests = []
     scheduled_batch.generation_requests = []
-    exe._pp_schedule_and_propagate = MagicMock(return_value=(scheduled_batch, [], 0, False))
-    exe._can_queue = MagicMock(return_value=(True, True))
+    exe._pp_schedule_and_propagate = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pp_schedule_and_propagate",
+            bound=True,
+        )(lambda microbatch_id: DEFAULT),
+        return_value=(scheduled_batch, [], 0, False),
+    )
+    exe._can_queue = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._can_queue", bound=True
+        )(lambda scheduled_batch: DEFAULT),
+        return_value=(True, True),
+    )
 
     # First PP rank of a two-stage pipeline, so the loop takes the
     # inter-stage forward and the first-rank branch of the ring broadcast.
-    exe.dist = MagicMock(
-        rank=0,
-        pp_rank=0,
-        pp_size=2,
-        tp_size=1,
-        cp_size=1,
-        is_first_pp_rank=True,
-        is_last_pp_rank=False,
-    )
+    exe.dist = MagicMock()
+    exe.dist.rank = 0
+    exe.dist.pp_rank = 0
+    exe.dist.pp_size = 2
+    exe.dist.tp_size = 1
+    exe.dist.cp_size = 1
+    exe.dist.is_first_pp_rank = True
+    exe.dist.is_last_pp_rank = False
 
     # Microbatch ring, empty and quiescent to begin with.
     exe.num_micro_batches = num_micro_batches
@@ -1305,7 +1409,21 @@ def _make_pp_loop_executor(monkeypatch, *, num_micro_batches=2, agreement=(True,
     # Reaching the forward means this iteration queued a microbatch, which is
     # exactly what the drain must prevent.  Raising there both records the
     # fact and ends the loop.
-    exe._forward_step_inter_pp = MagicMock(side_effect=_ReachedForward)
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._forward_step_inter_pp",
+        bound=True,
+    )
+    def _stop_at_forward(
+        scheduled_batch: ScheduledRequests,
+        gpu_forward_start: torch.cuda.Event | None = None,
+        gpu_forward_end: torch.cuda.Event | None = None,
+        *,
+        microbatch_id: int | None = None,
+    ) -> NoReturn:
+        raise _ReachedForward
+
+    exe._forward_step_inter_pp = MagicMock(side_effect=_stop_at_forward)
+    exe._reset_scheduler_failure_state()
 
     # These control-flow tests run in CPU CI; CUDA synchronization is out of scope.
     monkeypatch.setattr(

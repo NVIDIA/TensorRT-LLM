@@ -16,10 +16,13 @@
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import DEFAULT, AsyncMock
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm.serve import serving_extensions
+from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.serving_extensions import (
     ServingExtension,
     apply_model_chat_extensions,
@@ -472,8 +475,6 @@ class TestOpenAIChatIntegration:
     @pytest.fixture
     def chat_client(self, monkeypatch, ordering_extension):
         """``openai_chat`` on a bare app; returns (client, events, rendered)."""
-        from unittest.mock import AsyncMock
-
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
@@ -483,7 +484,6 @@ class TestOpenAIChatIntegration:
             ChatMessage,
             UsageInfo,
         )
-        from tensorrt_llm.serve.openai_server import OpenAIServer
         from tensorrt_llm.serve.render import chat as render_chat_module
 
         events = ordering_extension
@@ -520,6 +520,7 @@ class TestOpenAIChatIntegration:
         server.tool_call_id_type = "random"
         server.multimodal_server_config = None
         server._input_proc_executor = None
+        server._tokenization_owners = None
         server.generator = SimpleNamespace(
             args=SimpleNamespace(
                 gather_generation_logits=False,
@@ -530,8 +531,25 @@ class TestOpenAIChatIntegration:
             ),
             generate_async=generate_async,
         )
-        server.await_disconnected = AsyncMock()
+
+        @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer.await_disconnected", bound=True)
+        async def await_disconnected(raw_request: object, promise: object) -> object:
+            return DEFAULT
+
+        @mock_target(
+            "tensorrt_llm.serve.openai_server:OpenAIServer._create_chat_response", bound=True
+        )
+        async def create_chat_response(
+            promise: object,
+            postproc_params: object,
+            raw_request: object,
+            disaggregated_params: object | None = None,
+        ) -> object:
+            return DEFAULT
+
+        server.await_disconnected = AsyncMock(side_effect=await_disconnected)
         server._create_chat_response = AsyncMock(
+            side_effect=create_chat_response,
             return_value=ChatCompletionResponse(
                 id="chatcmpl-serving-extensions-test",
                 model="test-model",
@@ -543,7 +561,7 @@ class TestOpenAIChatIntegration:
                     )
                 ],
                 usage=UsageInfo(prompt_tokens=3, completion_tokens=1, total_tokens=4),
-            )
+            ),
         )
 
         rendered["create_chat_response"] = server._create_chat_response

@@ -40,7 +40,8 @@ from tensorrt_llm._torch.disaggregation.native.extent import (
 )
 from tensorrt_llm._torch.disaggregation.native.handle import TaskHandle
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
-from tensorrt_llm.bindings import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm.bindings import LlmRequestState, SamplingConfig
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 
 pytestmark = pytest.mark.cpu_only
@@ -537,8 +538,15 @@ def test_context_first_request_gate_preserves_legacy_generation_first(
     transceiver._fp4_mla_bridge_enabled = False
     transceiver._context_first_ownership = True
     transceiver._context_first_ownership_logged = True
-    request = SimpleNamespace(
-        py_disaggregated_params=SimpleNamespace(schedule_style=style, disagg_request_id=rid)
+    request = LlmRequest(
+        request_id=1,
+        max_new_tokens=1,
+        input_tokens=[0],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    request.py_disaggregated_params = DisaggregatedParams(
+        schedule_style=style, disagg_request_id=rid
     )
     assert transceiver._validate_bridge_req(request, synchronous=synchronous) is accepted
     if not accepted:

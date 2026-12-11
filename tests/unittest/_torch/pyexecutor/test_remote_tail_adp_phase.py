@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host contracts for uniform conditional-disaggregation execution across ADP ranks."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import DEFAULT, Mock, call
 
 import pytest
 import torch
@@ -16,6 +16,7 @@ from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
     make_kv_cache_manager,
     make_scheduler,
 )
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor import py_executor as executor_module
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
@@ -565,8 +566,20 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
     monkeypatch.setattr(executor_module, "distributed_warmup_guard", lambda *_: nullcontext())
     monkeypatch.setattr(executor_module, "ExecutorRequestQueue", Mock())
     monkeypatch.setattr(executor_module, "mpi_disabled", lambda: True)
-    monkeypatch.setattr(PyExecutor, "_set_global_steady_clock_offset", lambda _self: None)
-    monkeypatch.setattr(PyExecutor, "_emit_initial_stats", lambda _self: None)
+    monkeypatch.setattr(
+        PyExecutor,
+        "_set_global_steady_clock_offset",
+        mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._set_global_steady_clock_offset",
+        )(lambda self: None),
+    )
+    monkeypatch.setattr(
+        PyExecutor,
+        "_emit_initial_stats",
+        mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._emit_initial_stats",
+        )(lambda self: None),
+    )
     monkeypatch.setenv("TRTLLM_GPU_KEEPALIVE", "0")
 
     manager = SimpleNamespace(
@@ -598,7 +611,12 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         pp_size=1,
         cp_size=1,
         mapping=object(),
-        barrier=Mock(),
+        barrier=Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.distributed.communicator:Distributed.barrier",
+                bound=True,
+            )(lambda: DEFAULT)
+        ),
     )
     dummy = object()
     runner = SimpleNamespace(enabled=False, padding_enabled=True, padding_dummy_requests={})
@@ -614,6 +632,9 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         assert events == ["warmup"] and in_execution_stream
         events.append("reserve")
         return runner.padding_dummy_requests[0]
+
+    def warmup_scope() -> AbstractContextManager[None]:
+        return nullcontext()
 
     runner._get_or_create_padding_dummy = Mock(side_effect=reserve)
     engine = SimpleNamespace(
@@ -648,19 +669,23 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
             batch_wait_max_tokens_ratio=0,
             enable_client_io_during_gpu_wait=False,
         ),
-        get_max_num_sequences=lambda: 8,
+        get_max_num_sequences=mock_target(
+            "tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine.get_max_num_sequences",
+            bound=True,
+        )(lambda: 8),
         warmup=warmup,
-        warmup_scope=nullcontext,
+        warmup_scope=warmup_scope,
     )
     should_enable = has_transceiver and not context_only
 
-    def start_worker(executor):
-        assert executor.kv_cache_transceiver is transceiver
-        assert executor.scheduler is scheduler and executor.adp_router.dist is dist
-        assert executor.kv_cache_manager is manager
-        assert executor._enable_remote_tail_adp is should_enable
-        assert not executor.is_warmup and not in_execution_stream
-        assert executor.active_requests == []
+    @mock_target("tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.start_worker")
+    def start_worker(self):
+        assert self.kv_cache_transceiver is transceiver
+        assert self.scheduler is scheduler and self.adp_router.dist is dist
+        assert self.kv_cache_manager is manager
+        assert self._enable_remote_tail_adp is should_enable
+        assert not self.is_warmup and not in_execution_stream
+        assert self.active_requests == []
         assert runner.padding_dummy_requests[0] is dummy
         events.append("start_worker")
 

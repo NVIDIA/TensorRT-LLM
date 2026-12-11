@@ -23,6 +23,7 @@ import click
 import pytest
 import torch
 import yaml
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
     MiniMaxM3KVCacheManagerV2,
@@ -113,17 +114,24 @@ def _creator(*, is_disagg, target, draft, tp_size=1, draft_windows=None):
         pp_layers=lambda num_layers: list(range(num_layers)),
     )
     creator._max_seq_len = 4096
-    creator._get_draft_max_attention_window = lambda max_seq_len, kv_cache_config: draft_windows
+    creator._get_draft_max_attention_window = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_draft_max_attention_window",
+        bound=True,
+    )(lambda max_seq_len, kv_cache_config: draft_windows)
     creator._llm_args = SimpleNamespace(attn_backend="TRTLLM", kv_cache_compression_config=None)
     creator._model_engine = SimpleNamespace(
         model=SimpleNamespace(model_config=target, config=target.pretrained_config)
     )
     creator._kv_cache_manager_cls = KVCacheManagerV2
     creator._kv_cache_config = SimpleNamespace(max_attention_window=None)
+    creator._sparse_attention_config = None
     creator._tokens_per_block = 32
     creator._unification_max_seq_len = 4096
     creator._is_disagg = is_disagg
-    creator._get_draft_kv_model_config = lambda: draft
+    creator._get_draft_kv_model_config = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_draft_kv_model_config",
+        bound=True,
+    )(lambda: draft)
     return creator
 
 
@@ -169,8 +177,22 @@ def test_dspark_checkpoint_width_reaches_shared_cache_cost_and_construction(
     creator._disable_overlap_scheduler = True
     creator._skip_est = True
     creator._llm_args.kv_cache_config = creator._kv_cache_config
-    monkeypatch.setattr(creator, "_get_model_kv_cache_manager_cls", lambda *args: KVCacheManagerV2)
-    monkeypatch.setattr(creator, "_enable_kv_cache_stats", lambda: False)
+    monkeypatch.setattr(
+        creator,
+        "_get_model_kv_cache_manager_cls",
+        mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_model_kv_cache_manager_cls",
+            bound=True,
+        )(lambda kv_cache_config_override=None: KVCacheManagerV2),
+    )
+    monkeypatch.setattr(
+        creator,
+        "_enable_kv_cache_stats",
+        mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._enable_kv_cache_stats",
+            bound=True,
+        )(lambda: False),
+    )
 
     class RecordingManager(KVCacheManagerV2):
         get_cache_size_per_token = Mock(return_value=(1, 0))

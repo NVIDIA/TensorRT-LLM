@@ -20,13 +20,14 @@ import re
 import time
 from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import DEFAULT, AsyncMock, Mock
 
 import aiohttp
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.testclient import TestClient
+from test_common.interface_checks import mock_target
 from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
 
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_message
@@ -46,7 +47,9 @@ from tensorrt_llm.serve.openai_protocol import (
     UsageInfo,
 )
 from tensorrt_llm.serve.openai_server import OpenAIServer
+from tensorrt_llm.serve.perf_metrics import PerfMetricsJsonlWriter
 from tensorrt_llm.serve.render import chat as render_chat_module
+from tensorrt_llm.serve.runtime_control_auth import RuntimeControlReplayCache
 
 # These tests are CPU-only (no GPU, engine or sockets) and run in the
 # CPU-Generic CI stage, which selects with `-m cpu_only`.
@@ -288,7 +291,8 @@ def _records_executor_client_id(request_id, *, stream=False):
     A streamed answer names its chunks ``chatcmpl-5``, which the message must not take.
     """
 
-    async def answer(chat_request, raw_request):
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer.openai_chat", bound=True)
+    async def answer(request, raw_request):
         raw_request.state.executor_client_id = request_id
         if stream:
             return _streaming_chat_response(chat_id="chatcmpl-5")
@@ -323,6 +327,8 @@ def test_batched_message_is_named_after_the_executor_client_id():
     server = object.__new__(OpenAIServer)
     server.model = MODEL
     server._collect_perf_metrics = False
+    server.metrics_collector = None
+    server._perf_metrics_writer = PerfMetricsJsonlWriter(None, "server")
     server.openai_chat = AsyncMock(side_effect=_records_executor_client_id(7))
 
     status, message = asyncio.run(
@@ -482,6 +488,14 @@ def _streaming_chat_server(monkeypatch, generation):
     async def render(**kwargs):
         return "rendered prompt"
 
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer.await_disconnected", bound=True)
+    async def await_disconnected(raw_request: object, promise: object) -> object:
+        return DEFAULT
+
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer._extract_metrics", bound=True)
+    async def extract_metrics(res: object, raw_request: object) -> object:
+        return DEFAULT
+
     monkeypatch.setattr(render_chat_module, "async_apply_chat_template", render)
     server = object.__new__(OpenAIServer)
     server.model = MODEL
@@ -495,6 +509,8 @@ def _streaming_chat_server(monkeypatch, generation):
     server.multimodal_server_config = None
     server._is_visual_gen = False
     server._adjusted_steady_clock = SimpleNamespace(now=time.monotonic)
+    server._input_proc_executor = None
+    server._tokenization_owners = None
     server.generator = SimpleNamespace(
         args=SimpleNamespace(
             gather_generation_logits=False,
@@ -507,8 +523,8 @@ def _streaming_chat_server(monkeypatch, generation):
         ),
         generate_async=Mock(return_value=generation),
     )
-    server.await_disconnected = AsyncMock()
-    server._extract_metrics = AsyncMock()
+    server.await_disconnected = AsyncMock(side_effect=await_disconnected)
+    server._extract_metrics = AsyncMock(side_effect=extract_metrics)
     return server
 
 
@@ -853,7 +869,8 @@ def test_closing_unstarted_resumed_stream_cancels_first_read(
     """Failing on http.response.start before body iteration still cancels the first read."""
     upstream_closed = False
 
-    async def _hanging_chat_stream(*args, **kwargs):
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer.openai_chat", bound=True)
+    async def _hanging_chat_stream(request, raw_request):
         async def source():
             nonlocal upstream_closed
             try:
@@ -1007,6 +1024,10 @@ def test_standard_and_disagg_register_messages_route(prometheus_multiproc_dir):
     # __init__, so anything register_routes() touches has to be supplied.
     standard._enable_runtime_control_endpoints = False
     standard._enable_rl_control_endpoints = False
+    standard._runtime_control_api_key = None
+    standard._rl_control_api_key = None
+    standard._runtime_control_replay_cache = RuntimeControlReplayCache()
+    standard._memory_report_task = None
     standard.register_routes()
 
     disagg = object.__new__(OpenAIDisaggServer)
@@ -1049,11 +1070,16 @@ def _batch_client(runner=None):
     async def ok(request):
         return "succeeded", {"type": "message", "role": "assistant", "content": []}
 
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer._run_batched_message", bound=True)
+    async def run_message(request: AnthropicMessagesRequest) -> tuple[str, dict[str, object]]:
+        return await (runner or ok)(request)
+
     app = FastAPI()
     _anthropic_validation_handler(app)
     server = object.__new__(OpenAIServer)
     server.model = MODEL
     server._anthropic_batch_store = AnthropicBatchStore(runner=runner or ok)
+    server._run_batched_message = run_message
     app.add_api_route("/v1/messages/batches", server.anthropic_create_batch, methods=["POST"])
     app.add_api_route("/v1/messages/batches", server.anthropic_list_batches, methods=["GET"])
     app.add_api_route(
@@ -1102,6 +1128,10 @@ def test_batch_routes_are_registered_on_the_standard_server():
     # __init__, so anything register_routes() touches has to be supplied.
     standard._enable_runtime_control_endpoints = False
     standard._enable_rl_control_endpoints = False
+    standard._runtime_control_api_key = None
+    standard._rl_control_api_key = None
+    standard._runtime_control_replay_cache = RuntimeControlReplayCache()
+    standard._memory_report_task = None
     standard.register_routes()
 
     paths = {route.path for route in standard.app.routes}
@@ -1163,8 +1193,15 @@ def test_results_of_an_unfinished_batch_are_400_not_404():
             await blocked.wait()
             return "succeeded", {"type": "message"}
 
+        @mock_target(
+            "tensorrt_llm.serve.openai_server:OpenAIServer._run_batched_message", bound=True
+        )
+        async def run_message(request: AnthropicMessagesRequest) -> tuple[str, dict[str, object]]:
+            return await never_finishes(request)
+
         server = object.__new__(OpenAIServer)
         server._anthropic_batch_store = AnthropicBatchStore(runner=never_finishes)
+        server._run_batched_message = run_message
         item = AnthropicBatchRequestItem(
             custom_id="a",
             params={
@@ -1729,6 +1766,11 @@ def test_create_batch_at_capacity_is_429_not_400():
             "the server is holding 100 unfinished batches (limit 100); retry once one of them ends"
         )
 
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer._run_batched_message", bound=True)
+    async def run_message(request: AnthropicMessagesRequest) -> tuple[str, dict[str, object]]:
+        raise AssertionError("The full batch store cannot start a new message")
+
+    server._run_batched_message = run_message
     server._anthropic_batch_store = SimpleNamespace(create=full)
     app.add_api_route("/v1/messages/batches", server.anthropic_create_batch, methods=["POST"])
 

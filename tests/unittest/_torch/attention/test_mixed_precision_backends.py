@@ -4,10 +4,12 @@
 
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
+from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends.flashinfer import FlashInferAttention
@@ -18,11 +20,13 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.metadata import KVCacheParams
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._utils import binding_to_torch_dtype
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.runtime import kv_cache_manager_v2 as kv
@@ -572,20 +576,27 @@ def test_mixed_precision_llm_args_validation(overrides, error, match):
 @pytest.mark.cpu_only
 def test_one_model_draft_kv_cache_dtype(is_mtp):
     """A separate MTP draft manager uses mixed-precision KV like the target; others do not."""
-    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
-
     target = KvCacheConfig(
         dtype="mixed_nvfp4_fp8",
         mixed_precision_first_n=16,
         mixed_precision_last_n=64,
         pool_ratio=[0.9, 0.1],
     )
-    creator = SimpleNamespace(
-        _speculative_config=SimpleNamespace(
-            spec_dec_mode=SimpleNamespace(is_mtp_one_model=lambda: is_mtp)
-        ),
-        _get_draft_max_attention_window=lambda max_seq_len, kv_cache_config: None,
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_draft_max_attention_window",
+        bound=True,
     )
+    def get_draft_max_attention_window(
+        max_seq_len: int, kv_cache_config: KvCacheConfig
+    ) -> list[int] | None:
+        return None
+
+    creator = object.__new__(KvCacheCreator)
+    creator._speculative_config = SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(is_mtp_one_model=lambda: is_mtp)
+    )
+    creator._get_draft_max_attention_window = get_draft_max_attention_window
     draft = KvCacheCreator._get_one_model_draft_kv_cache_config(
         creator, target, max_seq_len=1024, estimating_kv_cache=True
     )
@@ -685,25 +696,15 @@ def test_mixed_precision_high_row_indices_point_at_the_high_pool():
 def test_mixed_precision_high_dtype_must_match_model_dtype():
     from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_kv_cache_quant
 
-    model_config = SimpleNamespace(
-        quant_config=QuantConfig(),
-        quant_config_dict=None,
-        torch_dtype=torch.bfloat16,
-        sparse_attention_config=None,
-    )
+    model_config = ModelConfig(pretrained_config=PretrainedConfig(torch_dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="model dtype"):
         validate_and_set_kv_cache_quant(model_config, "mixed_nvfp4_float16")
     validate_and_set_kv_cache_quant(model_config, "mixed_nvfp4_bfloat16")
     assert model_config.quant_config.kv_cache_quant_algo is None
     # Sparse MLA models map the pool to NVFP4, but the mixed-precision high dtype must still match.
-    sparse = SimpleNamespace(
-        quant_config=QuantConfig(),
-        quant_config_dict=None,
-        torch_dtype=torch.bfloat16,
-        sparse_attention_config=SimpleNamespace(algorithm="dsa"),
-        pretrained_config=SimpleNamespace(),
-        attn_backend="TRTLLM",
-        extra_attrs={},
+    sparse = ModelConfig(
+        pretrained_config=PretrainedConfig(torch_dtype=torch.bfloat16),
+        sparse_attention_config=DeepSeekSparseAttentionConfig(),
     )
     with pytest.raises(ValueError, match="model dtype"):
         validate_and_set_kv_cache_quant(sparse, "mixed_nvfp4_float16")
@@ -749,7 +750,14 @@ def test_staging_allocation_follows_rank_geometry(tp_size, attention_dp, heads_p
     distributed.allreduce.side_effect = lambda value, op: value
     with (
         patch.object(kv_cache_v2_module, "mpi_rank", return_value=0),
-        patch.object(Distributed, "get", return_value=distributed),
+        patch.object(
+            Distributed,
+            "get",
+            side_effect=mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+                staticmethod(lambda mapping: DEFAULT)
+            ),
+            return_value=distributed,
+        ),
     ):
         manager = KVCacheManagerV2(
             KvCacheConfig(

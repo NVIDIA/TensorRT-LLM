@@ -23,7 +23,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 
 pytestmark = pytest.mark.cpu_only
 
@@ -89,19 +89,23 @@ def _make_recv_task(
     unique_rid=123,
     schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
 ):
-    """Minimal stand-in for KVRecvTask with only the fields the method reads."""
-    return SimpleNamespace(
-        _params=SimpleNamespace(
+    from tensorrt_llm._torch.disaggregation.base import TokenRange
+    from tensorrt_llm._torch.disaggregation.native.extent import Chunk
+    from tensorrt_llm._torch.disaggregation.native.transfer import KVRecvTask
+
+    task = KVRecvTask(
+        unique_rid=unique_rid,
+        chunk=Chunk([], [], TokenRange(0, 0), True),
+        slice_id=0,
+        params=DisaggregatedParams(
             ctx_request_id=ctx_request_id,
             disagg_request_id=disagg_request_id,
             schedule_style=schedule_style,
         ),
-        _unique_rid=unique_rid,
-        _chunk=SimpleNamespace(block_ids_per_layer_groups=[]),
-        _enforce_physical_ownership=False,
-        _aux_slot=None,
-        slice_id=0,
+        aux_slot=None,
     )
+    task._enforce_physical_ownership = False
+    return task
 
 
 def _build_recv_req_info(tfr, task):

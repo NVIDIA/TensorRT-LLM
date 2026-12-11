@@ -30,8 +30,13 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
+from test_common.interface_checks import mock_target
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    BlockReusePolicy,
+    KVCacheManagerV2,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -47,6 +52,9 @@ def make_stub_manager(
     mgr = object.__new__(KVCacheManagerV2)
     mgr.tokens_per_block = tokens_per_block
     mgr.enable_block_reuse = enable_block_reuse
+    mgr.block_reuse_policy = BlockReusePolicy.ALL_REUSABLE
+    mgr.is_disagg = False
+    mgr.last_n = 0
     mgr._swa_endpoint_rewind = 0
     # Read by _context_reuse_tokens, which both paths marshal through. Non-zero
     # for a one-model draft, which reads D prompt tokens past the target's end.
@@ -61,7 +69,12 @@ def make_stub_manager(
     mgr.index_mapper.add_new_sequence.return_value = 0
     mgr.max_beam_width = 1
     mgr.num_pools = 0  # no pool buffers wired in this stub
+    mgr.host_kv_cache_block_offsets = torch.empty((0, 1, 2, 0), dtype=torch.int32)
+    mgr._locality_domain_load = [0]
+    mgr._locality_domain_pending = [0]
     mgr._has_cp_helix = False
+    mgr._helix_cp_size = 1
+    mgr._early_freed_index_requests = set()
     # _create_kv_cache consults these before it reaches impl.create_kv_cache;
     # per-request stats are opt-in and off in this stub's manager.
     mgr.is_draft = False
@@ -76,7 +89,11 @@ def make_stub_manager(
     mgr.impl.probe_first_new_block_key.return_value = b"probed-block-key"
     mgr.impl.create_kv_cache.return_value = Mock(num_committed_tokens=0, beam_width=1)
     # Resume touches real CUDA state; the token marshalling is already done.
-    mgr._resume_and_restore = lambda req_id, kv_cache: True
+    mgr._resume_and_restore = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2._resume_and_restore",
+        bound=True,
+    )(lambda req_id, kv_cache, optional_reuse_groups=None, *, optional_reuse_endpoints=None: True)
     return mgr
 
 

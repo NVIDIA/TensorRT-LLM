@@ -14,7 +14,11 @@ from tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla import (
     PrimsTSSparseMlaFmha,
     get_prims_ts_toolchain_unsupported_reason,
 )
-from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionForwardArgs,
+    AttentionInputType,
+)
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
 from tensorrt_llm._utils import get_sm_version
 
 from ..test_sparse_mla_forward import HAS_FLASH_MLA
@@ -258,7 +262,7 @@ def test_offloaded_compressed_rows_need_their_arena(
         None,
         None,
         metadata,
-        SimpleNamespace(attention_input_type=AttentionInputType.generation_only),
+        AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only),
     )
     if rejected:
         assert reason == "the offloaded layer has no sparse cache arena."
@@ -375,15 +379,10 @@ def _run_adapter(attn, manager, query, indices, lengths, extra_lengths, offload_
         ),
     )
     output = torch.empty(rows, heads * LATENT, dtype=torch.bfloat16, device=query.device)
-    fwd = SimpleNamespace(
-        sparse_runtime_params=SimpleNamespace(sparse_attn_indices=indices),
+    fwd = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.generation_only,
+        sparse_runtime_params=SparseRuntimeParams(sparse_attn_indices=indices),
         output=output,
-        enable_dsv4_epilogue_fusion=False,
-        quant_q_buffer=None,
-        attention_sinks=None,
-        output_sf=None,
-        out_scale=None,
-        dsv4_inv_rope_cos_sin_cache=None,
     )
     PrimsTSSparseMlaFmha(attn).forward(query, None, None, metadata, fwd)
     torch.cuda.synchronize()
@@ -696,17 +695,17 @@ def test_sinks_pass_through_or_are_prepared_once_per_layer() -> None:
     adapter = PrimsTSSparseMlaFmha.__new__(PrimsTSSparseMlaFmha)
     adapter._sinks_cache = {}
     fp32 = torch.nn.Parameter(torch.randn(64, device="cuda"), requires_grad=False)
-    assert adapter._sinks(SimpleNamespace(attention_sinks=fp32)) is fp32
+    assert adapter._sinks(AttentionForwardArgs(attention_sinks=fp32)) is fp32
     assert not adapter._sinks_cache
     bf16_a = torch.randn(64, device="cuda").to(torch.bfloat16)
     bf16_b = torch.randn(64, device="cuda").to(torch.bfloat16)
-    prep_a = adapter._sinks(SimpleNamespace(attention_sinks=bf16_a))
-    prep_b = adapter._sinks(SimpleNamespace(attention_sinks=bf16_b))
+    prep_a = adapter._sinks(AttentionForwardArgs(attention_sinks=bf16_a))
+    prep_b = adapter._sinks(AttentionForwardArgs(attention_sinks=bf16_b))
     assert prep_a.dtype == torch.float32 and prep_a is not prep_b
-    assert adapter._sinks(SimpleNamespace(attention_sinks=bf16_a)) is prep_a
-    assert adapter._sinks(SimpleNamespace(attention_sinks=bf16_b)) is prep_b
+    assert adapter._sinks(AttentionForwardArgs(attention_sinks=bf16_a)) is prep_a
+    assert adapter._sinks(AttentionForwardArgs(attention_sinks=bf16_b)) is prep_b
     torch.testing.assert_close(prep_a, bf16_a.float())
-    assert adapter._sinks(SimpleNamespace(attention_sinks=None)) is None
+    assert adapter._sinks(AttentionForwardArgs(attention_sinks=None)) is None
     assert mod._SINKS_CACHE_LIMIT >= 61
 
 

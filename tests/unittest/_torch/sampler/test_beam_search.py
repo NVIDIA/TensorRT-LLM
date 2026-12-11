@@ -27,6 +27,7 @@ import torch
 from test_beam_search_util import (BeamSearchTestOutput, DummyConfig,
                                    DummyConfigLoader, DummyWeightLoader,
                                    get_expected_outputs)
+from test_common.interface_checks import mock_target
 from utils.util import assert_no_cuda_sync
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams, TorchLlmArgs
@@ -2023,7 +2024,11 @@ def test_beam_histories_follow_beam_reordering() -> None:
                 py_seq_slot=slot,
                 py_prompt_len=prompt_len,
                 max_beam_num_tokens=num_tokens,
-                get_beam_width_by_iter=lambda for_next_iteration=False: 2,
+                get_beam_width_by_iter=mock_target(
+                    "tensorrt_llm._torch.pyexecutor.llm_request:LlmRequest."
+                    "get_beam_width_by_iter",
+                    bound=True,
+                )(lambda for_next_iteration=False: 2),
             ))
 
     # Issue #19902: both survivors of step 1 descend from the second step-0

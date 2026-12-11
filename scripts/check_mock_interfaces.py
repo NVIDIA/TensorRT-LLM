@@ -31,7 +31,7 @@ import re
 import sys
 import sysconfig
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 
@@ -50,6 +50,26 @@ UNSUPPORTED_BLOCKS = (
     ast.Match,
 )
 TARGET = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+MOCK_CONSTRUCTORS = {
+    f"unittest.mock.{name}"
+    for name in ("Mock", "MagicMock", "AsyncMock", "NonCallableMock", "NonCallableMagicMock")
+}
+MOCK_WITH_CALLBACK = {"unittest.mock.Mock", "unittest.mock.MagicMock", "unittest.mock.AsyncMock"}
+MOCK_OPTIONS = {
+    "spec",
+    "spec_set",
+    "return_value",
+    "side_effect",
+    "wraps",
+    "name",
+    "parent",
+    "unsafe",
+    "_spec_state",
+    "_new_name",
+    "_new_parent",
+    "_spec_as_instance",
+    "_eat_self",
+}
 
 
 class Incomplete(ValueError):
@@ -102,6 +122,47 @@ def assignment_leaves(
             yield from assignment_leaves(child, supplied)
     else:
         yield target, value
+
+
+def directly_initialized_fields(statement: ast.stmt, receiver: str) -> set[str]:
+    """Find fields assigned on every branch of a simple setup statement."""
+    if isinstance(statement, ast.If):
+        return initialized_fields(statement.body, receiver) & initialized_fields(
+            statement.orelse, receiver
+        )
+    if not isinstance(statement, (ast.Assign, ast.AnnAssign)) or statement.value is None:
+        return set()
+    targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+    return {
+        leaf.attr
+        for target in targets
+        for leaf, _ in assignment_leaves(target, statement.value)
+        if isinstance(leaf, ast.Attribute)
+        and isinstance(leaf.value, ast.Name)
+        and leaf.value.id == receiver
+    }
+
+
+def initialized_fields(body: list[ast.stmt], receiver: str) -> set[str]:
+    fields: set[str] = set()
+    for statement in body:
+        if isinstance(statement, DEFINITIONS):
+            continue
+        fields.update(directly_initialized_fields(statement, receiver))
+        if any(isinstance(node, ast.Return) for node in statements(statement)):
+            break
+    for statement in body:
+        if isinstance(statement, DEFINITIONS):
+            continue
+        fields.difference_update(
+            node.attr
+            for node in statements(statement)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.ctx, ast.Del)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == receiver
+        )
+    return fields
 
 
 @dataclass
@@ -239,6 +300,7 @@ class Shape:
     unknown: list[str] = field(default_factory=list)
     skipped_bases: list[str] = field(default_factory=list)
     initializer_fields: dict[str, Member] = field(default_factory=dict)
+    inherited_fields: dict[str, Member] = field(default_factory=dict)
     initializer_unknown: list[str] = field(default_factory=list)
     allocator_unknown: bool = False
 
@@ -258,6 +320,7 @@ class State:
     possible: set[str] = field(default_factory=set)
     unknown: list[str] = field(default_factory=list)
     definition: Definition | None = None
+    callable_member: Member | None = None
 
 
 def reachable_values(
@@ -603,7 +666,10 @@ def default_value(node: ast.AST | None) -> str:
 
 
 def signature(
-    node: ast.FunctionDef | ast.AsyncFunctionDef, binding: str, *, keep_receiver: bool = False
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+    binding: str,
+    *,
+    keep_receiver: bool = False,
 ) -> dict:
     positional = [*node.args.posonlyargs, *node.args.args]
     defaults = [None] * (len(positional) - len(node.args.defaults)) + list(node.args.defaults)
@@ -735,12 +801,16 @@ def callable_members(
             ),
         )
         if repeated:
-            member.signature_issue = "Decorator or repeated declaration can change the interface"
+            member.signature_issue = "Repeated declarations can change the interface"
         if binding == "method" and not node.args.posonlyargs and node.args.args:
             member.receiver_keyword = node.args.args[0].arg
         member.signatures.append(
             signature(node, binding, keep_receiver=keep_receiver and binding == "method")
         )
+        # The method interface comes from its declaration and descriptor. Wrapper
+        # behavior is outside the static check.
+        if in_class:
+            continue
         allowed = {
             "staticmethod",
             "classmethod",
@@ -768,9 +838,7 @@ def callable_members(
                 # only its docstring and the API-status registry.
                 continue
             if name not in allowed and not name.endswith(".setter"):
-                member.signature_issue = (
-                    "Decorator or repeated declaration can change the interface"
-                )
+                member.signature_issue = "Decorator can change the interface"
     return result
 
 
@@ -913,7 +981,18 @@ def _extend_class_shape(
     for dec in node.decorator_list:
         decorator = dec.func if isinstance(dec, ast.Call) else dec
         if source.qualified(decorator) == "dataclasses.dataclass":
-            plain_dataclass = not isinstance(dec, ast.Call) or (not dec.args and not dec.keywords)
+            # Changing the generated constructor's argument kinds leaves the
+            # declared fields and their defaults intact.
+            plain_dataclass = not isinstance(dec, ast.Call) or (
+                not dec.args
+                and len(dec.keywords) <= 1
+                and all(
+                    kw.arg == "kw_only"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, bool)
+                    for kw in dec.keywords
+                )
+            )
             init = (
                 next(
                     (kw.value for kw in dec.keywords if kw.arg == "init"),
@@ -954,6 +1033,7 @@ def _extend_class_shape(
     inherited_fields = shape.initializer_fields
     inherited_unknown = shape.initializer_unknown
     if "__init__" in declared_callables or generated_initializer:
+        shape.inherited_fields.update(inherited_fields)
         shape.initializer_fields = {}
         shape.initializer_unknown = []
     shape.members.update(declared_callables)
@@ -963,7 +1043,7 @@ def _extend_class_shape(
         )
     initializer = shape.members.get("__init__")
     if initializer is not None and initializer.signature_issue and "__init__" in declared_callables:
-        shape.initializer_unknown.append("Initializer decorator can change instance fields")
+        shape.initializer_unknown.append("Unresolved initializer declaration")
     if "__init__" not in shape.members:
         shape.members["__init__"] = Member(
             "callable",
@@ -988,6 +1068,7 @@ def _extend_class_shape(
                         # The last binding for this name is a callable.
                         continue
                     if target.id == "__init__" and item.value is not None:
+                        shape.inherited_fields.update(shape.initializer_fields)
                         shape.initializer_fields = {}
                         shape.initializer_unknown = [
                             "Initializer binding requires source resolution"
@@ -1041,6 +1122,7 @@ def _extend_class_shape(
             is_initializer = item.name == "__init__"
             fields = shape.initializer_fields if is_initializer else shape.members
             unknown = shape.initializer_unknown if is_initializer else shape.unknown
+            required = initialized_fields(item.body, receiver) if is_initializer else set()
             direct_calls = {
                 stmt.value
                 for stmt in item.body
@@ -1067,7 +1149,7 @@ def _extend_class_shape(
                             and target.value.id == receiver
                         ):
                             previous = fields.get(target.attr)
-                            conditional = not is_initializer or assignment not in item.body
+                            conditional = target.attr not in required
                             if previous is None or (previous.conditional and not conditional):
                                 fields[target.attr] = Member(
                                     "attribute", conditional=conditional, line=assignment.lineno
@@ -1429,7 +1511,60 @@ class Analyzer:
             f"Mutation through a possible alias at line {line}",
             except_state=value.state,
         )
+        if value.state is not None and value.state.callable_member is not None:
+            value.state.unknown.append(f"Callable attributes changed at line {line}")
         return value.state
+
+    def marked_lambda(self, call: ast.Call) -> ast.Lambda | None:
+        """Recognize an inline identity registration with a concrete function."""
+        if (
+            isinstance(call.func, ast.Call)
+            and self.source.qualified(call.func.func) == MARKERS + ".mock_target"
+            and len(call.args) == 1
+            and isinstance(call.args[0], ast.Lambda)
+            and not call.keywords
+            and not self.uses_rebound_names(call, [call.func.func])
+        ):
+            return call.args[0]
+        return None
+
+    def mock_callback(self, call: ast.Call, env: dict[str, Value]) -> Value | None:
+        """Resolve a Mock whose side effect is a registered callable."""
+        name = self.source.qualified(call.func)
+        if (
+            name not in MOCK_WITH_CALLBACK
+            or call.args
+            or any(kw.arg not in {"side_effect", "return_value"} for kw in call.keywords)
+            or self.uses_rebound_names(call, [call.func])
+        ):
+            return None
+        callback = next((kw.value for kw in call.keywords if kw.arg == "side_effect"), None)
+        if not (
+            isinstance(callback, ast.Name)
+            or isinstance(callback, ast.Call)
+            and self.marked_lambda(callback) is not None
+        ):
+            return None
+        replacement = self.expression(callback, env)
+        state = replacement.state
+        if replacement.kind != "function" or state is None or state.unknown:
+            return None
+        member = state.callable_member
+        if member and len(member.signatures) == 1:
+            declared = member.signatures[0]
+            if not declared["generator"] and declared["async"] == (
+                name == "unittest.mock.AsyncMock"
+            ):
+                return replacement
+        return None
+
+    def is_method_binding(self, call: ast.Call) -> bool:
+        return (
+            len(call.args) == 2
+            and not any(isinstance(arg, ast.Starred) for arg in call.args)
+            and not call.keywords
+            and not self.uses_rebound_names(call, [call.func])
+        )
 
     def is_namespace_read(self, call: ast.Call, env: dict[str, Value]) -> bool:
         name = self.source.qualified(call.func).removeprefix("builtins.")
@@ -1484,10 +1619,31 @@ class Analyzer:
         if isinstance(node, ast.Call):
             name = self.source.qualified(node.func)
             origin = frozenset({id(node)})
+            if replacement := self.marked_lambda(node):
+                value = self.deferred_function(replacement, env)
+                value.state = State(
+                    callable_member=Member(
+                        "callable", signatures=[signature(replacement, "function")]
+                    )
+                )
+                value.kind = "function"
+                value.origins |= origin
+                return value
             if name == MARKERS + ".verify_instance" and node.args:
                 if id(node) not in self.handled:
                     self.instance_registration(node, env)
                 return self.expression(node.args[0], env)
+            if name == "types.MethodType" and self.is_method_binding(node):
+                function, receiver = node.args
+                try:
+                    definition = self.sources.reference(self.source, function)
+                    if self.uses_rebound_names(node, [function], allowed=definition.node):
+                        raise Incomplete("Bound method has an unresolved function")
+                    member = self.sources.callable(definition, bound=True)
+                except (Incomplete, OSError, SyntaxError, UnicodeError):
+                    return self.referenced_value(node, env)
+                value = self.referenced_value(receiver, env)
+                return Value(State(callable_member=member), "function", value.origins | origin)
             if name == "types.SimpleNamespace":
                 if self.uses_rebound_names(node, [node.func]):
                     return Value(State(unknown=["Namespace constructor has an unresolved binding"]))
@@ -1539,11 +1695,18 @@ class Analyzer:
             if name.startswith("unittest.mock.") or name == "types.ModuleType":
                 if self.uses_rebound_names(node, [node.func]):
                     return Value(State(unknown=["Mock constructor has an unresolved binding"]))
-                return Value(
-                    State(unknown=[DYNAMIC_MOCK_MEMBERS]),
-                    name,
-                    origin,
-                )
+                state = State(unknown=[DYNAMIC_MOCK_MEMBERS])
+                if name in MOCK_CONSTRUCTORS:
+                    state.fields.update(
+                        (keyword.arg, self.expression(keyword.value, env))
+                        for keyword in node.keywords
+                        if keyword.arg is not None and keyword.arg not in MOCK_OPTIONS
+                    )
+                callback = self.mock_callback(node, env)
+                if callback is not None and callback.state is not None:
+                    state.callable_member = callback.state.callable_member
+                    return Value(state, name, origin | callback.origins, callback.captures)
+                return Value(state, name, origin)
             # An unresolved result may alias a value reachable from the call.
             return self.referenced_value(node, env)
         return Value()
@@ -1733,18 +1896,8 @@ class Analyzer:
             else:
                 bound = self.bound_replacement(marker)
                 expected = self.sources.callable(real, bound=bound)
-                function = ast.FunctionDef(
-                    name="_mock_lambda",
-                    args=replacement.args,
-                    body=[ast.Return(value=replacement.body)],
-                    decorator_list=[],
-                    returns=None,
-                    type_comment=None,
-                )
-                ast.copy_location(function, replacement)
-                ast.fix_missing_locations(function)
-                actual = Member("callable", signatures=[signature(function, binding)])
-                errors = compare_member(function.name, expected, actual, call.lineno)
+                actual = Member("callable", signatures=[signature(replacement, binding)])
+                errors = compare_member("_mock_lambda", expected, actual, call.lineno)
             self.result(target, call.lineno, "replacement", errors)
         except (Incomplete, OSError, SyntaxError, UnicodeError) as error:
             self.result(
@@ -1771,7 +1924,7 @@ class Analyzer:
         expected = self.shape(
             expected_definition, members_only=members_only, include_type_checking=True
         )
-        if value.state is None:
+        if value.state is None or value.kind == "function":
             return [
                 issue(
                     "unverified-state",
@@ -1813,7 +1966,7 @@ class Analyzer:
                         for name in available.keys() - expected.members.keys() - state.fields.keys()
                     )
         for name, member in expected.members.items():
-            if name == "__init__" or name in available:
+            if name == "__init__" or name in available or member.conditional:
                 continue
             if name not in state.fields:
                 code = (
@@ -1821,15 +1974,37 @@ class Analyzer:
                 )
                 if state.unknown:
                     code = "unverified-initialization"
-                errors.append(issue(code, name, line, member.conditional or bool(state.unknown)))
-        for name in state.fields:
+                errors.append(issue(code, name, line, bool(state.unknown)))
+        for name, supplied in state.fields.items():
             if name not in expected.members:
-                if not allow_extra:
+                if (
+                    not allow_extra
+                    and not expected.skipped_bases
+                    and not (expected.initializer_unknown and name in expected.inherited_fields)
+                ):
                     errors.append(issue("extra-member", name, line))
                 continue
             if members_only:
                 continue
             member = expected.members[name]
+            supplied_state = supplied.state
+            if (
+                member.kind == "callable"
+                and member.signatures
+                and all(sig["binding"] == "method" for sig in member.signatures)
+                and not state.unknown
+                and supplied_state is not None
+                and supplied_state.callable_member is not None
+                and set(supplied_state.unknown) <= {DYNAMIC_MOCK_MEMBERS}
+            ):
+                # Functions installed on an instance receive only the caller's
+                # arguments. The declared method signature already omits self.
+                bound = replace(
+                    member,
+                    signatures=[{**sig, "binding": "function"} for sig in member.signatures],
+                )
+                errors.extend(compare_member(name, bound, supplied_state.callable_member, line))
+                continue
             if member.kind not in {"attribute", "class-attribute"}:
                 errors.append(
                     issue(
@@ -1940,8 +2115,20 @@ class Analyzer:
             if name == MARKERS + ".verify_instance":
                 if id(node) not in self.handled:
                     self.instance_registration(node, env)
+            elif self.mock_callback(node, env) is not None:
+                # Constructing the mock stores the side effect for a later
+                # invocation. It does not call or modify that function.
+                for keyword in node.keywords:
+                    if keyword.arg == "return_value":
+                        self.invalidate_origins(
+                            self.referenced_value(keyword.value, env).origins,
+                            env,
+                            f"Unresolved call effects at line {node.lineno}",
+                        )
             elif (
                 name == MARKERS + ".mock_target"
+                or self.marked_lambda(node) is not None
+                or (name == "types.MethodType" and self.is_method_binding(node))
                 or (
                     name == "types.SimpleNamespace"
                     and not self.uses_rebound_names(node, [node.func])
@@ -2037,6 +2224,21 @@ class Analyzer:
                     # A deferred body cannot use instance state from definition time.
                     self.block(statement.body, {})
                     value = self.deferred_function(statement, env)
+                    if statement.decorator_list and all(
+                        isinstance(decorator, ast.Call)
+                        and self.source.qualified(decorator.func) == MARKERS + ".mock_target"
+                        and not self.uses_rebound_names(statement, [decorator.func])
+                        for decorator in statement.decorator_list
+                    ):
+                        value.state = State(
+                            callable_member=Member(
+                                "callable",
+                                signatures=[signature(statement, "function")],
+                                origin=(str(self.source.path), statement.lineno),
+                            )
+                        )
+                        value.kind = "function"
+                        value.origins |= {id(statement)}
                 for decorator in reversed(statement.decorator_list):
                     if isinstance(decorator, ast.Call):
                         reference = decorator.func

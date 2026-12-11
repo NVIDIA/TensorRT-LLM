@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from test_common.interface_checks import verify_instance
+from test_common.interface_checks import mock_target
 from transformers import PretrainedConfig, WhisperConfig
 
 import tensorrt_llm
@@ -126,7 +126,8 @@ def _make_model_config(
 
 def _make_mock_model_engine(model_config: ModelConfig) -> Mock:
     """Mock ModelEngine shell; a real engine needs GPU + loaded weights."""
-    engine = Mock(spec=ModelEngine, model=Mock())
+    engine = Mock(spec=ModelEngine)
+    engine.model = Mock()
     engine.model.model_config = model_config
     engine.model.config.torch_dtype = model_config.torch_dtype
     engine.input_processor = SimpleNamespace(requires_encoder_features=False)
@@ -172,24 +173,24 @@ def _make_creator(
     creator._llm_args = llm_args
     creator._disable_overlap_scheduler = llm_args.disable_overlap_scheduler
     creator._cache_transceiver_config = None
-    verify_instance(
-        creator,
-        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator",
-        members=("_cache_transceiver_config", "_get_draft_cache_cost"),
-    )
     creator._speculative_config = None
     creator._sparse_attention_config = None
     creator._tokens_per_block = 64
     creator._max_seq_len = 2048
+    creator._unification_max_seq_len = creator._max_seq_len
     creator._max_batch_size = 8
     creator._net_max_seq_len = 2048
     creator._dummy_reqs = None
+    creator._mla_chunked_profile_length = None
+    creator._profiled_prompt_len = 0
     creator._profiling_stage_data = None
     creator._kv_cache_manager_cls = manager_cls
     creator._is_kv_cache_manager_v2 = issubclass(manager_cls, KVCacheManagerV2)
     creator._execution_stream = None
     creator._draft_config = None
     creator._skip_est = True
+    creator._cold_page_codec_provider = None
+    creator._cold_page_codec_provider_built = False
     creator._fp8_ctx_mla_kv_len_cap = None
     return creator
 
@@ -805,7 +806,16 @@ class TestCrossKvCacheConstruction:
         creator.configure_kv_cache_capacity = Mock()
         creator._should_create_separate_draft_kv_cache = Mock(return_value=False)
 
-        def create_self_manager(*_args, **_kwargs):
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._create_kv_cache_manager",
+            bound=True,
+        )
+        def create_self_manager(
+            estimating_kv_cache=False,
+            kv_cache_config_override=None,
+            cold_page_codec_provider=None,
+            remote_donor=None,
+        ):
             creator._max_seq_len = 864
             manager = Mock()
             manager.max_seq_len = 864
@@ -932,8 +942,17 @@ class TestCrossKvCacheConstruction:
         self_budgets = []
         cross_budgets = []
 
-        def create_self_manager(*_args, **kwargs):
-            self_cfg = kwargs["kv_cache_config_override"]
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._create_kv_cache_manager",
+            bound=True,
+        )
+        def create_self_manager(
+            estimating_kv_cache: bool = False,
+            kv_cache_config_override: KvCacheConfig | None = None,
+            cold_page_codec_provider: object | None = None,
+            remote_donor: object | None = None,
+        ):
+            self_cfg: KvCacheConfig = kv_cache_config_override
             self_budgets.append(
                 (
                     self_cfg.free_gpu_memory_fraction,
@@ -942,11 +961,17 @@ class TestCrossKvCacheConstruction:
             )
             return Mock()
 
-        def create_cross_manager(cross_cfg, *_args, **_kwargs):
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._create_cross_kv_cache_manager",
+            bound=True,
+        )
+        def create_cross_manager(
+            cross_kv_cache_config, estimating_kv_cache=False, fallback_max_seq_len=None
+        ):
             cross_budgets.append(
                 (
-                    cross_cfg.free_gpu_memory_fraction,
-                    cross_cfg.max_gpu_total_bytes,
+                    cross_kv_cache_config.free_gpu_memory_fraction,
+                    cross_kv_cache_config.max_gpu_total_bytes,
                 )
             )
             return Mock()
@@ -1046,11 +1071,7 @@ class TestKVCacheV2SchedulerCrossParam:
         mgr.max_beam_width = 1
         mgr.is_estimating_kv_cache = False
         mgr.kv_connector_manager = None
-        verify_instance(
-            mgr,
-            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2",
-            members=("is_estimating_kv_cache", "kv_connector_manager"),
-        )
+        mgr.inforward_snapshot_rows = KVCacheManagerV2.inforward_snapshot_rows
         return mgr
 
     def test_default_cross_is_none(self):
@@ -1342,6 +1363,8 @@ class TestCrossCacheV2Lifecycle:
         manager.is_estimating_kv_cache = False
         manager.kv_cache_type = tensorrt_llm.bindings.internal.batch_manager.CacheType.CROSS
         manager.kv_cache_map = {1: cache}
+        manager.max_beam_width = 1
+        manager.vocab_size = 32_000
         manager.enable_block_reuse = False
         manager._can_publish_block_reuse = True
         manager.block_reuse_policy = BlockReusePolicy.ALL_REUSABLE
@@ -1349,8 +1372,11 @@ class TestCrossCacheV2Lifecycle:
         manager.is_draft = False
         manager._retained_generation_allocations = {}
         manager._allocated_draft_lens = {}
+        manager._alignment_forfeited_served_tokens = 0
+        manager._alignment_forfeited_recomputed_tokens = 0
         manager.kv_compression_manages_history = False
         manager._has_cp_helix = False
+        # Cross-cache generation returns before resizing the encoder cache.
         return manager, cache
 
     @pytest.mark.parametrize("decoder_length", [1, 16])

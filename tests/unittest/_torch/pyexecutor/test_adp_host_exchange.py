@@ -6,10 +6,11 @@ and every TP rank enters the same collectives regardless of its local batch."""
 import threading
 import types
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 
 import numpy as np
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.attention.backends.interface import GraphVariant
 from tensorrt_llm._torch.distributed.communicator import Distributed
@@ -18,6 +19,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import Decoder
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -182,13 +184,19 @@ def test_agreed_replay_counts_skip_one_collective_and_are_consumed(variant: str)
             get_adp_token_counts=lambda: [tokens],
             set_adp_token_counts=lambda columns: columns[0],
         )
-        spec = SimpleNamespace(
-            dp_num_tokens=lambda: tokens,
+        spec = SpecMetadata(
+            max_num_requests=4,
+            max_draft_len=runtime_draft_len,
+            max_total_draft_tokens=key.draft_len,
             seq_lens=[key.draft_len + 1] * 4,
             num_generations=4,
             runtime_draft_len=runtime_draft_len,
             runtime_tokens_per_gen_step=tokens_per_step,
         )
+        spec.dp_num_tokens = mock_target(
+            "tensorrt_llm._torch.speculative.interface:SpecMetadata.dp_num_tokens",
+            bound=True,
+        )(lambda: tokens)
         runner.graph_metadata = (
             {}
             if rank == 1 and variant == "missing_capture"
@@ -313,12 +321,21 @@ def test_can_queue_gathers_only_the_batch_size():
     """Votes on the batch size alone, over TP x CP; one empty rank vetoes the forward."""
     executor = object.__new__(PyExecutor)
     executor.enable_attention_dp = True
+    executor.active_requests = []
+    executor.iter_counter = 0
+    executor.speculation_permanently_disabled = False
     executor.model_engine = SimpleNamespace(_dspark_confidence_enabled=False)
     executor.dist = SimpleNamespace(
         tp_size=2,
         cp_size=1,
         tp_rank=0,
-        tp_cp_allgather_int64=Mock(return_value=np.array([[2], [0]])),
+        tp_cp_allgather_int64=Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.distributed.communicator:Distributed.tp_cp_allgather_int64",
+                bound=True,
+            )(lambda values: DEFAULT),
+            return_value=np.array([[2], [0]]),
+        ),
     )
 
     can_queue, this_rank = PyExecutor._can_queue(executor, types.SimpleNamespace(batch_size=2))
@@ -333,13 +350,22 @@ def test_can_queue_this_rank_is_shared_by_the_cp_peers_of_a_dp_rank(batch_size):
     vote fails for both, and both defer the previous batch together."""
     executor = object.__new__(PyExecutor)
     executor.enable_attention_dp = True
+    executor.active_requests = []
+    executor.iter_counter = 0
+    executor.speculation_permanently_disabled = False
     executor.model_engine = SimpleNamespace(_dspark_confidence_enabled=False)
     # tp1 x cp2: rows are this DP rank's two CP ranks.
     executor.dist = SimpleNamespace(
         tp_size=1,
         cp_size=2,
         tp_rank=0,
-        tp_cp_allgather_int64=Mock(return_value=np.array([[1], [0]])),
+        tp_cp_allgather_int64=Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.distributed.communicator:Distributed.tp_cp_allgather_int64",
+                bound=True,
+            )(lambda values: DEFAULT),
+            return_value=np.array([[1], [0]]),
+        ),
     )
 
     can_queue, this_rank = PyExecutor._can_queue(
@@ -366,7 +392,8 @@ class _ObjectPathDist(Distributed):
     def tp_barrier(self):
         pass
 
-    def broadcast(self, obj, root=0, **kwargs):
+    @mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.broadcast")
+    def broadcast(self, obj, root=0, prefer_cpu=False):
         return obj
 
     def allgather(self, obj, root=0):
@@ -378,15 +405,19 @@ class _ObjectPathDist(Distributed):
     def tp_allreduce(self, obj, op=None):
         return obj
 
+    @mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.tp_broadcast")
     def tp_broadcast(self, obj, root=0, **kwargs):
         return obj
 
+    @mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.cp_broadcast")
     def cp_broadcast(self, obj, root=0, **kwargs):
         return obj
 
+    @mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.tp_allgather")
     def tp_allgather(self, obj, *, small_payload=False):
         return [list(p) for p in self.peers]
 
+    @mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.cp_allgather")
     def cp_allgather(self, obj, *, small_payload=False):
         return [obj]
 

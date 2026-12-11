@@ -35,12 +35,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.embedding import LMHead
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.speculative import interface
-from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
 from tensorrt_llm._torch.speculative.vocab_parallel import (
     VOCAB_PARALLEL_ARGMAX_ENV_VAR,
     VOCAB_PARALLEL_TEMPERATURE_ENV_VAR,
@@ -527,7 +528,7 @@ def test_kill_switch(value, enabled, monkeypatch):
     model = SimpleNamespace(spec_worker=worker, lm_head=lm_head)
     # Sized by the batch bound: 16 requests x (1 + 3 drafts) rows.
     spec_config = SimpleNamespace(_max_batch_size=16, tokens_per_gen_step=4)
-    model_config = SimpleNamespace(
+    model_config = ModelConfig(
         mapping=lm_head.mapping, max_num_tokens=8192, spec_config=spec_config
     )
     SpecDecOneEngineForCausalLM._enable_vocab_parallel_argmax(model, model_config, None)
@@ -953,7 +954,10 @@ def test_graph_keys_separate_greedy_temperature_and_stock_sampling():
     batch.generation_requests = [_make_request_stub(1), _make_request_stub(2)]
 
     def key(greedy, temperature_only):
-        md = SimpleNamespace(
+        md = SpecMetadata(
+            max_num_requests=len(batch.generation_requests),
+            max_draft_len=0,
+            max_total_draft_tokens=0,
             is_all_greedy_sample=greedy,
             temperature_only=temperature_only,
             is_all_temperature_only=False,  # the vocabulary-shard sampler's (DSpark) bit

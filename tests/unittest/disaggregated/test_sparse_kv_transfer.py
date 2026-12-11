@@ -21,6 +21,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.disaggregation.base import TokenRange
 from tensorrt_llm._torch.disaggregation.base.agent import MemoryType
@@ -103,13 +104,25 @@ def _manager(offload: bool) -> Mock:
     return Mock(
         spec=KVCacheManagerV2,
         get_disagg_pool_view_partition=None,
-        get_disagg_ignored_roles=lambda: frozenset(),
+        get_disagg_ignored_roles=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+            "get_disagg_ignored_roles",
+            bound=True,
+        )(lambda: frozenset()),
         impl=impl,
         pp_layers=[0, 1],
         num_kv_heads_per_layer=[1, 1],
         mixed_precision_high_layers={},
-        get_disagg_role_mapper_kinds=lambda: {Role.ALL: MapperKind.REPLICATED},
-        get_disagg_role_layouts=lambda: {},
+        get_disagg_role_mapper_kinds=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+            "get_disagg_role_mapper_kinds",
+            bound=True,
+        )(lambda: {Role.ALL: MapperKind.REPLICATED}),
+        get_disagg_role_layouts=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+            "get_disagg_role_layouts",
+            bound=True,
+        )(lambda: {}),
         num_locality_domains=1,
     )
 
@@ -208,6 +221,22 @@ def test_registration_separates_memory_types_and_device_ids() -> None:
     assert worker._agent.register_memory.call_count == 2
 
 
+@mock_target("tensorrt_llm._torch.disaggregation.native.transfer:KVRecvTask")
+class _UnownedRecvTask(transfer_mod.KVRecvTask):
+    def __init__(
+        self,
+        unique_rid: int | None,
+        chunk: Chunk,
+        slice_id: int,
+        params: DisaggregatedParams,
+        aux_slot: int | None,
+        expected_write_bytes: int | None = None,
+    ):
+        super().__init__(unique_rid, chunk, slice_id, params, aux_slot, expected_write_bytes)
+        self._enforce_physical_ownership = False
+        self._perf_timer = None
+
+
 @pytest.mark.parametrize(
     "src_offload,dst_offload", [(False, False), (False, True), (True, False), (True, True)]
 )
@@ -232,14 +261,20 @@ def test_receiver_dispatches_host_and_device_pool_requests(
         )
     )
     receiver._request_sender_data = Mock()
-    task = SimpleNamespace(
-        _params=DisaggregatedParams(ctx_dp_rank=0),
-        _unique_rid=401,
-        _perf_timer=None,
-        _enforce_physical_ownership=False,
-        slice_id=0,
-    )
     req_info = transfer_mod.RecvReqInfo(1, "gen", 0, [np.array([0])], 401)
+    task = _UnownedRecvTask(
+        unique_rid=401,
+        chunk=Chunk(
+            req_info.block_ids_per_layer_groups,
+            [group.kind for group in dst.page_table.layer_groups],
+            TokenRange(0, dst.page_table.tokens_per_block),
+            True,
+        ),
+        slice_id=0,
+        params=DisaggregatedParams(ctx_dp_rank=0),
+        aux_slot=None,
+    )
+
     receiver._build_recv_req_info = Mock(return_value=req_info)
     receiver.dispatch_task(task)
     assert task.expected_transfers == 1

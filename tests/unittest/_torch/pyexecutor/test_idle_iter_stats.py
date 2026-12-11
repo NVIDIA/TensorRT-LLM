@@ -9,9 +9,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 
 import pytest
+from test_common.interface_checks import mock_target
 
 pytestmark = pytest.mark.cpu_only
 
@@ -746,25 +747,56 @@ def _fetch_stub(**overrides):
         disagg=SimpleNamespace(has_retiring_gen_receives=False),
         canceled_req_ids=set(),
         kv_cache_transceiver=None,
-        _has_pending_connector_transfers=lambda: False,
-        _has_pending_context_retirement=lambda: False,
-        _idle_kv_transfer_poll_timeout=lambda: None,
+        _has_pending_connector_transfers=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor."
+            "_has_pending_connector_transfers",
+            bound=True,
+        )(lambda: False),
+        _has_pending_context_retirement=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._has_pending_context_retirement",
+            bound=True,
+        )(lambda: False),
+        _idle_kv_transfer_poll_timeout=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._idle_kv_transfer_poll_timeout",
+            bound=True,
+        )(lambda: None),
         _stats_has_pending_work=False,
-        _has_pending_iteration_stats_work=lambda: False,
+        _has_pending_iteration_stats_work=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor."
+            "_has_pending_iteration_stats_work",
+            bound=True,
+        )(lambda: False),
         _next_idle_heartbeat_time=0.0,
         _idle_recheck_iter=None,
         _adp_iter_stats=SimpleNamespace(
             last_finalize_settled=False, last_idle_rank_states=None, next_payload=lambda: None
         ),
-        _idle_heartbeat_tick=Mock(return_value=1.0),
-        _flush_staged_responses=lambda: None,
+        _idle_heartbeat_tick=Mock(
+            return_value=1.0,
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._idle_heartbeat_tick",
+                bound=True,
+            )(lambda: DEFAULT),
+        ),
+        _flush_staged_responses=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._flush_staged_responses",
+            bound=True,
+        )(lambda: None),
         _waiting_queue_needs_clock=False,
         request_accumulated=[],
         hang_detector=SimpleNamespace(pause=nullcontext),
         executor_request_queue=SimpleNamespace(get_from_request_queue=Mock(return_value=[])),
         request_broadcaster=SimpleNamespace(broadcast=Mock(side_effect=lambda items, **kw: items)),
-        _handle_special_queue_items=lambda items: items,
-        _maybe_emit_quiescent_stats=Mock(),
+        _handle_special_queue_items=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_special_queue_items",
+            bound=True,
+        )(lambda new_requests: new_requests),
+        _maybe_emit_quiescent_stats=Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._maybe_emit_quiescent_stats",
+                bound=True,
+            )(lambda *, engine_idle: DEFAULT)
+        ),
     )
     for name, value in overrides.items():
         setattr(stub, name, value)
@@ -837,7 +869,11 @@ def test_idle_fetch_reports_nothing_while_work_remains(clock, attention_dp, bloc
     stub = _fetch_stub(enable_attention_dp=attention_dp)
     if blocker == "control-arrival":
         # The fetched envelope held only a control request.
-        def take_control(items):
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_special_queue_items",
+            bound=True,
+        )
+        def take_control(new_requests):
             stub.control_requests.append(object())
             return []
 
@@ -845,7 +881,11 @@ def test_idle_fetch_reports_nothing_while_work_remains(clock, attention_dp, bloc
     elif attention_dp:
         stub._stats_has_pending_work = True
     else:
-        stub._has_pending_iteration_stats_work = lambda: True
+        stub._has_pending_iteration_stats_work = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor."
+            "_has_pending_iteration_stats_work",
+            bound=True,
+        )(lambda: True)
 
     PyExecutor._fetch_and_enqueue_requests(stub, _WaitingQueue(), 0)
 
@@ -1009,7 +1049,10 @@ def test_pending_work_includes_model_batches_and_native_transfers(
     stub = SimpleNamespace(
         previous_batch=object() if previous else None,
         dist=SimpleNamespace(pp_size=1 if previous else 2),
-        _pp_ring_is_drained=lambda: not pp_pending,
+        _pp_ring_is_drained=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pp_ring_is_drained",
+            bound=True,
+        )(lambda: not pp_pending),
         control_requests=[object()] if control else [],
         _has_close_outs_pending_iter_stats=close_outs,
         async_transfer_manager=SimpleNamespace(has_any_inflight_requests=lambda: native_transfer),
@@ -1025,7 +1068,10 @@ def test_drained_pipeline_ignores_retained_previous_batch():
     stub = SimpleNamespace(
         previous_batch=object(),
         dist=SimpleNamespace(pp_size=2),
-        _pp_ring_is_drained=lambda: True,
+        _pp_ring_is_drained=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pp_ring_is_drained",
+            bound=True,
+        )(lambda: True),
         control_requests=[],
         _has_close_outs_pending_iter_stats=False,
         async_transfer_manager=None,

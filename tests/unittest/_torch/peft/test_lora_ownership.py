@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from safetensors.torch import save_file
+from test_common.interface_checks import verify_instance
 
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
@@ -150,6 +151,11 @@ def _make_runtime(
     cache._lora_manager = manager
     cache._lora_model_config = model_config
     cache._lora_config = config
+    cache._batch_peft_table = None
+    verify_instance(
+        cache,
+        "tensorrt_llm._torch.pyexecutor.resource_manager:PeftCacheManager",
+    )
     worker = object.__new__(BaseWorker)
     worker.doing_shutdown = True
     worker._runtime_model_config = None

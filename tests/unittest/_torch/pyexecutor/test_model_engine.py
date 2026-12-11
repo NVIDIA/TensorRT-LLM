@@ -12,7 +12,7 @@ from ast import literal_eval
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import Mock, call, patch
+from unittest.mock import DEFAULT, Mock, call, patch
 
 import pytest
 import torch
@@ -25,6 +25,7 @@ from _torch.pyexecutor.engine_test_utils import (
     _model_engine_with_runner,
     create_model_engine_and_kvcache,
 )
+from test_common.interface_checks import mock_target
 
 import tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner as decoder_runner_module
 import tensorrt_llm._torch.pyexecutor.model_engine as model_engine_module
@@ -73,6 +74,11 @@ class DummyLegacyMultimodalIndexModel(MultimodalModelMixin, torch.nn.Module):
     @property
     def mm_token_ids(self) -> torch.Tensor:
         return torch.tensor([90, 91], dtype=torch.int32)
+
+
+@mock_target("tensorrt_llm._torch.pyexecutor.engine.model_setup:_configure_deep_gemm_pdl")
+def _stub_deep_gemm_pdl() -> None:
+    pass
 
 
 def _prepare_kv_cache_resources(manager: KVCacheManagerV2, batch: ScheduledRequests) -> None:
@@ -128,20 +134,24 @@ def test_init_from_args_forwards_vision_gpu_normalize(
     monkeypatch: pytest.MonkeyPatch,
     enabled: bool,
 ) -> None:
-    llm_args = SimpleNamespace(
-        encode_only=False,
-        mm_encoder_only=False,
-        get_runtime_sizes=lambda: (1, 16, 64, 4),
-        encoder_max_batch_size=None,
-        encoder_max_num_tokens=None,
+    llm_args = TorchLlmArgs(
+        model="dummy",
+        max_beam_width=1,
+        max_num_tokens=16,
+        max_seq_len=64,
+        max_batch_size=4,
         multimodal_config=MultimodalConfig(vision_gpu_normalize=enabled),
         checkpoint_format="HF",
         trust_remote_code=False,
     )
     create_input_processor = Mock()
-    monkeypatch.setattr(model_setup, "_configure_deep_gemm_pdl", Mock())
+    monkeypatch.setattr(
+        model_setup,
+        "_configure_deep_gemm_pdl",
+        Mock(side_effect=_stub_deep_gemm_pdl),
+    )
     monkeypatch.setattr(model_engine_module, "create_input_processor", create_input_processor)
-    engine = SimpleNamespace()
+    engine = object.__new__(ModelEngine)
 
     ModelEngine._init_from_args(
         engine,
@@ -672,7 +682,11 @@ def test_model_engine_resolves_multimodal_prefill_graphs_before_validation(
     model = DummyLegacyMultimodalIndexModel()
     model.model_config = SimpleNamespace(is_generation=True, extra_attrs={})
     llm_args = TorchLlmArgs(model="dummy", prefill_cuda_graph_backend=backend)
-    monkeypatch.setattr(model_setup, "_configure_deep_gemm_pdl", Mock())
+    monkeypatch.setattr(
+        model_setup,
+        "_configure_deep_gemm_pdl",
+        Mock(side_effect=_stub_deep_gemm_pdl),
+    )
     monkeypatch.setattr(
         model_engine_module,
         "create_input_processor",
@@ -683,7 +697,13 @@ def test_model_engine_resolves_multimodal_prefill_graphs_before_validation(
         "_init_from_model",
         Mock(side_effect=RuntimeError("model configuration resolved")),
     )
-    monkeypatch.setattr(ModelEngine, "__del__", lambda self: None)
+    monkeypatch.setattr(
+        ModelEngine,
+        "__del__",
+        mock_target("tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine.__del__")(
+            lambda self: None
+        ),
+    )
     engine = ModelEngine.__new__(ModelEngine)
     rejects_breakable = backend == "breakable"
     expected_error = ValueError if rejects_breakable else RuntimeError
@@ -836,17 +856,20 @@ def test_breakable_multimodal_rejects_encoder_layers_in_the_registry(registry: s
 class ModelEngineTestCase(unittest.TestCase):
     def test_breakable_allows_text_decoder_with_multimodal_processor(self) -> None:
         engine = object.__new__(ModelEngine)
+        engine.mapping = Mapping()
         engine.model = Mock(spec=DecoderModelForCausalLM)
         engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
         engine.llm_args = SimpleNamespace(
             prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE, disable_mm_encoder=False
         )
+        engine._cleanup_done = True
 
         self.assertTrue(is_multimodal(engine.model, engine.input_processor))
         engine._validate_breakable_cuda_graph_compatibility()
 
     def test_breakable_allows_multimodal_wrapper_in_text_only_mode(self) -> None:
         engine = object.__new__(ModelEngine)
+        engine.mapping = Mapping()
         engine.model = DummyLegacyMultimodalIndexModel()
         engine.model.llm = Mock(spec=DecoderModelForCausalLM)
         engine.model.mm_encoder = None
@@ -854,12 +877,14 @@ class ModelEngineTestCase(unittest.TestCase):
         engine.llm_args = SimpleNamespace(
             prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE, disable_mm_encoder=True
         )
+        engine._cleanup_done = True
 
         self.assertTrue(is_multimodal(engine.model, engine.input_processor))
         engine._validate_breakable_cuda_graph_compatibility()
 
     def test_breakable_with_local_image_encoder_requires_wrapper_opt_in(self) -> None:
         engine = object.__new__(ModelEngine)
+        engine.mapping = Mapping()
         engine.model = torch.nn.Module()
         engine.model.llm = Mock(spec=DecoderModelForCausalLM)
         engine.model.mm_encoder = torch.nn.Identity()
@@ -867,6 +892,7 @@ class ModelEngineTestCase(unittest.TestCase):
         engine.llm_args = SimpleNamespace(
             prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE, disable_mm_encoder=False
         )
+        engine._cleanup_done = True
 
         with self.assertRaisesRegex(ValueError, "multimodal models"):
             engine._validate_breakable_cuda_graph_compatibility()
@@ -938,8 +964,10 @@ class ModelEngineTestCase(unittest.TestCase):
     def test_runner_engine_shared_entries_skip_decoder_state(self) -> None:
         runner = Mock(spec=MultimodalEncoderRunner)
         engine = object.__new__(ModelEngine)
+        engine._lora_model = None
         engine._runner = runner
         engine._torch_compile_backend = None
+        engine._cleanup_done = True
 
         engine.wait_for_input_copy()
         engine.release_executor_resources(release_model_owned_graphs=False)
@@ -1215,7 +1243,11 @@ def test_pcg_fx_fallback_policy_is_model_specific(
     ):
         monkeypatch.setattr(_util, name, Mock(return_value=False))
     monkeypatch.setattr(_util, "compute_max_num_sequences", Mock(return_value=4))
-    monkeypatch.setattr(model_setup, "_configure_deep_gemm_pdl", Mock())
+    monkeypatch.setattr(
+        model_setup,
+        "_configure_deep_gemm_pdl",
+        Mock(side_effect=_stub_deep_gemm_pdl),
+    )
     for name in (
         "create_input_processor",
         "setup_mm_encoder_attn_metadata",
@@ -1232,9 +1264,28 @@ def test_pcg_fx_fallback_policy_is_model_specific(
     monkeypatch.setattr(
         model_engine_module.MultimodalItemScheduler, "maybe_create", Mock(return_value=None)
     )
-    monkeypatch.setattr(ModelEngine, "_validate_breakable_cuda_graph_compatibility", Mock())
-    monkeypatch.setattr(ModelEngine, "_init_model_capacity", Mock())
-    monkeypatch.setattr(ModelEngine, "__del__", lambda self: None)
+    monkeypatch.setattr(
+        ModelEngine,
+        "_validate_breakable_cuda_graph_compatibility",
+        mock_target(
+            "tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine."
+            "_validate_breakable_cuda_graph_compatibility"
+        )(lambda self: None),
+    )
+    monkeypatch.setattr(
+        ModelEngine,
+        "_init_model_capacity",
+        mock_target("tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine._init_model_capacity")(
+            lambda self: None
+        ),
+    )
+    monkeypatch.setattr(
+        ModelEngine,
+        "__del__",
+        mock_target("tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine.__del__")(
+            lambda self: None
+        ),
+    )
     backend_factory = Mock()
     backend_factory.Streams = list
     monkeypatch.setattr(model_setup, "Backend", backend_factory)
@@ -1288,9 +1339,11 @@ class TestWarmupCleanup(unittest.TestCase):
         engine = object.__new__(ModelEngine)
         engine.llm_args = SimpleNamespace(enable_autotuner=True)
         engine.max_seq_len = 2048
+        engine.max_num_tokens = None
         engine.batch_size = 2
         engine.encoder_max_num_tokens = 65536
         engine.model = SimpleNamespace(model_config=SimpleNamespace(is_encoder_decoder=True))
+        engine._cleanup_done = True
         for configured, expected in (
             (40000, 4096),
             (None, 4096),
@@ -1314,12 +1367,19 @@ class TestWarmupCleanup(unittest.TestCase):
     def test_allreduce_configuration_precedes_runner_warmup(self) -> None:
         engine = object.__new__(ModelEngine)
         engine._runner = Mock(spec=model_engine_module.ScheduledModelRunner)
+        engine._cleanup_done = True
+        engine.model_loader = None
+        engine._torch_compile_backend = None
         events = []
         engine._runner.warmup.side_effect = lambda *args: events.append("warmup")
         with patch.object(
             engine,
             "_configure_allreduce_tuning",
-            side_effect=lambda: events.append("configure"),
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine."
+                "_configure_allreduce_tuning",
+                bound=True,
+            )(lambda: events.append("configure")),
         ):
             engine._warmup_impl(Mock(spec=ResourceManager))
         self.assertEqual(events, ["configure", "warmup"])
@@ -1369,12 +1429,22 @@ class TestWarmupCleanup(unittest.TestCase):
         model_engine._warmup_depth = 0
         model_engine.moe_load_balancer = None
         model_engine._runner = Mock(spec=DecoderRunner)
+        model_engine._cleanup_done = True
+        model_engine.model_loader = None
+        model_engine._torch_compile_backend = None
         kv_cache_manager = Mock()
         kv_cache_manager.check_invalid_values_in_kv_cache.return_value = False
         resource_manager = Mock()
         resource_manager.get_resource_manager.return_value = kv_cache_manager
         with (
-            patch.object(model_engine, "_warmup_impl") as warmup_impl,
+            patch.object(
+                model_engine,
+                "_warmup_impl",
+                side_effect=mock_target(
+                    "tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine._warmup_impl",
+                    bound=True,
+                )(lambda resource_manager=None: DEFAULT),
+            ) as warmup_impl,
             patch("time.perf_counter", side_effect=[0.0, 2.0, 5.0, 7.0]),
         ):
             model_engine.warmup(resource_manager)
@@ -1601,7 +1671,15 @@ def test_layerwise_nvtx_flag_controls_real_forward_markers(
     engine.llm_args = TorchLlmArgs(
         model="dummy", disable_overlap_scheduler=True, enable_layerwise_nvtx_marker=enabled
     )
-    engine._init_model_capacity = Mock()
+    engine.model_loader = None
+    engine._runner = None
+    engine._torch_compile_backend = None
+    engine._init_model_capacity = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine._init_model_capacity",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     monkeypatch.setattr(_util, "should_enable_overlap_headroom", Mock(return_value=False))
     monkeypatch.setattr(_util, "resolved_kv_cache_manager_is_v2", Mock(return_value=False))
     monkeypatch.setattr(_util, "compute_max_num_sequences", Mock(return_value=4))

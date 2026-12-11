@@ -22,10 +22,12 @@ that could drift from them.
 import sys
 import types
 from dataclasses import replace
+from unittest.mock import DEFAULT
 
 import pytest
 import torch
 from memory_monitor_test_utils import GIB, capability
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.memory.monitor import startup
 from tensorrt_llm._torch.memory.monitor.frame import DeviceReading, TorchReading, build_frame
@@ -467,7 +469,15 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
         util = "tensorrt_llm._torch.pyexecutor._util"
         with (
             # The MLA split is fractional; sizing deducts nine whole bytes.
-            patch.object(creator, "_get_kv_size_per_token", return_value=CacheCost(slope=17)),
+            patch.object(
+                creator,
+                "_get_kv_size_per_token",
+                side_effect=mock_target(
+                    "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_kv_size_per_token",
+                    bound=True,
+                )(lambda kv_cache_config=None, *, include_cross=True: DEFAULT),
+                return_value=CacheCost(slope=17),
+            ),
             patch.object(torch.cuda, "mem_get_info", return_value=(400, 1024)),
             patch.object(
                 torch.cuda,
@@ -475,9 +485,33 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
                 return_value={"allocated_bytes.all.current": 128, "allocated_bytes.all.peak": 500},
             ),
             patch.object(creator, "_encode_dummy_inputs", return_value=None),
-            patch.object(creator, "_get_multimodal_encoder_memory_reserve", return_value=7),
-            patch.object(creator, "_get_penalty_workspace_reserve", return_value=11),
-            patch.object(creator, "_get_context_kv_only_drafter_reserve", return_value=13),
+            patch.object(
+                creator,
+                "_get_multimodal_encoder_memory_reserve",
+                side_effect=mock_target(
+                    "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_multimodal_encoder_memory_reserve",
+                    bound=True,
+                )(lambda profiled_output_bytes=0: DEFAULT),
+                return_value=7,
+            ),
+            patch.object(
+                creator,
+                "_get_penalty_workspace_reserve",
+                side_effect=mock_target(
+                    "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_penalty_workspace_reserve",
+                    bound=True,
+                )(lambda py_executor: DEFAULT),
+                return_value=11,
+            ),
+            patch.object(
+                creator,
+                "_get_context_kv_only_drafter_reserve",
+                side_effect=mock_target(
+                    "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_context_kv_only_drafter_reserve",
+                    bound=True,
+                )(lambda fraction: DEFAULT),
+                return_value=13,
+            ),
             patch.object(torch.cuda, "empty_cache"),
             patch.object(torch.cuda, "reset_peak_memory_stats"),
             patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=17),

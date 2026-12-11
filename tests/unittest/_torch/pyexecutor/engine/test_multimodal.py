@@ -19,6 +19,8 @@ from _torch.pyexecutor.multimodal_utils import (
     make_llm_request,
     make_mm_request,
 )
+from test_common.interface_checks import mock_target
+from transformers import PretrainedConfig
 
 import tensorrt_llm
 import tensorrt_llm._torch.models.multimodal_encoder_data_parallel as dp_module
@@ -279,7 +281,10 @@ def test_engine_captures_encoder_graphs_with_original_token_budget(
     llm_args = SimpleNamespace(
         encode_only=False,
         mm_encoder_only=False,
-        get_runtime_sizes=lambda: (1, 4096, 128, 4),
+        get_runtime_sizes=mock_target(
+            "tensorrt_llm.llmapi.llm_args:BaseLlmArgs.get_runtime_sizes",
+            bound=True,
+        )(lambda: (1, 4096, 128, 4)),
         encoder_max_batch_size=None,
         encoder_max_num_tokens=encoder_max_num_tokens,
         enable_in_graph_sampling=False,
@@ -308,7 +313,16 @@ def test_engine_captures_encoder_graphs_with_original_token_budget(
     ):
         monkeypatch.setattr(_util, name, Mock(return_value=False))
     monkeypatch.setattr(_util, "compute_max_num_sequences", Mock(return_value=4))
-    monkeypatch.setattr(model_setup, "_configure_deep_gemm_pdl", Mock())
+
+    @mock_target("tensorrt_llm._torch.pyexecutor.engine.model_setup:_configure_deep_gemm_pdl")
+    def configure_deep_gemm_pdl() -> None:
+        pass
+
+    monkeypatch.setattr(
+        model_setup,
+        "_configure_deep_gemm_pdl",
+        Mock(side_effect=configure_deep_gemm_pdl),
+    )
     monkeypatch.setattr(model_engine, "create_input_processor", Mock(return_value=object()))
     monkeypatch.setattr(
         model_engine, "resolve_mrope_position_deltas_cache", Mock(return_value=None)
@@ -329,7 +343,13 @@ def test_engine_captures_encoder_graphs_with_original_token_budget(
     )
     engine_cls = model_engine.ModelEngine
     monkeypatch.setattr(engine_cls, "_validate_breakable_cuda_graph_compatibility", Mock())
-    monkeypatch.setattr(engine_cls, "__del__", lambda self: None)
+    monkeypatch.setattr(
+        engine_cls,
+        "__del__",
+        mock_target("tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine.__del__")(
+            lambda self: None
+        ),
+    )
     monkeypatch.setattr(
         model_setup,
         "get_attention_backend",
@@ -711,7 +731,7 @@ def test_custom_builder_validates_output_before_cache_publication() -> None:
     model = MultimodalModelMixin()
     model.mm_encoder_groups = [EncoderGroup(("image",), tower, build)]
     model.multimodal_data_device_paths = []
-    model.model_config = SimpleNamespace(torch_dtype=torch.float32)
+    model.model_config = ModelConfig(pretrained_config=PretrainedConfig(dtype=torch.float32))
     scheduler = bare_mm_item_scheduler(model)
     scheduler.bytes_per_embedding = 4
     requests = [make_mm_request(i, [1]) for i in (1, 2)]
@@ -1691,6 +1711,8 @@ def test_shared_encoder_tp_shares_failure_before_next_image_shape(dp_size: int) 
         images += _modality_input("image", 200.0)
     images += _modality_input("image", 300.0, width=3)
 
+    @mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")
+    @staticmethod
     def communicator(mapping: Mapping):
         group = world if mapping.tp_size == len(world.slots) else replicas[mapping.pp_rank]
 

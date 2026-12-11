@@ -16,10 +16,11 @@
 """Unit tests for speculative modeling classes."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch, sentinel
+from unittest.mock import DEFAULT, MagicMock, patch, sentinel
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -97,9 +98,15 @@ def test_draft_construction_preserves_kv_override_through_exclusion(
         pretrained_config=pretrained,
         skip_create_weights_in_init=True,
     )
-    monkeypatch.setattr(
-        ModelConfig, "from_pretrained", classmethod(lambda *args, **kwargs: draft_config)
-    )
+
+    @mock_target("tensorrt_llm._torch.model_config:ModelConfig.from_pretrained")
+    @classmethod
+    def from_pretrained(
+        cls, checkpoint_dir, trust_remote_code=False, checkpoint_format=None, **kwargs
+    ):
+        return draft_config
+
+    monkeypatch.setattr(ModelConfig, "from_pretrained", from_pretrained)
     monkeypatch.setattr("tensorrt_llm._torch.modules.linear.get_sm_version", lambda: 100)
     monkeypatch.setattr("tensorrt_llm._torch.attention.backends.trtllm.get_sm_version", lambda: 100)
     monkeypatch.setattr(
@@ -150,15 +157,12 @@ def test_draft_construction_preserves_kv_override_through_exclusion(
 
 @pytest.mark.cpu_only
 def test_draft_kv_cache_quant_algo_override_updates_all_layers() -> None:
-    target = SimpleNamespace(
-        quant_config=SimpleNamespace(kv_cache_quant_algo=QuantAlgo.NVFP4),
-        extra_attrs={"draft_kv_cache_quant_algo_override": QuantAlgo.FP8},
-    )
-    layer_quant_0 = SimpleNamespace(kv_cache_quant_algo=QuantAlgo.NVFP4)
-    layer_quant_1 = SimpleNamespace(kv_cache_quant_algo=QuantAlgo.NVFP4)
-    draft = SimpleNamespace(
-        quant_config=SimpleNamespace(kv_cache_quant_algo=QuantAlgo.NVFP4),
-        extra_attrs={},
+    target = ModelConfig(quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4))
+    target.extra_attrs["draft_kv_cache_quant_algo_override"] = QuantAlgo.FP8
+    layer_quant_0 = QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
+    layer_quant_1 = QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
+    draft = ModelConfig(
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4),
         quant_config_dict={
             "model.layers.0": layer_quant_0,
             "model.layers.1": layer_quant_1,
@@ -180,18 +184,14 @@ def test_draft_kv_cache_quant_algo_inheritance_preserves_layer_settings(
     target_algo: QuantAlgo | None,
 ) -> None:
     """Without an override, inherit only the global setting as before."""
-    target = SimpleNamespace(
-        quant_config=SimpleNamespace(kv_cache_quant_algo=target_algo),
-        extra_attrs={},
-    )
+    target = ModelConfig(quant_config=QuantConfig(kv_cache_quant_algo=target_algo))
     layer_algos = (None, QuantAlgo.FP8, QuantAlgo.NVFP4)
     layer_configs = {
-        f"model.layers.{i}": SimpleNamespace(kv_cache_quant_algo=algo)
+        f"model.layers.{i}": QuantConfig(kv_cache_quant_algo=algo)
         for i, algo in enumerate(layer_algos)
     }
-    draft = SimpleNamespace(
-        quant_config=SimpleNamespace(kv_cache_quant_algo=QuantAlgo.FP8),
-        extra_attrs={},
+    draft = ModelConfig(
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
         quant_config_dict=layer_configs,
     )
 
@@ -207,15 +207,9 @@ def test_draft_kv_cache_quant_algo_inheritance_preserves_layer_settings(
 @pytest.mark.parametrize("override", [None, QuantAlgo.FP8])
 def test_draft_kv_cache_quant_algo_without_layer_settings(override: QuantAlgo | None) -> None:
     """Global inheritance and overrides also support uniform checkpoints."""
-    target = SimpleNamespace(
-        quant_config=SimpleNamespace(kv_cache_quant_algo=QuantAlgo.NVFP4),
-        extra_attrs={"draft_kv_cache_quant_algo_override": override},
-    )
-    draft = SimpleNamespace(
-        quant_config=SimpleNamespace(kv_cache_quant_algo=None),
-        extra_attrs={},
-        quant_config_dict=None,
-    )
+    target = ModelConfig(quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4))
+    target.extra_attrs["draft_kv_cache_quant_algo_override"] = override
+    draft = ModelConfig()
 
     _set_draft_kv_cache_quant_algo(draft, target)
 
@@ -695,7 +689,14 @@ def test_external_draft_moe_backend_auto_reaches_draft_loader() -> None:
 def test_loaded_draft_moe_backend_uses_isolated_model_config() -> None:
     """Resolving a loaded draft config does not modify another config."""
     target_config = _draft_backend_test_model_config("CUTLASS")
-    with patch.object(ModelConfig, "resolve_moe_backend", return_value="TRTLLM") as resolve_backend:
+    with patch.object(
+        ModelConfig,
+        "resolve_moe_backend",
+        side_effect=mock_target("tensorrt_llm._torch.model_config:ModelConfig.resolve_moe_backend")(
+            staticmethod(lambda moe_backend, architecture, quant_config=None: DEFAULT)
+        ),
+        return_value="TRTLLM",
+    ) as resolve_backend:
         draft_config = _copy_model_config_with_moe_selection(
             target_config, MoESelection(backend="AUTO")
         )
@@ -713,7 +714,14 @@ def test_draft_moe_backend_drops_the_targets_pinned_tactic() -> None:
     """A draft that names its own backend selects by it, not by the target's pin."""
     target_config = _draft_backend_test_model_config("CUTLASS")
     target_config.moe_tactic = "grouped_gemm.nvfp4"
-    with patch.object(ModelConfig, "resolve_moe_backend", return_value="TRTLLM"):
+    with patch.object(
+        ModelConfig,
+        "resolve_moe_backend",
+        side_effect=mock_target("tensorrt_llm._torch.model_config:ModelConfig.resolve_moe_backend")(
+            staticmethod(lambda moe_backend, architecture, quant_config=None: DEFAULT)
+        ),
+        return_value="TRTLLM",
+    ):
         draft_config = _copy_model_config_with_moe_selection(
             target_config, MoESelection(backend="TRTLLM")
         )
@@ -849,7 +857,14 @@ def test_internal_mtp_moe_backend_uses_isolated_layer_config(
     target_model = SimpleNamespace(aux_stream_dict={}, preload_weight_modules=[])
 
     with (
-        patch.object(ModelConfig, "resolve_moe_backend", return_value="TRTLLM") as resolve_backend,
+        patch.object(
+            ModelConfig,
+            "resolve_moe_backend",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.model_config:ModelConfig.resolve_moe_backend"
+            )(staticmethod(lambda moe_backend, architecture, quant_config=None: DEFAULT)),
+            return_value="TRTLLM",
+        ) as resolve_backend,
         patch(
             "tensorrt_llm._torch.models.modeling_speculative.MTPForCausalLM",
             return_value=sentinel.draft_model,
@@ -991,7 +1006,22 @@ def test_internal_nemotron_mtp_tactic_of_a_vanilla_target_is_rejected() -> None:
     target_config.spec_config = SimpleNamespace(moe_backend=None, moe_tactic="cutlass")
 
     with (
-        patch.object(ModelConfig, "pinned_moe_backend", return_value="CUTLASS"),
+        patch.object(
+            ModelConfig,
+            "pinned_moe_backend",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.model_config:ModelConfig.pinned_moe_backend"
+            )(
+                staticmethod(
+                    lambda moe_tactic,
+                    quant_config=None,
+                    quant_config_dict=None,
+                    *,
+                    architecture: DEFAULT
+                )
+            ),
+            return_value="CUTLASS",
+        ),
         pytest.raises(ValueError, match="must run VANILLA exactly when the target does"),
     ):
         _build_mtp_draft_config(target_config)
@@ -1009,7 +1039,14 @@ def test_internal_nemotron_mtp_may_select_another_non_vanilla_backend(
     target_config.pretrained_config.model_type = "nemotron_h"
     target_config.spec_config = SimpleNamespace(moe_backend=draft_backend, moe_tactic=None)
 
-    with patch.object(ModelConfig, "resolve_moe_backend", return_value=draft_backend):
+    with patch.object(
+        ModelConfig,
+        "resolve_moe_backend",
+        side_effect=mock_target("tensorrt_llm._torch.model_config:ModelConfig.resolve_moe_backend")(
+            staticmethod(lambda moe_backend, architecture, quant_config=None: DEFAULT)
+        ),
+        return_value=draft_backend,
+    ):
         mtp_model_config = _build_mtp_draft_config(target_config)
 
     assert mtp_model_config.moe_backend == draft_backend
@@ -1026,7 +1063,20 @@ def test_internal_nemotron_mtp_tactic_may_name_another_family() -> None:
         moe_backend=None, moe_tactic="trtllm.cutlass.grouped_gemm.none"
     )
 
-    with patch.object(ModelConfig, "pinned_moe_backend", return_value="CUTLASS"):
+    with patch.object(
+        ModelConfig,
+        "pinned_moe_backend",
+        side_effect=mock_target("tensorrt_llm._torch.model_config:ModelConfig.pinned_moe_backend")(
+            staticmethod(
+                lambda moe_tactic,
+                quant_config=None,
+                quant_config_dict=None,
+                *,
+                architecture: DEFAULT
+            )
+        ),
+        return_value="CUTLASS",
+    ):
         mtp_model_config = _build_mtp_draft_config(target_config)
 
     assert mtp_model_config.moe_backend == "CUTLASS"
@@ -1127,7 +1177,14 @@ def test_internal_mtp_of_a_pinned_target_resolves_auto_for_its_layers() -> None:
     mtp_quant_config = QuantConfig()
     target_config.quant_config_dict = {"model.layers.2.mlp.experts": mtp_quant_config}
 
-    with patch.object(ModelConfig, "resolve_moe_backend", return_value="CUTLASS") as resolve:
+    with patch.object(
+        ModelConfig,
+        "resolve_moe_backend",
+        side_effect=mock_target("tensorrt_llm._torch.model_config:ModelConfig.resolve_moe_backend")(
+            staticmethod(lambda moe_backend, architecture, quant_config=None: DEFAULT)
+        ),
+        return_value="CUTLASS",
+    ) as resolve:
         mtp_model_config = _build_mtp_draft_config(target_config)
 
     assert mtp_model_config is not target_config
@@ -1146,7 +1203,20 @@ def test_internal_mtp_moe_tactic_pins_its_layers() -> None:
     mtp_quant_config = QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES)
     target_config.quant_config_dict = {"model.layers.2.mlp.experts": mtp_quant_config}
 
-    with patch.object(ModelConfig, "pinned_moe_backend", return_value="CUTLASS") as pinned:
+    with patch.object(
+        ModelConfig,
+        "pinned_moe_backend",
+        side_effect=mock_target("tensorrt_llm._torch.model_config:ModelConfig.pinned_moe_backend")(
+            staticmethod(
+                lambda moe_tactic,
+                quant_config=None,
+                quant_config_dict=None,
+                *,
+                architecture: DEFAULT
+            )
+        ),
+        return_value="CUTLASS",
+    ) as pinned:
         mtp_model_config = _build_mtp_draft_config(target_config)
 
     assert mtp_model_config.moe_backend == "CUTLASS"
@@ -1192,7 +1262,14 @@ def test_replacement_mtp_heads_of_a_pinned_target_resolve_auto() -> None:
     head_experts = QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES)
     replacement_config.quant_config_dict = {"model.layers.2.mlp.experts": head_experts}
 
-    with patch.object(ModelConfig, "resolve_moe_backend", return_value="TRTLLM") as resolve:
+    with patch.object(
+        ModelConfig,
+        "resolve_moe_backend",
+        side_effect=mock_target("tensorrt_llm._torch.model_config:ModelConfig.resolve_moe_backend")(
+            staticmethod(lambda moe_backend, architecture, quant_config=None: DEFAULT)
+        ),
+        return_value="TRTLLM",
+    ) as resolve:
         mtp_model_config = _build_mtp_draft_config(target_config, replacement_config)
 
     assert mtp_model_config is not replacement_config
@@ -1212,7 +1289,20 @@ def test_replacement_mtp_heads_honor_the_draft_tactic() -> None:
     head_experts = QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES)
     replacement_config.quant_config_dict = {"model.layers.2.mlp.experts": head_experts}
 
-    with patch.object(ModelConfig, "pinned_moe_backend", return_value="CUTLASS") as pinned:
+    with patch.object(
+        ModelConfig,
+        "pinned_moe_backend",
+        side_effect=mock_target("tensorrt_llm._torch.model_config:ModelConfig.pinned_moe_backend")(
+            staticmethod(
+                lambda moe_tactic,
+                quant_config=None,
+                quant_config_dict=None,
+                *,
+                architecture: DEFAULT
+            )
+        ),
+        return_value="CUTLASS",
+    ) as pinned:
         mtp_model_config = _build_mtp_draft_config(target_config, replacement_config)
 
     assert mtp_model_config.moe_backend == "CUTLASS"
@@ -1261,7 +1351,20 @@ def test_replacement_quantization_is_parsed_for_the_draft_selection(
     target_config.moe_tactic = target_tactic
 
     with patch.object(
-        ModelConfig, "load_modelopt_quant_config", return_value=(QuantConfig(), None)
+        ModelConfig,
+        "load_modelopt_quant_config",
+        side_effect=mock_target(
+            "tensorrt_llm._torch.model_config:ModelConfig.load_modelopt_quant_config"
+        )(
+            staticmethod(
+                lambda quant_config_file,
+                checkpoint_dir,
+                moe_backend,
+                moe_tactic=None,
+                architecture="": DEFAULT
+            )
+        ),
+        return_value=(QuantConfig(), None),
     ) as load:
         _replacement_mtp_model_config(target_config)
 

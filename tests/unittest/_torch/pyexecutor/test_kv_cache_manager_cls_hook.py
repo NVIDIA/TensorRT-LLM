@@ -10,6 +10,7 @@ other class is rejected, and a model that declares nothing keeps the resolved cl
 from types import SimpleNamespace
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor import _util
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
@@ -80,7 +81,15 @@ def _creator(model, monkeypatch, resolved=_Resolved):
     monkeypatch.setattr(
         _util.KvCacheCreator,
         "_validate_or_fallback_kv_cache_manager_v2",
-        lambda self, cls, model_config, kv_cache_config: cls,
+        mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:"
+            "KvCacheCreator._validate_or_fallback_kv_cache_manager_v2"
+        )(
+            lambda self,
+            kv_cache_manager_cls,
+            model_config,
+            kv_cache_config=None: kv_cache_manager_cls
+        ),
     )
     model.model_config = SimpleNamespace(pretrained_config=object())
     creator = object.__new__(_util.KvCacheCreator)
@@ -89,6 +98,7 @@ def _creator(model, monkeypatch, resolved=_Resolved):
     creator._is_disagg = False
     creator._cache_transceiver_config = None
     creator._speculative_config = None
+    creator._max_beam_width = 1
     return creator
 
 

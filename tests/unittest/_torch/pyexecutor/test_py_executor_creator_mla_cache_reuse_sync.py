@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -356,7 +357,11 @@ def _run_create_py_executor(
     )
     monkeypatch.setattr(py_executor_creator, "_get_mapping", lambda _: fake_mapping)
     monkeypatch.setattr(
-        py_executor_creator.Distributed, "get", staticmethod(lambda mapping: SimpleNamespace())
+        py_executor_creator.Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: SimpleNamespace())
+        ),
     )
     monkeypatch.setattr(py_executor_creator, "get_calibrator", lambda: _DummyCalibrator())
     monkeypatch.setattr(
@@ -664,13 +669,14 @@ def test_executor_startup_releases_encoder_profile_after_failure(
     output_refs = []
     construction_error = RuntimeError(f"{failure_stage} construction failed")
 
-    def build_managers(creator, resources, estimating_kv_cache):
+    @mock_target("tensorrt_llm._torch.pyexecutor._util:KvCacheCreator.build_managers")
+    def build_managers(self, resources, estimating_kv_cache=False):
         assert estimating_kv_cache == (profile_state not in {"skip_estimation", "vanilla"})
         if profile_state == "enabled":
-            assert isinstance(creator._encoder_profile_output, torch.Tensor)
-            output_refs.append(weakref.ref(creator._encoder_profile_output))
+            assert isinstance(self._encoder_profile_output, torch.Tensor)
+            output_refs.append(weakref.ref(self._encoder_profile_output))
         else:
-            assert creator._encoder_profile_output is None
+            assert self._encoder_profile_output is None
         if failure_stage == "manager":
             raise construction_error
 
@@ -684,7 +690,13 @@ def test_executor_startup_releases_encoder_profile_after_failure(
         lambda args, checkpoint_dir: (args, None, True),
     )
     monkeypatch.setattr(py_executor_creator, "_get_mapping", lambda mapping: mapping)
-    monkeypatch.setattr(py_executor_creator.Distributed, "get", lambda mapping: SimpleNamespace())
+    monkeypatch.setattr(
+        py_executor_creator.Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: SimpleNamespace())
+        ),
+    )
     monkeypatch.setattr(py_executor_creator, "ModelEngine", create_model_engine)
     monkeypatch.setattr(py_executor_creator, "virtual_memory_scope", record_memory_scope)
     monkeypatch.setattr(py_executor_creator, "get_calibrator", lambda: _DummyCalibrator())

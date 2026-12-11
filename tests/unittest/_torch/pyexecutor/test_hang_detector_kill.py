@@ -28,6 +28,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor import hang_detector as hang_detector_module
 from tensorrt_llm._torch.pyexecutor.hang_detector import (
@@ -275,17 +276,33 @@ def test_control_request_wait_pauses_detector(with_dwdp, monkeypatch: pytest.Mon
     fired = []
     executor = PyExecutor.__new__(PyExecutor)
     executor.kv_connector_manager = None
+    executor._kv_connector_has_pending = False
     executor.dense_dwdp_manager = None
     executor.control_requests = [SimpleNamespace(control_requires_drain=False, control_id=None)]
     executor.active_requests = []
     executor.waiting_queue = []
     executor.control_request_barrier = threading.Event()
     executor.control_action_done = threading.Event()
+    executor._sleep_wakeup_pending_aborts = {}
+    executor._sleep_wakeup_pending_abort_lock = threading.Lock()
     executor.dist = SimpleNamespace(pp_size=1, world_size=1)
     executor.disable_overlap_scheduler = True
     executor.enable_attention_dp = False
     executor.dwdp_manager = Mock() if with_dwdp else None
     executor.hang_detector = HangDetector(timeout=1, on_detected=lambda: fired.append(1))
+    executor._control_drain_ready = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._control_drain_ready",
+        bound=True,
+    )(
+        lambda transfers_in_flight, connector_pending=False: pytest.fail(
+            "Control request is non-draining"
+        )
+    )
+    # The non-overlap scheduler has no in-flight batch at the control boundary.
+    executor._retire_inflight_batch_for_control = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._retire_inflight_batch_for_control",
+        bound=True,
+    )(lambda: None)
 
     now = 1000.0
 

@@ -21,6 +21,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm.llmapi import llm as llm_module
 from tensorrt_llm.llmapi import mm_encoder as mm_encoder_module
@@ -148,7 +149,10 @@ def test_torch_llm_build_passes_model_dir_to_executor(monkeypatch, tmp_path):
     llm._is_attached_frontend = False
     llm._executor_cls = MagicMock()
 
-    monkeypatch.setattr(CachedModelLoader, "__call__", lambda self: tmp_path)
+    monkeypatch.setattr(
+        CachedModelLoader, "__call__",
+        mock_target("tensorrt_llm.llmapi.llm_utils:CachedModelLoader.__call__")(
+            lambda self: tmp_path))
     monkeypatch.setattr(_TorchLLM, "_try_load_tokenizer", lambda self: None)
     monkeypatch.setattr(_TorchLLM, "_try_load_hf_model_config",
                         lambda self: None)
@@ -181,7 +185,10 @@ def test_multimodal_encoder_build_passes_model_dir_to_executor(
     encoder._is_attached_frontend = False
     encoder._executor_cls = MagicMock()
 
-    monkeypatch.setattr(CachedModelLoader, "__call__", lambda self: tmp_path)
+    monkeypatch.setattr(
+        CachedModelLoader, "__call__",
+        mock_target("tensorrt_llm.llmapi.llm_utils:CachedModelLoader.__call__")(
+            lambda self: tmp_path))
     monkeypatch.setattr(MultimodalEncoder, "_try_load_tokenizer",
                         lambda self: None)
     monkeypatch.setattr(mm_encoder_module, "create_input_processor",

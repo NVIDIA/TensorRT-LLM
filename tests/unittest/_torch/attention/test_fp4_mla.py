@@ -637,8 +637,8 @@ def test_recompute_helix_spec_buffers_matches_elementwise_reference(
 @pytest.mark.parametrize("preemption", [False, True])
 def test_fp4_mla_v2_cache_size_accounts_for_hp_intercept(preemption, monkeypatch) -> None:
     monkeypatch.setenv(FP4_MLA_ATTENTION_BACKEND_ENV, "triton")
-    model_config = SimpleNamespace(
-        pretrained_config=SimpleNamespace(
+    model_config = ModelConfig(
+        pretrained_config=PretrainedConfig(
             kv_lora_rank=512,
             qk_rope_head_dim=64,
         )
@@ -673,8 +673,8 @@ def test_fp4_mla_v2_default_fp8_tail_sizing_uses_global_layers(
 ) -> None:
     monkeypatch.setenv(FP4_MLA_ATTENTION_BACKEND_ENV, "triton")
     monkeypatch.delenv(KIMI_K3_FP8_KV_LAYERS_ENV, raising=False)
-    model_config = SimpleNamespace(
-        pretrained_config=SimpleNamespace(
+    model_config = ModelConfig(
+        pretrained_config=PretrainedConfig(
             model_type="kimi_k3",
             num_hidden_layers=16,
             kv_lora_rank=512,

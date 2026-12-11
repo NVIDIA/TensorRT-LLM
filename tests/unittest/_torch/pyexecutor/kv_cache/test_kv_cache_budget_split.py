@@ -224,10 +224,8 @@ class TestSplitGpuBudgetForDraft:
             ),
             get_num_attention_layers=lambda: 24,
         )
-        draft_model_config = SimpleNamespace(
-            quant_config=None,
-            sparse_attention_config=None,
-            pretrained_config=SimpleNamespace(
+        draft_model_config = ModelConfig(
+            pretrained_config=PretrainedConfig(
                 num_hidden_layers=1,
                 hidden_size=2880,
                 num_attention_heads=64,
@@ -567,16 +565,12 @@ class TestSplitGpuBudgetForDraft:
         c._speculative_config = Mock()
         c._speculative_config.spec_dec_mode.is_external_drafter.return_value = True
 
-        draft_pretrained_config = SimpleNamespace(
+        draft_pretrained_config = PretrainedConfig(
             num_hidden_layers=2,
             sliding_window=4096,
             layer_types=["sliding_attention", "full_attention"],
-            torch_dtype=None,
         )
-        effective_draft_config = SimpleNamespace(
-            pretrained_config=draft_pretrained_config,
-            sparse_attention_config=None,
-        )
+        effective_draft_config = ModelConfig(pretrained_config=draft_pretrained_config)
         c._get_effective_draft_config = Mock(return_value=effective_draft_config)
         c._get_num_draft_layers = Mock(return_value=2)
         c._model_engine.model.model_config.pretrained_config.num_hidden_layers = 40
@@ -588,7 +582,16 @@ class TestSplitGpuBudgetForDraft:
 
         target_manager = Mock()
 
-        def create_target_manager(*_args, **_kwargs):
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._create_kv_cache_manager",
+            bound=True,
+        )
+        def create_target_manager(
+            estimating_kv_cache=False,
+            kv_cache_config_override=None,
+            cold_page_codec_provider=None,
+            remote_donor=None,
+        ):
             c._max_seq_len = 4096
             return target_manager
 
@@ -2438,7 +2441,20 @@ class TestPerRequestWeightedSplit:
         c._kv_cache_manager_cls.get_cache_quota_per_request = Mock(
             return_value=target.quota_per_request
         )
-        c._get_draft_cache_cost = Mock(return_value=draft)
+
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_draft_cache_cost",
+            bound=True,
+        )
+        def get_draft_cache_cost(
+            kv_cache_config: KvCacheConfig,
+            *,
+            use_separate_draft_kv_cache: bool,
+            include_request_cost: bool = False,
+        ) -> CacheCost:
+            return draft
+
+        c._get_draft_cache_cost = Mock(side_effect=get_draft_cache_cost)
         return c
 
     def test_per_request_weighting_overrides_slope_split(self):
@@ -2699,10 +2715,8 @@ class TestPerRequestWeightedSplit:
             get_num_attention_layers=lambda: 24,
         )
         c._get_effective_draft_config = Mock(
-            return_value=SimpleNamespace(
-                quant_config=None,
-                sparse_attention_config=None,
-                pretrained_config=SimpleNamespace(
+            return_value=ModelConfig(
+                pretrained_config=PretrainedConfig(
                     num_hidden_layers=1,
                     hidden_size=2880,
                     num_attention_heads=64,
@@ -2822,10 +2836,8 @@ class TestPerRequestWeightedSplit:
         )
         c._model_engine.model.model_config = target_model_config
         c._get_effective_draft_config = Mock(
-            return_value=SimpleNamespace(
-                quant_config=None,
-                sparse_attention_config=None,
-                pretrained_config=SimpleNamespace(
+            return_value=ModelConfig(
+                pretrained_config=PretrainedConfig(
                     num_hidden_layers=1,
                     hidden_size=2880,
                     num_attention_heads=64,

@@ -31,6 +31,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
@@ -1862,17 +1863,23 @@ def controlled_prefix_connector(enforce_single_worker, monkeypatch, tmp_path):
     original_defer = KvCacheConnectorManager.defer_load_termination
     original_free = KVCacheManagerV2.free_resources
 
-    def record_defer(manager, request):
-        deferred = original_defer(manager, request)
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector:"
+        "KvCacheConnectorManager.defer_load_termination", )
+    def record_defer(self, request):
+        deferred = original_defer(self, request)
         if deferred and request.request_id == control.request_id:
             control.cancellation_seen.set()
         return deferred
 
-    def record_free(manager, request):
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2.free_resources", )
+    def record_free(self, request, pin_on_release=False):
         target = request.request_id == control.request_id
         if target:
             assert control.copied.is_set(), "Destination freed before copy"
-        result = original_free(manager, request)
+        result = original_free(self, request)
         if target:
             control.freed.set()
         return result
@@ -2047,12 +2054,15 @@ def controlled_save_connector(enforce_single_worker, monkeypatch, tmp_path):
 
     original_free = KVCacheManagerV2.free_resources
 
-    def record_free(manager, request):
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2.free_resources", )
+    def record_free(self, request, pin_on_release=False):
         target = request.request_id == control.request_id
         if target:
             assert control.transmitted.is_set(), (
                 "Source pages were freed before the save read them")
-        result = original_free(manager, request)
+        result = original_free(self, request)
         if target:
             control.freed.set()
         return result

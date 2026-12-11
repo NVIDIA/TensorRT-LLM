@@ -19,11 +19,12 @@ from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import pytest
 import torch
 from _torch.attention.sparse.csa2._utils import _FakeMetadata
+from test_common.interface_checks import mock_target
 from torch import nn
 from transformers import AutoConfig
 from utils.util import skip_blackwell_geforce, skip_pre_blackwell
@@ -59,6 +60,7 @@ from tensorrt_llm._torch.models.modeling_deepseekv41 import (
     _EngramKvPair,
 )
 from tensorrt_llm._torch.modules.mhc.hyper_connection import HCState
+from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo
@@ -2262,12 +2264,16 @@ def test_adp_replay_counts_follow_final_execution(monkeypatch, mode, speculative
         )
 
         gather = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.distributed.communicator:Distributed.tp_cp_allgather_int64",
+                bound=True,
+            )(lambda values: DEFAULT),
             return_value=torch.tensor(
                 [
                     [local_rows, decoder_rows, required, 6, 1, 1, 3],
                     [513, peer_rows, peer_required, 9, 2, 2, 0],
                 ]
-            )
+            ),
         )
         inputs = SimpleNamespace(
             _config=SimpleNamespace(enable_attention_dp=True),
@@ -2275,9 +2281,18 @@ def test_adp_replay_counts_follow_final_execution(monkeypatch, mode, speculative
             dist=SimpleNamespace(tp_cp_allgather_int64=gather),
             cuda_graph_runner=None,
         )
-        spec = SimpleNamespace(
-            dp_num_tokens=lambda: 6, seq_lens=[6], num_generations=1, runtime_draft_len=3
+        spec = SpecMetadata(
+            max_num_requests=1,
+            max_draft_len=3,
+            max_total_draft_tokens=3,
+            seq_lens=[6],
+            num_generations=1,
+            runtime_draft_len=3,
         )
+        spec.dp_num_tokens = mock_target(
+            "tensorrt_llm._torch.speculative.interface:SpecMetadata.dp_num_tokens",
+            bound=True,
+        )(lambda: 6)
         metadata.all_rank_num_tokens, spec_counts = (
             DecoderInputPreparer._get_all_rank_num_tokens_and_spec_counts(inputs, metadata, spec)
         )
@@ -2285,9 +2300,13 @@ def test_adp_replay_counts_follow_final_execution(monkeypatch, mode, speculative
         gather.assert_called_once_with([local_rows, decoder_rows, required, 6, 1, 1, 3])
     else:
         gather = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.distributed.communicator:Distributed.tp_allgather_int64",
+                bound=True,
+            )(lambda values, *, prefer_cpu=False: DEFAULT),
             return_value=torch.tensor(
                 [[local_rows, decoder_rows, required], [513, peer_rows, peer_required]]
-            )
+            ),
         )
         metadata.all_rank_num_tokens = get_all_rank_num_tokens(
             metadata,

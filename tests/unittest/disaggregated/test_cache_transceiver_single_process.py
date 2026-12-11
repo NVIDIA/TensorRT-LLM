@@ -35,11 +35,13 @@ from types import SimpleNamespace
 # injects; see test_kv_transfer.py for the full rationale.
 os.environ["UCX_TLS"] = "^ib,gdr_copy"
 os.environ["TRTLLM_NIXL_NUM_THREADS"] = "1"
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Dict, Iterator, List, Optional
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 import tensorrt_llm
 import tensorrt_llm.bindings
@@ -60,7 +62,12 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
     Role,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, LlmRequestType
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    LlmRequest,
+    LlmRequestState,
+    LlmRequestType,
+    LlmResponse,
+)
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
@@ -104,9 +111,25 @@ VOCAB_SIZE = 32000
 REQUEST_LENGTHS = [30, 60, 80]
 
 
+def _history_check_request() -> LlmRequest:
+    return LlmRequest(
+        request_id=7,
+        max_new_tokens=1,
+        input_tokens=list(range(17)),
+        sampling_config=tensorrt_llm.bindings.SamplingConfig(),
+        is_streaming=False,
+    )
+
+
 def test_assert_disagg_history_declared_passes_when_contract_met():
-    req = SimpleNamespace(py_request_id=7, prompt_len=17)
-    cache_manager = SimpleNamespace(get_history_length=lambda r: 17)
+    req = _history_check_request()
+    cache_manager = SimpleNamespace(
+        get_history_length=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+            "get_history_length",
+            bound=True,
+        )(lambda req: 17)
+    )
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._kv_cache_manager = cache_manager
 
@@ -114,13 +137,23 @@ def test_assert_disagg_history_declared_passes_when_contract_met():
     transceiver._assert_disagg_history_declared(req)
 
     # And also passes when history_length exceeds prompt_len (e.g., already advanced).
-    cache_manager.get_history_length = lambda r: 100
+    cache_manager.get_history_length = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "get_history_length",
+        bound=True,
+    )(lambda req: 100)
     transceiver._assert_disagg_history_declared(req)
 
 
 def test_assert_disagg_history_declared_raises_on_contract_violation():
-    req = SimpleNamespace(py_request_id=7, prompt_len=17)
-    cache_manager = SimpleNamespace(get_history_length=lambda r: 0)
+    req = _history_check_request()
+    cache_manager = SimpleNamespace(
+        get_history_length=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+            "get_history_length",
+            bound=True,
+        )(lambda req: 0)
+    )
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._kv_cache_manager = cache_manager
 
@@ -130,8 +163,14 @@ def test_assert_disagg_history_declared_raises_on_contract_violation():
 
 def test_assert_disagg_history_declared_noops_when_cache_released():
     """If the cache was released (e.g., cancelled mid-transfer), skip the check."""
-    req = SimpleNamespace(py_request_id=7, prompt_len=17)
-    cache_manager = SimpleNamespace(get_history_length=lambda r: None)
+    req = _history_check_request()
+    cache_manager = SimpleNamespace(
+        get_history_length=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+            "get_history_length",
+            bound=True,
+        )(lambda req: None)
+    )
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._kv_cache_manager = cache_manager
 
@@ -2015,8 +2054,10 @@ def _offload_lifecycle_executor(
     executor.active_requests = []
     executor.canceled_req_ids = set()
     executor.dist = SimpleNamespace(rank=0, world_size=1, tp_size=1, pp_size=1)
-    executor.resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
-    executor.async_transfer_manager = AsyncTransferManager(executor.resource_manager)
+    resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
+    executor.resource_manager = resource_manager
+    executor.async_transfer_manager = AsyncTransferManager(resource_manager)
+    executor.kv_cache_manager = manager
     executor._pending_transfer_responses = []
     executor._pending_response_terminations = []
     executor._prefetched_request_ids = set()
@@ -2036,9 +2077,24 @@ def _offload_lifecycle_executor(
         get_timestamp=time.monotonic, append_step_metrics=lambda *args, **kwargs: None
     )
     responses = []
-    executor._enqueue_responses = responses.extend
+    collect_responses = responses.extend
 
-    def fail(error_msg: str, *args, **kwargs) -> None:
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._enqueue_responses", bound=True
+    )
+    def enqueue_responses(responses: Iterable[tuple[int, LlmResponse]]) -> None:
+        collect_responses(responses)
+
+    executor._enqueue_responses = enqueue_responses
+
+    @mock_target("tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors", bound=True)
+    def fail(
+        error_msg: str = None,
+        *,
+        requests=None,
+        charge_budget=True,
+        fatal_is_collective_aligned=False,
+    ) -> None:
         pytest.fail(error_msg)
 
     executor._handle_errors = fail

@@ -5,6 +5,7 @@
 import types
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import cache_manager
 
@@ -67,22 +68,54 @@ def test_separate_draft_cache_not_double_counted(one_draft_layer):
 def test_estimate_gate(monkeypatch):
     calls = []
 
-    def base(cls, model_config, mapping, num_layers=None, **kwargs):
-        calls.append(kwargs)
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2.get_cache_size_per_token"
+    )
+    @classmethod
+    def base(
+        cls,
+        model_config,
+        mapping,
+        num_layers=None,
+        *,
+        tokens_per_block,
+        kv_cache_config=None,
+        max_seq_len=None,
+        max_batch_size=0,
+        max_num_tokens=0,
+        spec_config=None,
+        is_draft=False,
+        layer_specs=None,
+        shared_draft_block_width=None,
+        gen_preemption_headroom=0,
+        draft_kv_reserve_guard=False,
+        draft_pool_fixes=False,
+        **kwargs,
+    ):
+        calls.append(dict(kwargs, is_draft=is_draft))
         return (17280, 0)
 
+    monkeypatch.setattr(cache_manager.KVCacheManagerV2, "get_cache_size_per_token", base)
     monkeypatch.setattr(
-        cache_manager.KVCacheManagerV2, "get_cache_size_per_token", classmethod(base)
+        KVM,
+        "_extra_bytes_per_token",
+        mock_target(
+            "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+            "MiniMaxM3KVCacheManagerV2._extra_bytes_per_token",
+        )(classmethod(lambda cls, model_config, mapping, num_layers, kwargs: 8480)),
     )
-    monkeypatch.setattr(KVM, "_extra_bytes_per_token", classmethod(lambda cls, *a: 8480))
     monkeypatch.setattr(cache_manager, "get_sm_version", lambda: 107)
-    assert KVM.get_cache_size_per_token(None, None) == (25760, 0)
-    assert KVM.get_cache_size_per_token(None, None, is_draft=True) == (17280, 0)
+    assert KVM.get_cache_size_per_token(None, None, tokens_per_block=128) == (25760, 0)
+    assert KVM.get_cache_size_per_token(None, None, tokens_per_block=128, is_draft=True) == (
+        17280,
+        0,
+    )
     monkeypatch.setattr(cache_manager, "get_sm_version", lambda: 103)
-    assert KVM.get_cache_size_per_token(None, None) == (17280, 0)
+    assert KVM.get_cache_size_per_token(None, None, tokens_per_block=128) == (17280, 0)
     monkeypatch.setattr(cache_manager, "get_sm_version", lambda: 107)
     monkeypatch.setattr(cache_manager, "_SM107_EXACT_KV_SIZE_ESTIMATE", False)
-    assert KVM.get_cache_size_per_token(None, None) == (17280, 0)
+    assert KVM.get_cache_size_per_token(None, None, tokens_per_block=128) == (17280, 0)
 
 
 @pytest.mark.parametrize("dense_layers", [4, 10, 60])
@@ -117,7 +150,10 @@ def test_estimate_matches_nondefault_cache_layout(monkeypatch, dense_layers, exp
     monkeypatch.setattr(
         cache_manager.KVCacheManagerV2,
         "get_layer_bytes_per_token",
-        lambda self, layer, role: generic_layer_bytes,
+        mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+            "KVCacheManagerV2.get_layer_bytes_per_token",
+        )(lambda self, local_layer_idx, data_role: generic_layer_bytes),
     )
     # Role.ALL includes each sparse layer's index-K row, so it is the full allocation.
     layer_bytes = sum(

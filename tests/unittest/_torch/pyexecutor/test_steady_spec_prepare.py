@@ -199,24 +199,14 @@ def test_staged_rng_matches_uploaded_rng(b, t, host_slab, mode):
 
 
 def _rng_meta():
-    """Just enough of SpecMetadata to run _populate_request_rng_state."""
     from tensorrt_llm._torch.speculative.interface import SpecMetadata
 
-    meta = types.SimpleNamespace(
-        is_all_greedy_sample=False,
+    return SpecMetadata(
         max_num_requests=BATCH,
-        request_seeds=None,
-        request_offsets=None,
-        seeds=None,
-        offsets=None,
-        temperatures=None,
-        pack_rng_uploads=False,
-        _rng_window_counter={},
-        _rng_slot_owner={},
-        rng_accept_slot=3,
+        max_draft_len=1,
+        max_total_draft_tokens=1,
+        is_all_greedy_sample=False,
     )
-    meta._take_rng_window_offsets = lambda *args: SpecMetadata._take_rng_window_offsets(meta, *args)
-    return meta
 
 
 @pytest.mark.parametrize("uniform", [True, False], ids=["deferred", "uploaded"])

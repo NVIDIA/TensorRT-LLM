@@ -22,8 +22,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.attention.backends.fp4_mla.cache_layout import Fp4MlaCacheLayout
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KimiK3HybridCacheManager,
     _insert_draft_pool_ratio,
@@ -107,7 +109,10 @@ def _creator(
     creator._max_seq_len = 4096
     creator._unification_max_seq_len = 4096
     creator._kv_cache_config = SimpleNamespace(max_attention_window=None)
-    creator._get_draft_max_attention_window = lambda max_seq_len, kv_cache_config: None
+    creator._get_draft_max_attention_window = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_draft_max_attention_window",
+        bound=True,
+    )(lambda max_seq_len, kv_cache_config: None)
     creator._llm_args = SimpleNamespace(attn_backend="TRTLLM", kv_cache_compression_config=None)
     creator._model_engine = SimpleNamespace(
         model=SimpleNamespace(
@@ -120,7 +125,11 @@ def _creator(
     )
     creator._kv_cache_manager_cls = manager_cls
     creator._is_disagg = is_disagg
-    creator._get_draft_kv_model_config = lambda: draft
+    creator._sparse_attention_config = None
+    creator._get_draft_kv_model_config = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_draft_kv_model_config",
+        bound=True,
+    )(lambda: draft)
     return creator
 
 
@@ -275,7 +284,7 @@ def _declaring_creator(draft_kv_dtype):
     """A creator whose drafter config inherits the target's NVFP4 KV algo."""
     creator = _creator()
     del creator._get_draft_kv_model_config  # the real resolution
-    creator._draft_config = SimpleNamespace(
+    creator._draft_config = ModelConfig(
         pretrained_config=creator._draft_config.pretrained_config,
         quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4),
     )
@@ -559,9 +568,16 @@ def test_base_manager_hooks_read_appended_draft_specs():
     manager = object.__new__(KVCacheManagerV2)
     manager.layer_specs = None
     manager.dtype = DataType.NVFP4
+    manager.kv_cache_type = CacheTypeCpp.SELF
     manager.kv_factor = 1
     manager.pp_layers = [0, 1, 6]
     manager.layer_offsets = {0: 0, 1: 1, 6: 2}
+    # Only the appended layer has layout metadata in this fixture.
+    manager.num_kv_heads_per_layer = []
+    manager.head_dim_per_layer = []
+    manager.max_attention_window_vec = []
+    manager._shared_kv_layers = set()
+    manager._plain_draft_layers = set()
     manager._legacy_draft_layer_ids = set()
     manager._appended_draft_layer_specs = {2: _draft_spec(6)}
 
