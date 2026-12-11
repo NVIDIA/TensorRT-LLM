@@ -2472,9 +2472,23 @@ class NemotronHMultimodalInputProcessor(
                         output_lengths["video"][i] += int(next(streams).sum())
                 video_data["audio"] = audio_data
             if evs_ids is not None and images is None and audios is None:
-                # The prompt holds one framed part per pair of frame label and slot count.
-                parts = map(min, map(len, frame_separators_lst), map(len, num_tokens_per_frame_lst))
-                extra["multimodal_item_run_cu_offsets"] = list(accumulate(parts, initial=0))
+                # The prompt holds one framed part per pair of frame label and slot
+                # count. Each part is a run that ends at its closing token; the
+                # sound of a video follows its last part and ends that run.
+                framing = len(self._img_start_token_ids) + len(self._img_end_token_ids)
+                runs = [
+                    [framing + count for _, count in zip(labels, counts)]
+                    for labels, counts in zip(frame_separators_lst, num_tokens_per_frame_lst)
+                ]
+                for run, counts, slots, stream in zip(
+                    runs, num_tokens_per_frame_lst, output_lengths["video"], video_audios
+                ):
+                    if audio_data is not None and stream is not None:
+                        run[-1] += 1 + slots - sum(counts) + 1
+                extra["multimodal_item_run_cu_offsets"] = list(
+                    accumulate(map(len, runs), initial=0)
+                )
+                extra["multimodal_run_lengths"] = sum(runs, [])
             multimodal_data["video"] = video_data
 
         if audios is not None:
@@ -2577,7 +2591,7 @@ class NemotronHMultimodalInputProcessor(
             mm_data=mm_data,
         )
 
-        item_run_cu_offsets = None
+        item_run_cu_offsets = run_lengths = None
         if modalities[0] == "video":
             retained_counts = [
                 handle.get("metadata", {}).get("retained_token_counts") for handle in mm_handles
@@ -2606,6 +2620,8 @@ class NemotronHMultimodalInputProcessor(
                 if updates is None or "video" not in updates:
                     raise ValueError("EVS handoff requires the video placeholder layout.")
                 item_run_cu_offsets = list(accumulate(map(len, retained_counts), initial=0))
+                # Each tubelet is a run that ends at its closing token.
+                run_lengths = [framing + count for count in counts]
                 evs_ids = updates["video"]["evs_ids"].tolist()
                 if evs_ids.count(self.video_context_token_id) != len(counts):
                     raise ValueError(
@@ -2630,6 +2646,7 @@ class NemotronHMultimodalInputProcessor(
             metadata.item_refs,
             metadata,
             item_run_cu_offsets=item_run_cu_offsets,
+            run_lengths=run_lengths,
         )
         if spans is None:
             raise RuntimeError(
