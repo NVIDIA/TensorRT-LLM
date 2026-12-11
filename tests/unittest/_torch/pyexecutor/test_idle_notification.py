@@ -2432,6 +2432,55 @@ def test_a_setup_step_that_raises_closes_the_links_set_up_before_it(
     )
 
 
+@pytest.mark.parametrize("raised", [False, True])
+def test_closing_the_unagreed_links_goes_on_past_a_close_that_fails(monkeypatch, raised) -> None:
+    """A setup's cleanup closes each link whose follower did not agree, then releases each domain.
+    The first link's close and the first domain's release raise OSError: each is logged, the
+    other links still close, every domain is released, and the call returns, so a setup's own
+    error ("raised") is the one that goes on. Fail-before: the first close's OSError left the
+    next link and every domain open, and took the place of the setup's error."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.logger import logger
+
+    closed, released = [], []
+
+    def channel(follower: int) -> SimpleNamespace:
+        def close() -> None:
+            closed.append(follower)
+            if follower == 1:
+                raise OSError(errno.EIO, "the queue pair's destroy failed")
+
+        return SimpleNamespace(close=close)
+
+    def domain(name: str) -> SimpleNamespace:
+        def release() -> None:
+            released.append(name)
+            if name == "first":
+                raise OSError(errno.EIO, "the domain's close failed")
+
+        return SimpleNamespace(release=release)
+
+    warning = Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    links = [(follower, channel(follower), b"key") for follower in (1, 2, 3)]
+    domains = [domain("first"), domain("second")]
+    if raised:
+        with pytest.raises(RuntimeError, match="^the setup's gather failed$"):
+            try:
+                raise RuntimeError("the setup's gather failed")
+            finally:
+                runtime._close_unagreed(links, {3}, domains)
+    else:
+        runtime._close_unagreed(links, {3}, domains)
+    assert closed == [1, 2]
+    assert [follower for follower, _, _ in links] == [3]
+    assert released == ["first", "second"]
+    assert [call.args[0] for call in warning.call_args_list] == [
+        "MPI idle notification: a link's close ([Errno 5] the queue pair's destroy failed)",
+        "MPI idle notification: a domain's close ([Errno 5] the domain's close failed)",
+    ]
+
+
 @pytest.mark.parametrize("completed", [False, True])
 def test_worker_context_exception_uses_actual_loop_completion(monkeypatch, completed) -> None:
     """An exception out of the executor's body tears down as the loop actually ended: a loop

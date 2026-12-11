@@ -14,7 +14,7 @@ import threading
 import time
 import urllib.parse
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -524,6 +524,20 @@ def _merge_failures(
     return {follower: failed[follower] for follower in followers if follower in failed}
 
 
+def _close_logged(close: Callable[[], object], what: str) -> None:
+    """Run one step of a cleanup that must go on (``what``'s close), logging an OSError it raises.
+
+    The next link or domain still closes, and the error that led to the
+    cleanup, if there is one, is the one that goes on.
+    """
+    try:
+        close()
+    except OSError as error:
+        from tensorrt_llm.logger import logger
+
+        logger.warning(f"MPI idle notification: {what}'s close ({error})")
+
+
 def _close_unagreed(
     links: list[_Link],
     agreed: set[int],
@@ -532,14 +546,16 @@ def _close_unagreed(
     """Close each link whose follower did not agree (all of them if a setup raised), in place.
 
     A channel's domain closes with its last channel; each domain left without
-    one (its channel failed to open) closes too. Closing twice is harmless.
+    one (its channel failed to open) closes too. Closing twice is harmless. A
+    close that fails is logged and the rest still close (:func:`_close_logged`),
+    so a setup's own error, if there is one, is the one that goes on.
     """
     for follower, channel, _ in links:
         if follower not in agreed:
-            channel.close()
+            _close_logged(channel.close, "a link")
     links[:] = [item for item in links if item[0] in agreed]
     for domain in domains:
-        domain.release()
+        _close_logged(domain.release, "a domain")
 
 
 def _leader_rdma_domain(address: str | None, card: tuple[str, int]) -> remote_wake.RdmaDomain:
@@ -1991,12 +2007,7 @@ class IdleNotificationRuntime:
         except BaseException:
             for links in held.values():
                 for _, channel, _ in links.values():
-                    try:
-                        channel.close()
-                    except OSError as error:
-                        from tensorrt_llm.logger import logger
-
-                        logger.warning(f"MPI idle notification: a link's close ({error})")
+                    _close_logged(channel.close, "a link")
             raise
         return uses, reasons, held
 
