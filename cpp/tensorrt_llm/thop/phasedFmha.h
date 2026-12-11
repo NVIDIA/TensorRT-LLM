@@ -339,6 +339,7 @@ void fallbackRunGeneration(FmhaParams& p);
 [[nodiscard]] bool trtllmGenIsSupported(FmhaParams& p, bool isGen);
 void trtllmGenRunContext(FmhaParams& p);
 void trtllmGenRunGeneration(FmhaParams& p);
+void trtllmGenPrepareGenerationWorkspace(FmhaParams& p);
 
 [[nodiscard]] bool fmhaV2IsSupported(FmhaParams& p, bool isGen);
 void fmhaV2RunContext(FmhaParams& p);

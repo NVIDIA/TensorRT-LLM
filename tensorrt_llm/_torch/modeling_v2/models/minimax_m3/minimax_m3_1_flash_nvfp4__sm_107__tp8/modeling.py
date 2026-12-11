@@ -524,11 +524,6 @@ FULLCTX_DECODE_MAX_KV_LEN = 1 << 21  # capacity: fixed: the full-context plans' 
 # RoPE + FP8 K/V append, then the pinned PrimTS recipe) instead of thop.attention's in-tree runner, which caps its
 # split at 8 CTAs per (request, KV head) on SM 10.7.
 DRAFTER_FULLCTX_ENABLED = True
-# The standalone DSpark drafter's attention on FlashInfer's trtllm-gen library (kernels/m3_drafter_attn
-# M3DrafterSlidingFiFmha): its SM100f Q8 SwapsAb decode kernel instead of thop.attention's in-tree SM107a Q64 KeepsAb
-# one. A different kernel, so not bitwise the in-tree output.
-# Kill switch: TRTLLM_M31_DISABLE_SM107_DRAFT_FMHA_SM100F=1 (the in-tree runner), read at import.
-VR_DRAFT_FMHA_SM100F = not m31_disabled("SM107_DRAFT_FMHA_SM100F")
 # On those passes the drafter's RoPE, FP8 query and FP8 K/V append run as one launch (the op
 # minimax_m3_sm107tp8_drafter_rope_fp8_kv: the in-tree preprocess's GPT-NeoX rotation and unit-scale E4M3 store, and
 # the torch E4M3 cast of its BF16 query) instead of thop.trtllm_gen_generation_preprocess and the cast. Kill constant.
@@ -6917,12 +6912,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
                 on_missed=lambda rows, reason: missed(path, rows, reason),
             )
             logger.info(f"[M3 prebuild] {path} installed on {installed} drafter attention layer(s)")
-        if self.draft_model is not None and self._standalone_dspark and VR_DRAFT_FMHA_SM100F:
-            installed = m3_drafter_attn.install_sliding_fi(self.draft_model)
-            logger.info(
-                f"[M3 prebuild] VR_DRAFT_FMHA_SM100F: FlashInfer trtllm-gen FMHA installed on {installed} drafter "
-                "attention layer(s)"
-            )
         if self.spec_worker is not None:
             self.spec_worker.prebuild(self.lm_head, self.draft_model)
         # Bundled name-keyed tactic pins (m31_pins, topology tp8; without a bundle file nothing is loaded) and the M3.1

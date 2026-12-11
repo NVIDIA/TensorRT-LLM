@@ -56,7 +56,6 @@ class TrtllmContextWorkspace:
             flash_mla_tile_scheduler_metadata=None,
             flash_mla_num_splits=None,
             use_paged_context_fmha=False,
-            uses_trtllm_gen_only_page_size=False,
             num_sparse_topk=0,
             host_kv_cache_pool_pointers=None,
             host_kv_cache_pool_mapping=None,
@@ -67,6 +66,8 @@ class _ContextLayer(SimpleNamespace):
     rope_params = _ContextRope()
     q_scaling = 1.0
     predicted_tokens_per_seq = 1
+    context_fmha_head_dim_per_stage_kv = 0
+    context_last_rows_only = False
     is_mla_enable = False
     skip_correction_threshold = 0.0
     uses_spcompress = False

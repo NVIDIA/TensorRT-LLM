@@ -19,7 +19,6 @@ import os
 import pathlib
 import subprocess
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -228,141 +227,106 @@ def test_fmha_paged_context_fp8_last_rows_match_full_call(head_dim_per_stage_kv)
     assert torch.equal(last_rows.view(torch.int16), full[last].view(torch.int16))
 
 
-class _ContextAttn:
-    """The layer fields FlashInferTrtllmGenFmha.run_context reads (FP8 KV cache, causal, no RoPE)."""
+def _native_context_forward(q_lens, last_rows_only, head_dim_per_stage_kv):
+    """One context-only forward of a TRTLLM attention layer (FP8 KV cache, paged context FMHA, BF16 output) over
+    fresh requests of ``q_lens`` tokens: (output [tokens, heads * head_dim], the layer's K / V cache)."""
+    from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+    from tensorrt_llm._torch.attention.backends.utils import create_attention
+    from tensorrt_llm._torch.metadata import KVCacheParams
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.bindings import DataType
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
 
-    def __init__(self, num_heads, head_dim_per_stage_kv, last_rows_only):
-        from tensorrt_llm.quantization.mode import QuantMode
-
-        self.num_heads, self.num_kv_heads, self.head_dim = num_heads, 1, _HEAD_DIM
-        self.context_fmha_head_dim_per_stage_kv = head_dim_per_stage_kv
-        self.context_last_rows_only = last_rows_only
-        self.quant_mode = int(QuantMode.from_description(use_fp8_kv_cache=True))
-        self.q_scaling = 1.0
-        self.attention_chunk_size = None
-        self.rope_params = SimpleNamespace(
-            dim=0, theta=10000.0, scale_type=0, scale=1.0, max_positions=0
+    num_heads, num_seqs = 16, len(q_lens)
+    attn = create_attention(
+        "TRTLLM",
+        layer_idx=0,
+        num_heads=num_heads,
+        head_dim=_HEAD_DIM,
+        num_kv_heads=1,
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
+        context_last_rows_only=last_rows_only,
+        context_fmha_head_dim_per_stage_kv=head_dim_per_stage_kv,
+    )
+    request_ids = list(range(num_seqs))
+    pages = (max(q_lens) + _TOKENS_PER_PAGE - 1) // _TOKENS_PER_PAGE
+    mapping = Mapping(world_size=1, tp_size=1, rank=0)
+    manager = KVCacheManagerV2(
+        KvCacheConfig(max_tokens=num_seqs * pages * _TOKENS_PER_PAGE),
+        CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=_HEAD_DIM,
+        tokens_per_block=_TOKENS_PER_PAGE,
+        max_seq_len=pages * _TOKENS_PER_PAGE,
+        max_batch_size=num_seqs,
+        mapping=mapping,
+        dtype=DataType.FP8,
+    )
+    try:
+        manager.add_dummy_requests(request_ids, list(q_lens))
+        metadata = TrtllmAttentionMetadata(
+            num_contexts=num_seqs,
+            kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0] * num_seqs),
+            seq_lens=torch.tensor(q_lens, dtype=torch.int),
+            max_num_requests=num_seqs,
+            max_num_tokens=sum(q_lens),
+            kv_cache_manager=manager,
+            request_ids=request_ids,
+            prompt_lens=list(q_lens),
+            mapping=mapping,
+            runtime_features=AttentionRuntimeFeatures(chunked_prefill=True),
         )
-        self.rotary_inv_freq = self.rotary_cos_sin = None
-        self.local_layer_idx = 0
-        self.position_embedding_type = 0
-        self.is_mla_enable = False
-
-    def out_head_size(self, is_gen_only):
-        return self.head_dim
+        metadata.prepare()
+        assert metadata.use_paged_context_fmha
+        buffers = manager.get_buffers(0, kv_layout="HND")
+        assert buffers is not None
+        # The forward writes only the requests' tokens; zero the rest of the pool so the caches compare by them.
+        buffers.zero_()
+        g = torch.Generator(device="cuda").manual_seed(5)
+        qkv = torch.randn(sum(q_lens), (num_heads + 2) * _HEAD_DIM, generator=g, device="cuda").to(
+            torch.bfloat16
+        )
+        with (
+            torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof,
+            torch.no_grad(),
+        ):
+            out = attn.forward(qkv, None, None, metadata)
+            torch.cuda.synchronize()
+        # Without an output scaling factor the backend returns the output alone.
+        assert isinstance(out, torch.Tensor)
+        names = {e.key for e in prof.key_averages()}
+        assert any(n.endswith("ContextStageKv256E4") for n in names) == bool(
+            head_dim_per_stage_kv
+        ), names
+        cache = buffers.clone()
+    finally:
+        manager.shutdown()
+    return out.view(sum(q_lens), -1), cache
 
 
 @pytest.mark.skipif(
     torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="stage-256 cubins exist for SM100 / SM103",
 )
-@pytest.mark.parametrize("head_dim_per_stage_kv", [0, _HEAD_DIM], ids=["flashinfer", "paged_fp8"])
-@pytest.mark.parametrize("num_generations", [0, 2], ids=["context_only", "mixed"])
-def test_run_context_last_rows_only(monkeypatch, head_dim_per_stage_kv, num_generations):
-    """FlashInferTrtllmGenFmha.run_context with context_last_rows_only, on FlashInfer's kernel and on
-    trtllm::fmha_paged_context_fp8: in a context-only batch each request's last row equals the full call's and the
-    other rows are zero; in a batch with generation requests the context phase is the full call."""
-    pytest.importorskip("flashinfer")
-    from tensorrt_llm._torch.attention.backends.fmha import flashinfer_trtllm_gen as F
-    from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
-    from tensorrt_llm.functional import AttentionMaskType
-
-    q_lens, kv_lens = [700, 1, 129, 64], [2048, 130, 129, 5000]
-    num_heads_q, num_heads_kv = 16, 1
-    q, pool, block_tables, seq_lens, cu_q, cu_kv, scale_bmm1, _ = _make_case(
-        q_lens, kv_lens, num_heads_q, num_heads_kv, seed=3
-    )
-    workspace = torch.zeros(128 << 20, dtype=torch.uint8, device="cuda")
-    preprocessed = (
-        q,
-        pool,
-        block_tables,
-        None,
-        scale_bmm1,
-        torch.ones(1, dtype=torch.float32, device="cuda"),
-        workspace,
-        cu_q,
-        cu_kv,
-        max(q_lens),
-        max(kv_lens),
-        -1,
-    )
-    # The preprocess (K / V append, Q quant) is given; the test drives the FMHA calls around it.
-    monkeypatch.setattr(
-        F,
-        "thop",
-        SimpleNamespace(
-            trtllm_gen_context_preprocess=lambda *args: preprocessed,
-            trtllm_gen_context_postprocess=lambda *args: None,
-        ),
-    )
-
-    def run(last_rows_only):
-        attn = _ContextAttn(num_heads_q, head_dim_per_stage_kv, last_rows_only)
-        fmha = F.FlashInferTrtllmGenFmha(attn)
-        fmha._multi_processor_count = torch.cuda.get_device_properties(0).multi_processor_count
-        fmha._multi_ctas_kv_counter_buffer = torch.zeros(1 << 20, dtype=torch.uint8, device="cuda")
-        out = torch.full(
-            (q.shape[0], num_heads_q, _HEAD_DIM), 7.0, dtype=torch.bfloat16, device="cuda"
-        )
-        input_type = (
-            AttentionInputType.mixed if num_generations else AttentionInputType.context_only
-        )
-        params = SimpleNamespace(
-            qkv_input=q,
-            query_input=None,
-            attn=attn,
-            meta=SimpleNamespace(
-                num_generations=num_generations,
-                kv_cache_block_offsets=None,
-                host_kv_cache_pool_pointers=None,
-                host_kv_cache_pool_mapping=None,
-                use_paged_context_fmha=True,
-            ),
-            fwd=SimpleNamespace(
-                output=out,
-                attention_input_type=input_type,
-                kv_scale_orig_quant=None,
-                kv_scale_quant_orig=None,
-                out_scale=None,
-                mrope_rotary_cos_sin=None,
-                mask_type=int(AttentionMaskType.causal),
-                attention_sinks=None,
-                cross_kv=None,
-            ),
-            workspace=workspace,
-            sequence_lengths=seq_lens,
-            context_lengths=None,
-            tokens_per_block=_TOKENS_PER_PAGE,
-            max_attention_window_size=max(kv_lens),
-            cyclic_attention_window_size=max(kv_lens),
-            num_tokens=q.shape[0],
-            batch_size=len(q_lens),
-            input_seq_length=max(q_lens),
-            max_past_kv_length=max(kv_lens),
-            total_num_blocks=pool.shape[0],
-            kv_factor=2,
-            is_cross=False,
-            output=out,
-        )
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-            fmha.run_context(params)
-            torch.cuda.synchronize()
-        names = {e.key for e in prof.key_averages()}
-        paged = any(n.endswith("ContextStageKv256E4") for n in names)
-        assert paged == bool(head_dim_per_stage_kv), names
-        return out
-
-    full = run(False)
-    got = run(True)
-    if num_generations:
-        assert torch.equal(got.view(torch.int16), full.view(torch.int16))
-        return
-    last = (cu_q[1:] - 1).long()
-    assert torch.equal(got[last].view(torch.int16), full[last].view(torch.int16))
-    others = torch.ones(q.shape[0], dtype=torch.bool, device="cuda")
+@pytest.mark.parametrize("head_dim_per_stage_kv", [0, _HEAD_DIM], ids=["unstaged", "stage256"])
+def test_native_context_last_rows_only(head_dim_per_stage_kv):
+    """The native context attention with context_last_rows_only: in a context-only step each request's last output
+    row matches the full call's, the other rows are zero, and every row's K / V is still written."""
+    q_lens = [700, 1, 129, 64]
+    full, full_cache = _native_context_forward(q_lens, False, head_dim_per_stage_kv)
+    last_only, last_cache = _native_context_forward(q_lens, True, head_dim_per_stage_kv)
+    last = torch.tensor(q_lens, device="cuda").cumsum(0) - 1
+    others = torch.ones(sum(q_lens), dtype=torch.bool, device="cuda")
     others[last] = False
-    assert not got[others].any()
+    assert torch.equal(last_cache.view(torch.uint8), full_cache.view(torch.uint8))
+    assert bool((last_only[others] == 0).all())
+    torch.testing.assert_close(last_only[last], full[last], atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.skipif(
@@ -471,7 +435,7 @@ def test_fmha_paged_context_fp8_declines_without_a_precompiled_kernel(
     tokens_per_page, head_dim_per_stage_kv, ran
 ):
     """Without allow_nvrtc the op runs only a precompiled kernel: for a call whose selected kernel has none (another
-    page size or stage) it returns False and writes nothing, and FlashInferTrtllmGenFmha then runs FlashInfer's."""
+    page size or stage) it returns False and writes nothing, and the caller runs another kernel."""
     q_lens, kv_lens = [300, 77], [428, 77]
     num_heads_q, num_heads_kv = 16, 1
     q, pool, block_tables, seq_lens, cu_q, cu_kv, scale_bmm1, _ = _make_case(

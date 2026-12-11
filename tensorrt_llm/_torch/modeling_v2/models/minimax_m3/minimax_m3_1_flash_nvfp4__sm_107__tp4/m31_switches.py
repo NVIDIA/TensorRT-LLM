@@ -83,7 +83,7 @@ ITEMS: Dict[str, str] = {
     "S9BVR": "AllReduce(AUTO) for the drafter's row-parallel all-reduces at every row count",
     "SELECT_EARLY": "the long-row select's sparse-decode trigger at the select's exit",
     "SILU_VEC": "the stock Triton silu_and_mul everywhere",
-    "SM107_DRAFT_FMHA_SM100F": "the drafter attention on thop.attention's in-tree runner",
+    "SKIP_ACCEPTED_UPLOAD": "the stock per-step upload of the accepted-draft counts",
     "SOFTMAX_MC": "the stock FlashInfer softmax",
     "STEP_GATHER_FUSED": "the engine's eager previous-batch input gathers at the step boundary",
     "STRICT_ACCEPT_FUSED": "the in-tree strict acceptance and next-step input tokens",

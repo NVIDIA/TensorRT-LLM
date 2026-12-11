@@ -5581,16 +5581,16 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
     @staticmethod
     @lru_cache(maxsize=1)
     def _mla_decode_op():
-        """flashinfer's absorbed-MLA paged decode, or None when unavailable.
+        """Native TrtllmGenFmha<MLA> absorbed-MLA paged decode, or None when unavailable."""
+        from tensorrt_llm.bindings.internal import thop
 
-        Loaded lazily so a build without flashinfer still runs the eager path.
-        """
-        try:
-            import flashinfer
-
-            return flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla
-        except (ImportError, AttributeError):
+        if not hasattr(thop, "trtllm_gen_run_generation"):
             return None
+        from ..attention.backends.fmha.trtllm_gen_prepared import (
+            trtllm_gen_batch_decode_with_kv_cache_mla,
+        )
+
+        return trtllm_gen_batch_decode_with_kv_cache_mla
 
     @classmethod
     def _attention_backend_unavailability_reason(cls, backend: str) -> Optional[str]:

@@ -11,7 +11,7 @@ from typing import Tuple
 
 import torch
 
-from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: The fused nanobind ops the FlashInfer TRTLLM-Gen library needs from this build.
@@ -31,11 +31,11 @@ def _thop():
 
 
 def available() -> bool:
-    """FlashInfer is installed and this build has the fused ops its TRTLLM-Gen library needs."""
-    if not IS_FLASHINFER_AVAILABLE:
-        return False
+    """This build has the fused native ops TrtllmGenFmha<MLA> needs."""
     thop = _thop()
-    return all(hasattr(thop, name) for name in _REQUIRED_THOP)
+    return hasattr(thop, "trtllm_gen_run_generation") and all(
+        hasattr(thop, name) for name in _REQUIRED_THOP
+    )
 
 
 def enable_pdl() -> bool:
@@ -52,8 +52,11 @@ def workspace_bytes(
     head_size: int,
     rope_dim: int,
 ) -> int:
-    """Bytes of the attention workspace the stock library requires for a generation-only call of ``num_tokens``
-    rows: the larger of the TRTLLM-Gen context and generation layouts at the call's extents."""
+    """Bytes of the attention workspace the native TrtllmGenFmha<MLA> library requires."""
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+        trtllm_gen_mla_workspace_bytes,
+    )
+
     thop = _thop()
     max_tokens = max(num_tokens, max_context_length, max_num_sequences)
     max_gen_tokens = max(num_tokens, max_num_sequences)
@@ -63,7 +66,16 @@ def workspace_bytes(
     generation = thop.get_trtllm_gen_generation_workspace_layout(
         dtype, max_num_sequences, max_gen_tokens, num_heads, head_size, rope_dim, 1
     )
-    return max(int(context["total_size"]), int(generation["total_size"]))
+    sm_count = (
+        torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        if torch.cuda.is_available()
+        else 148
+    )
+    return max(
+        int(context["total_size"]),
+        int(generation["total_size"]),
+        trtllm_gen_mla_workspace_bytes(head_size - rope_dim, sm_count),
+    )
 
 
 def counter_bytes(num_heads: int, max_num_sequences: int, multi_processor_count: int) -> int:
@@ -151,28 +163,24 @@ class FlashinferMlaDecode(OpWrapper):
         enable_pdl: bool,
         counter: torch.Tensor,
     ) -> torch.Tensor:
-        import flashinfer
+        from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+            trtllm_gen_mla_decode,
+        )
 
-        flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
-            query,
-            kv_cache,
-            workspace.view(-1, 4),
-            qk_nope_head_dim,
-            kv_lora_rank,
-            qk_rope_head_dim,
-            block_tables,
-            seq_lens,
-            max_seq_len,
-            0,
-            out,
-            bmm1_scale,
-            1.0,
-            None,
-            None,
-            enable_pdl,
-            backend="trtllm-gen",
-            is_var_seq=True,
-            uses_shared_paged_kv_idx=False,
+        del enable_pdl
+        trtllm_gen_mla_decode(
+            query=query,
+            kv_cache=kv_cache,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=qk_nope_head_dim,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            max_seq_len=max_seq_len,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=1.0,
+            out=out,
             multi_ctas_kv_counter_buffer=counter,
         )
         return out

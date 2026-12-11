@@ -414,9 +414,14 @@ class K3DSparkMlaDecode(OpWrapper):
 
 
 def mla_paged_decode_kernel():
-    """flashinfer's absorbed-MLA paged decode (``flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla``), or None
-    where it is not importable (``drafter_config.mla_paged_decode_kernel``, which ``route`` probes too)."""
-    return _drafter_config.mla_paged_decode_kernel()
+    """Native TrtllmGenFmha<MLA> absorbed-MLA paged decode, or None where unavailable."""
+    if _drafter_config.mla_paged_decode_unavailability_reason() is not None:
+        return None
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+        trtllm_gen_batch_decode_with_kv_cache_mla,
+    )
+
+    return trtllm_gen_batch_decode_with_kv_cache_mla
 
 
 def mla_paged_decode_unavailability_reason() -> Optional[str]:
@@ -426,7 +431,7 @@ def mla_paged_decode_unavailability_reason() -> Optional[str]:
 
 
 class K3DSparkMlaPagedDecode(OpWrapper):
-    """flashinfer TRTLLM-Gen absorbed-MLA attention of ``query`` [B, T, H, L + R] over the paged latent context
+    """Native TrtllmGenFmha<MLA> absorbed-MLA attention of ``query`` [B, T, H, L + R] over the paged latent context
     ``kv_cache`` [P, 1, page, L + R] (pages ``page_tables[b]``, int32), causal within the query block: request b's
     row t attends to its first ``seq_lens[b] - T + t + 1`` rows (the block's latents already in the pages). Writes
     the latent-space output ``out`` [B, T, H, L] and ``lse`` [B T, H] fp32, the log-sum-exp of the scaled scores in
@@ -444,13 +449,13 @@ class K3DSparkMlaPagedDecode(OpWrapper):
 
     note = """
     The call the built-in MLA DSpark drafter makes on its TRTLLM backend
-    (``_mla_paged_attention``), with its positional arguments: backend
-    "trtllm-gen", variable sequence lengths, shared paged KV index, LSE
-    returned. The kernel is causal across the query block; the drafter then
-    attends each row to the block keys after it (the strict upper triangle)
-    eagerly and merges the two by LSE. The LSE is base 2 (the drafter
-    multiplies it by ln 2). The workspace is a 256 MiB zeroed buffer.
-    Needs flashinfer's MLA module (`mla_paged_decode_unavailability_reason`).
+    (``_mla_paged_attention``), routed through native ``TrtllmGenFmha<MLA>``
+    with LSE returned. The kernel is causal across the query block; the
+    drafter then attends each row to the block keys after it (the strict
+    upper triangle) eagerly and merges the two by LSE. The LSE is base 2 (the
+    drafter multiplies it by ln 2). The workspace is a 256 MiB zeroed buffer.
+    Needs native ``thop.trtllm_gen_run_generation``
+    (`mla_paged_decode_unavailability_reason`).
     The reference accumulates in fp32; the kernel rounds P to bf16.
     """
 

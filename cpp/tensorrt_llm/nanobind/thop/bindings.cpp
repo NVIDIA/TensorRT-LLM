@@ -219,6 +219,8 @@ void initBindings(nb::module_& m)
         "Context phase on the trtllm-gen kernels.");
     m.def("trtllm_gen_run_generation", &bindRun<&torch_ext::trtllmGenRunGeneration>, nb::arg("params"),
         "Generation phase on the trtllm-gen kernels.");
+    m.def("trtllm_gen_prepare_generation_workspace", &bindRun<&torch_ext::trtllmGenPrepareGenerationWorkspace>,
+        nb::arg("params"), "Grow the generation workspace for a trtllm-gen generation call without launching.");
     m.def("fmha_v2_is_supported", &bindIsSupported<&torch_ext::fmhaV2IsSupported>, nb::arg("params"), nb::arg("is_gen"),
         "Whether the fmha_v2 kernels serve this phase call.");
     m.def("fmha_v2_run_context", &bindRun<&torch_ext::fmhaV2RunContext>, nb::arg("params"),

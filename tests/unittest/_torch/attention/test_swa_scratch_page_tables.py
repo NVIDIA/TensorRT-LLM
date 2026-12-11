@@ -8,9 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
-    FlashInferTrtllmGenFmha,
-)
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm.bindings import DataType
@@ -65,7 +63,7 @@ def make_manager(request: pytest.FixtureRequest) -> Callable[..., KVCacheManager
 
 def _extent(manager: KVCacheManagerV2, layer: int) -> int:
     attn = SimpleNamespace(local_layer_idx=layer)
-    fmha = object.__new__(FlashInferTrtllmGenFmha)
+    fmha = object.__new__(TrtllmGenFmha)
     fmha._attn_ref = lambda: attn
     return fmha._get_total_num_blocks(SimpleNamespace(kv_cache_manager=manager))
 

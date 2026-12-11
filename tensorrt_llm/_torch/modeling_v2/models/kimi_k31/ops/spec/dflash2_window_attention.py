@@ -40,22 +40,27 @@ def dflash2_window_attention_buffers(
     Both are zero-initialized; the kernel leaves its multi-CTA counters at zero after every
     launch, so they are reused as they are.
     """
-    from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
-
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+        trtllm_gen_mla_workspace_bytes,
+        trtllm_gen_multi_ctas_kv_counter_bytes,
+    )
     from tensorrt_llm.bindings.internal import thop
 
     heads = padded_heads(num_heads)
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     # Arguments: dtype, batch, tokens, heads, head size, rotary dim, KV heads.
     size = max(
-        int(
-            thop.get_trtllm_gen_generation_workspace_layout(
-                query_dtype, max_rows, max_rows, heads, d, r, 1
-            )["trtllm_gen_workspace_size"]
-        )
-        for d, r in ((_LATENT, 0), (_LATENT + _ROPE, _ROPE))
+        trtllm_gen_mla_workspace_bytes(_LATENT, sm_count),
+        *(
+            int(
+                thop.get_trtllm_gen_generation_workspace_layout(
+                    query_dtype, max_rows, max_rows, heads, d, r, 1
+                )["trtllm_gen_workspace_size"]
+            )
+            for d, r in ((_LATENT, 0), (_LATENT + _ROPE, _ROPE))
+        ),
     )
-    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-    counter = get_trtllm_gen_multi_ctas_kv_counter_bytes(max_rows, heads, sm_count)
+    counter = trtllm_gen_multi_ctas_kv_counter_bytes(max_rows, heads, sm_count)
     return (
         torch.zeros(size, dtype=torch.uint8, device=device),
         torch.zeros(counter, dtype=torch.uint8, device=device),
@@ -133,30 +138,60 @@ class K31DFlash2WindowAttention(OpWrapper):
         workspace: torch.Tensor,
         counter: torch.Tensor,
     ) -> torch.Tensor:
-        from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
+        from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+            trtllm_gen_mla_decode,
+        )
+        from tensorrt_llm._torch.attention.backends.fmha.utils import pdl_wait_barrier
 
         num_heads, head_dim = query.shape[1], query.shape[2]
+        page_size = int(pool.shape[1])
+        page_numel = page_size * head_dim
+        mult, rem = divmod(int(pool.stride(0)), page_numel)
+        if rem != 0 or mult <= 0:
+            raise ValueError(
+                "dflash2_window_attention requires whole-page pool stride(0), "
+                f"got stride={pool.stride(0)} for page numel={page_numel}."
+            )
+        if mult > 1:
+            # Map logical row r = page * page_size + offset onto the physical strided pool and
+            # present a packed 1-page-stride view from pool.data_ptr().
+            phys_rows = torch.where(
+                rows >= 0,
+                rows + (rows // page_size) * ((mult - 1) * page_size),
+                rows,
+            )
+            num_phys_pages = (int(pool.shape[0]) - 1) * mult + 1
+            kv_view = torch.as_strided(
+                pool,
+                (num_phys_pages, 1, page_size, head_dim),
+                (page_numel, page_numel, head_dim, 1),
+            )
+            pdl_wait_barrier(phys_rows)
+        else:
+            phys_rows = rows
+            kv_view = pool.unsqueeze(1)
+
         q = query
         heads = padded_heads(num_heads)
         if heads != num_heads:
             q = F.pad(q, (0, 0, 0, heads - num_heads))
-        out = trtllm_batch_decode_with_kv_cache_mla(
+        out = trtllm_gen_mla_decode(
             query=q.unsqueeze(1),
-            kv_cache=pool.unsqueeze(1),
+            kv_cache=kv_view,
             workspace_buffer=workspace,
             qk_nope_head_dim=_NOPE,
             kv_lora_rank=latent_dim,
             qk_rope_head_dim=head_dim - latent_dim,
-            block_tables=rows.unsqueeze(1),
+            block_tables=phys_rows.unsqueeze(1),
             seq_lens=lengths,
-            max_seq_len=rows.shape[1],
-            sparse_mla_top_k=rows.shape[1],
+            max_seq_len=phys_rows.shape[1],
+            sparse_mla_top_k=phys_rows.shape[1],
             bmm1_scale=softmax_scale,
             bmm2_scale=1.0,
-            backend="trtllm-gen",
             multi_ctas_kv_counter_buffer=counter,
-            use_fp16_softmax=None,
-        ).squeeze(1)
+        )
+        assert isinstance(out, torch.Tensor)
+        out = out.squeeze(1)
         return out[:, :num_heads] if heads != num_heads else out
 
     def reference(

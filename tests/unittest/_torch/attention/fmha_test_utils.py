@@ -31,6 +31,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import torch_dtype_to_binding
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
 
 
 class FakeAttention:
@@ -180,14 +181,19 @@ def native_batch(
     num_generations: int,
     chunked_prefill: bool = False,
     tokens_per_block: int = 32,
-    extra_page_sizes: frozenset[int] = frozenset(),
+    head_dim: int = 64,
+    quant_config: QuantConfig | None = None,
 ) -> Iterator[tuple[TrtllmAttention, TrtllmAttentionMetadata, torch.Tensor]]:
     """A TrtllmAttention layer and one prepared batch over a real KV cache.
 
     Yields the layer, the metadata and the batch's fused QKV rows: ``num_contexts`` fresh
     8-token contexts, then ``num_generations`` one-token steps over an 8-token past.
     """
-    num_heads, num_kv_heads, head_dim, length = 4, 1, 64, 8
+    num_heads, num_kv_heads, length = 4, 1, 8
+    has_fp4_kv = quant_config is not None and quant_config.layer_quant_mode.has_fp4_kv_cache()
+    cache_dtype = (
+        tensorrt_llm.bindings.DataType.NVFP4 if has_fp4_kv else torch_dtype_to_binding(dtype)
+    )
     manager = KVCacheManager(
         KvCacheConfig(max_tokens=1024, enable_block_reuse=False),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
@@ -198,10 +204,8 @@ def native_batch(
         max_seq_len=1024,
         max_batch_size=8,
         mapping=Mapping(world_size=1, tp_size=1, rank=0),
-        dtype=torch_dtype_to_binding(dtype),
+        dtype=cache_dtype,
     )
-    # pyrefly: ignore [missing-attribute]
-    manager.trtllm_gen_extra_tokens_per_block = extra_page_sizes
     try:
         num_seqs = num_contexts + num_generations
         is_gen = [i >= num_contexts for i in range(num_seqs)]
@@ -222,7 +226,11 @@ def native_batch(
         )
         metadata.prepare()
         attn = TrtllmAttention(
-            layer_idx=0, num_heads=num_heads, head_dim=head_dim, num_kv_heads=num_kv_heads
+            layer_idx=0,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            num_kv_heads=num_kv_heads,
+            quant_config=quant_config,
         )
         qkv = torch.randn(
             sum(seq_lens), (num_heads + 2 * num_kv_heads) * head_dim, device="cuda"

@@ -16,7 +16,7 @@ from queue import Queue
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest import mock
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, call, create_autospec, patch
 
 import pytest
 import torch
@@ -2426,21 +2426,23 @@ def _fmha_prewarm_cache() -> SimpleNamespace:
 
 
 def _attention_layer(
-    uses_flashinfer_fmha: bool = True, trtllm_backend: bool = True, other_pp_stage: bool = False
+    uses_prewarm_fmha: bool = True, trtllm_backend: bool = True, other_pp_stage: bool = False
 ) -> torch.nn.Module:
-    from tensorrt_llm._torch.attention.backends.fmha import FlashInferTrtllmGenFmha
+    from tensorrt_llm._torch.attention.backends.fmha import TrtllmGenFmha
     from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
     layer = torch.nn.Linear(2, 2)
-    layer.attn = object.__new__(TrtllmAttention) if trtllm_backend else object()
     if trtllm_backend:
-        layer.attn.is_mla_enable = False
-        layer.attn.head_dim = 128
-        fmha = FlashInferTrtllmGenFmha(layer.attn)
+        fmha = object.__new__(TrtllmGenFmha)
         fmha.can_prewarm = Mock(return_value=True)
-        layer.attn._fmha_manager = object.__new__(FmhaManager)
-        layer.attn._fmha_manager.fmha_libs = [fmha] if uses_flashinfer_fmha else []
+        manager = object.__new__(FmhaManager)
+        manager.fmha_libs = [fmha] if uses_prewarm_fmha else []
+        attn = object.__new__(TrtllmAttention)
+        attn._fmha_manager = manager
+        layer.attn = attn
+    else:
+        layer.attn = object()
     if other_pp_stage:
         remove_weights(layer)
     return layer
@@ -2449,6 +2451,8 @@ def _attention_layer(
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("backend_name", ["attn", "mqa", "mha", "custom_backend"])
 def test_fmha_prewarm_builds_once_for_local_backends(backend_name: str) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha import TrtllmGenFmha
+
     remote_layer = _attention_layer(other_pp_stage=True)
     local_layers = [_attention_layer(), _attention_layer()]
     for layer in local_layers:
@@ -2457,12 +2461,8 @@ def test_fmha_prewarm_builds_once_for_local_backends(backend_name: str) -> None:
         setattr(layer, backend_name, backend)
     owner = _fmha_prewarm_owner([remote_layer, *local_layers], pp_size=4)
 
-    with mock_target("tensorrt_llm._torch.attention.backends.fmha:FlashInferTrtllmGenFmha.prewarm")(
-        patch(
-            "tensorrt_llm._torch.attention.backends.fmha.FlashInferTrtllmGenFmha.prewarm",
-            autospec=True,
-        )
-    ) as prewarm:
+    prewarm = create_autospec(TrtllmGenFmha.prewarm)
+    with patch.object(TrtllmGenFmha, "prewarm", staticmethod(prewarm)):
         DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
 
     prewarm.assert_called_once_with()
@@ -2475,14 +2475,16 @@ def test_fmha_prewarm_builds_once_for_local_backends(backend_name: str) -> None:
     [
         "no_pipeline_parallelism",
         "layers_of_other_pp_stage",
-        "no_flashinfer_fmha",
+        "no_prewarm_fmha",
         "other_backend",
         "no_weights_without_marker",
     ],
 )
 def test_fmha_prewarm_is_noop(case: str) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha import TrtllmGenFmha
+
     layer = _attention_layer(
-        uses_flashinfer_fmha=case != "no_flashinfer_fmha",
+        uses_prewarm_fmha=case != "no_prewarm_fmha",
         trtllm_backend=case != "other_backend",
         other_pp_stage=case == "layers_of_other_pp_stage",
     )
@@ -2491,12 +2493,8 @@ def test_fmha_prewarm_is_noop(case: str) -> None:
         assert not hasattr(layer, "_weights_removed")
     owner = _fmha_prewarm_owner([layer], pp_size=1 if case == "no_pipeline_parallelism" else 2)
 
-    with mock_target("tensorrt_llm._torch.attention.backends.fmha:FlashInferTrtllmGenFmha.prewarm")(
-        patch(
-            "tensorrt_llm._torch.attention.backends.fmha.FlashInferTrtllmGenFmha.prewarm",
-            autospec=True,
-        )
-    ) as prewarm:
+    prewarm = create_autospec(TrtllmGenFmha.prewarm)
+    with patch.object(TrtllmGenFmha, "prewarm", staticmethod(prewarm)):
         DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
 
     prewarm.assert_not_called()
@@ -2519,20 +2517,17 @@ def test_fmha_prewarm_skips_uninitialized_manager(manager_state: str) -> None:
 
 @pytest.mark.cpu_only
 def test_fmha_prewarm_checks_later_layers_after_ineligible_layer() -> None:
-    from tensorrt_llm._torch.attention.backends.fmha import FallbackFmha
+    from tensorrt_llm._torch.attention.backends.fmha import FallbackFmha, TrtllmGenFmha
 
     first, second = _attention_layer(), _attention_layer()
     first.attn._fmha_manager.fmha_libs[0].can_prewarm.return_value = False
     first.attn._fmha_manager.fmha_libs.insert(0, object.__new__(FallbackFmha))
     owner = _fmha_prewarm_owner([first, second], pp_size=4)
+    prewarm = create_autospec(TrtllmGenFmha.prewarm)
+    fallback_prewarm = create_autospec(FallbackFmha.prewarm)
     with (
-        mock_target("tensorrt_llm._torch.attention.backends.fmha:FlashInferTrtllmGenFmha.prewarm")(
-            patch(
-                "tensorrt_llm._torch.attention.backends.fmha.FlashInferTrtllmGenFmha.prewarm",
-                autospec=True,
-            )
-        ) as prewarm,
-        patch.object(FallbackFmha, "prewarm") as fallback_prewarm,
+        patch.object(TrtllmGenFmha, "prewarm", staticmethod(prewarm)),
+        patch.object(FallbackFmha, "prewarm", staticmethod(fallback_prewarm)),
     ):
         DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
     prewarm.assert_called_once_with()
@@ -2543,11 +2538,11 @@ def test_fmha_prewarm_checks_later_layers_after_ineligible_layer() -> None:
 @pytest.mark.parametrize("eligible", [False, True])
 @pytest.mark.parametrize("build_fails", [False, True])
 def test_fmha_prewarm_meets_tp_peers_after_build(eligible: bool, build_fails: bool) -> None:
-    from tensorrt_llm._torch.attention.backends.fmha import FlashInferTrtllmGenFmha
+    from tensorrt_llm._torch.attention.backends.fmha import TrtllmGenFmha
 
     layer = _attention_layer()
     layer.attn._fmha_manager.fmha_libs[0].can_prewarm.return_value = eligible
-    owner = _fmha_prewarm_owner([layer, _attention_layer(uses_flashinfer_fmha=False)], 4, 2)
+    owner = _fmha_prewarm_owner([layer, _attention_layer(uses_prewarm_fmha=False)], 4, 2)
     events = []
 
     def build() -> None:
@@ -2557,7 +2552,7 @@ def test_fmha_prewarm_meets_tp_peers_after_build(eligible: bool, build_fails: bo
 
     owner.dist.tp_allgather.side_effect = lambda _: events.append("barrier")
     with (
-        patch.object(FlashInferTrtllmGenFmha, "prewarm", side_effect=build),
+        patch.object(TrtllmGenFmha, "prewarm", side_effect=build),
         patch.object(decoder_warmup_module.logger, "warning") as warning,
     ):
         DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
@@ -2570,9 +2565,9 @@ def test_fmha_prewarm_meets_tp_peers_after_build(eligible: bool, build_fails: bo
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("fails", [False, True])
 def test_fmha_prewarm_uses_generic_library_hook_once(fails: bool) -> None:
-    from tensorrt_llm._torch.attention.backends.fmha import FlashInferTrtllmGenFmha
+    from tensorrt_llm._torch.attention.backends.fmha import TrtllmGenFmha
 
-    class OtherFmha(FlashInferTrtllmGenFmha):
+    class OtherFmha(TrtllmGenFmha):
         pass
 
     layers = [_attention_layer(), _attention_layer()]
@@ -2583,7 +2578,7 @@ def test_fmha_prewarm_uses_generic_library_hook_once(fails: bool) -> None:
     owner = _fmha_prewarm_owner(layers, pp_size=4)
     with (
         patch.object(
-            FlashInferTrtllmGenFmha, "prewarm", side_effect=RuntimeError() if fails else None
+            TrtllmGenFmha, "prewarm", side_effect=RuntimeError() if fails else None
         ) as first,
         patch.object(OtherFmha, "prewarm") as second,
         patch.object(decoder_warmup_module.logger, "warning"),
@@ -2591,102 +2586,3 @@ def test_fmha_prewarm_uses_generic_library_hook_once(fails: bool) -> None:
         DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
     first.assert_called_once_with()
     second.assert_called_once_with()
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "case, expected",
-    [
-        ("dense", True),
-        ("head72", False),
-        ("head80", False),
-        ("head96", False),
-        ("dtype_mismatch", False),
-        ("unsupported_input", False),
-        ("page128", False),
-        ("extra_page128", True),
-        ("sparse", False),
-        ("alibi", False),
-        ("helix", False),
-        ("extra_page_sizes_only", False),
-        ("mla_page16", True),
-        ("mla_page32", False),
-        ("mla_page64", True),
-        ("mla_context_only", False),
-        ("fp8_cache", True),
-    ],
-)
-def test_flashinfer_fmha_static_prewarm_eligibility(case: str, expected: bool) -> None:
-    from tensorrt_llm._torch.attention.backends.fmha import FlashInferTrtllmGenFmha
-    from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPrewarmConfig
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-    from tensorrt_llm.bindings import DataType
-
-    class PrewarmAttention(SimpleNamespace):
-        """Attention fixture that supports the FMHA owner's weak reference."""
-
-        out_head_size = TrtllmAttention.out_head_size
-
-    attn = PrewarmAttention(
-        head_dim=int(case[4:]) if case.startswith("head") else 128,
-        sparse_params=object() if case == "sparse" else None,
-        position_embedding_type=4 if case == "alibi" else 0,
-        is_mla_enable=case.startswith("mla"),
-        num_heads=128,
-        num_kv_heads=8,
-        get_quantize_output_dtype=lambda _: None,
-    )
-    if attn.is_mla_enable:
-        attn.head_dim = 576
-        attn.kv_lora_rank = 512
-        attn.qk_rope_head_dim = 64
-        attn.v_head_dim = 128
-        attn.rope_append = True
-    kv_dtype = {
-        "dtype_mismatch": DataType.HALF,
-        "fp8_cache": DataType.FP8,
-    }.get(case, DataType.BF16)
-    page_size = 32
-    if case.startswith("mla_page"):
-        page_size = int(case[8:])
-    elif "page128" in case:
-        page_size = 128
-    elif case == "mla_context_only":
-        page_size = 16
-    config = FmhaPrewarmConfig(
-        dtype=torch.float32 if case == "unsupported_input" else torch.bfloat16,
-        kv_cache_dtype=kv_dtype,
-        tokens_per_block=page_size,
-        extra_tokens_per_block=frozenset({128}) if case == "extra_page128" else frozenset(),
-        generation=case != "mla_context_only",
-        helix=case == "helix",
-    )
-    fmha = FlashInferTrtllmGenFmha(attn)
-    with mock_target(
-        "tensorrt_llm._torch.attention.backends.fmha:FlashInferTrtllmGenFmha.serves_only_extra_page_sizes"
-    )(
-        patch(
-            "tensorrt_llm._torch.attention.backends.fmha.FlashInferTrtllmGenFmha.serves_only_extra_page_sizes",
-            autospec=True,
-            return_value=case == "extra_page_sizes_only",
-        )
-    ):
-        assert fmha.can_prewarm(config) is expected
-
-
-@pytest.mark.cpu_only
-def test_flashinfer_fmha_prewarm_builds_shared_decode_prefill_mla_module_once() -> None:
-    from tensorrt_llm._torch.attention.backends.fmha import flashinfer_trtllm_gen
-
-    decode, prefill, mla = Mock(), Mock(), Mock()
-    flashinfer = SimpleNamespace(
-        decode=SimpleNamespace(get_trtllm_gen_fmha_module=decode),
-        prefill=SimpleNamespace(get_trtllm_gen_fmha_module=prefill),
-        mla=SimpleNamespace(_core=SimpleNamespace(get_trtllm_gen_fmha_module=mla)),
-    )
-    with patch.object(flashinfer_trtllm_gen, "flashinfer", flashinfer, create=True):
-        flashinfer_trtllm_gen.FlashInferTrtllmGenFmha.prewarm()
-
-    decode.assert_called_once_with()
-    prefill.assert_not_called()
-    mla.assert_not_called()

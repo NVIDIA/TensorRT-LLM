@@ -726,15 +726,6 @@ FULLCTX_DECODE_MAX_KV_LEN = (
 # RoPE + FP8 K/V append, then the pinned PrimTS recipe) instead of thop.attention's in-tree runner, which caps its
 # split at 8 CTAs per (request, KV head) on SM 10.7: 45.4 us per draft pass at 165k. Kill constant.
 DRAFTER_FULLCTX_ENABLED = True
-# The standalone DSpark drafter's attention on FlashInfer's trtllm-gen library (kernels/m3_drafter_attn
-# M3DrafterSlidingFiFmha): its SM100f Q8 SwapsAb decode kernel instead of thop.attention's in-tree SM107a Q64 KeepsAb
-# one (4.0 vs 9.7 us per call, 5 calls per step at c1). A different kernel, so not bitwise the in-tree output.
-# Kill switch: TRTLLM_M31_DISABLE_SM107_DRAFT_FMHA_SM100F=1 (the in-tree runner), read at import.
-# Installed only where the drafter's decode reads its attention modules' FMHA list. The standalone DSpark drafter's
-# block decode (DFlash) calls its own attention ops (FlashInfer trtllm_batch_decode_with_kv_cache for TRTLLM), so the
-# library installed there did no work (no VR_DRAFT_FMHA_SM100F count at TP2);
-# the prebuild logs "not installed" with that reason instead (the lever needs the drafter's own call site: deferred).
-VR_DRAFT_FMHA_SM100F = not m31_disabled("SM107_DRAFT_FMHA_SM100F")
 # On those passes the drafter's RoPE, FP8 query and FP8 K/V append run as one launch (the op
 # minimax_m3_sm107tp4_drafter_rope_fp8_kv: the in-tree preprocess's GPT-NeoX rotation and unit-scale E4M3 store, and
 # the torch E4M3 cast of its BF16 query) instead of thop.trtllm_gen_generation_preprocess and the cast. Kill constant.
@@ -9475,16 +9466,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2(
                 on_missed=lambda rows, reason: missed(path, rows, reason),
             )
             logger.info(f"[M3 prebuild] {path} installed on {installed} drafter attention layer(s)")
-        if self.draft_model is not None and self._standalone_dspark and VR_DRAFT_FMHA_SM100F:
-            bypass = _drafter_attn_kernel.sliding_fi_bypass_reason(self.draft_model)
-            if bypass is not None:
-                logger.info(f"[M3 prebuild] VR_DRAFT_FMHA_SM100F: not installed: {bypass}")
-            else:
-                installed = _drafter_attn_kernel.install_sliding_fi(self.draft_model)
-                logger.info(
-                    f"[M3 prebuild] VR_DRAFT_FMHA_SM100F: FlashInfer trtllm-gen FMHA installed on {installed} "
-                    "drafter attention layer(s)"
-                )
         if self.spec_worker is not None:
             self.spec_worker.prebuild(self.lm_head, draft)
             if eagle3_draft:
