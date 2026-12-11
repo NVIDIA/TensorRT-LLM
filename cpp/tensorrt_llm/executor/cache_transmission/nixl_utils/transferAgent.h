@@ -26,7 +26,9 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 namespace tensorrt_llm::executor::kv_cache
 {
@@ -104,6 +106,11 @@ private:
 class NixlTransferAgent : public BaseTransferAgent
 {
 public:
+    static std::string normalizeBackend(std::string const& backend);
+    /// Parse a Linux sysfs cpulist string (e.g. "0-35,72-107") into sorted unique CPU IDs.
+    /// Returns an empty vector on empty or malformed input.
+    [[nodiscard]] static std::vector<int> parseCpuList(std::string_view cpuList);
+
     NixlTransferAgent(BaseAgentConfig const& config);
     ~NixlTransferAgent();
 
@@ -161,6 +168,15 @@ public:
         return mBounce != nullptr;
     }
 
+    /// Enqueue bounce receive scatters on the CUDA stream `stream` (a cudaStream_t passed as an
+    /// integer handle; 0 restores the private copy streams), so each scatter runs between the model
+    /// forwards queued on that stream instead of concurrently with them. Returns whether the stream is
+    /// now in effect: false when bounce is inactive, the scatter_on_order_stream knob is off, or the
+    /// stream belongs to another device.
+    bool setScatterOrderStream(std::uintptr_t stream);
+
+    [[nodiscard]] bool peerSupportsBounce(std::string const& name) const;
+
     /// Number of transfer requests routed to the bounce fast path so far.
     [[nodiscard]] std::uint64_t getBounceSubmitCount() const noexcept
     {
@@ -193,6 +209,33 @@ public:
         return out;
     }
 
+    /// Effective NIXL progress thread event-wait delay in microseconds (nixlAgentConfig::pthrDelay).
+    [[nodiscard]] uint64_t getProgressThreadDelayUs() const noexcept
+    {
+        return mProgressThreadDelayUs;
+    }
+
+    /// Effective number of shared UCX workers configured on this agent (after accounting for
+    /// dedicated num_threads workers in NIXL's UCX plugin), or 0 when the active backend does not
+    /// expose a num_workers parameter (e.g. LIBFABRIC).
+    [[nodiscard]] uint32_t getNumWorkers() const noexcept
+    {
+        return mNumWorkers;
+    }
+
+    /// Effective host NUMA node applied during agent/backend initialization, if any.
+    [[nodiscard]] std::optional<int> getNumaNode() const noexcept
+    {
+        return mNumaNode;
+    }
+
+    /// Descriptor count passed to postXferRequest by the most recent submitTransferRequests call
+    /// after VMM splitting and VRAM/DRAM coalescing (programmatic observability for tests).
+    [[nodiscard]] std::size_t getLastSubmittedDescCount() const noexcept
+    {
+        return mLastSubmittedDescCount.load(std::memory_order_relaxed);
+    }
+
 private:
     /// Counts requests admitted by shouldUseBounce (see getBounceSubmitCount).
     std::atomic<std::uint64_t> mBounceSubmitCount{0};
@@ -212,6 +255,10 @@ private:
     std::string mAddress;
     int mRank{0};
     int mWorldSize{1};
+    uint64_t mProgressThreadDelayUs{0};
+    uint32_t mNumWorkers{1};
+    std::optional<int> mNumaNode{std::nullopt};
+    std::atomic<std::size_t> mLastSubmittedDescCount{0};
     std::atomic<bool> mShutdown{false};
 
     /// Serializes (a) wrapper-map mutations vs reads and (b) drain-on-shutdown.
@@ -225,6 +272,12 @@ private:
     /// Remote VMM region info (from loadRemoteAgent). Keyed by {agentName → {addr → info}}.
     /// Per-agent maps because different remote agents may have overlapping virtual addresses.
     std::unordered_map<std::string, VramRegionMap> mRemoteVramRegionInfo;
+
+    /// Local registered DRAM regions (from registerMemory) for registration-bounded DRAM coalescing.
+    VramRegionMap mLocalDramRegionInfo;
+
+    /// Remote registered DRAM regions (from loadRemoteAgent). Keyed by {agentName → {addr → info}}.
+    std::unordered_map<std::string, VramRegionMap> mRemoteDramRegionInfo;
 
     /// Bounce v2 transport (opt-in via CacheTransceiverConfig.kv_cache_bounce_size_mb > 0). Null
     /// unless enabled & built; when null the agent behaves exactly as before. See the design overview

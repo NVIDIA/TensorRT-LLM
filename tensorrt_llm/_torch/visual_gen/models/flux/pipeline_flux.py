@@ -4,14 +4,18 @@
 """FLUX.1 Pipeline implementation following WAN pattern."""
 
 import time
-from typing import List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler
-from diffusers.utils.torch_utils import randn_tensor
 from transformers import CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5TokenizerFast
 
+from tensorrt_llm._torch.visual_gen.batching import (
+    BatchInfo,
+    has_unsupported_batch_quantization,
+    randn_tensor_for_batch,
+)
 from tensorrt_llm._torch.visual_gen.cache.teacache import (
     ExtractorConfig,
     register_extractor_from_config,
@@ -50,6 +54,19 @@ class FluxPipeline(BasePipeline):
 
     Supports FLUX.1-dev (50 steps, guidance) and FLUX.1-schnell (4 steps, no guidance).
     """
+
+    # Text is padded to max_sequence_length, so a request uses the block graphs of the warmup
+    # run with its size, batch size and text length. Warmup runs one image with 512 text
+    # tokens; other batch sizes and text lengths run their blocks without graphs.
+    supports_blockwise_cuda_graphs = True
+
+    @property
+    def supports_dynamic_batching(self) -> bool:
+        if self.scheduler.config.get("stochastic_sampling", False):
+            return False
+        return not has_unsupported_batch_quantization(
+            self.transformer, self.transformer.model_config.attention
+        )
 
     def __init__(self, pipeline_config):
         if (
@@ -124,8 +141,23 @@ class FluxPipeline(BasePipeline):
     def default_warmup_num_frames(self):
         return [1]
 
-    def warmup_cache_key(self, height: int, width: int, **kwargs) -> tuple:
+    def warmup_cache_key(
+        self, height: int, width: int, batch_size: int = 1, max_sequence_length: int = 512, **kwargs
+    ) -> tuple:
+        # Block graph keys include every block input shape; the defaults are _run_warmup's.
+        if self._uses_blockwise_cuda_graphs():
+            return (height, width, batch_size, max_sequence_length)
         return (height, width)
+
+    def request_warmup_cache_key(self, req: Any) -> tuple:
+        if not self._uses_blockwise_cuda_graphs():
+            return super().request_warmup_cache_key(req)
+        return self.warmup_cache_key(
+            req.params.height,
+            req.params.width,
+            batch_size=len(req.prompt) * req.params.num_images_per_prompt,
+            max_sequence_length=req.params.max_sequence_length,
+        )
 
     def _init_transformer(self) -> None:
         """Initialize FLUX transformer with quantization support."""
@@ -269,6 +301,7 @@ class FluxPipeline(BasePipeline):
             seed=req.params.seed,
             max_sequence_length=req.params.max_sequence_length,
             num_images_per_prompt=req.params.num_images_per_prompt,
+            _batch_info=getattr(req, "batch_info", None),
         )
 
     @torch.inference_mode()
@@ -282,6 +315,7 @@ class FluxPipeline(BasePipeline):
         guidance_scale: float = 3.5,
         max_sequence_length: int = 512,
         num_images_per_prompt: int = 1,
+        _batch_info: Optional[BatchInfo] = None,
     ):
         """Generate image(s) from text prompt(s).
 
@@ -331,7 +365,9 @@ class FluxPipeline(BasePipeline):
                 num_images_per_prompt, dim=0
             )
 
-        latents, latent_ids = self._prepare_latents(batch_size, height, width, generator)
+        latents, latent_ids = self._prepare_latents(
+            batch_size, height, width, generator, batch_info=_batch_info
+        )
         logger.info(f"Latents shape: {latents.shape}")
 
         # Prepare timesteps with dynamic shifting (FLUX uses mu parameter)
@@ -550,6 +586,7 @@ class FluxPipeline(BasePipeline):
         height: int,
         width: int,
         generator: torch.Generator,
+        batch_info: Optional[BatchInfo] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Prepare random latents in FLUX packed format and position IDs.
 
@@ -570,7 +607,9 @@ class FluxPipeline(BasePipeline):
         vae_channels = self.vae.config.latent_channels  # 16
         shape = (batch_size, vae_channels, latent_height, latent_width)
 
-        latents_4d = randn_tensor(shape, generator=generator, device=self.device, dtype=self.dtype)
+        latents_4d = randn_tensor_for_batch(
+            shape, generator=generator, device=self.device, dtype=self.dtype, batch_info=batch_info
+        )
 
         # Prepare position IDs for packed format (shared across batch)
         latent_ids = self._prepare_latent_ids(height, width)

@@ -18,8 +18,9 @@ import time
 import traceback
 import uuid
 from collections import Counter, defaultdict
-from itertools import chain
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
+from dataclasses import dataclass, field
+from itertools import chain, islice
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple, cast
 
 import numpy as np
 import torch
@@ -41,6 +42,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     CtxTransferStatus,
     GenTransferStatus,
     KvCacheTransceiver,
+    is_gen_only_no_context_benchmark,
 )
 from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
     supports_context_first_bf16,
@@ -54,11 +56,18 @@ from tensorrt_llm._torch.disaggregation.native.retirement import (
     RetirementDeadline,
 )
 from tensorrt_llm._torch.disaggregation.native.transfer import (
+    ReceiveAdmissionFenced,
     RxSession,
     TransferWorker,
     TransferWorkerConfig,
     TxSession,
     _validate_rank_info_auth_key,
+    agent_recovery_supported,
+)
+from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
+    ReceiveCancellation,
+    ReceiveCancellationVote,
+    agree_receive_cancellation,
 )
 from tensorrt_llm._torch.disaggregation.resource.cache_reuse import (
     CacheReuseAdapter,
@@ -92,7 +101,7 @@ def _log_unproven_kv_transfer(event: QuiescenceFatalEvent) -> None:
     """Emit best-effort fatal diagnostics on a dedicated thread.
 
     Args:
-        event: The sticky expiry event retained by the watchdog.
+        event: The sticky physical-retirement failure retained by the watchdog.
     """
     try:
         logger.critical(
@@ -100,7 +109,9 @@ def _log_unproven_kv_transfer(event: QuiescenceFatalEvent) -> None:
             "other executors in the same job. Retaining KV "
             f"and transport roots until process teardown. request_id={event.request_id}, "
             f"direction={event.direction}, reason={event.reason}, "
-            "deadline_owner=retirement_grace progress_at_observation=unproven_quiescence, "
+            f"failure_kind={event.failure_kind}, "
+            f"deadline_owner={'retirement_grace' if event.failure_kind == 'deadline' else 'none'} "
+            "progress_at_observation=unproven_quiescence, "
             f"deadline={event.deadline}, expired_at={event.expired_at}"
         )
     except Exception:  # noqa: BLE001 - diagnostics cannot alter containment
@@ -112,7 +123,7 @@ def _fail_unproven_kv_transfer(
 ) -> None:
     """Terminate the executor world without running ordinary resource cleanup.
 
-    Called by the independent retirement watchdog after fatal expiry is sticky
+    Called by the retirement watchdog after physical-retirement failure is sticky
     and transfer admission is closed. The existing MPI/launcher crash path
     makes the endpoint unhealthy; request failure is not memory-release proof.
     The communicator identifies the executor, not an isolated failure domain:
@@ -122,7 +133,7 @@ def _fail_unproven_kv_transfer(
     not merely after this function requests termination.
 
     Args:
-        event: The first unproven physical owner whose drain deadline expired.
+        event: The first deadline or ownership-handoff failure; never release proof.
         communicator: Validated executor world captured before the watchdog starts.
     """
     try:
@@ -359,16 +370,66 @@ def _chunk_bytes_by_kind(page_table, chunk: Chunk) -> Tuple[int, int]:
     return paged_bytes, state_bytes
 
 
+@dataclass
+class _CancelledReceiveFence:
+    """Retain accepted access-end evidence until the destination can retire."""
+
+    request: LlmRequest
+    events: list[torch.cuda.Event]
+    owner: RetirementDeadline
+    access_ended: bool = False
+    checked_events: int = 0
+
+    def retain(self, ready: torch.cuda.Event) -> None:
+        """Keep distinct admission work under the candidate's original grace clock."""
+        if any(ready is event for event in self.events):
+            return
+        if self.access_ended:
+            self.owner.retain_unproven(self.request, "additional CUDA admission work")
+            self.access_ended = False
+        self.events.append(ready)
+
+    def can_retire(self) -> bool:
+        """Accept the exact owner's fence once, preserving its fatal gate."""
+        if not self.access_ended:
+            while self.checked_events < len(self.events):
+                if not self.events[self.checked_events].query():
+                    return False
+                self.checked_events += 1
+            if not self.owner.settle(self.request):
+                return False
+            self.access_ended = True
+        return self.owner.can_retire()
+
+
+@dataclass
+class _CancelledGenReceive:
+    """One wire vote can cover multiple locally allocated sampling candidates."""
+
+    requests: dict[int, LlmRequest]
+    failed_before_cancel: bool
+    rank_info_rejected: bool
+    outcome: ReceiveCancellation = ReceiveCancellation.PENDING
+    unhanded_ready: dict[int, torch.cuda.Event] = field(default_factory=dict)
+    alias_enrollment_started: bool = False
+
+
 class KvCacheTransceiverV2(KvCacheTransceiver):
     # GEN idle-poll skip state; _init_gen_idle_poll sets the instance values.
     _gen_idle_poll_skip: bool = False
     _gen_idle_agreed: bool = False
+    # Helix GEN idle probe; _init_sync_policy sets the instance value.
+    _gen_idle_probe: bool = False
     _gen_deferred_receives: int = 0
     _pending_rank_info_admissions: Optional[dict[int, tuple[LlmRequest, Optional[str]]]] = None
     _rank_info_start_failures: Optional[dict[int, LlmRequest]] = None
 
     @property
     def consumes_transfer_buffer(self) -> bool:
+        return False
+
+    @property
+    def reads_unique_tokens(self) -> bool:
         return False
 
     def __init__(
@@ -389,6 +450,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 "with use_kv_cache_manager_v2=False for a model that supports V1."
             )
         self._shutdown_lock = threading.Lock()
+        self._init_receive_cancellation_state()
         self._shutdown_complete = False
         self._dist: Distributed = dist
         self._kv_cache_manager = kv_cache_manager
@@ -416,6 +478,37 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._fp4_mla_bridge_enabled = enforce_physical_ownership
         self._context_first_ownership_logged = False
         ownership_capable = enforce_physical_ownership or self._context_first_ownership
+        recovery_enabled = agent_recovery_supported(
+            enforce_physical_ownership,
+            self._context_first_ownership,
+            cache_transceiver_config.kv_cache_bounce_size_mb,
+        ) and (mapping.world_size == 1 or (ENABLE_MULTI_DEVICE and not mpi_disabled()))
+        if mapping.world_size > 1:
+            validation_error = None
+            recovery_comm = None
+            if recovery_enabled:
+                try:
+                    recovery_comm = _retirement_executor_comm(mapping, warn=False)
+                except ValueError as error:
+                    validation_error = str(error)
+            votes = dist.allgather((recovery_enabled, validation_error))
+            errors = [error for _, error in votes if error is not None]
+            if any(enabled != recovery_enabled for enabled, _ in votes):
+                raise ValueError(
+                    "NIXL recovery startup agreement failed: inconsistent recovery profiles"
+                )
+            if errors:
+                recovery_enabled = False
+                if mapping.rank == 0:
+                    logger.info(f"NIXL agent recovery unavailable: {errors[0]}")
+            if recovery_enabled:
+                self._retirement_mpi_comm = recovery_comm
+                if mapping.rank == 0:
+                    logger.warning(
+                        "NIXL recovery uses executor-scoped MPI retirement fail-stop; "
+                        "MPI/launcher termination may include other executors in the same job."
+                    )
+        self._agent_recovery = recovery_enabled
         self._reuse_adapter: CacheReuseAdapter = create_cache_reuse_adapter(kv_cache_manager)
 
         self._device_id = torch.cuda.current_device()
@@ -432,6 +525,28 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             f"KvCacheTransceiverV2 setup: rank={rank} creating TransferWorker "
             "(native NIXL agent init + KV memory registration)"
         )
+        from tensorrt_llm._torch.disaggregation.nixl.agent import (
+            NixlTransferAgent as _SelectedAgent,
+        )
+
+        if _SelectedAgent is not None and _SelectedAgent.__name__ != "BindingsNixlTransferAgent":
+            explicit_fields = getattr(cache_transceiver_config, "model_fields_set", ())
+            explicit_nixl_tuning = sorted(
+                field
+                for field in (
+                    "nixl_progress_thread_delay_us",
+                    "nixl_num_workers",
+                    "enable_nixl_numa_affinity",
+                )
+                if field in explicit_fields
+            )
+            if explicit_nixl_tuning and mapping.rank == 0:
+                logger.warning(
+                    f"Pure-Python NIXL agent ignores C++ transfer-agent tuning options "
+                    f"({', '.join(explicit_nixl_tuning)}); use the C++ NIXL bindings agent "
+                    "(TRTLLM_USE_PY_NIXL_KVCACHE=0) to apply them."
+                )
+
         self._transfer_worker = TransferWorker(
             TransferWorkerConfig(
                 kv_cache_manager=kv_cache_manager,
@@ -453,7 +568,15 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # arena shared by send and receive); 0 disables it.
                 agent_buffer_size_mb=cache_transceiver_config.kv_cache_bounce_size_mb,
                 agent_bounce_params=cache_transceiver_config.agent_bounce_params,
+                agent_progress_thread_delay_us=(
+                    cache_transceiver_config.nixl_progress_thread_delay_us
+                ),
+                agent_num_workers=cache_transceiver_config.nixl_num_workers,
+                agent_enable_numa_affinity=cache_transceiver_config.enable_nixl_numa_affinity,
                 rank_info_auth_key=cache_transceiver_config._rank_info_auth_key,
+                recovery_fatal_callback=(
+                    self._fail_unproven_transfer if recovery_enabled else None
+                ),
             )
         )
         if enforce_physical_ownership:
@@ -480,7 +603,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._recv_sessions: Dict[int, RxSessionBase] = {}
         self._send_reqs = {}
         self._recv_reqs = {}
-        self._cancelled_receive_fences: Dict[int, tuple[torch.cuda.Event, RetirementDeadline]] = {}
+        self._cancelled_receive_fences: dict[int, dict[int, _CancelledReceiveFence]] = {}
         self._wait_reqs = {}
         self._page_table = self._transfer_worker.page_table
         try:
@@ -519,6 +642,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             and mapping.cp_size == 1
         )
 
+    def _init_receive_cancellation_state(self) -> None:
+        """Create fresh receive ownership and peer-intent tables for this rank."""
+        self._cancelled_gen_receives: dict[int, _CancelledGenReceive] = {}
+        self._receive_cancellation_intents: dict[int, bool] = {}
+        self._closed_gen_admissions: frozenset[int] = frozenset()
+        self._fatal_gen_admissions: dict[int, tuple[LlmRequest, torch.cuda.Event]] = {}
+
     def _init_gen_idle_poll(self, enabled: bool) -> None:
         """Set up the idle-poll skip of check_gen_transfer_status (called by _init_sync_policy).
 
@@ -543,7 +673,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         termination call raises or unexpectedly returns.
 
         Args:
-            event: The sticky physical-retirement deadline expiry.
+            event: The sticky physical-retirement failure decision.
         """
         _fail_unproven_kv_transfer(event, self._retirement_mpi_comm)
 
@@ -630,16 +760,51 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             # The PP loop does not, so _check_compatible rejects attention-DP
             # with both helix CP and pp_size > 1.
             #
-            # Non-DP tp x cp gathers over the world behind the same predicate and
-            # goes through the same step, which lines up its CP ranks but not its
-            # TP ranks; a rank-local cancel or timeout can still skew those, as it
-            # can without CP.
+            # Non-DP TP x CP gathers over the world. Its scheduling loop aligns
+            # admission over both TP and CP before entering receive_gen_init.
             self._gen_need_sync = m.pp_size * m.cp_size > 1
             self._gen_allgather: Callable = self._dp_group_allgather
         else:
             self._gen_need_sync = m.world_size > 1
             self._gen_allgather = self._dist.allgather
         self._init_gen_idle_poll(self._gen_idle_poll_skip_applies(m, self._gen_need_sync))
+        self._gen_idle_probe = self._gen_idle_probe_applies(m, self._gen_need_sync)
+
+    @staticmethod
+    def _gen_idle_probe_applies(mapping: Mapping, gen_need_sync: bool) -> bool:
+        """Whether an idle non-blocking status poll is decided by one int64 allgather.
+
+        For context parallelism (helix), where the idle-poll skip does not
+        apply: without attention DP and with one PP stage the status consensus
+        spans the world, which is the TP x CP group the int64 allgather spans,
+        so every rank takes the same branch. The probe is a collective every
+        round, so ranks one round apart never split on entering one.
+        """
+        return (
+            gen_need_sync
+            and not mapping.enable_attention_dp
+            and mapping.pp_size == 1
+            and mapping.cp_size > 1
+            and mapping.world_size == mapping.tp_size * mapping.cp_size
+        )
+
+    def _any_rank_has_recv_sessions(self) -> bool:
+        """Whether any rank of the group has a receive in progress.
+
+        Counts what the full consensus would act on, as the idle-poll skip does
+        (_consensus_outcome's local_session_count): sessions, receives admitted
+        but not started yet, RankInfo admissions that start their session only
+        inside _poll_rank_info_admissions, and coordinated start failures.
+        """
+        local = (
+            len(self._recv_sessions)
+            + self._gen_deferred_receives
+            + len(self._pending_rank_info_admissions or {})
+            + len(self._rank_info_start_failures or {})
+            + int(not self._local_agent_ready())
+        )
+        counts = self._dist.tp_cp_allgather_int64([local])
+        return bool(counts.any())
 
     def _dp_group_allgather(self, obj):
         """Allgather over the CP ranks, then the PP ranks, of this DP group.
@@ -721,6 +886,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._close_sessions_for_shutdown()
             self._transfer_worker.prepare_shutdown()
 
+    def set_execution_stream(self, stream) -> bool:
+        """Order the C++ transfer-agent bounce receive scatters on the forward stream ``stream``.
+
+        Call after warmup / CUDA graph capture: from then on each received chunk is copied into the
+        KV pages between two forwards instead of concurrently with one. The network transfer itself
+        still overlaps the forward.
+        """
+        if stream is None:
+            return False
+        return self._transfer_worker.set_scatter_order_stream(int(stream.cuda_stream))
+
     def shutdown(self) -> None:
         with self._get_shutdown_lock():
             self._shutdown_once()
@@ -738,6 +914,14 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # Preflight may refuse closure while DMA remains active. Start the
         # bounded drain before that refusal, not only in worker.prepare_shutdown().
         self._transfer_worker.request_shutdown()
+        if self._fatal_gen_admissions:
+            raise RuntimeError("Cannot release unproven CUDA work after GEN retirement")
+        if self._cancelled_gen_receives:
+            records = self._cancelled_gen_receives
+            raise RuntimeError(
+                f"{len(records)} cancelled GEN receives still await group retirement; "
+                f"sample transfer IDs: {list(islice(records, 8))}"
+            )
         for rid in list(getattr(self, "_cancelled_receive_fences", {})):
             if not self._retire_cancelled_receive_fence(rid):
                 raise RuntimeError(f"Unpublished receive {rid} still owns destination memory")
@@ -926,6 +1110,14 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return ready_ids
 
     def _gen_consensus(self, local_ids: list) -> list:
+        if self.supports_group_receive_cancellation():
+            # Cancellation joins the normal receive-progress rendezvous. Keep
+            # both the collective count and the agreed-idle fast path intact.
+            local = (local_ids, self._cancelled_gen_receive_snapshot())
+            packed = list(self._gen_allgather(local)) if self._gen_need_sync else [local]
+            self._progress_cancelled_gen_receives([snapshot for _, snapshot in packed])
+            all_ranks = [ids for ids, _ in packed]
+            return _find_consensus_request_ids(all_ranks, len(all_ranks))
         if not self._gen_need_sync:
             return list(local_ids)
         all_ranks = self._gen_allgather(local_ids)
@@ -959,6 +1151,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         locally_quiesced=None,
         locally_verified=None,
         local_session_count: Optional[int] = None,
+        locally_timed_out=None,
+        preserve_failures=False,
+        failure_intents: Optional[list[int]] = None,
+        agent_ready: Optional[bool] = None,
+        failed_cancellations: Optional[list[int]] = None,
     ):
         # CANCELLED/FAILED on any rank → global; COMPLETED only when ALL ranks agree.
         # Quiescence and write-verification, when requested, also require
@@ -974,6 +1171,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             local_outcome.append(list(locally_verified))
         if local_session_count is not None:
             local_outcome.append([local_session_count])
+        failed_cancel_index = len(local_outcome)
+        if failed_cancellations is not None:
+            local_outcome.append(failed_cancellations)
+        timed_out_index = len(local_outcome)
+        if locally_timed_out is not None:
+            local_outcome.append(list(locally_timed_out))
+        intents_index = len(local_outcome)
+        if failure_intents is not None:
+            local_outcome.append(list(failure_intents))
+        if agent_ready is not None:
+            local_outcome.append([int(agent_ready)])
         if not need_sync:
             packed = [local_outcome]
         else:
@@ -983,8 +1191,22 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         all_done = [p[2] for p in packed]
         n = len(all_c)
         global_cancelled = self._union(all_c)
-        global_failed = self._union(all_f)
+        backend_failures = self._union(all_f)
+        global_failed = backend_failures.copy()
+        if failed_cancellations is not None:
+            # A failure committed on any protected GEN rank wins the group outcome.
+            failures = self._union([p[failed_cancel_index] for p in packed])
+            global_cancelled.difference_update(failures)
+            global_failed.update(failures)
         global_completed = self._intersection(all_done, n)
+        intents = (
+            self._union([p[intents_index] for p in packed])
+            if failure_intents is not None
+            else set()
+        )
+        # Internal failures use cancellation for drain, without becoming user cancellations.
+        global_failed.update(intents)
+        global_cancelled.difference_update(intents)
         new_cancelled = [rid for rid in to_process if rid in global_cancelled]
         cancel_set = set(new_cancelled)
         new_failed = [rid for rid in to_process if rid in global_failed and rid not in cancel_set]
@@ -1009,22 +1231,98 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             result.append({rid for rid in to_process if rid in global_verified})
         if local_session_count is not None:
             result.append(all(p[idx][0] == 0 for p in packed))
+            idx += 1
+        if locally_timed_out is not None:
+            result.append(self._union([p[timed_out_index] for p in packed]))
+        if preserve_failures:
+            result.append(backend_failures | intents)
+        if failure_intents is not None:
+            result.append(intents)
+        if agent_ready is not None:
+            result.append(all(p[-1][0] for p in packed))
         return tuple(result)
 
+    def _local_agent_ready(self) -> bool:
+        worker = getattr(self, "_transfer_worker", None)
+        return getattr(worker, "agent_available", True) is not False
+
+    @property
+    def can_admit_gen_requests(self) -> bool:
+        """Whether the receive group and the local agent accept new transfers."""
+        # Group agreement selects the same candidates; the native publication
+        # gate below catches a local fence racing this scheduling boundary.
+        return getattr(self, "_gen_agent_ready", True)
+
+    @property
+    def can_admit_ctx_requests(self) -> bool:
+        """Whether the send group may start more context work."""
+        return getattr(self, "_ctx_agent_ready", True)
+
+    @property
+    def has_pending_agent_recovery(self) -> bool:
+        """Keep the existing idle poll active until both groups reopen admission."""
+        return not (self.can_admit_ctx_requests and self.can_admit_gen_requests)
+
+    def _failure_intents(self, sessions: dict, side: str) -> set[int]:
+        """Retain logical failures independently of physical retirement."""
+        pending = self.__dict__.setdefault(f"_{side}_failure_intents", set())
+        pending.intersection_update(sessions)
+        pending.update(
+            rid
+            for rid, session in sessions.items()
+            if session.status == SessionStatus.ERROR
+            or (isinstance(session, RxSession) and session.committed_failure)
+        )
+        if not self._local_agent_ready():
+            pending.update(
+                rid
+                for rid, session in sessions.items()
+                if session.status not in (SessionStatus.CANCELLED, SessionStatus.TRANSFERRED)
+            )
+        return pending
+
+    def _cancel_failed_transfers(self, sessions: dict, intents: set[int]) -> None:
+        """Reuse session cancellation; it fences publication and retains live accessors."""
+        for rid in intents:
+            session = sessions.get(rid)
+            if not isinstance(session, (TxSession, RxSession)) or getattr(
+                session, "_failure_cancel_notified", False
+            ):
+                continue
+            error = RuntimeError("KV transfer agent unavailable")
+            try:
+                if isinstance(session, TxSession):
+                    session._logical_outcomes.fail(error)
+                    session.cancel_local(by_peer=True)
+                    session._sender.send_cancel_to_receivers(rid, failure=True)
+                else:
+                    session.record_recovery_failure(error)
+                    if not session.cancel(by_peer=True):
+                        session.notify_cancel()
+                session._failure_cancel_notified = True
+            except RuntimeError as error:
+                logger.warning(f"Transfer {rid} failure cancellation will retry: {error}")
+
     def _gen_consensus_outcome(self, to_process, cancelled, failed, completed, locally_verified):
-        # A failure/cancellation may be global, but reuse is safe only after
-        # every participating rank has drained its local physical accessor.
-        locally_retirable = []
-        for rid in to_process:
-            # A coordinated start failure may precede session creation on this rank.
-            session = self._recv_sessions.get(rid)
-            if not self._retirement_blocked(session):
-                locally_retirable.append(rid)
+        sessions = self._recv_sessions
+        recv_reqs = getattr(self, "_recv_reqs", {})
+        recovery = getattr(self, "_agent_recovery", False)
+        candidates = list(dict.fromkeys([*to_process, *sessions])) if recovery else to_process
         idle_skip = self._gen_idle_poll_skip
-        deferred = self._gen_deferred_receives
-        pending_admissions = len(self._pending_rank_info_admissions or {})
+        intents = self._failure_intents(sessions, "gen") if recovery else None
+        terminal = None
+        if recovery:
+            intents.update(self._rank_info_start_failures or ())
+            self._cancel_failed_transfers(sessions, intents)
+            terminal = intents | set(cancelled) | set(failed) | set(completed)
+        locally_retirable = [
+            rid
+            for rid in candidates
+            if not self._retirement_blocked(sessions.get(rid))
+            and (terminal is None or rid in terminal)
+        ]
         outcome = self._consensus_outcome(
-            to_process,
+            candidates,
             cancelled,
             failed,
             completed,
@@ -1033,62 +1331,166 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             locally_retirable,
             locally_verified,
             local_session_count=(
-                len(self._recv_sessions) + deferred + pending_admissions if idle_skip else None
+                len(sessions)
+                + self._gen_deferred_receives
+                + len(self._pending_rank_info_admissions or {})
+                + len(self._rank_info_start_failures or {})
+                + len(self._cancelled_gen_receives)
+                if idle_skip
+                else None
+            ),
+            locally_timed_out=[
+                rid
+                for rid in candidates
+                if self._observed_timeout(sessions.get(rid), recv_reqs.get(rid))
+            ],
+            preserve_failures=True,
+            failure_intents=list(intents) if intents is not None else None,
+            agent_ready=self._local_agent_ready() if recovery else None,
+            failed_cancellations=(
+                [
+                    rid
+                    for rid in cancelled
+                    if self._supports_group_receive_cancellation(self._recv_reqs[rid])
+                    and isinstance(session := self._recv_sessions[rid], RxSession)
+                    and self._cancelled_receive_was_failure(session)
+                ]
+                if self.supports_group_receive_cancellation()
+                else None
             ),
         )
         new_cancelled, new_failed, new_completed, globally_retirable, verified = outcome[:5]
+        # Optional results follow in request order.
+        rest = list(outcome[5:])
+        idle_agreed = rest.pop(0) if idle_skip else None
+        timed_out, backend_failures = rest.pop(0), rest.pop(0)
+        if recovery:
+            agreed_intents, agent_ready = rest
+            newly_failed = agreed_intents - intents
+            intents.update(agreed_intents)
+            self._gen_agent_ready = agent_ready
+            self._cancel_failed_transfers(sessions, newly_failed)
         if idle_skip:
-            # Every rank derives this from the same gathered payload.
-            self._gen_idle_agreed = outcome[5]
+            # Keep the existing control poll alive until the group has recovered.
+            self._gen_idle_agreed = (
+                idle_agreed and getattr(self, "_gen_agent_ready", True) and not intents
+            )
         retirable = set(globally_retirable)
+        for rid in retirable & backend_failures.union(new_failed):
+            req = recv_reqs.get(rid)
+            if req is None or not (
+                self._supports_group_receive_cancellation(req)
+                or getattr(self, "_fp4_mla_bridge_enabled", False) is True
+            ):
+                continue
+            if getattr(req, "py_kv_transfer_committed_cause", None) is None:
+                # Only a peer cancellation is promoted to FAILED without a native failure.
+                req.py_kv_transfer_committed_cause = (
+                    "error" if rid in backend_failures else "peer_cancel"
+                )
+        for rid in timed_out & retirable:
+            req = recv_reqs.get(rid)
+            if req is not None:
+                req.py_kv_transfer_timed_out = True
         return (
             [rid for rid in new_cancelled if rid in retirable],
             [rid for rid in new_failed if rid in retirable],
             new_completed,
             verified,
+            backend_failures & retirable,
+        )
+
+    @staticmethod
+    def _observed_timeout(session: object, req: object) -> bool:
+        """Whether the session committed a timeout or the executor observed the deadline.
+
+        The executor's deadline check flags only the rank that saw it expire;
+        the outcome vote spreads it to every rank.
+        """
+        return (
+            getattr(session, "timed_out", False) is True
+            or getattr(req, "py_kv_transfer_timed_out", False) is True
         )
 
     def _ctx_consensus_outcome(self, to_process, cancelled, failed, completed, locally_quiesced):
-        # TP first, then PP. A local timeout remains nonterminal, so it is
-        # represented by the absence of that request from completed.
-        c, f, d, q = self._consensus_outcome(
-            to_process,
+        sessions = getattr(self, "_send_sessions", {})
+        send_reqs = getattr(self, "_send_reqs", {})
+        recovery = getattr(self, "_agent_recovery", False)
+        candidates = list(dict.fromkeys([*to_process, *sessions])) if recovery else to_process
+        intents = self._failure_intents(sessions, "ctx") if recovery else None
+        if recovery:
+            self._cancel_failed_transfers(sessions, intents)
+        terminal = set(cancelled) | set(failed) | set(completed)
+        quiesced = (
+            [
+                rid
+                for rid in candidates
+                if (rid in intents or rid in terminal)
+                and (rid not in sessions or not self._retirement_blocked(sessions[rid]))
+            ]
+            if recovery
+            else locally_quiesced
+        )
+        timed_out = [
+            rid
+            for rid in candidates
+            if self._observed_timeout(sessions.get(rid), send_reqs.get(rid))
+        ]
+        outcome = self._consensus_outcome(
+            candidates,
             cancelled,
             failed,
             completed,
             self._dist.tp_allgather,
             self._ctx_need_tp_sync,
-            locally_quiesced,
+            quiesced,
+            locally_timed_out=timed_out,
+            preserve_failures=True,
+            failure_intents=list(intents) if recovery else None,
+            agent_ready=self._local_agent_ready() if recovery else None,
         )
         if self._ctx_need_pp_sync:
-            pp_allgather: Callable = getattr(self._dist, "pp_allgather")
-            c, f, d, q = self._consensus_outcome(to_process, c, f, d, pp_allgather, True, q)
-        return c, f, d, q
+            c, f, d, q, timed_out, failures = outcome[:6]
+            outcome = self._consensus_outcome(
+                candidates,
+                c,
+                failures,
+                d,
+                self._dist.pp_allgather,
+                True,
+                q,
+                locally_timed_out=timed_out,
+                preserve_failures=True,
+                failure_intents=list(outcome[6]) if recovery else None,
+                agent_ready=outcome[7] if recovery else None,
+            )
+        c, f, d, q, timed_out, failures = outcome[:6]
+        if recovery:
+            agreed_intents, agent_ready = outcome[6:8]
+            newly_failed = agreed_intents - intents
+            intents.update(agreed_intents)
+            self._ctx_agent_ready = agent_ready
+            self._cancel_failed_transfers(sessions, newly_failed)
+        for rid in timed_out.intersection(q, c + f + d):
+            req = send_reqs.get(rid)
+            if req is not None:
+                # Accounting only: the executor's timeout cleanup stays with the
+                # rank whose own deadline expired.
+                req.py_kv_transfer_committed_cause = "timeout"
+        return c, f, d, q, failures.intersection(q)
 
     def _sync_transfer_timing(self, reqs: list):
-        """Allgather timing for a batch of completed requests in one collective.
-
-        Matches C++ ``batchUpdateKVCacheTransferBW()`` in ``cacheTransceiver.cpp``.
-        Only runs when ``TRTLLM_KVCACHE_TIME_OUTPUT_PATH`` is set (same gate
-        as C++) and multi-rank sync is needed.  All ranks that participate in
-        the allgather update their local request objects.
-        """
-        if not reqs:
-            return
-        if not os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH"):
-            return
-        if not self._gen_need_sync:
-            return
-
-        # Pack local timing for all completed requests into one dict.
+        """Return the rank-group timing envelope and bytes for the transfer CSV."""
         local_data = {
             get_unique_rid(req): (
                 req.get_kv_cache_transfer_start(),
                 req.get_kv_cache_transfer_end(),
-                req.kv_cache_size,
+                req.kv_cache_transfer_local_size,
             )
             for req in reqs
         }
+        if not reqs or not os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH") or not self._gen_need_sync:
+            return local_data
 
         # Single allgather for the whole batch.
         all_data = self._gen_allgather(local_data)
@@ -1107,14 +1509,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 else:
                     merged[rid] = (start, end, size)
 
-        # Every rank updates its own local requests.
-        rid_to_req = {get_unique_rid(r): r for r in reqs}
-        for rid, (min_start, max_end, total_size) in merged.items():
-            req = rid_to_req.get(rid)
-            if req is not None:
-                req.set_kv_cache_transfer_start(min_start)
-                req.set_kv_cache_transfer_end(max_end)
-                req.set_kv_cache_size(total_size)
+        for req in reqs:
+            rid = get_unique_rid(req)
+            local_start, local_end, _ = local_data[rid]
+            start, end, _ = merged[rid]
+            req.set_kv_cache_transfer_local_duration(
+                max(0, (local_end - local_start).total_seconds())
+            )
+            req.set_kv_cache_transfer_start(start)
+            req.set_kv_cache_transfer_end(end)
+
+        return merged
 
     def _collect_done(self, sessions: dict, reqs: dict):
         """Scan sessions and return (completed_rids, failed_rids)."""
@@ -1153,6 +1558,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 to_process.append(rid)
         return to_process
 
+    def _mark_retired_gen_failure(self, req: LlmRequest) -> None:
+        """Record the agreed failure, including on ranks where no session opened."""
+        req.state = LlmRequestState.DISAGG_TRANS_ERROR
+        if self._supports_group_receive_cancellation(req):
+            req.py_kv_receive_cancel_outcome = ReceiveCancellation.FAILED
+        elif (
+            getattr(self, "_fp4_mla_bridge_enabled", False) is True
+            and getattr(req, "py_kv_receive_cancel_disposition", None) is None
+        ):
+            req.py_kv_receive_cancel_disposition = ReceiveCancellation.FAILED
+
     def _close_failed_sessions(
         self, sessions: dict, reqs: dict, failed: list, mark_retired: bool = False
     ):
@@ -1163,8 +1579,15 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._close_session_or_raise(session, rid, "failed")
             req = reqs.pop(rid, None)
             if req is not None:
+                if getattr(session, "timed_out", False) is True:
+                    req.py_kv_transfer_timed_out = True
+                elif mark_retired and getattr(req, "py_kv_transfer_committed_cause", None) is None:
+                    # Keep the agreed failure for outcome accounting: a send can
+                    # retire before the transfer manager holds its request. An
+                    # agreed timeout stays.
+                    req.py_kv_transfer_committed_cause = "error"
                 if not mark_retired:
-                    req.state = LlmRequestState.DISAGG_TRANS_ERROR
+                    self._mark_retired_gen_failure(req)
                 else:
                     req.py_kv_send_session_retired = True
             sessions.pop(rid, None)
@@ -1182,18 +1605,31 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         if session is not None and not session_already_closed:
             if getattr(session, "_enforce_physical_ownership", False):
                 self._close_session_or_raise(session, rid, outcome)
-            else:
-                session.close()
+            elif session.close() is False:
+                return
         self._send_sessions.pop(rid, None)
         # Early teardown may occur before _send_reqs is populated.
         req = req if req is not None else self._send_reqs.get(rid)
         self._send_reqs.pop(rid, None)
         if req is not None:
+            if session is not None and getattr(session, "timed_out", False) is True:
+                req.py_kv_transfer_timed_out = True
+            elif (
+                session is not None
+                and getattr(session, "committed_failure", False) is True
+                and getattr(req, "py_kv_transfer_committed_cause", None) is None
+            ):
+                # Keep a committed backend error for outcome accounting; the
+                # session that records it is removed above. A timeout the
+                # ranks already agreed on stays.
+                req.py_kv_transfer_committed_cause = "error"
             req.py_kv_send_session_retired = True
 
     @staticmethod
     def _ownership_blocks_retirement(session: object) -> bool:
-        """Whether an ownership-enabled session still holds physical resources."""
+        """Whether a session still holds physical transfer resources."""
+        if isinstance(session, TxSession):
+            return session._close_requires_drain() and not session.resources_drained()
         if not getattr(session, "_enforce_physical_ownership", False):
             return False
         resources_drained = getattr(session, "resources_drained", None)
@@ -1209,10 +1645,40 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """
         if cls._ownership_blocks_retirement(session):
             return True
-        return isinstance(session, RxSession) and session.failed_receive_awaits_writers()
+        return isinstance(session, RxSession) and (
+            session.failed_receive_awaits_writers()
+            or (session.status == SessionStatus.CANCELLED and session.has_transferring_tasks())
+        )
 
     def _close_session_or_raise(self, session: object, rid: int, outcome: str) -> None:
         """Close one terminal session or fail-stop instead of diverging locally."""
+        recovery_enabled = getattr(self, "_agent_recovery", False)
+        if (
+            outcome == "shutdown"
+            and isinstance(session, (TxSession, RxSession))
+            and not getattr(session, "_enforce_physical_ownership", False)
+            and (
+                recovery_enabled
+                or isinstance(session, TxSession)
+                and session._close_requires_drain()
+            )
+        ):
+            sender = self._transfer_worker._sender
+            timeout_s = (
+                sender._retirement_timeout_s
+                if recovery_enabled
+                else self.kv_transfer_timeout_ms / 1000.0
+            )
+            started_at = time.monotonic()
+            deadline = started_at + timeout_s
+            session.cancel()
+            while self._retirement_blocked(session):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if recovery_enabled:
+                        sender._fail_agent_recovery(sender._agent_generation, rid, started_at)
+                    raise RuntimeError("NIXL shutdown retirement timed out")
+                time.sleep(min(0.01, remaining))
         if self._ownership_blocks_retirement(session):
             raise RuntimeError(
                 f"refusing to retire {outcome} KV transfer rid={rid}: "
@@ -1333,13 +1799,46 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Whether pipelined prefill-transfer is enabled."""
         return self._enable_pipelined_transfer
 
+    def has_open_send_sessions(self) -> bool:
+        """Whether any send session, including a partial one, awaits retirement."""
+        return bool(self._send_sessions)
+
     def has_inflight_transfer(self, req: LlmRequest) -> bool:
         """Whether a transfer session or cancelled admission fence retains resources."""
         rid = get_unique_rid(req)
         return (
             rid in self._send_sessions
             or rid in self._recv_sessions
+            or rid in (self._rank_info_start_failures or ())
             or rid in getattr(self, "_cancelled_receive_fences", {})
+            or rid in self._cancelled_gen_receives
+            or rid in self._fatal_gen_admissions
+        )
+
+    def has_cancelling_gen_pages(self) -> bool:
+        """Look up cancelled destinations independently of their executor state.
+
+        A TP vote can exist before local allocation; only an allocated
+        destination can explain a local scheduler stall.
+        """
+        return (
+            any(
+                self._kv_cache_manager.is_request_active(request_id)
+                for record in self._cancelled_gen_receives.values()
+                for request_id in record.requests
+            )
+            or any(
+                self._kv_cache_manager.is_request_active(req.py_request_id)
+                for rid, req in self._recv_reqs.items()
+                if rid not in self._cancelled_gen_receives
+                and req.py_kv_receive_cancel_disposition is not None
+            )
+            or any(
+                self._kv_cache_manager.is_request_active(request_id)
+                for rid, fences in getattr(self, "_cancelled_receive_fences", {}).items()
+                if rid not in self._cancelled_gen_receives
+                for request_id in fences
+            )
         )
 
     def context_transfer_is_waiting_for_peer(self, req: LlmRequest) -> bool:
@@ -1521,6 +2020,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # blocking path has no cross-rank outcome consensus).
                 req.py_kv_transfer_verified = session.kv_write_verified()
                 # KV-transfer timing setters deferred to #15871 (clock-source consistency); size only.
+                req.set_kv_cache_transfer_local_size(session.kv_cache_size_bytes)
                 req.set_kv_cache_size(self._request_kv_bytes(req, paged_bytes, state_bytes))
                 if self._need_aux_transfer(req):
                     self._apply_aux(session, req)
@@ -1528,8 +2028,18 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 req.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
                 settlement_outcome = "completed"
             else:
+                if getattr(session, "timed_out", False) is True:
+                    req.py_kv_transfer_timed_out = True
+                if session.status not in (SessionStatus.ERROR, SessionStatus.CANCELLED):
+                    # The wait expired before any writer reported, so a writer may still be
+                    # writing. Cancel as the asynchronous timeout does: the retirement gate then
+                    # holds the cancelled receive while it has transferring tasks.
+                    session.cancel()
                 req.state = LlmRequestState.DISAGG_TRANS_ERROR
                 settlement_outcome = "failed"
+        except ReceiveAdmissionFenced as error:
+            logger.warning(f"Synchronous receive {rid} could not start: {error}")
+            req.state = LlmRequestState.DISAGG_TRANS_ERROR
         except Exception:
             req.state = LlmRequestState.DISAGG_TRANS_ERROR
             settlement_outcome = "failed"
@@ -1539,7 +2049,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             # one to close while the local above is still unassigned; read it back off the adapter.
             if session is None and fetches is not None:
                 session = self._legacy_session(fetches)
-            close_succeeded = session is None or session.close() is not False
+            # Same retirement gate as reap_sync_receives(): a failed receive whose other
+            # writers have not all reported stays tracked so the reaper retires it later.
+            close_succeeded = session is None or (
+                not self._retirement_blocked(session) and session.close() is not False
+            )
             if close_succeeded:
                 self._recv_sessions.pop(rid, None)
                 self._recv_reqs.pop(rid, None)
@@ -1550,10 +2064,25 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 ):
                     self._emit_transfer_settled("gen", rid, req, session, settlement_outcome)
             else:
+                self._recv_sessions[rid] = session
+                self._recv_reqs[rid] = req
                 logger.error(
                     f"request_and_receive_sync: retaining rid={rid} because receive "
                     "resources remain active"
                 )
+
+    def reap_sync_receives(self) -> bool:
+        """Retry close for synchronous receives left open by the blocking call."""
+        retired = False
+        for rid, session in list(self._recv_sessions.items()):
+            if self._retirement_blocked(session) or session.close() is False:
+                continue
+            req = self._recv_reqs.pop(rid)
+            del self._recv_sessions[rid]
+            retired = True
+            if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+                self._emit_transfer_settled("gen", rid, req, session, "failed")
+        return retired
 
     def _open_peer_source(self, req: LlmRequest) -> PeerFetch:
         """The paired backend: pull this request's cache from the worker that ran its context."""
@@ -1597,8 +2126,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             req: The generation request whose KV cache blocks to receive
                 into.
         """
-        # Before anything that can return or raise: every rank requests the
-        # same receives, so they all resume status polling together.
+        if self.supports_group_receive_cancellation() and (
+            get_unique_rid(req) in self._cancelled_gen_receives
+            or req.py_kv_receive_cancel_outcome is not None
+        ):
+            return
+        # Every rank admits the same new receives, so resume status polling
+        # before validation can reject one shard or raise.
         self._gen_idle_agreed = False
         if not self._validate_bridge_req(req):
             return
@@ -1623,7 +2157,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 pending[rid] = (req, error)
                 req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
             return
-        self._start_async_receive(req)
+        try:
+            self._start_async_receive(req)
+        except ReceiveAdmissionFenced as error:
+            logger.warning(f"Asynchronous receive {rid} could not start: {error}")
+            self._remember_receive_start_failure(rid, req)
+
+    def _remember_receive_start_failure(self, rid: int, req: LlmRequest) -> None:
+        if self._rank_info_start_failures is None:
+            self._rank_info_start_failures = {}
+        self._rank_info_start_failures[rid] = req
+        req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
 
     def _poll_rank_info_admissions(self, local_done: list[int]) -> tuple[list[int], list[int]]:
         pending = self._pending_rank_info_admissions
@@ -1631,9 +2175,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             return self._gen_consensus(local_done), []
         # Piggyback on the existing status collective, including ranks whose
         # CUDA fence has not admitted any local receive yet.
-        votes = self._gen_allgather(
-            (local_done, {rid: error for rid, (_, error) in pending.items()})
-        )
+        local = (local_done, {rid: error for rid, (_, error) in pending.items()})
+        group_cancel = self.supports_group_receive_cancellation()
+        if group_cancel:
+            local += (self._cancelled_gen_receive_snapshot(),)
+        votes = self._gen_allgather(local)
+        if group_cancel:
+            self._progress_cancelled_gen_receives([vote[2] for vote in votes])
         done = _find_consensus_request_ids([vote[0] for vote in votes], len(votes))
         admissions = [vote[1] for vote in votes]
         ready = set.intersection(*(set(vote) for vote in admissions))
@@ -1645,8 +2193,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             error = next((vote[rid] for vote in admissions if vote[rid] is not None), None)
             if error is not None:
                 logger.error(f"RankInfo admission failed for request {rid}: {error}")
-                req.state = LlmRequestState.DISAGG_TRANS_ERROR
-                failed.append(rid)
+                if self._enroll_failed_gen_family(rid, req):
+                    self._cancelled_gen_receives[rid].rank_info_rejected = True
+                    self._closed_gen_admissions |= {rid}
+                else:
+                    req.state = LlmRequestState.DISAGG_TRANS_ERROR
+                    failed.append(rid)
             else:
                 started[rid] = req
                 try:
@@ -1661,12 +2213,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             for rid in sorted(set().union(*(errors.keys() for errors in errors_by_rank))):
                 error = next(errors[rid] for errors in errors_by_rank if rid in errors)
                 logger.error(f"Receive start failed for request {rid}: {error}")
-                if self._rank_info_start_failures is None:
-                    self._rank_info_start_failures = {}
-                self._rank_info_start_failures[rid] = started[rid]
+                self._remember_receive_start_failure(rid, started[rid])
                 session = self._recv_sessions.get(rid)
                 if session is not None:
                     session.fail_admission(RuntimeError(error))
+                if self._enroll_failed_gen_family(rid, started[rid]):
+                    self._closed_gen_admissions |= {rid}
         return done, failed
 
     def _start_async_receive(self, req: LlmRequest) -> None:
@@ -1776,6 +2328,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 ):
                     continue
                 cancelled.append(rid)
+                if getattr(session, "committed_failure", False) is True:
+                    # Cancellation still wins the outcome; the failure that
+                    # committed first only reaches outcome accounting.
+                    failed.append(rid)
             elif result == WaitResult.COMPLETED:
                 completed.append(rid)
             elif result is None:
@@ -1797,18 +2353,25 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         locally_quiesced = [
             rid for rid in to_process if not self._send_sessions[rid].has_transferring_tasks()
         ]
-        cancelled, failed, completed, quiesced_ids = self._ctx_consensus_outcome(
+        cancelled, failed, completed, quiesced_ids, backend_failed = self._ctx_consensus_outcome(
             to_process, cancelled, failed, completed, locally_quiesced
         )
         quiesced = set(quiesced_ids)
         cancelled = [rid for rid in cancelled if rid in quiesced]
         failed = [rid for rid in failed if rid in quiesced]
+        # Cancellation wins the outcome, but a backend error any rank committed
+        # still counts once on every rank, even before the transfer manager
+        # holds the request. An agreed timeout stays.
+        for rid in backend_failed.intersection(cancelled):
+            req = self._send_reqs.get(rid)
+            if req is not None and getattr(req, "py_kv_transfer_committed_cause", None) is None:
+                req.py_kv_transfer_committed_cause = "error"
+
         owned_cancelled = [
             rid
             for rid in cancelled
             if getattr(self._send_sessions[rid], "_enforce_physical_ownership", False)
         ]
-
         diagnostics_enabled = disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED
 
         for rid in cancelled:
@@ -1853,10 +2416,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # DP ranks (entries that will never have a TxSession created for them).
         self._transfer_worker.sweep_stale_req_infos()
 
-        # CtxTransferStatus has no cancellation channel. An owned session's
-        # quiesced cancellation must release its AsyncTransferManager claim.
-        failed.extend(rid for rid in owned_cancelled if rid not in failed)
-        return CtxTransferStatus(completed, failed)
+        failed.extend(owned_cancelled)
+        return CtxTransferStatus(completed, failed, tuple(cancelled), tuple(sorted(backend_failed)))
 
     def check_gen_transfer_status(self, at_least_request_num: Optional[int]) -> GenTransferStatus:
         if not self._ever_had_recv_session and not self._gen_need_sync:
@@ -1866,24 +2427,48 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             # since (that clears the flag on all ranks in the same iteration):
             # this round's consensus would be empty everywhere.
             return GenTransferStatus([], [], [])
+        if (
+            self._gen_idle_probe
+            and at_least_request_num == 0
+            and not self._any_rank_has_recv_sessions()
+        ):
+            # No receive session on any rank: the consensus would gather empty
+            # lists and return three empty lists without side effects. Only the
+            # non-blocking poll is short-circuited; blocking and at-least-N
+            # calls keep their pacing.
+            return GenTransferStatus([], [], [])
         block_all = at_least_request_num is None
         wait_num = at_least_request_num if not block_all else 0
         need_progress = wait_num > 0
         if need_progress:
             self._poll_gen_sessions_for_poll_interval(wait_num)
 
-        local_completed, local_failed = self._collect_done(self._recv_sessions, self._recv_reqs)
+        cancelled_receives = self._cancelled_gen_receives
+        sessions = self._recv_sessions
+        if cancelled_receives:
+            sessions = {
+                rid: session for rid, session in sessions.items() if rid not in cancelled_receives
+            }
+        local_completed, local_failed = self._collect_done(sessions, self._recv_reqs)
         consensus, admission_failed = self._poll_rank_info_admissions(
             local_completed + local_failed
         )
         to_process = self._build_to_process(
-            self._recv_sessions,
+            sessions,
             consensus,
             0 if need_progress else wait_num,
             block_all,
         )
         start_failures = self._rank_info_start_failures or {}
-        to_process = list(dict.fromkeys([*to_process, *start_failures]))
+        to_process = list(
+            dict.fromkeys(
+                [*to_process, *(rid for rid in start_failures if rid not in cancelled_receives)]
+            )
+        )
+        if self.supports_group_receive_cancellation():
+            # A remote owner can close this wire during the admission vote,
+            # after the ordinary poll captured its list of local sessions.
+            to_process = [rid for rid in to_process if rid not in self._closed_gen_admissions]
 
         completed, failed, cancelled = [], [], []
         for rid in to_process:
@@ -1904,13 +2489,19 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # cancel) or by a remote CANCEL_SESSION message (e.g. CTX
                 # server timeout).  Return the req objects so the caller can
                 # distinguish the two cases and set the appropriate state.
-                cancelled.append(rid)
+                if isinstance(session, RxSession) and session.recovery_failed:
+                    failed.append(rid)
+                else:
+                    cancelled.append(rid)
+                    if getattr(session, "committed_failure", False) is True:
+                        # Cancellation still wins the outcome; the failure that
+                        # committed first only reaches outcome accounting.
+                        failed.append(rid)
             elif result == WaitResult.COMPLETED:
                 req = self._recv_reqs[rid]
                 if session.transfer_end_time is not None:
                     req.set_kv_cache_transfer_end(session.transfer_end_time)
-                if session.kv_cache_size_bytes > 0:
-                    req.set_kv_cache_size(session.kv_cache_size_bytes)
+                req.set_kv_cache_transfer_local_size(session.kv_cache_size_bytes)
                 completed.append(rid)
             elif result == WaitResult.FAILED:
                 # RxSession.wait_complete() already withholds FAILED while an
@@ -1930,9 +2521,22 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         ]
 
         # All ranks must agree on per-rid outcome to avoid req.state divergence.
-        cancelled, failed, completed, verified = self._gen_consensus_outcome(
+        cancelled, failed, completed, verified, backend_failed = self._gen_consensus_outcome(
             to_process, cancelled, failed, completed, locally_verified
         )
+        if failed and self.supports_group_receive_cancellation():
+            # A native result can arrive after the first vote. An agreed
+            # failure is not release evidence for the other candidates' CUDA work.
+            families = {
+                rid
+                for rid in failed
+                if self._enroll_failed_gen_family(
+                    rid, self._recv_reqs.get(rid) or start_failures.get(rid)
+                )
+            }
+            self._closed_gen_admissions |= families
+            failed = [rid for rid in failed if rid not in families]
+            backend_failed = backend_failed - families
         diagnostics_enabled = disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED
 
         cancelled_reqs = []
@@ -1940,6 +2544,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             session = self._recv_sessions[rid]
             req = self._recv_reqs[rid]
             self._close_session_or_raise(session, rid, "cancelled")
+            self._remember_retired_fp4_receive_failure(req, session)
             cancelled_reqs.append(req)
             del self._recv_reqs[rid]
             del self._recv_sessions[rid]
@@ -1949,15 +2554,15 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # Log gen-side transfer summary after consensus.
         if completed and os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH"):
             # Batch-sync timing for all completed requests in one allgather.
-            self._sync_transfer_timing([self._recv_reqs[rid] for rid in completed])
+            summary = self._sync_transfer_timing([self._recv_reqs[rid] for rid in completed])
             for rid in completed:
-                req = self._recv_reqs[rid]
+                start, end, total_size = summary[rid]
                 perf_log_manager.log_gen_transfer_summary(
                     unique_rid=rid,
                     instance_name=self._instance_name,
                     instance_rank=self._mapping.rank,
-                    gen_side_transfer_time_ms=req.kv_cache_transfer_time_ms,
-                    kv_cache_size=req.kv_cache_size,
+                    gen_side_transfer_time_ms=max(0, (end - start).total_seconds() * 1000),
+                    kv_cache_size=total_size,
                 )
 
         for rid in completed:
@@ -1967,7 +2572,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             # session is closed and dropped: commit_blocks_for_reuse runs
             # later (batch preparation) and gates reuse admission on it.
             req.py_kv_transfer_verified = rid in verified
-            # transfer_end already stamped at completion detection above.
             req.set_kv_cache_size(getattr(req, "py_kv_cache_xfer_bytes", 0))
             if self._need_aux_transfer(req):
                 self._apply_aux(session, req)
@@ -1999,9 +2603,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         for rid in failed:
             req = start_failures.pop(rid, None)
             if req is not None:
-                req.state = LlmRequestState.DISAGG_TRANS_ERROR
+                self._mark_retired_gen_failure(req)
                 self._recv_reqs.pop(rid, None)
-        return GenTransferStatus(completed, failed + admission_failed, cancelled_reqs)
+        return GenTransferStatus(
+            completed, failed + admission_failed, cancelled_reqs, tuple(sorted(backend_failed))
+        )
 
     def _poll_gen_sessions_for_poll_interval(self, wait_num: int) -> None:
         self._poll_sessions_for_interval(
@@ -2043,7 +2649,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             time.sleep(min(0.001, remaining_s))
 
     def check_gen_transfer_complete(self):
-        return not self._recv_sessions and not getattr(self, "_cancelled_receive_fences", {})
+        return (
+            not self._recv_sessions
+            and not getattr(self, "_cancelled_receive_fences", {})
+            and not self._cancelled_gen_receives
+            and not self._fatal_gen_admissions
+        )
 
     def _assert_disagg_history_declared(self, req: LlmRequest) -> None:
         """Verify the V2 scheduler pre-declared prompt_len as history.
@@ -2079,6 +2690,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Allow bridge cancellation or a session-free generation-first CTX wait."""
         if getattr(self, "_fp4_mla_bridge_enabled", False) is True:
             return True
+        if req is not None and self._owns_context_first_gen_receive(req):
+            return True
         return (
             req is not None
             and req.is_context_only_request
@@ -2087,48 +2700,430 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             and not self.has_inflight_transfer(req)
         )
 
+    def supports_group_receive_cancellation(self) -> bool:
+        """Bind immutable IDs, owned access and symmetric receive progress.
+
+        Context-first ownership qualifies the binding, but the no-context
+        benchmark never drives the receive poll in which owners agree.
+        """
+        return (
+            getattr(self, "_context_first_ownership", False) is True
+            and not is_gen_only_no_context_benchmark()
+        )
+
+    def supports_no_context_gen_cancellation(self, req: LlmRequest) -> bool:
+        return self._owns_context_first_gen_receive(req) and is_gen_only_no_context_benchmark()
+
+    def take_receive_cancellation_intents(self) -> dict[int, bool]:
+        """Hand peer intent and local sampling-group cancellation to the coordinator."""
+        self._observe_failed_gen_families()
+        intents = self._receive_cancellation_intents
+        self._receive_cancellation_intents = {}
+        return intents
+
+    @staticmethod
+    def _has_gen_sampling_aliases(req: LlmRequest) -> bool:
+        return (
+            getattr(req, "is_child", False) is True or len(getattr(req, "child_requests", ())) > 0
+        )
+
+    def _enroll_failed_gen_family(self, rid: int, req: Optional[LlmRequest]) -> bool:
+        """Move a failed shared receive to the cancellation path without closing its owners."""
+        if (
+            req is None
+            or not self._has_gen_sampling_aliases(req)
+            or not self._supports_group_receive_cancellation(req)
+        ):
+            return False
+        if rid not in self._cancelled_gen_receives:
+            self.cancel_gen_logically(req, prior_failure=True)
+        return True
+
+    def _observe_failed_gen_families(self) -> None:
+        """Close known candidate groups before deferred publication or ordinary receive retirement."""
+        if not self.supports_group_receive_cancellation():
+            return
+        for rid, session in self._recv_sessions.items():
+            req = self._recv_reqs.get(rid)
+            if (
+                rid in self._cancelled_gen_receives
+                or req is None
+                or not self._has_gen_sampling_aliases(req)
+            ):
+                continue
+            status = session.status
+            if status == SessionStatus.ERROR or (
+                status == SessionStatus.CANCELLED
+                and isinstance(session, RxSession)
+                and self._cancelled_receive_was_failure(session)
+            ):
+                self._enroll_failed_gen_family(rid, req)
+        for rid, req in (self._rank_info_start_failures or {}).items():
+            self._enroll_failed_gen_family(rid, req)
+
+    def wake_gen_cancellation_poll(self) -> None:
+        self._gen_idle_agreed = False
+
+    def has_pending_gen_cancellation_vote(self) -> bool:
+        return bool(self._cancelled_gen_receives)
+
+    def closed_gen_admission_ids(self) -> frozenset[int]:
+        return self._closed_gen_admissions
+
+    def _supports_group_receive_cancellation(self, req: Optional[LlmRequest]) -> bool:
+        return self.supports_group_receive_cancellation() and self._owns_context_first_gen_receive(
+            req
+        )
+
+    @staticmethod
+    def _cancelled_receive_was_failure(session: RxSession) -> bool:
+        """A drain cancel cannot erase an earlier error or a peer-first cancellation."""
+        return session.cancelled_by_peer or session.committed_failure is True
+
+    def _remember_retired_fp4_receive_failure(self, req: LlmRequest, session: RxSession) -> None:
+        """Keep the FP4 owner's first failure for a client abort processed after retirement."""
+        if (
+            getattr(self, "_fp4_mla_bridge_enabled", False) is True
+            and isinstance(session, RxSession)
+            and self._cancelled_receive_was_failure(session)
+        ):
+            if getattr(req, "py_kv_transfer_committed_cause", None) is None:
+                req.py_kv_transfer_committed_cause = (
+                    "error" if session.committed_failure else "peer_cancel"
+                )
+            if req.py_kv_receive_cancel_disposition is None:
+                req.py_kv_receive_cancel_disposition = ReceiveCancellation.FAILED
+
+    def _owns_context_first_gen_receive(self, req: Optional[LlmRequest]) -> bool:
+        """Check request eligibility independently of whether this worker polls receives."""
+        if getattr(self, "_context_first_ownership", False) is not True:
+            return False
+        if req is None:
+            return True
+        params = req.py_disaggregated_params
+        return (
+            req.is_generation_only_request
+            and params is not None
+            and params.schedule_style == DisaggScheduleStyle.CONTEXT_FIRST
+            and type(params.disagg_request_id) is int
+            and params.disagg_request_id >= 0
+        )
+
     def cancel_gen_logically(
-        self, req: LlmRequest, ready: Optional[torch.cuda.Event] = None
-    ) -> bool:
+        self,
+        req: LlmRequest,
+        ready: Optional[torch.cuda.Event] = None,
+        *,
+        prior_failure: bool = False,
+    ) -> ReceiveCancellation:
         """Close GEN admission while retaining unquiesced destination resources.
 
         Args:
             req: Model-idle generation request in the ownership-enabled profile.
             ready: Unpublished destination's local CUDA admission fence, if any.
+            prior_failure: An earlier executor failure to include in the first vote.
 
         Returns:
-            Whether cancellation is the committed logical outcome. An earlier
-            failure and legacy configurations keep their existing response path.
-            With the bridge enabled, a passed ready fence remains retained until
-            cancel_request returns True, even when this method returns False.
+            The logical disposition, independently of physical release. Unless
+            NOT_HANDLED is returned, this binding owns any passed ready fence.
+            Only cancel_request confirms that its resources can be released.
         """
-        if not getattr(self, "_fp4_mla_bridge_enabled", False):
-            return False
+        group_cancel = self._supports_group_receive_cancellation(req)
+        if group_cancel and get_unique_rid(req) in self._fatal_gen_admissions:
+            raise RuntimeError("Unproven CUDA work after GEN retirement")
+        if (
+            self._owns_context_first_gen_receive(req)
+            and req.py_kv_receive_cancel_outcome is not None
+            and (group_cancel or ready is None)
+        ):
+            rid = get_unique_rid(req)
+            if ready is not None:
+                # A completed duplicate has no accessor. New unproven work
+                # after final retirement cannot restart the old grace clock.
+                try:
+                    ended = ready.query()
+                except RuntimeError:
+                    ended = False
+                if not ended:
+                    self._fatal_gen_admissions[rid] = (req, ready)
+                    self._transfer_worker.fail_receive_retirement(
+                        req.py_request_id, "unproven CUDA work after GEN retirement"
+                    )
+                    raise RuntimeError("Unproven CUDA work after GEN retirement")
+            return req.py_kv_receive_cancel_outcome
+        if not getattr(self, "_fp4_mla_bridge_enabled", False) and not group_cancel:
+            return ReceiveCancellation.NOT_HANDLED
         rid = get_unique_rid(req)
+        local_id = req.py_request_id
+        record = None
+        if group_cancel:
+            admission = None
+            if self._pending_rank_info_admissions is not None:
+                admission = self._pending_rank_info_admissions.pop(rid, None)
+            records = self._cancelled_gen_receives
+            if rid not in records:
+                session = self._recv_sessions.get(rid)
+                rank_info_rejected = admission is not None and admission[1] is not None
+                # Keep the native session's original request for diagnostics.
+                native_req = self._recv_reqs.setdefault(rid, admission[0] if admission else req)
+                records[rid] = _CancelledGenReceive(
+                    {native_req.py_request_id: native_req},
+                    prior_failure
+                    or rank_info_rejected
+                    or rid in (self._rank_info_start_failures or {})
+                    or (session is not None and session.status == SessionStatus.ERROR),
+                    rank_info_rejected=rank_info_rejected,
+                )
+                self._ever_had_recv_session = True
+                # The shared cancellation boundary wakes an agreed-idle TP
+                # poll. A local wake could enter an intervening poll alone.
+            record = records[rid]
+            if not record.alias_enrollment_started and self._has_gen_sampling_aliases(req):
+                # A sibling may still have an unpublished admission fence in
+                # the coordinator. Enroll it before the next local safety vote.
+                self._receive_cancellation_intents.setdefault(rid, False)
+                record.alias_enrollment_started = True
+            record.requests[local_id] = req
+            if admission is not None:
+                admitted_req, _ = admission
+                record.requests[admitted_req.py_request_id] = admitted_req
+            if record.outcome is ReceiveCancellation.PENDING:
+                # An earlier executor error can reach this owner on a later
+                # call. Include it before agreement, never after commitment.
+                record.failed_before_cancel |= prior_failure
+            if ready is not None:
+                record.unhanded_ready[local_id] = ready
+            else:
+                ready = record.unhanded_ready.get(local_id)
         if ready is not None:
             fences = getattr(self, "_cancelled_receive_fences", None)
             if fences is None:
                 fences = self._cancelled_receive_fences = {}
-            if rid not in fences:
+            existing = fences.get(rid, {}).get(local_id)
+            if existing is None:
                 # Register before querying: a CUDA error must not drop the only
                 # root or leave an unobservable accessor without a grace clock.
-                owner = self._transfer_worker.create_receive_retirement(req.py_request_id)
-                self._recv_reqs[rid] = req
-                fences[rid] = (ready, owner)
+                try:
+                    owner = self._transfer_worker.create_receive_retirement(req.py_request_id)
+                except RuntimeError:
+                    if group_cancel:
+                        self._transfer_worker.fail_receive_retirement(
+                            req.py_request_id, "unpublished CUDA ownership handoff refused"
+                        )
+                    raise
+                self._recv_reqs.setdefault(rid, req)
+                fences.setdefault(rid, {})[local_id] = _CancelledReceiveFence(req, [ready], owner)
                 owner.retain_unproven(req, "cancelled receive admission")
+            else:
+                existing.retain(ready)
+            if record is not None:
+                record.unhanded_ready.pop(local_id, None)
         session = self._recv_sessions.get(rid)
+        session_failed = False
         if session is not None:
             session.cancel_local()
-        return req.state != LlmRequestState.DISAGG_TRANS_ERROR and (
-            session is None or session.status != SessionStatus.ERROR
+            # cancel_local serializes with peer cancellation before returning;
+            # a duplicate cannot change the winning peer flag afterwards.
+            status = session.status
+            session_failed = status == SessionStatus.ERROR or (
+                status == SessionStatus.CANCELLED and self._cancelled_receive_was_failure(session)
+            )
+            if record is not None and record.outcome is ReceiveCancellation.PENDING:
+                # Native cancellation serializes with result callbacks. Read
+                # its winner after that boundary, not before a failure can race.
+                record.failed_before_cancel |= session_failed
+        self._release_cancelled_gen_reservations(req)
+        if record is not None:
+            return record.outcome
+        if req.py_kv_receive_cancel_disposition is None:
+            req.py_kv_receive_cancel_disposition = (
+                ReceiveCancellation.FAILED
+                if prior_failure or session_failed
+                else ReceiveCancellation.CANCELLED
+            )
+        return req.py_kv_receive_cancel_disposition
+
+    def _release_cancelled_gen_reservations(self, req: LlmRequest) -> None:
+        """Drop what a cancelled receive holds only for a decode it will never run.
+
+        The request's pages stay allocated until physical retirement. Its completion
+        headroom is released now, so a pending cancellation does not block admission
+        of other requests.
+        """
+        release = getattr(
+            getattr(self, "_kv_cache_manager", None), "release_disagg_completion_reservation", None
         )
+        if callable(release):
+            release(req)
+
+    def _cancelled_gen_receive_snapshot(self) -> dict[int, ReceiveCancellationVote]:
+        """Snapshot the immutable local outcome and current physical-safety evidence.
+
+        Returns:
+            Per-request prior-failure and local-safe votes for the GEN rendezvous.
+        """
+        self._observe_failed_gen_families()
+        records = self._cancelled_gen_receives
+        local = {}
+        for rid, record in records.items():
+            enrolling = rid in self._receive_cancellation_intents
+            if enrolling and not record.failed_before_cancel:
+                # The coordinator has not enrolled every local candidate yet.
+                # Neither a terminal outcome nor access-end evidence is complete.
+                continue
+            session = self._recv_sessions.get(rid)
+            session_blocked = session is not None and self._retirement_blocked(session)
+            if session_blocked:
+                try:
+                    session.notify_cancel(nonblocking=True)
+                except RuntimeError as error:
+                    logger.warning(f"Receive {rid} cancellation notification will retry: {error}")
+            # If watchdog admission closed during hand-off, keep the original
+            # CUDA fence rooted. Missing registration is not evidence of safety.
+            safe = not enrolling and not record.unhanded_ready and not session_blocked
+            for fence in getattr(self, "_cancelled_receive_fences", {}).get(rid, {}).values():
+                try:
+                    safe = fence.can_retire() and safe
+                except RuntimeError as error:
+                    # Unknown CUDA progress is not a safe vote. Retain the
+                    # original owner and grace clock while peers keep polling.
+                    logger.warning(f"Receive {rid} CUDA readiness is unproven: {error}")
+                    safe = False
+            causes = {
+                getattr(req, "py_kv_transfer_committed_cause", None)
+                for req in record.requests.values()
+            }
+            local[rid] = ReceiveCancellationVote(
+                record.failed_before_cancel,
+                safe,
+                timed_out="timeout" in causes
+                or any(self._observed_timeout(session, req) for req in record.requests.values()),
+                backend_failed=record.rank_info_rejected
+                or getattr(session, "committed_failure", False) is True
+                or "error" in causes
+                or rid in (self._rank_info_start_failures or {}),
+                peer_cancelled=getattr(session, "cancelled_by_peer", False) is True
+                or "peer_cancel" in causes,
+            )
+        return local
+
+    def _progress_cancelled_gen_receives(
+        self, gathered: list[dict[int, ReceiveCancellationVote]]
+    ) -> None:
+        """Commit cancellation decisions at the symmetric receive-progress boundary.
+
+        Args:
+            gathered: Every participant's logical-outcome and physical-safety votes.
+        """
+        records = self._cancelled_gen_receives
+        intents = self._receive_cancellation_intents
+        # The next scheduler pass must see the same closed wires on every TP
+        # rank, even when only a peer detected a failure or has local pages.
+        self._closed_gen_admissions = frozenset(rid for snapshot in gathered for rid in snapshot)
+        for snapshot in gathered:
+            for rid, vote in snapshot.items():
+                if rid not in records:
+                    intents[rid] = intents.get(rid, False) or vote.prior_failure
+        if any(gathered):
+            # Keep the ordinary status collectives symmetric even when one
+            # rank has only a cancelled, never-published destination.
+            self._gen_idle_agreed = False
+        for rid, record in list(records.items()):
+            votes = [snapshot.get(rid) for snapshot in gathered]
+            record.outcome, can_retire = agree_receive_cancellation(record.outcome, votes)
+            if not can_retire:
+                continue
+            # Preserve accounting evidence before the last native owner closes.
+            # Do not start a clock or enter timeout cleanup on an unpublished peer.
+            cause: Literal["timeout", "error", "peer_cancel"] | None = None
+            if any(vote is not None and vote.timed_out for vote in votes):
+                cause = "timeout"
+            elif any(vote is not None and vote.backend_failed for vote in votes):
+                cause = "error"
+            elif any(vote is not None and vote.peer_cancelled for vote in votes):
+                cause = "peer_cancel"
+            if cause is not None:
+                for req in record.requests.values():
+                    req.py_kv_transfer_committed_cause = cause
+            session = self._recv_sessions.get(rid)
+            native_req = self._recv_reqs[rid]
+            if session is not None:
+                self._close_session_or_raise(session, rid, "cancelled")
+                del self._recv_sessions[rid]
+            if not self._retire_cancelled_receive_fence(rid):
+                raise RuntimeError(f"Cancelled receive {rid} lost safe retirement evidence")
+            self._recv_reqs.pop(rid, None)
+            if self._rank_info_start_failures is not None:
+                self._rank_info_start_failures.pop(rid, None)
+            # Keep the terminal decision on the exact request object, not in
+            # a live receive table. Duplicate cancellation cannot reopen a
+            # retired vote or retain an otherwise completed request forever.
+            for req in record.requests.values():
+                req.py_kv_receive_cancel_outcome = record.outcome
+            del records[rid]
+            if session is not None and disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+                self._emit_transfer_settled(
+                    "gen",
+                    rid,
+                    native_req,
+                    session,
+                    "failed" if record.outcome is ReceiveCancellation.FAILED else "cancelled",
+                )
+
+    def supports_logical_context_cancellation(self, req: Optional[LlmRequest] = None) -> bool:
+        """Whether this request has independently retained context-transfer ownership.
+
+        Args:
+            req: The request to check, or None to check the runtime capability.
+
+        Returns:
+            True only for the qualified, immutable-ID context-first profile.
+        """
+        if getattr(self, "_context_first_ownership", False) is not True:
+            return False
+        if req is None:
+            return True
+        params = req.py_disaggregated_params
+        return (
+            req.is_context_only_request
+            and params is not None
+            and params.schedule_style == DisaggScheduleStyle.CONTEXT_FIRST
+            and type(params.disagg_request_id) is int
+            and params.disagg_request_id >= 0
+        )
+
+    def request_logical_context_cancellation(self, req: LlmRequest) -> bool:
+        """Close context admission without releasing an outstanding transfer.
+
+        Args:
+            req: The exact context request to cancel.
+
+        Returns:
+            Whether cancellation was accepted. This does not authorize resource
+            release; the normal send reaper must still observe safe retirement.
+        """
+        if not self.supports_logical_context_cancellation(req):
+            return False
+        rid = get_unique_rid(req)
+        session = self._send_sessions.get(rid)
+        if session is None:
+            # No publication exists, or the previous session already retired.
+            # Do not let a later executor pass create another send for this ID.
+            req.py_kv_send_session_retired = True
+            return True
+        if not getattr(session, "_enforce_physical_ownership", False):
+            return False
+        session.cancel()
+        # Keep both the native session and its request root until every physical
+        # operation settles. Repeated cancellation joins the same drain window.
+        return True
 
     def cancel_request(self, req: LlmRequest) -> bool:
         """Cancel the transfer for the given request.
 
-        Returns False while a session or cancelled admission fence may access
-        request memory; caller must retry next iteration. Returns True only
-        after transfer and local CUDA claims settle, permitting resource release.
+        Returns False while physical access or qualified context group retirement
+        is pending; caller must keep progressing and retry. Returns True when
+        this transceiver no longer holds the request's resources.
         """
         rid = get_unique_rid(req)
 
@@ -2149,6 +3144,28 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                         dp_rank=self._dp_rank,
                     )
 
+        if self.supports_logical_context_cancellation(req):
+            # Local quiescence cannot remove a TP participant's retirement vote.
+            # Keep the session until the normal send reaper agrees across ranks.
+            accepted = self.request_logical_context_cancellation(req)
+            return accepted and rid not in self._send_sessions
+
+        if self._owns_context_first_gen_receive(req):
+            if not self.supports_group_receive_cancellation():
+                # No receive poll can retire a vote here. Never substitute this
+                # fast path for retirement of a published or admitted owner.
+                return not self.has_inflight_transfer(req) and rid not in (
+                    self._pending_rank_info_admissions or {}
+                )
+            self.cancel_gen_logically(
+                req,
+                prior_failure=(
+                    req.state == LlmRequestState.DISAGG_TRANS_ERROR
+                    or getattr(req, "py_kv_transfer_timed_out", False)
+                ),
+            )
+            return req.py_kv_receive_cancel_outcome is not None
+
         # A pending admission has not published any destination.
         if self._pending_rank_info_admissions is not None:
             self._pending_rank_info_admissions.pop(rid, None)
@@ -2156,12 +3173,20 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # Not yet started (generation-first wait queue).
         self._wait_reqs.pop(rid, None)
 
-        has_transferring = False
+        # An unpublished start failure still owes the receive group a retirement vote.
+        has_transferring = rid in (self._rank_info_start_failures or ())
 
         if rid in self._send_sessions:
             session = self._send_sessions[rid]
             session.cancel()
             if session.has_transferring_tasks():
+                has_transferring = True
+            elif getattr(self, "_ctx_need_tp_sync", False) or getattr(
+                self, "_ctx_need_pp_sync", False
+            ):
+                # A rank that drained first must not drop its retirement vote:
+                # its peers retire the session only when every rank reports it.
+                # The send reaper retires it on all ranks in the same round.
                 has_transferring = True
             elif session.close() is False:
                 has_transferring = True
@@ -2184,11 +3209,32 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 session.notify_cancel()
             else:
                 session.cancel()
-            if session.has_transferring_tasks():
+            if isinstance(session, RxSession) and (
+                session.recovery_failed
+                or (
+                    getattr(self, "_agent_recovery", False)
+                    and (
+                        session.committed_failure
+                        or (
+                            self._gen_need_sync
+                            and os.getenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP") != "1"
+                        )
+                    )
+                )
+            ):
+                # Keep the local retirement vote even if this shard drained first.
                 has_transferring = True
-            elif session.close() is False:
+            elif session.has_transferring_tasks() or session.close() is False:
                 has_transferring = True
             else:
+                # Keep a committed timeout or failure for outcome accounting;
+                # the session that records it is removed below. The cancel
+                # above may already report CANCELLED, so read the committed
+                # outcome, not status.
+                if getattr(session, "timed_out", False) is True:
+                    req.py_kv_transfer_committed_cause = "timeout"
+                elif getattr(session, "committed_failure", False) is True:
+                    req.py_kv_transfer_committed_cause = "error"
                 # The bridge has a stable, rank-local receive outcome. Keep
                 # an earlier failure when cancellation retires the session.
                 if (
@@ -2196,6 +3242,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     and self._recv_sessions[rid].status == SessionStatus.ERROR
                 ):
                     req.state = LlmRequestState.DISAGG_TRANS_ERROR
+                self._remember_retired_fp4_receive_failure(req, session)
                 del self._recv_reqs[rid]
                 del self._recv_sessions[rid]
                 if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
@@ -2220,9 +3267,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         fences = getattr(self, "_cancelled_receive_fences", {})
         if rid not in fences:
             return True
-        ready, owner = fences[rid]
-        if not ready.query() or not owner.settle(self._recv_reqs[rid]) or not owner.close():
-            return False
+        local_fences = fences[rid]
+        for local_id, fence in list(local_fences.items()):
+            if not fence.can_retire() or not fence.owner.close():
+                return False
+            del local_fences[local_id]
         del fences[rid]
         if rid not in self._recv_sessions:
             self._recv_reqs.pop(rid, None)
@@ -2251,6 +3300,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # Place new generation-first context requests into wait state, then
         # use allgather consensus to promote ready requests to CONTEXT_INIT.
         for req in requests:
+            if (
+                req.py_disaggregated_params.schedule_style == DisaggScheduleStyle.CONTEXT_FIRST
+                and self.can_admit_ctx_requests
+            ):
+                continue
             if not self._validate_bridge_req(req):
                 continue
             rid = get_unique_rid(req)
@@ -2270,7 +3324,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         local_ready = [
             rid
             for rid in self._wait_reqs
-            if self._transfer_worker.has_all_peer_req_infos_for_send(rid)
+            if self._local_agent_ready()
+            and (
+                self._wait_reqs[rid].py_disaggregated_params.schedule_style
+                == DisaggScheduleStyle.CONTEXT_FIRST
+                or self._transfer_worker.has_all_peer_req_infos_for_send(rid)
+            )
         ]
         for rid in self._ctx_consensus(local_ready):
             self._wait_reqs[rid].state = LlmRequestState.CONTEXT_INIT
@@ -2334,6 +3393,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return True
 
     def commit_blocks_for_reuse(self, req) -> None:
+        # Without block reuse nothing is committed, so nothing needs verifying.
+        if not self._reuse_adapter.enable_block_reuse:
+            return
         # Verified-range admission (fail-closed): commit the received range
         # to the reuse tree only when every published destination byte has
         # attested write coverage on every rank. Transfer SUCCESS alone is

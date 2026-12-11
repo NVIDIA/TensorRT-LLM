@@ -8,7 +8,7 @@ from unittest.mock import Mock, create_autospec, patch
 
 import pytest
 import torch
-from transformers import AutoConfig, PretrainedConfig
+from transformers import AutoConfig, BatchEncoding, PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import Glm5NextMamba2Metadata
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceStrategy
@@ -22,6 +22,7 @@ from tensorrt_llm._torch.models.modeling_glm5_next import (
     Glm5NextDecoderLayer,
     Glm5NextForCausalLM,
     Glm5NextLinearAttention,
+    Glm5NextMoE,
     Glm5NextMTP,
     Glm5NextRuntimeContext,
     Glm5NextSparseAttention,
@@ -266,6 +267,58 @@ def test_text_processing_without_native_processor(monkeypatch):
             processor.get_mm_max_tokens_per_item()
 
 
+class _MergeTokenizer:
+    """A fast tokenizer stand-in: characters with two-character merges, so a prompt's tail
+    tokenizes differently from the same characters inside the whole prompt, as with BPE."""
+
+    is_fast = True
+    MERGES = frozenset({"ab", "cd", "th", "he", "in", "er"})
+
+    def __init__(self, special_tokens: int = 0):
+        self.special_tokens = special_tokens
+
+    def num_special_tokens_to_add(self) -> int:
+        return self.special_tokens
+
+    def __call__(self, text, **kwargs):
+        ids, offsets, i = [], [], 0
+        while i < len(text):
+            width = 2 if text[i : i + 2] in self.MERGES else 1
+            ids.append(sum(ord(c) << (8 * k) for k, c in enumerate(text[i : i + width])))
+            offsets.append((i, i + width))
+            i += width
+        return BatchEncoding({"input_ids": ids, "offset_mapping": offsets})
+
+
+@pytest.mark.cpu_only
+def test_text_processing_prefix_token_cache():
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.llmapi import SamplingParams
+
+    tokenizer = _MergeTokenizer()
+    cached = Glm5NextInputProcessor(
+        "unused", _config(), tokenizer=tokenizer, enable_tokenization_cache=True
+    )
+    plain = Glm5NextInputProcessor("unused", _config(), tokenizer=tokenizer)
+    chat = SamplingParams(add_special_tokens=False)  # the chat endpoint's default
+    prompt = "the cache in their header " * 400
+    for turn in range(4):
+        prompt += f"turn {turn}: abcd other " * 50
+        assert cached.call_with_text_prompt({"prompt": prompt}, chat) == (
+            plain.call_with_text_prompt({"prompt": prompt}, chat)
+        )
+    cache = cached._prefix_token_cache
+    assert (cache.hits, cache.misses) == (3, 1)
+    # special tokens requested (the completions endpoint's default): the whole prompt is tokenized
+    cached.call_with_text_prompt({"prompt": prompt + "abcd"}, SamplingParams())
+    assert (cache.hits, cache.misses) == (3, 1)
+    # a tokenizer that adds special tokens would give the cache other ids than the full tokenization
+    adds_bos = Glm5NextInputProcessor(
+        "unused", _config(), tokenizer=_MergeTokenizer(1), enable_tokenization_cache=True
+    )
+    assert adds_bos._prefix_token_cache is None
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "overrides,image_rescale,video_rescale,sample_frames",
@@ -321,18 +374,14 @@ def test_mixed_processor_kwargs(overrides, image_rescale, video_rescale, sample_
     assert kwargs["videos_kwargs"] is not overrides.get("videos_kwargs")
 
 
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("tensor_images", [False, True], ids=["pil-image", "tensor-image"])
-def test_mixed_processor_matches_separate_inputs(tensor_images):
+@pytest.fixture
+def glm_processor():
     native = pytest.importorskip("transformers.models.glm5_next.processing_glm5_next")
-    from PIL import Image
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from transformers import Glm5NextImageProcessor, Glm5NextVideoProcessor, PreTrainedTokenizerFast
 
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
-    from tensorrt_llm.inputs.multimodal_data import VideoData
-    from tensorrt_llm.llmapi import SamplingParams
 
     special_tokens = ["[UNK]", "<|image|>", "<|video|>", "<|begin_of_video|>", "<|end_of_video|>"]
     tokenizer = PreTrainedTokenizerFast(
@@ -342,12 +391,26 @@ def test_mixed_processor_matches_separate_inputs(tensor_images):
         unk_token="[UNK]",
         additional_special_tokens=special_tokens[1:],
     )
-    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=tokenizer)
+    config = _config()
+    config.image_token_id = tokenizer.convert_tokens_to_ids("<|image|>")
+    config.text_config.vocab_size = len(tokenizer)
+    processor = Glm5NextInputProcessor("unused", config, tokenizer=tokenizer)
     processor._processor = native.Glm5NextProcessor(
         image_processor=Glm5NextImageProcessor(do_resize=False),
         video_processor=Glm5NextVideoProcessor(do_resize=False),
         tokenizer=tokenizer,
     )
+    return processor
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("tensor_images", [False, True], ids=["pil-image", "tensor-image"])
+def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
+    from PIL import Image
+
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.llmapi import SamplingParams
+
     pil_image = Image.new("RGB", (28, 28), (64, 128, 192))
     tensor_image = (
         torch.tensor([64, 128, 192], dtype=torch.float32)[:, None, None].expand(3, 28, 28) / 255
@@ -361,11 +424,11 @@ def test_mixed_processor_matches_separate_inputs(tensor_images):
             )
         ],
     }
-    _, mixed = processor.call_with_text_prompt(
+    _, mixed = glm_processor.call_with_text_prompt(
         {"prompt": "<|image|><|video|>", "multi_modal_data": media}, SamplingParams()
     )
     for modality in ("image", "video"):
-        _, separate = processor.call_with_text_prompt(
+        _, separate = glm_processor.call_with_text_prompt(
             {"prompt": f"<|{modality}|>", "multi_modal_data": {modality: media[modality]}},
             SamplingParams(),
         )
@@ -373,6 +436,36 @@ def test_mixed_processor_matches_separate_inputs(tensor_images):
             torch.testing.assert_close(
                 mixed["multimodal_data"][modality][key], expected, rtol=0, atol=0
             )
+
+
+@pytest.mark.cpu_only
+def test_processed_images_share_one_vision_call(glm_processor):
+    from PIL import Image
+
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+    from tensorrt_llm.llmapi import SamplingParams
+
+    process = create_input_processor_with_hash(glm_processor)
+    params = []
+    for width, color in ((112, "red"), (140, "blue")):
+        image = Image.new("RGB", (width, 112), color)
+        _, extra = process(
+            {"prompt": "<|image|>", "multi_modal_data": {"image": [image]}}, SamplingParams()
+        )
+        assert extra is not None
+        params.append(MultimodalParams(multimodal_data=extra["multimodal_data"]))
+
+    assert [p.item_metadata.encoder_token_lengths for p in params] == [(64,), (80,)]
+    model = Glm5NextVisionModelBase.__new__(Glm5NextVisionModelBase)
+    torch.nn.Module.__init__(model)
+    model.model_config = SimpleNamespace(extra_attrs={"encoder_max_num_tokens": 144})
+    model.encode_batched = Mock(side_effect=lambda pixel_values, grid_thw: pixel_values[::4])
+    expected = torch.cat([model([item])[0] for item in params])
+    model.encode_batched.reset_mock()
+    (actual,) = model(params)
+    model.encode_batched.assert_called_once()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.cpu_only
@@ -410,7 +503,9 @@ def test_profiling_dummy_has_encoder_item_metadata(num_images: int) -> None:
         encoder_batch_size=num_images,
     )
 
-    params = profiler._create_dummy_encoder_inputs()
+    profile = profiler._create_dummy_encoder_inputs()
+    assert profile is not None
+    params, _, _ = profile
 
     def encode(pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         assert grid_thw.shape == (num_images, 3)
@@ -429,6 +524,91 @@ def test_profiling_dummy_has_encoder_item_metadata(num_images: int) -> None:
     assert metadata.output_embedding_lengths == (4,) * num_images
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "requests,max_patches,expected_calls",
+    [
+        ([("video",), ("image",), ("image",)], 64, 2),
+        ([("video",), ("video",)], 96, 1),
+        ([("video", "image"), ("image",)], 80, 1),
+    ],
+    ids=["split-at-budget", "two-videos", "video-first-mixed"],
+)
+def test_mixed_vision_batch_matches_single_items(requests, max_patches, expected_calls):
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.multimodal import (
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+        MultimodalItemMetadata,
+        MultimodalParams,
+    )
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+
+    def encode_patches(pixel_values, grid_thw):
+        assert len(pixel_values) <= max_patches
+        widths = grid_thw[:, 2].repeat_interleave(grid_thw.prod(1) // 4)
+        return pixel_values[::4] + widths[:, None]
+
+    model = Glm5NextVisionModelBase.__new__(Glm5NextVisionModelBase)
+    torch.nn.Module.__init__(model)
+    model.model_config = SimpleNamespace(extra_attrs={"encoder_max_num_tokens": max_patches})
+    model.encode_batched = Mock(side_effect=encode_patches)
+    params = []
+    expected = []
+    for request_idx, modalities in enumerate(requests):
+        data = {}
+        costs = []
+        for modality in modalities:
+            grid, key, patches = (
+                ([2, 4, 6], "pixel_values_videos", 48)
+                if modality == "video"
+                else ([1, 4, 4], "pixel_values", 16)
+            )
+            pixels = torch.arange(patches).reshape(-1, 1) + request_idx * 100
+            data[modality] = {key: pixels, f"{modality}_grid_thw": torch.tensor([grid])}
+            costs.append(patches)
+            expected.append(pixels[::4] + grid[-1])
+        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+            [(m, 0) for m in modalities], output_embedding_lengths=[n // 4 for n in costs]
+        )
+        metadata = processor.get_mm_item_metadata([], data)
+        assert metadata is not None
+        metadata.validate()
+        assert metadata.encoder_token_lengths == tuple(costs)
+        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = metadata
+        params.append(MultimodalParams(multimodal_data=data))
+
+    singletons = torch.cat([model([item])[0] for item in params])
+    model.encode_batched.reset_mock()
+    (actual,) = model(params)
+    assert model.encode_batched.call_count == expected_calls
+    torch.testing.assert_close(actual, singletons, rtol=0, atol=0)
+    torch.testing.assert_close(actual, torch.cat(expected), rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_vision_item_costs_follow_local_indices() -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.multimodal import (
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+        MultimodalItemMetadata,
+    )
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    record = MultimodalItemMetadata([("video", 0), ("image", 1), ("image", 0)])
+    data = {
+        "image": {"image_grid_thw": torch.tensor([[1, 4, 4], [1, 2, 4]])},
+        "video": {"video_grid_thw": torch.tensor([[3, 2, 2]])},
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY: record,
+    }
+    metadata = processor.get_mm_item_metadata([], data)
+    assert metadata is not None
+    assert metadata.encoder_token_lengths == (12, 8, 16)
+
+    data["video"] = {}
+    assert processor.get_mm_item_metadata([], data) == record
+
+
 def _materialize_meta(module: torch.nn.Module) -> None:
     """Allocate meta tensors on CUDA as ModelLoader does after MetaInitMode construction."""
     module._apply(lambda t: torch.empty_like(t, device="cuda") if t.is_meta else t)
@@ -436,8 +616,10 @@ def _materialize_meta(module: torch.nn.Module) -> None:
 
 def _config():
     config = PretrainedConfig(
+        architectures=["Glm5NextForConditionalGeneration"],
         model_type="glm5_next",
         text_config=PretrainedConfig(
+            architectures=["Glm5NextForCausalLM"],
             model_type="glm5_next_text",
             dtype="bfloat16",
             rms_norm_eps=1e-05,
@@ -982,8 +1164,22 @@ def test_cache_manager_routing_guards(route, monkeypatch):
         assert get_kv_cache_manager_cls(config, kv) is Glm5NextCacheManager
         assert get_kv_cache_manager_cls(config, kv, True, transceiver) is Glm5NextCacheManager
     else:
-        with pytest.raises(ValueError, match="glm5_next"):
+        with pytest.raises(ValueError, match="Glm5NextVLM .* KV cache manager V2"):
             get_kv_cache_manager_cls(config, kv, True, transceiver)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model_cls", [Glm5NextForCausalLM, Glm5NextVLM])
+def test_explicit_kv_cache_manager_v1_is_rejected_at_load(model_cls):
+    from tensorrt_llm.llmapi import KvCacheConfig
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_utils import _resolve_kv_cache_manager_v2_auto
+
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model", kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=False)
+    )
+    with pytest.raises(ValueError, match=f"{model_cls.__name__} requires KV cache manager v2"):
+        _resolve_kv_cache_manager_v2_auto(args, model_cls, _config())
 
 
 @pytest.mark.cpu_only
@@ -994,6 +1190,10 @@ def test_cache_manager_routing_guards(route, monkeypatch):
 def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel):
     from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import Glm5NextCacheManager
     from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        MambaHybridCacheManagerV2,
+    )
+    from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
     from tensorrt_llm.bindings import DataType
     from tensorrt_llm.llmapi import KvCacheConfig, MTPDecodingConfig
     from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -1009,48 +1209,43 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
         ),
     )
 
-    class AllocationReached(Exception):
-        pass
+    allocate = Mock(return_value=None)
 
-    allocate = Mock(side_effect=AllocationReached)
-
-    class RecordingManager(Glm5NextCacheManager):
-        def __init__(self, *args, **kwargs):
-            allocate(*args, **kwargs)
-
-    with patch(
-        "tensorrt_llm._torch.modules.kimi_kda._kda_kernels.is_kda_mtp_verify_available",
-        return_value=verify_kernel is True,
+    with (
+        patch.object(MambaHybridCacheManagerV2, "__init__", allocate),
+        patch(
+            "tensorrt_llm._torch.modules.kimi_kda._kda_kernels.is_kda_mtp_verify_available",
+            return_value=verify_kernel is True,
+        ),
     ):
-        with pytest.raises(AllocationReached):
-            _create_kv_cache_manager(
-                model_engine=None,
-                kv_cache_manager_cls=RecordingManager,
-                model_config=config,
-                mapping=Mapping(),
-                kv_cache_config=KvCacheConfig(
-                    use_kv_cache_manager_v2=True, enable_block_reuse=False
-                ),
-                tokens_per_block=32,
-                max_seq_len=128,
-                max_batch_size=1,
-                spec_config=spec_config,
-                sparse_attention_config=None,
-                max_num_tokens=64,
-                max_beam_width=1,
-                kv_connector_manager=None,
-                dtype=torch.bfloat16,
-                is_draft=False,
-            )
+        manager = _create_kv_cache_manager(
+            model_engine=None,
+            kv_cache_manager_cls=Glm5NextCacheManager,
+            model_config=config,
+            mapping=Mapping(),
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True, enable_block_reuse=False),
+            tokens_per_block=32,
+            max_seq_len=128,
+            max_batch_size=1,
+            spec_config=spec_config,
+            sparse_attention_config=None,
+            max_num_tokens=64,
+            max_beam_width=1,
+            kv_connector_manager=None,
+            dtype=torch.bfloat16,
+            is_draft=False,
+        )
     allocate.assert_called_once()
     assert allocate.call_args.kwargs["dtype"] == (DataType.FP8 if fp8_kv_cache else DataType.BF16)
     assert allocate.call_args.kwargs["conv_state_layout"] == "q_k_v"
-    assert "kda_replay_num_spec" not in allocate.call_args.kwargs
-    manager = object.__new__(Glm5NextCacheManager)
-    manager._requested_num_spec = None
-    manager._requested_draft_records = False
-    manager._kda_replay = None
-    manager._mamba_ssm_stochastic_rounding = False
+    # The sparse MLA layers keep one key-only head of the latent width (kv_lora_rank 512, no
+    # RoPE part); an indexer row holds three fields of index_head_dim 128.
+    assert allocate.call_args.kwargs["kv_cache_type"] == CacheTypeCpp.SELFKONLY
+    assert allocate.call_args.kwargs["num_kv_heads"] == 1
+    assert allocate.call_args.kwargs["head_dim"] == 512
+    assert isinstance(manager, Glm5NextCacheManager)
+    assert manager.index_state_dim == 384
+    assert manager._requested_num_spec is None
     manager.spec_config = spec_config
     manager._state_layout = SimpleNamespace(
         spec_config=spec_config,
@@ -1087,6 +1282,8 @@ def test_encoder_only_factory_materializes_attention_weights(deferred):
         for projection in (block.attn.qkv_proj, block.attn.o_proj, block.mlp.down_proj):
             assert projection._weights_created
             assert projection.weight is not None
+        # Vision attention stays out of the registry the decoder's custom op reads.
+        assert not block.attn.register_to_config
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -1347,6 +1544,7 @@ def test_mixed_batches_keep_one_full_batch_moe_call(
                 create_autospec(implementation, side_effect=attend),
             )
         attention.forward = MethodType(Glm5NextSparseAttention.forward, attention)
+        attention._forward_phases = MethodType(Glm5NextSparseAttention._forward_phases, attention)
         connection = SimpleNamespace(
             pre_mapping=lambda streams: (None, None, streams.mean(dim=1)),
             post_mapping=lambda output, residual, post, comb: residual + output.unsqueeze(1),
@@ -1435,6 +1633,7 @@ def test_packed_attention_splits_phases_and_reduces_once(generation_phase, reduc
         forward_verify=Mock(return_value=gen),
         tp_all_reduce=reduction,
     )
+    attention._forward_phases = MethodType(Glm5NextSparseAttention._forward_phases, attention)
     metadata = SimpleNamespace()
     context = Glm5NextRuntimeContext(
         num_contexts=1,
@@ -1481,3 +1680,218 @@ def test_indexer_topk_without_cute_dsl(monkeypatch: pytest.MonkeyPatch) -> None:
         expected = torch.arange(max(0, count - indexer.select_k), count, dtype=torch.int32)
         assert torch.equal(valid, expected)
         assert int((selected[row] == -1).sum()) == indexer.select_k - min(count, indexer.select_k)
+
+
+@pytest.mark.cpu_only
+def test_breakable_graph_registry_keys_are_unique():
+    from tensorrt_llm._torch.models import modeling_glm5_next as glm
+
+    model_config = SimpleNamespace(extra_attrs={})
+    first, second = torch.nn.Linear(1, 1), torch.nn.Linear(1, 1)
+    keys = [
+        glm._register_graph_layer(model_config, "glm5_sparse_layers", 3, module)
+        for module in (first, second)
+    ]
+    layers = model_config.extra_attrs["glm5_sparse_layers"]
+    assert keys == ["3", "3_0"]
+    assert layers["3"]() is first and layers["3_0"]() is second
+
+
+@pytest.mark.cpu_only
+def test_sparse_attention_graph_op_fills_live_rows_and_zeros_padding(monkeypatch):
+    from tensorrt_llm._torch.models import modeling_glm5_next as glm
+    from tensorrt_llm._torch.utils import model_extra_attrs
+
+    class _Layer:
+        def _forward_phases(self, hidden_states, ctx):
+            assert ctx == "ctx" and hidden_states.shape[0] == 3
+            return hidden_states * 2
+
+    layer = _Layer()
+    metadata = SimpleNamespace(num_tokens=3)
+    monkeypatch.setattr(glm, "build_glm5_next_runtime_context", lambda m: "ctx")
+    hidden = torch.arange(20, dtype=torch.float32).view(5, 4)
+    output = torch.full((5, 4), float("nan"))
+    attrs = {
+        "attention_metadata": lambda: metadata,
+        "glm5_sparse_layers": {"7": lambda: layer},
+    }
+    with model_extra_attrs(attrs):
+        glm.glm5_sparse_attention_inplace(hidden, "7", output)
+    torch.testing.assert_close(output[:3], hidden[:3] * 2)
+    assert torch.equal(output[3:], torch.zeros(2, 4))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("attention_dp", [True, False], ids=["attention-dp", "tp"])
+@pytest.mark.parametrize("live_rows", [3, 0, 16], ids=["trimmed", "no-live-rows", "untrimmed"])
+def test_moe_dispatches_the_row_count_announced_to_attention_dp_peers(attention_dp, live_rows):
+    # An eager pass over a prefill-graph-padded batch runs only its live rows,
+    # while every attention-DP peer sizes the MoE dispatch from the padded
+    # count in all_rank_num_tokens. Rank 1 announced 16 rows.
+    all_rank_num_tokens = [32, 16, 32, 32]
+    hidden = torch.randn(live_rows, 8)
+    experts = Mock(side_effect=lambda flat, logits, all_rank_num_tokens: 2 * flat)
+    moe = SimpleNamespace(
+        hidden_size=8,
+        use_dp=attention_dp,
+        mapping=Mapping(world_size=4, tp_size=4, rank=1, enable_attention_dp=attention_dp),
+        gate=lambda flat: flat,
+        experts=experts,
+        shared_experts=lambda flat: flat,
+        shared_expert_start=None,
+        shared_expert_done=None,
+        shared_expert_stream=None,
+        moe_all_reduce=None,
+    )
+    out = Glm5NextMoE.forward(moe, hidden, all_rank_num_tokens)
+    dispatched = experts.call_args.args[0]
+    if attention_dp:
+        assert dispatched.shape == (16, 8)
+        assert experts.call_args.kwargs["all_rank_num_tokens"] is all_rank_num_tokens
+        assert not dispatched[live_rows:].any()
+    else:
+        assert dispatched.shape == (live_rows, 8)
+        assert experts.call_args.kwargs["all_rank_num_tokens"] is None
+    torch.testing.assert_close(dispatched[:live_rows], hidden)
+    torch.testing.assert_close(out, 3 * hidden)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_kda_layers_resolve_through_the_shared_breakable_graph_registry(monkeypatch):
+    """GLM KDA layers register with the shared mixer's ``kda_layers`` registry,
+    and inside a breakable graph the mixer's eager core op finds them there."""
+    from tensorrt_llm._torch.attention.backends import AttentionMetadata
+    from tensorrt_llm._torch.modules.kimi_kda import kimi_kda_mixer
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
+    from tensorrt_llm._torch.utils import model_extra_attrs
+
+    config = _config().text_config
+    model_config = SimpleNamespace(extra_attrs={})
+    with patch("tensorrt_llm._torch.modules.kimi_kda.kimi_kda_mixer.AllReduce"):
+        # The second layer 0 stands for a draft layer reusing a target index.
+        layers = [
+            Glm5NextLinearAttention(config, idx, model_config=model_config) for idx in (0, 0, 1)
+        ]
+        unregistered = Glm5NextLinearAttention(config, 0)
+    registry = model_config.extra_attrs["kda_layers"]
+    assert [layer.layer_idx_str for layer in layers] == ["0", "0_0", "1"]
+    assert all(layer.register_to_config for layer in layers)
+    assert not unregistered.register_to_config
+    assert {key: ref() for key, ref in registry.items()} == {
+        layer.layer_idx_str: layer for layer in layers
+    }
+
+    metadata = Mock(spec=AttentionMetadata)
+    calls = []
+
+    def forward_impl(layer):
+        def run(hidden_states, attn_metadata, output=None, prequantized_input=None):
+            calls.append((layer, attn_metadata, output))
+            output.fill_(1)
+            return output
+
+        return run
+
+    for layer in layers:
+        monkeypatch.setattr(layer, "_forward_impl", forward_impl(layer))
+        monkeypatch.setattr(layer, "_project_output", lambda core: core)
+    hidden = torch.zeros(3, config.hidden_size, dtype=torch.bfloat16, device="cuda")
+    attrs = {"attention_metadata": lambda: metadata, "kda_layers": registry}
+    with model_extra_attrs(attrs), enable_breakable_cuda_graph():
+        for layer in layers:
+            assert kimi_kda_mixer._extract_kda_extra_attrs(layer.layer_idx_str) == (
+                metadata,
+                layer,
+            )
+            # The forward's metadata argument is unused: the op reads the live one.
+            core = layer(hidden, None)
+            assert core.shape == (3, layer.num_heads, layer.head_dim)
+            assert torch.equal(core, torch.ones_like(core))
+    assert [(layer, meta) for layer, meta, _ in calls] == [(layer, metadata) for layer in layers]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sparse_attention_breakable_graph_replays_live_rows_of_padded_batches(monkeypatch):
+    """Capture the sparse-attention break in a padded bucket, then replay it for
+    other live row counts: the layer sees only the live rows of the current
+    metadata, its result reaches the next graph segment, and padding is zero."""
+    from tensorrt_llm._torch.models import modeling_glm5_next as glm
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+        enable_breakable_cuda_graph,
+    )
+    from tensorrt_llm._torch.utils import model_extra_attrs
+
+    bucket, hidden_size = 16, 32
+    torch.manual_seed(0)
+    weight = torch.randn(hidden_size, hidden_size, device="cuda")
+
+    class _SparseLayer(torch.nn.Module):
+        """Glm5NextSparseAttention.forward over a stand-in for the phase split."""
+
+        forward = Glm5NextSparseAttention.forward
+
+        def __init__(self):
+            super().__init__()
+            self.hidden_size = hidden_size
+            self.tp_all_reduce = None
+            self.rows_seen = []
+
+        def _forward_phases(self, hidden_states, ctx):
+            assert hidden_states.shape[0] == ctx.num_tokens
+            self.rows_seen.append(hidden_states.clone())
+            # A metadata-dependent term: replays must read the current metadata.
+            return hidden_states @ weight + ctx.offset
+
+    model_config = SimpleNamespace(extra_attrs={})
+    layer = _SparseLayer()
+    layer._graph_key = glm._register_graph_layer(model_config, "glm5_sparse_layers", 5, layer)
+    monkeypatch.setattr(glm, "build_glm5_next_runtime_context", lambda metadata: metadata)
+    current = {}
+    attrs = {
+        "attention_metadata": lambda: current["metadata"],
+        "glm5_sparse_layers": model_config.extra_attrs["glm5_sparse_layers"],
+    }
+    graph_input = torch.zeros(bucket, hidden_size, device="cuda")
+    graph_output = torch.zeros(bucket, hidden_size, device="cuda")
+
+    def body():
+        # Graph segment, eager break (the layer), graph segment.
+        attention_input = graph_input * 2
+        graph_output.copy_(layer(attention_input, None) + 1)
+
+    def set_batch(num_tokens, seed):
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+        graph_input.copy_(torch.randn(graph_input.shape, generator=gen, device="cuda"))
+        graph_input[num_tokens:] = float("nan")  # padding rows hold garbage
+        current["metadata"] = SimpleNamespace(num_tokens=num_tokens, offset=float(seed))
+
+    graph = BreakableCUDAGraph()
+    stream = torch.cuda.Stream()
+    with model_extra_attrs(attrs):
+        set_batch(10, seed=1)
+        stream.wait_stream(torch.cuda.current_stream())
+        with enable_breakable_cuda_graph(), BreakableCUDAGraphCapture(graph, stream=stream):
+            body()
+        torch.cuda.synchronize()
+        assert graph.num_breaks == 1
+
+        for num_tokens, seed in ((7, 2), (13, 3), (bucket, 4)):
+            set_batch(num_tokens, seed)
+            live = graph_input[:num_tokens] * 2
+            expected = live @ weight + float(seed) + 1
+            graph_output.fill_(float("nan"))
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream), enable_breakable_cuda_graph():
+                graph.replay()
+            torch.cuda.current_stream().wait_stream(stream)
+            torch.cuda.synchronize()
+            assert torch.equal(layer.rows_seen[-1], live)
+            torch.testing.assert_close(graph_output[:num_tokens], expected)
+            # Zeroed attention output plus the next segment's + 1.
+            assert torch.equal(
+                graph_output[num_tokens:], torch.ones_like(graph_output[num_tokens:])
+            )
+    assert [rows.shape[0] for rows in layer.rows_seen] == [10, 7, 13, bucket]

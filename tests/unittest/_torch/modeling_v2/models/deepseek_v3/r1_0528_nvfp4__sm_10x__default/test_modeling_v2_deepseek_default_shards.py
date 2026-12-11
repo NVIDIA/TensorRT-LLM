@@ -42,8 +42,8 @@ import pytest
 import torch
 import torch.nn as nn
 
-from tensorrt_llm._torch._experimental.modeling_v2.models.deepseek_v3 import routing
-from tensorrt_llm._torch._experimental.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v3 import routing
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
     weights as D,
 )
 from tensorrt_llm.mapping import Mapping
@@ -121,7 +121,8 @@ def _default_core(layout, rank: int, cfg, mtp: bool = False) -> SimpleNamespace:
             mapping=_mapping(layout, rank),
             torch_dtype=torch.bfloat16,
             spec_config=object() if mtp else None,
-        )
+        ),
+        eplb_layers={},
     )
     core.dims = D.MODEL_WEIGHTS.dims(core)
     return core
@@ -240,11 +241,18 @@ class _Checkpoint(dict):
         # Without a key list every key exists, so a test can read a few of a
         # full-size model's tensors without enumerating the rest.
         self.cfg, self.reads, self.open = cfg, [], keys is None
+        self.released: set = set()
+        # ("read", (key,)) per item access and ("release", keys) per
+        # mark_consumed_keys call, in the order `load` made them.
+        self.events: list = []
 
     def __contains__(self, key):
-        return self.open or dict.__contains__(self, key)
+        return key not in self.released and (self.open or dict.__contains__(self, key))
 
     def __getitem__(self, key):
+        if key in self.released:
+            raise KeyError(f"{key} was read after mark_consumed_keys released it")
+        self.events.append(("read", (key,)))
         entry = dict.get(self, key)
         if entry is None:
             full = _full(key, self.cfg)
@@ -254,6 +262,18 @@ class _Checkpoint(dict):
 
     def full(self, key) -> torch.Tensor:
         return _full(key, self.cfg)
+
+    def mark_consumed_keys(self, keys) -> int:
+        """The engine dict's release: the keys are gone, and a later read of one raises."""
+        keys = tuple(keys)
+        self.events.append(("release", keys))
+        deleted = 0
+        for key in keys:
+            self.released.add(key)
+            if dict.__contains__(self, key):
+                dict.pop(self, key)
+                deleted += 1
+        return deleted
 
 
 def _read_first(core, ckpt, param_key):
@@ -343,8 +363,12 @@ def test_shares_tile_intermediates_and_experts(layout):
 
     for tp_slot in range(layout[2]):
         slot = [d for d in dims if d.moe_tp_rank == tp_slot]
-        experts = sorted(e for d in slot for e in _blocks(d.expert_offset, d.local_experts))
+        experts = sorted(e for d in slot for e in _blocks(d.slot_offset, d.local_slots))
         assert experts == list(range(cfg.n_routed_experts)), (tp_slot, experts[:8])
+        # Without EPLB every expert has one slot, so a rank's slots are its window.
+        for d in slot:
+            for slots in d.slots.values():
+                assert slots.slot_experts == tuple(_blocks(d.slot_offset, d.local_slots))
 
 
 @pytest.mark.parametrize("layout", _ATTN_LAYOUTS, ids=_layout_id)
@@ -446,7 +470,7 @@ def test_expert_operands_are_the_ws1_operands_of_the_rank_share(layout):
         d = core.dims
         share = _cfg(hidden_size=256, moe_intermediate_size=d.moe_inter)
         rows, cols2, cols16 = _intermediate_index(d.moe_tp_rank * d.moe_inter, d.moe_inter, True)
-        for local in (0, d.local_experts - 1):
+        for local in (0, d.local_slots - 1):
             ckpt = _Checkpoint(cfg)
             for name, index in (
                 ("fc1_w", (rows,)),
@@ -500,7 +524,7 @@ def test_mtp_expert_operands_are_the_ws1_operands_of_the_rank_share(layout):
         d = core.dims
         share = _cfg(hidden_size=256, moe_intermediate_size=d.moe_inter)
         rows, cols, _ = _intermediate_index(d.moe_tp_rank * d.moe_inter, d.moe_inter, False)
-        for local in (0, d.local_experts - 1):
+        for local in (0, d.local_slots - 1):
             ckpt = _Checkpoint(cfg)
             for name, index in (("fc1", (rows,)), ("fc2", (slice(None), cols))):
                 param = f"l{layer}_{name}"
@@ -514,7 +538,7 @@ def test_mtp_expert_operands_are_the_ws1_operands_of_the_rank_share(layout):
                 )
             # FC1 is [up ; gate], the order fused_moe reads, opposite to the dense
             # gate_up linear's.
-            q = f"model.layers.{layer}.mlp.experts.{d.expert_offset + local}"
+            q = f"model.layers.{layer}.mlp.experts.{d.slot_offset + local}"
             fc1, _, _ = _read_source(core, _Checkpoint(cfg), f"l{layer}_fc1", local)
             up, gate = _full(f"{q}.up_proj.weight", cfg), _full(f"{q}.gate_proj.weight", cfg)
             assert torch.equal(fc1, torch.cat([up[rows], gate[rows]])), (layout, rank, local)
@@ -667,6 +691,51 @@ def _split_parts(key: str, d) -> int:
     return 1
 
 
+def _assert_released_promptly(core, ckpt, keys):
+    """`load` releases each key as soon as it is done with it: the keys it never
+    reads before its first read, and every other key after its last read and before
+    any read of a key that does not share a fill with it. Releasing everything at
+    the end of the load breaks the second part; keeping unread keys until then
+    breaks the first."""
+    fills = [
+        ckpt_key if isinstance(ckpt_key, tuple) else (ckpt_key,)
+        for sources in D.MODEL_WEIGHTS.manifest(core).values()
+        for ckpt_key, _, _, _ in sources
+    ] + [("lm_head.weight",)]
+    cofill: dict = {}
+    for fill in fills:
+        for key in fill:
+            cofill.setdefault(key, set()).update(fill)
+
+    events = ckpt.events
+    last_read: dict = {}
+    released_at: dict = {}
+    for i, (kind, event_keys) in enumerate(events):
+        for key in event_keys:
+            if kind == "read":
+                last_read[key] = i
+            else:
+                assert key not in released_at, f"{key} released twice"
+                released_at[key] = i
+    assert set(released_at) == set(keys), sorted(set(keys) ^ set(released_at))[:4]
+
+    kind, first = events[0]
+    unread = set(keys) - set(last_read)
+    assert kind == "release" and set(first) == unread, (
+        "unread keys must leave before the first read",
+        sorted(unread ^ set(first))[:4],
+    )
+    for key, read_at in last_read.items():
+        assert released_at[key] > read_at, f"{key} released before its last read"
+        between = {
+            k for kind, ks in events[read_at + 1 : released_at[key]] if kind == "read" for k in ks
+        }
+        assert between <= cofill[key], (
+            f"{key} was held across reads of other fills",
+            sorted(between - cofill[key])[:4],
+        )
+
+
 def _load_cases():
     """Every admitted layout without MTP, and every layout MTP is admitted at with it."""
     return [pytest.param(lay, False, id=_layout_id(lay)) for lay in _LAYOUTS] + [
@@ -698,6 +767,10 @@ def test_load_reads_only_the_rank_share(layout, mtp, monkeypatch):
         )
         ckpt = _Checkpoint(cfg, keys)
         D.MODEL_WEIGHTS.load(model, ckpt)
+        # Every key has left the dict: unread ones at the start, read ones after their last read.
+        assert not set(ckpt.keys()), sorted(ckpt.keys())[:4]
+        _assert_slot_scales_are_the_expert_products(core)
+        _assert_released_promptly(core, ckpt, keys)
 
         seen = [k for k, _, _ in ckpt.reads]
         assert len(seen) == len(set(seen)), "a checkpoint key was read twice"
@@ -713,8 +786,8 @@ def test_load_reads_only_the_rank_share(layout, mtp, monkeypatch):
             assert not read_mtp, sorted(read_mtp)[:4]
             continue
         # Every lazy key of the layer (the 0-dim KV scales are not reads) but the two
-        # aliased ones and the off-window experts.
-        lo, hi = d.expert_offset, d.expert_offset + d.local_experts
+        # aliased ones and the experts this rank's slots do not hold.
+        lo, hi = d.slot_offset, d.slot_offset + d.local_slots
         want = {
             k
             for k in keys
@@ -724,3 +797,16 @@ def test_load_reads_only_the_rank_share(layout, mtp, monkeypatch):
             and not (".mlp.experts." in k and not lo <= int(k.split(".")[5]) < hi)
         }
         assert read_mtp == want, (sorted(want - read_mtp)[:4], sorted(read_mtp - want)[:4])
+
+
+def _assert_slot_scales_are_the_expert_products(core) -> None:
+    """Each trunk layer's per-slot output scales are bitwise the products of the per-expert
+    scalars of the expert each slot holds, in fp32 and in the runner's order."""
+    d, w = core.dims, core.w
+    for i in range(d.dense_layers, d.num_layers):
+        held = torch.tensor(d.slots[i].slot_experts)
+        isc1, e_isc2 = w[f"l{i}_mlp_isc1"], w[f"l{i}_e_isc2"][held]
+        gate1 = isc1[0] * w[f"l{i}_e_ws2_1"][held]
+        assert torch.equal(w[f"l{i}_out1_gate_scale"], gate1), i
+        assert torch.equal(w[f"l{i}_out1_scale"], gate1 / e_isc2), i
+        assert torch.equal(w[f"l{i}_out2_scale"], e_isc2 * w[f"l{i}_e_ws2_2"][held]), i

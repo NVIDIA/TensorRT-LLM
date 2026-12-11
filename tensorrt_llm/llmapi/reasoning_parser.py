@@ -15,11 +15,12 @@
 
 import importlib
 import json
+import re
 from abc import ABC, abstractmethod
 from collections.abc import KeysView
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, Optional, Type
+from typing import Any, ClassVar, NamedTuple, Optional, Type
 
 from tensorrt_llm import logger
 
@@ -140,6 +141,12 @@ class ReasoningParserFactory:
         return cls._parsers.keys()
 
     @classmethod
+    def compacts_special_tokens(cls, reasoning_parser: str) -> bool:
+        """See ``BaseReasoningParser.compact_special_tokens``."""
+        entry = cls._parsers.get(reasoning_parser.lower())
+        return bool(entry) and entry[0].compact_special_tokens
+
+    @classmethod
     def needs_raw_special_tokens(cls, reasoning_parser: str) -> bool:
         """Whether the registered parser must see special tokens.
 
@@ -158,6 +165,9 @@ class BaseReasoningParser(ABC):
     # ``BaseToolParser.needs_raw_special_tokens``, which only takes effect
     # when the request carries tools).
     needs_raw_special_tokens: bool = False
+    # Special tokens detokenized without spaces between them, for markups that
+    # put ordinary-text tag names directly between special tokens.
+    compact_special_tokens: ClassVar[bool] = False
 
     # Opt in on parsers whose template prefills the reasoning marker into the
     # prompt and that select their mode from `enable_thinking`. Only those can
@@ -211,15 +221,6 @@ class IdentityReasoningParser(BaseReasoningParser):
 
 @register_reasoning_parser("deepseek-r1", reasoning_at_start=True)
 @register_reasoning_parser("qwen3")
-# Qwen3.5 (and forced-thinking Qwen3 variants) use a chat template that
-# pre-injects `<think>\n` into the assistant prompt prefix, so the model
-# output begins inside the reasoning block with no opening tag to search
-# for. That requires `reasoning_at_start=True`. The existing `qwen3` key
-# keeps `reasoning_at_start=False` for back-compat, and `parse()` is
-# binary on this flag (it either requires `<think>` to be present in the
-# output, or assumes the output begins at the start of reasoning) - so
-# the two behaviors must be registered under separate keys.
-@register_reasoning_parser("qwen3_5", reasoning_at_start=True)
 @register_reasoning_parser("minimax_m2", reasoning_at_start=True)
 @register_reasoning_parser("minimax_m2_append_think", reasoning_at_start=True)
 class DeepSeekR1Parser(BaseReasoningParser):
@@ -493,6 +494,38 @@ class GlmReasoningParser(BaseReasoningParser):
         return ReasoningParserResult(content=remaining)
 
 
+@register_reasoning_parser("qwen4", reasoning_at_start=True)
+class Qwen4ReasoningParser(GlmReasoningParser):
+    """Reasoning parser for Qwen4 (prefills ``<think>``, or ``<think></think>`` when off)."""
+
+    needs_raw_special_tokens = True
+
+    def __init__(
+        self,
+        *,
+        reasoning_at_start: bool = False,
+        chat_template_kwargs: Optional[dict[str, Any]] = None,
+    ) -> None:
+        if chat_template_kwargs:
+            from tensorrt_llm.inputs.qwen4_thinking import \
+                resolve_qwen4_thinking_enabled
+
+            chat_template_kwargs = {
+                **chat_template_kwargs,
+                "enable_thinking":
+                resolve_qwen4_thinking_enabled(chat_template_kwargs),
+            }
+        super().__init__(
+            reasoning_at_start=reasoning_at_start,
+            chat_template_kwargs=chat_template_kwargs,
+        )
+
+
+@register_reasoning_parser("qwen3_5", reasoning_at_start=True)
+class Qwen35ReasoningParser(GlmReasoningParser):
+    """Reasoning parser for Qwen3.5/Qwen3.8 (prefills ``<think>``, or ``<think></think>`` when off)."""
+
+
 @register_reasoning_parser("deepseek_v4")
 class DeepSeekV4ReasoningParser(BaseReasoningParser):
     """DeepSeek-V4 parser selected by thinking-mode chat template kwargs."""
@@ -702,6 +735,8 @@ class MiniMaxM3ReasoningParser(DeepSeekR1Parser):
 
 
 MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
+    "beam": "beam_harmony_text",
+    "inkling2": "inkling",
     "qwen3": "qwen3",
     "qwen3_moe": "qwen3",
     "qwen3_5": "qwen3",
@@ -716,15 +751,23 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "nemotron_h": "nemotron-v3",
     "nemotron_h_puzzle": "nemotron-v3",
     "nemotron_h_omni": "nemotron-v3",
+    # The chat template uses the same reasoning delimiters.
+    "nemotron4": "nemotron-v3",
+    "nemotron4_text": "nemotron-v3",
     "exaone_moe": "k-exaone",
     "gemma4": "gemma4",
     "glm_moe_dsa": "glm_moe_dsa",
     "kimi_k2": "kimi_k2",
     "kimi_k25": "kimi_k25",
     "kimi_k3": "kimi_k3",
+    "kimi_k31": "kimi_k31",
     "minimax_m3": "minimax_m3",
     "minimax_m3_vl": "minimax_m3",
+    "mistral_large_4": "mistral_large_4",
     "muse_spark": "musespark",
+    "qwen3_5_moe_text": "qwen3_5",
+    "qwen4_exp": "qwen3_5",
+    "qwen4_moe": "qwen4",
 }
 
 _QWEN3_MODEL_TYPES = frozenset({
@@ -735,8 +778,110 @@ _QWEN3_MODEL_TYPES = frozenset({
     "qwen3_next",
 })
 
+# An empty, closed reasoning block, such as the "<think>\n\n</think>" that
+# Qwen3-Reranker prefills, opens no reasoning. "\\n" is a newline escaped in a
+# Jinja string literal.
+_EMPTY_THINK_BLOCK = re.compile(r"<think>(?:\s|\\n)*</think>")
 
-def _resolve_qwen3_reasoning_parser(model: str) -> Optional[str]:
+# A Jinja comment, which renders nothing.
+_JINJA_COMMENT = re.compile(r"\{#.*?#\}", re.DOTALL)
+
+# DeepSeek types that 'auto' maps to "deepseek-r1" only when the model name
+# contains "R1"; their other checkpoints cannot be detected.
+DEEPSEEK_R1_ONLY_MODEL_TYPES = frozenset({"deepseek_v3", "deepseek_v32"})
+
+
+@dataclass(frozen=True)
+class AutoReasoningParserResult:
+    """Outcome of ``--reasoning_parser auto`` detection.
+
+    Attributes:
+        parser: The reasoning parser key to use, or None.
+        no_parser_needed: True only when ``parser`` is None because the
+            model's Qwen ChatML chat template shows that its replies carry no
+            reasoning block. A None ``parser`` without this flag means
+            detection could not pick a parser, and the caller should report
+            it.
+    """
+
+    parser: Optional[str]
+    no_parser_needed: bool = False
+
+
+def _select_default_chat_template(chat_template: Any) -> Optional[str]:
+    """Return the template that a tokenizer applies by default, if any.
+
+    A ``chat_template`` entry is either a single template string or a list
+    of ``{"name": ..., "template": ...}`` entries, of which the one named
+    ``"default"`` is applied when no template is requested by name.
+    """
+    if isinstance(chat_template, str):
+        return chat_template if chat_template.strip() else None
+    if isinstance(chat_template, list):
+        for entry in chat_template:
+            if (isinstance(entry, dict) and entry.get("name") == "default"
+                    and isinstance(entry.get("template"), str)):
+                return _select_default_chat_template(entry["template"])
+    return None
+
+
+def _read_chat_template(model: str) -> Optional[str]:
+    """Return the chat template of a local HF checkpoint, or None if absent.
+
+    As in the ``transformers`` tokenizer, a standalone ``chat_template.jinja``
+    takes priority over the ``chat_template`` entry of
+    ``tokenizer_config.json``. ``chat_template.json``, which only the
+    processor reads, is consulted last. Templates under
+    ``additional_chat_templates/`` are not read, and a list of named templates
+    without a ``"default"`` entry counts as no template. Empty or
+    whitespace-only templates and files that cannot be read or parsed are
+    skipped, so detection falls through to the next source.
+    """
+    model_dir = Path(model)
+    jinja_path = model_dir / "chat_template.jinja"
+    if jinja_path.is_file():
+        try:
+            template = _select_default_chat_template(
+                jinja_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as e:
+            logger.warning("Cannot read '%s': %s", jinja_path, e)
+            template = None
+        if template is not None:
+            return template
+
+    for file_name in ("tokenizer_config.json", "chat_template.json"):
+        path = model_dir / file_name
+        if not path.is_file():
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                config = json.load(f)
+        except (OSError, ValueError) as e:
+            logger.warning("Cannot read '%s': %s", path, e)
+            continue
+        template = _select_default_chat_template(
+            config.get("chat_template") if isinstance(config, dict) else None)
+        if template is not None:
+            return template
+
+    return None
+
+
+def _generation_prompt_source(chat_template: str) -> str:
+    """Return the part of a chat template that writes the generation prompt.
+
+    That is the text from the last ``add_generation_prompt`` outside Jinja
+    comments to the end, so ``<think>`` tags that only re-render reasoning
+    in past assistant turns are left out. A template that never reads
+    ``add_generation_prompt`` (e.g. Qwen3-Reranker, which always ends with
+    the assistant prefill) is returned whole, minus comments.
+    """
+    template = _JINJA_COMMENT.sub("", chat_template)
+    start = template.rfind("add_generation_prompt")
+    return template if start < 0 else template[start:]
+
+
+def _resolve_qwen3_reasoning_parser(model: str) -> AutoReasoningParserResult:
     """Distinguish Qwen3 hybrid / forced-thinking / forced-non-thinking models.
 
     The Qwen3 family has three reasoning variants with different chat templates:
@@ -747,71 +892,128 @@ def _resolve_qwen3_reasoning_parser(model: str) -> Optional[str]:
       always injects ``<think>`` in the generation prompt without any toggle.
       → use the ``"deepseek-r1"`` parser (``reasoning_at_start=True``).
     - **Forced-non-thinking** (e.g. Qwen3-235B-A22B-Instruct-2507): the
-      template never injects ``<think>``.
-      → no reasoning parser needed (returns ``None``).
+      generation prompt is in the Qwen ChatML format (``<|im_start|>``) and
+      injects no ``<think>``, or only an empty, closed ``<think></think>``
+      block (e.g. Qwen3-Reranker). Unless the generation prompt closes such
+      an empty block itself, the template must also write no non-empty
+      ``<think>`` anywhere else.
+      → no reasoning parser needed.
+
+    Only a template that was actually read can establish the last case; a
+    checkpoint without one falls back to the ``"qwen3"`` parser. Two other
+    kinds of template without a toggle cannot be detected and return a None
+    ``parser`` without ``no_parser_needed``: one whose generation prompt is
+    in another chat format and opens no ``<think>`` (e.g.
+    DeepSeek-R1-0528-Qwen3-8B), and a ChatML one that writes a non-empty
+    ``<think>`` only outside a generation prompt that neither opens nor
+    closes a ``<think>`` block, e.g. for the reasoning of past assistant
+    turns. Both thinking and instruct checkpoints ship the latter template.
     """
-    tokenizer_config_path = Path(model) / "tokenizer_config.json"
-    if not tokenizer_config_path.exists():
+    chat_template = _read_chat_template(model)
+    if chat_template is None:
         logger.warning(
-            "Cannot read tokenizer_config.json for Qwen3 model at '%s'. "
+            "Cannot read a chat template for Qwen3 model at '%s'. "
             "Defaulting to 'qwen3' reasoning parser. If this is a "
             "forced-thinking model (*-Thinking-*), use "
             "'--reasoning_parser deepseek-r1' instead.",
             model,
         )
-        return "qwen3"
-
-    with open(tokenizer_config_path) as f:
-        tokenizer_config = json.load(f)
-
-    chat_template = tokenizer_config.get("chat_template", "")
+        return AutoReasoningParserResult("qwen3")
 
     if "enable_thinking" in chat_template:
         # Hybrid model: has enable_thinking toggle.
-        return "qwen3"
+        return AutoReasoningParserResult("qwen3")
 
-    if "<think>" in chat_template:
+    if "<think>" in _EMPTY_THINK_BLOCK.sub(
+            "", _generation_prompt_source(chat_template)):
         # Forced-thinking model: always injects <think> tag.
         logger.info(
             "Detected forced-thinking Qwen3 model (no enable_thinking "
-            "toggle, but <think> tag present in chat template). "
+            "toggle, but <think> tag present in the generation prompt). "
             "Using 'deepseek-r1' reasoning parser.", )
-        return "deepseek-r1"
+        return AutoReasoningParserResult("deepseek-r1")
 
-    # Forced-non-thinking model: no <think> tag at all.
+    if "<|im_start|>" not in _generation_prompt_source(chat_template):
+        # Another chat format (e.g. DeepSeek tokens on a Qwen3 base) may
+        # open reasoning in a way this check does not see.
+        logger.warning(
+            "The generation prompt of the chat template of Qwen3 model at "
+            "'%s' is not in the Qwen ChatML (<|im_start|>) format and opens "
+            "no <think> block, so it does not show whether the model emits "
+            "reasoning. Specify a reasoning parser explicitly.",
+            model,
+        )
+        return AutoReasoningParserResult(None)
+
+    if (not _EMPTY_THINK_BLOCK.search(_generation_prompt_source(chat_template))
+            and "<think>" in _EMPTY_THINK_BLOCK.sub(
+                "", _JINJA_COMMENT.sub("", chat_template))):
+        # Reasoning is written outside the generation prompt, which neither
+        # opens nor closes a <think> block, so the model may still emit it.
+        logger.warning(
+            "The chat template of Qwen3 model at '%s' writes <think> blocks "
+            "outside the generation prompt (e.g. the reasoning of past "
+            "assistant turns), but its generation prompt neither opens nor "
+            "closes one and it has no enable_thinking toggle, so it does not "
+            "show whether the model emits reasoning. Specify the parser "
+            "explicitly: '--reasoning_parser deepseek-r1' if the model's "
+            "replies start with reasoning, or leave out --reasoning_parser "
+            "if they do not.",
+            model,
+        )
+        return AutoReasoningParserResult(None)
+
+    # Forced-non-thinking model: no <think> tag, or only empty blocks.
     logger.info(
-        "Detected forced-non-thinking Qwen3 model (no <think> tag in "
-        "chat template). No reasoning parser needed.", )
-    return None
+        "Detected forced-non-thinking Qwen3 model (the generation prompt "
+        "opens no <think> block, and the template writes no reasoning "
+        "elsewhere or the prompt closes an empty <think></think> block). No "
+        "reasoning parser needed.", )
+    return AutoReasoningParserResult(None, no_parser_needed=True)
 
 
-def resolve_auto_reasoning_parser(model: str) -> Optional[str]:
+def detect_auto_reasoning_parser(model: str) -> AutoReasoningParserResult:
     """Resolve 'auto' reasoning parser by reading the model's HF config.
 
     For DeepSeek models, only maps to deepseek-r1 if the model path
     suggests it is a reasoning model (contains 'R1' in the name).
 
     For Qwen3 models, inspects the chat template to distinguish hybrid,
-    forced-thinking, and forced-non-thinking variants.
+    forced-thinking, and forced-non-thinking variants. Only the last one
+    reports ``no_parser_needed``. It requires a Qwen ChatML
+    (``<|im_start|>``) generation prompt that opens no ``<think>`` block,
+    and a template that writes no reasoning elsewhere unless that prompt
+    closes an empty ``<think></think>`` block. Every other None result is a
+    detection failure.
     """
     config_path = Path(model) / "config.json"
     if not config_path.exists():
-        return None
+        return AutoReasoningParserResult(None)
 
     with open(config_path) as f:
         config = json.load(f)
 
     model_type = config.get("model_type", "")
 
-    if model_type in ("deepseek_v3", "deepseek_v32"):
+    if model_type in DEEPSEEK_R1_ONLY_MODEL_TYPES:
         model_name = Path(model).name.lower()
         if "r1" not in model_name:
-            return None
+            return AutoReasoningParserResult(None)
 
     if model_type in _QWEN3_MODEL_TYPES:
         return _resolve_qwen3_reasoning_parser(model)
 
-    return MODEL_TYPE_TO_REASONING_PARSER.get(model_type)
+    return AutoReasoningParserResult(
+        MODEL_TYPE_TO_REASONING_PARSER.get(model_type))
+
+
+def resolve_auto_reasoning_parser(model: str) -> Optional[str]:
+    """Return the reasoning parser key that 'auto' selects, or None.
+
+    None covers both "no parser needed" and "cannot detect"; use
+    ``detect_auto_reasoning_parser`` to tell them apart.
+    """
+    return detect_auto_reasoning_parser(model).parser
 
 
 @register_reasoning_parser("nemotron-v3")
@@ -914,10 +1116,15 @@ class NemotronV3ReasoningParser(DeepSeekR1Parser):
         as reasoning_content since we are still in reasoning mode.
 
         If the closing tag was already found (or reasoning was never
-        entered), flushes any remaining buffer as content."""
+        entered), flushes any remaining buffer as content.
+
+        A buffer holding exactly a complete tag is a delimiter rather than
+        model output, so it is discarded."""
+        remaining = self._buffer
+        self._buffer = ""
+        if remaining in (self.reasoning_start, self.reasoning_end):
+            remaining = ""
         if self.in_reasoning and not self._found_closing_tag:
-            remaining = self._buffer
-            self._buffer = ""
             if self._force_nonempty_content:
                 all_content = self._accumulated_reasoning + remaining
                 self._accumulated_reasoning = ""
@@ -928,8 +1135,6 @@ class NemotronV3ReasoningParser(DeepSeekR1Parser):
             if remaining:
                 return ReasoningParserResult(reasoning_content=remaining)
             return ReasoningParserResult()
-        remaining = self._buffer
-        self._buffer = ""
         if remaining:
             return ReasoningParserResult(content=remaining)
         return ReasoningParserResult()
@@ -1116,19 +1321,13 @@ class KimiK2ReasoningParser(DeepSeekR1Parser):
             reasoning_content = text[:tool_idx]
             content = text[tool_idx:]
         else:
-            # No end marker found.
-            if self.reasoning_at_start:
-                # reasoning_at_start=True but no </think>: this is
-                # instant mode (thinking=False) where the model output
-                # has no thinking tags — treat everything as content.
-                reasoning_content = ""
-                content = text
-            else:
-                # reasoning_at_start=False and we already stripped
-                # <think>: text is incomplete reasoning (e.g. truncated
-                # output) — treat everything as reasoning.
-                reasoning_content = text
-                content = ""
+            # No end marker: the output stopped inside the reasoning block
+            # (e.g. at max_tokens), so all of it is reasoning, as
+            # `parse_delta` streams it. Instant mode (`thinking=False`) never
+            # gets here, because `__init__` then sets `reasoning_at_start`
+            # to False and an output without `<think>` returned above.
+            reasoning_content = text
+            content = ""
 
         return ReasoningParserResult(content=content,
                                      reasoning_content=reasoning_content)
@@ -1224,8 +1423,32 @@ class KimiK2ReasoningParser(DeepSeekR1Parser):
             "Unreachable code reached in `KimiK2ReasoningParser.parse_delta`")
 
 
+class _BufferedReasoningParser(BaseReasoningParser):
+    """Parse a whole response by resetting, consuming it and flushing the buffered tail."""
+
+    @abstractmethod
+    def _reset(self) -> None:
+        pass
+
+    @abstractmethod
+    def _feed(self, text: str) -> ReasoningParserResult:
+        pass
+
+    def parse(self, text: str) -> ReasoningParserResult:
+        self._reset()
+        result = self._feed(text)
+        tail = self.finish()
+        return ReasoningParserResult(
+            content=result.content + tail.content,
+            reasoning_content=result.reasoning_content + tail.reasoning_content,
+        )
+
+    def parse_delta(self, delta_text: str) -> ReasoningParserResult:
+        return self._feed(delta_text)
+
+
 @register_reasoning_parser("kimi_k3")
-class KimiK3ReasoningParser(BaseReasoningParser):
+class KimiK3ReasoningParser(_BufferedReasoningParser):
     """Reasoning parser for Kimi-K3 XTML output.
 
     K3 renders assistant messages as an XTML tag stream built from the
@@ -1250,6 +1473,7 @@ class KimiK3ReasoningParser(BaseReasoningParser):
     """
 
     needs_raw_special_tokens = True
+    compact_special_tokens = True
 
     OPEN = "<|open|>"
     CLOSE = "<|close|>"
@@ -1368,18 +1592,6 @@ class KimiK3ReasoningParser(BaseReasoningParser):
         return ReasoningParserResult(content="".join(content),
                                      reasoning_content="".join(reasoning))
 
-    def parse(self, text: str) -> ReasoningParserResult:
-        self._reset()
-        result = self._feed(text)
-        tail = self.finish()
-        return ReasoningParserResult(
-            content=result.content + tail.content,
-            reasoning_content=result.reasoning_content + tail.reasoning_content,
-        )
-
-    def parse_delta(self, delta_text: str) -> ReasoningParserResult:
-        return self._feed(delta_text)
-
     def finish(self) -> ReasoningParserResult:
         remaining = self._buffer
         self._buffer = ""
@@ -1394,6 +1606,166 @@ class KimiK3ReasoningParser(BaseReasoningParser):
         return ReasoningParserResult()
 
 
+_BEAM_START = "<|start|>"
+_BEAM_END = "<|end|>"
+_BEAM_MESSAGE = "<|message|>"
+_BEAM_CHANNEL = "<|channel|>"
+_BEAM_CONSTRAIN = "<|constrain|>"
+_BEAM_RETURN = "<|return|>"
+_BEAM_CALL = "<|call|>"
+_BEAM_TAGS = (_BEAM_START, _BEAM_END, _BEAM_MESSAGE, _BEAM_CHANNEL,
+              _BEAM_CONSTRAIN, _BEAM_RETURN, _BEAM_CALL)
+_BEAM_BODY_TERMINATORS = (_BEAM_END, _BEAM_RETURN, _BEAM_CALL)
+_BEAM_TAG_PATTERN = re.compile("|".join(map(re.escape, _BEAM_TAGS)))
+_BEAM_BODY_PATTERN = re.compile("|".join(map(re.escape,
+                                             _BEAM_BODY_TERMINATORS)))
+_BEAM_ANALYSIS = "analysis"
+_BEAM_FINAL = "final"
+
+_BEAM_HEADER = "header"
+_BEAM_BODY = "body"
+_BEAM_BETWEEN_MESSAGES = "between"
+_BEAM_DONE = "done"
+
+
+class _BeamOutput(NamedTuple):
+    content: list[str]
+    reasoning: list[str]
+
+    def result(self) -> ReasoningParserResult:
+        return ReasoningParserResult(content="".join(self.content),
+                                     reasoning_content="".join(self.reasoning))
+
+
+@register_reasoning_parser("beam_harmony_text")
+class BeamHarmonyTextParser(_BufferedReasoningParser):
+    """Split a Beam channel reply into ``reasoning_content`` and ``content``.
+
+    The Beam checkpoints write their reply as channel messages after the chat
+    template's bare ``<|start|>assistant`` generation prefix::
+
+        <|channel|>analysis<|message|>...<|end|><|start|>assistant<|channel|>final<|message|>...<|return|>
+
+    Most delimiters are ordinary vocabulary tokens, but the tokenizer config
+    declares ``<|return|>`` as EOS, so Transformers treats it as special.
+    Decoding with ``skip_special_tokens=False`` preserves this terminator so
+    the parser can enter its completed state. Analysis bodies go to
+    ``reasoning_content`` and final bodies to ``content``; every
+    header and terminator is dropped. Inside a body, header markers are literal
+    text; only <|end|>, <|return|>, and <|call|> terminate the body.
+    A reply without channel headers is final
+    text. Ordinary text before the first header is also final text. Parsing
+    is incremental: a possible delimiter split across stream
+    chunks is held back until it is resolved, and ``finish`` releases a held
+    tail that is ordinary text. ``parse`` runs the same machine over a whole
+    reply, so streamed and non-streamed fields agree. Tool calls are not
+    supported; a message on any other channel is ignored.
+    """
+
+    # Ending an analysis message does not open a final message in Beam Harmony.
+    supports_thinking_budget = False
+    needs_raw_special_tokens = True
+    reasoning_start = _BEAM_CHANNEL + _BEAM_ANALYSIS + _BEAM_MESSAGE
+    reasoning_end = _BEAM_END
+
+    def __init__(self,
+                 *,
+                 chat_template_kwargs: Optional[dict[str, Any]] = None) -> None:
+        super().__init__(chat_template_kwargs=chat_template_kwargs)
+        self._reset()
+
+    def _reset(self) -> None:
+        self._state = _BEAM_HEADER
+        self._channel: Optional[str] = None
+        self._header: list[str] = []
+        self._buffer = ""
+        self._saw_header = False
+
+    def _emit(self, text: str, out: _BeamOutput) -> None:
+        if not text:
+            return
+        if self._channel == _BEAM_ANALYSIS:
+            out.reasoning.append(text)
+        elif self._channel == _BEAM_FINAL or (self._channel is None
+                                              and not self._saw_header):
+            out.content.append(text)
+
+    def _feed(self, text: str) -> ReasoningParserResult:
+        out = _BeamOutput(content=[], reasoning=[])
+        data = self._buffer + text
+        self._buffer = ""
+        cursor = 0
+        while cursor < len(data) and self._state != _BEAM_DONE:
+            in_body = self._state == _BEAM_BODY
+            markers = _BEAM_BODY_TERMINATORS if in_body else _BEAM_TAGS
+            pattern = _BEAM_BODY_PATTERN if in_body else _BEAM_TAG_PATTERN
+            # Search forward without rescanning or copying the unconsumed suffix.
+            match = pattern.search(data, cursor)
+            if match is None:
+                tail = data[cursor:]
+                hold = _trailing_partial_marker(tail, *markers)
+                chunk = tail[:len(tail) - hold]
+                self._buffer = tail[len(tail) - hold:]
+                tag = None
+            else:
+                chunk = data[cursor:match.start()]
+                cursor = match.end()
+                tag = match.group()
+            if in_body:
+                self._emit(chunk, out)
+            elif self._state == _BEAM_HEADER:
+                if self._header or self._saw_header:
+                    if chunk:
+                        self._header.append(chunk)
+                else:
+                    # Text before any header: a reply without channels is
+                    # final text.
+                    self._emit(chunk, out)
+            if tag is None:
+                break
+            if tag == _BEAM_CHANNEL:
+                self._state, self._header, self._saw_header = _BEAM_HEADER, [], True
+            elif tag == _BEAM_MESSAGE:
+                if self._state == _BEAM_HEADER:
+                    self._channel = "".join(self._header).split(
+                        _BEAM_CONSTRAIN)[0].strip().split(" ")[0] or None
+                    self._header = []
+                self._state = _BEAM_BODY
+            elif tag == _BEAM_CONSTRAIN:
+                self._header.append(_BEAM_CONSTRAIN)
+            elif tag in (_BEAM_END, _BEAM_START):
+                self._state, self._channel, self._header = _BEAM_BETWEEN_MESSAGES, None, []
+            elif tag in (_BEAM_RETURN, _BEAM_CALL):
+                self._state, self._channel = _BEAM_DONE, None
+        return out.result()
+
+    def finish(self) -> ReasoningParserResult:
+        held, self._buffer = self._buffer, ""
+        out = _BeamOutput(content=[], reasoning=[])
+        if self._state == _BEAM_BODY and held:
+            self._emit(held, out)
+        elif (self._state == _BEAM_HEADER and not self._saw_header
+              and not self._header and held):
+            self._emit(held, out)
+        return out.result()
+
+
+@register_reasoning_parser("kimi_k31")
+class KimiK31ReasoningParser(KimiK3ReasoningParser):
+    """Kimi K3's parser; Kimi K3.1's chat template ends the generation prompt inside the think
+    channel when thinking is on and inside the response channel when it is off, so the mode is
+    read off the rendered prompt."""
+
+    resolves_thinking_from_prompt = True
+    reasoning_start = "<|open|>think<|sep|>"
+    reasoning_end = "<|close|>think<|sep|>"
+
+    @classmethod
+    def resolve_unmarked_prompt(cls, tail: str) -> Optional[bool]:
+        """A prompt that opens the response channel has thinking off."""
+        return False if tail.endswith(cls.OPEN + "response" + cls.SEP) else None
+
+
 # Model-specific parsers live in tensorrt_llm.llmapi.reasoning; importing a
 # module runs its register_reasoning_parser decorators. It is imported by
 # module rather than by name: a model module imported first imports this one,
@@ -1401,6 +1773,9 @@ class KimiK3ReasoningParser(BaseReasoningParser):
 # class it has not defined yet. The classes are re-exported lazily below so
 # callers can import every parser from this module.
 _MODEL_REASONING_PARSERS = {
+    "InklingReasoningParser": "tensorrt_llm.llmapi.reasoning.inkling",
+    "MistralLarge4ReasoningParser":
+    "tensorrt_llm.llmapi.reasoning.mistral_large_4",
     "MuseSparkReasoningParser": "tensorrt_llm.llmapi.reasoning.musespark",
 }
 for _module in set(_MODEL_REASONING_PARSERS.values()):

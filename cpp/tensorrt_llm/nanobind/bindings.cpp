@@ -26,16 +26,23 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/unique_ptr.h>
 
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include <torch/extension.h>
 #include <vector>
 
+#include "engineWire.h"
 #include "tensorrt_llm/batch_manager/peftCacheManagerConfig.h"
 #include "tensorrt_llm/common/cudaArchitectures.h"
+#include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/quantization.h"
+#if defined(TORCH_CUDA)
+#include "tensorrt_llm/common/profiler.h"
+#endif
 #include "tensorrt_llm/common/tllmDataType.h"
 #include "tensorrt_llm/kernels/gptKernels.h"
 #include "tensorrt_llm/kernels/mlaKernels.h"
-#include "tensorrt_llm/kernels/moe/communication/moeAlltoAllCftSupport.h"
 #include "tensorrt_llm/nanobind/batch_manager/algorithms.h"
 #include "tensorrt_llm/nanobind/batch_manager/bindings.h"
 #include "tensorrt_llm/nanobind/batch_manager/cacheTransceiver.h"
@@ -44,6 +51,7 @@
 #include "tensorrt_llm/nanobind/batch_manager/kvCacheManagerV2.h"
 #include "tensorrt_llm/nanobind/batch_manager/kvCacheManagerV2Utils.h"
 #include "tensorrt_llm/nanobind/common/tllmExceptions.h"
+#include "tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.h"
 #include "tensorrt_llm/nanobind/executor/bindings.h"
 #include "tensorrt_llm/nanobind/kvCacheCompression/bindings.h"
 #include "tensorrt_llm/nanobind/process_group/bindings.h"
@@ -77,8 +85,33 @@ using OptVec = std::optional<std::vector<T>>;
 #error "TRTLLM_NB_MODULE must be defined"
 #endif
 
+//! Initialize runtime bindings and report profiler selection diagnostics without requiring a CUDA device.
 NB_MODULE(TRTLLM_NB_MODULE, m)
 {
+#if defined(TORCH_CUDA)
+    // Native Logger rank filtering may query CUDA before any device is available.
+    auto const diagnostic = tc::initializeProfilerRegions();
+    if (diagnostic)
+    {
+        std::fprintf(stderr, "TensorRT-LLM profiler warning: %s\n", diagnostic->c_str());
+    }
+    if (char const* selection = std::getenv("TLLM_PROFILE_CUSTOM_REGIONS"); !diagnostic && selection != nullptr
+        && std::string_view{selection}.find_first_not_of(" \t\r\n") != std::string_view::npos)
+    {
+        //! Explain an explicitly selected but unavailable native probe without constructing Logger.
+        auto warnUnavailable = [](tc::ProfilerRegion region, bool available, char const* name, char const* option)
+        {
+            if (!available && tc::customRegionEnabled(region))
+            {
+                std::fprintf(stderr,
+                    "TensorRT-LLM profiler warning: TLLM_PROFILE_CUSTOM_REGIONS selects %s, "
+                    "but this build omits its probes (%s=OFF)\n",
+                    name, option);
+            }
+        };
+        warnUnavailable(tc::ProfilerRegion::kNccl, TRTLLM_ENABLE_NCCL_PROFILING != 0, "nccl", "ENABLE_NCCL_PROFILING");
+    }
+#endif
     m.doc() = "TensorRT LLM Python bindings for C++ runtime";
     nb::set_leak_warnings(false);
 
@@ -171,7 +204,7 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto buildInfo = m.def_submodule("BuildInfo");
     buildInfo.attr("ENABLE_MULTI_DEVICE") = nb::int_(ENABLE_MULTI_DEVICE);
-    buildInfo.attr("CFT_COUNTED_WRITES") = nb::bool_(static_cast<bool>(TLLM_CFT_HAS_CUDA_13_4_SUPPORT));
+    buildInfo.attr("ENABLE_NCCL_PROFILING") = nb::bool_(TRTLLM_ENABLE_NCCL_PROFILING);
 
     auto const toTuple = [](std::vector<int> const& architectures)
     {
@@ -533,6 +566,13 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto mSuffixAutomaton = mInternal.def_submodule("suffix_automaton", "Suffix automaton internal bindings");
     tensorrt_llm::nanobind::suffix_automaton::initBindings(mSuffixAutomaton);
+
+    auto mEngineWire = mInternal.def_submodule("engine_wire", "Native codec of the trtllm.engine.v1 wire");
+    tensorrt_llm::nanobind::engine_wire::initBindings(mEngineWire);
+
+    auto mCsa2HostPrep
+        = mInternal.def_submodule("csa2_host_prep", "CSA2 and forward host preparation internal bindings");
+    tensorrt_llm::nanobind::csa2_host_prep::initBindings(mCsa2HostPrep);
 
     // NVLS allocators
     nb::class_<tr::IpcNvlsHandle>(m, "IpcNvlsHandle")

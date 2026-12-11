@@ -22,10 +22,21 @@
 
 #include "bounceTestNixlNode.h"
 
+#include "tensorrt_llm/runtime/cudaStream.h"
+
 #include <gtest/gtest.h>
 
+#include <cuda.h>
+
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
 namespace kvc = tensorrt_llm::executor::kv_cache;
 namespace b = tensorrt_llm::executor::kv_cache::bounce;
@@ -239,3 +250,292 @@ TEST(BounceTransport, SenderArenaBackpressureParksCredits)
     // the granted credits must park and retry.
     runTransfer("btPark", /*nDescs=*/32, /*descBytes=*/4096, small, big, /*seed=*/11);
 }
+
+namespace
+{
+// Two nodes (A sends, B receives) sized like the many-small-descriptor KV pattern, plus a
+// non-blocking stream standing in for the receiver's forward stream.
+struct OrderFixture
+{
+    std::unique_ptr<bounce_test::Node> A;
+    std::unique_ptr<bounce_test::Node> B;
+    cudaStream_t stream{nullptr};
+
+    ~OrderFixture()
+    {
+        if (A)
+        {
+            A->tx->shutdown();
+        }
+        if (B)
+        {
+            B->tx->shutdown();
+        }
+        if (stream != nullptr)
+        {
+            cudaStreamDestroy(stream);
+        }
+    }
+};
+
+constexpr std::uint32_t kOrderDescs = 1200; // above the default min_descriptor_count admission gate
+constexpr std::uint32_t kOrderDescBytes = 256;
+
+b::BounceConfig orderTestConfig()
+{
+    b::BounceConfig cfg;
+    cfg.maxChunkSizeBytes = 64 << 10;
+    cfg.maxInflightChunksPerRequest = 4;
+    cfg.scatterWorkerCount = 2;
+    cfg.arenaAllocationGranularityBytes = 256;
+    cfg.arenaSizeBytes = 4ULL << 20;
+    cfg.scatterOnOrderStream = true;
+    return cfg;
+}
+
+// Returns false when CUDA or NIXL is unavailable.
+bool makeOrderFixture(OrderFixture& f, std::string const& tag)
+{
+    if (!bounce_test::hasCuda())
+    {
+        return false;
+    }
+    auto const cfg = orderTestConfig();
+    std::size_t const maxDescs = std::max<std::size_t>(1024ULL, cfg.maxChunkSizeBytes / 256ULL);
+    f.A = bounce_test::makeNode(tag + "A", cfg, maxDescs);
+    f.B = bounce_test::makeNode(tag + "B", cfg, maxDescs);
+    if (!f.A || !f.B)
+    {
+        return false;
+    }
+    bounce_test::wirePair(*f.A, *f.B);
+    // One transfer first, so lazy transport setup (connections, registration caches) is done.
+    auto warm = bounce_test::makeXferBufs(64, kOrderDescBytes, /*seed=*/3);
+    auto warmFut = f.A->tx->submit(warm.srcDescs, warm.dstDescs, f.B->name);
+    bool const warmOk = warmFut.wait_for(std::chrono::seconds(30)) == std::future_status::ready
+        && warmFut.get().state == kvc::TransferState::kSUCCESS;
+    if (!warmOk)
+    {
+        // Drain the warm-up transfer still in flight before its buffers are freed.
+        f.A->tx->shutdown();
+        f.B->tx->shutdown();
+    }
+    bounce_test::freeXferBufs(warm);
+    EXPECT_TRUE(warmOk) << "warm-up transfer failed";
+    return warmOk && cudaStreamCreateWithFlags(&f.stream, cudaStreamNonBlocking) == cudaSuccess;
+}
+
+// Submits one transfer of kOrderDescs descriptors and checks it completes byte-exact.
+void transferExact(OrderFixture& f, std::uint32_t seed)
+{
+    auto bufs = bounce_test::makeXferBufs(kOrderDescs, kOrderDescBytes, seed);
+    auto fut = f.A->tx->submit(bufs.srcDescs, bufs.dstDescs, f.B->name);
+    ASSERT_EQ(fut.wait_for(std::chrono::seconds(30)), std::future_status::ready) << "transfer hung";
+    EXPECT_EQ(fut.get().state, kvc::TransferState::kSUCCESS);
+    EXPECT_TRUE(bounce_test::verifyXferBufs(bufs)) << "byte mismatch";
+    bounce_test::freeXferBufs(bufs);
+}
+
+// Submits one transfer while the order stream is being captured and checks that the captured graph
+// holds only the test's own node and the data is exact.
+void transferExactWhileCapturing(OrderFixture& f, std::uint32_t seed)
+{
+    auto bufs = bounce_test::makeXferBufs(kOrderDescs, kOrderDescBytes, seed);
+    void* scratch = nullptr;
+    ASSERT_EQ(cudaMalloc(&scratch, 256), cudaSuccess);
+    ASSERT_EQ(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(scratch, 0, 256, f.stream), cudaSuccess); // the test's one captured node
+    auto fut = f.A->tx->submit(bufs.srcDescs, bufs.dstDescs, f.B->name);
+    auto const status = fut.wait_for(std::chrono::seconds(30));
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(f.stream, &graph), cudaSuccess);
+    ASSERT_EQ(status, std::future_status::ready) << "transfer hung";
+    std::size_t numNodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &numNodes), cudaSuccess);
+    EXPECT_EQ(numNodes, 1u) << "a scatter was captured into the graph";
+    cudaGraphDestroy(graph);
+    EXPECT_EQ(fut.get().state, kvc::TransferState::kSUCCESS);
+    EXPECT_TRUE(bounce_test::verifyXferBufs(bufs)) << "byte mismatch";
+    cudaFree(scratch);
+    bounce_test::freeXferBufs(bufs);
+}
+
+} // namespace
+
+// With an order stream registered, the receive scatter is enqueued on it (behind the receiver's forward) and the
+// transfer completes byte-exact. While that stream is being captured, scatters fall back to the private copy streams:
+// nothing is captured into the graph, and the transfer neither hangs nor corrupts the destination.
+TEST(BounceTransport, ScatterOnRegisteredOrderStream)
+{
+    OrderFixture f;
+    if (!makeOrderFixture(f, "btOrd"))
+    {
+        GTEST_SKIP() << "CUDA or NIXL agent/backend unavailable";
+    }
+    ASSERT_TRUE(f.B->tx->setScatterOrderStream(f.stream));
+    transferExact(f, /*seed=*/11);
+    auto const ordered = f.B->tx->orderedScatterCount();
+    EXPECT_GT(ordered, 0u);
+    transferExactWhileCapturing(f, /*seed=*/14);
+    EXPECT_EQ(f.B->tx->orderedScatterCount(), ordered);
+}
+
+namespace
+{
+// A device-side wait keeps legacy work pending without occupying an SM. Release before joining
+// transport workers or freeing CUDA allocations, including when an ASSERT returns from the test.
+class LegacyDefaultGate
+{
+public:
+    LegacyDefaultGate() = default;
+    LegacyDefaultGate(LegacyDefaultGate const&) = delete;
+    LegacyDefaultGate& operator=(LegacyDefaultGate const&) = delete;
+
+    void hold()
+    {
+        ASSERT_EQ(cudaHostAlloc(&mFlag, sizeof(*mFlag), cudaHostAllocMapped), cudaSuccess);
+        *mFlag = 0;
+        void* deviceFlag = nullptr;
+        ASSERT_EQ(cudaHostGetDevicePointer(&deviceFlag, mFlag, 0), cudaSuccess);
+        ASSERT_EQ(cudaEventCreateWithFlags(&mDone, cudaEventDisableTiming), cudaSuccess);
+        // Materialize the event before the gate so first-record setup cannot synchronize the hold.
+        ASSERT_EQ(cudaEventRecord(mDone, cudaStreamLegacy), cudaSuccess);
+        ASSERT_EQ(cudaEventSynchronize(mDone), cudaSuccess);
+        mWatchdog = std::thread(
+            [this]
+            {
+                std::unique_lock<std::mutex> lock(mMutex);
+                if (!mReleased.wait_for(lock, std::chrono::seconds(120), [this] { return mRelease; }))
+                {
+                    mWatchdogFired.store(true);
+                    *static_cast<std::uint32_t volatile*>(mFlag) = 1;
+                }
+            });
+        ASSERT_EQ(cuStreamWaitValue32(
+                      CU_STREAM_LEGACY, reinterpret_cast<CUdeviceptr>(deviceFlag), 1, CU_STREAM_WAIT_VALUE_GEQ),
+            CUDA_SUCCESS);
+        mHeld = true;
+        ASSERT_EQ(cudaEventRecord(mDone, cudaStreamLegacy), cudaSuccess);
+        expectPending();
+    }
+
+    void expectPending() const
+    {
+        EXPECT_FALSE(mWatchdogFired.load()) << "cleanup watchdog released unrelated legacy work";
+        EXPECT_EQ(cudaEventQuery(mDone), cudaErrorNotReady) << "unrelated legacy work completed";
+    }
+
+    ~LegacyDefaultGate()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (mFlag)
+            {
+                *static_cast<std::uint32_t volatile*>(mFlag) = 1;
+            }
+            mRelease = true;
+        }
+        mReleased.notify_one();
+        if (mWatchdog.joinable())
+        {
+            mWatchdog.join();
+        }
+        // The mapped flag must stay alive until the device wait has retired.
+        if (mHeld)
+        {
+            EXPECT_EQ(cudaStreamSynchronize(cudaStreamLegacy), cudaSuccess);
+        }
+        if (mDone)
+        {
+            EXPECT_EQ(cudaEventDestroy(mDone), cudaSuccess);
+        }
+        if (mFlag)
+        {
+            EXPECT_EQ(cudaFreeHost(mFlag), cudaSuccess);
+        }
+        EXPECT_FALSE(mWatchdogFired.load()) << "cleanup watchdog released unrelated legacy work";
+    }
+
+private:
+    std::uint32_t* mFlag{nullptr};
+    cudaEvent_t mDone{};
+    bool mHeld{false};
+    bool mRelease{false};
+    std::atomic<bool> mWatchdogFired{false};
+    std::mutex mMutex;
+    std::condition_variable mReleased;
+    std::thread mWatchdog;
+};
+
+class BounceStreamDependencies : public ::testing::TestWithParam<std::uint32_t>
+{
+};
+} // namespace
+
+TEST_P(BounceStreamDependencies, RoundTripSettlesWhileUnrelatedLegacyWorkIsPending)
+{
+    if (!bounce_test::hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    b::BounceConfig cfg;
+    cfg.arenaSizeBytes = 1ULL << 20;
+    cfg.maxChunkSizeBytes = 4096;
+    cfg.arenaAllocationGranularityBytes = 256;
+    cfg.maxInflightChunksPerRequest = 2;
+    cfg.scatterWorkerCount = 1;
+    auto const freeBuffers = [](bounce_test::XferBufs* buffers)
+    {
+        bounce_test::freeXferBufs(*buffers);
+        delete buffers;
+    };
+    using Buffers = std::unique_ptr<bounce_test::XferBufs, decltype(freeBuffers)>;
+    // Separate buffers and payloads ensure the warmup cannot satisfy the gated transfer's check.
+    Buffers warmup(new bounce_test::XferBufs(bounce_test::makeXferBufs(4, GetParam(), 1)), freeBuffers);
+    Buffers payload(new bounce_test::XferBufs(bounce_test::makeXferBufs(4, GetParam(), 2)), freeBuffers);
+    std::unique_ptr<void, decltype(&cudaFreeHost)> readback(nullptr, cudaFreeHost);
+    void* pinned = nullptr;
+    ASSERT_EQ(cudaHostAlloc(&pinned, payload->total, cudaHostAllocDefault), cudaSuccess);
+    readback.reset(pinned);
+    tensorrt_llm::runtime::CudaStream reader(cudaStreamNonBlocking);
+
+    // Destroy the transports before their buffers on every return, including timeout failures.
+    auto sender = bounce_test::makeNode("btStreamSender", cfg, 1024);
+    auto receiver = bounce_test::makeNode("btStreamReceiver", cfg, 1024);
+    // The H100 executor_bounce CI group requires the real NIXL tier; losing its backend must fail.
+    ASSERT_NE(sender, nullptr) << "NIXL agent/backend unavailable";
+    ASSERT_NE(receiver, nullptr) << "NIXL agent/backend unavailable";
+    bounce_test::wirePair(*sender, *receiver);
+
+    auto warmupDone = sender->tx->submit(warmup->srcDescs, warmup->dstDescs, receiver->name);
+    ASSERT_EQ(warmupDone.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    ASSERT_EQ(warmupDone.get().state, kvc::TransferState::kSUCCESS);
+    ASSERT_EQ(
+        cudaMemcpyAsync(readback.get(), warmup->dst, warmup->total, cudaMemcpyDeviceToHost, reader.get()), cudaSuccess);
+    reader.synchronize();
+
+    // Declared last: fatal assertions release the gate before other CUDA resources are destroyed.
+    LegacyDefaultGate gate;
+    gate.hold();
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    auto done = sender->tx->submit(payload->srcDescs, payload->dstDescs, receiver->name);
+    ASSERT_EQ(done.wait_for(std::chrono::seconds(30)), std::future_status::ready) << "bounce transfer hung";
+    ASSERT_EQ(done.get().state, kvc::TransferState::kSUCCESS);
+    gate.expectPending();
+    ASSERT_EQ(cudaMemcpyAsync(readback.get(), payload->dst, payload->total, cudaMemcpyDeviceToHost, reader.get()),
+        cudaSuccess);
+    reader.synchronize();
+    gate.expectPending();
+    auto const* actual = static_cast<unsigned char const*>(readback.get());
+    for (std::uint32_t fragment = 0; fragment < payload->nDescs; ++fragment)
+    {
+        for (std::uint32_t byte = 0; byte < payload->descBytes; ++byte)
+        {
+            ASSERT_EQ(actual[payload->off[fragment] + byte], bounce_test::patSeed(2, fragment, byte))
+                << "fragment=" << fragment << " byte=" << byte;
+        }
+    }
+    gate.expectPending();
+}
+
+INSTANTIATE_TEST_SUITE_P(AlignedAndUnaligned, BounceStreamDependencies, ::testing::Values(32U, 19U));

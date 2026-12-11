@@ -33,28 +33,14 @@ withCredentials([string(credentialsId: 'default-llm-repo', variable: 'DEFAULT_LL
 ARTIFACT_PATH = env.artifactPath ? env.artifactPath : "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/${BUILD_NUMBER}"
 UPLOAD_PATH = env.uploadPath ? env.uploadPath : "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/${BUILD_NUMBER}"
 
-// Build artifacts (build_info.txt, packaged builds, waive_list/) are published to the
-// primary location and read from it first; LLM_ARTIFACTS_PRIMARY ("aws", the default, or "urm")
-// selects it. Reads fall back to the other location only when a file is absent. This job reads
-// packaged builds with jenkins/scripts/fetch_build_artifact.sh, which maps the legacy paths above.
-
-// The primary location a parent pipeline passed in globalVars, which this job uses instead of its
-// own controller's LLM_ARTIFACTS_PRIMARY. Empty when the job was started on its own.
-LLM_ARTIFACTS_PRIMARY_FROM_PARENT = ""
-
-def llmArtifactsPrimary()
-{
-    def primary = LLM_ARTIFACTS_PRIMARY_FROM_PARENT ?: env.LLM_ARTIFACTS_PRIMARY ?: "aws"
-    if (!(primary in ["aws", "urm"])) {
-        error("LLM_ARTIFACTS_PRIMARY must be 'aws' or 'urm', not '${primary}'")
-    }
-    return primary
-}
+// Everything under llm-artifacts/ is published to and read from artifactory.nvidia.com alone, the
+// location that the shared library names "aws". This job reads packaged builds with
+// jenkins/scripts/fetch_build_artifact.sh, which maps the legacy paths above to that location.
 
 // Credential with which the read helper reads packaged builds on artifactory.nvidia.com: the
-// publishing credential, the one the pipelines publish build artifacts with. Image pushes also
-// use it.
-LLM_ARTIFACTS_CREDENTIALS_ID = "aws-artifactory-credentials"
+// publishing credential, the one the pipelines publish build artifacts with and that
+// trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc. Image pushes also use it.
+LLM_ARTIFACTS_CREDENTIALS_ID = trtllm_utils.llmArtifactsLocation("aws").credential
 
 // Exit codes of jenkins/scripts/fetch_build_artifact.sh that this pipeline acts on, by the
 // names the helper gives them. tests/unittest/scripts/test_fetch_build_artifact.py checks
@@ -130,8 +116,6 @@ def BOLT_PROFILE_REF = "bolt_profile_ref"
 @Field
 def BOLT_PROFILE_BRANCH = "bolt_profile_branch"
 @Field
-def LLM_ARTIFACTS_PRIMARY_KEY = "llm_artifacts_primary"
-@Field
 def TRTLLM_RELEASE_REPO = "TRTLLM_RELEASE_REPO"
 def globalVars = [
     (GITHUB_PR_API_URL): null,
@@ -146,9 +130,6 @@ def globalVars = [
     // without saying so.
     (BOLT_PROFILE_REF): "",
     (BOLT_PROFILE_BRANCH): "",
-    // Pre-declared so updateMapWithJson() populates it from the parent (see
-    // LLM_ARTIFACTS_PRIMARY_FROM_PARENT).
-    (LLM_ARTIFACTS_PRIMARY_KEY): "",
     // Release scripts repository as [url: ..., commit: ...], resolved by L0_MergeRequest.
     (TRTLLM_RELEASE_REPO): null,
 ]
@@ -156,7 +137,7 @@ def globalVars = [
 @Field
 def imageKeyToTag = [:]
 
-def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false)
+def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false, stageName = null)
 {
     def targetCould = "kubernetes-cpu"
     def containerConfig = ""
@@ -166,8 +147,10 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false)
                   kubernetes.io/os: linux
                   kubernetes.io/arch: ${arch}"""
 
-    def archSuffix = arch == "arm64" ? "arm" : "amd"
-    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/custom_jnlp_images_${archSuffix}_linux:jdk17"
+    def jnlpImageName = arch == "arm64" ?
+        "custom_jnlp_images_arm_linux:jdk17" :
+        "custom_jnlp_images_amd_linux:jdk17-java4shell-fix"
+    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/${jnlpImageName}"
 
     switch(type)
     {
@@ -218,15 +201,6 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false)
                   persistentVolumeClaim:
                     claimName: sw-tensorrt-pvc
     """
-    if (arch == "arm64") {
-        // PVC mount isn't supported on aarch64 platform. Use NFS as a WAR.
-        pvcVolume = """
-                - name: sw-tensorrt-pvc
-                  nfs:
-                    server: 10.117.145.13
-                    path: /vol/scratch1/scratch.svc_tensorrt_blossom
-        """
-    }
     def nodeLabelPrefix = "cpu"
     def jobName = "llm-build-images"
     def nodeLabel = trtllm_utils.generateNodeLabel(nodeLabelPrefix, jobName)
@@ -265,26 +239,9 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false)
         """.stripIndent(),
     ]
 
-    return podConfig
+    return ciNodePolicy.apply(podConfig, [pipeline: "BuildDockerImage", stage: stageName])
 }
 
-
-// Writes a netrc for LLM_ARTIFACTS_CREDENTIALS_ID, readable only by its owner, to netrcPath
-// for jenkins/scripts/fetch_build_artifact.sh. Callers put it under pwd(tmp: true), outside the
-// source tree and any docker build context, and remove it in a finally block.
-def writeArtifactoryNetrc(String netrcPath)
-{
-    withCredentials([usernamePassword(credentialsId: LLM_ARTIFACTS_CREDENTIALS_ID,
-            usernameVariable: 'ARTIFACTORY_USER', passwordVariable: 'ARTIFACTORY_PASSWORD')]) {
-        withEnv(["ARTIFACTORY_NETRC=${netrcPath}"]) {
-            sh(label: "Write Artifactory netrc", script: '''
-                set +x
-                umask 077
-                printf 'machine artifactory.nvidia.com login %s password %s\\n' "$ARTIFACTORY_USER" "$ARTIFACTORY_PASSWORD" > "$ARTIFACTORY_NETRC"
-            ''')
-        }
-    }
-}
 
 
 def prepareWheelFromBuildStage(dockerfileStage, arch) {
@@ -402,8 +359,10 @@ def mayRetryWithoutBuildStageWheel(arch) {
 //
 // The bundle is arch-specific (only aarch64-linux-gnu today) but baked into every
 // variant by design -- on x86 the files are inert until an x86/merged bundle
-// exists. Fetched via anonymous curl (artifactory.sh pull-latest) WITH RETRIES, so
-// a transient miss isn't mistaken for "no bundle".
+// exists. Fetched with artifactory.sh pull-latest, which reads through
+// jenkins/scripts/fetch_build_artifact.sh with the netrc bound here. The helper
+// retries a transient failure itself and tells "nothing promoted" apart from "the
+// store could not be read", so a transient miss isn't mistaken for "no bundle".
 def overlayBoltBundle(pairs, arch, action) {
     if (!pairs) { return }
     def triple = "aarch64-linux-gnu"
@@ -429,10 +388,16 @@ def overlayBoltBundle(pairs, arch, action) {
         .findAll { it }
         .unique()
 
-    // 1) Try each candidate branch in order (with retries per branch so a transient
-    //    network/Artifactory blip isn't misread as "no bundle"). Verify non-empty
-    //    (manifest + >=1 profile) so "pulled but empty" is not accepted. First hit wins.
+    // 1) Try each candidate branch in order. Verify non-empty (manifest + >=1 profile)
+    //    so "pulled but empty" is not accepted. First hit wins.
+    //    Exit codes (artifactory.sh pull-latest): 3 = nothing promoted for the branch,
+    //    so the next candidate is tried at once; 4 = the profile store could not be
+    //    read after the read helper's own retries, which says nothing about what is
+    //    promoted, so the walk stops. Anything else is retried per branch.
     def haveBundle = false
+    def storeUnreadable = false
+    // The candidates that were asked: the walk stops early at a store that cannot be read.
+    def triedBranches = []
     def branch = null
     // The overlay is a consumer like any other, so it takes the pipeline's pin
     // rather than resolving `latest` when it happens to run. Without this the
@@ -444,38 +409,68 @@ def overlayBoltBundle(pairs, arch, action) {
         candidates = [BOLT_PINNED_BRANCH]
         echo "[BOLT] overlay pinned to bundle ${BOLT_PINNED_REF} on ${BOLT_PINNED_BRANCH}"
     }
-    for (cand in candidates) {
-        for (int attempt = 1; attempt <= 3 && !haveBundle; attempt++) {
-            def rc = sh(script: """
-                rm -rf ${ctxDir} && mkdir -p ${ctxDir}/${bundleSub} && \
-                export BOLT_PROFILE_REF='${BOLT_PINNED_REF}' && \
-                cd ${LLM_ROOT} && bash scripts/bolt/internal/artifactory.sh pull-latest ${cand} ${triple} ${ctxDir}/${bundleSub}
-            """, returnStatus: true)
-            if (rc == 0) {
-                def ok = sh(script: """
-                    test -f ${ctxDir}/${bundleSub}/manifest.json && \
-                    test -n "\$(find ${ctxDir}/${bundleSub} -type f \\( -name '*.yaml' -o -name '*.fdata' \\) 2>/dev/null | head -1)"
-                """, returnStatus: true)
-                if (ok == 0) { haveBundle = true; branch = cand; break }
-                echo "[BOLT] bundle for ${cand}/${triple} pulled but empty/invalid (attempt ${attempt})"
-            } else {
-                echo "[BOLT] pull-latest ${cand}/${triple} failed (attempt ${attempt}, rc=${rc})"
+    // The netrc sits under pwd(tmp: true), outside the source tree and the overlay's
+    // build context, and exists only around the reads.
+    def netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
+    try {
+        trtllm_utils.writeArtifactoryNetrc(netrcPath)
+        withEnv([
+            "ARTIFACTORY_NETRC=${netrcPath}",
+            "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",
+        ]) {
+            for (cand in candidates) {
+                triedBranches << cand
+                for (int attempt = 1; attempt <= 3 && !haveBundle; attempt++) {
+                    def rc = sh(script: """
+                        rm -rf ${ctxDir} && mkdir -p ${ctxDir}/${bundleSub} && \
+                        export BOLT_PROFILE_REF='${BOLT_PINNED_REF}' && \
+                        cd ${LLM_ROOT} && bash scripts/bolt/internal/artifactory.sh pull-latest ${cand} ${triple} ${ctxDir}/${bundleSub}
+                    """, returnStatus: true)
+                    if (rc == 0) {
+                        def ok = sh(script: """
+                            test -f ${ctxDir}/${bundleSub}/manifest.json && \
+                            test -n "\$(find ${ctxDir}/${bundleSub} -type f \\( -name '*.yaml' -o -name '*.fdata' \\) 2>/dev/null | head -1)"
+                        """, returnStatus: true)
+                        if (ok == 0) { haveBundle = true; branch = cand; break }
+                        echo "[BOLT] bundle for ${cand}/${triple} pulled but empty/invalid (attempt ${attempt})"
+                    } else if (rc == 3) {
+                        echo "[BOLT] nothing promoted for ${cand}/${triple}"
+                        break
+                    } else if (rc == 4) {
+                        echo "[BOLT] the profile store could not be read for ${cand}/${triple} (see the message of artifactory.sh above)"
+                        storeUnreadable = true
+                        break
+                    } else {
+                        echo "[BOLT] pull-latest ${cand}/${triple} failed (attempt ${attempt}, rc=${rc})"
+                    }
+                }
+                if (haveBundle || storeUnreadable) { break }
+                echo "[BOLT] no usable bundle for ${cand}/${triple}; trying next candidate branch"
             }
         }
-        if (haveBundle) { break }
-        echo "[BOLT] no usable bundle for ${cand}/${triple}; trying next candidate branch"
+    } finally {
+        sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}'")
     }
 
-    // 2) No usable bundle from ANY candidate: fail-closed when required, else retag
-    //    raw -> canonical (so a canonical image still exists; expected pre-enable /
-    //    when BOLT off / dev-PR with no promoted profiles anywhere).
+    // 2) No usable bundle from ANY candidate, or a store that could not be read:
+    //    fail-closed when required, else retag raw -> canonical (so a canonical image
+    //    still exists; expected pre-enable / when BOLT off / dev-PR with no promoted
+    //    profiles anywhere).
     if (!haveBundle) {
-        def tried = candidates.join(", ")
+        def tried = triedBranches.join(", ")
+        if (BOLT_PROFILES_REQUIRED && storeUnreadable) {
+            error("[BOLT] the profile store could not be read for ${triple} (tried branches: ${tried}) -- refusing to publish a profile-less canonical image " +
+                  "(the message of artifactory.sh above says why; set boltProfilesRequired=false to allow a plain canonical)")
+        }
         if (BOLT_PROFILES_REQUIRED) {
             error("[BOLT] required profile bundle missing for ${triple} (tried branches: ${tried}) -- refusing to publish a profile-less canonical image " +
                   "(promote a bundle via BoltProfileGen, or set boltProfilesRequired=false to allow a plain canonical)")
         }
-        echo "[BOLT] no bundle for ${triple} (tried: ${tried}); profiles not required -> canonical = plain build"
+        if (storeUnreadable) {
+            echo "[BOLT] the profile store could not be read for ${triple} (tried: ${tried}); profiles not required -> canonical = plain build"
+        } else {
+            echo "[BOLT] no bundle for ${triple} (tried: ${tried}); profiles not required -> canonical = plain build"
+        }
         pairs.each { p ->
             stage ("BOLT retag (no bundle) (${arch}): ${p.canon}") {
                 def retagCmd = "docker tag ${p.raw} ${p.canon}"
@@ -542,6 +537,10 @@ def buildImage(config, imageKeyToTag, versionOverride)
     }
 
     args += " GITHUB_MIRROR=https://urm.nvidia.com/artifactory/github-go-remote"
+    // Also reaches the dependent ngc-devel build (it shares `args`), where install_base.sh runs.
+    if (target == "ngc-release") {
+        args += " IS_NGC_RELEASE=1"
+    }
 
     stage (config.stageName) {
         // Step 1: Clone TRT-LLM source codes
@@ -558,7 +557,9 @@ def buildImage(config, imageKeyToTag, versionOverride)
         sh(label: "Validate Docker bridge MTU", script: "/usr/local/bin/dind-mtu validate")
         sh "pwd && ls -alh"
         sh "env | sort"
-        sh "apk add make git"
+        // curl and bash are for jenkins/scripts/fetch_build_artifact.sh, which reads the BOLT
+        // profile bundle.
+        sh "apk add make git curl bash"
         sh "git config --global --add safe.directory '*'"
     }
     // resourceLedger.withResource registers the docker-login lifecycle *before*
@@ -670,9 +671,8 @@ def buildImage(config, imageKeyToTag, versionOverride)
         def wheelNetrcPath = buildWheelArgs.trim() ? "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}" : ""
         try {
             if (wheelNetrcPath) {
-                def primary = llmArtifactsPrimary()
-                writeArtifactoryNetrc(wheelNetrcPath)
-                buildWheelArgs += " ARTIFACTORY_NETRC='${wheelNetrcPath}' LLM_ARTIFACTS_PRIMARY=${primary}" +
+                trtllm_utils.writeArtifactoryNetrc(wheelNetrcPath)
+                buildWheelArgs += " ARTIFACTORY_NETRC='${wheelNetrcPath}'" +
                     " ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}"
             }
             stage ("make ${target}_${action} (${arch})") {
@@ -784,8 +784,8 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
         internalReleaseSBSA: "Build Internal release (SBSA trtllm)",
         ciImageX86:          "Build CI Image (x86_64 tritondevel)",
         ciImageSBSA:         "Build CI Image (SBSA tritondevel)",
-        ciImageRockyPy310:   "Build CI Image (RockyLinux8 Python310)",
         ciImageRockyPy312:   "Build CI Image (RockyLinux8 Python312)",
+        ciImageRockyPy314:   "Build CI Image (RockyLinux8 Python314)",
         ciImageSBSAUbuntu:   "Build CI Image (SBSA Ubuntu24.04 Python312)",
         ngcReleaseX86:       "Build NGC devel And release (x86_64)",
         ngcReleaseSBSA:      "Build NGC devel And release (SBSA)",
@@ -810,15 +810,15 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
         (stageNames.ciImageSBSA): [
             arch: "arm64",
         ],
-        (stageNames.ciImageRockyPy310): [
-            target: "rockylinux8",
-            args: "PYTHON_VERSION=3.10.12",
-            postTag: "-py310",
-        ],
         (stageNames.ciImageRockyPy312): [
             target: "rockylinux8",
             args: "PYTHON_VERSION=3.12.3",
             postTag: "-py312",
+        ],
+        (stageNames.ciImageRockyPy314): [
+            target: "rockylinux8",
+            args: "PYTHON_VERSION=3.14.10",
+            postTag: "-py314",
         ],
         (stageNames.ciImageSBSAUbuntu): [
             arch: "arm64",
@@ -878,7 +878,10 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
         enabledStages += [stageNames.internalReleaseX86, stageNames.internalReleaseSBSA]
     }
     if (buildCiImage) {
-        enabledStages += [stageNames.ciImageX86, stageNames.ciImageSBSA, stageNames.ciImageSBSAUbuntu, stageNames.ciImageRockyPy310, stageNames.ciImageRockyPy312]
+        enabledStages += [
+            stageNames.ciImageX86, stageNames.ciImageSBSA, stageNames.ciImageSBSAUbuntu,
+            stageNames.ciImageRockyPy312, stageNames.ciImageRockyPy314,
+        ]
     }
     if (buildNgcRelease) {
         enabledStages += [stageNames.ngcReleaseX86, stageNames.ngcReleaseSBSA]
@@ -893,7 +896,7 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
                 config[defaultKey] = defaultValue
             }
         }
-        config.podConfig = createKubernetesPodConfig("build", config.arch, config.build_wheel)
+        config.podConfig = createKubernetesPodConfig("build", config.arch, config.build_wheel, key)
     }
     echo "Build configs:"
     println buildConfigs
@@ -1026,10 +1029,6 @@ pipeline {
                     sh "env | sort"
                     globalVars = trtllm_utils.updateMapWithJson(this, globalVars, env.globalVars, "globalVars")
                     globalVars[ACTION_INFO] = trtllm_utils.setupPipelineDescription(this, globalVars[ACTION_INFO])
-                    if (globalVars[LLM_ARTIFACTS_PRIMARY_KEY]) {
-                        LLM_ARTIFACTS_PRIMARY_FROM_PARENT = globalVars[LLM_ARTIFACTS_PRIMARY_KEY].toString()
-                        echo "Build artifacts: primary location ${llmArtifactsPrimary()}, passed by the parent pipeline"
-                    }
                 }
             }
         }
@@ -1047,7 +1046,7 @@ pipeline {
                     echo "imageKeyToTag is: ${imageKeyToTagJson}"
                     writeFile file: "imageKeyToTag.json", text: imageKeyToTagJson
                     archiveArtifacts artifacts: 'imageKeyToTag.json', fingerprint: true
-                    trtllm_utils.uploadArtifacts("imageKeyToTag.json", "${UPLOAD_PATH}/")
+                    trtllm_utils.uploadArtifacts("imageKeyToTag.json", trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/"), "aws")
                 }
             }
         }
@@ -1064,12 +1063,11 @@ pipeline {
                             // git for checkoutFile, curl for jenkins/scripts/fetch_build_artifact.sh
                             trtllm_utils.llmExecStepWithRetry(this, script: "apt-get update && apt-get install -y wget git curl")
 
-                            // The read helper from this run's commit looks for each file on the
-                            // primary location first; it needs a netrc for artifactory.nvidia.com.
+                            // The read helper from this run's commit looks for each file on
+                            // artifactory.nvidia.com; it needs a netrc for that host.
                             def helperDir = "${pwd(tmp: true)}/fetch-build-artifact"
                             trtllm_utils.checkoutFile(LLM_REPO, LLM_COMMIT_OR_BRANCH, "jenkins/scripts/fetch_build_artifact.sh", helperDir)
                             def helperPath = "${helperDir}/fetch_build_artifact.sh"
-                            def primary = llmArtifactsPrimary()
 
                             // Poll for build artifacts
                             def requiredFiles = [
@@ -1087,9 +1085,8 @@ pipeline {
 
                             def netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
                             try {
-                                writeArtifactoryNetrc(netrcPath)
+                                trtllm_utils.writeArtifactoryNetrc(netrcPath)
                                 withEnv([
-                                    "LLM_ARTIFACTS_PRIMARY=${primary}",
                                     "ARTIFACTORY_NETRC=${netrcPath}",
                                     "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",
                                 ]) {
@@ -1107,9 +1104,7 @@ pipeline {
 
                                             if (exitCode == FETCH_REJECTED) {
                                                 // The helper has printed which request was rejected and why.
-                                                error(primary == "aws" ?
-                                                    "Credential '${LLM_ARTIFACTS_CREDENTIALS_ID}' was rejected while checking for ${file}: its Artifactory access token needs renewal or lacks read permission on sw-tensorrt-llm-generic-local" :
-                                                    "urm rejected the anonymous request while checking for ${file}")
+                                                error("Credential '${LLM_ARTIFACTS_CREDENTIALS_ID}' was rejected while checking for ${file}: its Artifactory access token needs renewal or lacks read permission on sw-tensorrt-llm-generic-local")
                                             }
                                             if (!(exitCode in [0, FETCH_ABSENT, FETCH_TRANSFER_FAILED])) {
                                                 error "fetch_build_artifact.sh exited with ${exitCode} while checking for ${file}"
@@ -1151,7 +1146,6 @@ pipeline {
                 script {
                     catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
                         globalVars[IMAGE_KEY_TO_TAG] = imageKeyToTag
-                        globalVars[LLM_ARTIFACTS_PRIMARY_KEY] = llmArtifactsPrimary()
                         String globalVarsJson = writeJSON returnText: true, json: globalVars
                         def parameters = getCommonParameters()
                         parameters += [
