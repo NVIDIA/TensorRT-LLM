@@ -424,6 +424,8 @@ def slice_attached_embedding(
         return multimodal_data
     is_list = isinstance(embedding, (list, tuple))
     pieces = list(embedding) if is_list else [embedding]
+    if not pieces or not all(isinstance(piece, torch.Tensor) for piece in pieces):
+        return multimodal_data
     if len({piece.device for piece in pieces}) > 1:
         return multimodal_data
     if sum(piece.shape[0] for piece in pieces) != runtime.total_embeds_in_request:
@@ -919,6 +921,8 @@ class MultimodalItemScheduler:
         """
         state = request.py_mm_encoder_state
         if state is None:
+            if not getattr(self.model, "slices_attached_embeddings", True):
+                return request.py_multimodal_data
             return slice_attached_embedding(
                 request.py_multimodal_data, runtime, self._embedding_dtype()
             )

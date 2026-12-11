@@ -112,11 +112,14 @@ class ResponseChannel:
                 key = resp.request_id if type(resp) is LlmResponse else req_id
                 if type(resp) is LlmResponse:
                     if resp.has_error():
+                        self._ended.pop(key, None)
                         self._ended[key] = resp.client_id
                         if len(self._ended) > _MAX_ENDED_KEYS:
                             del self._ended[next(iter(self._ended))]
-                    elif key in self._ended and self._ended[key] == resp.client_id:
-                        continue
+                    elif key in self._ended:
+                        if self._ended[key] == resp.client_id:
+                            continue
+                        del self._ended[key]
                 self.responses.setdefault(key, []).append(resp)
                 if type(resp) is LlmResponse and result_wait_queue is not None:
                     result_wait_queue.put_response.remote(resp.client_id, resp)
