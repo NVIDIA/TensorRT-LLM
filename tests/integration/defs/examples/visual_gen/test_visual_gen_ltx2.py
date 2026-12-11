@@ -109,8 +109,6 @@ LTX2_T2V_NEGATIVE_PROMPT = "worst quality, inconsistent motion, blurry, jittery,
 
 
 # LTX-2 Two-Stage configuration
-LTX2_UPSAMPLER_SUBPATH = "LTX-2/ltx-2-spatial-upscaler-x2-1.0.safetensors"
-LTX2_DISTILLED_LORA_SUBPATH = "LTX-2/ltx-2-19b-distilled-lora-384.safetensors"
 
 
 def _ltx2_lpips_text_encoder_path():
