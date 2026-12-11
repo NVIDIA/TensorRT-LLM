@@ -986,9 +986,19 @@ def test_gdn_commit_tune_applies_only_to_unspecified_args_and_derives_warps(monk
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("indirect", [False, True], ids=["affine", "indirect"])
+@pytest.mark.parametrize(
+    "indirect,mode,fp8",
+    [
+        (False, "cached", False),
+        (True, "cached", False),
+        (False, "native", False),
+        (False, "native", True),
+        (False, "tcgen05", True),
+    ],
+    ids=["cached-affine", "cached-indirect", "native-bf16", "native-fp8", "tcgen05-fp8"],
+)
 @torch.inference_mode()
-def test_gdn_cached_replay_batch_schedule(indirect):
+def test_gdn_replay_batch_schedule(indirect, mode, fp8):
     """Scheduled graph buckets share history across widths and commit strategies."""
     from tensorrt_llm._torch.modules.fla.cache_manager import GDNReplayState
     from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
@@ -997,10 +1007,14 @@ def test_gdn_cached_replay_batch_schedule(indirect):
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
         MambaAcceptanceBatch,
     )
+    from tensorrt_llm._utils import is_sm_100f
 
+    fused = mode != "cached"
+    if fused and not is_sm_100f():
+        pytest.skip("Fused scheduled replay requires SM100-family hardware")
     torch.manual_seed(29)
     layers, max_batch, capacity, slots = 2, 16, 8, 33
-    heads, value_heads, dim = 1, 2, 32
+    heads, value_heads, dim = 1, 2, 128 if fused else 32
     channels = (2 * heads + value_heads) * dim
     if indirect:
         states = [
@@ -1031,6 +1045,7 @@ def test_gdn_cached_replay_batch_schedule(indirect):
         conv_state_dtype=torch.bfloat16,
     )
     state = GDNReplayState(capacity)
+    state.fused_verify = fused
     state.bind(context, states, conv)
     state.intermediate_conv.fill_(torch.nan)
     caches = [state.make_layer_cache(i, conv[i], states[i]) for i in range(layers)]
@@ -1039,12 +1054,27 @@ def test_gdn_cached_replay_batch_schedule(indirect):
         supports_dynamic_draft_len=True,
         get_replay_state_update_metadata=state.get_replay_metadata,
         use_gdn_cached_replay_all_layer_commit=True,
-        gdn_replay_partitioned=lambda n: n >= 16,
+        gdn_replay_partitioned=lambda n: not fused and n >= 16,
+        is_speculative=lambda: True,
+        mamba_layer_cache=lambda i: caches[i],
+        intermediate_state_indices=state.intermediate_indices,
     )
     layer = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
     torch.nn.Module.__init__(layer)
     layer.A_log = torch.full((value_heads,), -1.0, device="cuda")
     layer.dt_bias = torch.zeros(value_heads, device="cuda")
+    layer.fused_verify = fused
+    layer.verify_tcgen05_min_rows = 1 if mode == "tcgen05" else 0
+    layer.verify_tcgen05_widths = (2, 3, 8)
+    layer.activation = "silu"
+    layer.head_v_dim, layer.value_dim_per_tp = dim, value_heads * dim
+    layer._out_proj_fp8_per_token = False
+    layer.out_proj = lambda result, **kwargs: result
+    layer.norm = SimpleNamespace(
+        weight=torch.ones(dim, device="cuda", dtype=torch.bfloat16),
+        eps=1e-6,
+        fp8_scale=torch.tensor(0.02, device="cuda") if fp8 else None,
+    )
     weights = (torch.randn(layers, channels, 4, device="cuda") * 0.1).bfloat16()
     ref_states = [s.float().clone() for s in states]
     ref_conv = [c.clone() for c in conv]
@@ -1079,6 +1109,16 @@ def test_gdn_cached_replay_batch_schedule(indirect):
                 layers, batch_size, width, value_heads, dim, device="cuda", dtype=torch.bfloat16
             )
             processed = torch.empty_like(raw)
+            z = torch.empty(
+                layers, batch_size * width, value_heads, dim, device="cuda", dtype=torch.bfloat16
+            )
+            normed = torch.empty(
+                layers,
+                batch_size * width,
+                value_heads * dim,
+                device="cuda",
+                dtype=torch.float8_e4m3fn if fp8 else torch.bfloat16,
+            )
             attn = SimpleNamespace(
                 seq_lens=torch.full((batch_size,), width, dtype=torch.int32),
                 num_contexts=0,
@@ -1106,14 +1146,19 @@ def test_gdn_cached_replay_batch_schedule(indirect):
                 accepted,
                 out,
                 processed,
+                z,
+                normed,
                 attn,
                 acceptance,
                 None,
             ]
-        raw, a, b, si, ri, accepted, out, processed, attn, acceptance, graph = buckets[batch_size]
+        raw, a, b, si, ri, accepted, out, processed, z, normed, attn, acceptance, graph = buckets[
+            batch_size
+        ]
         raw.normal_(std=0.1)
         a.normal_(std=0.3)
         b.normal_(std=0.3)
+        z.normal_(std=0.3)
         accepted.copy_(1 + (torch.arange(batch_size, device="cuda") + step) % width)
         acceptance.accepted_positions.copy_(accepted - 1)
 
@@ -1123,6 +1168,25 @@ def test_gdn_cached_replay_batch_schedule(indirect):
             mm._prepare_replay_work_items(attn)
             metadata = state.get_replay_metadata()._replace(active_width=mm.replay_active_width)
             for i in range(layers):
+                if fused:
+                    layer.layer_idx = i
+                    layer.conv1d = SimpleNamespace(weight=weights[i], bias=None)
+                    plan = layer._fused_verify_plan(
+                        attn, SimpleNamespace(runtime_draft_len=width - 1), batch_size * width
+                    )
+                    assert (plan is None) == (width == 1)
+                    if plan is not None:
+                        normed[i].copy_(
+                            layer._fused_verify(
+                                raw[i].transpose(1, 2).reshape(batch_size * width, channels),
+                                z[i],
+                                a[i].reshape(-1, value_heads),
+                                b[i].reshape(-1, value_heads),
+                                None,
+                                plan,
+                            )
+                        )
+                        continue
                 packed = (
                     causal_conv1d_update(
                         raw[i],
@@ -1150,12 +1214,14 @@ def test_gdn_cached_replay_batch_schedule(indirect):
                     width,
                     metadata,
                     caches[i],
-                    mm.replay_work_items[:batch_size] if batch_size >= 16 else None,
-                    mm.replay_n_writes if batch_size >= 16 else None,
+                    mm.replay_work_items[:batch_size] if not fused and batch_size >= 16 else None,
+                    mm.replay_n_writes if not fused and batch_size >= 16 else None,
                     output_d=out[i],
-                    use_all_layer_commit=batch_size >= 16,
+                    use_all_layer_commit=not fused and batch_size >= 16,
                     replay_indices_d=ri,
                 )
+                if fused:
+                    normed[i].copy_(layer._postprocess_gdn_output(out[i], z[i]))
             state.update(acceptance, replay_slots=ri)
 
         if graph is None:
@@ -1177,7 +1243,17 @@ def test_gdn_cached_replay_batch_schedule(indirect):
         ref_lengths[rr] = torch.where(flushed, accepted, ref_lengths[rr] + accepted)
         ref_buffers[rr] = torch.where(flushed, 1 - ref_buffers[rr], ref_buffers[rr])
         for i in range(layers):
-            q, k, v = processed[i].transpose(1, 2).split([dim, dim, value_heads * dim], dim=-1)
+            if fused:
+                ref_processed = causal_conv1d_update(
+                    raw[i],
+                    ref_conv[i].clone(),
+                    weights[i],
+                    activation="silu",
+                    conv_state_indices=si,
+                ).transpose(1, 2)
+            else:
+                ref_processed = processed[i].transpose(1, 2)
+            q, k, v = ref_processed.split([dim, dim, value_heads * dim], dim=-1)
             q = q.view(batch_size, width, heads, dim).float()
             k = k.view(batch_size, width, heads, dim).float()
             v = v.view(batch_size, width, value_heads, dim).float()
@@ -1198,7 +1274,15 @@ def test_gdn_cached_replay_batch_schedule(indirect):
                 expected[:, token] = (current * q[:, token, :, None, :]).sum(-1)
                 rows = accepted == token + 1
                 ref_states[i][sr[rows]] = current[rows]
-            torch.testing.assert_close(out[i].float(), expected, rtol=3e-2, atol=6e-3)
+            if fused:
+                expected_normed = layer._postprocess_gdn_output(expected.bfloat16(), z[i]).float()
+                relative_error = (
+                    normed[i].float() - expected_normed
+                ).norm() / expected_normed.norm().clamp_min(1e-20)
+                assert relative_error < 5e-2
+                assert normed[i].dtype == (torch.float8_e4m3fn if fp8 else torch.bfloat16)
+            else:
+                torch.testing.assert_close(out[i].float(), expected, rtol=3e-2, atol=6e-3)
             sequence = torch.cat((ref_conv[i][sr], raw[i]), dim=-1)
             offsets = accepted.long()[:, None, None] + torch.arange(3, device="cuda")
             ref_conv[i][sr] = sequence.gather(2, offsets.expand(-1, channels, -1))
