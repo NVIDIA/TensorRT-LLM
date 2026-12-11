@@ -38,6 +38,13 @@ The model owns the `TensorLRUCache`; the executor owns request cleanup.
 Text-only requests do not need a Params aggregate. Live cache references and
 CUDA events stay in the executor rather than the cross-process payload.
 
+Request cleanup releases cache references and strips generation metadata inline.
+Retired payload references are disposed by an executor-owned background worker,
+with a bounded queue and synchronous disposal under backpressure. Resource
+release drains this worker before destroying model and allocator resources;
+rebinding creates a new worker. Existing CUDA stream/event and `record_stream`
+requirements still apply to every tensor user.
+
 The worker clears the processor-side `multimodal_input` after converting it to
 C++ fields. Persistent encoder caching lazily reconstructs one Python
 `MultimodalInput` per request. Selected inputs copy this wrapper before slicing

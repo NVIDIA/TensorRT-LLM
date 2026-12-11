@@ -124,6 +124,8 @@ def test_release_preserves_model_and_orders_gpu_teardown(executor):
     ex.sampler = Mock(spec=AsyncWorkerMixin)
     ex.sampler.async_worker_enabled.return_value = True
     ex.sampler.async_worker_stop.side_effect = lambda: events.append("sampler_stop")
+    ex._mm_data_releaser = Mock()
+    ex._mm_data_releaser.close.side_effect = lambda: events.append("mm_release")
     engine, stream, sampler = ex.model_engine, ex.execution_stream, ex.sampler
     sample_stream, sample_event = ex.sample_stream, ex.finish_sample_event
     slots = ex.resource_manager.resource_managers[ResourceManagerType.SEQ_SLOT_MANAGER]
@@ -144,6 +146,7 @@ def test_release_preserves_model_and_orders_gpu_teardown(executor):
     assert events == [
         "stop",
         "join",
+        "mm_release",
         "sampler_stop",
         "graphs",
         "draft_graphs",
@@ -156,6 +159,7 @@ def test_release_preserves_model_and_orders_gpu_teardown(executor):
         "unregister",
     ]
     assert ex.draft_model_engine is draft_engine
+    assert ex._mm_data_releaser is None
     assert draft_engine.attn_metadata is None
     assert ex.model_engine is engine
     assert ex.execution_stream is stream

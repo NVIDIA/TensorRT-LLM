@@ -164,6 +164,7 @@ from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
                           release_consumed_mm_items)
 # yapf: enable
 from .model_engine import ModelEngine
+from .multimodal_release import MultimodalDataReleaser
 from .perf_metrics_manager import PerfMetricsManager, arm_gpu_timestamps
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
                        make_mpi_progress_exit_hook, make_mpi_progress_pump)
@@ -1910,6 +1911,7 @@ class PyExecutor:
 
         # Install only after warmup/capture so dummy encoder work is excluded.
         self._setup_encoder_perf_metrics()
+        self._mm_data_releaser = MultimodalDataReleaser()
 
         # The pages warmup retains (CUDA-graph padding dummies) are never free
         # to a request, so the completion reservation's arrival cap and its
@@ -3856,6 +3858,10 @@ class PyExecutor:
         if encoder_launch_executor is not None:
             encoder_launch_executor.shutdown(wait=True)
             self.encoder_launch_executor = None
+        mm_data_releaser = getattr(self, "_mm_data_releaser", None)
+        if mm_data_releaser is not None:
+            mm_data_releaser.close()
+            self._mm_data_releaser = None
 
         # Stop the sampler's async worker, if it was used. A retried
         # release stops it only once.
@@ -14683,7 +14689,11 @@ class PyExecutor:
             params.multimodal_input = None
         mm_data = getattr(request, "py_multimodal_data", None)
         if mm_data:
+            releaser = getattr(self, "_mm_data_releaser", None)
+            retired = list(mm_data.values()) if releaser is not None else None
             strip_mm_data_for_generation(mm_data)
+            if retired is not None:
+                releaser.release(retired)
 
     def _update_request_states_tp(self, scheduled_requests: ScheduledRequests):
         # handle potential attention dp dummy requests
