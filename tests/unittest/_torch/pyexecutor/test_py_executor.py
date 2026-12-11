@@ -80,6 +80,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import (
     KVCacheV2Scheduler,
     RequestScheduler,
     ScheduledRequests,
+    SchedulerOutput,
     SerializableSchedulerOutput,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
@@ -3444,6 +3445,391 @@ class TestComputeScheduledTokens:
             context_chunk_size=50, context_remaining_length=50, estimated_reusable_tokens=10
         )
         assert PyExecutor._compute_scheduled_tokens([req0, req1], []) == 20 + 40
+
+
+def _make_batch_wait_ctx(request_id, chunk=200, remaining=200, first=True):
+    """Context request carrying the fields batch waiting and ScheduledRequests read."""
+    return types.SimpleNamespace(
+        py_request_id=request_id,
+        py_batch_wait_iters=0,
+        context_chunk_size=chunk,
+        context_remaining_length=remaining,
+        estimated_reusable_tokens=0,
+        is_first_context_chunk=first,
+        context_current_position=0,
+        is_last_context_chunk=chunk >= remaining,
+        py_ced_replay=None,
+    )
+
+
+def _make_batch_wait_gen(request_id, num_draft_tokens=7):
+    return types.SimpleNamespace(py_request_id=request_id, num_draft_tokens=num_draft_tokens)
+
+
+def _make_batch_wait_executor(
+    timeout_iters=3, ratio=1.0, max_num_tokens=8128, enable_attention_dp=False
+):
+    """PyExecutor stub with only the attributes `_schedule` reads."""
+    executor = object.__new__(PyExecutor)
+    executor.max_num_tokens = max_num_tokens
+    executor.batch_wait_timeout_iters = timeout_iters
+    executor.batch_wait_max_tokens_ratio = ratio
+    executor.enable_batch_waiting = timeout_iters > 0 or ratio > 0
+    executor.batch_wait_iters_count = 0
+    executor._init_batch_wait_stats()
+    executor.is_encoder_decoder = False
+    executor.enable_attention_dp = enable_attention_dp
+    executor.attention_dp_enable_balance = False
+    executor.kv_cache_transceiver = None
+    executor.kv_cache_manager = Mock(spec=["prepare_expect_snapshot_points"])
+    executor._cap_context_by_total_kv_len = lambda requests: requests
+    executor._maybe_record_hang_diagnostic_phase = Mock()
+    executor.active_requests = []
+    executor.inflight_req_ids = set()
+    executor.scheduler = Mock(spec=["schedule_request", "take_lost_kv_requests"])
+    executor.scheduler.take_lost_kv_requests.return_value = []
+    executor.global_rank = 0
+    return executor
+
+
+def _schedule_batch_wait(executor, context_requests, generation_requests):
+    """Run one `_schedule` pass and return the admitted context requests."""
+    executor.scheduler.schedule_request.return_value = SchedulerOutput(
+        encoder_requests=[],
+        context_requests=list(context_requests),
+        generation_requests=list(generation_requests),
+        paused_requests=[],
+        fitting_disagg_gen_init_requests=[],
+        num_fitting_requests=len(context_requests) + len(generation_requests),
+    )
+    scheduled, _, _ = PyExecutor._schedule(executor)
+    assert scheduled.generation_requests == list(generation_requests)
+    return scheduled.context_requests
+
+
+class TestScheduleBatchWaiting:
+    """Batch waiting in `_schedule`: per-request hold counts, release and the hold limit."""
+
+    def test_holds_context_while_generation_is_scheduled(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+
+        for expected_count in (1, 2, 3):
+            assert _schedule_batch_wait(executor, [ctx], [gen]) == []
+            assert ctx.py_batch_wait_iters == expected_count
+            assert executor.batch_wait_iter_log == f"batch_wait_hold = {expected_count}, "
+        assert executor._batch_wait_stats["held_iters"] == 3
+        assert executor._batch_wait_stats["max_hold"] == 3
+
+    def test_releases_at_timeout(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        for _ in range(3):
+            _schedule_batch_wait(executor, [ctx], [gen])
+
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert ctx.py_batch_wait_iters == 4
+        assert executor.batch_wait_iters_count == 0
+        assert executor.batch_wait_iter_log == ""
+        assert executor._batch_wait_stats["release_timeout"] == 1
+
+    def test_drained_hold_does_not_shorten_next_hold(self):
+        """Regression: a hold that ended because generation drained used to leak its count."""
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        first, second = _make_batch_wait_ctx(1), _make_batch_wait_ctx(2)
+        gen = _make_batch_wait_gen(100)
+        for _ in range(2):
+            assert _schedule_batch_wait(executor, [first], [gen]) == []
+
+        # Generation drained: no wait check, the held request is admitted.
+        assert _schedule_batch_wait(executor, [first], []) == [first]
+
+        for _ in range(3):
+            assert _schedule_batch_wait(executor, [second], [gen]) == []
+        assert _schedule_batch_wait(executor, [second], [gen]) == [second]
+        assert executor._batch_wait_stats["release_drain"] == 1
+
+    def test_admission_without_generation_counts_no_drain(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx = _make_batch_wait_ctx(1)
+
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        assert ctx.py_batch_wait_iters == 4
+        assert executor._batch_wait_stats["release_drain"] == 0
+
+    def test_disabled_batch_waiting_admits_and_leaves_state(self):
+        executor = _make_batch_wait_executor(timeout_iters=0, ratio=0)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert ctx.py_batch_wait_iters == 0
+        assert executor.batch_wait_iters_count == 0
+        assert executor.batch_wait_iter_log == ""
+
+    def test_ratio_without_timeout_never_holds(self):
+        executor = _make_batch_wait_executor(timeout_iters=0, ratio=1.0)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert executor.batch_wait_iters_count == 0
+
+    def test_timeout_without_ratio_never_holds(self):
+        """The token threshold is ratio * max_num_tokens, so ratio 0 releases every batch."""
+        executor = _make_batch_wait_executor(timeout_iters=3, ratio=0)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+
+    def test_attention_dp_does_not_hold(self):
+        executor = _make_batch_wait_executor(timeout_iters=3, enable_attention_dp=True)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert executor.batch_wait_iters_count == 0
+
+    def test_chunk_at_token_threshold_is_admitted(self):
+        executor = _make_batch_wait_executor(timeout_iters=3, max_num_tokens=8128)
+        small, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        assert _schedule_batch_wait(executor, [small], [gen]) == []
+
+        # Fresh request reaching the token threshold alone never waited: release_tokens stays 0.
+        large = _make_batch_wait_ctx(2, chunk=8120, remaining=8120)
+        assert _schedule_batch_wait(executor, [large], [gen]) == [large]
+        assert large.py_batch_wait_iters == 4
+        assert executor._batch_wait_stats["release_tokens"] == 0
+
+        # A previously held request admitted when the batch reaches the token threshold counts once.
+        filler = _make_batch_wait_ctx(3, chunk=8100, remaining=8100)
+        assert _schedule_batch_wait(executor, [small, filler], [gen]) == [small, filler]
+        assert small.py_batch_wait_iters == 4
+        assert executor._batch_wait_stats["release_tokens"] == 1
+
+        # A previously released peer alongside a held request still counts token release.
+        held = _make_batch_wait_ctx(4)
+        assert _schedule_batch_wait(executor, [held], [gen]) == []
+        assert _schedule_batch_wait(executor, [large, held], [gen]) == [large, held]
+        assert executor._batch_wait_stats["release_tokens"] == 2
+
+    def test_chunk_below_token_threshold_is_held(self):
+        """A 64-aligned chunk under the generation-reduced budget stays below the threshold."""
+        executor = _make_batch_wait_executor(timeout_iters=3, max_num_tokens=8128)
+        chunk = _make_batch_wait_ctx(1, chunk=8064, remaining=40000)
+        assert _schedule_batch_wait(executor, [chunk], [_make_batch_wait_gen(100)]) == []
+
+    def test_cancelled_hold_does_not_shorten_next_hold(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        cancelled, later = _make_batch_wait_ctx(1), _make_batch_wait_ctx(2)
+        gen = _make_batch_wait_gen(100)
+        for _ in range(2):
+            _schedule_batch_wait(executor, [cancelled], [gen])
+
+        # The held request is gone; generation-only iterations hold nothing.
+        assert _schedule_batch_wait(executor, [], [gen]) == []
+
+        for _ in range(3):
+            assert _schedule_batch_wait(executor, [later], [gen]) == []
+        assert _schedule_batch_wait(executor, [later], [gen]) == [later]
+
+    def test_deferred_held_request_keeps_its_count(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        for _ in range(2):
+            _schedule_batch_wait(executor, [ctx], [gen])
+
+        # The scheduler skips the held request for one pass, then returns it.
+        _schedule_batch_wait(executor, [], [gen])
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == []
+        assert ctx.py_batch_wait_iters == 3
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+
+    def test_new_arrival_is_released_with_the_oldest_held_request(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        first, second = _make_batch_wait_ctx(1), _make_batch_wait_ctx(2)
+        gen = _make_batch_wait_gen(100)
+        _schedule_batch_wait(executor, [first], [gen])
+
+        for _ in range(2):
+            assert _schedule_batch_wait(executor, [first, second], [gen]) == []
+        assert (first.py_batch_wait_iters, second.py_batch_wait_iters) == (3, 2)
+        assert _schedule_batch_wait(executor, [first, second], [gen]) == [first, second]
+        assert second.py_batch_wait_iters == 4
+
+    def test_continuation_chunk_is_not_held_again(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        gen = _make_batch_wait_gen(100)
+        first_chunk = _make_batch_wait_ctx(1, chunk=4096, remaining=20000)
+        for _ in range(3):
+            _schedule_batch_wait(executor, [first_chunk], [gen])
+        assert _schedule_batch_wait(executor, [first_chunk], [gen]) == [first_chunk]
+
+        continuation = first_chunk
+        continuation.is_first_context_chunk = False
+        newcomer = _make_batch_wait_ctx(2)
+        assert _schedule_batch_wait(executor, [continuation, newcomer], [gen]) == [
+            continuation,
+            newcomer,
+        ]
+
+    def test_request_admitted_without_generation_is_not_held_later(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1, chunk=4096, remaining=20000), _make_batch_wait_gen(100)
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+
+        ctx.is_first_context_chunk = False
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+
+    def test_request_deferred_by_kv_cap_after_release_is_admitted_next_pass(self):
+        """A request released by the wait logic but deferred by a later capacity cap is not held again."""
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        executor._cap_context_by_total_kv_len = lambda requests: requests[:1]
+        first, second = _make_batch_wait_ctx(1), _make_batch_wait_ctx(2)
+        gen = _make_batch_wait_gen(100)
+        for _ in range(3):
+            assert _schedule_batch_wait(executor, [first, second], [gen]) == []
+
+        assert _schedule_batch_wait(executor, [first, second], [gen]) == [first]
+        assert _schedule_batch_wait(executor, [second], [gen]) == [second]
+
+    @pytest.mark.parametrize("held_before", [0, 1], ids=["fresh", "held_once"])
+    def test_request_deferred_by_kv_cap_without_wait_check_keeps_its_count(self, held_before):
+        """Regression: a pass without generation used to release requests the KV cap then deferred.
+
+        The deferred request then ran its first prefill next to the decode of the request admitted
+        with it, although the batch stayed below the token threshold.
+        """
+        timeout_iters = 3
+        executor = _make_batch_wait_executor(timeout_iters=timeout_iters)
+        executor._cap_context_by_total_kv_len = lambda requests: requests[:1]
+        first, second = _make_batch_wait_ctx(1), _make_batch_wait_ctx(2)
+        for _ in range(held_before):
+            assert _schedule_batch_wait(executor, [second], [_make_batch_wait_gen(100)]) == []
+
+        # No generation scheduled, so no wait check: the KV cap keeps `first` and defers `second`.
+        assert _schedule_batch_wait(executor, [first, second], []) == [first]
+        assert first.py_batch_wait_iters == timeout_iters + 1
+        assert second.py_batch_wait_iters == held_before
+        assert executor._batch_wait_stats["release_drain"] == 0
+
+        # `first` decodes now: `second` is held for the rest of its window, then released.
+        first_gen = _make_batch_wait_gen(first.py_request_id)
+        for expected_count in range(held_before + 1, timeout_iters + 1):
+            assert _schedule_batch_wait(executor, [second], [first_gen]) == []
+            assert second.py_batch_wait_iters == expected_count
+        assert _schedule_batch_wait(executor, [second], [first_gen]) == [second]
+        assert executor._batch_wait_stats["release_timeout"] == 1
+
+    def test_alternating_requests_are_each_held_at_most_timeout_iters(self):
+        """The scheduler alternating two held requests cannot extend either hold."""
+        timeout_iters = 3
+        executor = _make_batch_wait_executor(timeout_iters=timeout_iters)
+        first, second = _make_batch_wait_ctx(1), _make_batch_wait_ctx(2)
+        gen = _make_batch_wait_gen(100)
+        held = {first.py_request_id: 0, second.py_request_id: 0}
+        admitted = set()
+
+        for _ in range(4 * timeout_iters):
+            for ctx in (first, second):
+                if ctx.py_request_id in admitted:
+                    continue
+                if _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]:
+                    admitted.add(ctx.py_request_id)
+                else:
+                    held[ctx.py_request_id] += 1
+
+        assert admitted == {first.py_request_id, second.py_request_id}
+        assert held == {first.py_request_id: timeout_iters, second.py_request_id: timeout_iters}
+
+    def test_hold_marker_ignores_capacity_filters(self):
+        """A batch released by the wait logic and then emptied by a capacity cap is not a hold."""
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        for _ in range(3):
+            _schedule_batch_wait(executor, [ctx], [gen])
+
+        executor._cap_context_by_total_kv_len = lambda requests: []
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == []
+        assert executor.batch_wait_iter_log == ""
+        assert executor._batch_wait_stats["held_iters"] == 3
+
+    def test_stats_logged_at_most_once_a_minute_and_on_flush(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        with patch("tensorrt_llm._torch.pyexecutor.py_executor.logger") as mock_logger:
+            executor._batch_wait_stats_logged_at -= 61.0
+            _schedule_batch_wait(executor, [ctx], [gen])
+            _schedule_batch_wait(executor, [ctx], [gen])
+            mock_logger.info.assert_called_once()
+            assert "held_iters=1" in mock_logger.info.call_args.args[0]
+
+            executor._maybe_log_batch_wait_stats(force=True)
+            assert mock_logger.info.call_count == 2
+            assert "held_iters=2" in mock_logger.info.call_args.args[0]
+
+            # Nothing new since the last log: a flush logs nothing.
+            executor._maybe_log_batch_wait_stats(force=True)
+            assert mock_logger.info.call_count == 2
+
+    def test_drain_at_exact_timeout_limit_counts_once_and_continuation_does_not_recount(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1, chunk=64, remaining=256), _make_batch_wait_gen(100)
+        for _ in range(3):
+            assert _schedule_batch_wait(executor, [ctx], [gen]) == []
+        assert ctx.py_batch_wait_iters == 3
+
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        assert ctx.py_batch_wait_iters == 4
+        assert executor._batch_wait_stats["release_drain"] == 1
+
+        ctx.is_first_context_chunk = False
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert executor._batch_wait_stats["release_drain"] == 1
+        assert executor._batch_wait_stats["release_timeout"] == 0
+
+    def test_continuations_and_unheld_modes_do_not_inflate_release_counters(self):
+        # Drain-admitted request followed by mixed continuations records zero releases.
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1, chunk=64, remaining=256), _make_batch_wait_gen(100)
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        ctx.is_first_context_chunk = False
+        for _ in range(3):
+            assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert executor._batch_wait_stats == {
+            "held_iters": 0,
+            "release_timeout": 0,
+            "release_drain": 0,
+            "release_tokens": 0,
+            "max_hold": 0,
+        }
+
+        # Ratio-only (timeout=0) and timeout-only (ratio=0) record zero releases.
+        for timeout_iters, ratio in ((0, 1.0), (3, 0.0)):
+            ex = _make_batch_wait_executor(timeout_iters=timeout_iters, ratio=ratio)
+            req = _make_batch_wait_ctx(1)
+            assert _schedule_batch_wait(ex, [req], [gen]) == [req]
+            assert ex._batch_wait_stats["release_timeout"] == 0
+            assert ex._batch_wait_stats["release_tokens"] == 0
+
+    @pytest.mark.parametrize(
+        "flag", ["enable_attention_dp", "is_encoder_decoder"], ids=["adp", "encdec"]
+    )
+    def test_ineligible_modes_do_not_mutate_batch_wait_state(self, flag):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        setattr(executor, flag, True)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        assert ctx.py_batch_wait_iters == 0
+        assert executor._batch_wait_stats["release_drain"] == 0
+
+    def test_stats_logged_on_rank_zero_only(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        executor.global_rank = 1
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        with patch("tensorrt_llm._torch.pyexecutor.py_executor.logger") as mock_logger:
+            _schedule_batch_wait(executor, [ctx], [gen])
+            executor._maybe_log_batch_wait_stats(force=True)
+        mock_logger.info.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
