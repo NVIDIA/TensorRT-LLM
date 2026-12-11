@@ -6736,21 +6736,23 @@ def test_an_address_no_device_holds_or_routes_is_refused(niql_path_rules, tmp_pa
 def test_the_leaders_connection_leaves_from_the_kernels_source_or_its_vrf(
     niql_path_rules, tmp_path
 ) -> None:
-    def source(address):
-        return lambda peer, **route: address
+    def source(netdev):
+        # The kernel's route: its source address, and the device it leaves through, here the one
+        # that holds that address.
+        return lambda peer, **route: (addresses[netdev], netdev)
 
     root, addresses = _host(tmp_path, "ib-rails")
     # The kernel's source towards a peer on the IPoIB rail is ib0's; towards one only the default
     # route reaches, the front end's.
-    assert _REFUSED_EGRESS("172.16.1.9", None, False, root, source(addresses["ib0"])) is None
-    assert _REFUSED_EGRESS("10.70.0.5", None, False, root, source(addresses["front0"])) == (
+    assert _REFUSED_EGRESS("172.16.1.9", None, False, root, source("ib0")) is None
+    assert _REFUSED_EGRESS("10.70.0.5", None, False, root, source("front0")) == (
         "default-route, storage on front0"
     )
-    assert _REFUSED_EGRESS("10.70.0.5", None, True, root, source(addresses["front0"])) is None
+    assert _REFUSED_EGRESS("10.70.0.5", None, True, root, source("front0")) is None
     # A connection bound inside its VRF leaves from its rail VF's address, whatever the kernel
     # would pick for an unbound one.
     root, addresses = _host(tmp_path, "roce-vrf")
-    front_end = source(addresses["front0"])
+    front_end = source("front0")
     assert _REFUSED_EGRESS("10.40.4.1", "10.40.3.222", False, root, front_end) is None
     assert _REFUSED_EGRESS("10.40.4.1", None, False, root, front_end) == (
         "default-route, storage on front0"
@@ -6758,42 +6760,55 @@ def test_the_leaders_connection_leaves_from_the_kernels_source_or_its_vrf(
 
 
 def test_the_kernels_source_for_a_connection(niql_path_rules) -> None:
-    assert _remote_wake.egress_address("127.0.0.1") == "127.0.0.1"
+    assert _remote_wake.egress_address("127.0.0.1") == ("127.0.0.1", "lo")
 
 
 class _EgressLib:
-    """NIQL's ``niql_remote_egress_tcp``: records each query; answers ``result`` and ``source``."""
+    """NIQL's TCP route query (``niql_remote_egress_route``): records each query, and answers
+    ``result``, the source address and the device the route leaves through. Its earlier form,
+    ``niql_remote_egress_tcp``, answers the source alone."""
 
-    def __init__(self, result: int = 0, source: bytes = b"10.0.0.7") -> None:
-        self.result, self.source = result, source
+    def __init__(
+        self, result: int = 0, source: bytes = b"10.0.0.7", device: bytes = b"rail0"
+    ) -> None:
+        self.result, self.source, self.device = result, source, device
         self.queries: list = []
 
+    def egress_route(self, peer, port, oif, out):
+        self.queries.append((peer, port, oif))
+        if self.result >= 0:
+            out._obj.src, out._obj.dev = self.source, self.device
+        return self.result
+
     def egress_tcp(self, peer, port, oif, src, cap):
-        self.queries.append((peer, port, oif, cap))
+        self.queries.append((peer, port, oif))
         if self.result >= 0:
             src.value = self.source
         return self.result
 
 
 def test_the_route_query_asks_for_tcp_with_the_port_and_device(monkeypatch) -> None:
-    """The source comes from NIQL's TCP route query, with the destination port and the device to
-    leave through when the caller has them (0 and none otherwise), and the route screen passes
-    them on. Fail-before: the screen asked by address alone, with a connected UDP socket."""
+    """The source and the device the route leaves through come from NIQL's TCP route query, with
+    the destination port and the device to leave through when the caller has them (0 and none
+    otherwise), and the route screen passes them on. Fail-before: the screen asked by address
+    alone, with a connected UDP socket."""
     lib = _EgressLib()
     monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
-    assert _remote_wake.egress_address("10.0.0.9", port=4791, oif="rail0") == "10.0.0.7"
-    assert _remote_wake.egress_address("10.0.0.9") == "10.0.0.7"
-    assert lib.queries == [(b"10.0.0.9", 4791, b"rail0", 64), (b"10.0.0.9", 0, None, 64)]
+    route = ("10.0.0.7", "rail0")
+    assert _remote_wake.egress_address("10.0.0.9", port=4791, oif="rail0") == route
+    assert _remote_wake.egress_address("10.0.0.9") == route
+    assert lib.queries == [(b"10.0.0.9", 4791, b"rail0"), (b"10.0.0.9", 0, None)]
     monkeypatch.setattr(_remote_wake, "path_rules", Mock(return_value=("rail0", ())))
     assert _REFUSED_EGRESS("10.0.0.9", port=4791, oif="rail0") is None
-    assert lib.queries[-1] == (b"10.0.0.9", 4791, b"rail0", 64)
+    assert lib.queries[-1] == (b"10.0.0.9", 4791, b"rail0")
     _remote_wake.path_rules.assert_called_once_with("10.0.0.7", None)
 
 
 def test_a_kernel_without_the_tcp_route_query_logs_the_udp_answer_once(monkeypatch) -> None:
-    """A kernel before 4.17 cannot look up a TCP route by port: NIQL answers as its UDP query does
-    (1), the screen uses that answer, and the process says so once. Fail-before: there was no TCP
-    query to fall back from, and nothing said which query answered."""
+    """A kernel before 4.17 cannot look up a TCP route by port: NIQL answers with the route for
+    the destination alone (1), which a connected UDP socket's source follows; the screen uses
+    that answer, and the process says so once. Fail-before: there was no TCP query to fall back
+    from, and nothing said which query answered."""
     from tensorrt_llm.logger import logger
 
     lib = _EgressLib(result=1)
@@ -6802,17 +6817,91 @@ def test_a_kernel_without_the_tcp_route_query_logs_the_udp_answer_once(monkeypat
     monkeypatch.setattr(logger, "info", info)
     _remote_wake._udp_route_query_noted.cache_clear()
     try:
-        assert [_remote_wake.egress_address("10.0.0.9") for _ in range(2)] == ["10.0.0.7"] * 2
+        assert [_remote_wake.egress_address("10.0.0.9") for _ in range(2)] == [
+            ("10.0.0.7", "rail0")
+        ] * 2
     finally:
         _remote_wake._udp_route_query_noted.cache_clear()
     info.assert_called_once_with(
         "MPI idle notification: this kernel cannot route by TCP port (before 4.17); "
-        "the route screen used the UDP route query"
+        "the route screen used the route for the destination alone"
+    )
+
+
+@pytest.mark.parametrize(
+    "device, frontend, refused",
+    [
+        ("ib0", False, None),
+        ("stor1", False, "storage, lnet on stor1"),
+        ("front0", False, "default-route on front0"),
+        ("front0", True, None),
+        ("stor1", True, "storage, lnet on stor1"),
+    ],
+)
+def test_an_unpinned_route_is_judged_by_the_device_it_leaves_through(
+    monkeypatch, device, frontend, refused
+) -> None:
+    """A route's source address can sit on an allowed card while the route leaves through another
+    device, such as a storage port: a rule or a route's preferred source names that address. The
+    screen judges the device the route leaves through by the same rules, and refuses the route,
+    naming that device; the front-end switch admits a front end there as it does for a source
+    address. Fail-before ("stor1", "front0" without the switch): the screen judged the source's
+    device alone and admitted the route."""
+    flags = {"ib0": 0x0, "stor1": 0x60, "front0": 0x10}
+    lib = _EgressLib(source=b"172.16.1.5", device=device.encode())
+
+    def path_rules(root, address, netdev, size, out):
+        netdev.value, out._obj.value = b"ib0", flags["ib0"]
+        return 0
+
+    def netdev_rules(root, netdev, out):
+        out._obj.value = flags[netdev.decode()]
+        return 0
+
+    lib.path_rules, lib.netdev_rules = path_rules, netdev_rules
+    monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
+    assert _REFUSED_EGRESS("10.70.0.5", None, frontend) == refused
+    # A bound source is the pinned or VRF path's, which binds the device it checked: its route's
+    # device is not asked for.
+    assert _REFUSED_EGRESS("10.70.0.5", "172.16.1.5", frontend) is None
+
+
+@pytest.mark.parametrize("shape, netdev", sorted(_RULES))
+def test_never_rules_by_device_name_agree_with_the_rules_by_address(
+    niql_path_rules, tmp_path, shape, netdev
+) -> None:
+    """NIQL judges a device named directly, such as the one a route leaves through, as it judges
+    the device that holds an address."""
+    root, _ = _host(tmp_path, shape)
+    assert _remote_wake.netdev_rules(netdev, root) == _RULES[(shape, netdev)]
+
+
+def test_a_route_through_a_never_device_is_refused_by_that_devices_name(
+    niql_path_rules, tmp_path
+) -> None:
+    """Over NIQL's own rules on a host shape: a route whose source is ib0's address but which
+    leaves through the storage port, or LNet's VLAN even with the front end allowed, is refused,
+    naming that device; a device this host does not have cannot be judged, and is refused too."""
+    root, addresses = _host(tmp_path, "ib-rails")
+
+    def route(device):
+        return lambda peer, **query: (addresses["ib0"], device)
+
+    assert _REFUSED_EGRESS("172.16.1.9", None, False, root, route("ib0")) is None
+    assert _REFUSED_EGRESS("10.30.0.9", None, False, root, route("stor1")) == (
+        "storage, lnet on stor1"
+    )
+    assert _REFUSED_EGRESS("10.70.0.5", None, True, root, route("front0")) is None
+    assert _REFUSED_EGRESS("10.70.0.5", None, True, root, route("front0.160")) == (
+        "lnet on front0.160"
+    )
+    assert _REFUSED_EGRESS("10.70.0.5", None, False, root, route("eth9")).startswith(
+        "the route's device eth9 is not screened (niql_remote_netdev_rules: "
     )
 
 
 def _unscreened_answer(code: int) -> str:
-    return f"not screened (niql_remote_egress_tcp: {os.strerror(code)})"
+    return f"not screened (niql_remote_egress_route: {os.strerror(code)})"
 
 
 @pytest.mark.parametrize(
@@ -6833,7 +6922,7 @@ def test_a_failed_route_query_refuses_the_connection(monkeypatch, code, oif, ref
     lib = _EgressLib(result=-code)
     monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
     assert _REFUSED_EGRESS("10.70.0.5", oif=oif) == refused
-    assert lib.queries == [(b"10.70.0.5", 0, None if oif is None else oif.encode(), 64)]
+    assert lib.queries == [(b"10.70.0.5", 0, None if oif is None else oif.encode())]
 
 
 def test_what_niql_cannot_judge_is_refused(niql_path_rules, tmp_path, monkeypatch) -> None:
@@ -6864,7 +6953,9 @@ def test_a_helper_that_cannot_load_refuses_every_socket(tmp_path, monkeypatch) -
     refused = _REFUSED_PATH(addresses["ib0"], True, root)
     assert refused.startswith("not screened (") and "niql_remote_path_rules" in refused
     assert (
-        _REFUSED_EGRESS("172.16.1.9", None, True, root, lambda peer, **route: addresses["ib0"])
+        _REFUSED_EGRESS(
+            "172.16.1.9", None, True, root, lambda peer, **route: (addresses["ib0"], "ib0")
+        )
         == refused
     )
 
