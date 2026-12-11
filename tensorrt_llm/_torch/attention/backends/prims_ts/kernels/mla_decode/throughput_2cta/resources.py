@@ -3386,6 +3386,51 @@ class TmemSResource(HighThroughputMlaResource):
             softmax_group_id=1,
         )
 
+    @cute.jit
+    def _finish_tile_order_impl(
+        self,
+        stage_info: StageInfo,
+        softmax_group_id: cutlass.Constexpr[int] = 0,
+    ) -> None:
+        """Consume the peer group's order arrive from the work tile's last loop tile.
+
+        The two softmax groups alternate loop tiles, and the group that runs a
+        work tile's last loop tile still arrives on its peer's order barrier.
+        The peer syncs on that barrier here, before it can start the next work
+        tile. A named barrier counts arrivals without generations, so without
+        this sync the peer's first arrive of the next work tile could join an
+        earlier, unfinished barrier phase and complete it with arrivals only.
+        """
+        cfg = self.cfg
+        if cutlass.const_expr(cfg.use_fp8_dual_softmax_schedule):
+            # This group runs loop tiles loop_start, loop_start + 2, ...; an
+            # even count of remaining tiles means the peer ran the last one.
+            peer_ran_last = (
+                stage_info.loop_end - stage_info.loop_start
+            ) % Int32(2) == Int32(0)
+            if peer_ran_last:
+                num_compute_threads = cfg.num_compute_warps * cfg.threads_per_warp
+                prims.barrier_cta_sync(
+                    (
+                        cfg.softmax_order_bar_1_id
+                        if cutlass.const_expr(softmax_group_id == 1)
+                        else cfg.softmax_order_bar_0_id
+                    ),
+                    thread_count=2 * num_compute_threads,
+                )
+
+    @consumer_work(work_attrs=WorkAttr.AUXILIARY)
+    @cute.jit
+    def finish_tile_order(self, stage_info: StageInfo) -> None:
+        """Close the even group's order chain at the end of a work tile."""
+        self._finish_tile_order_impl(stage_info, softmax_group_id=0)
+
+    @consumer_work(work_attrs=WorkAttr.AUXILIARY)
+    @cute.jit
+    def finish_tile_order_odd(self, stage_info: StageInfo) -> None:
+        """Close the odd group's order chain at the end of a work tile."""
+        self._finish_tile_order_impl(stage_info, softmax_group_id=1)
+
 
 # =====================================================================
 # SmemPResource — P in SMEM, UmmaConsumerAsync pipeline
@@ -3687,17 +3732,17 @@ class TmemCorrResource(HighThroughputMlaResource):
         if cutlass.const_expr(cfg.use_fp8_dual_softmax_schedule and arrive_peer):
             # Dual-softmax pipes are ordered one loop tile apart: after one pipe
             # publishes correction state, it releases the peer pipe for the next
-            # loop tile if that peer still has work.
-            has_peer_next = stage_info.loop_offset + Int32(1) < stage_info.loop_end
-            if has_peer_next:
-                prims.barrier_cta_arrive(
-                    (
-                        cfg.softmax_order_bar_0_id
-                        if cutlass.const_expr(softmax_group_id == 1)
-                        else cfg.softmax_order_bar_1_id
-                    ),
-                    2 * num_compute_threads,
-                )
+            # loop tile. After the work tile's last loop tile the peer consumes
+            # this arrive in ``finish_tile_order``, so every arrive on an order
+            # barrier is matched by one sync within the work tile.
+            prims.barrier_cta_arrive(
+                (
+                    cfg.softmax_order_bar_0_id
+                    if cutlass.const_expr(softmax_group_id == 1)
+                    else cfg.softmax_order_bar_1_id
+                ),
+                2 * num_compute_threads,
+            )
 
     @producer_work
     @cute.jit

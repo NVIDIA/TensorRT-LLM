@@ -16,6 +16,8 @@
 import functools
 import inspect
 import math
+import multiprocessing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -1174,6 +1176,170 @@ def test_prims_ts_fp8_mla_scales_and_graph_replay(
     graph.replay()
     torch.cuda.synchronize()
     check_output()
+
+
+def _mla_decode_reference(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    softmax_scale: float,
+    kv_lora_rank: int,
+) -> torch.Tensor:
+    """Float32 causal MLA decode whose query tokens are the last tokens of each sequence."""
+    max_q_len = query.shape[1]
+    kv = kv_cache[:, 0].float()[block_tables.long()].flatten(1, 2)
+    scores = torch.einsum("bqhd,bkd->bqhk", query.float(), kv) * softmax_scale
+    # Query token t of a sequence of length L attends to keys 0 to L - max_q_len + t.
+    last_key = seq_lens[:, None] - max_q_len + torch.arange(max_q_len, device=query.device)
+    hidden = torch.arange(kv.shape[1], device=query.device) > last_key[..., None]
+    scores.masked_fill_(hidden[:, :, None, :], float("-inf"))
+    return torch.einsum("bqhk,bkd->bqhd", scores.softmax(-1), kv[..., :kv_lora_rank])
+
+
+def _run_fp8_mla_decode_with_late_softmax_group(sender, max_q_len: int, log_dir: Path) -> None:
+    """Child process of test_prims_ts_fp8_mla_softmax_order_across_work_tiles.
+
+    Traces the MLA decode kernel with a device sleep before every order-barrier sync of softmax
+    group 1, then sends "planned" after the plan and the results after the launches.
+    """
+    from cutlass.experimental import primitives
+
+    from tensorrt_llm._torch.attention.backends.prims_ts import BatchMLADecodePagedTSWrapper
+    from tensorrt_llm._torch.attention.backends.prims_ts._hardware import get_max_active_clusters
+    from tensorrt_llm._torch.attention.backends.prims_ts.kernels.mla_decode.throughput_2cta import (
+        config,
+        resources,
+    )
+
+    assert resources.prims is primitives, "the kernel must call barrier_cta_sync via primitives"
+    delayed_barrier_id = config.MlaDecodeConfig.softmax_order_bar_1_id
+    barrier_cta_sync = primitives.barrier_cta_sync
+    # Tracing refuses a Python value that plain code changes inside a traced loop, so each delayed
+    # sync is logged to a file rather than counted.
+    delayed_syncs_log = log_dir / "delayed_syncs"
+
+    def late_barrier_cta_sync(barrier_id, *args, **kwargs):
+        # Tracing passes compile-time barrier ids as Python ints.
+        if isinstance(barrier_id, int) and int(barrier_id) == delayed_barrier_id:
+            with delayed_syncs_log.open("a") as log:
+                log.write(f"{barrier_id}\n")
+            # nanosleep sleeps from 0 to twice its argument; 20 short sleeps add up to about 200 us.
+            for _ in range(20):
+                primitives.nanosleep(10_000)
+        return barrier_cta_sync(barrier_id, *args, **kwargs)
+
+    primitives.barrier_cta_sync = late_barrier_cta_sync
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    num_heads, kv_lora_rank, qk_rope_head_dim, page_size, max_kv_len = 128, 512, 64, 32, 2304
+    head_dim = kv_lora_rank + qk_rope_head_dim
+    # Each sequence has max_q_len work tiles of 128 query rows, so every 2-CTA cluster runs at
+    # least two work tiles and its softmax groups cross a work-tile boundary.
+    batch_size = 2 * get_max_active_clusters(2)
+    pages_per_seq = max_kv_len // page_size
+    query = 0.5 * torch.randn(batch_size, max_q_len, num_heads, head_dim, device=device)
+    query = query.to(torch.float8_e4m3fn)
+    kv_cache = 0.5 * torch.randn(batch_size * pages_per_seq, 1, page_size, head_dim, device=device)
+    kv_cache = kv_cache.to(torch.float8_e4m3fn)
+    block_tables = torch.arange(batch_size * pages_per_seq, dtype=torch.int32, device=device)
+    block_tables = block_tables.view(batch_size, pages_per_seq)
+    # 12 to 18 K tiles of 128 keys per sequence, odd and even counts.
+    seq_lens = torch.randint(1500, 2301, (batch_size,), dtype=torch.int32, device=device)
+    output = torch.empty(
+        batch_size, max_q_len, num_heads, kv_lora_rank, dtype=torch.bfloat16, device=device
+    )
+    softmax_scale = (128 + qk_rope_head_dim) ** -0.5
+    expected = _mla_decode_reference(
+        query, kv_cache, block_tables, seq_lens, softmax_scale, kv_lora_rank
+    )
+
+    wrapper = BatchMLADecodePagedTSWrapper()
+    # zero_empty_rows=False as the PrimTS FMHA backend plans MLA decode.
+    wrapper.plan(
+        device,
+        batch_size,
+        num_heads,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        page_size,
+        max_kv_len,
+        max_q_len=max_q_len,
+        packed_query=False,
+        q_dtype=torch.float8_e4m3fn,
+        kv_dtype=torch.float8_e4m3fn,
+        out_dtype=torch.bfloat16,
+        mask_type="causal",
+        zero_empty_rows=False,
+    )
+    policy = dict(wrapper._plan_state.policy)
+    assert policy["kernel"] == "throughput_2cta" and policy["use_persistent_scheduler"], policy
+    sender.send("planned")
+    for _ in range(10):
+        wrapper.run(
+            query,
+            kv_cache,
+            block_tables,
+            seq_lens,
+            softmax_scale=softmax_scale,
+            out=output,
+            validate=False,
+        )
+    torch.cuda.synchronize()
+    sender.send(
+        {
+            "delayed_syncs": (
+                len(delayed_syncs_log.read_text().splitlines()) if delayed_syncs_log.exists() else 0
+            ),
+            "max_abs_error": (output.float() - expected).abs().max().item(),
+        }
+    )
+
+
+@pytest.mark.parametrize("max_q_len", [1, 2], ids=["q1", "q2"])
+def test_prims_ts_fp8_mla_softmax_order_across_work_tiles(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, max_q_len: int
+) -> None:
+    """FP8 MLA decode finishes when softmax group 1 reaches its order barrier late.
+
+    The FP8 dual-softmax schedule orders its two softmax groups with named barriers, and the
+    persistent kernel runs several work tiles per CTA. A child process traces the kernel with a
+    device sleep of about 200 us before each order-barrier sync of group 1, so group 0 runs ahead
+    into the next work tile. A delay cannot deadlock a correct barrier protocol, so the launches
+    must finish within a bound and match a float32 reference.
+    """
+    # The child traces the delayed kernel itself; no compile cache may serve or keep it.
+    monkeypatch.setenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", "1")
+    monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(tmp_path / "flashinfer"))
+    monkeypatch.setenv("CUTE_DSL_NO_CACHE", "1")
+    monkeypatch.setenv("CUTE_DSL_DISABLE_FILE_CACHING", "1")
+    monkeypatch.setenv("CUTE_DSL_CACHE_DIR", str(tmp_path / "cute_dsl"))
+    monkeypatch.delenv("TRTLLM_CUTE_DSL_CACHE_DIR", raising=False)
+    plan_timeout_s, launch_timeout_s = 480, 30
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    child = context.Process(
+        target=_run_fp8_mla_decode_with_late_softmax_group,
+        args=(sender, max_q_len, tmp_path),
+        daemon=True,
+    )
+    child.start()
+    sender.close()
+    try:
+        # recv() raises EOFError if the child failed; its traceback is in the captured stderr.
+        assert receiver.poll(plan_timeout_s), f"no plan within {plan_timeout_s} s"
+        assert receiver.recv() == "planned"
+        assert receiver.poll(launch_timeout_s), (
+            f"FP8 MLA decode did not finish within {launch_timeout_s} s with softmax group 1"
+            " late: the softmax order barriers deadlocked"
+        )
+        result = receiver.recv()
+    finally:
+        child.kill()
+        child.join(timeout=60)
+    assert result["delayed_syncs"] > 0, "a compile cache served the kernel without the delay"
+    assert result["max_abs_error"] < 1e-2, result
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])

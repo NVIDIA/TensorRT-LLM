@@ -1173,9 +1173,11 @@ def create_softmax_task(
     domain_start=0: processes all k_tile_count S tiles.
 
     LOOP: consume S, compute softmax, produce correction factors + P.
+    TAIL (FP8 dual softmax): close this group's order chain for the work tile.
     """
     loop_start, loop_end, loop_step = captured_loop_bounds(task_kwargs, 0)
     use_clc_dynamic = bool(work_queue is not None and work_queue.use_clc_dynamic)
+    use_dual_softmax = bool(tmem_s.cfg.use_fp8_dual_softmax_schedule)
 
     def softmax_prelude(tmem_s):
         """Create softmax register arrays before the dynamic skip guard."""
@@ -1209,6 +1211,11 @@ def create_softmax_task(
             tmem_corr.store_corr_odd if softmax_group_id == 1 else tmem_corr.store_corr
         )
         store_p = smem_p.store_p_odd if softmax_group_id == 1 else smem_p.store_p
+        finish_tile_order = (
+            tmem_s.finish_tile_order_odd
+            if softmax_group_id == 1
+            else tmem_s.finish_tile_order
+        )
         (
             qk_acc_regs,
             row_max,
@@ -1339,6 +1346,8 @@ def create_softmax_task(
                     no_correction_out=no_correction_out,
                 )
             tmem_corr.commit()
+        if use_dual_softmax:
+            finish_tile_order()
 
     def capture_softmax(tmem_s, tmem_corr, smem_p, work_queue, page_offsets):
         _capture_clc_work_tile_body(
