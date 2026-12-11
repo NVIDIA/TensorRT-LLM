@@ -4410,7 +4410,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     **self._request_data_kwargs(request,
                                                 tokenizer=self.tokenizer),
                 )
-            except RequestError as error:
+            except (RequestError, ValueError) as error:
                 # An executor that runs in this process rejects an over-length
                 # prompt here; one in a worker process rejects it while the
                 # stream runs (guard_responses_stream). A streamed request

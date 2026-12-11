@@ -3687,7 +3687,9 @@ def classify_stream_termination(exc: Exception) -> str:
     """Attribute a stream-ending exception to a cause."""
     # An over-length rejection crosses the executor IPC boundary as message
     # text, so it is recognized by that text.
-    if isinstance(exc, RequestError) and is_context_length_exceeded_message(
+    if isinstance(
+            exc,
+        (RequestError, ValueError)) and is_context_length_exceeded_message(
             str(exc)):
         return STREAM_TERMINATION_CONTEXT_LENGTH_EXCEEDED
     if isinstance(exc, (RequestError, EngineDeadError)):
