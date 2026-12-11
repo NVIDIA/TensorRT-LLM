@@ -1149,6 +1149,20 @@ class _NodeSplitUnavailable(RuntimeError):
     """MPI cannot split the world by node (``MPI_COMM_TYPE_SHARED``)."""
 
 
+def _close_node_group(group: NodeWakeGroup) -> None:
+    """Close this rank's node wake group once the ranks have settled what comes next.
+
+    A close that fails (rank 0's closing wake) has still released the mapping,
+    so the error is logged and the caller goes on as the other ranks do.
+    """
+    try:
+        group.close()
+    except OSError as error:
+        from tensorrt_llm.logger import logger
+
+        logger.warning(f"MPI idle notification: the node wake group's close ({error})")
+
+
 def _select_wake_tiers(
     comm: MPI.Comm, rank: int, eligible: bool
 ) -> tuple[list[WakeTier], NodeWakeGroup | None]:
@@ -1217,8 +1231,9 @@ def _select_wake_tiers(
     ]
     used = WakeTier.NODE in tiers if rank == 0 else tiers[rank] is WakeTier.NODE
     if group is not None and not used:
-        # Rank 0's group without node followers, or an attachment to a group rank 0 gave up.
-        group.close()
+        # Rank 0's group without node followers, or an attachment to a group rank 0 gave up:
+        # every rank already agreed on the tiers.
+        _close_node_group(group)
         group = None
     return tiers, group
 
@@ -2528,7 +2543,7 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
     failures = comm.allgather(_NO_SOCKET if failure is None and no_zmq else failure)
     if any(failures):
         if node_group is not None:
-            node_group.close()
+            _close_node_group(node_group)  # every rank keeps the existing wait
         # Every rank logs why the group keeps the existing wait.
         reason = next(f"rank {r}: {value}" for r, value in enumerate(failures) if value)
         logger.info(f"MPI idle notification inactive (auto): {reason}; keeping existing wait")

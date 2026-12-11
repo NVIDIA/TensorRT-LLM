@@ -2434,14 +2434,29 @@ def test_same_node_follower_attaches_or_falls_back_to_its_socket(attach_error) -
     assert node.operations[-2:] == ["barrier", "free"]
 
 
-@pytest.mark.parametrize("case", ["alone_on_node", "unsupported", "unused"])
-def test_node_group_is_skipped_or_released_when_it_cannot_serve(case) -> None:
+@pytest.mark.parametrize("case", ["alone_on_node", "unsupported", "unused", "unused_close_fails"])
+def test_node_group_is_skipped_or_released_when_it_cannot_serve(monkeypatch, case) -> None:
+    """An unused group is unlinked and closed again. A close that fails (its closing wake) has
+    still released the mapping after every rank agreed on the tiers: rank 0 logs it and returns
+    the tiers as the others do. Fail-before ("unused_close_fails"): the close's error escaped
+    rank 0's selection, after the world allgather."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.logger import logger
 
+    warnings = []
+    monkeypatch.setattr(logger, "warning", warnings.append)
+    unused = case.startswith("unused")
     operations = []
     created = _FakeNodeGroup(operations)
+    if case == "unused_close_fails":
+
+        def failing_close() -> None:
+            operations.append("close")
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+        created.close = failing_close
     node = _FakeNodeComm([0] if case == "alone_on_node" else [0, 1])
-    comm, mpi = _tier_world(node, [case == "unused", False])
+    comm, mpi = _tier_world(node, [unused, False])
     fake_group = SimpleNamespace(create=Mock(return_value=created), attach=Mock())
     with (
         mpi,
@@ -2454,8 +2469,13 @@ def test_node_group_is_skipped_or_released_when_it_cannot_serve(case) -> None:
     assert group is None
     assert node.operations[-1] == "free"
     # Only an unused group was created, and it is unlinked and closed again.
-    assert fake_group.create.call_count == int(case == "unused")
-    assert operations == (["unlink", "close"] if case == "unused" else [])
+    assert fake_group.create.call_count == int(unused)
+    assert operations == (["unlink", "close"] if unused else [])
+    assert warnings == (
+        ["MPI idle notification: the node wake group's close ([Errno 22] Invalid argument)"]
+        if case == "unused_close_fails"
+        else []
+    )
 
 
 @pytest.mark.parametrize("close_error", [None, PermissionError("still cannot remove")])
@@ -2640,6 +2660,39 @@ def test_same_node_follower_needs_no_interface_map(monkeypatch, peer_failure) ->
         assert result._tiers == tiers and result._node_group is group
         assert result._remote == ("rdma", "tcp")
         assert operations == []
+
+
+def test_a_leader_whose_node_group_close_fails_after_the_vote_keeps_the_existing_wait(
+    monkeypatch,
+) -> None:
+    """A follower fails setup, so every rank keeps the existing wait, and rank 0's close of its
+    node group fails (its closing wake), which still released the mapping: rank 0 logs it and
+    returns no runtime, as the other ranks do. Fail-before: the close's error escaped rank 0's
+    setup while the other ranks went on to their loops."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.logger import logger
+
+    executor, comm, _ = _fake_mpi_world(
+        monkeypatch, 0, [["auto", "auto"]] * 2, lambda value: [value, "peer unavailable"]
+    )
+    group = _FakeNodeGroup([])
+    group.close = Mock(side_effect=OSError(errno.EINVAL, "Invalid argument"))
+    tiers = [runtime.WakeTier.REMOTE, runtime.WakeTier.NODE]
+    monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, group)))
+    monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value=None))
+    warning, info = Mock(), Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    monkeypatch.setattr(logger, "info", info)
+
+    assert runtime.prepare_idle_notification(executor) is None
+    group.close.assert_called_once_with()
+    comm.Dup.assert_not_called()
+    warning.assert_called_once_with(
+        "MPI idle notification: the node wake group's close ([Errno 22] Invalid argument)"
+    )
+    info.assert_any_call(
+        "MPI idle notification inactive (auto): rank 1: peer unavailable; keeping existing wait"
+    )
 
 
 @pytest.mark.parametrize("same_node", [True, False], ids=["same_node", "remote"])
