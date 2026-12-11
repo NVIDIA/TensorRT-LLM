@@ -562,21 +562,34 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     assert dev1_addr not in dev0_ptrs
     assert not (dev1_ptrs & {ws_addr, buf_addr, global_buf_addr, cross_addr, graph_addr})
 
-    # 4. Walk holds memory_buffer_utils.release_lock so release paths cannot race with it.
-    lock_held: list[bool] = []
+    # 4. Walk holds memory_buffer_utils.release_lock while extracting storage pointers
+    #    so release paths cannot race with it.
+    lock_state = {"active": False, "extracted_under_lock": 0}
     orig_release_lock = mbu.release_lock
 
     class _TrackingLock:
         def __enter__(self) -> None:
             orig_release_lock.acquire()
-            lock_held.append(True)
+            lock_state["active"] = True
 
         def __exit__(self, *args: object) -> None:
+            lock_state["active"] = False
             orig_release_lock.release()
 
+    checked_tensor = _fake_cuda(ws_addr)
+    orig_untyped_storage = checked_tensor.untyped_storage
+
+    def _checked_storage() -> _FakeStorage:
+        assert lock_state["active"], "pointer extraction must run while release_lock is held"
+        lock_state["extracted_under_lock"] += 1
+        return orig_untyped_storage()
+
+    monkeypatch.setattr(checked_tensor, "untyped_storage", _checked_storage, raising=False)
+    md.workspace = checked_tensor
     monkeypatch.setattr(mbu, "release_lock", _TrackingLock())
     claimed_runtime_storages(device_index=0)
-    assert lock_held == [True]
+    assert lock_state["extracted_under_lock"] >= 1
+    assert not lock_state["active"]
     monkeypatch.setattr(mbu, "release_lock", orig_release_lock)
 
     # 5. Lazy resolution: replacing workspace storage and adding a pool block updates
