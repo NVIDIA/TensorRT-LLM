@@ -907,6 +907,53 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
     assert not runner.forward_scratch_buffers.buffers
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("runner_kind", ["decoder", "encoder"])
+def test_runner_clear_does_not_hang_on_release_lock_when_finalizing(
+    runner_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+
+    if runner_kind == "decoder":
+        runner = _empty_runner()
+        runner.reset_padding_dummies = lambda: None
+    else:
+        runner = _feature_encoder_runner([1])
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    acquired = threading.Event()
+    release_event = threading.Event()
+
+    def _hold_lock() -> None:
+        mbu.release_lock._lock.acquire()
+        try:
+            acquired.set()
+            release_event.wait(timeout=5.0)
+        finally:
+            mbu.release_lock._lock.release()
+
+    holder = threading.Thread(target=_hold_lock)
+    holder.start()
+    try:
+        assert acquired.wait(timeout=5.0)
+        monkeypatch.setattr(mbu.release_lock, "_is_finalizing", lambda: True)
+        finished = threading.Event()
+
+        def _clear() -> None:
+            runner.clear(release_nccl_window_owners=False)
+            finished.set()
+
+        clearer = threading.Thread(target=_clear)
+        clearer.start()
+        clearer.join(timeout=5.0)
+        assert finished.is_set(), f"{runner_kind} runner.clear() hung while finalizing"
+    finally:
+        release_event.set()
+        holder.join(timeout=5.0)
+
+
 class KvRegimeGraphKeyTestCase(unittest.TestCase):
     """Decode graphs keyed by the KV regime of the step's longest live KV (FP4 MLA dispatcher)."""
 

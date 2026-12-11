@@ -3,6 +3,7 @@
 
 import contextlib
 import math
+import sys
 import threading
 from dataclasses import dataclass
 from typing import Optional
@@ -11,12 +12,56 @@ import torch
 
 from tensorrt_llm.logger import logger
 
+
+class _ReleaseLock:
+    """Reentrant lock for memory-monitor walks vs buffer/workspace releases.
+
+    Acts as a no-op once the Python interpreter is finalizing: at exit, a
+    daemon monitor thread frozen mid-walk would otherwise leave the underlying
+    lock owned forever and hang finalizers (such as ``CUDAGraphRunner.__del__``
+    or ``ModelEngine.__del__``), while nothing allocated afterwards needs the
+    pinning guard.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._is_finalizing = sys.is_finalizing
+        self._state = threading.local()
+
+    def __enter__(self) -> bool:
+        stack = getattr(self._state, "acquired", None)
+        if stack is None:
+            stack = []
+            self._state.acquired = stack
+        if self._is_finalizing():
+            stack.append(False)
+            return False
+        self._lock.acquire()
+        stack.append(True)
+        return True
+
+    def __exit__(self, *args: object) -> None:
+        stack = getattr(self._state, "acquired", None)
+        if stack and stack.pop():
+            self._lock.release()
+
+    def acquire(self, *args, **kwargs) -> bool:
+        if self._is_finalizing():
+            return False
+        return self._lock.acquire(*args, **kwargs)
+
+    def release(self) -> None:
+        self._lock.release()
+
+
 #: Synchronizes report-time storage pointer walks in the GPU memory monitor
 #: against paths that drop the last Python reference to a cached buffer or
 #: attention workspace before allocating a replacement. Never hold this lock
 #: across a GPU allocation, because PyTorch's OOM observer captures a report
-#: synchronously on the allocating thread.
-release_lock = threading.RLock()
+#: synchronously on the allocating thread. Finalizer-safe: becomes a no-op once
+#: ``sys.is_finalizing()`` is true so daemon report threads frozen at exit
+#: cannot deadlock teardown.
+release_lock = _ReleaseLock()
 
 
 def get_size_in_byte(target_shape: list[int], target_dtype: torch.dtype):
