@@ -89,7 +89,7 @@ from ..disaggregation.orchestration.pp_termination import \
     DisaggPPTerminationHandler
 from ..disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from ..distributed import Distributed
-from ..distributed.communicator import MPIDist, ReduceOp
+from ..distributed.communicator import ReduceOp
 from ..distributed.mpi_polling import recv_until, try_recv
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import settings as monitor_settings
@@ -111,8 +111,6 @@ from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import get_static_draft_len, update_draft_len
 from .adp_iter_stats import ADPIterStatsBuffer
-from .bcast_slim import (SlimPayloadExchange, agree, agreement_row,
-                         slim_requested)
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
 from .breakable_cuda_graph.breakable_cuda_graph import SegmentReplayError
@@ -2340,7 +2338,6 @@ class PyExecutor:
 
         self._validate_moe_a2a_checkpoint_support()
         self._init_postlaunch_admit()
-        self._init_bcast_slim()
 
     def rebind_resources(self, resources: PyExecutorResources) -> None:
         """Bind fresh resources after release_resources(), without starting workers.
@@ -3022,77 +3019,6 @@ class PyExecutor:
             req.py_request_id
             for req in batch.scheduled_requests.context_requests))
 
-    def _init_bcast_slim(self) -> None:
-        """Arm the slim request broadcast where every rank agrees to it (see
-        bcast_slim).
-
-        It can apply to attention DP without PP or CP over MPI. On such an
-        executor every rank, whatever its environment, contributes one
-        agreement row to a single startup all-gather: whether it asks for the
-        mode (``TRTLLM_M31_ENABLE_BCAST_SLIM=1``), whether its router reads no
-        prompt tokens, the world size, the router and the request-build
-        settings. The mode engages on every rank only if all rows are equal
-        and ask for it; otherwise every rank keeps the full broadcast and logs
-        the fields that differ. Every rank logs its row and the outcome.
-        """
-        dist = self.dist
-        applies = (self.enable_attention_dp and dist.pp_size == 1
-                   and dist.cp_size == 1 and dist.world_size > 1
-                   and dist.world_size == dist.tp_size
-                   and isinstance(dist, MPIDist))
-        if not applies:
-            return
-        router = self.adp_router
-        prefix = bool(router.needs_prefix_matches)
-        fields = dict(requested=slim_requested(),
-                      eligible=not prefix,
-                      world_size=int(dist.world_size),
-                      router=type(router).__name__,
-                      needs_prefix_matches=prefix,
-                      postlaunch_build=bool(self._postlaunch_build),
-                      postlaunch_genprep=bool(self._postlaunch_genprep),
-                      overlap_loop=not self.disable_overlap_scheduler,
-                      postlaunch_min_tokens=int(self._postlaunch_min_tokens))
-        rows = dist.tp_allgather(agreement_row(**fields), small_payload=True)
-        engaged, differing = agree(rows)
-        row_text = " ".join(f"{name}={value}" for name, value in fields.items())
-        if differing:
-            logger.warning(
-                f"BCAST_SLIM rank {dist.rank}: ranks disagree on "
-                f"{','.join(differing)}; full request broadcast on every "
-                f"rank ({row_text})")
-        logger.info(f"BCAST_SLIM rank {dist.rank}: engaged={engaged} "
-                    f"agreed={not differing} {row_text}")
-        if not engaged:
-            return
-        world_ranks = list(dist.mapping.tp_group)
-        exchange = SlimPayloadExchange(
-            comm=mpi_comm(),
-            rank=dist.rank,
-            world_rank_of=world_ranks.__getitem__,
-            # Queue items carry their Python-only request objects themselves,
-            # so the slim payload needs nothing collected or attached.
-            collect_py_objects=lambda items: None,
-            attach_py_objects=lambda items, objects: None)
-        self.request_broadcaster.enable_slim(exchange)
-
-    def _slim_exchange(self) -> Optional[SlimPayloadExchange]:
-        """The slim broadcast's payload exchange, when engaged."""
-        return getattr(getattr(self, "request_broadcaster", None), "slim", None)
-
-    def _deliver_slim_payloads(self, all_ranks_new_requests) -> None:
-        """Right after routing, on every rank: deliver the payloads of routed
-        slim headers, so this rank's routed list holds full requests."""
-        exchange = self._slim_exchange()
-        if exchange is None:
-            return
-        exchange.deliver(all_ranks_new_requests)
-        if (self.dist.rank == 0
-                and exchange.num_outgoing > len(self.waiting_queue)):
-            exchange.drop_unrouted(
-                lambda: {item.id
-                         for item in self.waiting_queue})
-
     def _postlaunch_admit_active(self) -> bool:
         return self._postlaunch_in_loop and (self._postlaunch_build
                                              or self._postlaunch_genprep)
@@ -3124,8 +3050,8 @@ class PyExecutor:
         ``input_token_ids`` of an executor request converts the whole prompt
         to a Python list, which is the cost staging moves off the launch path,
         so the length is read only when a threshold is set: the token count
-        when the request carries one (an executor request or a slim routing
-        header), else from the token array or list.
+        when the request carries one (an executor request), else from the
+        token array or list.
         """
         if self._postlaunch_min_tokens <= 0:
             return True
@@ -12439,9 +12365,6 @@ class PyExecutor:
                     all_rank_states, new_requests,
                     self.max_num_active_requests, placement=placement)
             self.request_broadcaster.deliver_prompts(all_ranks_new_requests)
-            if isinstance(getattr(self.request_broadcaster, "slim", None),
-                          SlimPayloadExchange):
-                self._deliver_slim_payloads(all_ranks_new_requests)
             new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
 
             all_new_flat = [
@@ -16293,20 +16216,8 @@ class PyExecutor:
 
         Taken on multi-rank attention DP unless the executor serves
         disaggregated generation, whose first-token responses would wait for
-        the end of the step. ``TRTLLM_M31_ENABLE_GEN_BATCH_RESP`` takes it on a
-        disaggregated generation server too, in one of two forms:
-
-        * ``1``: the three per-step response gathers (one of them before the
-          forward launch) become one. A first-token response leaves at the end
-          of its step instead of before the forward, so its time to first
-          token grows by up to one generation step.
-        * ``post``: only the two gathers after the forward launch become one;
-          first-token responses keep their gather before the forward, so time
-          to first token is unchanged.
+        the end of the step.
         """
-        gen_mode = os.environ.get("TRTLLM_M31_ENABLE_GEN_BATCH_RESP",
-                                  "0").strip()
-        gen_opt_in = gen_mode in ("1", "post")
         # Same evaluation order as the gate always had: the transceiver and the
         # context-server check are read only once the cheaper conditions hold.
         gated = self.enable_attention_dp and self.dist.world_size != 1
@@ -16317,26 +16228,17 @@ class PyExecutor:
             context_server = (transceiver is not None
                               and self._is_disagg_context_server())
         self._batch_step_responses = bool(
-            gated and (transceiver is None or context_server or gen_opt_in))
-        gen_server = transceiver is not None and not context_server
-        self._hold_first_token_responses = (
-            self._batch_step_responses
-            and not (gen_server and gen_mode == "post"))
-        if not self._batch_step_responses:
-            first_token = "own gather before the forward"
-        elif self._hold_first_token_responses:
-            first_token = "held to the step's last gather (TTFT + up to one step)"
-        else:
-            first_token = "own gather before the forward (TTFT unchanged)"
+            gated and (transceiver is None or context_server))
+        # Batched steps hold their first-token responses to the step's last
+        # gather (TTFT + up to one step); only context steps produce them here.
+        self._hold_first_token_responses = self._batch_step_responses
         logger.info(
-            f"M31 CTX step response batching: rank={getattr(getattr(self, 'dist', None), 'rank', None)} "
+            f"M31 CTX step response batching: rank={self.dist.rank} "
             f"enabled={self._batch_step_responses} "
-            f"attention_dp={getattr(self, 'enable_attention_dp', None)} "
-            f"world_size={getattr(getattr(self, 'dist', None), 'world_size', None)} "
+            f"attention_dp={self.enable_attention_dp} "
+            f"world_size={self.dist.world_size} "
             f"transceiver={None if not gated else transceiver is not None} "
-            f"disagg_context_server={context_server} "
-            f"gen_opt_in={gen_opt_in} gen_mode={gen_mode!r} "
-            f"first_token_responses={first_token}")
+            f"disagg_context_server={context_server}")
         try:
             yield
         finally:

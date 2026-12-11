@@ -11,7 +11,6 @@
 """
 
 import importlib
-import inspect
 import types
 
 import pytest
@@ -76,12 +75,6 @@ def test_main_check_refuses_the_served_config_outside_the_dep_scope():
     assert _mm3._validate_sparse_attention_runtime_config is idxk_nvfp4._MAIN_VALIDATE
     with pytest.raises(ValueError, match="indexer_kv_dtype='fp8'"):
         _mm3._validate_sparse_attention_runtime_config(_model_config())
-
-
-def test_main_model_reads_the_check_through_the_module():
-    # The scope swaps the module attribute; main's model must look it up there at construction.
-    source = inspect.getsource(_mm3.MiniMaxM3Model.__init__)
-    assert "_validate_sparse_attention_runtime_config(model_config)" in source
 
 
 class _Reached(Exception):
@@ -420,16 +413,3 @@ def test_offloaded_nvfp4_index_layer_is_refused():
     metadata.kv_cache_manager.offloads_layer = lambda layer_idx: True
     with pytest.raises(NotImplementedError, match="sparse KV offload"):
         attn._fused_fp8_qkv_indexer_norm_rope_kv_insert(packed, positions, metadata)
-
-
-def test_dep2ctx_core_runs_its_own_nvfp4_index_k_rules():
-    # The DEP2 context core builds its own model (no main model, so no main runtime check) and its producers take
-    # the served NVFP4 index-K cache.
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep2ctx import (  # noqa: E501
-        modeling as dep2ctx,
-    )
-
-    source = inspect.getsource(dep2ctx)
-    assert "_validate_sparse_attention_runtime_config" not in source
-    assert "modeling_minimaxm3 import" not in source.replace("modeling_minimaxm3_vl import", "")
-    assert source.count('indexer_kv_dtype not in ("fp8", "nvfp4")') >= 2

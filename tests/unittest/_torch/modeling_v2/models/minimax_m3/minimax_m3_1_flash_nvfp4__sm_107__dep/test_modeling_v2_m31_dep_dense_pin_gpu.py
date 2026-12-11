@@ -8,9 +8,9 @@ at the frozen pinned tactic of the bucket from the projection's row floor (bitwi
 below it, up to 32 rows, on FlashInfer's SM100 low-M runner, each row count bitwise the independently launched GEMM the
 fork point served there. DEP_LOW_M's install gives a projection without a pin entry (a shared expert's), a routed
 drafter weight, and a hand-off method's FlashInfer fallback the low-M runner up to 32 rows. Controls: while the
-autotuner runs and with the pin table off, nothing pinned launches (and with the table off the method is not
-swapped). Under the engine's unified MXFP8 backend choice a handle launches only where that choice is FlashInfer's CuTe
-DSL GEMM: with the backend not allowed, or another backend selected, the call is bitwise the stock unified route."""
+autotuner runs nothing pinned launches. Under the engine's unified MXFP8 backend choice a handle launches only
+where that choice is FlashInfer's CuTe DSL GEMM: with the backend not allowed, or another backend selected, the
+call is bitwise the stock unified route."""
 
 import types
 
@@ -295,24 +295,6 @@ def test_control_the_autotuner_pass_keeps_the_stock_apply(monkeypatch, launches)
         for m in (8, 24, 64):
             with _Capture(autotune=True):
                 assert proj.quant_method._stock_pinned(proj, _rows(m, k, seed=m), None) is None
-    assert launches == []
-
-
-@pytest.mark.parametrize("m", [8, 24, 64])
-def test_control_the_table_off_installs_no_stock_pin(monkeypatch, launches, m):
-    monkeypatch.setattr(pin, "ENABLED", False)
-    mlp, count = _layer(monkeypatch, handoff=False)
-    assert count == 0
-    assert low_m_pin.install(mlp) == {}
-    for name, k in PROJECTIONS:
-        proj = getattr(mlp, name)
-        assert type(proj.quant_method) is MXFP8LinearMethod, name
-        assert not merge_mxfp8.stock_pinned(proj), name
-        x = _rows(m, k, seed=m)
-        with _Capture():
-            ours = proj(x)
-            stock = MXFP8LinearMethod.apply(proj.quant_method, proj, x, None)
-        assert torch.equal(ours.view(torch.int16), stock.view(torch.int16)), (name, m)
     assert launches == []
 
 

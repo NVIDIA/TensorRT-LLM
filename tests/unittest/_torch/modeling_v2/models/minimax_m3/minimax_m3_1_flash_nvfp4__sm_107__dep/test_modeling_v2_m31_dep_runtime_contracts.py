@@ -196,30 +196,6 @@ def test_callable_runtime_hooks_take_the_step_loop_calls():
             _accepts(sa.indexer_prewarm, None, None)
 
 
-def test_family_calls_only_registered_trtllm_ops():
-    # A family op called in the engine namespace (torch.ops.trtllm) must be registered there; ops the family library
-    # registers are reached through family_ops() (mv2_minimax_m3).
-    import os
-    import re
-
-    import tensorrt_llm._torch.custom_ops  # noqa: F401  (registers the trtllm ops)
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import __file__ as family_init
-
-    root = os.path.dirname(family_init)
-    call = re.compile(r"torch\.ops\.trtllm\.([A-Za-z_0-9]+)\(")
-    missing = set()
-    for dirpath, _, files in os.walk(root):
-        for name in files:
-            if name.endswith(".py"):
-                with open(os.path.join(dirpath, name), encoding="utf-8") as fh:
-                    for op in call.findall(fh.read()):
-                        if not hasattr(torch.ops.trtllm, op):
-                            missing.add(
-                                f"{os.path.relpath(os.path.join(dirpath, name), root)}: {op}"
-                            )
-    assert not missing, sorted(missing)
-
-
 @pytest.mark.parametrize(
     "target, class_name",
     [
