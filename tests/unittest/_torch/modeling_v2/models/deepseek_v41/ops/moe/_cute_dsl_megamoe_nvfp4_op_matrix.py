@@ -33,7 +33,7 @@ from typing import Dict, List
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # _megamoe_reference
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # _megamoe_reference
 from _megamoe_reference import megamoe_slots, mxfp8_rows, mxfp8_scale_atoms  # noqa: E402
 
 assert torch.cuda.is_available(), "the MegaMoE kernel requires CUDA devices"
@@ -643,7 +643,7 @@ def _run_one_rank() -> int:
     from mpi4py import MPI
 
     from tensorrt_llm._torch.modeling_v2.catalog.quantization import fp4_quantize
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe import (
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe import (
         cute_dsl_megamoe_nvfp4,
         megamoe_expert_slots,
         megamoe_pack_experts,

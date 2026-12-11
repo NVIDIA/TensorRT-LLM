@@ -6,10 +6,10 @@ engine's loader (a changed memory layout), and for `megamoe_expert_scalars` agai
 import pytest
 import torch
 
-__extra_import_path__ = ["../../../../.."]
+__extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_pack_experts import (  # noqa: E402
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_pack_experts import (  # noqa: E402
     megamoe_expert_scalars,
     megamoe_pack_experts,
 )
