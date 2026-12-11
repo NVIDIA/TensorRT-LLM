@@ -195,6 +195,49 @@ def tokenize_rendered(
     return ids
 
 
+_NATIVE_THINKING_TAIL_TOKENS = 16
+
+
+def prefer_native_ids_for_chat(
+    conversation: Any,
+    input_processor: Any,
+    *,
+    disaggregated_params: Any = None,
+) -> bool:
+    """Whether chat, Responses, or mm_encoder routes can request native tokenizer IDs."""
+    if (
+        disaggregated_params is not None
+        and getattr(disaggregated_params, "multimodal_embedding_handles", None) is not None
+        and getattr(disaggregated_params, "multimodal_input_layout", None) is None
+    ):
+        return False
+    if not any(message.get("media") for message in conversation):
+        return True
+    if not getattr(input_processor, "prefers_native_mm_token_ids", False):
+        return False
+    if any(
+        isinstance(item, dict) and item.get("is_embedding")
+        for message in conversation
+        for item in (message.get("media") or ())
+    ):
+        return False
+    return True
+
+
+def _decode_prompt_tail(tokenizer: Any, token_ids: List[int]) -> Optional[str]:
+    """Decode a small suffix of native token IDs for prefilled-thinking resolution."""
+    if not token_ids or tokenizer is None:
+        return None
+    decode = getattr(tokenizer, "decode", None)
+    if not callable(decode):
+        return None
+    try:
+        tail = decode(token_ids[-_NATIVE_THINKING_TAIL_TOKENS:], skip_special_tokens=False)
+    except Exception:
+        return None
+    return tail if isinstance(tail, str) else None
+
+
 def _finish(
     res: RenderResources,
     rendered: Any,
@@ -211,7 +254,10 @@ def _finish(
         token_ids = list(rendered)
         if truncate_prompt_tokens is not None:
             token_ids = token_ids[-truncate_prompt_tokens:]
-        return RenderedPrompt(token_ids=token_ids)
+        return RenderedPrompt(
+            token_ids=token_ids,
+            template_text=_decode_prompt_tail(res.tokenizer, token_ids),
+        )
     template_text = rendered
     prefix_applied = False
     if forced_prefix is not None:

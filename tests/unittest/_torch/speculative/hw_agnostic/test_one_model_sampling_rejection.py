@@ -34,19 +34,32 @@ from tensorrt_llm._torch.speculative.spec_sampler_base import (
     PENALTY_RELAXED_ACCEPTANCE_MSG,
     PENALTY_TREE_MSG,
     UNSUPPORTED_LOGITS_POST_PROCESSOR_MSG,
+    UNSUPPORTED_LOGPROBS_FORMAT_MSG,
+    UNSUPPORTED_LOGPROBS_GUIDED_MSG,
+    UNSUPPORTED_LOGPROBS_MODEL_MSG,
+    UNSUPPORTED_LOGPROBS_RAGGED_MSG,
     UNSUPPORTED_MIN_LENGTH_MSG,
     UNSUPPORTED_MIN_P_MSG,
     UNSUPPORTED_NO_REPEAT_NGRAM_MSG,
+    UNSUPPORTED_PROCESSED_LOGPROBS_MSG,
     UNSUPPORTED_TOP_P_DECAY_MSG,
     SpecSampler,
+    _is_sampled_temperature_only,
     logit_edits_unsupported_reason,
+    model_target_logprobs_unsupported_reason,
     one_model_sampling_rejection_reason,
     penalty_unsupported_reason,
     verifies_through_edit_pass,
 )
 from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.llmapi import LLM
-from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, NGramDecodingConfig, SADecodingConfig
+from tensorrt_llm.llmapi.llm_args import (
+    DSparkDecodingConfig,
+    MTPDecodingConfig,
+    NGramDecodingConfig,
+    SADecodingConfig,
+)
+from tensorrt_llm.sampling_params import GuidedDecodingParams
 
 # (id, SamplingParams kwargs, expected message). Every entry is a value the
 # OpenAI frontend can send today.
@@ -99,7 +112,9 @@ class _ArgsOnlyLLM:
 
 def _check_arguments(spec_config, sampling_params):
     _ArgsOnlyLLM(spec_config)._check_arguments(
-        prompt_len=8, sampling_params=sampling_params, is_gen_only=False
+        prompt_len=8,
+        sampling_params=sampling_params,
+        is_gen_only=False,
     )
 
 
@@ -248,6 +263,7 @@ def _executor_request(**sampling_config_overrides) -> types.SimpleNamespace:
         py_return_context_logits=False,
         py_return_generation_logits=False,
         py_return_log_probs=False,
+        py_guided_decoding_params=None,
         py_min_length=None,
         py_bad_words=None,
         py_no_repeat_ngram_size=None,
@@ -527,3 +543,145 @@ def test_slot_tables_admit_edits_at_their_capacity():
     words = [list(range(logit_edits.MAX_BAD_WORD_LEN))] * logit_edits.MAX_BAD_WORDS
     assert logit_edits.rejection_reason(bias, words) is None
     assert logit_edits.rejection_reason(None, None) is None
+
+
+# Target logprobs: the LLM API refuses before the stream opens and the executor refuses what bypasses it, both
+# with the same message. (id, speculative config, SamplingParams kwargs, expected message or None if admitted.)
+LOGPROBS_CASES = [
+    (
+        "raw",
+        MTPDecodingConfig(max_draft_len=3),
+        dict(logprobs=0, logprobs_simple_format=True),
+        None,
+    ),
+    (
+        "processed_temperature_only",
+        MTPDecodingConfig(max_draft_len=3),
+        dict(logprobs=0, logprobs_simple_format=True, logprobs_mode="processed", temperature=0.8),
+        None,
+    ),
+    (
+        "full_logprobs",
+        MTPDecodingConfig(max_draft_len=3),
+        dict(logprobs=3),
+        UNSUPPORTED_LOGPROBS_FORMAT_MSG,
+    ),
+    (
+        "processed_with_top_p",
+        MTPDecodingConfig(max_draft_len=3),
+        dict(
+            logprobs=0,
+            logprobs_simple_format=True,
+            logprobs_mode="processed",
+            temperature=0.8,
+            top_p=0.9,
+        ),
+        UNSUPPORTED_PROCESSED_LOGPROBS_MSG,
+    ),
+    (
+        "guided_decoding",
+        MTPDecodingConfig(max_draft_len=3),
+        dict(
+            logprobs=0,
+            logprobs_simple_format=True,
+            guided_decoding=GuidedDecodingParams(json_object=True),
+        ),
+        UNSUPPORTED_LOGPROBS_GUIDED_MSG,
+    ),
+    (
+        "confidence_scheduling",
+        DSparkDecodingConfig.model_construct(enable_confidence_scheduling=True),
+        dict(logprobs=0, logprobs_simple_format=True),
+        UNSUPPORTED_LOGPROBS_RAGGED_MSG,
+    ),
+]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "spec_config,kwargs,expected",
+    [c[1:] for c in LOGPROBS_CASES],
+    ids=[c[0] for c in LOGPROBS_CASES],
+)
+def test_logprob_requests_at_admission(spec_config, kwargs, expected):
+    if expected is None:
+        _check_arguments(spec_config, SamplingParams(**kwargs))
+        return
+    with pytest.raises(RequestError) as excinfo:
+        _check_arguments(spec_config, SamplingParams(**kwargs))
+    assert str(excinfo.value) == expected
+
+
+def _logprob_request(**fields):
+    request = _executor_request(seed=None)
+    request.py_num_logprobs = 0
+    request.py_logprobs_simple_format = True
+    request.py_logprobs_mode = fields.pop("mode", "raw")
+    request.py_spec_sampling_params = None
+    request.py_logits_post_processors = None
+    request.py_return_log_probs = True
+    for name, value in fields.items():
+        setattr(request, name, value)
+    return request
+
+
+@pytest.mark.cpu_only
+def test_executor_side_check_for_logprob_requests():
+    """The executor re-checks what bypasses the LLM API: the request format and the model's own answer."""
+    admit = dict(_target_logprobs_unsupported=None, _model_logprobs_reason=lambda: None)
+    _validate_on_executor(_logprob_request(), **admit)
+    with pytest.raises(ValueError) as excinfo:
+        _validate_on_executor(_logprob_request(py_num_logprobs=2), **admit)
+    assert str(excinfo.value) == UNSUPPORTED_LOGPROBS_FORMAT_MSG
+    with pytest.raises(ValueError) as excinfo:
+        _validate_on_executor(
+            _logprob_request(),
+            _target_logprobs_unsupported=None,
+            _model_logprobs_reason=lambda: UNSUPPORTED_LOGPROBS_MODEL_MSG,
+        )
+    assert str(excinfo.value) == UNSUPPORTED_LOGPROBS_MODEL_MSG
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    [
+        # Neutral top-p and top-k values filter nothing, as the executor reads them.
+        (dict(temperature=0.8, top_p=1.0, top_k=2**31 - 1), True),
+        (dict(temperature=0.0), False),
+    ],
+)
+def test_sampled_temperature_only(kwargs, expected):
+    assert _is_sampled_temperature_only(SamplingParams(**kwargs)) is expected
+
+
+@pytest.mark.cpu_only
+def test_a_model_is_asked_through_its_wrappers_for_a_worker_that_scores():
+    """A model scores its speculative step only through a SpecWorkerBase: one that runs the step itself, or that
+    declares its logits unreadable, refuses; a worker is found behind ``language_model`` and ``llm``."""
+    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+
+    class Scoring(SpecWorkerBase):
+        max_draft_len = 3
+
+        def _forward_impl(self, *args, **kwargs):
+            pass
+
+    class Declining(Scoring):
+        def target_logprobs_unsupported_reason(self):
+            return "declined"
+
+    scoring, declining = object.__new__(Scoring), object.__new__(Declining)
+    wrapped = types.SimpleNamespace(
+        language_model=types.SimpleNamespace(llm=types.SimpleNamespace(spec_worker=scoring))
+    )
+    assert model_target_logprobs_unsupported_reason(wrapped) is None
+    assert (
+        model_target_logprobs_unsupported_reason(types.SimpleNamespace(spec_worker=declining))
+        == "declined"
+    )
+    # Its step runs elsewhere: nothing scores it.
+    assert (
+        model_target_logprobs_unsupported_reason(types.SimpleNamespace(spec_worker=None))
+        == UNSUPPORTED_LOGPROBS_MODEL_MSG
+    )

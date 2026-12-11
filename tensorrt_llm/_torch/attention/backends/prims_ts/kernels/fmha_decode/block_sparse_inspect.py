@@ -33,6 +33,7 @@ from dataclasses import dataclass
 import cutlass
 import cutlass.cute as cute
 from ..._compile_cache import build_and_load_attention_kernel
+from ..._worktile_scope import with_scalar_work_tile_info
 
 import torch
 from cuda.bindings import driver as cuda_drv
@@ -478,6 +479,7 @@ def _fake_compact(
 
 
 @functools.cache
+@with_scalar_work_tile_info
 def compile_block_sparse_inspection(
     *,
     device_index: int,
@@ -541,6 +543,7 @@ def compile_block_sparse_inspection(
 
 
 @functools.cache
+@with_scalar_work_tile_info
 def compile_paged_block_sparse_metadata_inspection(
     *,
     device_index: int,

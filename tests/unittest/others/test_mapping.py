@@ -28,6 +28,41 @@ def _force_mpi_topology_mapping():
         yield
 
 
+def test_helix_workspace_reused_across_attention_dp_modes() -> None:
+    from tensorrt_llm._torch.distributed.ops import HelixAllToAllNative
+
+    without_adp = Mapping(world_size=4,
+                          rank=0,
+                          tp_size=2,
+                          cp_size=2,
+                          cp_config={"cp_type": "HELIX"},
+                          enable_attention_dp=False)
+    with_adp = Mapping(world_size=4,
+                       rank=0,
+                       tp_size=2,
+                       cp_size=2,
+                       cp_config={"cp_type": "HELIX"},
+                       enable_attention_dp=True)
+
+    assert without_adp == with_adp
+    assert hash(without_adp) == hash(with_adp)
+
+    with (patch.object(HelixAllToAllNative, "_cache", {}),
+          patch("tensorrt_llm._torch.distributed.ops.MnnvlMemory.initialize"),
+          patch(
+              "tensorrt_llm._torch.distributed.ops._tllm_internal.thop.get_helix_workspace_size_per_rank",
+              return_value=8),
+          patch("tensorrt_llm._torch.distributed.ops.HelixCpMnnvlMemory") as
+          memory_type,
+          patch(
+              "tensorrt_llm._torch.distributed.ops.torch.ops.trtllm.initialize_helix_workspace"
+          ),
+          patch("tensorrt_llm._torch.distributed.ops.torch.cuda.synchronize")):
+        workspace = HelixAllToAllNative.get(without_adp)
+        assert workspace is HelixAllToAllNative.get(with_adp)
+        memory_type.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ("tp_size", "cp_size", "attention_dp", "shares_requests"),
     [
