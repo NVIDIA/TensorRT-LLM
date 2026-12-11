@@ -527,6 +527,28 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             f"KvCacheTransceiverV2 setup: rank={rank} creating TransferWorker "
             "(native NIXL agent init + KV memory registration)"
         )
+        from tensorrt_llm._torch.disaggregation.nixl.agent import (
+            NixlTransferAgent as _SelectedAgent,
+        )
+
+        if _SelectedAgent is not None and _SelectedAgent.__name__ != "BindingsNixlTransferAgent":
+            explicit_fields = getattr(cache_transceiver_config, "model_fields_set", ())
+            explicit_nixl_tuning = sorted(
+                field
+                for field in (
+                    "nixl_progress_thread_delay_us",
+                    "nixl_num_workers",
+                    "enable_nixl_numa_affinity",
+                )
+                if field in explicit_fields
+            )
+            if explicit_nixl_tuning and mapping.rank == 0:
+                logger.warning(
+                    f"Pure-Python NIXL agent ignores C++ transfer-agent tuning options "
+                    f"({', '.join(explicit_nixl_tuning)}); use the C++ NIXL bindings agent "
+                    "(TRTLLM_USE_PY_NIXL_KVCACHE=0) to apply them."
+                )
+
         self._transfer_worker = TransferWorker(
             TransferWorkerConfig(
                 kv_cache_manager=kv_cache_manager,
@@ -548,6 +570,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # arena shared by send and receive); 0 disables it.
                 agent_buffer_size_mb=cache_transceiver_config.kv_cache_bounce_size_mb,
                 agent_bounce_params=cache_transceiver_config.agent_bounce_params,
+                agent_progress_thread_delay_us=(
+                    cache_transceiver_config.nixl_progress_thread_delay_us
+                ),
+                agent_num_workers=cache_transceiver_config.nixl_num_workers,
+                agent_enable_numa_affinity=cache_transceiver_config.enable_nixl_numa_affinity,
                 rank_info_auth_key=cache_transceiver_config._rank_info_auth_key,
                 recovery_fatal_callback=(
                     self._fail_unproven_transfer if recovery_enabled else None
@@ -860,6 +887,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 return
             self._close_sessions_for_shutdown()
             self._transfer_worker.prepare_shutdown()
+
+    def set_execution_stream(self, stream) -> bool:
+        """Order the C++ transfer-agent bounce receive scatters on the forward stream ``stream``.
+
+        Call after warmup / CUDA graph capture: from then on each received chunk is copied into the
+        KV pages between two forwards instead of concurrently with one. The network transfer itself
+        still overlaps the forward.
+        """
+        if stream is None:
+            return False
+        return self._transfer_worker.set_scatter_order_stream(int(stream.cuda_stream))
 
     def shutdown(self) -> None:
         with self._get_shutdown_lock():
@@ -2899,6 +2937,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # Native cancellation serializes with result callbacks. Read
                 # its winner after that boundary, not before a failure can race.
                 record.failed_before_cancel |= session_failed
+        self._release_cancelled_gen_reservations(req)
         if record is not None:
             return record.outcome
         if req.py_kv_receive_cancel_disposition is None:
@@ -2908,6 +2947,19 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 else ReceiveCancellation.CANCELLED
             )
         return req.py_kv_receive_cancel_disposition
+
+    def _release_cancelled_gen_reservations(self, req: LlmRequest) -> None:
+        """Drop what a cancelled receive holds only for a decode it will never run.
+
+        The request's pages stay allocated until physical retirement. Its completion
+        headroom is released now, so a pending cancellation does not block admission
+        of other requests.
+        """
+        release = getattr(
+            getattr(self, "_kv_cache_manager", None), "release_disagg_completion_reservation", None
+        )
+        if callable(release):
+            release(req)
 
     def _cancelled_gen_receive_snapshot(self) -> dict[int, ReceiveCancellationVote]:
         """Snapshot the immutable local outcome and current physical-safety evidence.

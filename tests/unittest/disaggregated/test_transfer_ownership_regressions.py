@@ -5444,6 +5444,7 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
     sender._registrar = Mock()
     sender._messenger = Mock()
     sender._agent = Mock(bounce_enabled=True)
+    sender._fabric = Mock()
     sender._agent.peer_supports_bounce.return_value = True
     sender._loaded_remote_agents.add("gen2")
     sender._remote_agent_descriptors = {"gen2": b"descriptor"}
@@ -5451,6 +5452,7 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
         instance_name="gen",
         instance_rank=2,
         transfer_engine_info=b"descriptor",
+        fabric_export=b"fabric-export",
     )
     monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", Mock())
     monkeypatch.setattr(transfer_mod.cudart, "cudaSetDevice", Mock(return_value=0))
@@ -5459,6 +5461,7 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
 
     sender._register_peer_rank(b"route-1", [transfer_mod.MessageType.REGISTER_RANK_INFO, b"rank"])
 
+    sender._fabric.add_peer.assert_called_once_with("gen2", b"fabric-export")
     sender._agent.load_remote_agent.assert_not_called()
     sender._messenger.send.assert_called_once_with(
         [b"route-1", transfer_mod.MessageType.REGISTER_RANK_INFO_ACK]

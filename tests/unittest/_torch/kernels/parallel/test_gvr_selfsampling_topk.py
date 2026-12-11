@@ -618,6 +618,230 @@ def test_selfsampling_topk_varlen_values():
     _run_varlen_case([40000, 1900], 2, 4, 512, seed=5, with_values=True)
 
 
+def _order_keys(values):
+    """The kernels' total order on fp32 (sign-aware bit key, +0.0 above -0.0), held in int64."""
+    bits = values.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    return torch.where(bits >= 0x80000000, 0xFFFFFFFF - bits, bits | 0x80000000)
+
+
+def _fill_tie_row(row, n, pattern, gen, top_k):
+    """Rows whose K-th score sits in a tie class of most of the row (unwritten KV pages score 0)."""
+    row[:n] = 0.0
+    if pattern == "zero_prefix":  # generated tokens only at the end of the row
+        tail = min(1500, n // 8)
+        row[n - tail : n] = torch.randn(tail, generator=gen, device=_DEV)
+    elif pattern == "few_above":  # a third of the top-K above the tie class, anywhere
+        pos = torch.randperm(n, generator=gen, device=_DEV)[: top_k // 3]
+        row[pos] = 1.0
+
+
+@pytest.mark.parametrize("deterministic", [False, True], ids=["default", "det"])
+@pytest.mark.parametrize("pattern", ["equal", "zero_prefix", "few_above"])
+@pytest.mark.parametrize(
+    "kv,next_n,cr,top_k",
+    [
+        ([180000] * 8, 5, 1, 2048),  # one CTA per row
+        ([180000], 5, 1, 2048),  # SPLIT: the last CTA runs the whole-row path
+        ([180000] * 30, 5, 1, 2048),  # 150 rows: 512-thread CTAs
+        # n = 150000 rows: the first index level's top bin (the smallest indices) is partial
+        ([600001, 1048512], 2, 4, 512),
+        ([1048512] * 16, 2, 4, 512),  # 4-CTA clusters: rank 0 runs the whole-row path
+        ([1048512] * 32, 2, 4, 1024),  # 2-CTA clusters
+    ],
+    ids=[
+        "k2048_rows40",
+        "k2048_split",
+        "k2048_rows150",
+        "k512_cr4_split",
+        "k512_clus4",
+        "k1024_clus2",
+    ],
+)
+def test_selfsampling_topk_varlen_tie_heavy_rows(kv, next_n, cr, top_k, pattern, deterministic):
+    """A K-th score inside a tie class of most of the row (whole-row degenerate path): the
+    default build returns the top-K values; the deterministic build returns the smallest
+    tied indices, identically on every launch."""
+    rows = len(kv) * next_n
+    n_r = [(kv[r // next_n] - next_n + (r % next_n) + 1) // cr for r in range(rows)]
+    npad = (max(n_r) + 63) // 64 * 64
+    gen = torch.Generator(device=_DEV).manual_seed(rows + top_k)
+    logits = torch.full((rows, npad), 3e38, dtype=torch.float32, device=_DEV)
+    for r in range(rows):
+        _fill_tie_row(logits[r], n_r[r], pattern, gen, top_k)
+    kv_lens = torch.tensor(kv, dtype=torch.int32, device=_DEV)
+    launches = []
+    for _ in range(2 if deterministic else 1):
+        indices = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(
+            logits, kv_lens, indices, next_n=next_n, compress_ratio=cr, deterministic=deterministic
+        )
+        launches.append(indices)
+    torch.cuda.synchronize()
+    if deterministic:
+        assert torch.equal(launches[0], launches[1]), "deterministic launches differ"
+    indices = launches[0]
+    for r in range(rows):
+        n = n_r[r]
+        idx = indices[r].to(torch.int64)
+        assert int(idx.min()) >= 0 and int(idx.max()) < n, f"row {r}: index out of range"
+        assert int(torch.unique(idx).numel()) == top_k, f"row {r}: duplicate indices"
+        ref = torch.sort(-_order_keys(logits[r, :n]), stable=True).indices[:top_k]
+        if deterministic:
+            assert torch.equal(torch.sort(idx).values, torch.sort(ref).values), (
+                f"row {r}: not the smallest tied indices"
+            )
+        else:
+            got = torch.sort(logits[r, idx] + 0.0, descending=True).values
+            want = torch.sort(logits[r, ref] + 0.0, descending=True).values
+            assert torch.equal(got, want), f"row {r} inexact"
+
+
+def test_selfsampling_topk_varlen_det_tie_probe_ranges():
+    """Keep deterministic ties when narrowing on either side of the probed key."""
+    rows, k, envelope = 40, 2048, 180000
+    short, long = 32768, 131072
+    width = (envelope + 63) // 64 * 64
+    logits = torch.full((rows, width), 3e38, dtype=torch.float32, device=_DEV)
+    logits[::2, :short] = 0
+    logits[::2, :short:32] = 1  # All 1024 probe lanes see a winner, fewer than K in total.
+    logits[1::2, :long] = 0
+    logits[1::2, 1:long:2] = 1  # The zero probes miss 65536 winners that exceed staging.
+    limits = torch.tensor([short, long] * (rows // 2), dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, limits, out, max_seq_len=envelope, deterministic=True)
+    for offset, n in enumerate((short, long)):
+        ref = logits[offset, :n].argsort(descending=True, stable=True)[:k].sort().values
+        got = out[offset::2].sort(dim=1).values
+        assert torch.equal(got, ref.expand_as(got))
+
+
+def test_selfsampling_topk_varlen_det_cluster_partial_score_bin():
+    """The last occupied score bin in P6 can be partial even when its index is below 255."""
+    rows, n, k = 64, 131072, 512
+    logits = torch.full((rows, n), -2.0, dtype=torch.float32, device=_DEV)
+    logits[:, 16] = -1.125
+    logits[:, 32 : 32 + k + 1] = torch.finfo(logits.dtype).max
+    # Ninety sampled groups and one unsampled winner still fit the crossing buffer.
+    groups, _, stride, _ = ss_host._clus_env_samples(n, k, 2, rows, 8192, 256)
+    starts = torch.arange(groups - 90, groups, device=_DEV) * (16 * stride)
+    logits[1::2] = 0
+    logits[1::2, (starts[:, None] + torch.arange(16, device=_DEV)).flatten()] = 1
+    logits[1::2, 64] = 1
+    limits = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, limits, out, max_seq_len=n, deterministic=True)
+    for offset in (0, 1):
+        expected = logits[offset].argsort(descending=True, stable=True)[:k].sort().values
+        actual = out[offset::2].sort(dim=1).values
+        assert torch.equal(actual, expected.expand_as(actual))
+
+
+@pytest.mark.skipif(getSMVersion() != 100, reason="four-vector FP32 main tuning runs on SM100")
+def test_selfsampling_topk_varlen_fp32_four_vector_tail(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    rows, n, k = 64, 32783, 2048
+    width = (n + 63) // 64 * 64
+    logits = torch.full((rows, width), float("inf"), dtype=torch.float32, device=_DEV)
+    logits[:, :n] = torch.arange(n, device=_DEV) * 257 % 65521
+    logits[:, n // 4 * 4 - 1] = 1e6  # Last full float4.
+    logits[:, n - 1] = 2e6  # Scalar tail.
+    lens = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    device = ss_host._device()
+    compile_main = Mock(wraps=device.get_compiled)
+    monkeypatch.setattr(device, "get_compiled", compile_main)
+    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", {})
+    ss_host.run_varlen(logits, lens, out, max_seq_len=n)
+    compile_main.assert_called_once()
+    tpl = compile_main.call_args.args[0]
+    assert (tpl[0], tpl[1], tpl[5], tpl[-1]) == (1024, 4, False, 1)
+    _check_exact(logits, out, n, logits[:, :n].topk(k).values)
+
+
+def test_selfsampling_topk_varlen_fp16_cluster_prefix_probe():
+    """A matching capacity probe must still verify the prefix before discarding any scores."""
+    rows, n, k = 64, 131072, 512
+    logits = torch.zeros((rows, n), dtype=torch.float16, device=_DEV)
+    logits[:, -1500:] = 1.0
+    # All rows match at the probe. Odd rows also have K higher scores inside the proposed prefix.
+    logits[1::2, n // 2 : n // 2 + k] = 2.0
+    # At this shape the sampler reads 16 scores every 768 columns. Only groups 32..63 differ.
+    groups = torch.arange(32, 64, device=_DEV)[:, None] * 768 + torch.arange(16, device=_DEV)
+    logits[2::4] = 0
+    logits[2::4, groups.flatten()] = 1
+    limits = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, limits, out, max_seq_len=n)
+    _check_exact(logits, out, n, logits.topk(k, dim=1).values)
+
+
+def test_selfsampling_topk_varlen_fp16_cluster_prefix_tail() -> None:
+    """Keep the winner in the last full FP16 vector for every possible scalar-tail length."""
+    rows, width, k = 64, 131072, 4
+    tail_start = width - 8
+    lengths = torch.arange(tail_start, width, device=_DEV, dtype=torch.int32).repeat_interleave(
+        rows // 8
+    )
+    logits = torch.zeros((rows, width), dtype=torch.float16, device=_DEV)
+    logits[:, tail_start - 4] = 2
+    # For each tail length, half the rows also have a winner at the last valid position.
+    logits[torch.arange(1, rows, 2, device=_DEV), lengths[1::2] - 1] = 3
+    logits.masked_fill_(torch.arange(width, device=_DEV) >= lengths[:, None], float("inf"))
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, lengths, out, max_seq_len=width)
+    props = torch.cuda.get_device_properties(logits.device)
+    if (props.major, props.minor, props.multi_processor_count) == (10, 0, 148):
+        key = _varlen_cache_key(rows, width, k, width, 1, 1, logits.get_device())
+        launcher = ss_host._VARLEN_CACHE_FP16[key]
+        assert launcher[0] == "clus" and launcher.cluster_size == 2
+    _check_low_varlen_exact(logits, out, lengths.tolist())
+
+
+@pytest.mark.parametrize("rest", ["distinct", "ties"])
+@pytest.mark.parametrize(
+    "rows,top_k",
+    [(32, 2048), (2, 512)],
+    ids=["k2048_rows32", "k512_split"],
+)
+def test_selfsampling_topk_varlen_det_ties_at_row_start(rows, top_k, rest):
+    """Deterministic tie break inside the first index level's top bin.
+
+    The K-th score is a tie class at the smallest indices [0, 400) of rows of n = 2^17 + 400
+    (the rest below it, or tied with it too), and half of those 400 ties are wanted. The index
+    range [2^32 - n, 2^32 - 1] is n wide, so its top bin of 1024 indices is partial: an index
+    narrowing that wrapped its upper bound past 2^32 kept more ties than wanted and returned a
+    launch-dependent set.
+    """
+    ties, need = 400, 200
+    n = (1 << 17) + ties
+    npad = (n + 63) // 64 * 64
+    gen = torch.Generator(device=_DEV).manual_seed(n + top_k)
+    logits = torch.full((rows, npad), 3e38, dtype=torch.float32, device=_DEV)
+    for r in range(rows):
+        if rest == "ties":
+            logits[r, :n] = 0.0
+        else:
+            logits[r, :n] = -1.0 - torch.rand(n, generator=gen, device=_DEV)
+        logits[r, :ties] = 0.0
+        pos = ties + torch.randperm(n - ties, generator=gen, device=_DEV)[: top_k - need]
+        logits[r, pos] = 1.0 + torch.rand(top_k - need, generator=gen, device=_DEV)
+    kv_lens = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    launches = []
+    for _ in range(2):
+        indices = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(logits, kv_lens, indices, deterministic=True)
+        launches.append(indices)
+    torch.cuda.synchronize()
+    assert torch.equal(launches[0], launches[1]), "deterministic launches differ"
+    for r in range(rows):
+        ref = torch.sort(-_order_keys(logits[r, :n]), stable=True).indices[:top_k]
+        got = launches[0][r].to(torch.int64)
+        assert torch.equal(torch.sort(got).values, torch.sort(ref).values), (
+            f"row {r}: not the smallest tied indices"
+        )
+
+
 @pytest.mark.parametrize(
     "rows,base,step,top_k",
     [
@@ -2482,6 +2706,23 @@ def test_selfsampling_varlen_clus_parity_and_oracle():
                 assert torch.equal(out[r], ref[r]), f"cs={want_cs} row {r} expected all -1"
 
 
+@pytest.mark.skipif(getSMVersion() != 100, reason="FP32 rolling cluster prefetch runs on SM100")
+def test_selfsampling_varlen_clus_long_stream_tail() -> None:
+    """A strict winner in the last full vector survives the partial rolling-prefetch tile."""
+    rows, envelope, n, k = 64, 131080, 131077, 512
+    row = ((torch.arange(envelope, device=_DEV) * 131) % 262144).float()
+    row[n - n % 4 - 1] = 1e8
+    row[n:] = float("inf")
+    logits = row.repeat(rows, 1)
+    lengths = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, lengths, out, max_seq_len=envelope)
+    launcher = ss_host._VARLEN_CACHE[_varlen_cache_key(rows, envelope, k, envelope, 1, 1)]
+    assert launcher[3][1]["long_stream"]
+    expected = row[:n].topk(k).indices.sort().values
+    assert torch.equal(out.sort(dim=1).values, expected.expand_as(out))
+
+
 def test_selfsampling_varlen_clus_cuda_graph():
     """Cluster-split-family varlen engine must be CUDA-graph capturable:
     warmed engine, capture one launch, replay twice, tie-aware exact each
@@ -3520,6 +3761,117 @@ def _check_low_varlen_exact(
         if output_values is not None:
             assert torch.equal(output_values[row, :count], gathered.float())
             assert bool((output_values[row, count:] == torch.finfo(torch.float32).min).all())
+
+
+@_LOW_DTYPE_PARAMS
+def test_selfsampling_topk_low_precision_tie_rows(dtype: torch.dtype) -> None:
+    """A packed vector can cross the valid boundary on any of the five decode steps."""
+    batch, next_n, k, width = 32, 5, 2048, 180032
+    kv = [180003, 65539, k + 3, 4] * (batch // 4)
+    lengths = [max(0, n - next_n + j + 1) for n in kv for j in range(next_n)]
+    logits = torch.full((batch * next_n, width), float("inf"), dtype=dtype, device=_DEV)
+    for r, n in enumerate(lengths):
+        row = logits[r, :n]
+        row.zero_()
+        if r % next_n == 1 and n:
+            row[-15:] = 2
+        elif r % next_n == 2 and n:
+            row[::17] = -0.0
+            row[-1] = float("inf")
+        elif r % next_n == 3 and n:
+            row[0] = -1
+            row[7::37] = 1
+        elif r % next_n == 4 and n:
+            row[1::2] = -float("inf")
+            row[3::71] = 1
+    lens = torch.tensor(kv, device=_DEV, dtype=torch.int32)
+    indices = torch.full((batch * next_n, k), -7, dtype=torch.int32, device=_DEV)
+    values = torch.full((batch * next_n, k + 13), 7.0, device=_DEV)
+
+    def run():
+        ss_host.run_varlen(
+            logits, lens, indices, max_seq_len=width, next_n=next_n, compress_ratio=1, values=values
+        )
+
+    run()
+    _check_low_varlen_exact(logits, indices, lengths, values)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    shorter = [min(n, k + 11) for n in kv]
+    lens.copy_(torch.tensor(shorter, dtype=torch.int32, device=_DEV))
+    graph.replay()
+    lengths = [max(0, n - next_n + j + 1) for n in shorter for j in range(next_n)]
+    _check_low_varlen_exact(logits, indices, lengths, values)
+
+
+def test_selfsampling_bf16_cluster_long_zero_prefix_replay() -> None:
+    """A zero sample can hide winners in either CTA, a partial vector, or the padded tail."""
+    batch, next_n, cr, k, width = 32, 2, 4, 512, 262144
+    kv = [width * cr - 64, width * cr - 17, (k + 1) * cr, 0] * (batch // 4)
+    lens = torch.tensor(kv, device=_DEV, dtype=torch.int32)
+    logits = torch.empty((batch * next_n, width), dtype=torch.bfloat16, device=_DEV)
+    indices = torch.full((batch * next_n, k), -7, dtype=torch.int32, device=_DEV)
+    values = torch.full((batch * next_n, k + 1), 7.0, device=_DEV)
+
+    def fill(lengths: list[int], step: int) -> None:
+        logits.fill_(float("inf"))
+        for r, n in enumerate(lengths):
+            row = logits[r, :n]
+            row.zero_()
+            if not n:
+                continue
+            pattern = (r // 2 + r % 2 + step) % 10
+            if pattern == 1:
+                row[-1] = float("inf")
+            elif pattern == 2:
+                row[n // 2] = 2.0
+                row[min(n - 1, 8199)] = 3.0
+            elif pattern == 3:
+                row[-min(n, 1500) :: 3] = 1.0
+            elif pattern == 4:
+                row[::3] = -0.0
+                row[19::397] = 1.0
+            elif pattern == 5:
+                row[0] = -float("inf")
+                row[1::467] = 1.0
+            elif pattern == 6:
+                row.fill_(-0.0)
+                row[n // 4] = float("inf")
+            elif pattern in (7, 8):
+                # Aligned 7680- and 7688-score windows straddle the 8196-record staging limit.
+                row[0] = 1.0
+                row[min(n - 1, 7679 + (pattern - 7) * 8)] = 2.0
+            elif pattern == 9:
+                row[n // 8 : n // 8 + 600] = 1.0
+                row[3 * n // 4 : 3 * n // 4 + 600] = 2.0
+
+    def run() -> None:
+        ss_host.run_varlen(
+            logits,
+            lens,
+            indices,
+            max_seq_len=width * cr,
+            next_n=next_n,
+            compress_ratio=cr,
+            values=values,
+        )
+
+    lengths = _bf16_varlen_lengths(kv, next_n, cr, width)
+    fill(lengths, 0)
+    run()
+    _check_low_varlen_exact(logits, indices, lengths, values)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    kv = kv[1:] + kv[:1]
+    lens.copy_(torch.tensor(kv, dtype=torch.int32, device=_DEV))
+    lengths = _bf16_varlen_lengths(kv, next_n, cr, width)
+    fill(lengths, 1)
+    indices.fill_(-7)
+    values.fill_(7.0)
+    graph.replay()
+    _check_low_varlen_exact(logits, indices, lengths, values)
 
 
 def _routes_as_picked() -> bool:
@@ -5098,7 +5450,8 @@ def test_selfsampling_long_isl_clus_push_fused_exactness_and_graph(
             r_cap=r_cap,
             finalize=fin_graph,
         )
-    logits[1, : row_lens[1]].neg_()
+    # A long all-zero row bypasses the first merge and must still wait for the prologue arrival.
+    logits[1, : row_lens[1]].zero_()
     indices.fill_(-9)
     graph.replay()
     torch.cuda.synchronize()

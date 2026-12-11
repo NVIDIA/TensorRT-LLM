@@ -57,6 +57,7 @@ def _executor(manager, is_v2=True):
         _is_kv_manager_v2=is_v2,
         is_warmup=False,
         print_log=True,
+        batch_wait_iter_log="",
         _perf_metrics=PerfMetricsCollector(),
     )
 
@@ -304,3 +305,18 @@ def test_unrecognized_switch_stays_disabled_with_a_warning(monkeypatch, raw):
     assert load_kv_pool_log_enabled() is False
     warning.assert_called_once()
     assert KV_POOL_LOG_ENV_VAR_NAME in warning.call_args.args[0]
+
+
+@pytest.mark.parametrize("pool_log_enabled", [False, True], ids=["pool_off", "pool_on"])
+def test_batch_wait_hold_suffix_separators(monkeypatch, pool_log_enabled):
+    manager = _manager([CacheTier.GPU_MEM], {0: [_capacity(100, 5, 5)]})
+    executor = _executor(manager)
+    executor.batch_wait_iter_log = "batch_wait_hold = 2, "
+    profiler, lines = _profiler(executor, pool_log_enabled, monkeypatch)
+    profiler.expose_metrics(_record(profiler))
+    assert len(lines) == 1
+    line = lines[0]
+    assert ", , " not in line
+    assert ", batch_wait_hold = 2, currank_total_requests = " in line
+    if pool_log_enabled:
+        assert "kv_cache_gpu_pool_util = [0:0.900], " in line
