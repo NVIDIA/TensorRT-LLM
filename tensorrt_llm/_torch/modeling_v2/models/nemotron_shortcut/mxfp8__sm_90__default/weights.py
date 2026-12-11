@@ -87,6 +87,8 @@ def load(model: Any, weights: Mapping[str, Any]) -> None:
     core = model.model
     manifest = core.weight_manifest
     head = model.lm_head.weight
+    # MV2-EXCEPTION(routing): a homogeneous checkpoint's head quantization is resolved
+    # from its tensor header; verify the concrete head dtype when loading its weights.
     if head.dtype != torch.bfloat16:
         raise ValueError("The MXFP8 text decoder requires a BF16 output head")
     head_entry = output_head_entry(core, head)

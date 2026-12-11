@@ -282,6 +282,12 @@ def test_sm90_rejects_weights_that_exceed_hbm(quant, world):
         _route(quant, world, 1, capability=(9, 0))
 
 
+@pytest.mark.parametrize("moe_tp", [1, 2, 4, 8])
+def test_sm90_bf16_rejects_attention_dp8(moe_tp):
+    with pytest.raises(NoTarget, match="Unsupported BF16 text decoder mapping"):
+        _route(None, 8, moe_tp, attn_dp=True, capability=(9, 0))
+
+
 def test_sm90_nvfp4_rejects_unaligned_fp8_projection() -> None:
     """SM90 FP8 projections must be rejected in routing/planning before allocating parameters."""
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.weights import (

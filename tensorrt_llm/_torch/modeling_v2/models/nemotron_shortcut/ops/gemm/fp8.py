@@ -68,6 +68,13 @@ class Fp8ProjectionSm90(Fp8Projection):
     """Hopper calibrated E4M3 projection with full FP32 accumulation (use_fast_accum=False)."""
 
     ARCHS = frozenset({Arch.SM_90})
+    CELLS = (
+        *Fp8Projection.CELLS,
+        Cell(
+            why="K=4096 random projection exposes Hopper fast_accum drift vs full FP32 accumulation",
+            spec=dict(rows=16, n=1024, k=4096, random=True, batch_check_rows=128),
+        ),
+    )
 
     def __call__(
         self,

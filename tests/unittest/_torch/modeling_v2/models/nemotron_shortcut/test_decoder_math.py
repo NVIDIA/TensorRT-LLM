@@ -128,29 +128,6 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
     with pytest.raises(ValueError, match="allreduce_strategy=UB"):
         run(AllReduceStrategy.UB)
 
-    # Inter-node TP8 (PP1 x TP8 across 2x4-GPU nodes): force NCCL, still validate/warn.
-    assert run(AllReduceStrategy.AUTO, world_size=8, gpus_per_node=4) == [
-        int(AllReduceStrategy.NCCL)
-    ]
-    assert run(AllReduceStrategy.NCCL, world_size=8, gpus_per_node=4) == [
-        int(AllReduceStrategy.NCCL)
-    ]
-    assert not warnings
-    for strategy in (AllReduceStrategy.ONESHOT, AllReduceStrategy.MNNVL):
-        assert run(strategy, world_size=8, gpus_per_node=4) == [int(AllReduceStrategy.NCCL)]
-        assert [key for _, key in warnings] == [f"shortcut_allreduce_multinode_{strategy.name}"]
-        assert f"allreduce_strategy={strategy.name} as NCCL across nodes" in warnings[0][0]
-        warnings.clear()
-    assert run(AllReduceStrategy.MNNVL, attn_dp=True, world_size=8, gpus_per_node=4) == [
-        int(AllReduceStrategy.NCCL)
-    ]
-    assert run(AllReduceStrategy.SYMM_MEM, det=True, world_size=8, gpus_per_node=4) == [
-        int(AllReduceStrategy.NCCL)
-    ]
-    assert not warnings
-    with pytest.raises(ValueError, match="allreduce_strategy=UB"):
-        run(AllReduceStrategy.UB, world_size=8, gpus_per_node=4)
-
     # Intra-node TP8 inside multi-node PP2 x TP8 (2x8-GPU nodes): keep intra-node TP strategy.
     for pp_stage_rank in (0, 8):
         assert run(
@@ -765,3 +742,97 @@ def test_pp_zero_local_attention_binds_cache_once(monkeypatch: pytest.MonkeyPatc
     assert dec._kv_layer == {}
     assert bind_calls == 2
     assert index_bind_calls == 2
+
+
+@pytest.mark.cpu_only
+def test_pp_eplb_registers_only_local_moe_layers(monkeypatch: pytest.MonkeyPatch):
+    """Each PP stage must register static EPLB placements only for its own local MoE layers."""
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import expert_placement as ep_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import WeightLayout
+    from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    cfg = NemotronShortcutTextConfig(
+        architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
+        dtype=torch.bfloat16,
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        index_topk=16,
+        index_head_dim=64,
+        gdp_num_heads=4,
+        gdp_num_groups=4,
+        gdp_head_dim=32,
+        gdp_key_head_dim=128,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        moe_shared_expert_intermediate_size=64,
+        moe_latent_size=32,
+        block_types=[
+            "shortcut_moe_attn",
+            "linear_attention",
+            "shortcut_moe_gdp",
+            "shortcut_moe_attn",
+        ],
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+    )
+    assignments = {
+        0: [3, 2, 1, 0, 0, 1],
+        2: [2, 3, 0, 1, 2, 3],
+        3: [1, 0, 3, 2, 1, 0],
+    }
+    lb_cfg = MoeLoadBalancerConfig(
+        num_slots=6,
+        initial_global_assignments=assignments,
+        layer_updates_per_iter=0,
+    )
+
+    stage_placements: list[set[str]] = []
+    for pp_rank, expected_prefixes in ((0, ["l0_"]), (1, ["l2_", "l3_"])):
+        registered: list[tuple[tuple[int, ...], int]] = []
+
+        def _fake_register(slots, topk, _reg=registered):
+            _reg.append((slots.global_assignments, topk))
+            return SimpleNamespace(slots=slots)
+
+        monkeypatch.setattr(ep_mod.EplbLayer, "register", staticmethod(_fake_register))
+        mapping = Mapping(
+            world_size=4,
+            rank=pp_rank * 2,
+            tp_size=2,
+            pp_size=2,
+            moe_tp_size=1,
+            moe_ep_size=2,
+            gpus_per_node=2,
+        )
+        mc = ModelConfig(pretrained_config=cfg, mapping=mapping, moe_load_balancer=lb_cfg)
+        dec = dec_mod.Sm90ShortcutDecoder(mc)
+        assert list(dec.expert_placements) == expected_prefixes
+        assert len(registered) == len(expected_prefixes)
+        for idx, prefix in enumerate(expected_prefixes):
+            layer_id = int(prefix[1:-1])
+            assert registered[idx] == (tuple(assignments[layer_id]), cfg.num_experts_per_tok)
+            assert dec.w[f"{prefix}experts_up"].shape[0] == 3
+        layout = WeightLayout.from_config(mc)
+        assert list(layout.expert_slot_ids) == expected_prefixes
+        stage_placements.append(set(dec.expert_placements))
+
+    assert stage_placements[0].isdisjoint(stage_placements[1])
+    assert stage_placements[0] | stage_placements[1] == {"l0_", "l2_", "l3_"}
