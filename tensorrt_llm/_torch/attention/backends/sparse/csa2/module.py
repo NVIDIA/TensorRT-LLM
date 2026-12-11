@@ -2217,10 +2217,10 @@ class DeepseekV41Attention(nn.Module):
             and positions.reshape(-1).is_contiguous()
             and not self._small_m_o_a_fits(q, positions)
         ):
-            from .direct_decode import h8_sm103_supported
+            from .direct_decode import h8_sm103_enabled
             from .projection import grouped_output_mxfp8_ready
 
-            if h8_sm103_supported(q.get_device()) and grouped_output_mxfp8_ready(
+            if h8_sm103_enabled(q.get_device()) and grouped_output_mxfp8_ready(
                 q.device, q.shape[0], self.o_a_proj, self._o_b_quantizes_mxfp8()
             ):
                 direct_h8_mxfp8 = (

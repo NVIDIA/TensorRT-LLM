@@ -370,7 +370,13 @@ def fused_qnorm_mxfp8_swa_scatter(
     return quantized, scales
 
 
-def _sm103_lowm_bf16_ok(x: torch.Tensor, width: int, weight=None, pos=None, cs=None) -> bool:
+def _sm103_lowm_mxfp8_applies(
+    x: torch.Tensor,
+    width: int,
+    weight: torch.Tensor | None = None,
+    pos: torch.Tensor | None = None,
+    cs: torch.Tensor | None = None,
+) -> bool:
     if x.ndim != 2 or not (0 < x.shape[0] <= 64 and x.is_cuda and x.dtype == torch.bfloat16):
         return False
     rows, dev = x.shape[0], x.device
@@ -390,9 +396,9 @@ def _sm103_lowm_bf16_ok(x: torch.Tensor, width: int, weight=None, pos=None, cs=N
             return False
         if t is not None and (not t.is_contiguous() or t.data_ptr() % al):
             return False
-    from .direct_decode import h8_sm103_supported
+    from .direct_decode import h8_sm103_enabled
 
-    return h8_sm103_supported(x.get_device())
+    return h8_sm103_enabled(x.get_device())
 
 
 def rms_norm_mxfp8(
@@ -458,7 +464,7 @@ def rms_norm_mxfp8(
                 bool(pdl),
             )
             return output, quantized, scales
-        if quantize and not prefetch and _sm103_lowm_bf16_ok(x, 1280, weight=weight):
+        if quantize and not prefetch and _sm103_lowm_mxfp8_applies(x, 1280, weight=weight):
             torch.ops.trtllm.csa2_rms_norm_mxfp8_1280(
                 x, weight, output, quantized, scales, float(eps), bool(pdl)
             )
@@ -1195,7 +1201,7 @@ def inverse_rope_mxfp8(
     sf_rows = triton.cdiv(rows, 128) * 128
     quantized = torch.empty((groups, rows, depth), device=output.device, dtype=torch.float8_e4m3fn)
     scales = torch.empty(groups * sf_rows * (depth // 32), device=output.device, dtype=torch.uint8)
-    if groups == 1 and _sm103_lowm_bf16_ok(output, 4096, pos=positions, cs=cos_sin):
+    if groups == 1 and _sm103_lowm_mxfp8_applies(output, 4096, pos=positions, cs=cos_sin):
         torch.ops.trtllm.csa2_invrope_mxfp8_4096(
             output, positions, cos_sin, quantized, scales, bool(_pdl())
         )

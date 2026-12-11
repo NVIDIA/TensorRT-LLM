@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Direct sparse decode attention over CSA2's persistent caches for small generation batches.
 
-One CuTe DSL launch computes the sparse attention of every query row straight from the packed
-caches: the selected SWA rows (E4M3 with power-of-two scales per 32 channels) and main rows
-(E2M1 with E4M3 scales per 16 channels) are decoded into BF16 in shared memory -- exactly, both
-formats are subsets of BF16 -- and attended by the BF16 query. Neither an FP8 staging pool nor
-a per-forward staging scale is involved.
+One CuTe DSL launch (or, on SM103 TP8 8-head ``(128, 0|512)`` geometry above the 12/16-row
+crossover or with fused ``out_mxfp8``, the precompiled SM103 CUDA ``csa2_h8_sparse_decode`` kernel)
+computes the sparse attention of every query row straight from the packed caches: the selected SWA
+rows (E4M3 with power-of-two scales per 32 channels) and main rows (E2M1 with E4M3 scales per 16
+channels) are decoded into BF16 in shared memory -- exactly, both formats are subsets of BF16 --
+and attended by the BF16 query. Neither an FP8 staging pool nor a per-forward staging scale is
+involved.
 
 Work split: one cluster of up to 8 CTAs per query row. CTA ``c`` owns an equal share of the
 row's main columns and of its SWA columns, decodes those rows, and attends each share as a
@@ -53,7 +55,8 @@ from tensorrt_llm.math_utils import ceil_div, pad_up
 
 #: Largest query-row count per rank the generic direct decode serves (a cluster of up to 8 CTAs per row).
 MAX_ROWS = 16
-#: Largest query-row count per rank the SM103 8-head direct decode serves (2 CTAs/SM).
+#: Largest query-row count per rank the SM103 8-head CUDA kernel serves (1-pass 8-CTA up to 32
+#: rows, 2-pass 4-CTA from 33 to 64 rows at 2 CTAs/SM).
 H8_MAX_ROWS = 64
 HEAD_DIM = 512
 SWA_ROW_BYTES = 528
@@ -67,9 +70,14 @@ def direct_decode_device_supported(device: torch.device) -> bool:
     return torch.cuda.get_device_capability(device) in ((10, 0), (10, 3), (10, 7))
 
 
+def h8_sm103_geometry_fits(heads: int, swa_width: int, main_width: int) -> bool:
+    """Whether ``(heads, swa_width, main_width)`` matches SM103 TP8 H8 direct decode geometry."""
+    return heads == 8 and swa_width == 128 and main_width in (0, 512)
+
+
 @functools.cache
 def h8_sm103_supported(device_index: int) -> bool:
-    """Whether the SM103 CUDA 8-head sparse decode kernel is available on ``device_index``."""
+    """Whether the SM103 CUDA 8-head sparse decode kernel library is available on ``device_index``."""
     op = getattr(torch.ops.trtllm, "csa2_sm103_kernels_supported", None)
     if op is None or torch.cuda.get_device_capability(device_index) != (10, 3):
         return False
@@ -77,14 +85,21 @@ def h8_sm103_supported(device_index: int) -> bool:
         return bool(op())
 
 
+def h8_sm103_enabled(device_index: int) -> bool:
+    """Whether SM103 CSA2 H8 and low-M MXFP8 fast paths are available and not disabled via env."""
+    from .sm103_support import sm103_indexer_disabled
+
+    return h8_sm103_supported(device_index) and not sm103_indexer_disabled()
+
+
 def direct_decode_max_rows(
     heads: int, swa_width: int, main_width: int, device: torch.device
 ) -> int:
     """Maximum query rows served by direct decode for this geometry and device."""
-    if device.type != "cuda" or heads != 8 or swa_width != 128 or main_width not in (0, 512):
+    if device.type != "cuda" or not h8_sm103_geometry_fits(heads, swa_width, main_width):
         return MAX_ROWS
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    return H8_MAX_ROWS if h8_sm103_supported(idx) else MAX_ROWS
+    return H8_MAX_ROWS if h8_sm103_enabled(idx) else MAX_ROWS
 
 
 #: Conservative dynamic shared-memory budget per CTA on the supported devices.
@@ -2631,7 +2646,8 @@ def direct_sparse_decode(
     stride); ``swa_indices [T, Ws]`` are SWA slots and ``main_indices [T, Wm]`` main slots, or
     logical positions mapped in-kernel when ``main_mapping = (page_table, page_size,
     max_positions, requests, visible)`` is given (CSA2's owner page-table rules). ``sink [H]``
-    FP32 logits, ``scale`` the softmax scale. Returns BF16 ``[T, H, 512]`` (``output`` if given).
+    FP32 logits, ``scale`` the softmax scale. Returns BF16 ``[T, H, 512]`` (``output`` if given),
+    or E4M3 ``[1, T, 4096]`` (``out_mxfp8[0]``) when ``out_mxfp8`` is provided.
     ``inputs_ready`` means the query and SWA slots were final before the preceding launch started.
     ``main_ready`` means the main selections, their mapping metadata and the main KV rows are final
     when this launch starts (the preceding launch releases it only after its own dependency wait);
@@ -2652,8 +2668,9 @@ def direct_sparse_decode(
     ``rows_out`` (contiguous, 16-byte aligned uint8 ``[T, main_rows_bytes(...)]``, main rows not
     ``main_ready``): the launch also stores its decoded main rows; ``rows_in`` (same layout, with
     ``main_ready``): a later launch over the same main slots of the same pool takes them from there
-    instead of decoding them (same values). ``out_mxfp8 = (fp8, sf)`` (SM103 ``H=8`` + ``query_rope``):
-    writes inverse-RoPE MXFP8 ``[1, T, 4096]`` + swizzled scales instead of ``output``.
+    instead of decoding them (same values). ``out_mxfp8 = (fp8, sf)`` (SM103 ``H=8``, SWA 128,
+    main 0 or 512, ``query_rope`` set, ``output=None``): writes inverse-RoPE MXFP8 ``[1, T, 4096]``
+    and swizzled UE8M0 scales instead of BF16 and returns ``fp8``.
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -2781,9 +2798,9 @@ def direct_sparse_decode(
             raise ValueError(f"CSA2 direct decode {name} must be contiguous and 16-byte aligned")
     use_pdl = get_env_enable_pdl()
     dev_idx = q.get_device()
-    h8_geo = q_heads == 8 and swa_width == 128 and main_width in (0, 512)
+    h8_geo = h8_sm103_geometry_fits(q_heads, swa_width, main_width)
     h8_take = out_mxfp8 is not None or rows > (12 if main_width else 16)
-    if h8_geo and h8_take and h8_sm103_supported(dev_idx):
+    if h8_geo and h8_take and h8_sm103_enabled(dev_idx):
         if out_mxfp8 is not None and query_rope is None:
             raise ValueError("CSA2 direct decode out_mxfp8 needs query_rope=(positions, cos_sin)")
         m_a = (main_pool, main_indices) if has_main else (None, None)
@@ -2895,6 +2912,8 @@ __all__ = [
     "direct_decode_device_supported",
     "direct_decode_max_rows",
     "direct_sparse_decode",
+    "h8_sm103_enabled",
+    "h8_sm103_geometry_fits",
     "h8_sm103_supported",
     "main_rows_bytes",
 ]

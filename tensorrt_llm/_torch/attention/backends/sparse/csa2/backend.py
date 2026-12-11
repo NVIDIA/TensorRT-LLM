@@ -382,8 +382,9 @@ class CSA2TrtllmAttention(TrtllmAttention):
 
         The single decision point, a pure function of what a captured graph fixes: generation
         tiles of forwards without context tokens (which keeps the decoder passes of context
-        workers out) with at most ``MAX_ROWS`` query rows on this rank. Every layer of such a
-        forward takes it, so a staging group never sees part of a forward staged.
+        workers out) with at most ``direct_decode_max_rows`` query rows on this rank (16 in
+        general, up to 64 for SM103 TP8 8-head geometry). Every layer of such a forward takes it,
+        so a staging group never sees part of a forward staged.
         """
         inputs = forward_args.sparse_backend_args
         state = getattr(inputs, "state", None)
@@ -406,7 +407,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         projecting, to leave the query RoPE to the launch."""
         from . import direct_decode as dd
 
-        lo = getattr(self.sparse_params, "layout", None)
+        lo = self.sparse_params.layout if isinstance(self.sparse_params, CSA2Params) else None
         h8 = lo is None or (
             lo.window_size == _SWA_TILE and (not main_width or lo.index_topk == 512)
         )

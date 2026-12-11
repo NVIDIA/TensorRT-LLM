@@ -157,7 +157,7 @@ def test_matches_fp32_reference(
         out = _run(case)
     # SM103 8-head BF16 > (12 full / 16 SWA) uses precompiled CUDA; smaller/non-SM103 keep CuTe DSL.
     h8_cu = heads == 8 and rows > (12 if main_width else 16)
-    if h8_cu and direct_decode.h8_sm103_supported(case[0].get_device()):
+    if h8_cu and direct_decode.h8_sm103_enabled(case[0].get_device()):
         assert compiled_variants == []
     else:
         assert compiled_variants == [heads == 8]
@@ -525,7 +525,7 @@ def test_exported_main_rows_replace_the_decode_bitwise():
 
 
 def _require_sm103() -> None:
-    if not torch.cuda.is_available() or not direct_decode.h8_sm103_supported(
+    if not torch.cuda.is_available() or not direct_decode.h8_sm103_enabled(
         torch.cuda.current_device()
     ):
         pytest.skip("SM103 H8 sparse decode kernel required")
@@ -537,13 +537,20 @@ def _require_sm103() -> None:
     ids=["r1-full", "r24-full", "r48-full", "r64-full", "r24-swa", "r48-swa"],
 )
 @torch.inference_mode()
-def test_sm103_h8_mxfp8_and_large_rows_cuda_graph(rows: int, main_width: int, monkeypatch) -> None:
-    """SM103 H8-MLA covers 1..64 rows (BF16, invRoPE+MXFP8, 2-pass TMA, PDL, CUDA Graph)."""
+def test_sm103_h8_mxfp8_and_large_rows_cuda_graph(
+    rows: int, main_width: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SM103 H8-MLA covers 1..64 rows (BF16, invRoPE+MXFP8, 1/2-pass TMA, PDL, CUDA Graph)."""
     _require_sm103()
     from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import inverse_rope_mxfp8
 
     case = _case(rows, 8, 128, main_width, mapped=main_width > 0, seed=rows + main_width)
     q, swa, si, main, mi, sink, mapping = case
+    if rows in (24, 48) and main_width:
+        # Exercise production contiguous 288-byte main pool (8B vector loads) and int32 selections.
+        main = main.contiguous()
+        mi = mi.to(torch.int32)
+        case = (q, swa, si, main, mi, sink, mapping)
     if rows > 1:
         si[-1] = -1
         if mi is not None:
@@ -571,7 +578,7 @@ def test_sm103_h8_mxfp8_and_large_rows_cuda_graph(rows: int, main_width: int, mo
         cs_i = torch.cat((ang.cos(), -ang.sin()), dim=1).view(rows, 2, 32).contiguous()
         torch.ops.trtllm.mla_rope_inplace(ref, pos, cs_i, 8, 448, 64, False, False)
         assert torch.equal(_bits(rot), _bits(ref))
-    if rows == 48 and main_width:
+    if rows in (24, 48) and main_width:
         slots = torch.empty((rows, main_width), device="cuda", dtype=torch.int64)
         rb = direct_decode.main_rows_bytes(8, 128, main_width, q.device)
         imgs = torch.empty((rows, rb), device="cuda", dtype=torch.uint8)
@@ -581,6 +588,13 @@ def test_sm103_h8_mxfp8_and_large_rows_cuda_graph(rows: int, main_width: int, mo
         assert not torch.equal(_bits(_run(c2, query_rope=qr)), _bits(bf16))
         imp = _run(c2, query_rope=qr, main_ready=True, rows_in=imgs)
         assert torch.equal(_bits(exp), _bits(bf16)) and torch.equal(_bits(imp), _bits(bf16))
+        # Verify fused out_mxfp8 with slots_out/rows_out (Full) and rows_in/main_ready (Reuse).
+        ef_o, es_o = torch.empty_like(fp8), torch.full_like(sf, 0xFF)
+        if_o, is_o = torch.empty_like(fp8), torch.full_like(sf, 0xFF)
+        _run(case, query_rope=qr, slots_out=slots, rows_out=imgs, out_mxfp8=(ef_o, es_o))
+        _run(c2, query_rope=qr, main_ready=True, rows_in=imgs, out_mxfp8=(if_o, is_o))
+        assert torch.equal(ef_o.view(torch.uint8), fp8.view(torch.uint8)) and torch.equal(es_o, sf)
+        assert torch.equal(if_o.view(torch.uint8), fp8.view(torch.uint8)) and torch.equal(is_o, sf)
         monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
         assert torch.equal(_bits(_run(case, query_rope=qr, plain_edge=True)), _bits(bf16))
         assert torch.equal(_bits(_run(case, query_rope=qr, plain_edge=False)), _bits(bf16))
@@ -590,6 +604,9 @@ def test_sm103_h8_mxfp8_and_large_rows_cuda_graph(rows: int, main_width: int, mo
         _run(case, output=cg_b, query_rope=qr)
         _run(case, query_rope=qr, out_mxfp8=(cg_f, cg_s))
     q.mul_(0.75)
+    si.copy_(si.flip(1))
+    if mi is not None:
+        mi.copy_(mi.flip(1))
     graph.replay()
     _run(case, query_rope=qr, out_mxfp8=(fp8, sf.fill_(0xFF)))
     assert torch.equal(_bits(cg_b), _bits(_run(case, query_rope=qr)))
@@ -598,7 +615,13 @@ def test_sm103_h8_mxfp8_and_large_rows_cuda_graph(rows: int, main_width: int, mo
 
 @torch.inference_mode()
 def test_sm103_h8_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Non-SM103/CPU devices and H!=8 fall back to MAX_ROWS and reject invalid args fail-closed."""
+    """Non-SM103/CPU devices, env disable, and H!=8 fall back to MAX_ROWS fail-closed."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
+        DISABLE_SM103_INDEXER_ENV,
+    )
+
     dev, mxr = torch.device("cuda", torch.cuda.current_device()), direct_decode.MAX_ROWS
     fn = direct_decode.direct_decode_max_rows
     assert fn(8, 128, 512, torch.device("cpu")) == mxr and fn(16, 128, 512, dev) == mxr
@@ -611,6 +634,33 @@ def test_sm103_h8_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     sf = torch.empty(16384, device="cuda", dtype=torch.uint8)
     with pytest.raises(ValueError, match="either output or out_mxfp8"):
         _run(case2, output=torch.empty_like(q), query_rope=qr, out_mxfp8=(f8, sf))
+    if torch.cuda.get_device_capability(dev) == (10, 3):
+        monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+        assert direct_decode.h8_sm103_supported(dev.index)
+        assert fn(8, 128, 512, dev) == direct_decode.H8_MAX_ROWS
+        be_ok = _backend(8, CSA2Layout((1,), (0,), (0,), index_topk=512, window_size=128), 0)
+        be_bad = _backend(8, CSA2Layout((1,), (0,), (0,), index_topk=256, window_size=128), 0)
+        assert be_ok.direct_decode_serves(64, 0, 512, dev)
+        assert not be_bad.direct_decode_serves(64, 0, 256, dev)
+        assert be_bad.direct_decode_serves(16, 0, 256, dev)
+        with monkeypatch.context() as patch:
+            patch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
+            assert fn(8, 128, 512, dev) == mxr
+            assert not be_ok.direct_decode_serves(24, 0, 512, dev)
+            with pytest.raises(ValueError, match="out_mxfp8 requires SM103 8-head geometry"):
+                _run(case2, query_rope=qr, out_mxfp8=(f8, sf))
+            called = [0]
+            orig_n = torch.ops.trtllm.csa2_rms_norm_mxfp8_1280
+
+            def rec_disabled(*args: object) -> object:
+                called[0] += 1
+                return orig_n(*args)
+
+            patch.setattr(torch.ops.trtllm, "csa2_rms_norm_mxfp8_1280", rec_disabled)
+            x12 = torch.randn(4, 1280, device="cuda", dtype=torch.bfloat16)
+            w12 = torch.ones(1280, device="cuda", dtype=torch.bfloat16)
+            projection.rms_norm_mxfp8(x12, w12, 1e-6)
+            assert called[0] == 0
     monkeypatch.setattr(direct_decode, "h8_sm103_supported", lambda _idx: False)
     assert fn(8, 128, 512, dev) == mxr
     with pytest.raises(ValueError, match="out_mxfp8 requires SM103 8-head geometry"):
@@ -619,7 +669,9 @@ def test_sm103_h8_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("rows", [1, 24, 48, 64])
 @torch.inference_mode()
-def test_sm103_lowm_rmsnorm_and_invrope_mxfp8_parity(rows: int, monkeypatch) -> None:
+def test_sm103_lowm_rmsnorm_and_invrope_mxfp8_parity(
+    rows: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """SM103 PDL RMSNorm-MXFP8 (N=1280) and InvRoPE-MXFP8 (N=4096) match Triton fallback."""
     _require_sm103()
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
@@ -628,11 +680,11 @@ def test_sm103_lowm_rmsnorm_and_invrope_mxfp8_parity(rows: int, monkeypatch) -> 
     r_op = torch.ops.trtllm.csa2_invrope_mxfp8_4096
     counts = [0, 0]
 
-    def rec_n(*args):
+    def rec_n(*args: object) -> object:
         counts[0] += 1
         return n_op(*args)
 
-    def rec_r(*args):
+    def rec_r(*args: object) -> object:
         counts[1] += 1
         return r_op(*args)
 
@@ -666,7 +718,9 @@ def test_sm103_lowm_rmsnorm_and_invrope_mxfp8_parity(rows: int, monkeypatch) -> 
 
 
 @triton.jit
-def _publish_positions(src, dst, delay_ns, N: tl.constexpr):
+def _publish_positions_and_x(
+    src_p, dst_p, src_x, dst_x, delay_ns, N: tl.constexpr, NX: tl.constexpr
+):
     tl.extra.cuda.gdc_launch_dependents()
     start = tl.inline_asm_elementwise(
         "mov.u64 $0, %globaltimer;", "=l", [], dtype=tl.int64, is_pure=False, pack=1
@@ -677,19 +731,26 @@ def _publish_positions(src, dst, delay_ns, N: tl.constexpr):
             "mov.u64 $0, %globaltimer;", "=l", [], dtype=tl.int64, is_pure=False, pack=1
         )
     offs = tl.arange(0, N)
-    tl.store(dst + offs, tl.load(src + offs))
+    tl.store(dst_p + offs, tl.load(src_p + offs))
+    if NX > 0:
+        xoffs = tl.arange(0, NX)
+        tl.store(dst_x + xoffs, tl.load(src_x + xoffs))
 
 
 @torch.inference_mode()
 def test_sm103_pdl_waits_for_positions(monkeypatch: pytest.MonkeyPatch) -> None:
-    """SM103 H8 and low-M InvRoPE read positions strictly after griddepcontrol.wait."""
+    """SM103 H8 and low-M kernels read producer-written x and positions strictly after PDL wait."""
     _require_sm103()
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
 
     rows = 16
     case = _case(rows, 8, 128, 512, mapped=True, seed=707)
     g = torch.Generator(device="cuda").manual_seed(708)
-    x40 = (torch.randn(rows, 4096, device="cuda", generator=g) * 2).to(torch.bfloat16)
+    src_x40 = (torch.randn(rows, 4096, device="cuda", generator=g) * 2).to(torch.bfloat16)
+    dst_x40 = torch.zeros_like(src_x40)
+    src_x12 = (torch.randn(rows, 1280, device="cuda", generator=g) * 2).to(torch.bfloat16)
+    dst_x12 = torch.zeros_like(src_x12)
+    w12 = (torch.rand(1280, device="cuda", generator=g) + 0.5).to(torch.bfloat16)
     ang = torch.arange(256, device="cuda").float()[:, None] / (
         10000.0 ** (torch.arange(0, 64, 2, device="cuda").float() / 64.0)
     )
@@ -697,28 +758,44 @@ def test_sm103_pdl_waits_for_positions(monkeypatch: pytest.MonkeyPatch) -> None:
     stale = torch.zeros(rows, device="cuda", dtype=torch.int32)
     src = torch.arange(10, 10 + rows, device="cuda", dtype=torch.int32)
     p_b, p_m, p_l = stale.clone(), stale.clone(), stale.clone()
-    _publish_positions[(1,)](src, p_b, 0, rows, num_warps=1)
+    _publish_positions_and_x[(1,)](src, p_b, src_x40, dst_x40, 0, rows, 0, num_warps=1)
+    _publish_positions_and_x[(1,)](
+        src, p_l, src_x40.view(-1), dst_x40.view(-1), 0, rows, 4096, num_warps=4
+    )
+    _publish_positions_and_x[(1,)](
+        src, p_l, src_x12.view(-1), dst_x12.view(-1), 0, rows, 1024, num_warps=4
+    )
     torch.cuda.synchronize()
     # Prepublished-position control under PDL matches serialized output.
     monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
     ctrl_b = _run(case, query_rope=(src, cs))
-    ctrl_q, ctrl_s = projection.inverse_rope_mxfp8(x40, src, cs, 1)
+    ctrl_q, ctrl_s = projection.inverse_rope_mxfp8(src_x40, src, cs, 1)
     cg_b = torch.empty_like(case[0])
     cg_f = torch.empty((1, rows, 4096), device="cuda", dtype=torch.float8_e4m3fn)
     cg_s = torch.full((128 * 128,), 0xFF, device="cuda", dtype=torch.uint8)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        _publish_positions[(1,)](src, p_b, 300_000, rows, num_warps=1)
+        _publish_positions_and_x[(1,)](src, p_b, src_x40, dst_x40, 300_000, rows, 0, num_warps=1)
         _run(case, output=cg_b, query_rope=(p_b, cs))
-        _publish_positions[(1,)](src, p_m, 300_000, rows, num_warps=1)
+        _publish_positions_and_x[(1,)](src, p_m, src_x40, dst_x40, 300_000, rows, 0, num_warps=1)
         _run(case, query_rope=(p_m, cs), out_mxfp8=(cg_f, cg_s))
-        _publish_positions[(1,)](src, p_l, 300_000, rows, num_warps=1)
-        cg_lq, cg_ls = projection.inverse_rope_mxfp8(x40, p_l, cs, 1)
+        _publish_positions_and_x[(1,)](
+            src, p_l, src_x40.view(-1), dst_x40.view(-1), 300_000, rows, 4096, num_warps=4
+        )
+        cg_lq, cg_ls = projection.inverse_rope_mxfp8(dst_x40, p_l, cs, 1)
+        _publish_positions_and_x[(1,)](
+            src, p_l, src_x12.view(-1), dst_x12.view(-1), 300_000, rows, 1024, num_warps=4
+        )
+        cg_ny, cg_nq, cg_ns = projection.rms_norm_mxfp8(dst_x12, w12, 1e-6)
     for base in (10, 97):
         src.copy_(torch.arange(base, base + rows, device="cuda", dtype=torch.int32))
         p_b.copy_(stale)
         p_m.copy_(stale)
         p_l.copy_(stale)
+        dst_x40.copy_(src_x40)
+        dst_x40[0].zero_()
+        dst_x12.copy_(src_x12)
+        dst_x12[0, :1024].zero_()
         graph.replay()
         torch.cuda.synchronize()
         monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
@@ -727,8 +804,9 @@ def test_sm103_pdl_waits_for_positions(monkeypatch: pytest.MonkeyPatch) -> None:
         ref_f = torch.empty_like(cg_f)
         ref_s = torch.full_like(cg_s, 0xFF)
         _run(case, query_rope=(src, cs), out_mxfp8=(ref_f, ref_s))
-        ref_lq, ref_ls = projection.inverse_rope_mxfp8(x40, src, cs, 1)
-        stale_lq, _ = projection.inverse_rope_mxfp8(x40, stale, cs, 1)
+        ref_lq, ref_ls = projection.inverse_rope_mxfp8(src_x40, src, cs, 1)
+        stale_lq, _ = projection.inverse_rope_mxfp8(src_x40, stale, cs, 1)
+        ref_ny, ref_nq, ref_ns = projection.rms_norm_mxfp8(src_x12, w12, 1e-6)
         monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
         assert not torch.equal(_bits(ref_b), _bits(stale_b))
         assert not torch.equal(ref_lq.view(torch.uint8), stale_lq.view(torch.uint8))
@@ -737,6 +815,10 @@ def test_sm103_pdl_waits_for_positions(monkeypatch: pytest.MonkeyPatch) -> None:
         assert torch.equal(cg_s, ref_s)
         assert torch.equal(cg_lq.view(torch.uint8), ref_lq.view(torch.uint8))
         assert torch.equal(cg_ls, ref_ls)
+        assert cg_ny is not None and ref_ny is not None and cg_nq is not None and ref_nq is not None
+        assert torch.equal(_bits(cg_ny), _bits(ref_ny))
+        assert torch.equal(cg_nq.view(torch.uint8), ref_nq.view(torch.uint8))
+        assert torch.equal(cg_ns, ref_ns)
         if base == 10:
             assert torch.equal(_bits(ctrl_b), _bits(ref_b))
             assert torch.equal(ctrl_q.view(torch.uint8), ref_lq.view(torch.uint8))

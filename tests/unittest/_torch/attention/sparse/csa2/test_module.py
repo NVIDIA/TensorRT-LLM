@@ -2644,7 +2644,7 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
-    if not torch.cuda.is_available() or not direct_decode.h8_sm103_supported(
+    if not torch.cuda.is_available() or not direct_decode.h8_sm103_enabled(
         torch.cuda.current_device()
     ):
         pytest.skip("SM103 H8 sparse decode kernel required")
@@ -2715,7 +2715,11 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
         orig_proj = model._project_output_mxfp8
         seen_bf16: list[torch.Tensor] = []
 
-        def rec_proj(output, pos, prequantized=None):
+        def rec_proj(
+            output: torch.Tensor,
+            pos: torch.Tensor,
+            prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        ) -> torch.Tensor | None:
             seen_preq.append(prequantized)
             if prequantized is None:
                 seen_bf16.append(output.clone())
