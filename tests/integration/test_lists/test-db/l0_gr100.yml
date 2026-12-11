@@ -102,6 +102,14 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/spec
   - unittest/_torch/visual_gen/kernels/parallel/test_fmha_dense_fp8.py
   - unittest/_torch/visual_gen/kernels/parallel/test_fused_dit_qk_norm_rope_fp8.py
+  # FLUX.3-klein NVFP4 sm_107 Modeling V2 target: op-level GPU parity against V1, and the
+  # LPIPS gate against V1 on the example config, with CUDA graphs and with vae_mode exact; Klein
+  # Base mode's LPIPS gate against V1 Flux3Pipeline (guided, T2I and one edit).
+  - unittest/_torch/visual_gen/modeling_v2/models/flux3/flux3_klein_nvfp4__sm_107__tp1
+  - visual_gen/modeling_v2/flux3/flux3_klein_nvfp4__sm_107__tp1/test_quality.py::test_flux3_klein_sm107_lpips_against_v1[example]
+  - visual_gen/modeling_v2/flux3/flux3_klein_nvfp4__sm_107__tp1/test_quality.py::test_flux3_klein_sm107_lpips_against_v1[cuda_graph]
+  - visual_gen/modeling_v2/flux3/flux3_klein_nvfp4__sm_107__tp1/test_quality.py::test_flux3_klein_sm107_lpips_against_v1[vae_exact]
+  - visual_gen/modeling_v2/flux3/flux3_klein_nvfp4__sm_107__tp1/test_quality.py::test_flux3_klein_base_sm107_lpips_against_v1_base[example]
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput
   # Kimi K3 MXFP8 shared experts (fused FC12 and two-GEMM path).
   - unittest/_torch/modules/test_mxfp8_fused_mlp.py

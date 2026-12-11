@@ -1,17 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Routing of FLUX.3-klein (``Flux3DistilledModularPipeline``) between V1 and V2.
+"""Routing of FLUX.3-klein (``Flux3DistilledModularPipeline``) and FLUX.3-klein-base
+(``Flux3ModularPipeline``) between V1 and V2.
 
 FLUX.3 is a partial migration: the built-in (V1) pipeline keeps serving every deployment, and
 a V2 target serves the one it was written for when the user opts in with
-``TLLM_VISUALGEN_MODELING2_FLUX3``:
+``TLLM_VISUALGEN_MODELING2_FLUX3``. Each target is written for one GPU architecture (`TARGETS`,
+keyed by compute capability), so the device selects which target may claim the deployment:
 
 * unset, ``0`` or ``off`` -- V1, and nothing of V2 beyond this module is imported;
-* ``1`` or ``auto`` -- the V2 target when it claims the deployment, V1 otherwise;
-* ``require`` -- the V2 target, or a ``ValueError`` stating why it declined.
+* ``1`` or ``auto`` -- the device's V2 target when it claims the deployment, V1 otherwise;
+* ``require`` -- the device's V2 target, or a ``ValueError`` stating why it declined.
 
-`route` is the registry's family router for ``Flux3DistilledModularPipeline``
-(``pipeline_registry.register_pipeline(..., router=...)``); it runs on every rank before
+`route` is the registry's family router (``pipeline_registry.register_pipeline(...,
+router=...)``) for ``Flux3DistilledModularPipeline``, and `route_base` the one for
+``Flux3ModularPipeline``. Klein Base is the same DiT without the flow map; a target serves it in
+its Klein Base mode (`Target.base_cls`) where it has one. Each router runs on every rank before
 model construction and reads only what every rank shares: the checkpoint, the pipeline
 config and the device. The target is chosen from facts that fix which code runs -- the
 checkpoint variant and its precision layout, the GPU, the parallel layout, the features the
@@ -20,12 +24,14 @@ shapes, CUDA graphs) are not routing inputs.
 
 The claim checks run before the target's modeling code is imported, and that import is the
 last step: a missing or broken native op (``ImportError``) is then one more reason to decline,
-so ``auto`` falls back to V1 instead of failing (``require`` still raises).
+so ``auto`` falls back to V1 with a warning instead of failing (``require`` still raises).
 
-One recipe exists only on the V2 target: FLASHINFER attention with per-tensor FP8 Q/K/V
+One recipe exists only on the sm_120 target: FLASHINFER attention with per-tensor FP8 Q/K/V
 (``qk_dtype='fp8'``, ``v_dtype='fp8'``, block sizes 0). ``VisualGenArgs`` accepts it only
-while this variable opts in, and a deployment the target declines with it raises here rather
-than building a V1 pipeline that cannot run it.
+while this variable opts in, and a deployment the targets decline with it raises here rather
+than building a V1 pipeline that cannot run it; with the switch set, that holds for Klein Base
+too. The sm_107 target runs V1's default attention (VANILLA, unquantized), so a deployment it
+declines falls back to V1 under ``auto``.
 """
 
 from __future__ import annotations
@@ -46,13 +52,54 @@ if TYPE_CHECKING:
 ENV_VAR = "TLLM_VISUALGEN_MODELING2_FLUX3"
 #: The pipeline ``_class_name`` this router is registered for.
 PIPELINE_CLASS_NAME = "Flux3DistilledModularPipeline"
-#: The one target's module, imported only once its claim checks pass.
-TARGET_MODULE = "tensorrt_llm._torch.visual_gen.modeling_v2.models.flux3.flux3_klein_nvfp4__sm_120__tp1.pipeline"
-TARGET_CLASS = "Flux3KleinNvfp4Sm120Tp1Pipeline"
+#: The pipeline ``_class_name`` `route_base` is registered for (FLUX.3-klein-base).
+BASE_PIPELINE_CLASS_NAME = "Flux3ModularPipeline"
 
 #: FLASHINFER per-tensor FP8 Q/K/V: (backend, qk dtype, v dtype, block sizes, smooth_k,
-#: smooth_v, VC attention, sparse). Only the V2 target runs it.
+#: smooth_v, VC attention, sparse). Only the sm_120 target runs it.
 V2_ONLY_ATTENTION = ("FLASHINFER", "fp8", "fp8", (0, 0, 0), False, False, False, False)
+#: V1's default attention, in the same fields: torch SDPA, unquantized, not sparse.
+V1_DEFAULT_ATTENTION = ("VANILLA", None, None, None, None, None, None, False)
+
+_PACKAGE = "tensorrt_llm._torch.visual_gen.modeling_v2.models.flux3"
+
+
+class Target(NamedTuple):
+    """One V2 target: its pipeline class and the attention recipe it runs."""
+
+    module: str  # imported only once the claim checks pass
+    cls: str
+    attention: tuple  # V2_ONLY_ATTENTION's fields
+    attention_doc: str  # the recipe in config terms, for the decline message
+    #: The module's pipeline class for Klein Base (`route_base`), or None: Klein Base runs V1.
+    base_cls: Optional[str] = None
+
+
+#: The V2 targets by compute capability. Each serves FLUX.3-klein ``variants/nvfp4`` on one GPU,
+#: compiled block by block; they differ in the GPU and the attention they run. The sm_107 target
+#: also serves FLUX.3-klein-base ``variants/nvfp4`` (its Klein Base mode, ``base_cls``).
+TARGETS = {
+    (12, 0): Target(
+        module=f"{_PACKAGE}.flux3_klein_nvfp4__sm_120__tp1.pipeline",
+        cls="Flux3KleinNvfp4Sm120Tp1Pipeline",
+        attention=V2_ONLY_ATTENTION,
+        attention_doc=(
+            "its own per-tensor FP8 E4M3 attention: attention_config.backend='FLASHINFER' with "
+            "quant_attention_config qk_dtype='fp8', v_dtype='fp8', no block sizes, smoothing, VC "
+            "or sparse attention"
+        ),
+    ),
+    (10, 7): Target(
+        module=f"{_PACKAGE}.flux3_klein_nvfp4__sm_107__tp1.pipeline",
+        cls="Flux3KleinNvfp4Sm107Tp1Pipeline",
+        attention=V1_DEFAULT_ATTENTION,
+        attention_doc=(
+            "V1's default attention: attention_config.backend='VANILLA' with no "
+            "quant_attention_config and no sparse attention"
+        ),
+        base_cls="Flux3KleinBaseNvfp4Sm107Tp1Pipeline",
+    ),
+}
 
 
 class Mode(str, enum.Enum):
@@ -83,7 +130,7 @@ def mode() -> Mode:
 
 
 class NoTarget(Exception):
-    """The V2 target does not claim this deployment; the message says why."""
+    """No V2 target claims this deployment; the message says why."""
 
 
 # ---------------------------------------------------------------------------------------------
@@ -107,6 +154,9 @@ _DIT_SHAPE = (
     True,
     0.5,
 )
+#: FLUX.3-klein-base's DiT shape: the same DiT without the flow map (its config.json has no
+#: ``flow_map``).
+_BASE_DIT_SHAPE = (*_DIT_SHAPE[:9], False, *_DIT_SHAPE[10:])
 
 #: The blocks the variant keeps BF16 (all six projections excluded from NVFP4); every other
 #: block is NVFP4. weights.py loads exactly this layout.
@@ -160,13 +210,21 @@ def bf16_blocks(exclude_modules) -> frozenset | str:
     return frozenset(excluded)
 
 
-def _check_identity(config: DiffusionPipelineConfig, checkpoint_dir: str) -> None:
+def _check_identity(
+    config: DiffusionPipelineConfig, checkpoint_dir: str, *, base: bool = False
+) -> None:
     variant = config.extra_attrs.get("variant")
     if variant != VARIANT:
         raise NoTarget(f"pipeline_config.variant is {variant!r}; the target loads {VARIANT!r}")
     directory = os.path.join(checkpoint_dir, "variants", VARIANT)
     shape = _dit_shape(_read_json(os.path.join(directory, "config.json")))
-    if shape != _DIT_SHAPE:
+    if base:
+        if shape != _BASE_DIT_SHAPE:
+            raise NoTarget(
+                f"variants/{VARIANT} DiT shape {shape}; the target's Klein Base mode is "
+                "FLUX.3-klein-base's (FLUX.3-klein's DiT without the flow map)"
+            )
+    elif shape != _DIT_SHAPE:
         raise NoTarget(f"variants/{VARIANT} DiT shape {shape}; the target is FLUX.3-klein's")
     quantization = _read_json(os.path.join(directory, "hf_quant_config.json")).get("quantization")
     quantization = quantization or {}
@@ -241,13 +299,9 @@ def engine_choices(config: DiffusionPipelineConfig) -> EngineChoices:
     )
 
 
-def _check_engine(engine: EngineChoices) -> None:
-    if engine.attention != V2_ONLY_ATTENTION:
-        raise NoTarget(
-            f"attention {engine.attention}; the target runs its own per-tensor FP8 E4M3 "
-            "attention: attention_config.backend='FLASHINFER' with quant_attention_config "
-            "qk_dtype='fp8', v_dtype='fp8', no block sizes, smoothing, VC or sparse attention"
-        )
+def _check_engine(engine: EngineChoices, target: Target) -> None:
+    if engine.attention != target.attention:
+        raise NoTarget(f"attention {engine.attention}; the target runs {target.attention_doc}")
     if engine.torch_compile != (True, False):
         raise NoTarget(
             f"torch_compile (enable, enable_fullgraph) = {engine.torch_compile}; the target's "
@@ -278,33 +332,51 @@ def claim(
     checkpoint_dir: str,
     capability: Optional[Tuple[int, int]],
     import_target: Optional[Callable[[], type]] = None,
+    *,
+    base: bool = False,
 ) -> type:
     """The target pipeline class for this deployment, or ``NoTarget`` saying why not.
 
-    Every check runs before the target is imported; the import is last, and its
-    ``ImportError`` (a build without the target's native ops, a missing dependency) is a
-    ``NoTarget`` too. ``import_target`` replaces the import in tests.
+    The device's compute capability selects the target (`TARGETS`). Every check runs before
+    the target is imported; the import is last, and its ``ImportError`` (a build without the
+    target's native ops, a missing dependency) is a ``NoTarget`` too, chained to the error.
+    ``import_target`` replaces the import in tests. ``base``: the deployment is Klein Base
+    (`route_base`), which only a target with a Klein Base mode (``Target.base_cls``) claims,
+    for the Klein Base DiT shape.
     """
-    if capability != (12, 0):
-        raise NoTarget(f"compute capability {capability}; the target runs on sm_120")
-    _check_identity(config, checkpoint_dir)
-    _check_engine(engine_choices(config))
+    target = TARGETS.get(capability)
+    if target is None:
+        supported = ", ".join(f"sm_{major}{minor}" for major, minor in TARGETS)
+        raise NoTarget(f"compute capability {capability}; the FLUX.3 V2 targets run on {supported}")
+    if base and target.base_cls is None:
+        raise NoTarget(
+            f"the sm_{capability[0]}{capability[1]} target serves FLUX.3-klein (flow map) only, "
+            "not Klein Base"
+        )
+    _check_identity(config, checkpoint_dir, base=base)
+    _check_engine(engine_choices(config), target)
     try:
-        return (import_target or _import_target)()
+        return (import_target or (lambda: _import_target(target, base=base)))()
     except ImportError as error:
         raise NoTarget(f"the target cannot be imported: {error}") from error
 
 
-def _import_target() -> type:
+def _import_target(target: Target, *, base: bool = False) -> type:
     import importlib
 
-    return getattr(importlib.import_module(TARGET_MODULE), TARGET_CLASS)
+    return getattr(importlib.import_module(target.module), target.base_cls if base else target.cls)
 
 
 def _v1_pipeline(config: DiffusionPipelineConfig) -> type:
     from tensorrt_llm._torch.visual_gen.models.flux3.pipeline_flux3 import Flux3DistilledPipeline
 
     return Flux3DistilledPipeline.resolve_variant(config)
+
+
+def _v1_base_pipeline(config: DiffusionPipelineConfig) -> type:
+    from tensorrt_llm._torch.visual_gen.models.flux3.pipeline_flux3 import Flux3Pipeline
+
+    return Flux3Pipeline.resolve_variant(config)
 
 
 def route(
@@ -319,17 +391,46 @@ def route(
     ``capability`` and ``import_target`` replace the device query and the target import in
     tests.
     """
+    return _route(config, checkpoint_dir, capability, import_target, base=False)
+
+
+def route_base(
+    config: DiffusionPipelineConfig,
+    checkpoint_dir: str,
+    *,
+    capability: Optional[Tuple[int, int]] = None,
+    import_target: Optional[Callable[[], type]] = None,
+) -> type[BasePipeline]:
+    """The pipeline class to build for a ``Flux3ModularPipeline`` (FLUX.3-klein-base)
+    checkpoint: `route`'s switch and checks, with the target's Klein Base mode and V1's
+    ``Flux3Pipeline`` as the fallback.
+
+    ``capability`` and ``import_target`` replace the device query and the target import in
+    tests.
+    """
+    return _route(config, checkpoint_dir, capability, import_target, base=True)
+
+
+def _route(
+    config: DiffusionPipelineConfig,
+    checkpoint_dir: str,
+    capability: Optional[Tuple[int, int]],
+    import_target: Optional[Callable[[], type]],
+    *,
+    base: bool,
+) -> type[BasePipeline]:
+    v1_pipeline = _v1_base_pipeline if base else _v1_pipeline
     selected = mode()
     if selected is Mode.OFF:
-        return _v1_pipeline(config)
+        return v1_pipeline(config)
     if capability is None:
         capability = _device_capability()
     try:
-        target = claim(config, checkpoint_dir, capability, import_target)
+        target = claim(config, checkpoint_dir, capability, import_target, base=base)
     except NoTarget as why:
         if selected is Mode.REQUIRE:
             raise ValueError(
-                f"{ENV_VAR}=require, but the FLUX.3 V2 target declines this deployment: {why}"
+                f"{ENV_VAR}=require, but no FLUX.3 V2 target claims this deployment: {why}"
             ) from None
         if attention_recipe(config) == V2_ONLY_ATTENTION:
             raise ValueError(
@@ -337,7 +438,12 @@ def route(
                 "runs only on the FLUX.3 V2 target, which declines this deployment: "
                 f"{why}. Choose another attention recipe."
             ) from None
-        logger.info(f"FLUX.3 V2 target declines this deployment ({why}); using the V1 pipeline")
-        return _v1_pipeline(config)
+        message = f"FLUX.3 V2 target declines this deployment ({why}); using the V1 pipeline"
+        if isinstance(why.__cause__, ImportError):
+            # The deployment is the target's, but its code cannot be imported.
+            logger.warning(message)
+        else:
+            logger.info(message)
+        return v1_pipeline(config)
     logger.info(f"FLUX.3: {ENV_VAR}={selected.value}, building the V2 target {target.__name__}")
     return target

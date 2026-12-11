@@ -22,10 +22,14 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_modeling_v2_m3_drafter_fullctx_cells.py
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_tp4_drift.py
-  # VisualGen Modeling V2 FLUX.3: routing, V1 dependency list, V1 glue and scheduler parity.
+  # VisualGen Modeling V2 FLUX.3: routing, V1 dependency list, V1 glue and scheduler parity,
+  # and the sm_107 target's CPU checks (fast paths, AdaLN switch, drift guard, tactic, levers,
+  # Klein Base mode).
   - unittest/_torch/visual_gen/modeling_v2/models/flux3/test_flux3_routing.py
   - unittest/_torch/visual_gen/modeling_v2/models/flux3/test_flux3_v1_dependencies.py
   - unittest/_torch/visual_gen/modeling_v2/models/flux3/test_flux3_v1_parity.py
+  - unittest/_torch/visual_gen/modeling_v2/models/flux3/test_flux3_sm107_fast_paths.py
+  - unittest/_torch/visual_gen/modeling_v2/models/flux3/test_flux3_sm107_base_mode.py
   - disaggregated/test_aiperf_gate.py::test_fires_on_error_storm
   - disaggregated/test_aiperf_gate.py::test_passes_healthy_run_with_cancellations
   - disaggregated/test_aiperf_gate.py::test_missing_export_raises

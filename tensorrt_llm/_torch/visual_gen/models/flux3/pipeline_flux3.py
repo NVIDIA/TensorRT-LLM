@@ -305,12 +305,21 @@ def _transformer_inputs(inputs: Dict[str, Any], prepared: Dict[str, Tensor]) -> 
 # =============================================================================
 
 
+def _route_klein_base(config, checkpoint_dir: str):
+    """Klein Base's family router: the Modeling V2 target where TLLM_VISUALGEN_MODELING2_FLUX3
+    opts in and a target serves Klein Base, else this pipeline (see modeling_v2/models/flux3)."""
+    from ...modeling_v2.models.flux3.routing import route_base
+
+    return route_base(config, checkpoint_dir)
+
+
 @register_pipeline(
     "Flux3ModularPipeline",
     hf_ids=["black-forest-labs/flux-3-image-klein-base"],
     defaults={"variant": None, "vae_mode": DEFAULT_VAE_MODE},
     download_patterns=_DOWNLOAD_PATTERNS,
     doc="Black Forest Labs FLUX 3 Klein Base (text-to-image and reference-image generation).",
+    router=_route_klein_base,
 )
 class Flux3Pipeline(BasePipeline):
     """FLUX 3 Klein Base: classifier-free guidance over packed per-sample prompts and references."""
