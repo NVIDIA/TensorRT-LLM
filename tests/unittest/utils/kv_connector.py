@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from unittest.mock import MagicMock, Mock, patch
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 
 CONNECTOR_MODULE = "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector"
 
@@ -25,6 +26,7 @@ def connector_request(
     context_only: bool = False,
     generation_only: bool = False,
     attention_dp_dummy: bool = False,
+    max_new_tokens: int = 8,
 ) -> MagicMock:
     req = MagicMock(
         spec=LlmRequest,
@@ -40,8 +42,21 @@ def connector_request(
     )
     req.request_id = request_id
     req.py_request_id = request_id
+    req.py_llm_request_type = (
+        LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
+        if context_only
+        else LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+        if generation_only
+        else LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION
+    )
+    req.max_new_tokens = max_new_tokens
+    req.py_beam_width = 1
     req.is_child = False
     req.is_finished = False
+    req.py_request_termination_requested = False
+    req.py_request_terminated = False
+    req.py_request_resources_released = False
+    req.py_request_pp_termination_agreed = False
     req.state = (
         LlmRequestState.GENERATION_IN_PROGRESS
         if generation_only and not context_only
