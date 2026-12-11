@@ -25,13 +25,13 @@ import io
 import json
 import math
 import os
-from typing import Any, Dict, Sequence, Tuple, Union
+from typing import Dict, Sequence, Tuple, Union
 
 import PIL.Image
 import torch
 from PIL import ImageOps
 from torch import nn
-from transformers import AutoProcessor, LogitsProcessor, LogitsProcessorList
+from transformers import AutoProcessor, LogitsProcessor, LogitsProcessorList, ProcessorMixin
 
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.llmapi.utils import download_hf_model
@@ -143,7 +143,7 @@ class _PresencePenalty(LogitsProcessor):
     often it occurs. Prompt tokens do not count.
     """
 
-    def __init__(self, penalty: float, prompt_length: int):
+    def __init__(self, penalty: float, prompt_length: int) -> None:
         self.penalty = penalty
         self.prompt_length = prompt_length
 
@@ -154,9 +154,17 @@ class _PresencePenalty(LogitsProcessor):
 
 
 class Flux3PromptUpsampler(nn.Module):
-    """BFL's FLUX 3 prompt upsampler, a Qwen3.5 VLM, with its processor and system prompts."""
+    """BFL's FLUX 3 prompt upsampler, a Qwen3.5 VLM, with its processor and system prompts.
 
-    def __init__(self, model: nn.Module, processor: Any, system_prompts: Dict[str, str]):
+    Args:
+        model: The Qwen3.5 model, on its device.
+        processor: The model's processor, which applies the chat template and prepares images.
+        system_prompts: The ``t2i`` and ``i2i`` system prompts.
+    """
+
+    def __init__(
+        self, model: nn.Module, processor: ProcessorMixin, system_prompts: Dict[str, str]
+    ) -> None:
         super().__init__()
         self.model = model
         self.processor = processor

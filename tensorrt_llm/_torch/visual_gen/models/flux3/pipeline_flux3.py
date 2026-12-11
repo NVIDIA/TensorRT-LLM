@@ -33,6 +33,7 @@ from tensorrt_llm._torch.visual_gen import prims_ts
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol.predictor import (
     BLOCK_SIZE as SOL_BLOCK_SIZE,
 )
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import (
     BasePipeline,
@@ -87,7 +88,8 @@ WARMUP_TEXT_WINDOWS = (TEXT_PAD_MULTIPLE, 2 * TEXT_PAD_MULTIPLE)
 # Each prompt window, negative prompt window and size first seen after warmup captures its own
 # whole-forward graphs. Bound how many each runner retains.
 MAX_LAZY_CUDA_GRAPHS = 16
-# Graph key part of the graphs captured after warmup, which count toward MAX_LAZY_CUDA_GRAPHS.
+# Graph key part of the graphs of layouts warmup did not run, which count toward
+# MAX_LAZY_CUDA_GRAPHS.
 _LAZY_GRAPH_KEY = "flux3_after_warmup"
 
 _TRANSFORMER_PATTERN = "transformer/*"
@@ -333,7 +335,7 @@ def _transformer_inputs(inputs: Dict[str, Any], prepared: Dict[str, Tensor]) -> 
 
 
 def _lazy_graph_key(
-    pipeline_ref: "weakref.ref[Flux3Pipeline]", runner: Any, *args: Any, **kwargs: Any
+    pipeline_ref: "weakref.ref[Flux3Pipeline]", runner: CUDAGraphRunner, *args: Any, **kwargs: Any
 ) -> Optional[bool]:
     """``Flux3Pipeline._lazy_graph_key`` through a weak reference, so runners do not keep their
     pipeline alive."""
@@ -341,7 +343,7 @@ def _lazy_graph_key(
     return None if pipeline is None else pipeline._lazy_graph_key(runner, *args, **kwargs)
 
 
-def _require_prompt_upsampler(enhance_prompt: bool) -> None:
+def _reject_enhance_prompt_without_upsampler(enhance_prompt: bool) -> None:
     """Reject enhance_prompt on a pipeline loaded without a prompt upsampler."""
     if enhance_prompt:
         raise ValueError(
@@ -577,7 +579,11 @@ class Flux3Pipeline(BasePipeline):
             )
 
     def _lazy_graph_key(
-        self, runner: Any, *args: Any, layout: Optional[tuple] = None, **kwargs: Any
+        self,
+        runner: CUDAGraphRunner,
+        *args: Any,
+        layout: Optional[tuple] = None,
+        **kwargs: Any,
     ) -> Optional[bool]:
         """Tag graphs of layouts warmup did not run, which count toward MAX_LAZY_CUDA_GRAPHS.
 
@@ -590,15 +596,12 @@ class Flux3Pipeline(BasePipeline):
             return None
         if layout in self._warmup_layouts:
             return None
-        lazy = [key for key in runner.graphs if (_LAZY_GRAPH_KEY, True) in key]
-        if len(lazy) >= MAX_LAZY_CUDA_GRAPHS and not any(
-            ("flux3_layout", layout) in key for key in lazy
-        ):
+        if sum((_LAZY_GRAPH_KEY, True) in key for key in runner.graphs) >= MAX_LAZY_CUDA_GRAPHS:
             logger.warning_once(
                 f"FLUX 3 captured its limit of {MAX_LAZY_CUDA_GRAPHS} CUDA graphs after warmup; "
-                "text-to-image requests with new prompt lengths, negative prompts or sizes now run "
-                "without CUDA graphs. Warmup captures the padded prompt lengths in "
-                "pipeline_config.warmup_text_windows at the sizes in "
+                "text-to-image graphs not captured yet, for new prompt lengths, negative prompts "
+                "or sizes, now run without CUDA graphs. Warmup captures the padded prompt lengths "
+                "in pipeline_config.warmup_text_windows at the sizes in "
                 "compilation_config.resolutions.",
                 key="flux3 lazy cuda graph cap",
             )
@@ -636,7 +639,9 @@ class Flux3Pipeline(BasePipeline):
                 default=False,
                 description="Use the prompt upsampler (pipeline_config.prompt_upsampler_path) to "
                 "rewrite the prompt as a full caption before generation.",
-                validator=_require_prompt_upsampler if self.prompt_upsampler is None else None,
+                validator=_reject_enhance_prompt_without_upsampler
+                if self.prompt_upsampler is None
+                else None,
             ),
         }
 
@@ -702,7 +707,7 @@ class Flux3Pipeline(BasePipeline):
         self._check_num_images(params.num_images_per_prompt)
         enhance_prompt = (params.extra_params or {}).get("enhance_prompt", False)
         if self.prompt_upsampler is None:
-            _require_prompt_upsampler(enhance_prompt)
+            _reject_enhance_prompt_without_upsampler(enhance_prompt)
         if params.image_reference:
             # Only sizes the caller set count; default_params' filled-in 1024 leaves edits to the
             # reference.

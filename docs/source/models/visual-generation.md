@@ -194,9 +194,11 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
   (`TLLM_LOG_LEVEL=info` offline); `revised_prompt` in `trtllm-serve` responses still echoes the
   request. For higher throughput, serve the upsampler with `trtllm-serve` instead, prompt it as
   its model card describes (the `t2i` or, for edits, `i2i` system prompt from its
-  `system_prompts.json`, with greedy decoding), and send the finished captions without
-  `enhance_prompt`. With CUDA graphs, add the captions' padded prompt lengths to
-  `pipeline_config.warmup_text_windows`.
+  `system_prompts.json`), and send the finished captions without `enhance_prompt`. To match the
+  built-in captions, send `chat_template_kwargs: {"enable_thinking": false}`, `temperature: 0`
+  and `max_tokens: 3584`, and for `t2i` also `presence_penalty: 1.5` with
+  `prompt_ignore_length: 8192`, so only generated tokens are penalized. With CUDA graphs, add the
+  captions' padded prompt lengths to `pipeline_config.warmup_text_windows`.
 - `pipeline_config.variant: nvfp4` or `fp8r` loads BFL's pre-quantized transformer weights.
   Loading by Hugging Face ID downloads only the transformer weights `variant` selects. With
   `HF_HUB_OFFLINE=1`, run once online after changing `variant`.

@@ -1259,7 +1259,7 @@ def test_warmup_prompt_is_the_shortest_prompt_of_each_window(window):
 
 @pytest.mark.cpu_only
 def test_cuda_graphs_captured_after_warmup_are_capped(monkeypatch):
-    """Warmed layouts never count toward the cap; later layouts past it run eagerly and warn."""
+    """Warmed layouts never count toward the cap; graphs past it run eagerly and warn."""
     monkeypatch.setattr(pipeline_flux3, "MAX_LAZY_CUDA_GRAPHS", 2)
     warnings = []
     monkeypatch.setattr(
@@ -1286,7 +1286,12 @@ def test_cuda_graphs_captured_after_warmup_are_capped(monkeypatch):
         monkeypatch.setattr(runner, "capture", capture)
         monkeypatch.setattr(runner, "replay", lambda key, args, kwargs: runner.graph_outputs[key])
         eager = []
-        return pipeline, runner, runner.wrap(lambda *, layout: eager.append(layout)), eager
+        return (
+            pipeline,
+            runner,
+            runner.wrap(lambda *, layout, phase=None: eager.append(layout)),
+            eager,
+        )
 
     def layout(window):
         return (("image", (20,)), ("image_cond", (0,)), ("text", (window,)))
@@ -1296,7 +1301,10 @@ def test_cuda_graphs_captured_after_warmup_are_capped(monkeypatch):
     for window in (80, 160):
         forward(layout=layout(window))
     pipeline._is_warmup = False
-    for window in (80, 240, 320, 400, 80, 160, 240, 320):
+    for window in (80, 240, 320):
+        forward(layout=layout(window))
+    assert warnings == []
+    for window in (400, 80, 160, 240, 320):
         forward(layout=layout(window))
     assert [dict(key) for key in runner.graphs] == [
         {"flux3_layout": layout(80)},
@@ -1305,7 +1313,7 @@ def test_cuda_graphs_captured_after_warmup_are_capped(monkeypatch):
         {"flux3_layout": layout(320), "flux3_after_warmup": True},
     ]
     assert eager == [layout(400)]
-    assert warnings == ["flux3 lazy cuda graph cap"]
+    assert set(warnings) == {"flux3 lazy cuda graph cap"}
 
     # Without warmup, every graph counts.
     pipeline, runner, forward, eager = graphed_pipeline()
@@ -1314,6 +1322,18 @@ def test_cuda_graphs_captured_after_warmup_are_capped(monkeypatch):
         forward(layout=layout(window))
     assert [dict(key).get("flux3_after_warmup") for key in runner.graphs] == [True, True]
     assert eager == [layout(240)]
+
+    # A layout whose first attention phase took the last graph warns when its next one is refused.
+    warnings.clear()
+    pipeline, runner, forward, eager = graphed_pipeline()
+    runner.register_extra_key_fn("phase", lambda *args, **kwargs: kwargs.get("phase"))
+    pipeline._is_warmup = False
+    forward(layout=layout(80), phase=0)
+    forward(layout=layout(160), phase=0)
+    assert warnings == []
+    forward(layout=layout(160), phase=1)
+    assert eager == [layout(160)]
+    assert warnings == ["flux3 lazy cuda graph cap"]
 
 
 @pytest.mark.cpu_only
