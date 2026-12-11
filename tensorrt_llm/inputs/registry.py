@@ -402,8 +402,8 @@ class BaseMultimodalInputProcessor(ABC):
 
         An item is not placed when no declared opening stands directly before
         its first slot or no declared closing directly after its last one, or
-        when declared sequences of different lengths match on one side. One
-        image whose bounds enclose a run of framing tokens without an
+        when declared sequences of different lengths match on one side. An
+        item whose bounds enclose a run of framing tokens without an
         embedding slot is still not placed. The default declares none.
 
         Returns:
@@ -645,9 +645,9 @@ class BaseMultimodalInputProcessor(ABC):
                 return None
             cuts = np.flatnonzero(np.diff(chunk) != 1) + 1
             if (item_run_cu_offsets is None and special is not None
-                    and cuts.size and len(refs) == 1 and refs[0][0] == "image"):
+                    and cuts.size):
                 # A detached delimiter may be literal text. Only the producer
-                # can assign a run containing no embedding slots to this item.
+                # can assign a run containing no embedding slots to an item.
                 if any(not embed[run].any() for run in np.split(chunk, cuts)):
                     return None
             bounds = [0, *cuts.tolist(), len(chunk)]

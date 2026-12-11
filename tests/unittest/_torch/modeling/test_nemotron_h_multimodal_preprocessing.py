@@ -804,7 +804,7 @@ class TestBuildTubeletSeparators:
             assert sep.rstrip().endswith(":")
 
 
-def _expanded_video_layout(proc, frames, metadata=None, audio=None):
+def _expanded_video_layout(proc, frames, metadata=None, audio=None, run_counts=None):
     # Ordinary frame separator text must have a distinct token in this mock tokenizer.
     proc.tokenizer.encode.side_effect = lambda *args, **kwargs: [100]
     proc._video_placeholder_token_ids = [proc.video_context_token_id]
@@ -816,7 +816,9 @@ def _expanded_video_layout(proc, frames, metadata=None, audio=None):
     ids, _ = proc._expand_video_placeholders_in_token_ids(
         [proc.video_context_token_id], [], {"video": [video]}
     )
-    refs, layout = proc.find_mm_item_positions(ids, [("video", 0)], None)
+    refs, layout = proc.find_mm_item_positions(
+        ids, [("video", 0)], None, item_run_cu_offsets=run_counts
+    )
     assert refs == (("video", 0),)
     return layout
 
@@ -2124,9 +2126,12 @@ class TestExpandedVideoLayout:
 
         num_frames = 10  # with T=2 -> 5 tubelets
         frames = [Image.new("RGB", (640, 360))] * num_frames
-        layout = _expanded_video_layout(proc, frames)
         video_size = proc._compute_video_shape_descriptor(frames)
         per_tubelet = proc._compute_token_numbers_per_video([video_size])[0]
+        # With EVS only the first framed part holds embedding slots, so the
+        # processor gives the number of framed parts of the video as run counts.
+        run_counts = [0, len(per_tubelet)] if video_pruning_rate else None
+        layout = _expanded_video_layout(proc, frames, run_counts=run_counts)
         assert layout.multimodal_run_lengths == [count + 2 for count in per_tubelet]
         assert layout.multimodal_embedding_lengths == [sum(per_tubelet)]
 

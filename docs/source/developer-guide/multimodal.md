@@ -167,7 +167,7 @@ ends with a framed part that holds no embedding slot. The item order and the
 lengths that the processor publishes describe the items in the order it
 expanded them. An item is not placed when no declared opening stands directly
 before its first slot or no declared closing directly after its last one, or
-when declared sequences of different lengths match on one side. One image
+when declared sequences of different lengths match on one side. An item
 whose bounds enclose a run of framing tokens without an embedding slot is
 still not placed. Nemotron-H declares `<img>` and `</img>` for images and
 videos and `<so_start>` and `<so_end>` for audio; a video whose audio the
@@ -201,7 +201,7 @@ items that share a token group without declared lengths, unless the group holds
 exactly one token per item, mixed modalities that share a token group without
 an item order, an order, lengths or run counts that disagree with the prompt, a
 declared item without its bounds when the processor gave no run counts, or,
-without a framing declaration, one image next to a framing token that stands
+without a framing declaration, an item next to a framing token that stands
 apart from its placeholders, such as one typed into the text. Item identity,
 and with it this placement check, is off for a processor that does not derive from
 `BaseMultimodalInputProcessor`, such as Whisper, for one whose first hashing
