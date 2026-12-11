@@ -2644,6 +2644,8 @@ class KVCacheManagerV2(BaseResourceManager):
     _offload_sizing_config: Optional[KVCacheManagerConfigPy] = None
     # On the class for instances built without running __init__.
     _keep_growth_block = False
+    _fresh_page_fill: Optional[float] = None
+    _windowed_layer_group_sizes: Optional[Dict[int, int]] = None
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -7067,19 +7069,23 @@ class KVCacheManagerV2(BaseResourceManager):
         Resumes from suspended state if needed, then resizes capacity by 1 (+
         draft tokens). Returns True on success, False if allocation failed.
         """
-        kv_cache = self.kv_cache_map.get(req.py_request_id)
+        request_id = req.py_request_id
+        kv_cache = self.kv_cache_map.get(request_id)
         if kv_cache is None:
             return False
 
         if not kv_cache.is_active:
             if not kv_cache.resume(self._stream.cuda_stream):
                 return False
-            self._restore_page_index_bufs(req.py_request_id, kv_cache)
+            self._restore_page_index_bufs(request_id, kv_cache)
 
-        if not self._ensure_generation_beam_width(req, kv_cache):
+        # A cache already at the request's width passes the full check unchanged,
+        # so only a mismatch runs it.
+        if kv_cache.beam_width != req.py_beam_width and not self._ensure_generation_beam_width(
+            req, kv_cache
+        ):
             return False
 
-        request_id = req.py_request_id
         retained = self._retained_generation_allocations.pop(request_id, None)
         if retained is not None:
             # The connector already holds these pages: reuse the skipped step's
@@ -7103,8 +7109,13 @@ class KVCacheManagerV2(BaseResourceManager):
         new_capacity = pre_capacity + 1 + draft_slots
         if not kv_cache.resize(new_capacity):
             return False
-        self._fill_fresh_kv_pages(req.py_request_id)
-        self._log_window_crossing(req, kv_cache, pre_capacity, new_capacity, "generation")
+        # Both are diagnostics that do nothing with the fill off or with no
+        # windowed pool, so skip the calls rather than return from them.
+        if self._fresh_page_fill is not None:
+            self._fill_fresh_kv_pages(request_id)
+        windowed = self._windowed_layer_group_sizes
+        if windowed is None or windowed:
+            self._log_window_crossing(req, kv_cache, pre_capacity, new_capacity, "generation")
         if is_helix_req:
             # Commit only on success so a same-pass retry recomputes the
             # same step instead of skipping one.
@@ -11477,19 +11488,27 @@ class KVCacheManagerV2(BaseResourceManager):
                 kv_cache_dtype_byte_size,
                 include_finished_requests=True,
             )
+        # The loop below runs once per decoding request on every step, so what
+        # stays fixed across the batch is read once here.
+        kv_cache_map = self.kv_cache_map
+        finished_states = (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT)
+        keep_growth = self._keep_growth_block and not self.kv_compression_manages_history
+        kept_growth_slack = self._kept_growth_slack if keep_growth else None
+        has_lender = self._sharing is not None
         # Context request KV cache updates are handled by
         # update_context_resources, called separately from the executor loop.
         for req in scheduled_batch.generation_requests:
-            if req.py_request_id not in self.kv_cache_map:
+            request_id = req.py_request_id
+            kv_cache = kv_cache_map.get(request_id)
+            if kv_cache is None:
                 continue
-            kv_cache = self.kv_cache_map[req.py_request_id]
             # This update reconciles the oldest in-flight allocation (this
             # step's). Consume its width even when the resize below is
             # skipped, so the next update reads the next step's width.
-            inflight = self._inflight_draft_lens.get(req.py_request_id)
+            inflight = self._inflight_draft_lens.get(request_id)
             step_draft_slots = inflight.pop(0) if inflight else None
             if inflight is not None and not inflight:
-                del self._inflight_draft_lens[req.py_request_id]
+                del self._inflight_draft_lens[request_id]
             # In the overlap scheduler, the scheduler for iteration N+1
             # may suspend a gen request's KV cache (via self-eviction or
             # victim eviction) while iteration N's update_resources still
@@ -11509,7 +11528,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 # No entry: this manager did not grow through the scheduler
                 # (e.g. disagg), so fall back to _generation_draft_slots' width.
                 allocated_draft_slots = self._allocated_draft_lens.get(
-                    req.py_request_id,
+                    request_id,
                     max(runtime_draft_len, self._kv_reserve_draft_tokens)
                     if self.is_draft
                     else runtime_draft_len,
@@ -11517,26 +11536,28 @@ class KVCacheManagerV2(BaseResourceManager):
             # Reclaim every reserved slot that was not occupied by an accepted
             # draft token.
             rewind_len = max(allocated_draft_slots - accepted_draft_len, 0)
-            if req.state in (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT):
+            if req.state in finished_states:
                 new_capacity = None
-            elif self._keep_growth_block and not self.kv_compression_manages_history:
+            elif keep_growth and (rewind_len or request_id in kept_growth_slack):
                 new_capacity = self._kept_generation_update(
-                    req.py_request_id, kv_cache.capacity, rewind_len, allocated_draft_slots
+                    request_id, kv_cache.capacity, rewind_len, allocated_draft_slots
                 )
             else:
+                # Also what _kept_generation_update returns with nothing to rewind
+                # and no slack kept.
                 new_capacity = kv_cache.capacity - rewind_len
             history_length = self._generation_history_length(req)
             success = kv_cache.resize(new_capacity, history_length)
             if not success:
                 raise ValueError(
-                    f"Failed to resize KV cache for request {req.py_request_id} "
+                    f"Failed to resize KV cache for request {request_id} "
                     f"to capacity {new_capacity} and history length "
                     f"{history_length} tokens at generation update"
                 )
             # Inline check: without a lender this per-request hot path makes no extra call.
-            if new_capacity is not None and self._sharing is not None:
-                self._after_shrink(req.py_request_id, kv_cache)
-            self._allocated_draft_lens.pop(req.py_request_id, None)
+            if new_capacity is not None and has_lender:
+                self._after_shrink(request_id, kv_cache)
+            self._allocated_draft_lens.pop(request_id, None)
             self.try_commit_generation_blocks(req)
 
     def keep_growth_blocks(self) -> None:
