@@ -36,3 +36,15 @@ if(BUILD_DEEP_GEMM)
     PRIVATE ${CMAKE_BINARY_DIR}/_deps/deepgemm-src/deep_gemm/include)
   target_compile_definitions(mhcKernels_src PRIVATE TRTLLM_MHC_ENABLE_FUSED_HC)
 endif()
+
+# SM103-only 256-bit and Hardware-Cluster mHC / Norm / Quant / TopkReduce stack.
+# Built solely for sm_103a when 103 is requested; compiles fail-closed stubs
+# (PLACEHOLDER_KERNELS) when sm_103 is not in the build target list.
+set(SRC_SM103_CU sm103MhcKernels.cu sm103NormQuantKernels.cu)
+add_library(mhcSm103Kernels_src OBJECT ${SRC_SM103_CU})
+set_cuda_architectures(mhcSm103Kernels_src 103)
+set_property(TARGET mhcSm103Kernels_src PROPERTY POSITION_INDEPENDENT_CODE ON)
+set_property(TARGET mhcSm103Kernels_src PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+target_compile_options(
+  mhcSm103Kernels_src PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math
+                              --expt-relaxed-constexpr>)

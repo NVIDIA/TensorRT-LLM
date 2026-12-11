@@ -526,6 +526,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         allocated (e.g. ``torch.distributed`` not initialised).
     """
 
+    # MoEDecodeOptions.sm103_lowm_route_quant, set in __init__.
+    _sm103_lowm_route_quant: bool = False
+
     descriptor = MoEImplDescriptor(
         identity=MoEImplId("trtllm", "cutedsl", "mega_moe", "nvfp4"),
         # Kernel owns dispatch + GEMM1 + SwiGLU + GEMM2 + combine via the
@@ -742,6 +745,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 "the fused kernel applies routing weights on the MoE output."
             )
         self.apply_router_weight_on_input = apply_router_weight_on_input
+
+        from ..impl_contract import MoEDecodeOptions
+
+        self._sm103_lowm_route_quant = MoEDecodeOptions.of(
+            model_config.extra_attrs
+        ).sm103_lowm_route_quant
 
         # DeepSeek V4 and V4.1 apply routing weights before FC2 input quantization.
         architectures = getattr(model_config.pretrained_config, "architectures", None) or ()
@@ -1550,6 +1559,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 combine_format=self.combine_format,
                 shared_workspace_bytes=shared_workspace_bytes,
                 ugpu_weight_layout=self._ugpu_weight_layout,
+                num_experts_per_rank=self.compute_slot_count,
             )
             self._symm_providers[max_T] = provider
             if has_helpers or max_T == full_T:
@@ -1747,6 +1757,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             counters=route_counters,
             mxfp8=None if shared_target is None else shared_target[1:],
             live_row_word=word,
+            native_sm103=self._sm103_lowm_route_quant,
         )
         if shared_target is not None:
             self._shared_quantized = (shared_target[0], x.shape[0])

@@ -3,9 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import contextlib
+import gc
 import logging
 import weakref
+from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -42,38 +47,64 @@ from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
 
+@pytest.fixture
+def cleanup() -> Iterator[contextlib.ExitStack]:
+    with contextlib.ExitStack() as stack:
+        yield stack
+
+
 @pytest.mark.parametrize("failure_point", ["begin", "end"])
-def test_capture_failure_unwinds_owner_context(monkeypatch, failure_point):
+def test_capture_failure_unwinds_owner_context(
+    monkeypatch: pytest.MonkeyPatch, failure_point: str
+) -> None:
     events = []
 
     class OwnerContext:
-        def __enter__(self):
+        def __enter__(self) -> None:
             events.append("enter")
 
-        def __exit__(self, exc_type, _exc_value, _traceback):
+        def __exit__(self, exc_type: Any, _exc_value: Any, _traceback: Any) -> None:
             events.append(("exit", exc_type))
 
     monkeypatch.setattr(bcg, "nccl_window_graph_owner", lambda _pool: OwnerContext())
     capture = BreakableCUDAGraphCapture(BreakableCUDAGraph(), stream=torch.cuda.Stream())
+    gc_at_boundary: list[bool] = []
 
-    def fail():
+    def fail() -> None:
+        gc_at_boundary.append(gc.isenabled())
         raise RuntimeError(f"capture {failure_point} failed")
 
     if failure_point == "begin":
         monkeypatch.setattr(capture, "_begin_new_segment", fail)
     else:
-        monkeypatch.setattr(capture, "_begin_new_segment", lambda: None)
+        monkeypatch.setattr(
+            capture, "_begin_new_segment", lambda: gc_at_boundary.append(gc.isenabled())
+        )
         monkeypatch.setattr(capture, "_end_current_segment", fail)
 
-    with pytest.raises(RuntimeError, match=f"capture {failure_point} failed"):
-        with capture:
-            assert events == ["enter"]
+    original_gc_enabled = gc.isenabled()
+    gc_in_body: list[bool] = []
+    try:
+        gc.enable()
+        with pytest.raises(RuntimeError, match=f"capture {failure_point} failed"):
+            with capture:
+                assert events == ["enter"]
+                gc_in_body.append(gc.isenabled())
 
-    assert events == ["enter", ("exit", RuntimeError)]
-    assert capture._exit_stack is None
-    assert bcg._current_capture.get() is None
-    assert bcg._current_stream.get() is None
-    assert bcg._forked_streams.get() is None
+        assert events == ["enter", ("exit", RuntimeError)]
+        assert gc_at_boundary == [False] * (1 if failure_point == "begin" else 2)
+        if failure_point == "end":
+            assert gc_in_body == [False]
+        assert gc.isenabled()
+        assert capture._exit_stack is None
+        assert bcg._current_capture.get() is None
+        assert bcg._current_stream.get() is None
+        assert bcg._forked_streams.get() is None
+    finally:
+        if original_gc_enabled:
+            gc.enable()
+        else:
+            gc.disable()
 
 
 def _capture(body):
@@ -208,10 +239,13 @@ def test_break_graph_inserts_empty_breakpoint():
     torch.testing.assert_close(output, torch.full_like(output, 13))
 
 
-def test_graphed_break_captures_only_with_a_pool_and_replays_per_key():
+def test_graphed_break_captures_only_with_a_pool_and_replays_per_key(
+    cleanup: contextlib.ExitStack,
+) -> None:
     calls = {"eager": 0, "body": 0}
     keys = {"value": "a"}
     scale = torch.ones(4, device="cuda")
+    gc_enabled_while_capturing: list[bool] = []
 
     def eager_scale(value):
         calls["eager"] += 1
@@ -219,6 +253,8 @@ def test_graphed_break_captures_only_with_a_pool_and_replays_per_key():
 
     def body_scale(value):
         calls["body"] += 1
+        if torch.cuda.is_current_stream_capturing():
+            gc_enabled_while_capturing.append(gc.isenabled())
         value.mul_(scale)
 
     scale_in_place = eager_on_graph(
@@ -250,8 +286,12 @@ def test_graphed_break_captures_only_with_a_pool_and_replays_per_key():
     replay(1, 2)
     assert calls == {"eager": 2, "body": 0} and graph.num_break_graphs == 0
     # With one, the key's body runs once eagerly, then is captured.
+    cleanup.callback(gc.enable if gc.isenabled() else gc.disable)
+    gc.enable()
     replay(2, 3, torch.cuda.graph_pool_handle())
     assert calls == {"eager": 2, "body": 2} and graph.num_break_graphs == 1
+    assert gc_enabled_while_capturing == [False]
+    assert gc.isenabled()
     # Its graph replays the body; a new key or None runs eagerly.
     replay(3, 4)
     assert calls == {"eager": 2, "body": 2}
@@ -867,8 +907,11 @@ def _prepared_runner(agree_replay=None):
     return body, runner, inputs, engine_forward
 
 
-def test_runner_prepared_inputs_refresh_owned_nested_storage(monkeypatch):
+def test_runner_prepared_inputs_refresh_owned_nested_storage(
+    cleanup: contextlib.ExitStack,
+) -> None:
     body, runner, inputs, engine_forward = _prepared_runner()
+    cleanup.callback(runner.clear)
     assert runner.stages_inputs
     source_ref = weakref.ref(inputs["value"])
     source_ptr = inputs["value"].data_ptr()
@@ -886,7 +929,7 @@ def test_runner_prepared_inputs_refresh_owned_nested_storage(monkeypatch):
         replay_calls.append(num_tokens)
         return original_replay(num_tokens)
 
-    monkeypatch.setattr(runner, "replay", replay)
+    cleanup.enter_context(patch.object(runner, "replay", replay))
     for value in (5, 11):
         inputs["value"] = torch.full((4, 4), float(value), device="cuda")
         inputs["config"] = {
@@ -911,11 +954,14 @@ def test_runner_prepared_inputs_refresh_owned_nested_storage(monkeypatch):
     assert replay_calls == [4, 4]
 
 
-def test_runner_prepared_inputs_share_the_largest_bucket_storage(monkeypatch):
+def test_runner_prepared_inputs_share_the_largest_bucket_storage(
+    cleanup: contextlib.ExitStack,
+) -> None:
     """A smaller bucket stages its token-major device inputs in the leading rows of the
     largest bucket's; alternate replays still read only the current step's rows."""
     body = _PreparedBody().cuda()
     runner = BreakableCUDAGraphRunner(body, prepare_inputs=lambda inputs: inputs)
+    cleanup.callback(runner.clear)
     inputs = {}
 
     def set_inputs(num_tokens, value):
@@ -957,7 +1003,7 @@ def test_runner_prepared_inputs_share_the_largest_bucket_storage(monkeypatch):
         replay_calls.append(num_tokens)
         return original_replay(num_tokens)
 
-    monkeypatch.setattr(runner, "replay", replay)
+    cleanup.enter_context(patch.object(runner, "replay", replay))
     steps = [(8, 5), (4, 11), (8, 17), (4, 23)]
     for num_tokens, value in steps:
         set_inputs(num_tokens, value)
@@ -1079,8 +1125,14 @@ def test_runner_prepared_inputs_read_model_buffers_in_place():
         ("owner", "inputs['owner']"),
     ],
 )
-def test_runner_prepared_inputs_incompatible_values_fall_back_eager(monkeypatch, change, mismatch):
+def test_runner_prepared_inputs_incompatible_values_fall_back_eager(
+    monkeypatch: pytest.MonkeyPatch,
+    cleanup: contextlib.ExitStack,
+    change: str,
+    mismatch: str,
+) -> None:
     body, runner, inputs, engine_forward = _prepared_runner()
+    cleanup.callback(runner.clear)
     runner.capture(4, engine_forward)
     logged = []
     monkeypatch.setattr(
@@ -1107,7 +1159,7 @@ def test_runner_prepared_inputs_incompatible_values_fall_back_eager(monkeypatch,
     def unexpected_replay(_num_tokens):
         pytest.fail("incompatible prepared inputs must not replay")
 
-    monkeypatch.setattr(runner, "replay", unexpected_replay)
+    cleanup.enter_context(patch.object(runner, "replay", unexpected_replay))
     for step in (1, 2):
         actual = runner.execute(4, engine_forward)
         torch.cuda.synchronize()
@@ -1125,8 +1177,11 @@ def test_runner_prepared_inputs_incompatible_values_fall_back_eager(monkeypatch,
 @pytest.mark.parametrize("late_input", ["extra", "optional"])
 @pytest.mark.parametrize("matches", [(True, True), (True, False), (False, True)])
 def test_runner_prepared_inputs_attention_dp_ranks_agree_before_copying(
-    monkeypatch, matches, late_input
-):
+    monkeypatch: pytest.MonkeyPatch,
+    cleanup: contextlib.ExitStack,
+    matches: tuple[bool, bool],
+    late_input: str,
+) -> None:
     """Two attention DP ranks share their staged-input checks: both replay or both run eagerly.
 
     The mismatching rank changes a late input, ``extra``'s shape or ``optional``, which
@@ -1146,6 +1201,7 @@ def test_runner_prepared_inputs_attention_dp_ranks_agree_before_copying(
             )
 
         body, runner, inputs, engine_forward = _prepared_runner(agree_replay)
+        cleanup.callback(runner.clear)
         runner.capture(4, engine_forward)
         ranks.append((body, runner, inputs, engine_forward, local_answers, rank_matches))
 
@@ -1165,12 +1221,12 @@ def test_runner_prepared_inputs_attention_dp_ranks_agree_before_copying(
             replay_calls.append(num_tokens)
             return original_replay(num_tokens)
 
-        monkeypatch.setattr(runner, "replay", replay)
         logged = []
         monkeypatch.setattr(
             runner_module.logger, "info_once", lambda message, key: logged.append(message)
         )
-        actual = runner.execute(4, engine_forward)
+        with patch.object(runner, "replay", replay):
+            actual = runner.execute(4, engine_forward)
         torch.cuda.synchronize()
 
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -1240,8 +1296,11 @@ def test_decoder_runner_agrees_staged_replay_only_under_attention_dp(
 
 
 @pytest.mark.parametrize("source_kind", ["mutable_owner", "cpu_tensor"])
-def test_runner_prepared_inputs_mutable_host_values_fall_back_eager(monkeypatch, source_kind):
+def test_runner_prepared_inputs_mutable_host_values_fall_back_eager(
+    cleanup: contextlib.ExitStack, source_kind: str
+) -> None:
     body, runner, inputs, engine_forward = _prepared_runner()
+    cleanup.callback(runner.clear)
     if source_kind == "mutable_owner":
         inputs["owner"] = SimpleNamespace(offset=0.5)
     else:
@@ -1257,7 +1316,7 @@ def test_runner_prepared_inputs_mutable_host_values_fall_back_eager(monkeypatch,
     def unexpected_replay(_num_tokens):
         pytest.fail("changed mutable host values must not replay captured Python decisions")
 
-    monkeypatch.setattr(runner, "replay", unexpected_replay)
+    cleanup.enter_context(patch.object(runner, "replay", unexpected_replay))
     actual = runner.execute(4, engine_forward)
     torch.cuda.synchronize()
 

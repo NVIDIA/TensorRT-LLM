@@ -369,11 +369,19 @@ class DecoderWarmup:
         )
         # Warm here, not in AllReduce.__init__, to scope it to the LLM executor's graph capture.
         warmup_named_allreduce_topologies(self.model)
+        # A model's sparse attention warmup scope (RuntimeHooks.sparse_attention.warmup_scope) closes after the timed
+        # warmup: what it runs on exit is not one of the warmup timer's phases.
+        sparse_classes = runtime_hooks_of(self.model).sparse_attention
+        if sparse_classes is not None and sparse_classes.warmup_scope is not None:
+            scope = sparse_classes.warmup_scope(self)
+        else:
+            scope = contextlib.nullcontext()
         # Retain a partial summary when a phase raises. The memory-profiling warmup is
         # KernelBuilder's build mode: as calls reach new shapes, ops build their kernels on
         # worker processes before they go on, and the workers stop when the pass ends.
         try:
             with (
+                scope,
                 self._warmup_timer,
                 KernelBuilder.get().warmup_pass(self._warmup_timer.purpose),
             ):
@@ -635,10 +643,13 @@ class DecoderWarmup:
         with self._warmup_timer.phase("fp8_low_m_gemms"):
             self._prewarm_fp8_low_m_gemms()
         with self._warmup_timer.phase("cuda_graph_capture"):
-            # KV-cache estimation always uses both passes, so the KV-cache size ignores the switch.
+            # KV-cache estimation always uses both passes, so the KV-cache size ignores the
+            # single-pass switch. TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 drops the eager
+            # forward each shape runs right before its capture, in this executor and the other.
             self._graphs.warmup_and_capture(
                 resource_manager,
                 allow_single_pass=not getattr(kv_cache_manager, "is_estimating_kv_cache", False),
+                warm_up_before_capture=not self._graphs.skip_capture_warmup_requested,
             )
         log_mem_snapshot("warmup/after_cuda_graph_capture")
         with self._warmup_timer.phase("prims_ts_dense_mla_prewarm"):
@@ -2100,6 +2111,11 @@ class DecoderWarmup:
         self, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
     ) -> None:
         """Compile the MSA indexer's KV-split proxy variants, which no warmup forward plans."""
+        sparse_classes = runtime_hooks_of(self.model).sparse_attention
+        if sparse_classes is not None and sparse_classes.indexer_prewarm is not None:
+            # The model's own sparse attention classes prewarm their own kernels.
+            sparse_classes.indexer_prewarm(self, kv_cache_manager)
+            return
         from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
             MiniMaxM3KVCacheManagerV2,
         )
