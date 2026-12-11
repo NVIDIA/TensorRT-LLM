@@ -53,8 +53,8 @@ from .._env import scoped_env_overrides
 # References are keyed by this name plus the quantization the engine resolves: FP8_BLOCK_SCALES
 # for the FP8 checkpoint, none for the BF16 one.
 MODEL_NAME = "Qwen/Qwen4-35B-A3B"
-FP8_PATH = f"{llm_models_root()}/qwen4_35b_a3b_fp8"
-BF16_PATH = f"{llm_models_root()}/qwen4_35b_a3b_bf16"
+FP8_PATH = f"{llm_models_root()}/Qwen4-35B-A3B-FP8"
+BF16_PATH = f"{llm_models_root()}/Qwen4-35B-A3B"
 
 # Read only where a GPU is present, so the module collects on a CPU-only node.
 _GPU = divmod(get_sm_version(), 10) if torch.cuda.is_available() else None
