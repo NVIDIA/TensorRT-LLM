@@ -51,7 +51,9 @@ class HandleLogits:
                 logits_end = logits_begin + llm_req.context_chunk_size
                 if llm_req.py_return_context_logits:
                     store_context_logits(
-                        llm_req, full_context_logits[logits_begin:logits_end])
+                        llm_req,
+                        full_context_logits[logits_begin:logits_end],
+                        retain_owned=True)
                 logits_begin = logits_end
 
         # Copy logits into the per-request logits buffers

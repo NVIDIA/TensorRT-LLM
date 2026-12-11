@@ -1564,12 +1564,11 @@ def test_spec_decode_gather_ids_preserves_context_logits_and_offsets(
         reasoning_start_token_ids=[1],
         reasoning_end_token_ids=[2],
     )
-    budget_calls = 0
+    budget_rows: list[torch.Tensor] = []
 
     def budget_wrapper(request_id, logits, token_ids, stream_ptr, client_id):
-        nonlocal budget_calls
         assert request_id == gen_with_drafts.py_request_id
-        budget_calls += 1
+        budget_rows.append(logits.clone())
         budget_processor(request_id, logits, token_ids, stream_ptr, client_id)
 
     def make_marker(expected_id: int, fill_value: float):
@@ -1640,7 +1639,11 @@ def test_spec_decode_gather_ids_preserves_context_logits_and_offsets(
         expected_sampling[scoring_idx].fill_(-1.0)
 
         # Stateful processor runs once on the base sampling row, never on tentative drafts.
-        assert budget_calls == 1
+        assert len(budget_rows) == 1
+        torch.testing.assert_close(
+            budget_rows[0],
+            full_logits[int(gather_ids[len(contexts)])].view(1, 1, -1),
+        )
         assert budget_processor._end_progress == {}
 
         assert len(recorded_edits[gen_plain.py_request_id]) == 1
@@ -1676,6 +1679,8 @@ def test_spec_decode_gather_ids_preserves_context_logits_and_offsets(
     torch.testing.assert_close(
         scoring_ctx.py_result.context_logits, full_logits[scoring_begin:scoring_end]
     )
+    (diff_logits,) = scoring_ctx.py_result.get_diff().context_logits_list
+    assert diff_logits.data_ptr() == scoring_ctx.py_result.context_logits.data_ptr()
     for req in contexts:
         if req is not scoring_ctx:
             assert req.py_result.context_logits is None
@@ -1702,7 +1707,10 @@ def test_spec_decode_gather_ids_preserves_context_logits_and_offsets(
 
 
 @pytest.mark.cpu_only
-def test_spec_decode_disabled_step_aligns_context_logits_rows() -> None:
+@pytest.mark.parametrize("returns_full_context_logits", [False, True])
+def test_spec_decode_disabled_step_aligns_context_logits_rows(
+    returns_full_context_logits: bool,
+) -> None:
     """When a speculative engine runs a step with enable_spec_decode=False, context and generation rows stay aligned."""
     from tensorrt_llm._torch.pyexecutor.context_logits_plan import (
         FULL_CONTEXT_LOGITS_KEY,
@@ -1711,10 +1719,11 @@ def test_spec_decode_disabled_step_aligns_context_logits_rows() -> None:
     from tensorrt_llm._torch.pyexecutor.handle_logits import HandleLogits
 
     engine, resources, contexts, scoring_ctx, generations = _make_ngram_runner_and_requests(
-        include_non_requesting=True,
+        include_non_requesting=not returns_full_context_logits,
         gen_specs=[([4, 0], [])],
     )
-    plain_ctx, _, tail_ctx = contexts
+    if returns_full_context_logits:
+        engine._model.returns_full_context_logits = True
     (gen_plain,) = generations
 
     batch = ScheduledRequests()
@@ -1742,7 +1751,12 @@ def test_spec_decode_disabled_step_aligns_context_logits_rows() -> None:
         )
 
     assert outputs.get("context_logits_handled") is True
-    torch.testing.assert_close(outputs["logits"], full_logits[[2, 6, 8, 9]])
+    expected_rows = [3, 4] if returns_full_context_logits else [2, 6, 8, 9]
+    torch.testing.assert_close(outputs["logits"], full_logits[expected_rows])
+    if returns_full_context_logits:
+        assert FULL_CONTEXT_LOGITS_KEY not in outputs
+    else:
+        assert FULL_CONTEXT_LOGITS_KEY in outputs
 
     prefix_sum = [0]
     for req in contexts:
@@ -1752,7 +1766,7 @@ def test_spec_decode_disabled_step_aligns_context_logits_rows() -> None:
                 req, context_logits_handled=outputs.get("context_logits_handled", False)
             )
         )
-    assert prefix_sum == [0, 1, 2, 3]
+    assert prefix_sum == list(range(len(contexts) + 1))
 
     HandleLogits()(
         contexts,
@@ -1764,11 +1778,16 @@ def test_spec_decode_disabled_step_aligns_context_logits_rows() -> None:
         full_context_logits=outputs.get(FULL_CONTEXT_LOGITS_KEY),
     )
 
-    assert plain_ctx.py_result.context_logits is None
-    assert tail_ctx.py_result.context_logits is None
+    for req in contexts:
+        if req is not scoring_ctx:
+            assert req.py_result.context_logits is None
     assert scoring_ctx.py_result.context_logits is not None
-    torch.testing.assert_close(scoring_ctx.py_result.context_logits, full_logits[3:7])
+    scoring_slice = slice(0, 4) if returns_full_context_logits else slice(3, 7)
+    torch.testing.assert_close(scoring_ctx.py_result.context_logits, full_logits[scoring_slice])
+    (diff_logits,) = scoring_ctx.py_result.get_diff().context_logits_list
+    assert diff_logits.data_ptr() == scoring_ctx.py_result.context_logits.data_ptr()
     assert gen_plain.py_result.generation_logits is not None
+    gen_row = total_rows - 1
     torch.testing.assert_close(
-        gen_plain.py_result.generation_logits, full_logits[9:10].unsqueeze(1)
+        gen_plain.py_result.generation_logits, full_logits[gen_row : gen_row + 1].unsqueeze(1)
     )
