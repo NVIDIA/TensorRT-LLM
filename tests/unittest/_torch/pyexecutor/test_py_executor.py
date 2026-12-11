@@ -1106,6 +1106,15 @@ def test_failed_sequence_group_gets_one_error_response(
     assert [call.args[0] for call in executor._terminate_request.call_args_list] == failed
 
 
+def test_child_waits_for_its_groups_buffered_error() -> None:
+    executor = types.SimpleNamespace(_pending_transfer_responses=[(1, object())])
+    child = types.SimpleNamespace(py_request_id=10, is_child=True, parent_request_id=1)
+    other = types.SimpleNamespace(py_request_id=20, is_child=True, parent_request_id=2)
+
+    assert PyExecutor._has_pending_response(executor, child)
+    assert not PyExecutor._has_pending_response(executor, other)
+
+
 @pytest.mark.parametrize("single", [False, True], ids=["await_any", "await_single"])
 def test_sequence_group_drains_in_publication_order(single: bool) -> None:
     """A child's error drains after the group's tokens, and nothing drains after it."""

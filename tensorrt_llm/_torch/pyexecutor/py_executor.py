@@ -14894,7 +14894,11 @@ class PyExecutor:
                                       background=True)
 
     def _has_pending_response(self, request: LlmRequest) -> bool:
-        return any(req_id == request.py_request_id
+        # A sequence group's error is buffered under its parent's id.
+        keys = {request.py_request_id}
+        if getattr(request, "is_child", False):
+            keys.add(request.parent_request_id)
+        return any(req_id in keys
                    for req_id, _ in self._pending_transfer_responses)
 
     def _can_release_allocation(self, request: LlmRequest) -> bool:
