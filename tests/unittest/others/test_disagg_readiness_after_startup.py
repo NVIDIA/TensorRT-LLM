@@ -32,13 +32,15 @@ Two layers here, deliberately:
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable
+from types import SimpleNamespace
 from typing import Any, Optional, TypeVar
 
 import pytest
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
+from tensorrt_llm.serve import router as router_module
 from tensorrt_llm.serve.disagg_coordinator import GEN_ONLY_BENCHMARK_ENV, DisaggCoordinatorService
-from tensorrt_llm.serve.router import RoundRobinRouter
+from tensorrt_llm.serve.router import RoundRobinRouter, ServerPreparationPending
 
 # Stub routers only: no engine, no GPU. The marker is load-bearing --
 # l0_cpu reaches this file solely through its `unittest/others` directory
@@ -97,6 +99,7 @@ def _coordinator(
     ``None`` for the static-list shape.
     """
     c = object.__new__(DisaggCoordinatorService)
+    c._context_cancellation_enabled = False
     c._ctx_router = _StubRouter(ctx_servers, stale=ctx_stale)
     c._gen_router = _StubRouter(gen_servers, stale=gen_stale)
     c._disagg_cluster_manager = cluster_manager
@@ -252,6 +255,43 @@ class TestMonitorDrivesReadiness:
 
         router._check_server_health = _check
         return router
+
+    def test_protected_monitor_freshness_tracks_success_not_attempts(self, monkeypatch):
+        async def scenario():
+            router = RoundRobinRouter(
+                ServerRole.CONTEXT,
+                metadata_server=_StubMetadataServer({}),
+                require_context_cancellation=True,
+            )
+            now = 0.0
+            monkeypatch.setattr(router_module, "time", SimpleNamespace(monotonic=lambda: now))
+            polls: asyncio.Queue[asyncio.Future[None]] = asyncio.Queue()
+
+            async def refresh():
+                reply = asyncio.get_running_loop().create_future()
+                polls.put_nowait(reply)
+                await reply
+
+            monkeypatch.setattr(router, "refresh_protected_context_servers", refresh)
+            await router.start_server_monitoring(poll_interval=0)
+            try:
+                poll = await asyncio.wait_for(polls.get(), _PROGRESS_TIMEOUT_SECS)
+                # Entering the next poll proves the monitor handled the previous reply.
+                for now, error, stale in (
+                    (40.0, None, False),
+                    (71.0, ServerPreparationPending("registry unavailable"), True),
+                    (72.0, None, False),
+                ):
+                    if error is None:
+                        poll.set_result(None)
+                    else:
+                        poll.set_exception(error)
+                    poll = await asyncio.wait_for(polls.get(), _PROGRESS_TIMEOUT_SECS)
+                    assert router.monitoring_is_stale(30.0) is stale
+            finally:
+                await router.stop_server_monitoring()
+
+        asyncio.run(scenario())
 
     def test_monitor_publishes_empty_list_when_role_dies(self):
         """The state the predicate depends on must be reachable.
