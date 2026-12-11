@@ -54,6 +54,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3PaddingDelivery,
     H3PrimsRoutedAttention,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_attention import (
+    H3UlyssesAttention,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     ffn_swiglu as ffn_swiglu_module,
 )
@@ -1888,7 +1891,7 @@ def test_prefix_backend_rejects_interior_padding(backend: str, require_deco_kern
         model(**inputs)
 
 
-class _RecordingAsyncUlysses:
+class _RecordingAsyncUlysses(H3UlyssesAttention):
     """Stands in for an async UlyssesAttention: runs the three closures and returns Q."""
 
     heads_first = False

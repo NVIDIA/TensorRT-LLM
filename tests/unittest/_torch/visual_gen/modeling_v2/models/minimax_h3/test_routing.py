@@ -81,7 +81,7 @@ def test_router_selects_target_per_checkpoint(tmp_path: Path) -> None:
     assert base_config.attention.sparse_attention_config is None
     fast, fast_config = resolve("fast")
     assert fast is FastH3Pipeline
-    assert fast_config.primary_pretrained_config._fasth3_manifest == {"schema_version": "fasth3-v2"}
+    assert not hasattr(fast_config.primary_pretrained_config, "_fasth3_manifest")
     assert fast_config.attention.sparse_attention_config.algorithm == "vsa"
 
 
