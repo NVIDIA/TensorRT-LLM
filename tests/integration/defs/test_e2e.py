@@ -454,6 +454,8 @@ def test_openai_prompt_embeds(llm_root: str, llm_venv: Any) -> None:
     ])
 
 
+@pytest.mark.skipif(get_sm_version() not in (100, 103),
+                    reason="Kimi KV-cache QA requires SM100 or SM103")
 @pytest.mark.skip_less_device(4)
 def test_openai_kv_cache_contamination(llm_root, llm_venv):
     """NVBug 6025177 regression: cross-request KV-cache contamination on cancel-during-chunked-prefill.
