@@ -30,7 +30,7 @@ from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import disable_v2_by_default
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
-from tensorrt_llm._torch.models.modeling_utils import DecoderModel
+from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
@@ -57,6 +57,9 @@ from .ops.ssm.causal_conv1d_verify import causal_conv1d_verify
 from .ops.ssm.cached_replay import cached_replay
 from .ops.ssm.gdn_decode import gdn_decode
 from .ops.ssm.gdn_prefill import gdn_prefill
+from .drafter.config import DrafterDims
+from .drafter.model import Qwen3DFlashDrafter
+from .drafter.worker import Qwen3DFlashWorker
 from .mtp import (
     MtpEmbedTokens,
     MtpHostServices,
@@ -215,7 +218,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         spec = self.spec_config
         self.draft_len = 0
         if spec is not None:
-            assert spec.spec_dec_mode.is_mtp_eagle_one_model(), spec.spec_dec_mode
+            assert spec.spec_dec_mode.is_mtp_eagle_one_model() or spec.spec_dec_mode.is_dflash(), (
+                spec.spec_dec_mode
+            )
             self.draft_len = int(spec.max_draft_len)
             assert 1 <= self.draft_len <= 7, self.draft_len
         # The drafter (`MTPForCausalLM`) reads these from its target.
@@ -231,7 +236,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
     # ------------------------------------------------------------- loading ---
 
     def load_weights(self, weights) -> None:
-        include_mtp = self.spec_config is not None
+        include_mtp = (
+            self.spec_config is not None and self.spec_config.spec_dec_mode.is_mtp_eagle_one_model()
+        )
         reader = _EngineReader(weights)
         device = torch.device("cuda", torch.cuda.current_device())
         self.w = _weights.load_rank_weights(
@@ -561,6 +568,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         input_ids=None,
         position_ids=None,
         inputs_embeds=None,
+        spec_metadata=None,
         **kwargs,
     ):
         assert (input_ids is None) != (inputs_embeds is None), (
@@ -597,6 +605,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
                 else w["norm.weight"]
             )
             x, residual = gemma_add_rmsnorm(x, residual, nxt, self.eps, False)
+            if spec_metadata is not None and spec_metadata.is_layer_capture(i):
+                # DFlash taps the stream after layer i (already summed, so no residual argument).
+                spec_metadata.maybe_capture_hidden_states(i, residual)
         return x
 
 
@@ -615,11 +626,8 @@ class _LMHead(nn.Module):
         return allgather(local, core.mapping, dim=-1)
 
 
-@disable_v2_by_default
-class ModelingV2Qwen3527BFp8Sm120Tp4(
-    SpecDecOneEngineForCausalLM[Qwen3527BTp4ModelingV2, PretrainedConfig]
-):
-    """Built only when `modeling_v2` is set explicitly."""
+class _Qwen3527BShell:
+    """What both shells share: the cache and runtime declarations, the request checks and the weight entry."""
 
     @classmethod
     def get_ssm_state_pool_geometry(
@@ -636,7 +644,8 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
     def runtime_hooks(self) -> RuntimeHooks:
         return _RUNTIME_HOOKS
 
-    def __init__(self, model_config: ModelConfig):
+    @staticmethod
+    def _text_config(model_config: ModelConfig) -> PretrainedConfig:
         cfg = model_config.pretrained_config
         text = getattr(cfg, "text_config", None)
         assert text is not None, (
@@ -644,6 +653,32 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
             "pretrained_config carries no text_config"
         )
         model_config.pretrained_config = text
+        return text
+
+    def validate_request(self, request) -> None:
+        if _carries_media(getattr(request, "py_multimodal_data", None)):
+            raise ValueError(_TEXT_ONLY)
+
+    def _check_text_only(self, lora_params, kwargs) -> None:
+        assert lora_params is None, "LoRA is not implemented by this target"
+        if any(
+            _carries_media(getattr(p, "multimodal_data", None))
+            for p in kwargs.get("multimodal_params") or ()
+        ):
+            raise ValueError(_TEXT_ONLY)
+
+    def load_weights(self, weights, *args, **kwargs):
+        self.model.load_weights(weights)
+
+
+@disable_v2_by_default
+class ModelingV2Qwen3527BFp8Sm120Tp4(
+    _Qwen3527BShell, SpecDecOneEngineForCausalLM[Qwen3527BTp4ModelingV2, PretrainedConfig]
+):
+    """Without speculation or with one-model MTP. Built only when `modeling_v2` is set explicitly."""
+
+    def __init__(self, model_config: ModelConfig):
+        text = self._text_config(model_config)
         if model_config.spec_config is not None:
             # One MTP layer, run `max_draft_len` times by the MTP-Eagle worker.
             text.num_nextn_predict_layers = 1
@@ -658,10 +693,6 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
         self.lm_head = _LMHead(self.model)
         self.logits_processor = LogitsProcessor()
 
-    def validate_request(self, request) -> None:
-        if _carries_media(getattr(request, "py_multimodal_data", None)):
-            raise ValueError(_TEXT_ONLY)
-
     def forward(
         self,
         attn_metadata: AttentionMetadata,
@@ -673,12 +704,7 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
         lora_params: dict | None = None,
         **kwargs,
     ):
-        assert lora_params is None, "LoRA is not implemented by this target"
-        if any(
-            _carries_media(getattr(p, "multimodal_data", None))
-            for p in kwargs.get("multimodal_params") or ()
-        ):
-            raise ValueError(_TEXT_ONLY)
+        self._check_text_only(lora_params, kwargs)
         self.model.prepare(attn_metadata)
         return super().forward(
             attn_metadata=attn_metadata,
@@ -690,11 +716,111 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
             **kwargs,
         )
 
-    def load_weights(self, weights, *args, **kwargs):
-        self.model.load_weights(weights)
-
     def post_load_weights(self):
         super().post_load_weights()
         self.model.finalize_load()
         if self.spec_worker is not None:
             self.model.attach_drafter(self.draft_model)
+
+
+@disable_v2_by_default
+class ModelingV2Qwen3527BFp8Sm120Tp4DFlash(
+    _Qwen3527BShell, DecoderModelForCausalLM[Qwen3527BTp4ModelingV2, PretrainedConfig]
+):
+    """One-model DFlash: the Qwen3.6-27B drafter (`drafter/`) and the engine's DFlash worker over the same core.
+
+    Built on `DecoderModelForCausalLM` and not on `SpecDecOneEngineForCausalLM`, which would build the
+    built-in drafter and worker for this mode. The drafter is loaded from `speculative_model` through
+    `load_draft_weights`; it drafts through this target's embedding and LM head.
+    """
+
+    def __init__(self, model_config: ModelConfig):
+        text = self._text_config(model_config)
+        spec_config = model_config.spec_config
+        super().__init__(
+            Qwen3527BTp4ModelingV2(model_config),
+            config=model_config,
+            hidden_size=text.hidden_size,
+            vocab_size=text.vocab_size,
+        )
+        self.lm_head = _LMHead(self.model)
+        self.logits_processor = LogitsProcessor()
+        self.spec_config = spec_config
+        self.draft_config = None
+        self.use_separate_draft_kv_cache = False
+        # The capture slot of the final hidden states in the spec metadata.
+        self.layer_idx = -1
+        mapping = model_config.mapping
+        draft_hf_config, _ = PretrainedConfig.get_config_dict(spec_config.speculative_model)
+        self.draft_model = Qwen3DFlashDrafter(
+            DrafterDims.from_config(draft_hf_config, mapping.tp_size),
+            rank=mapping.tp_rank,
+            allreduce=self.model._allreduce,
+            embed_tokens=self.model.embed_tokens,
+        )
+        self.spec_worker = Qwen3DFlashWorker(
+            spec_config, mapping.mapping_for_full_rows(), self.use_separate_draft_kv_cache
+        )
+        self.spec_worker.set_draft_model(self.draft_model)
+        self.spec_worker.set_target_model(self)
+        self.epilogue.append(self.draft_model)
+        self.epilogue.append(self.spec_worker)
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: torch.IntTensor | None = None,
+        position_ids: torch.IntTensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        return_context_logits: bool = False,
+        spec_metadata=None,
+        lora_params: dict | None = None,
+        resource_manager=None,
+        **kwargs,
+    ):
+        self._check_text_only(lora_params, kwargs)
+        self.model.prepare(attn_metadata)
+        hidden_states = self.model(
+            attn_metadata=attn_metadata,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            spec_metadata=spec_metadata,
+        )
+        if attn_metadata.padded_num_tokens is not None:
+            hidden_states = hidden_states[: attn_metadata.num_tokens]
+            if input_ids is not None:
+                input_ids = input_ids[: attn_metadata.num_tokens]
+            if position_ids is not None:
+                position_ids = position_ids[..., : attn_metadata.num_tokens]
+        if spec_metadata is None:
+            return self.logits_processor.forward(
+                hidden_states, self.lm_head, attn_metadata, return_context_logits
+            )
+        logits = self.spec_worker.target_logits(
+            hidden_states[spec_metadata.gather_ids],
+            self.lm_head,
+            self.logits_processor,
+            attn_metadata,
+            spec_metadata,
+            self.draft_model,
+        )
+        return self.spec_worker(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            hidden_states=hidden_states,
+            logits=logits,
+            attn_metadata=attn_metadata,
+            spec_metadata=spec_metadata,
+            draft_model=self.draft_model,
+            resource_manager=resource_manager,
+        )
+
+    def load_draft_weights(self, weights, weight_mapper=None) -> None:
+        """The drafter checkpoint into the drafter, then this target's LM head shared with it."""
+        self.draft_model.load_weights(weights, weight_mapper=weight_mapper)
+        self.draft_model.load_weights_from_target_model(self)
+
+    def post_load_weights(self):
+        super().post_load_weights()
+        self.model.finalize_load()
