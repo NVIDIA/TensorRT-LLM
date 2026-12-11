@@ -22,6 +22,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import _widen
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport import (
     ensure_process_group,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport_topology import (
+    check_lamport_topology,
+)
 
 from ...kernels.comm import _symm_logits_gather_kernel
 
@@ -62,6 +65,9 @@ def build_workspace(
 
     ensure_process_group(rank, world)
     dev = torch.device("cuda", torch.cuda.current_device())
+    probe = symm_mem.empty((1,), dtype=torch.int32, device=dev)
+    check_lamport_topology(probe, world)
+    del probe
     buffer = symm_mem.empty((slots, world, rows, shard), dtype=torch.bfloat16, device=dev)
     group = dist.group.WORLD
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))

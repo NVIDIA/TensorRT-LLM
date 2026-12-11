@@ -874,3 +874,66 @@ def test_sm107_modelcore_post_load_weights_is_idempotent(monkeypatch) -> None:
     )
     core.post_load_weights()
     assert calls == []
+
+
+def test_sm107_symm_workspaces_run_fabric_preflight_before_rendezvous(monkeypatch) -> None:
+    """DEP MoE and TP logits symmetric-memory workspaces run `check_lamport_topology` before
+    allocating the full peer buffer or entering `symm_mem.rendezvous`, and DEP tears down a
+    self-created process group if preflight fails."""
+    import torch.distributed as dist
+    import torch.distributed._symmetric_memory as symm_mem
+
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm import (  # noqa: E501
+        _moe_workspace as dep_ws,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.comm import (  # noqa: E501
+        symm_logits_gather as tp_ws,
+    )
+
+    events: list[str] = []
+    pg_up = [False]
+
+    def fake_ensure(_rank, _world):
+        pg_up[0] = True
+        events.append("ensure")
+
+    def fake_destroy():
+        pg_up[0] = False
+        events.append("destroy")
+
+    def fake_empty(shape, *, dtype, device):
+        del device
+        events.append(f"empty:{tuple(shape)}")
+        return torch.empty(shape, dtype=dtype, device="cpu")
+
+    def fake_fail_topology(_buf, _world):
+        events.append("preflight")
+        raise RuntimeError("fabric unavailable")
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: pg_up[0])
+    monkeypatch.setattr(dist, "destroy_process_group", fake_destroy)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(symm_mem, "empty", fake_empty)
+    monkeypatch.setattr(
+        symm_mem,
+        "rendezvous",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("rendezvous must not run")),
+    )
+
+    # 1. DEP build_moe_comm_workspace: fails during probe preflight, never allocates full buffer
+    # or enters rendezvous, and destroys the temporary process group it created.
+    monkeypatch.setattr(dep_ws, "ensure_process_group", fake_ensure)
+    monkeypatch.setattr(dep_ws, "check_lamport_topology", fake_fail_topology)
+    with pytest.raises(RuntimeError, match="fabric unavailable"):
+        dep_ws.build_moe_comm_workspace(hidden=6144, max_rows=512, rank=0, world=8)
+    assert events == ["ensure", "empty:(1,)", "preflight", "destroy"]
+
+    # 2. TP symm_logits_gather.build_workspace: fails during probe preflight before full buffer
+    # allocation or rendezvous.
+    events.clear()
+    pg_up[0] = True
+    monkeypatch.setattr(tp_ws, "ensure_process_group", fake_ensure)
+    monkeypatch.setattr(tp_ws, "check_lamport_topology", fake_fail_topology)
+    with pytest.raises(RuntimeError, match="fabric unavailable"):
+        tp_ws.build_workspace(rows=16, shard=12800, rank=0, world=16)
+    assert events == ["ensure", "empty:(1,)", "preflight"]

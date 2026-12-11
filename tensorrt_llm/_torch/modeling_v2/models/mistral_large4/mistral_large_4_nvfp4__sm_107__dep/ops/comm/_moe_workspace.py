@@ -21,6 +21,9 @@ from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport import (
     ensure_process_group,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport_topology import (
+    check_lamport_topology,
+)
 from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import register_moe_comm_timeout_proxy
 from tensorrt_llm.bindings import internal as _tllm_internal
 from tensorrt_llm.mapping import Mapping
@@ -81,20 +84,30 @@ def build_moe_comm_workspace(hidden: int, max_rows: int, rank: int, world: int) 
     ensure_process_group(rank, world)
     created = not already_up
     dev = torch.device("cuda", torch.cuda.current_device())
-    buffer = symm_mem.empty((_SLOTS, world, max_rows * hidden), dtype=torch.bfloat16, device=dev)
-    buffer.view(torch.int16).fill_(_SENTINEL)
-    group = dist.group.WORLD
-    handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    peers = torch.tensor(
-        [handle.get_buffer(peer, buffer.shape, buffer.dtype).data_ptr() for peer in range(world)],
-        dtype=torch.int64,
-        device=dev,
-    )
-    state = torch.zeros(2, dtype=torch.int32, device=dev)
-    torch.cuda.synchronize(dev)
-    dist.barrier(group=group, device_ids=[dev.index])
-    if created:
-        dist.destroy_process_group()
+    try:
+        probe = symm_mem.empty((1,), dtype=torch.int32, device=dev)
+        check_lamport_topology(probe, world)
+        del probe
+        buffer = symm_mem.empty(
+            (_SLOTS, world, max_rows * hidden), dtype=torch.bfloat16, device=dev
+        )
+        buffer.view(torch.int16).fill_(_SENTINEL)
+        group = dist.group.WORLD
+        handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
+        peers = torch.tensor(
+            [
+                handle.get_buffer(peer, buffer.shape, buffer.dtype).data_ptr()
+                for peer in range(world)
+            ],
+            dtype=torch.int64,
+            device=dev,
+        )
+        state = torch.zeros(2, dtype=torch.int32, device=dev)
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group, device_ids=[dev.index])
+    finally:
+        if created and dist.is_initialized():
+            dist.destroy_process_group()
     return MoeCommWorkspace(
         hidden=hidden,
         max_rows=max_rows,
