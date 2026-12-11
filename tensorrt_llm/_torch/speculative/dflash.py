@@ -1162,8 +1162,24 @@ class DFlashWorker(SpecWorkerBase):
 
     def bind_draft_lm_head(self, draft_model) -> None:
         """Decide the draft side of the :class:`VocabParallelSelection`."""
+        self._reduced_draft_head = None
+        vocab_file = self.spec_config.draft_vocab_file
+        draft_tokens = None
         if self._vocab_parallel is not None:
-            self._vocab_parallel.draft_tokens = self._vocab_parallel_draft_tokens(draft_model)
+            draft_tokens = self._vocab_parallel_draft_tokens(draft_model)
+            self._vocab_parallel.draft_tokens = draft_tokens
+        if not vocab_file:
+            return
+        if draft_tokens is None:
+            raise ValueError(
+                "draft_vocab_file needs DFlash's vocab-parallel greedy draft path, which this "
+                "configuration does not use"
+            )
+        from .reduced_draft_head import build as _build_reduced_draft_head
+
+        self._reduced_draft_head = _build_reduced_draft_head(
+            self._vocab_parallel.head.lm_head, vocab_file
+        )
 
     def setup_aliases(self) -> None:
         """Post-load hook: decide the vocab-parallel selection, the target side
@@ -2957,10 +2973,14 @@ class DFlashWorker(SpecWorkerBase):
                     # Greedy draft tokens straight from this rank's vocab shard
                     # of the block logits, bit-identical to refining the
                     # gathered logits and taking the per-position argmax.
-                    local_block = vocab_parallel.head.local_logits(gen_hidden_states)
-                    gen_draft_tokens = vocab_parallel.draft_tokens(
-                        draft_model, local_block.view(num_gens, K, -1), inputs
-                    )
+                    reduced = getattr(self, "_reduced_draft_head", None)
+                    if reduced is not None:
+                        gen_draft_tokens = reduced.tokens(gen_hidden_states).view(num_gens, K)
+                    else:
+                        local_block = vocab_parallel.head.local_logits(gen_hidden_states)
+                        gen_draft_tokens = vocab_parallel.draft_tokens(
+                            draft_model, local_block.view(num_gens, K, -1), inputs
+                        )
                     vocab_size = vocab_parallel.head.vocab_size
                 else:
                     # A model's one-launch head + refinement, or None for the

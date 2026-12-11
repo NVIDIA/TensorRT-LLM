@@ -550,6 +550,27 @@ def _normalize_qwen35_exclude_modules(model_config, keep_lm_head_quant=False):
     qc.exclude_modules = sorted(normalized)
 
 
+def _keep_fp8_linear_attn_qkvz(model_config) -> None:
+    """Opt-in (``linear_attention_config.keep_fp8_qkvz``): stop excluding the packed
+    linear-attention ``in_proj_qkvz`` from FP8 block-scale quantization, so the projection stays
+    FP8 instead of being dequantized to bf16 at load. Runs after
+    ``_normalize_qwen35_exclude_modules`` so it sees the final TRT-LLM module names; a no-op unless
+    the option is set and the checkpoint is FP8 block-scale."""
+    linear_attention_config = getattr(model_config, "linear_attention_config", None)
+    qc = model_config.quant_config
+    if (
+        linear_attention_config is None
+        or not linear_attention_config.keep_fp8_qkvz
+        or qc is None
+        or qc.quant_algo != QuantAlgo.FP8_BLOCK_SCALES
+        or not qc.exclude_modules
+    ):
+        return
+    qc.exclude_modules = [
+        name for name in qc.exclude_modules if not name.rstrip("*").endswith(".linear_attn.in_proj_qkvz")
+    ]
+
+
 def _normalize_qwen35_quant_config_dict(
     model_config: ModelConfig, keep_lm_head_quant: bool = False
 ) -> None:
@@ -717,6 +738,7 @@ class Qwen3_5MoeForCausalLM(Qwen3NextForCausalLM):
     def __init__(self, model_config):
         keep_lm_head_quant = _lm_head_nvfp4_enabled(model_config)
         _normalize_qwen35_exclude_modules(model_config, keep_lm_head_quant=keep_lm_head_quant)
+        _keep_fp8_linear_attn_qkvz(model_config)
         _normalize_qwen35_quant_config_dict(model_config, keep_lm_head_quant=keep_lm_head_quant)
         super().__init__(model_config)
 
@@ -736,6 +758,7 @@ class Qwen3_5ForCausalLM(Qwen3NextForCausalLM):
     def __init__(self, model_config):
         keep_lm_head_quant = _lm_head_nvfp4_enabled(model_config)
         _normalize_qwen35_exclude_modules(model_config, keep_lm_head_quant=keep_lm_head_quant)
+        _keep_fp8_linear_attn_qkvz(model_config)
         _normalize_qwen35_quant_config_dict(model_config, keep_lm_head_quant=keep_lm_head_quant)
         super().__init__(model_config)
 

@@ -631,6 +631,21 @@
       "path": "guided_decoding_rank_split"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "host_allreduce_config.enabled"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "host_allreduce_config.max_tokens"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "host_allreduce_config.num_blocks"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "iter_perf_stats_interval"
@@ -1144,6 +1159,24 @@
       "capture_policy": "literal",
       "kind": "categorical",
       "path": "layer_wise_benchmarks_config.calibration_mode"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "linear_attention_config.keep_fp8_qkvz"
+    },
+    {
+      "allowed_values": [
+        32
+      ],
+      "capture_policy": "literal|none",
+      "kind": "categorical",
+      "path": "linear_attention_config.replay_value_tile"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "linear_attention_config.sm120_ba_kernel"
     },
     {
       "allowed_values": [

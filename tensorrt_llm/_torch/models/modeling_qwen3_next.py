@@ -1754,6 +1754,13 @@ class Qwen3NextMTPHead(nn.Module):
 
     _draft_head_low_m: Optional[LowMGemmDispatcher] = None
 
+    @property
+    def plain_lm_head_projection(self) -> bool:
+        """The draft head is the last-token rows through the shared LM head shard (the MTP
+        layer applies its own norm before). Declared only when a reduced draft vocabulary
+        is configured, which needs it."""
+        return bool(getattr(self.model_config.spec_config, "draft_vocab_file", None))
+
     def __init__(self, model_config: ModelConfig[Qwen3NextConfig]):
         super().__init__()
         config = model_config.pretrained_config

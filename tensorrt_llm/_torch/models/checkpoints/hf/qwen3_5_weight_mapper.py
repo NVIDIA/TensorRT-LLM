@@ -859,8 +859,22 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
                 normalized_weights, allow_partial_loading=allow_partial_loading
             )
         packed_weights = self._pack_split_projections(normalized_weights, dense_layout=dense_layout)
+        linear_attention_config = getattr(self.config, "linear_attention_config", None)
+        keep_fp8_qkvz = linear_attention_config is not None and linear_attention_config.keep_fp8_qkvz
+        if keep_fp8_qkvz and (quant_algo != QuantAlgo.FP8_BLOCK_SCALES or is_modelopt_pb_wo):
+            raise ValueError(
+                "linear_attention_config.keep_fp8_qkvz needs a native FP8 block-scale checkpoint "
+                f"(quant_algo={quant_algo}, modelopt per-block={is_modelopt_pb_wo})"
+            )
         if quant_algo == QuantAlgo.FP8_BLOCK_SCALES and not is_modelopt_pb_wo:
-            packed_weights = self._dequantize_linear_attn_fp8_qkvz(packed_weights)
+            if keep_fp8_qkvz:
+                # Keep the packed qkvz projection in FP8 with FP32 block scales (the checkpoint
+                # stores them as bf16) instead of dequantizing to bf16.
+                for name in list(packed_weights):
+                    if name.endswith(".linear_attn.in_proj_qkvz.weight_scale_inv"):
+                        packed_weights[name] = packed_weights[name].to(torch.float32)
+            else:
+                packed_weights = self._dequantize_linear_attn_fp8_qkvz(packed_weights)
 
         if not getattr(self.config.pretrained_config, "num_experts", 0):
             packed_weights = self._remap_dense_mlp_weights(packed_weights)

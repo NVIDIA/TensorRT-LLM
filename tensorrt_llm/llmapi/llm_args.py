@@ -2783,6 +2783,69 @@ class Nvfp4GemmConfig(StrictBaseModel):
         description="List of backends to consider for auto-selection.")
 
 
+class LinearAttentionConfig(StrictBaseModel):
+    """Options for the Gated DeltaNet (linear-attention) layers of Qwen3-Next / Qwen3.5 models.
+
+    Every option is off by default and then has no effect. An option that is switched on but does
+    not fit the model, checkpoint or GPU makes startup fail with an error naming the option.
+    """
+    sm120_ba_kernel: bool = Field(
+        default=False,
+        description=
+        "Use a streaming split-K Triton kernel (SM120 GPUs only; raises an error at startup "
+        "on any other GPU) for the few-row BF16 b/a input projection of each "
+        "linear-attention layer instead of cuBLAS. Needs a contiguous bf16 in_proj_ba weight "
+        "(not quantized) whose input size is divisible by 2560 (up to 128 outputs) or 256; "
+        "other hidden sizes fail when the weights are loaded. It sums in a different order "
+        "than cuBLAS, so results are not bit-identical to it.")
+    replay_value_tile: Optional[Literal[32]] = Field(
+        default=None,
+        description=
+        "Value-tile width of the GDN cached-replay kernel for few-request 128x128 head "
+        "shapes outside its tuned bf16 mapping; models with other head sizes are "
+        "rejected at startup. None keeps the kernel's own choice. 32 computes the "
+        "same values with a different tiling (bitwise identical).")
+    keep_fp8_qkvz: bool = Field(
+        default=False,
+        description=
+        "Keep the fused in_proj_qkvz weights of the linear-attention layers in FP8 "
+        "(with FP32 block scales) as the checkpoint stores them, instead of "
+        "dequantizing them to BF16 at load time. Implemented for Qwen3.5/3.6 "
+        "checkpoints with native FP8 block scales only; any other architecture or "
+        "quantization raises an error at startup. Lossy: output can differ from the "
+        "BF16 path at near-tie tokens.")
+
+
+class HostAllReduceConfig(StrictBaseModel):
+    """Host-memory all-reduce for small decode batches on PCIe-only systems.
+
+    Each rank writes its slice into pinned host memory and the others poll for it,
+    replacing NCCL for the latency-bound decode all-reduces. Needs an SM120 GPU,
+    tensor_parallel_size=4, pipeline_parallel_size=1, context_parallel_size=1, no attention
+    data parallelism and a single node; any other setup raises an error at startup. Each rank
+    compiles the kernel at model load (not on first use), which needs ninja and nvcc from CUDA
+    12.8 or newer (CUDA_HOME) and a private build directory under $TMPDIR; /dev/shm holds the
+    shared mailbox buffer. All calls must be on one CUDA stream (validated on dense Qwen3.5 only).
+    If a peer rank dies, the kernel spins for minutes before it aborts the CUDA context. Batches
+    above max_tokens, and activations that are not bf16, use the regular all-reduce. The sum is
+    taken in rank order, so results are not bit-identical to NCCL.
+    """
+    enabled: bool = Field(
+        default=False,
+        description="Enable the host-memory all-reduce. SM120 GPUs only: raises an error at "
+        "startup on any other GPU or on an unsupported parallel mapping.")
+    max_tokens: PositiveInt = Field(
+        default=16,
+        description=
+        "Largest number of tokens per all-reduce that takes the host-memory path.")
+    num_blocks: PositiveInt = Field(
+        default=32,
+        le=256,
+        description="CUDA thread blocks used by the host-memory all-reduce kernel. At most 256 and "
+        "at most the number of SMs of the GPU (checked at startup): the kernel spins on data from "
+        "the other ranks, so blocks that cannot all be resident can stall it.")
+
+
 class AutoTunerNvMMHConfig(StrictBaseModel):
     """nvMatmulHeuristics (nvMMH) guidance for the CuTe DSL GEMM/BMM autotuner.
 
@@ -4407,6 +4470,17 @@ class MTPDecodingConfig(DecodingBaseConfig):
         "is enabled. Required when use_dynamic_tree is True; ignored (with a "
         "warning) when use_dynamic_tree is False.")
 
+    draft_vocab_file: Optional[str] = Field(
+        default=None,
+        status="prototype",
+        description=
+        "Path to a JSON list of unique target-vocabulary token ids. When set, draft tokens are "
+        "the greedy argmax over only these ids (the draft projection reads that fraction "
+        "of the LM head). A draft token is only a proposal that the target verifies, so "
+        "the output is unchanged; only the acceptance rate can change. Needs a plain "
+        "vocab-sharded bf16/fp16 LM head and greedy MTP drafting without guided decoding; "
+        "startup fails with an error otherwise.")
+
     draft_lm_head_dtype: Literal["auto", "mxfp8"] = Field(
         default="auto",
         status="prototype",
@@ -4807,6 +4881,16 @@ class DFlashDecodingConfig(DecodingBaseConfig):
 
     Reference: https://arxiv.org/pdf/2602.06036
     """
+    draft_vocab_file: Optional[str] = Field(
+        default=None,
+        status="prototype",
+        description=
+        "Path to a JSON list of unique target-vocabulary token ids. When set, draft tokens are "
+        "the greedy argmax over only these ids. A draft token is only a proposal that the "
+        "target verifies, so the output is unchanged; only the acceptance rate can change. "
+        "Needs DFlash's vocab-parallel greedy draft path and a plain vocab-sharded bf16/fp16 "
+        "LM head; startup fails with an error otherwise.")
+
     mask_token_id: Optional[int] = Field(
         default=None,
         description=
@@ -9239,6 +9323,16 @@ class TorchLlmArgs(BaseLlmArgs):
         description="NVFP4 GEMM backend config.",
         status="beta")
 
+    linear_attention_config: LinearAttentionConfig = Field(
+        default_factory=LinearAttentionConfig,
+        description="Gated DeltaNet (linear-attention) layer options.",
+        status="prototype")
+
+    host_allreduce_config: HostAllReduceConfig = Field(
+        default_factory=HostAllReduceConfig,
+        description="Host-memory all-reduce for small decode batches on PCIe-only systems.",
+        status="prototype")
+
     dwdp_config: Optional[DwdpConfig] = Field(
         default=None,
         description="DWDP (Distributed Weight Data Parallelism) config.",
@@ -9310,6 +9404,22 @@ class TorchLlmArgs(BaseLlmArgs):
         # tensor derives both from the model, and only the engine knows which
         # kind of encoder the model has. It still raises for the token encoders
         # that require them.
+        return self
+
+    @model_validator(mode="after")
+    def validate_host_allreduce_config(self) -> 'TorchLlmArgs':
+        if not self.host_allreduce_config.enabled:
+            return self
+        if (self.tensor_parallel_size != 4 or self.pipeline_parallel_size != 1
+                or self.context_parallel_size != 1):
+            raise ValueError(
+                "host_allreduce_config.enabled needs tensor_parallel_size=4, "
+                "pipeline_parallel_size=1 and context_parallel_size=1 (got "
+                f"{self.tensor_parallel_size}, {self.pipeline_parallel_size}, "
+                f"{self.context_parallel_size}).")
+        if self.enable_attention_dp:
+            raise ValueError(
+                "host_allreduce_config.enabled is not supported with enable_attention_dp.")
         return self
 
     @model_validator(mode="after")
@@ -11372,6 +11482,8 @@ def update_llm_args_with_extra_dict(
         "lora_config": LoraConfig,
         "moe_config": MoeConfig,
         "nvfp4_gemm_config": Nvfp4GemmConfig,
+        "linear_attention_config": LinearAttentionConfig,
+        "host_allreduce_config": HostAllReduceConfig,
         "attention_dp_config": AttentionDpConfig,
         "reorder_policy_config": ReorderRequestPolicyConfig,
         "kv_cache_config": KvCacheConfig,

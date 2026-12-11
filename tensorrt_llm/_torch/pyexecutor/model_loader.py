@@ -1804,6 +1804,7 @@ class ModelLoader:
 
             if torch.cuda.is_available():  # CPU guard
                 torch.cuda.synchronize()
+            self._attach_host_allreduce(model, config)
             # Reclaim segments freed during per-module post_load_weights (e.g.
             # MegaMoE _transform_main_weights releases ~5-6 GiB of redundant
             # weight Parameters via `.data = empty(0)` that PyTorch's caching
@@ -1943,6 +1944,26 @@ class ModelLoader:
         if loads_draft_weights:
             model.draft_model.load_weights_from_target_model(model)
 
+    def _attach_host_allreduce(self, model, config) -> None:
+        """Opt-in (``host_allreduce_config.enabled``; hardware and topology checked by
+        ``sm120_decode_gate.validate``): build the TP group's host-memory all-reduce
+        once, collectively, here rather than in the forward path, and hand it to the
+        model's ``AllReduce`` modules."""
+        host_config = getattr(self.llm_args, "host_allreduce_config", None)
+        if host_config is None or not host_config.enabled:
+            return
+        from tensorrt_llm._torch.distributed.host_mailbox_allreduce import \
+            HostMailboxAllReduce
+        from tensorrt_llm._torch.distributed.ops import AllReduce
+        pretrained = config.pretrained_config
+        hidden_size = getattr(getattr(pretrained, "text_config", None), "hidden_size",
+                              None) or pretrained.hidden_size
+        host_allreduce = HostMailboxAllReduce.create(self.mapping, host_config,
+                                                     hidden_size)
+        for module in model.modules():
+            if isinstance(module, AllReduce):
+                module.host_allreduce = host_allreduce
+
     def _load_and_validate_config(
             self, checkpoint_dir: str,
             checkpoint_loader: BaseCheckpointLoader) -> ModelConfig:
@@ -1997,6 +2018,7 @@ class ModelLoader:
             use_low_precision_moe_combine,
             nvfp4_gemm_allowed_backends=self.llm_args.nvfp4_gemm_config.
             allowed_backends,
+            linear_attention_config=self.llm_args.linear_attention_config,
             use_cute_dsl_blockscaling_mm=self.llm_args.
             use_cute_dsl_blockscaling_mm,
             use_cute_dsl_blockscaling_bmm=self.llm_args.
@@ -2038,6 +2060,9 @@ class ModelLoader:
 
         self.llm_args._validate_dflash_target(config)
         disable_unused_separate_draft_kv_cache(config)
+
+        from tensorrt_llm._torch import sm120_decode_gate
+        sm120_decode_gate.validate(self.llm_args, self.mapping, config)
 
         if uses_mtp_head_checkpoint(self.spec_config):
             # `load_config_and_apply_defaults` already ran this, but against a
