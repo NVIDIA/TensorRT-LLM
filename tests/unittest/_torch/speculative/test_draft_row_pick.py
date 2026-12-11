@@ -29,6 +29,7 @@ from torch import nn
 
 from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
 from tensorrt_llm._torch.speculative.interface import DraftRowPick, draft_layer_picks_rows
+from tensorrt_llm._torch.speculative.kept_rows import DraftKeptRows
 from tensorrt_llm._torch.speculative.mtp import MTPWorker
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -166,6 +167,32 @@ class _OverridingMtpLayer(_PickingMtpLayer):
         return super().forward(input_ids, position_ids, hidden_states, embed_tokens, attn_metadata)
 
 
+class _KeptRowsMtpLayer(_PlainMtpLayer):
+    """Full-shape scatter contract used by the Qwen3Next MTP layer."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        embed_tokens: nn.Module | None,
+        attn_metadata: _Meta,
+        all_rank_num_tokens: list[int] | None = None,
+        spec_metadata: object | None = None,
+        kept_rows: DraftKeptRows | None = None,
+    ) -> torch.Tensor:
+        self.inputs.append(hidden_states.clone())
+        self.all_rank_num_tokens.append(all_rank_num_tokens)
+        attn_out, residual = self._attention(input_ids, position_ids, hidden_states)
+        if kept_rows is None:
+            return self._post(attn_out, residual)
+        assert not kept_rows.compact
+        reduced = self._post(attn_out[kept_rows.ids], residual[kept_rows.ids])
+        result = torch.zeros_like(attn_out)
+        result.index_copy_(0, kept_rows.ids, reduced)
+        return result
+
+
 class _Eagle3Model(_DraftAttnLayer):
     """Eagle3DraftModel-style: returns (hidden, hidden_to_save)."""
 
@@ -268,6 +295,8 @@ def _run_loop(
     subseq=None,
     fused_head=None,
     draft_head=None,
+    context_kept=False,
+    hidden_dtype=torch.float32,
 ):
     g = torch.Generator().manual_seed(seed)
     ctx_lens = torch.randint(2, 9, (num_contexts,), generator=g).tolist()
@@ -285,7 +314,7 @@ def _run_loop(
     inputs = {
         "input_ids": torch.randint(0, VOCAB, (n,), generator=g, dtype=torch.int32).cuda(),
         "position_ids": torch.randint(0, 1000, (n,), generator=g, dtype=torch.int32).cuda(),
-        "hidden_states": torch.randn(n, H, generator=g).cuda(),
+        "hidden_states": torch.randn(n, H, generator=g).to(device="cuda", dtype=hidden_dtype),
         "attn_metadata": md,
         "spec_metadata": None,
     }
@@ -294,6 +323,8 @@ def _run_loop(
         batch_indices_cuda=torch.arange(b, dtype=torch.int32, device="cuda"),
         wants_advanced_draft_sampling=False,
         all_rank_num_tokens=all_rank,
+        all_rank_num_seqs=None,
+        is_layer_capture=lambda _: False,
         subseq_all_rank_num_tokens=subseq,
         max_num_requests=b,
     )
@@ -307,6 +338,9 @@ def _run_loop(
             logits_processor=lambda h, lm_head, md, ctx: layer.shared_head(h, lm_head, md, ctx),
         )
     worker = _worker(is_mtp_eagle, fast_paths)
+    worker._draft_takes_context_kept_rows = context_kept
+    worker._uses_external_shared_target_kv = False
+    worker.spec_config = SimpleNamespace(num_capture_layers=0)
     worker.fused_draft_head = fused_head
     worker.draft_head = draft_head
     tokens, _ = worker._forward_linear_draft_loop(
@@ -353,6 +387,44 @@ def _check_mtp_eagle_fused(fused_head, mxfp8_head, layer, b, k, with_out):
     assert fused_head.outs == [with_out] * k
     for got, carried in zip(fused_head.calls, layer.inputs[1:]):
         assert torch.equal(got, carried)
+
+
+@pytest.mark.parametrize("nctx,ngen,fast_paths", [(2, 3, False), (2, 3, True), (3, 0, False)])
+def test_mtp_context_kept_rows_preserve_loop_and_all_generation_rows(
+    nctx: int,
+    ngen: int,
+    fast_paths: bool,
+) -> None:
+    reference = _PlainMtpLayer(seed=7)
+    layer = _KeptRowsMtpLayer(seed=7)
+    kwargs = dict(hidden_dtype=torch.bfloat16)
+    expected = _run_loop(reference, True, fast_paths, nctx, ngen, 3, 3, **kwargs)
+    actual = _run_loop(layer, True, fast_paths, nctx, ngen, 3, 3, context_kept=True, **kwargs)
+    full_rows = reference.kv_writes[0].shape[0]
+    assert not _compare(reference, expected, layer, actual, nctx + ngen, full_rows)
+    assert layer.post_rows[0] == nctx + ngen * 4
+    assert layer.post_rows[0] < full_rows
+    assert layer.post_rows[1:] == [nctx + ngen] * 2
+
+
+@pytest.mark.parametrize("decline", ["capture", "hidden_capture", "rank_counts", "external_kv"])
+def test_mtp_context_kept_rows_declines_external_consumers(
+    monkeypatch: pytest.MonkeyPatch,
+    decline: str,
+) -> None:
+    worker = _worker(True, False)
+    worker.spec_config = SimpleNamespace(num_capture_layers=0)
+    worker._uses_external_shared_target_kv = decline == "external_kv"
+    if decline == "capture":
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    spec = SimpleNamespace(
+        is_layer_capture=lambda _: decline == "hidden_capture",
+        all_rank_num_tokens=[8] if decline == "rank_counts" else None,
+        all_rank_num_seqs=None,
+    )
+    metadata = _Meta([5, 3], 1, [20, 30])
+    inputs = {"hidden_states": torch.randn(8, H, device="cuda", dtype=torch.bfloat16)}
+    assert worker._context_draft_kept_rows(inputs, spec, metadata, None) is None
 
 
 # Mixed contexts and generations; contexts only with a single draft step. ``fused``: the picked

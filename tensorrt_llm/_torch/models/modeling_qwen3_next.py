@@ -1897,6 +1897,13 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
         self._fc_zero_residual: Optional[torch.Tensor] = None
 
     @staticmethod
+    def takes_context_kept_rows(model_config: ModelConfig) -> bool:
+        """Whether eager context passes may omit unused post-attention rows."""
+        mapping = model_config.mapping
+        return (mapping.tp_size == mapping.cp_size == mapping.pp_size == 1
+                and not mapping.enable_attention_dp)
+
+    @staticmethod
     def takes_kept_rows(model_config: ModelConfig) -> bool:
         """Whether the draft loop hands pass 0 its kept rows (``forward``'s
         ``kept_rows``): the decode kernels, with CUDA-graph decode steps of
