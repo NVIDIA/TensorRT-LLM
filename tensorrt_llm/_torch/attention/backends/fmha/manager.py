@@ -191,19 +191,13 @@ def _normalize_fmha_cache_grid_value(value: int, grid: tuple[int, ...]) -> int:
     return grid[min(index, len(grid) - 1)]
 
 
-_AUTOTUNER_CLS = None
-
-
 def _is_fmha_cache_enabled() -> bool:
     # Selection policy may differ while tuning (currently for CuTe DSL MLA).
     # Keep all temporary selections out of the serving cache so future FMHAs
     # inherit the same cache boundary.
-    global _AUTOTUNER_CLS
-    if _AUTOTUNER_CLS is None:
-        from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.autotuner import AutoTuner
 
-        _AUTOTUNER_CLS = AutoTuner
-    autotuner = _AUTOTUNER_CLS._instance
+    autotuner = AutoTuner._instance
     return autotuner is None or not autotuner.is_tuning_mode
 
 
@@ -384,8 +378,8 @@ class FmhaManager:
             use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the base candidates.
                 Initialized classes are also registered for shared metadata.
         """
-        self._cache: dict[tuple, Fmha] = {}
-        self._cache_inputs: dict[tuple, _FmhaCacheInputs] = {}
+        self._cache: dict[_FmhaCacheKey, Fmha] = {}
+        self._cache_inputs: dict[_FmhaCacheKey, _FmhaCacheInputs] = {}
         # Environment configuration is fixed for the manager lifetime so
         # normal forwarding never pays for an environment lookup.
         self._cache_sanity_check_enabled = _is_fmha_cache_sanity_check_enabled()
@@ -456,13 +450,31 @@ class FmhaManager:
             key=f"fmha_serves:{self._layer_idx}:{type(fmha).__name__}",
         )
 
-    def _make_cache_key_tuple(
+    def _make_cache_key(
         self,
         q: torch.Tensor,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> tuple:
-        """Build the raw tuple matching ``_FmhaCacheKey`` field order for fast cache lookups."""
+    ) -> _FmhaCacheKey:
+        """Build the dynamic FMHA cache key for one attention instance.
+
+        FMHA cache inputs not represented here must remain invariants for
+        the manager lifetime. Constructing a new manager starts a new cache.
+
+        Batch size and generation Q length use ceiling grid buckets based on
+        TRTLLM-Gen JIT warmup candidates. Each candidate and its predecessor
+        are separate grid points so a support boundary at the candidate cannot
+        alias with the interval below it. The executor pads linear
+        speculative-decoding rows to a uniform Q length, but a row without
+        drafts keeps one token, so with a library that serves only uniform
+        rows the key also records whether the generation rows are uniform.
+
+        The batch fields describe the complete source scheduler batch, even
+        when ``q`` contains only one compacted phase. Ordinary attention
+        instances use mixed inputs, while MLA instances use those compacted
+        phase calls, so the zero Q length still distinguishes a context-only
+        subcall from a generation-active subcall.
+        """
         attention_input_type = forward_args.attention_input_type
         output = forward_args.output
         output_dtype = output.dtype if output is not None else None
@@ -517,51 +529,24 @@ class FmhaManager:
             )
         else:
             mixed_generation_rows = ()
-        return (
-            context_batch_size,
-            generation_batch_size,
-            generation_seq_len_q,
-            rows_uniform,
-            attention_mask_type,
-            forward_args.variable_window_token_starts is not None,
-            metadata.use_spec_decoding,
-            sparse_runtime_params.block_sparse_inputs is not None,
-            bool(sparse_runtime_params.threshold_scale_factor_prefill),
-            bool(sparse_runtime_params.threshold_scale_factor_decode),
-            forward_args.sage_attn_smooth_v,
-            output_dtype,
-            output_sf_dtype,
-            kv_append is not None and kv_append.fold is not None,
-            library_plans,
-            mixed_generation_rows,
+        return _FmhaCacheKey(
+            context_batch_size=context_batch_size,
+            generation_batch_size=generation_batch_size,
+            generation_seq_len_q=generation_seq_len_q,
+            generation_rows_uniform=rows_uniform,
+            attention_mask_type=attention_mask_type,
+            has_variable_window=forward_args.variable_window_token_starts is not None,
+            use_spec_decoding=metadata.use_spec_decoding,
+            has_block_sparse_inputs=sparse_runtime_params.block_sparse_inputs is not None,
+            has_skip_softmax_prefill=bool(sparse_runtime_params.threshold_scale_factor_prefill),
+            has_skip_softmax_decode=bool(sparse_runtime_params.threshold_scale_factor_decode),
+            sage_attn_smooth_v=forward_args.sage_attn_smooth_v,
+            output_dtype=output_dtype,
+            output_sf_dtype=output_sf_dtype,
+            deferred_prologue=kv_append is not None and kv_append.fold is not None,
+            library_plans=library_plans,
+            mixed_generation_rows=mixed_generation_rows,
         )
-
-    def _make_cache_key(
-        self,
-        q: torch.Tensor,
-        metadata: TrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-    ) -> _FmhaCacheKey:
-        """Build the dynamic FMHA cache key for one attention instance.
-
-        FMHA cache inputs not represented here must remain invariants for
-        the manager lifetime. Constructing a new manager starts a new cache.
-
-        Batch size and generation Q length use ceiling grid buckets based on
-        TRTLLM-Gen JIT warmup candidates. Each candidate and its predecessor
-        are separate grid points so a support boundary at the candidate cannot
-        alias with the interval below it. The executor pads linear
-        speculative-decoding rows to a uniform Q length, but a row without
-        drafts keeps one token, so with a library that serves only uniform
-        rows the key also records whether the generation rows are uniform.
-
-        The batch fields describe the complete source scheduler batch, even
-        when ``q`` contains only one compacted phase. Ordinary attention
-        instances use mixed inputs, while MLA instances use those compacted
-        phase calls, so the zero Q length still distinguishes a context-only
-        subcall from a generation-active subcall.
-        """
-        return _FmhaCacheKey(*self._make_cache_key_tuple(q, metadata, forward_args))
 
     def select(
         self,
@@ -576,11 +561,10 @@ class FmhaManager:
         if not _is_fmha_cache_enabled():
             return self._select_uncached(attn, q, k, v, metadata, forward_args)
 
-        raw_key = self._make_cache_key_tuple(q, metadata, forward_args)
-        fmha = self._cache.get(raw_key)
+        cache_key = self._make_cache_key(q, metadata, forward_args)
+        fmha = self._cache.get(cache_key)
         if fmha is not None:
             if self._cache_sanity_check_enabled:
-                cache_key = _FmhaCacheKey(*raw_key)
                 uncached_fmha = self._select_uncached(attn, q, k, v, metadata, forward_args)
                 if not _fmha_cache_values_match(fmha, uncached_fmha):
                     uncached_inputs = _snapshot_fmha_cache_inputs(q, k, v, metadata, forward_args)
@@ -606,7 +590,6 @@ class FmhaManager:
         fmha = self._select_uncached(attn, q, k, v, metadata, forward_args)
         if fmha is None:
             return None
-        cache_key = _FmhaCacheKey(*raw_key)
         self._cache[cache_key] = fmha
         self._announce(fmha, cache_key)
         if self._cache_sanity_check_enabled:
