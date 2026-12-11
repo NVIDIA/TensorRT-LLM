@@ -184,6 +184,10 @@ _Static_assert(offsetof(niql_remote_path, netdev) == 16, "niql_remote_path layou
 _Static_assert(offsetof(niql_remote_path, card) == 48, "niql_remote_path layout");
 _Static_assert(offsetof(niql_remote_path, reason) == 112, "niql_remote_path layout");
 _Static_assert(sizeof(niql_remote_path) == 272, "niql_remote_path layout");
+/* The egress route (rc8.30) */
+_Static_assert(offsetof(niql_remote_egress, src) == 4, "niql_remote_egress layout");
+_Static_assert(offsetof(niql_remote_egress, dev) == 20, "niql_remote_egress layout");
+_Static_assert(sizeof(niql_remote_egress) == 36, "niql_remote_egress layout");
 /* The measured choice */
 _Static_assert(offsetof(niql_remote_measure_opts, rounds) == 4, "niql_remote_measure_opts layout");
 _Static_assert(offsetof(niql_remote_measure_opts, gap_ns) == 8, "niql_remote_measure_opts layout");
@@ -279,6 +283,18 @@ static int g_pin_fallback = 1;
 NIQL_API void
 niql_test_set_pin_fallback(int on) {
     g_pin_fallback = on;
+}
+
+/* Until this time (ns; 0: none), a TCP accept (the remote tier's, and a team link's) takes a new
+ * connection on every call, a stream that never drains: after its first real_first accepts from the
+ * listener's queue, each a socket with no peer. */
+static _Atomic uint64_t g_accept_stream;
+static _Atomic uint32_t g_accept_real;
+
+NIQL_API void
+niql_test_tcp_accept_stream(uint64_t until_ns, uint32_t real_first) {
+    atomic_store_explicit(&g_accept_real, real_first, memory_order_relaxed);
+    atomic_store_explicit(&g_accept_stream, until_ns, memory_order_relaxed);
 }
 #endif
 
@@ -1411,6 +1427,25 @@ set_nonblock(int fd, int on) {
     return fcntl(fd, F_SETFL, fl) < 0 ? -errno : 0;
 }
 
+#if NIQL_TEST_HOOKS
+int
+niqlr_test_accept_stream_fd(void) {
+    if (niql__monotonic_ns() >= atomic_load_explicit(&g_accept_stream, memory_order_relaxed)) {
+        return -1;
+    }
+    uint32_t real = atomic_load_explicit(&g_accept_real, memory_order_relaxed);
+    if (real && atomic_compare_exchange_strong(&g_accept_real, &real, real - 1)) {
+        return -1;
+    }
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0 && (set_cloexec(fd) < 0 || set_nonblock(fd, 1) < 0)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+#endif
+
 static int
 make_addr(int family,
           const uint8_t addr[16],
@@ -1593,6 +1628,24 @@ niql_remote_path_rules(const char *sys_root,
 }
 
 int32_t
+niql_remote_netdev_rules(const char *sys_root, const char *netdev, uint32_t *flags) {
+    if (!netdev || !*netdev || !flags) {
+        return -EINVAL;
+    }
+    *flags = 0;
+    niql_remote_path p;
+    memset(&p, 0, sizeof p);
+    p.size = sizeof p;
+    p.rule = niqlr_rule(NIQL_REMOTE_RULE_DEFAULT);
+    int r = niqlr_sys_netdev_check(sys_root, netdev, p.rule, &p);
+    if (r < 0) {
+        return r;
+    }
+    *flags = p.flags;
+    return 0;
+}
+
+int32_t
 niql_remote_path_check(const niql_remote_path_opts *opts, niql_remote_path *out) {
     if (!opts || !out || out->size != sizeof *out || opts->size < sizeof *opts || !opts->ipv4 ||
         opts->rule > NIQL_REMOTE_RULE_STORAGE) {
@@ -1642,6 +1695,28 @@ niql_remote_egress_addr(const char *peer_ipv4, char *src, size_t cap) {
     return inet_ntop(AF_INET, &me.sin_addr, src, (socklen_t)cap) ? 0 : -errno;
 }
 
+/* The lookup both TCP egress calls make: oif by name (NULL or "": none), its index into *oif_ix
+ * when given (0: none), then the kernel's route for a TCP connection to peer (network order) with
+ * port: its source in *src and, when out_oif, the interface it leaves on. 0; 1 when the kernel
+ * cannot take the TCP route attributes (nothing was asked); -ENODEV (oif is not a netdev); or
+ * niqlr_sys_route_tcp's -errno. */
+static int
+egress_tcp_lookup(uint32_t peer,
+                  uint16_t port,
+                  const char *oif,
+                  int *oif_ix,
+                  uint32_t *src,
+                  int *out_oif) {
+    unsigned ifx = 0;
+    if (oif && *oif && (strlen(oif) >= IFNAMSIZ || !(ifx = if_nametoindex(oif)))) {
+        return -ENODEV;
+    }
+    if (oif_ix) {
+        *oif_ix = (int)ifx;
+    }
+    return niqlr_sys_route_tcp(peer, port, (int)ifx, 0, src, out_oif);
+}
+
 int32_t
 niql_remote_egress_tcp(const char *peer_ipv4,
                        uint16_t port,
@@ -1660,12 +1735,8 @@ niql_remote_egress_tcp(const char *peer_ipv4,
     if (cap < INET_ADDRSTRLEN) {
         return -ENOSPC;
     }
-    unsigned ifx = 0;
-    if (oif && *oif && (strlen(oif) >= IFNAMSIZ || !(ifx = if_nametoindex(oif)))) {
-        return -ENODEV;
-    }
     uint32_t s = 0;
-    r = niqlr_sys_route_tcp(peer.s_addr, port, (int)ifx, &s);
+    r = egress_tcp_lookup(peer.s_addr, port, oif, NULL, &s, NULL);
     if (r == 1) { /* the kernel cannot take the TCP attributes: the UDP query's answer */
         int e = niql_remote_egress_addr(peer_ipv4, src, cap);
         return e < 0 ? e : 1;
@@ -1675,6 +1746,64 @@ niql_remote_egress_tcp(const char *peer_ipv4,
     }
     struct in_addr a = {.s_addr = s};
     return inet_ntop(AF_INET, &a, src, (socklen_t)cap) ? 0 : -errno;
+}
+
+_Static_assert(sizeof(((niql_remote_egress *)0)->dev) >= IFNAMSIZ,
+               "niql_remote_egress.dev holds a netdev's name");
+
+int32_t
+niql_remote_egress_route(const char *peer_ipv4,
+                         uint16_t port,
+                         const char *oif,
+                         niql_remote_egress *out) {
+    if (!out || out->size < sizeof *out) {
+        return -EINVAL;
+    }
+    out->src[0] = out->dev[0] = 0;
+    if (!peer_ipv4) {
+        return -EINVAL;
+    }
+    struct in_addr peer;
+    int r = parse_ipv4(peer_ipv4, &peer);
+    if (r < 0) {
+        return r;
+    }
+    uint32_t s = 0;
+    int ifx = 0, oix = 0;
+    r = egress_tcp_lookup(peer.s_addr, port, oif, &oix, &s, &ifx);
+    if (r == 1) {
+        /* The kernel cannot take the TCP attributes: its route for any protocol out of the pinned
+         * device (oix, the index the TCP lookup resolved), as the pinned socket's goes; with none,
+         * the one the UDP query's source follows. 1 again: no route lookup here (the Darwin test
+         * backend), so the UDP query's source, and no device. */
+        int e = niqlr_sys_route_any(peer.s_addr, oix, &s, &ifx);
+        if (e == 1) {
+            e = niql_remote_egress_addr(peer_ipv4, out->src, sizeof out->src);
+            return e < 0 ? e : 1;
+        }
+        if (e < 0) {
+            return e;
+        }
+    }
+    if (r < 0) {
+        return r;
+    }
+    if (ifx <= 0) {
+        return -EPROTO; /* an answer that names no output device is no answer */
+    }
+    char dev[IFNAMSIZ];
+    if (!if_indextoname((unsigned)ifx, dev)) {
+        const int e = errno;
+        return e > 0 ? -e : -ENXIO; /* the device left since the kernel answered */
+    }
+    struct in_addr a = {.s_addr = s};
+    if (!inet_ntop(AF_INET, &a, out->src, sizeof out->src)) {
+        const int e = errno;
+        out->src[0] = 0;
+        return e > 0 ? -e : -EINVAL;
+    }
+    memcpy(out->dev, dev, strlen(dev) + 1);
+    return r;
 }
 
 static int
@@ -1840,6 +1969,18 @@ accept_pin(niql_remote *ep, int pinned) {
     }
 }
 
+/* accept, or in a test the hook's endless stream */
+static int
+tcp_accept_one(int lfd) {
+#if NIQL_TEST_HOOKS
+    const int fake = niqlr_test_accept_stream_fd();
+    if (fake >= 0) {
+        return fake;
+    }
+#endif
+    return accept(lfd, NULL, NULL);
+}
+
 static int
 tcp_accept(niql_remote *ep, uint64_t deadline) {
     niqlr_pend pend[NIQLR_PENDING];
@@ -1924,7 +2065,7 @@ tcp_accept(niql_remote *ep, uint64_t deadline) {
             /* At most a table's worth per round, so a stream of new connections cannot keep the
              * loop from the pending tokens and the deadline. */
             for (int k = 0; k < NIQLR_PENDING; ++k) {
-                int fd = accept(lfds[l], NULL, NULL);
+                int fd = tcp_accept_one(lfds[l]);
                 if (fd < 0) {
                     if (errno == EINTR || errno == ECONNABORTED) {
                         continue;
@@ -2827,8 +2968,10 @@ int32_t
 niql_remote_recv(niql_remote *ep, void *buf, uint32_t cap, uint32_t *len, uint64_t deadline_ns) {
     int32_t r = recv_wait(ep, buf, cap, len, deadline_ns);
     if (r == 0 && ep->live_idle) { /* A message restarts liveness at its idle gap */
+        const uint64_t now = niql__monotonic_ns();
+        ep->live_restart = now;
         ep->live_gap = ep->live_idle;
-        ep->live_next = niql__monotonic_ns() + ep->live_idle;
+        ep->live_next = now + ep->live_idle;
     }
     return r;
 }
@@ -2884,8 +3027,10 @@ niql_remote_set_liveness(niql_remote *ep, uint64_t idle_ns) {
     if (idle_ns < 1000000ull) {
         return -EINVAL;
     }
+    const uint64_t now = niql__monotonic_ns();
     ep->live_idle = ep->live_gap = idle_ns;
-    ep->live_next = niql__monotonic_ns() + idle_ns;
+    ep->live_restart = now;
+    ep->live_next = now + idle_ns;
     return 0;
 }
 

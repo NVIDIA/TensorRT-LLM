@@ -115,7 +115,7 @@ Every receive is check, arm, re-check, sleep, drain. The API: `niql_remote_domai
 needs no root, loads the libraries), `niql_remote_open`, `niql_remote_local_info` and `niql_remote_connect` (the blob
 travels over the caller's own trusted channel; both sides pick the transport by one symmetric rule),
 `niql_remote_send`, `niql_remote_recv`, `niql_remote_flush` (every earlier send has reached the peer on VERBS, or the
-kernel on TCP, so a close loses none), `niql_remote_arm` with `niql_remote_wait_fd` (for the caller's own poll),
+kernel on TCP), `niql_remote_arm` with `niql_remote_wait_fd` (for the caller's own poll),
 `niql_remote_set_watch_fd` and `niql_remote_set_liveness` (liveness), `niql_remote_close_ordered`,
 `niql_remote_info_get`, `niql_remote_stats_get`, and out-of-band helpers over a stream socket.
 
@@ -128,7 +128,8 @@ ranks the ports for a caller (a GPU and a NUMA node). A port is a fabric card on
 network device in a VRF, a port the job lists (`NCCL_IB_HCA`, else `UCX_NET_DEVICES` when it names RDMA devices), or the
 GPU's nearest port behind a shared PCIe switch. A port is never used when one of its network devices carries a default
 route, reaches the server of a mounted network file system, or is LNet's. A job's list only narrows the choice; an
-operator's device list replaces the evidence, but not these rules. The choice is the GPU's switch card (tier 1), else
+operator's device list replaces the evidence, but not these rules. Its entries name a device, or one port as
+`mlx5_0:2`. The choice is the GPU's switch card (tier 1), else
 the first fabric card on its NUMA node by name; with no card, the reason is the nearest miss. On a fleet whose RoCE
 ports show none of this evidence (no VRF, no job list, no switch-paired GPU), the line reads "chose none (not-fabric: no
 fabric evidence found)" and wakes go over TCP. To use those ports, list them in `NCCL_IB_HCA` or `UCX_NET_DEVICES`,
@@ -145,8 +146,11 @@ That branch reads the main table only, so a caller judges a connection by the so
 binds inside a VRF. For a TCP connection, `niql_remote_egress_tcp` asks the kernel for the route with the protocol,
 the port and, for a pinned end, the output device, so a rule that selects by any of them answers as it would for the
 connection; a kernel that cannot take those attributes (before Linux 4.17) gets the UDP query's answer, and the
-call returns 1 to say so. IPv4 only. With a sys_root (tests), the host's addresses come from
-`<sys_root>/niql-ifaddrs`.
+call returns 1 to say so. `niql_remote_egress_route` makes the same lookup and also names the network device the
+route leaves through, which need not hold the source address; on such a kernel it asks for the route without those
+attributes, and returns 1. `niql_remote_netdev_rules` judges a network device by name as `niql_remote_path_rules`
+judges the device it finds for an address, so a caller screens the output device too, even one that holds no
+address. IPv4 only. With a sys_root (tests), the host's addresses come from `<sys_root>/niql-ifaddrs`.
 
 `NIQL_REMOTE_RULE_STORAGE` is a second card rule, chosen per call (`rule` in the topology,
 domain and path options). The default stays the evidence rule above. The storage rule judges each card by the storage use found on it, the same way for InfiniBand and
