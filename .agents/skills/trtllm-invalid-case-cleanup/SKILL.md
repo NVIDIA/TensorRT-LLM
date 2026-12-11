@@ -42,9 +42,9 @@ Do **not** use this skill to write brand-new feature tests from scratch or perfo
 
 - **Audit** is the default for audit or review requests. Keep the checkout
   read-only. Report findings and prepare any proposed patch in a scratch copy.
-  On an untrusted revision, inspect files as data only. Do not run its scripts,
-  import its helpers, or evaluate callables. Leave dynamic evidence you cannot
-  resolve statically **Unresolved**.
+  Do not run test cases in Audit. On an untrusted revision, inspect files as
+  data only. Do not run its scripts, import its helpers, or execute its
+  callables. Leave dynamic evidence you cannot resolve statically **Unresolved**.
 - **Apply** edits the confirmed findings the user asked to fix. Preserve
   existing user changes and run the validation in step 7.
 - **Publish** uses step 8 when the user asks to commit, push, or open a PR.
@@ -96,9 +96,13 @@ Resolve every L0 or QA entry according to its runner:
 - **Parametrize IDs:** On a trusted checkout, reuse
   `scripts/check_test_list.py --validate --report-unverifiable` and the
   checked-in ID builders. Resolve literals and trace the ID expression before
-  checking its marks, waives, or claim. Do not execute test bodies or
-  GPU-dependent generators. When static resolution cannot settle an ID or
-  runtime skip, report it as **Unresolved**. See the selector reference.
+  checking its marks, waives, or claim. To reconstruct an ID without importing
+  the builder, reproduce only the inspected formatting logic in a standalone
+  snippet and pass it literal values from the checkout. For example, apply
+  the documented separator to formatted parameter names and values.
+  Do not execute test bodies or GPU-dependent generators. When static
+  resolution cannot settle an ID or runtime skip, report it as **Unresolved**.
+  See the selector reference.
 - **Inherited tests:** Follow the class MRO to the actual method and its
   decorators. Use the validator's inherited-method lookup when available.
   Leave an unresolved base or method **Unresolved**.
@@ -140,8 +144,10 @@ Flag **C1 (Entirely Skipped)** for an unwaived entry when:
 Do not flag C1 for a partial skip: if at least one subtest in a directory or file entry runs on a matching stage, the entry passes C1.
 
 Before confirming a C1 finding, check history for the entry's own stage or
-QA lane. A credible PASSED result after the suspected issue took effect moves
-it to **Unresolved** with the run link. For unit-test list entries use the outer
+QA lane. If a credible PASSED result comes from a run after the suspected issue
+took effect, keep the entry registered and report it as **Unresolved** for
+manual review. Include the static evidence and the run link. For unit-test
+list entries use the outer
 `test_unittests_v2[<entry>]` result only after the runner started distinguishing
 all-skipped runs. For direct entries use the node ID. Exclude aggregate and
 wrapper results that can pass without executing any inner test. If history
@@ -214,12 +220,21 @@ Apply only the requested, confirmed cleanup.
   commented stages remain and retirement is unclear, report the block. Move
   entries only when the destination has the right coverage and cadence. If a
   removal would empty a block or QA group that a live consumer still uses,
-  report the last entry instead. Treat generated config-database lists as
-  report-only. Their changes go through `examples/configs/database/lookup.yaml`
-  and `scripts/generate_config_database_tests.py`.
+  keep the last remaining test registered and include it in the report.
+  Record why it was flagged and why its registration was preserved.
+- Treat generated config-database lists (for example,
+  `tests/integration/test_lists/qa/llm_config_database.yml`) and their companion
+  benchmark configs as report-only. Examples of the companion configs are
+  `tests/scripts/perf-sanity/aggregated/config_database_b200_nvl.yaml` and
+  `tests/scripts/perf-sanity/aggregated/config_database_h200_sxm.yaml`.
+  In the finding, cite the relevant recipe from
+  `examples/configs/database/lookup.yaml` or the selection logic in
+  `scripts/generate_config_database_tests.py` when you can trace the cause.
 - Preserve active waives. When a confirmed removal or parameter change leaves an
-  orphaned waive, remove only the matching obsolete waive in the same change
-  and list it in Decisions. Verify against the full checkout with
+  orphaned waive, remove only the matching obsolete waive. If committing the
+  cleanup, include the waive deletion in the same commit as the removal or
+  parameter change that caused it. List every removed registration and each
+  obsolete waive deleted in the Decisions table. Verify against the full checkout with
   `check_test_list.py --validate`. For perf waives, check both L0 and QA
   registrations manually. Keep the last L0 registration if a perf waive is
   still needed by QA, and leave `perf/test_perf.py` waives for manual review.
