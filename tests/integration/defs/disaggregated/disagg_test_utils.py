@@ -348,6 +348,7 @@ async def _poll_disagg_server(
     min_gen_workers: int = -1,
     timeout: float = DEFAULT_SERVER_START_TIMEOUT,
     processes: Sequence[Any] | None = None,
+    interval: float = 1,
 ) -> bool:
     """Poll /cluster_info until ready/worker counts match, failing fast on exits."""
     deadline = time.monotonic() + timeout
@@ -372,7 +373,7 @@ async def _poll_disagg_server(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        await asyncio.sleep(min(3, remaining))
+        await asyncio.sleep(min(interval, remaining))
     raise TimeoutError(f"Timeout after {timeout}s waiting for disagg server on port {port}")
 
 
@@ -380,9 +381,20 @@ async def wait_for_disagg_server_ready(
     port: int,
     timeout: float = DEFAULT_SERVER_START_TIMEOUT,
     processes: Sequence[Any] | None = None,
+    min_ctx_workers: int = -1,
+    min_gen_workers: int = -1,
+    interval: float = 1,
 ) -> bool:
     """Wait for disagg server to be ready, failing fast if any child exits."""
-    return await _poll_disagg_server(port, ready=True, timeout=timeout, processes=processes)
+    return await _poll_disagg_server(
+        port,
+        ready=True,
+        min_ctx_workers=min_ctx_workers,
+        min_gen_workers=min_gen_workers,
+        timeout=timeout,
+        processes=processes,
+        interval=interval,
+    )
 
 
 async def wait_for_disagg_server_status(
@@ -391,6 +403,7 @@ async def wait_for_disagg_server_status(
     min_gen_workers: int = -1,
     timeout: float = DEFAULT_SERVER_START_TIMEOUT,
     processes: Sequence[Any] | None = None,
+    interval: float = 1,
 ) -> bool:
     """Wait for disagg server to have minimum number of workers."""
     return await _poll_disagg_server(
@@ -400,6 +413,7 @@ async def wait_for_disagg_server_status(
         min_gen_workers=min_gen_workers,
         timeout=timeout,
         processes=processes,
+        interval=interval,
     )
 
 
@@ -414,11 +428,13 @@ async def wait_for_worker_ready(port):
         return False
 
 
-async def wait_for_port_released(port: int, timeout: float = 300) -> bool:
+async def wait_for_port_released(port: int, timeout: float = 300, interval: float = 0.5) -> bool:
     """Wait for port to be released after killing a process.
 
     When we kill a server, the port is not released immediately.
     If the port is not released, bind will fail with OSError: [Errno 98] Address already in use.
+    SO_REUSEADDR matches the server bind flags, so kernel TIME_WAIT sockets do
+    not stall the probe while an active listener still fails with OSError.
     """
     import socket
 
@@ -426,6 +442,7 @@ async def wait_for_port_released(port: int, timeout: float = 300) -> bool:
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 s.bind(("localhost", port))
                 print(f"Port {port} is released")
                 return True
@@ -434,7 +451,7 @@ async def wait_for_port_released(port: int, timeout: float = 300) -> bool:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        await asyncio.sleep(min(3, remaining))
+        await asyncio.sleep(min(interval, remaining))
     raise TimeoutError(f"Timeout after {timeout}s waiting for wait_for_port_released")
 
 
@@ -745,10 +762,15 @@ def worker_config(disagg_cluster_config, internal_request_auth_key):
         "disagg_cluster": disagg_cluster_config,
         "internal_request_auth_key": internal_request_auth_key,
         "disable_overlap_scheduler": True,
+        "max_batch_size": 16,
+        "max_num_tokens": 1024,
+        "max_seq_len": 1024,
         "cache_transceiver_config": {"backend": "DEFAULT"},
         "kv_cache_config": {
-            "free_gpu_memory_fraction": 0.2,
+            "free_gpu_memory_fraction": 0.1,
+            "max_tokens": 4096,
             "enable_partial_reuse": False,
         },
-        "cuda_graph_config": {},
+        "cuda_graph_config": None,
+        "enable_autotuner": False,
     }

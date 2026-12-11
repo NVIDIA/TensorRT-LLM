@@ -46,6 +46,14 @@ def _remaining_startup_timeout(deadline: float) -> float:
     return remaining
 
 
+def _worker_env() -> dict[str, str]:
+    """Environment for TP=1 workers: in-process executor and explicit KV size."""
+    env = os.environ.copy()
+    env.setdefault("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+    env.setdefault("TRTLLM_SKIP_KV_CACHE_ESTIMATION", "1")
+    return env
+
+
 @pytest.fixture
 def model_name():
     model_path = os.path.join(llm_models_root(), "Qwen3/Qwen3-0.6B")
@@ -62,14 +70,21 @@ async def test_service_discovery(model_name, disagg_server_config,
                                  worker_config, router, service_discovery,
                                  disagg_port, work_dir):
     etcd_proc, _ = service_discovery
+    worker_env = _worker_env()
     ctx_worker1 = None
     gen_worker1 = None
     disagg_server = None
     try:
         startup_deadline = time.monotonic() + AUTOSCALING_STARTUP_BUDGET
         # initial cluster, 1 ctx, 1 gen, request should succeed
-        ctx_worker1 = run_ctx_worker(model_name, worker_config, work_dir)
-        gen_worker1 = run_gen_worker(model_name, worker_config, work_dir)
+        ctx_worker1 = run_ctx_worker(model_name,
+                                     worker_config,
+                                     work_dir,
+                                     env=worker_env)
+        gen_worker1 = run_gen_worker(model_name,
+                                     worker_config,
+                                     work_dir,
+                                     env=worker_env)
         disagg_server = run_disagg_server(disagg_server_config, work_dir,
                                           disagg_port)
         await wait_for_disagg_server_ready(
@@ -105,6 +120,7 @@ async def test_minimal_instances(model_name, disagg_server_config,
     worker_config["disagg_cluster"]["minimal_instances"] = minimal_instances
 
     etcd_proc, _ = service_discovery
+    worker_env = _worker_env()
     ctx_worker1 = None
     gen_worker1 = None
     ctx_worker2 = None
@@ -112,8 +128,14 @@ async def test_minimal_instances(model_name, disagg_server_config,
     disagg_server = None
     try:
         startup_deadline = time.monotonic() + AUTOSCALING_STARTUP_BUDGET
-        ctx_worker1 = run_ctx_worker(model_name, worker_config, work_dir)
-        gen_worker1 = run_gen_worker(model_name, worker_config, work_dir)
+        ctx_worker1 = run_ctx_worker(model_name,
+                                     worker_config,
+                                     work_dir,
+                                     env=worker_env)
+        gen_worker1 = run_gen_worker(model_name,
+                                     worker_config,
+                                     work_dir,
+                                     env=worker_env)
         disagg_server = run_disagg_server(disagg_server_config, work_dir,
                                           disagg_port)
         await wait_for_disagg_server_status(
@@ -130,8 +152,16 @@ async def test_minimal_instances(model_name, disagg_server_config,
                                           port=disagg_port)
             print(response)
 
-        ctx_worker2 = run_ctx_worker(model_name, worker_config, work_dir)
-        gen_worker2 = run_gen_worker(model_name, worker_config, work_dir)
+        ctx_worker2 = run_ctx_worker(model_name,
+                                     worker_config,
+                                     work_dir,
+                                     env=worker_env,
+                                     worker_index=1)
+        gen_worker2 = run_gen_worker(model_name,
+                                     worker_config,
+                                     work_dir,
+                                     env=worker_env,
+                                     worker_index=1)
         await wait_for_disagg_server_ready(
             disagg_port,
             timeout=_remaining_startup_timeout(startup_deadline),
@@ -157,6 +187,7 @@ async def test_minimal_instances(model_name, disagg_server_config,
 async def test_worker_restart(model_name, disagg_server_config, worker_config,
                               router, service_discovery, disagg_port, work_dir):
     etcd_proc, _ = service_discovery
+    worker_env = _worker_env()
     ctx_worker1 = None
     ctx_worker2 = None
     gen_worker1 = None
@@ -169,11 +200,13 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
         ctx_worker1 = run_ctx_worker(model_name,
                                      worker_config,
                                      work_dir,
-                                     device=0)
+                                     device=0,
+                                     env=worker_env)
         gen_worker1 = run_gen_worker(model_name,
                                      worker_config,
                                      work_dir,
-                                     device=1)
+                                     device=1,
+                                     env=worker_env)
         disagg_server = run_disagg_server(disagg_server_config, work_dir,
                                           disagg_port)
         await wait_for_disagg_server_ready(
@@ -201,14 +234,15 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
                                      worker_config,
                                      work_dir,
                                      port=0,
-                                     device=1)
-        await wait_for_disagg_server_status(
+                                     device=1,
+                                     env=worker_env,
+                                     worker_index=1)
+        await wait_for_disagg_server_ready(
             disagg_port,
-            1,
-            1,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker1, gen_worker2, disagg_server, etcd_proc])
-        await asyncio.sleep(CHECK_STATUS_INTERVAL)
+            processes=[ctx_worker1, gen_worker2, disagg_server, etcd_proc],
+            min_ctx_workers=1,
+            min_gen_workers=1)
         verify_cluster_info(True, 1, 1, port=disagg_port)
 
         response = request_completion(model_name, test_prompt, port=disagg_port)
@@ -228,14 +262,15 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
                                      worker_config,
                                      work_dir,
                                      port=0,
-                                     device=0)
-        await wait_for_disagg_server_status(
+                                     device=0,
+                                     env=worker_env,
+                                     worker_index=1)
+        await wait_for_disagg_server_ready(
             disagg_port,
-            1,
-            1,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker2, gen_worker2, disagg_server, etcd_proc])
-        await asyncio.sleep(CHECK_STATUS_INTERVAL)
+            processes=[ctx_worker2, gen_worker2, disagg_server, etcd_proc],
+            min_ctx_workers=1,
+            min_gen_workers=1)
         verify_cluster_info(True, 1, 1, port=disagg_port)
 
         response = request_completion(model_name, test_prompt, port=disagg_port)
@@ -247,22 +282,25 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
                                      worker_config,
                                      work_dir,
                                      port=0,
-                                     device=0)
+                                     device=0,
+                                     env=worker_env,
+                                     worker_index=0)
         gen_worker1 = run_gen_worker(model_name,
                                      worker_config,
                                      work_dir,
                                      port=0,
-                                     device=1)
-        await wait_for_disagg_server_status(
+                                     device=1,
+                                     env=worker_env,
+                                     worker_index=0)
+        await wait_for_disagg_server_ready(
             disagg_port,
-            2,
-            2,
             timeout=_remaining_startup_timeout(startup_deadline),
             processes=[
                 ctx_worker1, ctx_worker2, gen_worker1, gen_worker2,
                 disagg_server, etcd_proc
-            ])
-        await asyncio.sleep(CHECK_STATUS_INTERVAL)
+            ],
+            min_ctx_workers=2,
+            min_gen_workers=2)
         verify_cluster_info(True, 2, 2, port=disagg_port)
 
         # send 10 requests, the responses will be generated by the different ctx/gen workers (but we can't verify it now)
@@ -286,14 +324,21 @@ async def test_disagg_server_restart(model_name, disagg_server_config,
                                      worker_config, router, service_discovery,
                                      disagg_port, work_dir):
     etcd_proc, _ = service_discovery
+    worker_env = _worker_env()
     ctx_worker1 = None
     gen_worker1 = None
     disagg_server = None
     try:
         startup_deadline = time.monotonic() + AUTOSCALING_STARTUP_BUDGET
         # initial cluster, 1 ctx, 1 gen, request should succeed
-        ctx_worker1 = run_ctx_worker(model_name, worker_config, work_dir)
-        gen_worker1 = run_gen_worker(model_name, worker_config, work_dir)
+        ctx_worker1 = run_ctx_worker(model_name,
+                                     worker_config,
+                                     work_dir,
+                                     env=worker_env)
+        gen_worker1 = run_gen_worker(model_name,
+                                     worker_config,
+                                     work_dir,
+                                     env=worker_env)
         disagg_server = run_disagg_server(disagg_server_config, work_dir,
                                           disagg_port)
         await wait_for_disagg_server_ready(
