@@ -1,4 +1,3 @@
-import errno
 import json
 import math
 import os
@@ -125,31 +124,7 @@ def write_dataset_to_file(dataset_generator, output_file, *, stage_rows=False):
             output.writelines(lines)
         return
 
-    if not os.path.lexists(output_file):
-        # Generate on the destination filesystem and publish the complete file in one step.
-        with tempfile.TemporaryDirectory(
-            dir=output_file.parent, prefix=".trtllm-dataset-"
-        ) as directory:
-            # The private directory must be traversable even if the output umask clears owner bits.
-            os.chmod(directory, 0o700)
-            staged_path = Path(directory) / "rows"
-            with staged_path.open("w") as staged:
-                staged.writelines(lines)
-            try:
-                os.link(staged_path, output_file)
-                return
-            except OSError as error:
-                if error.errno not in (errno.EEXIST, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM):
-                    raise
-                # Filesystems without hard links and targets created concurrently use normal
-                # open semantics, including following symlinks and retaining existing file modes.
-                # The unpublished inode is private; even a write-only creation mask allows readback.
-                staged_path.chmod(0o600)
-                with staged_path.open() as staged, output_file.open("w") as output:
-                    shutil.copyfileobj(staged, output)
-        return
-
-    # Preserve the existing inode, permissions, and links when overwriting a destination.
+    # Opening the destination after generation preserves normal creation and overwrite semantics.
     with tempfile.TemporaryFile(mode="w+") as staged:
         staged.writelines(lines)
         staged.seek(0)

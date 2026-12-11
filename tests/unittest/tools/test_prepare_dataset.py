@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import errno
 import json
 import os
 import subprocess
@@ -390,32 +389,6 @@ def test_synthetic_dataset_stdout_empty_on_token_error(capsys):
     assert capsys.readouterr().out == ""
 
 
-def test_synthetic_dataset_publishes_new_file_without_copy(tmp_path, monkeypatch):
-    from tensorrt_llm.bench.dataset import utils
-
-    probe = tmp_path / "probe"
-    link = tmp_path / "probe-link"
-    probe.touch()
-    try:
-        os.link(probe, link)
-    except OSError as error:
-        if error.errno in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM):
-            pytest.skip(f"hard links unavailable: {error}")
-        raise
-    link.unlink()
-    probe.unlink()
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("a new file should require no readback or second copy")
-
-    monkeypatch.setattr(utils.tempfile, "TemporaryFile", unexpected)
-    monkeypatch.setattr(utils.shutil, "copyfileobj", unexpected)
-    output = tmp_path / "data.jsonl"
-    utils.write_dataset_to_file(["first", "second"], output, stage_rows=True)
-    assert output.read_text() == "first\nsecond\n"
-    assert list(tmp_path.iterdir()) == [output]
-
-
 def test_synthetic_dataset_preserves_link_target(tmp_path):
     from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
 
@@ -428,38 +401,6 @@ def test_synthetic_dataset_preserves_link_target(tmp_path):
     assert link.is_symlink()
     assert target.stat().st_ino == inode
     assert target.read_text() == "updated\n"
-
-
-def test_synthetic_dataset_preserves_concurrent_symlink(tmp_path, monkeypatch):
-    from tensorrt_llm.bench.dataset import utils
-
-    target = tmp_path / "target"
-    target.write_text("old\n")
-    output = tmp_path / "output"
-    link = os.link
-
-    def create_concurrently(source, destination):
-        destination.symlink_to(target)
-        link(source, destination)
-
-    monkeypatch.setattr(os, "link", create_concurrently)
-    utils.write_dataset_to_file(["new"], output, stage_rows=True)
-    assert output.is_symlink()
-    assert target.read_text() == "new\n"
-
-
-@pytest.mark.parametrize("error_number", [errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM])
-def test_synthetic_dataset_falls_back_without_hard_links(tmp_path, monkeypatch, error_number):
-    from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
-
-    def unsupported(*args, **kwargs):
-        raise OSError(error_number, "hard links unavailable")
-
-    monkeypatch.setattr(os, "link", unsupported)
-    output = tmp_path / "data.jsonl"
-    write_dataset_to_file(["first", "second"], output, stage_rows=True)
-    assert output.read_bytes() == b"first\nsecond\n"
-    assert list(tmp_path.iterdir()) == [output]
 
 
 def test_synthetic_dataset_staged_stdout_preserves_encoding(monkeypatch):
@@ -478,14 +419,8 @@ def test_synthetic_dataset_staged_stdout_preserves_encoding(monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX creation mask")
-@pytest.mark.parametrize("fallback", [False, True])
-def test_synthetic_dataset_respects_restrictive_umask(tmp_path, monkeypatch, fallback):
+def test_synthetic_dataset_respects_restrictive_umask(tmp_path):
     from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
-
-    if fallback:
-        def unsupported(*args, **kwargs):
-            raise OSError(errno.EOPNOTSUPP, "hard links unavailable")
-        monkeypatch.setattr(os, "link", unsupported)
 
     output = tmp_path / "dataset"
     previous_mask = os.umask(0o777)
@@ -498,3 +433,25 @@ def test_synthetic_dataset_respects_restrictive_umask(tmp_path, monkeypatch, fal
     output.chmod(0o600)
     assert output.read_bytes() == b"complete\n"
     assert list(tmp_path.iterdir()) == [output]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX setgid inheritance")
+def test_synthetic_dataset_inherits_destination_group(tmp_path):
+    from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
+
+    project_gid = next((gid for gid in os.getgroups() if gid != os.getegid()), None)
+    if project_gid is None:
+        pytest.skip("requires a supplementary group different from the active group")
+
+    os.chown(tmp_path, -1, project_gid)
+    tmp_path.chmod(0o2770)
+    control = tmp_path / "control"
+    control.write_text("direct write")
+    if control.stat().st_gid != project_gid:
+        pytest.skip("destination filesystem does not inherit the directory group")
+
+    output = tmp_path / "dataset"
+    write_dataset_to_file(["complete"], output, stage_rows=True)
+    assert output.stat().st_gid == control.stat().st_gid
+    assert output.stat().st_mode == control.stat().st_mode
+    assert output.read_text() == "complete\n"
