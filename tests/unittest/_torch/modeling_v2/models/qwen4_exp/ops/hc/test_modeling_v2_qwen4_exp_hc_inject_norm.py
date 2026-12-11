@@ -14,11 +14,13 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_norm import (  # noqa: E501
     qwen4_exp_hc_inject_norm as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "qwen4_exp_hc_inject_norm requires a CUDA device"
@@ -39,6 +41,31 @@ GAMMA_ABSMAX = 6.625
 FINAL_GAMMA_RMS = 3.106
 FINAL_GAMMA_MIN = -0.367
 FINAL_GAMMA_MAX = 12.375
+
+#: The Qwen4 ModelCores' sites over 4 streams of 2048, at every layout (the residual is whole
+#: on every rank): norm only, after an attention / GDN block, and after a MoE block (combine).
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 {rows}-row step, {why}: 4 x 2048, every layout",
+        spec=dict(rows=rows, hidden=2048, moe=moe, inject=inject),
+    )
+    for rows, moe, inject, why in (
+        (1, False, False, "norm only, the smallest step"),
+        (32768, False, False, "norm only, a 32768-row prefill step"),
+        (2, False, True, "after an attention / GDN block, the smallest step"),
+        (2048, False, True, "after an attention / GDN block, the largest step"),
+        (2, True, True, "after a MoE block, the smallest step"),
+        (2048, True, True, "after a MoE block, the largest step"),
+    )
+)
+
+#: The shapes each ModelCore calls this entry with beyond its own cells, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
 
 
 def _ulp_ratio(out: torch.Tensor, ref: torch.Tensor) -> float:
@@ -117,7 +144,12 @@ def _compare_moe(args, out, ref) -> None:
 
 
 def _build(spec, seed):
-    rows, hc_count, hidden, dtype = spec["rows"], HC_COUNT, HIDDEN, torch.bfloat16
+    rows, hc_count, hidden, dtype = (
+        spec["rows"],
+        HC_COUNT,
+        spec.get("hidden", HIDDEN),
+        torch.bfloat16,
+    )
     width = hc_count * hidden
     g = torch.Generator(device=DEV).manual_seed(seed)
     hyper_input = (torch.randn(rows, width, generator=g, device=DEV) * 3.0).to(dtype)
@@ -164,7 +196,7 @@ def _build(spec, seed):
     )
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
     args = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))

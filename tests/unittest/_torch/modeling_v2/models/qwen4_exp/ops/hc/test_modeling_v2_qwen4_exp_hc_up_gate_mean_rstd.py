@@ -12,6 +12,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import (
     Fp4Quantize,
     fp4_quantize,
@@ -27,6 +28,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_up_gat
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "qwen4_exp_hc_up_gate_mean_rstd requires a CUDA device"
@@ -38,6 +40,28 @@ RANK = 320
 EPS = 1e-6
 GAMMA_RMS = 0.477
 GAMMA_ABSMAX = 6.625
+
+#: The Qwen4 ModelCores' bf16 mixers from 4096 rows up: 4 streams of 2048, rank 256, at every
+#: layout (the residual is whole on every rank).
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 {rows} rows, {why}: 4 x 2048, rank 256, every layout",
+        spec=dict(rows=rows, hidden=2048, rank=256),
+    )
+    for rows, why in (
+        (4096, "the smallest step"),
+        (32768, "a 32768-row prefill step"),
+    )
+)
+
+#: The shapes each ModelCore calls the bf16 entry with beyond its own cells, by ModelCore
+#: directory (neither calls the NVFP4 entry).
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
 
 
 def _unpack(xq: torch.Tensor) -> torch.Tensor:
@@ -67,16 +91,17 @@ def _check_mixed(mixed, ref_mixed) -> None:
 
 def _build(spec, seed):
     """`(low, up, hc_out, rstd, norm_w1, hc_count, global_scale)`."""
-    rows, width = spec["rows"], HC_COUNT * HIDDEN
+    rows, width = spec["rows"], HC_COUNT * spec.get("hidden", HIDDEN)
+    rank = spec.get("rank", RANK)
     g = torch.Generator(device=DEV).manual_seed(seed)
     # This checkpoint's statistics: low = silu(.) of the bottleneck (|x| < ~3), the up
     # weight ~N(0, 0.068) (gate logits within about +-8).
-    low = torch.nn.functional.silu(torch.randn(rows, RANK, generator=g, device=DEV) * 1.5).to(
+    low = torch.nn.functional.silu(torch.randn(rows, rank, generator=g, device=DEV) * 1.5).to(
         torch.bfloat16
     )
-    up_w = (torch.randn(width, RANK, generator=g, device=DEV) * 0.068).to(torch.bfloat16)
+    up_w = (torch.randn(width, rank, generator=g, device=DEV) * 0.068).to(torch.bfloat16)
     hc_out = (torch.randn(rows, width, generator=g, device=DEV) * 3.0).to(torch.bfloat16)
-    x = hc_out.double().unflatten(-1, (HC_COUNT, HIDDEN))
+    x = hc_out.double().unflatten(-1, (HC_COUNT, width // HC_COUNT))
     rstd = torch.rsqrt(x.pow(2).mean(-1) + EPS).float().contiguous()
     gamma = torch.randn(width, generator=g, device=DEV) * GAMMA_RMS
     gamma[0], gamma[width // 2] = GAMMA_ABSMAX, -GAMMA_ABSMAX
@@ -90,12 +115,12 @@ def _seed(cell) -> int:
     return zlib.crc32(cell.why.encode()) % (2**31)
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
     args = _build(cell.spec, seed=_seed(cell))[:6]
     mixed = op(*args)
-    assert mixed.shape == (cell.spec["rows"], HIDDEN)
+    assert mixed.shape == (cell.spec["rows"], cell.spec.get("hidden", HIDDEN))
     _check_mixed(mixed, op.reference(*args))
 
 

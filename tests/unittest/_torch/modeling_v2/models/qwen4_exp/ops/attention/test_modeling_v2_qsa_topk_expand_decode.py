@@ -15,6 +15,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_canonical_selection import (  # noqa: E501
     qsa_canonical_selection,
 )
@@ -29,6 +30,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_sel
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "qsa_topk_expand_decode requires a CUDA device"
@@ -86,7 +88,45 @@ def _build(spec, seed):
     return [scores, ends, pos, seqlen, topk, CR, TOKEN_TOPK]
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: Qwen4's QSA table under NVFP4 KV at max_seq_len 262144: 8196 pages, 65568 score columns.
+_QWEN4_WIDTH = 65568
+#: MTP3 verify requests, 4 rows each: the first ending at position 262143, then one from 0, one
+#: straddling the budget, the rest spread over the table.
+_QWEN4_VERIFY_160 = ((262140, 4),) + tuple((1000 + 1637 * r, 4) for r in range(1, 160))
+_QWEN4_VERIFY_16 = tuple(
+    (s, 4) for s in (262140, 0, 2044, 99996) + tuple(4096 + 17000 * i for i in range(12))
+)
+
+#: The shapes both Qwen4 ModelCores call this entry with: the NVFP4-KV decode path's verify
+#: steps, the selection written through an exactly sized `out`.
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify with NVFP4 KV: 640 rows (160 requests x 4) at the "
+        "65568-wide table, relu-sum, written through `out`",
+        spec=dict(
+            rows=640, requests=_QWEN4_VERIFY_160, relu_sum=True, out_margin=0, width=_QWEN4_WIDTH
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify with NVFP4 KV: 64 rows (16 requests x 4) at the "
+        "65568-wide table, relu-sum, written through `out`",
+        spec=dict(
+            rows=64, requests=_QWEN4_VERIFY_16, relu_sum=True, out_margin=0, width=_QWEN4_WIDTH
+        ),
+    ),
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
     args = _build(cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31)

@@ -9,6 +9,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_up_gate_mean import (  # noqa: E501
     _BLOCK_H,
     _COMPILED,
@@ -18,11 +19,34 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_up_gat
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "qwen4_exp_hc_up_gate_mean requires a CUDA device"
 
 DEV = "cuda"
+
+#: The Qwen4 ModelCores' hyper-connection mixers: the full 4 x 2048 residual and the rank-256
+#: up projection on every rank at every layout, so only the row count moves.
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 {rows} rows, {why}: 4 x 2048 residual, rank 256, every layout",
+        spec=dict(rows=rows, hidden=2048, rank=256),
+    )
+    for rows, why in (
+        (2, "the smallest step"),
+        (384, "the upper end of the decode-sized steps"),
+        (32768, "a 32768-row prefill step"),
+    )
+)
+
+#: The shapes each ModelCore calls this entry with beyond its own cells, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
 
 
 def gate_ratio(out: torch.Tensor, ref: torch.Tensor) -> float:
@@ -57,7 +81,7 @@ def _build(spec, seed):
     return low, up_w.t(), normed, hc
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
     args = _build(cell.spec, seed=zlib.crc32(cell.why.encode()) % (2**31))

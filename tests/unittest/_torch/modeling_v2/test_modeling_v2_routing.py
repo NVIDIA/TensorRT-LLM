@@ -316,20 +316,25 @@ def _model_config(
 ):
     """The loaded config. Its KV-cache algorithm is the checkpoint's own: FP8 for
     DeepSeek-R1-0528-NVFP4, GLM-5.2-NVFP4 and Mistral-Large-4-1T-A52B-NVFP4, none (a bf16
-    pool) for the others."""
+    pool) for the others. The Qwen3.8-Flash-Next-NVFP4 composite uses MIXED_PRECISION;
+    unquantized Qwen4-35B-A3B weights route separately."""
     mapping = Mapping(**mapping_kwargs) if mapping_kwargs else Mapping()
+    architecture = pretrained_config.architectures[0]
     if kv_cache_quant_algo is _CHECKPOINT_KV:
-        fp8_kv = pretrained_config.architectures[0] in (
+        fp8_kv = architecture in (
             "DeepseekV3ForCausalLM",
             "GlmMoeDsaForCausalLM",
             "MistralLarge4ForCausalLM",
         )
         kv_cache_quant_algo = QuantAlgo.FP8 if fp8_kv else None
+    quant_algo = (
+        QuantAlgo.MIXED_PRECISION if architecture == "Qwen4ExpForConditionalGeneration" else None
+    )
     return ModelConfig(
         pretrained_config=pretrained_config,
         mapping=mapping,
         spec_config=spec_config,
-        quant_config=QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo),
+        quant_config=QuantConfig(quant_algo=quant_algo, kv_cache_quant_algo=kv_cache_quant_algo),
         sparse_attention_config=(
             DeepSeekSparseAttentionConfig(index_n_heads=32, index_head_dim=128, index_topk=2048)
             if pretrained_config.architectures[0] == "GlmMoeDsaForCausalLM"
