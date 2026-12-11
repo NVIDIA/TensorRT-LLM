@@ -66,9 +66,11 @@ participating MPI rank through the launcher's normal environment mechanism:
 
     Unset or ``auto`` tries ``rdma``, then ``tcp``. Each rank's value can only
     narrow that choice, and ``zmq`` on any rank keeps ``ZeroMqQueue`` for every
-    remote follower. Each remote follower takes the first transport that it and
-    the leader can set up, so RDMA and TCP followers can mix in one group; a
-    follower that can set up neither puts the whole group on ``ZeroMqQueue``,
+    remote follower. Each remote follower takes a transport that it and the
+    leader can set up: RDMA is tried first, then TCP, and where both are safe
+    the measure below keeps the faster. RDMA and TCP followers can mix in one
+    group; a follower that can set up neither puts the whole group on
+    ``ZeroMqQueue``,
     the last resort, which needs every remote follower's socket address, bound
     outside a VRF (``ZeroMqQueue`` binds and connects by the main routing
     table). Without one for each, the group keeps the original wait across
@@ -149,12 +151,12 @@ participating MPI rank through the launcher's normal environment mechanism:
     card's address. A pinned pair opens both ends' TCP endpoints bound to
     their cards' devices; a card in a VRF is pinned by its VRF already, when
     its address bound there. NIQL keeps a plain listener beside the pinned
-    one, and if the pinned connection fails at setup it connects the plain
-    one. Both ends tell NIQL when the pair pins, so a pair with a VRF at one
-    end only is bound by its VRF at that end and pinned to its card's device
-    at the other. Each end logs the pair's outcome,
-    as NIQL reports it, with NIQL's verdict: at DEBUG when pinned, at INFO
-    when it stays unpinned for a reason.
+    one, and unless the pair is dialed strict (below), if the pinned connection
+    fails at setup it connects the plain one. Both ends tell NIQL when the pair
+    pins, so a pair with a VRF at one end only is bound by its VRF at that end
+    and pinned to its card's device at the other. Each end logs the pair's
+    outcome, as NIQL reports it, with NIQL's verdict: at DEBUG when pinned, at
+    INFO when it stays unpinned for a reason.
 
 ``TLLM_MPI_IDLE_NOTIFICATION_RDMA_DEVICES``
     Optional. Comma-separated RDMA device names, in order of preference, that
@@ -193,8 +195,9 @@ participating MPI rank through the launcher's normal environment mechanism:
     rule that selects by port applies too. A kernel before Linux
     4.17 cannot look up a route by protocol and port; NIQL then answers as
     for a UDP socket connected to the follower, and the first such answer is
-    logged. A plain connection after a pinned one fails at setup binds no
-    source address, so it takes that route. Where that route leaves from
+    logged. A plain connection after a pinned one fails at setup binds no source
+    address outside a VRF, so it takes that route; inside a VRF it binds its
+    address there, the source its screen judged. Where that route leaves from
     such a device but NIQL's verdict pins the pair, the leader judges the
     pinned route instead (the kernel's route through the pin's device) and
     serves the pair only while it stays pinned. It dials such a pair strict,
@@ -276,9 +279,12 @@ that does not get it within the bound keeps every rank on the original wait.
 A ``ZeroMqQueue`` follower's socket stays bound while its queue is open, and
 ZeroMQ admits a new peer whenever the leader's connection is down. Each
 notification queue therefore sets two limits before it binds or connects: a
-receive queue of one frame, which holds the protocol's one outstanding notice,
-and a frame size of the largest hello or notice. ZeroMQ disconnects a peer that
-sends a larger frame. ``ZeroMqQueue`` checks each frame's HMAC before it
+receive queue of one message, which holds the protocol's one outstanding
+notice, and a frame size of the largest hello or notice. ZeroMQ disconnects a
+peer that sends a larger frame. The frame limit bounds each frame, not a
+multipart message, so a peer without the key that reaches a follower's listener
+can grow its queue with one unending message; HMAC rejects a message only once
+it is complete. ``ZeroMqQueue`` checks each frame's HMAC before it
 unpickles it; a follower drops a frame that fails the check, logs the first
 drop and then each power of two, and keeps waiting, so a peer without the key
 cannot end its loop.
@@ -414,8 +420,9 @@ cost profiler (``TLLM_DSPARK_PROFILE_COSTS``) and custom DSpark workers keep
 the original wait. So do DSpark with SA enhancement and the V4.1 worker
 (``DSv41DSparkWorker``), whose draft KV the CSA2 cache manager owns.
 
-The existing batching wait is also supported. On an idle fetch, the whole
-original queue operation is deferred until followers are parked, so it still
+The existing batching wait is also supported. On an idle fetch whose queue does
+not already hold what the fetch returns at once, the whole original queue
+operation is deferred until followers are parked, so it still
 starts exactly one batch deadline after the initial request/drain. A request
 already queued when an idle executor resumes may take the idle notification
 route; active traffic keeps its previous route. No additional batching knob,
@@ -454,8 +461,10 @@ not drop what was written, though it confirms nothing. In a group with RDMA or
 them closes, for at most two seconds: a follower that closed its queue pair
 while the leader's flush was still under way would fail that flush, and
 ``ZeroMqQueue`` confirms no delivery, while its close sends a queued notice
-only within its bounded linger. If a rank does not arrive in time (its loop
-failed), the others log it and close as a failed loop does. Teardown never
+only within its bounded linger. If a rank does not arrive in time, the others
+log it and close their queues as their own loops ended: a loop that completed
+keeps the bounded linger, and only a loop that did not complete closes with
+``LINGER=0``. Teardown never
 frees the group's communicator: MPI defines that free as collective, and a
 rank whose meeting timed out cannot know whether another rank saw it complete,
 so no rank frees it alone. ``MPI_Finalize`` releases it with the process. If
