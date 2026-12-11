@@ -966,6 +966,29 @@ class EngramHashProvider:
                 del self._pending_history_seeds[request_id]
         self._cached_hashes = plan.cached
 
+    def decode_refresh_launcher(
+        self, plan: DecodeRefreshPlan, input_ids: torch.Tensor, positions: torch.Tensor
+    ) -> Callable[[], None]:
+        """Prepare the existing hash refresh for capture between decode graph replays."""
+        refresh = compile_engram_decode_refresh(
+            self._moduli_stack, plan.pad_id, plan.dead, False, input_ids.dtype, positions.dtype
+        )
+
+        def launch() -> None:
+            refresh(
+                input_ids,
+                positions,
+                plan.rows,
+                None,
+                plan.lookup,
+                plan.history,
+                plan.multipliers,
+                plan.hashes,
+                input_ids.numel(),
+            )
+
+        return launch
+
     def _compute_decode_hashes(
         self,
         input_ids: torch.Tensor,

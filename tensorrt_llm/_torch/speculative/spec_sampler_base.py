@@ -1388,3 +1388,26 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             runtime_draft_len=runtime_draft_len,
             draft_lens=draft_lens,
         )
+
+    def multistep_samples(
+        self, first: SampleStateSpec, rows: torch.Tensor
+    ) -> list[SampleStateSpec]:
+        """Snapshot slot zero's follow-up results without rewriting the regular sampler stores."""
+        host_rows = self._copy_to_host(rows)
+        event = self._record_sampler_event()
+        width = first.runtime_draft_len + 1
+        return [
+            SampleStateSpec(
+                requests=first.requests,
+                device=first.device,
+                host=SampleStateTensorsSpec(
+                    new_tokens=row[:width].view(width, 1, 1),
+                    new_tokens_lens=row[width : width + 1],
+                    next_draft_tokens=row[width + 1 :].view(1, width - 1),
+                ),
+                sampler_event=event,
+                runtime_draft_len=first.runtime_draft_len,
+                draft_lens=[first.runtime_draft_len],
+            )
+            for row in host_rows.unbind()
+        ]

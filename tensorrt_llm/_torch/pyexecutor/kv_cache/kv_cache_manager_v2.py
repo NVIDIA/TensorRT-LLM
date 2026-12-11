@@ -8950,6 +8950,41 @@ class KVCacheManagerV2(BaseResourceManager):
         self._record_gen_draft_slots(request_id, draft_slots)
         return True
 
+    def reserve_generation_graph(self, req: LlmRequest, extra_tokens: int) -> bool:
+        """Add space for follow-up graph steps to an already allocated generation step."""
+        request_id = req.py_request_id
+        cache = self.kv_cache_map.get(request_id)
+        if (
+            extra_tokens <= 0
+            or self.is_draft
+            or self._has_cp_helix
+            or self._sharing is not None
+            or self.kv_compression_manages_history
+            or self._keep_growth_block
+            or cache is None
+            or not cache.is_active
+            or not self._inflight_draft_lens.get(request_id)
+            or request_id in self._retained_generation_allocations
+        ):
+            return False
+        if not cache.resize(cache.capacity + extra_tokens):
+            return False
+        self._fill_fresh_kv_pages(request_id)
+        return True
+
+    def release_generation_graph(self, req: LlmRequest, unused_tokens: int) -> None:
+        """Reclaim the group's unused space, leaving the final step to update_resources."""
+        if unused_tokens == 0:
+            return
+        cache = self.kv_cache_map.get(req.py_request_id)
+        if cache is None:
+            return
+        if unused_tokens < 0 or not cache.resize(cache.capacity - unused_tokens):
+            raise RuntimeError(
+                f"Failed to release {unused_tokens} of the generation graph's KV slots "
+                f"for request {req.py_request_id}"
+            )
+
     def _undo_generation_step(self, req: LlmRequest) -> None:
         """Unwind per-step state a subclass keeps for `req`'s skipped generation step.
 

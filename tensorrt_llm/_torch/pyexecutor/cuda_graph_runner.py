@@ -365,6 +365,7 @@ class CUDAGraphRunnerConfig:
     # Write a replay's input ids and positions in one launch
     # (RuntimeHooks.stage_decode_inputs).
     stage_decode_inputs: bool = False
+    multistep_decode_graph: bool = False
     # Agree on a captured graph to replay in the attention-DP shape exchange
     # (RuntimeHooks.skip_adp_count_gather).
     skip_adp_count_gather: bool = False
@@ -444,6 +445,10 @@ class CUDAGraphRunner:
         self._mrope_dummy_rows: Optional[Tuple[int, int, int]] = None
 
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
+        self.last_multistep_replay_key: KeyType | None = None
+        self._multistep_chain = None
+        self._multistep_chain_signature: tuple | None = None
+        self._multistep_chain_key: KeyType | None = None
         # Graphs captured with a step-input pack's prologue, and that pack (step_inputs.capture_prologue).
         self._step_input_prologue_keys: Dict[KeyType, Any] = {}
         # Graphs captured with a copier's in-graph final flush prologue, and that copier
@@ -1499,7 +1504,9 @@ class CUDAGraphRunner:
             if self.is_warmup_only:
                 return output
 
-            graph = torch.cuda.CUDAGraph()
+            keep_graph = self._multistep_key_eligible(key)
+            graph = torch.cuda.CUDAGraph(
+                keep_graph=True) if keep_graph else torch.cuda.CUDAGraph()
             # Do not keep the eager result live from this runner across graph
             # setup/capture; release its reference before entering.
             output = None
@@ -1532,6 +1539,8 @@ class CUDAGraphRunner:
                 output = forward_fn(capture_inputs)
 
             try:
+                if keep_graph:
+                    graph.instantiate()
                 if len(HOSTFUNC_USER_DATA_HANDLES) > num_hostfuncs:
                     self._hostfunc_graph_keys.add(key)
                 if record_tensor_ptrs or _STRICT_BUFFER_CHECK:
@@ -1782,8 +1791,49 @@ class CUDAGraphRunner:
         if key in self._hostfunc_graph_keys:
             record_hostfunc_graph_replay()
         output_ref = self.graph_outputs[key]
+        if self.config.multistep_decode_graph:
+            self.last_multistep_replay_key = key if self._multistep_key_eligible(
+                key) else None
 
         return output_ref
+
+    def _multistep_key_eligible(self, key: KeyType) -> bool:
+        return (self.config.multistep_decode_graph and not self.config.use_mrope
+                and not self.config.enable_attention_dp and key.batch_size == 1
+                and key.draft_len > 0 and key.num_contexts == 0
+                and key.is_all_greedy_sample and not key.temperature_only
+                and key.ragged_verify_bucket is None and not key.use_lora_graph)
+
+    def prepare_multistep_chain(self, inputs, outputs, refresh, tensors,
+                                followups: int):
+        """Prepare a bounded chain for the last replay without launching additional work."""
+        from ..speculative.dspark_decode_graph import DSparkDecodeGraph
+
+        key = self.last_multistep_replay_key
+        if (key is None or key not in self.graphs
+                or key in self._hostfunc_graph_keys
+                or key in self._step_input_prologue_keys
+                or key in self._prologue_copiers):
+            return None
+        signature = (key, followups, *(tensor.data_ptr() for tensor in tensors))
+        if signature != self._multistep_chain_signature:
+            self._close_multistep_chain()
+            self._multistep_chain_signature = signature
+            self._multistep_chain_key = key
+            try:
+                self._multistep_chain = DSparkDecodeGraph(
+                    self.graphs[key], inputs, outputs, refresh, followups)
+            except (AttributeError, RuntimeError, ValueError) as error:
+                logger.warning(
+                    f"DSpark multi-step CUDA graph unavailable: {error}")
+        return self._multistep_chain
+
+    def _close_multistep_chain(self) -> None:
+        if self._multistep_chain is not None:
+            self._multistep_chain.close()
+        self._multistep_chain = None
+        self._multistep_chain_signature = None
+        self._multistep_chain_key = None
 
     def _max_padded_batch_size(self) -> int:
         """Largest padded batch size ``_get_padded_batch`` may choose.
@@ -2422,6 +2472,12 @@ class CUDAGraphRunner:
 
     def retire_graphs(self, matches: Callable[[KeyType], bool]) -> None:
         """Retire selected captures after their last replay has completed."""
+        if self._multistep_chain_key is not None and matches(
+                self._multistep_chain_key):
+            self._close_multistep_chain()
+        if self.last_multistep_replay_key is not None and matches(
+                self.last_multistep_replay_key):
+            self.last_multistep_replay_key = None
         for key in tuple(self.graphs):
             if not matches(key):
                 continue
@@ -2456,6 +2512,8 @@ class CUDAGraphRunner:
 
     def clear(self, *, release_nccl_window_owners: bool = True):
         """Releases all captured graphs and the associated memory pool."""
+        self._close_multistep_chain()
+        self.last_multistep_replay_key = None
         graph_pool = self.memory_pool
         # PrimTS scratch was allocated before capture and can still be in use
         # by asynchronously queued replays.

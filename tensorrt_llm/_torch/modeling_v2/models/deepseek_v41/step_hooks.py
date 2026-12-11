@@ -24,8 +24,10 @@ and with one-model speculative decoding (DSpark) also
 from __future__ import annotations
 
 import dataclasses
+import os
 
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+from tensorrt_llm._utils import get_sm_version
 
 STEP_HOOKS = RuntimeHooks(
     stage_decode_inputs=True,
@@ -42,4 +44,13 @@ SPEC_STEP_HOOKS = dataclasses.replace(
 
 def step_hooks(spec_config) -> RuntimeHooks:
     """The built-in model's hooks for a model whose speculative config is ``spec_config`` (None: no speculation)."""
+    if (
+        spec_config is not None
+        and spec_config.spec_dec_mode.is_dspark()
+        and os.environ.get("TRTLLM_DSPARK_MULTISTEP_GRAPH", "0") == "1"
+        and get_sm_version() == 103
+    ):
+        return dataclasses.replace(
+            SPEC_STEP_HOOKS, steady_decode_prepare=True, multistep_decode_graph=True
+        )
     return SPEC_STEP_HOOKS if spec_config is not None else STEP_HOOKS
