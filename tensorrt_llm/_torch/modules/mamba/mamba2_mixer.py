@@ -640,15 +640,28 @@ class Mamba2Mixer(nn.Module):
             ssm_states[state_indices_p] = current_ssm_states
 
         if num_decodes > 0:
-            is_target_verify = attn_metadata.kv_cache_manager.is_speculative(
-            ) and spec_metadata is not None
+            kv_cache_manager = attn_metadata.kv_cache_manager
+            is_speculative_fn = getattr(kv_cache_manager, "is_speculative",
+                                        None)
+            is_speculative = (spec_metadata is not None
+                              and is_speculative_fn is not None
+                              and bool(is_speculative_fn()))
+            get_replay_meta = (getattr(kv_cache_manager,
+                                       "get_replay_state_update_metadata", None)
+                               if is_speculative else None)
+            replay_metadata = (get_replay_meta()
+                               if get_replay_meta is not None else None)
+            # Width-1 decode (runtime_draft_len == 0) has no draft tokens to
+            # reject, so non-replay speculative paths update state in place
+            # instead of staging into intermediate scratch.
+            is_target_verify = (is_speculative and spec_metadata is not None
+                                and (spec_metadata.runtime_draft_len > 0
+                                     or replay_metadata is not None))
             if is_target_verify:
                 # Speculative decoding only supported with Python path
                 assert layer_cache is not None, \
                     "Speculative decoding requires Python MambaCacheManager"
                 intermediate_conv_states = layer_cache.intermediate_conv_window
-                replay_metadata = (attn_metadata.kv_cache_manager.
-                                   get_replay_state_update_metadata())
                 use_replay = replay_metadata is not None
                 draft_token_num = spec_metadata.runtime_draft_len + 1
                 if use_replay:
@@ -833,9 +846,12 @@ class Mamba2Mixer(nn.Module):
                     )
                 elif (self._use_mtp_custom_op and not use_stochastic_rounding
                       and intermediate_ssm_states is not None
-                      and draft_token_num == intermediate_ssm_states.shape[1]):
+                      and draft_token_num == intermediate_ssm_states.shape[1]
+                      and intermediate_ssm_states.numel() <= torch.iinfo(
+                          torch.int32).max):
                     # Upstream TRT-LLM CUDA custom op for MTP SSM cache update.
-                    # Does not support stochastic rounding or shortened drafts.
+                    # Does not support stochastic rounding, shortened drafts, or
+                    # >int32 intermediate element counts (32-bit kernel offset).
                     # CUDA kernel requires contiguous dense inputs.
                     x_d_4d = x_d_4d.contiguous()
                     B_d_4d = B_d_4d.contiguous()
@@ -861,6 +877,16 @@ class Mamba2Mixer(nn.Module):
                         retrieve_parent_token=retrieve_parent_token,
                     )
                 else:
+                    if (self._use_mtp_custom_op and not use_stochastic_rounding
+                            and intermediate_ssm_states is not None):
+                        logger.info_once(
+                            "Falling back from TRTLLM_MAMBA2_MTP_USE_CUSTOM_OP=1 "
+                            "to selective_state_update "
+                            f"(draft_token_num={draft_token_num}, "
+                            f"cache_steps={intermediate_ssm_states.shape[1]}, "
+                            f"numel={intermediate_ssm_states.numel()}).",
+                            key="mamba2_mtp_custom_op_fallback",
+                        )
                     # Triton kernel + flashinfer need contiguous for alignment.
                     x_d_4d = x_d_4d.contiguous()
                     B_d_4d = B_d_4d.contiguous()

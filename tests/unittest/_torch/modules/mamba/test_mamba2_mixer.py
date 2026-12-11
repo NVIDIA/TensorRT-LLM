@@ -228,7 +228,8 @@ def test_mamba2_speculative_verify_banked_shortened_draft(
     custom_op_calls: list[int] = []
 
     def spy_ssu(*args: object, **kwargs: object):
-        seen_cache_steps.append(int(kwargs["cache_steps"]))
+        if "cache_steps" in kwargs:
+            seen_cache_steps.append(int(kwargs["cache_steps"]))
         return ssu_impl(*args, **kwargs)
 
     monkeypatch.setattr(mixer, "selective_state_update_func", spy_ssu)
@@ -321,7 +322,7 @@ def test_mamba2_speculative_verify_banked_shortened_draft(
     before_conv = intermediate_conv.clone()
     assert not torch.equal(before_ssm[:max_batch], torch.full_like(before_ssm[:max_batch], -9.0))
 
-    # Microbatch 1: fixed MTP2 (width=3) or shortened draft (width=1 or 2) writes bank 1 (rows 2..3).
+    # Microbatch 1: fixed MTP2 (width=3), shortened draft1 (width=2), or width-1 (draft0).
     mb1_width = mb1_draft_len + 1
     zxbcdt_mb1 = torch.randn(
         max_batch * mb1_width, _D_IN_PROJ, generator=gen, device="cuda", dtype=torch.bfloat16
@@ -330,15 +331,52 @@ def test_mamba2_speculative_verify_banked_shortened_draft(
     mb1_init_ssm = ssm_state.clone()
     out_mb1 = run_verify(1, [2, 3], mb1_draft_len, zxbcdt_mb1.clone())
 
+    # Pending bank 0 states must stay bitwise intact after bank 1 runs.
+    assert torch.equal(intermediate_ssm[:max_batch], before_ssm[:max_batch])
+    assert torch.equal(intermediate_conv[:max_batch], before_conv[:max_batch])
+
+    if mb1_draft_len == 0:
+        # Width-1 decode has no draft tokens to reject: it updates slots [2, 3] in place
+        # without touching bank 0 or bank 1 scratch buffers or slots [0, 1].
+        assert seen_cache_steps == [storage_steps]
+        assert torch.equal(intermediate_ssm, before_ssm)
+        assert torch.equal(intermediate_conv, before_conv)
+        assert torch.equal(ssm_state[:2], mb1_init_ssm[:2])
+        assert torch.equal(conv_state[:2], mb1_init_conv[:2])
+        assert not torch.equal(ssm_state[2:4], mb1_init_ssm[2:4])
+        assert not torch.equal(conv_state[2:4], mb1_init_conv[2:4])
+
+        # Matches standalone non-speculative single-token decode on slots [2, 3].
+        ref_conv = mb1_init_conv.clone()
+        ref_ssm = mb1_init_ssm.clone()
+        ref_cache = SimpleNamespace(conv=ref_conv, temporal=ref_ssm)
+        ref_meta = SimpleNamespace(
+            num_contexts=0,
+            seq_lens=torch.ones(max_batch, dtype=torch.int32),
+            num_ctx_tokens=0,
+            num_tokens=max_batch,
+            kv_cache_manager=SimpleNamespace(
+                mamba_layer_cache=lambda layer_idx: ref_cache,
+                is_speculative=lambda: False,
+            ),
+            mamba_metadata=SimpleNamespace(
+                state_indices=torch.tensor([2, 3], dtype=torch.int32, device="cuda")
+            ),
+        )
+        ref_out = torch.empty(max_batch, _D_INNER, dtype=torch.bfloat16, device="cuda")
+        mixer.forward_core(zxbcdt_mb1.clone(), ref_meta, ref_meta.mamba_metadata, None, ref_out)
+        torch.cuda.synchronize()
+        assert torch.equal(out_mb1, ref_out)
+        assert torch.equal(ssm_state, ref_ssm)
+        assert torch.equal(conv_state, ref_conv)
+        return
+
     if use_mtp_custom_op:
         # Full-width microbatch 0 uses the custom op; shortened microbatch 1 falls back to ssu_func.
         assert custom_op_calls == [storage_steps]
         assert seen_cache_steps == [storage_steps]
     else:
         assert seen_cache_steps == [storage_steps, storage_steps]
-    # Pending bank 0 states must stay bitwise intact after bank 1 verifies.
-    assert torch.equal(intermediate_ssm[:max_batch], before_ssm[:max_batch])
-    assert torch.equal(intermediate_conv[:max_batch], before_conv[:max_batch])
     # Only steps [0, mb1_width) of bank 1 may change.
     changed_ssm = (intermediate_ssm != before_ssm).flatten(2).any(dim=2)
     changed_conv = (intermediate_conv != before_conv).flatten(2).any(dim=2)
@@ -371,3 +409,80 @@ def test_mamba2_speculative_verify_banked_shortened_draft(
     if use_mtp_custom_op:
         assert custom_op_calls == [storage_steps]
         assert seen_cache_steps == [storage_steps, storage_steps]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_mamba2_mtp_custom_op_falls_back_when_intermediate_exceeds_int32_numel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full-width custom op must fall back when banked scratch numel exceeds int32."""
+    mixer = _make_decode_mixer()
+    mixer._use_mtp_custom_op = True
+    width = 3
+    max_batch, slots = 2, 4
+    gen = torch.Generator(device="cuda").manual_seed(23)
+    conv_state = torch.randn(
+        slots, _CONV_DIM, _D_CONV - 1, generator=gen, device="cuda", dtype=torch.bfloat16
+    )
+    ssm_state = torch.randn(
+        slots, _HEADS, _HEAD_DIM, _D_STATE, generator=gen, device="cuda", dtype=torch.bfloat16
+    )
+    # Zero-stride expanded view simulates >2^31-1 elements without allocating GiBs on GPU.
+    base_ssm = torch.zeros(
+        (1, width, _HEADS, _HEAD_DIM, _D_STATE), device="cuda", dtype=torch.bfloat16
+    )
+    huge_rows = (torch.iinfo(torch.int32).max // base_ssm.numel()) + 2
+    huge_inter_ssm = base_ssm.expand(huge_rows, width, _HEADS, _HEAD_DIM, _D_STATE)
+    assert huge_inter_ssm.numel() > torch.iinfo(torch.int32).max
+    inter_conv = torch.zeros(
+        (max_batch, width, _CONV_DIM, _D_CONV - 1), device="cuda", dtype=torch.bfloat16
+    )
+
+    custom_op_called = False
+    ssu_called = False
+
+    def fail_custom_op(*args: object, **kwargs: object):
+        nonlocal custom_op_called
+        custom_op_called = True
+        raise AssertionError("custom op must not run when intermediate_ssm numel > int32 max")
+
+    def fake_ssu(*args: object, **kwargs: object):
+        nonlocal ssu_called
+        ssu_called = True
+        return kwargs["out"]
+
+    monkeypatch.setattr(
+        mamba2_mixer_mod, "selective_state_update_mtp_ssm_cache_trtllm", fail_custom_op
+    )
+    monkeypatch.setattr(mixer, "selective_state_update_func", fake_ssu)
+
+    cur_cache = SimpleNamespace(
+        conv=conv_state,
+        temporal=ssm_state,
+        intermediate_conv_window=inter_conv,
+        intermediate_ssm=huge_inter_ssm,
+    )
+    metadata = SimpleNamespace(
+        num_contexts=0,
+        seq_lens=torch.full((max_batch,), width, dtype=torch.int32),
+        num_ctx_tokens=0,
+        num_tokens=max_batch * width,
+        kv_cache_manager=SimpleNamespace(
+            mamba_layer_cache=lambda layer_idx: cur_cache,
+            is_speculative=lambda: True,
+            get_replay_state_update_metadata=lambda: None,
+            intermediate_state_indices=torch.arange(max_batch, dtype=torch.int32, device="cuda"),
+        ),
+        mamba_metadata=SimpleNamespace(
+            state_indices=torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        ),
+    )
+    spec_metadata = SimpleNamespace(runtime_draft_len=width - 1, is_spec_dec_dynamic_tree=False)
+    zxbcdt = torch.randn(
+        max_batch * width, _D_IN_PROJ, generator=gen, device="cuda", dtype=torch.bfloat16
+    )
+    out = torch.empty(max_batch * width, _D_INNER, dtype=torch.bfloat16, device="cuda")
+    mixer.forward_core(zxbcdt, metadata, metadata.mamba_metadata, spec_metadata, out)
+    torch.cuda.synchronize()
+    assert not custom_op_called
+    assert ssu_called

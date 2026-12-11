@@ -9779,7 +9779,7 @@ class PyExecutor:
             self, scheduled_batch: ScheduledRequests) -> bool:
         """Whether this non-last PP microbatch wrote decode states to scratch."""
         return (self._has_pp_speculative_mamba_commit
-                and self.enable_spec_decode
+                and self.enable_spec_decode and self.runtime_draft_len > 0
                 and bool(scheduled_batch.generation_requests))
 
     def _commit_pp_mamba_speculative_states(
@@ -10055,6 +10055,17 @@ class PyExecutor:
                          or not self.disable_overlap_scheduler))):
                 raise ValueError(
                     "A DeepSeek-V4.1 DSpark context worker cannot run decode. "
+                    "Send generation requests through the disaggregated server."
+                )
+
+        if getattr(self.kv_cache_manager, "requires_context_only_requests",
+                   False) is True:
+            if (request.is_generation_only_request
+                    or (not request.is_context_only_request
+                        and request.max_new_tokens > 1)):
+                raise ValueError(
+                    "A disaggregated context worker with non-last PP "
+                    "speculative Mamba2 state cannot run multi-step decode. "
                     "Send generation requests through the disaggregated server."
                 )
 

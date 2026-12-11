@@ -6424,7 +6424,8 @@ def test_pp_mamba_width_one_draft_len_schedule_commit(monkeypatch: pytest.Monkey
     ctx_only_batch.context_requests_last_chunk = [types.SimpleNamespace(py_request_id=12)]
 
     # batch_size=2 exceeds draft_len_schedule={1: 2}, selecting runtime_draft_len == 0 while
-    # one-model speculative decoding remains enabled (mamba2_mixer writes slot 0 into scratch).
+    # one-model speculative decoding remains enabled: width-1 decode updates state in place,
+    # so neither non-last PP deferred commit nor skip_drafting() state promotion should run.
     runtime_draft_len = resolve_draft_len(spec_cfg, gen_batch, max_draft_len=2, static_draft_len=2)
     assert runtime_draft_len == 0
 
@@ -6444,15 +6445,11 @@ def test_pp_mamba_width_one_draft_len_schedule_commit(monkeypatch: pytest.Monkey
         ),
         execution_stream=MagicMock(),
     )
-    assert exe._needs_pp_mamba_speculative_commit(gen_batch) is True
-    assert exe._needs_pp_mamba_speculative_commit(ctx_only_batch) is False
-    exe.enable_spec_decode = False
     assert exe._needs_pp_mamba_speculative_commit(gen_batch) is False
-    exe.enable_spec_decode = True
+    assert exe._needs_pp_mamba_speculative_commit(ctx_only_batch) is False
 
     # Last PP stage (and PP=1) runs skip_drafting() when runtime_draft_len == 0: it returns
-    # new_tokens_lens == [1, 1] and invokes update_mamba_states() because
-    # commits_every_generation_step is True for non-context-only banked Mamba2State.
+    # new_tokens_lens == [1, 1] and leaves state slots untouched (already updated in place).
     last_mgr = object.__new__(MambaHybridCacheManagerV2)
     last_mgr.local_num_mamba_layers = 1
     last_mgr.spec_config = spec_cfg
@@ -6472,7 +6469,7 @@ def test_pp_mamba_width_one_draft_len_schedule_commit(monkeypatch: pytest.Monkey
         slot_capacity=4,
         spec_config=spec_cfg,
     )
-    assert last_mgr.commits_every_generation_step is True
+    assert last_mgr.commits_every_generation_step is False
     last_stage_updates: list[list[int]] = []
     last_mgr.update_mamba_states = lambda *, attn_metadata, num_accepted_tokens, state_indices: (
         last_stage_updates.append(num_accepted_tokens.tolist())
@@ -6508,9 +6505,10 @@ def test_pp_mamba_width_one_draft_len_schedule_commit(monkeypatch: pytest.Monkey
         draft_model=None,
     )
     assert skip_out["new_tokens_lens"].tolist() == [1, 1]
-    assert last_stage_updates == [[1, 1]]
+    assert last_stage_updates == []
 
-    # Non-last PP stage receives host.new_tokens_lens == [1, 1] and commits slot 0.
+    # Width-1 microbatch skips deferred PP commit; a drafted microbatch (runtime_draft_len > 0)
+    # sets needs_pp_mamba_speculative_commit=True and commits its bank on acceptance.
     sample_state = SampleStateSpec(
         requests=[req_a, req_b],
         host=types.SimpleNamespace(new_tokens_lens=skip_out["new_tokens_lens"]),
@@ -6524,7 +6522,27 @@ def test_pp_mamba_width_one_draft_len_schedule_commit(monkeypatch: pytest.Monkey
             needs_pp_mamba_speculative_commit=exe._needs_pp_mamba_speculative_commit(gen_batch),
         )
     )
-    assert commit_calls == [(0, [req_a, req_b], [1, 1])]
+    assert commit_calls == []
+
+    exe.runtime_draft_len = 2
+    assert exe._needs_pp_mamba_speculative_commit(gen_batch) is True
+    assert exe._needs_pp_mamba_speculative_commit(ctx_only_batch) is False
+    exe.enable_spec_decode = False
+    assert exe._needs_pp_mamba_speculative_commit(gen_batch) is False
+    exe.enable_spec_decode = True
+    exe._commit_pp_mamba_speculative_states(
+        BatchStatePP(
+            scheduled_requests=gen_batch,
+            sample_state=SampleStateSpec(
+                requests=[req_a, req_b],
+                host=types.SimpleNamespace(new_tokens_lens=torch.tensor([2, 1], dtype=torch.int32)),
+                runtime_draft_len=2,
+            ),
+            microbatch_id=1,
+            needs_pp_mamba_speculative_commit=exe._needs_pp_mamba_speculative_commit(gen_batch),
+        )
+    )
+    assert commit_calls == [(1, [req_a, req_b], [2, 1])]
 
 
 def test_pp_mamba_rebalance_synchronizes_execution_stream_before_rebalance(
@@ -6570,6 +6588,130 @@ def test_pp_mamba_rebalance_synchronizes_execution_stream_before_rebalance(
     exe._maybe_finish_pp_rebalance()
     assert events == ["current_stream.sync", "rebalance"]
     assert exe._pp_rebalance_drain_iters is None
+
+
+def test_pp_mamba_skips_single_token_context_graph_promotion() -> None:
+    """PP>1 with banked speculative Mamba state must not promote 1-token contexts into decode graphs."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
+
+    def _make_req(rid: int, *, is_context: bool) -> types.SimpleNamespace:
+        return make_llm_request_stub(
+            py_request_id=rid,
+            context_chunk_size=1 if is_context else 0,
+            context_remaining_length=1 if is_context else 0,
+            context_current_position=3 if is_context else 4,
+            py_prompt_len=4,
+            py_beam_width=1,
+            py_draft_tokens=[],
+            is_context_only_request=False,
+            is_generation_only_request=False,
+            py_disaggregated_params=None,
+            py_mm_encoder_event=None,
+            py_multimodal_data=None,
+        )
+
+    batch = ScheduledRequests()
+    ctx_req = _make_req(10, is_context=True)
+    gen_req = _make_req(11, is_context=False)
+    batch.context_requests_last_chunk = [ctx_req]
+    batch.generation_requests = [gen_req]
+
+    def _make_capture(pp_size: int, rank: int) -> DecoderCudaGraphs:
+        cap = DecoderCudaGraphs.__new__(DecoderCudaGraphs)
+        cap._config = types.SimpleNamespace(
+            spec_config=MTPDecodingConfig(max_draft_len=2),
+            max_beam_width=1,
+        )
+        cap.cuda_graph_runner = types.SimpleNamespace(enabled=True)
+        cap._context_promotion_supported = True
+        cap._model_uses_ple_recurrent_state = False
+        cap._model_resets_recurrent_state_in_context = False
+        cap.mapping = Mapping(world_size=pp_size, rank=rank, tp_size=1, pp_size=pp_size)
+        return cap
+
+    banked_mgr = types.SimpleNamespace(
+        uses_pp_speculative_state_banks=True,
+        supports_pp_speculative_state_commit=True,
+    )
+    plain_mgr = types.SimpleNamespace(
+        uses_pp_speculative_state_banks=False,
+        supports_pp_speculative_state_commit=False,
+    )
+
+    # PP>1 + banked speculative Mamba skips promotion on every rank when spec decode is enabled.
+    for rank in (0, 1):
+        out_batch, promoted = _make_capture(2, rank).promote_final_contexts(
+            batch,
+            banked_mgr,
+            enable_spec_decode=True,
+            runtime_draft_len=0,
+            ced_enabled=False,
+        )
+        assert out_batch is batch
+        assert promoted == frozenset()
+
+    # Non-banked PP>1 and PP=1 still allow zero-draft single-token context promotion.
+    promoted_batch_plain, promoted_plain = _make_capture(2, 0).promote_final_contexts(
+        batch,
+        plain_mgr,
+        enable_spec_decode=True,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+    assert promoted_plain == frozenset({10})
+    assert promoted_batch_plain.generation_requests == [ctx_req, gen_req]
+
+    promoted_batch_pp1, promoted_pp1 = _make_capture(1, 0).promote_final_contexts(
+        batch,
+        banked_mgr,
+        enable_spec_decode=True,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+    assert promoted_pp1 == frozenset({10})
+    assert promoted_batch_pp1.generation_requests == [ctx_req, gen_req]
+
+
+def test_pp_mamba_context_only_worker_rejects_multistep_decode_admission() -> None:
+    """Context-only PP Mamba workers omitting multi-bank commit must reject multi-step decode."""
+    exe = PyExecutor.__new__(PyExecutor)
+    exe.model_engine = types.SimpleNamespace(
+        _dspark_context_worker=False,
+        _dspark_confidence_enabled=False,
+    )
+    exe._decode_only = False
+    exe.kv_connector_manager = None
+    exe.kv_cache_transceiver = None
+    exe._is_kv_manager_v2 = False
+    exe.kv_cache_manager = types.SimpleNamespace(requires_context_only_requests=True)
+    exe._configure_csa2_remote_tail = lambda req: None
+    exe._validate_token_id_range = lambda req: None
+    exe._validate_embedding_bias = lambda req: None
+    exe.sampler = types.SimpleNamespace(validate_request=lambda req: None)
+    exe._validate_request_budget = lambda req: None
+
+    def _req(*, ctx_only: bool, gen_only: bool, max_new: int) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            raise_if_validation_failed=lambda: None,
+            is_context_only_request=ctx_only,
+            is_generation_only_request=gen_only,
+            max_new_tokens=max_new,
+            kv_cache_retention_config=None,
+            py_disaggregated_params=None,
+            sampling_config=None,
+            py_multimodal_data=None,
+            is_streaming=False,
+        )
+
+    # Pure disaggregated context requests and 1-token context-only completions are allowed.
+    exe._validate_request(_req(ctx_only=True, gen_only=False, max_new=64))
+    exe._validate_request(_req(ctx_only=False, gen_only=False, max_new=1))
+
+    # Direct multi-step CONTEXT_AND_GENERATION and GENERATION_ONLY requests are rejected.
+    with pytest.raises(ValueError, match="cannot run multi-step decode"):
+        exe._validate_request(_req(ctx_only=False, gen_only=False, max_new=4))
+    with pytest.raises(ValueError, match="cannot run multi-step decode"):
+        exe._validate_request(_req(ctx_only=False, gen_only=True, max_new=1))
 
 
 # -- first-token logprobs and logits transferred from prefill -----------------

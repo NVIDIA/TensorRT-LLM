@@ -254,6 +254,19 @@ class Mamba2State:
                 for bank in range(num_banks)
             )
             self._num_intermediate_banks = num_banks
+            if num_banks > 1:
+                bank_bytes = self.intermediate_ssm.nbytes + self.intermediate_conv.nbytes
+                logger.info(
+                    "Allocated %d PP speculative Mamba2 scratch banks on rank %d "
+                    "(%.2f MiB total for %d local Mamba layers, max_batch_size=%d, "
+                    "tokens_per_step=%d).",
+                    num_banks,
+                    context.mapping.rank,
+                    bank_bytes / (1024 * 1024),
+                    len(context.mamba_pp_layers),
+                    context.max_batch_size,
+                    tokens_per_step,
+                )
         self._seed_rank_offset = (
             context.mapping.tp_rank * 1_000_003
             + context.mapping.pp_rank * 1_000_033
@@ -299,9 +312,6 @@ class Mamba2State:
 
     def intermediate_indices_for_bank(self, bank_id: int) -> torch.Tensor:
         """Return the intermediate row indices belonging to microbatch ``bank_id``."""
-        if not self._bank_intermediate_indices:
-            assert self.intermediate_indices is not None
-            return self.intermediate_indices
         if not 0 <= bank_id < self._num_intermediate_banks:
             raise ValueError(
                 f"intermediate bank_id {bank_id} out of range [0, {self._num_intermediate_banks})"

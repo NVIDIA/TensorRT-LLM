@@ -8933,24 +8933,28 @@ def test_mamba2_state_pp_context_only_and_commits_every_step(
     assert ctx_mgr.supports_pp_speculative_state_commit is False
     assert ctx_mgr.uses_pp_speculative_state_banks is False
     assert ctx_mgr.commits_every_generation_step is False
+    assert ctx_mgr.requires_context_only_requests is True
 
-    # Non-context-only banked Mamba2State commits every generation step (PP=1 and PP>1),
-    # whereas ReplayHistory and non-speculative configs return False.
+    # Non-replay Mamba2State updates width-1 (runtime_draft_len == 0) decode steps
+    # in place, so commits_every_generation_step stays False across PP=1 and PP>1.
     for mapping in (
         Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         Mapping(world_size=2, rank=0, tp_size=1, pp_size=2),
         Mapping(world_size=2, rank=1, tp_size=1, pp_size=2),
     ):
         _, mgr, _, _ = _make_pp_mamba_state_manager(mapping=mapping, device="cpu")
-        assert mgr.commits_every_generation_step is True
+        assert mgr.commits_every_generation_step is False
+        assert mgr.requires_context_only_requests is False
 
     _, replay_mgr, _, _ = _make_pp_mamba_state_manager(mapping=pp0, device="cpu")
     replay_mgr._speculative_state = ReplayHistory(tokens_per_gen_step=3)
     assert replay_mgr.commits_every_generation_step is False
+    assert replay_mgr.requires_context_only_requests is False
 
     _, nospec_mgr, _, _ = _make_pp_mamba_state_manager(mapping=pp0, device="cpu")
     nospec_mgr.spec_config = None
     assert nospec_mgr.commits_every_generation_step is False
+    assert nospec_mgr.requires_context_only_requests is False
 
 
 @skip_no_cuda
@@ -8989,7 +8993,7 @@ def test_mamba2_state_pp_bank_promotion_cuda() -> None:
     nheads, dim, dstate = 2, 4, 4
     req_mb0_b = _register_pp_mamba_slot(mgr, 2, 1)
     req_mb1_b = _register_pp_mamba_slot(mgr, 3, 5)
-    for mb1_width, passed_cs in ((3, 3), (2, 2), (2, 3), (1, 1)):
+    for mb1_width, passed_cs in ((3, 3), (2, 2), (1, 1)):
         ssm.zero_()
         state.intermediate_ssm.fill_(-999.0)
         state.intermediate_conv.fill_(-888.0)

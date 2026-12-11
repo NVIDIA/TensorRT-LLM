@@ -1730,24 +1730,31 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             layout is not None and layout.is_context_only
         )
 
-    @property
-    @override
-    def commits_every_generation_step(self) -> bool:
-        """Whether draft-free generation steps still write to scratch and need commit.
-
-        Banked speculative Mamba state verifies width-1 (``runtime_draft_len == 0``)
-        decode steps into scratch slot 0 on the last PP stage (including PP=1), so
-        ``skip_drafting()`` must promote slot 0 via ``update_mamba_states()``.
-        """
-        return (
-            not self._is_context_only_layout()
-            and self.spec_config is not None
-            and self._banked_speculative_state() is not None
+    def _has_non_last_pp_mamba_layers(self) -> bool:
+        """Whether the global PP partition places any base Mamba layer before the last stage."""
+        layout = getattr(self, "_state_layout", None)
+        if layout is None or layout.mapping.pp_size <= 1:
+            return False
+        mapping = layout.mapping
+        mamba_mask = layout.layer_mask
+        total_layers = len(mamba_mask)
+        base_num_layers = (
+            sum(mapping.pp_partition)
+            if mapping.pp_partition is not None and total_layers > sum(mapping.pp_partition)
+            else total_layers
+        )
+        return any(
+            is_mamba and mapping.pp_rank_of_layer(layer_idx, base_num_layers) < mapping.pp_size - 1
+            for layer_idx, is_mamba in enumerate(mamba_mask[:base_num_layers])
         )
 
     @property
     def supports_pp_speculative_state_commit(self) -> bool:
-        """Whether this rank owns recurrent layers needing deferred non-last-PP commit."""
+        """Whether this rank's local Mamba state supports deferred PP commit.
+
+        Evaluates local layer/state eligibility only; the executor gates usage
+        on ``pp_size > 1`` and ``not mapping.is_last_pp_rank()``.
+        """
         return (
             not self._is_context_only_layout()
             and self.local_num_mamba_layers > 0
@@ -1769,20 +1776,21 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             or self._banked_speculative_state() is None
         ):
             return False
-        layout = getattr(self, "_state_layout", None)
-        if layout is None or layout.mapping.pp_size <= 1:
-            return False
-        mapping = layout.mapping
-        mamba_mask = layout.layer_mask
-        total_layers = len(mamba_mask)
-        base_num_layers = (
-            sum(mapping.pp_partition)
-            if mapping.pp_partition is not None and total_layers > sum(mapping.pp_partition)
-            else total_layers
-        )
-        return any(
-            is_mamba and mapping.pp_rank_of_layer(layer_idx, base_num_layers) < mapping.pp_size - 1
-            for layer_idx, is_mamba in enumerate(mamba_mask[:base_num_layers])
+        return self._has_non_last_pp_mamba_layers()
+
+    @property
+    def requires_context_only_requests(self) -> bool:
+        """Whether this context-only worker omits multi-bank PP Mamba commit state.
+
+        Non-last PP stages on disaggregated context workers keep a single scratch
+        bank and disable deferred commit, so admission must reject multi-step
+        decode requests before they can enter speculative verification.
+        """
+        return (
+            self._is_context_only_layout()
+            and self.spec_config is not None
+            and self._banked_speculative_state() is not None
+            and self._has_non_last_pp_mamba_layers()
         )
 
     def select_pp_speculative_bank(self, bank_id: int) -> None:
@@ -1844,7 +1852,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         accepted_t = torch.tensor(accepted_list, dtype=torch.int32, pin_memory=pin).to(
             device, non_blocking=True
         )
-        is_dummy = torch.zeros(len(src_rows), dtype=torch.bool, device=device)
         self._update_model_state(
             MambaAcceptanceBatch(
                 attention_metadata=None,
@@ -1854,7 +1861,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 accepted_positions=accepted_t - 1,
                 source_state_indices=src_state_indices,
                 destination_state_indices=dst_state_indices,
-                is_dummy_request=is_dummy,
+                is_dummy_request=None,
             )
         )
 
