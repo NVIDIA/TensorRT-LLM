@@ -1196,7 +1196,7 @@ def _logic_wan_block_ffn_residual_handoff(rank, world_size, *, layout):
         x_pre, residual = first(x, text, temb, cos, sin, defer_ffn_residual=True)
         handed_off = second(x_pre, text, temb, cos, sin, ffn_residual=residual)
     assert torch.equal(handed_off, reference), f"rank {rank}: handoff differs"
-    assert len(seen) == 4 and all(seen), f"rank {rank}: {seen}"
+    assert len(seen) == 4 and all(has_descale for _, has_descale in seen), f"rank {rank}: {seen}"
     assert {dtype for dtype, _ in seen} == {torch.float8_e4m3fn}, f"rank {rank}: {seen}"
 
 
