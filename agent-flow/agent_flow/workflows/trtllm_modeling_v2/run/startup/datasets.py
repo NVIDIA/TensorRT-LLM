@@ -192,12 +192,19 @@ def models_root(workspace: Path, root: str, benchmark: str, path: str) -> str:
     """A models root holding ``root``'s entries and the staged dataset; ``root`` if it has it.
 
     The tree's own tests read ``$LLM_MODELS_ROOT/datasets/<repo>``: where the cluster's root
-    lacks the dataset, a root of links to its entries, with the staged copy under
-    ``datasets/``, stands in for it.
+    lacks the dataset (or an explicit ``accuracy.dataset_path`` overrides a partial copy there),
+    a root of links to its entries, with the staged copy under ``datasets/``, stands in for it.
     """
     repo = KNOWN[benchmark]
-    if not root or not path or _holds_files(Path(root) / DIRNAME / repo):
+    if not root or not path:
         return root
+    in_root = Path(root) / DIRNAME / repo
+    try:
+        if _holds_files(in_root) and in_root.resolve() == Path(path).resolve():
+            return root
+    except OSError:
+        if _holds_files(in_root):
+            return root
     source = Path(root).resolve()
     root_id = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
     overlay = Path(workspace) / DIRNAME / "models_root" / root_id
@@ -218,8 +225,11 @@ def models_root(workspace: Path, root: str, benchmark: str, path: str) -> str:
         owner = datasets / repo.split("/")[0]
         owner.mkdir(exist_ok=True)
         link = owner / repo.split("/")[1]
+        wanted = Path(path)
+        if link.is_symlink() and link.resolve() != wanted.resolve():
+            link.unlink()
         if not link.exists():
-            link.symlink_to(Path(path))
+            link.symlink_to(wanted)
     except OSError:
         return root
     return str(overlay)

@@ -2570,6 +2570,26 @@ def test_build_case_forwards_model_name_to_external_reference_lookup_and_dataset
     )
     assert explicit["datasets"][0]["evaluator_kwargs"]["dataset_path"] == "/custom/mmlu"
 
+    # A host-local `accuracy.dataset_path` outside `LLM_MODELS_ROOT` for a known benchmark
+    # (`gsm8k`) is served through `staged_models_root_env` and omitted from `e2e_cases.yaml`.
+    local_spec = _spec(tmp_path, members=["tp1"])
+    local_spec["features"] = ["dflash"]
+    local_spec["accuracy"]["dataset_path"] = "/scratch/user/run/datasets/gsm8k"
+    local_data = _load(tmp_path, local_spec)
+    dflash_case = e2e.build_case(
+        _environment(),
+        local_data,
+        _test(local_data, "dflash", "e2e"),
+        "tp1",
+        ["dflash"],
+    )
+    by_name = {d["name"]: d for d in dflash_case["datasets"]}
+    assert "dataset_path" not in by_name["gsm8k"]["evaluator_kwargs"]
+    assert by_name["acceptance"]["workload"]["dataset"]["source"] == (
+        "${LLM_MODELS_ROOT}/datasets/openai/gsm8k"
+    )
+    assert by_name["acceptance"]["workload"]["dataset"]["config"] == "main"
+
 
 def test_named_serve_tests_use_unique_workdirs_and_apply_test_env(tmp_path: Path) -> None:
     from agent_flow.workflows.trtllm_modeling_v2.checks import gate_cli

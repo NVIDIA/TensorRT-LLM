@@ -345,12 +345,13 @@ def draft_layers(config: Mapping[str, Any]) -> int:
 
 
 def checkpoint_drafter(config: Mapping[str, Any]) -> tuple[str | None, int | None]:
-    """The drafter the checkpoint carries: ``("dspark" | "mtp", draft length)``, else ``(None, None)``.
+    """The drafter the checkpoint carries: ``("dspark" | "dflash" | "mtp", draft length)``, else ``(None, None)``.
 
     A DSpark drafter is named by ``dspark_*`` keys, or ships beside the weights in an
     ``mtp_config`` block with a Markov head (``markov_head_type``, as Inkling-2's
     ``mtp.safetensors``). Such a block verifies ``block_size`` tokens: the last accepted
-    token and ``block_size - 1`` drafts.
+    token and ``block_size - 1`` drafts. An embedded DFly/DFlash drafter is named by
+    ``dfly_num_hidden_layers`` (as in Hy4-Flash).
     """
     if any(str(k).startswith("dspark") for k in config):
         return "dspark", _positive(config.get("dspark_block_size")) or None
@@ -358,6 +359,9 @@ def checkpoint_drafter(config: Mapping[str, Any]) -> tuple[str | None, int | Non
     if isinstance(block, Mapping) and block.get("markov_head_type"):
         size = _positive(block.get("block_size"))
         return "dspark", size - 1 if size > 1 else None
+    dfly = _positive(config.get("dfly_num_hidden_layers"))
+    if dfly:
+        return "dflash", dfly
     layers = draft_layers(config)
     return ("mtp", layers) if layers else (None, None)
 
@@ -717,7 +721,9 @@ def derive_spec(
         spec["profile"] = {"default": spec.get("profile") or PROFILE_STANDARD, **chosen}
     # The chunk size is the chunked variant's, not core's.
     params = {k: v for k, v in goal.params.items() if not (chunked and k == "chunk_tokens")}
-    options = _llm_api_options(runtime, built, kv_dtype, params, snapshot, max_batch_size)
+    options = _llm_api_options(
+        runtime, built, kv_dtype, params, snapshot, max_batch_size, facts.config
+    )
     if facts.native_mistral:
         for settings in options.values():
             settings["checkpoint_format"] = "mistral"
@@ -780,6 +786,7 @@ def _llm_api_options(
     params: Mapping[str, Any],
     snapshot: int | None,
     max_batch_size: Any,
+    config: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Each unit's LLM-API options: the runtime switches, the KV cache, and its speculator.
 
@@ -820,6 +827,14 @@ def _llm_api_options(
             }
             if params.get("drafter"):
                 draft["speculative_model"] = str(params["drafter"])
+            elif unit == "dflash" and config:
+                if _positive(config.get("dfly_mask_token_id")):
+                    draft["mask_token_id"] = int(config["dfly_mask_token_id"])
+                layer_ids = config.get("dfly_target_kv_layers") or config.get(
+                    "dfly_target_index_layer"
+                )
+                if isinstance(layer_ids, list) and layer_ids:
+                    draft["target_layer_ids"] = [int(i) for i in layer_ids]
         options[unit] = {**base, **({"speculative_config": dict(draft)} if draft else {})}
     return options
 

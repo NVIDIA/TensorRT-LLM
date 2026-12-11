@@ -362,14 +362,24 @@ def _generate(spec: Mapping[str, Any], config: Mapping[str, Any], feature: str, 
     }
 
 
+def _under_models_root(path: str, root: str) -> bool:
+    return bool(root) and (path == root or path.startswith(root + "/"))
+
+
 def _benchmark(
-    spec: Mapping[str, Any], name: str, test: Test, *, model_name: str | None = None
+    spec: Mapping[str, Any], name: str, test: Test, *, root: str = "", model_name: str | None = None
 ) -> dict:
     """A benchmark dataset: its ``accuracy_core`` task, under the spec's protocol as ``test`` changes it."""
     accuracy = spec.get("accuracy") or {}
     kwargs = check_config.evaluator_kwargs(spec, test.evaluator_kwargs)
-    if accuracy.get("dataset_path") and "dataset_path" not in kwargs:
-        kwargs["dataset_path"] = str(accuracy["dataset_path"])
+    given_dataset = accuracy.get("dataset_path")
+    if given_dataset and "dataset_path" not in kwargs:
+        text_path = str(given_dataset)
+        # A known benchmark's host-local `accuracy.dataset_path` outside `LLM_MODELS_ROOT` is
+        # mounted at `$LLM_MODELS_ROOT/datasets/<repo>` by `staged_models_root_env` during the
+        # run; omitting it here keeps the committed `e2e_cases.yaml` free of host-local paths.
+        if not (name in DATASET_DIRS and root and not _under_models_root(text_path, root)):
+            kwargs["dataset_path"] = text_path
     disc = resolve_discriminators(accuracy, test.feature) or {}
     extra_spec = disc.get("extra_acc_spec")
     dataset = {
@@ -419,6 +429,17 @@ def _acceptance(
         }
         if known:
             dataset["source"] = next(iter(known.values()))
+        elif (
+            root
+            and benchmark in DATASET_DIRS
+            and accuracy.get("dataset_path")
+            and dataset.get("source") == str(accuracy["dataset_path"])
+            and not _under_models_root(str(dataset["source"]), root)
+        ):
+            dataset["source"] = f"{MODELS_ROOT_PREFIX}/{DATASET_DIRS[benchmark]}"
+            known_cfg = workload_io.KNOWN_DATASETS.get(benchmark) or {}
+            if dataset.get("config") is None and known_cfg.get("config") is not None:
+                dataset["config"] = known_cfg["config"]
         load["dataset"] = dataset
     return {
         "name": DATASET_ACCEPTANCE,
@@ -473,7 +494,7 @@ def build_case(
             bench = test.benchmarks[0] if test.benchmarks else DEFAULT_BENCHMARK
             datasets.append(_acceptance(spec, config, feature, features, root, benchmark=bench))
         else:
-            datasets.append(_benchmark(spec, name, test, model_name=model_name))
+            datasets.append(_benchmark(spec, name, test, root=root, model_name=model_name))
     _, size = parse_parallel_segment(member)
     case = {
         "id": case_id(feature, test.name, member),

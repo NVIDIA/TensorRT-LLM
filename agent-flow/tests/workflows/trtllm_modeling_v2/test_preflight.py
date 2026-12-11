@@ -270,6 +270,12 @@ def test_the_tree_tests_read_a_models_root_that_holds_the_staged_copy(tmp_path):
     assert (overlay / "datasets/openai/gsm8k/main").is_dir()
     # A root that holds it already is used as it is.
     assert datasets.models_root(tmp_path / "ws", str(overlay), "gsm8k", str(staged)) == str(overlay)
+    # An explicit staged path overrides an incomplete copy under root/datasets/.
+    incomplete = root / "datasets" / "openai" / "gsm8k"
+    incomplete.mkdir(parents=True)
+    (incomplete / "README.md").write_text("partial\n", encoding="utf-8")
+    rebuilt = Path(datasets.models_root(tmp_path / "ws2", str(root), "gsm8k", str(staged)))
+    assert rebuilt != root and (rebuilt / "datasets/openai/gsm8k").resolve() == staged.resolve()
 
 
 ANCHORS = tree_anchors.ANCHORS

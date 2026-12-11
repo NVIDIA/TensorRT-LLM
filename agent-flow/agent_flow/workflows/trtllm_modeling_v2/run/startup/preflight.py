@@ -329,6 +329,8 @@ def check_checkpoint_fit(task_data: Mapping[str, Any], world_size: int) -> None:
     drafter = checkpoint_drafter(config)[0]
     if "mtp" in features and drafter == "dspark":
         problems.append("the checkpoint's draft stages are a DSpark drafter: build dspark, not mtp")
+    elif "mtp" in features and drafter == "dflash":
+        problems.append("the checkpoint's draft stages are a DFlash drafter: build dflash, not mtp")
     if {"mtp", "dspark"} & set(features) and drafter is None:
         problems.append("a speculative unit asks for draft layers, and config.json states none")
     if "multimodal" in features and not {"vision_config", "audio_config"} & set(config):

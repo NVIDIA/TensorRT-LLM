@@ -478,3 +478,50 @@ def test_derive_copies_no_protocol_when_the_familys_tests_disagree_or_the_site_n
     spec_path = _derive(tmp_path, "tp1 -spec -multimodal", clean=True, defaults=site)
     accuracy = yaml.safe_load(spec_path.read_text())["accuracy"]
     assert accuracy["evaluator_kwargs"] == {"apply_chat_template": True}
+
+
+def test_derive_recognizes_embedded_dfly_drafter_in_composite_checkpoint(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import preflight
+
+    ckpt = tmp_path / "hy4f"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["HYV4FlashForConditionalGeneration"],
+                "model_type": "hy_v4_flash",
+                "dfly_num_hidden_layers": 5,
+                "dfly_mask_token_id": 120009,
+                "dfly_target_kv_layers": [25, 29, 33, 37, 41],
+                "text_config": {
+                    "num_hidden_layers": 42,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 32,
+                    "n_routed_experts": 512,
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    facts = derive.inspect_checkpoint(ckpt)
+    assert facts.speculator == "dflash" and facts.draft_len == 5
+    result = derive.derive_spec(
+        ckpt,
+        yaml.safe_load(_site(tmp_path).read_text()),
+        derive.parse_goal("tep4 model_key=tencent/Hy4-flash-FP8"),
+    )
+    assert result.spec["features"] == ["dflash"]
+    assert result.llm_api_options["dflash"]["speculative_config"] == {
+        "decoding_type": "DFlash",
+        "max_draft_len": 5,
+        "mask_token_id": 120009,
+        "target_layer_ids": [25, 29, 33, 37, 41],
+    }
+    task = {"checkpoint_path": str(ckpt), "parallel": "tep4"}
+    preflight.check_checkpoint_fit({**task, "features": ["dflash"]}, 4)
+    with pytest.raises(preflight.SpecInconsistencyError, match="build dflash, not mtp"):
+        preflight.check_checkpoint_fit({**task, "features": ["mtp"]}, 4)
