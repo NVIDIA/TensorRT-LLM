@@ -19,10 +19,13 @@
 #include "tensorrt_llm/kernels/csa2Indexer/csa2Indexer.h"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/zeros.h>
 #include <algorithm>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <torch/library.h>
 
@@ -112,6 +115,89 @@ void csa2BlockSelectSm103(at::Tensor const& logits, at::Tensor const& maxima, at
     }
     csa2::runBlockSelect(params, at::cuda::getCurrentCUDAStream(device.index()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void csa2CandBucketedTopkSm103(
+    at::Tensor const& logits, at::Tensor const& valid, at::Tensor const& visible, at::Tensor& output, bool enablePdl)
+{
+    TORCH_CHECK(logits.is_cuda() && logits.scalar_type() == at::kFloat && logits.dim() == 2 && logits.size(0) > 0
+            && logits.size(0) <= 16 && logits.size(1) > 0 && logits.size(1) <= csa2::kCandBucketedTopkMaxWidth
+            && logits.size(1) % 4 == 0 && logits.stride(1) == 1 && logits.stride(0) % 4 == 0
+            && isAlignedPtr(logits.data_ptr(), 16),
+        "csa2_cand_bucketed_topk_sm103: expected 16-B aligned FP32 logits [1..16, width <= 16384]");
+    auto const rows = logits.size(0);
+    auto const width = logits.size(1);
+    TORCH_CHECK(valid.device() == logits.device() && valid.scalar_type() == at::kBool && valid.dim() == 2
+            && valid.stride(1) == 1 && valid.size(0) == rows && valid.size(1) >= (width + 63) / 64,
+        "csa2_cand_bucketed_topk_sm103: expected bool page validity [rows, ceil(width / 64)]");
+    TORCH_CHECK(visible.device() == logits.device() && visible.scalar_type() == at::kInt && visible.is_contiguous()
+            && visible.numel() == rows,
+        "csa2_cand_bucketed_topk_sm103: expected contiguous int32 visibility [rows]");
+    TORCH_CHECK(output.device() == logits.device() && output.scalar_type() == at::kInt && output.dim() == 2
+            && output.size(0) == rows && output.size(1) > 0 && output.size(1) <= 2048 && output.stride(1) == 1
+            && (rows == 1 || output.stride(0) >= output.size(1)),
+        "csa2_cand_bucketed_topk_sm103: expected int32 output [rows, 1..2048]");
+    c10::cuda::CUDAGuard const guard(logits.device());
+    TORCH_CHECK(csa2::isSupported(), "csa2_cand_bucketed_topk_sm103 requires an SM103 GPU and sm_103a build");
+    csa2::runCandBucketedTopk(
+        {logits.data_ptr<float>(), valid.data_ptr<bool>(), visible.data_ptr<int32_t>(), output.data_ptr<int32_t>(),
+            logits.stride(0), valid.stride(0), output.stride(0), static_cast<int32_t>(rows),
+            static_cast<int32_t>(width), static_cast<int32_t>(output.size(1)), enablePdl},
+        at::cuda::getCurrentCUDAStream(logits.get_device()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+std::optional<at::Tensor> csa2SparsePagedMqaLogitsSm103(at::Tensor const& q, at::Tensor const& scales,
+    at::Tensor const& pages, at::Tensor const& weights, at::Tensor const& schedule, int64_t blocks, bool enablePdl)
+{
+    TORCH_CHECK(q.is_cuda(), "csa2_fp4_paged_sparse_mqa_logits_sm103 requires CUDA inputs");
+    c10::cuda::CUDAGuard const guard(q.device());
+    if (!csa2::sparsePagedMqaSupported())
+    {
+        return std::nullopt;
+    }
+
+    TORCH_CHECK(q.dim() == 3 && q.size(0) >= 1024 && q.size(0) <= 8192 && q.size(1) == 32 && q.size(2) == 64
+            && q.is_contiguous() && q.scalar_type() == at::kChar && isAlignedPtr(q.data_ptr(), 16),
+        "csa2_fp4_paged_sparse_mqa_logits_sm103: expected aligned packed FP4 queries [1024..8192, 32, 64]");
+    auto const rows = q.size(0);
+    TORCH_CHECK(scales.device() == q.device() && scales.scalar_type() == at::kInt && scales.is_contiguous()
+            && scales.dim() == 2 && scales.size(0) == rows && scales.size(1) == 32
+            && isAlignedPtr(scales.data_ptr(), 16),
+        "csa2_fp4_paged_sparse_mqa_logits_sm103: expected aligned contiguous int32 query scales [rows, 32]");
+    TORCH_CHECK(pages.device() == q.device() && pages.scalar_type() == at::kByte && pages.dim() == 4
+            && pages.size(0) > 0 && pages.size(1) == 64 && pages.size(2) == 1 && pages.size(3) == 68
+            && pages.stride(1) == 68 && pages.stride(3) == 1 && pages.stride(0) >= 64 * 68
+            && pages.stride(0) <= std::numeric_limits<int32_t>::max() && pages.stride(0) % 16 == 0
+            && isAlignedPtr(pages.data_ptr(), 16),
+        "csa2_fp4_paged_sparse_mqa_logits_sm103: expected aligned native byte pages [pages, 64, 1, 68]");
+    TORCH_CHECK(weights.device() == q.device() && weights.scalar_type() == at::kBFloat16 && weights.dim() == 2
+            && weights.size(0) == rows && weights.size(1) == 32 && weights.stride(1) == 1 && weights.stride(0) % 8 == 0
+            && isAlignedPtr(weights.data_ptr(), 16),
+        "csa2_fp4_paged_sparse_mqa_logits_sm103: expected aligned BF16 weights [rows, 32]");
+    TORCH_CHECK(blocks > 0 && blocks <= 2048 && blocks % 4 == 0,
+        "csa2_fp4_paged_sparse_mqa_logits_sm103: expected 1..2048 sparse blocks, in multiples of four");
+    // DeepGEMM's metadata allocation, whose schedule was built with 152 SMs and 640-token splits.
+    auto const maxSplits = rows * ((blocks + 79) / 80);
+    auto const maxEntries
+        = ((maxSplits + csa2::kSparsePagedMqaSms - 1) / csa2::kSparsePagedMqaSms) * csa2::kSparsePagedMqaSms;
+    TORCH_CHECK(schedule.device() == q.device() && schedule.scalar_type() == at::kByte && schedule.dim() == 1
+            && schedule.is_contiguous() && isAlignedPtr(schedule.data_ptr(), 16)
+            && schedule.numel() == 16 + maxSplits * (16 + 80 * 8) + maxEntries * 16,
+        "csa2_fp4_paged_sparse_mqa_logits_sm103: expected matching DeepGEMM paged schedule");
+    auto const width = blocks * 8;
+    auto const stride = (width + 511) / 512 * 512;
+    auto logits = at::empty({rows, stride}, q.options().dtype(at::kBFloat16));
+    auto counter = at::zeros({1}, q.options().dtype(at::kInt));
+    csa2::runSparsePagedMqa(
+        {static_cast<uint8_t const*>(q.data_ptr()), scales.data_ptr<int32_t>(),
+            static_cast<uint16_t const*>(weights.data_ptr()), pages.data_ptr<uint8_t>(), schedule.data_ptr<uint8_t>(),
+            static_cast<uint16_t*>(logits.data_ptr()), static_cast<uint32_t*>(counter.data_ptr()),
+            static_cast<int32_t>(rows), static_cast<int32_t>(stride), static_cast<int32_t>(pages.stride(0)),
+            weights.stride(0), enablePdl},
+        at::cuda::getCurrentCUDAStream(q.get_device()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return logits.narrow(1, 0, width);
 }
 
 void csa2SparseTopkBlocksSm103(at::Tensor const& logits, at::Tensor const& counts, at::Tensor const& sparseBlocks,
@@ -619,6 +705,12 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "csa2_block_select_sm103(Tensor logits, Tensor maxima, Tensor valid, Tensor visible, Tensor(a!) output, "
         "Tensor(b!)? published, Tensor(c!)? sparse_ids, Tensor(d!)? sparse_counts, bool enable_pdl) -> ()");
     m.def(
+        "csa2_cand_bucketed_topk_sm103(Tensor logits, Tensor valid, Tensor visible, Tensor(a!) output, "
+        "bool enable_pdl) -> ()");
+    m.def(
+        "csa2_fp4_paged_sparse_mqa_logits_sm103(Tensor q, Tensor scales, Tensor pages, Tensor weights, "
+        "Tensor schedule, int blocks, bool enable_pdl) -> Tensor?");
+    m.def(
         "csa2_sparse_topk_blocks_sm103(Tensor logits, Tensor counts, Tensor sparse_blocks, Tensor(a!) output, "
         "bool enable_pdl) -> ()");
     m.def(
@@ -650,6 +742,8 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
 {
     m.impl("csa2_block_select_sm103", &tensorrt_llm::torch_ext::csa2BlockSelectSm103);
+    m.impl("csa2_cand_bucketed_topk_sm103", &tensorrt_llm::torch_ext::csa2CandBucketedTopkSm103);
+    m.impl("csa2_fp4_paged_sparse_mqa_logits_sm103", &tensorrt_llm::torch_ext::csa2SparsePagedMqaLogitsSm103);
     m.impl("csa2_sparse_topk_blocks_sm103", &tensorrt_llm::torch_ext::csa2SparseTopkBlocksSm103);
     m.impl("csa2_mapped_radix_topk_sm103", &tensorrt_llm::torch_ext::csa2MappedRadixTopkSm103);
     m.impl("csa2_pre_mqa_metadata_sm103", &tensorrt_llm::torch_ext::csa2PreMqaMetadataSm103);

@@ -69,6 +69,50 @@ struct BlockSelectParams
 //! Select exact FP32 positions with optional 8-position candidate publication on SM103.
 void runBlockSelect(BlockSelectParams const& params, cudaStream_t stream);
 
+constexpr int kCandBucketedTopkMaxWidth = 16384;
+
+struct CandBucketedTopkParams
+{
+    float const* logits;
+    bool const* validPages;
+    int32_t const* visible;
+    int32_t* out;
+    int64_t logitStride;
+    int64_t validStride;
+    int64_t outStride;
+    int32_t rows;
+    int32_t width;
+    int32_t topK;
+    bool enablePdl;
+};
+
+//! Select exact FP32 Top-K over backed, visible columns, in ascending column order.
+void runCandBucketedTopk(CandBucketedTopkParams const& params, cudaStream_t stream);
+
+constexpr int kSparsePagedMqaSms = 152;
+
+struct SparsePagedMqaParams
+{
+    uint8_t const* q;
+    int32_t const* scales;
+    uint16_t const* weights;
+    uint8_t const* pages;
+    uint8_t const* schedule;
+    uint16_t* logits;
+    uint32_t* tailCursor;
+    int32_t rows;
+    int32_t logitsStride;
+    int32_t pageStride;
+    int64_t weightStride;
+    bool enablePdl;
+};
+
+//! Whether this SM103 build includes the DeepGEMM-based AOT paged scorer.
+bool sparsePagedMqaSupported();
+
+//! Score an existing DeepGEMM schedule without changing the MMA or reduction.
+void runSparsePagedMqa(SparsePagedMqaParams const& params, cudaStream_t stream);
+
 struct SparseTopkBlocksParams
 {
     uint16_t const* logits{nullptr};      //!< BF16 [rows, 16384], 32-B aligned, stride % 16 == 0.

@@ -467,6 +467,10 @@ def fused_decode_select_(
         or page_rows % 4 != 0
     ):
         raise ValueError("CSA2 fused decode selection: int32 output/visible, bool page rows")
+    from ....kernels.blackwell.paged_mqa_logits.cand_bucketed_topk import try_cand_bucketed_topk_
+
+    if try_cand_bucketed_topk_(logits, valid, visible, output, page_rows):
+        return output
     cluster, per_thread = plan(cols)
     use_pdl = get_env_enable_pdl()
 

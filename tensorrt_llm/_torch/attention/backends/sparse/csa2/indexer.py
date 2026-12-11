@@ -1266,14 +1266,24 @@ class CSA2Indexer(Indexer):
                     q_data.dtype,
                     self.sparse_block,
                 )
-            logits = fp8_fp4_paged_sparse_mqa_logits(
-                (q_data.unsqueeze(1).contiguous(), q_scale.reshape(count, 1, self.n_heads)),
-                pages,
-                weights,
-                schedule,
-                num_blocks,
-                self.sparse_block,
+            from ....kernels.blackwell.paged_mqa_logits.fp4_paged_sparse_mqa_logits import (
+                try_fp4_paged_sparse_mqa_logits,
             )
+
+            q = q_data.contiguous()
+            scales = q_scale.reshape(count, self.n_heads)
+            logits = try_fp4_paged_sparse_mqa_logits(
+                q, scales, pages, weights, schedule, num_blocks, self.sparse_block
+            )
+            if logits is None:
+                logits = fp8_fp4_paged_sparse_mqa_logits(
+                    (q.unsqueeze(1), scales.unsqueeze(1)),
+                    pages,
+                    weights,
+                    schedule,
+                    num_blocks,
+                    self.sparse_block,
+                )
             if self.top_k.decode_implementation == TopKImplementation.CUTE_DSL_RADIX:
                 return logits
         return logits.to(torch.float32, memory_format=torch.contiguous_format)
