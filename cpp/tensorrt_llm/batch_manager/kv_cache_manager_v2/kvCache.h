@@ -31,7 +31,6 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/executor/executor.h"
-#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -913,8 +912,6 @@ private:
     std::vector<executor::RetentionPriorityAndDuration> mPromptRetentions;
     std::optional<CUstream> mCudaStream;
     Status mStatus;
-    // Set with mStatus = CLOSED and never cleared, so the destructor can read it without the API lock.
-    std::atomic<bool> mClosed{false};
     CommitState mCommitState;
     BeamIndex mBeamWidth;
     int mCapacity;

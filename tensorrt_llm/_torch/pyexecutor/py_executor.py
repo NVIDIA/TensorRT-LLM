@@ -116,6 +116,7 @@ from .benchmark_request_stages import (BenchmarkRequestStage,
 from .breakable_cuda_graph.breakable_cuda_graph import SegmentReplayError
 from .config_utils import is_decode_only
 from .connectors.kv_cache_connector import (KvCacheConnectorManager,
+                                            KvCacheConnectorShutdownIncomplete,
                                             is_one_token_request)
 from .connectors.kv_cache_layout import (build_kv_cache_layout_v2,
                                          has_state_layers)
@@ -2403,10 +2404,17 @@ class PyExecutor:
                 # resolved tier list rather than KvCacheConfig.host_cache_size,
                 # whose default of None is falsy but still yields a host tier.
                 # A capacity-only connector has nothing for either rejection
-                # to protect.
+                # to protect, and one that accepts tiers below GPU keeps them.
+                accepts_lower_tiers = getattr(self.kv_connector_manager,
+                                              "accepts_cache_tiers_below_gpu",
+                                              False) is True
                 if not capacity_only:
-                    self._reject_non_gpu_cache_tiers(self.kv_cache_manager)
+                    if not accepts_lower_tiers:
+                        self._reject_non_gpu_cache_tiers(self.kv_cache_manager)
                     self._reject_connector_prefix_without_block_reuse(
+                        self.kv_cache_manager)
+                if accepts_lower_tiers:
+                    self.kv_connector_manager.worker.bind_kv_cache_manager(
                         self.kv_cache_manager)
                 layout = build_kv_cache_layout_v2(self.kv_cache_manager)
                 self.kv_connector_manager.reject_flat_only_scheduler(
@@ -3669,7 +3677,16 @@ class PyExecutor:
             if pin_stop is not None:
                 pin_stop.set()
             if self.kv_connector_manager is not None and not self._kv_connector_failed:
-                self.kv_connector_manager.shutdown()
+                try:
+                    self.kv_connector_manager.shutdown()
+                except KvCacheConnectorShutdownIncomplete as exc:
+                    # The KV cache manager would free memory the connector still uses.
+                    self._kv_connector_failed = True
+                    _failed_kv_connector_executors[id(self)] = self
+                    logger.error(
+                        f"KV connector shutdown incomplete ({exc}); retaining "
+                        "DMA resources until process exit. Process restart is "
+                        "required.")
             # The worker loop has exited; nothing in this process uses the
             # lent memory, so its registrations can be retired now.
             self._retire_store_host_donor()

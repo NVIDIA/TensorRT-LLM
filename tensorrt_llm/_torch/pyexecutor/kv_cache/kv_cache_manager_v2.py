@@ -860,8 +860,8 @@ def _compute_auto_host_tier_quota(
         shares_device_memory: Whether host and device memory are one physical
             pool (integrated GPU). Charges ``quota`` against ``mem_available``
             and allows a zero result.
-        pins_offloaded_history: Whether sparse KV cache offload pins host
-            memory beside the tier. ``mem_available`` and ``memlock_limit``
+        pins_offloaded_history: Whether sparse KV cache offload or a KV
+            connector pins host memory beside the tier. ``mem_available`` and ``memlock_limit``
             already exclude it, so falling back to the device quota could pin
             past them; allows a zero result instead.
 
@@ -3484,10 +3484,13 @@ class KVCacheManagerV2(BaseResourceManager):
         # A remote-tier failure on one rank, raised once every rank has agreed on the init status.
         remote_init_error: Optional[Exception] = None
         # A capacity-only connector registers nothing for migration to
-        # invalidate, so it keeps the tier the scheduler spills to. The
-        # rejection of non-GPU tiers in `PyExecutor` exempts it to match.
+        # invalidate, and one that accepts tiers below GPU transfers only pages
+        # migration never moves, so both keep the tier the scheduler spills to.
+        # The rejection of non-GPU tiers in `PyExecutor` exempts them to match.
         connector_registers_pages = (
-            kv_connector_manager is not None and not kv_connector_manager.capacity_only
+            kv_connector_manager is not None
+            and not kv_connector_manager.capacity_only
+            and getattr(kv_connector_manager, "accepts_cache_tiers_below_gpu", False) is not True
         )
         if connector_registers_pages and kv_cache_config.host_cache_size is None:
             # A connector holds device addresses for its pages, and evicting a
@@ -3526,11 +3529,20 @@ class KVCacheManagerV2(BaseResourceManager):
                 # The co-located ranks started their donations as early as this one: measure with them resident.
                 remote_donor.wait_started()
             local_ranks, mem_available, memlock_limit = get_host_memory_limits(mapping)
-            # Every rank on the node also pins its host-backed sparse pools and
-            # its sparse Batch's staging copy.
+            # Every rank on the node also pins its host-backed sparse pools, its
+            # sparse Batch's staging copy, and what its KV connector pins once
+            # this manager is built.
             offload_pinned_bytes = self._host_history_budget + self._sparse_batch_staging_bytes
-            mem_available = max(0.0, mem_available - local_ranks * offload_pinned_bytes)
-            memlock_limit = max(0.0, memlock_limit - offload_pinned_bytes)
+            connector_pinned_bytes = (
+                getattr(kv_connector_manager, "pinned_host_bytes", 0)
+                if kv_connector_manager is not None
+                else 0
+            )
+            if not isinstance(connector_pinned_bytes, int):
+                connector_pinned_bytes = 0
+            pinned_bytes = offload_pinned_bytes + connector_pinned_bytes
+            mem_available = max(0.0, mem_available - local_ranks * pinned_bytes)
+            memlock_limit = max(0.0, memlock_limit - pinned_bytes)
             if (
                 remote_config is not None
                 and remote_config.donor is not None
@@ -3553,7 +3565,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 mem_available,
                 memlock_limit,
                 shares_device_memory=is_device_integrated(),
-                pins_offloaded_history=self._sparse_kv_offload is not None,
+                pins_offloaded_history=(
+                    self._sparse_kv_offload is not None or connector_pinned_bytes > 0
+                ),
             )
             history_sized_automatically = (
                 self._sparse_kv_offload is not None

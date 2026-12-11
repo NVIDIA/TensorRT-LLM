@@ -3630,6 +3630,32 @@ class MooncakeStoreConfig(StrictBaseModel):
         "master to accept connections. Raise it when the wait spans a "
         "container start on another node. Expiring fails the server at "
         "startup.")
+    host_tier_chain: bool = Field(
+        False,
+        telemetry=False,
+        description="Put the pool behind this server's host cache tier: "
+        "nothing is written to the pool on compute, and a page the host tier "
+        "drops is put to the pool instead. Covers prompt blocks only. Needs a "
+        "host tier with no tier below it, a role that writes to the pool, and "
+        "no cold-page codec. Multimodal requests are not put.")
+    exclusive_pool: bool = Field(
+        False,
+        telemetry=False,
+        description="With host_tier_chain, keep each block in one tier: a "
+        "pool hit loaded into GPU pages has its pool copy removed 12 s after "
+        "the load, retried until 16.5 s. A server that finds a block relies on "
+        "the read lease its lookup takes (the master's --default_kv_lease_ttl, "
+        "10 s by default) to keep the block until it loads, and a removal the "
+        "lease still refuses keeps the copy, so the lease must outlast that "
+        "lookup-to-load gap and stay below 16.5 s.")
+
+    @model_validator(mode="after")
+    def _check_host_tier_chain(self) -> "MooncakeStoreConfig":
+        """An exclusive pool removes the copies of what the chain puts back."""
+        if self.exclusive_pool and not self.host_tier_chain:
+            raise ValueError(
+                "mooncake_store.exclusive_pool needs host_tier_chain: true")
+        return self
 
     @field_validator("segment_size", mode="after")
     @classmethod

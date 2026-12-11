@@ -305,7 +305,9 @@ def make_llm_args(*, run_dir: str | None = None) -> SimpleNamespace:
         # config could not hand it; see config.pool_config.
         kv_connector_config=SimpleNamespace(
             connector="mooncake-store",
-            mooncake_store=SimpleNamespace(run_dir=run_dir),
+            mooncake_store=SimpleNamespace(
+                run_dir=run_dir, host_tier_chain=False, exclusive_pool=False
+            ),
         ),
     )
 
@@ -1302,6 +1304,8 @@ class FakeWorker:
     def __init__(self, hit_blocks=0):
         self.hit_blocks = hit_blocks
         self.queries = []
+        #: Chain mode off, as on a worker without mooncake_store.host_tier_chain.
+        self._chain = None
 
     def count_prefix_hit(self, block_hashes):
         self.queries.append(list(block_hashes))
@@ -2084,7 +2088,9 @@ def test_the_worker_tells_the_node_check_whether_pages_may_be_encoded(
     worker = MooncakeStoreConnectorWorker(llm_args)
     fake_store.workers.append(worker)
     worker.shutdown()
-    assert seen == [{"may_encode_pages": expected}]
+    assert seen == [
+        {"may_encode_pages": expected, "chain_bytes_per_rank": 0, "host_tier_bytes_per_rank": 0}
+    ]
 
 
 def test_codec_keys_separate_incompatible_kv_row_orders(store_config, fake_store):

@@ -105,10 +105,16 @@ class _RequestState:
         "load_first_block",
         "load_blocks",
         "emitted_saves",
+        "unmappable",
+        "prompt_tokens",
     )
 
-    def __init__(self, chain: BlockHashChain):
+    def __init__(self, chain: BlockHashChain, unmappable: bool = False, prompt_tokens: int = 0):
         self.chain = chain
+        #: Whether the prompt carries media or prompt embeddings, whose radix keys the chain cannot rebuild.
+        self.unmappable = unmappable
+        #: Prompt length when the request was first looked up.
+        self.prompt_tokens = prompt_tokens
         #: The request's tokens, accumulated from the per-step deltas.
         self.tokens: List[int] = []
         #: Page slot index per block ordinal, per layer group.
@@ -240,7 +246,28 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             # iteration the runtime allocated pages to hold it.
             state.load_blocks = 0
 
-            if self._config.role.saves:
+            chain = self._require_worker()._chain
+            if chain is not None:
+                # Chain mode: nothing is written on compute. Remember each computed
+                # prompt block's radix key, so the host tier's eviction can name it in
+                # the pool. Decode pages are not committed to the host tier.
+                computed_end = self._addressable_blocks(state)
+                mapped_end = min(computed_end, state.prompt_tokens // self._tokens_per_block)
+                if state.unmappable:
+                    logger.warning_once(
+                        "mooncake-store chain mode does not put the pages of requests with media or "
+                        "prompt embeddings to the pool: their radix keys cover inputs the chain "
+                        "cannot rebuild.",
+                        key="mooncake-store-chain-multimodal",
+                    )
+                else:
+                    metadata.chain_map.extend(
+                        chain.map_blocks(
+                            request_data.request_id, state.tokens, state.chain.hashes, mapped_end
+                        )
+                    )
+                state.saved_upto = max(state.saved_upto, computed_end)
+            elif self._config.role.saves:
                 saves = self._saves_for(state, request_data)
                 if saves.pages:
                     state.emitted_saves = True
@@ -262,6 +289,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             overwrite bytes mid-transfer.
         """
         state = self._requests.pop(request.request_id, None)
+        chain = self._worker._chain if self._worker is not None else None
+        if chain is not None:
+            chain.forget(request.request_id)
         return bool(state is not None and state.emitted_saves)
 
     def request_reset(self, request: LlmRequest) -> None:
@@ -271,6 +301,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         and the lookup preceding the next attempt rebuilds the rest.
         """
         self._requests.pop(request.request_id, None)
+        chain = self._worker._chain if self._worker is not None else None
+        if chain is not None:
+            # The next attempt re-maps from block 0 (idempotent pairs); drop this attempt's key iterator.
+            chain.forget(request.request_id)
 
     # ---- internals ----
 
@@ -284,7 +318,12 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     ) -> _RequestState:
         state = self._requests.get(request.request_id)
         if state is None:
-            state = _RequestState(BlockHashChain(self._tokens_per_block, scope=scope))
+            state = _RequestState(
+                BlockHashChain(self._tokens_per_block, scope=scope),
+                unmappable=bool(scope.multimodal_digests)
+                or getattr(request, "py_prompt_embeds", None) is not None,
+                prompt_tokens=len(tokens),
+            )
             self._requests[request.request_id] = state
         # The lookup runs before the request is scheduled, so the chain has to
         # be ready before any scheduler output exists.
@@ -308,7 +347,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         return min(len(state.chain.hashes), min(len(indices) for indices in state.pages.values()))
 
     def _loads_for(self, state: _RequestState, request_data: RequestData) -> RequestTransfers:
-        transfers = RequestTransfers(request_data.request_id)
+        transfers = RequestTransfers(request_data.request_id, keep_pool_copy=state.unmappable)
         limit = self._addressable_blocks(state)
         for offset in range(state.load_blocks):
             block = state.load_first_block + offset

@@ -1152,6 +1152,22 @@ class TestBuildManagersBudgetGates:
         assert getattr(target_config, budget_attr) is None
         assert getattr(draft_config, budget_attr) is None
 
+    @pytest.mark.parametrize("accepts", [True, False], ids=["keeps_lower_tiers", "other"])
+    def test_estimation_managers_get_no_host_tier_beside_a_connector_that_keeps_it(
+        self, accepts, tmp_path
+    ):
+        c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
+        c._kv_cache_config = c._kv_cache_config.model_copy(update={"host_cache_size": None})
+        c._kv_connector_manager = SimpleNamespace(accepts_cache_tiers_below_gpu=accepts)
+
+        c.build_managers({}, estimating_kv_cache=True)
+
+        target_config, draft_config = self._configs_passed_to_managers(c)
+        for config in (target_config, draft_config):
+            assert config.host_cache_size == (0 if accepts else None)
+        # The user's config is untouched.
+        assert c._kv_cache_config.host_cache_size is None
+
     @pytest.mark.parametrize("estimating_kv_cache", [False, True])
     def test_only_final_managers_get_the_remote_config(
         self, estimating_kv_cache, tmp_path, monkeypatch
