@@ -28,6 +28,7 @@ The things worth proving:
 
 from __future__ import annotations
 
+import platform
 import re
 from dataclasses import replace
 from types import SimpleNamespace
@@ -38,6 +39,7 @@ import torch
 from pydantic import ValidationError
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
@@ -58,6 +60,7 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
     registered_routes,
     resolved_mode,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v3 import routing as r1_routing
 from tensorrt_llm._torch.models.modeling_auto import AutoModelForCausalLM
 from tensorrt_llm._torch.moe.fused_moe import moe_load_balancer
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import MOE_LOAD_BALANCER_MODES
@@ -132,12 +135,16 @@ def _on_sm10x(request, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: request.param)
     _set_mnnvl(monkeypatch, True)
+    monkeypatch.setattr(r1_routing, "_oss_cutlass_moe", lambda: True)
     return request.param
 
 
-def _set_mnnvl(monkeypatch, available: bool) -> None:
-    """Whether the nodes share multi-node NVLink, as `MNNVLAllReduce.is_mnnvl` reports."""
+def _set_mnnvl(monkeypatch, available: bool, machine: str = "aarch64") -> None:
+    """Whether the nodes share multi-node NVLink, as `MNNVLAllReduce.is_mnnvl` and
+    `MnnvlMemory.supports_mnnvl` report, on hosts of the `machine` architecture."""
     monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: available))
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: available))
+    monkeypatch.setattr(platform, "machine", lambda: machine)
 
 
 def _gpt_oss_config(**overrides):
@@ -1047,11 +1054,21 @@ _R1_DEFAULT_LAYOUTS = {
     "dep8-moetp8": _layout(8, True, 8, 1),
     "dep8-moetp2-ep4": _layout(8, True, 2, 4),
     "dep16": _layout(16, True, 1, 16),
+    "dep32": _layout(32, True, 1, 32),
 }
 
 # The layouts the MTP layer's acceptance was measured at: each residual-norm
 # path and each expert split.
-_R1_MTP_LAYOUTS = ("dep4", "tp4", "tp4-ep4", "dep4-moetp4", "tp8-moetp2-ep4", "dep8")
+_R1_MTP_LAYOUTS = (
+    "dep4",
+    "tp4",
+    "tp4-ep4",
+    "dep4-moetp4",
+    "tp8-moetp2-ep4",
+    "dep8",
+    "dep16",
+    "dep32",
+)
 
 
 @pytest.mark.parametrize(
@@ -2265,7 +2282,6 @@ def test_r1_per_layer_dynamic_eplb_keeps_the_builtin_model():
         pytest.param(_layout(4, False, 1, 4), id="tp4_ep4"),
         pytest.param(_layout(4, True, 2, 2), id="dep4_moetp2_ep2"),
         pytest.param(_layout(2, True, 1, 2), id="dep2"),
-        pytest.param(_layout(16, True, 1, 16), id="dep16"),
     ],
 )
 @pytest.mark.parametrize("eplb_mode", ["static", "online"])
@@ -2276,6 +2292,184 @@ def test_r1_eplb_is_refused_where_it_was_not_measured(mapping_kwargs, eplb_mode)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
     with pytest.raises(ValueError, match=f"{eplb_mode} EPLB at parallel layout"):
         modeling_v2_resolve(config, _llm_args("require"))
+
+
+_R1_WIDE_EP_EPLB_LAYOUTS = {
+    "dep16": _layout(16, True, 1, 16),
+    "dep32": _layout(32, True, 1, 32),
+    "dep36": _layout(36, True, 1, 36),
+}
+
+
+@pytest.mark.parametrize("eplb_mode", ["static", "online"])
+@pytest.mark.parametrize("spec_config", [None, _MTP3], ids=["no_spec", "mtp3"])
+@pytest.mark.parametrize(
+    "mapping_kwargs", list(_R1_WIDE_EP_EPLB_LAYOUTS.values()), ids=list(_R1_WIDE_EP_EPLB_LAYOUTS)
+)
+def test_r1_eplb_matches_at_wide_ep(mapping_kwargs, spec_config, eplb_mode):
+    """From dep16 on the routed experts exchange tokens with an alltoall, and EPLB was measured
+    with it at dep16, dep32 and dep36, with and without the MTP layer: 288 slots, 18, 9 and 8
+    a rank."""
+    config = _balanced(
+        _model_config(_r1_config(), spec_config=spec_config, **mapping_kwargs), eplb_mode
+    )
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
+
+
+def test_r1_dep36_runs_only_as_eplb_slots():
+    """256 experts do not split over 36 ranks; 288 slots do, 8 a rank."""
+    config = _model_config(_r1_config(), **_layout(36, True, 1, 36))
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="256 routed experts do not split over 36 EP ranks"):
+        modeling_v2_resolve(config, _llm_args("require"))
+    balanced = _balanced(config, "static", num_slots=288)
+    assert _qualified(modeling_v2_resolve(balanced, _llm_args("require"))) == _R1_DEFAULT_TARGET
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs, num_slots",
+    [
+        pytest.param(_layout(36, True, 1, 36), 256, id="dep36-256"),
+        pytest.param(_layout(32, True, 1, 32), 300, id="dep32-300"),
+        pytest.param(_layout(8, True, 1, 8), 260, id="dep8-260"),
+    ],
+)
+def test_r1_eplb_slots_that_do_not_split_over_the_ranks_are_refused(mapping_kwargs, num_slots):
+    """Each EP rank holds an equal share of the slots: a slot count the EP size does not divide
+    keeps the built-in model rather than failing when the target lays its slots out."""
+    config = _balanced(_model_config(_r1_config(), **mapping_kwargs), "static", num_slots)
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match=f"{num_slots} slots at parallel layout"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs, eplb_mode",
+    [
+        pytest.param(_layout(32, True, 1, 32), None, id="dep32"),
+        pytest.param(_layout(36, True, 1, 36), "static", id="dep36-static"),
+        pytest.param(_layout(16, True, 1, 16), "online", id="dep16-online"),
+        pytest.param(_layout(16, True, 1, 16), "mtp3", id="dep16-mtp3"),
+    ],
+)
+def test_r1_wide_ep_without_multi_node_nvlink_keeps_the_builtin_model(
+    monkeypatch, mapping_kwargs, eplb_mode
+):
+    """Wide expert parallelism, and EPLB from dep16 on, were measured only over the routed
+    experts' alltoall, which needs multi-node NVLink."""
+    _set_mnnvl(monkeypatch, False)
+    spec_config = _MTP3 if eplb_mode == "mtp3" else None
+    config = _model_config(_r1_config(), spec_config=spec_config, **mapping_kwargs)
+    if eplb_mode not in (None, "mtp3"):
+        config = _balanced(config, eplb_mode)
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="no multi-node NVLink"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "method, mapping_kwargs, eplb_mode, admitted",
+    [
+        pytest.param("ALLGATHER", _layout(16, True, 1, 16), None, True, id="allgather-dep16"),
+        pytest.param("allgather", _layout(32, True, 1, 32), None, False, id="allgather-dep32"),
+        pytest.param(
+            "ALLGATHER", _layout(16, True, 1, 16), "online", False, id="allgather-dep16-online"
+        ),
+        pytest.param(
+            "NVLINK_ONE_SIDED", _layout(32, True, 1, 32), None, True, id="one_sided-dep32"
+        ),
+        pytest.param("DEEPEP", _layout(16, True, 1, 16), None, False, id="deepep-dep16"),
+        pytest.param("DEEPEP", _layout(8, True, 1, 8), None, True, id="deepep-dep8"),
+    ],
+)
+def test_r1_forced_comm_method_from_dep16_on(
+    monkeypatch, method, mapping_kwargs, eplb_mode, admitted
+):
+    """From dep16 on the target exchanges over NVLINK_ONE_SIDED, or gathers at dep16 without
+    EPLB or MTP; a forced method it cannot run there keeps the built-in model."""
+    monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", method)
+    config = _model_config(_r1_config(), **mapping_kwargs)
+    if eplb_mode is not None:
+        config = _balanced(config, eplb_mode)
+    if admitted:
+        assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
+        return
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="TRTLLM_FORCE_COMM_METHOD"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs, admitted",
+    [
+        pytest.param(_layout(16, True, 1, 16), False, id="dep16"),
+        pytest.param(_layout(32, True, 1, 32), False, id="dep32"),
+        pytest.param(_layout(8, True, 1, 8), True, id="dep8"),
+    ],
+)
+def test_r1_low_precision_combine_from_dep16_on_keeps_the_builtin_model(mapping_kwargs, admitted):
+    """The target combines the routed experts in bf16; from dep16 on, where it exchanges
+    tokens instead of reducing them, a requested low-precision combine keeps the built-in
+    model."""
+    config = replace(
+        _model_config(_r1_config(), **mapping_kwargs), use_low_precision_moe_combine=True
+    )
+    if admitted:
+        assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
+        return
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="use_low_precision_moe_combine"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize("layout", ["dep4", "dep16"])
+def test_r1_mtp_with_a_dynamic_tree_keeps_the_builtin_model(layout):
+    """The target's attention verifies a linear chain of draft tokens; a dynamic draft tree
+    keeps the built-in model."""
+    spec = MTPDecodingConfig(
+        max_draft_len=3, max_total_draft_tokens=3, use_dynamic_tree=True, dynamic_tree_max_topK=2
+    )
+    config = _model_config(_r1_config(), spec_config=spec, **_R1_DEFAULT_LAYOUTS[layout])
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="use_dynamic_tree"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+def test_r1_mtp_over_the_alltoall_needs_the_oss_cutlass_kernels(monkeypatch):
+    """From dep16 on the MTP layer's experts run `fused_moe` over the alltoall, which a build
+    without the open-source CUTLASS MoE kernels refuses."""
+    monkeypatch.setattr(r1_routing, "_oss_cutlass_moe", lambda: False)
+    config = _model_config(_r1_config(), spec_config=_MTP3, **_layout(16, True, 1, 16))
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="USING_OSS_CUTLASS_MOE_GEMM=ON"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs, eplb_mode",
+    [
+        pytest.param(_layout(32, True, 1, 32), None, id="dep32"),
+        pytest.param(_layout(16, True, 1, 16), "online", id="dep16-online"),
+    ],
+)
+def test_r1_wide_ep_on_x86_hosts_keeps_the_builtin_model(monkeypatch, mapping_kwargs, eplb_mode):
+    """NVLink up on an x86 host reaches the GPUs of that host only: `MnnvlMemory` shares by
+    file descriptor there, so the routed experts' alltoall cannot span hosts."""
+    _set_mnnvl(monkeypatch, True, machine="x86_64")
+    config = _model_config(_r1_config(), **mapping_kwargs)
+    if eplb_mode is not None:
+        config = _balanced(config, eplb_mode)
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="no multi-node NVLink"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+def test_r1_dep16_without_eplb_keeps_the_allgather_without_multi_node_nvlink(monkeypatch):
+    """dep16 without EPLB was measured over the allgather too, which needs no multi-node
+    NVLink, so it keeps the target."""
+    _set_mnnvl(monkeypatch, False)
+    config = _model_config(_r1_config(), **_layout(16, True, 1, 16))
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
 
 
 def test_r1_static_eplb_with_warmup_placement_keeps_the_builtin_model():

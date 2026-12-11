@@ -26,7 +26,8 @@ ACT_TYPE_SWIGLU = 0
 
 #: The top of the certified token column at the R1 and qwen4_exp geometries:
 #: trtllm's default `max_num_tokens`. A caller at those geometries whose own
-#: token count exceeds it must chunk. The Mistral Large 4 cells certify 1..131072
+#: token count exceeds it chunks, except over the R1 windows of wide expert
+#: parallelism, certified up to 262144 rows (`fp4_block_scale_moe_runner`). The Mistral Large 4 cells certify 1..131072
 #: at theirs (H 6144 / I 6144 / 128 experts / top-4 / 32-wide windows): the
 #: tep4 cells 1..32768, the dep4 cells the gathered 32769..131072; and the
 #: tp4 and tp8 cells 1..32768 at theirs (H 6144 / I 1536 and 768 / all 128
@@ -188,7 +189,9 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     `tune_max_num_tokens` is an autotuner bucket hint and was measured inert;
     it is not a token count. `T` is `hidden_states.shape[0]`, and 8192 is the
     top of the certified column at the R1 and qwen4_exp geometries (131072 at
-    Mistral Large 4's, below). A warm autotuner cache was measured bitwise
+    Mistral Large 4's, below). At the R1 geometry over the 16- and 9-wide
+    windows of wide expert parallelism, calls up to 262144 rows are certified
+    as bitwise equal to the same rows run 8192 at a time. A warm autotuner cache was measured bitwise
     inert against a cold one at the R1 stack, its windows and the 512-expert
     stack; `local_num_experts` separates the tuner's cache entries, so each
     layout warms its own.
