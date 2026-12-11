@@ -846,10 +846,11 @@ def test_ignored_hints_do_not_relax_http_request_validation(
     }
     if invalid_field == "prompt":
         body.pop("prompt")
-        error_location = ["body", "prompt"]
+        # prompt_embeds can stand in for prompt, so the model validator reports the pair at the body.
+        error_location, error_text = ["body"], "prompt"
     else:
         body["disaggregated_params"].pop("request_type")
-        error_location = ["body", "disaggregated_params", "request_type"]
+        error_location, error_text = ["body", "disaggregated_params", "request_type"], ""
 
     with (
         TestClient(app) as client,
@@ -866,5 +867,5 @@ def test_ignored_hints_do_not_relax_http_request_validation(
     count.assert_called_once_with("malformed")
     assert response.status_code == 422
     errors = response.json()["detail"]
-    assert any(error["loc"] == error_location for error in errors)
+    assert any(error["loc"] == error_location and error_text in error["msg"] for error in errors)
     assert all("kv_hints" not in error["loc"] for error in errors)

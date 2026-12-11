@@ -501,6 +501,19 @@ def load_base64_tensor(data: str,
                        max_abs: Optional[float] = None) -> torch.Tensor:
     """Decode one tensor from base64-encoded ``torch.save`` bytes.
 
+    See :func:`load_base64_tensor_sized`, which also returns the decoded size.
+    """
+    return load_base64_tensor_sized(data, max_bytes=max_bytes,
+                                    max_abs=max_abs)[0]
+
+
+def load_base64_tensor_sized(
+        data: str,
+        *,
+        max_bytes: int,
+        max_abs: Optional[float] = None) -> tuple[torch.Tensor, int]:
+    """Decode one tensor from base64-encoded ``torch.save`` bytes.
+
     The payload is never unpickled: its archive and pickle are checked and the
     tensor is built from the checked fields, as the saved (possibly
     non-contiguous) view over the saved storage. Ordered by stride, each of
@@ -522,7 +535,8 @@ def load_base64_tensor(data: str,
             refused.
 
     Returns:
-        The decoded tensor on CPU.
+        The decoded tensor on CPU, and the size of the decoded ``torch.save``
+        file in bytes.
 
     Raises:
         TypeError: ``data`` is not a string.
@@ -580,7 +594,7 @@ def load_base64_tensor(data: str,
                                                  spec.offset)
     if max_abs is not None:
         _check_values(tensor, max_abs)
-    return tensor
+    return tensor, len(content)
 
 
 async def async_load_base64_tensor(

@@ -657,8 +657,8 @@ _SM107_DSV41_FLASH_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
 }
 
 
-# Static defaults for the SM103 DeepSeek-V4.1-Flash shapes at DEP2/4/8/16, also with one extra slot
-# per rank (warmup placement with hot-expert copies): above
+# Static defaults for the SM103 DeepSeek-V4.1-Flash shapes at DEP2/4/8/16/32, also with up to three
+# extra slots per rank (warmup placement with hot-expert copies): above
 # _SM103_DSV41_FLASH_GROUPED_MAX_ROWS_PER_EXPERT, the phase-interleaved cluster-4 schedule with one FC2
 # TMA stage; the key omits max_tokens_per_rank (index 7 of the runner key) and covers every bucket.
 _SM103_DSV41_FLASH_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
@@ -692,8 +692,8 @@ _SM103_DSV41_FLASH_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
         1,
         (1, 4),
     )
-    for world_size in (2, 4, 8, 16)
-    for extra_slots in (0, 1)
+    for world_size in (2, 4, 8, 16, 32)
+    for extra_slots in (0, 1, 2, 3)
 }
 # Mean routed rows per local expert at the rung (max_tokens_per_rank x top-k / experts per rank) up to
 # which the grouped schedule of _SM103_DSV41_FLASH_SMALL_RUNG_TACTICS beats phase interleave.
@@ -922,6 +922,44 @@ _SM107_GENPHASE_TACTICS: dict[int, Tuple] = {
 _SM107_GENPHASE_MAX_TOKENS_PER_RANK = 1024
 _SM107_GENERIC_KERNEL_BUCKETS: frozenset[int] = frozenset()
 _SM107_IN_KERNEL_FC2_REDUCE_BUCKETS: frozenset[int] = frozenset({32})
+
+
+# Plain TMA bulk scale-factor transport (sf_plain_transport=True) avoids the 2x LL wire bloat and
+# word-by-word LL polling once the received plain SF plane reaches 4 MiB (16 MiB double-buffered LL
+# inbox). Smaller launches keep tagged LL words, whose fence latency is lower, and so do EP sizes
+# other than 32, none of which has been measured at or above 4 MiB (plain's per-call flag fan-in
+# grows as 8 * world_size). Capping row width at 512 B (hidden <= 8192) bounds plain refine staging
+# SMEM at 132 KiB (~148 KiB refine lifetime, safely within
+# GenphaseTokenComm.default_smem_limit_bytes = 227 KiB).
+# Off by default: MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT=1 opts in; set it uniformly on every rank
+# before the process starts. Not safe for general serving yet: the plain refine and SF pushers 1-7
+# read the tail epoch without ordering against the main kernel's tail, which can advance it first
+# (most likely on a launch where a rank receives no rows, including warmup's zero-token bucket
+# priming), and a late read can hang every EP rank in unbounded spin_wait.
+# TODO(https://nvbugs/7191647): re-sync the upstream GenphaseTokenComm epoch-ordering fix before
+# considering default enablement (this opt-in PR leaves NVBug 7191647 open to track that fix).
+_SM107_GENPHASE_SF_PLAIN_ENV_VAR = "MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT"
+_SM107_GENPHASE_SF_PLAIN_WORLD_SIZES: frozenset[int] = frozenset({32})
+_SM107_GENPHASE_SF_PLAIN_MIN_BYTES = 4 << 20
+_SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES = 512
+
+
+def _sm107_genphase_sf_plain_transport(
+    world_size: int, max_tokens_per_rank: int, hidden_size: int
+) -> bool:
+    import os
+
+    if os.environ.get(_SM107_GENPHASE_SF_PLAIN_ENV_VAR, "0") != "1":
+        return False
+    if int(world_size) not in _SM107_GENPHASE_SF_PLAIN_WORLD_SIZES:
+        return False
+    sf_row_bytes = megamoe_activation_sf_bytes_per_row(int(hidden_size))
+    if sf_row_bytes > _SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES:
+        return False
+    return (
+        int(world_size) * int(max_tokens_per_rank) * sf_row_bytes
+        >= _SM107_GENPHASE_SF_PLAIN_MIN_BYTES
+    )
 
 
 def _sm107_tactic_bucket(max_tokens_per_rank: int) -> Optional[int]:
@@ -1354,6 +1392,48 @@ def _megamoe_ugpu_tactic() -> tuple:
     )
 
 
+_NVLINK_BARRIER_MODE_ENV = "TRTLLM_MEGAMOE_NVLINK_BARRIER_MODE"
+_NVLINK_BARRIER_MAX_LOCKFREE_WORLD_SIZE = 32
+
+
+def _megamoe_nvlink_barrier_mode(sm_version: int, world_size: int) -> str:
+    """Resolve the Blackwell MegaMoE NVLink tail barrier protocol.
+
+    Default on SM100/SM103 with ``world_size <= 32`` is ``"lockfree_double_buffered"``
+    (lock-free 32-byte-strided NVLink barrier + one-way CTA-0 gather + double-buffered
+    local tail counters + 64 ns grid-sync sleep + relaxed ``spin_wait`` polling).
+    Setting ``TRTLLM_MEGAMOE_NVLINK_BARRIER_MODE=standard`` restores the original
+    sense-reversing ``red.add.relaxed.sys`` barrier, 0 ns grid-sync polling, and
+    acquire-loop ``spin_wait``. Always returns ``"standard"`` on SM107 (ignoring the
+    environment variable) or when ``world_size > 32``.
+
+    Note: router memory ordering / 32-byte inbox stride (``world_size <= 32``), FC2
+    read-only bulk waits, ``TopkReduce`` fast paths, DEP32 tactic defaults, and
+    cross-rank protocol consensus remain active in all modes; PDL is controlled
+    separately by ``TRTLLM_ENABLE_PDL``.
+    """
+    import os
+
+    if sm_version == 107:
+        return "standard"
+    raw = os.environ.get(_NVLINK_BARRIER_MODE_ENV, "auto").strip().lower()
+    if raw in ("", "auto", "lockfree_double_buffered", "v6"):
+        requested = "lockfree_double_buffered"
+    elif raw in ("lockfree", "v5"):
+        requested = "lockfree"
+    elif raw in ("standard", "0", "off", "false"):
+        requested = "standard"
+    else:
+        raise ValueError(
+            f"Invalid {_NVLINK_BARRIER_MODE_ENV}={raw!r}; expected one of "
+            "'auto', 'lockfree_double_buffered', 'v6', 'lockfree', 'v5', "
+            "'standard', '0', 'off', or 'false'."
+        )
+    if world_size > _NVLINK_BARRIER_MAX_LOCKFREE_WORLD_SIZE:
+        return "standard"
+    return requested
+
+
 def _construct_megamoe_kernel(
     *, sm_version: int, common: dict, combine_format: str, ugpu_weight_layout: str = "none"
 ) -> Any:
@@ -1439,6 +1519,10 @@ def _construct_megamoe_kernel(
         impl_values["fc2_tma_stages"] = int(common["fc2_tma_stages"])
     if sm_version != 107:
         impl_values["weight_evict_first"] = bool(common["weight_evict_first"])
+        impl_values["nvlink_barrier_mode"] = _megamoe_nvlink_barrier_mode(
+            sm_version, int(common["world_size"])
+        )
+        impl_values["sm_arch"] = f"sm_{sm_version}"
     bucket = _sm107_tactic_bucket(int(common["max_tokens_per_rank"])) if sm_version == 107 else None
     genphase = bucket is not None and bucket not in _SM107_GENERIC_KERNEL_BUCKETS
     if common.get("combine_dedup", False):
@@ -1464,7 +1548,7 @@ def _construct_megamoe_kernel(
             ugpu_kernel_cls = RubinInferenceMegaMoE
     impl_desc = ImplDesc(impl_values)
 
-    def construct(kernel_cls):
+    def construct(kernel_cls: type, desc: ImplDesc = impl_desc) -> Any:
         # ProblemDesc.validate ignores undeclared keys, so a kernel without the SwiGLU
         # constants would silently run plain SwiGLU.
         if (
@@ -1472,10 +1556,17 @@ def _construct_megamoe_kernel(
             and "swiglu_alpha" not in kernel_cls.problem_desc_require()
         ):
             raise NotImplementedError(f"{kernel_cls.__name__} does not support swiglu_alpha.")
-        return kernel_cls(problem_desc, impl_desc)
+        return kernel_cls(problem_desc, desc)
 
     def construct_genphase():
-        kernel = construct(RubinInferenceGenphaseMegaMoE)
+        gen_impl_desc = (
+            ImplDesc({**impl_values, "sf_plain_transport": True})
+            if _sm107_genphase_sf_plain_transport(
+                common["world_size"], common["max_tokens_per_rank"], hidden_size
+            )
+            else impl_desc
+        )
+        kernel = construct(RubinInferenceGenphaseMegaMoE, gen_impl_desc)
         # The gen kernel addresses activation rows by its padded strides, while the backend
         # stages compact rows (megamoe_activation_sf_bytes_per_row); with dynamic layouts a
         # mismatch is only caught by a trap at launch, so reject it here (e.g. hidden 2880).
@@ -1538,7 +1629,64 @@ def _megamoe_tmp_buffer_span(kernel: Any) -> Tuple[int, int]:
 
 def _megamoe_barrier_reset_slices(kernel) -> Tuple[int, int, int, int, str]:
     local_bytes, shared_bytes = kernel.require_zero_workspace_leading_bytes
-    return 0, int(local_bytes), 0, int(shared_bytes), f"export-{type(kernel).__name__}"
+    barrier_mode = getattr(kernel, "nvlink_barrier_mode", "standard")
+    return (
+        0,
+        int(local_bytes),
+        0,
+        int(shared_bytes),
+        f"export-{type(kernel).__name__}-{barrier_mode}",
+    )
+
+
+def _megamoe_protocol_tag_code(tag: str) -> int:
+    """Map a protocol/layout tag to a deterministic positive 62-bit integer."""
+    import hashlib
+
+    digest = hashlib.blake2b(tag.encode("utf-8"), digest_size=8).digest()
+    return (int.from_bytes(digest, "little") & ((1 << 62) - 1)) or 1
+
+
+def _verify_megamoe_barrier_protocol_consensus(
+    dist_mod: Any,
+    world_size: int,
+    barrier_protocol: str,
+    *,
+    device: Optional[torch.device] = None,
+    group: Optional[Any] = None,
+) -> None:
+    """Fail fast if ranks in an EP group resolved incompatible barrier protocols.
+
+    Exchanges a fixed-width int64 ``[code, -code]`` MAX all-reduce rather than
+    an object collective so no peer Python object deserialization occurs.
+    """
+    if world_size <= 1:
+        return
+    code = _megamoe_protocol_tag_code(barrier_protocol)
+    backend = ""
+    if hasattr(dist_mod, "get_backend"):
+        try:
+            backend = str(
+                dist_mod.get_backend(group) if group is not None else dist_mod.get_backend()
+            ).lower()
+        except TypeError:
+            backend = str(dist_mod.get_backend()).lower()
+    use_cuda = device is not None and (
+        "nccl" in backend or (backend != "" and backend not in ("gloo", "mpi"))
+    )
+    tensor_device = device if use_cuda else torch.device("cpu")
+    probe = torch.tensor([code, -code], dtype=torch.int64, device=tensor_device)
+    if group is not None:
+        dist_mod.all_reduce(probe, op=dist_mod.ReduceOp.MAX, group=group)
+    else:
+        dist_mod.all_reduce(probe, op=dist_mod.ReduceOp.MAX)
+    max_code, neg_min_code = probe.tolist()
+    if max_code != -neg_min_code:
+        raise RuntimeError(
+            "MegaMoE-CuteDSL: ranks resolved mismatched NVLink barrier protocols or "
+            f"workspace layouts (local={barrier_protocol!r}). Set "
+            f"{_NVLINK_BARRIER_MODE_ENV} identically across all ranks in the EP group."
+        )
 
 
 def _require_megamoe_shared_workspace(
@@ -2482,6 +2630,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
             torch_symm_mem.enable_symm_mem_for_group(self.group_name)
 
             device = torch.device(f"cuda:{torch.cuda.current_device()}")
+            _verify_megamoe_barrier_protocol_consensus(
+                dist,
+                self.world_size,
+                f"symm-{total_bytes}-{_megamoe_nvlink_barrier_mode(get_sm_version(), self.world_size)}",
+                device=device,
+                group=self.process_group,
+            )
             self._buf = torch_symm_mem.empty(total_bytes, device=device, dtype=torch.uint8)
             # Zero the symmetric buffer once at construction so peers
             # read deterministic 0 in the TMA OOB-fill region (the
@@ -2599,6 +2754,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         combine_format: str,
         shared_workspace_bytes: int,
         ugpu_weight_layout: str = "none",
+        num_experts_per_rank: Optional[int] = None,
     ) -> MegaMoeSymmMemProvider:
         """Return a cached provider for (group, layout). The cache is
         keyed on the group ``group_name`` plus every layout knob that
@@ -2626,6 +2782,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
         )
         if ugpu_weight_layout != "none":
             cache_key += (ugpu_weight_layout,)
+        if num_experts_per_rank is not None:
+            cache_key += (int(num_experts_per_rank),)
         cached = _MEGAMOE_SYMM_PROVIDER_CACHE.get(cache_key)
         if cached is not None:
             _register_megamoe_symm_buffer(cached._buf)
@@ -3105,6 +3263,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
             self.weight_evict_first = _megamoe_weight_evict_first(
                 self.sm_version, self.max_tokens_per_rank, self.num_topk, self.num_experts_per_rank
             )
+            self.sf_plain_transport = self.sm_version == 107 and _sm107_genphase_sf_plain_transport(
+                self.world_size, self.max_tokens_per_rank, self.hidden_size
+            )
             # The fused FP8 shared expert changes the generated kernel and its local workspace.
             if shared_intermediate_size is not None and self.sm_version not in (100, 103):
                 raise ValueError("The fused shared expert requires SM100 or SM103.")
@@ -3151,6 +3312,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 )
             if self.ugpu_weight_layout != "none":
                 key = (*key, self.ugpu_weight_layout)
+            if self.sf_plain_transport:
+                key = (*key, "sf_plain_transport")
             return key
 
         def _tactic_lookup_key(self):
@@ -3534,6 +3697,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 bool(combine_dedup),
                 launch_config,
                 self.weight_evict_first,
+                _megamoe_nvlink_barrier_mode(self.sm_version, self.world_size),
                 # The SM-to-die mask is per device, so it stays out of the rank-identical
                 # unique_id() but must split these process-wide caches.
                 _megamoe_ugpu_die_smid_mask() if self.ugpu_weight_layout != "none" else None,
@@ -3672,14 +3836,15 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # regions are reset device-side, the signal self-primes
             # (phase-flip) -- no per-launch host zero needed.
             #
-            # Phase coherence: the sense-reversing dispatch barrier pairs a
-            # PERSISTED local nvlink_barrier_counter with a PERSISTED shared
-            # nvlink_barrier_signal; on a TACTIC CHANGE (autotune boundary,
-            # profiling->real) the pair can be phase-DECOUPLED -> the next
-            # barrier spins forever. So reset both to phase 0 under a
-            # cross-rank fence ONCE per tactic. The fence (host sync +
-            # collective barrier) is ILLEGAL under capture (eager warmup
-            # fences first) and valid only for pure DEP (guard below).
+            # Phase/epoch coherence: both the sense-reversing barrier (local
+            # phase counter + shared signal) and the lock-free epoch barrier
+            # (local epoch + shared per-rank signal slots) pair PERSISTED local
+            # and shared state; on a tactic or barrier-mode change the pair can
+            # be phase/epoch-DECOUPLED -> the next barrier spins forever. Reset
+            # both leading slices to 0 under a cross-rank consensus + fence ONCE
+            # per (local_ws, shared_ws, world, protocol). The fence is ILLEGAL
+            # under capture (eager warmup fences first) and valid only for pure
+            # DEP (guard below).
             _capturing = torch.cuda.is_current_stream_capturing()
             _bc_off, _bc_n, _sig_off, _sig_n, _barrier_protocol = _megamoe_barrier_reset_slices(
                 kernel
@@ -3734,6 +3899,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     )
                 torch.cuda.current_stream().synchronize()
                 if _have_dist:
+                    _verify_megamoe_barrier_protocol_consensus(
+                        _dist,
+                        int(self.world_size),
+                        _barrier_protocol,
+                        device=local_workspace.device,
+                    )
                     _dist.barrier()
                 # Reset BOTH sides to phase 0. The local counter can be
                 # ALREADY-ADVANCED here (at the profiling->real transition the
@@ -3941,13 +4112,15 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 self.__class__.kernel_cache[launch_cache_key] = (compiled, launch_kernel)
             else:
                 compiled, launch_kernel = cached
-            # Eager launches must not overlap the dispatch router: in eager warmup that
-            # overlap can trap the persistent kernel's 2-CTA TMEM teardown. Graphs and
-            # per-layer dynamic EPLB (helper experts) keep PDL.
-            if (
-                not _capturing
-                and self.helper_expert_count == 0
-                and getattr(launch_kernel, "use_pdl", False)
+            # Eager launches without helper experts must not overlap the dispatch router:
+            # in eager warmup that overlap can trap the persistent kernel's 2-CTA TMEM
+            # teardown. Setting TRTLLM_ENABLE_PDL=0 disables PDL (main launch, post-drain
+            # trigger, and TopkReduce PDL launch) for all launches, including captured
+            # graphs and helper-expert runs.
+            from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+            if getattr(launch_kernel, "use_pdl", False) and (
+                not get_env_enable_pdl() or (not _capturing and self.helper_expert_count == 0)
             ):
                 compiled = self._eager_compiled(launch_cache_key, launch_kernel, runtime_kwargs)
             compiled(**runtime_kwargs)
@@ -4021,7 +4194,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             return combine_output
 
         def _eager_compiled(self, cache_key: Tuple, kernel: Any, runtime_kwargs: dict) -> Any:
-            """The kernel compiled without PDL, for launches outside graph capture."""
+            """The kernel compiled without PDL, for non-graph eager launches or TRTLLM_ENABLE_PDL=0."""
             eager_key = (cache_key, "eager")
             cached = self.__class__.kernel_cache.get(eager_key)
             if cached is None:

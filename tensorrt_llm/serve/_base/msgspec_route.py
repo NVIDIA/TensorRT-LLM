@@ -6,6 +6,7 @@ import json
 
 import msgspec
 
+from tensorrt_llm.serve.decision.routes import decision_route_handler
 from tensorrt_llm.serve.kv_hints import KvHintsRequest, KvHintsRoute
 
 _msgpack_decoder = msgspec.msgpack.Decoder()
@@ -33,3 +34,9 @@ class _MsgspecRoute(KvHintsRoute):
     """Parse msgpack/JSON and apply hint trust policy before model validation."""
 
     request_type = _MsgspecRequest
+
+    def get_route_handler(self):
+        if self.path in ("/v1/systemone", "/v1/decisions"):
+            # Each decision protocol reads its own JSON body and formats its own errors.
+            return decision_route_handler(self)
+        return super().get_route_handler()
