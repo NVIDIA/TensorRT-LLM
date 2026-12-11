@@ -190,10 +190,11 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
   per request. Every GPU then holds the 9B upsampler in BF16; rank 0 runs it before generation
   and sends the caption to the other ranks. Requests whose upsampler prompt (system prompt,
   references and request) exceeds 8192 tokens are rejected. Edits pass their reference images to
-  it, the negative prompt is used as given, and the caption is logged. For higher throughput,
-  serve the upsampler with `trtllm-serve` instead, prompt it as its model card describes (the
-  `t2i` or, for edits, `i2i` system prompt from its `system_prompts.json`, with greedy decoding),
-  and send the finished captions without
+  it, and the negative prompt is used as given. The caption is logged on rank 0 at INFO level
+  (`TLLM_LOG_LEVEL=info` offline); `revised_prompt` in `trtllm-serve` responses still echoes the
+  request. For higher throughput, serve the upsampler with `trtllm-serve` instead, prompt it as
+  its model card describes (the `t2i` or, for edits, `i2i` system prompt from its
+  `system_prompts.json`, with greedy decoding), and send the finished captions without
   `enhance_prompt`. With CUDA graphs, add the captions' padded prompt lengths to
   `pipeline_config.warmup_text_windows`.
 - `pipeline_config.variant: nvfp4` or `fp8r` loads BFL's pre-quantized transformer weights.
@@ -222,9 +223,10 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
   sizes, short prompts and the padded prompt lengths in `pipeline_config.warmup_text_windows`,
   for example for upsampled captions; prompts are padded to multiples of 80 tokens with the chat
   template. On Klein Base, warmup covers only negative prompts of at most 80 tokens and
-  `guidance_scale` other than 1. Without Cache-DiT, other text-to-image requests capture a bounded
-  number of graphs on first use, then run without CUDA graphs and log a warning. Edits always run
-  without CUDA graphs.
+  `guidance_scale` other than 1. Without Cache-DiT, other text-to-image requests capture graphs
+  on first use, one per size, prompt window, negative prompt window and attention phase, up to 16
+  per transformer; later ones run without CUDA graphs and log a warning. Edits always run without
+  CUDA graphs.
 - With Cache-DiT, warmup captures each block of the warmed text-to-image steps as its own CUDA
   graph instead, and other text-to-image requests run their blocks without graphs and log a
   warning. Block graphs pay off only when the host limits the GPU, as with Klein at 1024x1024;

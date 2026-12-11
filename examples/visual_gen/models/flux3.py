@@ -21,7 +21,7 @@ Usage:
     python flux3.py --visual_gen_args ../configs/flux3-fp4-1gpu.yaml
     python flux3.py --image lighthouse.png --prompt "<full caption of the edited image>"
     python flux3.py --image subject.png --image style.png
-    python flux3.py --enhance_prompt --prompt_upsampler_path /path/to/flux-3-image-klein-pup
+    TLLM_LOG_LEVEL=info python flux3.py --enhance_prompt --prompt_upsampler_path /path/to/flux-3-image-klein-pup
 """
 
 import argparse

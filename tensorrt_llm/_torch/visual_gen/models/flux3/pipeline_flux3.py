@@ -12,6 +12,7 @@ import math
 import os
 import time
 import traceback
+import weakref
 from contextlib import contextmanager
 from io import BytesIO
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
@@ -331,6 +332,15 @@ def _transformer_inputs(inputs: Dict[str, Any], prepared: Dict[str, Tensor]) -> 
 # =============================================================================
 
 
+def _lazy_graph_key(
+    pipeline_ref: "weakref.ref[Flux3Pipeline]", runner: Any, *args: Any, **kwargs: Any
+) -> Optional[bool]:
+    """``Flux3Pipeline._lazy_graph_key`` through a weak reference, so runners do not keep their
+    pipeline alive."""
+    pipeline = pipeline_ref()
+    return None if pipeline is None else pipeline._lazy_graph_key(runner, *args, **kwargs)
+
+
 def _require_prompt_upsampler(enhance_prompt: bool) -> None:
     """Reject enhance_prompt on a pipeline loaded without a prompt upsampler."""
     if enhance_prompt:
@@ -562,7 +572,7 @@ class Flux3Pipeline(BasePipeline):
         for runner in self._cuda_graph_runners.values():
             runner.register_extra_key_fn(
                 _LAZY_GRAPH_KEY,
-                functools.partial(self._lazy_graph_key, runner),
+                functools.partial(_lazy_graph_key, weakref.ref(self), runner),
                 max_graphs=MAX_LAZY_CUDA_GRAPHS,
             )
 
@@ -586,9 +596,10 @@ class Flux3Pipeline(BasePipeline):
         ):
             logger.warning_once(
                 f"FLUX 3 captured its limit of {MAX_LAZY_CUDA_GRAPHS} CUDA graphs after warmup; "
-                "text-to-image requests with other prompt lengths, negative prompts or sizes now "
-                "run without CUDA graphs. List their padded prompt lengths in "
-                "pipeline_config.warmup_text_windows to capture them during warmup.",
+                "text-to-image requests with new prompt lengths, negative prompts or sizes now run "
+                "without CUDA graphs. Warmup captures the padded prompt lengths in "
+                "pipeline_config.warmup_text_windows at the sizes in "
+                "compilation_config.resolutions.",
                 key="flux3 lazy cuda graph cap",
             )
         return True

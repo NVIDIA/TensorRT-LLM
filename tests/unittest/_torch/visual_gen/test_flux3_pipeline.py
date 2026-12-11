@@ -4,7 +4,9 @@
 """FLUX 3 pipeline tests: CPU cases are marked cpu_only; the rest run end to end on a GPU."""
 
 import copy
+import gc
 import io
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -1312,6 +1314,26 @@ def test_cuda_graphs_captured_after_warmup_are_capped(monkeypatch):
         forward(layout=layout(window))
     assert [dict(key).get("flux3_after_warmup") for key in runner.graphs] == [True, True]
     assert eager == [layout(240)]
+
+
+@pytest.mark.cpu_only
+def test_graph_runners_do_not_keep_the_pipeline_alive(monkeypatch):
+    """The cap's key function holds its pipeline weakly, so a dropped pipeline is freed."""
+
+    def setup_cuda_graphs(self):
+        runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+        self._cuda_graph_runners["transformer"] = runner
+
+    monkeypatch.setattr(BasePipeline, "_setup_cuda_graphs", setup_cuda_graphs)
+    pipeline = bare_pipeline(Flux3DistilledPipeline)
+    pipeline._setup_cuda_graphs()
+    runner = pipeline._cuda_graph_runners["transformer"]
+    pipeline_ref = weakref.ref(pipeline)
+    del pipeline
+    gc.collect()
+    assert pipeline_ref() is None
+    key_fn = runner._extra_key_fns[pipeline_flux3._LAZY_GRAPH_KEY]
+    assert key_fn(layout=(("text", (80,)),)) is None
 
 
 @pytest.mark.cpu_only
