@@ -88,6 +88,7 @@ def scope_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple]]:
         assert active.pop() == identities
         calls.append(("end", identities, tuple(id(tensor) for tensor in outputs), failed, depth))
 
+    monkeypatch.setattr(torch.ops.trtllm, "has_requested_nccl_window_buffers", lambda: True)
     monkeypatch.setattr(torch.ops.trtllm.begin_nccl_window_tensor_scope, "tracked", begin)
     monkeypatch.setattr(torch.ops.trtllm.end_nccl_window_tensor_scope, "tracked", end)
     yield calls
