@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -63,9 +63,23 @@ private:
     std::string mZmqRepEndpoint;
     std::thread mZmqRepThread;
     std::atomic<bool> mIsRunning{true};
+    std::mutex mResponderHandshakeMutex;
+    bool mResponderShuttingDown{false};
+    std::unordered_map<UcxConnection::ConnectionIdType, std::shared_ptr<ucxx::Endpoint>> mPendingResponderEndpoints;
+
+    friend class UcxConnection;
+
+    template <typename SubmitFn>
+    std::shared_ptr<ucxx::Request> submitResponderHandshakeRequest(SubmitFn&& submitFn)
+    {
+        std::scoped_lock lock(mResponderHandshakeMutex);
+        TLLM_CHECK_WITH_INFO(!mResponderShuttingDown, "UCX connection manager is shutting down");
+        return submitFn();
+    }
 
     UcxConnection::ConnectionIdType getNewConnectionId(std::shared_ptr<ucxx::Endpoint> const& newEp);
     UcxConnection::ConnectionIdType addConnection(std::string const& ip, uint16_t port);
+    void scheduleResponderConnection(std::shared_ptr<ucxx::Endpoint> newEp, std::future<bool> startSignal);
 
 public:
     explicit UcxConnectionManager();

@@ -21,6 +21,7 @@
 #include "tensorrt_llm/executor/serializeUtils.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
 #include "tensorrt_llm/runtime/utils/pgUtils.h"
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -31,8 +32,10 @@
 #include <numeric>
 #include <regex>
 #include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <thread>
+#include <type_traits>
 #include <ucxx/address.h>
 #include <ucxx/typedefs.h>
 #include <unistd.h>
@@ -55,7 +58,6 @@ public:
     {
         GET_WORKER_ADDRESS = 1,
         SERVER_WORKER_ADDRESS = 2,
-        STOP = 3,
     };
 
     MessageType mType;
@@ -81,12 +83,62 @@ public:
         su::serialize(message.mWorkerAddress, os);
     }
 
-    static UcxCmMessage deserialize(std::istream& is)
+    static std::string serializeToString(UcxCmMessage const& message)
     {
-        namespace su = tensorrt_llm::executor::serialize_utils;
-        auto type = su::deserialize<MessageType>(is);
-        auto workerAddress = su::deserialize<std::optional<std::string>>(is);
-        return UcxCmMessage(type, workerAddress);
+        std::ostringstream oStream;
+        serialize(message, oStream);
+        TLLM_CHECK_WITH_INFO(oStream.good(), "Failed to serialize UCX control message");
+        std::string payload = oStream.str();
+        TLLM_CHECK_WITH_INFO(payload.size() == serializedSize(message), "Serialized UCX control message size mismatch");
+        return payload;
+    }
+
+    static UcxCmMessage deserialize(std::string_view buffer)
+    {
+        using UnderlyingType = std::underlying_type_t<MessageType>;
+        static_assert(sizeof(bool) == sizeof(uint8_t));
+
+        size_t offset = 0;
+        TLLM_CHECK_WITH_INFO(buffer.size() - offset >= sizeof(UnderlyingType), "Truncated UCX control message type");
+        UnderlyingType rawType = 0;
+        std::memcpy(&rawType, buffer.data() + offset, sizeof(rawType));
+        offset += sizeof(rawType);
+
+        MessageType type{};
+        switch (rawType)
+        {
+        case static_cast<UnderlyingType>(MessageType::GET_WORKER_ADDRESS):
+            type = MessageType::GET_WORKER_ADDRESS;
+            break;
+        case static_cast<UnderlyingType>(MessageType::SERVER_WORKER_ADDRESS):
+            type = MessageType::SERVER_WORKER_ADDRESS;
+            break;
+        default: TLLM_THROW("Unknown UCX control message type: %d", static_cast<int>(rawType));
+        }
+
+        TLLM_CHECK_WITH_INFO(buffer.size() - offset >= sizeof(uint8_t), "Truncated UCX control message optional flag");
+        uint8_t hasWorkerAddress = 0;
+        std::memcpy(&hasWorkerAddress, buffer.data() + offset, sizeof(hasWorkerAddress));
+        offset += sizeof(hasWorkerAddress);
+        TLLM_CHECK_WITH_INFO(hasWorkerAddress == 0 || hasWorkerAddress == 1,
+            "Invalid UCX control message optional flag: %u", static_cast<unsigned>(hasWorkerAddress));
+
+        std::optional<std::string> workerAddress;
+        if (hasWorkerAddress == 1)
+        {
+            TLLM_CHECK_WITH_INFO(
+                buffer.size() - offset >= sizeof(size_t), "Truncated UCX control message worker address length");
+            size_t addressSize = 0;
+            std::memcpy(&addressSize, buffer.data() + offset, sizeof(addressSize));
+            offset += sizeof(addressSize);
+            TLLM_CHECK_WITH_INFO(addressSize <= buffer.size() - offset,
+                "UCX control message worker address length exceeds payload size");
+            workerAddress.emplace(buffer.data() + offset, addressSize);
+            offset += addressSize;
+        }
+
+        TLLM_CHECK_WITH_INFO(offset == buffer.size(), "UCX control message has trailing bytes");
+        return UcxCmMessage(type, std::move(workerAddress));
     }
 };
 
@@ -337,9 +389,13 @@ UcxConnectionManager::UcxConnectionManager()
         }
         auto workerAddressPtr = mWorkersPool.front()->getAddress();
         mWorkerAddress = workerAddressPtr->getString();
+        TLLM_CHECK_WITH_INFO(!mWorkerAddress.empty(), "UCX worker address is empty");
+        std::string serverReplyPayload = UcxCmMessage::serializeToString(
+            UcxCmMessage(UcxCmMessage::MessageType::SERVER_WORKER_ADDRESS, mWorkerAddress));
 
         mZmqRepSocket = zmq::socket_t(mZmqContext, zmq::socket_type::rep);
         mZmqRepSocket.set(zmq::sockopt::sndhwm, 1000);
+        mZmqRepSocket.set(zmq::sockopt::linger, 0);
         std::string localIp = getLocalIp(mRank);
         if (localIp.find(':') != std::string::npos)
         {
@@ -429,43 +485,202 @@ UcxConnectionManager::UcxConnectionManager()
         TLLM_LOG_DEBUG(mRank, " ***** UCX    mCommState: %s", mCommState.toString().c_str());
 
         mZmqRepThread = std::thread(
-            [this]()
+            [this, serverReplyPayload = std::move(serverReplyPayload)]()
             {
-                while (true)
+                struct RunningGuard
                 {
-                    zmq::message_t message;
-                    auto ret = mZmqRepSocket.recv(message);
-                    TLLM_CHECK_WITH_INFO(ret, "mZmqRepSocket.recv failed");
-                    std::string recvMessage(static_cast<char*>(message.data()), message.size());
-                    std::istringstream is(recvMessage);
-                    UcxCmMessage ucxCmessage = UcxCmMessage::deserialize(is);
+                    std::atomic<bool>& flag;
 
-                    if (ucxCmessage.mType == UcxCmMessage::MessageType::GET_WORKER_ADDRESS)
+                    ~RunningGuard()
                     {
-                        // add Connection
-                        TLLM_CHECK_WITH_INFO(ucxCmessage.mWorkerAddress.has_value(), "workerAddress is null");
-                        std::string workerAddress = ucxCmessage.mWorkerAddress.value();
-                        std::string selfWorkerAddress = mWorkerAddress;
-                        UcxCmMessage serverMessage(UcxCmMessage::MessageType::SERVER_WORKER_ADDRESS, selfWorkerAddress);
-                        std::ostringstream oStream;
-                        UcxCmMessage::serialize(serverMessage, oStream);
-                        std::string serverMessageStr = oStream.str();
-                        mZmqRepSocket.send(zmq::buffer(serverMessageStr), zmq::send_flags::none);
-                        addConnection(workerAddress);
+                        flag.store(false, std::memory_order_release);
                     }
-                    else if (ucxCmessage.mType == UcxCmMessage::MessageType::STOP)
+                };
+                RunningGuard runningGuard{mIsRunning};
+
+                auto sendReply = [&](std::string const& payload) -> bool
+                {
+                    while (mIsRunning.load(std::memory_order_acquire))
                     {
-                        UcxCmMessage stopMessage(UcxCmMessage::MessageType::STOP, std::nullopt);
-                        std::ostringstream oStream;
-                        UcxCmMessage::serialize(stopMessage, oStream);
-                        std::string stopMessageStr = oStream.str();
-                        mZmqRepSocket.send(zmq::buffer(stopMessageStr), zmq::send_flags::none);
-                        break;
+                        try
+                        {
+                            auto sent = payload.empty()
+                                ? mZmqRepSocket.send(zmq::message_t{}, zmq::send_flags::none)
+                                : mZmqRepSocket.send(zmq::buffer(payload), zmq::send_flags::none);
+                            if (sent.has_value())
+                            {
+                                return true;
+                            }
+                            TLLM_LOG_ERROR(
+                                mRank, "UcxConnectionManager ZMQ reply send returned no value; stopping listener");
+                            return false;
+                        }
+                        catch (zmq::error_t const& sendErr)
+                        {
+                            if (sendErr.num() == EINTR)
+                            {
+                                continue;
+                            }
+                            if (sendErr.num() == ETERM || !mIsRunning.load(std::memory_order_acquire))
+                            {
+                                return false;
+                            }
+                            TLLM_LOG_ERROR(mRank,
+                                "UcxConnectionManager failed to send ZMQ reply (%s); stopping listener",
+                                sendErr.what());
+                            return false;
+                        }
                     }
-                    else
+                    return false;
+                };
+
+                try
+                {
+                    while (mIsRunning.load(std::memory_order_acquire))
                     {
-                        TLLM_THROW("Zmq recv unknown message: %s", recvMessage.c_str());
+                        zmq::message_t message;
+                        try
+                        {
+                            auto ret = mZmqRepSocket.recv(message);
+                            if (!ret.has_value())
+                            {
+                                TLLM_LOG_ERROR(
+                                    mRank, "UcxConnectionManager ZMQ recv returned no value; stopping listener");
+                                break;
+                            }
+                        }
+                        catch (zmq::error_t const& e)
+                        {
+                            if (e.num() == EINTR)
+                            {
+                                continue;
+                            }
+                            if (e.num() == ETERM || !mIsRunning.load(std::memory_order_acquire))
+                            {
+                                break;
+                            }
+                            if (e.num() == EFSM)
+                            {
+                                TLLM_LOG_ERROR(mRank,
+                                    "UcxConnectionManager ZMQ socket state error (%s); stopping listener", e.what());
+                                break;
+                            }
+                            TLLM_LOG_WARNING(mRank, "UcxConnectionManager ZMQ recv error: %s", e.what());
+                            continue;
+                        }
+
+                        bool const isMultipart = message.more();
+                        bool drainOk = true;
+                        while (message.more())
+                        {
+                            zmq::message_t extraFrame;
+                            try
+                            {
+                                auto extraRet = mZmqRepSocket.recv(extraFrame);
+                                if (!extraRet.has_value())
+                                {
+                                    drainOk = false;
+                                    break;
+                                }
+                                message.swap(extraFrame);
+                            }
+                            catch (zmq::error_t const& drainErr)
+                            {
+                                if (drainErr.num() == EINTR)
+                                {
+                                    continue;
+                                }
+                                drainOk = false;
+                                if (drainErr.num() != ETERM && mIsRunning.load(std::memory_order_acquire))
+                                {
+                                    TLLM_LOG_ERROR(mRank,
+                                        "UcxConnectionManager failed draining multipart ZMQ frame (%s); stopping "
+                                        "listener",
+                                        drainErr.what());
+                                }
+                                break;
+                            }
+                        }
+                        if (!drainOk)
+                        {
+                            break;
+                        }
+
+                        static std::string const kEmptyReply;
+                        std::string const* replyPayload = &kEmptyReply;
+                        struct StartGateGuard
+                        {
+                            std::optional<std::promise<bool>> gate;
+
+                            void release(bool proceed)
+                            {
+                                if (gate.has_value())
+                                {
+                                    gate->set_value(proceed);
+                                    gate.reset();
+                                }
+                            }
+
+                            ~StartGateGuard()
+                            {
+                                release(false);
+                            }
+                        } startGate;
+
+                        if (isMultipart)
+                        {
+                            TLLM_LOG_WARNING(mRank, "UcxConnectionManager rejected multipart ZMQ control message");
+                        }
+                        else
+                        {
+                            try
+                            {
+                                std::string_view recvView(static_cast<char const*>(message.data()), message.size());
+                                UcxCmMessage ucxCmessage = UcxCmMessage::deserialize(recvView);
+                                if (ucxCmessage.mType == UcxCmMessage::MessageType::GET_WORKER_ADDRESS)
+                                {
+                                    TLLM_CHECK_WITH_INFO(
+                                        ucxCmessage.mWorkerAddress.has_value() && !ucxCmessage.mWorkerAddress->empty(),
+                                        "UCX GET_WORKER_ADDRESS missing workerAddress");
+                                    auto workerAddressPtr
+                                        = ucxx::createAddressFromString(ucxCmessage.mWorkerAddress.value());
+                                    auto preparedEndpoint
+                                        = mWorkersPool.front()->createEndpointFromWorkerAddress(workerAddressPtr, true);
+                                    std::promise<bool> gate;
+                                    std::future<bool> signal = gate.get_future();
+                                    scheduleResponderConnection(std::move(preparedEndpoint), std::move(signal));
+                                    startGate.gate.emplace(std::move(gate));
+                                    replyPayload = &serverReplyPayload;
+                                }
+                                else
+                                {
+                                    TLLM_LOG_WARNING(mRank,
+                                        "UcxConnectionManager rejected unexpected ZMQ control message type: %d",
+                                        static_cast<int>(ucxCmessage.mType));
+                                }
+                            }
+                            catch (std::exception const& e)
+                            {
+                                TLLM_LOG_WARNING(
+                                    mRank, "UcxConnectionManager rejected invalid ZMQ control message: %s", e.what());
+                            }
+                        }
+
+                        bool const sent = sendReply(*replyPayload);
+                        startGate.release(sent);
+                        if (!sent)
+                        {
+                            break;
+                        }
                     }
+                }
+                catch (std::exception const& e)
+                {
+                    TLLM_LOG_ERROR(mRank, "UcxConnectionManager ZMQ receive thread fatal error: %s", e.what());
+                }
+                catch (...)
+                {
+                    TLLM_LOG_ERROR(mRank, "UcxConnectionManager ZMQ receive thread unknown fatal error");
                 }
             });
     }
@@ -480,35 +695,115 @@ UcxConnectionManager::~UcxConnectionManager()
 {
     TLLM_LOG_DEBUG(mRank, "UcxConnectionManager::~UcxConnectionManager");
 
+    mIsRunning.store(false, std::memory_order_release);
+    mZmqContext.shutdown();
+    if (mZmqRepThread.joinable())
+    {
+        mZmqRepThread.join();
+    }
+    mZmqRepSocket.close();
+
+    std::unordered_map<UcxConnection::ConnectionIdType, std::shared_ptr<ucxx::Endpoint>> pendingEndpoints;
+    {
+        std::scoped_lock lock(mResponderHandshakeMutex);
+        mResponderShuttingDown = true;
+        pendingEndpoints.swap(mPendingResponderEndpoints);
+    }
+
+    for (auto& [connId, endpoint] : pendingEndpoints)
+    {
+        if (endpoint != nullptr)
+        {
+            endpoint->cancelInflightRequestsBlocking(0);
+            endpoint->closeBlocking(0);
+        }
+    }
+
+    std::map<UcxConnection::ConnectionIdType, std::future<void>> pendingFutures;
+    {
+        std::scoped_lock lock(mConnectionFuturesMutex);
+        pendingFutures.swap(mConnectionFutures);
+    }
+    for (auto& [connId, future] : pendingFutures)
+    {
+        if (future.valid())
+        {
+            try
+            {
+                future.get();
+            }
+            catch (std::exception const& e)
+            {
+                TLLM_LOG_WARNING(mRank, "Error finishing UCX connection %lu during shutdown: %s", connId, e.what());
+            }
+        }
+    }
+
+    for (auto& [connId, endpoint] : pendingEndpoints)
+    {
+        if (endpoint != nullptr)
+        {
+            auto const remaining = endpoint->getCancelingSize();
+            if (remaining > 0)
+            {
+                TLLM_LOG_WARNING(
+                    mRank, "UCX connection %lu still has %zu canceling requests during shutdown", connId, remaining);
+            }
+        }
+    }
+    pendingEndpoints.clear();
+
     for (auto& worker : mWorkersPool)
     {
         worker->stopProgressThread();
     }
-    if (mZmqRepThread.joinable())
-    {
-        zmq::socket_t socket(mZmqContext, zmq::socket_type::req);
-        socket.set(zmq::sockopt::ipv6, 1);
-        socket.connect(mZmqRepEndpoint);
-        UcxCmMessage stopMessage(UcxCmMessage::MessageType::STOP, std::nullopt);
-        std::ostringstream oStream;
-        UcxCmMessage::serialize(stopMessage, oStream);
-        std::string stopMessageStr = oStream.str();
-        socket.send(zmq::buffer(stopMessageStr), zmq::send_flags::none);
-        zmq::message_t reply;
-        auto ret = socket.recv(reply);
-        TLLM_CHECK_WITH_INFO(ret, "zmq socket.recv failed");
-        std::string replyStr(static_cast<char*>(reply.data()), reply.size());
-        std::istringstream is(replyStr);
-        UcxCmMessage serverMessage = UcxCmMessage::deserialize(is);
-        TLLM_CHECK_WITH_INFO(serverMessage.mType == UcxCmMessage::MessageType::STOP, "serverMessage.mType is not STOP");
-        socket.close();
-        mZmqRepThread.join();
-    }
-    mIsRunning = false;
-    mZmqRepSocket.close();
-
     mZmqContext.close();
     TLLM_LOG_DEBUG(mRank, "END UcxConnectionManager::~UcxConnectionManager");
+}
+
+void UcxConnectionManager::scheduleResponderConnection(
+    std::shared_ptr<ucxx::Endpoint> newEp, std::future<bool> startSignal)
+{
+    UcxConnection::ConnectionIdType connectionId = getNewConnectionId(newEp);
+    std::scoped_lock lock(mConnectionFuturesMutex, mResponderHandshakeMutex);
+    TLLM_CHECK_WITH_INFO(!mResponderShuttingDown, "UCX connection manager is shutting down");
+
+    auto [futureIt, futureInserted] = mConnectionFutures.emplace(connectionId, std::future<void>{});
+    TLLM_CHECK(futureInserted);
+    try
+    {
+        mPendingResponderEndpoints.emplace(connectionId, newEp);
+        futureIt->second = std::async(std::launch::async,
+            [this, connectionId, ep = std::move(newEp), signal = std::move(startSignal)]() mutable
+            {
+                struct PendingCleanup
+                {
+                    UcxConnectionManager* manager;
+                    UcxConnection::ConnectionIdType id;
+
+                    ~PendingCleanup()
+                    {
+                        std::scoped_lock cleanupLock(manager->mResponderHandshakeMutex);
+                        manager->mPendingResponderEndpoints.erase(id);
+                    }
+                } pendingCleanup{this, connectionId};
+
+                if (!signal.get())
+                {
+                    return;
+                }
+                std::shared_ptr<UcxConnection> connection
+                    = std::make_shared<UcxConnection>(connectionId, ep, this, false);
+                std::scoped_lock connLock(mConnectionsMutex);
+                mConnections.emplace(connectionId, std::move(connection));
+            });
+    }
+    catch (...)
+    {
+        mPendingResponderEndpoints.erase(connectionId);
+        mConnectionFutures.erase(futureIt);
+        throw;
+    }
 }
 
 void UcxConnectionManager::addConnection(std::string const& workerAddress)
@@ -517,19 +812,9 @@ void UcxConnectionManager::addConnection(std::string const& workerAddress)
     {
         auto workerAddressPtr = ucxx::createAddressFromString(workerAddress);
         auto newEp = mWorkersPool.front()->createEndpointFromWorkerAddress(workerAddressPtr, true);
-
-        UcxConnection::ConnectionIdType connectionId = getNewConnectionId(newEp);
-        std::scoped_lock lock(mConnectionFuturesMutex);
-
-        std::future<void> future = std::async(std::launch::async,
-            [this, connectionId, newEp]()
-            {
-                std::scoped_lock lock(mConnectionsMutex);
-                std::shared_ptr<UcxConnection> connection
-                    = std::make_shared<UcxConnection>(connectionId, newEp, this, false);
-                mConnections.emplace(connectionId, connection);
-            });
-        mConnectionFutures.emplace(connectionId, std::move(future));
+        std::promise<bool> readyGate;
+        readyGate.set_value(true);
+        scheduleResponderConnection(std::move(newEp), readyGate.get_future());
     }
     catch (std::exception const& e)
     {
@@ -569,20 +854,22 @@ UcxConnection::ConnectionIdType UcxConnectionManager::addConnection(std::string 
             // same time.
             auto reqSocket = zmq::socket_t(mZmqContext, zmq::socket_type::req);
             reqSocket.set(zmq::sockopt::ipv6, 1);
+            reqSocket.set(zmq::sockopt::linger, 0);
             reqSocket.connect(build_zmq_endpoint(ip, port));
             UcxCmMessage getWorkerAddressMessage(UcxCmMessage::MessageType::GET_WORKER_ADDRESS, mWorkerAddress);
-            std::ostringstream oStream;
-            UcxCmMessage::serialize(getWorkerAddressMessage, oStream);
-            std::string getWorkerAddressMessageStr = oStream.str();
-            reqSocket.send(zmq::buffer(getWorkerAddressMessageStr), zmq::send_flags::none);
+            std::string getWorkerAddressMessageStr = UcxCmMessage::serializeToString(getWorkerAddressMessage);
+            auto sent = reqSocket.send(zmq::buffer(getWorkerAddressMessageStr), zmq::send_flags::none);
+            TLLM_CHECK_WITH_INFO(sent, "zmq socket.send failed");
             zmq::message_t reply;
             auto ret = reqSocket.recv(reply);
             TLLM_CHECK_WITH_INFO(ret, "zmq socket.recv failed");
-            std::string replyStr(static_cast<char*>(reply.data()), reply.size());
-            std::istringstream is(replyStr);
-            UcxCmMessage serverMessage = UcxCmMessage::deserialize(is);
+            TLLM_CHECK_WITH_INFO(!reply.more(), "Unexpected multipart UCX connection reply");
+            std::string_view replyView(static_cast<char const*>(reply.data()), reply.size());
+            UcxCmMessage serverMessage = UcxCmMessage::deserialize(replyView);
             TLLM_CHECK_WITH_INFO(serverMessage.mType == UcxCmMessage::MessageType::SERVER_WORKER_ADDRESS,
                 "serverMessage.mType is not SERVER_WORKER_ADDRESS");
+            TLLM_CHECK_WITH_INFO(serverMessage.mWorkerAddress.has_value() && !serverMessage.mWorkerAddress->empty(),
+                "serverMessage.mWorkerAddress is empty");
             std::string serverWorkerAddress = serverMessage.mWorkerAddress.value();
             auto serverWorkerAddressPtr = ucxx::createAddressFromString(serverWorkerAddress);
             auto newEp = mWorkersPool.front()->createEndpointFromWorkerAddress(serverWorkerAddressPtr, true);
@@ -646,14 +933,18 @@ Connection const* UcxConnectionManager::recvConnect(DataContext const& ctx, void
     memcpy(data, state->mBuffer.data(), size);
     UcxConnection::ConnectionIdType connectionId
         = *reinterpret_cast<UcxConnection::ConnectionIdType*>(state->mBuffer.data() + size);
-    std::scoped_lock lock(mConnectionsMutex, mConnectionFuturesMutex);
-    TLLM_CHECK_WITH_INFO(mConnectionFutures.find(connectionId) != mConnectionFutures.end(),
-        "connectionFuture not found In recvConnect connectionId : %lu , worldRank: %d", connectionId, mRank);
-    if (mConnectionFutures.at(connectionId).valid())
     {
-        // wait for the connection to be created
-        mConnectionFutures.at(connectionId).get();
+        std::scoped_lock lock(mConnectionFuturesMutex);
+        auto it = mConnectionFutures.find(connectionId);
+        TLLM_CHECK_WITH_INFO(it != mConnectionFutures.end(),
+            "connectionFuture not found In recvConnect connectionId : %lu , worldRank: %d", connectionId, mRank);
+        if (it->second.valid())
+        {
+            // wait for the connection to be created
+            it->second.get();
+        }
     }
+    std::scoped_lock lock(mConnectionsMutex);
     TLLM_CHECK_WITH_INFO(mConnections.find(connectionId) != mConnections.end(),
         "Connection not found In recvConnect connectionId: %lu , worldRank: %d", connectionId, mRank);
 
