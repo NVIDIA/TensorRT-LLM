@@ -1214,13 +1214,18 @@ def test_only_the_launcher_registers_the_server(monkeypatch, is_launcher: bool) 
     server.model, server.binding_addr = "m", "http://h:8000"
     server.host, server.port = "h", 8000
     server.generator = SimpleNamespace(llm_id="h-1-0")
+    server._internal_disagg_auth_key = "k"
 
     server._register_server()
 
     if is_launcher:
         key, metadata = server.metadata_server.put.call_args.args
         assert key == "trtllm/h-1-0" and metadata["url"] == "http://h:8000"
-        storage.assert_called_once_with("etcd://h:2379", "c", ca_cert="/ca.pem")
+        # The registry client signs with the server's key, as a coordinator's registry
+        # requires.
+        storage.assert_called_once_with(
+            "etcd://h:2379", "c", internal_request_auth_key="k", ca_cert="/ca.pem"
+        )
         assert server.disagg_cluster_worker is worker_cls.return_value
     else:
         server.metadata_server.put.assert_not_called()

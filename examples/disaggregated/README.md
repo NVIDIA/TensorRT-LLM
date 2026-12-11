@@ -583,7 +583,7 @@ disagg_cluster:
   # cert_cert: /path/to/client-cert.pem
   # record_auth_key: <shared secret>
 ```
-- `cluster_uri`: the http address of disagg-server like `http://<your-disagg-server-host>:<your-disagg-server-port>` or a pre-configured Etcd server address like `etcd://<your-etcd-host>:2379`.
+- `cluster_uri`: the http address of disagg-server like `http://<your-disagg-server-host>:<your-disagg-server-port>` or a pre-configured Etcd server address like `etcd://<your-etcd-host>:2379`. The loopback HTTP registry caps storage at 4,096 live records (existing workers can still renew at capacity), UTF-8 keys at `1 KiB + len(cluster_name)`, and values at 4 KiB; requests exceeding a limit fail with a logged warning (or HTTP 413 for oversized bodies). Because any local user can write to the loopback HTTP registry, use `etcd://` with TLS and `record_auth_key` on shared nodes.
 - `cluster_name` : optional namespace to isolate multiple disagg-clusters in Etcd.
 - `minimal_instances`: the equivalence of `num_instances` in the auto-scaling concept, disagg-server will reject requests when 
 the active context/generation servers is below the corresponding threshold.

@@ -9,22 +9,37 @@ import ipaddress
 import json
 import os
 import sys
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import IntEnum
 from functools import partial, wraps
 from typing import Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import aiohttp
 import grpc
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve.coordinator_auth import (MAX_REQUEST_BODY_BYTES,
+                                                 MAX_TARGET_BYTES,
+                                                 VERIFIED_HEADER,
+                                                 CoordinatorAuthError,
+                                                 CoordinatorSession)
 from tensorrt_llm.serve.record_signing import (RECORD_SIGNATURE_FIELD,
                                                sign_record, signature_matches)
+
+# Response header set on HTTP cluster storage routes served from a public
+# OpenAIDisaggServer port (single-process or fleet relay), distinguishing them
+# from an unauthenticated direct CoordinatorServer port.
+PUBLIC_STORAGE_HEADER = "x-trtllm-public-cluster-storage"
+# Fixed overhead for "/expire?key=&ttl=<int>" plus the percent-encoded worker
+# key suffix beyond cluster_name (up to 3 * MAX_KEY_BYTES).
+_HTTP_TARGET_OVERHEAD_BYTES = 64
 
 
 def is_loopback_host(host: Optional[str]) -> bool:
@@ -132,6 +147,126 @@ class WatchEventQueue:
         loop.call_soon_threadsafe(lambda: None)
 
 
+class MergedWatchEventQueue(WatchEventQueue):
+    """Changes under a watched prefix, merged per key until the consumer drains them.
+
+    The consumer needs the latest state of each key, not every value in between. A
+    later change of a key replaces its pending event, and a key removed before the
+    consumer saw it leaves no event. The queue therefore holds at most one event per
+    stored record, plus one removal per record the consumer has seen, however far the
+    consumer falls behind.
+
+    Events may be put from a thread other than the consumer's, for example by a
+    storage server that runs its own event loop.
+    """
+
+    def __init__(self, key_prefixes: List[str]):
+        super().__init__(key_prefixes)
+        self._lock = threading.Lock()
+        self._pending: "OrderedDict[str, WatchEvent]" = OrderedDict()
+        # Keys whose last drained event was a SET.
+        self._delivered: set[str] = set()
+        self._changed = asyncio.Event()
+        # The event loop of the waiting consumer.
+        self._consumer_loop: Optional[asyncio.AbstractEventLoop] = None
+        # Whether a cross-thread call_soon_threadsafe wakeup is already queued.
+        self._wake_scheduled = False
+
+    def _signal_from_loop(self) -> None:
+        with self._lock:
+            self._wake_scheduled = False
+        self._changed.set()
+
+    def _merge_event_locked(self, event: WatchEvent) -> None:
+        key = event.storage_item.key
+        self._pending.pop(key, None)
+        if event.event_type == WatchEventType.SET or key in self._delivered:
+            self._pending[key] = event
+
+    def _prepare_notify_locked(
+        self, ) -> Tuple[bool, Optional[asyncio.AbstractEventLoop]]:
+        consumer_loop = self._consumer_loop
+        if consumer_loop is None:
+            return False, None
+        if consumer_loop.is_closed():
+            self._consumer_loop = None
+            self._wake_scheduled = False
+            return False, None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if consumer_loop is running_loop:
+            return True, None
+        if self._wake_scheduled:
+            return False, None
+        self._wake_scheduled = True
+        return False, consumer_loop
+
+    def _finish_notify(
+        self,
+        same_loop: bool,
+        notify_loop: Optional[asyncio.AbstractEventLoop],
+    ) -> None:
+        if same_loop:
+            self._changed.set()
+            return
+        if notify_loop is None:
+            return
+        try:
+            notify_loop.call_soon_threadsafe(self._signal_from_loop)
+        except RuntimeError:
+            with self._lock:
+                if self._consumer_loop is notify_loop:
+                    self._consumer_loop = None
+                self._wake_scheduled = False
+
+    def put_event(self, event: WatchEvent) -> None:
+        with self._lock:
+            self._merge_event_locked(event)
+            same_loop, notify_loop = self._prepare_notify_locked()
+        self._finish_notify(same_loop, notify_loop)
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._pending)
+
+    async def drain(self):
+        while True:
+            with self._lock:
+                self._consumer_loop = asyncio.get_running_loop()
+                self._wake_scheduled = False
+                events = list(self._pending.values())
+                self._pending.clear()
+                for event in events:
+                    if event.event_type == WatchEventType.SET:
+                        self._delivered.add(event.storage_item.key)
+                    else:
+                        self._delivered.discard(event.storage_item.key)
+                if not events:
+                    self._changed.clear()
+            if events:
+                return events
+            await self._changed.wait()
+
+    async def add_events(self, events: List[WatchEvent]):
+        """Queue events of records that the consumer already knows, such as existing ones.
+
+        A later removal of such a record is then queued too, even before the consumer
+        drains these events. Snapshot marking and merging happen atomically under
+        ``_lock`` so a concurrent DELETE cannot be overwritten by a stale SET.
+        """
+        if not events:
+            return
+        with self._lock:
+            for event in events:
+                if event.event_type == WatchEventType.SET:
+                    self._delivered.add(event.storage_item.key)
+                self._merge_event_locked(event)
+            same_loop, notify_loop = self._prepare_notify_locked()
+        self._finish_notify(same_loop, notify_loop)
+
+
 class ClusterStorage(abc.ABC):
 
     def __init__(self, cluster_uri: str, cluster_name: str):
@@ -145,7 +280,8 @@ class ClusterStorage(abc.ABC):
     async def stop(self):
         ...
 
-    # set the key with the value, if the key already exists and overwrite_if_exists is False, return False
+    # set the key with the value; return False if the key already exists and overwrite_if_exists
+    # is False, or if the storage refuses the record (for example over a size or count limit)
     async def set(self,
                   key: str,
                   value: str,
@@ -196,9 +332,16 @@ def create_cluster_storage(cluster_uri, cluster_name, **kwargs):
     raise ValueError(f"Invalid cluster storage URI: {cluster_uri}")
 
 
-def create_cluster_storage_client(cluster_uri, cluster_name, **kwargs):
+def create_cluster_storage_client(cluster_uri,
+                                  cluster_name,
+                                  internal_request_auth_key=None,
+                                  **kwargs):
     if cluster_uri.startswith("http://") or cluster_uri.startswith("https://"):
-        return HttpClusterStorageClient(cluster_uri, cluster_name, **kwargs)
+        return HttpClusterStorageClient(
+            cluster_uri,
+            cluster_name,
+            internal_request_auth_key=internal_request_auth_key,
+            **kwargs)
     elif cluster_uri.startswith("etcd://"):
         return _create_etcd_storage(cluster_uri, cluster_name, **kwargs)
     raise ValueError(f"Invalid cluster storage URI: {cluster_uri}")
@@ -222,19 +365,84 @@ def _create_etcd_storage(cluster_uri: str, cluster_name: str,
 
 # All Http endpoints return {"result": <result>} and status code 400
 # if result is False or None, 200 otherwise
-def jsonify(f):
+def jsonify(f, *, public: bool = False):
 
     @wraps(f)
     async def wrapper(*args, **kwargs):
         result = await f(*args, **kwargs)
+        headers = {PUBLIC_STORAGE_HEADER: "1"} if public else None
         return JSONResponse({"result": result},
-                            status_code=200 if result else 400)
+                            status_code=200 if result else 400,
+                            headers=headers)
 
     return wrapper
 
 
+def validate_http_cluster_name(cluster_name: object) -> int:
+    """Validate ``cluster_name`` fits authenticated HTTP target and body bounds.
+
+    Returns the UTF-8 byte length of ``str(cluster_name)``.
+    """
+    name = str(cluster_name)
+    try:
+        name_bytes = len(name.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise ValueError(
+            "disagg_cluster.cluster_name is not valid UTF-8") from error
+    max_encoded_name = (MAX_TARGET_BYTES -
+                        3 * HttpClusterStorageServer.MAX_KEY_BYTES -
+                        _HTTP_TARGET_OVERHEAD_BYTES)
+    encoded_len = len(quote(name, safe=""))
+    if encoded_len > max_encoded_name:
+        raise ValueError(
+            f"disagg_cluster.cluster_name encodes to {encoded_len} bytes, "
+            f"exceeding the {max_encoded_name}-byte limit required to fit "
+            f"HTTP cluster storage requests within MAX_TARGET_BYTES ({MAX_TARGET_BYTES})"
+        )
+    max_body = (6 * (HttpClusterStorageServer.MAX_KEY_BYTES + name_bytes +
+                     HttpClusterStorageServer.MAX_VALUE_BYTES) + 1024)
+    if max_body > MAX_REQUEST_BODY_BYTES:
+        raise ValueError(
+            f"disagg_cluster.cluster_name ({name_bytes} UTF-8 bytes) makes "
+            f"maximum /set bodies ({max_body} bytes) exceed "
+            f"MAX_REQUEST_BODY_BYTES ({MAX_REQUEST_BODY_BYTES})")
+    return name_bytes
+
+
 def key_time():
     return time.monotonic()
+
+
+async def read_body_within(request: Request, limit: int) -> Optional[bytes]:
+    """Return the request body, or None once it exceeds ``limit`` bytes.
+
+    Reading stops at the first byte past the limit, or before reading when the
+    declared Content-Length is already over it.
+    """
+    length = request.headers.get("content-length")
+    if length is not None and length.isdigit() and int(length) > limit:
+        return None
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            return None
+    return bytes(body)
+
+
+def _exceeds_utf8_bytes(text: str, limit: int) -> bool:
+    """Whether ``text`` is not UTF-8 text of at most ``limit`` bytes.
+
+    A string can hold lone surrogates, which UTF-8 cannot encode.
+    """
+    if len(text) > limit:
+        return True
+    if text.isascii():
+        return False
+    try:
+        return len(text.encode("utf-8")) > limit
+    except UnicodeEncodeError:
+        return True
 
 
 class HttpClusterStorageServer(ClusterStorage):
@@ -242,14 +450,24 @@ class HttpClusterStorageServer(ClusterStorage):
     # Granularity at which the expiry sweep samples the event loop.
     _OUTAGE_SAMPLE_SEC = 0.1
 
+    # Each record describes a worker in a few hundred bytes. Bound both the
+    # individual record and the number retained by this process; existing
+    # workers can renew at capacity. Worker keys embed the configured cluster
+    # name, so keys may exceed MAX_KEY_BYTES by its length.
+    MAX_RECORDS = 4096
+    MAX_KEY_BYTES = 1024
+    MAX_VALUE_BYTES = 4 << 10
+
     def __init__(self,
                  cluster_uri,
                  cluster_name,
                  server: FastAPI = None,
                  **kwargs):
+        # Worker keys embed the cluster name as get_worker_key_prefix formats it.
+        self._cluster_name_bytes = validate_http_cluster_name(cluster_name)
         self._storage = {}
         self._lock = asyncio.Lock()
-        self._watch_handles = {}
+        self._watch_handles: Dict[str, MergedWatchEventQueue] = {}
         self._watch_lock = asyncio.Lock()
         self._check_expired_task = None
         self._check_expired_interval = 1  # in seconds
@@ -295,15 +513,55 @@ class HttpClusterStorageServer(ClusterStorage):
         self._settle_outage_sample(now)
         return now - self._unserviceable_sec
 
-    def add_routes(self, server: FastAPI):
-        server.add_api_route("/set", jsonify(self._set), methods=["POST"])
-        server.add_api_route("/get", jsonify(self.get), methods=["GET"])
+    def max_request_bytes(self) -> int:
+        """Return the largest /set body a record within the limits can take.
+
+        Every UTF-8 byte of the key and value may be a six-character JSON
+        escape; 1 KiB covers the other fields.
+        """
+        return 6 * (self.MAX_KEY_BYTES + self._cluster_name_bytes +
+                    self.MAX_VALUE_BYTES) + 1024
+
+    async def _set_from_request(self,
+                                request: Request,
+                                *,
+                                public: bool = False) -> JSONResponse:
+        """POST /set, refusing a body larger than any record before reading all of it."""
+        headers = {PUBLIC_STORAGE_HEADER: "1"} if public else None
+        limit = self.max_request_bytes()
+        body = await read_body_within(request, limit)
+        if body is None:
+            logger.warning_once(
+                f"Cluster storage refused a request body over {limit} bytes",
+                key="cluster_storage_request_bytes")
+            return JSONResponse({"result": False},
+                                status_code=413,
+                                headers=headers)
+        try:
+            storage_item = StorageItem.model_validate_json(body)
+        except ValidationError:
+            return JSONResponse({"result": False},
+                                status_code=422,
+                                headers=headers)
+        return await jsonify(self._set, public=public)(storage_item)
+
+    def add_routes(self, server: FastAPI, *, public: bool = False):
+
+        async def _set_handler(request: Request) -> JSONResponse:
+            return await self._set_from_request(request, public=public)
+
+        server.add_api_route("/set", _set_handler, methods=["POST"])
+        server.add_api_route("/get",
+                             jsonify(self.get, public=public),
+                             methods=["GET"])
         server.add_api_route("/delete",
-                             jsonify(self.delete),
+                             jsonify(self.delete, public=public),
                              methods=["DELETE"])
-        server.add_api_route("/expire", jsonify(self.expire), methods=["GET"])
+        server.add_api_route("/expire",
+                             jsonify(self.expire, public=public),
+                             methods=["GET"])
         server.add_api_route("/get_prefix",
-                             jsonify(self.get_prefix),
+                             jsonify(self.get_prefix, public=public),
                              methods=["GET"])
 
     async def start(self):
@@ -329,14 +587,38 @@ class HttpClusterStorageServer(ClusterStorage):
         return await self._set(storage_item)
 
     async def _set(self, storage_item: StorageItem) -> bool:
+        key = storage_item.key
+        value = storage_item.value or ""
+        max_key_bytes = self.MAX_KEY_BYTES + self._cluster_name_bytes
+        if _exceeds_utf8_bytes(key, max_key_bytes):
+            logger.warning_once(
+                "Cluster storage refused a key that is not UTF-8 text of at "
+                f"most {max_key_bytes} bytes",
+                key="cluster_storage_key_bytes")
+            return False
+        if _exceeds_utf8_bytes(value, self.MAX_VALUE_BYTES):
+            logger.warning_once(
+                "Cluster storage refused a value that is not UTF-8 text of at "
+                f"most {self.MAX_VALUE_BYTES} bytes",
+                key="cluster_storage_value_bytes")
+            return False
+        ttl = storage_item.ttl
         async with self._lock:
-            if storage_item.key in self._storage and not storage_item.overwrite_if_exists:
+            if key in self._storage:
+                if not storage_item.overwrite_if_exists:
+                    return False
+            elif len(self._storage) >= self.MAX_RECORDS:
+                logger.warning_once(
+                    "Cluster storage refused a new record: it holds "
+                    f"{self.MAX_RECORDS} records",
+                    key="cluster_storage_records")
                 return False
-            if storage_item.expire_time < 0 and storage_item.ttl and storage_item.ttl > 0:
-                storage_item.expire_time = (self._service_now() +
-                                            storage_item.ttl)
-            self._storage[storage_item.key] = storage_item
-            await self._notify_watch_event(storage_item.key, storage_item,
+            # The expiry follows this storage's clock, so an expire_time sent by
+            # the client is not kept.
+            storage_item.expire_time = (self._service_now() +
+                                        ttl if ttl and ttl > 0 else -1)
+            self._storage[key] = storage_item
+            await self._notify_watch_event(key, storage_item,
                                            WatchEventType.SET)
             return True
 
@@ -372,21 +654,21 @@ class HttpClusterStorageServer(ClusterStorage):
 
     async def get_prefix(self,
                          key_prefix: str,
-                         keys_only: bool = False) -> List[str]:
+                         keys_only: bool = False) -> Dict[str, str]:
         async with self._lock:
             return {
                 k: "" if keys_only else v.value
                 for k, v in self._storage.items() if k.startswith(key_prefix)
             }
 
-    async def watch(self, key_prefix: str) -> WatchEventQueue:
+    async def watch(self, key_prefix: str) -> MergedWatchEventQueue:
         async with self._watch_lock:
             if key_prefix in self._watch_handles:
                 logger.debug(
                     f"Watch handle for key prefix {key_prefix} already exists, skip"
                 )
             else:
-                self._watch_handles[key_prefix] = WatchEventQueue(
+                self._watch_handles[key_prefix] = MergedWatchEventQueue(
                     key_prefixes=[key_prefix])
             return self._watch_handles[key_prefix]
 
@@ -406,8 +688,7 @@ class HttpClusterStorageServer(ClusterStorage):
             for watch_key, handle in self._watch_handles.items():
                 if key.startswith(watch_key):
                     # update queue immediately and wake up the event loop
-                    handle.events.put_nowait(
-                        WatchEvent(storage_item, event_type))
+                    handle.put_event(WatchEvent(storage_item, event_type))
                 logger.info(
                     f"Notifying watch event for watch key {watch_key} with type {event_type}"
                 )
@@ -457,19 +738,38 @@ class HttpClusterStorageServer(ClusterStorage):
                 logger.error(f"Error checking expired: {e}")
 
 
-class HttpClusterStorageClient(ClusterStorage):
+# What a request of the HTTP storage client can fail with. aiohttp's timeouts
+# raise asyncio.TimeoutError, which is an OSError only from Python 3.11.
+_REQUEST_ERRORS = (aiohttp.ClientError, OSError, asyncio.TimeoutError)
 
-    def __init__(self, cluster_uri, cluster_name, **kwargs):
-        self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(
-            total=5))
+
+class HttpClusterStorageClient(ClusterStorage):
+    """Client of an HTTP cluster storage, such as the one a coordinator hosts.
+
+    With ``internal_request_auth_key``, the client signs its requests like a fleet
+    worker, since a coordinator with that key answers only signed requests.
+    """
+
+    def __init__(self,
+                 cluster_uri,
+                 cluster_name,
+                 internal_request_auth_key=None,
+                 **kwargs):
+        validate_http_cluster_name(cluster_name)
+        self._session = CoordinatorSession(
+            aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)),
+            internal_request_auth_key)
         self._cluster_uri = cluster_uri if cluster_uri.startswith(
             "http") else f"http://{cluster_uri}"
         self._cluster_name = cluster_name
 
     def __del__(self):
+        session = getattr(self, "_session", None)
+        if session is None:
+            return
         try:
             if asyncio.get_event_loop():
-                asyncio.run_coroutine_threadsafe(self._session.close(),
+                asyncio.run_coroutine_threadsafe(session.close(),
                                                  asyncio.get_event_loop())
         except RuntimeError:
             pass
@@ -477,21 +777,44 @@ class HttpClusterStorageClient(ClusterStorage):
     def _url_for(self, endpoint: str) -> str:
         return f"{self._cluster_uri}/{endpoint}"
 
+    def _check_auth(self, resp: aiohttp.ClientResponse) -> None:
+        """Raise CoordinatorAuthError on auth mismatch or ValueError on static 413/414 limits."""
+        if resp.status == 401:
+            raise CoordinatorAuthError(
+                f"The cluster storage at {self._cluster_uri} refused a request of "
+                "this worker: set the same internal_request_auth_key on this worker "
+                "and on the server that hosts the storage")
+        if resp.status in (413, 414):
+            raise ValueError(
+                f"The cluster storage at {self._cluster_uri} rejected a request "
+                f"with HTTP {resp.status} for cluster_name {self._cluster_name!r}: "
+                "the request exceeds static coordinator body or target limits")
+        if (resp.status == 200 and self._session.signs_requests
+                and VERIFIED_HEADER not in resp.headers
+                and PUBLIC_STORAGE_HEADER not in resp.headers):
+            raise CoordinatorAuthError(
+                f"The cluster storage at {self._cluster_uri} does not check "
+                "internal_request_auth_key: set the same key on the coordinator"
+            )
+
     async def _post_json(self,
                          endpoint: str,
                          data: StorageItem,
                          headers: dict = {},
                          ignore_result: bool = False) -> bool:
-        headers["Content-Type"] = "application/json"
+        headers = {**headers, "Content-Type": "application/json"}
         try:
-            async with self._session.post(self._url_for(endpoint),
-                                          headers=headers,
-                                          json=data.model_dump()) as resp:
+            # A signed request takes its body as bytes.
+            async with self._session.post(
+                    self._url_for(endpoint),
+                    headers=headers,
+                    data=json.dumps(data.model_dump()).encode()) as resp:
+                self._check_auth(resp)
                 if resp.status == 200:
-                    json = await resp.json()
-                    return json.get("result") if not ignore_result else True
+                    reply = await resp.json()
+                    return reply.get("result") if not ignore_result else True
                 return None
-        except (aiohttp.ClientError, OSError) as e:
+        except _REQUEST_ERRORS as e:
             logger.warning(f"Failed to post {endpoint}, error: {e}")
             return False
 
@@ -502,11 +825,12 @@ class HttpClusterStorageClient(ClusterStorage):
         try:
             async with self._session.get(self._url_for(endpoint),
                                          params=kwargs) as resp:
+                self._check_auth(resp)
                 if resp.status == 200:
                     json = await resp.json()
                     return json.get("result") if not ignore_result else True
                 return None if not ignore_result else False
-        except (aiohttp.ClientError, OSError) as e:
+        except _REQUEST_ERRORS as e:
             logger.warning(f"Failed to get {endpoint}, error: {e}")
             return False
 
@@ -541,8 +865,9 @@ class HttpClusterStorageClient(ClusterStorage):
         try:
             async with self._session.delete(self._url_for("delete"),
                                             params={"key": key}) as resp:
+                self._check_auth(resp)
                 return resp.status == 200
-        except (aiohttp.ClientError, OSError) as e:
+        except _REQUEST_ERRORS as e:
             logger.warning(f"Failed to delete key {key}, error: {e}")
             return False
 

@@ -22,6 +22,7 @@ import msgpack
 import pytest
 import uvicorn
 from fastapi import HTTPException
+from yarl import URL
 
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
 from tensorrt_llm.llmapi.disagg_utils import (
@@ -31,6 +32,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     ServerRole,
     extract_disagg_cfg,
 )
+from tensorrt_llm.serve.coordinator_auth import CoordinatorRequestSigner
 from tensorrt_llm.serve.coordinator_server import CoordinatorServer
 from tensorrt_llm.serve.disagg_coordinator import (
     POOLED_RESERVATION_TIMEOUT_S,
@@ -659,8 +661,16 @@ async def test_coordinator_shutdown_answers_parked_selects_at_once(tmp_path, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("uds", [False, True], ids=["tcp", "uds"])
-async def test_parked_select_of_a_disconnected_client_takes_no_seat(tmp_path, monkeypatch, uds):
+@pytest.mark.parametrize(
+    ("uds", "request_auth_key"),
+    # With a key, the client's disconnect reaches the waiting /select through the
+    # coordinator's signature check.
+    [(False, None), (True, None), (False, "key")],
+    ids=["tcp", "uds", "tcp-signed"],
+)
+async def test_parked_select_of_a_disconnected_client_takes_no_seat(
+    tmp_path, monkeypatch, uds, request_auth_key
+):
     """A worker that dies while its /select waits for a seat leaves no waiter and no seat behind."""
     import socket
 
@@ -673,7 +683,8 @@ async def test_parked_select_of_a_disconnected_client_takes_no_seat(tmp_path, mo
     port = sock.getsockname()[1]
     monkeypatch.chdir(tmp_path)  # a relative path keeps the socket under AF_UNIX's 108-byte limit
     uds_path = "coordinator.sock" if uds else None
-    server = CoordinatorServer(coordinator)
+    server = CoordinatorServer(coordinator, request_auth_key=request_auth_key)
+    signer = CoordinatorRequestSigner(request_auth_key) if request_auth_key else None
     serving = asyncio.create_task(server("127.0.0.1", port, uds=uds_path, sockets=[sock]))
 
     async def post_select(rid):
@@ -690,8 +701,13 @@ async def test_parked_select_of_a_disconnected_client_takes_no_seat(tmp_path, mo
         else:
             raise AssertionError("Coordinator did not accept a connection after 200 attempts")
         body = msgpack.packb({"role": "generation", "routing_key": {}, "req_id": rid})
+        signature = b""
+        if signer is not None:
+            headers = signer.headers("POST", URL("http://c/select"), body)
+            signature = "".join(f"{name}: {value}\r\n" for name, value in headers.items()).encode()
         writer.write(
             b"POST /select HTTP/1.1\r\nHost: c\r\nContent-Type: application/msgpack\r\n"
+            + signature
             + f"Content-Length: {len(body)}\r\n\r\n".encode()
             + body
         )
@@ -992,13 +1008,15 @@ async def _finish_through_flaky_coordinator(local_router, fake, rids, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_pooled_finish_is_parked_and_retried_until_the_seat_is_released(monkeypatch):
+# A refused signature (401), for example while clocks are apart, can pass later.
+@pytest.mark.parametrize("status", [503, 401], ids=["unavailable", "refused-signature"])
+async def test_pooled_finish_is_parked_and_retried_until_the_seat_is_released(monkeypatch, status):
     """A pooled /finish is never dropped (its queue is unbounded) nor abandoned after 3 failures."""
     coordinator = _coordinator(seats=2)
     for rid in (1, 2):
         assert (await coordinator.select("generation", {}, rid, None))[0] == "g:1"
     assert coordinator.gen_router._get_server_load("g:1") == 2
-    fake = _FlakyCoordinatorFinish(coordinator, failures=5)
+    fake = _FlakyCoordinatorFinish(coordinator, failures=5, status=status)
     router = await _finish_through_flaky_coordinator(_router(), fake, (1, 2), monkeypatch)
     assert router._dropped_finishes == 0 and router._finish_queue.maxsize == 0
     assert sorted(fake.finished) == [1, 2]
