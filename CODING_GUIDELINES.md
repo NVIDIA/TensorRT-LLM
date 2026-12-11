@@ -927,3 +927,5 @@ This repository includes configuration files for AI coding agents (Claude Code, 
 ```
 
 2. When moving, copying, or extracting existing code into a new file, carry over the source file's copyright notices and license header, including the original start year, year range, and copyright holder(s). Extend the ending year when required by meaningful modifications. If code comes from files with different notices, retain all applicable notices. For example, code extracted from a file bearing `2020-2026 NVIDIA CORPORATION` retains that notice in the new file.
+
+   A carried-over NVIDIA header satisfies item 1 when it reflects the latest meaningful modification. For third-party code, preserve the original license header and place any applicable NVIDIA copyright notice alongside the original notices.
