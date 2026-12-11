@@ -1384,7 +1384,7 @@ def _build_cold_creator(
         side_effect=mock_target(
             "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator.configure_kv_cache_capacity",
             bound=True,
-        )(lambda py_executor=None: DEFAULT)
+        )(lambda py_executor=None, *, preserve_kv_cache_managers=False: DEFAULT)
     )
     resources = {}
     creator.build_managers(resources, estimating_kv_cache=estimating)
