@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import copy
 import dataclasses
 import ipaddress
@@ -217,6 +218,9 @@ DEFAULT_ENGINE_LOST_TIMEOUT_S = 30.0
 HEALTH_POLL_SECONDS = 5.0
 
 _T = TypeVar("_T")
+_STATS_FETCH_ABANDONED: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
+    "_trtllm_stats_fetch_abandoned", default=None
+)
 _HOST_RE = re.compile(r"[A-Za-z0-9._-]+")
 _DEFAULT_CHANNEL_OPTIONS: tuple[tuple[str, int], ...] = (
     ("grpc.max_send_message_length", 64 << 20),
@@ -777,7 +781,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._capabilities = CapabilityCache()
         self._last_iter_seen_by_rank: dict[int | None, int] = {}
         self._last_load_stat_key: tuple[int, int, int, int] | None = None
-        self._pending_stats_deque: deque[dict[str, object]] = deque(maxlen=_PENDING_STATS_MAXLEN)
+        self._pending_stats_deque: deque[dict[str, object]] = deque()
         self.doing_shutdown = False
         self._fatal_error: BaseException | None = None
 
@@ -2465,9 +2469,21 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     def _pending_stats_buf(self) -> deque[dict[str, object]]:
         buf = getattr(self, "_pending_stats_deque", None)
         if not isinstance(buf, deque):
-            buf = deque(maxlen=_PENDING_STATS_MAXLEN)
+            buf = deque()
             self._pending_stats_deque = buf
         return buf
+
+    def _enqueue_pending_stats(self, entries: Sequence[dict[str, object]]) -> None:
+        buf = self._pending_stats_buf()
+        buf.extend(entries)
+        # Keep salvage memory bounded across consecutive timed-out reads without evicting a
+        # single in-flight batch larger than _PENDING_STATS_MAXLEN.
+        cap = max(_PENDING_STATS_MAXLEN, len(entries))
+        while len(buf) > cap:
+            try:
+                buf.popleft()
+            except IndexError:
+                break
 
     def _drain_pending_stats(self) -> list[dict[str, object]]:
         buf = self._pending_stats_buf()
@@ -2499,6 +2515,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             return []
         caps = self._caps_proto()
         gen_before = self._session_gen
+        is_abandoned = _STATS_FETCH_ABANDONED.get()
         if caps.HasField("metrics") and caps.metrics.iteration_stats:
             since_iter: int | None = None
             if len(self._last_iter_seen_by_rank) == 1 and None in self._last_iter_seen_by_rank:
@@ -2509,10 +2526,16 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 resp = cast(
                     "_GetIterationStatsRespProto",
                     await self._control.get_iteration_stats(
-                        since_iter=since_iter, timeout=eff_rpc_timeout
+                        since_iter=since_iter,
+                        timeout=eff_rpc_timeout,
                     ),
                 )
                 if self._session_gen != gen_before:
+                    return []
+                # GetIterationStats is a non-consuming read: if the caller already timed out
+                # before cursor advancement, drop this response without moving
+                # _last_iter_seen_by_rank so the next poll re-reads every record cleanly.
+                if is_abandoned is not None and is_abandoned():
                     return []
                 return self._collect_new_iteration_stats(resp.stats)
             except grpc.aio.AioRpcError:
@@ -2520,6 +2543,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         try:
             raw_load = await self._control.get_load(timeout=eff_rpc_timeout)
             if self._session_gen != gen_before:
+                return []
+            if is_abandoned is not None and is_abandoned():
                 return []
             load = cast("_LoadInfoProto", raw_load)
             key = (
@@ -2544,14 +2569,22 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         abandoned = False
         delivered: list[dict[str, object]] | None = None
 
+        def _is_abandoned() -> bool:
+            with handoff_lock:
+                return abandoned
+
         async def _run() -> list[dict[str, object]]:
             nonlocal delivered
-            entries = await self._fetch_stats(rpc_timeout=rpc_timeout)
+            token = _STATS_FETCH_ABANDONED.set(_is_abandoned)
+            try:
+                entries = await self._fetch_stats(rpc_timeout=rpc_timeout)
+            finally:
+                _STATS_FETCH_ABANDONED.reset(token)
             if not entries:
                 return []
             with handoff_lock:
                 if abandoned:
-                    self._pending_stats_buf().extend(entries)
+                    self._enqueue_pending_stats(entries)
                     return []
                 delivered = entries
                 return entries
@@ -2572,7 +2605,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 salvaged = delivered
                 delivered = None
             if salvaged:
-                self._pending_stats_buf().extend(salvaged)
+                self._enqueue_pending_stats(salvaged)
             cfut.cancel()
 
         return cfut, _abandon

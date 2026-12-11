@@ -1347,7 +1347,8 @@ class OpenAIServer(_VideoRoutesMixin):
 
     def _is_external_grpc_engine(self) -> bool:
         """Whether the generator is backed by an external trtllm.engine.v1 gRPC proxy."""
-        executor = getattr(self.generator, "_executor", None)
+        generator = getattr(self, "generator", None)
+        executor = getattr(generator, "_executor", None)
         return getattr(executor, "is_external_grpc_engine", False) is True
 
     @staticmethod
@@ -1527,6 +1528,9 @@ class OpenAIServer(_VideoRoutesMixin):
         error_code: Optional[Union[int, str]] = None
         if getattr(exc, "code_name", None) == "ERROR_CODE_CONTEXT_TOO_LONG":
             error_code = CONTEXT_LENGTH_EXCEEDED_CODE
+        if status_code == HTTPStatus.BAD_REQUEST and error_code is None:
+            return self.create_error_response(message=str(exc),
+                                              err_type=err_type)
         return self.create_error_response(str(exc),
                                           err_type=err_type,
                                           status_code=status_code,

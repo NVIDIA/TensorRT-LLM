@@ -539,10 +539,13 @@ class BaseLLM:
                     tok_rev = tokenizer_revision or (revision
                                                      if same_as_model else None)
                     tok_spec = tok_raw
-                elif (tokenizer is None and tokenizer_revision is not None
-                      and model_raw and not Path(model_raw).is_dir()
-                      and not model_raw.startswith((".", "/", "~"))):
-                    tok_rev = tokenizer_revision
+                elif (tokenizer is None and model_raw
+                      and not Path(model_raw).is_dir()
+                      and not model_raw.startswith((".", "/", "~"))
+                      and (tokenizer_revision is not None or
+                           (kwargs.get("custom_tokenizer")
+                            and revision is not None))):
+                    tok_rev = tokenizer_revision or revision
                     tok_spec = model_raw
                 else:
                     tok_rev = None

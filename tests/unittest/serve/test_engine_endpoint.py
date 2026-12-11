@@ -1676,11 +1676,14 @@ def test_external_engine_status_mapping_context_length_and_engine_lost_signal(
                 assert "resulted in 3 tokens" in body_norm["message"]
                 assert "input too long" in body_norm["message"]
 
-            # Wire the launcher callback via set_on_engine_lost: SIGINT fires once and subsequent
-            # set_on_engine_lost() calls after loss raise EngineDeadError atomically.
+            # Wire the launcher callback via set_on_engine_lost: SIGINT fires once,
+            # launch_server closes llm if uvloop.run fails before lifespan (and preserves the
+            # primary exception if llm.shutdown raises), and subsequent set_on_engine_lost()
+            # calls after loss raise EngineDeadError atomically.
             signals_sent: list[int] = []
             monkeypatch.setattr(signal, "raise_signal", signals_sent.append)
             registered_cb: list[object] = []
+            shutdown_calls: list[int] = []
 
             class _StopBeforeUvicorn(RuntimeError):
                 pass
@@ -1692,17 +1695,40 @@ def test_external_engine_status_mapping_context_length_and_engine_lost_signal(
                 registered_cb.append(proxy._on_engine_lost)
                 raise _StopBeforeUvicorn()
 
-            monkeypatch.setattr(serve_mod, "PyTorchLLM", lambda **kwargs: llm)
-            monkeypatch.setattr(serve_mod, "OpenAIServer", lambda **kwargs: server)
-            monkeypatch.setattr(serve_mod.uvloop, "run", _fake_uvloop_run)
-            with pytest.raises(_StopBeforeUvicorn):
-                serve_mod.launch_server(
-                    "127.0.0.1",
-                    0,
-                    {"model": str(model_dir), "backend": "pytorch"},
-                    report_addr=str(tmp_path / "addr"),
-                )
+            with monkeypatch.context() as mp:
+                mp.setattr(llm, "shutdown", lambda: shutdown_calls.append(1))
+                mp.setattr(serve_mod, "PyTorchLLM", lambda **kwargs: llm)
+                mp.setattr(serve_mod, "OpenAIServer", lambda **kwargs: server)
+                mp.setattr(serve_mod.uvloop, "run", _fake_uvloop_run)
+                with pytest.raises(_StopBeforeUvicorn):
+                    serve_mod.launch_server(
+                        "127.0.0.1",
+                        0,
+                        {"model": str(model_dir), "backend": "pytorch"},
+                        report_addr=str(tmp_path / "addr"),
+                    )
             assert len(registered_cb) == 1 and callable(registered_cb[0])
+            assert shutdown_calls == [1]
+
+            # If llm.shutdown() raises during cleanup of an active failure, the primary
+            # exception is preserved rather than masked.
+            def _failing_shutdown() -> None:
+                shutdown_calls.append(2)
+                raise RuntimeError("shutdown boom")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(llm, "shutdown", _failing_shutdown)
+                mp.setattr(serve_mod, "PyTorchLLM", lambda **kwargs: llm)
+                mp.setattr(serve_mod, "OpenAIServer", lambda **kwargs: server)
+                mp.setattr(serve_mod.uvloop, "run", _fake_uvloop_run)
+                with pytest.raises(_StopBeforeUvicorn):
+                    serve_mod.launch_server(
+                        "127.0.0.1",
+                        0,
+                        {"model": str(model_dir), "backend": "pytorch"},
+                        report_addr=str(tmp_path / "addr2"),
+                    )
+            assert shutdown_calls == [1, 2]
 
             proxy._mark_engine_lost("simulated loss")
             assert signals_sent == [signal.SIGINT]
@@ -1910,7 +1936,42 @@ def test_remote_tokenizer_revision_resolved_before_llm_args(
     assert factory_inputs == [tok_snap_dir]
     assert len(captured_tok_dir) == 1 and captured_tok_dir[0][0] == tok_snap_dir
 
-    # 5. Failed explicit tokenizer_revision fails fast with ValueError instead of silent fallback.
+    # 5. custom_tokenizer with only model revision resolves the pinned model snapshot too.
+    custom_loader_calls: list[tuple[str, object]] = []
+
+    def _fake_load_custom_tokenizer(alias: str, path: object, **kwargs: object) -> TokenizerBase:
+        del kwargs
+        custom_loader_calls.append((alias, path))
+        return _WrappedChatTokenizer()
+
+    monkeypatch.setattr(llm_args_mod, "load_custom_tokenizer", _fake_load_custom_tokenizer)
+    download_calls.clear()
+    captured_tok_dir.clear()
+    with pytest.raises(_StopAfterArgs):
+        LLM(
+            model="org/base-model",
+            revision="model-pinned-rev",
+            custom_tokenizer="deepseek_v32",
+            skip_tokenizer_init=False,
+        )
+    assert download_calls == [("org/base-model", "model-pinned-rev")]
+    assert custom_loader_calls == [("deepseek_v32", tok_snap_dir)]
+    assert len(captured_tok_dir) == 1 and captured_tok_dir[0][0] == tok_snap_dir
+
+    # 6. custom_tokenizer without any revision skips pre-resolution download.
+    download_calls.clear()
+    custom_loader_calls.clear()
+    captured_tok_dir.clear()
+    with pytest.raises(_StopAfterArgs):
+        LLM(
+            model="org/base-model",
+            custom_tokenizer="deepseek_v32",
+            skip_tokenizer_init=False,
+        )
+    assert download_calls == []
+    assert custom_loader_calls == [("deepseek_v32", "org/base-model")]
+
+    # 7. Failed explicit tokenizer_revision fails fast with ValueError instead of silent fallback.
     download_calls.clear()
     with pytest.raises(ValueError, match="Failed to resolve tokenizer snapshot"):
         LLM(

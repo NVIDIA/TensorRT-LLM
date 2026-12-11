@@ -1915,6 +1915,92 @@ def test_grpc_proxy_edge_cases_and_contracts(
                 assert seen_iters == list(range(2000, 2020))
 
             asyncio.run(_check_aget_zero_no_drop())
+
+            # GetIterationStats timeout safety + rank=0 & multi-rank skew:
+            # 1) When a non-consuming GetIterationStats read times out before delivery (including
+            #    >1,024 records and explicit rank=0 where since_iter stays None), the cursor is not
+            #    advanced while abandoned and the next poll recovers every record without stalling.
+            # 2) Multi-rank DP skew (>1,024 iters ahead on one rank) also advances without livelock.
+            proxy._session = None
+            proxy._last_iter_seen_by_rank.clear()
+            proxy._capabilities.update(
+                pb.capabilities_pb2.Capabilities(
+                    metrics=pb.capabilities_pb2.MetricsCapabilities(iteration_stats=True)
+                )
+            )
+            rpc_stats_rank0 = [
+                pb.stats_pb2.IterationStats(iter=3000 + i, rank=0) for i in range(1030)
+            ]
+
+            async def _rank0_get_iter_stats(
+                *,
+                since_iter: int | None = None,
+                timeout: float | None = None,
+            ) -> object:
+                del timeout
+                remaining = [
+                    s for s in rpc_stats_rank0 if since_iter is None or int(s.iter) > since_iter
+                ]
+                return SimpleNamespace(stats=remaining)
+
+            proxy._control = SimpleNamespace(
+                get_iteration_stats=_rank0_get_iter_stats,
+                get_load=_rec_get_load,
+            )
+            gate_rpc = threading.Event()
+            release_rpc = threading.Event()
+
+            def _block_for_rpc() -> None:
+                gate_rpc.set()
+                release_rpc.wait(timeout=2.0)
+
+            proxy._loop.call_soon_threadsafe(_block_for_rpc)
+            assert gate_rpc.wait(timeout=2.0)
+            try:
+                assert proxy.get_stats(timeout=0.01) == []
+            finally:
+                release_rpc.set()
+
+            all_rpc_iters: list[int] = []
+            deadline_rpc = time.monotonic() + 2.0
+            while len(all_rpc_iters) < 1030 and time.monotonic() < deadline_rpc:
+                batch = proxy.get_stats(timeout=1.0)
+                all_rpc_iters.extend(int(e["iter"]) for e in batch)
+                if len(all_rpc_iters) < 1030:
+                    time.sleep(0.01)
+            assert all_rpc_iters == list(range(3000, 4030))
+            # Subsequent poll with new rank=0 records past 1,024 must not stall either.
+            rpc_stats_rank0.extend(
+                pb.stats_pb2.IterationStats(iter=4030 + i, rank=0) for i in range(5)
+            )
+            tail_rank0 = proxy.get_stats(timeout=1.0)
+            assert [int(e["iter"]) for e in tail_rank0] == list(range(4030, 4035))
+
+            # Multi-rank DP skew: rank 0 lags at iter 100 while rank 1 advances >1,024 iters.
+            proxy._last_iter_seen_by_rank.clear()
+            skew_stats = [pb.stats_pb2.IterationStats(iter=100, rank=0)] + [
+                pb.stats_pb2.IterationStats(iter=100 + i, rank=1) for i in range(1, 1150)
+            ]
+
+            async def _skew_get_iter_stats(
+                *,
+                since_iter: int | None = None,
+                timeout: float | None = None,
+            ) -> object:
+                del timeout
+                return SimpleNamespace(
+                    stats=[s for s in skew_stats if since_iter is None or int(s.iter) > since_iter]
+                )
+
+            proxy._control = SimpleNamespace(
+                get_iteration_stats=_skew_get_iter_stats,
+                get_load=_rec_get_load,
+            )
+            first_skew = proxy.get_stats(timeout=1.0)
+            assert len(first_skew) == 1150
+            skew_stats.append(pb.stats_pb2.IterationStats(iter=1250, rank=1))
+            next_skew = proxy.get_stats(timeout=1.0)
+            assert [int(e["iter"]) for e in next_skew] == [1250]
         finally:
             proxy._session = None
             proxy._control = None

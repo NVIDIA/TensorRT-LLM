@@ -801,15 +801,15 @@ def launch_server(
                     param_hint="backend")
 
             # The finally below is the cleanup boundary for the attached
-            # frontends and for llm if server construction fails before
-            # uvicorn lifespan takes ownership of llm.shutdown().
+            # frontends and for llm (whose shutdown() is idempotent if
+            # uvicorn lifespan already closed it, and otherwise closes it
+            # when server setup or uvloop.run fails before lifespan).
             frontend_children = []
             stop_watching_frontends = None
             sockets = [s]
             if affinity_socket is not None:
                 sockets.append(affinity_socket)
             launcher_uds_sock = None
-            server_started = False
             try:
                 if multi_frontend.is_launcher:
                     launcher_uds_sock, launcher_uds_path = _listen_on_launcher_uds(
@@ -880,20 +880,28 @@ def launch_server(
                     set_on_engine_lost(_stop_on_engine_lost)
 
                 _signal_frontend_ready(multi_frontend)
-                server_started = True
                 uvloop.run(server(host, port, sockets=sockets))
             finally:
-                if not server_started:
+                try:
+                    if stop_watching_frontends is not None:
+                        stop_watching_frontends.set()
+                    if frontend_children:
+                        _terminate_attached_frontends(frontend_children)
+                    if launcher_uds_sock is not None:
+                        # Its file goes with the ipc dir (see _listen_on_launcher_uds).
+                        launcher_uds_sock.close()
+                finally:
                     shutdown = getattr(llm, "shutdown", None)
                     if callable(shutdown):
-                        shutdown()
-                if stop_watching_frontends is not None:
-                    stop_watching_frontends.set()
-                if frontend_children:
-                    _terminate_attached_frontends(frontend_children)
-                if launcher_uds_sock is not None:
-                    # Its file goes with the ipc dir (see _listen_on_launcher_uds).
-                    launcher_uds_sock.close()
+                        if sys.exc_info()[0] is not None:
+                            try:
+                                shutdown()
+                            except Exception as shutdown_exc:
+                                logger.error(
+                                    f"Failed to shut down LLM during launch_server cleanup: {shutdown_exc}"
+                                )
+                        else:
+                            shutdown()
 
 
 def launch_mm_encoder_server(
