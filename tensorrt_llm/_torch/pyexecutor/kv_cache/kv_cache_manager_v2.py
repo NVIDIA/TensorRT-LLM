@@ -2035,6 +2035,18 @@ def _settle_context_cursor(req: LlmRequest, reuse: int, tokens_per_block: int) -
     req.context_chunk_size = req.context_remaining_length
 
 
+def _requests_prompt_logprobs(req: LlmRequest) -> bool:
+    """Whether ``req`` requests prompt logprobs (requiring full prompt forward).
+
+    Accepts non-negative ``int`` values (including ``bool``, which
+    ``SamplingParams`` and ``context_logits_plan`` also accept as enabled)
+    while ignoring ``None``, negative sentinels, and unset test ``Mock``
+    attributes.
+    """
+    prompt_logprobs = getattr(req, "py_prompt_logprobs", None)
+    return isinstance(prompt_logprobs, int) and prompt_logprobs >= 0
+
+
 def _spec_recompute_claim_limit(
     req: LlmRequest,
     *,
@@ -2483,9 +2495,6 @@ class KVCacheManagerV2(BaseResourceManager):
     # connector-reservation cap read it on instances tests build without
     # running __init__. Zero disables the spec recompute tail.
     _spec_recompute_tail: int = 0
-    # True on hybrid Mamba/GDN managers; __init__ then coerces a positive
-    # recompute tail to a full re-prefill.
-    _has_recurrent_state: bool = False
     # Staging rows per batch for recurrent-state snapshots taken inside the
     # forward (the GDN cache manager's in-forward snapshots); 0 = none.
     inforward_snapshot_rows: int = 0
@@ -2511,6 +2520,13 @@ class KVCacheManagerV2(BaseResourceManager):
         until they override this to hold the drafter's on their terms.
         """
         return cls is KVCacheManagerV2
+
+    # Whether the manager lays out its target layers itself, so that
+    # ``layer_specs`` carries only a drafter's layers appended after them.
+    describes_own_target_layers: bool = False
+    # Whether a drafter's appended layers are paged with the target's
+    # ``kv_factor`` instead of the one in their own layer spec.
+    appended_draft_layers_use_target_kv_factor: bool = False
 
     @property
     def spec_recompute_tail(self) -> int:
@@ -2735,6 +2751,12 @@ class KVCacheManagerV2(BaseResourceManager):
         self._has_lossy_cold_page_codec = (
             getattr(codec_config, "algorithm", None) == "quantization_for_cold_page"
         )
+        # The method whose codec this manager's cold pages go through; see cold_page_encoding_fingerprint.
+        self._cold_page_codec_provider = (
+            cold_page_codec_provider
+            if getattr(cold_page_codec_provider, "provides_cold_page_codec", False)
+            else None
+        )
         # Filled on first use; the layer grouping does not change after init.
         self._layer_group_life_cycles: Optional[List[AttnLifeCycle]] = None
 
@@ -2836,7 +2858,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 "tail."
             )
             tail = 0
-        if tail > 0 and self._has_recurrent_state:
+        if tail > 0 and self.keeps_recurrent_state:
             # Conservative: a capped claim is equivalent to a shorter match,
             # but the hybrid snapshot/commit protocol is unvalidated with a
             # partial tail, so take the full re-prefill.
@@ -7403,6 +7425,14 @@ class KVCacheManagerV2(BaseResourceManager):
         """Whether lookups write SWA branch points, which need forced context chunking."""
         return self._record_branch_snapshots
 
+    @property
+    def chunks_at_snapshot_points(self) -> bool:
+        """Whether contexts need FORCE_CHUNK so that block reuse can save the recurrent state at
+        their snapshot points (`LlmRequest.expect_snapshot_points`): at a chunk end, or inside
+        the forward on managers with in-forward snapshots. False for a manager of attention
+        layers alone."""
+        return False
+
     def _record_branch_snapshot_point(
         self, req: LlmRequest, kv_cache: _KVCache, num_lookup_tokens: Optional[int]
     ) -> None:
@@ -7719,20 +7749,30 @@ class KVCacheManagerV2(BaseResourceManager):
         return None
 
     def context_reuse_claim_limit(self, req: LlmRequest) -> int | None:
-        """Reuse-claim cap that leaves ``req`` its spec recompute tail, or None.
+        """Reuse-claim cap for ``req``, or None when uncapped.
 
-        The claim is capped rather than the cursor rewound afterwards: a capped
-        claim is a shorter match, so the core materializes every page the
-        recompute needs (SWA life cycles onboard only the sink and live-window
-        pages at the matched endpoint). The tail check runs first: partially
-        constructed managers carry only the class-level zero tail.
+        A request that asks for prompt logprobs must score every prompt token
+        in a forward pass so the returned rows align with the prompt, so its
+        lookup claim is capped to 0 while newly computed blocks remain
+        committable for later requests. Plain ``return_context_logits``
+        requests without ``prompt_logprobs`` keep normal prefix reuse.
 
-        A context-only (disaggregated) request is not capped unless the
-        drafter's layers share this manager: only then are its draft pages
-        transferred with the target's; otherwise the generation worker's
-        drafter starts from an empty context whatever the context server
-        recomputes.
+        Otherwise, the cap leaves ``req`` its spec recompute tail. The claim is
+        capped rather than the cursor rewound afterwards: a capped claim is a
+        shorter match, so the core materializes every page the recompute needs
+        (SWA life cycles onboard only the sink and live-window pages at the
+        matched endpoint). The spec-tail check short-circuits before reading
+        any other manager fields so partially constructed managers carrying
+        only the class-level zero tail still work.
+
+        A context-only (disaggregated) request is not capped for the spec
+        recompute tail unless the drafter's layers share this manager: only
+        then are its draft pages transferred with the target's; otherwise the
+        generation worker's drafter starts from an empty context whatever the
+        context server recomputes.
         """
+        if _requests_prompt_logprobs(req) and getattr(req, "is_dummy", False) is not True:
+            return 0
         if not self._spec_recompute_tail:
             return None
         if req.is_context_only_request and not self._shared_draft_block_width:
@@ -8411,6 +8451,10 @@ class KVCacheManagerV2(BaseResourceManager):
         if req.is_generation_only_request:
             # The connector API rejects these outright; a disagg generation
             # server gets its prompt KV from the context worker.
+            return False
+        if _requests_prompt_logprobs(req):
+            # A request asking for prompt logprobs must run the full prompt
+            # forward rather than skipping over a connector-served prefix.
             return False
         return not req.is_disagg_generation_init_state
 
@@ -10801,6 +10845,34 @@ class KVCacheManagerV2(BaseResourceManager):
                 "kv cache dtype, related checks are skipped"
             )
         return bool(has_invalid_values)
+
+    @property
+    def cold_page_encoding_fingerprint(self) -> Optional[str]:
+        """Fingerprint of the encoding a `kv_cache_compression_config` codec gives cold pages.
+
+        None when the manager keeps the lossless default codec, or when it is the estimation build,
+        which builds no codec. A KV connector that stores pages outside the manager encodes them
+        through `impl.encode_cold_pages` when this is set, and keys them by it.
+
+        Also None, with a warning, for a codec that cannot fingerprint its encoding (no
+        `cold_page_format_version`): such a store then holds raw pages, which every server reads
+        the same way, rather than encoded pages a later release might decode differently.
+        """
+        provider = getattr(self, "_cold_page_codec_provider", None)
+        if provider is None or self.is_estimating_kv_cache:
+            return None
+        fingerprint = getattr(provider, "cold_page_encoding_fingerprint", None)
+        reason = f"{type(provider).__name__} provides no cold_page_encoding_fingerprint"
+        if fingerprint is not None:
+            try:
+                return fingerprint()
+            except NotImplementedError as exc:
+                reason = str(exc)
+        logger.warning_once(
+            f"Pages a KV connector stores outside the cache stay unencoded: {reason}",
+            key=f"cold-page-codec-unnamed-{type(provider).__name__}",
+        )
+        return None
 
     def shutdown(self):
         try:

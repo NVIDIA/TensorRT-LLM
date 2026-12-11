@@ -104,6 +104,8 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
             tune_max_num_tokens=self.max_num_tokens,
             use_dp=self.use_dp,
             decode_tuning=self.decode_tuning,
+            cute_fc2_rows=self.cute_fc2_rows,
+            sm103_lowm_moe_rows=self.sm103_lowm_moe_rows,
         )
         packed_hidden = self.w3_w1_weight.shape[-1]
 
@@ -301,6 +303,7 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
             decode_spare_sms=self._concurrent_sm_reserve,
             routing_tables=ctx.routing_tables,
             cute_fc2_rows=self.cute_fc2_rows,
+            sm103_lowm_moe_rows=self.sm103_lowm_moe_rows,
             **dynamic_kwargs,
         )
 
@@ -341,8 +344,7 @@ class TRTLLMGenNvfp4Base(TRTLLMGenFp4BlockScaleBase):
     def supports_unfinalized_output(self) -> bool:
         """The NVFP4 runner honors ``do_finalize=False``.
 
-        Declared here rather than on the family base: the MXFP4 siblings call
-        runners without a ``do_finalize`` parameter, which finalize regardless.
+        MXFP4 leaves declare un-finalized support independently of NVFP4.
         """
         return True
 
