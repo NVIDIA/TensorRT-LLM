@@ -16,3 +16,38 @@ git clone https://github.com/NVIDIA/Model-Optimizer.git
 cd Model-Optimizer/examples/llm_ptq
 scripts/huggingface_example.sh --model <huggingface_model_card> --quant fp8 --export_fmt hf
 ```
+
+## Qwen3.5 block-FP8 QKVZ at TP1
+
+Qwen3.5 keeps the packed linear-attention `in_proj_qkvz` projection in BF16 by
+default. With a checkpoint that already stores this projection as 128x128
+block-scaled FP8, TP1 can retain its FP8 weights and scales. This changes the
+computation relative to the default BF16 projection and requires application
+accuracy validation.
+
+Use the existing `model_kwargs` override with the checkpoint's complete original
+`quantization_config`, preserving all intentional exclusions. For example:
+
+```python
+import copy
+import json
+from pathlib import Path
+
+from tensorrt_llm import LLM
+
+model_dir = Path("/path/to/block-fp8-checkpoint")
+checkpoint_config = json.loads((model_dir / "config.json").read_text())
+quantization = copy.deepcopy(checkpoint_config["quantization_config"])
+llm = LLM(
+    model=str(model_dir),
+    tensor_parallel_size=1,
+    model_kwargs={"quantization_config": quantization},
+)
+```
+
+The original configuration must permit FP8 QKVZ; explicitly excluded projections
+continue to use BF16. Do not remove exclusions for other projections or the LM
+head. This override applies to checkpoints whose quantization recipe is in
+`config.json`; a separate `hf_quant_config.json` takes precedence. Retaining
+block-FP8 QKVZ with tensor parallelism greater than one is rejected; keep the
+default BF16 exclusions for that configuration.

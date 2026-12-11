@@ -89,6 +89,67 @@ _ATTN_PREFIX = "model.layers.0.linear_attn"
 _MLP_PREFIX = "model.layers.0.mlp"
 
 
+@pytest.mark.parametrize("excluded", [False, True])
+def test_block_fp8_qkvz_respects_quantization_exclusion(excluded: bool) -> None:
+    module = f"{_ATTN_PREFIX}.in_proj_qkvz"
+    mapper = _make_mapper(
+        QuantAlgo.FP8_BLOCK_SCALES,
+        exclude_modules=[f"{_ATTN_PREFIX}.*"] if excluded else ["lm_head"],
+    )
+    weight = torch.ones(_PACKED_QKVZ_ROWS, _HIDDEN).to(torch.float8_e4m3fn)
+    scale = torch.tensor([[0.25]], dtype=torch.float32)
+    weights = {f"{module}.weight": weight, f"{module}.weight_scale_inv": scale}
+
+    out = mapper._prepare_linear_attn_fp8_qkvz(weights)
+
+    if excluded:
+        assert out[f"{module}.weight"].dtype == torch.bfloat16
+        torch.testing.assert_close(
+            out[f"{module}.weight"], torch.full_like(weight, 0.25, dtype=torch.bfloat16)
+        )
+        assert f"{module}.weight_scale_inv" not in out
+    else:
+        assert out[f"{module}.weight"] is weight
+        assert out[f"{module}.weight_scale_inv"] is scale
+    assert weights[f"{module}.weight"] is weight
+    assert weights[f"{module}.weight_scale_inv"] is scale
+
+
+def test_block_fp8_qkvz_rejects_quantized_tensor_parallel_loading() -> None:
+    mapper = _make_mapper(QuantAlgo.FP8_BLOCK_SCALES)
+    mapper.config.mapping.tp_size = 2
+    module = f"{_ATTN_PREFIX}.in_proj_qkvz"
+    weights = {
+        f"{module}.weight": _fp8(_PACKED_QKVZ_ROWS),
+        f"{module}.weight_scale_inv": torch.ones(1, 1),
+    }
+    with pytest.raises(ValueError, match="tensor_parallel_size=1"):
+        mapper._prepare_linear_attn_fp8_qkvz(weights)
+
+    mapper.config.quant_config.exclude_modules = [module]
+    out = mapper._prepare_linear_attn_fp8_qkvz(weights)
+    assert out[f"{module}.weight"].dtype == torch.bfloat16
+    assert f"{module}.weight_scale_inv" not in out
+
+
+def test_block_fp8_qkvz_preprocess_preserves_dense_scale_layout() -> None:
+    mapper = _make_mapper(QuantAlgo.FP8_BLOCK_SCALES, exclude_modules=["lm_head"])
+    config = mapper.config.pretrained_config
+    config.linear_num_key_heads = config.linear_num_value_heads = 2
+    config.linear_key_head_dim = config.linear_value_head_dim = 128
+    module = f"{_ATTN_PREFIX}.in_proj_qkvz"
+    weight = torch.ones(1024, 128).to(torch.float8_e4m3fn)
+    scale = torch.arange(1, 9, dtype=torch.float32).view(8, 1)
+
+    out = mapper.preprocess_weights(
+        {f"{module}.weight": weight, f"{module}.weight_scale_inv": scale}
+    )
+
+    assert out[f"{module}.weight"].dtype == torch.float8_e4m3fn
+    assert out[f"{module}.weight"].shape == weight.shape
+    torch.testing.assert_close(out[f"{module}.weight_scale_inv"], scale[[0, 4, 1, 5, 2, 6, 3, 7]])
+
+
 def _make_weights(full: bool = False) -> dict[str, torch.Tensor]:
     weights = {}
     for name, rows in [
