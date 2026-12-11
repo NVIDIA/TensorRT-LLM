@@ -483,7 +483,6 @@ def _write_history(torch: Any, core: Any, manager: Any, metadata: Any, plan: Map
             v,
             idx_k,
             core.inv_kv_scales[LAYER],
-            layer_idx=LAYER,
         ):
             raise RuntimeError(f"{RECIPE.name}: fused_write_layer_caches_nvfp4 refused the cache")
 
