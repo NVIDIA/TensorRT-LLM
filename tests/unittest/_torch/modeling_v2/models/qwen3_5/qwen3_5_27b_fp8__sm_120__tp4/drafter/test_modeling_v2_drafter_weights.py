@@ -3,11 +3,12 @@
 """Per-rank sharding of the DFlash drafter loader: the four ranks' slices tile the checkpoint tensors exactly.
 
 Runs on a small synthetic checkpoint (CPU) and, when the Qwen3.6-27B DFlash checkpoint is present
-(``QWEN36_DFLASH_PATH``, default /models/Qwen3.6-27B-DFlash), on layers 0 and 4 of the real one.
+(``QWEN36_DFLASH_PATH``, default /models/Qwen3.6-27B-DFlash), on its first and last layer.
 """
 
 import json
 import os
+import sys
 
 import pytest
 import torch
@@ -15,40 +16,40 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter import config as C
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter import weights as W
 
-from ._synthetic import HF_CONFIG, checkpoint
+sys.path.insert(0, os.path.dirname(__file__))
+from _synthetic import HF_CONFIG, checkpoint  # noqa: E402
 
 CKPT = os.environ.get("QWEN36_DFLASH_PATH", "/models/Qwen3.6-27B-DFlash")
 TP = 4
+_GLOBAL = ("fc.weight", "hidden_norm.weight", "norm.weight")
 
 
-def _tiles(full, dims, per_rank):
-    h, d = dims.hidden, dims.head_dim
-    for l in range(dims.layers):
-        p = f"layers.{l}."
-        a = p + "self_attn."
-        qkv = [r[a + "qkv_proj.weight"] for r in per_rank]
-        qs, ks = dims.q_size, dims.kv_size
-        assert torch.equal(torch.cat([x[:qs] for x in qkv]), full[a + "q_proj.weight"])
-        assert torch.equal(torch.cat([x[qs : qs + ks] for x in qkv]), full[a + "k_proj.weight"])
-        assert torch.equal(torch.cat([x[qs + ks :] for x in qkv]), full[a + "v_proj.weight"])
-        assert torch.equal(torch.cat([r[a + "o_proj.weight"] for r in per_rank], dim=1), full[a + "o_proj.weight"])
-        i = dims.inter_tp
-        assert torch.equal(torch.cat([r[p + "mlp.gate_up_proj.weight"][:i] for r in per_rank]), full[p + "mlp.gate_proj.weight"])
-        assert torch.equal(torch.cat([r[p + "mlp.gate_up_proj.weight"][i:] for r in per_rank]), full[p + "mlp.up_proj.weight"])
-        assert torch.equal(torch.cat([r[p + "mlp.down_proj.weight"] for r in per_rank], dim=1), full[p + "mlp.down_proj.weight"])
-        for name in ("input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm"):
-            for r in per_rank:
-                assert torch.equal(r[p + name + ".weight"], full[p + name + ".weight"])
-    for r in per_rank:
-        for name in ("fc.weight", "hidden_norm.weight", "norm.weight"):
-            assert torch.equal(r[name], full[name])
+def _tile_layer(full, dims, per_rank, l):
+    p = f"layers.{l}."
+    a = p + "self_attn."
+    qs, ks, i = dims.q_size, dims.kv_size, dims.inter_tp
+    cat = lambda t, dim=0: torch.cat(t, dim=dim)  # noqa: E731
+    assert torch.equal(cat([r[a + "qkv_proj.weight"][:qs] for r in per_rank]), full[a + "q_proj.weight"])
+    assert torch.equal(cat([r[a + "qkv_proj.weight"][qs : qs + ks] for r in per_rank]), full[a + "k_proj.weight"])
+    assert torch.equal(cat([r[a + "qkv_proj.weight"][qs + ks :] for r in per_rank]), full[a + "v_proj.weight"])
+    assert torch.equal(cat([r[a + "o_proj.weight"] for r in per_rank], 1), full[a + "o_proj.weight"])
+    assert torch.equal(cat([r[p + "mlp.gate_up_proj.weight"][:i] for r in per_rank]), full[p + "mlp.gate_proj.weight"])
+    assert torch.equal(cat([r[p + "mlp.gate_up_proj.weight"][i:] for r in per_rank]), full[p + "mlp.up_proj.weight"])
+    assert torch.equal(cat([r[p + "mlp.down_proj.weight"] for r in per_rank], 1), full[p + "mlp.down_proj.weight"])
+    for name in ("input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm"):
+        for r in per_rank:
+            assert torch.equal(r[p + name + ".weight"], full[p + name + ".weight"])
 
 
 def test_synthetic_tiles_the_checkpoint():
     full = checkpoint()
     dims = C.DrafterDims.from_config(HF_CONFIG, TP)
     per_rank = [W.load_rank_weights(W.DictReader(full), dims, r) for r in range(TP)]
-    _tiles(full, dims, per_rank)
+    for l in range(dims.layers):
+        _tile_layer(full, dims, per_rank, l)
+    for r in per_rank:
+        for name in _GLOBAL:
+            assert torch.equal(r[name], full[name])
 
 
 def test_manifest_matches_loaded_shapes():
@@ -84,25 +85,10 @@ def test_real_checkpoint_dims_and_tiles():
     assert (dims.heads_tp, dims.kv_heads_tp, dims.inter_tp, dims.fc_in) == (8, 2, 4352, 25600)
     assert dims.target_layer_ids == (1, 16, 31, 46, 61) and dims.mask_token_id == 248070
     assert dims.layer_windows == ((2047, 2047),) * 4 + ((-1, -1),)
+    assert dims.layer_causal == (True,) * 4 + (False,)
     reader = W.CheckpointReader(CKPT)
-    ranks = [dict(W.iter_rank_weights(reader, dims, r)) for r in range(TP)]
-    full = {k: reader.read(k) for k in reader.keys() if k.startswith(("layers.0.", "layers.4.")) or k in ("fc.weight", "hidden_norm.weight", "norm.weight")}
-    one = C.DrafterDims.from_config({**cfg, "num_hidden_layers": 1, "layer_types": ["full_attention"]}, TP)
-    del one
+    per_rank = [dict(W.iter_rank_weights(reader, dims, r)) for r in range(TP)]
+    assert {k: (tuple(v.shape), v.dtype) for k, v in per_rank[0].items()} == W.weight_manifest(dims)
+    full = {k: reader.read(k) for k in reader.keys() if k.startswith(("layers.0.", "layers.4."))}
     for l in (0, 4):
-        sub = {k: v for k, v in full.items() if k.startswith(f"layers.{l}.") or "." not in k.replace(".weight", "")}
-        per = [{k: v for k, v in r.items() if k.startswith(f"layers.{l}.") or k in ("fc.weight", "hidden_norm.weight", "norm.weight")} for r in ranks]
-        _tiles_layer(sub, dims, per, l)
-
-
-def _tiles_layer(full, dims, per_rank, l):
-    p = f"layers.{l}."
-    a = p + "self_attn."
-    qs, ks, i = dims.q_size, dims.kv_size, dims.inter_tp
-    assert torch.equal(torch.cat([r[a + "qkv_proj.weight"][:qs] for r in per_rank]), full[a + "q_proj.weight"])
-    assert torch.equal(torch.cat([r[a + "qkv_proj.weight"][qs : qs + ks] for r in per_rank]), full[a + "k_proj.weight"])
-    assert torch.equal(torch.cat([r[a + "qkv_proj.weight"][qs + ks :] for r in per_rank]), full[a + "v_proj.weight"])
-    assert torch.equal(torch.cat([r[a + "o_proj.weight"] for r in per_rank], dim=1), full[a + "o_proj.weight"])
-    assert torch.equal(torch.cat([r[p + "mlp.gate_up_proj.weight"][:i] for r in per_rank]), full[p + "mlp.gate_proj.weight"])
-    assert torch.equal(torch.cat([r[p + "mlp.gate_up_proj.weight"][i:] for r in per_rank]), full[p + "mlp.up_proj.weight"])
-    assert torch.equal(torch.cat([r[p + "mlp.down_proj.weight"] for r in per_rank], dim=1), full[p + "mlp.down_proj.weight"])
+        _tile_layer(full, dims, per_rank, l)
