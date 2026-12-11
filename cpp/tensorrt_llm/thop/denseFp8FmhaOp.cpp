@@ -187,10 +187,17 @@ bool fmha_dense_fp8_is_supported(
     {
         int const device = c10::cuda::current_device();
         auto& runner = runnerFor(toFmhaOutType(out_dtype), device);
-        constexpr int64_t kProbeSeqLen = 128;
-        auto const p = makeParams(
-            1, kProbeSeqLen, kProbeSeqLen, num_heads, head_dim, fp16_softmax, skip_correction_threshold, device);
-        return runner.isSupported(p);
+        // The context kernel variant follows the CTA count, so probe a per-rank shard and a full video.
+        for (int64_t const seqLen : {int64_t{4096}, int64_t{65536}})
+        {
+            auto const p
+                = makeParams(1, seqLen, seqLen, num_heads, head_dim, fp16_softmax, skip_correction_threshold, device);
+            if (!runner.isSupported(p))
+            {
+                return false;
+            }
+        }
+        return true;
     }
     catch (std::exception const&)
     {
