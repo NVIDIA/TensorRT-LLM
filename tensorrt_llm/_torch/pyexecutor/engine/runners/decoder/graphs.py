@@ -1690,6 +1690,11 @@ class DecoderCudaGraphs:
             self.breakable_cuda_graph_runner.clear(
                 release_nccl_window_owners=release_nccl_window_owners
             )
+            # The model's per-graph state (RuntimeHooks.prefill_graphs_released) ends with the graphs.
+            model = getattr(self, "model", None)
+            released = None if model is None else runtime_hooks_of(model).prefill_graphs_released
+            if released is not None:
+                released(model)
 
     def _set_warmup_ragged_windows(self, batch, verify_bucket: int, draft_len: int) -> None:
         """Give a capture batch per-request windows summing to ``verify_bucket``.

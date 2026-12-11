@@ -38,6 +38,9 @@ l0_l40s:
   # PyTorch: force NVFP4 Marlin on Ada to cover the SM89-compiled Marlin kernels.
   # Marlin NVFP4: Triton top-k combine matches the established ATen scatter-reduce.
   - unittest/_torch/moe/impls/test_marlin_cuda_fused_moe.py
+  # Full single-GPU Eagle3 unit suite (cheapest GPU with >=35 GB for Llama-3.1-8B + Eagle3;
+  # 150 GB+ and Blackwell-only cases run on B200).
+  - unittest/_torch/speculative/test_eagle3.py
   # ------------- Encoder-decoder tests ---------------
   # Representative pre-merge set: eager smoke, CUDA-graph greedy/beam, kv-v2,
   # overlap scheduler, mBART, mixed batches.
@@ -61,6 +64,7 @@ l0_l40s:
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_transcribe_end_to_end
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_block_reuse_requested
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_feature_combinations[bf16-kv-v2-encoder-graphs-on-greedy]
+  - test_e2e.py::test_get_ci_container_port
 - condition:
     ranges:
       system_gpu_count:

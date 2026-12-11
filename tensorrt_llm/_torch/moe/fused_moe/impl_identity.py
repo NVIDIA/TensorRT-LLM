@@ -18,7 +18,7 @@ import difflib
 import itertools
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple, Type, TypeVar
+from typing import Collection, Dict, List, Optional, Tuple, Type, TypeVar
 
 from .impl_contract import MoEInputRequirement, MoEStaticCapability
 from .interface import MoESchedulerKind
@@ -295,23 +295,26 @@ class MoEImplRegistry:
         """Every registered impl the query matches, in registration order."""
         return [(ident, cls) for ident, cls in self._store.items() if query.matches(ident)]
 
-    def shortest_query(self, identity: MoEImplId) -> MoEImplQuery:
+    def shortest_query(
+        self, identity: MoEImplId, among: Optional[Collection[MoEImplId]] = None
+    ) -> MoEImplQuery:
         """The query of fewest segments that matches ``identity`` and no other id.
 
         Ties go to the earlier fields in canonical order, ``provider`` first, so
         the answer is fixed for a given registry. It holds for the
         implementations registered now; one registered later can match the same
-        query.
+        query. ``among`` limits the other ids to those given.
 
         Raises:
             KeyError: ``identity`` is not registered.
         """
         if identity not in self._store:
             raise KeyError(f"MoE impl {identity.canonical()} is not registered")
+        pool = self._store if among is None else set(among) | {identity}
         for size in range(1, len(_ID_FIELDS)):
             for names in itertools.combinations(_ID_FIELDS, size):
                 query = MoEImplQuery(**{name: getattr(identity, name) for name in names})
-                if len(self.find(query)) == 1:
+                if sum(query.matches(other) for other in pool) == 1:
                     return query
         # Identities are unique, so the full one matches only itself.
         return MoEImplQuery(**{name: getattr(identity, name) for name in _ID_FIELDS})

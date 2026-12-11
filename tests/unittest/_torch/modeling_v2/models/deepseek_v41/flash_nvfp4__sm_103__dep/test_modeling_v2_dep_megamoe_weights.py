@@ -25,15 +25,9 @@ pytestmark = pytest.mark.skipif(
 _FAMILY = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
 mega = importlib.import_module(f"{_FAMILY}.flash_nvfp4__sm_103__dep.megamoe")
 wts = importlib.import_module(f"{_FAMILY}.flash_nvfp4__sm_103__dep.weights")
-pack_op = importlib.import_module(
-    f"{_FAMILY}.flash_nvfp4__sm_103__dep.ops.moe.megamoe_pack_experts"
-)
-shared_op = importlib.import_module(
-    f"{_FAMILY}.flash_nvfp4__sm_103__dep.ops.moe.megamoe_shared_expert"
-)
-slots_op = importlib.import_module(
-    f"{_FAMILY}.flash_nvfp4__sm_103__dep.ops.moe.megamoe_expert_slots"
-)
+pack_op = importlib.import_module(f"{_FAMILY}.ops.moe.megamoe_pack_experts")
+shared_op = importlib.import_module(f"{_FAMILY}.ops.moe.megamoe_shared_expert")
+slots_op = importlib.import_module(f"{_FAMILY}.ops.moe.megamoe_expert_slots")
 DEV = "cuda"
 PREFIX = "layers.5.ffn.experts."
 
