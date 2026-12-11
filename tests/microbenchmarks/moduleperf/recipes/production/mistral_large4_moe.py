@@ -72,10 +72,11 @@ QUANT = "NVFP4"
 MODEL = "mistral_large_4"
 
 _FAMILY = "tensorrt_llm/_torch/modeling_v2/models/mistral_large4"
-_TARGET = f"{_FAMILY}/mistral_large_4_nvfp4__sm_107__tp"
+_CHECKPOINT = "mistral_large_4_nvfp4__sm_107__tp"
+_TARGET = f"{_FAMILY}/{_CHECKPOINT}"
 _PKG = "tensorrt_llm._torch.modeling_v2.models.mistral_large4"
-_MODELING = f"{_PKG}.{_TARGET}.modeling"
-_WEIGHTS = f"{_PKG}.{_TARGET}.weights"
+_MODELING = f"{_PKG}.{_CHECKPOINT}.modeling"
+_WEIGHTS = f"{_PKG}.{_CHECKPOINT}.weights"
 _WT = f"{_PKG}.weight_table"
 
 #: The target's TP layout: attention TP and MoE TP over every rank (``routing.py``: tp).

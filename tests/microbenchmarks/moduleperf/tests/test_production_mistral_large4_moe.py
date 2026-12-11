@@ -106,6 +106,10 @@ _ML4_MODELING = (
 
 
 def test_production_moe_runs_the_calls_stages_recompose(production_source):
+    assert recipe._MODELING.replace(".", "/") + ".py" == _ML4_MODELING
+    assert recipe._WEIGHTS.replace(".", "/") + ".py" == _ML4_MODELING.replace(
+        "/modeling.py", "/weights.py"
+    )
     recipe.check_composition(production_source(_ML4_MODELING, "PrefillTarget._mlp"))
 
 
