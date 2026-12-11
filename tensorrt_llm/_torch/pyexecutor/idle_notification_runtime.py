@@ -355,8 +355,6 @@ _REMOTE_HELLO_S = 2.0
 # ZeroMqQueue's setup hello: the leader puts it on each remote follower's queue,
 # and the follower must take it within _REMOTE_HELLO_S before the group commits.
 _ZMQ_HELLO = "trtllm-idle-notification-hello"
-# ZeroMqQueue's error for a frame that fails its HMAC check, raised before the frame is parsed.
-_ZMQ_HMAC_FAILURE = "HMAC verification failed"
 # The measure's bound beyond its probe gaps (remote_wake.MEASURE_STEPS of them): the round trips,
 # 20-30 ms at NIQL's defaults, and the ranks' skew.
 _REMOTE_MEASURE_S = 2.0
@@ -2026,6 +2024,7 @@ class IdleNotificationRuntime:
         import zmq
 
         from tensorrt_llm.executor.ipc import ZeroMqQueue
+        from tensorrt_llm.executor.zmq_wire.transport import FrameAuthError
 
         owner = threading.get_ident()
         rank = executor.dist.rank
@@ -2088,9 +2087,10 @@ class IdleNotificationRuntime:
         def take(queue: ZeroMqQueue, timeout: float | None) -> Any:
             """The next frame on this follower's queue that passes its HMAC check.
 
-            A frame that fails the check is dropped before it is parsed, and the
-            wait goes on, so a peer without the key cannot end the follower's
-            loop. Raises ``queue.Empty`` once ``timeout`` seconds have passed,
+            A frame that fails the check (ZeroMqQueue raises FrameAuthError) is
+            dropped before it is parsed, and the wait goes on, so a peer without
+            the key cannot end the follower's loop. Any other error ends the
+            wait. Raises ``queue.Empty`` once ``timeout`` seconds have passed,
             also while such frames keep arriving: the deadline is checked before
             each read.
             """
@@ -2106,10 +2106,8 @@ class IdleNotificationRuntime:
                         raise Empty
                 try:
                     return queue.get(timeout=remaining)
-                except RuntimeError as error:
-                    if str(error) != _ZMQ_HMAC_FAILURE:
-                        raise
-                rejected += 1
+                except FrameAuthError:
+                    rejected += 1
                 if rejected & (rejected - 1) == 0:  # the first drop, then at each power of two
                     from tensorrt_llm.logger import logger
 
