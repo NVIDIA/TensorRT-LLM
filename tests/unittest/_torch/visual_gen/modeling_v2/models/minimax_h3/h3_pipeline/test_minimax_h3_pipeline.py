@@ -92,6 +92,7 @@ def _pinned_encoder_handoff(
     *,
     release: bool,
     recovery: bool = False,
+    fail_trim: bool = False,
 ) -> Iterator[Callable[[], int]]:
     original_storage = StorageWeakRef(pipeline.text_encoder.weight.untyped_storage())
     replacement_storage: list[StorageWeakRef] = []
@@ -103,6 +104,7 @@ def _pinned_encoder_handoff(
     tensor_to = torch.Tensor.to
     synchronizations = 0
     releases = 0
+    trim_failed = False
 
     def pin(tensor: torch.Tensor) -> torch.Tensor:
         if tensor.is_pinned():
@@ -133,16 +135,22 @@ def _pinned_encoder_handoff(
         synchronizations += 1
 
     def empty_host_cache() -> None:
-        nonlocal releases
-        assert synchronizations == (2 if recovery and releases else 1)
+        nonlocal releases, trim_failed
+        assert synchronizations == (2 if (recovery and releases) or trim_failed else 1)
         retired = replacement_storage if pipeline.text_encoder.fused else [original_storage]
         if recovery and releases == 0:
             assert retired and any(not storage.expired() for storage in retired)
         else:
             assert retired and all(storage.expired() for storage in retired)
+        if fail_trim and not trim_failed:
+            trim_failed = True
+            raise RuntimeError("pinned cache trim failed")
         releases += 1
 
-    with monkeypatch.context() as cuda:
+    with (
+        monkeypatch.context() as cuda,
+        patch.object(offloading.logger, "warning", wraps=offloading.logger.warning) as warning,
+    ):
         runtime = pipeline.offloader.offload_pipeline
         if runtime is not None:
             cuda.setattr(runtime, "pin_memory", True)
@@ -162,8 +170,13 @@ def _pinned_encoder_handoff(
         cuda.setattr(torch.cuda, "synchronize", synchronize)
         cuda.setattr(torch.accelerator.memory, "empty_host_cache", empty_host_cache)
         yield lambda: releases
-    assert synchronizations == (2 if recovery else int(release))
-    assert releases == (2 if recovery else int(release))
+        if fail_trim:
+            assert trim_failed
+            warning.assert_called_once()
+            assert "pinned cache trim failed" in str(warning.call_args)
+    expected_releases = 2 if recovery else int(release)
+    assert synchronizations == expected_releases + int(fail_trim)
+    assert releases == expected_releases
 
 
 @pytest.fixture
@@ -262,9 +275,27 @@ def test_offloaded_fused_text_encoder_switches_to_vision_checkpoint(
             assert pipeline.transformer.weight.data_ptr() == transformer_pointer
             assert next(stream) == "caller diagnostic"
         with _pinned_encoder_handoff(
-            monkeypatch, pipeline, release=enabled and stages != ["transformer"]
-        ):
+            monkeypatch,
+            pipeline,
+            release=enabled and stages != ["transformer"],
+            fail_trim=enabled and stages != ["transformer"],
+        ) as cache_releases:
             actual = pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
+            if enabled and stages != ["transformer"]:
+                assert cache_releases() == 0
+                with (
+                    patch.object(
+                        torch.cuda,
+                        "synchronize",
+                        side_effect=RuntimeError("CUDA synchronization rejected"),
+                    ),
+                    pytest.raises(RuntimeError, match="CUDA synchronization rejected"),
+                ):
+                    pipeline._encode_text_tokens([1, 2], {})
+                torch.testing.assert_close(
+                    pipeline._encode_text_tokens([1, 2], {}), actual - 1, rtol=0, atol=0
+                )
+                assert cache_releases() == 1
         text_expected = torch.tensor([[[4.0], [5.0]]], dtype=torch.bfloat16)
         torch.testing.assert_close(actual, text_expected + 1, rtol=0, atol=0)
         if runtime is not None:
@@ -320,18 +351,32 @@ def test_fused_text_encoder_failure_restores_offload_pipeline(
         assert original.fused
         error_class = _InjectedInterrupt if failure == "interrupt" else RuntimeError
         cache_check = (
-            _pinned_encoder_handoff(monkeypatch, pipeline, release=failure == "encode")
+            _pinned_encoder_handoff(
+                monkeypatch,
+                pipeline,
+                release=failure == "encode",
+                fail_trim=failure == "encode",
+            )
             if enabled and failure != "interrupt"
             else nullcontext()
         )
-        with cache_check, pytest.raises(error_class, match="checkpoint .* failed"):
-            pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
+        expected = torch.tensor([[[2.0], [3.0]]], dtype=torch.bfloat16)
+        with cache_check as cache_releases:
+            with pytest.raises(error_class, match="checkpoint .* failed"):
+                pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
+            if failure == "encode" and enabled:
+                assert cache_releases is not None
+                assert cache_releases() == 0
+                torch.testing.assert_close(
+                    pipeline._encode_text_tokens([1, 2], {}), expected, rtol=0, atol=0
+                )
+                assert cache_releases() == 1
+                pipeline.offloader.offload_pipeline.cleanup()
         assert pipeline.text_encoder is original
         assert pipeline.transformer.weight.data_ptr() == transformer_pointer
         if failure == "interrupt":
             assert placement == (torch.device("cpu") if enabled else execution_device)
             pipeline._device = torch.device("cpu")
-        expected = torch.tensor([[[2.0], [3.0]]], dtype=torch.bfloat16)
         torch.testing.assert_close(
             pipeline._encode_text_tokens([1, 2], {}), expected, rtol=0, atol=0
         )
@@ -363,7 +408,10 @@ def test_fused_text_encoder_failure_restores_offload_pipeline(
                     rejected_cpu_rebind = False
                     block_cpu_rebind = True
                     with _pinned_encoder_handoff(
-                        monkeypatch, pipeline, release=True, recovery=True
+                        monkeypatch,
+                        pipeline,
+                        release=True,
+                        recovery=True,
                     ) as cache_releases:
                         with pytest.raises(RuntimeError, match="original CPU rebind rejected"):
                             pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})

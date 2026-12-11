@@ -754,7 +754,7 @@ class OffloadPipeline:
             self.manager.active_stage_name = None
 
     def release_discarded_pinned_cache(self) -> None:
-        """Trim new discards once, then finish after their CPU bindings recover."""
+        """Trim discards best-effort, retaining failed trims for a later retry."""
         if self._pinned_storage_discard_state is None or self.device.type != "cuda":
             return
         awaiting_detachment = (
@@ -763,7 +763,11 @@ class OffloadPipeline:
         if self._pinned_storage_discard_state == "trimmed" and awaiting_detachment:
             return
         torch.cuda.synchronize(self.device)
-        torch.accelerator.memory.empty_host_cache()
+        try:
+            torch.accelerator.memory.empty_host_cache()
+        except RuntimeError as error:
+            logger.warning(f"Failed to trim discarded pinned cache: {error}")
+            return
         self._pinned_storage_discard_state = "trimmed" if awaiting_detachment else None
 
 
