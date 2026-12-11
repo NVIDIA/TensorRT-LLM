@@ -1888,6 +1888,33 @@ def test_grpc_proxy_edge_cases_and_contracts(
             assert len(recovered) == 1
             assert recovered[0]["iter"] == 10
             assert proxy.get_stats(0) == []
+
+            # A successful stats read larger than the bounded timeout-salvage deque (1,025 items)
+            # must return every sample in full without truncating after advancing the cursor.
+            big_batch = [pb.stats_pb2.IterationStats(iter=100 + i) for i in range(1025)]
+            buffered_stats.extend(big_batch)
+            full_batch = proxy.get_stats(0)
+            assert len(full_batch) == 1025
+            assert full_batch[0]["iter"] == 100
+            assert full_batch[-1]["iter"] == 1124
+            assert proxy.get_stats(0) == []
+
+            # Repeated aget_stats(timeout=0) timeouts must never lose drained stats.
+            async def _check_aget_zero_no_drop() -> None:
+                seen_iters: list[int] = []
+                for it in range(2000, 2020):
+                    buffered_stats.append(pb.stats_pb2.IterationStats(iter=it))
+                    entries = [e async for e in proxy.aget_stats(timeout=0)]
+                    seen_iters.extend(int(e["iter"]) for e in entries)
+                deadline_a = time.monotonic() + 2.0
+                while len(seen_iters) < 20 and time.monotonic() < deadline_a:
+                    more = proxy.get_stats(0)
+                    seen_iters.extend(int(e["iter"]) for e in more)
+                    if len(seen_iters) < 20:
+                        await asyncio.sleep(0.01)
+                assert seen_iters == list(range(2000, 2020))
+
+            asyncio.run(_check_aget_zero_no_drop())
         finally:
             proxy._session = None
             proxy._control = None

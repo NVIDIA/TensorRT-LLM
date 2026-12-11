@@ -2038,14 +2038,41 @@ def serve(
         llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
                                                       parsed_config_overrides)
         env_overrides = llm_args_extra_dict.get("env_overrides")
-        if (grpc and grpc_protocol == "openengine"
-                and isinstance(env_overrides, dict)
-                and "TLLM_ENGINE_ENDPOINT" in env_overrides
-                and str(env_overrides["TLLM_ENGINE_ENDPOINT"]).strip()
-                != engine_endpoint):
-            raise click.UsageError(
-                "OpenEngine requires TLLM_ENGINE_ENDPOINT in the process "
-                "environment and does not allow env_overrides to change it.")
+        if isinstance(env_overrides, dict):
+            if ("TLLM_ENGINE_ENDPOINT" in env_overrides
+                    and str(env_overrides["TLLM_ENGINE_ENDPOINT"]).strip()
+                    != engine_endpoint):
+                prefix = ("OpenEngine requires TLLM_ENGINE_ENDPOINT"
+                          if grpc and grpc_protocol == "openengine" else
+                          "TLLM_ENGINE_ENDPOINT must be set")
+                raise click.UsageError(
+                    f"{prefix} in the process environment and does not allow "
+                    "env_overrides to change it.")
+            for timeout_env in (
+                    "TLLM_ENGINE_READY_TIMEOUT",
+                    "TLLM_ENGINE_CONTROL_TIMEOUT",
+            ):
+                if timeout_env not in env_overrides:
+                    continue
+                raw_proc = os.getenv(timeout_env)
+                override_raw = env_overrides[timeout_env]
+                override_str = ("" if override_raw is None else
+                                str(override_raw).strip())
+                same_timeout = False
+                if raw_proc is not None:
+                    proc_str = raw_proc.strip()
+                    if override_str == proc_str:
+                        same_timeout = True
+                    else:
+                        try:
+                            same_timeout = (
+                                float(override_str) == float(proc_str))
+                        except ValueError:
+                            same_timeout = False
+                if not same_timeout:
+                    raise click.UsageError(
+                        f"{timeout_env} must be set in the process environment "
+                        "and does not allow env_overrides to change it.")
 
         llm_args, _ = get_llm_args(
             model=model,

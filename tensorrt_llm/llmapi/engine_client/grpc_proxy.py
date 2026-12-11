@@ -2480,10 +2480,13 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         return out
 
     async def _fetch_stats(self, *, rpc_timeout: float | None = None) -> list[dict[str, object]]:
-        buf = self._pending_stats_buf()
         if self._session is not None:
-            buf.extend(self._collect_new_iteration_stats(self._session.drain_iteration_stats()))
-        if buf:
+            session_entries = self._collect_new_iteration_stats(
+                self._session.drain_iteration_stats()
+            )
+            if session_entries:
+                return session_entries
+        if self._pending_stats_buf():
             return []
         if self._control is None:
             return []
@@ -2511,8 +2514,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 )
                 if self._session_gen != gen_before:
                     return []
-                buf.extend(self._collect_new_iteration_stats(resp.stats))
-                return []
+                return self._collect_new_iteration_stats(resp.stats)
             except grpc.aio.AioRpcError:
                 return []
         try:
@@ -2530,33 +2532,76 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 return []
             self._last_load_stat_key = key
             sanitized = _sanitize_non_finite(load_info_proto_to_iteration_stat(raw_load))
-            if isinstance(sanitized, dict):
-                buf.append(sanitized)
-            return []
+            return [sanitized] if isinstance(sanitized, dict) else []
         except grpc.aio.AioRpcError:
             return []
 
+    def _submit_fetch_stats(
+        self, loop: asyncio.AbstractEventLoop, *, rpc_timeout: float
+    ) -> tuple[concurrent.futures.Future[list[dict[str, object]]], Callable[[], None]] | None:
+        """Schedule ``_fetch_stats`` with a lock-guarded handoff that never drops on timeout/cancel."""
+        handoff_lock = threading.Lock()
+        abandoned = False
+        delivered: list[dict[str, object]] | None = None
+
+        async def _run() -> list[dict[str, object]]:
+            nonlocal delivered
+            entries = await self._fetch_stats(rpc_timeout=rpc_timeout)
+            if not entries:
+                return []
+            with handoff_lock:
+                if abandoned:
+                    self._pending_stats_buf().extend(entries)
+                    return []
+                delivered = entries
+                return entries
+
+        coro = _run()
+        try:
+            cfut: concurrent.futures.Future[list[dict[str, object]]] = (
+                asyncio.run_coroutine_threadsafe(coro, loop)
+            )
+        except RuntimeError:
+            coro.close()
+            return None
+
+        def _abandon() -> None:
+            nonlocal abandoned, delivered
+            with handoff_lock:
+                abandoned = True
+                salvaged = delivered
+                delivered = None
+            if salvaged:
+                self._pending_stats_buf().extend(salvaged)
+            cfut.cancel()
+
+        return cfut, _abandon
+
     def get_stats(self, timeout: float | None = 2.0) -> list[dict[str, object]]:
-        if self._loop is None or self._closing or self._loop.is_closed():
+        loop = self._loop
+        if loop is None or self._closing or loop.is_closed():
+            return self._drain_pending_stats()
+        if self._thread is not None and threading.current_thread() is self._thread:
             return self._drain_pending_stats()
         eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
         # When called with timeout=0 (e.g., periodic non-blocking timer ticks), drain any
         # already-pushed session stats without issuing a network RPC, and give the cross-thread
         # wakeup a small bounded grace window so fut.result(timeout=0.0) does not always time out.
         wait_timeout = eff_timeout if eff_timeout > 0.0 else min(self._control_timeout, 0.25)
+        submitted = self._submit_fetch_stats(loop, rpc_timeout=eff_timeout)
+        if submitted is None:
+            return self._drain_pending_stats()
+        cfut, abandon = submitted
         direct: list[dict[str, object]] = []
         try:
-            direct = self._run_coro_sync(
-                self._fetch_stats(rpc_timeout=eff_timeout),
-                timeout=wait_timeout,
-            )
+            direct = cfut.result(timeout=wait_timeout)
         except (
             TimeoutError,
             concurrent.futures.TimeoutError,
             EngineUnavailableError,
             RuntimeError,
         ):
-            pass
+            abandon()
         drained = self._drain_pending_stats()
         if direct:
             drained.extend(direct)
@@ -2567,17 +2612,18 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if loop is None or self._closing or loop.is_closed():
             return self._drain_pending_stats()
         eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
-        try:
-            cfut = asyncio.run_coroutine_threadsafe(
-                self._fetch_stats(rpc_timeout=eff_timeout), loop
-            )
-        except RuntimeError:
+        submitted = self._submit_fetch_stats(loop, rpc_timeout=eff_timeout)
+        if submitted is None:
             return self._drain_pending_stats()
+        cfut, abandon = submitted
         direct: list[dict[str, object]] = []
         try:
             direct = await asyncio.wait_for(asyncio.wrap_future(cfut), timeout=eff_timeout)
         except (asyncio.TimeoutError, TimeoutError, RuntimeError):
-            cfut.cancel()
+            abandon()
+        except asyncio.CancelledError:
+            abandon()
+            raise
         drained = self._drain_pending_stats()
         if direct:
             drained.extend(direct)

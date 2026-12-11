@@ -240,6 +240,75 @@ def test_serve_env_endpoint_validation_and_dispatch(
     assert res_bad_skip_tok.exit_code != 0
     assert "TLLM_ENGINE_ENDPOINT requires tokenizer" in res_bad_skip_tok.output
 
+    # YAML env_overrides must not redirect TLLM_ENGINE_ENDPOINT or timeouts on the HTTP path.
+    override_ep_yaml = tmp_path / "override_ep.yaml"
+    override_ep_yaml.write_text(
+        "env_overrides:\n  TLLM_ENGINE_ENDPOINT: '127.0.0.1:50052'\n", encoding="utf-8"
+    )
+    res_override_diff = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(override_ep_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_override_diff.exit_code != 0
+    assert "does not allow env_overrides to change it" in res_override_diff.output
+
+    res_override_only = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(override_ep_yaml)],
+        env={},
+    )
+    assert res_override_only.exit_code != 0
+    assert "does not allow env_overrides to change it" in res_override_only.output
+
+    override_timeout_yaml = tmp_path / "override_timeout.yaml"
+    override_timeout_yaml.write_text(
+        "env_overrides:\n  TLLM_ENGINE_CONTROL_TIMEOUT: '99'\n", encoding="utf-8"
+    )
+    res_override_timeout = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(override_timeout_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051", "TLLM_ENGINE_CONTROL_TIMEOUT": "5"},
+    )
+    assert res_override_timeout.exit_code != 0
+    assert "TLLM_ENGINE_CONTROL_TIMEOUT" in res_override_timeout.output
+    assert "does not allow env_overrides to change it" in res_override_timeout.output
+
+    # Empty timeout override when process timeout is unset, or timeout override without endpoint.
+    empty_timeout_yaml = tmp_path / "empty_timeout.yaml"
+    empty_timeout_yaml.write_text(
+        "env_overrides:\n  TLLM_ENGINE_CONTROL_TIMEOUT: ''\n", encoding="utf-8"
+    )
+    res_empty_timeout = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(empty_timeout_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_empty_timeout.exit_code != 0
+    assert "TLLM_ENGINE_CONTROL_TIMEOUT" in res_empty_timeout.output
+
+    res_timeout_no_ep = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(override_timeout_yaml)],
+        env={},
+    )
+    assert res_timeout_no_ep.exit_code != 0
+    assert "TLLM_ENGINE_CONTROL_TIMEOUT" in res_timeout_no_ep.output
+
+    captured.clear()
+    same_override_yaml = tmp_path / "same_override.yaml"
+    same_override_yaml.write_text(
+        "env_overrides:\n  TLLM_ENGINE_ENDPOINT: '127.0.0.1:50051'\n"
+        "  TLLM_ENGINE_CONTROL_TIMEOUT: 5\n",
+        encoding="utf-8",
+    )
+    res_same_override = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(same_override_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051", "TLLM_ENGINE_CONTROL_TIMEOUT": "5.0"},
+    )
+    assert res_same_override.exit_code == 0, res_same_override.output
+
     captured.clear()
     res_ok = runner.invoke(
         serve_mod.serve,
