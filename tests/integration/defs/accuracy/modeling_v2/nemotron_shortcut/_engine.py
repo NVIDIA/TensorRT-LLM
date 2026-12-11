@@ -14,7 +14,8 @@ from ....conftest import skip_no_hopper, skip_pre_blackwell, skip_pre_hopper
 from .._env import scoped_env_overrides
 
 BF16_MEMORY_MIB = archs.MIN_FULL_LAYOUT_GIB * 1024
-# 80-GiB H100 uses TP8 for quantized checkpoints; >=100 GiB (H200/Blackwell/Rubin) fits TP4.
+# 80-GiB Hopper uses TP8 for quantized checkpoints; >=100 GiB (H200/Blackwell/Rubin) fits TP4.
+HOPPER_TP8_MEMORY_MB = 80_000
 H200_OR_BLACKWELL_MEMORY_MB = 100_000
 
 skip_no_bf16_four_rank = pytest.mark.skipif(
@@ -66,8 +67,8 @@ def hopper_quantized_tp_params() -> list:
             id="tp8",
             marks=[
                 skip_no_hopper,
-                pytest.mark.skip_device_not_contain(["H100"]),
                 pytest.mark.skip_less_device(8),
+                pytest.mark.skip_less_device_memory(HOPPER_TP8_MEMORY_MB),
             ],
         ),
     ]
@@ -123,8 +124,8 @@ def shared_precision_params(
                         id=f"{precision}{suffix}-sm90-tp8",
                         marks=[
                             skip_no_hopper,
-                            pytest.mark.skip_device_not_contain(["H100"]),
                             pytest.mark.skip_less_device(8),
+                            pytest.mark.skip_less_device_memory(HOPPER_TP8_MEMORY_MB),
                         ],
                     )
                 )
