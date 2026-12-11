@@ -19,9 +19,20 @@ import torch
 from mpi4py import MPI
 from safetensors.torch import save_file
 
+from tensorrt_llm._torch.distributed.communicator import Distributed
+from tensorrt_llm._torch.distributed.startup_record import StartupRecord
 from tensorrt_llm._torch.models.checkpoints.hf import rank_striped_read_ahead as read_ahead
 from tensorrt_llm._torch.models.checkpoints.hf import weight_loader as weight_loader_module
+from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_catalog import (
+    build_safetensors_checkpoint_catalog,
+)
 from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
+from tensorrt_llm._torch.models.checkpoints.weight_load_plan import (
+    WeightDemand,
+    WeightLoadOrderConfidence,
+    WeightLoadPlan,
+    WeightLoadPlanCoverage,
+)
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -152,7 +163,7 @@ def test_extent_plan_is_complete_disjoint_and_fair(tmp_path, monkeypatch):
     monkeypatch.setattr(read_ahead, "_CHUNK_SIZE", 4)
     monkeypatch.setattr(read_ahead, "_WORKERS_PER_LOAD_GROUP", 3)
     monkeypatch.setattr(read_ahead, "_WORKERS_PER_RANK", 2)
-    files = [(str(tmp_path / "a"), 10), (str(tmp_path / "b"), 7)]
+    files = [(str(tmp_path / "a"), 0, 10), (str(tmp_path / "b"), 0, 7)]
     plans = [read_ahead.build_local_plan(files, rank, 4) for rank in range(4)]
 
     expected = {
@@ -172,6 +183,47 @@ def test_extent_plan_is_complete_disjoint_and_fair(tmp_path, monkeypatch):
     workers = read_ahead.distribute_worker_budget(65)
     assert sum(workers) == 64
     assert max(workers) - min(workers) == 1
+
+
+def test_extent_plan_reads_exactly_the_given_byte_ranges(tmp_path, monkeypatch):
+    monkeypatch.setattr(read_ahead, "_CHUNK_SIZE", 4)
+    path = str(tmp_path / "a")
+
+    plan = read_ahead.build_local_plan([(path, 10, 6), (path, 2, 3)], 0, 1)
+
+    assert plan.extents == (
+        read_ahead.ReadAheadExtent(path, 2, 3),
+        read_ahead.ReadAheadExtent(path, 10, 4),
+        read_ahead.ReadAheadExtent(path, 14, 2),
+    )
+    assert plan.assigned_bytes == 9
+    # A node-local group of one rank has all of a rank's workers.
+    assert plan.workers == 3
+    with pytest.raises(ValueError, match="nonnegative"):
+        read_ahead.build_local_plan([(path, -1, 4)], 0, 1)
+
+
+def test_load_plan_ranges_join_tensors_adjacent_in_the_file(tmp_path):
+    """Check that a plan's tensors adjacent in the file join into one byte range."""
+    checkpoint_file = str(tmp_path / "model.safetensors")
+    save_file({name: torch.zeros(4) for name in ("a.weight", "b.weight")}, checkpoint_file)
+    catalog = build_safetensors_checkpoint_catalog([checkpoint_file])
+    extents = [extent for tensor in catalog.tensors for extent in tensor.extents]
+    offsets = [extent.offset_bytes for extent in extents]
+    weight_mapper = mock.Mock()
+    weight_mapper.build_weight_load_plan.side_effect = lambda catalog: WeightLoadPlan(
+        catalog_id=catalog.catalog_id,
+        rank=0,
+        world_size=1,
+        coverage=WeightLoadPlanCoverage.EXACT,
+        ordering=WeightLoadOrderConfidence.OPAQUE,
+        demands=(WeightDemand("rank_tensors", tuple(catalog.tensor_names), (0,)),),
+    )
+
+    ranges = HfWeightLoader._load_plan_ranges([checkpoint_file], weight_mapper)
+
+    start = min(offsets)
+    assert ranges == [(checkpoint_file, start, sum(extent.length_bytes for extent in extents))]
 
 
 @pytest.mark.parametrize(
@@ -1198,6 +1250,110 @@ def test_loader_passes_full_checkpoint_bytes_to_reader(
     plan = session_factory.call_args.args[2]
     assert plan.assigned_bytes < checkpoint_bytes
     assert session_factory.call_args.kwargs["checkpoint_bytes"] == checkpoint_bytes
+
+
+@pytest.mark.parametrize(
+    "coverage", [WeightLoadPlanCoverage.EXACT, WeightLoadPlanCoverage.CONSERVATIVE]
+)
+def test_rank_that_starts_alone_reads_ahead_only_its_load_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coverage: WeightLoadPlanCoverage
+) -> None:
+    """Check that a replacement rank reads ahead only its plan's exact selection, without collectives.
+
+    Without an exact selection it loads natively, with the native prefetch that it runs alone.
+    """
+    checkpoint_dir = tmp_path / "checkpoint"
+    checkpoint_dir.mkdir()
+    expected = {f"model.layers.{i}.weight": torch.full((4, 4), float(i)) for i in range(4)}
+    checkpoint_file = str(checkpoint_dir / "model.safetensors")
+    save_file(expected, checkpoint_file)
+    selected = ("model.layers.1.weight", "model.layers.2.weight")
+    catalog = build_safetensors_checkpoint_catalog([checkpoint_file])
+    selected_bytes = {
+        (checkpoint_file, byte)
+        for tensor in catalog.select_tensors(selected)
+        for extent in tensor.extents
+        for byte in range(extent.offset_bytes, extent.end_offset_bytes)
+    }
+    names = selected if coverage is WeightLoadPlanCoverage.EXACT else tuple(catalog.tensor_names)
+    weight_mapper = mock.Mock()
+    weight_mapper.build_weight_load_plan.side_effect = lambda catalog: WeightLoadPlan(
+        catalog_id=catalog.catalog_id,
+        rank=1,
+        world_size=4,
+        coverage=coverage,
+        ordering=WeightLoadOrderConfidence.OPAQUE,
+        demands=(WeightDemand("rank_tensors", names, (1,)),),
+    )
+
+    record = StartupRecord()
+    record.replay({"values": {}, "exchanges": []})
+    monkeypatch.setattr(Distributed, "startup_record", record)
+    # The startup group of a replacement holds only itself.
+    communicator = mock.Mock()
+    communicator.allgather.side_effect = AssertionError("must not gather the original ranks")
+    communicator.Split_type.side_effect = AssertionError("must not split the startup group")
+    monkeypatch.setattr(weight_loader_module, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(weight_loader_module, "mpi_comm", lambda: communicator)
+    monkeypatch.setattr(read_ahead, "_CHUNK_SIZE", 40)
+
+    read_extents = []
+    read_lock = threading.Lock()
+    all_read = threading.Event()
+    read_extent = read_ahead.RankStripedReadAheadSession._read_extent
+
+    def record_read(session, extent):
+        completed = read_extent(session, extent)
+        with read_lock:
+            read_extents.append(extent)
+            if sum(item.length for item in read_extents) == len(selected_bytes):
+                all_read.set()
+        return completed
+
+    monkeypatch.setattr(read_ahead.RankStripedReadAheadSession, "_read_extent", record_read)
+    session_factory = mock.Mock(wraps=read_ahead.RankStripedReadAheadSession)
+    monkeypatch.setattr(weight_loader_module, "RankStripedReadAheadSession", session_factory)
+    loader = _rank_striped_loader()
+    native_weights = {"native": object()}
+    native_load = mock.Mock(return_value=native_weights)
+    monkeypatch.setattr(loader, "_load_weights_native", native_load)
+    mapping = Mapping(world_size=4, rank=1, tp_size=4)
+    with loader.open_weight_session(
+        str(checkpoint_dir), mapping=mapping, weight_mapper=weight_mapper
+    ) as weights:
+        if coverage is WeightLoadPlanCoverage.EXACT:
+            assert all_read.wait(timeout=5)
+
+    communicator.allgather.assert_not_called()
+    communicator.Split_type.assert_not_called()
+    status = loader.last_checkpoint_io_status
+    if coverage is WeightLoadPlanCoverage.EXACT:
+        native_load.assert_not_called()
+        assert status.selected == status.effective == "rank_striped_read_ahead"
+        assert status.activated
+        read_bytes = {
+            (extent.path, byte)
+            for extent in read_extents
+            for byte in range(extent.offset, extent.offset + extent.length)
+        }
+        assert read_bytes == selected_bytes
+        assert sum(extent.length for extent in read_extents) == len(selected_bytes)
+        assert max(extent.length for extent in read_extents) <= 40
+        active_communicator, node_communicator, plan = session_factory.call_args.args
+        assert active_communicator is None and node_communicator is None
+        assert plan.workers == len(plan.extents)
+        assert session_factory.call_args.kwargs["checkpoint_bytes"] == len(selected_bytes)
+        # The weights still map every tensor.
+        assert set(weights) == set(expected)
+        for name, tensor in expected.items():
+            assert torch.equal(weights[name], tensor)
+    else:
+        session_factory.assert_not_called()
+        assert weights is native_weights
+        assert native_load.call_args.kwargs["_local_communicator"] is None
+        assert native_load.call_args.kwargs["_allow_prefetch"] is True
+        assert status.selected == status.effective == "native"
+        assert "exact load plan selection" in status.fallback_reason
 
 
 def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:

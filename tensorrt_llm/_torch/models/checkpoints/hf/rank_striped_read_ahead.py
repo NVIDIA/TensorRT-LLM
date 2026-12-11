@@ -81,20 +81,24 @@ def distribute_worker_budget(local_size: int) -> tuple[int, ...]:
 
 
 def build_local_plan(
-    files: Sequence[tuple[str, int]],
+    ranges: Sequence[tuple[str, int, int]],
     local_rank: int,
     local_size: int,
 ) -> ReadAheadPlan:
-    """Assign every checkpoint extent to exactly one node-local issuer."""
+    """Assign every extent of ``ranges`` to exactly one node-local issuer.
+
+    Each range is ``(path, offset, length)``; a whole file is ``(path, 0, size)``.
+    """
     if not 0 <= local_rank < local_size:
         raise ValueError("local rank and size must describe a valid group")
 
     extents = []
-    for path, file_size in sorted(files):
-        if file_size < 0:
-            raise ValueError("checkpoint file sizes must be nonnegative")
-        for offset in range(0, file_size, _CHUNK_SIZE):
-            extents.append(ReadAheadExtent(path, offset, min(_CHUNK_SIZE, file_size - offset)))
+    for path, start, length in sorted(ranges):
+        if start < 0 or length < 0:
+            raise ValueError("checkpoint byte range offsets and lengths must be nonnegative")
+        end = start + length
+        for offset in range(start, end, _CHUNK_SIZE):
+            extents.append(ReadAheadExtent(path, offset, min(_CHUNK_SIZE, end - offset)))
 
     worker_counts = distribute_worker_budget(local_size)
     issuer_ranks = [rank for rank, workers in enumerate(worker_counts) if workers > 0]
@@ -298,7 +302,7 @@ def effective_available_host_memory() -> int:
 
 
 def memory_admission(checkpoint_bytes: int, available_bytes: int) -> tuple[bool, int]:
-    """Reserve startup headroom before admitting a full-file read-ahead."""
+    """Reserve startup headroom before admitting a read-ahead of ``checkpoint_bytes``."""
     headroom = max(
         _HOST_MEMORY_HEADROOM_BYTES, int(available_bytes * _HOST_MEMORY_HEADROOM_FRACTION)
     )
@@ -416,8 +420,9 @@ class RankStripedReadAheadSession:
         checkpoint between them. Cooldowns limit repeated reads without ending
         monitoring, so a late burst can still trigger a refresh. Faults remain
         measured over the same polling window during the cooldown. Each refresh
-        also requires admission for the full checkpoint, since all node-local
-        readers can refresh their disjoint extents against the same memory pool.
+        also requires admission for ``checkpoint_bytes``, all the bytes that the
+        node-local readers read ahead, since all of them can refresh their
+        disjoint extents against the same memory pool.
         """
         baseline = node_major_page_faults()
         if baseline is None:

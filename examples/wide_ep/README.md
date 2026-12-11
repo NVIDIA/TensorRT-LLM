@@ -202,4 +202,5 @@ To review how wide EP helps with Blackwell's leading inference benchmarks, also 
 
 For detailed implementation examples and advanced usage, see the subdirectories:
 - [`ep_load_balancer/`](ep_load_balancer/): Load balancing tools and examples
+- [`fault_tolerance/`](fault_tolerance/): Multi-node fault-injection and failover benchmarks
 - [`slurm_scripts/`](slurm_scripts/): Cluster deployment scripts

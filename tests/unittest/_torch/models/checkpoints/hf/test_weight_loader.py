@@ -22,6 +22,7 @@ from unittest import mock
 
 import pytest
 
+from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.models.checkpoints import HfWeightLoader
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
 from tensorrt_llm._torch.models.checkpoints.hf import weight_loader as wl
@@ -129,6 +130,49 @@ def test_load_weights_ignores_consolidated_ckpt_when_sharded_ckpt_exists(
     load_weights_in_parallel.assert_called_once()
     loaded_weight_files = load_weights_in_parallel.call_args[0][0]
     assert set(loaded_weight_files) == expected_safetensor_filenames
+
+
+@pytest.mark.parametrize(
+    "filenames, expected_filenames",
+    [
+        (["a.safetensors", "b.bin", "c.pth"], ["a.safetensors"]),
+        (["b.bin", "a.bin", "c.pth"], ["a.bin", "b.bin"]),
+        (["c.pth"], ["c.pth"]),
+        # Hidden files do not count, and neither do files that are not weights.
+        ([".a.safetensors", "b.bin", "config.json"], ["b.bin"]),
+        (["config.json"], []),
+        # A consolidated file counts only when no other SafeTensors file exists.
+        (["consolidated.safetensors", "b.bin"], ["consolidated.safetensors"]),
+    ],
+    ids=["safetensors", "bin", "pth", "hidden", "none", "consolidated_only"],
+)
+def test_selected_weight_files_follow_the_native_loads_order(
+    tmp_path, filenames: list[str], expected_filenames: list[str]
+):
+    for filename in filenames:
+        (tmp_path / filename).touch()
+    selected = HfWeightLoader.selected_weight_files(str(tmp_path), use_consolidated=False)
+    assert selected == [str(tmp_path / filename) for filename in expected_filenames]
+
+
+def test_load_weights_reads_the_files_that_selected_weight_files_returns(tmp_path):
+    (tmp_path / "a.safetensors").touch()
+    (tmp_path / "b.bin").touch()
+    loader = HfWeightLoader()
+    with (
+        mock.patch.object(
+            HfWeightLoader, "selected_weight_files", return_value=[str(tmp_path / "b.bin")]
+        ) as selected_weight_files,
+        mock.patch.object(
+            loader, "_load_weights_in_parallel", side_effect=MyError
+        ) as load_weights_in_parallel,
+        pytest.raises(MyError),
+    ):
+        loader.load_weights(checkpoint_dir=str(tmp_path), mapping=Mapping())
+    selected_weight_files.assert_called_once_with(str(tmp_path), False)
+    weight_files, load_file = load_weights_in_parallel.call_args[0][:2]
+    assert weight_files == [str(tmp_path / "b.bin")]
+    assert load_file == loader._load_bin_or_path_file
 
 
 def test_weight_cache_reuses_raw_weights_with_fresh_consumable_wrapper(tmp_path, monkeypatch):
@@ -593,7 +637,6 @@ def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type):
     without this the model silently fell back to the shared mapping and the
     step was OOM-killed.
     """
-
     import safetensors.torch
     import torch
 
@@ -633,3 +676,37 @@ def test_requires_lazy_safetensors_is_false_for_other_checkpoints(
 def test_requires_lazy_safetensors_is_false_without_a_config(tmp_path: Path) -> None:
     """A directory without config.json cannot opt in to lazy loading."""
     assert HfWeightLoader._requires_lazy_safetensors(str(tmp_path)) is False
+
+
+def test_load_reports_startup_progress_per_file(tmp_path, monkeypatch):
+    """Report each checkpoint file that a rank loads as a step of its startup."""
+    import safetensors.torch
+    import torch
+
+    record = mock.Mock()
+    monkeypatch.setattr(Distributed, "startup_record", record)
+    for index in range(2):
+        safetensors.torch.save_file(
+            {f"weight_{index}": torch.zeros(1)}, tmp_path / f"model-{index}.safetensors"
+        )
+    loader = HfWeightLoader()
+    with (
+        mock.patch.object(loader, "prefetch_files"),
+        mock.patch.object(wl, "local_mpi_barrier"),
+    ):
+        weights = loader.load_weights(str(tmp_path), mapping=Mapping())
+    assert sorted(weights.keys()) == ["weight_0", "weight_1"]
+    assert record.report_progress.call_count == 2
+
+
+def test_prefetch_reports_startup_progress(tmp_path, monkeypatch):
+    """Report each prefetch progress heartbeat as a step of the rank's startup."""
+    record = mock.Mock()
+    monkeypatch.setattr(Distributed, "startup_record", record)
+    monkeypatch.setattr(wl, "_PREFETCH_LOG_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(wl, "_PREFETCH_CHUNK_SIZE_BYTES", mmap.PAGESIZE)
+    file = tmp_path / "model.safetensors"
+    file.write_bytes(os.urandom(mmap.PAGESIZE))
+    node = mock.Mock(**{"Get_rank.return_value": 0, "Get_size.return_value": 1})
+    HfWeightLoader().prefetch_files([str(file)], node)
+    record.report_progress.assert_called_once_with()

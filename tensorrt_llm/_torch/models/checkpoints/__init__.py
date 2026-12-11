@@ -7,6 +7,7 @@ from .hf.checkpoint_loader import HfCheckpointLoader
 from .hf.config_loader import HfConfigLoader
 from .hf.cosmos3_edge_weight_mapper import Cosmos3EdgeHfWeightMapper
 from .hf.cosmos3_weight_mapper import Cosmos3HfWeightMapper
+from .hf.deepseek_v3_weight_mapper import DeepseekV3HfWeightMapper
 from .hf.gemma3_weight_mapper import Gemma3HfWeightMapper
 from .hf.gemma4_weight_mapper import Gemma4HfWeightMapper
 from .hf.glm5_next_weight_mapper import Glm5NextHfWeightMapper
@@ -44,5 +45,6 @@ __all__ = [
     "LlavaNextHfWeightMapper", "MistralLarge3CheckpointLoader",
     "MistralLarge3WeightMapper", "MXCheckpointLoader", "Qwen3VLHfWeightMapper",
     "Cosmos3HfWeightMapper", "Cosmos3EdgeHfWeightMapper",
-    "Qwen4ExpHfWeightMapper", "Glm5NextHfWeightMapper"
+    "Qwen4ExpHfWeightMapper", "Glm5NextHfWeightMapper",
+    "DeepseekV3HfWeightMapper"
 ]
