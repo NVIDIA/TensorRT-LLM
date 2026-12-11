@@ -4984,21 +4984,35 @@ def test_rdma_leader_sends_to_each_follower_from_its_rail(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "first_port",
+    "first_port, second_port",
     [
-        {"why": "lnet"},
-        {"link": "roce", "vrf": "vrf_s", "why": "storage", "address": "10.1.0.5"},
+        ({"fabric": False, "tier": 0, "why": "lnet"}, {}),
+        (
+            {
+                "fabric": False,
+                "tier": 0,
+                "link": "roce",
+                "vrf": "vrf_s",
+                "why": "storage",
+                "address": "10.1.0.5",
+            },
+            {},
+        ),
+        ({"link": "roce", "vrf": "vrf_r1"}, {"link": "roce", "vrf": "vrf_r2"}),
     ],
-    ids=["same_link_layer", "other_link_layer"],
+    ids=["same_link_layer", "other_link_layer", "other_vrf"],
 )
-def test_rdma_ends_open_the_port_their_card_names(monkeypatch, first_port) -> None:
+def test_rdma_ends_open_the_port_their_card_names(monkeypatch, first_port, second_port) -> None:
     # mlx5_0's first port serves LNet or a file system's server, and its second is the fabric
-    # card. The follower receives on port 2 (NIQL's fabric pick), and its offer describes that
-    # port's card, not the first one of its device's name. The leader checks port 2 and opens
-    # port 2: by device name alone, NIQL would open the first active port, the excluded one.
+    # card; or both are fabric cards on two rails, each in its own VRF. The follower receives on
+    # port 2 (NIQL's fabric pick), and its offer describes that port's card, not the first one of
+    # its device's name. The leader checks port 2, the port of that name in the follower's VRF,
+    # and opens port 2: by device name alone, NIQL would open the first active port, the excluded
+    # one or the one on the other rail. Fail-before ("other_vrf"): the leader took the first
+    # port of the name, in the other VRF.
     cards = (
-        _card("mlx5_0", port=1, fabric=False, tier=0, **first_port),
-        _card("mlx5_0", port=2),
+        _card("mlx5_0", port=1, **first_port),
+        _card("mlx5_0", port=2, **second_port),
     )
     fabric = _FakeNiql(devices={1: "mlx5_0"}, ports={1: 2}, cards=cards)
     results, _ = _run_rdma_world(monkeypatch, fabric, 2)
@@ -8122,6 +8136,57 @@ def test_each_rail_pair_takes_the_leaders_card_on_that_rail(monkeypatch) -> None
         f"MPI idle notification TCP pin {where} rank {rank}: pinned"
         for where in ("at", "for")
         for rank in (1, 2, 3)
+    ]
+
+
+def test_the_leader_describes_each_port_of_a_device_at_its_own_address(monkeypatch) -> None:
+    """The leader's mlx5_0 has an InfiniBand port on one rail and a RoCE port on another, each
+    with its own address, and followers on both rails, as _setup_tcp takes them: the leader's
+    source on each follower's rail, then its side of the verdict. The leader describes each port
+    at its own address, once however many followers it serves, and each pair's verdict takes its
+    own port's descriptor. Fail-before: the leader kept one descriptor per device name, so the
+    RoCE pair's verdict took the InfiniBand port's, which holds another address, unchecked."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    topology = _topology(
+        _card("mlx5_0", port=1, address="127.0.0.1", netdevs=("ib_p1r1",)),
+        _card("mlx5_0", port=2, link="roce", address="127.0.0.2", netdevs=("roce_p2r2",)),
+    )
+    ports = {
+        "127.0.0.1": _endpoint("host0", "mlx5_0", "ib_p1r1", "127.0.0.1"),
+        "127.0.0.2": _endpoint("host0", "mlx5_0", "roce_p2r2", "127.0.0.2"),
+    }
+    described = []
+
+    def describe(gpu_pci, device, *, local_ip=None):
+        described.append((device, local_ip))
+        return ports[local_ip]
+
+    monkeypatch.setattr(remote_wake, "describe", describe)
+    monkeypatch.setattr(
+        remote_wake,
+        "pair_choice",
+        lambda source, destination: _pin_choice(src=source.netdev, dst=destination.netdev),
+    )
+    cache = {}
+    sources = []
+    for card, netdev in [
+        (("mlx5_0", "ib", ""), "ib_p1r1"),
+        (("mlx5_0", "roce", ""), "roce_p2r2"),
+        (("mlx5_0", "ib", ""), "ib_p1r1"),
+    ]:
+        local, _, refusal = runtime._leader_socket_source(topology, *card)
+        assert refusal is None
+        follower = _endpoint("host1", card[0], netdev, "127.0.0.9").data
+        source, choice, note = runtime._leader_choice(topology, None, card, follower, local, cache)
+        assert note is None
+        sources.append((local, source.address, choice.src_bind))
+    assert described == [("mlx5_0", "127.0.0.1"), ("mlx5_0", "127.0.0.2")]
+    assert sources == [
+        ("127.0.0.1", "127.0.0.1", "ib_p1r1"),
+        ("127.0.0.2", "127.0.0.2", "roce_p2r2"),
+        ("127.0.0.1", "127.0.0.1", "ib_p1r1"),
     ]
 
 
