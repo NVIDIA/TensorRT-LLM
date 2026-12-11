@@ -28,6 +28,10 @@ from ..._router_index import (
 # GB300). They run the same kernels.
 _SMS = frozenset({(10, 0), (10, 3)})
 
+# The attention projections of a trunk layer. The target loads all of them as
+# bf16, as DeepSeek-R1-0528-NVFP4 stores them.
+_ATTENTION_PROJECTIONS = ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj")
+
 # A parallel layout, as (world_size, attention_dp, moe_tp, moe_ep).
 #
 # The layouts the default target has passed its gates on. The default forward
@@ -117,6 +121,28 @@ def route(
         raise NoTarget(
             f"compute capability {compute_capability}, config shape {shape}; the "
             "deepseek_v3 target is DeepSeek-R1-0528-NVFP4 on sm100 or sm103"
+        )
+
+    # The shape does not pin the quantization. The target loads NVFP4 experts and
+    # bf16 attention projections; a checkpoint of the same shape that quantizes
+    # differently (FP8 throughout, or NVFP4 o_proj as DeepSeek-R1-0528-FP4-v2
+    # does) would fail its weight load.
+    quant_config = model_config.quant_config
+    quantized_attention = sorted(
+        {
+            proj
+            for layer in range(pretrained_config.num_hidden_layers)
+            for proj in _ATTENTION_PROJECTIONS
+            if not quant_config.is_module_excluded_from_quantization(
+                f"model.layers.{layer}.self_attn.{proj}"
+            )
+        }
+    )
+    if quant_config.quant_algo != QuantAlgo.NVFP4 or quantized_attention:
+        raise NoTarget(
+            f"quantization {quant_config.quant_algo} with quantized attention projections "
+            f"{quantized_attention or 'none'}; the default target loads NVFP4 experts and "
+            "bf16 attention projections"
         )
 
     # The target's MLA ops read and write an fp8 latent pool only, the one the
