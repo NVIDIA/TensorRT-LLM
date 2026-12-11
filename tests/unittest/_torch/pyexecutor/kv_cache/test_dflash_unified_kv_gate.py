@@ -322,7 +322,7 @@ def _launch_from_disagg_config(monkeypatch, tmp_path, context_servers, generatio
 
     ``generation_servers=None`` writes a context-only config (no generation instances).
     """
-    from tensorrt_llm.commands import serve
+    from tensorrt_llm.commands.serve_cli import disaggregated as serve
 
     config = tmp_path / "disagg.yaml"
     config.write_text(

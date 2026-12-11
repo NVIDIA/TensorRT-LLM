@@ -31,6 +31,7 @@ import pytest
 import tensorrt_llm.commands.serve as serve_module
 import tensorrt_llm.serve.router as router_module
 from tensorrt_llm.commands.serve import main as serve_main
+from tensorrt_llm.commands.serve_cli import disaggregated as disagg_module
 from tensorrt_llm.llmapi import SleepConfig
 from tensorrt_llm.llmapi.disagg_utils import (
     DisaggClusterConfig,
@@ -346,13 +347,13 @@ def test_disaggregated_mpi_worker_does_not_mutate_built_llm_args(monkeypatch):
     )
     with (
         mock.patch.object(serve_module._command_telemetry, "apply_disaggregated_telemetry_config"),
-        mock.patch.object(serve_module, "parse_disagg_config_file", return_value=stub_cfg),
+        mock.patch.object(disagg_module, "parse_disagg_config_file", return_value=stub_cfg),
         mock.patch.object(
             serve_module, "_build_llm_args_from_disagg_server_cfg", return_value=built
         ),
-        mock.patch.object(serve_module, "_launch_disaggregated_server", side_effect=fake_launch),
+        mock.patch.object(disagg_module, "_launch_disaggregated_server", side_effect=fake_launch),
     ):
-        serve_module.disaggregated_mpi_worker.callback(
+        disagg_module.disaggregated_mpi_worker.callback(
             config_file="cfg.yaml", log_level="info", telemetry=True
         )
 
