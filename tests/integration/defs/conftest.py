@@ -971,6 +971,17 @@ def pytest_addoption(parser):
         help="Marker expression forwarded to nested unittest pytest runs.",
     )
     parser.addoption(
+        "--unittest-batch-max-seconds",
+        action="store",
+        type=float,
+        default=0,
+        help=
+        "Run short unittest entries that each name one test file several to a "
+        "nested pytest process, up to this many recorded seconds per process. "
+        "An entry that does not pass there runs again on its own. 0 runs every "
+        "entry in a process of its own.",
+    )
+    parser.addoption(
         "--perf-log-formats",
         help=
         "Supply either 'yaml' or 'csv' as values. Supply multiple same flags for multiple formats.",
@@ -1357,6 +1368,11 @@ def pytest_runtest_makereport(item, call):
         report.file = str(item.fspath)
         report.line = str(item.location[1])
         report.url = ""
+        # A unittest entry that ran in a batch reports its share of the batch
+        # time, which test_unittests_v2 records as a user property.
+        batch_seconds = dict(item.user_properties).get("unittest_batch_seconds")
+        if batch_seconds is not None:
+            report.duration = float(batch_seconds)
 
 
 @pytest.fixture(scope="session")

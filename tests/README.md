@@ -167,6 +167,8 @@ The bridge passes the selected entry's arguments after test-list metadata prepro
 
 For example, `unittest/trt/attention/test_gpt_attention.py -k "partition0"` is equivalent to `cd tests; pytest unittest/trt/attention/test_gpt_attention.py -k "partition0"`.
 
+Pre-merge single-GPU stages run serial entries that each name one test file and take at most 120 seconds in `integration/defs/.test_durations` several to a subprocess. The first such entry to run takes the ones the stage runs after it that load the same `conftest.py` files, up to 900 seconds in all. An entry with a failed test in that subprocess, or one the subprocess did not finish, runs again in a subprocess of its own. Post-merge stages run every entry in a subprocess of its own.
+
 New unit tests can be added to CI as follows:
 
 1. Determine the commandline to run desired cases. In working directory `tests`, the command usually looks like one of them:
