@@ -1574,3 +1574,30 @@ def test_a_cancellation_held_behind_a_drain_is_work_only_polling_advances(
     c._peer_failed_gen_cancellations = {}
     assert c._idle_wait_timeout() == ((True, None) if held else (False, None))
     assert c._polled_only() is held
+
+
+def test_the_paces_wait_counts_from_a_clock_read_after_its_deadline_scan(monkeypatch):
+    """The pace turns its first transfer deadline into a wait from a clock read after the scan of
+    the deadlines: time the scan took (here 0.1 s, as for a thread descheduled in it) is not waited
+    again, and the wait ends just after the deadline. Fail-before: the wait counted from the read
+    before the scan, so it ran past the deadline by the time the scan took."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
+
+    clock = {"now": 100.0}
+    monkeypatch.setattr(coordinator_module, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+
+    def next_progress_deadline():
+        clock["now"] += 0.1  # the scan's thread is off the CPU here
+        return 100.025
+
+    c = object.__new__(coordinator_module.DisaggTransferCoordinator)
+    c._registry = SimpleNamespace(active_requests=list)
+    c._transfers = SimpleNamespace(requests_in_transfer=dict)
+    c._transceiver = SimpleNamespace(
+        kv_transfer_timeout_ms=None, next_progress_deadline=next_progress_deadline
+    )
+    c._legacy_retire_retry = False
+    c._deferred_gen_receives = c._pending_gen_cancellation_intents = {}
+    c._unrung_gen_receives = set()
+    c._peer_failed_gen_cancellations = set()
+    assert c._idle_wait_timeout() == (False, pytest.approx(coordinator_module._DEADLINE_SLACK_S))
