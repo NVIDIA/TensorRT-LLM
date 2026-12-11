@@ -475,3 +475,26 @@ def test_synthetic_dataset_staged_stdout_preserves_encoding(monkeypatch):
     write_dataset_to_file([row], None, stage_rows=True)
     stdout.flush()
     assert data.getvalue() == (row + "\n").encode("ascii", errors="backslashreplace")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX creation mask")
+@pytest.mark.parametrize("fallback", [False, True])
+def test_synthetic_dataset_respects_restrictive_umask(tmp_path, monkeypatch, fallback):
+    from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
+
+    if fallback:
+        def unsupported(*args, **kwargs):
+            raise OSError(errno.EOPNOTSUPP, "hard links unavailable")
+        monkeypatch.setattr(os, "link", unsupported)
+
+    output = tmp_path / "dataset"
+    previous_mask = os.umask(0o777)
+    try:
+        write_dataset_to_file(["complete"], output, stage_rows=True)
+    finally:
+        os.umask(previous_mask)
+
+    assert output.stat().st_mode & 0o777 == 0
+    output.chmod(0o600)
+    assert output.read_bytes() == b"complete\n"
+    assert list(tmp_path.iterdir()) == [output]

@@ -130,6 +130,8 @@ def write_dataset_to_file(dataset_generator, output_file, *, stage_rows=False):
         with tempfile.TemporaryDirectory(
             dir=output_file.parent, prefix=".trtllm-dataset-"
         ) as directory:
+            # The private directory must be traversable even if the output umask clears owner bits.
+            os.chmod(directory, 0o700)
             staged_path = Path(directory) / "rows"
             with staged_path.open("w") as staged:
                 staged.writelines(lines)
@@ -141,6 +143,8 @@ def write_dataset_to_file(dataset_generator, output_file, *, stage_rows=False):
                     raise
                 # Filesystems without hard links and targets created concurrently use normal
                 # open semantics, including following symlinks and retaining existing file modes.
+                # The unpublished inode is private; even a write-only creation mask allows readback.
+                staged_path.chmod(0o600)
                 with staged_path.open() as staged, output_file.open("w") as output:
                     shutil.copyfileobj(staged, output)
         return
