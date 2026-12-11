@@ -22,6 +22,7 @@ import traceback
 import warnings
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
 from typing import Protocol, TypeVar
@@ -44,12 +45,28 @@ CACHE_TYPE_SELF = tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF
 CACHE_TYPE_SELFKONLY = tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY
 
 _REUSABLE_WORLD_SIZES = frozenset((2, 4))
-_POOL_ENVIRONMENT_PREFIXES = ("CUDA_", "NCCL_", "TLLM_", "TRTLLM_")
-_POOL_ENVIRONMENT_KEYS = frozenset(
-    ("LD_LIBRARY_PATH", "PATH", "PYTHONPATH", "TEMP", "TMP", "TMPDIR")
-)
+# Pytest and CBTS update these for every case. They do not configure Helix, and
+# including them in the signature would force a worker restart before every case.
+_CASE_SCOPED_ENVIRONMENT_KEYS = frozenset(("CBTS_TEST_ID", "PYTEST_CURRENT_TEST"))
 _ResultT = TypeVar("_ResultT")
-_PoolProcessSignature = tuple[tuple[str, ...], tuple[tuple[str, str], ...]]
+
+
+@dataclass(frozen=True)
+class _PoolProcessState:
+    """Parent process state that must be established before a worker runs tasks."""
+
+    python_path: tuple[str, ...]
+    environment: tuple[tuple[str, str], ...]
+    working_directory: str
+    temporary_directory: str | None
+
+
+_PoolProcessSignature = tuple[
+    tuple[str, ...],
+    tuple[tuple[str, str], ...],
+    str,
+    str | None,
+]
 
 
 class _Executor(Protocol):
@@ -62,61 +79,100 @@ class _Executor(Protocol):
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None: ...
 
 
-def _pool_process_signature() -> _PoolProcessSignature:
-    """Return parent state that workers inherit only when their pool starts."""
-    environment = tuple(
-        sorted(
-            (key, value)
-            for key, value in os.environ.items()
-            if key in _POOL_ENVIRONMENT_KEYS or key.startswith(_POOL_ENVIRONMENT_PREFIXES)
-        )
+def _capture_pool_process_state() -> _PoolProcessState:
+    """Capture the complete parent state needed to initialize fresh workers."""
+    return _PoolProcessState(
+        python_path=tuple(sys.path),
+        environment=tuple(sorted(os.environ.items())),
+        working_directory=os.getcwd(),
+        temporary_directory=tempfile.tempdir,
     )
-    return tuple(sys.path), environment
 
 
-def _create_mpi_pool(world_size: int) -> MPIPoolExecutor:
-    # Workers import the shared test helpers through the same paths as pytest.
-    return MPIPoolExecutor(max_workers=world_size, path=list(sys.path))
+def _pool_process_signature(state: _PoolProcessState) -> _PoolProcessSignature:
+    """Return state whose changes require replacing the cached worker pool."""
+    environment = tuple(
+        item for item in state.environment if item[0] not in _CASE_SCOPED_ENVIRONMENT_KEYS
+    )
+    return (
+        state.python_path,
+        environment,
+        state.working_directory,
+        state.temporary_directory,
+    )
+
+
+def _initialize_mpi_worker(
+    environment: tuple[tuple[str, str], ...],
+    working_directory: str,
+    temporary_directory: str | None,
+) -> None:
+    """Replace MPI-launch state with the parent state captured for this pool."""
+    os.environ.clear()
+    os.environ.update(environment)
+    os.chdir(working_directory)
+    tempfile.tempdir = temporary_directory
+
+
+def _create_mpi_pool(
+    world_size: int,
+    process_state: _PoolProcessState,
+) -> MPIPoolExecutor:
+    # ``path`` is applied before the initializer, so workers can import the
+    # same test helpers as pytest while the initializer synchronizes process state.
+    return MPIPoolExecutor(
+        max_workers=world_size,
+        initializer=_initialize_mpi_worker,
+        initargs=(
+            process_state.environment,
+            process_state.working_directory,
+            process_state.temporary_directory,
+        ),
+        path=list(process_state.python_path),
+    )
 
 
 class _MPIPoolGroup:
-    """Own reusable worker pools and discard any pool involved in a failed case."""
+    """Own at most one idle worker pool and discard it after a failed case."""
 
     def __init__(
         self,
-        executor_factory: Callable[[int], _Executor] = _create_mpi_pool,
-        signature_factory: Callable[[], _PoolProcessSignature] = _pool_process_signature,
+        executor_factory: Callable[[int, _PoolProcessState], _Executor] = _create_mpi_pool,
+        process_state_factory: Callable[[], _PoolProcessState] = _capture_pool_process_state,
     ) -> None:
         self._executor_factory = executor_factory
-        self._signature_factory = signature_factory
-        self._executors: dict[int, tuple[_PoolProcessSignature, _Executor]] = {}
-        self._in_use: set[int] = set()
+        self._process_state_factory = process_state_factory
+        self._executor: tuple[int, _PoolProcessSignature, _Executor] | None = None
+        self._in_use_world_size: int | None = None
 
-    def _shutdown_one(self, world_size: int, *, suppress_errors: bool) -> None:
-        entry = self._executors.pop(world_size, None)
+    def _shutdown_cached(self, *, suppress_errors: bool) -> None:
+        entry = self._executor
         if entry is None:
             return
+        self._executor = None
         try:
-            entry[1].shutdown(wait=True, cancel_futures=True)
+            entry[2].shutdown(wait=True, cancel_futures=True)
         except Exception as error:
             if not suppress_errors:
                 raise
             warnings.warn(
-                f"Failed to shut down the invalid {world_size}-rank MPI pool: {error}",
+                f"Failed to shut down the invalid {entry[0]}-rank MPI pool: {error}",
                 RuntimeWarning,
                 stacklevel=2,
             )
 
     def _get_executor(self, world_size: int) -> _Executor:
-        signature = self._signature_factory()
-        entry = self._executors.get(world_size)
-        if entry is not None and entry[0] != signature:
-            self._shutdown_one(world_size, suppress_errors=False)
+        process_state = self._process_state_factory()
+        signature = _pool_process_signature(process_state)
+        entry = self._executor
+        if entry is not None and (entry[0] != world_size or entry[1] != signature):
+            self._shutdown_cached(suppress_errors=False)
             entry = None
         if entry is None:
-            entry = (signature, self._executor_factory(world_size))
-            self._executors[world_size] = entry
-        return entry[1]
+            executor = self._executor_factory(world_size, process_state)
+            entry = (world_size, signature, executor)
+            self._executor = entry
+        return entry[2]
 
     @contextmanager
     def executor(self, world_size: int) -> Iterator[_Executor]:
@@ -124,35 +180,29 @@ class _MPIPoolGroup:
             raise ValueError(
                 f"Reusable Helix MPI pools support world sizes 2 and 4, got {world_size}."
             )
-        if world_size in self._in_use:
-            raise RuntimeError(f"The {world_size}-rank Helix MPI pool is already in use.")
+        if self._in_use_world_size is not None:
+            raise RuntimeError(
+                f"The {self._in_use_world_size}-rank Helix MPI pool is already in use."
+            )
 
         executor = self._get_executor(world_size)
-        self._in_use.add(world_size)
+        self._in_use_world_size = world_size
         try:
             yield executor
         except BaseException:
-            self._in_use.remove(world_size)
-            self._shutdown_one(world_size, suppress_errors=True)
+            self._in_use_world_size = None
+            self._shutdown_cached(suppress_errors=True)
             raise
         else:
-            self._in_use.remove(world_size)
+            self._in_use_world_size = None
 
     def shutdown(self) -> None:
-        """Close all idle pools while keeping this group available for the next test module."""
-        if self._in_use:
-            raise RuntimeError(f"Cannot shut down active Helix MPI pools: {sorted(self._in_use)}.")
-        entries = list(self._executors.values())
-        self._executors.clear()
-        first_error = None
-        for _, executor in entries:
-            try:
-                executor.shutdown(wait=True, cancel_futures=True)
-            except Exception as error:
-                if first_error is None:
-                    first_error = error
-        if first_error is not None:
-            raise first_error
+        """Close the idle pool while keeping this group available for later tests."""
+        if self._in_use_world_size is not None:
+            raise RuntimeError(
+                f"Cannot shut down the active {self._in_use_world_size}-rank Helix MPI pool."
+            )
+        self._shutdown_cached(suppress_errors=False)
 
 
 _active_mpi_pool_group: _MPIPoolGroup | None = None
@@ -183,12 +233,21 @@ def shutdown_reusable_mpi_pools() -> None:
 @contextmanager
 def mpi_pool_executor(world_size: int) -> Iterator[_Executor]:
     """Yield a reusable 2/4-rank executor, or an isolated executor for other sizes."""
+    if os.environ.get("PYTEST_XDIST_WORKER") is not None:
+        raise RuntimeError(
+            "Helix MPI pool tests must run in pytest's no_xdist serial phase, "
+            "not inside an xdist worker."
+        )
+
     if _active_mpi_pool_group is not None and world_size in _REUSABLE_WORLD_SIZES:
         with _active_mpi_pool_group.executor(world_size) as executor:
             yield executor
         return
 
-    executor = _create_mpi_pool(world_size)
+    if _active_mpi_pool_group is not None:
+        _active_mpi_pool_group.shutdown()
+
+    executor = _create_mpi_pool(world_size, _capture_pool_process_state())
     try:
         yield executor
     finally:

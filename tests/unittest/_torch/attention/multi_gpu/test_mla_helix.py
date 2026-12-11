@@ -63,6 +63,8 @@ MPI.pickle.__init__(
     pickle.HIGHEST_PROTOCOL,
 )
 
+pytestmark = pytest.mark.no_xdist
+
 
 # Values for deepseek_v3_lite.
 @dataclass(kw_only=True, frozen=True)
