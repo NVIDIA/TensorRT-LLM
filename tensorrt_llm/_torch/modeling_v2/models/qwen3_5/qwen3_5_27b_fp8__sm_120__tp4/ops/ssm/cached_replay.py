@@ -15,15 +15,12 @@ the one ``Qwen35HybridCacheManager`` serves).
 
 from __future__ import annotations
 
-from typing import Optional
 
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ._cached_replay import fused_recurrent_gated_delta_rule_cached_replay_update
-
-REPLAY_VALUE_TILE = 32
 
 
 def _cell(why: str, n: int, t: int) -> Cell:
@@ -32,8 +29,7 @@ def _cell(why: str, n: int, t: int) -> Cell:
 
 class CachedReplay(OpWrapper):
     """GDN cached replay update: ``q``/``k`` ``[N, T, H, 128]``, ``v`` ``[N, T, HV, 128]``, gates ``g``/``beta``
-    ``[N, T, HV]``; returns the output ``[N, T, HV, 128]`` and commits the checkpoint in ``ssm_states``.
-    ``replay_value_tile`` is 32 (the tuned tile for few-request steps) or ``None`` (the stock launch)."""
+    ``[N, T, HV]``; returns the output ``[N, T, HV, 128]`` and commits the checkpoint in ``ssm_states``."""
 
     ARCHS = frozenset({Arch.SM_120})
 
@@ -70,7 +66,6 @@ class CachedReplay(OpWrapper):
         cache_buf_idx: torch.Tensor,
         prev_num_accepted_tokens: torch.Tensor,
         history_size: int,
-        replay_value_tile: Optional[int] = REPLAY_VALUE_TILE,
         **launch_kwargs,
     ) -> torch.Tensor:
         return fused_recurrent_gated_delta_rule_cached_replay_update(
@@ -88,7 +83,6 @@ class CachedReplay(OpWrapper):
             cache_buf_idx,
             prev_num_accepted_tokens,
             history_size,
-            replay_value_tile=replay_value_tile,
             **launch_kwargs,
         )
 
@@ -107,10 +101,9 @@ class CachedReplay(OpWrapper):
         cache_buf_idx: torch.Tensor,
         prev_num_accepted_tokens: torch.Tensor,
         history_size: int,
-        replay_value_tile: Optional[int] = REPLAY_VALUE_TILE,
         **launch_kwargs,
     ) -> torch.Tensor:
-        """The stock launch (no value tile). ``replay_value_tile`` is ignored; the caller passes the same
+        """The stock launch with the widest value tile (``block_v=128``); the caller passes the same
         ``ssm_states`` copy it gave `__call__`, since the call commits into it."""
         return fused_recurrent_gated_delta_rule_cached_replay_update(
             q,
@@ -127,13 +120,11 @@ class CachedReplay(OpWrapper):
             cache_buf_idx,
             prev_num_accepted_tokens,
             history_size,
-            replay_value_tile=None,
-            **launch_kwargs,
+            **{**launch_kwargs, "block_v": 128},
         )
 
-    def is_valid(self, q, k, v, g, beta, ssm_states, *args, replay_value_tile=REPLAY_VALUE_TILE, **kw) -> None:
-        assert q.shape[-1] == 128 and v.shape[-1] == 128, "the value tile is certified for K = V = 128"
-        assert replay_value_tile in (None, REPLAY_VALUE_TILE), "replay_value_tile must be 32 or None"
+    def is_valid(self, q, k, v, g, beta, ssm_states, *args, **kw) -> None:
+        assert q.shape[-1] == 128 and v.shape[-1] == 128, "certified for K = V = 128"
 
 
 cached_replay = CachedReplay()

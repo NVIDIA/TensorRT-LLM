@@ -17,7 +17,6 @@ What this module gives the target (`modeling.py` attaches it in a few lines, see
     MtpHostServices        what the layer takes from the target: weights, geometry, the attention
                            metadata builder, the KV pool row of the draft layer, the TP reduction
     build_attention_step   the default ``MtpHostServices.attention_step`` (reads ``AttentionMetadata``)
-    install_reduced_draft_head   hands the built reduced-vocabulary head to the worker
 
 Per pass (``mtp.*`` names are the per-rank tensors of ``weights.py``)::
 
@@ -52,7 +51,6 @@ Integration (target side)::
         pool_row=lambda md: md.kv_cache_manager.layer_offsets[self.num_layers],
     )
     for layer in draft_model.mtp_layers: layer.attach(services)
-    install_reduced_draft_head(spec_worker, self.runtime.draft_head)   # draft_vocab_file only
 
 The shell must be a ``SpecDecOneEngineForCausalLM`` (it builds the drafter and the worker); the
 drafter's ``lm_head`` is the shell's and is never called: the head reads ``weights["lm_head.weight"]``
@@ -73,7 +71,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .head.reduced_draft_head import ReducedVocabDraftHead
 from .ops.activation.fused_sigmoid_mul_inplace import fused_sigmoid_mul_inplace
 from .ops.activation.silu_mul import silu_mul
 from .ops.attention.attention_bf16 import AttentionBatch, SpecDecodeParams, attention_bf16
@@ -175,8 +172,7 @@ class Qwen3527BMtpHead(nn.Module):
     row of every request (unless ``return_context_logits``) through this rank's LM-head shard and
     returns the shard's logits ``[rows, vocab / tp]``, which the worker's TP greedy sampler reduces.
 
-    Not declared a plain projection (``plain_lm_head_projection``): the reduced-vocabulary head
-    reaches the worker through ``install_reduced_draft_head``, and the fused BF16 head wraps the
+    Not declared a plain projection (``plain_lm_head_projection``): the fused BF16 head wraps the
     stock ``LMHead``, which this target does not have.
     """
 
@@ -360,27 +356,3 @@ def _drive(gen, reduce: Callable[[torch.Tensor], torch.Tensor]) -> torch.Tensor:
             partial = gen.send(reduce(partial))
     except StopIteration as done:
         return done.value
-
-
-class ReducedDraftHeadAdapter:
-    """The worker's ``draft_head`` interface (``supports(rows)`` / ``sample(hidden, out)``) over the
-    reduced-vocabulary head. The worker hands it the drafter's normed last rows and takes the
-    greedy token ids (target vocabulary); the target still verifies the full vocabulary."""
-
-    def __init__(self, head: ReducedVocabDraftHead, max_rows: int = 64) -> None:
-        self._head = head
-        self.max_rows = max_rows
-
-    def supports(self, rows: int) -> bool:
-        return 0 < rows <= self.max_rows
-
-    def sample(self, hidden_states: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
-        return self._head.sample(hidden_states, out)
-
-
-def install_reduced_draft_head(worker, head: Optional[ReducedVocabDraftHead], max_rows: int = 64) -> None:
-    """Set the worker's ``draft_head`` to the reduced head (no-op when the option is off). The
-    worker takes it for greedy MTP-Eagle passes without guided decoding or advanced sampling and
-    falls back to the shard logits otherwise."""
-    if head is not None:
-        worker.draft_head = ReducedDraftHeadAdapter(head, max_rows)

@@ -18,9 +18,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.gemm import (
     fp8_block_scale_mm as fp8mm,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.options import (
-    Sm120Tp4Options,
-)
 
 CKPT = os.environ.get("QWEN36_FP8_PATH", "/models/Qwen3.6-27B-FP8")
 pytestmark = pytest.mark.skipif(
@@ -49,9 +46,9 @@ def _small(dims):
     return dataclasses.replace(dims, num_layers=4, is_attn=dims.is_attn[:4])
 
 
-def _all_ranks(reader, dims, options, finalize, device):
+def _all_ranks(reader, dims, finalize, device):
     return [
-        dict(W.iter_rank_weights(reader, _small(dims), r, options, device, True, finalize))
+        dict(W.iter_rank_weights(reader, _small(dims), r, device, True, finalize))
         for r in range(TP)
     ]
 
@@ -81,7 +78,7 @@ def _fp8_tiles(reader, ranks, name, ckpt_keys, dim):
 
 
 def test_global_tensors(reader, dims):
-    ranks = _all_ranks(reader, dims, Sm120Tp4Options(), False, DEV)
+    ranks = _all_ranks(reader, dims, False, DEV)
     _same(ranks[0]["embed_tokens.weight"].cpu(), _full(reader, f"{_LM}.embed_tokens.weight"))
     _same(ranks[3]["norm.weight"].cpu(), _full(reader, f"{_LM}.norm.weight"))
     _same(_cat(ranks, "lm_head.weight"), _full(reader, "lm_head.weight"))
@@ -91,7 +88,7 @@ def test_global_tensors(reader, dims):
 
 @pytest.mark.parametrize("layer", [0, 3])
 def test_mlp_tiles_checkpoint(reader, dims, layer):
-    ranks = _all_ranks(reader, dims, Sm120Tp4Options(), False, DEV)
+    ranks = _all_ranks(reader, dims, False, DEV)
     p, n = f"{_LM}.layers.{layer}.mlp", dims.inter_r
     gu_w, gu_s = _cat(ranks, f"layers.{layer}.mlp.gate_up.weight"), None
     # Each rank holds [gate_r ; up_r]; collect the gate and up halves across ranks.
@@ -112,26 +109,10 @@ def test_mlp_tiles_checkpoint(reader, dims, layer):
 
 def test_gdn_layer_tiles_checkpoint(reader, dims):
     d = dims
-    # keep_fp8_qkvz: the FP8 bytes and fp32 block scales of [q ; k ; v ; z] tile the checkpoint.
-    ranks = _all_ranks(reader, dims, Sm120Tp4Options(keep_fp8_qkvz=True), False, DEV)
+    ranks = _all_ranks(reader, dims, False, DEV)
     la = f"{_LM}.layers.0.linear_attn"
     base = "layers.0.linear_attn"
-    parts = {"q": (0, d.lk), "k": (d.lk, d.lk), "v": (2 * d.lk, d.lv), "z": (2 * d.lk + d.lv, d.lv)}
-    got = {
-        k: (
-            torch.cat([r[f"{base}.in_proj_qkvz.weight"][o : o + n].cpu() for r in ranks]),
-            torch.cat([r[f"{base}.in_proj_qkvz.weight_scale"][o // 128 : (o + n) // 128].cpu() for r in ranks]),
-        )
-        for k, (o, n) in parts.items()
-    }
-    qkv_w = _full(reader, f"{la}.in_proj_qkv.weight")
-    qkv_s = _full(reader, f"{la}.in_proj_qkv.weight_scale_inv").float()
     fk, fv = d.lin_k_heads * d.lin_k_dim, d.lin_v_heads * d.lin_v_dim
-    for k, lo, hi in (("q", 0, fk), ("k", fk, 2 * fk), ("v", 2 * fk, 2 * fk + fv)):
-        _same(got[k][0], qkv_w[lo:hi])
-        assert torch.equal(got[k][1], qkv_s[lo // 128 : hi // 128])
-    _same(got["z"][0], _full(reader, f"{la}.in_proj_z.weight"))
-    assert torch.equal(got["z"][1], _full(reader, f"{la}.in_proj_z.weight_scale_inv").float())
 
     # conv1d rows [q ; k ; v] per rank tile conv1d.
     conv = _full(reader, f"{la}.conv1d.weight")
@@ -155,7 +136,7 @@ def test_gdn_layer_tiles_checkpoint(reader, dims):
 
 def test_default_qkvz_is_bf16_dequant(reader, dims):
     d = dims
-    ranks = _all_ranks(reader, dims, Sm120Tp4Options(), False, DEV)
+    ranks = _all_ranks(reader, dims, False, DEV)
     w = ranks[1]["layers.0.linear_attn.in_proj_qkvz.weight"]
     assert w.dtype == torch.bfloat16 and w.shape == (2 * d.lk + 2 * d.lv, d.hidden)
     assert "layers.0.linear_attn.in_proj_qkvz.weight_scale" not in ranks[1]
@@ -168,7 +149,7 @@ def test_default_qkvz_is_bf16_dequant(reader, dims):
 
 def test_attention_layer_tiles_checkpoint(reader, dims):
     d = dims
-    ranks = _all_ranks(reader, dims, Sm120Tp4Options(), False, DEV)
+    ranks = _all_ranks(reader, dims, False, DEV)
     a, base = f"{_LM}.layers.3.self_attn", "layers.3.self_attn"
     name = f"{base}.qkv_proj.weight"
     for key, o, n in (("q_proj", 0, d.q_rows), ("k_proj", d.q_rows, d.kv_rows), ("v_proj", d.q_rows + d.kv_rows, d.kv_rows)):
@@ -184,7 +165,7 @@ def test_attention_layer_tiles_checkpoint(reader, dims):
 
 
 def test_mtp_tiles_checkpoint(reader, dims):
-    ranks = _all_ranks(reader, dims, Sm120Tp4Options(), False, DEV)
+    ranks = _all_ranks(reader, dims, False, DEV)
     _same(ranks[1]["mtp.fc.weight"].cpu(), _full(reader, "mtp.fc.weight"))
     for nm in ("pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"):
         _same(ranks[2][f"mtp.{nm}.weight"].cpu(), _full(reader, f"mtp.{nm}.weight"))
@@ -194,15 +175,13 @@ def test_mtp_tiles_checkpoint(reader, dims):
     _same(gate, _full(reader, "mtp.layers.0.mlp.gate_proj.weight"))
 
 
-@pytest.mark.parametrize("keep", [False, True])
-def test_manifest_matches_loaded(reader, dims, keep):
-    opts = Sm120Tp4Options(keep_fp8_qkvz=keep)
+def test_manifest_matches_loaded(reader, dims):
     small = _small(dims)
     for finalize in (False, True):
         if finalize and not torch.cuda.is_available():
             continue
-        got = dict(W.iter_rank_weights(reader, small, 2, opts, DEV, True, finalize))
-        want = W.weight_manifest(small, opts, True, finalize)
+        got = dict(W.iter_rank_weights(reader, small, 2, DEV, True, finalize))
+        want = W.weight_manifest(small, True, finalize)
         assert set(got) == set(want)
         for k, (shape, dt) in want.items():
             assert got[k].dtype == dt, k
@@ -214,8 +193,8 @@ def test_manifest_matches_loaded(reader, dims, keep):
 def test_resmoothed_weights_stay_close(reader, dims):
     if torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("SM120 only")
-    raw = dict(W.iter_rank_weights(reader, _small(dims), 3, Sm120Tp4Options(), "cuda", True, False))
-    fin = dict(W.iter_rank_weights(reader, _small(dims), 3, Sm120Tp4Options(), "cuda", True, True))
+    raw = dict(W.iter_rank_weights(reader, _small(dims), 3, "cuda", True, False))
+    fin = dict(W.iter_rank_weights(reader, _small(dims), 3, "cuda", True, True))
     from tensorrt_llm.quantization.utils.fp8_utils import inverse_transform_sf
 
     for name in ("layers.3.self_attn.qkv_proj", "layers.0.mlp.down", "layers.3.mlp.gate_up"):
@@ -230,8 +209,7 @@ def test_resmoothed_weights_stay_close(reader, dims):
 
 
 @pytest.mark.skipif(os.environ.get("QWEN36_FP8_FULL_LOAD") != "1", reason="set QWEN36_FP8_FULL_LOAD=1")
-@pytest.mark.parametrize("keep", [False, True])
-def test_full_load_rank0(reader, dims, keep):
-    out = W.load_rank_weights(reader, dims, 0, Sm120Tp4Options(keep_fp8_qkvz=keep), "cuda")
-    assert len(out) == len(W.weight_manifest(dims, Sm120Tp4Options(keep_fp8_qkvz=keep)))
+def test_full_load_rank0(reader, dims):
+    out = W.load_rank_weights(reader, dims, 0, "cuda")
+    assert len(out) == len(W.weight_manifest(dims))
     print("GiB", sum(t.numel() * t.element_size() for t in out.values()) / 2**30)
