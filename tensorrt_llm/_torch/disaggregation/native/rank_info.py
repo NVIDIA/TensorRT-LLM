@@ -90,6 +90,9 @@ class RankInfo:
     # compares global KV heads; their views reshard like the target's at any
     # attention TP.
     draft_layers_reshard_across_tp: bool = False
+    # FABRIC handles of the physical chunks backing this rank's KV pools, for peers that write
+    # them with copy engines (native/fabric_writer.py). Serialized only when set.
+    fabric_export: Optional[bytes] = None
 
     @property
     def tp_size_per_dp_group(self) -> int:
@@ -111,6 +114,8 @@ class RankInfo:
         data["attention"] = self.attention.to_dict() if self.attention is not None else None
         data["aux_meta"] = self.aux_meta.to_dict() if self.aux_meta is not None else None
         data["page_table"] = self.page_table.to_dict() if self.page_table is not None else None
+        if self.fabric_export is None:
+            data.pop("fabric_export", None)
         return msgpack.packb(data)
 
     @classmethod

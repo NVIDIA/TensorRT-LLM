@@ -1837,6 +1837,68 @@ def test_cross_field_rules_match_runtime(
             assert validator.is_valid({"generation_servers": {section: config}}) == valid
 
 
+_DONOR_LATE_AUTO = {
+    "host_budget_per_gpu": "256GiB",
+    "store_per_gpu": "192GiB",
+    "process_peak_per_gpu": "24GiB",
+    "head_process_peak_per_gpu": "61GiB",
+}
+
+
+@pytest.mark.parametrize(
+    ("config", "valid"),
+    [
+        ({"late_size_per_node": "auto", "late_auto": _DONOR_LATE_AUTO}, True),
+        ({"late_size_per_node": "64GiB"}, True),
+        ({"startup_size_per_node": "64GiB", "numa_nodes": [0, 1]}, True),
+        ({"late_size_per_node": "auto"}, False),
+        ({"late_size_per_node": "64GiB", "late_auto": _DONOR_LATE_AUTO}, False),
+        ({"late_auto": _DONOR_LATE_AUTO}, False),
+        ({"startup_size_per_node": "64GiB", "numa_nodes": []}, False),
+        ({"startup_size_per_node": "64GiB", "numa_nodes": [0, 0]}, False),
+        ({"startup_size_per_node": "64GiB", "protocol": "tcp"}, False),
+        ({"startup_size_per_node": "64GiB", "master_timeout": 0.5}, True),
+        ({"startup_size_per_node": "64GiB", "master_timeout": 0}, False),
+        ({"startup_size_per_node": "64GiB", "master_timeout": -1}, False),
+        ({"startup_size_per_node": "64GiB", "local_buffer_size": 0}, False),
+        ({"startup_size_per_node": -1}, False),
+        (
+            {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "granularity": 0}},
+            False,
+        ),
+        (
+            {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "head_hosts": []}},
+            False,
+        ),
+        (
+            {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "head_hosts": [" "]}},
+            False,
+        ),
+        (
+            {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "head_hosts": ["h"]}},
+            True,
+        ),
+    ],
+)
+def test_store_host_donor_rules_match_runtime(
+    schemas: dict[str, dict], config: dict, valid: bool
+) -> None:
+    """Both schemas accept a store_host_donor section exactly when the model does."""
+    from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig
+
+    if valid:
+        StoreHostDonorConfig(**config)
+    else:
+        with pytest.raises(ValueError):
+            StoreHostDonorConfig(**config)
+
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid({"store_host_donor": config}) == valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            assert validator.is_valid({"generation_servers": {"store_host_donor": config}}) == valid
+
+
 @pytest.mark.parametrize(
     ("config", "valid"),
     [

@@ -54,7 +54,8 @@ from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      apply_config_overrides,
                                                      parse_config_overrides)
 from tensorrt_llm.commands._serve_stability import stability_option
-from tensorrt_llm.commands.mooncake import mooncake_master, mooncake_pool_report
+from tensorrt_llm.commands.mooncake import (mooncake_donor, mooncake_master,
+                                            mooncake_pool_report)
 from tensorrt_llm.commands.serve_cli._net import (_bind_listener,
                                                   _diagnose_port_in_use,
                                                   _listener_address_family,
@@ -938,18 +939,14 @@ def _is_pplx_decider_checkpoint(model: str,
         )
         return False
 
-    if not isinstance(decision_config, dict):
+    from tensorrt_llm.serve.render.pplx_decision import \
+        validate_pplx_checkpoint_contract
+    try:
+        validate_pplx_checkpoint_contract(decision_config,
+                                          require_calibration=False)
+    except ValueError:
         return False
-    from tensorrt_llm._torch.models.modeling_pplx_decider import \
-        PPLX_DECIDER_NUM_LABELS
-    codes = decision_config.get("codes")
-    token_ids = decision_config.get("token_ids")
-    return (decision_config.get("attention_mode") == "noncausal_full_attention"
-            and decision_config.get("pooling") == "last"
-            and isinstance(codes, list)
-            and len(codes) == PPLX_DECIDER_NUM_LABELS
-            and isinstance(token_ids, list)
-            and len(token_ids) == PPLX_DECIDER_NUM_LABELS)
+    return True
 
 
 def _resolve_embedding_architecture_override(
@@ -979,7 +976,9 @@ def _resolve_embedding_architecture_override(
     architecture = architectures[0]
     if architecture == "Qwen3_5Model" and _is_pplx_decider_checkpoint(
             model, revision):
-        target = "PplxDeciderForDecision"
+        from tensorrt_llm.serve.render.pplx_decision import \
+            PPLX_DECIDER_ARCHITECTURE
+        target = PPLX_DECIDER_ARCHITECTURE
     else:
         target = _EMBEDDING_ARCH_MAP.get(architecture)
     if target is None:
@@ -1752,7 +1751,9 @@ def serve(
         "TLLM_ENGINE_CONTROL_TIMEOUT")
     if engine_endpoint is not None:
         conflicting = {
-            "--grpc": grpc,
+            "--grpc (--grpc-protocol smg)": grpc
+            and grpc_protocol != "openengine",
+            "--openengine-enable-load-metrics": openengine_enable_load_metrics,
             "--enable_sleep_mode": enable_sleep_mode,
             "--enable_checkpoint_mode": enable_checkpoint_mode,
             "--metadata_server_config_file": metadata_server_config_file,
@@ -2000,6 +2001,33 @@ def serve(
             except Exception:
                 pass
         nonlocal server_role, allow_request_chat_template
+        llm_args_extra_dict = dict(raw_llm_args_extra_dict)
+        set_top_level_fields = {
+            override.path[0]
+            for override in parsed_config_overrides if len(override.path) == 1
+        }
+        if "beam_kv_cache_scale_file" not in set_top_level_fields:
+            resolve_beam_scale_path(llm_args_extra_dict, extra_llm_api_options)
+        extra_allow_request_chat_template = _pop_bool_config_option(
+            llm_args_extra_dict, "allow_request_chat_template")
+        allow_request_chat_template = (allow_request_chat_template
+                                       or extra_allow_request_chat_template)
+        internal_disagg_auth_key = validate_internal_request_auth_key(
+            llm_args_extra_dict.pop("internal_request_auth_key", None))
+        # Apply to the raw mapping first so a higher-precedence override can
+        # replace an invalid YAML value before nested config construction.
+        llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
+                                                      parsed_config_overrides)
+        env_overrides = llm_args_extra_dict.get("env_overrides")
+        if (grpc and grpc_protocol == "openengine"
+                and isinstance(env_overrides, dict)
+                and "TLLM_ENGINE_ENDPOINT" in env_overrides
+                and str(env_overrides["TLLM_ENGINE_ENDPOINT"]).strip()
+                != engine_endpoint):
+            raise click.UsageError(
+                "OpenEngine requires TLLM_ENGINE_ENDPOINT in the process "
+                "environment and does not allow env_overrides to change it.")
+
         llm_args, _ = get_llm_args(
             model=model,
             tokenizer=tokenizer,
@@ -2034,24 +2062,6 @@ def serve(
             agent_types=agent_types,
             explicit_cli_keys=explicit_cli_keys)
 
-        llm_args_extra_dict = dict(raw_llm_args_extra_dict)
-        set_top_level_fields = {
-            override.path[0]
-            for override in parsed_config_overrides if len(override.path) == 1
-        }
-        # Only resolve a path that will actually be used from the recipe.
-        if "beam_kv_cache_scale_file" not in set_top_level_fields:
-            resolve_beam_scale_path(llm_args_extra_dict, extra_llm_api_options)
-        extra_allow_request_chat_template = _pop_bool_config_option(
-            llm_args_extra_dict, "allow_request_chat_template")
-        allow_request_chat_template = (allow_request_chat_template
-                                       or extra_allow_request_chat_template)
-        internal_disagg_auth_key = validate_internal_request_auth_key(
-            llm_args_extra_dict.pop("internal_request_auth_key", None))
-        # Apply to the raw mapping first so a higher-precedence override can
-        # replace an invalid YAML value before nested config construction.
-        llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
-                                                      parsed_config_overrides)
         merge_explicit_cli_keys = explicit_cli_keys - set_top_level_fields
         llm_args = update_llm_args_with_extra_dict(
             llm_args,
@@ -3922,7 +3932,9 @@ main = DefaultGroup(
         "mm_embedding_serve": serve_encoder,
         "embeddings": serve_embedding,
         # The part of a Mooncake pool that outlives and is shared by every
-        # server, and the report of what they collectively contributed to it.
+        # server, a donor lending a node's memory to it, and the report of
+        # what they collectively contributed to it.
+        "mooncake_donor": mooncake_donor,
         "mooncake_master": mooncake_master,
         "mooncake_pool_report": mooncake_pool_report,
         "rerank": serve_rerank,

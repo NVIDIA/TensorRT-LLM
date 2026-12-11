@@ -4,9 +4,10 @@
 
 The family's backend (:class:`~.msa_backend.MiniMaxM31MsaSparseAttention`), its step metadata and its KV cache
 manager (:class:`~.cache_manager.MiniMaxM31KVCacheManagerV2`) derive from main's MiniMax-M3 MSA classes. A target
-builds its attention layers from the family backend only when the engine can be told to build the matching step
-metadata and KV cache manager (``RuntimeHooks.sparse_attention``); on an engine without that hook the targets keep
-main's classes, which run the same tokens without the family's MSA paths.
+builds its attention layers from the family backend and tells the engine to build the matching step metadata and KV
+cache manager (``RuntimeHooks.attention_backend_cls`` / ``kv_cache_manager_cls``, from ``backend_classes``) and to run
+the family's MSA warmup steps (``RuntimeHooks.sparse_attention``); with TRTLLM_M31_DISABLE_FAMILY_MSA=1 the targets
+keep main's classes, which run the same tokens without the family's MSA paths.
 
 Either way the targets run the packaged fmha_sm100 (the msa dependency, patched for both MiniMax-M3 and
 MiniMax-M3.1): main's classes and the family's import the same module.
@@ -16,16 +17,15 @@ from __future__ import annotations
 
 import contextlib
 import os
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import torch
 
 from tensorrt_llm.logger import logger
 
-from .. import runtime_hooks_compat
-
 __all__ = [
     "arm_target_paths",
+    "backend_classes",
     "create_msa_attention",
     "family_msa_enabled",
     "indexer_prewarm",
@@ -35,39 +35,41 @@ __all__ = [
     "warmup_scope",
 ]
 
-# Kill switch: TRTLLM_M31_DISABLE_FAMILY_MSA=1 keeps main's MSA classes on every engine.
+# Kill switch: TRTLLM_M31_DISABLE_FAMILY_MSA=1 keeps main's MSA classes.
 _DISABLE_ENV = "TRTLLM_M31_DISABLE_FAMILY_MSA"
 
 
-def _switch_off() -> bool:
-    return os.environ.get(_DISABLE_ENV, "0") == "1"
-
-
 def family_msa_enabled() -> bool:
-    """Whether the targets build the family's MSA classes: the engine takes them and the switch is not set."""
-    if _switch_off():
-        return False
-    return runtime_hooks_compat.has_hook("sparse_attention")
+    """Whether the targets build the family's MSA classes (TRTLLM_M31_DISABLE_FAMILY_MSA is not set)."""
+    return os.environ.get(_DISABLE_ENV, "0") != "1"
 
 
 def sparse_attention_classes() -> Optional[Any]:
-    """The ``RuntimeHooks.sparse_attention`` value naming the family's classes, or None on an engine without it."""
+    """The ``RuntimeHooks.sparse_attention`` value naming the family's MSA warmup steps, or None when the switch is
+    set."""
     if not family_msa_enabled():
         return None
-    try:
-        from tensorrt_llm._torch.pyexecutor.runtime_hooks import SparseAttentionClasses
-    except ImportError:
-        return None
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import SparseAttentionClasses
 
+    return SparseAttentionClasses(warmup_scope=warmup_scope, indexer_prewarm=indexer_prewarm)
+
+
+def backend_classes(prefill_proxy: Optional[Any] = None) -> Tuple[Optional[type], Optional[type]]:
+    """``(attention_backend_cls, kv_cache_manager_cls)`` for ``RuntimeHooks``: the family's MSA backend and KV cache
+    manager, or ``(None, None)`` when the switch is set.
+
+    ``prefill_proxy`` (a :class:`~.msa_indexer.ProxyPlan`) is the target's prefill indexer proxy plan; the backend is
+    then the family backend whose step metadata plans the proxy pass under it
+    (``MiniMaxM31MsaSparseAttention.with_prefill_proxy``)."""
+    if not family_msa_enabled():
+        return None, None
     from .cache_manager import MiniMaxM31KVCacheManagerV2
     from .msa_backend import MiniMaxM31MsaSparseAttention
 
-    return SparseAttentionClasses(
-        backend=MiniMaxM31MsaSparseAttention,
-        kv_cache_manager=MiniMaxM31KVCacheManagerV2,
-        warmup_scope=warmup_scope,
-        indexer_prewarm=indexer_prewarm,
-    )
+    backend = MiniMaxM31MsaSparseAttention
+    if prefill_proxy is not None:
+        backend = backend.with_prefill_proxy(prefill_proxy)
+    return backend, MiniMaxM31KVCacheManagerV2
 
 
 def create_msa_attention(
@@ -161,7 +163,7 @@ def use_family_backend(module) -> bool:
 def require_msa_module():
     """The fmha_sm100 module the targets' MSA attention runs (the family backend's and main's backend's are the same
     packaged module), imported through the family's helper or, with TRTLLM_M31_DISABLE_FAMILY_MSA=1, main's."""
-    if not _switch_off():
+    if family_msa_enabled():
         from .kernels.msa_utils import require_msa_module as family_require
     else:
         from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (

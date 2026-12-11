@@ -16,11 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # _validating
 from _v41_util import DEV, gen_for  # noqa: E402
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.engram.engram_ll_allgather import (  # noqa: E402,E501
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_ll_allgather import (  # noqa: E402,E501
     engram_ll_allgather,
     ll_allgather_takes,
 )
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.engram.engram_ll_allgather_pair import (  # noqa: E402,E501
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_ll_allgather_pair import (  # noqa: E402,E501
     engram_ll_allgather_pair,
     ll_allgather_pair_takes,
 )

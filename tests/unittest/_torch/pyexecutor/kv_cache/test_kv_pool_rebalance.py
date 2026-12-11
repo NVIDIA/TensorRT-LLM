@@ -522,6 +522,7 @@ class TestConsumePreviousBatch:
             [(rank + 1, responses[rank])] if rank in batch_ranks else [] for rank in range(2)
         ]
         transcripts: list[list[str]] = [[], []]
+        publication_order: list[list[str]] = [[], []]
         batch_order: list[list[str]] = [[], []]
         expected_batch_order = [
             ["generation", "response", "resources"] if rank in batch_ranks else ["response"]
@@ -603,6 +604,15 @@ class TestConsumePreviousBatch:
                 assert batch_order[rank] == ["generation", "response"]
                 batch_order[rank].append("resources")
 
+            def enqueue_responses(local_responses: list) -> None:
+                PyExecutor._enqueue_responses(exe, local_responses)
+                publication_order[rank].append("enqueued")
+
+            def terminate_request(terminated: object) -> None:
+                assert terminated is request
+                publication_order[rank].append("terminated")
+
+            exe._terminate_request.side_effect = terminate_request
             exe.dist.tp_gather.side_effect = gather_responses
             manager = object.__new__(KVCacheManagerV2)
             manager.event_manager = KVCacheEventManager(
@@ -623,9 +633,13 @@ class TestConsumePreviousBatch:
             exe._process_previous_batch = MagicMock(
                 wraps=MethodType(PyExecutor._process_previous_batch, exe)
             )
+            exe._publish_responses_and_terminate = MethodType(
+                PyExecutor._publish_responses_and_terminate, exe
+            )
+            exe._terminate_requests = MethodType(PyExecutor._terminate_requests, exe)
             exe._handle_responses = MethodType(PyExecutor._handle_responses, exe)
             exe._create_request_response = MethodType(PyExecutor._create_request_response, exe)
-            exe._enqueue_responses = MethodType(PyExecutor._enqueue_responses, exe)
+            exe._enqueue_responses = enqueue_responses
             exe._gather_and_publish_responses = MethodType(
                 PyExecutor._gather_and_publish_responses, exe
             )
@@ -639,6 +653,10 @@ class TestConsumePreviousBatch:
         expected_calls = ["transfer", "response"] + (["events"] if enable_events else [])
         assert transcripts == [expected_calls, expected_calls]
         assert batch_order == expected_batch_order
+        assert publication_order == [
+            ["enqueued", "enqueued"] + (["terminated"] if rank in batch_ranks else [])
+            for rank in range(2)
+        ]
         assert executors[0]._response_channel.responses == {
             rank + 1: [responses[rank]] for rank in batch_ranks
         }

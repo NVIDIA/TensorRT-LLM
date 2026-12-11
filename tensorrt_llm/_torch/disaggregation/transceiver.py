@@ -925,6 +925,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._close_sessions_for_shutdown()
             self._transfer_worker.prepare_shutdown()
 
+    def set_execution_stream(self, stream) -> bool:
+        """Order the C++ transfer-agent bounce receive scatters on the forward stream ``stream``.
+
+        Call after warmup / CUDA graph capture: from then on each received chunk is copied into the
+        KV pages between two forwards instead of concurrently with one. The network transfer itself
+        still overlaps the forward.
+        """
+        if stream is None:
+            return False
+        return self._transfer_worker.set_scatter_order_stream(int(stream.cuda_stream))
+
     def shutdown(self) -> None:
         with self._get_shutdown_lock():
             self._shutdown_once()
@@ -3054,6 +3065,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # Native cancellation serializes with result callbacks. Read
                 # its winner after that boundary, not before a failure can race.
                 record.failed_before_cancel |= session_failed
+        self._release_cancelled_gen_reservations(req)
         if record is not None:
             return record.outcome
         if req.py_kv_receive_cancel_disposition is None:
@@ -3063,6 +3075,19 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 else ReceiveCancellation.CANCELLED
             )
         return req.py_kv_receive_cancel_disposition
+
+    def _release_cancelled_gen_reservations(self, req: LlmRequest) -> None:
+        """Drop what a cancelled receive holds only for a decode it will never run.
+
+        The request's pages stay allocated until physical retirement. Its completion
+        headroom is released now, so a pending cancellation does not block admission
+        of other requests.
+        """
+        release = getattr(
+            getattr(self, "_kv_cache_manager", None), "release_disagg_completion_reservation", None
+        )
+        if callable(release):
+            release(req)
 
     def _cancelled_gen_receive_snapshot(self) -> dict[int, ReceiveCancellationVote]:
         """Snapshot the immutable local outcome and current physical-safety evidence.

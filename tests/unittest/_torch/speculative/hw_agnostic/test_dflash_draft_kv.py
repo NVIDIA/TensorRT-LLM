@@ -195,6 +195,7 @@ def test_disagg_generation_keeps_model_and_worker_lifecycle_hooks(
 
     request = SimpleNamespace(
         py_request_id=123,
+        py_request_resources_released=False,
         py_beam_width=1,
         context_phase_params=SimpleNamespace(first_gen_tokens=[2], draft_tokens=[3]),
     )
@@ -267,7 +268,9 @@ def test_aggregated_dflash_cleanup_releases_only_finished_slot(dummy: bool) -> N
     worker._req_to_slot = {42: 3, 43: 4}
     worker._free_slots = deque()
     model = SimpleNamespace(spec_worker=worker, release_request_state=Mock())
-    request = SimpleNamespace(py_request_id=42, is_context_only_request=False)
+    request = SimpleNamespace(
+        py_request_id=42, is_context_only_request=False, py_request_resources_released=False
+    )
     resources = Mock()
     if dummy:
         runner = SimpleNamespace(
@@ -296,7 +299,7 @@ def test_aggregated_dflash_cleanup_releases_only_finished_slot(dummy: bool) -> N
         assert worker._req_to_slot == {43: 4}
         assert worker._req_ctx_pos == {43: 96}
         assert worker._private_tail_requests == {43}
-    assert model.release_request_state.call_args_list == [call(42), call(42)]
+    assert model.release_request_state.call_args_list == [call(42)] * (2 if dummy else 1)
 
 
 @pytest.mark.parametrize(
@@ -407,6 +410,7 @@ def test_skipped_prefill_does_not_publish_draft_history(
     worker._ctx_base_host = [0, 0, 0]
     worker._ctx_len = torch.zeros(3, dtype=torch.long)
     worker._ctx_base_pages = torch.zeros(3, dtype=torch.long)
+    worker._ctx_paged = False
     warnings = []
     monkeypatch.setattr(dflash.logger, "warning", warnings.append)
 

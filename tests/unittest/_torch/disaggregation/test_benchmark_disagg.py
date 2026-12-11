@@ -98,6 +98,7 @@ def _make_v2_kv_cache_manager() -> Mock:
     manager = Mock()
     manager.enable_block_reuse = True
     manager.disk_prefetch_num_reqs = 0
+    manager.is_preemption_pending.return_value = False
     return manager
 
 
