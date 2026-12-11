@@ -21,18 +21,17 @@ _TResource = TypeVar("_TResource", bound=H3SharedResource)
 
 
 class H3AttentionRuntime:
-    """Pipeline-owned lifecycle container for shared H3 attention resources and step state.
+    """Pipeline-owned lifecycle container for shared H3 attention GPU resources.
 
     Each attention adapter or wrapper defines its own ``H3SharedResource`` class and
     retrieves its shared instance via ``get_resource()``. Calling ``cleanup()`` releases
     every registered resource in place so existing layers stay wired across sleep/wake
-    cycles and resets ``denoise_step``.
+    cycles.
     """
 
     def __init__(self) -> None:
         """Initialize an empty resource container with no active backend caches."""
         self._resources: dict[object, H3SharedResource] = {}
-        self.denoise_step: tuple[int, int] | None = None
 
     def get_resource(
         self,
@@ -91,7 +90,6 @@ class H3AttentionRuntime:
         return existing
 
     def cleanup(self) -> None:
-        """Release all registered adapter caches and streams and clear ``denoise_step``."""
+        """Release all registered adapter caches and streams."""
         for resource in self._resources.values():
             resource.cleanup()
-        self.denoise_step = None

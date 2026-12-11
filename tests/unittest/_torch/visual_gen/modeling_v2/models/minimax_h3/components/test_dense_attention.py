@@ -33,6 +33,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3ScheduledSparseAttention,
     H3SkipSoftmax,
     H3SolAttention,
+    H3StepContext,
     H3TrtllmContextAttention,
     H3TrtllmWorkspaceCache,
     H3VanillaAttention,
@@ -43,6 +44,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     padded_attention_summary,
     padding_delivery,
     resolve_h3_attention_cls,
+    takes_step_context,
     takes_token_tags,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
@@ -686,20 +688,30 @@ def test_layer_boundary_and_adapter_signatures_reject_unaccepted_inputs(monkeypa
     mask = torch.ones(1, 8, dtype=torch.bool)
     tags = torch.zeros(8, dtype=torch.int64)
 
-    context = H3TrtllmContextAttention(num_heads=2, head_dim=128, attention_metadata_state={})
+    context = H3TrtllmContextAttention(num_heads=2, head_dim=128)
     dense = H3PrimsDenseAttention(
         num_heads=2,
         head_dim=128,
         recipe=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
-        attention_metadata_state={},
+    )
+    vc_dense = H3PrimsDenseAttention(
+        num_heads=2,
+        head_dim=128,
+        recipe=VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
     )
     vanilla = H3VanillaAttention(num_heads=2, head_dim=128)
     block_sparse = H3BlockSparseAttention(num_heads=2, head_dim=128)
+    step_ctx = H3StepContext(denoise_step=(0, 10))
 
     # Layer-boundary filter strips broadcast context and rejects undeclared active inputs.
     assert filter_adapter_inputs(
         vanilla,
-        {"key_padding_mask": mask, "timestep": torch.tensor([0.5]), "discard_padded_queries": True},
+        {
+            "key_padding_mask": mask,
+            "timestep": torch.tensor([0.5]),
+            "discard_padded_queries": True,
+            "step_context": step_ctx,
+        },
     ) == {"key_padding_mask": mask}
     assert filter_adapter_inputs(
         context, {"valid_seq_len": 4, "discard_padded_queries": True, "timestep": 0.5}
@@ -707,6 +719,8 @@ def test_layer_boundary_and_adapter_signatures_reject_unaccepted_inputs(monkeypa
     assert filter_adapter_inputs(block_sparse, {"routes": routes, "timestep": 0.5}) == {
         "routes": routes
     }
+    assert filter_adapter_inputs(dense, {"step_context": step_ctx}) == {}
+    assert filter_adapter_inputs(vc_dense, {"step_context": step_ctx}) == {"step_context": step_ctx}
 
     for adapter, bad_input in (
         (context, {"routes": routes}),
@@ -815,7 +829,7 @@ def test_h3_attention_runtime_lru_eviction_and_validation() -> None:
     routed_cache.plans[("k",)] = object()
     dense_cache = runtime.get_resource(H3PrimsDensePlanCache)
     dense_cache.plans[("k",)] = object()
-    runtime.denoise_step = (2, 10)
+    assert not hasattr(runtime, "denoise_step")
     runtime.cleanup()
 
     assert w1.scratch is None and w3.scratch is None
@@ -826,7 +840,6 @@ def test_h3_attention_runtime_lru_eviction_and_validation() -> None:
     assert not flashinfer_cache.state
     assert not routed_cache.plans
     assert not dense_cache.plans
-    assert runtime.denoise_step is None
 
     # Registered resources stay attached in place across sleep/wake cycles so subsequent cleanups
     # release newly populated buffers as well.
@@ -971,8 +984,7 @@ def test_h3_pipeline_owns_shared_attention_runtime_and_cleans_up_in_order() -> N
     assert fasth3_pipeline.transformer is not None
     assert fasth3_pipeline.transformer.attention_runtime is fasth3_pipeline.attention_runtime
 
-    pipeline._publish_denoise_step((2, 10))
-    assert pipeline.attention_runtime.denoise_step == (2, 10)
+    assert not hasattr(pipeline.attention_runtime, "denoise_step")
     cudnn_cache = pipeline.attention_runtime.find_resource(H3CudnnCache)
     assert cudnn_cache is not None
     assert pipeline.attention_runtime.find_resource(H3TrtllmWorkspaceCache) is None
@@ -984,7 +996,6 @@ def test_h3_pipeline_owns_shared_attention_runtime_and_cleans_up_in_order() -> N
     pipeline._check_sleep_world_size = lambda: None
     pipeline.sleep()
     assert not cudnn_cache.graphs
-    assert pipeline.attention_runtime.denoise_step is None
 
     events: list[str] = []
     orig_runtime_cleanup = pipeline.attention_runtime.cleanup
@@ -1153,3 +1164,201 @@ def test_h3_sleep_drains_active_generation_before_releasing_attention_runtime(
     assert pipeline.is_sleeping
     assert workspace.scratch is None
     assert not thop_cache.workspaces
+
+
+@pytest.mark.cpu_only
+def test_h3_transformer_propagates_step_context_and_cuda_graph_vc_phase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        mlp as mlp_module,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        transformer as transformer_module,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        prims_dense as prims_dense_module,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.transformer import (
+        MiniMaxH3Transformer3DModel,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (
+        MINIMAX_H3_TEXT_TAG,
+        build_packed_sequence,
+        build_row_timesteps,
+    )
+
+    vc_attn = AttentionConfig(
+        backend="TRTLLM",
+        quant_attention_config=VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
+    )
+    assert takes_step_context(vc_attn)
+    assert not takes_step_context(AttentionConfig(backend="VANILLA"))
+
+    for name in ("prims_ts", "prims_ts_block_sparse"):
+        monkeypatch.setattr(FMHA_LIBS[name], "is_available", staticmethod(lambda layer: True))
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.setattr(transformer_module, "h3_adaln_supported", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        mlp_module,
+        "swiglu",
+        lambda x, scale=None: (
+            (F.silu(x.chunk(2, dim=-1)[0].float()) * x.chunk(2, dim=-1)[1].float()).to(x.dtype)
+        ),
+    )
+
+    pretrained = SimpleNamespace(
+        num_attention_heads=1,
+        attention_head_dim=64,
+        hidden_size=64,
+        num_layers=1,
+        num_refiner_layers=1,
+        ffn_dim=64,
+        in_channels=2,
+        audio_in_channels=3,
+        patch_size=(1, 1, 1),
+        text_dim=5,
+        freq_dim=8,
+        time_embed_hidden_dim=12,
+        time_embed_dim=6,
+        rope_freq_dim=16,
+        rope_theta=10000.0,
+        norm_eps=1e-5,
+        qk_norm_eps=1e-5,
+        final_norm_eps=1e-5,
+    )
+    model_cfg = DiffusionModelConfig(
+        pretrained_config=pretrained,
+        attention=vc_attn,
+        attention_metadata_state=None,
+    )
+    model = MiniMaxH3Transformer3DModel(model_cfg).eval()
+    assert model_cfg.attention_metadata_state is None
+    assert model._takes_step_context
+
+    # CUDA Graph extra keys derive vc_smooth_phase directly from step_context without attention_metadata_state.
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    model.register_cuda_graph_extra_key_fns(runner)
+    assert runner._get_extra_key() == ()
+    assert runner._get_extra_key(step_context=H3StepContext(denoise_step=(0, 20))) == (
+        ("vc_smooth_phase", 3),
+    )
+    assert runner._get_extra_key(step_context=H3StepContext(denoise_step=(1, 20))) == (
+        ("vc_smooth_phase", 1),
+    )
+    assert runner._get_extra_key(step_context=H3StepContext(denoise_step=(4, 20))) == (
+        ("vc_smooth_phase", 2),
+    )
+    assert runner._get_extra_key(step_context=H3StepContext(denoise_step=(5, 20))) == (
+        ("vc_smooth_phase", 0),
+    )
+
+    recorded: list[tuple[str, H3StepContext | None]] = []
+    refiner_adapter = model.token_refiner.refiner_blocks[0].attn.attn
+    trunk_adapter = model.transformer_blocks[0].attn.attn
+    assert isinstance(refiner_adapter, H3PrimsDenseAttention)
+    assert isinstance(trunk_adapter, H3PrimsDenseAttention)
+
+    def _spy_run_dense(label: str):
+        def _run(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            *,
+            step_context: H3StepContext | None = None,
+        ) -> torch.Tensor:
+            recorded.append((label, step_context))
+            return q
+
+        return _run
+
+    monkeypatch.setattr(refiner_adapter, "_run_dense", _spy_run_dense("refiner"))
+    monkeypatch.setattr(trunk_adapter, "_run_dense", _spy_run_dense("trunk"))
+
+    layout = build_packed_sequence(
+        torch.full((2,), MINIMAX_H3_TEXT_TAG, dtype=torch.long),
+        num_latent_frames=1,
+        latent_height=1,
+        latent_width=1,
+        num_audio_latents=1,
+        patch_size=(1, 1, 1),
+    )
+    u_ts, ts_idx = build_row_timesteps(layout, 0.0, 0.0, 0.1, 1.0)
+    prompt = torch.zeros((1, 2, 5), dtype=torch.bfloat16)
+    v_lat = torch.zeros((1, layout.video_indices.numel(), 2), dtype=torch.float32)
+    a_lat = torch.zeros((1, layout.audio_indices.numel(), 3), dtype=torch.float32)
+
+    with torch.inference_mode():
+        static_ctx = model.prepare_static_context(prompt, layout.position_ids)
+        for idx in (0, 10):
+            model(
+                hidden_states=v_lat,
+                audio_hidden_states=a_lat,
+                encoder_hidden_states=None,
+                timestep=torch.tensor([1.0 - 0.1 * idx]),
+                conditioning_timesteps=u_ts,
+                timestep_indices=ts_idx,
+                token_tags=layout.token_tags,
+                position_ids=None,
+                video_indices=layout.video_indices,
+                audio_indices=layout.audio_indices,
+                text_indices=layout.text_indices,
+                return_dict=False,
+                static_context=static_ctx,
+                step_context=H3StepContext(denoise_step=(idx, 20)),
+            )
+
+    assert recorded == [
+        ("refiner", None),
+        ("trunk", H3StepContext(denoise_step=(0, 20))),
+        ("trunk", H3StepContext(denoise_step=(10, 20))),
+    ]
+
+    # Scheduled sparse wrapper forwards step_context to an accepting dense child and omits it for sparse.
+    scheduled_seen: list[tuple[str, H3StepContext | None]] = []
+
+    class _StubDense:
+        heads_first = False
+        accepted_inputs = frozenset({"step_context"})
+        num_heads = 1
+        head_dim = 64
+
+        def support_fused_qkv(self) -> bool:
+            return False
+
+        def forward(self, q, k, v, *, step_context=None, **_kwargs):
+            scheduled_seen.append(("dense", step_context))
+            return q
+
+    class _StubSparse:
+        heads_first = False
+        accepted_inputs = frozenset()
+        num_heads = 1
+        head_dim = 64
+
+        def support_fused_qkv(self) -> bool:
+            return False
+
+        def forward(self, q, k, v, **_kwargs):
+            scheduled_seen.append(("sparse", None))
+            return q
+
+    scheduled = H3ScheduledSparseAttention(
+        dense=_StubDense(),  # type: ignore[arg-type]
+        sparse=_StubSparse(),  # type: ignore[arg-type]
+        disabled_until_timestep=0.5,
+    )
+    assert "step_context" in scheduled.accepted_inputs
+    q_stub = torch.zeros(1, 2, 1, 64, dtype=torch.bfloat16)
+    ctx_dense = H3StepContext(denoise_step=(0, 10))
+    ctx_sparse = H3StepContext(denoise_step=(6, 10))
+    scheduled.forward(q_stub, q_stub, q_stub, timestep=0.8, step_context=ctx_dense)
+    scheduled.forward(q_stub, q_stub, q_stub, timestep=0.2, step_context=ctx_sparse)
+    assert scheduled_seen == [("dense", ctx_dense), ("sparse", None)]
+    assert prims_dense_module.vc_smooth_phase(ctx_dense.denoise_step) == 3

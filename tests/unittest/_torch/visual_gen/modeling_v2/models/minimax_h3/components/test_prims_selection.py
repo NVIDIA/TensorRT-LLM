@@ -6,10 +6,11 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
-    H3AttentionRuntime,
     H3SkipSoftmax,
+    H3StepContext,
     prims_dense,
     prims_routed,
+    vc_smooth_phase,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.fmha_registry import (
     H3FmhaRegistry,
@@ -50,21 +51,18 @@ def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
             num_heads=1,
             head_dim=128,
             recipe=VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
-            attention_metadata_state={},
         )
     with pytest.raises(RuntimeError, match="per-tensor FP8 recipe requires an available dense"):
         prims_dense.H3PrimsDenseAttention(
             num_heads=1,
             head_dim=128,
             recipe=QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
-            attention_metadata_state={},
         )
     assert not probes
     prims_routed.H3PrimsRoutedAttention(
         num_heads=1,
         head_dim=128,
         recipe=QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
-        attention_metadata_state={},
     )
     assert probes == [False]
 
@@ -76,7 +74,6 @@ def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
             num_heads=1,
             head_dim=128,
             recipe=QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
-            attention_metadata_state={},
         )
 
 
@@ -91,7 +88,6 @@ def test_dense_prims_rejects_skip_softmax_at_load(monkeypatch, prims_available):
                 num_heads=1,
                 head_dim=128,
                 recipe=recipe,
-                attention_metadata_state={},
                 sparse_params=H3SkipSoftmax(4.0, None),
             )
 
@@ -116,19 +112,13 @@ def test_h3_dense_prims_policy(monkeypatch, prims_available, value, explicit_den
     q = torch.empty(1, 16, 1, 128, dtype=torch.bfloat16)
     monkeypatch.setattr(prims_dense, "prims_dense_attention", lambda q, k, v, **kwargs: v)
     if explicit_dense:
-        impl = prims_dense.H3PrimsDenseAttention(
-            num_heads=1, head_dim=128, recipe=recipe, attention_metadata_state={}
-        )
+        impl = prims_dense.H3PrimsDenseAttention(num_heads=1, head_dim=128, recipe=recipe)
         assert impl._run_dense(q, q, q) is q
     else:
         with pytest.raises(RuntimeError, match="per-tensor FP8"):
-            prims_dense.H3PrimsDenseAttention(
-                num_heads=1, head_dim=128, recipe=recipe, attention_metadata_state={}
-            )
+            prims_dense.H3PrimsDenseAttention(num_heads=1, head_dim=128, recipe=recipe)
         with pytest.raises(RuntimeError, match="VC attention"):
-            prims_dense.H3PrimsDenseAttention(
-                num_heads=1, head_dim=128, recipe=vc_recipe, attention_metadata_state={}
-            )
+            prims_dense.H3PrimsDenseAttention(num_heads=1, head_dim=128, recipe=vc_recipe)
 
 
 def test_routed_sage_passes_quantization_recipe(monkeypatch, prims_available):
@@ -136,9 +126,7 @@ def test_routed_sage_passes_quantization_recipe(monkeypatch, prims_available):
     recipe = SageQuantAttentionConfig(
         qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16
     )
-    impl = prims_routed.H3PrimsRoutedAttention(
-        num_heads=1, head_dim=128, recipe=recipe, attention_metadata_state={}
-    )
+    impl = prims_routed.H3PrimsRoutedAttention(num_heads=1, head_dim=128, recipe=recipe)
     q = torch.empty(1, 128, 1, 128, dtype=torch.bfloat16)
     routes = prims_routed.PrimsRoutes(
         q_block_size=128,
@@ -167,9 +155,7 @@ def test_optional_sage_plan_fallback(monkeypatch, prims_available):
         k_block_size=16,
         smooth_v=True,
     )
-    instance = prims_routed.H3PrimsRoutedAttention(
-        num_heads=2, head_dim=64, recipe=recipe, attention_metadata_state={}
-    )
+    instance = prims_routed.H3PrimsRoutedAttention(num_heads=2, head_dim=64, recipe=recipe)
     x = torch.empty(1, 32, 2, 64, dtype=torch.bfloat16)
     monkeypatch.setattr(
         prims_routed,
@@ -200,10 +186,7 @@ def test_vc_denoising_schedule(monkeypatch, prims_available, steps):
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
     recipe = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
-    state = {}
-    impl = prims_dense.H3PrimsDenseAttention(
-        num_heads=1, head_dim=2, recipe=recipe, attention_metadata_state=state
-    )
+    impl = prims_dense.H3PrimsDenseAttention(num_heads=1, head_dim=2, recipe=recipe)
     reference = provider.VCAttentionPreprocessor()
     monkeypatch.setattr(
         provider, "vc_quantize", lambda k, v, *, perm, demean: (perm.clone(), demean)
@@ -217,47 +200,46 @@ def test_vc_denoising_schedule(monkeypatch, prims_available, steps):
     values = torch.stack((rows, rows * 0.5), dim=-1).view(1, 97, 1, 2)
     for call, idx in enumerate(steps):
         step = None if idx is None else (idx, 20)
-        state["denoise_step"] = step
+        step_ctx = None if step is None else H3StepContext(denoise_step=step)
         v = values.roll(11 * call, dims=1)
         expected_perm, expected_demean = reference.prepare(v, v, denoise_step=step)
-        perm, demean = impl._run_dense(v, v, v)
+        perm, demean = impl._run_dense(v, v, v, step_context=step_ctx)
         assert torch.equal(perm, expected_perm)
         assert demean == expected_demean
 
 
-def test_vc_denoising_schedule_prefers_runtime_step_over_legacy_metadata(
+def test_step_context_validation_vc_phase_and_adapter_acceptance(
     monkeypatch: pytest.MonkeyPatch, prims_available: None
 ) -> None:
-    from tensorrt_llm._torch.attention.backends.prims_ts.vc_attention import (
-        quantization as provider,
+    from dataclasses import FrozenInstanceError
+
+    from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import (
+        vc_smooth_phase as v1_vc_smooth_phase,
     )
+
+    ctx = H3StepContext(denoise_step=(0, 20))
+    with pytest.raises(FrozenInstanceError):
+        ctx.denoise_step = (1, 20)  # type: ignore[misc]
+
+    for invalid in ((-1, 10), (10, 10), (0, 0), (True, 10), (0, True)):
+        with pytest.raises(ValueError, match="denoise_step"):
+            H3StepContext(denoise_step=invalid)  # type: ignore[arg-type]
+
+    for step in (None, (0, 20), (1, 20), (4, 20), (5, 20), (19, 20)):
+        assert vc_smooth_phase(step) == v1_vc_smooth_phase(step)
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
-    recipe = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
-    runtime = H3AttentionRuntime()
-    legacy_state: dict = {}
-    impl = prims_dense.H3PrimsDenseAttention(
+    vc_tile = prims_dense.H3PrimsDenseAttention(
+        num_heads=1, head_dim=2, recipe=VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
+    )
+    vc_repair = prims_dense.H3PrimsDenseAttention(
         num_heads=1,
         head_dim=2,
-        recipe=recipe,
-        attention_metadata_state=legacy_state,
-        runtime=runtime,
+        recipe=VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8", repair_budget=0.05),
     )
-    monkeypatch.setattr(
-        provider, "vc_quantize", lambda k, v, *, perm, demean: (perm.clone(), demean)
+    fp8_dense = prims_dense.H3PrimsDenseAttention(
+        num_heads=1, head_dim=2, recipe=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")
     )
-    monkeypatch.setattr(
-        prims_dense,
-        "prims_dense_attention",
-        lambda q, k, v, *, vc_permutation, vc_demean, **kwargs: (vc_permutation.clone(), vc_demean),
-    )
-    rows = torch.arange(97, dtype=torch.bfloat16)
-    values = torch.stack((rows, rows * 0.5), dim=-1).view(1, 97, 1, 2)
-
-    runtime.denoise_step = (10, 20)
-    _, demean_runtime_only = impl._run_dense(values, values, values)
-    assert demean_runtime_only is False
-
-    legacy_state["denoise_step"] = (0, 20)
-    _, demean_runtime_wins = impl._run_dense(values, values, values)
-    assert demean_runtime_wins is False
+    assert vc_tile.accepted_inputs == frozenset({"step_context"})
+    assert vc_repair.accepted_inputs == frozenset()
+    assert fp8_dense.accepted_inputs == frozenset()

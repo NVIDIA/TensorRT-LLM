@@ -92,6 +92,21 @@ def takes_token_tags(attention_config: AttentionConfig) -> bool:
     return bool(cls is not None and "token_tags" in cls.accepted_inputs)
 
 
+def takes_step_context(attention_config: AttentionConfig) -> bool:
+    """Whether the H3 attention adapter for ``attention_config`` consumes ``H3StepContext``."""
+    cls = resolve_h3_attention_cls(attention_config)
+    if cls is None:
+        return False
+    if "step_context" in cls.accepted_inputs:
+        return True
+    schedule = _scheduled_sparse_spec(attention_config.sparse_attention_config)
+    if schedule is not None:
+        dense_config = attention_config.model_copy(update={"sparse_attention_config": None})
+        dense_cls = resolve_h3_attention_cls(dense_config)
+        return bool(dense_cls is not None and "step_context" in dense_cls.accepted_inputs)
+    return False
+
+
 def _scheduled_sparse_spec(
     sparse: object,
 ) -> tuple[tuple[int, ...], float | None] | None:

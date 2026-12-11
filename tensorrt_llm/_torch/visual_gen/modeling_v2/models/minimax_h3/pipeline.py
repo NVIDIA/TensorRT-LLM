@@ -37,7 +37,7 @@ from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
 
-from .components.attention_adapters import resolve_h3_attention_cls
+from .components.attention_adapters import H3StepContext, resolve_h3_attention_cls
 from .components.attention_adapters.runtime import H3AttentionRuntime
 from .components.text_encoder import encode_text_tokens
 from .components.tiled_vae import TiledAutoencoderKLMiniMaxH3
@@ -766,11 +766,6 @@ class H3PipelineBase(BasePipeline):
                     seen.add(id(model_runtime))
                     yield model_runtime
 
-    def _publish_denoise_step(self, denoise_step: tuple[int, int] | None) -> None:
-        super()._publish_denoise_step(denoise_step)
-        for runtime in self._iter_attention_runtimes():
-            runtime.denoise_step = denoise_step
-
     def _release_attention_runtimes(self) -> None:
         for runtime in self._iter_attention_runtimes():
             runtime.cleanup()
@@ -1045,6 +1040,7 @@ class H3PipelineBase(BasePipeline):
             )
 
         step_check_tensors: list[tuple[int, torch.Tensor]] = []
+        num_steps = len(row_timestep_plan)
 
         def forward_fn(
             video_latents: torch.Tensor,
@@ -1078,6 +1074,7 @@ class H3PipelineBase(BasePipeline):
                 text_indices=text_indices,
                 return_dict=False,
                 static_context=self.resolve_transformer_inputs(static_context),
+                step_context=H3StepContext(denoise_step=(index, num_steps)),
             )
             if vsa_metadata is not None:
                 transformer_kwargs["vsa_metadata"] = vsa_metadata

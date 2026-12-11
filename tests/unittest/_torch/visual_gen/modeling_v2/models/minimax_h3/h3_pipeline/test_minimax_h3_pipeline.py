@@ -248,9 +248,10 @@ def test_pipeline_reuses_static_context_across_joint_denoise_steps(ignore_linear
     assert bool((actual_times[1:] <= actual_times[:-1]).all())
 
 
-def test_pipeline_clears_denoise_step_on_all_dispatcher_variants() -> None:
+def test_pipeline_passes_step_context_explicitly_across_dispatcher_variants() -> None:
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
         H3AttentionRuntime,
+        H3StepContext,
     )
 
     pipeline = _SyntheticMiniMaxH3Pipeline()
@@ -261,18 +262,18 @@ def test_pipeline_clears_denoise_step_on_all_dispatcher_variants() -> None:
     quantized.attention_runtime = shared_runtime
     bf16.attention_runtime = shared_runtime
 
-    observed_prepare_steps: list[tuple[str, tuple[int, int] | None]] = []
-    observed_forward_steps: list[tuple[str, tuple[int, int] | None]] = []
+    observed_prepare_contexts: list[tuple[str, object]] = []
+    observed_forward_contexts: list[tuple[str, object]] = []
     for name, model in (("quantized", quantized), ("bf16", bf16)):
         orig_prepare = model.prepare_static_context
         orig_forward = model.forward
 
-        def _wrap_prepare(*args, _name=name, _model=model, _orig=orig_prepare, **kwargs):
-            observed_prepare_steps.append((_name, _model.attention_runtime.denoise_step))
+        def _wrap_prepare(*args, _name=name, _orig=orig_prepare, **kwargs):
+            observed_prepare_contexts.append((_name, kwargs.get("step_context")))
             return _orig(*args, **kwargs)
 
-        def _wrap_forward(*args, _name=name, _model=model, _orig=orig_forward, **kwargs):
-            observed_forward_steps.append((_name, _model.attention_runtime.denoise_step))
+        def _wrap_forward(*args, _name=name, _orig=orig_forward, **kwargs):
+            observed_forward_contexts.append((_name, kwargs.get("step_context")))
             return _orig(*args, **kwargs)
 
         model.prepare_static_context = _wrap_prepare
@@ -297,16 +298,15 @@ def test_pipeline_clears_denoise_step_on_all_dispatcher_variants() -> None:
             num_inference_steps=4,
         )
         assert pipeline.transformer is quantized
-        assert pipeline.attention_runtime.denoise_step is None
-        assert quantized.attention_runtime.denoise_step is None
-        assert bf16.attention_runtime.denoise_step is None
+        assert not hasattr(pipeline.attention_runtime, "denoise_step")
 
-    assert observed_forward_steps[:3] == [
-        ("quantized", (0, 3)),
-        ("quantized", (1, 3)),
-        ("bf16", (2, 3)),
+    expected_req = [
+        ("quantized", H3StepContext(denoise_step=(0, 3))),
+        ("quantized", H3StepContext(denoise_step=(1, 3))),
+        ("bf16", H3StepContext(denoise_step=(2, 3))),
     ]
-    assert all(step is None for _, step in observed_prepare_steps)
+    assert observed_forward_contexts == expected_req + expected_req
+    assert all(ctx is None for _, ctx in observed_prepare_contexts)
 
 
 def test_shared_denoise_refreshes_cache_state_per_request() -> None:
