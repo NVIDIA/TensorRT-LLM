@@ -558,11 +558,10 @@ def mhc_pre_mapping_fused(
         sinkhorn_repeat=sinkhorn_repeat,
     )
 
-    force_deterministic = (
-        os.getenv("FORCE_DETERMINISTIC", "0") == "1"
-        or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
-    )
-    if force_deterministic:
+    # Match mhc_lowm.mhc_split_enabled and hyper_connection's existing deterministic gates
+    # (which read FORCE_DETERMINISTIC) so FORCE_MHC_KERNEL_DETERMINISTIC alone does not split
+    # eager vs captured boundaries before unified routing lands.
+    if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
         # Fixed single-split FP32 FMA tactic: batch-size invariant and skips the autotuner.
         best_tactic = ("fma", 2 if w_t.shape[0] % 2 == 0 else 1, 1, 128)
     else:

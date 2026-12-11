@@ -119,6 +119,18 @@ __device__ __forceinline__ DotTripletF2 reduceDot8F2(uint4 h4, uint4 k4, float4 
     return addTripletF2(addTripletF2(p0, p1), addTripletF2(p2, p3));
 }
 
+__device__ __forceinline__ DotTripletF2 addTritonMaskedPadChunk(DotTripletF2 c4)
+{
+    // Stands in for Triton's masked +0.0 tiles 5..7 (BLOCK=8192, DIM=5120): in IEEE-754 RN,
+    // (-0.0F) + (+0.0F) = +0.0F, matching Triton's copysignf sign on an all-(-0.0) dot row.
+    float dx;
+    float dy;
+    asm("add.rn.f32 %0, %1, 0f00000000;" : "=f"(dx) : "f"(c4.dot.x));
+    asm("add.rn.f32 %0, %1, 0f00000000;" : "=f"(dy) : "f"(c4.dot.y));
+    c4.dot = make_float2(dx, dy);
+    return c4;
+}
+
 __device__ __forceinline__ float reduceWarp4(float const sRed[10][12], int col)
 {
     return __fadd_rn(__fadd_rn(sRed[0][col], sRed[2][col]), __fadd_rn(sRed[1][col], sRed[3][col]));
@@ -126,12 +138,16 @@ __device__ __forceinline__ float reduceWarp4(float const sRed[10][12], int col)
 
 __device__ __forceinline__ float computeGateScalar(float th, float tk, float td, float eps)
 {
+    // Bitwise mirror of Triton 3.9.0 sm_103a PTX (PRECOMPUTED_WEIGHT=True, add_residual=True, HC=4):
+    //   mean = __fmul_rn(t, kInvHidden [0x394CCCCD == div.approx.f32 1/5120]) + eps -> rsqrt.approx.ftz
+    //   sqrt.approx.ftz -> copysign -> mul(-log2(e)) -> ex2.approx -> add(1) -> div.full.f32(1, denom).
     float hRstd;
     float kRstd;
     float sq;
     float ex;
-    float const hMean = __fadd_rn(__fdiv_rn(th, static_cast<float>(kEngramHiddenSize)), eps);
-    float const kMean = __fadd_rn(__fdiv_rn(tk, static_cast<float>(kEngramHiddenSize)), eps);
+    float gate;
+    float const hMean = __fadd_rn(__fmul_rn(th, kInvHidden), eps);
+    float const kMean = __fadd_rn(__fmul_rn(tk, kInvHidden), eps);
     asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(hRstd) : "f"(hMean));
     asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(kRstd) : "f"(kMean));
     float const dot = __fmul_rn(__fmul_rn(__fmul_rn(hRstd, kRstd), td), kInvSqrtHidden);
@@ -141,7 +157,9 @@ __device__ __forceinline__ float computeGateScalar(float th, float tk, float td,
     float const negLog2E = __int_as_float(0xBFB8AA3B);
     float const scaled = __fmul_rn(sr, negLog2E);
     asm("ex2.approx.f32 %0, %1;" : "=f"(ex) : "f"(scaled));
-    return __fdiv_rn(1.0F, __fadd_rn(ex, 1.0F));
+    float const denom = __fadd_rn(ex, 1.0F);
+    asm("div.full.f32 %0, %1, %2;" : "=f"(gate) : "f"(1.0F), "f"(denom));
+    return gate;
 }
 
 __device__ __forceinline__ int64_t sfOffset128x4(int64_t row, int64_t blk)
@@ -704,7 +722,7 @@ __launch_bounds__(320, kHasPost ? 3 : 4) __global__ void fusedEngramGateCollapse
                 };
                 DotTripletF2 const a0 = addTripletF2(loadC(0), loadC(1));
                 DotTripletF2 const a1 = addTripletF2(loadC(2), loadC(3));
-                DotTripletF2 const totF2 = addTripletF2(addTripletF2(a0, a1), loadC(4));
+                DotTripletF2 const totF2 = addTripletF2(addTripletF2(a0, a1), addTritonMaskedPadChunk(loadC(4)));
                 float sh2 = __fadd_rn(totF2.h2.x, totF2.h2.y);
                 float sk2 = __fadd_rn(totF2.k2.x, totF2.k2.y);
                 float sd = __fadd_rn(totF2.dot.x, totF2.dot.y);
@@ -891,8 +909,9 @@ __launch_bounds__(320, kHasPost ? 3 : 4) __global__ void fusedEngramGateCollapse
 }
 
 // ============================================================================
-// Kernel 5: SM103 128-thread Standalone Engram Gate (bitwise identical to Triton 4-warp layout)
-//   Each thread owns 5 x 8 BF16 elements strided by 1024 cols (exact Triton sizePerThread=[8], warps=[4]).
+// Kernel 5: SM103 128-thread Standalone Engram Gate
+//   Bitwise identical to Triton 3.9.0's 4-warp sm_103a PRECOMPUTED_WEIGHT specialization
+//   (add_residual=True, HC=4, DIM=5120): each thread owns 5 x 8 BF16 elements strided by 1024 cols.
 // ============================================================================
 template <bool kAddResidual, bool kUsePdl>
 __launch_bounds__(128, 5) __global__
@@ -947,10 +966,10 @@ __launch_bounds__(128, 5) __global__
         }
         return reduceDot8F2(hArr[vc], k4, w0, w1);
     };
-    // Exact Triton binary-tree order ((c0 + c1) + (c2 + c3)) + c4 with minimal live registers.
+    // Exact Triton binary-tree order ((c0 + c1) + (c2 + c3)) + (c4 + masked_pad_0) with minimal live registers.
     DotTripletF2 const a0 = addTripletF2(reduceKeyChunk(0), reduceKeyChunk(1));
     DotTripletF2 const a1 = addTripletF2(reduceKeyChunk(2), reduceKeyChunk(3));
-    DotTripletF2 const totF2 = addTripletF2(addTripletF2(a0, a1), reduceKeyChunk(4));
+    DotTripletF2 const totF2 = addTripletF2(addTripletF2(a0, a1), addTritonMaskedPadChunk(reduceKeyChunk(4)));
     float sh2 = __fadd_rn(totF2.h2.x, totF2.h2.y);
     float sk2 = __fadd_rn(totF2.k2.x, totF2.k2.y);
     float sd = __fadd_rn(totF2.dot.x, totF2.dot.y);

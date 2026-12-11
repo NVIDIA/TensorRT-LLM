@@ -229,6 +229,9 @@ def test_v41_engram_gate_parity(monkeypatch: pytest.MonkeyPatch, add_residual: b
             gate_config.norm_eps,
             False,
         )
+        # Automatic SM103 dispatch is scoped to add_residual=True, hc=4 (matching Triton's
+        # precomputed 4-warp specialization); verify add_residual=False routes to Triton while
+        # direct torch.ops.trtllm.engram_gate_sm103(..., add_residual=False) still matches ref.
         if engram_functional.engram_sm103_supported():
             orig_sm103_gate = torch.ops.trtllm.engram_gate_sm103
             delta_calls: list[bool] = []
@@ -248,7 +251,19 @@ def test_v41_engram_gate_parity(monkeypatch: pytest.MonkeyPatch, add_residual: b
                     add_residual=False,
                     norm_weight_product=gate_module._gate_norm_product,
                 )
-            assert delta_calls == [False]
+            assert delta_calls == []
+            direct_delta = torch.empty_like(gate_hidden)
+            assert gate_module._gate_norm_product is not None
+            torch.ops.trtllm.engram_gate_sm103(
+                gate_hidden,
+                gate_kv,
+                gate_module._gate_norm_product,
+                direct_delta,
+                gate_config.norm_eps,
+                False,
+                False,
+            )
+            torch.testing.assert_close(direct_delta, expected_delta, rtol=8e-3, atol=2e-6)
         else:
             actual_delta = v41.engram_gate(
                 gate_hidden,
@@ -1489,6 +1504,79 @@ def test_sm103_engram_gate_cancellation_and_mxfp8_tiny_scale_bitwise_parity() ->
         assert torch.equal(sm103_out.view(torch.int16), triton_out.view(torch.int16))
         assert torch.equal(fused_res.view(torch.int16), triton_out.view(torch.int16))
 
+    # Case 2b: All -0.0 dot row (h=-1, w=+1, keys=+0, v=-2): Triton's masked +0 tiles turn
+    # -0.0 into +0.0 before copysignf; verify both SM103 kernels match Triton bit-for-bit.
+    h_neg0 = torch.full((1, hc, dim), -1.0, dtype=torch.bfloat16, device="cuda")
+    kv_neg0 = torch.zeros((1, (hc + 1) * dim), dtype=torch.bfloat16, device="cuda")
+    kv_neg0[0, hc * dim :] = -2.0
+    qw_one = torch.ones((hc, dim), dtype=torch.bfloat16, device="cuda")
+    kw_one = torch.ones((hc, dim), dtype=torch.bfloat16, device="cuda")
+    wp_one = (qw_one.float() * kw_one.float()).contiguous()
+    triton_neg0 = torch.empty_like(h_neg0)
+    engram_functional._launch_triton_engram_gate(
+        h_neg0, kv_neg0, qw_one, kw_one, triton_neg0, eps, True, wp_one
+    )
+    sm103_neg0 = torch.empty_like(h_neg0)
+    torch.ops.trtllm.engram_gate_sm103(h_neg0, kv_neg0, wp_one, sm103_neg0, eps, True, False)
+    fused_neg0 = torch.empty_like(h_neg0)
+    torch.ops.trtllm.engram_fused_gate_collapse_norm(
+        None,
+        h_neg0,
+        None,
+        None,
+        kv_neg0,
+        wp_one,
+        torch.full((1, hc), 0.25, dtype=torch.float32, device="cuda"),
+        torch.ones((dim,), dtype=torch.bfloat16, device="cuda"),
+        fused_neg0,
+        torch.empty((1, dim), dtype=torch.bfloat16, device="cuda"),
+        None,
+        None,
+        None,
+        eps,
+        1e-6,
+        1,
+    )
+    assert torch.equal(sm103_neg0.view(torch.int16), triton_neg0.view(torch.int16))
+    assert torch.equal(fused_neg0.view(torch.int16), triton_neg0.view(torch.int16))
+
+    # Case 2c: Seeded 4,096 random (token, head) rows asserting 100% bit-for-bit equality
+    # across Triton 4-warp, standalone SM103, and fused SM103 (catching 1-ULP division drift).
+    torch.manual_seed(2030)
+    sweep_tokens = 1024
+    h_sw = torch.randn((sweep_tokens, hc, dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    kv_sw = torch.randn((sweep_tokens, (hc + 1) * dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    qw_sw = torch.randn((hc, dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    kw_sw = torch.randn((hc, dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    wp_sw = (qw_sw.float() * kw_sw.float()).contiguous()
+    triton_sw = torch.empty_like(h_sw)
+    engram_functional._launch_triton_engram_gate(
+        h_sw, kv_sw, qw_sw, kw_sw, triton_sw, eps, True, wp_sw
+    )
+    sm103_sw = torch.empty_like(h_sw)
+    torch.ops.trtllm.engram_gate_sm103(h_sw, kv_sw, wp_sw, sm103_sw, eps, True, False)
+    fused_sw = torch.empty_like(h_sw)
+    torch.ops.trtllm.engram_fused_gate_collapse_norm(
+        None,
+        h_sw,
+        None,
+        None,
+        kv_sw,
+        wp_sw,
+        torch.full((sweep_tokens, hc), 0.25, dtype=torch.float32, device="cuda"),
+        torch.ones((dim,), dtype=torch.bfloat16, device="cuda"),
+        fused_sw,
+        torch.empty((sweep_tokens, dim), dtype=torch.bfloat16, device="cuda"),
+        None,
+        None,
+        None,
+        eps,
+        1e-6,
+        sweep_tokens,
+    )
+    assert torch.equal(sm103_sw.view(torch.int16), triton_sw.view(torch.int16))
+    assert torch.equal(fused_sw.view(torch.int16), triton_sw.view(torch.int16))
+
     # Case 3: Tiny nonzero MXFP8 block (amax <= 2**-120 -> scale code 0, rcp=1.0 -> 0x00),
     # all-zero block, subnormal sf block, and FP8-only 8B-not-32B view at 32 & 128 rows.
     torch.manual_seed(2029)
@@ -1572,6 +1660,7 @@ def test_sm103_engram_alignment_and_fullgraph_compile(monkeypatch: pytest.Monkey
     if not engram_functional.engram_sm103_supported():
         pytest.skip("SM103 Engram kernels require SM103")
 
+    torch.manual_seed(2031)
     hc, dim = 4, 5120
     eps = 1e-5
     h = torch.randn((2, hc, dim), dtype=torch.bfloat16, device="cuda") * 0.5
@@ -1673,16 +1762,24 @@ def test_sm103_engram_deterministic_mhc_coefficients_batch_invariant(
     from tensorrt_llm._torch.modules.mhc.hyper_connection import mHC
 
     monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    torch.manual_seed(2032)
     hc, dim = 4, 5120
     with torch.device("cuda"):
-        mod = mHC(mult=hc, hidden_size=dim, sinkhorn_iters=20, dtype=torch.bfloat16)
-    # Use the adversarial mixer pattern [1, 2**-24, -1] on leading columns.
+        mod = mHC(
+            mult=hc,
+            hidden_size=dim,
+            sinkhorn_iters=20,
+            dtype=torch.bfloat16,
+            single_pass_boundary=True,
+        )
+    # Use the adversarial mixer pattern [1, 2**-24, -1] on leading columns and load derived state.
     mod.fn.zero_()
     mod.fn[:, 0] = 1.0
     mod.fn[:, 1] = 2.0**-24
     mod.fn[:, 2] = -1.0
     mod.scale.fill_(0.5)
     mod.base.zero_()
+    mod.post_load_weights()
 
     row0 = torch.zeros((1, hc, dim), dtype=torch.bfloat16, device="cuda")
     row0[0, 0, :3] = 1.0
@@ -1695,23 +1792,25 @@ def test_sm103_engram_deterministic_mhc_coefficients_batch_invariant(
 
     monkeypatch.setattr(AutoTuner, "choose_one", _spy_choose)
 
-    results_lagged = []
-    results_pre = []
     nw = torch.ones((dim,), dtype=torch.bfloat16, device="cuda")
-    for m in (1, 9, 65):
-        res = torch.randn((m, hc, dim), dtype=torch.bfloat16, device="cuda") * 0.25
-        res[0].copy_(row0[0])
-        pre_ext = torch.full((m, hc, 1), 0.25, dtype=torch.float32, device="cuda")
-        p1, po1, c1 = mod.lagged_coefficients(res)
-        p2, po2, c2, _ = mod.pre_mapping_lagged(res, pre_ext, norm_weight=nw, norm_eps=1e-6)
-        results_lagged.append((p1[0].clone(), po1[0].clone(), c1[0].clone()))
-        results_pre.append((p2[0].clone(), po2[0].clone(), c2[0].clone()))
+    for replicated, batch_sizes in ((True, (1, 9)), (False, (1, 17, 65))):
+        mod.replicated = replicated
+        results_lagged = []
+        results_pre = []
+        for m in batch_sizes:
+            res = torch.randn((m, hc, dim), dtype=torch.bfloat16, device="cuda") * 0.25
+            res[0].copy_(row0[0])
+            pre_ext = torch.full((m, hc, 1), 0.25, dtype=torch.float32, device="cuda")
+            p1, po1, c1 = mod.lagged_coefficients(res)
+            p2, po2, c2, _ = mod.pre_mapping_lagged(res, pre_ext, norm_weight=nw, norm_eps=1e-6)
+            results_lagged.append((p1[0].clone(), po1[0].clone(), c1[0].clone()))
+            results_pre.append((p2[0].clone(), po2[0].clone(), c2[0].clone()))
+        for idx in range(1, len(batch_sizes)):
+            for t_idx in range(3):
+                assert torch.equal(results_lagged[idx][t_idx], results_lagged[0][t_idx])
+                assert torch.equal(results_pre[idx][t_idx], results_pre[0][t_idx])
 
     assert tuner_calls[0] == 0, "FORCE_DETERMINISTIC=1 must bypass AutoTuner"
-    for idx in (1, 2):
-        for t_idx in range(3):
-            assert torch.equal(results_lagged[idx][t_idx], results_lagged[0][t_idx])
-            assert torch.equal(results_pre[idx][t_idx], results_pre[0][t_idx])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

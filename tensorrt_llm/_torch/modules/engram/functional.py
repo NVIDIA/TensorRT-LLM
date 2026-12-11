@@ -324,6 +324,8 @@ def engram_gate(
     if (
         engram_sm103_supported()
         and norm_weight_product is not None
+        and add_residual
+        and hc == 4
         and dim == 5120
         and hidden_states.dtype == kv.dtype == torch.bfloat16
         and hidden_states.is_contiguous()

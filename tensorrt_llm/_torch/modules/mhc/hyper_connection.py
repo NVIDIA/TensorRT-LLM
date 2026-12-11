@@ -632,10 +632,7 @@ class mHC(nn.Module):
         residual_flat = x.reshape(-1, self.mult, self.hidden_size).contiguous()
         num_tokens = residual_flat.shape[0]
         pre_mix = pre_mix.reshape(num_tokens, self.mult)
-        force_deterministic = (
-            os.getenv("FORCE_DETERMINISTIC", "0") == "1"
-            or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
-        )
+        force_deterministic = os.getenv("FORCE_DETERMINISTIC", "0") == "1"
         single = (
             None
             if force_deterministic
@@ -829,10 +826,7 @@ class mHC(nn.Module):
 
         n = self.mult
         m = residual.shape[0]
-        force_deterministic = (
-            os.getenv("FORCE_DETERMINISTIC", "0") == "1"
-            or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
-        )
+        force_deterministic = os.getenv("FORCE_DETERMINISTIC", "0") == "1"
         if not force_deterministic:
             if (
                 self._sm103_coefficient_eligible(m)
