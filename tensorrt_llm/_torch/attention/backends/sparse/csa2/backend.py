@@ -419,12 +419,12 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 context_tokens,
                 main_width,
                 q.device,
-                swa_width=swa_width,
+                swa_width,
             )
         )
 
     def direct_decode_serves(
-        self, rows, context_tokens, main_width, device, *, swa_width: int = _SWA_TILE
+        self, rows, context_tokens, main_width, device, swa_width: int = _SWA_TILE
     ) -> bool:
         """The forward-level part of ``direct_decode_applies``: the module asks it before
         projecting, to leave the query RoPE to the launch."""
