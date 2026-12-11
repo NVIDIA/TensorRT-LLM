@@ -730,6 +730,7 @@ l0_b200:
   - unittest/_torch/moe/test_kimi_k3_situ_moe.py
   - unittest/_torch/moe/test_kimi_k3_mlp.py
   - unittest/_torch/moe/test_moe_routing.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_routing_round_trip
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_public_activation_ids
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe
