@@ -15,14 +15,35 @@
 
 @Library(['bloom-jenkins-shared-lib@main', 'trtllm-jenkins-shared-lib@main']) _
 
+import com.nvidia.bloom.SlurmConfig
+
 LLM_ROOT = "llm"
+// The pipeline's own checkout (the branch this Jenkinsfile was loaded from). The
+// duration generator runs from here, so it does not depend on what TARGET_BRANCH
+// holds; TARGET_BRANCH (LLM_ROOT) supplies the test lists and receives the results.
+SCM_ROOT = "scm"
+GENERATE_DURATION_CMD = "python3 ../${SCM_ROOT}/jenkins/scripts/generate_duration.py " +
+    "--test-list-dir tests/integration/test_lists/test-db"
 
 UBUNTU_24_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
+TEST_DURATIONS_DIR = "tests/integration/defs/test_durations"
+// Fallback duration file read when a cluster has no file of its own.
+GENERAL_DURATION_FILE_PATH = "${TEST_DURATIONS_DIR}/.general"
+// TODO: Legacy duration file, still generated alongside the per-cluster files and
+// .general. File a follow-up PR to stop generating it (and delete it) once the new
+// duration files are in use and verified stable.
 DURATION_FILE_PATH = "tests/integration/defs/.test_durations"
 // Target repository the updated duration file is committed straight back into.
 TARGET_REPO = "NVIDIA/TensorRT-LLM"
 
-def sanityCheckItemCount(String oldPath, String newPath) {
+// Returns true when newPath is safe to adopt. On a failed check it warns and marks
+// the build UNSTABLE instead of failing the pipeline, and returns false so the
+// caller can skip adopting (and auto-committing) the suspect file.
+def sanityCheckItemCount(String oldPath, String newPath, boolean requireOld = true) {
+    if (!requireOld && !fileExists(oldPath)) {
+        echo "No existing duration file at ${oldPath}; treating as a new cluster, skipping sanity gate."
+        return true
+    }
     def countItems = { path ->
         sh(script: "python3 -c \"import json; print(len(json.load(open('${path}'))))\"",
            returnStdout: true).trim() as Integer
@@ -31,15 +52,19 @@ def sanityCheckItemCount(String oldPath, String newPath) {
     def newCount = countItems(newPath)
     echo "Duration-file item counts -> old: ${oldCount}, new: ${newCount}"
     if (oldCount == 0) {
-        error("Existing duration file is empty or missing; aborting.")
+        unstable("WARNING: existing duration file ${oldPath} is empty or missing; " +
+                 "not adopting ${newPath}.")
+        return false
     }
     def diffPct = Math.abs(newCount - oldCount) * 100.0 / oldCount
     echo "Item-count difference: ${String.format('%.1f', diffPct)}%"
     if (diffPct >= 50.0) {
-        error("Item-count difference ${String.format('%.1f', diffPct)}% " +
-              ">= 50%; refusing to auto-commit. Download the archived " +
-              "new_test_durations.json, review, and upload manually.")
+        unstable("WARNING: item-count difference ${String.format('%.1f', diffPct)}% " +
+                 ">= 50% for ${newPath}; not auto-committing it. Download the archived " +
+                 "new_test_durations.json, review, and upload manually.")
+        return false
     }
+    return true
 }
 
 def createKubernetesPodConfig(image, arch = "amd64")
@@ -107,7 +132,7 @@ pipeline {
     }
     options {
         timestamps()
-        timeout(time: 1, unit: 'HOURS')
+        timeout(time: 2, unit: 'HOURS')
         disableConcurrentBuilds(abortPrevious: true)
     }
     parameters {
@@ -163,6 +188,9 @@ pipeline {
                         // Initialize submodules for older arbitrary refs; this is a no-op after their removal.
                         trtllm_utils.checkoutSource(sourceRepo, params.TARGET_BRANCH, LLM_ROOT, true, false)
                     }
+                    dir(SCM_ROOT) {
+                        checkout scm
+                    }
                 }
             }
         } // stage Checkout
@@ -172,7 +200,7 @@ pipeline {
                 container('trt-llm') {
                     sh """
                         cd ${LLM_ROOT}
-                        python3 jenkins/scripts/generate_duration.py \
+                        ${GENERATE_DURATION_CMD} \
                             --days ${params.DAYS} \
                             --duration-file new_test_durations.json
                         echo "Generated file size: \$(wc -l < new_test_durations.json) lines"
@@ -206,6 +234,41 @@ pipeline {
                 }
             }
         } // stage Generate Duration File
+
+        stage('Generate Per-Cluster Duration Files') {
+            steps {
+                container('trt-llm') {
+                    script {
+                        for (clusterName in SlurmConfig.activeClusterNames()) {
+                            def clusterKey = clusterName.replaceAll('[^a-zA-Z0-9]', '_')
+                            def outFile = "new_test_durations_${clusterKey}.json"
+                            def exitCode = sh(returnStatus: true, script: """
+                                cd ${LLM_ROOT}
+                                rm -f ${outFile}
+                                ${GENERATE_DURATION_CMD} \
+                                    --days ${params.DAYS} \
+                                    --cluster ${clusterName} \
+                                    --duration-file ${outFile}
+                            """)
+                            if (exitCode != 0) {
+                                unstable("Per-cluster duration query for '${clusterName}' failed " +
+                                    "(exit ${exitCode}); skipping this cluster.")
+                                continue
+                            }
+                            // generate_duration.py skips writing the file entirely when
+                            // OpenSearch has no records for the cluster (i.e. it's not
+                            // currently in use), or too few remain after filtering against
+                            // the test-db lists; nothing to archive or commit for those.
+                            if (fileExists("${LLM_ROOT}/${outFile}")) {
+                                archiveArtifacts(artifacts: "${LLM_ROOT}/${outFile}", fingerprint: true)
+                            } else {
+                                echo "No records for cluster '${clusterName}'; skipping."
+                            }
+                        }
+                    }
+                }
+            }
+        } // stage Generate Per-Cluster Duration Files
 
         stage('Commit and Push') {
             when {
@@ -244,24 +307,51 @@ pipeline {
 
                                 // Sanity gate against the authoritative TARGET_REPO baseline
                                 // (post-reset workspace, not SOURCE_REPO or a separate HTTP fetch).
-                                sanityCheckItemCount(
-                                    "${LLM_ROOT}/${DURATION_FILE_PATH}",
-                                    "${LLM_ROOT}/new_test_durations.json")
+                                if (sanityCheckItemCount(
+                                        "${LLM_ROOT}/${DURATION_FILE_PATH}",
+                                        "${LLM_ROOT}/new_test_durations.json")) {
+                                    sh "mkdir -p \$(dirname ${LLM_ROOT}/${DURATION_FILE_PATH}) && cp ${LLM_ROOT}/new_test_durations.json ${LLM_ROOT}/${DURATION_FILE_PATH}"
+                                    sh "mkdir -p \$(dirname ${LLM_ROOT}/${GENERAL_DURATION_FILE_PATH}) && cp ${LLM_ROOT}/new_test_durations.json ${LLM_ROOT}/${GENERAL_DURATION_FILE_PATH}"
+                                }
 
-                                sh "cp ${LLM_ROOT}/new_test_durations.json ${LLM_ROOT}/${DURATION_FILE_PATH}"
+                                // Same reset-then-overlay treatment for each per-cluster file that
+                                // was generated (clusters with no OpenSearch records were skipped
+                                // upstream, so there's nothing to copy for those).
+                                def trackedPaths = [DURATION_FILE_PATH, GENERAL_DURATION_FILE_PATH]
+                                for (clusterName in SlurmConfig.activeClusterNames()) {
+                                    def clusterKey = clusterName.replaceAll('[^a-zA-Z0-9]', '_')
+                                    def newFile = "new_test_durations_${clusterKey}.json"
+                                    def clusterDurationPath = "${TEST_DURATIONS_DIR}/.${clusterKey}"
+                                    if (!fileExists("${LLM_ROOT}/${newFile}")) {
+                                        continue
+                                    }
+                                    if (!sanityCheckItemCount(
+                                            "${LLM_ROOT}/${clusterDurationPath}",
+                                            "${LLM_ROOT}/${newFile}",
+                                            false)) {
+                                        continue
+                                    }
+                                    sh "mkdir -p \$(dirname ${LLM_ROOT}/${clusterDurationPath}) && cp ${LLM_ROOT}/${newFile} ${LLM_ROOT}/${clusterDurationPath}"
+                                    trackedPaths << clusterDurationPath
+                                }
+
+                                // Stage before diffing: `git diff --name-only` only compares
+                                // tracked paths against HEAD and misses untracked files, so a
+                                // brand-new per-cluster file (no prior baseline) would otherwise
+                                // be invisible and the pipeline would skip committing it.
+                                sh "cd ${LLM_ROOT} && git add ${trackedPaths.join(' ')}"
 
                                 def changeCount = sh(
-                                    script: "cd ${LLM_ROOT} && git diff --name-only ${DURATION_FILE_PATH} | wc -l",
+                                    script: "cd ${LLM_ROOT} && git diff --cached --name-only -- ${trackedPaths.join(' ')} | wc -l",
                                     returnStdout: true).trim()
                                 echo "Changed duration-file count: ${changeCount}"
                                 if (changeCount == "0") {
-                                    echo "Duration file already up to date on ${params.TARGET_BRANCH}; nothing to push."
+                                    echo "Duration files already up to date on ${params.TARGET_BRANCH}; nothing to push."
                                     return
                                 }
 
                                 sh """
                                     cd ${LLM_ROOT}
-                                    git add ${DURATION_FILE_PATH}
                                     git commit -s -m "[None][infra] Auto-update test durations from OpenSearch (last ${params.DAYS} days)"
                                 """
 
