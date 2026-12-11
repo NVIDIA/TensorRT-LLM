@@ -162,8 +162,8 @@ _M31_DSPARK_GEOMETRY = dict(
     hidden_size=6144, vocab_size=200064, num_key_value_heads=4, head_dim=128
 )
 _M31_DSPARK_TARGET_LAYERS = [3, 17, 31, 45, 59]
-# The attention-DP generation worker's sizes (DEP4 / DEP8 / DEP16).
-_M31_DEP_SIZES = (4, 8, 16)
+# The attention-DP generation worker's sizes (DEP4 / DEP8 / DEP16 / DEP32; at 32, 4 routed experts a rank).
+_M31_DEP_SIZES = (4, 8, 16, 32)
 
 
 def _rope_theta(text_config: Any) -> Any:
@@ -231,8 +231,8 @@ def _dep2ctx(m) -> bool:
 
 def _dep(m) -> bool:
     """The MiniMax-M3.1-Flash generation worker's DEP topology: one attention-DP group over every rank, with the routed
-    experts split over all of them by expert parallelism (DEP4 / DEP8 / DEP16). The DEP target checks the same at
-    construction."""
+    experts split over all of them by expert parallelism (DEP4 / DEP8 / DEP16 / DEP32). The DEP target checks the
+    same at construction."""
     return bool(
         m.enable_attention_dp
         and m.world_size in _M31_DEP_SIZES
@@ -516,7 +516,7 @@ def route(
             f", KV cache {kv_cache_quant_algo or 'bf16'}; the MiniMax-M3.1-Flash targets run on sm107 (Rubin) "
             "with 2, 4 or 8 ranks of tensor-parallel attention and experts, 2 ranks of tensor-parallel or "
             "attention-DP attention with EP2 experts (the context worker), or attention DP with expert "
-            "parallelism over 4, 8 or 16 ranks, with a standalone MiniMax DSpark drafter or no speculative "
+            "parallelism over 4, 8, 16 or 32 ranks, with a standalone MiniMax DSpark drafter or no speculative "
             "decoding, and an FP8 or NVFP4 KV cache"
         )
 

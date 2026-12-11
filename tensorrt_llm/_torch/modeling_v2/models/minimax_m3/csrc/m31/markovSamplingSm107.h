@@ -79,6 +79,10 @@ struct MarkovDrawArgs
     void* emb;
     int64_t rank;
     bool pdl;
+    //! DRAW_PACKED_PICK (wide draw with the fused pick and DRAW_PHILOX_SHARE; else ignored): one 64-bit winner word
+    //! per row, zero on entry and zero again after the draw; the Gumbel terms and the base logits run before the PDL
+    //! wait. Bit for bit the same outputs.
+    unsigned long long* packed{nullptr};
 };
 
 //! The proposals: q_k = softmax(biased[row, k] / T) into probs[slots[row], k, :vocab] for every row and position.

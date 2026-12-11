@@ -12,10 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import atexit
 import logging
 import os
+import queue
 import re
 import sys
+import threading
+import time
 from collections.abc import Mapping
 from typing import Dict, Optional
 
@@ -152,6 +156,173 @@ def _parse_module_levels(env_value: str) -> Dict[str, int]:
     return result
 
 
+# Queued by ``AsyncOutput.close``: the writer thread returns when it takes it.
+_ASYNC_OUTPUT_STOP = object()
+
+
+class AsyncOutput:
+    """Non-blocking line output for executor processes.
+
+    One rank of a multi-rank executor must never block on its stdout or
+    stderr: when the output relay stops draining (e.g. the single
+    ``srun --output`` relay of a many-rank job backs up) the pipe fills, the
+    next write blocks, and every peer rank waits for this one in its next
+    collective. Writes are cut into whole lines, put on one bounded FIFO
+    without blocking and written by one daemon thread, so lines of both
+    streams keep their order within the process. When the queue is full a
+    line is dropped and counted, and the writer reports the count once the
+    stream drains again. ``TRTLLM_LOG_ASYNC=0`` keeps the blocking output.
+    """
+
+    ENV_SWITCH = "TRTLLM_LOG_ASYNC"
+    DEFAULT_MAX_LINES = 8192
+    # A partial line longer than this is queued without waiting for its newline.
+    _MAX_PARTIAL = 1 << 16
+
+    def __init__(self, max_lines: int = DEFAULT_MAX_LINES):
+        self.max_lines = max(1, max_lines)
+        self.dropped = 0
+        self._reported = 0
+        self._partial = threading.local()
+        self._closed = False
+        self._start()
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=self._start_in_child)
+        atexit.register(self.drain, 5.0)
+
+    def _start_in_child(self):
+        if not self._closed:
+            self._start()
+
+    def _start(self):
+        # Also the fork child hook: the parent's writer thread does not exist there.
+        self._queue = queue.Queue(maxsize=self.max_lines)
+        self._partial = threading.local()
+        self._thread = threading.Thread(target=self._run, name="trtllm-async-output", daemon=True)
+        self._thread.start()
+
+    def put(self, stream, text: str) -> None:
+        """Queue ``text`` for ``stream`` without blocking; complete lines only, unless flushed."""
+        if not text:
+            return
+        buffers = getattr(self._partial, "buffers", None)
+        if buffers is None:
+            buffers = self._partial.buffers = {}
+        pending = buffers.pop(id(stream), (stream, ""))[1] + text
+        cut = pending.rfind("\n") + 1
+        if 0 < len(pending) - cut < self._MAX_PARTIAL:
+            buffers[id(stream)] = (stream, pending[cut:])
+            pending = pending[:cut]
+        if pending:
+            self._offer(stream, pending)
+
+    def flush_partial(self, stream=None) -> None:
+        """Queue the calling thread's unterminated text for ``stream`` (all streams when None); never blocks."""
+        buffers = getattr(self._partial, "buffers", None)
+        if not buffers:
+            return
+        keys = list(buffers) if stream is None else [id(stream)]
+        for key in keys:
+            if key in buffers:
+                target, pending = buffers.pop(key)
+                self._offer(target, pending)
+
+    def _offer(self, stream, text: str) -> None:
+        if self._closed:
+            self.dropped += text.count("\n") or 1
+            return
+        try:
+            self._queue.put_nowait((stream, text))
+        except queue.Full:
+            self.dropped += text.count("\n") or 1
+
+    def _run(self):
+        q = self._queue
+        stop = False
+        while not stop:
+            item = q.get()
+            touched = {}
+            batch = 1
+            try:
+                while True:
+                    if item is _ASYNC_OUTPUT_STOP:
+                        stop = True
+                        break
+                    stream, text = item
+                    touched[id(stream)] = stream
+                    stream.write(text)
+                    try:
+                        item = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    batch += 1
+                dropped = self.dropped
+                if dropped != self._reported and touched:
+                    stream.write(
+                        f"[TRT-LLM] [W] async output dropped {dropped - self._reported} lines "
+                        f"(total {dropped}): the output stream was not draining\n"
+                    )
+                    self._reported = dropped
+                for s in touched.values():
+                    s.flush()
+            except (OSError, ValueError):
+                # A closed or broken stream loses these lines, as a blocking write would; keep writing.
+                pass
+            finally:
+                for _ in range(batch):
+                    q.task_done()
+
+    def drain(self, timeout: float = 5.0) -> bool:
+        """Wait up to ``timeout`` s until every queued line is written (atexit, tests)."""
+        self.flush_partial()
+        deadline = time.monotonic() + timeout
+        while self._queue.unfinished_tasks:
+            if time.monotonic() >= deadline or not self._thread.is_alive():
+                return False
+            time.sleep(0.001)
+        return True
+
+    def close(self, timeout: float = 5.0) -> bool:
+        """Write out what is queued (up to ``timeout`` s), then stop and join the writer thread.
+
+        Lines put after ``close`` are dropped and counted. Returns whether every line was written and the writer
+        stopped; a writer blocked on a stalled stream is left behind (it is a daemon thread).
+        """
+        if self._closed:
+            return not self._thread.is_alive()
+        drained = self.drain(timeout)
+        self._closed = True
+        atexit.unregister(self.drain)
+        try:
+            self._queue.put(_ASYNC_OUTPUT_STOP, timeout=timeout)
+        except queue.Full:
+            return False
+        self._thread.join(timeout)
+        return drained and not self._thread.is_alive()
+
+
+class _AsyncStream:
+    """File-like proxy that sends text writes of ``stream`` through an ``AsyncOutput``."""
+
+    def __init__(self, stream, output: AsyncOutput):
+        self._target = stream
+        self._output = output
+
+    def write(self, text):
+        self._output.put(self._target, text)
+        return len(text)
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def flush(self):
+        self._output.flush_partial(self._target)
+
+    def __getattr__(self, name):
+        return getattr(self._target, name)
+
+
 class Singleton(type):
     _instances = {}
 
@@ -192,6 +363,9 @@ class Logger(metaclass=Singleton):
             logging.Formatter(fmt="[%(asctime)s] %(message)s", datefmt="%m/%d/%Y-%H:%M:%S")
         )
         self._logger.addHandler(handler)
+        self._handler = handler
+        self._async_output: Optional[AsyncOutput] = None
+        self._sync_streams = None
 
         # Parse per-module log level overrides.
         self._module_levels: Dict[str, int] = {}
@@ -250,7 +424,53 @@ class Logger(metaclass=Singleton):
         return msg_level >= self._global_numeric_level
 
     def set_rank(self, rank: int):
+        """Tag lines with ``rank``; a rank of a multi-rank executor also switches to non-blocking output."""
         self.rank = rank
+        self.enable_async_output()
+
+    def enable_async_output(self) -> Optional[AsyncOutput]:
+        """Route this logger, ``sys.stdout`` and ``sys.stderr`` through one ``AsyncOutput``.
+
+        Idempotent; returns None when ``TRTLLM_LOG_ASYNC=0`` keeps the blocking output.
+        """
+        if self._async_output is not None:
+            return self._async_output
+        if os.environ.get(AsyncOutput.ENV_SWITCH, "1") == "0":
+            return None
+        output = AsyncOutput()
+        proxies = {}
+
+        def proxy(stream):
+            if stream is None or isinstance(stream, _AsyncStream):
+                return stream
+            if id(stream) not in proxies:
+                proxies[id(stream)] = _AsyncStream(stream, output)
+            return proxies[id(stream)]
+
+        self._sync_streams = (self._handler.stream, sys.stdout, sys.stderr)
+        # Plain assignment: StreamHandler.setStream flushes the old stream, which may be the blocked one.
+        self._handler.stream = proxy(self._handler.stream)
+        sys.stdout = proxy(sys.stdout)
+        sys.stderr = proxy(sys.stderr)
+        self._async_output = output
+        self.info(f"Async output on: non-blocking stdout/stderr (max_lines={output.max_lines})")
+        return output
+
+    def disable_async_output(self, timeout: float = 5.0) -> None:
+        """Restore the blocking streams, write out what is queued (up to ``timeout`` s) and stop the writer."""
+        if self._async_output is None:
+            return
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, _AsyncStream):
+                stream.flush()
+        self._handler.stream, sys.stdout, sys.stderr = self._sync_streams
+        self._async_output.close(timeout)
+        self._async_output = None
+
+    @property
+    def async_output(self) -> Optional[AsyncOutput]:
+        """The active ``AsyncOutput`` (its ``dropped`` counts lost lines), or None."""
+        return self._async_output
 
     def _func_wrapper(self, severity):
         if severity == self.INTERNAL_ERROR:

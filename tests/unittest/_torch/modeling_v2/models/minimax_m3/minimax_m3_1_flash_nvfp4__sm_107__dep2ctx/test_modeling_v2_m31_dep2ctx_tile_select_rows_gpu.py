@@ -9,6 +9,12 @@ tile / wide boundaries (128 / 2600) up to the 5856-block bound, 1 / 4 KV heads, 
 pitches 0 and 1 mod 4 and a 4-byte base offset (the scalar staging path), random per-row counts (rows of one tile end
 apart). The built-in select ranks negative NaN above finite scores from 129 blocks (see the tp2ctx tile select test's
 strict xfail), so that comparison leaves negative NaN out there. Skipped off sm_107.
+
+On sm_107 the rows op runs the warp-per-row selects (TSEL_LEAN on 16-byte aligned rows of up to 12 register rungs,
+TSEL_KEYED otherwise and on wider rows), so the block counts also cover each rung's edges. TSEL_GKEY: the group-key
+select writes the rows op's table bit for bit (group keys built as the scorer writes them: per 8-block group, the
+smallest ordered key of the row's scored blocks). TSEL_SPLIT: the dep2ctx selector's per-launch-class split writes the
+one-launch table.
 """
 
 import pytest
@@ -115,7 +121,7 @@ def _same_selection_shape(a, b, nvb):
     return torch.equal((a >= 0).sum(dim=-1), (b >= 0).sum(dim=-1))
 
 
-@pytest.mark.parametrize("blocks", [128, 129, 5856])
+@pytest.mark.parametrize("blocks", [128, 129, 640, 1408, 1537, 3136, 5856])
 @pytest.mark.parametrize("rows", [1001])
 @pytest.mark.parametrize("heads", [4])
 @pytest.mark.parametrize("init_blocks,local_blocks", [(2, 3)])
@@ -155,3 +161,78 @@ def test_served_shapes_with_causal_counts(ctx_end, rows):
     assert (
         torch.equal(rows_out, tile) and torch.equal(routed, tile) and torch.equal(rows_out, builtin)
     )
+
+
+def _ordered_key(x):
+    b = x.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    return torch.where(b >= 0x80000000, b, (~b) & 0x7FFFFFFF)
+
+
+def _group_keys(s, nvb):
+    """[T, H, groups] int32: per 8-block group the smallest ordered key of the scored blocks (all but the last)."""
+    rows, heads, blocks = s.shape
+    groups = -(-blocks // 8)
+    k = _ordered_key(s)
+    scored = torch.arange(blocks, device="cuda").view(1, 1, blocks) < (nvb - 1).view(rows, 1, 1)
+    k = torch.where(scored, k, torch.full_like(k, 0xFFFFFFFF))
+    k = torch.nn.functional.pad(k, (0, groups * 8 - blocks), value=0xFFFFFFFF)
+    k = k.view(rows, heads, groups, 8).amin(-1)
+    return torch.where(k >= 0x80000000, k - (1 << 32), k).to(torch.int32).contiguous()
+
+
+@pytest.mark.parametrize("kind", ["random", "ties", "all_equal", "few_valid"])
+@pytest.mark.parametrize("rows,prefix", [(1024, 409600), (4096, 4080 * 128)])
+def test_gkey_select_equals_the_rows_select(kind, rows, prefix):
+    """TSEL_GKEY at init_blocks 0 / local_blocks 1 (the only form it serves), across the register-key bound (512
+    groups) and rows with more than 32 candidates at the lane bound."""
+    heads = 2
+    nvb = ((prefix + torch.arange(rows, device="cuda")) // 128 + 1).to(torch.int32)
+    blocks = int(nvb.max())
+    g = torch.Generator(device="cuda").manual_seed(rows + blocks)
+    s = torch.randn((rows, heads, blocks), generator=g, device="cuda")
+    if kind == "ties":
+        s = torch.round((s * 0.3 + torch.linspace(0, 4, blocks, device="cuda")) * 4) / 4
+    elif kind == "all_equal":
+        s = torch.ones_like(s)
+    elif kind == "few_valid":
+        s = s.masked_fill(torch.rand(s.shape, generator=g, device="cuda") < 0.998, float("-inf"))
+    s = s.contiguous()
+    view, kview = s.permute(1, 2, 0), _group_keys(s, nvb).permute(1, 2, 0)
+    ref = torch.empty((heads, rows, 16), dtype=torch.int32, device="cuda").permute(1, 0, 2)
+    family_ops().minimax_m31_select_prefill_tile_rows(view, nvb, ref, 0, 1)
+    out = torch.full((heads, rows, 16), -7, dtype=torch.int32, device="cuda").permute(1, 0, 2)
+    family_ops().minimax_m31_select_prefill_gkey_rows(view, kview, nvb, out, 0, 1)
+    assert torch.equal(out, ref), f"{kind}: {_diff(out, ref)}"
+
+
+def test_split_select_equals_the_one_launch_table():
+    """TSEL_SPLIT: requests in different launch classes (128 .. 2600 blocks; neighbouring rungs 640 / 1024 and
+    1280 / 1536 share a launch) select with one launch per run and write select_rows' table."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep2ctx import (  # noqa: E501
+        idx_scorer,
+    )
+
+    qo = [300, 257, 400, 260, 512, 280]
+    kv = [128 * 128, 640 * 128, 1024 * 128, 1280 * 128, 1536 * 128, 2600 * 128]
+    assert [r[2] for r in idx_scorer.split_runs(qo, kv, 2600)] == [128, 1024, 1536, 2600]
+    total, heads = sum(qo), 4
+    nvb = (
+        torch.cat(
+            [
+                torch.arange(k // 128 - q + 1, k // 128 + 1, dtype=torch.int32)
+                for q, k in zip(qo, kv)
+            ]
+        )
+        .clamp(min=1)
+        .cuda()
+    )
+    values = _values("ties", heads, 2600, total, 11, False)
+    view = _row_major(values, 0, 0)
+    ref = tile_select.select_rows(view, nvb, 0, 1)
+    idx_scorer._STATE["lens"] = (None, None, None, (qo, kv, None, None))
+    idx_scorer._STATE["gkey"] = None
+    try:
+        out = idx_scorer.select_split(tile_select, view, nvb, 0, 1)
+    finally:
+        idx_scorer._STATE.pop("lens", None)
+    assert torch.equal(out, ref), _diff(out, ref)

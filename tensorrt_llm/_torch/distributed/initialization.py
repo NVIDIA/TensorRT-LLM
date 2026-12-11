@@ -75,6 +75,10 @@ def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
     """
     if not dist.is_available() or dist.is_initialized():
         return
+    if ep_size == 1:
+        # A single-rank EP group fences locally and needs no process group, whatever the MPI world (a pipeline
+        # stage, a TEP rank).
+        return
     from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
 
     try:

@@ -34,9 +34,9 @@ namespace minimaxM31
 //! DEP_ROUTER_STOCK_BOUNDARY: the routing part of the boundary on the stock router's logits, bit for bit what
 //! noaux_tc_fp4_quantize_stage_out (+ stage_appended) writes into the live rows' first topk (+ 1) columns: the
 //! single-group noaux top-k ids and weights (the stock expert tier and weight form), -1 / 0 on pad-mask rows, and with
-//! appendedSlot >= 0 the slot / 1.0 in column topk. One warp per row; PDL: waits on its predecessor, then releases its
-//! dependents. The NVFP4 rows and the padded tail come from the boundary (on dep2ctx
-//! minimax_m31_ctx_boundary_normq_out).
+//! appendedSlot >= 0 the slot / 1.0 in column topk (routedPerRank > 0: routed id e written as e + e / routedPerRank).
+//! One warp per row; PDL: waits on its predecessor, then releases its dependents. The NVFP4 rows and the padded tail
+//! come from the boundary (on dep2ctx minimax_m31_ctx_boundary_normq_out).
 struct RouteStageParams
 {
     float const* logits;    // [numRows, logitStride] fp32
@@ -51,8 +51,19 @@ struct RouteStageParams
     int numExperts;
     int topk;
     int appendedSlot;
+    // B18 at EP > 1: each EP rank holds its routed experts plus one copy of the always-routed shared expert at the end
+    // of its range, so a routed id e becomes e + e / routedPerRank (routedPerRank = routed experts a rank) before it is
+    // written; pad-mask rows keep -1. 0: the ids are written as routed.
+    int routedPerRank = 0;
     double routedScalingFactor;
     bool fp32Weight;
+    // DEP2CTX_ROUTER_TERMS_FOLD: with terms == 2, logits is the router GEMM's term-major partial output
+    // [numRows, logitStride >= 2 * numExperts] (term t of expert j at t * numExperts + j); the kernel adds the two
+    // terms as the stock reduce does ((0 + t0) + t1 in fp32, round to nearest), routes from the sum and writes the sum
+    // to logitsOut [numRows, outStride] for any later reader. terms == 1: the stock behaviour (logitsOut unused).
+    int terms = 1;
+    float* logitsOut = nullptr;
+    int64_t outStride = 0;
 };
 
 cudaError_t invokeRouteStage(RouteStageParams const& params, bool pdl, cudaStream_t stream);

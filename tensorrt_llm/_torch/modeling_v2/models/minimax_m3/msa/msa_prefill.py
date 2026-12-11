@@ -225,6 +225,24 @@ def _k2q_lpt_parts():
 
 _K2Q_LPT_REUSE_LOGGED: list = []
 
+_TARGET_Q_CAP_LOGGED: list = []
+
+
+def _capped_target_q_per_cta(target_q_per_cta: int, qhead_per_kv: int, cap: int) -> int:
+    """The schedule model's ``target_q_per_cta``, at most ``cap`` queries (0: no cap) rounded up to the forward's
+    query-group granularity (128 // qhead_per_kv rows)."""
+    if cap <= 0 or target_q_per_cta <= cap:
+        return target_q_per_cta
+    group = max(1, 128 // max(1, int(qhead_per_kv)))
+    capped = min(int(target_q_per_cta), max(group, (cap + group - 1) // group * group))
+    if not _TARGET_Q_CAP_LOGGED:
+        _TARGET_Q_CAP_LOGGED.append(True)
+        logger.info(
+            f"[M3.1 prefill-fwd] K2Q_TARGET_Q_CAP taken: sparse-prefill work items capped at {capped} queries "
+            f"(schedule model {target_q_per_cta})"
+        )
+    return capped
+
 
 def _k2q_csr_with_schedule(
     sparse,
@@ -240,6 +258,7 @@ def _k2q_csr_with_schedule(
     qhead_per_kv: int,
     metadata,
     schedule_order: Optional[str] = None,
+    target_q_cap: int = 0,
 ) -> tuple:
     """sparse.build_k2q_csr(..., return_schedule=True), into buffers reused across layers.
 
@@ -255,6 +274,11 @@ def _k2q_csr_with_schedule(
     extension has it, else the build then the reorder) on the same workspace,
     whatever PREFILL_HOST_TRIMS says; a build without those parts takes
     build_k2q_csr(schedule_order="lpt") itself.
+
+    target_q_cap (the caller's per-layer opt-in, msa_k2q_target_q_cap; 0 = off): the most queries one work item (one
+    KV block of one KV head) holds, applied to the schedule model's balanced size. Smaller items split the hot blocks'
+    long query lists over more CTAs; every (query, block) partial and the combine are unchanged, so the output is the
+    same bytes.
     """
     from .msa_indexer import PREFILL_HOST_TRIMS
 
@@ -287,7 +311,7 @@ def _k2q_csr_with_schedule(
         )
     run, model, schedule_type = parts
     device = q2k.device
-    key = (device, head_kv, total_q, topk, total_rows, qhead_per_kv)
+    key = (device, head_kv, total_q, topk, total_rows, qhead_per_kv, target_q_cap)
     cached = getattr(metadata, "_msa_csr_workspace", None)
     if cached is None or cached[0] != key:
         target_q_per_cta = model.balanced_target_q_per_cta(
@@ -298,6 +322,7 @@ def _k2q_csr_with_schedule(
             qhead_per_kv=qhead_per_kv,
             device=device,
         )
+        target_q_per_cta = _capped_target_q_per_cta(target_q_per_cta, qhead_per_kv, target_q_cap)
         capacity = model.flat_schedule_capacity(
             total_rows=total_rows,
             total_q=total_q,
@@ -593,8 +618,9 @@ def _tp2ctx_counters_atexit() -> None:
 def _tp2ctx_e4m3x_ok():
     """None when TP2CTX_E4M3X may take an fp8-q call, else the skip reason.
 
-    TRTLLM_M31_DISABLE_TP2CTX_E4M3X=1 (read per call) keeps the CuTe-DSL fp8 forward. The loaded fork must be an E4M3X
-    build (its E4M3 path the exact DSL transcription), else the upstream Q8KV4 kernel would run: probed once.
+    The loaded fork must be an E4M3X build (its E4M3 path the exact DSL transcription), else the upstream Q8KV4 kernel
+    would run: probed once. That build runs every softmax exp2 on MUFU (same dtypes, not bitwise the DSL's polynomial
+    exp2).
     """
     import os
 
@@ -715,6 +741,9 @@ def _run_tp2ctx_bf16x(
     mxfp8=None,
     mxfp8_sink=None,
     drop_bf16=False,
+    total_k=None,
+    persist_band=None,
+    fp8_partials=False,
 ) -> None:
     """TP2CTX_BF16X: the BF16X forward into split partials + the installed combine (output_scale = v_global_scale).
 
@@ -743,6 +772,9 @@ def _run_tp2ctx_bf16x(
         v_global_scale=v_global_scale,
         out=out if write_in_place else None,
         workspace=_prefill_split_workspace(q.device),
+        total_k=total_k,
+        **({"persist_band": persist_band} if persist_band else {}),
+        **({"fp8_partials": True} if fp8_partials else {}),
         **({"o_fp8": mxfp8[0], "sf_out": mxfp8[1]} if mxfp8 is not None else {}),
         **({"write_bf16": False} if mxfp8 is not None and drop_bf16 else {}),
     )
@@ -768,6 +800,9 @@ def _run_tp2ctx_bf16x(
             v_global_scale,
             out,
             True,
+            total_k=total_k,
+            persist_band=persist_band,
+            fp8_partials=fp8_partials,
         )
         mxfp8_sink(
             out.view(out.shape[0], -1),
@@ -777,6 +812,137 @@ def _run_tp2ctx_bf16x(
         )
     elif mxfp8 is not None:
         mxfp8_sink(out.view(out.shape[0], -1), mxfp8[0].view(torch.float8_e4m3fn), mxfp8[1])
+
+
+_SPLITFREE_LOGGED: list = []
+
+
+def _try_splitfree_cold(
+    fork_run,
+    q,
+    k_paged,
+    v_paged,
+    scale_buffers,
+    kv_block_indexes,
+    metadata,
+    batch,
+    cu_q,
+    max_kv_len,
+    total_k_rows,
+    num_rows,
+    sm_scale,
+    k_global_scale,
+    v_global_scale,
+    out,
+    in_place,
+    mxfp8_sink,
+    fp8_partials,
+) -> bool:
+    """Run a cold chunk (every request's cached prefix within the bound) on the split-free forward of the E4M3X
+    FP8-partials build (no k2q, no partials, no combine); False leaves the call on the split path.
+
+    Taken only for a layer that opted in to FP8 partials (``fp8_partials``), with the E4M3X fork armed
+    (``fork_run``), E4M3 q, 128-token pages, 16 q heads per KV head, head dim 128 and a per-KV-head selection. Not
+    bitwise against the split path (merge order and softmax partition change; same operand dtypes). It writes ``out``
+    (bf16) and, through ``mxfp8_sink`` as the fork's combine does, the MXFP8 o_proj input; a sink that drops the bf16
+    copy gets ``materialize``, which writes ``out``.
+    """
+    bounds = getattr(
+        metadata,
+        "_msa_context_splitfree_bounds" if num_rows is not None else "_msa_splitfree_bounds",
+        None,
+    )
+    if not fp8_partials or bounds is None or fork_run is None or q.dtype != torch.float8_e4m3fn:
+        return False
+    from fmha_sm100_prefill_bf16x import interface as pbi
+    from fmha_sm100_prefill_bf16x import jit as pbj
+
+    max_prefix, blocks16 = bounds
+    if not pbi.splitfree_cold_selected(int(max_prefix), int(max_kv_len)):
+        return False
+    num_kv_heads = int(k_paged.shape[1])
+    if (
+        int(k_paged.shape[2]) != 128
+        or int(q.shape[2]) != 128
+        or int(q.shape[1]) != 16 * num_kv_heads
+        or kv_block_indexes.dim() != 3
+        or int(kv_block_indexes.shape[0]) != int(q.shape[0])
+        or int(kv_block_indexes.shape[1]) != num_kv_heads
+        or int(blocks16) <= 0
+    ):
+        return False
+    module = pbj._load_fp8p_extension(pbj._device_arch(q.device), True)
+    if module is None or not hasattr(module, "splitfree_run"):
+        return False
+    write_in_place = (
+        in_place
+        and out.dtype == torch.bfloat16
+        and out.is_contiguous()
+        and tuple(out.shape) == tuple(q.shape)
+        and not any(_overlaps(out, other) for other in (q, k_paged, v_paged))
+    )
+    target = (
+        out
+        if write_in_place
+        else torch.empty(tuple(q.shape), dtype=torch.bfloat16, device=q.device)
+    )
+    rows, width = int(q.shape[0]), int(q.shape[1]) * int(q.shape[2])
+    mxfp8 = None
+    if mxfp8_sink is not None and write_in_place and rows >= getattr(mxfp8_sink, "min_rows", 0):
+        allocate = getattr(mxfp8_sink, "allocate", None)
+        if allocate is not None:
+            mxfp8 = allocate(out.view(rows, width))
+        else:
+            mxfp8 = (
+                torch.empty((rows, width), dtype=torch.uint8, device=q.device),
+                torch.zeros(
+                    ((rows + 127) // 128 * 128 * width // 32,), dtype=torch.uint8, device=q.device
+                ),
+            )
+    drop_hook = getattr(mxfp8_sink, "drop_bf16", None)
+    drop_bf16 = mxfp8 is not None and drop_hook is not None and bool(drop_hook(out.view(rows, -1)))
+
+    def launch(bf16_out, fp8_pair):
+        pbi.run_splitfree_cold(
+            module,
+            q,
+            k_paged.view(torch.uint8),
+            v_paged.view(torch.uint8),
+            scale_buffers[:, 0].view(torch.uint8),
+            scale_buffers[:, 1].view(torch.uint8),
+            metadata.msa_block_table[:batch],
+            cu_q,
+            metadata.msa_seq_lens_cuda[:batch],
+            kv_block_indexes,
+            sm_scale,
+            k_global_scale,
+            v_global_scale,
+            blocks16=int(blocks16),
+            image_pages=int(total_k_rows),
+            out=bf16_out,
+            o_fp8=None if fp8_pair is None else fp8_pair[0].view(torch.uint8),
+            sf_out=None if fp8_pair is None else fp8_pair[1],
+        )
+
+    launch(None if drop_bf16 else target, mxfp8)
+    if not write_in_place:
+        out.copy_(target)
+    elif mxfp8 is not None and drop_bf16:
+        mxfp8_sink(
+            out.view(rows, -1),
+            mxfp8[0].view(torch.float8_e4m3fn),
+            mxfp8[1],
+            materialize=functools.partial(launch, target, None),
+        )
+    elif mxfp8 is not None:
+        mxfp8_sink(out.view(rows, -1), mxfp8[0].view(torch.float8_e4m3fn), mxfp8[1])
+    if not _SPLITFREE_LOGGED:
+        _SPLITFREE_LOGGED.append(True)
+        logger.info(
+            "[M3.1 prefill] PFATTN_SPLITFREE: cold chunk on the split-free forward "
+            f"(max prefix {int(max_prefix)}, {int(blocks16)} blocks of 16, mxfp8 {mxfp8 is not None})"
+        )
+    return True
 
 
 def run_msa_nvfp4_sparse_gqa(
@@ -796,6 +962,9 @@ def run_msa_nvfp4_sparse_gqa(
     schedule_order: Optional[str] = None,
     mxfp8_sink: Optional[Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]] = None,
     k2q_lpt_reuse: bool = False,
+    k2q_target_q_cap: int = 0,
+    persist_band: Optional[tuple] = None,
+    fp8_partials: bool = False,
 ) -> None:
     """Run sparse attention over M3's packed NVFP4 cache with the MSA CSR kernel.
 
@@ -815,6 +984,19 @@ def run_msa_nvfp4_sparse_gqa(
     k2q_lpt_reuse (an attention layer opts in with ``msa_k2q_lpt_reuse``): with schedule_order ``"lpt"`` and a build
     that takes it, the LPT build runs on the per-step reused CSR workspace (_k2q_csr_with_schedule) instead of
     build_k2q_csr's fresh buffers. Same kernels and arguments, so the same bytes.
+
+    k2q_target_q_cap (an attention layer opts in with ``msa_k2q_target_q_cap``): on that reused workspace, the work
+    item size cap of _k2q_csr_with_schedule (0 = the schedule model's size). The output is the same bytes.
+
+    persist_band (an attention layer opts in with ``msa_persist_band``, ``(row_bound, min_kv_ratio)``; None = the
+    forward's own floors): the E4M3X / BF16X fork's persistent forward takes calls from 12288 query rows up to
+    ``row_bound`` from a KV history of ``min_kv_ratio`` x their rows (jit.load_persist_extension). The persistent
+    forward's partials are byte-identical, so the output is too.
+
+    fp8_partials (an attention layer opts in with ``msa_prefill_fp8_partials``, decided at load): the E4M3X fork stores
+    its split partials as E4M3 with a per-row power-of-two scale and merges them with its own combine (about half the
+    partial bytes), and short cold chunks run its split-free forward (_try_splitfree_cold). Not bitwise against the
+    BF16 partials.
 
     mxfp8_sink (an attention layer opts in with ``msa_sparse_out_mxfp8_sink``; requires the in-place output): the MSA
     combine also writes the output as MXFP8 (E4M3 [rows, heads * dim] + swizzled 128x4 K32 UE8M0 scales, bitwise
@@ -867,6 +1049,29 @@ def run_msa_nvfp4_sparse_gqa(
     if topk != MSA_REQUIRED_TOPK:
         raise ValueError(f"MiniMax-M3 MSA NVFP4 requires topK={MSA_REQUIRED_TOPK}, got {topk}")
 
+    if fp8_partials and _try_splitfree_cold(
+        _tp2ctx_bf16x_run()[0],
+        q,
+        k_paged,
+        v_paged,
+        scale_buffers,
+        kv_block_indexes,
+        metadata,
+        batch,
+        cu_q,
+        max_kv_len,
+        total_k_rows,
+        num_rows,
+        sm_scale,
+        k_global_scale,
+        v_global_scale,
+        out,
+        in_place,
+        mxfp8_sink,
+        fp8_partials,
+    ):
+        return
+
     # A short pure-prefill step hands every layer the same identity selection (staged once per step by the
     # backend), so its k2q CSR worklist is layer-invariant: build it for the first layer and reuse it.
     identity = metadata._msa_prefill_identity
@@ -900,6 +1105,7 @@ def run_msa_nvfp4_sparse_gqa(
                 qhead_per_kv=int(q.shape[1]) // int(k_paged.shape[1]),
                 metadata=metadata,
                 schedule_order=schedule_order,
+                target_q_cap=k2q_target_q_cap if lpt_reuse else 0,
             )
         else:
             k2q_row_ptr, k2q_q_indices, schedule = sparse.build_k2q_csr(
@@ -1013,6 +1219,9 @@ def run_msa_nvfp4_sparse_gqa(
                 mxfp8=mxfp8,
                 mxfp8_sink=mxfp8_sink,
                 drop_bf16=drop_bf16,
+                total_k=total_k,
+                persist_band=persist_band,
+                fp8_partials=fp8_partials,
             )
             if q.dtype == torch.float8_e4m3fn:
                 _tp2ctx_e4m3x_count()
@@ -1205,6 +1414,9 @@ def run_msa_prefill_gqa(
             schedule_order=getattr(attn, "msa_k2q_schedule_order", None),
             mxfp8_sink=getattr(attn, "msa_sparse_out_mxfp8_sink", None),
             k2q_lpt_reuse=getattr(attn, "msa_k2q_lpt_reuse", False),
+            k2q_target_q_cap=getattr(attn, "msa_k2q_target_q_cap", 0),
+            persist_band=getattr(attn, "msa_persist_band", None),
+            fp8_partials=getattr(attn, "msa_prefill_fp8_partials", False),
         )
         return
 

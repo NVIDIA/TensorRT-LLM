@@ -112,6 +112,8 @@ class KvCacheConfigV2:
     avg_seq_len: Optional[int] = None
     block_reuse_config: BlockReuseConfig = field(default_factory=BlockReuseConfig)
     enable_swa_scratch_reuse: bool = False
+    # Mirrors KvCacheConfig.enable_disagg_completion_reservation; read by KVCacheManagerV2.__init__.
+    enable_disagg_completion_reservation: bool = False
     # V2 specific field
     max_util_for_resume: float = 0.95
     # Mirrors KvCacheConfig.kv_pool_rebalance_config in

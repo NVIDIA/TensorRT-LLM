@@ -21,12 +21,12 @@ ARM_IDENTITIES = {
     False: "trtllm.cutedsl.mega_moe.nvfp4",
     True: "trtllm.cutedsl.mega_moe_local.nvfp4",
 }
-DEP_SIZES = (4, 8, 16)
+DEP_SIZES = (4, 8, 16, 32)
 
 
 def is_dep(m: Any) -> bool:
     """The MiniMax-M3.1 DEP generation topology: one attention-DP group over every rank, with the routed experts
-    split over all of them by expert parallelism (DEP4 / DEP8 / DEP16)."""
+    split over all of them by expert parallelism (DEP4 / DEP8 / DEP16 / DEP32)."""
     return bool(
         m.enable_attention_dp
         and m.world_size in DEP_SIZES

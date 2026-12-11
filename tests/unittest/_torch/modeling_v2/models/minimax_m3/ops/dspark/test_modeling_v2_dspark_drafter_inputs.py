@@ -102,3 +102,133 @@ def test_inputs_in_a_cuda_graph():
     ref = _stock(embed, accepted, nacc, slots, ctx_len, 4096, None, 3, 4)
     torch.cuda.synchronize()
     assert _equal(ref, got)
+
+
+def _dsi():
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
+        dspark_drafter_inputs as dsi,
+    )
+
+    if dsi.bookkeep_op() is None:
+        pytest.skip("this build has no minimax_m31_dspark_drafter_inputs_bookkeep")
+    return dsi
+
+
+def _ctx_len_refresh():
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import spec_bookkeep
+
+    if not spec_bookkeep.available():
+        pytest.skip("this build has no minimax_m31_ctx_len_refresh")
+    return spec_bookkeep.ctx_len_refresh
+
+
+def _bk_case(n, nacc_dtype, pos_dtype, kv_dtype, seed, num_slots):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    kp1 = 8
+    accepted = torch.randint(0, VOCAB, (n, kp1), generator=g, device="cuda").int()
+    accepted[0, :] = -1
+    nacc = torch.randint(1, kp1 + 1, (n,), generator=g, device="cuda").to(nacc_dtype)
+    # few distinct slots on odd seeds: duplicate slots, where the last request naming a slot sets it
+    hi = num_slots if seed % 2 == 0 else 3
+    slots = torch.randint(0, hi, (n,), generator=g, device="cuda")
+    stored = torch.rand(num_slots, generator=g, device="cuda") < 0.6
+    ctx_len = torch.randint(0, 4096, (num_slots,), generator=g, device="cuda").long()
+    nct = seed % 3
+    pos = torch.randint(0, 5200, (nct + kp1 * n + 2,), generator=g, device="cuda").to(pos_dtype)
+    kv_lens = torch.randint(0, 1 << 20, (n + 3,), generator=g, device="cuda").to(kv_dtype)
+    kv_lens[-4] = torch.iinfo(kv_dtype).max  # wraps on the increment, as the in-place add does
+    seq_lens = torch.randint(0, 9, (n + 2,), generator=g, device="cuda").int()
+    return accepted, nacc, slots, stored, ctx_len, nct, pos, kv_lens, seq_lens
+
+
+def _separate(dsi, refresh, table, mask_row, case, n, max_ctx=5000):
+    """The launches the bookkeeping launch replaces, in their order: the KV-length rewind lines, the stored-context
+    length refresh op, the inputs op and the sequence-length fill."""
+    accepted, nacc, slots, stored, ctx_len, nct, pos, kv_lens, seq_lens = case
+    rewind = 1 - nacc
+    kv_lens[:n] += 1
+    refresh(ctx_len, stored, slots, pos, n, nct, 8, max_ctx, True)
+    out = dsi.drafter_inputs(accepted, nacc, slots, ctx_len, max_ctx, table, mask_row, 7, 8)
+    seq_lens[:n] = 8
+    return out, rewind
+
+
+def _fused(dsi, table, mask_row, case, n, rewind, max_ctx=5000):
+    accepted, nacc, slots, stored, ctx_len, nct, pos, kv_lens, seq_lens = case
+    return dsi.drafter_inputs_bookkeep(
+        accepted,
+        nacc,
+        slots,
+        ctx_len,
+        max_ctx,
+        table,
+        mask_row,
+        7,
+        8,
+        stored,
+        pos,
+        nct,
+        8,
+        max_ctx,
+        kv_lens=kv_lens,
+        rewind=rewind,
+        seq_lens=seq_lens,
+        seq_value=8,
+    )
+
+
+@pytest.mark.parametrize("n", [1, 8, 10, 33])
+@pytest.mark.parametrize(
+    "nacc_dtype,pos_dtype,kv_dtype",
+    [
+        (torch.int32, torch.int32, torch.int32),
+        (torch.int64, torch.int64, torch.int64),
+        (torch.int32, torch.int64, torch.int64),
+    ],
+)
+def test_bookkeep_launch_is_the_separate_launches_bit_for_bit(n, nacc_dtype, pos_dtype, kv_dtype):
+    dsi, refresh = _dsi(), _ctx_len_refresh()
+    g = torch.Generator(device="cuda").manual_seed(11)
+    table = torch.randn(VOCAB, HIDDEN, generator=g, device="cuda").bfloat16()
+    mask_row = table[MASK_ID]
+    for seed in range(6):
+        case_a = _bk_case(n, nacc_dtype, pos_dtype, kv_dtype, seed, SLOTS)
+        case_b = tuple(t.clone() if isinstance(t, torch.Tensor) else t for t in case_a)
+        ref, rewind_ref = _separate(dsi, refresh, table, mask_row, case_a, n)
+        rewind = torch.full((n + 4,), -7, dtype=nacc_dtype, device="cuda")
+        got = _fused(dsi, table, mask_row, case_b, n, rewind)
+        torch.cuda.synchronize()
+        assert got is not None and _equal(ref, got), (n, seed)
+        assert torch.equal(case_a[4], case_b[4]), ("ctx_len", n, seed)
+        assert torch.equal(case_a[7], case_b[7]), ("kv_lens", n, seed)
+        assert torch.equal(case_a[8], case_b[8]), ("seq_lens", n, seed)
+        assert torch.equal(rewind[:n], rewind_ref) and bool((rewind[n:] == -7).all())
+
+
+def test_bookkeep_launch_in_a_cuda_graph():
+    dsi, refresh = _dsi(), _ctx_len_refresh()
+    g = torch.Generator(device="cuda").manual_seed(12)
+    table = torch.randn(VOCAB, HIDDEN, generator=g, device="cuda").bfloat16()
+    mask_row = table[MASK_ID]
+    n = 10
+    case_b = _bk_case(n, torch.int32, torch.int32, torch.int32, 1, SLOTS)
+    rewind = torch.zeros(n, dtype=torch.int32, device="cuda")
+    _fused(dsi, table, mask_row, case_b, n, rewind)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(s):
+        with torch.cuda.graph(graph, stream=s):
+            got = _fused(dsi, table, mask_row, case_b, n, rewind)
+    torch.cuda.current_stream().wait_stream(s)
+    for seed in (4, 7):  # the captured context-token count (seed % 3 == 1)
+        new = _bk_case(n, torch.int32, torch.int32, torch.int32, seed, SLOTS)
+        for dst, src in zip(case_b, new):
+            if isinstance(dst, torch.Tensor):
+                dst.copy_(src)
+        case_a = tuple(t.clone() if isinstance(t, torch.Tensor) else t for t in case_b)
+        ref, rewind_ref = _separate(dsi, refresh, table, mask_row, case_a, n)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert _equal(ref, got) and torch.equal(rewind, rewind_ref)
+        assert all(torch.equal(case_a[i], case_b[i]) for i in (4, 7, 8))

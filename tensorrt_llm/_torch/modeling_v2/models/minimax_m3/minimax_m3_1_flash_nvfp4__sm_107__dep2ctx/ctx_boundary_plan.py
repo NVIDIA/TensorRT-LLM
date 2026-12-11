@@ -10,9 +10,10 @@ the per-block opt-in and to keep the resident CTAs the thread limit admits), row
 quads (rows ``m``, ``m + 32``, ``m + 64``, ``m + 96`` of a 128-row scale tile) so a quad's MXFP8 scales fill whole
 16-byte groups of the swizzled 128x4 layout. CBNQ_P2 (``ctxBoundaryNormQuantP2Sm107.cuh``) runs the same rows at
 ``hidden / 16`` threads with two 8-element chunks each (thread ``t``, half ``h`` = the one-chunk kernel's thread
-``t + hidden / 16 * h``), two CTAs per SM on sm_107, its ring ``P2_STAGES`` deep (3);
-:func:`launch_form` picks the form the launcher takes. The defaults: P2 at 3 stages, and the one-chunk ring at 3
-(deeper rings do not help).
+``t + hidden / 16 * h``), two CTAs per SM on sm_107, its ring ``P2_STAGES`` deep (3); CBNQ_PN runs the same kernel at
+three chunks per thread (``hidden / 24`` threads), three CTAs per SM, its ring ``PN_STAGES`` deep (2).
+:func:`launch_form` picks the form the launcher takes. The defaults: PN at 2 stages, then P2 at 3 stages, and the
+one-chunk ring at 3 (deeper rings do not help).
 The functions here mirror the C++ formulas one for one; the UT compares them with the op's launch shape and with the
 served layout (``get_sf_out_offset_128x4``).
 
@@ -101,6 +102,10 @@ P2_MAX_THREADS = 384
 P2_MIN_BLOCKS = 2
 P2_STAGES = 3  # kCbnqP2DefaultStages
 P2_STAGE_CHOICES = (3, 4)
+# CBNQ_PN: the P2 kernel at 3 chunks per thread (kCbnqPnChunks), its ring 2 deep (kCbnqPnStages), three CTAs per SM.
+PN_CHUNKS = 3
+PN_STAGES = 2
+PN_MIN_BLOCKS = P2_MIN_BLOCKS + 1
 WARP = 32
 
 
@@ -154,6 +159,24 @@ def p2_ctas_per_sm(
     return min(P2_MIN_BLOCKS, max_threads_per_sm // p2_block(hidden), smem_per_sm // per_cta)
 
 
+def pn_ctas_per_sm(
+    add: bool,
+    hidden: int,
+    max_threads_per_sm: int,
+    smem_per_sm: int,
+    static_smem: int = STATIC_SMEM_BOUND,
+    reserved_per_cta: int = RESERVED_SMEM_PER_CTA,
+) -> int:
+    """CBNQ_PN CTAs per SM: the launch bound (``PN_CHUNKS`` CTAs: registers), the thread limit and the rings' shared
+    memory."""
+    per_cta = smem_bytes(PN_STAGES, add, hidden) + static_smem + reserved_per_cta
+    return min(
+        PN_CHUNKS,
+        max_threads_per_sm // (hidden // (PN_CHUNKS * PACKED)),
+        smem_per_sm // per_cta,
+    )
+
+
 def launch_form(
     hidden: int,
     add: bool,
@@ -165,13 +188,21 @@ def launch_form(
     stages: int = L6_STAGES,
     p2_stages: int = P2_STAGES,
 ) -> Tuple[int, int, int]:
-    """``dispatch``: (chunks per thread, CTAs per SM, ring depth) of the launch. P2 at its requested depth, then at 3,
-    when it is enabled, serves the hidden size, the thread limit holds the one-chunk kernel below two CTAs per SM
+    """``dispatch``: (chunks per thread, CTAs per SM, ring depth) of the launch. CBNQ_PN first (where P2 applies, the
+    hidden size splits into whole warps per chunk and three PN CTAs fit an SM), then P2 at its requested depth, then
+    at 3, when it is enabled, serves the hidden size, the thread limit holds the one-chunk kernel below two CTAs per SM
     (sm_107), the ring fits the opt-in and two P2 CTAs fit an SM; else the one-chunk kernel at :func:`launch_stages`'s
     depth. The keyword arguments are the op's launch-choice arguments (:func:`launch_choice`, :func:`p2_choice`)."""
     enabled, requested_p2 = p2_choice(p2, p2_stages)
     thread_limited = max_threads_per_sm // (hidden // PACKED) < MIN_BLOCKS
     if enabled and p2_supported(hidden) and thread_limited:
+        if (
+            hidden % (256 * PN_CHUNKS) == 0
+            and smem_bytes(PN_STAGES, add, hidden) + STATIC_SMEM_BOUND <= smem_optin
+        ):
+            ctas = pn_ctas_per_sm(add, hidden, max_threads_per_sm, smem_per_sm)
+            if ctas >= PN_MIN_BLOCKS:
+                return PN_CHUNKS, ctas, PN_STAGES
         for s in dict.fromkeys((requested_p2, STAGES)):  # 3 is tried once
             if smem_bytes(s, add, hidden) + STATIC_SMEM_BOUND > smem_optin:
                 continue

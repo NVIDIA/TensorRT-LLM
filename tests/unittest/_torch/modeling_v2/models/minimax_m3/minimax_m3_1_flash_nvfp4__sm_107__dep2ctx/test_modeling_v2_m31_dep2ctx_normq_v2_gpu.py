@@ -11,9 +11,10 @@
   the norm: DEP2CTX_ROUTER_BF16S's staged call); with minimax_m31_route_stage on the router logits the
   whole stage equals noaux_tc_fp4_quantize_stage_out's.
 - residual None recomputes the norm of the summed rows bit for bit (the left-out norm's materialization).
-- The launch form equals the pure-Python plan's (ctx_boundary_plan.launch_form: CBNQ_P2's two 384-thread CTAs per SM
-  where the thread limit holds the 768-thread kernel to one (sm_107), else that kernel's CTAs per SM, and the ring
-  depth the per-block shared-memory opt-in allows).
+- The launch form equals the pure-Python plan's (ctx_boundary_plan.launch_form: CBNQ_PN's three 256-thread CTAs per
+  SM, else CBNQ_P2's two 384-thread CTAs, where the thread limit holds the 768-thread kernel to one (sm_107), else that
+  kernel's CTAs per SM, and the ring depth the per-block shared-memory opt-in allows). The served launch on sm_107 is
+  CBNQ_PN, so every equality above covers it.
 - DEP2CTX_TOPK_FOLD: minimax_m31_ctx_boundary_normq_topk equals megamoe_topk_reduce_shared_add followed by
   minimax_m31_ctx_boundary_normq bit for bit (new residual, norm, MXFP8, scales) at 1 .. 16384 rows, PDL on.
 - CBNQ_TOPK_DUAL: the fold's launch form equals the plan's (the dual-group kernel on sm_107, the fold's grid and
@@ -230,6 +231,78 @@ def test_staged_boundary_plus_route_stage_equals_the_fused_route_quant(rows, cap
     )
 
 
+@pytest.mark.parametrize("rows, cap", [(8000, 8192), (1000, 1024)])
+@pytest.mark.parametrize("write_norm, write_f32", [(True, False), (False, True)])
+def test_out_op_stage_form_without_mxfp8(rows, cap, write_norm, write_f32):
+    """B18: the stage form without q_out / sf_out (the shared expert runs inside the MegaMoE launch, so nothing reads
+    the MXFP8 copy) writes every other output bit for bit as the form with them, for the BF16-norm
+    (DEP2CTX_ROUTER_BF16S) and the FP32 flavors."""
+    x, r, w = _inputs(rows, "stress", rows + cap + 5 * write_f32)
+    gs = torch.tensor([GS], device="cuda")
+    outs = []
+    for mx in (True, False):
+        ids, wts, act_full, act, sf_full, act_sf = _stage(cap)
+        norm = torch.empty(rows, H, dtype=torch.bfloat16, device="cuda") if write_norm else None
+        f32 = torch.empty(rows, H, dtype=torch.float32, device="cuda") if write_f32 else None
+        q = torch.empty(rows, H, dtype=torch.float8_e4m3fn, device="cuda") if mx else None
+        sf_bytes = (rows + 127) // 128 * 128 * H // 32
+        sf = torch.empty(sf_bytes, dtype=torch.uint8, device="cuda") if mx else None
+        inter = x.clone()
+        _ops.minimax_m31_ctx_boundary_normq_out(
+            inter,
+            r,
+            w,
+            EPS,
+            norm,
+            q,
+            sf,
+            f32,
+            gs,
+            act[:rows],
+            act_sf[:rows],
+            ids,
+            wts[:, :TOPK],
+            TOPK,
+        )
+        torch.cuda.synchronize()
+        outs.append((inter, norm, f32, act_full, sf_full, ids, wts))
+    for a, b in zip(*outs):
+        if a is None:
+            assert b is None
+            continue
+        assert torch.equal(_u8(a), _u8(b))
+
+
+def test_route_stage_appends_the_shared_expert_per_rank():
+    """B18 under EP2: the route stage with appended_slot and routed_per_rank equals the plain route stage with each
+    routed id e written as e + e // routed_per_rank and the slot / 1.0 appended in column topk (pad rows: -1 / 0)."""
+    rows, per_rank, slot = 300, E // 2, E // 2
+    logits = torch.randn(
+        rows, E, device="cuda", generator=torch.Generator(device="cuda").manual_seed(11)
+    )
+    bias = 0.01 * torch.randn(
+        E, device="cuda", generator=torch.Generator(device="cuda").manual_seed(12)
+    )
+    pad = torch.zeros(rows, dtype=torch.uint8, device="cuda")
+    pad[rows - 7 :] = 1
+    ref_ids = torch.full((rows, TOPK), 9, dtype=torch.int32, device="cuda")
+    ref_wts = torch.full((rows, TOPK), 9.0, dtype=torch.float32, device="cuda")
+    _ops.minimax_m31_route_stage(logits, bias, pad, TOPK, RSF, -1, ref_ids, ref_wts, False)
+    ids = torch.full((rows, TOPK + 1), 9, dtype=torch.int32, device="cuda")
+    wts = torch.full((rows, TOPK + 1), 9.0, dtype=torch.float32, device="cuda")
+    _ops.minimax_m31_route_stage(
+        logits, bias, pad, TOPK, RSF, slot, ids, wts, False, routed_per_rank=per_rank
+    )
+    torch.cuda.synchronize()
+    live = ref_ids >= 0
+    want = torch.where(live, ref_ids + torch.div(ref_ids, per_rank, rounding_mode="floor"), ref_ids)
+    assert torch.equal(ids[:, :TOPK], want)
+    assert torch.equal(_u8(wts[:, :TOPK]), _u8(ref_wts))
+    assert bool((ids[: rows - 7, TOPK] == slot).all()) and bool(
+        (wts[: rows - 7, TOPK] == 1.0).all()
+    )
+
+
 @pytest.mark.parametrize("rows", [129, 8192])
 def test_materialize_recomputes_the_left_out_norm(rows):
     x, r, w = _inputs(rows, "stress", 900 + rows)
@@ -347,3 +420,52 @@ def test_topk_fold_bitwise_equals_reduce_then_boundary(rows, kind, pdl):
 
 
 # ---- the launch-choice arguments (CBNQ_P2 / CBNQ_2CTA / CBNQ_TOPK_DUAL kill switches, ring depths) ----------------
+
+
+# ---- the pending-entry slot (_NormqSlot) ----------------------------------------------------------------------------
+
+
+def _dep2ctx_modeling():
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep2ctx import (  # noqa: E501
+        modeling,
+    )
+
+    return modeling
+
+
+def test_normq_slot_has_every_member_the_target_calls():
+    # The B18 stage boundary called _NORMQ_SLOT.clear(), which the ported slot lacked: every DEP2 CTX server failed
+    # its first 16K warmup. Every _NORMQ_SLOT.<name> the module uses must exist on the slot.
+    import ast
+    import inspect
+
+    modeling = _dep2ctx_modeling()
+    used = {
+        node.attr
+        for node in ast.walk(ast.parse(inspect.getsource(modeling)))
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "_NORMQ_SLOT"
+    }
+    assert {"publish", "take", "clear"} <= used
+    slot = modeling._NormqSlot()
+    assert not [name for name in sorted(used) if not hasattr(slot, name)]
+
+
+@pytest.mark.parametrize("unwritten", [False, True])
+def test_normq_slot_clear_drops_the_pending_entry(unwritten):
+    modeling = _dep2ctx_modeling()
+    slot = modeling._NormqSlot()
+    x = torch.randn(4, 64, device="cuda", dtype=torch.bfloat16)
+    xq = torch.zeros(4, 64, device="cuda", dtype=torch.uint8)
+    xsf = torch.zeros(4, 2, device="cuda", dtype=torch.uint8)
+    calls = []
+    slot.publish(x, xq, xsf, materialize=(lambda: calls.append(1)) if unwritten else None)
+    slot.clear()
+    # An unwritten source is written once, as a replacing publish would; nothing is left for a reader.
+    assert calls == ([1] if unwritten else [])
+    assert slot.pending is None and slot.pending_materialize is None
+    assert slot.take(x) is None
+    assert calls == ([1] if unwritten else [])
+    slot.clear()  # clearing an empty slot is a no-op
+    assert slot.pending is None

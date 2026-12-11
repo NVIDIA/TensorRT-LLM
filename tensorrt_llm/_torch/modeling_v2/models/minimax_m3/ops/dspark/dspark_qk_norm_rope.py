@@ -32,14 +32,18 @@
 # would: page kv_indices[kv_indptr[b] + pos // PS], slot pos % PS, with b = batch_indices[row] and pos = positions[row].
 # The caller then skips that append launch; the cache bits are the same.
 #
-# The launch is the CUDA C++ op family_ops().minimax_m31_dspark_qk_norm_rope (kernels/minimaxM31/dsparkGlueSm107.cu,
+# The launch is the CUDA C++ op family_ops().minimax_m31_dspark_qk_norm_rope (csrc/m31/dsparkGlueSm107.cu,
 # No Triton; bit for bit the Triton kernel it replaced; PDL launch, 4 warps per CTA, vector loads when aligned,
 # else the same kernel with element loads). Where the op is not taken (not an sm_107 device, the op not built,
 # TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1) both entry points return None and the caller keeps the stock flashinfer path.
 
+import functools
+
 import torch
 
-# The family-level DSPARK_GLUE_CPP gate (kill switch, sm_107, op registered) and its engagement lines.
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
+
+# The family-level DSPARK_GLUE_CPP gate (sm_107, op registered) and its engagement lines.
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark.dspark_ctx_advance import (
     _glue_cpp_op,
     _glue_log,
@@ -109,10 +113,18 @@ def _launch(op, qkv, q_size, kv_size, q_norm, k_norm, positions, cos_sin_cache, 
     T = qkv.shape[0]
     q = torch.empty(T, q_size, dtype=torch.bfloat16, device=qkv.device)
     k = torch.empty(T, kv_size, dtype=torch.bfloat16, device=qkv.device)
-    if T == 0:
-        return q, k
-    _glue_log(_OP)
     cache, bidx, apos, kvi, kvp = append if append is not None else (None,) * 5
+    # DRAFT_KV_FP8: an FP8 cache gets E4M3 K / V from the same launch, which also writes an E4M3 copy of q for the
+    # FP8-query decode; the result is then (q, k, q_fp8).
+    q8 = (
+        torch.empty(T, q_size, dtype=torch.float8_e4m3fn, device=qkv.device)
+        if cache is not None and cache.dtype == torch.float8_e4m3fn
+        else None
+    )
+    if T == 0:
+        return (q, k) if q8 is None else (q, k, q8)
+    _glue_log(_OP)
+    extra = {} if q8 is None else {"q_fp8_out": q8}
     op(
         qkv,
         positions.contiguous(),
@@ -131,11 +143,23 @@ def _launch(op, qkv, q_size, kv_size, q_norm, k_norm, positions, cos_sin_cache, 
         kvi,
         kvp,
         True,
+        **extra,
     )
-    return q, k
+    return (q, k) if q8 is None else (q, k, q8)
 
 
 _INT = (torch.int32, torch.int64)
+
+
+@functools.lru_cache(maxsize=None)
+def _fp8_append_built() -> bool:
+    """Whether this build's op takes the DRAFT_KV_FP8 form (an FP8 cache + q_fp8_out); older builds keep the stock
+    append for an FP8 cache."""
+    op = getattr(family_ops(), _OP, None)
+    try:
+        return op is not None and any(a.name == "q_fp8_out" for a in op.default._schema.arguments)
+    except (AttributeError, RuntimeError):
+        return False
 
 
 def append_supported(
@@ -149,7 +173,7 @@ def append_supported(
     return (
         isinstance(c, torch.Tensor)
         and c.dim() == 5
-        and c.dtype == torch.bfloat16
+        and (c.dtype == torch.bfloat16 or (c.dtype == torch.float8_e4m3fn and _fp8_append_built()))
         and c.is_contiguous()
         and c.device == qkv.device
         and c.shape[1] == 2
@@ -170,7 +194,8 @@ def qk_norm_rope_append(qkv, q_size, kv_size, head_dim, q_norm, k_norm, position
     """``qk_norm_rope`` that also appends the rows' K / V into ``paged_kv_cache`` exactly as
     flashinfer.page.append_paged_kv_cache(k, v, append_batch_indices, append_positions, paged_kv_cache, kv_indices,
     kv_indptr, ..., kv_layout="HND") would (same bits); None (nothing computed or written) when either part is not
-    reproduced. The caller skips its append on a non-None return."""
+    reproduced. The caller skips its append on a non-None return. DRAFT_KV_FP8 (an FP8 E4M3 cache): K / V are stored
+    rounded to E4M3 (saturating, scale 1.0) and the return is (q, k, q_fp8), q_fp8 the E4M3 rounding of q."""
     if not qk_norm_rope_supported(qkv, q_size, kv_size, head_dim, q_norm, k_norm, positions, cos_sin_cache,
                                   is_neox):  # fmt: skip
         return None

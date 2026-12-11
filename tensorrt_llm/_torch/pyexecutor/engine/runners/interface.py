@@ -102,6 +102,10 @@ class ModelRunner(ABC):
     def wait_for_input_copy(self) -> None:
         """Wait before host input is reused, if the runner owns async copies."""
 
+    def input_copy_pending(self) -> bool:
+        """Whether ``wait_for_input_copy`` would block now (non-blocking query)."""
+        return False
+
 
 class ScheduledModelRunner(ModelRunner):
     """Execute scheduled requests with explicit runtime dependencies."""

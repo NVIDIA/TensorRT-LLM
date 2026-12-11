@@ -53,7 +53,57 @@ __device__ __forceinline__ void load4(__nv_bfloat16 const* p, float f[4])
     f[3] = fb.y;
 }
 
-__global__ void __launch_bounds__(kWarpsPerCta * 32) mergeLaterKeysKernel(DflashMergeParams p, float ln2, bool pdl)
+__device__ __forceinline__ float rcpApproxFtz(float v)
+{
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(v));
+    return r;
+}
+
+// Two fp32 -> two E4M3 (RN, satfinite); `lo` lands in the lower byte.
+__device__ __forceinline__ uint32_t e4m3x2(float lo, float hi)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint16_t r;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(hi), "f"(lo));
+    return r;
+#else
+    __trap();
+    return 0u;
+#endif
+}
+
+//! The MXFP8 form of the lane's 4 values (columns 4 lane .. 4 lane + 3 of head h of row r), as mxfp8_quantize: the
+//! K32 block's amax over its 8 lanes, UE8M0 = amax * rcp.approx(448) rounded toward +inf (satfinite), codes
+//! E4M3(x * rcp.approx(2^e)) (zero codes at e == 0). Lanes 0 / 8 / 16 / 24 hold the head's four scales; lane 0 stores
+//! them as one word. All 32 lanes call it.
+__device__ __forceinline__ void storeMxfp8Head(
+    float const x[4], DflashMergeMxfp8Out const& mx, int r, int h, int numHeads, int lane)
+{
+    float m = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+    uint32_t const bits = __float_as_uint(m * rcpApproxFtz(448.f));
+    int const ex = (bits >> 23) & 0xFF;
+    int const e = min(ex > 0 ? ex + ((bits & 0x7FFFFFu) != 0) : (bits > 0x400000u ? 1 : 0), 254);
+    float const inv = (e != 0 && m != 0.f) ? rcpApproxFtz(__uint_as_float(static_cast<uint32_t>(e) << 23)) : 0.f;
+    uint32_t const codes = e4m3x2(x[0] * inv, x[1] * inv) | (e4m3x2(x[2] * inv, x[3] * inv) << 16);
+    int64_t const width4 = static_cast<int64_t>(numHeads) * 32; // words per E4M3 row
+    mx.q[r * width4 + h * 32 + lane] = codes;
+    uint32_t const s1 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(e), 8);
+    uint32_t const s2 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(e), 16);
+    uint32_t const s3 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(e), 24);
+    if (lane == 0)
+    {
+        int64_t const word = static_cast<int64_t>(r / 128) * (numHeads * 128) + h * 128 + (r % 32) * 4 + (r % 128) / 32;
+        mx.sfWords[word] = static_cast<uint32_t>(e) | (s1 << 8) | (s2 << 16) | (s3 << 24);
+    }
+}
+
+template <bool kMx>
+__global__ void __launch_bounds__(kWarpsPerCta * 32)
+    mergeLaterKeysKernel(DflashMergeParams p, DflashMergeMxfp8Out mx, float ln2, bool pdl)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     if (pdl)
@@ -72,9 +122,10 @@ __global__ void __launch_bounds__(kWarpsPerCta * 32) mergeLaterKeysKernel(Dflash
         int const j = r - b * p.blk;
         int const hk = h / p.group;
         int const kEnd = p.windowRight >= 0 ? min(p.blk - 1, j + p.windowRight) : p.blk - 1;
+        int const d0 = lane * 4;
+        float merged[4];
         if (j + 1 <= kEnd)
         {
-            int const d0 = lane * 4;
             float q[4];
             load4(p.query + b * p.qB + j * p.qT + h * p.qH + d0, q);
             float logit[kDflashMergeMaxBlock];
@@ -125,6 +176,34 @@ __global__ void __launch_bounds__(kWarpsPerCta * 32) mergeLaterKeysKernel(Dflash
             raw.x = *reinterpret_cast<uint32_t const*>(&lo);
             raw.y = *reinterpret_cast<uint32_t const*>(&hi);
             *reinterpret_cast<uint2*>(o) = raw;
+            if constexpr (kMx)
+            {
+                merged[0] = __low2float(lo);
+                merged[1] = __high2float(lo);
+                merged[2] = __low2float(hi);
+                merged[3] = __high2float(hi);
+            }
+        }
+        else if constexpr (kMx)
+        {
+            // No later key: the row keeps its output, quantized as it is.
+            load4(p.out + r * p.outRow + h * p.outHead + d0, merged);
+        }
+        if constexpr (kMx)
+        {
+            storeMxfp8Head(merged, mx, r, h, p.numHeads, lane);
+            // The scale words of the rows padding B * blk to a multiple of 128: warp (r, h) zeroes head h's word of
+            // rows rows + r, rows + r + rows, ... below the padded count.
+            int const padded = (rows + 127) / 128 * 128;
+            if (lane == 0)
+            {
+                for (int pr = rows + r; pr < padded; pr += rows)
+                {
+                    int64_t const word = static_cast<int64_t>(pr / 128) * (p.numHeads * 128) + h * 128 + (pr % 32) * 4
+                        + (pr % 128) / 32;
+                    mx.sfWords[word] = 0u;
+                }
+            }
         }
     }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -158,7 +237,34 @@ cudaError_t invokeDflashMergeLaterKeys(DflashMergeParams const& params, bool pdl
     cfg.attrs = attr;
     cfg.numAttrs = 1;
     float const ln2 = static_cast<float>(std::log(2.0));
-    return cudaLaunchKernelEx(&cfg, mergeLaterKeysKernel, params, ln2, pdl);
+    return cudaLaunchKernelEx(&cfg, mergeLaterKeysKernel<false>, params, DflashMergeMxfp8Out{}, ln2, pdl);
+}
+
+cudaError_t invokeDflashMergeLaterKeysMxfp8(
+    DflashMergeParams const& params, DflashMergeMxfp8Out const& mx, bool pdl, cudaStream_t stream)
+{
+    if (params.blk > kDflashMergeMaxBlock || params.group <= 0 || mx.q == nullptr || mx.sfWords == nullptr
+        || params.outHead != kDflashMergeHeadDim
+        || params.outRow != static_cast<int64_t>(params.numHeads) * kDflashMergeHeadDim)
+    {
+        return cudaErrorInvalidValue;
+    }
+    int64_t const warps = static_cast<int64_t>(params.B) * params.blk * params.numHeads;
+    if (warps <= 0)
+    {
+        return cudaSuccess;
+    }
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(static_cast<unsigned>((warps + kWarpsPerCta - 1) / kWarpsPerCta));
+    cfg.blockDim = dim3(kWarpsPerCta * 32);
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    float const ln2 = static_cast<float>(std::log(2.0));
+    return cudaLaunchKernelEx(&cfg, mergeLaterKeysKernel<true>, params, mx, ln2, pdl);
 }
 
 } // namespace minimaxM31

@@ -24,6 +24,16 @@
 // Per-block math follows the Triton producer: NVFP4 K/V dequantized to FP16 (exact), FP8 q widened to FP16, QK and
 // PV on FP16 tensor cores with FP32 accumulation, log2-domain softmax with either the linear denominator or the
 // log-domain recurrence.
+//
+// Merge overlap (4 KV heads, log-domain softmax, MXFP8 hand-off, no pre-wait staging): the merge grid triggers its
+// dependents right after its grid dependency wait, as LC2's cluster grid does, so the next kernel (o_proj, launched
+// with PDL) launches and runs its pre-wait prologue while the merge runs. The dependents still wait for the merge grid,
+// and so for grid 1, to complete; the values are unchanged.
+
+// Slim instance: when grid 1 needs more than one wave at the stock instance's CTAs per SM but fits one wave at 5 (16
+// rows at 4 KV heads on 212 SMs: 1,024 CTAs against 848 and 1,060 slots), the slim instance runs: the probabilities
+// overlay the query tile (q is dead after QK; 39.5 KB of shared memory) and the kernel asks for 5 CTAs per SM (at most
+// 96 registers per thread). Same arithmetic, bitwise the stock instance. 4 KV heads only.
 
 #include "minimax_m3/csrc/m3/sm107Tp2SparseDecodeLc2Split.h"
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
@@ -34,6 +44,7 @@
 #include <cuda_runtime.h>
 
 #include <mutex>
+#include <type_traits>
 #include <unordered_set>
 
 TRTLLM_MV2_NAMESPACE_BEGIN
@@ -64,6 +75,24 @@ struct Smem
     float rowm[kHeads];
     float rowl[kHeads];
 };
+
+// Slim instance: the same members with ps over qs.
+struct SmemSlim
+{
+    union
+    {
+        __half qs[kHeads * kPitch];
+        __half ps[kHeads * kPitch];
+    };
+
+    __half vs[kPage * kPitch];
+    float red[4][kHeads];
+    float rowm[kHeads];
+    float rowl[kHeads];
+};
+
+template <bool SLIM>
+using SmemOf = std::conditional_t<SLIM, SmemSlim, Smem>;
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 __device__ __forceinline__ uint32_t smem_u32(void const* p)
@@ -178,19 +207,18 @@ __device__ __forceinline__ void dequant_row(__half* dst, uint8_t const* packed, 
 }
 #endif // defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 
-template <bool PREWAIT>
+template <bool PREWAIT, bool SLIM = false>
 constexpr size_t smemBytes()
 {
-    return PREWAIT ? sizeof(Smem) + kBtCap * sizeof(int) : sizeof(Smem);
+    return PREWAIT ? sizeof(SmemOf<SLIM>) + kBtCap * sizeof(int) : sizeof(SmemOf<SLIM>);
 }
 
-template <bool LINEAR, bool MXFP8, bool EARLY, bool PREWAIT>
-__global__ void __launch_bounds__(kThreads)
-    m3_lcs_attn_kernel(__grid_constant__ Params const p, float* const s_part, float* const s_lse)
+template <bool LINEAR, bool MXFP8, bool EARLY, bool PREWAIT, bool SLIM>
+__device__ __forceinline__ void lcs_attn_body(Params const& p, float* const s_part, float* const s_lse)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
     extern __shared__ __align__(128) uint8_t smem_raw[];
-    Smem& s = *reinterpret_cast<Smem*>(smem_raw);
+    SmemOf<SLIM>& s = *reinterpret_cast<SmemOf<SLIM>*>(smem_raw);
     int const tid = threadIdx.x;
     int const lane = tid & 31;
     int const warp = tid >> 5;
@@ -200,8 +228,10 @@ __global__ void __launch_bounds__(kThreads)
     rank = blockIdx.x % kTopk; // LC2-split: no cluster; slot = the CTA's position in its 16
 
     // Pre-wait read contract: inputs that do not depend on the top-16 table or q are read before the grid dependency.
-    // - seq_lens: written inside the step's graph by msa_kv_update (the KV-length correction). That kernel is a plain
-    //   launch, not a programmatic dependent, so it has completed before any later kernel of the step starts.
+    // - seq_lens: with PDL this grid can start once the kernel launched right ahead of it has triggered (or its CTAs
+    //   have exited), before that kernel's writes are guaranteed visible, so the lengths must be complete before that
+    //   kernel starts. The step's lengths are written before the forward (msa_kv_update); the DEP decode hook launches
+    //   this grid plainly in the call that has just written its padded copy (lc2_decode.py).
     // - the query rows are NOT read here: on identity-selection steps no kernel that waits before triggering sits
     //   between the producer and this grid, so they are read after the griddepcontrol.wait below.
     int const req = tok / p.dql;
@@ -211,8 +241,9 @@ __global__ void __launch_bounds__(kThreads)
     int const nblocks = (kv_len + kPage - 1) / kPage;
     int const real_topk = min(kTopk, nblocks);
 
-    // PREWAIT: the request's block-table row (written before the graph runs) is staged before the grid dependency.
-    int* const s_bt = reinterpret_cast<int*>(smem_raw + sizeof(Smem));
+    // PREWAIT: the request's block-table row (written before the graph runs) is staged before the grid dependency,
+    // past this instance's own members (smemBytes).
+    int* const s_bt = reinterpret_cast<int*>(smem_raw + sizeof(SmemOf<SLIM>));
     bool bt_smem = false;
     if constexpr (PREWAIT)
     {
@@ -484,11 +515,38 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 template <bool LINEAR, bool MXFP8, bool EARLY, bool PREWAIT>
+__global__ void __launch_bounds__(kThreads)
+    m3_lcs_attn_kernel(__grid_constant__ Params const p, float* const s_part, float* const s_lse)
+{
+    lcs_attn_body<LINEAR, MXFP8, EARLY, PREWAIT, false>(p, s_part, s_lse);
+}
+
+template <bool LINEAR, bool MXFP8, bool EARLY, bool PREWAIT>
+__global__ void __launch_bounds__(kThreads, 5)
+    m3_lcs_attn_slim_kernel(__grid_constant__ Params const p, float* const s_part, float* const s_lse)
+{
+    lcs_attn_body<LINEAR, MXFP8, EARLY, PREWAIT, true>(p, s_part, s_lse);
+}
+
+template <bool LINEAR, bool MXFP8, bool EARLY, bool PREWAIT, bool SLIM>
+constexpr auto kernelOf()
+{
+    if constexpr (SLIM)
+    {
+        return m3_lcs_attn_slim_kernel<LINEAR, MXFP8, EARLY, PREWAIT>;
+    }
+    else
+    {
+        return m3_lcs_attn_kernel<LINEAR, MXFP8, EARLY, PREWAIT>;
+    }
+}
+
+template <bool LINEAR, bool MXFP8, bool EARLY, bool PREWAIT, bool SLIM = false>
 cudaError_t configure()
 {
-    auto kernel = m3_lcs_attn_kernel<LINEAR, MXFP8, EARLY, PREWAIT>;
+    auto kernel = kernelOf<LINEAR, MXFP8, EARLY, PREWAIT, SLIM>();
     cudaError_t err = cudaFuncSetAttribute(
-        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smemBytes<PREWAIT>()));
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smemBytes<PREWAIT, SLIM>()));
     if (err != cudaSuccess)
     {
         return err;
@@ -496,7 +554,7 @@ cudaError_t configure()
     return cudaSuccess;
 }
 
-template <bool LINEAR, bool MXFP8, bool EARLY, bool PREWAIT>
+template <bool LINEAR, bool MXFP8, bool EARLY, bool PREWAIT, bool SLIM = false>
 cudaError_t launch(Params const& prm, int num_tokens, bool use_pdl, float* part, float* lse, cudaStream_t stream)
 {
     // Kernel attributes are set once per process, on the first launch (outside CUDA-graph capture: warmup runs
@@ -513,7 +571,7 @@ cudaError_t launch(Params const& prm, int num_tokens, bool use_pdl, float* part,
         std::lock_guard<std::mutex> lock(configMutex);
         if (configuredDevices.count(device) == 0)
         {
-            cudaError_t const configured = configure<LINEAR, MXFP8, EARLY, PREWAIT>();
+            cudaError_t const configured = configure<LINEAR, MXFP8, EARLY, PREWAIT, SLIM>();
             if (configured != cudaSuccess)
             {
                 return configured;
@@ -521,11 +579,11 @@ cudaError_t launch(Params const& prm, int num_tokens, bool use_pdl, float* part,
             configuredDevices.insert(device);
         }
     }
-    auto kernel = m3_lcs_attn_kernel<LINEAR, MXFP8, EARLY, PREWAIT>;
+    auto kernel = kernelOf<LINEAR, MXFP8, EARLY, PREWAIT, SLIM>();
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(num_tokens * kTopk, prm.num_kv_heads);
     cfg.blockDim = dim3(kThreads);
-    cfg.dynamicSmemBytes = smemBytes<PREWAIT>();
+    cfg.dynamicSmemBytes = smemBytes<PREWAIT, SLIM>();
     cfg.stream = stream;
     cudaLaunchAttribute attrs[2];
     attrs[0].id = cudaLaunchAttributeClusterDimension;
@@ -539,7 +597,7 @@ cudaError_t launch(Params const& prm, int num_tokens, bool use_pdl, float* part,
     return cudaLaunchKernelEx(&cfg, kernel, prm, part, lse);
 }
 
-template <bool MXFP8>
+template <bool MXFP8, bool EARLY = false>
 __global__ void __launch_bounds__(kHeads * 32)
     m3_lcs_merge_kernel(__grid_constant__ Params const p, float const* const s_part, float const* const s_lse)
 {
@@ -552,6 +610,11 @@ __global__ void __launch_bounds__(kHeads * 32)
     int const h = threadIdx.x >> 5;
     int const lane = threadIdx.x & 31;
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    if constexpr (EARLY)
+    {
+        // Merge overlap: the dependents may launch now; they read this grid's outputs after their own wait.
+        asm volatile("griddepcontrol.launch_dependents;");
+    }
     int64_t const hs = ((static_cast<int64_t>(tok) * p.num_kv_heads + kvh) * kHeads + h) * kTopk;
     float const lse_c = lane < kTopk ? s_lse[hs + lane] : kNegInf;
     float lse_max = kNegInf;
@@ -623,7 +686,71 @@ __global__ void __launch_bounds__(kHeads * 32)
 #endif
 }
 
-template <bool MXFP8>
+// CTAs per SM of the stock (cluster-free, MXFP8, log-domain) grid-1 instance and of its slim instance on the current
+// device, once per device; {0, 0} when the query fails (the stock instance runs).
+struct SlimFit
+{
+    int sms = 0;
+    int stock = 0;
+    int slim = 0;
+};
+
+SlimFit slimFitOf(int device)
+{
+    constexpr int kMaxDevices = 64;
+    static SlimFit fits[kMaxDevices];
+    static bool known[kMaxDevices] = {};
+    if (device < 0 || device >= kMaxDevices)
+    {
+        return {};
+    }
+    if (!known[device])
+    {
+        SlimFit f;
+        if (configure<false, true, false, false, false>() == cudaSuccess
+            && configure<false, true, false, false, true>() == cudaSuccess
+            && cudaDeviceGetAttribute(&f.sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess
+            && cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                   &f.stock, kernelOf<false, true, false, false, false>(), kThreads, smemBytes<false, false>())
+                == cudaSuccess
+            && cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                   &f.slim, kernelOf<false, true, false, false, true>(), kThreads, smemBytes<false, true>())
+                == cudaSuccess)
+        {
+            fits[device] = f;
+        }
+        known[device] = true;
+    }
+    return fits[device];
+}
+
+// Slim instance: the slim instance takes grid 1 when it turns a grid of more than one wave into one wave.
+bool useSlim(Params const& prm, int num_tokens)
+{
+    if (prm.num_kv_heads != 4)
+    {
+        return false;
+    }
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess)
+    {
+        return false;
+    }
+    SlimFit const f = slimFitOf(device);
+    long long const ctas = static_cast<long long>(num_tokens) * kTopk * prm.num_kv_heads;
+    return f.slim > f.stock && ctas > static_cast<long long>(f.stock) * f.sms
+        && ctas <= static_cast<long long>(f.slim) * f.sms;
+}
+
+template <bool LINEAR, bool MXFP8>
+cudaError_t launchGrid1(Params const& prm, int num_tokens, bool use_pdl, float* part, float* lse, cudaStream_t stream)
+{
+    return useSlim(prm, num_tokens)
+        ? launch<LINEAR, MXFP8, false, false, true>(prm, num_tokens, use_pdl, part, lse, stream)
+        : launch<LINEAR, MXFP8, false, false, false>(prm, num_tokens, use_pdl, part, lse, stream);
+}
+
+template <bool MXFP8, bool EARLY>
 cudaError_t launchMerge(
     Params const& prm, int num_tokens, bool use_pdl, float const* part, float const* lse, cudaStream_t stream)
 {
@@ -636,7 +763,14 @@ cudaError_t launchMerge(
     attrs[0].val.programmaticStreamSerializationAllowed = use_pdl ? 1 : 0;
     cfg.attrs = attrs;
     cfg.numAttrs = 1;
-    return cudaLaunchKernelEx(&cfg, m3_lcs_merge_kernel<MXFP8>, prm, part, lse);
+    return cudaLaunchKernelEx(&cfg, m3_lcs_merge_kernel<MXFP8, EARLY>, prm, part, lse);
+}
+
+// Merge overlap: the early trigger at 4 KV heads on the served instance (log-domain softmax, MXFP8 hand-off,
+// no pre-wait staging); every other call triggers at the merge grid's end.
+bool mergeEarly(Params const& prm, bool linear, bool mxfp8, bool prewait)
+{
+    return prm.num_kv_heads == 4 && !linear && mxfp8 && !prewait;
 }
 
 } // namespace
@@ -669,18 +803,22 @@ cudaError_t invokeMinimaxM3Sm107Tp2SparseDecodeLcSplit(MinimaxM3Sm107Tp2SparseDe
     }
     else
     {
-        err = linearSoftmax
-            ? (mxfp8 ? launch<true, true, false, false>(params, numTokens, usePdl, part, lse, stream)
-                     : launch<true, false, false, false>(params, numTokens, usePdl, part, lse, stream))
-            : (mxfp8 ? launch<false, true, false, false>(params, numTokens, usePdl, part, lse, stream)
-                     : launch<false, false, false, false>(params, numTokens, usePdl, part, lse, stream));
+        err = linearSoftmax ? (mxfp8 ? launchGrid1<true, true>(params, numTokens, usePdl, part, lse, stream)
+                                     : launchGrid1<true, false>(params, numTokens, usePdl, part, lse, stream))
+                            : (mxfp8 ? launchGrid1<false, true>(params, numTokens, usePdl, part, lse, stream)
+                                     : launchGrid1<false, false>(params, numTokens, usePdl, part, lse, stream));
     }
     if (err != cudaSuccess)
     {
         return err;
     }
-    return mxfp8 ? launchMerge<true>(params, numTokens, usePdl, part, lse, stream)
-                 : launchMerge<false>(params, numTokens, usePdl, part, lse, stream);
+    if (!mxfp8)
+    {
+        return launchMerge<false, false>(params, numTokens, usePdl, part, lse, stream);
+    }
+    return mergeEarly(params, linearSoftmax, mxfp8, prewait)
+        ? launchMerge<true, true>(params, numTokens, usePdl, part, lse, stream)
+        : launchMerge<true, false>(params, numTokens, usePdl, part, lse, stream);
 }
 
 } // namespace kernels

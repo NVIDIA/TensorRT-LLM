@@ -12,8 +12,14 @@ both bitwise the stock path:
 * form (b), ``megamoe_topk_reduce_add_rmsnorm``: form (a) and then ``flashinfer_fused_add_rmsnorm`` with the next
   layer's input norm, in one launch. A layer takes it only where ``RMSNorm.forward`` runs FlashInfer's fused add +
   RMSNorm (``norm_decline_reason``) and ``megamoe_topk_reduce_add_rmsnorm_matches_flashinfer`` finds the FlashInfer
-  kernel form (b) copies; never on a layer Eagle3 captures. Where that norm is a DEP_NORM_MXFP8 site
-  (``norm_mxfp8``), form (b) also writes the next qkv_proj's MXFP8 hand-off.
+  kernel form (b) copies. Where that norm is a DEP_NORM_MXFP8 site (``norm_mxfp8``), form (b) also writes the next
+  qkv_proj's MXFP8 hand-off.
+
+DEP_TAIL_CAPTURE (exact): a layer the DFlash / DSpark drafter captures this step takes form (b) too, and the kernel also
+stores the new residual rows into the layer's slice of the capture buffer. Both capture ``hidden_states + residual`` in
+BF16 into rows ``[0, M)`` of the layer's column slice, which is the new residual bit for bit, so the capture layer's
+separate add, slice copy and boundary norm launches go away. A capture the kernel cannot serve (another
+speculative-decoding metadata, a capture buffer of another layout or dtype) runs the built-in ``forward_MoE``.
 
 A launch the backend does not defer (a bucket without the deferred kernel, a chunked forward) returns the reduced rows,
 and the layer runs the stock add and norm. ``_moe_forward`` is ``MiniMaxM3MoE.forward``'s attention-DP branch with the
@@ -23,8 +29,7 @@ A deferred launch is another kernel class, and once a CUDA graph captured a laun
 the captured class. So whether a launch defers may not change from step to step, and the install declines where it
 would (``config_decline_reason``).
 
-``TRTLLM_M31_DISABLE_DEP_TAIL=1`` installs nothing; ``TRTLLM_M31_DISABLE_DEP_TAIL_NORM=1`` keeps every layer on form
-(a). The backend's ``TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_TAIL=1`` declines every request. Read at import.
+The backend's ``TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_TAIL=1`` declines every request.
 """
 
 from __future__ import annotations
@@ -44,11 +49,10 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.utils import EventType
 from tensorrt_llm.logger import logger
 
+from ..kernels.megamoe.fork.megamoe_local_plan import SHARED_SERIAL_DISABLE_ENV
 from ..ops.moe.megamoe_local.local_impl import MegaMoEDeferredTopkReduce
-from ..ops.moe.megamoe_local.local_plan import SHARED_SERIAL_DISABLE_ENV
 from . import norm_mxfp8 as _norm_mxfp8
 from . import se_side as _se_side
-from .m31_switches import m31_disabled
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -107,9 +111,6 @@ def _routed_beside_shared_expert(moe, hidden_states, max_rows, compute_experts, 
     return compute_experts(router_logits), shared_output
 
 
-DEP_TAIL = not m31_disabled("DEP_TAIL")
-DEP_TAIL_NORM = not m31_disabled("DEP_TAIL_NORM")
-
 # The (outcome, detail) pairs already logged: one line per distinct reason a forward takes a form or the stock tail.
 _LOGGED: set = set()
 
@@ -164,8 +165,6 @@ def _matches_flashinfer(device: torch.device, hidden_size: int) -> bool:
 def norm_decline_reason(layer: torch.nn.Module) -> Optional[str]:
     """Why ``layer``'s boundary norm stays outside the tail, or None if it is ``flashinfer_fused_add_rmsnorm`` on BF16
     rows and form (b) copies that kernel (``RMSNorm.forward``'s FlashInfer branch)."""
-    if not DEP_TAIL_NORM:
-        return "TRTLLM_M31_DISABLE_DEP_TAIL_NORM=1"
     return boundary_norm_decline_reason(layer)
 
 
@@ -312,6 +311,33 @@ def _moe_forward(
     return _add(routed, shared)
 
 
+def capture_slot(spec_metadata, layer_idx: int, hidden_size: int):
+    """(buffer, column) of the DFlash / DSpark capture of layer ``layer_idx`` that the tail kernel can store into, None
+    when the layer captures nothing this step, or False when the capture is not one the kernel serves (the layer then
+    runs the built-in ``forward_MoE``)."""
+    from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
+    from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
+
+    if not isinstance(spec_metadata, (DFlashSpecMetadata, DSparkSpecMetadata)):
+        return False
+    buffer = spec_metadata.captured_hidden_states
+    layers = spec_metadata.layers_to_capture
+    if buffer is None:
+        return None
+    if layers is None or layer_idx not in layers:
+        return False
+    if (
+        buffer.dtype != torch.bfloat16
+        or buffer.dim() != 2
+        or not buffer.is_contiguous()
+        or buffer.data_ptr() % 16 != 0
+        or buffer.shape[1] != hidden_size * len(layers)
+        or hidden_size % 8 != 0
+    ):
+        return False
+    return buffer, list(layers).index(layer_idx) * hidden_size
+
+
 def _forward_moe_norm(
     self: MiniMaxM3DecoderLayer,
     hidden_states: torch.Tensor,
@@ -321,16 +347,21 @@ def _forward_moe_norm(
     lora_params: Optional[dict] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """``MiniMaxM3DecoderLayer.forward_MoE``, the boundary norm on form (b) when the launch deferred its top-k reduce
-    and the rows fit form (b); a layer Eagle3 captures this step runs the built-in ``forward_MoE``."""
-    if spec_metadata is not None and spec_metadata.is_layer_capture(self.layer_idx):
-        return MiniMaxM3DecoderLayer.forward_MoE(
-            self,
-            hidden_states,
-            attn_metadata,
-            residual,
-            spec_metadata=spec_metadata,
-            lora_params=lora_params,
-        )
+    and the rows fit form (b). A layer DSpark captures this step takes form (b) with the capture in the kernel
+    (DEP_TAIL_CAPTURE); any other capture runs the built-in ``forward_MoE``."""
+    capture = None
+    capturing = spec_metadata is not None and spec_metadata.is_layer_capture(self.layer_idx)
+    if capturing:
+        capture = capture_slot(spec_metadata, self.layer_idx, hidden_states.shape[-1])
+        if capture is False:
+            return MiniMaxM3DecoderLayer.forward_MoE(
+                self,
+                hidden_states,
+                attn_metadata,
+                residual,
+                spec_metadata=spec_metadata,
+                lora_params=lora_params,
+            )
     hidden_states, residual = self._apply_pre_feed_forward_norm(hidden_states, residual)
     routed, shared = _routed_and_shared(
         self.block_sparse_moe, hidden_states, attn_metadata, lora_params
@@ -343,27 +374,31 @@ def _forward_moe_norm(
         and residual.shape == shared.shape
         and residual.is_contiguous()
         and residual.data_ptr() % 16 == 0
+        and (capture is None or capture[0].shape[0] >= shared.shape[0])
     ):
         _log_once("form (b)", "top-k reduce + shared add + fused add + RMSNorm")
         rows = _tail_rows(shared)
         handoff = _norm_mxfp8.site_handoff(norm, rows, residual)
-        if handoff is None:
-            return routed.add_rmsnorm_into(rows, residual, norm.weight, norm.variance_epsilon)
+        q, sf = handoff if handoff is not None else (None, None)
         out = routed.add_rmsnorm_into(
-            rows, residual, norm.weight, norm.variance_epsilon, q=handoff[0], sf=handoff[1]
+            rows, residual, norm.weight, norm.variance_epsilon, q=q, sf=sf, capture=capture
         )
-        _norm_mxfp8.publish(rows, handoff, "DEP_TAIL form (b)")
+        if capture is not None:
+            _log_once("DEP_TAIL_CAPTURE taken", f"layer {self.layer_idx} at {rows.shape[0]} rows")
+        if handoff is not None:
+            _norm_mxfp8.publish(rows, handoff, "DEP_TAIL form (b)")
         return out
-    return self._apply_next_layer_layernorm(_add(routed, shared), residual)
+    moe = _add(routed, shared)
+    if capturing:
+        spec_metadata.maybe_capture_hidden_states(self.layer_idx, moe, residual)
+    return self._apply_next_layer_layernorm(moe, residual)
 
 
 def install(layers: Iterable[torch.nn.Module], model_config: ModelConfig) -> Tuple[int, int]:
     """Install the tail on each decoder layer whose MoE block ``moe_decline_reason`` admits: form (b) where
     ``norm_decline_reason`` finds none, else form (a). Returns how many layers carry each form, (a) then (b), including
-    any an earlier call installed; (0, 0) with TRTLLM_M31_DISABLE_DEP_TAIL=1 or where ``config_decline_reason`` finds
-    one for the model's ``model_config``. Logs each distinct decline once."""
-    if not DEP_TAIL:
-        return 0, 0
+    any an earlier call installed; (0, 0) where ``config_decline_reason`` finds one for the model's
+    ``model_config``. Logs each distinct decline once."""
     reason = config_decline_reason(model_config)
     if reason is not None:
         _log_once("not installed", reason)

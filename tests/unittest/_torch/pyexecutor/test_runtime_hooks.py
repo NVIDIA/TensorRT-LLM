@@ -825,6 +825,8 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
     )
     executor._overlap_loop_stream_scope.return_value = contextlib.nullcontext()
     executor._postlaunch_admission_scope.return_value = contextlib.nullcontext()
+    executor._step_response_batching_scope.return_value = contextlib.nullcontext()
+    executor._mid_step_flush_scope.return_value = contextlib.nullcontext()
     executor._profiler.return_value = contextlib.nullcontext(lambda: log.append("profile step"))
     executor.hang_detector = MagicMock()
     executor.hang_detector.checkpoint.side_effect = [None, None, StopIteration]

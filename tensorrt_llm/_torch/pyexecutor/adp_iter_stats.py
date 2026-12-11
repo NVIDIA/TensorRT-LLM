@@ -8,7 +8,8 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Dict, List, Optional, Set
+from functools import partial
+from typing import Dict, List, Optional, Set, Union
 
 from tensorrt_llm.bindings.executor import (
     InflightBatchingStats,
@@ -287,6 +288,27 @@ class ADPIterStatsBuffer:
         self._rank0_gpu_forward_time_ms: Dict[int, Optional[float]] = {}
         self._rank0_executor_loops: Dict[int, dict] = {}
         self._oldest_iter: Optional[int] = None
+        # A rank's last KV cache stats, for its rows that carry none: only when the executor turns the fill on
+        # (the MiniMax-M3.1 attention-DP exchange request, RuntimeHooks.adp_one; the Dynamo stats publisher of
+        # the M3.1 disaggregated recipes indexes kvCacheStats on every row). Otherwise those rows carry none, as on
+        # main.
+        self.fill_idle_kv_cache_stats = False
+        self._last_kv_cache_stats: Dict[int, RankKvCacheStats] = {}
+
+    def _rank_kv_cache_stats(
+        self,
+        rank: int,
+        snapshot: Optional[RankKvCacheStats],
+        fallback: Optional[RankKvCacheStats],
+    ) -> Optional[RankKvCacheStats]:
+        """``snapshot``, else (when the model opts in) this rank's last one, else ``fallback`` (rank 0's of this
+        iteration)."""
+        if not self.fill_idle_kv_cache_stats:
+            return snapshot
+        if snapshot is None:
+            return self._last_kv_cache_stats.get(rank, fallback)
+        self._last_kv_cache_stats[rank] = snapshot
+        return snapshot
 
     @staticmethod
     def make_payload(stats: IterationStats) -> RankIterStatsPayload:
@@ -543,9 +565,19 @@ class ADPIterStatsBuffer:
         *,
         is_rank0: bool,
         scheduler_mode: Optional[str] = None,
-    ) -> List[str]:
+        defer_rows: bool = False,
+    ) -> Union[List[str], Optional[Callable[[], List[str]]]]:
         """Align payloads; once every rank is ready, rank 0 returns each rank's ``/metrics`` JSON
-        row (``iteration_stats_row`` of that rank's stats) in rank order."""
+        row (``iteration_stats_row`` of that rank's stats) in rank order.
+
+        With ``defer_rows`` the buffer state and the ``last_*`` flags settle here as usual, but
+        rank 0 gets a callable that builds those rows (or None when there are none) instead of
+        the rows, so the serialization can run off the executor loop. The callable reads only
+        objects this call took out of the buffer, plus the per-rank KV fallback that
+        ``_rank_rows`` keeps: callables must run in call order and before the next
+        ``make_idle_heartbeat_rows`` or synchronous ``finalize`` on rank 0.
+        """
+        no_rows = None if defer_rows else []
         self.last_finalize_settled = False
         self.last_idle_rank_states = None
         self.last_fanout_is_busy_queue_snapshot = False
@@ -553,12 +585,12 @@ class ADPIterStatsBuffer:
         self.last_fanout_has_rank0_row = False
         pending_states = [s for s in all_rank_states if s.iter_stats.has_iter_stats]
         if not pending_states:
-            return []
+            return no_rows
 
         rank0_state = next((s for s in all_rank_states if s.rank == 0), None)
         if rank0_state is None or not rank0_state.iter_stats.has_iter_stats:
             logger.debug("Waiting for rank 0 attention-DP IterationStats payload before fanout")
-            return []
+            return no_rows
 
         # Rank 0 owns the stats queue consumed by get_stats(), so converge all
         # ranks to rank 0's pending iteration. Ranks without local work for
@@ -580,9 +612,9 @@ class ADPIterStatsBuffer:
                 f"{len(matching_states)}/{len(all_rank_states)} matching "
                 "rank payloads"
             )
-            return []
+            return no_rows
 
-        rows: List[str] = []
+        rows: Union[List[str], Optional[Callable[[], List[str]]]] = no_rows
         if is_rank0:
             rank0_stats = self._rank0_iter_stats.get(iter_stats_iter)
             if rank0_stats is None:
@@ -593,7 +625,7 @@ class ADPIterStatsBuffer:
                 )
                 self._clear_through(iter_stats_iter)
                 self.last_finalize_settled = True
-                return []
+                return no_rows
             states = sorted(matching_states, key=lambda s: s.rank)
             queued_counters = tuple(
                 tuple(getattr(s.iter_stats, name) for name in RankIterStatsPayload._QUEUED_FIELDS)
@@ -624,7 +656,8 @@ class ADPIterStatsBuffer:
                     or any(counters)
                 ]
             self.last_fanout_has_rank0_row = any(s.rank == 0 for s in exported_states)
-            rows = self._rank_rows(
+            build = partial(
+                self._rank_rows,
                 rank0_stats,
                 exported_states,
                 self._rank0_req_stats.get(iter_stats_iter),
@@ -642,6 +675,7 @@ class ADPIterStatsBuffer:
                 is_queue_snapshot=is_queue_snapshot,
                 executor_loop=self._rank0_executor_loops.get(iter_stats_iter),
             )
+            rows = build if defer_rows else build()
             if idle_with_empty_queues and no_scheduled_work:
                 self.last_idle_rank_states = states
 
@@ -743,7 +777,13 @@ class ADPIterStatsBuffer:
             ifb["numScheduledRequests"] = payload.num_context_requests + payload.num_gen_requests
             fills = {
                 _IFB_TEXT: json.dumps(ifb),
-                _KV_TEXT: _kv_cache_stats_text(payload.kv_cache_stats),
+                _KV_TEXT: _kv_cache_stats_text(
+                    self._rank_kv_cache_stats(
+                        state.rank,
+                        payload.kv_cache_stats,
+                        _snapshot_kv_cache_stats(rank0_stats.kv_cache_stats),
+                    )
+                ),
                 _SPECDEC_TEXT: _specdec_stats_text(
                     payload.specdec_stats, rank0_stats.specdec_stats
                 ),

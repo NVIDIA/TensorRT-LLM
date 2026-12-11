@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import unittest
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -48,6 +49,13 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _bind_local_graph_view(runner) -> None:
+    """Run the real local graph view on a mocked runner with no ADP-ONE padding pending, so a
+    stock lookup reads the runner's mocked eligibility, tier and variants."""
+    runner._take_adp_one_pending.return_value = None
+    runner._local_graph_view = functools.partial(CUDAGraphRunner._local_graph_view, runner)
 
 
 def _empty_runner() -> CUDAGraphRunner:
@@ -274,6 +282,7 @@ class GraphKeyTestCase(unittest.TestCase):
         batch = ScheduledRequests()
         batch.generation_requests = [request]
 
+        _bind_local_graph_view(runner)
         with patch(
             "tensorrt_llm._torch.pyexecutor.cuda_graph_runner.ExpertStatistic.should_record",
             return_value=False,
@@ -348,6 +357,7 @@ class GraphKeyTestCase(unittest.TestCase):
         batch.generation_requests = [request]
         promoted_ids = frozenset({request.py_request_id})
 
+        _bind_local_graph_view(runner)
         with patch(
             "tensorrt_llm._torch.pyexecutor.cuda_graph_runner.ExpertStatistic.should_record",
             return_value=False,
@@ -1097,6 +1107,7 @@ class KvRegimeGraphKeyTestCase(unittest.TestCase):
         runner._can_run_cuda_graph_batch.return_value = True
         runner.supported_batch_sizes = {1}
         runner.max_beam_width = 1
+        _bind_local_graph_view(runner)
         return runner
 
     def test_lookup_rounds_a_missing_regime_up_to_a_captured_graph(self) -> None:
@@ -1285,6 +1296,7 @@ class PackedSplitGraphKeyTestCase(unittest.TestCase):
         runner.max_beam_width = 1
         runner._capture_allowed = True
         runner.graph_metadata = {}
+        _bind_local_graph_view(runner)
         key = KeyType(batch_size=1, draft_len=0, variants=(8192, 0))
         runner.get_graph_key.return_value = key
         # the state the FP4 MLA decode reads, behind the metadata's own entry point

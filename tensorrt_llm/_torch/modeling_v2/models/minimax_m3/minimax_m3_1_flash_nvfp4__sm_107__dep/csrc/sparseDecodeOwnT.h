@@ -76,16 +76,24 @@ size_t minimaxM3Sm107SparseDecodeOwnTWorkspaceBytes(int32_t numItems, int32_t gr
 //! build carries no OWN-T kernel for the device's architecture.
 cudaError_t minimaxM3Sm107SparseDecodeOwnTConfigure();
 
-//! OWN-T on `stream`, three launches: the union of the blocks each (request, KV head) item's rows selected; the main
-//! grid of `grid` CTAs (the SM count) over equal weighted shares of all items' union blocks, writing an item one CTA
-//! covers as BF16 rows and the others as fp32 partials; the merge of the partials (and the zero rows of items without
-//! blocks). When params.q8 is set, the merge also writes the MXFP8 copy of every row. The main and merge
-//! grids, and the union grid after the previous kernel, launch with PDL when usePdl; values do not depend on it. Call
-//! minimaxM3Sm107SparseDecodeOwnTConfigure on the device first. fastPlan (DEP_OWNT_FASTPLAN, default on): the main
-//! kernel's plan derives the union's block weights when they are fixed; false (its kill switch) loads them. Both give
-//! the same split, bitwise.
+//! OWN-T on `stream`, three launches: the union of the blocks each (request, KV head) item's rows selected (one CTA per
+//! item, which reads seq_lens and the block table before its grid dependency wait; the main kernel reads seq_lens
+//! before its wait too, so both must be complete before the kernel launched ahead of the call starts, as they are when
+//! written before the graph runs or by a non-programmatic launch); the main grid of `grid` CTAs (the SM count) over
+//! equal weighted shares of all items' union blocks, writing an item one CTA covers as BF16 rows and the others as
+//! partials; the merge of the partials (and the zero rows of items without blocks). When params.q8 is set, the merge
+//! also writes the MXFP8 copy of every row. The main and merge grids, and the union grid after the previous kernel,
+//! launch with PDL when usePdl; values do not depend on it. Call minimaxM3Sm107SparseDecodeOwnTConfigure on the device
+//! first.
+//!
+//! fastPlan: the main kernel's plan derives the union's block weights when they are fixed; false loads them. Both give
+//! the same split, bitwise. bf16Partials: calls of at least 32 items keep their split partials in BF16 instead of FP32
+//! (not bitwise; within the float64-reference band). join: when given, the main kernel's stream waits on it after the
+//! union launch (DEP_OWNT_UJOIN: the event of work that writes q and the step's KV rows, which the union does not
+//! read).
 cudaError_t invokeMinimaxM3Sm107SparseDecodeOwnT(MinimaxM3Sm107SparseDecodeOwnTParams const& params, void* workspace,
-    size_t workspaceBytes, int32_t grid, bool usePdl, cudaStream_t stream, bool fastPlan = true);
+    size_t workspaceBytes, int32_t grid, bool usePdl, cudaStream_t stream, bool fastPlan = true,
+    bool bf16Partials = true, cudaEvent_t join = nullptr);
 
 } // namespace kernels
 

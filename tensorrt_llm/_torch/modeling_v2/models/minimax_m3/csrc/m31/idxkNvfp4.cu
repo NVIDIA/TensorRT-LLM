@@ -112,45 +112,95 @@ __device__ __forceinline__ uint32_t dequantPair(uint32_t byte, float scale)
     return out;
 }
 
-// One block per gathered page, 512 threads: thread i takes packed bytes [16 i, 16 i + 16) = elements
-// [32 (i % 4), 32 (i % 4) + 32) of token i / 4 (two 16-element groups) and stores 32 E4M3 bytes.
-__global__ void gatherKernel(uint8_t const* __restrict__ pages, int64_t pageStride, int32_t const* __restrict__ pageIds,
-    __nv_fp8_e4m3* __restrict__ out)
+// Four E2M1 pairs (one word, low nibble = even element) -> four f16x2 (even element in the low half).
+__device__ __forceinline__ void e2m1x8ToHalf2x4(uint32_t word, uint32_t (&h)[4])
+{
+    asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\tmov.b32 {b0, b1, b2, b3}, %4;\n\tcvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %1, b1;\n\tcvt.rn.f16x2.e2m1x2 %2, b2;\n\tcvt.rn.f16x2.e2m1x2 %3, b3;\n\t}"
+        : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
+        : "r"(word));
+}
+
+// f16x2 product (exact: an E2M1 value has 2 significant bits, an E4M3 scale 4, and |e2m1 * scale| lies in
+// [2^-10, 2688], inside f16's normal range) rounded once to two E4M3 bytes, saturating at +-448 like the clamp of
+// dequantPair.
+__device__ __forceinline__ uint32_t mulToE4m3x2(uint32_t h, uint32_t scale2)
+{
+    uint32_t prod;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(prod) : "r"(h), "r"(scale2));
+    uint16_t out;
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(out) : "r"(prod));
+    return out;
+}
+
+// The prefill gather with packed conversions (E2M1x2 -> f16x2, f16x2 product, f16x2 ->
+// E4M3x2). One block of 256 threads per gathered page: thread i takes packed bytes [32 i, 32 i + 32) = elements
+// [64 (i % 2), 64 (i % 2) + 64) of token i / 2 (four 16-element groups) and stores 64 E4M3 bytes. A NaN scale (E4M3
+// 0x7F / 0xFF, which dequantPair's clamp turns into -448) takes dequantPair for the thread's elements.
+__global__ void __launch_bounds__(256) gatherKernel(uint8_t const* __restrict__ pages, int64_t pageStride,
+    int32_t const* __restrict__ pageIds, __nv_fp8_e4m3* __restrict__ out)
 {
     int const dst = blockIdx.x;
     int const tid = threadIdx.x;
-    int const token = tid >> 2;
-    int const quarter = tid & 3;
-    uint4* o = reinterpret_cast<uint4*>(out + static_cast<int64_t>(dst) * kPage * kDim + token * kDim + quarter * 32);
+    int const token = tid >> 1;
+    int const half = tid & 1;
+    uint4* o = reinterpret_cast<uint4*>(out + static_cast<int64_t>(dst) * kPage * kDim + token * kDim + half * 64);
     int const page = pageIds[dst];
     if (page < 0)
     {
-        o[0] = make_uint4(0, 0, 0, 0);
-        o[1] = make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            o[i] = make_uint4(0, 0, 0, 0);
+        }
         return;
     }
     uint8_t const* base = pages + static_cast<int64_t>(page) * pageStride;
-    uint4 const d = *reinterpret_cast<uint4 const*>(base + tid * 16);
-    uint16_t const sc
-        = *reinterpret_cast<uint16_t const*>(base + kDataBytes + token * kScaleBytesPerToken + quarter * 2);
-    __nv_fp8_e4m3 s0, s1;
-    s0.__x = static_cast<uint8_t>(sc & 0xffu);
-    s1.__x = static_cast<uint8_t>(sc >> 8);
-    float const scale0 = float(s0);
-    float const scale1 = float(s1);
-    uint32_t const in[4] = {d.x, d.y, d.z, d.w};
-    uint32_t res[8];
-#pragma unroll
-    for (int w = 0; w < 4; ++w)
+    uint4 const d0 = *reinterpret_cast<uint4 const*>(base + tid * 32);
+    uint4 const d1 = *reinterpret_cast<uint4 const*>(base + tid * 32 + 16);
+    uint32_t const sc = *reinterpret_cast<uint32_t const*>(base + kDataBytes + token * kScaleBytesPerToken + half * 4);
+    uint32_t const in[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
+    uint32_t res[16];
+    // A byte b is an E4M3 NaN iff (b & 0x7f) == 0x7f.
+    uint32_t const low7 = sc & 0x7f7f7f7fu;
+    bool const nanScale = ((low7 ^ 0x7f7f7f7fu) - 0x01010101u) & ~(low7 ^ 0x7f7f7f7fu) & 0x80808080u;
+    if (!nanScale)
     {
-        // Word w holds elements [8 w, 8 w + 8): group 0 for w < 2, group 1 after.
-        float const scale = w < 2 ? scale0 : scale1;
-        uint32_t const v = in[w];
-        res[2 * w] = dequantPair(v & 0xffu, scale) | (dequantPair((v >> 8) & 0xffu, scale) << 16);
-        res[2 * w + 1] = dequantPair((v >> 16) & 0xffu, scale) | (dequantPair(v >> 24, scale) << 16);
+        uint32_t s01;
+        uint32_t s23;
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(s01) : "h"(static_cast<uint16_t>(sc & 0xffffu)));
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(s23) : "h"(static_cast<uint16_t>(sc >> 16)));
+        uint32_t const s2[4] = {__byte_perm(s01, 0, 0x1010), __byte_perm(s01, 0, 0x3232), __byte_perm(s23, 0, 0x1010),
+            __byte_perm(s23, 0, 0x3232)};
+#pragma unroll
+        for (int w = 0; w < 8; ++w)
+        {
+            // Word w holds elements [8 w, 8 w + 8): group w / 2.
+            uint32_t h[4];
+            e2m1x8ToHalf2x4(in[w], h);
+            uint32_t const scale2 = s2[w >> 1];
+            res[2 * w] = mulToE4m3x2(h[0], scale2) | (mulToE4m3x2(h[1], scale2) << 16);
+            res[2 * w + 1] = mulToE4m3x2(h[2], scale2) | (mulToE4m3x2(h[3], scale2) << 16);
+        }
     }
-    o[0] = make_uint4(res[0], res[1], res[2], res[3]);
-    o[1] = make_uint4(res[4], res[5], res[6], res[7]);
+    else
+    {
+#pragma unroll
+        for (int w = 0; w < 8; ++w)
+        {
+            __nv_fp8_e4m3 sb;
+            sb.__x = static_cast<uint8_t>((sc >> (8 * (w >> 1))) & 0xffu);
+            float const scale = float(sb);
+            uint32_t const v = in[w];
+            res[2 * w] = dequantPair(v & 0xffu, scale) | (dequantPair((v >> 8) & 0xffu, scale) << 16);
+            res[2 * w + 1] = dequantPair((v >> 16) & 0xffu, scale) | (dequantPair(v >> 24, scale) << 16);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+        o[i] = make_uint4(res[4 * i], res[4 * i + 1], res[4 * i + 2], res[4 * i + 3]);
+    }
 }
 
 } // namespace
@@ -185,7 +235,7 @@ cudaError_t invokeNvfp4IdxkGatherFp8(
     {
         return cudaSuccess;
     }
-    gatherKernel<<<numPages, 512, 0, stream>>>(pages, pageStride, pageIds, reinterpret_cast<__nv_fp8_e4m3*>(out));
+    gatherKernel<<<numPages, 256, 0, stream>>>(pages, pageStride, pageIds, reinterpret_cast<__nv_fp8_e4m3*>(out));
     return cudaGetLastError();
 }
 

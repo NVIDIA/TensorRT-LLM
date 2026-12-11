@@ -249,11 +249,6 @@ def make_gen_request(
     req.py_request_id = request_id
     req.state_value = GEN_IN_PROGRESS
     req.get_beam_width_by_iter.return_value = beam_width
-    # Prefill finished: the cursor sits at the end of a 100-token prompt.
-    req.context_current_position = 100
-    req.prepopulated_prompt_len = 0
-    # Prompt plus generated tokens (none generated yet).
-    req.get_num_tokens.return_value = 100
     req.num_draft_tokens = num_draft_tokens
     req.has_draft_tokens = num_draft_tokens > 0
     req.py_draft_tokens = [0] * num_draft_tokens if num_draft_tokens > 0 else []
@@ -263,6 +258,8 @@ def make_gen_request(
     req.is_generation_to_complete_state = False
     req.is_context_only_request = False
     req.is_first_context_chunk = is_first_context_chunk
+    # A preemption reports how much prefill the victim discards.
+    req.prepopulated_prompt_len = 0
     req.py_encoder_output_ready_event = None
     req.py_multimodal_data = None
     return req
@@ -564,7 +561,6 @@ def make_kv_cache_manager(
     # already-backed-off probe depths against each other.
     mgr.reuse_match_backoff = 0
     mgr.probe_context_reuse.side_effect = lambda req: None
-    mgr.probe_connector_prefix.return_value = None
     mgr.resize_context.side_effect = resize_context_fn or (lambda req, n: True)
     mgr.try_allocate_draft_context.side_effect = lambda req, n: True
     mgr.prepare_disagg_gen_init.side_effect = prepare_disagg_gen_init_fn or (lambda req: True)
@@ -2859,6 +2855,7 @@ class TestContextPreemption:
         sched = make_scheduler(mgr, max_num_tokens=1000)
         same = make_gen_request(1)
         same.py_locality_domain_id = 0
+        same.get_num_tokens.return_value = 100
         # Newest, so it would be taken first without the domain filter.
         other = make_gen_request(2)
         other.py_locality_domain_id = 1

@@ -3,12 +3,14 @@
 """ops/dspark/dspark_ctx_advance: the one-launch context advance + read view leaves the context lengths and
 the read block table exactly as DFlashWorker._advance_ctx_len and the generation branch's read-view lines
 (dflash_allocated_ctx_limit, dflash_rebased_ctx_view) do, and returns the same advertised lengths; eager and in a CUDA
-graph. Both launch layouts are the CUDA C++ ops (one launch, and ADV_PAR's advance-only + parallel copy); where the
-op is not taken the function returns None and nothing is written."""
+graph. Every launch layout is a CUDA C++ op (one launch, ADV_PAR's advance-only + parallel copy, and the split copy in
+one launch at 2..32 requests, which also leaves its arrival counts at zero); where the op is not taken the function
+returns None and nothing is written."""
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import dspark_ctx_advance as AD
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark.dspark_ctx_advance import (
     advance_ctx_and_read_view,
 )
@@ -24,6 +26,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 PAGE, BLOCK = 64, 3
+# (parallel, one_launch): the one-launch op, ADV_PAR's two launches, and the split copy in one launch.
+LAYOUTS = [
+    pytest.param((False, False), id="one"),
+    pytest.param((True, False), id="par"),
+    pytest.param((True, True), id="adv_one"),
+]
 
 
 def _state(n, width, max_ctx, seed, dummy_rows):
@@ -73,7 +81,8 @@ def _stock(st):
     return num_ctx
 
 
-def _fused(st, parallel=False):
+def _fused(st, layout=(False, False)):
+    parallel, one_launch = layout
     return advance_ctx_and_read_view(
         st["slots"],
         st["rows"],
@@ -88,41 +97,47 @@ def _fused(st, parallel=False):
         PAGE,
         BLOCK,
         parallel=parallel,
+        one_launch=one_launch,
     )
+
+
+def _arrive_zero():
+    return all(int(t.abs().sum()) == 0 for t in AD._ARRIVE.values())
 
 
 def _copy(st):
     return {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in st.items()}
 
 
-@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("width", [0, 33, 65536])
-@pytest.mark.parametrize("n,dummy_rows", [(1, 0), (8, 3)])
-def test_advance_is_the_stock_advance_bit_for_bit(parallel, width, n, dummy_rows):
+@pytest.mark.parametrize("n,dummy_rows", [(1, 0), (8, 3), (40, 5)])
+def test_advance_is_the_stock_advance_bit_for_bit(layout, width, n, dummy_rows):
     for seed in range(4):
         st = _state(n, width, 135168, seed, dummy_rows)
         ref, got = _copy(st), _copy(st)
         ref_ctx = _stock(ref)
-        got_ctx = _fused(got, parallel)
+        got_ctx = _fused(got, layout)
         torch.cuda.synchronize()
         assert got_ctx is not None and got_ctx.dtype == ref_ctx.dtype
         assert torch.equal(ref_ctx, got_ctx), seed
         assert torch.equal(ref["ctx_len"], got["ctx_len"]), seed
         assert torch.equal(ref["read"], got["read"]), seed
+        assert _arrive_zero()
 
 
-@pytest.mark.parametrize("parallel", [False, True])
-def test_advance_in_a_cuda_graph(parallel):
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_advance_in_a_cuda_graph(layout):
     st = _state(8, 64, 4096, 0, 2)
     got = _copy(st)
-    _fused(got, parallel)  # warm-up outside capture
+    _fused(got, layout)  # warm-up outside capture
     got = _copy(st)
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
     g = torch.cuda.CUDAGraph()
     with torch.cuda.stream(s):
         with torch.cuda.graph(g, stream=s):
-            out = _fused(got, parallel)
+            out = _fused(got, layout)
     torch.cuda.current_stream().wait_stream(s)
     for k in (
         "ctx_len",

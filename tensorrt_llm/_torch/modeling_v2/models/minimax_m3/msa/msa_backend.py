@@ -560,7 +560,11 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             cached = (
                 rows,
                 tiles,
-                nvfp4_index_k.decode_history_workspace(self.msa_seq_lens_cuda[:rows], tiles),
+                nvfp4_index_k.decode_history_workspace(
+                    self.msa_seq_lens_cuda[:rows],
+                    tiles,
+                    nvfp4_index_k.request_split_grid(self.msa_seq_lens_cuda.device),
+                ),
             )
             self._msa_nvfp4_decode_ws = cached
         return cached[2]
@@ -1220,6 +1224,17 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         if n_valid_buf is not None:
             n_valid_buf[:total_q].copy_(n_valid.to(torch.int32))
 
+    def _msa_head_counts(self, params) -> Tuple[int, int, int]:
+        """(index heads, q heads, KV heads) on this rank for ``params`` under this metadata's mapping, kept per
+        (params, mapping) object pair instead of re-derived every step."""
+        mapping = self.mapping
+        cached = getattr(self, "_msa_head_counts_cache", None)
+        if cached is not None and cached[0] is params and cached[1] is mapping:
+            return cached[2]
+        counts = (params.sharded_index_head_count(mapping), *params.sharded_head_counts(mapping))
+        self._msa_head_counts_cache = (params, mapping, counts)
+        return counts
+
     def _build_step_plans(self) -> None:
         """Build the layer-invariant fmha_sm100 plans this step still needs.
 
@@ -1251,7 +1266,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         params = self._msa_params
         if params is None:
             return
-        num_index_heads = params.sharded_index_head_count(self.mapping)
+        num_index_heads, num_q_heads, num_kv_heads = self._msa_head_counts(params)
         qo_lens_cpu = self.msa_qo_lens_cpu
         kv_lens_cpu = self.msa_kv_lens_cpu
         qo_offset_cpu = self.msa_qo_offset_cpu
@@ -1281,7 +1296,6 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             return
 
         fmha_sm100 = require_msa_module()
-        num_q_heads, num_kv_heads = params.sharded_head_counts(self.mapping)
         # The main-attention GQA and dense plans need use_fp8_kvcache so the
         # inline sparse-prefill kernel selection matches an FP8 paged cache.
         # The proxy runs over the bf16 index-K cache, so it never needs the
@@ -1438,8 +1452,10 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             qo_lens_cpu=qo_lens_cpu,
             qo_offset_cpu=qo_offset_cpu,
             device=cache_device,
-            # Only out_cache_loc and the host block ids are read here; stage the slots straight from the host.
-            device_tables=not h2d_cache.enabled(),
+            # Only out_cache_loc and the host block ids are read here; stage the slots straight from the host
+            # (step_inputs.copy_ takes the pinned host slots with or without an h2d pack: the same int32 values, and
+            # no [batch, max_seq_len] req_to_token grid built on the device for nothing).
+            device_tables=False,
         )
         out_cache_loc = mapping.out_cache_loc
         # Only fmha_sm100 reads the flattened page table (the decode kernels
@@ -1551,37 +1567,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
                     0,
                     out=self.msa_cu_kv_lens[1 : batch_size + 1],
                 )
-            self._msa_max_q_len = int(qo_lens_cpu.max().item())
-            self._msa_max_kv_len_all = int(kv_lens_cpu.max().item())
-            self._msa_total_k = int(kv_lens_cpu.to(torch.int64).sum().item())
-            self._msa_total_k_rows = int(
-                torch.div(
-                    kv_lens_cpu.to(torch.int64) + page_size - 1,
-                    page_size,
-                    rounding_mode="floor",
-                )
-                .sum()
-                .item()
-            )
-            # The same four bounds over the context prefix alone, which is what an
-            # NVFP4 sparse layer's CSR kernel covers once the ported decode kernels
-            # take the generation suffix. Sizing that call from the whole batch
-            # would let a long generation row inflate its worklist.
-            context_rows = min(int(self.num_contexts or 0), batch_size)
-            if context_rows > 0:
-                prefix_kv = kv_lens_cpu[:context_rows].to(torch.int64)
-                self._msa_context_prefix_bounds = (
-                    int(qo_lens_cpu[:context_rows].max().item()),
-                    int(prefix_kv.max().item()),
-                    int(prefix_kv.sum().item()),
-                    int(
-                        torch.div(prefix_kv + page_size - 1, page_size, rounding_mode="floor")
-                        .sum()
-                        .item()
-                    ),
-                )
-            else:
-                self._msa_context_prefix_bounds = (0, 0, 0, 0)
+            self._set_length_bounds(qo_lens_cpu, kv_lens_cpu, batch_size, page_size)
         # Sub-page expansion for the trtllm-gen dense layers, staged once here
         # instead of once per layer, outside capture into a graph-stable
         # buffer as with the slot table above.
@@ -1604,6 +1590,60 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             self._msa_fields_ready = True
             return
 
+        self._stage_kv_update_inputs(qo_lens_cpu, kv_lens_cpu, total_new_tokens, batch_size)
+        self._msa_fields_ready = True
+
+    def _stage_splitfree_bounds(
+        self, qo_lens_cpu: torch.Tensor, kv_lens_cpu: torch.Tensor, batch_size: int
+    ) -> None:
+        """The split-free cold-chunk forward's host bounds, (largest cached prefix, sum of ceil(q_len / 16)), over the
+        whole batch and over its context prefix: its gate and work-item count (msa_prefill._try_splitfree_cold)."""
+        qo = qo_lens_cpu[:batch_size].numpy().astype(np.int64)
+        prefix = kv_lens_cpu[:batch_size].numpy().astype(np.int64) - qo
+        blocks = (qo + 15) // 16
+        self._msa_splitfree_bounds = (
+            (int(prefix.max()), int(blocks.sum())) if batch_size > 0 else (-1, 0)
+        )
+        context_rows = min(int(self.num_contexts or 0), batch_size)
+        self._msa_context_splitfree_bounds = (
+            (int(prefix[:context_rows].max()), int(blocks[:context_rows].sum()))
+            if context_rows > 0
+            else (-1, 0)
+        )
+
+    def _set_length_bounds(
+        self, qo_lens_cpu: torch.Tensor, kv_lens_cpu: torch.Tensor, batch_size: int, page_size: int
+    ) -> None:
+        """The per-step length bounds the CSR kernels and planners size from, over the whole batch and over the context
+        prefix (what an NVFP4 sparse layer's CSR kernel covers once the decode kernels take the generation suffix), from
+        one numpy view of each host length table (torch's CPU reductions and .item() cost a dispatch each)."""
+        qo = qo_lens_cpu.numpy()
+        kv = kv_lens_cpu.numpy().astype(np.int64)
+        pages = (kv + (page_size - 1)) // page_size
+        self._msa_max_q_len = int(qo.max())
+        self._msa_max_kv_len_all = int(kv.max())
+        self._msa_total_k = int(kv.sum())
+        self._msa_total_k_rows = int(pages.sum())
+        context_rows = min(int(self.num_contexts or 0), batch_size)
+        if context_rows > 0:
+            self._msa_context_prefix_bounds = (
+                int(qo[:context_rows].max()),
+                int(kv[:context_rows].max()),
+                int(kv[:context_rows].sum()),
+                int(pages[:context_rows].sum()),
+            )
+        else:
+            self._msa_context_prefix_bounds = (0, 0, 0, 0)
+        self._stage_splitfree_bounds(qo_lens_cpu, kv_lens_cpu, batch_size)
+
+    def _stage_kv_update_inputs(
+        self,
+        qo_lens_cpu: torch.Tensor,
+        kv_lens_cpu: torch.Tensor,
+        total_new_tokens: int,
+        batch_size: int,
+    ) -> None:
+        """Stage on_update_kv_lens' inputs for this step's rows (see msa_q_batch_row)."""
         # Inputs for on_update_kv_lens: each query token's (request row, offset
         # in request). Pinned and non-blocking so the copies do not synchronize
         # the stream. The slots themselves come from msa_block_table above.
@@ -1630,7 +1670,6 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         # same attended lengths msa_seq_lens_cuda was just filled from, kept
         # apart so the clamp stays fixed however often the hook runs.
         step_inputs.copy_(self.msa_kv_lens_staged[:batch_size], kv_lens_cpu)
-        self._msa_fields_ready = True
 
     def msa_idx_k_cache(self, layer_idx: int) -> torch.Tensor:
         """Return the paged index-K cache in the HND layout MSA consumes."""

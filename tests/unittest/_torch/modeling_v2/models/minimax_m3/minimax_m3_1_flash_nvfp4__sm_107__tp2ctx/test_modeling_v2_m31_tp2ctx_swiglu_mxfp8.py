@@ -7,7 +7,8 @@ The family op minimax_m31_swiglu_oai_mxfp8 must be bitwise the stock pair, the T
 and the optional bf16 activation. The GPU tests run on SM107, where the family library carries the op.
 
 From 1024 rows the op launches its rows form (4 rows in flight per CTA on an occupancy-true grid), bitwise the stock
-pair on stress inputs, also when its first launch is inside a CUDA-graph capture.
+pair on stress inputs, also when its first launch is inside a CUDA-graph capture. Half widths past 8192 (the dep2ctx
+dense MLP, d 12288) take its column-loop form at every row count, bitwise the same pair.
 """
 
 import textwrap
@@ -46,7 +47,7 @@ def _reference(x):
     return h, q, sf.view(torch.uint8).flatten()
 
 
-@pytest.mark.parametrize("d", [256, 3072])
+@pytest.mark.parametrize("d", [256, 3072, 12288])
 @pytest.mark.parametrize("rows", [1, 1024, 1160])
 def test_bitwise_vs_silu_and_mul_then_mxfp8_quantize(rows, d):
     op = _op()

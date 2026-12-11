@@ -52,6 +52,7 @@ def _executor() -> PyExecutor:
     executor.kv_connector_manager.has_pending_load.return_value = False
     executor.kv_connector_manager.get_finished.return_value = []
     executor.kv_connector_manager.take_finished_load_terminations.return_value = []
+    executor.kv_connector_manager.take_failed_async_load_requests.return_value = set()
     executor.kv_cache_manager = Mock()
     # A bare Mock answers both of these truthily, which would route every
     # finished request through the deferred-preemption path.

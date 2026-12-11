@@ -594,6 +594,8 @@ def _dep_vllm_topk_select(
     init_blocks: int,
     local_blocks: int,
     max_row_blocks: Optional[int] = None,
+    use_pdl: bool = True,
+    defer: bool = False,
 ) -> Optional[torch.Tensor]:
     """Head-major [total_q, num_kv_heads, 16] table from vLLM's ranker, or None to keep the built-in select.
 
@@ -605,6 +607,10 @@ def _dep_vllm_topk_select(
     to the proxy plan's worst-case tile width, which rounds that up to a multiple of 128 (8320 columns for the 8196
     blocks of a 1M max_seq_len with DSpark K7: 8193 padded to a multiple of 4 by the KV manager), so the op ranks the
     first max_row_blocks columns: the same candidates, since no row has more.
+
+    ``use_pdl`` False launches on a full edge after the scores' writer (DEP_TOPK_FULL_EDGE, after a forked fold read).
+    ``defer`` (DEP_TOPK_UNION) launches nothing: the operands wait for the layer's OWN-T call
+    (nvfp4_index_k.defer_decode_select), which writes the returned table with its union in one launch.
     """
     if not DEP_VLLM_TOPK:
         return None
@@ -655,7 +661,21 @@ def _dep_vllm_topk_select(
     out = torch.empty(
         (num_kv_heads, total_q, MSA_REQUIRED_TOPK), dtype=torch.int32, device=max_score_kv.device
     ).permute(1, 0, 2)
-    op(max_score_kv, nvb, out, True)
+    if defer:
+        from .kernels import nvfp4_index_k
+
+        nvfp4_index_k.defer_decode_select(max_score_kv, nvb, out.permute(1, 0, 2))
+        logger.info_once(
+            "DEP_TOPK_UNION taken: the decode top-k runs with OWN-T's union in the layer's attention call",
+            key="dep_topk_union_taken",
+        )
+        return out
+    op(max_score_kv, nvb, out, use_pdl)
+    if not use_pdl:
+        logger.info_once(
+            "DEP_TOPK_FULL_EDGE taken: decode top-k on a full edge after the forked fold read",
+            key="dep_topk_full_edge_taken",
+        )
     if not torch.cuda.is_current_stream_capturing():
         logger.info_once(
             f"DEP_VLLM_TOPK taken: {num_kv_heads} heads x {total_q} rows, {num_blocks} blocks",
@@ -1166,12 +1186,18 @@ class MsaIndexer:
             if table is not None:
                 return table
         else:
+            from .kernels import nvfp4_index_k
+
+            rows = max_score_kv.shape[-1]
+            defer = nvfp4_index_k.take_topk_union(rows)
             table = _dep_vllm_topk_select(
                 max_score_kv,
                 n_valid_blocks,
                 self.config.init_blocks,
                 self.config.local_blocks,
                 self.max_row_blocks,
+                use_pdl=not nvfp4_index_k.take_topk_full_edge(rows),
+                defer=defer,
             )
             if table is not None:
                 return table

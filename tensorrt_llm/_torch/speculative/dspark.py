@@ -108,6 +108,26 @@ def set_ancestral_block_override(draw_block) -> None:
     _ANCESTRAL_BLOCK_OVERRIDE = draw_block
 
 
+# A target's replacement of the drafter's vocabulary head on the ancestral path,
+# installed at load time: a callable
+#   (worker, draft_model, hidden [rows, hidden]) -> logits [rows, vocab] or None
+# returning FP32 logits (as the logits processor does) or BF16 logits that the
+# ancestral block override widens in its own arithmetic. A BF16 block that the
+# block override declines is widened to FP32 before the fused chain or the
+# per-position loop, so their arithmetic never sees BF16. It is consulted only
+# where the ancestral block or glue override would be (a worker that opted in,
+# a step drawn ancestrally) and for a drafter without a logit transform. None
+# (the default, or a declined call) keeps the drafter's logits processor.
+_DRAFT_HEAD_OVERRIDE = None
+
+
+def set_draft_head_override(head) -> None:
+    """Install (or, with None, remove) the draft head override used by
+    ``DSparkWorker._try_fused_draft_head_and_refine``."""
+    global _DRAFT_HEAD_OVERRIDE
+    _DRAFT_HEAD_OVERRIDE = head
+
+
 def load_sts_temperatures_from_path(path: str) -> list[float]:
     """Read per-position calibration temperatures from an STS artifact."""
     with open(path, encoding="utf-8") as handle:
@@ -183,7 +203,7 @@ def _dspark_position_ceiling(max_ctx: int, block_size: int, max_draft_len: int) 
     ``max_ctx + 1 + max_draft_len + 1 + block_size``; the length is one greater.
 
     The frame +1 is load-bearing: without it the drafter reached start_pos 4112 at
-    max_ctx 4105 and max_draft_len 5, one past the table [measured job 3097207].
+    max_ctx 4105 and max_draft_len 5, one past the table.
     """
     return int(max_ctx) + int(max_draft_len) + int(block_size) + 3
 
@@ -2358,12 +2378,18 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
     # Whether this worker draws sampled drafts through an installed ancestral block or glue
     # override (enable_ancestral_override); off unless the model opts in.
     _ancestral_override_enabled = False
+    # Whether the installed ancestral block override has drawn a block (logged once per worker).
+    _ancestral_block_override_taken = False
+    # Whether this step's block logits came from the draft head override in a dtype below
+    # FP32 (_try_fused_draft_head_and_refine).
+    _draft_head_low_precision = False
 
     # MV2-EXCEPTION(modelcore): DSparkWorker.enable_ancestral_override - the engine calls it when a model sets
     # RuntimeHooks.dspark_ancestral_override (see that field); off by default.
     def enable_ancestral_override(self, enabled: bool = True) -> bool:
         """Let this worker draw sampled Markov-head drafts through the installed ancestral block or
-        glue override, even when ``use_ancestral_draft_sampling`` is unset; returns whether it is on.
+        glue override (and its draft head through the installed draft head override), even when
+        ``use_ancestral_draft_sampling`` is unset; returns whether it is on.
 
         ``TRTLLM_DSPARK_DISABLE_ANCESTRAL_OVERRIDE=1`` or an explicit
         ``use_ancestral_draft_sampling=False`` keeps it off.
@@ -2374,6 +2400,15 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         )
         killed = env_switch("TRTLLM_DSPARK_DISABLE_ANCESTRAL_OVERRIDE") is True
         self._ancestral_override_enabled = bool(enabled) and not explicit_off and not killed
+        if self._ancestral_override_enabled:
+            state = "on"
+        elif killed:
+            state = "off (TRTLLM_DSPARK_DISABLE_ANCESTRAL_OVERRIDE=1)"
+        elif explicit_off:
+            state = "off (use_ancestral_draft_sampling=False)"
+        else:
+            state = "off"
+        logger.info(f"DSpark ancestral override: {state}")
         return self._ancestral_override_enabled
 
     def __init__(
@@ -2590,6 +2625,49 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
             and not has_candidate_scorer
         )
 
+    def _draws_block_ancestrally(self, draft_model, spec_metadata, is_cuda: bool) -> bool:
+        """Whether :meth:`_sample_block_draft_tokens` draws this step's block ancestrally."""
+        # Deploy-time unfiltered drafts take the fused chain, which costs no more
+        # than the block sampler, so they are drawn ancestrally without the option.
+        fused_chain = (
+            is_cuda and spec_metadata.advanced_sampling_mode is AdvancedSamplingMode.NO_TOPK_NO_TOPP
+        )
+        override_installed = self._ancestral_override_enabled and (
+            _ANCESTRAL_BLOCK_OVERRIDE is not None or _ANCESTRAL_GLUE_OVERRIDE is not None
+        )
+        return bool(
+            (self.spec_config.use_ancestral_draft_sampling or fused_chain or override_installed)
+            and self._samples_block_ancestrally(draft_model, spec_metadata)
+        )
+
+    def _try_fused_draft_head_and_refine(
+        self, draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
+    ):
+        """The draft head override's block logits on a step drawn ancestrally, else the base's.
+
+        On a worker that opted in (:meth:`enable_ancestral_override`), an
+        installed draft head override (``set_draft_head_override``) gives the
+        block's logits when this step is drawn ancestrally (where the Markov
+        bias is applied per position, so no refinement is skipped) and the
+        drafter declares no logit transform; a BF16 result is marked for
+        :meth:`_sample_block_draft_tokens`.
+        """
+        self._draft_head_low_precision = False
+        if (
+            _DRAFT_HEAD_OVERRIDE is not None
+            and self._ancestral_override_enabled
+            and getattr(draft_model, "logit_multiplier", 1.0) == 1.0
+            and getattr(draft_model, "logit_softcap", None) is None
+            and self._draws_block_ancestrally(draft_model, spec_metadata, hidden.is_cuda)
+        ):
+            logits = _DRAFT_HEAD_OVERRIDE(self, draft_model, hidden)
+            if logits is not None:
+                self._draft_head_low_precision = logits.dtype != torch.float32
+                return logits.reshape(num_gens, k, -1)
+        return super()._try_fused_draft_head_and_refine(
+            draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
+        )
+
     def _sample_block_draft_tokens(
         self,
         draft_model: torch.nn.Module,
@@ -2618,20 +2696,12 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         (greedy-chained :meth:`_refine_block_logits`, then the scorer and the
         block sampler) applies.
         """
-        # Deploy-time unfiltered drafts take the fused chain, which costs no more
-        # than the block sampler, so they are drawn ancestrally without the option.
         fused_chain = (
             gen_logits.is_cuda
             and spec_metadata.advanced_sampling_mode is AdvancedSamplingMode.NO_TOPK_NO_TOPP
         )
         overrides_on = self._ancestral_override_enabled
-        override_installed = overrides_on and (
-            _ANCESTRAL_BLOCK_OVERRIDE is not None or _ANCESTRAL_GLUE_OVERRIDE is not None
-        )
-        if not (
-            (self.spec_config.use_ancestral_draft_sampling or fused_chain or override_installed)
-            and self._samples_block_ancestrally(draft_model, spec_metadata)
-        ):
+        if not self._draws_block_ancestrally(draft_model, spec_metadata, gen_logits.is_cuda):
             return super()._sample_block_draft_tokens(
                 draft_model,
                 gen_logits,
@@ -2649,7 +2719,14 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
                 self, draft_model, gen_logits, inputs, spec_metadata, num_contexts, batch_size
             )
             if drawn is not None:
+                if not self._ancestral_block_override_taken:
+                    self._ancestral_block_override_taken = True
+                    logger.info("DSpark ancestral block override: taken")
                 return drawn
+        if self._draft_head_low_precision and gen_logits.dtype != torch.float32:
+            # A BF16 block from the draft head override that the block override declined:
+            # the chain and the loop run on the logits processor's FP32 widening (exact).
+            gen_logits = gen_logits.float()
         num_gens, num_drafts, _ = gen_logits.shape
         # The chain indexes the full Markov table, and verification reads
         # full-vocab proposals.

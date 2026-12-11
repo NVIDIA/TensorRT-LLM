@@ -94,3 +94,16 @@ def test_p2_quads_cover_rows_with_double_grid(rows):
         every += consumed
     padded = (rows + 127) // 128 * 128
     assert sorted(slots) == list(range(padded)) and sorted(every) == list(range(rows))
+
+
+# ---- CBNQ_PN: three chunks per thread, three CTAs per SM -------------------------------------------------------------
+@pytest.mark.parametrize("add", [True, False])
+def test_pn_takes_the_p2_seat_on_sm107(add):
+    """sm_107 (1024 threads, 227 / 228 KiB shared memory): the 3-chunk kernel at a 2-deep ring, three CTAs per SM, where
+    P2 would run; P2 off keeps the one-chunk kernel, and a 2048-thread SM never leaves it."""
+    assert plan.launch_form(H, add, 1024, 232448, 233472) == (plan.PN_CHUNKS, 3, plan.PN_STAGES)
+    assert plan.launch_form(H, add, 1024, 232448, 233472, p2=False)[0] == 1
+    assert plan.launch_form(H, add, 2048, 232448, 233472)[0] == 1
+    block = H // (plan.PN_CHUNKS * plan.PACKED)
+    chunks = [t + block * h for t in range(block) for h in range(plan.PN_CHUNKS)]
+    assert block % plan.WARP == 0 and sorted(chunks) == list(range(H // plan.PACKED))

@@ -12,8 +12,7 @@ rows per step. ``widen`` reads each row's bf16 / fp16 values with 16-byte access
 
 Contract: a 2-D bf16 / fp16 CUDA tensor with a unit inner stride, at least one element and at most 65535 rows, on a
 build that carries the op; anything else returns None (logging a "not taken" line once per reason), and the stock
-``.float()`` runs. Kill switch:
-``TRTLLM_M31_DISABLE_DEP_LOGITS_WIDEN=1`` installs no override. Read at import.
+``.float()`` runs.
 """
 
 from __future__ import annotations
@@ -25,9 +24,6 @@ import torch
 from tensorrt_llm.logger import logger
 
 from ..ops import row_ops
-from .m31_switches import m31_disabled
-
-DEP_LOGITS_WIDEN = not m31_disabled("DEP_LOGITS_WIDEN")
 
 _DTYPES = (torch.bfloat16, torch.float16)
 _TAKEN: set = set()
@@ -69,8 +65,6 @@ def widen(logits: torch.Tensor) -> Optional[torch.Tensor]:
 
 def engagement() -> str:
     """The log line's state: what the override does in this process."""
-    if not DEP_LOGITS_WIDEN:
-        return "off (TRTLLM_M31_DISABLE_DEP_LOGITS_WIDEN=1); the stock .float()"
     if row_ops.widen_rows_op() is None:
         return (
             "engaged, but mv2_minimax_m3::minimax_m31_widen_rows is not built; the stock .float()"

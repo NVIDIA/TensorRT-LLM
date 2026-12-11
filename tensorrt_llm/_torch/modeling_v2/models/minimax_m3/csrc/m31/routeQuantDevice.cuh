@@ -60,8 +60,8 @@ __device__ __forceinline__ bool scalingFactorAsShortFloat(double factor, float& 
     return (bits >> 63) == 0 && shortMantissa && inRange;
 }
 
-//! noAuxTcKernels.cu noAuxTcRoutingWeightFp64.
-__device__ __noinline__ float routingWeightFp64(float s, float S, double c)
+//! noAuxTcKernels.cu noAuxTcRoutingWeightFp64 (static: every kernel file that includes this header keeps its own copy).
+static __device__ __noinline__ float routingWeightFp64(float s, float S, double c)
 {
     return static_cast<float>(s * c / (S + 1e-20));
 }
@@ -142,10 +142,139 @@ __device__ __forceinline__ void topkWarp0(cg::thread_block_tile<32> const& warp,
     }
 }
 
+//! NORM_TOPK_MERGE: the largest topk (<= kMergeTopK) of a warp's selection keys. Each lane holds a descending list of
+//! kMergeTopK keys; a butterfly over the lanes merges each list with its partner's (the larger of a[i] and b[3 - i]
+//! is a bitonic sequence holding the top four of both, sorted by two compare-exchange rounds), so after the five levels
+//! every lane holds the warp's top four in descending order. The keys are reduceTopK's packed (value, 65535 - index)
+//! words, distinct per expert, so the selection and its order are reduceTopK's whenever that loop never pops a lane's
+//! filler (k <= the candidates a lane holds): five dependent shuffle steps instead of k x five.
+constexpr int kMergeTopK = 4;
+using SelectKey = tensorrt_llm::kernels::reduce_topk::TopKRedType<float>;
+
+__device__ __forceinline__ void compareExchangeDesc(uint64_t& hi, uint64_t& lo)
+{
+    uint64_t const a = hi > lo ? hi : lo;
+    lo = hi > lo ? lo : hi;
+    hi = a;
+}
+
+//! a (descending) <- the top kMergeTopK of a and b (both descending), descending.
+__device__ __forceinline__ void mergeTop4(uint64_t (&a)[kMergeTopK], uint64_t const (&b)[kMergeTopK])
+{
+    uint64_t c0 = a[0] > b[3] ? a[0] : b[3];
+    uint64_t c1 = a[1] > b[2] ? a[1] : b[2];
+    uint64_t c2 = a[2] > b[1] ? a[2] : b[1];
+    uint64_t c3 = a[3] > b[0] ? a[3] : b[0];
+    compareExchangeDesc(c0, c2);
+    compareExchangeDesc(c1, c3);
+    compareExchangeDesc(c0, c1);
+    compareExchangeDesc(c2, c3);
+    a[0] = c0;
+    a[1] = c1;
+    a[2] = c2;
+    a[3] = c3;
+}
+
+//! Every lane of the warp <- the top kMergeTopK of the 32 lanes' lists.
+__device__ __forceinline__ void warpMergeTop4(uint64_t (&a)[kMergeTopK])
+{
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1)
+    {
+        uint64_t b[kMergeTopK];
+#pragma unroll
+        for (int i = 0; i < kMergeTopK; ++i)
+            b[i] = __shfl_xor_sync(0xFFFFFFFFu, a[i], o);
+        mergeTop4(a, b);
+    }
+}
+
+//! The descending top kMergeTopK of N keys (N a multiple of 4): each group of four sorted by reduceTopK's Sort<4>
+//! network, then merged.
+template <int N>
+__device__ __forceinline__ void localTop4(uint64_t const (&k)[N], uint64_t (&a)[kMergeTopK])
+{
+    static_assert(N % kMergeTopK == 0, "whole groups of four");
+#pragma unroll
+    for (int g = 0; g < N; g += kMergeTopK)
+    {
+        uint64_t t[kMergeTopK] = {k[g], k[g + 1], k[g + 2], k[g + 3]};
+        compareExchangeDesc(t[0], t[2]);
+        compareExchangeDesc(t[1], t[3]);
+        compareExchangeDesc(t[0], t[1]);
+        compareExchangeDesc(t[2], t[3]);
+        compareExchangeDesc(t[1], t[2]);
+        if (g == 0)
+        {
+#pragma unroll
+            for (int i = 0; i < kMergeTopK; ++i)
+                a[i] = t[i];
+        }
+        else
+            mergeTop4(a, t);
+    }
+}
+
+//! topkWarp0's ids and weights from the merged top list (every lane holds it, descending): the same weight
+//! expression and the same warp sum, lane k < topk holding the k-th expert.
+template <int MaxNumExperts, bool Fp32Weight>
+__device__ __forceinline__ void topkWeightsFromList(cg::thread_block_tile<32> const& warp,
+    uint64_t const (&top)[kMergeTopK], float const* sig, int topk, double routedScalingFactor, int32_t* ids,
+    float* weights)
+{
+    int32_t const laneIdx = threadIdx.x % 32;
+    uint64_t const mine = laneIdx == 0 ? top[0] : laneIdx == 1 ? top[1] : laneIdx == 2 ? top[2] : top[3];
+    float value;
+    int32_t index;
+    SelectKey::unpack(value, index, mine);
+    int32_t expertIdx = laneIdx < topk ? index : MaxNumExperts - 1;
+    float scoreNorm = laneIdx < topk ? sig[expertIdx] : 0.F;
+    auto redNorm = cg::reduce(warp, scoreNorm, cg::plus<float>{});
+    if constexpr (Fp32Weight)
+    {
+        if (laneIdx < topk)
+        {
+            weights[laneIdx] = routingWeight(scoreNorm, redNorm, routedScalingFactor);
+            ids[laneIdx] = expertIdx;
+        }
+    }
+    else
+    {
+        auto finalScore = static_cast<float>(scoreNorm * routedScalingFactor / (redNorm + 1e-20));
+        if (laneIdx < topk)
+        {
+            weights[laneIdx] = finalScore;
+            ids[laneIdx] = expertIdx;
+        }
+    }
+}
+
+//! NORM_TOPK_MERGE form of topkWarp0 (topk <= kMergeTopK): the same candidates (expert ii * 32 + lane, -inf past
+//! numExperts) and keys, the selection by warpMergeTop4, the weights by topkWarp0's code.
+template <int MaxNumExperts, bool Fp32Weight>
+__device__ __forceinline__ void topkWarp0Merge(cg::thread_block_tile<32> const& warp, float const* sig,
+    float const* biased, int numExperts, int topk, double routedScalingFactor, int32_t* ids, float* weights)
+{
+    int32_t const laneIdx = threadIdx.x % 32;
+    constexpr int NumChunks = (MaxNumExperts + 32 - 1) / 32;
+    static_assert(NumChunks >= kMergeTopK, "the merge equals reduceTopK only when a lane never pops its filler");
+    uint64_t keys[NumChunks];
+#pragma unroll
+    for (int ii = 0; ii < NumChunks; ++ii)
+    {
+        int const expertIdx = ii * 32 + laneIdx;
+        keys[ii] = SelectKey::makeCmpVal(expertIdx < numExperts ? biased[expertIdx] : float{-INFINITY}, expertIdx);
+    }
+    uint64_t top[kMergeTopK];
+    localTop4(keys, top);
+    warpMergeTop4(top);
+    topkWeightsFromList<MaxNumExperts, Fp32Weight>(warp, top, sig, topk, routedScalingFactor, ids, weights);
+}
+
 //! quantization.cuh cvt_warp_fp16_to_fp4<__nv_bfloat16, 16, false> of the 8 BF16 values packed in v, the 16-value
-//! block shared with the adjacent lane (lane ^ 1, same code path); returns the 8 E2M1 codes, writes the E4M3 block
-//! scale to sfOut when it is not null (the even lane of the pair).
-__device__ __forceinline__ uint32_t cvtBf16x8ToFp4(uint4 v, float sfScaleVal, uint8_t* sfOut)
+//! block shared with the adjacent lane (lane ^ 1, same code path); returns the 8 E2M1 codes and the E4M3 block scale
+//! (sfByte, the same on both lanes of the pair).
+__device__ __forceinline__ uint32_t cvtBf16x8ToFp4Sf(uint4 v, float sfScaleVal, uint8_t& sfByte)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
     __nv_bfloat162 const* e = reinterpret_cast<__nv_bfloat162 const*>(&v);
@@ -173,10 +302,7 @@ __device__ __forceinline__ uint32_t cvtBf16x8ToFp4(uint4 v, float sfScaleVal, ui
         float const prod = SFValue * rcpScale;
         asm volatile("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(outputScale) : "f"(prod));
     }
-    if (sfOut)
-    {
-        *sfOut = fp8SFVal;
-    }
+    sfByte = fp8SFVal;
     float2 f[4];
 #pragma unroll
     for (int i = 0; i < 4; i++)
@@ -202,8 +328,21 @@ __device__ __forceinline__ uint32_t cvtBf16x8ToFp4(uint4 v, float sfScaleVal, ui
         : "f"(f[0].x), "f"(f[0].y), "f"(f[1].x), "f"(f[1].y), "f"(f[2].x), "f"(f[2].y), "f"(f[3].x), "f"(f[3].y));
     return val;
 #else
+    sfByte = 0;
     return 0;
 #endif
+}
+
+//! cvtBf16x8ToFp4Sf that writes the block scale to sfOut when it is not null (the even lane of the pair).
+__device__ __forceinline__ uint32_t cvtBf16x8ToFp4(uint4 v, float sfScaleVal, uint8_t* sfOut)
+{
+    uint8_t sfByte;
+    uint32_t const val = cvtBf16x8ToFp4Sf(v, sfScaleVal, sfByte);
+    if (sfOut)
+    {
+        *sfOut = sfByte;
+    }
+    return val;
 }
 
 } // namespace route_quant

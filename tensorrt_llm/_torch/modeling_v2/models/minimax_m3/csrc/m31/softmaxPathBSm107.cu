@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cub/cub.cuh>
 #include <cuda/std/limits>
+#include <cuda_bf16.h>
 #include <type_traits>
 TRTLLM_MV2_NAMESPACE_BEGIN
 
@@ -81,8 +82,20 @@ struct vec_t<float, vec_size> {
   }
   template <typename T>
   FLASHINFER_INLINE void cast_load(const T* ptr) {
-    static_assert(std::is_same_v<T, float>, "only the same-type branch of cast_load_impl is vendored");
-    load(ptr);
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, __nv_bfloat16>,
+                  "only the same-type branch and the BF16 widening of cast_load_impl are vendored");
+    if constexpr (std::is_same_v<T, float>) {
+      load(ptr);
+    } else {
+      // BF16 logits, widened exactly (as FlashInfer's vec_cast<float, nv_bfloat16>): one 8-byte load per 4 values.
+#pragma unroll
+      for (size_t i = 0; i < vec_size / 4; ++i) {
+        const uint2 raw = ((const uint2*)ptr)[i];
+        const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        data[i] = make_float4(lo.x, lo.y, hi.x, hi.y);
+      }
+    }
   }
   template <typename T>
   FLASHINFER_INLINE void cast_store(T* ptr) const {
@@ -110,9 +123,11 @@ struct OnlineSoftmaxTempStorage {
 #else
 #define M31_PATHB_LAUNCH_BOUNDS(block_threads)
 #endif
-template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE, typename DType, bool CACHE_INPUT>
+// InT: the logits' type, DType (FlashInfer's) or __nv_bfloat16 (each value widened exactly on load, then the same
+// arithmetic); ld: the logits' row stride in elements (d for a contiguous matrix).
+template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE, typename DType, bool CACHE_INPUT, typename InT = DType>
 __global__ M31_PATHB_LAUNCH_BOUNDS(BLOCK_THREADS) void PathBWarpMaxKernel(
-    DType* logits, DType* output, DType* temperature_arr, DType temperature_val) {
+    const InT* logits, DType* output, DType* temperature_arr, DType temperature_val, size_t ld) {
   constexpr uint32_t d = 200064;
   static_assert(BLOCK_THREADS == 1024 && VEC_SIZE == 4 && !CACHE_INPUT);
   // Separate from final CUB storage: it may be used while slower warps finish the last max load.
@@ -148,7 +163,7 @@ __global__ M31_PATHB_LAUNCH_BOUNDS(BLOCK_THREADS) void PathBWarpMaxKernel(
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      logits_vec.cast_load(logits + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      logits_vec.cast_load(logits + bx * ld + (i * BLOCK_THREADS + tx) * VEC_SIZE);
 
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
@@ -211,7 +226,7 @@ __global__ M31_PATHB_LAUNCH_BOUNDS(BLOCK_THREADS) void PathBWarpMaxKernel(
       }
     } else {
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        logits_vec.cast_load(logits + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+        logits_vec.cast_load(logits + bx * ld + (i * BLOCK_THREADS + tx) * VEC_SIZE);
 
 #pragma unroll
         for (uint32_t j = 0; j < VEC_SIZE; ++j) {
@@ -241,21 +256,39 @@ __global__ M31_PATHB_LAUNCH_BOUNDS(BLOCK_THREADS) void PathBWarpMaxKernel(
 } // namespace fi
 } // namespace
 
-cudaError_t invokeSoftmaxPathB(
-    float* logits, float* output, float* temperature, float temperatureValue, int rows, cudaStream_t stream)
+namespace
 {
-    if (rows < kSoftmaxPathBMinRows || rows > kSoftmaxPathBMaxRows)
+template <typename InT>
+cudaError_t launchSoftmaxPathB(InT const* logits, size_t ld, float* output, float* temperature, float temperatureValue,
+    int rows, cudaStream_t stream)
+{
+    if (rows < kSoftmaxPathBMinRows || rows > kSoftmaxPathBMaxRows || ld < static_cast<size_t>(kSoftmaxPathBVocab)
+        || ld % 4 != 0)
     {
         return cudaErrorInvalidValue;
     }
     constexpr int kThreads = 1024;
     constexpr int kVectorSize = 4;
-    auto kernel = fi::PathBWarpMaxKernel<kThreads, kVectorSize, float, false>;
+    auto kernel = fi::PathBWarpMaxKernel<kThreads, kVectorSize, float, false, InT>;
     constexpr size_t kSharedBytes = sizeof(fi::OnlineSoftmaxTempStorage<kThreads>);
     static_assert(kSharedBytes + 256 < 48 * 1024);
-    void* arguments[] = {&logits, &output, &temperature, &temperatureValue};
+    void* arguments[] = {&logits, &output, &temperature, &temperatureValue, &ld};
     return cudaLaunchKernel(reinterpret_cast<void const*>(kernel), dim3(static_cast<unsigned>(rows)), dim3(kThreads),
         arguments, kSharedBytes, stream);
+}
+} // namespace
+
+cudaError_t invokeSoftmaxPathB(
+    float* logits, float* output, float* temperature, float temperatureValue, int rows, cudaStream_t stream)
+{
+    return launchSoftmaxPathB<float>(
+        logits, static_cast<size_t>(kSoftmaxPathBVocab), output, temperature, temperatureValue, rows, stream);
+}
+
+cudaError_t invokeSoftmaxPathBBf16(__nv_bfloat16 const* logits, size_t ld, float* output, float* temperature,
+    float temperatureValue, int rows, cudaStream_t stream)
+{
+    return launchSoftmaxPathB<__nv_bfloat16>(logits, ld, output, temperature, temperatureValue, rows, stream);
 }
 } // namespace minimaxM31
 } // namespace kernels

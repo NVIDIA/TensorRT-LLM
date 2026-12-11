@@ -1311,6 +1311,41 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             or request_id in self.local_finished_async_requests.loading
         )
 
+    def queries_are_owner_local(self) -> bool:
+        """Whether a scheduler query runs on the request's owner alone, with no broadcast.
+
+        True under attention DP and on a single rank (see `_run_on_leader`); only then may the
+        query run inside a scheduling pass whose call order differs between ranks.
+        """
+        return bool(self.enable_attention_dp) or mpi_world_size() == 1
+
+    def is_loading_async(self, request: LlmRequest) -> bool:
+        """Whether the query committed for ``request`` this iteration started an async load."""
+        return request.request_id in self.new_async_requests.loading
+
+    def dispatch_async_loads(self, fence: AllocationFence) -> bool:
+        """Hand the loads started this iteration to the worker's loaders now.
+
+        For a request parked at admission: no batch carries it to ``start_load_kv``, which
+        does not run at all while no rank has anything to compute. Uses the worker's staged
+        dispatch (``_dispatch_async_loads``) behind ``fence``, the allocation fence the next
+        ``handle_metadata`` binds anyway; a worker without one dispatches at its next
+        ``start_load_kv``. A worker error is left for ``get_finished`` to raise, where every
+        rank reports it through the same per-iteration status exchange.
+
+        Returns whether the loads were handed over.
+        """
+        dispatch = getattr(self.worker, "_dispatch_async_loads", None)
+        if not callable(dispatch):
+            return False
+        self.worker.bind_allocation_fence(fence)
+        try:
+            dispatch()
+        except RuntimeError as exc:
+            logger.debug(f"KV connector: early load dispatch deferred: {exc}")
+            return False
+        return True
+
     def has_pending_loads(self) -> bool:
         return bool(
             self._prefix_load_requests
@@ -1611,6 +1646,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout.valid_page_slots. See "
             "docs/source/features/kv-cache-connector.md, 'Blocks with no page'."
         )
+
+    def take_failed_async_load_requests(self) -> set[int]:
+        """Return source misses only after the worker reports transfer retirement."""
+        take = getattr(self.worker, "take_failed_async_load_requests", None)
+        return set(take()) if take is not None else set()
 
     def reset_request_state(self, request: LlmRequest) -> None:
         """Retire bookkeeping only after the allocation's writes have completed."""

@@ -120,3 +120,4 @@ torch.library.register_fake(f"{_NS}::minimax_m31_ctx_boundary_normq_topk")(
 _host_query("minimax_m31_ctx_boundary_normq_form")
 _host_query("minimax_m31_ctx_boundary_normq_topk_form")
 _in_place("minimax_m31_route_stage")
+_in_place("minimax_m31_route_stage_terms")

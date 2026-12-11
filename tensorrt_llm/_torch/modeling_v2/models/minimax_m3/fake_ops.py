@@ -77,6 +77,14 @@ def _select_prefill_tile_rows_fake(
     return None
 
 
+def _select_prefill_gkey_rows_fake(
+    scores, group_keys, n_valid_blocks, out, init_blocks, local_blocks
+):
+    """sm103SelectPrefillTileOp.cpp (TSEL_GKEY: row-major scores + the scorer's group keys): writes the block table
+    into out; returns nothing."""
+    return None
+
+
 def _swiglu_oai_vec_fake(x, pdl=True, nv=1):
     """swigluOaiVecOp.cpp: the SwiGLU-OAI activation of bf16 x [rows, 2d] -> a new [rows, d]."""
     return x.new_empty((x.shape[0], x.shape[1] // 2))
@@ -117,7 +125,7 @@ def _softmax_pathb_fake(logits, temperature, temperature_val, out):
     return None
 
 
-def _softmax_mc_fake(logits, temperature, temperature_val, partials, out, write_ctas):
+def _softmax_mc_fake(logits, temperature, temperature_val, partials, out, write_ctas, map_k=1):
     """m31_softmax_mc (ST-01-SM): writes the [rows, d] fp32 probs into out in place (and overwrites the partials
     workspace); returns nothing."""
     return None
@@ -196,8 +204,9 @@ def _dspark_qk_norm_rope_fake(
     kv_indices=None,
     kv_indptr=None,
     enable_pdl=True,
+    q_fp8_out=None,
 ):
-    """DSPARK_GLUE_CPP: writes q_out / k_out (and the cache pages when given) in place; returns nothing."""
+    """DSPARK_GLUE_CPP: writes q_out / k_out (and the cache pages, q_fp8_out when given) in place; returns nothing."""
     return None
 
 
@@ -487,10 +496,37 @@ def _add_rmsnorm_fake(
     prefetch0_bytes=0,
     prefetch1=None,
     prefetch1_bytes=0,
+    trigger_at=0,
 ):
     """minimax_m31_add_rmsnorm (NATIVE_ADD_RMSNORM): writes input / residual (and q / sf / replicas) in place; returns
     nothing."""
     return None
+
+
+def _fused_verify_fake(
+    logits,
+    temperature,
+    top_p,
+    draft_token_ids,
+    draft_buf,
+    slot_ids,
+    dummy_slot,
+    uniform_prob,
+    seed,
+    offset,
+    workspace,
+    hist_ctas,
+    chain_ctas,
+    debug_probs=None,
+    keep=0,
+):
+    """minimax_m31_fused_verify: (accepted tokens int32 [batch, D + 1], accepted counts int32 [batch]) for
+    draft_token_ids [batch, D]; the workspace (and debug_probs) are written in place."""
+    batch, num_draft = draft_token_ids.shape[0], draft_token_ids.shape[1]
+    return (
+        logits.new_empty((batch, num_draft + 1), dtype=torch.int32),
+        logits.new_empty((batch,), dtype=torch.int32),
+    )
 
 
 def _dflash_merge_later_keys_fake(
@@ -748,6 +784,9 @@ torch.library.register_fake(f"{_NS}::minimax_m31_select_prefill_tile")(_select_p
 torch.library.register_fake(f"{_NS}::minimax_m31_select_prefill_tile_rows")(
     _select_prefill_tile_rows_fake
 )
+torch.library.register_fake(f"{_NS}::minimax_m31_select_prefill_gkey_rows")(
+    _select_prefill_gkey_rows_fake
+)
 torch.library.register_fake(f"{_NS}::minimax_m31_softmax_mc")(_softmax_mc_fake)
 torch.library.register_fake(f"{_NS}::minimax_m31_softmax_pathb")(_softmax_pathb_fake)
 _in_place("minimax_m31_tp2ctx_peer_add_normq_out")
@@ -766,3 +805,22 @@ torch.library.register_fake(f"{_NS}::minimax_m31_tp2ctx_peer_push")(_tp2ctx_peer
 _in_place("minimax_m31_tp2ctx_ipc_barrier")
 torch.library.register_fake(f"{_NS}::minimax_m31_widen_add_rows")(_widen_add_rows_fake)
 torch.library.register_fake(f"{_NS}::minimax_m31_widen_rows")(_widen_rows_fake)
+# The M3.1 DEP decode ops that write only their tensor arguments.
+for _name in (
+    "minimax_m31_add_rmsnorm_fold",
+    "minimax_m31_add_rmsnorm_fold_route",
+    "minimax_m31_add_rmsnorm_fold_route_emit",
+    "minimax_m31_ctx_len_refresh",
+    "minimax_m31_dflash_merge_later_keys_mxfp8",
+    "minimax_m31_dspark_advance_one",
+    "minimax_m31_dspark_advance_one_idx",
+    "minimax_m31_dspark_drafter_inputs_bookkeep",
+    "minimax_m31_force_vec",
+    "minimax_m31_kv_rewind_apply",
+    "minimax_m31_rmsnorm_mxfp8",
+    "minimax_m31_router_fold_gemm",
+    "minimax_m31_router_fold_operand",
+    "minimax_m31_router_splitk_reduce",
+):
+    _in_place(_name)
+torch.library.register_fake(f"{_NS}::minimax_m31_fused_verify")(_fused_verify_fake)

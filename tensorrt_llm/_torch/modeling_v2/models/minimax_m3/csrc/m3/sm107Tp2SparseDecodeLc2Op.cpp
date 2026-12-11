@@ -49,6 +49,15 @@ void checkBytes(torch::Tensor const& t, char const* name)
         " must be a one-byte CUDA view (uint8 / e4m3 / packed e2m1)");
 }
 
+// The narrowest step the split takes. At the attention-DP geometry (4 KV heads) that is 9 rows (two requests of 8
+// rows): from 16 rows a 16-CTA cluster per (row, KV head) no longer fits the GPU in one wave, while the split's CTAs
+// retire one by one; one request (8 rows) keeps the cluster. Other geometries: 33 rows. The split is the cluster
+// kernel's values bit for bit.
+int64_t lc2SplitMinRows(int64_t kvHeads)
+{
+    return kvHeads == 4 ? 9 : 33;
+}
+
 // The split's workspace, one per device, sized for the widest split step (448 rows) or the step, whichever is larger.
 // It only grows outside CUDA-graph capture, and every buffer stays alive for the process (captured graphs keep their
 // pointers); a captured step that would need more than is allocated runs the cluster kernel (the same values).
@@ -94,10 +103,10 @@ void* lc2SplitWorkspace(int device, int64_t numTokens, int64_t kvHeads, size_t* 
 //! @param n1Ids Optional int32 [H, rows, 16] (unit last-dim stride): this layer's selected block ids at its previous
 //! decode step, read to prefetch those blocks into L2 before the grid dependency and overwritten with this step's;
 //! query rows at or past `rows` skip it. Initialize to -1. A hint: `out` does not depend on it.
-//! @param allowSplit Run LC2-split for 33..448 query rows (the cluster kernel's values bit for bit, without its
-//! thread-block cluster: one grid stores each (row, block) CTA's partial rows and LSE to a per-device workspace, a
-//! second merges them in the cluster kernel's slot order). Off by default; a captured step that outgrows the
-//! workspace (minimax_m3_sm107_tp2_sparse_decode_lc_prepare reserves it) runs the cluster kernel.
+//! @param allowSplit Run LC2-split for lc2SplitMinRows()..448 query rows (the cluster kernel's values bit for bit,
+//! without its thread-block cluster: one grid stores each (row, block) CTA's partial rows and LSE to a per-device
+//! workspace, a second merges them in the cluster kernel's slot order). Off by default; a captured step that outgrows
+//! the workspace (minimax_m3_sm107_tp2_sparse_decode_lc_prepare reserves it) runs the cluster kernel.
 void minimaxM3Sm107Tp2SparseDecodeLc(torch::Tensor const& q, torch::Tensor const& k, torch::Tensor const& v,
     torch::Tensor const& kBlockScale, torch::Tensor const& vBlockScale, torch::Tensor const& kGlobalScale,
     torch::Tensor const& vGlobalScale, torch::Tensor const& topk, torch::Tensor const& blockTable,
@@ -195,7 +204,7 @@ void minimaxM3Sm107Tp2SparseDecodeLc(torch::Tensor const& q, torch::Tensor const
     }
 
     auto const stream = at::cuda::getCurrentCUDAStream(q.get_device());
-    if (allowSplit && q.size(0) >= 33 && q.size(0) <= 448)
+    if (allowSplit && q.size(0) >= lc2SplitMinRows(kvHeads) && q.size(0) <= 448)
     {
         size_t bytes = 0;
         if (void* ws = lc2SplitWorkspace(q.get_device(), q.size(0), kvHeads, &bytes, stream))

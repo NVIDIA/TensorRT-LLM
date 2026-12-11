@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Decoder input preparation state."""
 
+import array
 import contextlib
 import itertools
 import math
@@ -153,6 +154,55 @@ def uses_full_generation_page_table(
         and getattr(spec_config, "_use_shared_kv_cache", False)
         and hasattr(attn_metadata, "apply_spec_decode_kv_lens_offsets")
     )
+
+
+def _host_int32(values) -> torch.Tensor:
+    """``torch.tensor(values, dtype=torch.int, pin_memory=prefer_pinned())`` for a flat list of Python ints, filled
+    through a numpy view of the pinned tensor: the same int32 values (token ids and positions are < 2**31) without
+    torch's per-element list conversion. Anything else
+    (nested lists, tensors, numpy inputs) keeps torch.tensor."""
+    if not isinstance(values, list) or (values and type(values[0]) is not int):
+        return torch.tensor(values, dtype=torch.int, pin_memory=prefer_pinned())
+    out = torch.empty(len(values), dtype=torch.int, pin_memory=prefer_pinned())
+    # array('i') converts the list in one C loop (no per-element numpy dispatch); the int32 bytes are the same. A
+    # value outside int32 raises OverflowError, as a numpy fill does.
+    out.numpy()[:] = np.frombuffer(array.array("i", values), dtype=np.int32)
+    return out
+
+
+def _host_int32_runs(runs, total: int) -> torch.Tensor | None:
+    """The pinned int32 position tensor ``_host_int32(position_ids)`` gives, from the context requests' position
+    ranges when they are the whole list (``runs`` holds every (start, length) appended to position_ids, which is
+    filled range by range); None (the caller converts the list) when anything else is in it. The same int32 values
+    from numpy.arange runs, without converting a Python list of ``total`` ints."""
+    if (
+        not runs
+        or None in runs
+        or sum(n for _, n in runs) != total
+        or min(start for start, _ in runs) < 0
+        or max(start + n - 1 for start, n in runs) > np.iinfo(np.int32).max
+    ):
+        return None
+    out = torch.empty(total, dtype=torch.int, pin_memory=prefer_pinned())
+    view = out.numpy()
+    pos = 0
+    for start, n in runs:
+        view[pos : pos + n] = np.arange(start, start + n, dtype=np.int32)
+        pos += n
+    return out
+
+
+def _ctx_graph_pad_rows(attn_metadata) -> int:
+    """The prefill-graph padding rows past the step's tokens (0 without padding, or with the item off).
+
+    A context-only step padded to a captured prefill-graph size has no previous-batch tokens: the rows past
+    num_tokens are padding rows no KV length or real row reads. Counting them as previous-batch tokens would send
+    such steps down the generation-row correction instead of the context skip.
+    """
+    padded = getattr(attn_metadata, "padded_num_tokens", None)
+    if padded is None:
+        return 0
+    return int(padded) - int(attn_metadata.num_tokens)
 
 
 def _get_context_prompt_lookahead_token(request: LlmRequest, chunk_end: int) -> int:
@@ -317,6 +367,9 @@ class HostLists:
     request_ids: list[int] = field(default_factory=list)  # per request
     gather_ids: list[int] = field(default_factory=list)
     position_ids: list[int] = field(default_factory=list)  # per sequence
+    # (start, length) of each context request's position range, in position_ids order; None marks a range
+    # rewritten in place (the runs path then declines).
+    ctx_position_runs: list[Any] = field(default_factory=list)
     num_cached_tokens_per_seq: list[int] = field(default_factory=list)  # per sequence
     draft_tokens: list[int] = field(default_factory=list)
     draft_lens: list[int] = field(default_factory=list)
@@ -740,6 +793,30 @@ class DecoderInputPreparer:
             cols = [[value] * self.mapping.tp_size for value in (*counts, *spec_counts)]
         return (attn_metadata.set_adp_token_counts(cols[: len(counts)]), cols[len(counts) :])
 
+    def _get_adp_rank_num_tokens(self, attn_metadata: AttentionMetadata) -> list[int] | None:
+        """``get_all_rank_num_tokens`` for a step without speculative counts; an agreed graph replay fixes the
+        counts, so every rank skips the exchange."""
+        if self._config.enable_attention_dp and self.mapping.cp_size == 1:
+            runner = self.cuda_graph_runner
+            replay_key = (
+                runner.take_agreed_replay_key(attn_metadata) if runner is not None else None
+            )
+            if replay_key is not None:
+                counts = attn_metadata.get_adp_token_counts()
+                if counts[0] != runner.graph_num_tokens(replay_key):
+                    raise RuntimeError(
+                        f"Attention-DP counts {counts} do not match the agreed CUDA graph {replay_key}"
+                    )
+                return attn_metadata.set_adp_token_counts(
+                    [[value] * self.mapping.tp_size for value in counts]
+                )
+        return get_all_rank_num_tokens(
+            attn_metadata,
+            enable_attention_dp=self._config.enable_attention_dp,
+            mapping=self.mapping,
+            dist=self.dist,
+        )
+
     def record_cached_kv_tokens_per_req(
         self,
         num_cached_tokens_per_seq: Sequence[int],
@@ -801,12 +878,7 @@ class DecoderInputPreparer:
         Zeroes the padded input rows and returns the token count the model runs on.
         """
         if attn_all_rank_num_tokens is None:
-            attn_all_rank_num_tokens = get_all_rank_num_tokens(
-                attn_metadata,
-                enable_attention_dp=self._config.enable_attention_dp,
-                mapping=self.mapping,
-                dist=self.dist,
-            )
+            attn_all_rank_num_tokens = self._get_adp_rank_num_tokens(attn_metadata)
         prefill_cuda_graph_num_tokens = self._config.prefill_cuda_graph_num_tokens
         breakable_runner = self.breakable_cuda_graph_runner
         if breakable_runner is not None and not (
@@ -1571,6 +1643,8 @@ class DecoderInputPreparer:
             extra_model_inputs,
             lora_params,
             runtime_draft_len,
+            maybe_graph=maybe_graph,
+            is_dummy=is_dummy,
         )
         self._record_iter_states(host, scheduled_requests)
         if not is_dummy:
@@ -1685,6 +1759,7 @@ class DecoderInputPreparer:
                 sorted(scheduled_requests.context_requests, key=lambda r: r.py_locality_domain_id)
             )
 
+        ctx_position_runs = host.lists.ctx_position_runs
         for request in scheduled_requests.context_requests:
             request_ids.append(request.py_request_id)
             draft_lens.append(0)
@@ -1714,6 +1789,7 @@ class DecoderInputPreparer:
             # get_tokens_range copies only [begin, end) -> O(chunk).
             prompt_tokens = request.get_tokens_range(0, begin_compute, end_compute)
             position_ids.extend(range(begin_compute, begin_compute + len(prompt_tokens)))
+            ctx_position_runs.append((begin_compute, len(prompt_tokens)))
 
             # Start offset of this request's (current-chunk) tokens within the
             # flattened input_ids. Recorded on multimodal_params below so models
@@ -2004,6 +2080,9 @@ class DecoderInputPreparer:
                 base = request.total_input_len_cp + generated_len - 1
                 helix_position_offsets.extend(range(base, base + group))
                 position_ids[-group:] = range(base, base + group)
+                host.lists.ctx_position_runs.append(
+                    None
+                )  # rewritten in place: the runs path declines
                 helix_is_inactive_rank.append(False)
                 return base
 
@@ -2766,7 +2845,7 @@ class DecoderInputPreparer:
         )
         # if exist requests that do not have previous batch, copy input_ids and draft_tokens
         if num_tokens > 0 and not staged:
-            input_ids = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
+            input_ids = _host_int32(input_ids)
             step_inputs.copy_metadata_(self._buffers.input_ids_cuda[:num_tokens], input_ids)
 
         if num_draft_tokens > 0 and not staged:
@@ -3005,8 +3084,13 @@ class DecoderInputPreparer:
             # The speculative overlap staging wrote the positions with the token ids.
             return
         total_num_tokens = host.total_num_tokens
-        position_ids = apply_position_id_offset(host.lists.position_ids, model=self.model)
-        host_position_ids = torch.tensor(position_ids, dtype=torch.int, pin_memory=prefer_pinned())
+        raw_position_ids = host.lists.position_ids
+        position_ids = apply_position_id_offset(raw_position_ids, model=self.model)
+        host_position_ids = None
+        if position_ids is raw_position_ids:
+            host_position_ids = _host_int32_runs(host.lists.ctx_position_runs, len(position_ids))
+        if host_position_ids is None:
+            host_position_ids = _host_int32(position_ids)
         # Use the (3,1,N) MRoPE layout whenever the model declares MRoPE, even
         # for text-only batches: keeping position_ids rank-consistent between
         # warmup and serving keeps torch.compile guards stable, so piecewise
@@ -3430,6 +3514,8 @@ class DecoderInputPreparer:
         runtime_draft_len: int,
         *,
         sampling_populated: bool = False,
+        maybe_graph: bool = False,
+        is_dummy: bool = False,
     ) -> dict[str, Any]:
         inputs = self.model_inputs(
             attn_metadata,
@@ -3486,17 +3572,27 @@ class DecoderInputPreparer:
                 self._attach_ragged_verify_layout(
                     spec_metadata, attn_metadata, scheduled_requests.generation_requests
                 )
-            if not sampling_populated:
-                spec_metadata.populate_sampling_params_for_one_model(
-                    scheduled_requests.all_requests()
-                )
-            spec_metadata.prepare()
-            # One-model rejection: one-hot the stale draft_probs rows of gen
-            # requests that produced no draft tokens this step, so the (possibly
-            # captured) rejection kernel reads a legal placeholder distribution.
-            spec_metadata.write_padding_onehot_draft_probs(
-                host.lists.padding_gen_slots, runtime_draft_len
-            )
+            sampling_requests = scheduled_requests.all_requests()
+            padding_gen_slots = host.lists.padding_gen_slots
+
+            def spec_host_prepare(spec_metadata=spec_metadata):
+                if not sampling_populated:
+                    # No-op for non 1-model
+                    spec_metadata.populate_sampling_params_for_one_model(sampling_requests)
+                spec_metadata.prepare()
+                # One-model rejection: one-hot the stale draft_probs rows of gen
+                # requests that produced no draft tokens this step, so the (possibly
+                # captured) rejection kernel reads a legal placeholder distribution.
+                spec_metadata.write_padding_onehot_draft_probs(padding_gen_slots, runtime_draft_len)
+
+            spec_metadata.discard_deferred_host_prepare()
+            if self._can_defer_spec_host_prepare(
+                spec_metadata, scheduled_requests, maybe_graph=maybe_graph, is_dummy=is_dummy
+            ):
+                # The spec worker runs it once the target layers are enqueued.
+                spec_metadata.defer_host_prepare(spec_host_prepare)
+            else:
+                spec_host_prepare()
             inputs["spec_metadata"] = spec_metadata
 
             if self._config.enable_attention_dp:
@@ -3549,6 +3645,31 @@ class DecoderInputPreparer:
             )
         return dst_cuda, rows_cuda
 
+    def _can_defer_spec_host_prepare(
+        self,
+        spec_metadata: SpecMetadata,
+        scheduled_requests: ScheduledRequests,
+        *,
+        maybe_graph: bool,
+        is_dummy: bool,
+    ) -> bool:
+        """Whether a real context-only step whose spec worker runs eagerly after the target body defers its spec
+        host prepare (sampling parameters, spec_metadata.prepare(), padding one-hot) to the spec worker, which runs
+        it after the target layers are enqueued.
+
+        A generation row, a full CUDA graph (it captures the spec worker), torch.compile (it traces the model forward)
+        and attention DP (its all-rank spec counts follow prepare()) keep the host prepare where it was.
+        """
+        return (
+            getattr(spec_metadata, "defer_host_prepare_ok", False)
+            and not is_dummy
+            and not maybe_graph
+            and scheduled_requests.num_generation_requests == 0
+            and scheduled_requests.num_context_requests > 0
+            and not self._config.enable_attention_dp
+            and not self._config.torch_compile_enabled
+        )
+
     def _record_iter_states(self, host: HostInputs, scheduled_requests: ScheduledRequests) -> None:
         num_generation_tokens = (
             len(host.lists.generation_requests)
@@ -3591,6 +3712,11 @@ class DecoderInputPreparer:
     def wait_for_input_copy(self) -> None:
         if self._prepare_inputs_event is not None:
             self._prepare_inputs_event.synchronize()
+
+    def input_copy_pending(self) -> bool:
+        """Whether the input copy ``wait_for_input_copy`` waits for is known to be still running (non-blocking)."""
+        event = self._prepare_inputs_event
+        return event is not None and not event.query()
 
     def _record_steady_gen_cache(
         self,
@@ -3844,9 +3970,21 @@ class DecoderInputPreparer:
                 num_ctx_tokens = inputs["attn_metadata"].num_ctx_tokens
                 num_chunked_ctx_requests = inputs["attn_metadata"].num_chunked_ctx_requests
                 previous_batch_tokens = inputs["input_ids"].shape[0] - num_ctx_tokens
+                # RuntimeHooks.context_skip_kv_lens_update: a pure context step has no row to correct, and the KV
+                # lengths are the ones prepare() staged, so the correction and its metadata pass are skipped.
+                # (The step's shape is tested first: only a pure, unchunked context step with a correction to skip
+                # reads the hook; every other step, all of the ones main runs here, never does.)
+                ctx_skip = (
+                    num_gen_requests == 0
+                    and num_chunked_ctx_requests == 0
+                    and previous_batch_tokens == _ctx_graph_pad_rows(inputs["attn_metadata"])
+                    and has_kv_lens_correction
+                    and self.runtime_hooks.context_skip_kv_lens_update
+                )
                 # RuntimeHooks.spec_offsets_op: both corrections of a generation-row step in one launch.
                 fused_offsets = (
-                    self.runtime_hooks.spec_offsets_op is not None
+                    not ctx_skip
+                    and self.runtime_hooks.spec_offsets_op is not None
                     and inputs["position_ids"].ndim != 3
                     and hasattr(inputs["attn_metadata"], "kv_lens_cuda")
                     and not (
@@ -3860,7 +3998,7 @@ class DecoderInputPreparer:
                         self._buffers.previous_kv_lens_offsets_cuda[:num_gen_requests],
                     )
                 )
-                if fused_offsets:
+                if fused_offsets or ctx_skip:
                     pass
                 elif inputs["position_ids"].ndim == 3:  # mrope: [3, 1, N]
                     inputs["position_ids"][:, :, num_ctx_tokens:] += (
@@ -3875,7 +4013,9 @@ class DecoderInputPreparer:
                     mark_prologue_start(attn_meta)
                     mark_prologue_start = None
 
-                if has_kv_lens_correction:
+                if ctx_skip:
+                    pass
+                elif has_kv_lens_correction:
                     if fused_offsets:
                         pass
                     elif (

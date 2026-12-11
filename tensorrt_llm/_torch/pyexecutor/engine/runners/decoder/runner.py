@@ -559,6 +559,21 @@ class DecoderRunner(ScheduledModelRunner):
         self._eager_workspace_reclaimer = None
         self._eager_workspace_reclaimer = self._warmup.run(resource_manager)
 
+    @property
+    def decode_forward_cap(self) -> int:
+        """Generation requests per forward step on a resident-seat worker (0: max_batch_size); set by the engine."""
+        return getattr(getattr(self, "_warmup", None), "decode_forward_cap", 0)
+
+    @decode_forward_cap.setter
+    def decode_forward_cap(self, value: int) -> None:
+        warmup = getattr(self, "_warmup", None)
+        if warmup is not None:
+            warmup.decode_forward_cap = int(value)
+
+    def input_copy_pending(self) -> bool:
+        """Whether the input copy that wait_for_input_copy waits for is known to be still running."""
+        return self._inputs.input_copy_pending()
+
     def release_graphs(self, *, release_nccl_window_owners: bool = True) -> None:
         if self._host_uploader is not None:
             self._host_uploader.synchronize()
@@ -853,8 +868,29 @@ class DecoderRunner(ScheduledModelRunner):
         sampling_mode = None
         if samples_from_adp_head_shards(spec_metadata, self._mapping):
             sampling_mode = one_model_sampling_mode(graph_requests.all_requests(), spec_metadata)
+        # ADP-ONE may agree the padding in the graph lookup's exchange, so
+        # nothing between padding and lookup may exchange or depend on the
+        # padding beyond what refresh_after_repad recomputes: no sampling mode
+        # on the padding exchange, no group greedy-flag exchange, no LoRA graph
+        # choice and no MRoPE seeding.
+        adp_one_padding = (
+            sampling_mode is None
+            and not self._mapping.enable_lm_head_tp_in_adp
+            and not self._dspark_confidence_enabled
+            and self._lora.cuda_graph_manager is None
+            and not self._config.use_mrope
+        )
+
+        def refresh_after_repad(requests: ScheduledRequests) -> None:
+            if spec_metadata is not None:
+                spec_metadata.update_is_all_greedy_sample(requests.all_requests())
+
         with self._graphs.pad_batch(
-            graph_requests, resource_manager, runtime_draft_len, sampling_mode=sampling_mode
+            graph_requests,
+            resource_manager,
+            runtime_draft_len,
+            sampling_mode=sampling_mode,
+            adp_one=adp_one_padding,
         ) as padded_graph_requests:
             # Callee already no-ops when use_mrope=False, but the Python call /
             # frame setup itself is non-trivial under high concurrency. Gating
@@ -896,6 +932,7 @@ class DecoderRunner(ScheduledModelRunner):
                 new_tensors_device=new_tensors_device,
                 spec_resource_manager=spec_resource_manager,
                 promoted_context_request_ids=promoted_context_request_ids,
+                on_repad=refresh_after_repad if adp_one_padding else None,
             )
             key = selection.key
             use_lora_graph = selection.use_lora_graph
@@ -1262,6 +1299,15 @@ class DecoderRunner(ScheduledModelRunner):
                 is_dummy=is_dummy,
                 return_context_logits=gather_ids is not None or gather_context_logits,
             )
+            # A forward that never reached the spec worker still sets what the sampler reads.
+            run_deferred = getattr(spec_metadata, "run_deferred_host_prepare", None)
+            if run_deferred is not None:
+                run_deferred()
+        except BaseException:
+            discard_deferred = getattr(spec_metadata, "discard_deferred_host_prepare", None)
+            if discard_deferred is not None:
+                discard_deferred()
+            raise
         finally:
             if isinstance(dspark_metadata, DSparkSpecMetadata):
                 # Do not let a later direct caller inherit engine-only proof

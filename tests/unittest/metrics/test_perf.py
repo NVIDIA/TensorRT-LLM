@@ -336,6 +336,49 @@ def test_logger_reports_unavailable_kv_as_na(capacity: int | None) -> None:
     assert "kv_cache_util = N/A" in messages[0]
 
 
+def test_logger_line_without_pool_rows_fits_one_slurm_io_message() -> None:
+    """A served decode iteration line without pool rows stays under one 1024-byte Slurm stdio message.
+
+    A rank snapshot without pool rows (KV cache manager v2) logs no per-pool fields.
+    """
+    collector = PerfMetricsCollector()
+    collector.collect_rank(
+        {
+            "batchIter": 99999998,
+            "numPausedRequests": 0,
+            "kvCacheStats": {
+                "maxNumBlocks": 99999999,
+                "usedNumBlocks": 99999999,
+                "reusedBlocks": 0,
+                "missedBlocks": 99999999,
+                "cacheHitRate": 0.0,
+                "allocTotalBlocks": 99999999,
+                "allocNewBlocks": 99999999,
+            },
+        },
+        capture_iter=99999999,
+    )
+    loop = _loop(99999999, fetched=999)
+    loop.update(
+        globalRank=31,
+        numFetchedRequestsAllRanks=9999,
+        hostStepTimeMS=9.177446365356445,
+        prevDeviceStepTimeMS=8.986912,
+        states={
+            "num_ctx_requests": 999,
+            "num_ctx_tokens": 999999,
+            "num_generation_tokens": 9999,
+            "cached_kv_tokens": 99999999,
+        },
+    )
+    messages = []
+    LoggerExposure(messages.append).emit(collector.collect_loop(loop))
+    line = "[12/02/2026-05:26:33] [TRT-LLM] [I] [metrics][RANK 31] " + messages[0]
+    assert "kv_alloc_total_blocks = 99999999, kv_alloc_new_blocks = 99999999" in line
+    assert "kv_pool_group_ids" not in line and "_by_pg" not in line
+    assert len(line.encode()) < 1024, len(line.encode())
+
+
 def test_prometheus_missing_used_count_does_not_infer_utilization() -> None:
     prom = _prometheus()
     prom.emit(

@@ -22,6 +22,15 @@ as the Triton ``silu_and_mul_kernel`` behind ``torch.ops.trtllm.silu_and_mul`` c
 clamp runs): every product and sum rounded to nearest on its own, the exponential ``ex2.approx.f32`` and the
 reciprocal ``RECIPROCALS[reciprocal]``. The MXFP8 form of h is ``mxfp8_rows.store_mxfp8_vector``'s, bit for bit
 ``trtllm::mxfp8_quantize(h, True)``. Each CTA owns ``num_threads`` vectors of one row.
+
+With ``gate_up_block`` = B > 0 the gate and up halves of x are interleaved in blocks of B columns (columns
+2 B t .. 2 B t + B - 1 hold gate columns B t .. B t + B - 1, the next B their up partners: the output order of a
+gate | up GEMM whose weight rows ``m31_prewait_mx.interleave_gate_up`` reordered). Only the addresses of the two
+loads change, so h, q and sf are bit for bit the de-interleaved x's, without a gather launch.
+
+Optionally the kernel also zero-fills a BF16 [M, Z] buffer (``zero``): the output of a split-K GEMM that consumes q
+and reduce-adds into a zeroed output, so that GEMM needs no zero-fill launch of its own. The stores follow the PDL
+wait, like every other store of the kernel.
 """
 
 import functools
@@ -117,6 +126,11 @@ class SwigluMxfp8Kernel:
         beta: The offset added to up.
         limit: The clamp of gate (from above) and up (both sides), or None for none.
         reciprocal: The key of ``RECIPROCALS`` that computes the sigmoid's reciprocal.
+        zero_words: The 8-byte words per row of the buffer the kernel zero-fills (0: none).
+        gated: False: no SwiGLU; the rows of X ([M, I]) are quantized as they are and H is not written
+            (``quantize_rows_mxfp8``).
+        gate_up_block: 0: X is [gate | up]; B > 0 (a multiple of 8 dividing I): gate and up interleaved in blocks
+            of B columns (see the module doc).
     """
 
     def __init__(
@@ -127,8 +141,15 @@ class SwigluMxfp8Kernel:
         beta: float,
         limit: Optional[float],
         reciprocal: str,
+        zero_words: int = 0,
+        gated: bool = True,
+        gate_up_block: int = 0,
     ):
         num_vectors = width // VEC
+        if gate_up_block and (not gated or gate_up_block % VEC != 0 or width % gate_up_block != 0):
+            raise ValueError(
+                f"gate_up_block {gate_up_block} does not tile a gated {width}-wide row in vectors"
+            )
         if width % 256 != 0 or num_threads % 32 != 0 or num_vectors % num_threads != 0:
             raise ValueError(
                 f"{num_threads} threads do not tile the {num_vectors} vectors of a {width}-wide row"
@@ -136,6 +157,10 @@ class SwigluMxfp8Kernel:
         self.width = width
         self.num_threads = num_threads
         self.num_segments = num_vectors // num_threads
+        self.zero_words = zero_words
+        self.zero_rounds = (zero_words + num_vectors - 1) // num_vectors
+        self.gated = gated
+        self.block_vectors = gate_up_block // VEC
         self._swiglu = _swiglu_op(swiglu_ptx(alpha, beta, limit, reciprocal))
 
     @cute.jit
@@ -145,11 +170,12 @@ class SwigluMxfp8Kernel:
         mH: cute.Tensor,
         mQ: cute.Tensor,
         mSF: cute.Tensor,
+        mZ: cute.Tensor,
         M: Int64,
         enable_pdl: cutlass.Constexpr[bool],
         stream,
     ):
-        self.kernel(mX, mH, mQ, mSF, Int32(M), enable_pdl).launch(
+        self.kernel(mX, mH, mQ, mSF, mZ, Int32(M), enable_pdl).launch(
             grid=[M, self.num_segments, 1],
             block=[self.num_threads, 1, 1],
             stream=stream,
@@ -163,6 +189,7 @@ class SwigluMxfp8Kernel:
         mH: cute.Tensor,
         mQ: cute.Tensor,
         mSF: cute.Tensor,
+        mZ: cute.Tensor,
         num_rows: Int32,
         enable_pdl: cutlass.Constexpr[bool],
     ):
@@ -184,23 +211,37 @@ class SwigluMxfp8Kernel:
             cute.arch.griddepcontrol_launch_dependents()
 
         v = segment * num_threads + tidx
-        gate = cute.make_rmem_tensor((VEC,), cutlass.BFloat16)
-        up = cute.make_rmem_tensor((VEC,), cutlass.BFloat16)
-        cute.copy(bf16_atom, _aligned(gX[(None,), v], vec_bytes), gate)
-        cute.copy(bf16_atom, _aligned(gX[(None,), v + num_vectors], vec_bytes), up)
-        a = cute.make_rmem_tensor((VEC,), Float32)
-        b = cute.make_rmem_tensor((VEC,), Float32)
-        a.store(gate.load().to(Float32))
-        b.store(up.load().to(Float32))
-        h = cute.make_rmem_tensor((VEC,), Float32)
-        for j in cutlass.range_constexpr(VEC):
-            h[j] = self._swiglu(a[j], b[j])
         out = cute.make_rmem_tensor((VEC,), cutlass.BFloat16)
-        out.store(h.load().to(cutlass.BFloat16))
-        cute.copy(bf16_atom, out, _aligned(gH[(None,), v], vec_bytes))
+        if cutlass.const_expr(self.gated):
+            gate = cute.make_rmem_tensor((VEC,), cutlass.BFloat16)
+            up = cute.make_rmem_tensor((VEC,), cutlass.BFloat16)
+            gv = v
+            uv = v + num_vectors
+            if cutlass.const_expr(self.block_vectors > 0):
+                # interleaved gate / up blocks: vector v of gate sits in block v / B of the pair stream
+                gv = (v // self.block_vectors) * (2 * self.block_vectors) + v % self.block_vectors
+                uv = gv + self.block_vectors
+            cute.copy(bf16_atom, _aligned(gX[(None,), gv], vec_bytes), gate)
+            cute.copy(bf16_atom, _aligned(gX[(None,), uv], vec_bytes), up)
+            a = cute.make_rmem_tensor((VEC,), Float32)
+            b = cute.make_rmem_tensor((VEC,), Float32)
+            a.store(gate.load().to(Float32))
+            b.store(up.load().to(Float32))
+            h = cute.make_rmem_tensor((VEC,), Float32)
+            for j in cutlass.range_constexpr(VEC):
+                h[j] = self._swiglu(a[j], b[j])
+            out.store(h.load().to(cutlass.BFloat16))
+            cute.copy(bf16_atom, out, _aligned(gH[(None,), v], vec_bytes))
+        else:
+            cute.copy(bf16_atom, _aligned(gX[(None,), v], vec_bytes), out)
         store_mxfp8_vector(out, mQ, mSF, row, v, num_k_tiles, rcp_approx_ftz(Float32(448.0)))
         if segment == 0:
             zero_mxfp8_pad_rows(mSF, row, num_rows, tidx, num_threads, num_k_tiles)
+        if cutlass.const_expr(self.zero_words > 0):
+            for i in cutlass.range_constexpr(self.zero_rounds):
+                word = v + i * num_vectors
+                if word < self.zero_words:
+                    mZ[row, word] = Int64(0)
 
 
 def _num_threads(width: int) -> int:
@@ -220,20 +261,69 @@ def _compile_swiglu_mxfp8(
     limit: Optional[float],
     reciprocal: str,
     enable_pdl: bool,
+    zero_words: int = 0,
+    gated: bool = True,
+    gate_up_block: int = 0,
 ):
-    kernel_obj = SwigluMxfp8Kernel(width, _num_threads(width), alpha, beta, limit, reciprocal)
+    kernel_obj = SwigluMxfp8Kernel(
+        width, _num_threads(width), alpha, beta, limit, reciprocal, zero_words, gated, gate_up_block
+    )
     sym_m = cute.sym_int(64)
     x = cute.runtime.make_fake_compact_tensor(
-        cutlass.BFloat16, (sym_m, 2 * width), stride_order=(1, 0), assumed_align=16
+        cutlass.BFloat16,
+        (sym_m, 2 * width if gated else width),
+        stride_order=(1, 0),
+        assumed_align=16,
     )
-    h = cute.runtime.make_fake_compact_tensor(
-        cutlass.BFloat16, (sym_m, width), stride_order=(1, 0), assumed_align=16
+    # Ungated, the kernel takes x again in h's place and never writes it.
+    h = (
+        cute.runtime.make_fake_compact_tensor(
+            cutlass.BFloat16, (sym_m, width), stride_order=(1, 0), assumed_align=16
+        )
+        if gated
+        else x
     )
     q, sf = mxfp8_fakes(width, cute.sym_int())
+    # Without a zero buffer the kernel takes q's words again in its place and never touches them.
+    z = (
+        cute.runtime.make_fake_compact_tensor(
+            Int64, (sym_m, zero_words), stride_order=(1, 0), assumed_align=16
+        )
+        if zero_words
+        else q
+    )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     return cute.compile(
-        kernel_obj, x, h, q, sf, Int64(1), enable_pdl, stream, options="--enable-tvm-ffi"
+        kernel_obj, x, h, q, sf, z, Int64(1), enable_pdl, stream, options="--enable-tvm-ffi"
     )
+
+
+def _check_zero(zero: Optional[torch.Tensor], num_rows: int) -> int:
+    """The 8-byte words per row of ``zero`` (0 for None); raises unless it is a contiguous 16-byte-aligned BF16
+    [num_rows, Z] with Z a multiple of 8."""
+    if zero is None:
+        return 0
+    if (
+        zero.dim() != 2
+        or zero.shape[0] != num_rows
+        or zero.shape[1] % 8 != 0
+        or zero.dtype != torch.bfloat16
+        or not zero.is_contiguous()
+        or zero.data_ptr() % 16 != 0
+    ):
+        raise ValueError(
+            f"zero {tuple(zero.shape)} {zero.dtype} is not a contiguous 16-byte-aligned BF16 "
+            f"[{num_rows}, 8 k]"
+        )
+    return zero.shape[1] // 4
+
+
+def _check_bf16_rows(**tensors: torch.Tensor) -> None:
+    for name, tensor in tensors.items():
+        if tensor.dtype != torch.bfloat16:
+            raise ValueError(f"{name} must be BF16")
+        if not tensor.is_contiguous() or tensor.data_ptr() % 16 != 0:
+            raise ValueError(f"{name} must be contiguous and 16-byte aligned")
 
 
 def swiglu_mxfp8(
@@ -247,6 +337,8 @@ def swiglu_mxfp8(
     limit: Optional[float],
     enable_pdl: bool,
     reciprocal: str = RECIPROCAL,
+    zero: Optional[torch.Tensor] = None,
+    gate_up_block: int = 0,
 ) -> None:
     """``h = torch.ops.trtllm.silu_and_mul(x, swiglu_limit=limit, swiglu_alpha=alpha, swiglu_beta=beta)`` and
     ``trtllm::mxfp8_quantize(h, True)`` into ``q`` / ``sf``, in one launch.
@@ -262,18 +354,18 @@ def swiglu_mxfp8(
         limit: The clamp of gate (from above) and up (both sides), or None for none.
         enable_pdl: Launch with programmatic dependent launch.
         reciprocal: The key of ``RECIPROCALS`` for the sigmoid's reciprocal.
+        zero: Optional BF16 [M, Z], Z a multiple of 8, contiguous, 16-byte aligned: also zero-filled.
+        gate_up_block: 0 (x = [gate | up]) or B > 0: x holds gate and up interleaved in blocks of B columns (the
+            gate | up GEMM output of an ``interleave_gate_up`` weight); h / q / sf are those of the de-interleaved x.
     """
     if x.dim() != 2 or h.dim() != 2 or x.shape[0] != h.shape[0] or x.shape[1] != 2 * h.shape[1]:
         raise ValueError(f"x {tuple(x.shape)} is not [M, 2 * I] for h {tuple(h.shape)}")
-    for name, tensor in (("x", x), ("h", h)):
-        if tensor.dtype != torch.bfloat16:
-            raise ValueError(f"{name} must be BF16")
-        if not tensor.is_contiguous() or tensor.data_ptr() % 16 != 0:
-            raise ValueError(f"{name} must be contiguous and 16-byte aligned")
+    _check_bf16_rows(x=x, h=h)
     num_rows, width = h.shape
     if width % 256 != 0:
         raise ValueError(f"I {width} is not a multiple of 256 (whole warps of 8-element vectors)")
     check_mxfp8_rows(q, sf, num_rows, width)
+    zero_words = _check_zero(zero, num_rows)
     if num_rows == 0:
         return
     kernel = _compile_swiglu_mxfp8(
@@ -283,8 +375,50 @@ def swiglu_mxfp8(
         None if limit is None else float(limit),
         reciprocal,
         enable_pdl,
+        zero_words,
+        True,
+        int(gate_up_block),
     )
-    kernel(x, h, q.view(torch.int64), sf, num_rows)
+    q_words = q.view(torch.int64)
+    kernel(x, h, q_words, sf, q_words if zero is None else zero.view(torch.int64), num_rows)
 
 
-__all__ = ["RECIPROCAL", "RECIPROCALS", "SwigluMxfp8Kernel", "swiglu_mxfp8", "swiglu_ptx"]
+def quantize_rows_mxfp8(
+    x: torch.Tensor,
+    q: torch.Tensor,
+    sf: torch.Tensor,
+    *,
+    enable_pdl: bool,
+    zero: Optional[torch.Tensor] = None,
+) -> None:
+    """``trtllm::mxfp8_quantize(x, True)`` into ``q`` / ``sf`` (bit for bit), and the zero-fill of ``zero`` when given,
+    in one launch (``SwigluMxfp8Kernel`` without the SwiGLU).
+
+    Args:
+        x: [M, I] BF16, I a multiple of 128, contiguous, 16-byte aligned.
+        q: E4M3 [M, I], contiguous. Receives the MXFP8 rows.
+        sf: UINT8, at least ``mxfp8_rows.scale_bytes(M, I)``. Receives the swizzled UE8M0 scales.
+        enable_pdl: Launch with programmatic dependent launch.
+        zero: Optional BF16 [M, Z], Z a multiple of 8, contiguous, 16-byte aligned: zero-filled.
+    """
+    if x.dim() != 2:
+        raise ValueError(f"x {tuple(x.shape)} is not [M, I]")
+    _check_bf16_rows(x=x)
+    num_rows, width = x.shape
+    check_mxfp8_rows(q, sf, num_rows, width)
+    zero_words = _check_zero(zero, num_rows)
+    if num_rows == 0:
+        return
+    kernel = _compile_swiglu_mxfp8(width, 1.0, 0.0, None, RECIPROCAL, enable_pdl, zero_words, False)
+    q_words = q.view(torch.int64)
+    kernel(x, x, q_words, sf, q_words if zero is None else zero.view(torch.int64), num_rows)
+
+
+__all__ = [
+    "RECIPROCAL",
+    "RECIPROCALS",
+    "SwigluMxfp8Kernel",
+    "quantize_rows_mxfp8",
+    "swiglu_mxfp8",
+    "swiglu_ptx",
+]

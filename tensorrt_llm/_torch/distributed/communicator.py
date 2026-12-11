@@ -210,6 +210,9 @@ def reduce_op_to_mpi(op: ReduceOp) -> MPI.Op:
 
 
 class Distributed(ABC):
+    # True when the fixed-size int64 exchanges below are one buffer collective
+    # each (no pickle, no length exchange); the defaults reuse the object paths.
+    native_int64_collectives = False
 
     def __init__(self, mapping: Mapping):
         self.mapping = mapping
@@ -911,6 +914,7 @@ class MPIDist(Distributed):
     # Mapping.__new__ selects one of these two implementations.
     mapping: MpiTopology | DeviceMeshTopology
     tp_comm: MPI.Comm
+    native_int64_collectives = True
 
     def __init__(self, mapping: Mapping):
         super().__init__(mapping)

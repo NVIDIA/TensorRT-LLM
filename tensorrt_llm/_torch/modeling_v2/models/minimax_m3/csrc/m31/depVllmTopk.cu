@@ -47,8 +47,13 @@ cudaError_t invokeDepVllmTopk(float const* scores, int64_t headStride, int64_t r
         || numColumns > kDepVllmTopkMaxColumns || rowStride < numColumns
         || rowStride > std::numeric_limits<int32_t>::max())
         return cudaErrorInvalidValue;
+    // The block family ranks a row with per-warp redux.sync winners and one cross-warp merge (instead of kSelK
+    // atomicMax rounds behind block barriers), loads the row's first 2048 scores while its length is in flight,
+    // writes the 16 ids by rank (instead of a sorting network) and reduces the row [min, max] with redux.sync before
+    // its PDL wait; the ids are bit-identical to the vendored select's.
     ::minimaxM31VllmTopk::m3_launch(scores, nValidBlocks, out, numColumns, static_cast<int>(rowStride),
-        static_cast<int>(rows), numRows, headStride, stream, usePdl);
+        static_cast<int>(rows), numRows, headStride, stream, usePdl, /*block_warp_merge=*/true, /*block_spec=*/true,
+        /*block_rank=*/true, /*block_fast_range=*/true);
     return cudaGetLastError();
 }
 

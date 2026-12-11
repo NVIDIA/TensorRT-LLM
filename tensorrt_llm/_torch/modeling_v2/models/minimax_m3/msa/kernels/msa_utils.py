@@ -90,6 +90,11 @@ def msa_package_available() -> bool:
     return True
 
 
+# The imported module, kept after its first import: prepare() asks for it every step, and the compatibility install
+# and the import lookup are idempotent.
+_MSA_MODULE_CACHE: list = []
+
+
 def require_msa_module() -> types.ModuleType:
     """Import the packaged fmha_sm100 module or raise a clear error.
 
@@ -97,6 +102,8 @@ def require_msa_module() -> types.ModuleType:
     advertised in the config schema on systems where the kernels cannot load.
     A missing package is a hard error, never a silent fallback to another backend.
     """
+    if _MSA_MODULE_CACHE:
+        return _MSA_MODULE_CACHE[0]
     _install_msa_cutlass_compatibility()
     try:
         import fmha_sm100
@@ -105,6 +112,7 @@ def require_msa_module() -> types.ModuleType:
             "MiniMax-M3 MSA attention requires the fmha_sm100 kernels packaged "
             "with TensorRT-LLM. Reinstall TensorRT-LLM from a complete build."
         ) from exc
+    _MSA_MODULE_CACHE.append(fmha_sm100)
     return fmha_sm100
 
 
@@ -222,16 +230,19 @@ def build_kv_page_indices(
     the page table needs no device work. The result is pinned where that helps,
     so the caller stages it with one asynchronous copy.
     """
-    pages = (kv_lens_cpu.to(torch.long) + (page_size - 1)) // page_size
-    pages.clamp_(min=0)
+    # Host arithmetic in numpy (as per_token_valid_blocks): torch's CPU repeat_interleave / cumsum / gather cost
+    # ~100 us of dispatch per step for a handful of requests. Same page ids, same order, same int32 result.
+    pages = np.maximum((kv_lens_cpu.numpy().astype(np.int64) + (page_size - 1)) // page_size, 0)
     total_pages = int(pages.sum())
     if total_pages == 0:
         return torch.empty(0, dtype=torch.int32)
     batch = int(pages.shape[0])
-    row = torch.repeat_interleave(torch.arange(batch, dtype=torch.long), pages)
-    starts = torch.cumsum(pages, 0) - pages
-    col = torch.arange(total_pages, dtype=torch.long) - starts[row]
-    return maybe_pin_memory(block_ids_cpu[row, col].to(torch.int32))
+    row = np.repeat(np.arange(batch, dtype=np.int64), pages)
+    starts = np.cumsum(pages) - pages
+    col = np.arange(total_pages, dtype=np.int64) - starts[row]
+    return maybe_pin_memory(
+        torch.from_numpy(np.ascontiguousarray(block_ids_cpu.numpy()[row, col], dtype=np.int32))
+    )
 
 
 def per_token_valid_blocks(

@@ -13,13 +13,14 @@ compiled into TensorRT-LLM (no Triton) and writes exactly what the engine's own 
 * ``msa_kv_update``: ``MsaRuntimePolicy.kv_update``, the MSA KV-length correction in one launch instead of the
   metadata's ~23 one-CTA torch kernels;
 * ``M3DSparkStepFold``: ``RuntimeHooks.spec_step_fold`` for the in-tree DSpark worker, the engine's previous-batch
-  input gathers in one ``step_gather`` launch (the sampler keeps its own slot stores);
-* ``cpp_step_pack``: ``RuntimeHooks.step_input_pack_factory``, the engine's step-input pack with the target's options
-  that launches no Triton kernel (``StepInputPack`` ``cpp_scatter``).
+  input gathers in one ``step_gather`` launch and the spec sampler's four end-of-step slot stores
+  (``index_copy_`` into the per-slot store, zero padding / truncation to the store widths) in one ``slot_scatter``
+  launch (``trtllm::minimax_m3_slot_scatter``, the TP targets' op: integer copies, bit for bit the four stores).
 
 Each callable returns False, having written nothing, for an operand outside what its kernel covers; the caller then
 runs its own lines. A target installs them only when ``ops_available()``. ``M3DSparkStepFold`` keeps the TP8 class's
-name and gather but none of its forward-tail staging (the DSpark forward does not store), so it uploads nothing.
+name, gather and slot stores but none of its forward-tail staging (the DSpark forward does not store), so it uploads
+nothing.
 """
 
 from __future__ import annotations
@@ -52,6 +53,8 @@ OP_NAMES = {
     "kv_update": "minimax_m3_msa_kv_update",
     "gather": "minimax_m3_step_gather",
 }
+#: The slot-store op's hook (optional: ``ops_available`` does not require it; a build without it keeps the stores).
+SLOT_SCATTER_OP = "slot_scatter"
 
 
 #: Where each hook's op lives: the family library carries its fixed copy of the MSA KV-length correction,
@@ -61,6 +64,7 @@ _LOOKUPS = {
     "offsets": lambda: getattr(torch.ops.trtllm, "minimax_m3_sm107_tp8_spec_offsets", None),
     "kv_update": lambda: getattr(family_ops(), "minimax_m3_msa_kv_update", None),
     "gather": lambda: getattr(torch.ops.trtllm, "minimax_m3_step_gather", None),
+    SLOT_SCATTER_OP: lambda: getattr(torch.ops.trtllm, "minimax_m3_slot_scatter", None),
 }
 
 
@@ -222,10 +226,12 @@ def step_gather(
 
 
 class M3DSparkStepFold:
-    """``RuntimeHooks.spec_step_fold`` for the in-tree DSpark worker (the ``SpecStepFold`` protocol): only the engine's
-    previous-batch gathers fold, into one ``step_gather`` launch. The DSpark forward never stages the next step's
-    inputs and the sampler keeps its own slot stores, so ``begin_step`` reports nothing staged (no device arming, no
-    upload), ``sampler_rows_stored`` is False and ``scatter`` declines. ``taken`` / ``declined`` count the gathers."""
+    """``RuntimeHooks.spec_step_fold`` for the in-tree DSpark worker (the ``SpecStepFold`` protocol): the engine's
+    previous-batch gathers fold into one ``step_gather`` launch and the sampler's end-of-step slot stores into one
+    ``slot_scatter`` launch. The DSpark forward never stages the next step's inputs, so
+    ``begin_step`` reports nothing staged (no device arming, no upload) and ``sampler_rows_stored`` is False; the
+    sampler then calls ``scatter`` with the step's outputs. ``taken`` / ``declined`` count the gathers,
+    ``scatter_taken`` / ``scatter_declined`` the stores."""
 
     #: Read by a target shell that stores in its forward; the DSpark forward does not.
     in_forward = False
@@ -235,6 +241,8 @@ class M3DSparkStepFold:
         self.step_inputs: Optional[tuple] = None
         self.taken = 0
         self.declined = 0
+        self.scatter_taken = 0
+        self.scatter_declined = 0
 
     def bind_engine_buffers(
         self, input_ids, draft_tokens, position_id_offsets, kv_lens_offsets, max_batch_size
@@ -295,4 +303,62 @@ class M3DSparkStepFold:
     def scatter(
         self, seq_slots, new_tokens, next_new_tokens, new_tokens_lens, next_draft_tokens
     ) -> bool:
+        """The sampler's four ``index_copy_`` stores of one step into its per-slot store in one launch; False, having
+        written nothing, when unbound or for operands ``slot_scatter`` does not take (the sampler then runs its own
+        stores)."""
+        store = self.store
+        if store is None or _op(SLOT_SCATTER_OP) is None:
+            return False
+        if not slot_scatter(
+            seq_slots,
+            new_tokens,
+            store.new_tokens.squeeze(-1).T,
+            next_new_tokens,
+            store.next_new_tokens.squeeze(-1).T,
+            new_tokens_lens,
+            store.new_tokens_lens,
+            next_draft_tokens,
+            store.next_draft_tokens,
+        ):
+            self.scatter_declined += 1
+            return False
+        self.scatter_taken += 1
+        _engaged(
+            "scatter",
+            "slot stores taken: the spec sampler's slot stores in one native launch (slot_scatter)",
+        )
+        return True
+
+
+def slot_scatter(
+    slots, src_new, dst_new, src_next_new, dst_next_new, src_lens, dst_lens, src_draft, dst_draft
+) -> bool:
+    """The spec sampler's slot stores in one launch (trtllm::minimax_m3_slot_scatter; int32 operands, int64 slots):
+    for i < len(slots), dst_new / dst_next_new / dst_draft row slots[i] = src row i zero-padded or truncated to the
+    destination width, and dst_lens[slots[i]] = src_lens[i]: what ``_store_outputs``' pad / slice + four ``index_copy_``
+    write. False, having written nothing, for other operands."""
+    two = (src_new, dst_new, src_next_new, dst_next_new, src_draft, dst_draft)
+    ts = two + (src_lens, dst_lens)
+    if not isinstance(slots, torch.Tensor) or slots.dtype != torch.long or not slots.is_cuda:
         return False
+    if any(not isinstance(t, torch.Tensor) or t.dtype != torch.int32 or not t.is_cuda for t in ts):
+        return False
+    if any(t.dim() != 2 for t in two) or src_lens.dim() != 1 or dst_lens.dim() != 1:
+        return False
+    n = slots.numel()
+    if slots.dim() != 1 or any(
+        t.shape[0] != n for t in (src_new, src_next_new, src_draft, src_lens)
+    ):
+        return False
+    _op(SLOT_SCATTER_OP)(
+        slots,
+        src_new,
+        dst_new,
+        src_next_new,
+        dst_next_new,
+        src_lens,
+        dst_lens,
+        src_draft,
+        dst_draft,
+    )
+    return True

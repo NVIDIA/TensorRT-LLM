@@ -59,6 +59,15 @@ cudaError_t invokeMinimaxM3SelectPrefillTileRows(float const* scores, int64_t he
     int32_t numBlocks, int32_t totalQ, int32_t initBlocks, int32_t localBlocks, cudaStream_t stream,
     bool narrow = true);
 
+//! TSEL_GKEY (sm_107): invokeMinimaxM3SelectPrefillTileRows' table for initBlocks 0 and localBlocks 1, driven by the
+//! prefill scorer's group keys: keys[head * keyHeadStride + query * keyQueryStride + g] = the smallest ordered key of
+//! the row's scored blocks in [8 g, 8 g + 8), for every g with 8 g < nValidBlocks[query] - 1
+//! (selectPrefillGkeySm107.cuh).
+cudaError_t invokeMinimaxM31SelectPrefillGkeyRows(float const* scores, int64_t headStride, int64_t queryStride,
+    int32_t const* groupKeys, int64_t keyHeadStride, int64_t keyQueryStride, int32_t const* nValidBlocks, int32_t* out,
+    int64_t outQueryStride, int64_t outHeadStride, int32_t numKvHeads, int32_t numBlocks, int32_t totalQ,
+    cudaStream_t stream);
+
 } // namespace kernels::minimaxM31Sm103
 
 TRTLLM_MV2_NAMESPACE_END

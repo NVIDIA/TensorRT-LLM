@@ -6,17 +6,23 @@ where the table has one: 33..128 rows at [9856, 6144] and [6144, 8192].
 
 The table is engaged for these two projections' own calls (``engaged_for``), not for the process: the shared
 expert's [6144, 6144] entry stays unengaged. It acts where the projection's GEMM runs through the table's ``run``
-(the MXFP8 hand-off apply in ``merge_mxfp8``); a GEMM that reaches TRT-LLM's FlashInfer runner keeps the engine's
-own tactic choice.
+(the MXFP8 hand-off apply in ``merge_mxfp8``) and where a stock-apply call would run FlashInfer's MXFP8 runner
+(decode-graph capture): there the projection's ``PinnedGemm`` handle, frozen at install
+(``merge_mxfp8.STOCK_PIN_ATTR``), runs the GEMM, at the pinned tactic from 33 rows and on FlashInfer's SM100 low-M
+runner up to 32 rows. TRT-LLM's FlashInfer runner and the engine's table are untouched.
 
-``TRTLLM_M31_DISABLE_DEP_PROJ_PIN=1`` installs nothing; the table's ``TRTLLM_MXFP8_CUTE_PIN=0`` disables every entry.
-Read at import.
+qkv_proj's own calls take tactic (256, 64), cluster (2, 2), swap, prefetch at bucket 64 (33..64 rows) instead of the
+table's (128, 64), cluster (1, 4), no swap (an ``engaged_for`` override for qkv_proj only; the table and every other
+caller keep their entry). Non-split-K like the table's entry, so the output is bitwise the same; it measured 8.32 vs
+8.46 us per cold call at 64 rows.
+
+The table's ``TRTLLM_MXFP8_CUTE_PIN=0`` disables every entry.
 """
 
 from __future__ import annotations
 
 import types
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Dict, Iterable, Optional, Tuple
 
 import torch
 
@@ -26,13 +32,14 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm import (
 from tensorrt_llm._torch.modules.linear import Linear, MXFP8LinearMethod
 from tensorrt_llm.logger import logger
 
-from .m31_switches import m31_disabled
-
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
 
-DEP_PROJ_PIN = not m31_disabled("DEP_PROJ_PIN")
 PROJECTIONS = ("qkv_proj", "o_proj")
+# qkv_proj's bucket-64 tactic, ahead of the table's entry for its own calls.
+QKV_PIN64: Dict[Tuple[int, int, int], _pin.Tactic] = {
+    (9856, 6144, 64): ((256, 64), (2, 2), True, True, 1),
+}
 
 # The (outcome, detail) pairs already logged.
 _LOGGED: set = set()
@@ -58,9 +65,20 @@ def proj_decline_reason(proj: Optional[torch.nn.Module]) -> Optional[str]:
     return None
 
 
+def overrides_for(name: str) -> Optional[Dict[Tuple[int, int, int], _pin.Tactic]]:
+    """The projection ``name``'s own entries ahead of the table (``engaged_for``'s overrides), or None."""
+    return QKV_PIN64 if name == "qkv_proj" else None
+
+
 def _pinned_forward(self: Linear, *args, **kwargs):
-    with _pin.engaged_for(f"DEP_PROJ_PIN {self._dep_proj_pin}"):
+    with _pin.engaged_for(f"DEP_PROJ_PIN {self._dep_proj_pin}", overrides_for(self._dep_proj_pin)):
         return type(self).forward(self, *args, **kwargs)
+
+
+def freeze(name: str, proj: torch.nn.Module) -> Optional[_pin.PinnedGemm]:
+    """Projection ``name``'s pinned tactics for its [N, K] weight, resolved once (None: table off or not SM107)."""
+    n, k = proj.weight.shape
+    return _pin.freeze(f"DEP_PROJ_PIN {name} (stock apply)", int(n), int(k), overrides_for(name))
 
 
 def _installed(proj: torch.nn.Module) -> bool:
@@ -69,13 +87,14 @@ def _installed(proj: torch.nn.Module) -> bool:
 
 def install(layers: Iterable[torch.nn.Module], model_config: ModelConfig) -> int:
     """Engage the table for the GEMM of each layer's qkv_proj and o_proj that ``proj_decline_reason`` admits. Returns
-    how many projections run it, including any an earlier call installed; 0 with TRTLLM_M31_DISABLE_DEP_PROJ_PIN=1 or
-    under torch.compile (the engagement is a Python context around the call). Logs each distinct decline once."""
-    if not DEP_PROJ_PIN:
-        return 0
+    how many projections' methods consume their frozen pinned tactics, including any an earlier call installed; an
+    admitted projection whose method takes none logs "stock apply not pinned" and is not counted; 0 under
+    torch.compile (the engagement is a Python context around the call). Logs each distinct decline once."""
     if model_config.extra_attrs.get("torch_compile_enabled", False):
         _log_once("not installed", "torch.compile is on")
         return 0
+    from .merge_mxfp8 import set_stock_pin, stock_pinned
+
     count = 0
     for layer in layers:
         attn = getattr(layer, "self_attn", None)
@@ -90,5 +109,10 @@ def install(layers: Iterable[torch.nn.Module], model_config: ModelConfig) -> int
                     continue
                 proj._dep_proj_pin = name
                 proj.forward = types.MethodType(_pinned_forward, proj)
-            count += 1
+                why = set_stock_pin(proj, freeze(name, proj))
+                if why is not None:
+                    # admitted but inert: no method of its consumes a pinned tactic
+                    _log_once("stock apply not pinned", f"{name}: {why}")
+            if stock_pinned(proj):
+                count += 1
     return count

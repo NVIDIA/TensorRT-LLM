@@ -40,9 +40,13 @@ void minimaxM31SoftmaxPathB(torch::Tensor const& logits, std::optional<torch::Te
     double temperatureValue, torch::Tensor& output)
 {
     using namespace TRTLLM_MV2_NS::kernels::minimaxM31;
-    TORCH_CHECK(
-        logits.is_cuda() && logits.scalar_type() == torch::kFloat32 && logits.dim() == 2 && logits.is_contiguous(),
-        "softmax_pathb: expected contiguous fp32 CUDA matrix");
+    bool const isBf16 = logits.scalar_type() == torch::kBFloat16;
+    TORCH_CHECK(logits.is_cuda() && logits.dim() == 2
+            && ((logits.scalar_type() == torch::kFloat32 && logits.is_contiguous())
+                || (isBf16 && logits.stride(1) == 1 && logits.stride(0) >= logits.size(1)
+                    && logits.stride(0) % 4 == 0)),
+        "softmax_pathb: expected a contiguous fp32 CUDA matrix, or bf16 CUDA rows with a unit inner stride and a row "
+        "stride divisible by 4");
     int64_t const rows = logits.size(0);
     TORCH_CHECK(rows >= kSoftmaxPathBMinRows && rows <= kSoftmaxPathBMaxRows && logits.size(1) == kSoftmaxPathBVocab
             && reinterpret_cast<uintptr_t>(logits.data_ptr()) % 16 == 0,
@@ -63,9 +67,12 @@ void minimaxM31SoftmaxPathB(torch::Tensor const& logits, std::optional<torch::Te
             "softmax_pathb: temperature must be nonoverlapping contiguous fp32 [rows] on logits device");
         temperatureArray = t.data_ptr<float>();
     }
-    auto const error = invokeSoftmaxPathB(logits.data_ptr<float>(), output.data_ptr<float>(), temperatureArray,
-        static_cast<float>(temperatureValue), static_cast<int>(rows),
-        at::cuda::getCurrentCUDAStream(logits.get_device()));
+    auto const stream = at::cuda::getCurrentCUDAStream(logits.get_device());
+    auto const error = isBf16 ? invokeSoftmaxPathBBf16(reinterpret_cast<__nv_bfloat16 const*>(logits.data_ptr()),
+                           static_cast<size_t>(logits.stride(0)), output.data_ptr<float>(), temperatureArray,
+                           static_cast<float>(temperatureValue), static_cast<int>(rows), stream)
+                              : invokeSoftmaxPathB(logits.data_ptr<float>(), output.data_ptr<float>(), temperatureArray,
+                                  static_cast<float>(temperatureValue), static_cast<int>(rows), stream);
     TORCH_CHECK(error == cudaSuccess, "softmax_pathb launch failed: ", cudaGetErrorString(error));
 }
 } // namespace torch_ext

@@ -163,6 +163,20 @@ class StepInputPack:
     ALIGN = 16
     # The pinned window a graph's prologue copies (in_graph): the header, the descriptors and up to ~10 KB of data.
     GRAPH_WINDOW = 1 << 14
+    # Class-level defaults: a pack built without __init__ (or with the flags off) never takes an in-graph branch and
+    # takes the Triton scatters where they apply.
+    parallel_scatter = False
+    cpp_scatter = False
+    in_graph = False
+    early_copy = False
+    prologue_op: Optional[Callable[[torch.Tensor, Optional[torch.Tensor], int], None]] = None
+    epoch: Optional[torch.Tensor] = None
+    # Engagement counters of this pack (one per engine and rank): packs the replay's prologue issued, packs issued
+    # eagerly before a prologue graph (over the window or not order-free), and side-stream window uploads
+    # (early_copy).
+    graph_windows = 0
+    eager_fallbacks = 0
+    early_uploads = 0
     # A model's own pack (RuntimeHooks.step_input_pack_factory) may set this on its class; the stock pack keeps it
     # off. The engine then issues the pack right after the step's input preparation, before it records the
     # input-copy event, instead of at the graph replay, and the uploads routed through ``copy_metadata_`` join it.

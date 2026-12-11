@@ -306,6 +306,179 @@ InArgs base_args(void const* acc, int acc_i64, int64_t acc_stride, void const* n
 namespace
 {
 constexpr int kLaunchWarps = 4; // the measured variant (p1w4)
+
+// The step bookkeeping the scalar CTA of dspark_inputs_bk_kernel runs beside the inputs (see the header).
+struct BkArgs
+{
+    int64_t* ctx_len; // the lengths the refresh updates (InArgs::ctx_len, writable)
+    bool const* stored;
+    void const* pos;
+    int pos_i64;
+    int64_t num_ctx_tokens;
+    int64_t pos_stride;
+    int64_t max_ctx;
+    int64_t num_slots;
+    void* kv_lens;  // nullptr: no KV-length rewind
+    int kv_i64;
+    void* rewind;   // num_accepted's dtype
+    void* seq_lens; // nullptr: no sequence-length store
+    int seq_i64;
+    int64_t seq_value;
+};
+
+// Request r's context length as the inputs read it after the refresh: the refresh walks the requests in order, so a
+// slot ends with the value of the LAST request naming it (a negative slot counts from the end; one outside [-S, S) is
+// skipped). The CTA finds that request, stores the value when it is r, and returns what ctxLen[raw] then holds: the
+// refreshed value for an in-range raw slot, else the raw entry (no refresh writes there). Every thread of the CTA calls
+// this (barriers inside).
+__device__ __forceinline__ int64_t refreshed_ctx_len(InArgs const& a, BkArgs const& b, int64_t r, int64_t raw)
+{
+    __shared__ int s_last;
+    __shared__ int64_t s_pos;
+    int64_t const num_slots = b.num_slots;
+    int64_t const s = raw < 0 ? raw + num_slots : raw;
+    bool const valid = s >= 0 && s < num_slots;
+    int64_t const old = a.ctx_len[raw];
+    bool const st = valid && b.stored[s];
+    if (threadIdx.x == 0)
+        s_last = -1;
+    __syncthreads();
+    int best = -1;
+    int64_t best_pos = 0;
+    if (valid)
+    {
+        int const n = static_cast<int>(gridDim.x);
+        for (int g = static_cast<int>(r) + static_cast<int>(threadIdx.x); g < n; g += static_cast<int>(blockDim.x))
+        {
+            int64_t v = a.slots[g];
+            v = v < 0 ? v + num_slots : v;
+            int64_t const p = ld_i(b.pos, b.pos_i64, b.num_ctx_tokens + b.pos_stride * g);
+            if (v == s)
+            {
+                best = g;
+                best_pos = p;
+            }
+        }
+        if (best >= 0)
+            atomicMax(&s_last, best);
+    }
+    __syncthreads();
+    int const last = s_last;
+    if (best >= 0 && best == last)
+        s_pos = best_pos;
+    __syncthreads();
+    if (!st)
+        return old;
+    int64_t const p = s_pos;
+    int64_t const now = p < b.max_ctx ? p : b.max_ctx;
+    if (threadIdx.x == 0 && last == r)
+        b.ctx_len[s] = now;
+    return raw == s ? now : old;
+}
+
+template <typename U>
+__global__ void __launch_bounds__(32 * kMaxWarps) dspark_inputs_bk_kernel(InArgs a, BkArgs b)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;");
+#endif
+    int64_t const r = blockIdx.x;
+    int const j = blockIdx.y;
+    int const z = blockIdx.z;
+    int64_t const units = a.row_bytes / static_cast<int64_t>(sizeof(U));
+    int64_t const u = static_cast<int64_t>(z) * blockDim.x + threadIdx.x;
+    bool const scalars = j == 0 && z == 0;
+    if (static_cast<int64_t>(z) * blockDim.x >= units && !scalars)
+        return;
+    U* dst = reinterpret_cast<U*>(a.noise + (r * a.bq + j) * a.row_bytes);
+    if (j > 0)
+    {
+        if (u < units)
+            dst[u] = reinterpret_cast<U const*>(a.mask)[u];
+        return;
+    }
+    int64_t const nacc = ld_i(a.nacc, a.nacc_i64, r);
+    int64_t const k = nacc - 1 > 0 ? nacc - 1 : 0;
+    int64_t const bonus = ld_i(a.acc, a.acc_i64, r * a.acc_stride + k);
+    if (u < units)
+    {
+        bool const valid = bonus >= 0 && bonus < a.vocab;
+        dst[u] = valid ? reinterpret_cast<U const*>(a.table + bonus * a.row_bytes)[u] : U{};
+    }
+    if (!scalars)
+        return;
+    int64_t const ctx = refreshed_ctx_len(a, b, r, a.slots[r]);
+    int64_t now = ctx + nacc;
+    now = now < a.max_ctx ? now : a.max_ctx;
+    if (threadIdx.x == 0)
+        a.bonus[r] = bonus;
+    for (int q = threadIdx.x; q < a.bq; q += blockDim.x)
+        a.qpos[r * a.bq + q] = now + q;
+    for (int c = threadIdx.x; c < a.kp1; c += blockDim.x)
+        a.cpos[r * a.kp1 + c] = ctx + c;
+    if (threadIdx.x == blockDim.x - 1 && b.kv_lens != nullptr)
+    {
+        // Two's-complement int64 arithmetic stored in each buffer's width, as the in-tree lines compute it.
+        uint64_t const rw = uint64_t{1} - static_cast<uint64_t>(nacc);
+        if (a.nacc_i64)
+            static_cast<int64_t*>(b.rewind)[r] = static_cast<int64_t>(rw);
+        else
+            static_cast<int32_t*>(b.rewind)[r] = static_cast<int32_t>(static_cast<uint32_t>(rw));
+        if (b.kv_i64)
+        {
+            int64_t* kv = static_cast<int64_t*>(b.kv_lens) + r;
+            *kv = static_cast<int64_t>(static_cast<uint64_t>(*kv) + 1);
+        }
+        else
+        {
+            int32_t* kv = static_cast<int32_t*>(b.kv_lens) + r;
+            *kv = static_cast<int32_t>(static_cast<uint32_t>(*kv) + 1u);
+        }
+    }
+    if (threadIdx.x == 32 % blockDim.x && b.seq_lens != nullptr)
+    {
+        if (b.seq_i64)
+            static_cast<int64_t*>(b.seq_lens)[r] = b.seq_value;
+        else
+            static_cast<int32_t*>(b.seq_lens)[r] = static_cast<int32_t>(b.seq_value);
+    }
+}
+
+template <typename U>
+int launch_bk_t(InArgs const& a, BkArgs const& b, int n, int wpc, void* stream)
+{
+    int const thr = 32 * wpc;
+    int64_t const units = a.row_bytes / static_cast<int64_t>(sizeof(U));
+    int z = static_cast<int>((units + thr - 1) / thr);
+    if (z < 1)
+        z = 1;
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(n, a.bq, z);
+    cfg.blockDim = dim3(thr);
+    cfg.stream = static_cast<cudaStream_t>(stream);
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    return static_cast<int>(cudaLaunchKernelEx(&cfg, dspark_inputs_bk_kernel<U>, a, b));
+}
+
+int pick_and_launch_bk(InArgs const& a, BkArgs const& b, int n, int wpc, void* stream)
+{
+    uintptr_t const al = reinterpret_cast<uintptr_t>(a.table) | reinterpret_cast<uintptr_t>(a.mask)
+        | reinterpret_cast<uintptr_t>(a.noise) | static_cast<uintptr_t>(a.row_bytes);
+    if ((al & 15) == 0)
+        return launch_bk_t<uint4>(a, b, n, wpc, stream);
+    if ((al & 7) == 0)
+        return launch_bk_t<uint2>(a, b, n, wpc, stream);
+    if ((al & 3) == 0)
+        return launch_bk_t<uint32_t>(a, b, n, wpc, stream);
+    if ((al & 1) == 0)
+        return launch_bk_t<uint16_t>(a, b, n, wpc, stream);
+    return launch_bk_t<uint8_t>(a, b, n, wpc, stream);
+}
 } // namespace
 
 void invokeDsparkDrafterInputs(void const* accepted, bool acceptedIs64, int64_t acceptedStride, void const* nacc,
@@ -347,6 +520,36 @@ void invokeDsparkDrafterInputsRefresh(void const* accepted, bool acceptedIs64, i
     if (!srcIs64 && divisor > 2147483647LL)
         a.shift = 31; // every clamped int32 value < 2^31 <= divisor: quotient 0, as the int64 decode
     TLLM_CUDA_CHECK(static_cast<cudaError_t>(pick_and_launch(a, n, 1, kLaunchWarps, stream)));
+}
+
+void invokeDsparkDrafterInputsBookkeep(void const* accepted, bool acceptedIs64, int64_t acceptedStride,
+    void const* nacc, bool naccIs64, int64_t const* slots, int64_t* ctxLen, int64_t maxCtx, void const* table,
+    void const* maskRow, int64_t* bonus, int64_t* qpos, int64_t* cpos, void* noise, int64_t rowBytes, int64_t vocab,
+    int32_t n, int32_t blockSize, int32_t tokensPerRequest, bool const* stored, int64_t numSlots,
+    void const* positionIds, bool posIs64, int64_t numCtxTokens, int64_t posStride, int64_t refreshMaxCtx, void* kvLens,
+    bool kvIs64, void* rewind, void* seqLens, bool seqIs64, int64_t seqValue, cudaStream_t stream)
+{
+    TLLM_CHECK_WITH_INFO(n >= 1 && blockSize >= 1 && tokensPerRequest >= 1 && rowBytes >= 0 && numSlots >= 1
+            && (kvLens == nullptr || rewind != nullptr),
+        "dspark drafter inputs + bookkeeping: bad sizes");
+    InArgs a = base_args(accepted, acceptedIs64 ? 1 : 0, acceptedStride, nacc, naccIs64 ? 1 : 0, slots, ctxLen, maxCtx,
+        table, maskRow, bonus, qpos, cpos, noise, rowBytes, vocab, blockSize, tokensPerRequest);
+    BkArgs b = {};
+    b.ctx_len = ctxLen;
+    b.stored = stored;
+    b.pos = positionIds;
+    b.pos_i64 = posIs64 ? 1 : 0;
+    b.num_ctx_tokens = numCtxTokens;
+    b.pos_stride = posStride;
+    b.max_ctx = refreshMaxCtx;
+    b.num_slots = numSlots;
+    b.kv_lens = kvLens;
+    b.kv_i64 = kvIs64 ? 1 : 0;
+    b.rewind = rewind;
+    b.seq_lens = seqLens;
+    b.seq_i64 = seqIs64 ? 1 : 0;
+    b.seq_value = seqValue;
+    TLLM_CUDA_CHECK(static_cast<cudaError_t>(pick_and_launch_bk(a, b, n, kLaunchWarps, stream)));
 }
 
 } // namespace minimaxM31
