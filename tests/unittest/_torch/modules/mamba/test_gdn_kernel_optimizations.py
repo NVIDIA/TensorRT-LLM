@@ -1667,7 +1667,7 @@ def test_fused_gdn_post_conv_linear_gate():
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("backend", ["cached", "ring", "mtp"])
+@pytest.mark.parametrize("backend", ["cached", "ring", "fused", "mtp"])
 def test_gdn_schedule_requires_variable_width_replay(backend):
     """Decline fixed-width replay backends before a scheduled generation step."""
     from tensorrt_llm._torch.modules.fla.cache_manager import GDNMtpReplayState, GDNReplayState
@@ -1677,15 +1677,18 @@ def test_gdn_schedule_requires_variable_width_replay(backend):
         if backend == "mtp"
         else GDNReplayState(4, use_flashinfer_ring=backend == "ring")
     )
+    state.fused_verify = backend == "fused"
     layout = SimpleNamespace(
         spec_config=SimpleNamespace(draft_len_schedule={1: 3, 2: 1, 3: 0}),
         mamba_pp_layers=[0],
         n_groups_per_rank=1,
     )
-    if backend == "mtp":
+    if backend in ("mtp", "cached"):
         state.validate(layout)
     else:
-        with pytest.raises(ValueError, match="schedules require the BF16 GDN MTP replay backend"):
+        with pytest.raises(
+            ValueError, match="schedules require GDN MTP replay or unfused Triton cached replay"
+        ):
             state.validate(layout)
     # Fixed-width deployments retain their existing backend choices.
     layout.spec_config.draft_len_schedule = None
@@ -1693,13 +1696,14 @@ def test_gdn_schedule_requires_variable_width_replay(backend):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("backend", ["intermediate", "mtp", "cached", "ring", "fused"])
 @pytest.mark.parametrize("family", ["qwen35", "qwen4_exp"])
-def test_gdn_mtp_zero_draft_step_commits_target_state(replay, family):
+def test_gdn_mtp_zero_draft_step_commits_target_state(backend, family):
     """Zero drafts still advance GDN replay history and the Conv checkpoint."""
     from tensorrt_llm._torch.modules.fla.cache_manager import (
         GDNIntermediateState,
         GDNMtpReplayState,
+        GDNReplayState,
         Qwen35HybridCacheManager,
     )
     from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
@@ -1714,7 +1718,15 @@ def test_gdn_mtp_zero_draft_step_commits_target_state(replay, family):
             self.accepted_counts = kwargs["num_accepted_tokens"]
 
     manager = object.__new__(Manager)
-    manager._speculative_state = GDNMtpReplayState(4) if replay else GDNIntermediateState()
+    if backend == "intermediate":
+        state = GDNIntermediateState()
+    elif backend == "mtp":
+        state = GDNMtpReplayState(4)
+    else:
+        state = GDNReplayState(4, use_flashinfer_ring=backend == "ring")
+        state.fused_verify = backend == "fused"
+    manager._speculative_state = state
+    replay = backend in ("mtp", "cached")
     manager.accepted_counts = None
     worker = SimpleNamespace(
         _execute_guided_decoder_if_present=lambda logits: None,
@@ -1735,3 +1747,40 @@ def test_gdn_mtp_zero_draft_step_commits_target_state(replay, family):
         assert manager.accepted_counts.tolist() == [1, 1]
     else:
         assert manager.accepted_counts is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("num_contexts", [0, 1])
+def test_gdn_replay_metadata_uses_decode_width_in_mixed_batches(monkeypatch, num_contexts):
+    from tensorrt_llm._torch.modules.fla import gdn_metadata
+    from tensorrt_llm._torch.modules.fla.cache_manager import ReplayStateUpdateMetadata
+
+    calls = {}
+    monkeypatch.setattr(
+        gdn_metadata,
+        "build_replay_work_items",
+        lambda *args, **kwargs: calls.update(args=args, **kwargs),
+    )
+    metadata = object.__new__(gdn_metadata.GDNMambaMetadata)
+    metadata.state_indices = torch.tensor([0, 1, 2], dtype=torch.int32)
+    metadata.replay_state_indices = torch.tensor([4, 5, 6], dtype=torch.int32)
+    metadata.replay_work_items = torch.empty(3, 5, dtype=torch.int32)
+    metadata.replay_n_writes = torch.empty(1, dtype=torch.int32)
+    replay = ReplayStateUpdateMetadata(torch.zeros(7, dtype=torch.int32), None, 8, 16)
+    manager = SimpleNamespace(
+        supports_dynamic_draft_len=True,
+        get_replay_state_update_metadata=lambda: replay,
+    )
+    attn = SimpleNamespace(
+        kv_cache_manager=manager,
+        seq_lens=torch.tensor([7] * num_contexts + [3] * (3 - num_contexts)),
+        num_contexts=num_contexts,
+        num_ctx_tokens=7 * num_contexts,
+        num_tokens=7 * num_contexts + 3 * (3 - num_contexts),
+    )
+    metadata._prepare_replay_work_items(attn)
+    assert metadata.replay_active_width == calls["active_width"] == 3
+    assert metadata.replay_num_decodes == 3 - num_contexts
+    assert calls["args"][1].tolist() == list(range(num_contexts, 3))
+    assert calls["args"][2].tolist() == list(range(4 + num_contexts, 7))
+    assert replay.replay_step_width == 8

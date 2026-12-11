@@ -1406,7 +1406,13 @@ class Qwen4ExpHybridCacheManager(
     @override
     def commits_every_generation_step(self) -> bool:
         """Commit the target token even when the schedule selects zero drafts."""
-        return isinstance(self._speculative_state, GDNMtpReplayState)
+        return self.supports_dynamic_draft_len
+
+    @property
+    def supports_dynamic_draft_len(self) -> bool:
+        """Whether the selected replay policy supports scheduled verification widths."""
+        state = self._speculative_state
+        return isinstance(state, GDNReplayState) and state.supports_dynamic_draft_len
 
 
 def get_qwen4_exp_ple_cache_params(config, *, total_layers: int, is_draft: bool):

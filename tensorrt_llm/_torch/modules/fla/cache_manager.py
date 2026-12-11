@@ -91,14 +91,20 @@ GDN_MTP_REPLAY_HISTORY_SIZE = 16
 class ReplayStateUpdateMetadata(NamedTuple):
     """Shared tensors and allocated sizes for replay state updates.
 
-    ``replay_step_width`` is the maximum candidate capacity. GDN MTP replay
-    accepts smaller active widths; fixed-width replay backends require equality.
+    ``replay_step_width`` is the maximum candidate capacity. ``active_width``
+    selects the current step without changing allocation sizes.
     """
 
     prev_num_accepted_tokens: torch.Tensor
     cache_buf_idx: torch.Tensor
     replay_step_width: int
     replay_history_size: int
+    active_width: int | None = None
+
+    @property
+    def step_width(self) -> int:
+        """Verification width for this step, or capacity for a fixed-width caller."""
+        return self.replay_step_width if self.active_width is None else self.active_width
 
 
 def _advance_replay_state(
@@ -111,9 +117,7 @@ def _advance_replay_state(
     slots = replay_indices.long()
     accepted_tokens = accepted_tokens.to(replay_metadata.prev_num_accepted_tokens.dtype)
     previous = replay_metadata.prev_num_accepted_tokens[slots]
-    wrote_checkpoint = (
-        previous + replay_metadata.replay_step_width > replay_metadata.replay_history_size
-    )
+    wrote_checkpoint = previous + replay_metadata.step_width > replay_metadata.replay_history_size
     next_accepted = torch.where(wrote_checkpoint, accepted_tokens, previous + accepted_tokens)
     cache_buffer = replay_metadata.cache_buf_idx[slots]
     next_cache_buffer = torch.where(wrote_checkpoint, 1 - cache_buffer, cache_buffer)
@@ -339,7 +343,9 @@ class GDNReplayState(ABC):
             and getattr(context.spec_config, "draft_len_schedule", None) is not None
             and not self.supports_dynamic_draft_len
         ):
-            raise ValueError("GDN draft-length schedules require the BF16 GDN MTP replay backend")
+            raise ValueError(
+                "GDN draft-length schedules require GDN MTP replay or unfused Triton cached replay"
+            )
         if context.n_groups_per_rank <= 0 and context.mamba_pp_layers:
             raise ValueError("GDN replay requires at least one state group per rank")
 
@@ -534,6 +540,10 @@ class GDNCachedReplayState(GDNReplayState):
 
     verify_mode: ClassVar[GDNVerifyMode] = GDNVerifyMode.CACHED_REPLAY
 
+    @property
+    def supports_dynamic_draft_len(self) -> bool:
+        return not self.fused_verify
+
     @override
     def __init__(self, tokens_per_gen_step: int) -> None:
         super().__init__(tokens_per_gen_step)
@@ -702,6 +712,14 @@ class GDNCachedReplayState(GDNReplayState):
         metadata = self.get_replay_metadata()
         if metadata is None:
             raise RuntimeError("GDN replay buffers are not bound")
+        if self.supports_dynamic_draft_len:
+            metadata = metadata._replace(
+                active_width=getattr(
+                    batch.attention_metadata.mamba_metadata,
+                    "replay_active_width",
+                    self.replay_step_width,
+                )
+            )
         replay_indices = batch.destination_state_indices if replay_slots is None else replay_slots
         self._finish_conv_and_replay_advance(batch, metadata, replay_indices)
 
@@ -1769,7 +1787,13 @@ class Qwen35HybridCacheManager(
     @override
     def commits_every_generation_step(self) -> bool:
         """Commit the target token even when the schedule selects zero drafts."""
-        return self.gdn_verify_mode is GDNVerifyMode.MTP_REPLAY
+        return self.supports_dynamic_draft_len
+
+    @property
+    def supports_dynamic_draft_len(self) -> bool:
+        """Whether the selected replay policy supports scheduled verification widths."""
+        state = self._speculative_state
+        return isinstance(state, GDNReplayState) and state.supports_dynamic_draft_len
 
 
 def uses_gdn_fused_verify(model: torch.nn.Module) -> bool:

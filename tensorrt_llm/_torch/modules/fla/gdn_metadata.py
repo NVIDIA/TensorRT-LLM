@@ -216,6 +216,7 @@ class GDNMambaMetadata(Mamba2Metadata):
         # Decode rows of the step the work items were prepared for; the
         # all-layer checkpoint commit checks it.
         self.replay_num_decodes = 0
+        self.replay_active_width = 0
 
     def prepare(self, attn_metadata: AttentionMetadata) -> None:
         # The cu_seqlens buffers are rewritten in place: drop the GDN launch
@@ -268,7 +269,7 @@ class GDNMambaMetadata(Mamba2Metadata):
             )
         else:
             self.replay_state_indices = self.state_indices
-        self._prepare_replay_work_items(kv_cache_manager, batch_size, num_contexts)
+        self._prepare_replay_work_items(attn_metadata)
 
     def prepare_steady_gen_step(self, attn_metadata: AttentionMetadata) -> None:
         # The replay slots stay in place with the state slots; the work items follow the
@@ -277,23 +278,35 @@ class GDNMambaMetadata(Mamba2Metadata):
         self.state_reset_done = False
         self.gdn_iteration_context = None
         super().prepare_steady_gen_step(attn_metadata)
-        batch_size = attn_metadata.seq_lens.shape[0]
-        self._prepare_replay_work_items(attn_metadata.kv_cache_manager, batch_size, 0)
+        self._prepare_replay_work_items(attn_metadata)
 
-    def _prepare_replay_work_items(
-        self, kv_cache_manager, batch_size: int, num_contexts: int
-    ) -> None:
+    def _prepare_replay_work_items(self, attn_metadata: AttentionMetadata) -> None:
         self.replay_num_decodes = 0
+        self.replay_active_width = 0
+        kv_cache_manager = attn_metadata.kv_cache_manager
         mode = getattr(kv_cache_manager, "gdn_verify_mode", None)
         if mode in (None, GDNVerifyMode.INTERMEDIATE):
             return
         replay_metadata = kv_cache_manager.get_replay_state_update_metadata()
         if replay_metadata is None:
             return
+        batch_size = attn_metadata.seq_lens.shape[0]
+        num_contexts = attn_metadata.num_contexts
         num_decodes = batch_size - num_contexts
         self.replay_num_decodes = num_decodes
         if num_decodes == 0:
             return
+        num_decode_tokens = attn_metadata.num_tokens - attn_metadata.num_ctx_tokens
+        width, remainder = divmod(num_decode_tokens, num_decodes)
+        assert remainder == 0, "GDN replay requires one verification width for all decode rows"
+        validate_replay_active_width(
+            width,
+            replay_metadata.replay_step_width,
+            supports_dynamic_draft_len=getattr(
+                kv_cache_manager, "supports_dynamic_draft_len", False
+            ),
+        )
+        self.replay_active_width = width
         # FlashInfer ring replay folds in-kernel and never reads work items.
         if mode is GDNVerifyMode.FLASHINFER_RING_REPLAY:
             return
@@ -322,6 +335,7 @@ class GDNMambaMetadata(Mamba2Metadata):
             self.replay_state_indices[num_contexts:batch_size],
             self.replay_work_items,
             self.replay_n_writes,
+            active_width=width,
         )
 
     def _prepare_inforward_split(
