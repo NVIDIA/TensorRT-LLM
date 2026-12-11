@@ -764,7 +764,19 @@ def test_metrics_cli_rejects_incompatible_server_options(
     assert message in result.output
 
 
-def test_cli_dispatches_remote_engine_to_openengine(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("endpoint", "override", "accepted"),
+    [
+        ("127.0.0.1:50051", None, True),
+        ("127.0.0.1:50051", "127.0.0.1:50051", True),
+        ("127.0.0.1:50051", "127.0.0.1:50052", False),
+        (None, "127.0.0.1:50051", False),
+    ],
+    ids=["endpoint-only", "matching-override", "conflicting-override", "override-only"],
+)
+def test_cli_dispatches_remote_engine_to_openengine(
+    monkeypatch, tmp_path, endpoint, override, accepted
+):
     import os
 
     from click.testing import CliRunner
@@ -780,13 +792,25 @@ def test_cli_dispatches_remote_engine_to_openengine(monkeypatch, tmp_path):
 
     monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
     monkeypatch.setattr(oe_server, "launch_server", launch_server)
+    args = [str(tmp_path), "--grpc", "--grpc-protocol", "openengine"]
+    if override is not None:
+        config = tmp_path / "openengine.yaml"
+        config.write_text(
+            f"env_overrides:\n  TLLM_ENGINE_ENDPOINT: '{override}'\n", encoding="utf-8"
+        )
+        args.extend(["--config", str(config)])
     result = CliRunner().invoke(
         serve_mod.serve,
-        [str(tmp_path), "--grpc", "--grpc-protocol", "openengine"],
-        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+        args,
+        env={"TLLM_ENGINE_ENDPOINT": endpoint},
     )
+    if not accepted:
+        assert result.exit_code == 2, result.exception or result.output
+        assert "does not allow env_overrides to change it" in result.output
+        assert not captured
+        return
     assert result.exit_code == 0, result.exception or result.output
-    assert captured["endpoint"] == "127.0.0.1:50051"
+    assert captured["endpoint"] == endpoint
     assert captured["llm_args"]["num_serve_frontends"] == 1
 
 

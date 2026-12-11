@@ -1128,6 +1128,19 @@ async def test_remote_discovered_dp_rank_reaches_engine_request():
     assert error.value.code == grpc.StatusCode.UNIMPLEMENTED
     assert len(submitted) == 1
 
+    cache.update(
+        engine_pb.capabilities_pb2.Capabilities(
+            parallel=engine_pb.capabilities_pb2.ParallelCapabilities(tp=1, attention_dp_size=1)
+        )
+    )
+    await generate(0)
+    assert len(submitted) == 2
+    assert not submitted[1].HasField("sched")
+    with pytest.raises(AbortError) as error:
+        await generate(1)
+    assert error.value.code == grpc.StatusCode.UNIMPLEMENTED
+    assert len(submitted) == 2
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["context_only", "generation_only"])

@@ -14,6 +14,7 @@ pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
 from conftest import AbortError, FakeServicerContext  # noqa: E402
 
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
+    generation_pb2,
     kv_pb2,
     lifecycle_pb2,
     lora_pb2,
@@ -439,8 +440,12 @@ async def test_model_info_capabilities_match_the_generate_path():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("supported", [True, False, None], ids=["enabled", "disabled", "omitted"])
-async def test_remote_engine_capabilities_forwarded_to_openengine_info(supported):
+@pytest.mark.parametrize(
+    ("supported", "live_block_size"),
+    [(True, 64), (False, None), (None, 64)],
+    ids=["enabled", "disabled-with-static-capacity", "omitted"],
+)
+async def test_remote_engine_capabilities_forwarded_to_openengine_info(supported, live_block_size):
     from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
     from tensorrt_llm.grpc.openengine.server import _kv_transfer_backend
     from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
@@ -457,7 +462,12 @@ async def test_remote_engine_capabilities_forwarded_to_openengine_info(supported
     if supported is not None:
         caps_proto.sched.dp_targeting = supported
         caps_proto.kv.cache_salt = supported
-    llm = _llm(_kv_capacity={"maxNumBlocks": 100, "tokensPerBlock": 64})
+        caps_proto.kv.tokens_per_block = 128
+    llm = _llm(
+        _kv_capacity={"maxNumBlocks": 100, "tokensPerBlock": live_block_size}
+        if live_block_size is not None
+        else {}
+    )
     llm._executor.capabilities = CapabilityCache(caps_proto)
     servicer = OpenEngineControlServicer(
         llm, MODEL, _inference(), kv_transfer_backend=_kv_transfer_backend(llm)
@@ -474,12 +484,79 @@ async def test_remote_engine_capabilities_forwarded_to_openengine_info(supported
     assert server_info.parallelism.data_parallel_size == (4 if supported is True else 1)
     assert server_info.capacity.max_running_requests == 6
     assert server_info.capacity.max_batched_tokens == 4096
-    assert server_info.capacity.kv_block_size == 64
+    assert server_info.capacity.kv_block_size == (live_block_size or 128)
     assert not server_info.capacity.HasField("total_kv_blocks")
     assert model_info.max_context_length == 2048
     assert model_info.generation.supports_cache_salt is (supported is True)
     assert not server_info.HasField("kv_connector")
     assert all(check.name != "kv_connector" for check in health.checks)
+
+
+@pytest.mark.asyncio
+async def test_remote_generation_capabilities_match_request_mapper():
+    from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
+    from tensorrt_llm.grpc.openengine.request_mapping import sampling_params_from_request
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+    from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import RequestMapper
+
+    pb = engine_pb.capabilities_pb2
+    cache = CapabilityCache(
+        pb.Capabilities(
+            logprobs=pb.LogprobsCapabilities(
+                max_top_k=5, prompt=pb.PromptLogprobsCapability(supported=True, max_top_k=2)
+            ),
+            guided=pb.GuidedDecodingCapabilities(kinds=[pb.GUIDED_DECODING_KIND_REGEX]),
+        )
+    )
+    llm = _llm()
+    llm._executor.capabilities = cache
+    control = OpenEngineControlServicer(llm, MODEL, _inference())
+    model_request = model_pb2.GetModelInfoRequest()
+    context = FakeServicerContext()
+    generation = (await control.GetModelInfo(model_request, context)).generation
+    assert generation.output_logprobs.supported and generation.output_logprobs.max_top_n == 5
+    assert generation.prompt_logprobs.supported and generation.prompt_logprobs.max_top_n == 2
+    assert generation.guided_decoding.supported
+    assert list(generation.guided_decoding.modes) == [model_pb2.GUIDED_DECODING_MODE_REGEX]
+
+    request = generation_pb2.GenerateRequest()
+    request.stopping.max_tokens = 4
+    request.response.return_output_logprobs = True
+    request.response.return_prompt_logprobs = True
+    request.response.output_candidates.top_n = generation.output_logprobs.max_top_n
+    request.response.prompt_candidates.top_n = generation.prompt_logprobs.max_top_n
+    request.guided.regex = "[ab]+"
+    mapper = RequestMapper(cache, default_end_id=2)
+
+    def map_request():
+        return mapper.prepare_request(
+            handle=1,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=sampling_params_from_request(request, llm.args.guided_decoding_backend),
+        ).request
+
+    mapped = map_request()
+    assert (mapped.output.logprobs, mapped.output.prompt_logprobs) == (5, 2)
+    assert mapped.guided.regex == "[ab]+"
+    request.response.output_candidates.top_n += 1
+    with pytest.raises(ValueError, match="output.logprobs=6 exceeds engine max_top_k=5"):
+        map_request()
+    request.response.output_candidates.top_n -= 1
+    request.response.prompt_candidates.top_n += 1
+    with pytest.raises(ValueError, match="output.prompt_logprobs=3 exceeds engine max_top_k=2"):
+        map_request()
+    request.response.prompt_candidates.top_n -= 1
+    request.guided.json_schema = "{}"
+    with pytest.raises(ValueError, match="guided.json_schema is not supported"):
+        map_request()
+
+    cache.update(pb.Capabilities(logprobs=pb.LogprobsCapabilities(max_top_k=0)))
+    generation = (await control.GetModelInfo(model_request, context)).generation
+    assert generation.output_logprobs.supported
+    assert generation.output_logprobs.HasField("max_top_n")
+    assert generation.output_logprobs.max_top_n == 0
+    assert not generation.prompt_logprobs.supported
+    assert not generation.guided_decoding.supported
 
 
 @pytest.mark.asyncio

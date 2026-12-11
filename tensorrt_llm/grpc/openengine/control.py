@@ -84,6 +84,16 @@ def _positive_int(value: Any) -> Optional[int]:
     return number if number > 0 else None
 
 
+def _logprob_capabilities(max_top_n: int | None) -> model_pb2.LogprobCapabilities:
+    if max_top_n is None:
+        return model_pb2.LogprobCapabilities(supported=False)
+    return model_pb2.LogprobCapabilities(
+        supported=True,
+        candidate_selection_modes=[model_pb2.CANDIDATE_TOKEN_SELECTION_MODE_TOP_N],
+        max_top_n=min(max_top_n, MAX_TOP_LOGPROBS),
+    )
+
+
 class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
     """Serve OpenEngine Control RPCs for one TensorRT-LLM engine.
 
@@ -361,25 +371,24 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             )
             return info
         generation = model_pb2.GenerationCapabilities()
-        # The bound is enforced per request, so it is known rather than unknown.
-        logprobs = model_pb2.LogprobCapabilities(
-            supported=True,
-            candidate_selection_modes=[model_pb2.CANDIDATE_TOKEN_SELECTION_MODE_TOP_N],
-            max_top_n=MAX_TOP_LOGPROBS,
-        )
-        generation.output_logprobs.CopyFrom(logprobs)
-        generation.prompt_logprobs.CopyFrom(logprobs)
+        output_top_n: int | None = MAX_TOP_LOGPROBS
+        prompt_top_n: int | None = MAX_TOP_LOGPROBS
         guided_backend = str(self._llm.args.guided_decoding_backend or "")
+        guides = supported_guides(guided_backend)
+        if remote_caps is not None:
+            logprobs = remote_caps.capabilities.logprobs
+            output_top_n = logprobs.max_top_k if logprobs.HasField("max_top_k") else None
+            prompt_top_n = logprobs.prompt.max_top_k if logprobs.prompt.supported else None
+            guides &= remote_caps.guided_modes
+        generation.output_logprobs.CopyFrom(_logprob_capabilities(output_top_n))
+        generation.prompt_logprobs.CopyFrom(_logprob_capabilities(prompt_top_n))
+        modes = sorted(
+            _MODE_BY_GUIDE_FIELD[field] for field in guides if field in _MODE_BY_GUIDE_FIELD
+        )
         generation.guided_decoding.CopyFrom(
             model_pb2.GuidedDecodingCapabilities(
-                supported=bool(guided_backend),
-                modes=sorted(
-                    _MODE_BY_GUIDE_FIELD[field]
-                    for field in supported_guides(guided_backend)
-                    if field in _MODE_BY_GUIDE_FIELD
-                )
-                if guided_backend
-                else [],
+                supported=bool(guided_backend) if remote_caps is None else bool(modes),
+                modes=modes,
             )
         )
         # max_num_sequences stays unset: n > 1 is served by sampling, not beam

@@ -11,6 +11,7 @@ import math
 import os
 from collections.abc import Mapping, Sized
 from pathlib import Path
+from typing import cast
 
 from google.protobuf.message import Message as ProtoMessage
 
@@ -322,7 +323,7 @@ class EngineParallelism:
     dp_targeting: bool
 
     @classmethod
-    def from_capabilities(cls, caps: ProtoMessage) -> EngineParallelism:
+    def from_capabilities(cls, caps: pb.capabilities_pb2.Capabilities) -> EngineParallelism:
         dp_targeting = bool(caps.HasField("sched") and caps.sched.dp_targeting)
         if not caps.HasField("parallel"):
             return cls(None, None, None, None, dp_targeting)
@@ -345,12 +346,14 @@ class CapabilityCache:
     """Caches engine Capabilities snapshot and validates aggregated Requests pre-submit."""
 
     def __init__(self, capabilities: ProtoMessage | None = None) -> None:
-        self._caps: ProtoMessage = (
-            capabilities if capabilities is not None else pb.capabilities_pb2.Capabilities()
+        self._caps = (
+            cast("pb.capabilities_pb2.Capabilities", capabilities)
+            if capabilities is not None
+            else pb.capabilities_pb2.Capabilities()
         )
 
     @property
-    def capabilities(self) -> ProtoMessage:
+    def capabilities(self) -> pb.capabilities_pb2.Capabilities:
         return self._caps
 
     @property
@@ -368,7 +371,12 @@ class CapabilityCache:
         return bool(caps.HasField("sched") and caps.sched.conversation_id)
 
     @property
-    def model(self) -> ProtoMessage:
+    def guided_modes(self) -> frozenset[str]:
+        kinds = set(self._caps.guided.kinds)
+        return frozenset(name for name, kind in _GUIDED_ONEOF_TO_CAP_KIND.items() if kind in kinds)
+
+    @property
+    def model(self) -> pb.capabilities_pb2.ModelCapabilities:
         return self._caps.model
 
     @property
@@ -377,7 +385,7 @@ class CapabilityCache:
 
     def update(self, capabilities: ProtoMessage) -> None:
         """Replace cached Capabilities snapshot (on handshake, GetInfo, or CAPABILITIES_CHANGED)."""
-        self._caps = capabilities
+        self._caps = cast("pb.capabilities_pb2.Capabilities", capabilities)
 
     def check_tokenizer_fingerprint(
         self,
