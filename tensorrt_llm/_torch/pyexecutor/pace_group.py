@@ -422,10 +422,19 @@ def _hand_off_eventfd(
         This rank's duplicate (None but on a follower on the leader's node,
         and there too when the hand-off failed), and the world ranks on the
         leader's node, the same on every rank.
+
+    Raises:
+        _NodeSplitUnavailable: MPI refused the split by node, before any
+            other collective of this call.
     """
     from mpi4py import MPI
 
-    node = comm.Split_type(MPI.COMM_TYPE_SHARED, key=rank)
+    from .idle_notification_runtime import _NodeSplitUnavailable
+
+    try:
+        node = comm.Split_type(MPI.COMM_TYPE_SHARED, key=rank)
+    except MPI.Exception as error:
+        raise _NodeSplitUnavailable(f"MPI cannot split by node ({error})") from error
     try:
         members = node.allgather(rank)
         mine = None
@@ -574,14 +583,29 @@ def prepare_pace_group(
     reason, and the rank goes on to the next collective: every rank then ends
     inactive with that reason, instead of waiting in a collective or ending
     the worker. The pairs' setup is idle notification's, with its own error
-    handling.
+    handling. MPI can refuse the setup's split by node even where idle
+    notification's own went through (it may run out of communicator ids): the
+    ranks it refused meet, as idle notification's setup does (``_meet``), and
+    where every rank arrives, every rank ends inactive with the refusal.
 
     Returns:
         The rank's ``PaceGroup``, or None on every rank: silently when no rank
         paces on transfer progress, else when any rank cannot take part, which
         every rank logs.
+
+    Raises:
+        _NodeSplitUnavailable: MPI refused the split by node on this rank, and
+            not every rank arrived at the meeting within ``_SPLIT_MEET_S``:
+            the others may still wait in the split.
     """
-    from .idle_notification_runtime import _select_wake_tiers, _SocketAddress
+    from .idle_notification_runtime import (
+        _SPLIT_MEET_S,
+        _UNMET_MEETINGS,
+        _meet,
+        _NodeSplitUnavailable,
+        _select_wake_tiers,
+        _SocketAddress,
+    )
 
     comm = runtime._comm
     rank = comm.Get_rank()
@@ -611,15 +635,33 @@ def prepare_pace_group(
     go: list = []
     relays: list = []
     try:
-        # The selection is collective, so every rank enters it alike, whatever idle
-        # notification's node group it holds: only the ranks on the leader's node that
-        # attached hold one.
-        tiers, word = _select_wake_tiers(comm, rank, eligible=True)
-        fd = None
-        if rank == 0:
-            with _local_step(problems, "its doorbell's eventfd"):
-                fd = TRANSFER_PROGRESS.fileno()
-        leader_fd, beside = _hand_off_eventfd(comm, rank, fd, problems)
+        try:
+            # The selection is collective, so every rank enters it alike, whatever idle
+            # notification's node group it holds: only the ranks on the leader's node that
+            # attached hold one.
+            tiers, word = _select_wake_tiers(comm, rank, eligible=True)
+            fd = None
+            if rank == 0:
+                with _local_step(problems, "its doorbell's eventfd"):
+                    fd = TRANSFER_PROGRESS.fileno()
+            leader_fd, beside = _hand_off_eventfd(comm, rank, fd, problems)
+        except _NodeSplitUnavailable as error:
+            # MPI in error may refuse the split on some ranks only, while the others still wait
+            # in it: the ranks it refused meet for at most _SPLIT_MEET_S, and only where every
+            # rank arrives does the group stay inactive. Otherwise this rank raises the refusal.
+            unmet = _meet(comm, time.monotonic() + _SPLIT_MEET_S)
+            if unmet is not None:
+                _UNMET_MEETINGS.append(unmet)
+                with _local_step([], "its log"):
+                    from tensorrt_llm.logger import logger
+
+                    logger.error(
+                        f"Group pace: MPI refused the split by node on rank {rank}, but not every "
+                        f"rank arrived within {_SPLIT_MEET_S:g} s; raising the refusal"
+                    )
+                raise
+            _inactive(comm, str(error))
+            return None
         if rank != 0 and rank in beside and leader_fd is None:
             problems.append("no eventfd from the leader")
         if rank != 0 and tiers[rank] is WakeTier.NODE and word is None:

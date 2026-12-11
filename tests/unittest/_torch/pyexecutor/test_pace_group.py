@@ -1417,16 +1417,25 @@ class _World:
     and a member that waits for one that never comes fails at the barrier's timeout: no hang.
     """
 
-    def __init__(self, hosts: list) -> None:
+    def __init__(self, hosts: list, timeout: float = 10.0) -> None:
         self.hosts = hosts
+        self._timeout = timeout
         self._lock = threading.Lock()
         self._states: dict = {}
+        self._arrived: dict = {}
 
     def state(self, key: tuple, size: int):
         with self._lock:
             if key not in self._states:
-                self._states[key] = ([None] * size, threading.Barrier(size, timeout=10))
+                self._states[key] = ([None] * size, threading.Barrier(size, timeout=self._timeout))
             return self._states[key]
+
+    def arrive(self, key: tuple, rank: int) -> set:
+        """Record ``rank`` at the nonblocking barrier ``key``: the members arrived so far."""
+        with self._lock:
+            arrived = self._arrived.setdefault(key, set())
+            arrived.add(rank)
+            return arrived
 
     def comm(self, rank: int) -> "_WorldComm":
         return _WorldComm(self, ("world",), list(range(len(self.hosts))), rank)
@@ -1471,6 +1480,11 @@ class _WorldComm:
 
     def Barrier(self) -> None:
         self._all("barrier", None)
+
+    def Ibarrier(self):
+        """A barrier that does not wait: its request's ``Test`` says whether every member came."""
+        arrived = self._world.arrive(self._key + ("ibarrier",), self._rank)
+        return SimpleNamespace(Test=lambda: len(arrived) == len(self._members))
 
     def Split_type(self, split_type, key=0) -> "_WorldComm":
         hosts = self._all("split", self._host)
@@ -1567,13 +1581,31 @@ class _Ineligible:
         raise RuntimeError("injected")
 
 
+class _MpiError(Exception):
+    """mpi4py's ``MPI.Exception``, as the stand-in MPI raises it."""
+
+
+def _refusing_splits(monkeypatch, refused) -> None:
+    """MPI refuses ``Split_type`` on a world rank's ``n``-th split where ``refused(rank, n)``."""
+    real, made = _WorldComm.Split_type, {}
+
+    def split(self, split_type, key=0):
+        made[self._world_rank] = made.get(self._world_rank, 0) + 1
+        if refused(self._world_rank, made[self._world_rank]):
+            raise _MpiError("out of communicator ids")
+        return real(self, split_type, key)
+
+    monkeypatch.setattr(_WorldComm, "Split_type", split)
+
+
 @pytest.fixture
 def two_hosts(monkeypatch):
     """The pace's setup on four thread ranks, two per host, with its real tier selection and eventfd
     hand-off and a stand-in for idle notification's pair setup.
 
-    ``run(executor_for)`` returns each rank's result; ``close(groups)`` closes them and checks that
-    every descriptor the setup opened is closed again.
+    ``run(executor_for)`` returns each rank's result, or with ``caught`` what it raised, and a
+    member that waits for another fails after ``timeout``; ``close(groups)`` closes them and checks
+    that every descriptor the setup opened is closed again.
     """
     if (
         not hasattr(os, "eventfd")
@@ -1583,7 +1615,7 @@ def two_hosts(monkeypatch):
         pytest.skip("needs Linux: eventfd, abstract Unix sockets and a node wake group")
     from tensorrt_llm.logger import logger
 
-    mpi = SimpleNamespace(COMM_TYPE_SHARED=1)
+    mpi = SimpleNamespace(COMM_TYPE_SHARED=1, Exception=_MpiError)
     monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))
     doorbell = TransferProgress()
     assert doorbell.start()
@@ -1607,22 +1639,31 @@ def two_hosts(monkeypatch):
     monkeypatch.setattr(logger, "info", info)
     opened = {}
 
-    def run(executor_for=lambda rank: SimpleNamespace(_pace_group_eligible=True)):
+    def run(
+        executor_for=lambda rank: SimpleNamespace(_pace_group_eligible=True),
+        timeout=10.0,
+        caught=False,
+    ):
         opened["before"] = _open_fds()
         wake_groups.clear()
-        world = _World(_HOSTS)
+        world = _World(_HOSTS, timeout)
 
         def body(rank):
             _here.rank = rank
             runtime = SimpleNamespace(_comm=world.comm(rank), _tiers=_TIERS)
-            return pace_group.prepare_pace_group(executor_for(rank), runtime)
+            try:
+                return pace_group.prepare_pace_group(executor_for(rank), runtime)
+            except Exception as error:
+                if not caught:
+                    raise
+                return error
 
         with ThreadPoolExecutor(max_workers=len(_HOSTS)) as workers:
             return list(workers.map(body, range(len(_HOSTS))))
 
     def close(groups):
         for group in groups:
-            if group is not None:
+            if isinstance(group, PaceGroup):
                 group.close()
         assert _open_fds() == opened["before"], "the setup left descriptors open"
         assert [group.closed for group in wake_groups] == [1] * len(wake_groups)
@@ -1707,6 +1748,56 @@ def test_a_rank_that_fails_a_setup_step_leaves_every_rank_inactive(
     lines = [call.args[0] for call in two_hosts.info.call_args_list]
     assert len(lines) == len(_HOSTS), lines
     assert all(line.startswith(f"Group pace inactive: rank {victim}: {reason}") for line in lines)
+
+
+@pytest.mark.parametrize("split", [1, 2], ids=["tier_selection", "eventfd_hand_off"])
+def test_a_split_by_node_refused_on_every_rank_leaves_every_rank_inactive(
+    two_hosts, monkeypatch, split
+):
+    """Idle notification is active, so its own split by node went through, but MPI refuses one of
+    the pace's on every rank (it may run out of communicator ids): the first, in the tier
+    selection, or the second, in the eventfd hand-off. The ranks meet, as idle notification's
+    setup does on a refusal, and every rank returns inactive with the refusal as its reason;
+    nothing the setup opened stays open. Fail-before: the refusal escaped the setup on every rank,
+    which ends each executor loop before it starts."""
+    _refusing_splits(monkeypatch, lambda rank, n: n == split)
+    groups = two_hosts.run()
+    two_hosts.close(groups)
+    assert groups == [None] * len(_HOSTS)
+    lines = [call.args[0] for call in two_hosts.info.call_args_list]
+    assert len(lines) == len(_HOSTS), lines
+    assert all(
+        line.startswith("Group pace inactive: rank 0: MPI cannot split by node") for line in lines
+    )
+
+
+def test_a_split_by_node_refused_on_some_ranks_only_is_raised_after_the_meeting(
+    two_hosts, monkeypatch
+):
+    """MPI in error may refuse a split on some ranks only, while the others wait in it (the stand-in
+    gives up their wait after its timeout; MPI's would not). The refused ranks meet for at most
+    _SPLIT_MEET_S, and since not every rank comes, they raise the refusal and keep the meeting's
+    request for the process's life: no rank falls back to an inactive group that the others
+    cannot reach."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime
+    from tensorrt_llm.logger import logger
+
+    monkeypatch.setattr(idle_notification_runtime, "_SPLIT_MEET_S", 0.2)
+    unmet: list = []
+    monkeypatch.setattr(idle_notification_runtime, "_UNMET_MEETINGS", unmet)
+    error = Mock()
+    monkeypatch.setattr(logger, "error", error)
+    # The second host's ranks are refused the eventfd hand-off's split.
+    _refusing_splits(monkeypatch, lambda rank, n: n == 2 and _HOSTS[rank] == "b")
+    outcomes = two_hosts.run(timeout=2.0, caught=True)
+    two_hosts.close(outcomes)
+    refused = [rank for rank, host in enumerate(_HOSTS) if host == "b"]
+    for rank, outcome in enumerate(outcomes):
+        if rank in refused:
+            assert isinstance(outcome, idle_notification_runtime._NodeSplitUnavailable), outcome
+        else:
+            assert isinstance(outcome, threading.BrokenBarrierError), outcome  # still in the split
+    assert len(unmet) == len(refused) and error.call_count == len(refused)
 
 
 def test_a_log_line_that_raises_changes_no_outcome(two_hosts, monkeypatch):
