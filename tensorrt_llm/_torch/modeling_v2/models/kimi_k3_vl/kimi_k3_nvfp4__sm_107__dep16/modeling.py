@@ -1788,6 +1788,13 @@ class K3KDALinearAttention(nn.Module):
             kda_layers[self.layer_idx_str] = weakref.ref(self)
             self.register_to_config = True
 
+    def validate_breakable_cuda_graph(self) -> None:
+        """Check, before the breakable CUDA graph captures, what its KDA core break needs
+        (ModelEngine calls it on every registered KDA layer). The constructor admits only the
+        layer shape the kernels run, so the fused projections and kernel constants of
+        ``finalize_decode_weights`` are what remains."""
+        self._require_finalized()
+
     # ------------------------------------------------------------------
     # Post-load weight preparation.
     # ------------------------------------------------------------------

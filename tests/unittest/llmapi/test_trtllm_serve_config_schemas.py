@@ -295,7 +295,8 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2), True),
         # model_dump() writes the float field as 4.0.
         (generator.DISAGG_SCHEMA, _turboquant_cold_pages(turboquant_bits=4.0), True),
-        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2.5), False),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2.5), True),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=3.75), False),
         (
             generator.DISAGG_SCHEMA,
             _turboquant_cold_pages(turboquant_bits=3, turboquant_seed=7),
@@ -313,6 +314,70 @@ _COLD_PAGE_FORMAT_CASES = [
         ),
         (generator.DISAGG_SCHEMA, {"backend": "pytorch"}, True),
         (generator.DISAGG_SCHEMA, {"backend": "_autodeploy"}, False),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "cache_transceiver_config": {
+                    "nixl_progress_thread_delay_us": None,
+                    "nixl_num_workers": None,
+                    "enable_nixl_numa_affinity": False,
+                }
+            },
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "cache_transceiver_config": {
+                    "nixl_progress_thread_delay_us": 0,
+                    "nixl_num_workers": 2,
+                    "enable_nixl_numa_affinity": False,
+                }
+            },
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_progress_thread_delay_us": -1}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_progress_thread_delay_us": 2_147_483_648}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_num_workers": 0}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_num_workers": 257}},
+            False,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "context_servers": {
+                    "cache_transceiver_config": {
+                        "nixl_progress_thread_delay_us": 2000,
+                        "nixl_num_workers": 4,
+                        "enable_nixl_numa_affinity": True,
+                    }
+                }
+            },
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "cache_transceiver_config": {"nixl_num_workers": 0},
+                }
+            },
+            False,
+        ),
         (generator.DISAGG_SCHEMA, {"context_servers": {"urls": ["ctx:8001"]}}, True),
         (generator.DISAGG_SCHEMA, {"context_servers": {"num_instnces": 1}}, False),
         (generator.DISAGG_SCHEMA, {"context_servers": {"router": {"type": 42}}}, False),
@@ -1770,6 +1835,68 @@ def test_cross_field_rules_match_runtime(
             assert validator.is_valid({"generation_servers": {section: config}}) == valid
 
 
+_DONOR_LATE_AUTO = {
+    "host_budget_per_gpu": "256GiB",
+    "store_per_gpu": "192GiB",
+    "process_peak_per_gpu": "24GiB",
+    "head_process_peak_per_gpu": "61GiB",
+}
+
+
+@pytest.mark.parametrize(
+    ("config", "valid"),
+    [
+        ({"late_size_per_node": "auto", "late_auto": _DONOR_LATE_AUTO}, True),
+        ({"late_size_per_node": "64GiB"}, True),
+        ({"startup_size_per_node": "64GiB", "numa_nodes": [0, 1]}, True),
+        ({"late_size_per_node": "auto"}, False),
+        ({"late_size_per_node": "64GiB", "late_auto": _DONOR_LATE_AUTO}, False),
+        ({"late_auto": _DONOR_LATE_AUTO}, False),
+        ({"startup_size_per_node": "64GiB", "numa_nodes": []}, False),
+        ({"startup_size_per_node": "64GiB", "numa_nodes": [0, 0]}, False),
+        ({"startup_size_per_node": "64GiB", "protocol": "tcp"}, False),
+        ({"startup_size_per_node": "64GiB", "master_timeout": 0.5}, True),
+        ({"startup_size_per_node": "64GiB", "master_timeout": 0}, False),
+        ({"startup_size_per_node": "64GiB", "master_timeout": -1}, False),
+        ({"startup_size_per_node": "64GiB", "local_buffer_size": 0}, False),
+        ({"startup_size_per_node": -1}, False),
+        (
+            {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "granularity": 0}},
+            False,
+        ),
+        (
+            {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "head_hosts": []}},
+            False,
+        ),
+        (
+            {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "head_hosts": [" "]}},
+            False,
+        ),
+        (
+            {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "head_hosts": ["h"]}},
+            True,
+        ),
+    ],
+)
+def test_store_host_donor_rules_match_runtime(
+    schemas: dict[str, dict], config: dict, valid: bool
+) -> None:
+    """Both schemas accept a store_host_donor section exactly when the model does."""
+    from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig
+
+    if valid:
+        StoreHostDonorConfig(**config)
+    else:
+        with pytest.raises(ValueError):
+            StoreHostDonorConfig(**config)
+
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid({"store_host_donor": config}) == valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            assert validator.is_valid({"generation_servers": {"store_host_donor": config}}) == valid
+
+
 @pytest.mark.parametrize(
     ("config", "valid"),
     [
@@ -2756,14 +2883,23 @@ def test_pooled_router_keys_match_runtime(
 
 
 def test_disagg_node_id_matches_runtime(schemas: dict[str, dict]) -> None:
-    from tensorrt_llm.llmapi.disagg_utils import DISAGG_NODE_ID_BITS
+    from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
 
     validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     maximum = (1 << DISAGG_NODE_ID_BITS) - 1
     for value in (None, 0, maximum):
         validator.validate({"node_id": value})
+        config = extract_disagg_cfg(node_id=value)
+        if value is None:
+            assert isinstance(config.node_id, int) and not isinstance(config.node_id, bool)
+            assert 0 <= config.node_id <= maximum
+        else:
+            assert config.node_id == value
     for value in (-1, maximum + 1):
         assert not validator.is_valid({"node_id": value})
+        with pytest.raises(ValueError, match="node_id must be in range"):
+            extract_disagg_cfg(node_id=value)
 
 
 @pytest.mark.parametrize(

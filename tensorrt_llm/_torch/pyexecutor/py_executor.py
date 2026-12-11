@@ -157,7 +157,7 @@ from .perf_metrics_manager import PerfMetricsManager
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
                        make_mpi_progress_exit_hook, make_mpi_progress_pump)
 from .profiling import ProfileController, PyExecutorProfileManager
-from .request_delivery import ResponseChannel
+from .request_delivery import ResponseChannel, mark_shutdown
 from .request_utils import (RequestBroadcaster,
                             derive_attention_dp_per_rank_request_cap,
                             drain_queued_items, get_from_waiting_queue,
@@ -192,6 +192,7 @@ if TYPE_CHECKING:
 
     from ..moe.fused_moe.communication.base import CheckpointableCommunication
     from .checkpoint import NativeCheckpoint
+    from .store_host_donor import StoreHostDonor
 
 _UNBOUNDED_STATS_MAX_LEN = -1
 
@@ -539,6 +540,36 @@ KV_POOL_REBALANCE_CHECK_INTERVAL = 10
 # How often an idle engine publishes an idle heartbeat when iteration stats
 # are enabled (see PyExecutor._plan_idle_heartbeat_wait).
 IDLE_HEARTBEAT_PERIOD_S = 1.0
+
+# Longest time IterationStats.gpu_mem_usage may lag the device. Chosen longer
+# than IDLE_HEARTBEAT_PERIOD_S so even idle heartbeats avoid querying the CUDA
+# driver lock on every beat while keeping Prometheus/metrics readings fresh.
+_GPU_MEM_USAGE_REFRESH_INTERVAL_S = 2.0
+
+
+class _GpuMemUsageSampler:
+    """Device-wide GPU memory in use (total - free), throttled per interval.
+
+    cudaMemGetInfo takes a driver lock that other processes on the node can hold
+    for tens of milliseconds. Reading it on every iteration stalls the executor
+    loop and every rank waiting at the next collective whenever they do.
+    """
+
+    def __init__(
+        self,
+        refresh_interval_s: float = _GPU_MEM_USAGE_REFRESH_INTERVAL_S,
+    ) -> None:
+        self._refresh_interval_s = refresh_interval_s
+        self._used_bytes = 0
+        self._next_refresh_time = -math.inf
+
+    def get(self) -> int:
+        now = time.monotonic()
+        if now >= self._next_refresh_time:
+            free_bytes, total_bytes = torch.cuda.mem_get_info()
+            self._used_bytes = total_bytes - free_bytes
+            self._next_refresh_time = now + self._refresh_interval_s
+        return self._used_bytes
 
 
 def _sleep_wakeup_ack_filter(source, expected_op_id, expected_phase):
@@ -937,6 +968,11 @@ class PyExecutor:
     _benchmark_gate_rearm_pending = False
     # Whether the KV cache manager is a KVCacheManagerV2; set at construction.
     _is_kv_manager_v2 = False
+    # Device memory in use as read for the last measured record, or at startup
+    # before the first one. Zero-duration records (idle heartbeats, queue
+    # snapshots) report it instead of querying CUDA, which can be unavailable
+    # while the engine is idle (e.g. while its CUDA state is checkpointed).
+    _last_gpu_mem_usage = 0
     # Context chunks given back since the last stats record, by cause, and their tokens.
     _num_skipped_forward_ctx_chunks = 0
     _num_dropped_ctx_chunks = 0
@@ -953,6 +989,9 @@ class PyExecutor:
     # Turns the responses a rank gathers to the leader into what the leader's
     # consumer forwards. Set to the same callable on every rank, or on none.
     peer_response_packer: Optional[Callable[[Iterable], list]] = None
+    # Host memory this process lends to a Mooncake store pool; set by the executor
+    # creator when llm_args.store_host_donor is on and released in shutdown().
+    store_host_donor: Optional["StoreHostDonor"] = None
 
     # Minimum number of async micro batches for async PP execution.
     # This is a trade-off between memory usage and performance.
@@ -1865,6 +1904,7 @@ class PyExecutor:
 
         self.stats_lock = threading.Lock()
         self.stats = []
+        self._gpu_mem_usage_sampler = _GpuMemUsageSampler()
         self._pending_rank_observations: Dict[int, dict] = {}
         self._latest_kv_iter_stats = None
         self._last_kv_iter_stats_fetch_iter = None
@@ -3209,6 +3249,8 @@ class PyExecutor:
     def shutdown(self) -> None:
         """Finally close the executor; closed executors cannot be rebound."""
         if self._closed:
+            # A donor whose earlier retirement failed is retried here.
+            self._retire_store_host_donor()
             return
         # Capture model owners before any rank-local shutdown step can fail;
         # outer workers still need them for an all-rank unsafe preflight.
@@ -3223,6 +3265,7 @@ class PyExecutor:
                     release_model_owned_graphs=True):
                 return
         else:
+            self._retire_store_host_donor()
             for engine in self._terminal_model_engines:
                 engine.release_executor_resources(
                     release_model_owned_graphs=True)
@@ -3237,12 +3280,26 @@ class PyExecutor:
         if self.draft_model_engine is not None:
             del self.draft_model_engine
 
+    def _retire_store_host_donor(self) -> None:
+        """Retire the lent host memory; on failure keep the reference to retry."""
+        if self.store_host_donor is None:
+            return
+        from .store_host_donor import close_active_donor
+        if close_active_donor(self.store_host_donor):
+            self.store_host_donor = None
+        else:
+            logger.error(
+                "store_host_donor: retiring the lent host memory failed; it "
+                "stays registered with the store")
+
     def _release_execution_resources(self,
                                      *,
                                      release_model_owned_graphs: bool = False
                                      ) -> bool:
         """Stop execution and release GPU resources; retain model ownership."""
         if getattr(self, "_shutdown_runtime_complete", False):
+            # A donor whose earlier retirement failed is retried here.
+            self._retire_store_host_donor()
             return self._release_execution_pools()
         # Released whichever step below raises or returns early: a live
         # registration would keep the next executor in this process from
@@ -3299,6 +3356,9 @@ class PyExecutor:
                 self.worker_thread.join()
             if self.kv_connector_manager is not None and not self._kv_connector_failed:
                 self.kv_connector_manager.shutdown()
+            # The worker loop has exited; nothing in this process uses the
+            # lent memory, so its registrations can be retired now.
+            self._retire_store_host_donor()
             if self.dist.pp_size > 1 and self.worker_started:
                 # The worker thread has exited, so no PP traffic needs progress.
                 self._pp_mpi_progress_stop.set()
@@ -3360,6 +3420,12 @@ class PyExecutor:
         # resource managers start freeing GPU-backed workspaces.
         if torch.cuda.is_available():
             torch.cuda.synchronize()
+        # The guided decoders keep the native fill's threads until the process exits unless released here; captured
+        # host functions would otherwise keep their factories alive.
+        for guided in (getattr(self, "guided_decoder", None),
+                       getattr(self, "capturable_guided_decoder", None)):
+            if guided is not None:
+                guided.close()
         if self.kv_cache_transceiver is not None:
             self.kv_cache_transceiver.prepare_shutdown()
         if self.resource_manager is not None:
@@ -4250,8 +4316,9 @@ class PyExecutor:
         stats.num_completed_requests = num_completed_requests
         stats.max_num_active_requests = self.max_num_active_requests
 
-        end, total_gpu_memory = torch.cuda.mem_get_info()
-        stats.gpu_mem_usage = total_gpu_memory - end
+        if consume_deltas:
+            self._last_gpu_mem_usage = self._gpu_mem_usage_sampler.get()
+        stats.gpu_mem_usage = self._last_gpu_mem_usage
         stats.cpu_mem_usage = 0
         stats.pinned_mem_usage = 0
 
@@ -4969,9 +5036,7 @@ class PyExecutor:
         # work below. If wait_on_pp_send_handles hangs (e.g. after a
         # crash leaves PP send handles in a bad state), the await loop
         # must not hang with it.
-        with self._response_channel.response_cv:
-            self.is_shutdown = True
-            self._response_channel.response_cv.notify_all()
+        mark_shutdown(self, self._response_channel)
         # A request-intake thread waiting for a GPU wait parses now.
         self._intake_window.set()
         self.shutdown_event.set()
@@ -7988,6 +8053,9 @@ class PyExecutor:
         Kubernetes Inference Gateway EPP) before any inference request."""
         if not self.enable_iter_perf_stats:
             return
+        # Zero-duration records report this value until the first measured one.
+        free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info()
+        self._last_gpu_mem_usage = total_gpu_memory - free_gpu_memory
         stats = self._get_init_iter_stats(0, 0)
         kv_cache_manager = self.resource_manager.resource_managers.get(
             ResourceManagerType.KV_CACHE_MANAGER)
@@ -10026,6 +10094,11 @@ class PyExecutor:
             raise ValueError(
                 "CSA2 disaggregated remote-tail replay currently supports text prompts only"
             )
+        if getattr(request, "py_prompt_embeds", None) is not None:
+            # A generation-only request holds only the rows' identity, not the rows to replay.
+            raise ValueError(
+                "CSA2 disaggregated remote-tail replay does not support prompt_embeds"
+            )
         request.py_csa2_remote_tail_mode = mode
         request.py_csa2_remote_tail_start = remote_tail_start
         request.py_csa2_remote_tail_split = split
@@ -11405,7 +11478,9 @@ class PyExecutor:
                 finished_prefix_load_ids.extend(
                     req_item.finished_prefix_load_ids)
             elif req_item.is_shutdown_request:
-                self.is_shutdown = True
+                # Response waiters wait for a response or for shutdown, and an
+                # empty response batch does not wake them, so wake them here.
+                mark_shutdown(self, getattr(self, "_response_channel", None))
                 break
             elif req_item.is_canceled_request:
                 if req_item.cancel_context_client_id is None:
@@ -13958,7 +14033,8 @@ class PyExecutor:
         if is_fatal:
             if self._fatal_error is None:
                 self._fatal_error = RuntimeError(f"Fatal error: {error_msg}")
-            self.is_shutdown = True
+            # Wake the response waiters, as a shutdown request does.
+            mark_shutdown(self, getattr(self, "_response_channel", None))
             logger.error(
                 f"Fatal error detected, initiating shutdown: {error_msg}")
             requests = None
@@ -14874,7 +14950,10 @@ class PyExecutor:
                 f'after gather, rank = {self.dist.rank}, responses = {responses}'
             )
 
-        if self.dist.rank == 0 or self.gather_all_responses:
+        # Every response waiter waits for a response or for shutdown, and
+        # shutdown wakes the waiters itself, so an empty batch is neither
+        # routed nor delivered: delivering it would only wake them.
+        if responses and (self.dist.rank == 0 or self.gather_all_responses):
             # Look up the result queues now: a staged response is published after
             # its request may have terminated, which drops the request's queue.
             routed = self._response_channel.route(responses)
@@ -15231,8 +15310,15 @@ class PyExecutor:
             id,
             timeout,
             is_shutdown=lambda: self.is_shutdown,
-            read_error=lambda: self._event_loop_error,
-            mark_error_delivered=self._event_loop_error_delivered.set)
+            # The shutdown wake can reach a waiter before the loop records its
+            # error, or before a fatal error's responses are published.
+            read_error=lambda: self.execution_error,
+            mark_error_delivered=self._mark_loop_error_delivered)
+
+    def _mark_loop_error_delivered(self, error: BaseException) -> None:
+        # The mark lets the rank-crash kill stand down, so only the loop's recorded error may set it.
+        if error is self._event_loop_error:
+            self._event_loop_error_delivered.set()
 
     def _terminate_requests(
             self, requests_to_terminate: Iterable[LlmRequest]) -> None:
@@ -15284,16 +15370,26 @@ class PyExecutor:
         Each rank runs its own scheduler, so the ranks agree only while every
         decision reads rank-invariant inputs; a divergence would otherwise show
         up as a hang or corrupt KV in the next CP collective. Every rank raises
-        together, since each compares the same gathered summaries.
+        together, since each compares the same gathered summaries. A paired
+        draft pool is not CP-sharded, so its committed depth is compared too:
+        ranks that reuse different draft prefixes draft from different K/V.
 
         Only the non-PP executor loops run it: with pipeline parallelism the
         first rank schedules and broadcasts the result. Set
         TLLM_HELIX_AGG_CHECK_SCHEDULE on every rank, since a rank without it
         skips the gather and the others wait on it.
         """
+        draft_caches = (self.draft_kv_cache_manager.kv_cache_map
+                        if self.enable_joint_kv_cache_reuse else {})
+
+        def draft_committed_tokens(request: LlmRequest) -> Optional[int]:
+            kv_cache = draft_caches.get(request.py_request_id)
+            return None if kv_cache is None else kv_cache.num_committed_tokens
+
         summary = (
             tuple((r.py_request_id, r.context_current_position,
-                   r.context_chunk_size, r.prompt_len, r.total_input_len_cp)
+                   r.context_chunk_size, r.prompt_len, r.total_input_len_cp,
+                   draft_committed_tokens(r))
                   for r in scheduled_batch.context_requests),
             tuple((r.py_request_id, r.py_helix_decode_group_index)
                   for r in scheduled_batch.generation_requests),
@@ -15306,7 +15402,7 @@ class PyExecutor:
         # under-size the global ledger.
         sliced = [
             request_id
-            for request_id, _, _, prompt_len, total_len in summaries[0][0]
+            for request_id, _, _, prompt_len, total_len, _ in summaries[0][0]
             if prompt_len != total_len
         ]
         if sliced or any(s != summaries[0] for s in summaries[1:]):

@@ -18,7 +18,6 @@ l0_l40s:
   # ------------- PyTorch tests ---------------
   # Multimodal modeling tests
   - unittest/_torch/modeling/test_modeling_siglip.py
-  - unittest/_torch/modeling/test_modeling_nemotron_h_multimodal.py
   - unittest/_torch/modeling/test_modeling_qwen3vl_moe.py::TestQwen3VLMoe::test_all
   - unittest/_torch/modeling/test_modeling_qwen3vl.py::TestQwen3VL::test_all
   - unittest/_torch/modeling/test_modeling_qwen3vl.py::test_qwen3vl_init_preserves_caller_quant_config
@@ -39,6 +38,9 @@ l0_l40s:
   # PyTorch: force NVFP4 Marlin on Ada to cover the SM89-compiled Marlin kernels.
   # Marlin NVFP4: Triton top-k combine matches the established ATen scatter-reduce.
   - unittest/_torch/moe/impls/test_marlin_cuda_fused_moe.py
+  # Full single-GPU Eagle3 unit suite (cheapest GPU with >=35 GB for Llama-3.1-8B + Eagle3;
+  # 150 GB+ and Blackwell-only cases run on B200).
+  - unittest/_torch/speculative/test_eagle3.py
   # ------------- Encoder-decoder tests ---------------
   # Representative pre-merge set: eager smoke, CUDA-graph greedy/beam, kv-v2,
   # overlap scheduler, mBART, mixed batches.
@@ -75,6 +77,7 @@ l0_l40s:
       stage: post_merge
       backend: pytorch
   tests:
+  - unittest/_torch/modeling/test_modeling_nemotron_h_multimodal.py
   # Whisper (encoder-decoder) — customer-side deployment targets L40S/H200
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_beam_search[fp32-kv-v2-graphs-off-beam2]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_beam_search[bf16-kv-v2-decoder-graphs-on-beam2]

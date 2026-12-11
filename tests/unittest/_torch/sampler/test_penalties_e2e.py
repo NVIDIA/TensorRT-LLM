@@ -23,9 +23,9 @@ from utils.llm_data import llm_models_root
 
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.models.checkpoints import HfCheckpointLoader
-from tensorrt_llm.executor.result import CompletionOutput, GenerationResult
 from tensorrt_llm.llmapi import CudaGraphConfig, NGramDecodingConfig
 from tensorrt_llm.llmapi import KvCacheConfig as TRT_KvCacheConfig
+from tensorrt_llm.llmapi.engine_client.result import CompletionOutput, GenerationResult
 
 
 @pytest.fixture(scope="module")
@@ -136,7 +136,7 @@ def _run_penalty_e2e_cases(
     model_dir: Path,
     cases: list[_PenaltyE2ECase],
 ) -> tuple[dict[str, GenerationResult], dict[str, tuple[int, ...]]]:
-    with _create_torch_llm(model_dir) as llm:
+    with _create_torch_llm(model_dir, max_batch_size=len(cases)) as llm:
         outputs = llm.generate(
             [case.prompt for case in cases],
             sampling_params=[case.sampling_params for case in cases],

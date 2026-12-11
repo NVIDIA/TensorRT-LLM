@@ -17,7 +17,8 @@ lazy_loader~=0.5
 mpi4py
 numpy>=2.0.0,<2.4 # numba 0.63.1 requires numpy<2.4
 graphviz
-openai
+# tensorrt_llm/serve imports Responses API types at load time; PartReasoningText needs 1.108.1.
+openai>=1.108.1
 polygraphy
 psutil
 nvidia-ml-py>=13
@@ -80,7 +81,7 @@ matplotlib # FIXME: this is added to make nvtx happy
 meson
 ninja
 blake3
-soundfile
+soundfile>=0.11
 # Public PyTorch 2.15.0 and NGC PyTorch 26.11 both use Triton 3.9.
 # The pin carries no local version, which keeps the container's own +nv build admissible -- it
 # must not be reinstalled underneath the rest of the stack that was built against it. This is
