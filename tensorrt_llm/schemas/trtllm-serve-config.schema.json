@@ -3843,6 +3843,48 @@
         {
           "if": {
             "properties": {
+              "enable_swa_lazy_sync": {
+                "const": true
+              }
+            },
+            "required": [
+              "enable_swa_lazy_sync"
+            ]
+          },
+          "then": {
+            "properties": {
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "disagg_gen_prealloc_tokens": {
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "disagg_gen_prealloc_tokens"
+            ]
+          },
+          "then": {
+            "properties": {
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "remote_cache_config": {
                 "properties": {
                   "level": {
@@ -3941,6 +3983,14 @@
           "status": "prototype",
           "title": "Defer Generation Only Release",
           "type": "boolean"
+        },
+        "disagg_gen_prealloc_tokens": {
+          "default": 0,
+          "description": "Extra KV cache tokens preallocated on disaggregated generation admission (default 0 disables preallocation). Consumed as credit across early decode steps, returning speculative rewind tokens to credit instead of shrinking preallocated blocks, and falls back to the base target under tight GPU memory. Only used by KV cache manager v2 (non-draft, without block reuse, helix CP, sparse KV offload, or history-managing KV compression).",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Disagg Gen Prealloc Tokens",
+          "type": "integer"
         },
         "disk_cache_path": {
           "anyOf": [
@@ -4045,6 +4095,13 @@
           "default": true,
           "description": "Whether blocks that are only partially matched can be reused.",
           "title": "Enable Partial Reuse",
+          "type": "boolean"
+        },
+        "enable_swa_lazy_sync": {
+          "default": false,
+          "description": "Defer per-step KV cache history synchronization to exact per-lifecycle SWA stale-block boundaries and round decode capacity growth to block boundaries. Only used by base KV cache manager v2 (SELF/SELFKONLY, non-draft, max_beam_width=1, tokens_per_block>1, non-Batch-seated) when enable_block_reuse=False and host_cache_size=0; ignored with a warning otherwise.",
+          "status": "prototype",
+          "title": "Enable Swa Lazy Sync",
           "type": "boolean"
         },
         "enable_swa_scratch_reuse": {
@@ -7216,6 +7273,14 @@
       "additionalProperties": false,
       "description": "Host memory this rank donates to remote cache levels.",
       "properties": {
+        "min_rank": {
+          "default": 0,
+          "description": "Lowest global rank that donates host memory to remote cache levels (default 0: all ranks donate). Ranks below this value skip donation and automatic host-tier sizing subtracts only donating co-located ranks. When using `remote_cache_config.level.expected.num_donors`, set it to the count of donating ranks (`>= min_rank`).",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Min Rank",
+          "type": "integer"
+        },
         "size": {
           "description": "Bytes donated for the lifetime of the process, in whole 1 GiB chunks (a remainder below one chunk is not donated; the rank logs the size it donates).",
           "minimum": 1073741824,

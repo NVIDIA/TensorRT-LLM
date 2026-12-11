@@ -1003,48 +1003,30 @@ def _numa_node_available_bytes(node: int) -> int:
     return fields["MemFree"] + fields["FilePages"] - fields["Shmem"]
 
 
-def _parse_nonneg_int_env(name: str) -> int:
-    raw = os.environ.get(name, "0").strip()
-    if not raw:
+def _donor_min_rank(remote_config: Optional[RemoteCacheConfig]) -> int:
+    if remote_config is None or remote_config.donor is None:
         return 0
-    try:
-        value = int(raw)
-    except ValueError:
-        raise ValueError(f"{name} must be a non-negative integer, got {raw!r}") from None
-    if value < 0:
-        raise ValueError(f"{name} must be >= 0, got {raw!r}")
-    return value
+    return int(remote_config.donor.min_rank)
 
 
-def _parse_bool_env(name: str) -> bool:
-    raw = os.environ.get(name, "0").strip().lower()
-    if not raw or raw in _ENV_FALSE:
-        return False
-    if raw in _ENV_TRUE:
-        return True
-    raise ValueError(
-        f"{name} must be one of {sorted(_ENV_TRUE)} or {sorted(_ENV_FALSE)}; got {raw!r}"
-    )
-
-
-def _remote_donor_min_rank() -> int:
-    return _parse_nonneg_int_env("TRTLLM_REMOTE_KV_DONOR_MIN_RANK")
-
-
-def _donor_skipped_for_rank(mapping: Mapping) -> bool:
-    min_rank = _remote_donor_min_rank()
+def _donor_skipped_for_rank(mapping: Mapping, remote_config: Optional[RemoteCacheConfig]) -> bool:
+    min_rank = _donor_min_rank(remote_config)
     return min_rank > 0 and mapping.rank < min_rank
 
 
-def _count_unstarted_local_donors(mapping: Mapping, donation_started: bool) -> int:
+def _count_unstarted_local_donors(
+    mapping: Mapping,
+    remote_config: Optional[RemoteCacheConfig],
+    donation_started: bool,
+) -> int:
     """Count co-located ranks on this host whose remote donation has not started yet.
 
-    Only called when ``TRTLLM_REMOTE_KV_DONOR_MIN_RANK > 0``: gathers
+    Only called when ``remote_config.donor.min_rank > 0``: gathers
     ``(hostname, will_donate, donation_started)`` across all ranks after early
     donors finish ``wait_started()`` so both donating and skipped ranks measure
     post-donation host memory and subtract the exact unstarted local donation.
     """
-    will_donate = not _donor_skipped_for_rank(mapping)
+    will_donate = not _donor_skipped_for_rank(mapping, remote_config)
     if mapping.world_size <= 1:
         return 1 if (will_donate and not donation_started) else 0
     import socket
@@ -1056,26 +1038,6 @@ def _count_unstarted_local_donors(mapping: Mapping, donation_started: bool) -> i
         for peer_host, peer_will_donate, peer_started in entries
         if peer_host == hostname and peer_will_donate and not peer_started
     )
-
-
-def _disagg_prealloc_tokens() -> int:
-    return _parse_nonneg_int_env("TRTLLM_KV2_DISAGG_PREALLOC_TOKENS")
-
-
-def _resolve_gpu_host_numa_node() -> Optional[int]:
-    """Return the current GPU's host NUMA node via CUDA driver, or None if unavailable."""
-    try:
-        from cuda.bindings import driver as cuda_drv
-
-        result, gpu_node = cuda_drv.cuDeviceGetAttribute(
-            cuda_drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
-            torch.cuda.current_device(),
-        )
-        if result == cuda_drv.CUresult.CUDA_SUCCESS and gpu_node >= 0:
-            return int(gpu_node)
-    except (ImportError, RuntimeError, ValueError):
-        return None
-    return None
 
 
 def _host_tier_numa_node(quota: int, mapping: Mapping) -> int:
@@ -2572,10 +2534,11 @@ class KVCacheManagerV2(BaseResourceManager):
     # Opt-in SWA deferred history sync and disaggregated preallocation state;
     # declared on the class so stubs built without __init__ read safe defaults.
     # __init__ replaces every map with a fresh per-instance dict.
+    _enable_swa_lazy_sync_requested: bool = False
     _swa_lazy_sync_flag: Optional[bool] = None
     _swa_life_cycles_cached: list[tuple[int, int]] | None = None
     _lazy_max_cap: Optional[int] = None
-    _disagg_prealloc_tokens_cached: Optional[int] = None
+    _disagg_prealloc_tokens_cached: int = 0
     _logical_cap: dict[int, int] = {}
     _cpp_cap: dict[int, int] = {}
     _prealloc_floor_cpp: dict[int, int] = {}
@@ -2693,7 +2656,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if (
                 remote_config is not None
                 and remote_config.donor is not None
-                and not _donor_skipped_for_rank(mapping)
+                and not _donor_skipped_for_rank(mapping, remote_config)
             ):
                 self._planned_donation = remote_config
         self.mapping = mapping
@@ -3393,10 +3356,10 @@ class KVCacheManagerV2(BaseResourceManager):
                 if donation_started:
                     # The co-located ranks started their donations as early as this one: measure with them resident.
                     remote_donor.wait_started()
-                if _remote_donor_min_rank() > 0:
+                if _donor_min_rank(remote_config) > 0:
                     # Sync after early donors finish faulting in, before measuring mem_available.
                     unstarted_local_donors = _count_unstarted_local_donors(
-                        mapping, donation_started
+                        mapping, remote_config, donation_started
                     )
             local_ranks, mem_available, memlock_limit = get_host_memory_limits(mapping)
             # Every rank on the node also pins its host-backed sparse pools and
@@ -3469,28 +3432,14 @@ class KVCacheManagerV2(BaseResourceManager):
                     "kv_cache_config.host_cache_size (0 runs without a host tier)."
                 )
         host_tier_numa_node = None
-        host_tier_allow_numa_fallback = _parse_bool_env("TRTLLM_KV2_HOST_NUMA_FALLBACK")
         if host_quota > 0:
             logger.info(
                 f"KV cache manager v2 host cache quota set to {host_quota / (1 << 30):.2f}GiB"
             )
-            if host_tier_allow_numa_fallback:
-                if (
-                    kv_cache_config.host_cache_bind_to_gpu_numa_node
-                    and not self.is_estimating_kv_cache
-                ):
-                    logger.warning(
-                        "KV cache manager v2 host tier: TRTLLM_KV2_HOST_NUMA_FALLBACK=1 overrides "
-                        "host_cache_bind_to_gpu_numa_node=True (using elastic MPOL_PREFERRED "
-                        "instead of strict MPOL_BIND)"
-                    )
-                host_tier_numa_node = _resolve_gpu_host_numa_node()
-            elif kv_cache_config.host_cache_bind_to_gpu_numa_node:
+            if kv_cache_config.host_cache_bind_to_gpu_numa_node:
                 host_tier_numa_node = _host_tier_numa_node(int(host_quota), mapping)
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
-        self._donation_prefers_gpu_node = (
-            host_tier_numa_node is None or host_tier_allow_numa_fallback
-        )
+        self._donation_prefers_gpu_node = host_tier_numa_node is None
         disk_cache_size = kv_cache_config.disk_cache_size
         if disk_cache_size is not None and disk_cache_size > 0:
             disk_cache_path = kv_cache_config.disk_cache_path
@@ -3533,8 +3482,7 @@ class KVCacheManagerV2(BaseResourceManager):
             config = replace(
                 config,
                 host_mem_backing=HostMemBackingConfig(
-                    numa_node=host_tier_numa_node,
-                    allow_remote_numa_fallback=host_tier_allow_numa_fallback,
+                    numa_node=host_tier_numa_node, allow_remote_numa_fallback=False
                 ),
             )
         config = self._add_mixed_precision_layers(config)
@@ -3638,16 +3586,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise RuntimeError("KV cache manager initialization failed on another rank")
 
         assert candidate is not None
-        if host_tier_numa_node is not None and not self.is_estimating_kv_cache:
-            if host_tier_allow_numa_fallback:
-                logger.info(
-                    f"KV cache manager v2 host tier requested MPOL_PREFERRED (remote fallback "
-                    f"allowed) on NUMA node {host_tier_numa_node}"
-                )
-            else:
-                logger.info(
-                    f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}"
-                )
+        if host_tier_numa_node is not None:
+            logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
         if self._get_external_cache_bytes(candidate):
             config = replace(
                 config,
@@ -3764,6 +3704,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # Per request, the slots kept above the rewound capacity; the next update gives them back.
         self._kept_growth_slack: dict[int, int] = {}
         # Opt-in SWA deferred history sync / block-granular lazy allocation state.
+        self._enable_swa_lazy_sync_requested = bool(kv_cache_config.enable_swa_lazy_sync)
         self._swa_lazy_sync_flag: Optional[bool] = None
         self._swa_life_cycles_cached: list[tuple[int, int]] | None = None
         self._lazy_max_cap: Optional[int] = None
@@ -3773,8 +3714,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._next_swa_sync_hist: dict[int, int] = {}
         self._deferred_hist_len: dict[int, int] = {}
         # Opt-in disaggregated generation admission token preallocation credits.
-        # Validate env var eagerly at startup so malformed values fail fast.
-        self._disagg_prealloc_tokens_cached: Optional[int] = _disagg_prealloc_tokens()
+        self._disagg_prealloc_tokens_cached: int = int(kv_cache_config.disagg_gen_prealloc_tokens)
         self._disagg_prealloc_credit: dict[int, int] = {}
         self._disagg_prealloc_inflight_used: dict[int, int | list[int]] = {}
         # Defensive cap for get_num_available_tokens: when host cache is
@@ -7149,8 +7089,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _can_swa_lazy_sync(self) -> bool:
         if self._swa_lazy_sync_flag is None:
-            requested = _parse_bool_env("TRTLLM_KV2_SWA_LAZY_SYNC")
-            if not requested:
+            if not self._enable_swa_lazy_sync_requested:
                 self._swa_lazy_sync_flag = False
                 return False
             ineligible_reason: Optional[str] = None
@@ -7184,19 +7123,16 @@ class KVCacheManagerV2(BaseResourceManager):
             if self.mapping.rank == 0:
                 if self._swa_lazy_sync_flag:
                     logger.info(
-                        f"KV cache manager v2: TRTLLM_KV2_SWA_LAZY_SYNC=1 enabled "
+                        f"KV cache manager v2: enable_swa_lazy_sync enabled "
                         f"(swa_life_cycles={self._get_swa_life_cycles()}, tpb={self.tokens_per_block})"
                     )
                 else:
                     logger.warning(
-                        f"KV cache manager v2: TRTLLM_KV2_SWA_LAZY_SYNC=1 ignored "
-                        f"({ineligible_reason})"
+                        f"KV cache manager v2: enable_swa_lazy_sync ignored ({ineligible_reason})"
                     )
         return self._swa_lazy_sync_flag
 
     def _get_disagg_prealloc_tokens(self) -> int:
-        if self._disagg_prealloc_tokens_cached is None:
-            self._disagg_prealloc_tokens_cached = _disagg_prealloc_tokens()
         return self._disagg_prealloc_tokens_cached
 
     def _clear_deferred_tracking(self, request_id: int) -> None:
@@ -10683,10 +10619,10 @@ class KVCacheManagerV2(BaseResourceManager):
             nixl_ucx_backend_params(resolve_ucx_devices(transport.ucx_devices)) if nixl else {}
         )
         if remote_config.donor is not None and self._remote_donor is None:
-            if _donor_skipped_for_rank(self.mapping):
+            if _donor_skipped_for_rank(self.mapping, remote_config):
                 logger.info(
                     f"KVCM2 remote donor: skipping donation on rank "
-                    f"{self.mapping.rank} (< min_rank={_remote_donor_min_rank()})"
+                    f"{self.mapping.rank} (< min_rank={_donor_min_rank(remote_config)})"
                 )
             else:
                 # This rank's memory joins the pool before its own cache exists: clients wait for donors.

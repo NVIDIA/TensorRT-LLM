@@ -22,20 +22,22 @@ from typing import Optional
 
 import pytest
 import torch
+from pydantic import ValidationError
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
     Role,
     _count_unstarted_local_donors,
-    _disagg_prealloc_tokens,
-    _parse_bool_env,
-    _remote_donor_min_rank,
-    _resolve_gpu_host_numa_node,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
+from tensorrt_llm.llmapi.llm_args import (
+    KvCacheConfig,
+    MTPDecodingConfig,
+    RemoteCacheConfig,
+    RemoteDonorConfig,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     AttentionLayerConfig,
@@ -84,6 +86,8 @@ def _make_stub_manager(
     max_draft_len: int = 0,
     windows: Optional[list[Optional[int]]] = None,
     sink_tokens: int = 0,
+    enable_swa_lazy_sync: bool = False,
+    disagg_gen_prealloc_tokens: int = 0,
 ) -> KVCacheManagerV2:
     mgr = KVCacheManagerV2.__new__(KVCacheManagerV2)
 
@@ -96,7 +100,7 @@ def _make_stub_manager(
     ).split()
     none_attrs = (
         "_sharing _fresh_page_fill kv_connector_manager _sparse_kv_offload "
-        "_swa_lazy_sync_flag _swa_life_cycles_cached _disagg_prealloc_tokens_cached"
+        "_swa_lazy_sync_flag _swa_life_cycles_cached"
     ).split()
     dict_attrs = (
         "kv_cache_map _allocated_draft_lens _retained_generation_allocations _inflight_draft_lens "
@@ -137,6 +141,8 @@ def _make_stub_manager(
         _ensure_generation_beam_width=lambda req, kv: True,
         _effective_draft_len=lambda req: len(req.py_draft_tokens),
         _generation_history_length=lambda req: req.max_beam_num_tokens - 1,
+        _enable_swa_lazy_sync_requested=enable_swa_lazy_sync,
+        _disagg_prealloc_tokens_cached=disagg_gen_prealloc_tokens,
     )
     return mgr
 
@@ -193,38 +199,39 @@ def test_swa_next_stale_history_exact_multi_window(
 
 
 @pytest.mark.cpu_only
-def test_env_validation_and_numa_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var, fn in (
-        ("TRTLLM_REMOTE_KV_DONOR_MIN_RANK", _remote_donor_min_rank),
-        ("TRTLLM_KV2_DISAGG_PREALLOC_TOKENS", _disagg_prealloc_tokens),
-    ):
-        monkeypatch.setenv(var, "-1")
-        with pytest.raises(ValueError, match="must be >= 0"):
-            fn()
-        monkeypatch.setenv(var, "96tok")
-        with pytest.raises(ValueError, match=var):
-            fn()
+def test_kv_cache_and_remote_donor_config_validation() -> None:
+    donor_default = RemoteDonorConfig(size=1 << 30)
+    assert donor_default.min_rank == 0
+    assert RemoteDonorConfig(size=1 << 30, min_rank=2).min_rank == 2
+    with pytest.raises(ValidationError):
+        RemoteDonorConfig(size=1 << 30, min_rank=-1)
 
-    monkeypatch.setenv("TRTLLM_KV2_SWA_LAZY_SYNC", "true")
-    assert _parse_bool_env("TRTLLM_KV2_SWA_LAZY_SYNC") is True
-    monkeypatch.setenv("TRTLLM_KV2_SWA_LAZY_SYNC", "off")
-    assert _parse_bool_env("TRTLLM_KV2_SWA_LAZY_SYNC") is False
-    monkeypatch.setenv("TRTLLM_KV2_SWA_LAZY_SYNC", "maybe")
-    with pytest.raises(ValueError, match="TRTLLM_KV2_SWA_LAZY_SYNC"):
-        _parse_bool_env("TRTLLM_KV2_SWA_LAZY_SYNC")
+    default_cfg = KvCacheConfig()
+    assert default_cfg.enable_swa_lazy_sync is False
+    assert default_cfg.disagg_gen_prealloc_tokens == 0
 
-    monkeypatch.setattr(
-        torch.cuda, "current_device", lambda: (_ for _ in ()).throw(RuntimeError("no cuda"))
-    )
-    assert _resolve_gpu_host_numa_node() is None
+    for v2 in (True, "auto"):
+        cfg = KvCacheConfig(
+            use_kv_cache_manager_v2=v2,
+            enable_swa_lazy_sync=True,
+            disagg_gen_prealloc_tokens=96,
+        )
+        assert cfg.enable_swa_lazy_sync is True
+        assert cfg.disagg_gen_prealloc_tokens == 96
+
+    with pytest.raises(ValidationError, match="enable_swa_lazy_sync requires"):
+        KvCacheConfig(use_kv_cache_manager_v2=False, enable_swa_lazy_sync=True)
+    with pytest.raises(ValidationError, match="disagg_gen_prealloc_tokens requires"):
+        KvCacheConfig(use_kv_cache_manager_v2=False, disagg_gen_prealloc_tokens=96)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(disagg_gen_prealloc_tokens=-1)
 
 
 @pytest.mark.cpu_only
-def test_swa_lazy_sync_reduces_resizes_and_preserves_invariants(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("TRTLLM_KV2_SWA_LAZY_SYNC", "1")
-    mgr = _make_stub_manager(tpb=32, max_seq_len=256, max_draft_len=3, windows=[64])
+def test_swa_lazy_sync_reduces_resizes_and_preserves_invariants() -> None:
+    mgr = _make_stub_manager(
+        tpb=32, max_seq_len=256, max_draft_len=3, windows=[64], enable_swa_lazy_sync=True
+    )
     kv = _FakeKvCache(capacity=28, history_length=28)
     mgr.kv_cache_map[1] = kv
 
@@ -272,12 +279,12 @@ def test_swa_lazy_sync_reduces_resizes_and_preserves_invariants(
 def test_disagg_prealloc_credit_consumption_revert_fallback_and_exclusions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("TRTLLM_KV2_DISAGG_PREALLOC_TOKENS", "96")
-    monkeypatch.setenv("TRTLLM_KV2_SWA_LAZY_SYNC", "0")
     monkeypatch.setattr(
         torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
     )
-    mgr = _make_stub_manager(tpb=32, max_seq_len=512, max_draft_len=5)
+    mgr = _make_stub_manager(
+        tpb=32, max_seq_len=512, max_draft_len=5, disagg_gen_prealloc_tokens=96
+    )
     kv = _FakeKvCache(capacity=0, history_length=0)
     mgr.kv_cache_map[7] = kv
     mgr.prepare_context_cache = lambda req: 0
@@ -328,7 +335,7 @@ def test_disagg_prealloc_credit_consumption_revert_fallback_and_exclusions(
     assert 10 not in mgr._disagg_prealloc_credit and 10 not in mgr._disagg_prealloc_inflight_used
 
     # Sparse KV offload and KV compression managing history (e.g. TriAttention) must be excluded.
-    mgr_sparse = _make_stub_manager(tpb=32, max_seq_len=512)
+    mgr_sparse = _make_stub_manager(tpb=32, max_seq_len=512, disagg_gen_prealloc_tokens=96)
     mgr_sparse._sparse_kv_offload = types.SimpleNamespace()
     mgr_sparse.prepare_context_cache = lambda req: 0
     kv_sp = _FakeKvCache(capacity=0, history_length=0)
@@ -336,7 +343,7 @@ def test_disagg_prealloc_credit_consumption_revert_fallback_and_exclusions(
     assert mgr_sparse._prepare_disagg_gen_init_cache(_make_req(20, 128, 128))
     assert kv_sp.capacity == 128 and 20 not in mgr_sparse._disagg_prealloc_credit
 
-    mgr_comp = _make_stub_manager(tpb=32, max_seq_len=512)
+    mgr_comp = _make_stub_manager(tpb=32, max_seq_len=512, disagg_gen_prealloc_tokens=96)
     mgr_comp.kv_compression_manages_history = True
     mgr_comp.prepare_context_cache = lambda req: 0
     kv_comp = _FakeKvCache(capacity=0, history_length=0)
@@ -349,12 +356,17 @@ def test_disagg_prealloc_credit_consumption_revert_fallback_and_exclusions(
 def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("TRTLLM_KV2_SWA_LAZY_SYNC", "1")
-    monkeypatch.setenv("TRTLLM_KV2_DISAGG_PREALLOC_TOKENS", "96")
     monkeypatch.setattr(
         torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
     )
-    mgr = _make_stub_manager(tpb=32, max_seq_len=512, max_draft_len=3, windows=[64])
+    mgr = _make_stub_manager(
+        tpb=32,
+        max_seq_len=512,
+        max_draft_len=3,
+        windows=[64],
+        enable_swa_lazy_sync=True,
+        disagg_gen_prealloc_tokens=96,
+    )
     kv = _FakeKvCache(capacity=0, history_length=0)
     mgr.kv_cache_map[11] = kv
     mgr.prepare_context_cache = lambda req: 0
@@ -405,7 +417,7 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
     class _SubManager(KVCacheManagerV2):
         pass
 
-    sub = _make_stub_manager(tpb=32, max_seq_len=256)
+    sub = _make_stub_manager(tpb=32, max_seq_len=256, enable_swa_lazy_sync=True)
     sub.__class__ = _SubManager
     assert not sub._can_swa_lazy_sync()
 
@@ -423,11 +435,11 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
         ("kv_connector_manager", types.SimpleNamespace()),
         ("_sparse_kv_offload", types.SimpleNamespace()),
     ):
-        ineligible = _make_stub_manager(tpb=32, max_seq_len=256)
+        ineligible = _make_stub_manager(tpb=32, max_seq_len=256, enable_swa_lazy_sync=True)
         setattr(ineligible, attr, val)
         assert not ineligible._can_swa_lazy_sync(), f"expected rejection for {attr}={val!r}"
 
-    konly = _make_stub_manager(tpb=32, max_seq_len=256)
+    konly = _make_stub_manager(tpb=32, max_seq_len=256, enable_swa_lazy_sync=True)
     konly.kv_cache_type = CacheType.SELFKONLY
     assert konly._can_swa_lazy_sync()
 
@@ -448,10 +460,10 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
     assert mgr._logical_cap[13] == 96 and kv_small_credit.capacity == 98
 
     # Bare instances built via object.__new__ (without __init__) must not raise AttributeError.
-    monkeypatch.setenv("TRTLLM_KV2_SWA_LAZY_SYNC", "0")
     bare = object.__new__(KVCacheManagerV2)
     bare.kv_cache_map = {99: _FakeKvCache(capacity=32, history_length=32)}
     assert not bare._can_swa_lazy_sync()
+    assert bare._get_disagg_prealloc_tokens() == 0
     assert bare.get_history_length(_make_req(99, 32, 32)) == 32
     bare._clear_deferred_tracking(99)
 
@@ -462,7 +474,7 @@ def test_remote_donor_min_rank_colocated_counting(monkeypatch: pytest.MonkeyPatc
 
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2_mod
 
-    monkeypatch.setenv("TRTLLM_REMOTE_KV_DONOR_MIN_RANK", "2")
+    remote_cfg = RemoteCacheConfig(directory="d", donor=RemoteDonorConfig(size=1 << 30, min_rank=2))
     host = socket.gethostname()
 
     # Simulate 4 co-located ranks on this host (ranks 0-1 skipped, ranks 2-3 donating) + 2 remote.
@@ -486,7 +498,7 @@ def test_remote_donor_min_rank_colocated_counting(monkeypatch: pytest.MonkeyPatc
     )
     for rank in range(4):
         m = Mapping(world_size=6, rank=rank, tp_size=6, pp_size=1)
-        assert _count_unstarted_local_donors(m, donation_started=False) == 2
+        assert _count_unstarted_local_donors(m, remote_cfg, donation_started=False) == 2
         assert sent_unstarted[-1] == (host, rank >= 2, False)
 
     started_entries = [
@@ -507,82 +519,16 @@ def test_remote_donor_min_rank_colocated_counting(monkeypatch: pytest.MonkeyPatc
     )
     for rank in range(4):
         m = Mapping(world_size=4, rank=rank, tp_size=4, pp_size=1)
-        assert _count_unstarted_local_donors(m, donation_started=(rank >= 2)) == 0
+        assert _count_unstarted_local_donors(m, remote_cfg, donation_started=(rank >= 2)) == 0
         assert sent_started[-1] == (host, rank >= 2, rank >= 2)
 
 
 @pytest.mark.cpu_only
-def test_host_numa_fallback_and_early_donor_rank_gate_wiring(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_early_donor_rank_gate_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
-    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2_mod
     from tensorrt_llm._torch.pyexecutor.kv_cache import remote_donor as remote_donor_mod
 
-    # 1. Verify KVCacheManagerV2.__init__ host-tier NUMA wiring for fallback vs strict mode.
-    class _CapturedConfig(Exception):
-        def __init__(self, config: object, mgr: KVCacheManagerV2) -> None:
-            self.config = config
-            self.mgr = mgr
-
-    def capture_alloc(self: KVCacheManagerV2, config: object, **_kwargs: object) -> None:
-        raise _CapturedConfig(config, self)
-
-    monkeypatch.setattr(KVCacheManagerV2, "_allocate_cache_pools", capture_alloc)
-    monkeypatch.setattr(torch.cuda, "Stream", lambda: types.SimpleNamespace(cuda_stream=0))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(kv2_mod, "_resolve_gpu_host_numa_node", lambda: 0)
-
-    def build_and_capture() -> tuple[object, KVCacheManagerV2]:
-        try:
-            KVCacheManagerV2(
-                KvCacheConfig(
-                    max_gpu_total_bytes=64 << 20,
-                    host_cache_size=32 << 20,
-                    host_cache_bind_to_gpu_numa_node=True,
-                ),
-                CacheType.SELF,
-                num_layers=1,
-                num_kv_heads=2,
-                head_dim=64,
-                tokens_per_block=16,
-                max_seq_len=128,
-                max_batch_size=2,
-                mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
-                dtype=DataType.HALF,
-                vocab_size=1024,
-                execution_stream=types.SimpleNamespace(cuda_stream=0),
-            )
-        except _CapturedConfig as caught:
-            return caught.config, caught.mgr
-        raise AssertionError("Expected _allocate_cache_pools to capture config")
-
-    monkeypatch.setenv("TRTLLM_KV2_HOST_NUMA_FALLBACK", "1")
-    monkeypatch.setattr(
-        kv2_mod,
-        "_host_tier_numa_node",
-        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("strict path must not run")),
-    )
-    cfg_fb, mgr_fb = build_and_capture()
-    assert cfg_fb.host_mem_backing is not None
-    assert cfg_fb.host_mem_backing.numa_node == 0
-    assert cfg_fb.host_mem_backing.allow_remote_numa_fallback is True
-    assert mgr_fb._donation_prefers_gpu_node is True
-
-    monkeypatch.delenv("TRTLLM_KV2_HOST_NUMA_FALLBACK", raising=False)
-    strict_calls: list[int] = []
-    monkeypatch.setattr(
-        kv2_mod, "_host_tier_numa_node", lambda quota, _m: (strict_calls.append(quota), 0)[1]
-    )
-    cfg_strict, mgr_strict = build_and_capture()
-    assert len(strict_calls) == 1
-    assert cfg_strict.host_mem_backing is not None
-    assert cfg_strict.host_mem_backing.numa_node == 0
-    assert cfg_strict.host_mem_backing.allow_remote_numa_fallback is False
-    assert mgr_strict._donation_prefers_gpu_node is False
-
-    # 2. Verify KvCacheCreator._start_remote_donation early rank gate with min_rank=2.
-    monkeypatch.setenv("TRTLLM_REMOTE_KV_DONOR_MIN_RANK", "2")
     started_calls: list[dict[str, object]] = []
 
     class _FakeDonor:
@@ -597,10 +543,10 @@ def test_host_numa_fallback_and_early_donor_rank_gate_wiring(
         "start_donation",
         lambda cfg, dev, **kw: (started_calls.append({"dev": dev, **kw}), _FakeDonor())[1],
     )
-    remote_cfg = types.SimpleNamespace(donor=types.SimpleNamespace(size=1 << 20))
+    remote_cfg = RemoteCacheConfig(directory="d", donor=RemoteDonorConfig(size=1 << 30, min_rank=2))
 
     creator_r1 = object.__new__(KvCacheCreator)
-    creator_r1._kv_cache_config = types.SimpleNamespace(
+    creator_r1._kv_cache_config = KvCacheConfig(
         remote_cache_config=remote_cfg,
         host_cache_bind_to_gpu_numa_node=False,
         host_cache_size=0,
@@ -611,35 +557,32 @@ def test_host_numa_fallback_and_early_donor_rank_gate_wiring(
     assert creator_r1._remote_donor is None and not started_calls
 
     creator_r2 = object.__new__(KvCacheCreator)
-    creator_r2._kv_cache_config = types.SimpleNamespace(
+    creator_r2._kv_cache_config = KvCacheConfig(
         remote_cache_config=remote_cfg,
         host_cache_bind_to_gpu_numa_node=True,
         host_cache_size=32 << 20,
     )
     creator_r2._mapping = Mapping(world_size=4, rank=2, tp_size=4, pp_size=1)
     creator_r2._remote_donor = None
-    monkeypatch.setenv("TRTLLM_KV2_HOST_NUMA_FALLBACK", "1")
     creator_r2._start_remote_donation()
     assert isinstance(creator_r2._remote_donor, _FakeDonor)
     assert creator_r2._remote_donor.wait_calls == 1
-    assert started_calls == [{"dev": 0, "prefer_gpu_numa_node": True}]
+    assert started_calls == [{"dev": 0, "prefer_gpu_numa_node": False}]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("windows", [[64, 512], [64, 70]])
-def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(
-    monkeypatch: pytest.MonkeyPatch, windows: list[int]
-) -> None:
+def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(windows: list[int]) -> None:
     from cuda.bindings import driver as drv
 
     def run_trace(lazy_sync: bool) -> tuple[int, list[bytes]]:
-        monkeypatch.setenv("TRTLLM_KV2_SWA_LAZY_SYNC", "1" if lazy_sync else "0")
         mgr = KVCacheManagerV2(
             KvCacheConfig(
                 max_gpu_total_bytes=64 << 20,
                 host_cache_size=0,
                 enable_block_reuse=False,
                 max_attention_window=windows,
+                enable_swa_lazy_sync=lazy_sync,
             ),
             CacheType.SELF,
             num_layers=len(windows),
@@ -721,11 +664,8 @@ def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_gpu_swa_lazy_sync_exhausted_pool_releases_stale_block_on_growth(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_gpu_swa_lazy_sync_exhausted_pool_releases_stale_block_on_growth() -> None:
     """Release deferred stale SWA pages before retrying growth on an exhausted GPU-only pool."""
-    monkeypatch.setenv("TRTLLM_KV2_SWA_LAZY_SYNC", "1")
     mgr = KVCacheManagerV2(
         KvCacheConfig(
             max_gpu_total_bytes=4 << 20,
@@ -733,6 +673,7 @@ def test_gpu_swa_lazy_sync_exhausted_pool_releases_stale_block_on_growth(
             enable_block_reuse=False,
             max_attention_window=[64],
             max_util_for_resume=1.0,
+            enable_swa_lazy_sync=True,
         ),
         CacheType.SELF,
         num_layers=1,
