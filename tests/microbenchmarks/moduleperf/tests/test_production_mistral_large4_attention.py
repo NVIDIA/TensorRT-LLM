@@ -130,6 +130,31 @@ def test_step_plan_is_one_decode_token_per_request():
     assert plan["max_tokens"] >= 8 * 8192
 
 
+def test_kv_cache_config_sets_the_token_quota(monkeypatch):
+    import sys
+
+    captured: dict = {}
+
+    class _KvCacheConfig:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    llm_args = types.ModuleType("tensorrt_llm.llmapi.llm_args")
+    llm_args.KvCacheConfig = _KvCacheConfig
+    monkeypatch.setitem(sys.modules, "tensorrt_llm", types.ModuleType("tensorrt_llm"))
+    monkeypatch.setitem(
+        sys.modules, "tensorrt_llm.llmapi", types.ModuleType("tensorrt_llm.llmapi")
+    )
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi.llm_args", llm_args)
+
+    plan = ml4.step_plan(_case())
+    ml4.kv_cache_config(plan)
+    # The cache manager asserts on a missing quota ("Quota not set"); it must come from max_tokens.
+    assert captured["max_tokens"] == plan["max_tokens"]
+    assert captured["max_tokens"] > 0
+    assert captured["dtype"] == "fp8_ds_mla"
+
+
 def test_a_renamed_production_symbol_fails_the_row():
     target = types.SimpleNamespace(_attention=lambda *a: None)
     assert ml4.production(target, "_attention") is target._attention

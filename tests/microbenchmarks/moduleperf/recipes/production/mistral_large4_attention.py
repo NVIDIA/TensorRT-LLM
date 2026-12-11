@@ -226,7 +226,11 @@ def step_plan(case: Any) -> dict[str, Any]:
         "cached": cached,
         "kv_len": kv_len,
         "pages_per_request": -(-kv_len // page),
-        "max_tokens": max(batch * (kv_len + page), ENGINE["max_seq_len"]),
+        # 2x the step's token need: the cache manager splits the quota into a context
+        # portion (capped at max_num_tokens) and a generation portion that must hold the
+        # whole request history, and the latent pool plus indexer K-cache page out past
+        # the raw batch * kv_len (see the other production DSA recipes' 2x-4x sizing).
+        "max_tokens": max(2 * batch * (kv_len + page), ENGINE["max_seq_len"]),
     }
 
 
@@ -278,6 +282,23 @@ def dep_mapping() -> Any:
         moe_ep_size=4,
         moe_tp_size=1,
         enable_attention_dp=True,
+    )
+
+
+def kv_cache_config(plan: Mapping[str, Any]) -> Any:
+    """The dep target's KV cache config: the fp8_ds_mla latent pool with an explicit token quota.
+
+    ``max_tokens`` is required: the cache manager refuses to size its pools without either
+    ``max_tokens`` or ``max_gpu_total_bytes`` (``Quota not set``).
+    """
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+    return KvCacheConfig(
+        max_tokens=plan["max_tokens"],
+        dtype="fp8_ds_mla",
+        enable_block_reuse=False,
+        host_cache_size=0,
+        event_buffer_max_size=0,
     )
 
 
@@ -441,15 +462,9 @@ def _runtime(torch: Any, cfg: Any, plan: Mapping[str, Any]) -> tuple[Any, Any]:
     )
     from tensorrt_llm.bindings import DataType
     from tensorrt_llm.bindings.internal.batch_manager import CacheType
-    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 
     manager = MistralLarge4CacheManager(
-        kv_cache_config=KvCacheConfig(
-            dtype="fp8_ds_mla",
-            enable_block_reuse=False,
-            host_cache_size=0,
-            event_buffer_max_size=0,
-        ),
+        kv_cache_config=kv_cache_config(plan),
         kv_cache_type=CacheType.SELFKONLY,
         num_layers=NUM_LAYERS,
         num_kv_heads=GEOMETRY["num_kv_heads"],
