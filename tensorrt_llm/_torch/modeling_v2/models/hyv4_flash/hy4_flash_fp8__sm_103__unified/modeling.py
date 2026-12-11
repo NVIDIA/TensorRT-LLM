@@ -170,13 +170,18 @@ class EngramHistorySlots:
         self.commit_end_pos = torch.zeros_like(self.req_slot)
         self._rid_to_slot: dict[int, int] = {}
         self._free: list[int] = list(range(self._capacity - 1, -1, -1))
-        self._prev_ids: Optional[list[int]] = None
+        self._prev_ids: Optional[list[tuple[int, bool]]] = None
         self._prev_reqs: int = 0
 
     def reserve(self, needed: int) -> None:
         target = max(needed + 16, self._capacity)
         if target <= self._capacity:
             return
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"EngramHistorySlots cannot grow from {self._capacity} to {target} "
+                "during CUDA graph capture"
+            )
         old_cap = self._capacity
         old_dummy = self.dummy
         new_hist = torch.zeros((target + 1, self.ring), dtype=torch.int32, device=self.device)
@@ -228,11 +233,14 @@ class EngramHistorySlots:
             max_bs = int(getattr(kvm, "max_batch_size", 0) or 0)
             if max_bs > 0:
                 self.reserve(max_bs)
-        ids = [r.py_request_id for r in reqs]
+        ids = [
+            (r.py_request_id, bool(getattr(r, "is_dummy", False)))
+            for r in reqs
+        ]
         if ids == self._prev_ids:
             return
         self._prev_ids = ids
-        live = set(ids)
+        live = {rid for rid, is_dummy in ids if not is_dummy}
         look = self.ring
 
         slots: list[int] = []
@@ -1186,7 +1194,7 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
             raise NotImplementedError("hy4_flash_fp8__sm_103__unified does not support LoRA")
         if input_ids is None and inputs_embeds is None:
             raise ValueError("One of input_ids or inputs_embeds must be provided")
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
             self._fwd_stream = torch.cuda.current_stream()
         num_tokens = (
             int(inputs_embeds.shape[0])
@@ -1239,6 +1247,12 @@ class ModelingV2Hy4FlashFp8Sm103Unified(
     def get_model_defaults(cls, llm_args: Any) -> dict:
         del llm_args
         return {"kv_cache_config": {"tokens_per_block": TOKENS_PER_BLOCK}}
+
+    @classmethod
+    def get_preferred_transceiver_runtime(cls, pretrained_config: Any = None) -> str:
+        """Hy4FlashKVCacheManager extends KVCacheManagerV2 and requires the Python NIXL transceiver."""
+        del pretrained_config
+        return "PYTHON"
 
     def __init__(self, model_config: ModelConfig) -> None:
         if torch.cuda.is_available():
@@ -1351,6 +1365,10 @@ class ModelingV2Hy4FlashFp8Sm103Unified(
                 self.model.engram_lookup_table,
                 self.model.dims.engram_pad_id,
             )
+
+    def prepare_disagg_generation_request(self, request) -> None:
+        """Clear any stale Engram slot for a transferred request so ``on_step`` seeds its prompt tail."""
+        self.model.engram_slots.release(request.py_request_id)
 
     def release_request_state(self, request_id: int) -> None:
         self.model.engram_slots.release(request_id)
