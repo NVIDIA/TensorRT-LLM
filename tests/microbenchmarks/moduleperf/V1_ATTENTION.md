@@ -25,6 +25,8 @@ layer on `[16, 256]` hidden states instead of passing a precomputed `[16, 512]`
 fused QKV tensor to the backend. The CSV schema and existing case IDs are
 unchanged, but plot the whole-module timings separately from old backend-only
 results. The weight provenance `layout_version` ends in `/v2` for these results.
+`--resume_from` reuses only V1 attention rows with the matching layout version;
+older backend-only rows are discarded and their candidates run again.
 
 For MLA, CSV `num_kv_heads=1` describes the latent cache, not the expanded
 projection head count. MLA remains decode-only. Its production absorbed

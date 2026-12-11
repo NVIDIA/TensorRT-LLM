@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 GQA_IMPL = "v1_gqa"
 MLA_IMPL = "v1_mla"
 RECIPE_KEY = "v1_attention"
+WEIGHT_LAYOUT_VERSIONS = {impl: f"trtllm_attention_{impl}/v2" for impl in (GQA_IMPL, MLA_IMPL)}
 
 QUANT_MODE_BF16 = 0
 QUANT_MODE_FP8_KV_CACHE = 128
@@ -689,7 +690,7 @@ class V1AttentionFixture:
 
     @property
     def layout_version(self) -> str:
-        return f"trtllm_attention_{self.config.impl}/v2"
+        return WEIGHT_LAYOUT_VERSIONS[self.config.impl]
 
     def introspection(self) -> dict[str, Any]:
         return {
@@ -985,6 +986,7 @@ __all__ = [
     "RECIPE_KEY",
     "V1AttentionFixture",
     "V1AttentionRecipeConfig",
+    "WEIGHT_LAYOUT_VERSIONS",
     "build_fixture",
     "build_hf_config",
     "config_from_mappings",

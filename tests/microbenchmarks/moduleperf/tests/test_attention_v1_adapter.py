@@ -18,17 +18,22 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from moduleperf.adapters import attention_v1
 from moduleperf.adapters.attention_v1 import AttentionV1Adapter
 from moduleperf.adapters.base import InputPack, ModuleAdapterSkip, ModuleHandle
 from moduleperf.recipes import v1_attention
+from moduleperf.runner import isolation, worker
+from moduleperf.runner.report import validate_raw_row
 from moduleperf.specs import ATTENTION_CSV_COLUMNS, RunContext, make_run_spec, measured_token_count
 
 pytestmark = pytest.mark.cpu_only
@@ -277,6 +282,57 @@ def _run_context(*, random_seed: int = 0) -> RunContext:
         work_dir="/tmp",
         env={},
     )
+
+
+@pytest.mark.parametrize("row_factory", [_row, _mla_row])
+@pytest.mark.parametrize("status", ["success", "skipped"])
+def test_resume_reexecutes_old_attention_rows_and_reuses_current_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    row_factory: Callable[[], dict[str, str]],
+    status: str,
+) -> None:
+    adapter = AttentionV1Adapter()
+    case = adapter.validate_row(row_factory())
+    run = next(iter(adapter.expand(case)))
+    entry = worker.PlanEntry(case, run, adapter, adapter.name)
+    ctx = _run_context()
+    timing = worker.timing_config_from_case(case)
+    current = worker.make_terminal_result(
+        run, ctx, timing, status="skipped", reason="version_incompatible: missing unit module"
+    ).to_dict()
+    legacy_version = "unknown"
+    current_version = f"trtllm_attention_{case.impl}/v2"
+    if status == "success":
+        current.update(status="success", skip_reason=None)
+        current["actual_config"] = {"impl": case.impl}
+        current["latency_ms"]["score"] = 0.321
+        current["weight_provenance"].update(
+            weight_source="synthetic",
+            weight_layout="production module",
+            layout_version=current_version,
+        )
+        legacy_version = f"trtllm_attention_{case.impl}/v1"
+    legacy = {
+        **current,
+        "latency_ms": {**current["latency_ms"], "score": 0.123 if status == "success" else None},
+        "weight_provenance": {**current["weight_provenance"], "layout_version": legacy_version},
+    }
+    validate_raw_row(legacy)
+    checkpoint = tmp_path / "results.json"
+    checkpoint.write_text(json.dumps({"results": [legacy]}), encoding="utf-8")
+    assert worker.load_resume_state(checkpoint) == ({}, [])
+
+    runner = Mock(return_value=current)
+    monkeypatch.setattr(isolation, "run_candidate_isolated", runner)
+    first = worker.execute_plan([entry], ctx, resume_from=checkpoint, output_file=checkpoint)
+    runner.assert_called_once_with(run, adapter.name, ctx, timing, timeout_s=None)
+    assert first["results"] == [current]
+    assert first["results"][0]["weight_provenance"]["layout_version"] == current_version
+
+    resumed = worker.execute_plan([entry], ctx, resume_from=checkpoint)
+    assert runner.call_count == 1
+    assert resumed["results"] == first["results"]
 
 
 def _smoke_rows() -> list[dict[str, str]]:

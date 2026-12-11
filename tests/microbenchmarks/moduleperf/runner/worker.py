@@ -556,8 +556,8 @@ def load_resume_state(
 ) -> tuple[dict[str, Mapping[str, Any]], list[Mapping[str, Any]]]:
     """Load terminal rows from a prior raw JSON payload for in-memory resume.
 
-    Rows are upgraded with :func:`report.upgrade_resumed_row`; rows that stay
-    invalid are dropped so their candidates run again.
+    Rows are upgraded with :func:`report.upgrade_resumed_row`; invalid or
+    incompatible rows are dropped so their candidates run again.
     """
     if not resume_from:
         return {}, []
@@ -613,10 +613,10 @@ def execute_plan(
 ) -> dict[str, Any]:
     """Execute a flat plan and return the final raw report payload.
 
-    Resume state is deliberately memory-plus-final-JSON only in P0: terminal
-    rows are carried forward, while crash recovery remains the job of the outer
-    CI retry.  The interface is present so stronger checkpoint/watchdog behavior
-    can be added without changing callers.
+    Resume state is deliberately memory-plus-final-JSON only in P0: compatible
+    terminal rows are carried forward, while crash recovery remains the job of
+    the outer CI retry.  The interface is present so stronger checkpoint/watchdog
+    behavior can be added without changing callers.
     """
     entries = list(plan)
     resumed, rows = load_resume_state(resume_from, isolation=ctx.isolation)

@@ -26,6 +26,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping, Optional, Sequence
 
+from ..recipes import v1_attention
 from ..specs import STATUSES, jsonable
 
 #: Impls whose ``recipe`` names a registered production-module recipe.
@@ -179,13 +180,19 @@ def timing_block(timing: Any, case: Any) -> dict[str, Any]:
     }
 
 
+def _v1_attention_layout_version(impl: object) -> str | None:
+    return v1_attention.WEIGHT_LAYOUT_VERSIONS.get(impl) if isinstance(impl, str) else None
+
+
 def default_weight_provenance(case: Any) -> dict[str, Any]:
     """Return the minimum provenance block for rows that fail before build."""
+    # The intended V1 attention layout identifies the candidate's scope even before build.
+    layout_version = _v1_attention_layout_version(getattr(case, "impl", None))
     return {
         "recipe": getattr(case, "recipe", "") or "",
         "weight_source": "unknown",
         "weight_layout": "unknown",
-        "layout_version": "unknown",
+        "layout_version": layout_version or "unknown",
         "checkpoint": None,
     }
 
@@ -371,18 +378,25 @@ def validate_raw_row(row: Mapping[str, Any]) -> None:
 
 
 def upgrade_resumed_row(row: Mapping[str, Any], *, isolation: str) -> Optional[dict[str, Any]]:
-    """Fill raw keys that older ``moduleperf.raw.v1`` rows lack; None if still invalid.
+    """Fill missing raw keys, or return None for an invalid or incompatible row.
 
     Adds ``timing.cuda_graph`` (from ``timing.mode``), ``timing.measured_boundary``
     (from ``requested_config``) and ``instrumentation.isolation``.
     """
+    requested = row.get("requested_config")
+    requested = requested if isinstance(requested, Mapping) else {}
+    expected_layout = _v1_attention_layout_version(requested.get("impl"))
+    if expected_layout is not None:
+        # V1 attention scope is versioned separately from its stable candidate identity.
+        weight = row.get("weight_provenance")
+        if not isinstance(weight, Mapping) or weight.get("layout_version") != expected_layout:
+            return None
+
     upgraded = dict(row)
     timing = dict(upgraded.get("timing") or {})
     if "mode" in timing:
         timing.setdefault("cuda_graph", timing["mode"] == "cuda_graph")
     if not timing.get("measured_boundary"):
-        requested = upgraded.get("requested_config")
-        requested = requested if isinstance(requested, Mapping) else {}
         case = SimpleNamespace(
             impl=requested.get("impl", ""),
             module=requested.get("module"),
