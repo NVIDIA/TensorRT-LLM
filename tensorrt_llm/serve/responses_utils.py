@@ -86,6 +86,7 @@ from tensorrt_llm.serve.openai_protocol import (
     _response_format_text_config_to_guided_decoding_params,
     to_disaggregated_params)
 from tensorrt_llm.serve.render import (RenderResources,
+                                       prefer_native_ids_for_chat,
                                        render_conversation_with_media)
 from tensorrt_llm.serve.responses_web_search import is_web_search_tool
 from tensorrt_llm.serve.serving_extensions import normalize_reasoning_effort
@@ -1572,6 +1573,7 @@ async def _render_input_tokens(
     processor: AutoProcessor,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
+    input_processor: Optional[Any] = None,
 ) -> tuple[PromptInputs, Optional[str]]:
     """Render the model input and template text for a Responses request."""
     messages = await _create_input_messages(
@@ -1641,6 +1643,11 @@ async def _render_input_tokens(
         model_type=model_type,
     )
 
+    prefer_native = prefer_native_ids_for_chat(
+        conversation,
+        input_processor,
+        disaggregated_params=getattr(request, "disaggregated_params", None),
+    )
     rendered, (mm_data, mm_embeddings) = await render_conversation_with_media(
         render_resources,
         mm_coroutines,
@@ -1652,8 +1659,9 @@ async def _render_input_tokens(
         injected_chat_template_kwargs=reasoning_injected_chat_template_keys(
             request),
         # Media is rendered to text for the model's input processor to expand,
-        # unless the renderer tokenizes it itself.
+        # unless the renderer tokenizes it itself or the processor expands IDs.
         tokenize=not has_media,
+        prefer_native_ids=has_media and prefer_native,
     )
     template_text = getattr(rendered, "template_text", None)
     if not has_media:
@@ -1713,6 +1721,7 @@ async def request_preprocess(
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
     thinking_budget_processor: bool = True,
+    input_processor: Optional[Any] = None,
 ) -> tuple[PromptInputs, SamplingParams]:
 
     model_type = (None if use_harmony else
@@ -1770,6 +1779,7 @@ async def request_preprocess(
             processor=processor,
             multimodal_server_config=multimodal_server_config,
             chat_template=chat_template,
+            input_processor=input_processor,
         )
 
     if (not use_harmony and reasoning_parser
@@ -1791,9 +1801,13 @@ async def request_preprocess(
                     ))
 
     if ENABLE_RESPONSES_DEBUG_MSG:  # decoding is not free; skip it otherwise
-        # A multimodal prompt is submitted as text; token ids are decoded.
-        prompt_text = (input_tokens.get("prompt") if isinstance(
-            input_tokens, dict) else _decode_tokens(input_tokens, tokenizer))
+        if isinstance(input_tokens, dict):
+            prompt_text = (input_tokens.get("prompt")
+                           if "prompt" in input_tokens else _decode_tokens(
+                               input_tokens.get("prompt_token_ids", []),
+                               tokenizer))
+        else:
+            prompt_text = _decode_tokens(input_tokens, tokenizer)
         _responses_debug_log("======= Complete Inputs to model =======")
         _responses_debug_log(prompt_text)
         _responses_debug_log("========================================")

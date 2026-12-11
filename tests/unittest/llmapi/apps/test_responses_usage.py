@@ -30,6 +30,7 @@ import pytest
 
 from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 from tensorrt_llm.serve.openai_disagg_service import _ctx_usage_info
 from tensorrt_llm.serve.openai_protocol import (
     PromptTokensDetails,
@@ -346,6 +347,7 @@ def _serve(
     chat_template=None,
     cached_tokens=_CACHED_TOKENS,
     allow_request_chat_template=False,
+    cache_transceiver_config: CacheTransceiverConfig | None = None,
 ):
     """Chat, Messages and Responses routes of one server.
 
@@ -374,6 +376,7 @@ def _serve(
     server = make_stub_openai_server(
         tmp_path, "test-model", model_config, generate_async, tokenizer=tokenizer
     )
+    server.generator.args.cache_transceiver_config = cache_transceiver_config
     server.chat_template = chat_template
     server.allow_request_chat_template = allow_request_chat_template
     server.await_disconnected = AsyncMock()
@@ -484,7 +487,9 @@ def test_a_server_chat_template_is_counted_whole_on_both_routes(serve, stream):
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 def test_a_disaggregated_response_counts_the_prompt_as_chat_completions_does(serve, stream):
     """The context worker leaves the opener out; the generation worker reports its count as is."""
-    client, prompts = serve("kimi_k3")
+    client, prompts = serve(
+        "kimi_k3", cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT")
+    )
     context = client.post(
         "/v1/responses",
         json={
@@ -519,7 +524,7 @@ def test_a_disaggregated_response_counts_the_prompt_as_chat_completions_does(ser
 
 def test_a_relayed_prompt_without_context_usage_is_counted_as_chat_counts_it(serve):
     """A generation worker that renders nothing has no opener to leave out, on either route."""
-    client, _ = serve("kimi_k3")
+    client, _ = serve("kimi_k3", cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT"))
     relayed = {
         "prompt_token_ids": [5, 4, 3, 2, 1],
         "disaggregated_params": {"request_type": "generation_only"},
@@ -533,7 +538,9 @@ def test_a_relayed_prompt_without_context_usage_is_counted_as_chat_counts_it(ser
 
 def test_an_empty_relayed_prompt_is_rendered_and_leaves_out_the_opener(serve):
     """An empty ``prompt_token_ids_b64`` relays no prompt, so the input is rendered as usual."""
-    client, prompts = serve("kimi_k3")
+    client, prompts = serve(
+        "kimi_k3", cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT")
+    )
 
     plain = _responses_usage(client, False, store=False)
     empty_relay = _responses_usage(
@@ -580,7 +587,9 @@ def asked(monkeypatch):
 )
 def test_both_routes_ask_the_extension_the_same_question(serve, asked, relayed):
     """Both routes hand the extension how the prompt is rendered, and the same facts for it."""
-    client, _ = serve(_RECORDING)
+    client, _ = serve(
+        _RECORDING, cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT")
+    )
     fields = {}
     if relayed:
         fields = {**relayed, "disaggregated_params": {"request_type": "generation_only"}}

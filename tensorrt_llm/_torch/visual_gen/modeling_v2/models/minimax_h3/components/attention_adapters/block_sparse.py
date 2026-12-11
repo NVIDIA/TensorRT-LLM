@@ -14,6 +14,7 @@ from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
 from .....catalog.attention import KeyPadding
 from ...ops.vsa import H3VSARoutes
 from .base import H3AdapterBase
+from .runtime import H3AttentionRuntime
 
 
 class H3BlockSparseAttention(H3AdapterBase):
@@ -58,9 +59,10 @@ class H3BlockSparseAttention(H3AdapterBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3BlockSparseAttention:
         """Construct ``H3BlockSparseAttention`` from a model config."""
-        del config, layer_idx, module_name
+        del config, layer_idx, module_name, runtime
         return cls(num_heads=num_heads, head_dim=head_dim)
 
     def forward(

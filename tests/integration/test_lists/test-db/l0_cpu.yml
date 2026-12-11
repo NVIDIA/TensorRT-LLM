@@ -153,93 +153,41 @@ l0_cpu:
   - unittest/_torch/test_tensor_lru_cache.py
   - unittest/_torch/test_utils.py
   - unittest/_torch/kernels/parallel_hw_agnostic
-  - unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py
-  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_replicated_kv.py
-  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py
-  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_multinode.py
-  - unittest/_torch/visual_gen/sparse_attention/skip_softmax/test_skip_softmax.py
-  - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_attention.py
-  - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_predictor.py
-  - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_token_order.py
-  - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_predictor_kernels.py
-  - unittest/_torch/visual_gen/test_attention_deco.py::test_deco_standalone_sample_rows_cpu
-  - unittest/_torch/visual_gen/test_attention_flashinfer.py::test_flashinfer_backend_is_registered
-  - unittest/_torch/visual_gen/test_attention_integration.py
-  - unittest/_torch/visual_gen/test_cache_dit.py
-  - unittest/_torch/visual_gen/test_cosmos3_parameter_resolver.py
-  - unittest/_torch/visual_gen/test_dynamic_batching.py
-  - unittest/_torch/visual_gen/test_cuda_graph_cache.py
+  # Directory-level VisualGen CPU batches (see tests/unittest/_torch/visual_gen/AGENTS.md):
+  # pytest_ignore_collect drops files without pytest.mark.cpu_only under -m cpu_only.
+  # CBTS-keyed entries, partial selectors, slow/subprocess files, and files mutating
+  # TLLM_DISABLE_MPI stay separate via --ignore.
+  - unittest/_torch/visual_gen/ --ignore=unittest/_torch/visual_gen/modeling_v2 --ignore=unittest/_torch/visual_gen/multi_gpu --ignore=unittest/_torch/visual_gen/sparse_attention --ignore=unittest/_torch/visual_gen/test_attention_flashinfer.py --ignore=unittest/_torch/visual_gen/test_checkpoint_prefetch.py --ignore=unittest/_torch/visual_gen/test_cosmos3_transfer.py --ignore=unittest/_torch/visual_gen/test_executor_lifecycle.py --ignore=unittest/_torch/visual_gen/test_executor_memory_monitor.py --ignore=unittest/_torch/visual_gen/test_fastwan_dmd_math.py --ignore=unittest/_torch/visual_gen/test_ltx2_pipeline.py --ignore=unittest/_torch/visual_gen/test_native_cmake.py --ignore=unittest/_torch/visual_gen/test_session_executor.py --ignore=unittest/_torch/visual_gen/test_session_state.py --ignore=unittest/_torch/visual_gen/test_wan_timestep_routing.py
+  - unittest/_torch/visual_gen/test_checkpoint_prefetch.py
+  - unittest/_torch/visual_gen/test_cosmos3_transfer.py
   - unittest/_torch/visual_gen/test_executor_lifecycle.py
   - unittest/_torch/visual_gen/test_executor_memory_monitor.py
   - unittest/_torch/visual_gen/test_fastwan_dmd_math.py
   - unittest/_torch/visual_gen/test_session_executor.py
   - unittest/_torch/visual_gen/test_session_state.py
-  - unittest/_torch/visual_gen/test_checkpoint_prefetch.py
-  - unittest/_torch/visual_gen/test_flux2_load_weights.py
-  - unittest/_torch/visual_gen/test_flux3_bfl_keys.py
-  - unittest/_torch/visual_gen/test_flux3_load_weights.py
-  - unittest/_torch/visual_gen/test_flux3_packed.py
-  - unittest/_torch/visual_gen/test_flux3_pipeline.py
-  - unittest/_torch/visual_gen/test_flux3_quantization.py
-  - unittest/_torch/visual_gen/test_flux3_sm120_nvfp4_kernel.py
-  - unittest/_torch/visual_gen/test_flux_infer.py
-  - unittest/_torch/visual_gen/test_cosmos3_guardrails.py
-  - unittest/_torch/visual_gen/test_cosmos3_example_prompts.py
-  - unittest/evaluate/visual_gen/test_generation_evaluation_pipeline.py
   - unittest/_torch/visual_gen/test_ltx2_pipeline.py
-  - unittest/_torch/visual_gen/test_ltx23_registry.py
-  - unittest/_torch/visual_gen/test_ltx23_pipeline_config.py
-  - unittest/_torch/visual_gen/test_wan_fp8.py
-  - unittest/_torch/visual_gen/test_ltx23_retake_initialization.py
+  - unittest/_torch/visual_gen/test_native_cmake.py
+  - unittest/_torch/visual_gen/test_wan_timestep_routing.py
+  - unittest/_torch/visual_gen/test_attention_flashinfer.py::test_flashinfer_backend_is_registered
+  - unittest/_torch/visual_gen/multi_gpu --ignore=unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_worker_pool.py
+  - unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py
+  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py
+  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py
+  - unittest/_torch/visual_gen/sparse_attention
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py
-  - unittest/_torch/visual_gen/test_model_loader.py
-  - unittest/_torch/visual_gen/test_ltx2_transformer.py
-  - unittest/_torch/visual_gen/test_cosmos3_step_precision.py
-  - unittest/_torch/visual_gen/test_cosmos3_transfer.py
-  - unittest/_torch/visual_gen/test_cosmos3_edge_fp8_manifest.py
-  - unittest/_torch/visual_gen/test_cosmos3_sigma_grid.py
-  - unittest/_torch/visual_gen/test_quant_static_guard.py
-  - unittest/_torch/visual_gen/test_qwen_image_infer.py
-  - unittest/_torch/visual_gen/test_qwen_image_batching.py
-  - unittest/_torch/visual_gen/test_qwen_image_pipeline.py::test_forward_routes_each_cfg_request_layout
-  - unittest/_torch/visual_gen/test_native_cmake.py
-  - unittest/_torch/visual_gen/test_runtime_lora.py
-  - unittest/_torch/visual_gen/test_native_loader.py
-  - unittest/_torch/visual_gen/test_seacache.py
-  - unittest/_torch/visual_gen/test_quant_ignore.py
-  - unittest/_torch/visual_gen/test_quant_ignore_runtime.py
-  - unittest/_torch/visual_gen/test_flux_attention.py::test_flux_step_ignore_controls_producer_qkv_quantization
-  - unittest/_torch/visual_gen/test_flux_attention.py::test_flux_attention_ignore_matches_real_module_path
-  - unittest/_torch/visual_gen/test_ltx2_attention.py::test_attention_ignore_survives_stage2_topology
-  - unittest/_torch/visual_gen/test_sleep.py
-  - unittest/_torch/visual_gen/test_symm_mem_pool.py
-  - unittest/_torch/visual_gen/test_teacache.py
-  - unittest/_torch/visual_gen/test_tensor_payload.py
-  - unittest/_torch/visual_gen/test_token_sharded_tp.py
-  - unittest/_torch/visual_gen/test_token_sharded_tp_layout.py
-  - unittest/_torch/visual_gen/test_trtllm_serve_endpoints.py
-  - unittest/_torch/visual_gen/test_utils.py
-  - unittest/_torch/visual_gen/test_vanilla_key_padding_mask.py
-  - unittest/_torch/visual_gen/test_visual_gen_args.py
-  - unittest/_torch/visual_gen/test_vc_smooth_schedule.py
-  - unittest/_torch/visual_gen/test_visual_gen_params.py
-  - unittest/_torch/visual_gen/test_visual_gen_utils.py
-  - unittest/_torch/visual_gen/test_wan_i2v_reference_conditioning.py
-  - unittest/_torch/visual_gen/test_wan_timestep_routing.py
-  - unittest/_torch/visual_gen/test_wan_fixed_latent.py
+  - unittest/evaluate/visual_gen/
   - unittest/_torch/weight_sharing
   - unittest/api_stability
   - unittest/bindings
   - unittest/contracts/test_engine_v1_contract.py
   - unittest/executor/test_zmq_wire.py
   - unittest/executor/test_zmq_wire_disagg.py
+  - unittest/executor/test_zmq_wire_postproc_and_control.py
   - unittest/disaggregated
   - unittest/docs/test_llmapi_reference_docs.py
   - unittest/dynamo
   - unittest/evaluate/test_image_generation_eval_cli.py
-  - unittest/evaluate/visual_gen/test_video_generation_eval.py
   - unittest/evaluate/test_json_mode_eval.py
   - unittest/executor/test_base_worker.py ISOLATION
   - unittest/executor/test_fatal_error_health_check.py
@@ -302,6 +250,7 @@ l0_cpu:
   - unittest/llmapi/test_disagg_worker_role.py
   - unittest/llmapi/test_tokenizer_factory_mistral.py
   - unittest/llmapi/test_session_reuse.py
+  - unittest/llmapi/test_minimax_m3_indexer_nvfp4_config.py
   - unittest/llmapi/apps/test_anthropic_adapter.py
   - unittest/llmapi/apps/test_anthropic_batches.py
   - unittest/llmapi/apps/test_anthropic_gateway.py
@@ -453,8 +402,9 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_switches.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_spec_tail_contracts.py
   - unittest/_torch/modeling_v2/models/minimax_m3/kernels/gemm/test_modeling_v2_m3_lowm_splitk_sync.py
-  # MiniMax-M3 family code shared with MiniMax-M3.1-Flash: the CuTe DSL object cache, the draft prob1 worker and
-  # the MSA backend's host logic.
+  # MiniMax-M3 family code shared with MiniMax-M3.1-Flash: the MegaMoE local leaf resolution,
+  # the CuTe DSL object cache, the draft prob1 worker and the MSA backend's host logic.
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/moe/megamoe_local/test_megamoe_local_runner.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_cute_aot.py
   - unittest/_torch/modeling_v2/models/minimax_m3/kernels/m3ll/prob1
   - unittest/_torch/modeling_v2/models/minimax_m3/msa
@@ -557,6 +507,10 @@ l0_cpu:
   - unittest/_torch/modeling_v2/test_modeling_v2_env_scope.py
   - unittest/_torch/modeling_v2/test_modeling_v2_reference_precision.py
   - unittest/_torch/modeling_v2/moe/test_modeling_v2_fp4_test_helpers.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_layout.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_trtllm_gen_nvfp4_weight_layout.py
+  - unittest/_torch/modeling_v2/weight_layout/test_weight_transform.py
   - unittest/_torch/modeling_v2/test_modeling_v2_routing.py
   - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_eplb.py
   - unittest/_torch/modeling_v2/test_modeling_v2_mnnvl_workspace.py
@@ -622,22 +576,11 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/attention/test_modeling_v2_m3_n_valid_contract.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/spec/test_modeling_v2_m3_wide_draft_logits.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_modeling_v2_m3_draft_attention_bcg_route.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_routing.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_minimax_h3_vsa.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_skip_softmax_threshold.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_prims_selection.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels/test_minimax_h3_fused_adaln.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_cute_fmha.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_flash_attention_4.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_flashinfer_prefill.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_trtllm_context_attention.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_tiled_vae.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_minimax_h3_v2_fusion.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ffn_swiglu.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_qkv_qk_rope.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_vae.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_bf16_gemm_quack.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_gate_up_swiglu_quack.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_minimax_h3_scheduler_packing.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3 --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
