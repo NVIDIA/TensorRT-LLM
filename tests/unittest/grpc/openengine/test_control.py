@@ -505,10 +505,12 @@ async def test_remote_generation_capabilities_match_request_mapper():
             logprobs=pb.LogprobsCapabilities(
                 max_top_k=5, prompt=pb.PromptLogprobsCapability(supported=True, max_top_k=2)
             ),
-            guided=pb.GuidedDecodingCapabilities(kinds=[pb.GUIDED_DECODING_KIND_REGEX]),
+            guided=pb.GuidedDecodingCapabilities(
+                kinds=[pb.GUIDED_DECODING_KIND_REGEX, pb.GUIDED_DECODING_KIND_STRUCTURAL_TAG]
+            ),
         )
     )
-    llm = _llm()
+    llm = _llm(guided_decoding_backend="llguidance")
     llm._executor.capabilities = cache
     control = OpenEngineControlServicer(llm, MODEL, _inference())
     model_request = model_pb2.GetModelInfoRequest()
