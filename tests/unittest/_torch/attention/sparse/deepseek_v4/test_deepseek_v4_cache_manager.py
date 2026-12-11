@@ -65,6 +65,7 @@ from tensorrt_llm.llmapi.llm_args import (
     DeepSeekV4SparseAttentionConfig,
     DraftTargetDecodingConfig,
     KvCacheConfig,
+    KvPoolRebalanceConfig,
     MTPDecodingConfig,
     SparseKvCacheOffloadConfig,
 )
@@ -214,6 +215,20 @@ def _manager(tokens_per_block=128):
         cache.capacity = cache.num_blocks * tokens_per_block
         cache.beam_width = 1
     return manager
+
+
+@pytest.mark.cpu_only
+def test_translate_page_indices_through_padded_bindings():
+    """Bound-pool translation maps each base index through the bindings; a negative index or one
+    past the bindings becomes BAD_PAGE_INDEX."""
+    bindings = torch.tensor([5, 3, 9, 0], dtype=torch.int32)
+    base = torch.tensor([[0, 1, 2, 3], [-1, -7, 4, 99]], dtype=torch.int32)
+    translated = deepseek_v4_cache._translate_page_indices(
+        base, deepseek_v4_cache._padded_bindings(bindings)
+    )
+    bad = deepseek_v4_cache.BAD_PAGE_INDEX
+    assert translated.dtype == base.dtype and translated.shape == base.shape
+    assert translated.tolist() == [[5, 3, 9, 0], [bad, bad, bad, bad]]
 
 
 @pytest.mark.cpu_only
@@ -579,6 +594,10 @@ def test_sparse_warmup_cleanup_covers_arenas_and_leaves_host_history(
     )
     manager.impl.get_page_index_upper_bound = Mock(
         return_value=host_rows // manager.compressed_block_sizes[2]
+    )
+    # Without copy-based rebalancing a pool's window is its whole extent.
+    manager.impl.get_page_index_range = Mock(
+        return_value=(0, host_rows // manager.compressed_block_sizes[2])
     )
     by_address = {buffer.data_ptr(): buffer for buffer in storage.values()}
     convert = deepseek_v4_cache.convert_to_torch_tensor
@@ -4200,6 +4219,55 @@ def test_sparse_offload_settings_reach_the_base_manager_check() -> None:
     kwargs = initialize_cache.call_args.kwargs
     assert kwargs["sparse_kv_offload_config"] == sparse_config.get_kv_cache_offload_config()
     assert kwargs["spec_config"] is spec_config
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "dtype, enable_rebalance, copy_based",
+    [
+        (DataType.NVFP4, True, True),
+        (DataType.NVFP4, True, False),
+        (DataType.NVFP4, False, True),
+        (DataType.FP8, True, True),
+    ],
+)
+def test_nvfp4_refuses_copy_based_rebalancing(dtype, enable_rebalance, copy_based) -> None:
+    """NVFP4 COMPRESS reads data and scales with one page index; copy-based rebalancing gives the
+    scale pools ids of their own, so the pair is refused before the base manager builds anything.
+    VMM rebalancing, a copy-based setting left unused, and FP8 reach the base manager."""
+    sparse_config = DeepSeekV4SparseAttentionConfig()
+    kv_cache_config = KvCacheConfig(
+        enable_block_reuse=False,
+        enable_kv_pool_rebalance=enable_rebalance,
+        kv_pool_rebalance_config=KvPoolRebalanceConfig(copy_based_rebalancing=copy_based),
+    )
+    refused = dtype == DataType.NVFP4 and enable_rebalance and copy_based
+
+    class StopAtBaseInit(Exception):
+        pass
+
+    with (
+        patch.object(deepseek_v4_cache, "get_sm_version", return_value=100),
+        patch.object(
+            deepseek_v4_cache.KVCacheManagerV2, "__init__", side_effect=StopAtBaseInit
+        ) as initialize_cache,
+        pytest.raises(ValueError, match="NVFP4 KV cache does not support")
+        if refused
+        else pytest.raises(StopAtBaseInit),
+    ):
+        DeepseekV4CacheManager(
+            kv_cache_config=kv_cache_config,
+            kv_cache_type=CacheTypeCpp.SELFKONLY,
+            num_layers=len(sparse_config.compress_ratios),
+            max_batch_size=1,
+            tokens_per_block=128,
+            max_seq_len=256,
+            vocab_size=128,
+            mapping=Mapping(),
+            dtype=dtype,
+            sparse_attn_config=sparse_config,
+        )
+    assert initialize_cache.called != refused
 
 
 @pytest.mark.cpu_only

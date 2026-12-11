@@ -2335,6 +2335,9 @@ def test_kv_pool_rebalance_refreshes_capacity_without_mixing_discovery_metadata(
         def get_primary_block_counts(self):
             return 0, self.total_blocks
 
+        def invalidate_batch_block_table_keys(self):
+            pass
+
     manager = Manager()
     executor = _make_executor_with_kv_cache_manager(manager)
     executor.kv_cache_manager = manager
