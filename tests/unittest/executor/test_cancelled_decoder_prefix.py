@@ -120,3 +120,42 @@ def test_forced_prefix_kept_when_cancelled_after_a_token() -> None:
     assert output.finish_reason == "cancelled"
     assert output.token_ids == [FORCED_BOS, 5]
     assert output.logprobs == [0.0, -0.1]
+
+
+def test_variable_beam_width_array_reports_cumulatively() -> None:
+    """Variable-width beam schedules widening past 1 report cumulative outputs."""
+    from tensorrt_llm.executor.logprobs import Logprob
+
+    widening = SamplingParams(
+        max_tokens=8,
+        n=1,
+        best_of=1,
+        use_beam_search=True,
+        beam_width_array=[1, 2],
+        logprobs=0,
+    )
+    res_wide = GenerationResultBase(id=1, sampling_params=widening)
+    res_wide._streaming = True
+    assert res_wide._logprobs_reported_cumulatively is True
+    lp1 = [{5: Logprob(-0.1, 1)}, {6: Logprob(-0.2, 1)}]
+    lp2 = [{5: Logprob(-0.1, 1)}, {7: Logprob(-0.3, 1)}, {8: Logprob(-0.4, 1)}]
+    res_wide._handle_response(_response([5, 6], FinishReason.NOT_FINISHED, lp1, is_final=False))
+    res_wide._handle_response(_response([5, 7, 8], FinishReason.END_ID, lp2, is_final=True))
+    assert res_wide.outputs[0].token_ids == [5, 7, 8]
+    assert res_wide.outputs[0].logprobs == lp2
+
+    for array in (None, [], [1, 1]):
+        fixed_one = SamplingParams(
+            max_tokens=8, n=1, best_of=1, use_beam_search=True, beam_width_array=array, logprobs=0
+        )
+        res_fixed = GenerationResultBase(id=2, sampling_params=fixed_one)
+        assert res_fixed._logprobs_reported_cumulatively is False
+
+    # Matches C++ checkBeamWidthArray even when use_beam_search=False.
+    non_beam_wide = SamplingParams(
+        max_tokens=8, n=1, best_of=1, use_beam_search=False, beam_width_array=[1, 2]
+    )
+    assert (
+        GenerationResultBase(id=3, sampling_params=non_beam_wide)._logprobs_reported_cumulatively
+        is True
+    )
