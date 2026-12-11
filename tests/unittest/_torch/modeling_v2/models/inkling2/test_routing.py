@@ -16,12 +16,15 @@ from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.inkling2 import routing
 from tensorrt_llm.llmapi.llm_args import (
+    BaseSparseAttentionConfig,
     CacheTransceiverConfig,
     CudaGraphConfig,
     KvCacheConfig,
     KvCacheConnectorConfig,
     LoraConfig,
     MTPDecodingConfig,
+    RocketSparseAttentionConfig,
+    SkipSoftmaxAttentionConfig,
     TorchCompileConfig,
     TorchLlmArgs,
 )
@@ -55,6 +58,7 @@ def _pretrained(**text_overrides: Any) -> Inkling2Config:
 def _model_config(
     pretrained: Optional[PretrainedConfig] = None,
     spec_config: Optional[MTPDecodingConfig] = None,
+    sparse_attention_config: Optional[BaseSparseAttentionConfig] = None,
     **mapping: Any,
 ) -> ModelConfig:
     return ModelConfig(
@@ -62,6 +66,7 @@ def _model_config(
         mapping=Mapping(**{**_TEP4, **mapping}),
         spec_config=spec_config,
         quant_config=QuantConfig(),
+        sparse_attention_config=sparse_attention_config,
     )
 
 
@@ -199,6 +204,15 @@ def test_resolves_the_gated_deployment_to_the_target(
         (dict(max_beam_width=2), "no beam search"),
         (dict(lora_config=LoraConfig()), "no LoRA"),
         (dict(enable_return_routed_experts=True), "no routed experts in the output"),
+        (
+            # Keeps the dense KV cache, so only the route stops it being ignored.
+            dict(model_config=_model_config(sparse_attention_config=SkipSoftmaxAttentionConfig())),
+            "no sparse attention",
+        ),
+        (
+            dict(model_config=_model_config(sparse_attention_config=RocketSparseAttentionConfig())),
+            "no sparse attention",
+        ),
     ],
     ids=[
         "max_seq_len_unset",
@@ -226,6 +240,8 @@ def test_resolves_the_gated_deployment_to_the_target(
         "beam_search",
         "lora",
         "routed_experts",
+        "skip_softmax_sparse_attention",
+        "rocket_sparse_attention",
     ],
 )
 def test_refuses_each_other_deployment_naming_the_condition(kwargs: dict, condition: str) -> None:

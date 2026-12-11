@@ -168,6 +168,11 @@ def route(
         "no torch.compile (torch_compile_config unset)": llm_args.torch_compile_config is None,
         "the overlap scheduler off": bool(llm_args.disable_overlap_scheduler),
         "no speculative decoding": model_config.spec_config is None,
+        # The target's attention kernels are dense: they would ignore an algorithm that keeps the dense
+        # KV cache (skip_softmax), and any other brings a KV cache manager the target does not build.
+        "no sparse attention (sparse_attention_config unset)": (
+            model_config.sparse_attention_config is None
+        ),
         "no beam search (max_beam_width 1)": (llm_args.max_beam_width or 1) == 1,
         "no LoRA (lora_config unset)": llm_args.lora_config is None,
         "no routed experts in the output (enable_return_routed_experts off)": (
