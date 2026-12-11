@@ -13,7 +13,7 @@ Each layer ends in a row-parallel projection (attention `o_proj`, Gated-DeltaNet
 `down`) whose partial sums are all-reduced across the TP group, then fused with the residual add
 and the next RMSNorm (`gemma_add_rmsnorm`, applied as `1 + w` in fp32).
 
-The weights are loaded per rank by `weights.py`; options (`options.py`) are all off by default.
+The weights are loaded per rank by `weights.py`.
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata, RopeParams
 from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._utils import mpi_barrier, mpi_broadcast
 from tensorrt_llm._torch.modeling_v2._router_index import disable_v2_by_default
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
@@ -50,7 +49,6 @@ from .ops.comm.tp_allreduce import NONE as _AR_NONE
 from .ops.comm.tp_allreduce import allreduce_group_args, tp_allreduce
 from .ops.embedding.masked_embedding_gather import masked_embedding_gather
 from .ops.gemm.fp8_block_scale_mm import fp8_block_scale_mm
-from .ops.gemm.sm120_inproj_ba import sm120_inproj_ba
 from .ops.norm.gemma_add_rmsnorm import gemma_add_rmsnorm
 from .ops.norm.rms_norm_gated import rms_norm_gated
 from .ops.ssm.causal_conv1d_fwd import causal_conv1d_fwd
@@ -64,10 +62,7 @@ from .mtp import (
     MtpHostServices,
     Qwen3527BMtpLayer,
     build_attention_step,
-    install_reduced_draft_head,
 )
-from .options import Sm120Tp4Options, options_of
-from .runtime_options import Sm120Tp4Runtime, build_runtime
 
 _TEXT_ONLY = (
     "the qwen3_5 modeling_v2 target serves text only; image and video requests need "
@@ -78,8 +73,6 @@ _RUNTIME_HOOKS = RuntimeHooks(kv_cache_manager_cls=Qwen3527BSm120Tp4CacheManager
 
 #: Recurrent-state slot id the conv kernels skip.
 _PAD_SLOT_ID = -1
-#: in_proj_ba runs the split-K kernel up to this many rows (when the option is on).
-_BA_MAX_ROWS = 64
 
 
 def _carries_media(data) -> bool:
@@ -179,7 +172,6 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         self.hidden = cfg.hidden_size
         self.vocab = cfg.vocab_size
         self.eps = cfg.rms_norm_eps
-        self.options: Sm120Tp4Options = options_of(cfg) or Sm120Tp4Options()
         self.spec_config = getattr(model_config, "spec_config", None)
         self.dims = _weights.Qwen35Dims.from_config(cfg, mapping.tp_size)
         d = self.dims
@@ -214,7 +206,6 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         # Placeholder so `parameters()` is non-empty; the weights live in `self.w`.
         self._anchor = nn.Parameter(torch.zeros(1), requires_grad=False)
         self.w: dict[str, torch.Tensor] = {}
-        self.runtime: Sm120Tp4Runtime | None = None
         self._cos_sin: torch.Tensor | None = None
         self._ar_args: dict | None = None
         self._bound = None
@@ -247,12 +238,11 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             reader,
             self.dims,
             self.mapping.tp_rank,
-            self.options,
             device,
             include_mtp=include_mtp,
         )
 
-    def attach_drafter(self, draft_model, spec_worker) -> None:
+    def attach_drafter(self, draft_model) -> None:
         """Hand the drafter layer its services (once, after `finalize_load`)."""
         services = MtpHostServices(
             weights=self.w,
@@ -272,10 +262,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         )
         for layer in draft_model.mtp_layers:
             layer.attach(services)
-        install_reduced_draft_head(spec_worker, self.runtime.draft_head)
 
-    def finalize_load(self, *, broadcast=None, barrier=None, all_gather=None) -> None:
-        """Collective, once, after the weights are loaded and before CUDA-graph capture."""
+    def finalize_load(self) -> None:
+        """Once, after the weights are loaded and before CUDA-graph capture."""
         device = self.w["embed_tokens.weight"].device
         self._cos_sin = (
             self._rope_params.create_rope_const_params(interleave=False)[1]
@@ -283,19 +272,6 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             .to(device)
         )
         self._ar_args = allreduce_group_args(self.mapping)
-        self.runtime = build_runtime(
-            self.options,
-            mapping=self.mapping,
-            hidden_size=self.hidden,
-            vocab_size=self.vocab,
-            device=device,
-            lm_head_weight=self.w["lm_head.weight"],
-            speculative=self.spec_config is not None,
-            broadcast=broadcast,
-            barrier=barrier,
-            all_gather=all_gather,
-            enable_attention_dp=bool(getattr(self.model_config, "enable_attention_dp", False)),
-        )
 
     # ------------------------------------------------------------- binding ---
 
@@ -403,9 +379,6 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         return fp8_block_scale_mm(x, self.w[f"{name}.weight"], self.w[f"{name}.weight_scale"])
 
     def _allreduce(self, x: torch.Tensor) -> torch.Tensor:
-        rt = self.runtime
-        if rt is not None and rt.host_allreduce is not None and rt.host_allreduce.supports(x):
-            return rt.host_allreduce(x)
         return tp_allreduce(
             x,
             None,
@@ -454,27 +427,14 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         fused_sigmoid_mul_inplace(attn_out, gate)
         return self._fp8(attn_out, f"{p}.o_proj")
 
-    def _qkvz(self, x, i: int):
-        name = f"layers.{i}.linear_attn.in_proj_qkvz"
-        if self.options.keep_fp8_qkvz:
-            return self._fp8(x, name)
-        return F.linear(x, self.w[f"{name}.weight"])
-
-    def _ba(self, x, i: int):
-        w = self.w[f"layers.{i}.linear_attn.in_proj_ba.weight"]
-        rt = self.runtime
-        if rt is not None and rt.ba_workspace is not None and x.shape[0] <= _BA_MAX_ROWS:
-            return sm120_inproj_ba(x, w, rt.ba_workspace)
-        return F.linear(x, w)
-
     def _gdn(self, i: int, x, st: _Step):
         w = self.w
         p = f"layers.{i}.linear_attn"
         cm, _, conv_pools, ssm_pools = self._bound
         conv, ssm = conv_pools[i], ssm_pools[i]
         rows = x.shape[0]
-        proj = self._qkvz(x, i)
-        ba = self._ba(x, i)
+        proj = F.linear(x, w[f"{p}.in_proj_qkvz.weight"])
+        ba = F.linear(x, w[f"{p}.in_proj_ba.weight"])
         mixed = proj[:, : self.conv_dim]
         z = proj[:, self.conv_dim :].reshape(rows, self.num_v_heads, self.head_v_dim)
         b = ba[:, : self.num_v_heads]
@@ -573,7 +533,6 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             lc.cache_buf_idx,
             lc.prev_num_accepted_tokens,
             st.replay_meta.replay_history_size,
-            replay_value_tile=self.options.replay_value_tile,
             A_log=A_log,
             dt_bias=dt_bias,
             use_qk_l2norm_in_kernel=True,
@@ -684,12 +643,7 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
             "this target is the text tower of the composite Qwen3.5 checkpoint; "
             "pretrained_config carries no text_config"
         )
-        # Options set by `model_kwargs` live on the composite config; keep them reachable
-        # once the engine's pretrained_config is swapped for the text tower.
-        raw = getattr(cfg, "sm120_tp4_options", None)
         model_config.pretrained_config = text
-        if raw is not None:
-            text.sm120_tp4_options = raw
         if model_config.spec_config is not None:
             # One MTP layer, run `max_draft_len` times by the MTP-Eagle worker.
             text.num_nextn_predict_layers = 1
@@ -741,13 +695,6 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
 
     def post_load_weights(self):
         super().post_load_weights()
-        # The gating of both options keeps the TP group the whole MPI world (TP4, one node), so
-        # the world-wide object collectives are the group's.
-        mapping = self.model.mapping
-        self.model.finalize_load(
-            broadcast=mpi_broadcast,
-            barrier=mpi_barrier,
-            all_gather=lambda t: allgather(t, mapping, dim=0),
-        )
+        self.model.finalize_load()
         if self.spec_worker is not None:
-            self.model.attach_drafter(self.draft_model, self.spec_worker)
+            self.model.attach_drafter(self.draft_model)

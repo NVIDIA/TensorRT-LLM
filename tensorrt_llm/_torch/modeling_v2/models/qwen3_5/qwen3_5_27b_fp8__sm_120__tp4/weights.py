@@ -10,14 +10,14 @@ API (what ``modeling.py`` calls)
 --------------------------------
 ``Qwen35Dims.from_config(config, tp_size)``
     Dimensions and per-rank sizes from the HF config (text config or the composite one).
-``weight_manifest(dims, options, include_mtp)``
+``weight_manifest(dims, include_mtp)``
     ``{name: (shape, dtype)}`` of every per-rank tensor, computed without touching the
     checkpoint. Use it to declare parameters; ``load`` checks every tensor against it.
 ``CheckpointReader(path)``
     Lazy view of a safetensors checkpoint directory (``model.safetensors.index.json``).
     Any object with ``keys()`` and ``read(key, rows=None, cols=None)`` works, e.g. a dict
     wrapper in tests.
-``iter_rank_weights(reader, dims, rank, options, device, include_mtp=True)``
+``iter_rank_weights(reader, dims, rank, device, include_mtp=True)``
     Yields ``(name, tensor)`` for one rank, layer by layer, on ``device``.
 ``load_rank_weights(...)``
     The same, collected into a dict; also checks the manifest and that every checkpoint
@@ -38,9 +38,7 @@ layer, which is a full-attention layer with a dense MLP)::
   linear-attention (Gated-DeltaNet) layers::
     layers.L.linear_attn.in_proj_qkvz.weight  rows [q ; k ; v ; z] of this rank
                                         (q,k: key_heads/tp*key_dim; v,z: value_heads/tp*value_dim)
-                                        bf16 by default (dequantized from FP8);
-                                        e4m3 + ``.weight_scale`` int32 with
-                                        ``options.keep_fp8_qkvz``
+                                        bf16 (dequantized from the checkpoint's FP8)
     layers.L.linear_attn.in_proj_ba.weight    bf16 [2*value_heads/tp, hidden]  rows [b ; a]
     layers.L.linear_attn.conv1d.weight  bf16 [conv_dim/tp, 1, kernel]  rows [q ; k ; v]
     layers.L.linear_attn.A_log, dt_bias bf16 [value_heads/tp]
@@ -76,7 +74,6 @@ from typing import Any, Dict, Iterator, Mapping, Optional, Protocol, Tuple
 import torch
 
 from .ops.gemm import fp8_block_scale_mm as fp8mm
-from .options import Sm120Tp4Options
 
 BLOCK = fp8mm.BLOCK
 _LM = "model.language_model"
@@ -265,7 +262,7 @@ class Qwen35Dims:
 
 
 def weight_manifest(
-    dims: Qwen35Dims, options: Sm120Tp4Options, include_mtp: bool = True, finalize: bool = True
+    dims: Qwen35Dims, include_mtp: bool = True, finalize: bool = True
 ) -> Dict[str, Tuple[Optional[tuple], torch.dtype]]:
     """``{name: (shape, dtype)}`` of every per-rank tensor. The shape of an int32
     ``weight_scale`` is ``None``: its layout belongs to the GEMM op, not this table."""
@@ -293,10 +290,7 @@ def weight_manifest(
             m[f"{p}.self_attn.k_norm.weight"] = ((d.head_dim,), bf16)
         else:
             rows = 2 * d.lk + 2 * d.lv
-            if options.keep_fp8_qkvz:
-                fp8(f"{p}.linear_attn.in_proj_qkvz", rows, d.hidden)
-            else:
-                m[f"{p}.linear_attn.in_proj_qkvz.weight"] = ((rows, d.hidden), bf16)
+            m[f"{p}.linear_attn.in_proj_qkvz.weight"] = ((rows, d.hidden), bf16)
             m[f"{p}.linear_attn.in_proj_ba.weight"] = ((2 * d.vheads, d.hidden), bf16)
             m[f"{p}.linear_attn.conv1d.weight"] = ((d.conv_rows, 1, d.conv_kernel), bf16)
             m[f"{p}.linear_attn.A_log"] = ((d.vheads,), bf16)
@@ -370,7 +364,6 @@ def _layer_weights(
     dst: str,
     attn: bool,
     r: int,
-    options: Sm120Tp4Options,
     device,
     finalize: bool,
 ) -> Iterator[Tuple[str, torch.Tensor]]:
@@ -418,17 +411,9 @@ def _layer_weights(
     )
     parts = [_read_fp8(rd, f"{la}.in_proj_qkv", rw, device=device) for rw in qkv_rows]
     parts.append(_read_fp8(rd, f"{la}.in_proj_z", _rows(r * d.lv, d.lv), device=device))
-    if options.keep_fp8_qkvz:
-        yield from _emit_fp8(
-            f"{dst}.linear_attn.in_proj_qkvz",
-            torch.cat([p[0] for p in parts]),
-            torch.cat([p[1] for p in parts]),
-            finalize,
-        )
-    else:
-        # Dequantize on the block grid in fp32, round once to bf16.
-        deq = [fp8mm.dequantize_weight(w, s).to(bf16) for w, s in parts]
-        yield f"{dst}.linear_attn.in_proj_qkvz.weight", torch.cat(deq)
+    # Dequantize on the block grid in fp32, round once to bf16.
+    deq = [fp8mm.dequantize_weight(w, s).to(bf16) for w, s in parts]
+    yield f"{dst}.linear_attn.in_proj_qkvz.weight", torch.cat(deq)
     yield (
         f"{dst}.linear_attn.in_proj_ba.weight",
         torch.cat(
@@ -453,14 +438,12 @@ def iter_rank_weights(
     reader: Reader,
     dims: Qwen35Dims,
     rank: int,
-    options: Optional[Sm120Tp4Options] = None,
     device: Any = "cuda",
     include_mtp: bool = True,
     finalize: bool = True,
     _tracker: Optional[_Tracked] = None,
 ) -> Iterator[Tuple[str, torch.Tensor]]:
     """Yield ``(name, tensor)`` for TP ``rank`` (see the module docstring for the names)."""
-    options = options or Sm120Tp4Options()
     assert 0 <= rank < dims.tp
     rd = _tracker or _Tracked(reader)
     d = dims
@@ -472,14 +455,14 @@ def iter_rank_weights(
     )
     for i in range(d.num_layers):
         yield from _layer_weights(
-            rd, d, f"{_LM}.layers.{i}", f"layers.{i}", d.is_attn[i], rank, options, device, finalize
+            rd, d, f"{_LM}.layers.{i}", f"layers.{i}", d.is_attn[i], rank, device, finalize
         )
     if include_mtp and d.has_mtp:
         yield "mtp.fc.weight", _bf16(rd, "mtp.fc.weight", device)
         for nm in ("pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"):
             yield f"mtp.{nm}.weight", _bf16(rd, f"mtp.{nm}.weight", device)
         yield from _layer_weights(
-            rd, d, "mtp.layers.0", "mtp.layers.0", True, rank, options, device, finalize
+            rd, d, "mtp.layers.0", "mtp.layers.0", True, rank, device, finalize
         )
 
 
@@ -487,19 +470,17 @@ def load_rank_weights(
     reader: Reader,
     dims: Qwen35Dims,
     rank: int,
-    options: Optional[Sm120Tp4Options] = None,
     device: Any = "cuda",
     include_mtp: bool = True,
     finalize: bool = True,
 ) -> Dict[str, torch.Tensor]:
     """Collect `iter_rank_weights`, then check the manifest (names, dtypes, shapes) and that
     every checkpoint key was consumed."""
-    options = options or Sm120Tp4Options()
     tracker = _Tracked(reader)
     out = dict(
-        iter_rank_weights(reader, dims, rank, options, device, include_mtp, finalize, tracker)
+        iter_rank_weights(reader, dims, rank, device, include_mtp, finalize, tracker)
     )
-    expected = weight_manifest(dims, options, include_mtp, finalize)
+    expected = weight_manifest(dims, include_mtp, finalize)
     missing, extra = sorted(set(expected) - set(out)), sorted(set(out) - set(expected))
     if missing or extra:
         raise RuntimeError(f"weight set mismatch: missing {missing[:5]} extra {extra[:5]}")

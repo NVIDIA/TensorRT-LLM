@@ -6,9 +6,6 @@ committed checkpoint), over the TP4 shape (4 key / 12 value heads, K = V = 128).
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm._cached_replay import (  # noqa: E501
-    _default_cached_replay_block_v,
-)
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm.cached_replay import (  # noqa: E501
     cached_replay as op,
 )
@@ -50,23 +47,23 @@ def _inputs(n: int, t: int, h: int, hv: int, k: int, v: int, hist: int, state_dt
     )
 
 
-def _run(args: dict, tile):
-    a = {k: (x.clone() if isinstance(x, torch.Tensor) else x) for k, x in args.items()}
-    out = op(**a, replay_value_tile=tile, use_qk_l2norm_in_kernel=True)
-    return out, a["ssm_states"], a["old_u"], a["old_k"], a["old_G"]
+def _clone(args: dict) -> dict:
+    return {k: (x.clone() if isinstance(x, torch.Tensor) else x) for k, x in args.items()}
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("commit", [True, False], ids=["commit", "read-only"])
 @pytest.mark.parametrize("n,t", [(1, 4), (2, 4), (4, 4), (5, 4), (1, 2), (3, 3)])
-def test_tile32_is_bitwise_equal_to_stock(n: int, t: int, state_dtype, commit: bool) -> None:
+def test_default_launch_is_bitwise_equal_to_reference(n: int, t: int, state_dtype, commit: bool) -> None:
     args = _inputs(n, t, 4, 12, 128, 128, 16, state_dtype, seed=100 * n + t, commit=commit)
-    assert _default_cached_replay_block_v(False, n * 12, 128) == 128  # the stock tile being compared against
-    tiled, stock = _run(args, 32), _run(args, None)
-    for name, a, b in zip(("output", "ssm_states", "old_u", "old_k", "old_G"), tiled, stock):
-        assert torch.equal(a, b), f"{name} differs between the 32-wide tile and the stock launch"
-    assert torch.isfinite(tiled[0].float()).all()
-    assert torch.equal(tiled[1], args["ssm_states"]) != commit, "the checkpoint commit did not match the case"
+    a, b = _clone(args), _clone(args)
+    out = op(**a, use_qk_l2norm_in_kernel=True)
+    ref = op.reference(**b, use_qk_l2norm_in_kernel=True)
+    assert torch.equal(out, ref)
+    for name in ("ssm_states", "old_u", "old_k", "old_G"):
+        assert torch.equal(a[name], b[name]), name
+    assert torch.isfinite(out.float()).all()
+    assert torch.equal(a["ssm_states"], args["ssm_states"]) != commit, "the checkpoint commit did not match the case"
 
 
 def test_guard_refuses_other_head_dims() -> None:

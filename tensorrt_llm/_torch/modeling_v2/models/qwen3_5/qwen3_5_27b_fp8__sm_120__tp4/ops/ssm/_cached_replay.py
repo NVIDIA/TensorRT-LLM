@@ -4,7 +4,7 @@
 import contextlib
 import functools
 import inspect
-from typing import Literal, Optional
+from typing import Optional
 
 import torch
 import triton
@@ -883,7 +883,6 @@ def fused_recurrent_gated_delta_rule_cached_replay_update(
     use_all_layer_commit: bool = False,
     output: Optional[torch.Tensor] = None,
     replay_indices: Optional[torch.Tensor] = None,
-    replay_value_tile: Optional[Literal[32]] = None,
 ) -> torch.Tensor:
     """GDN replay using cached causal updates rather than raw history.
 
@@ -892,9 +891,6 @@ def fused_recurrent_gated_delta_rule_cached_replay_update(
     dimension) and its per-slot ``prev_num_accepted_tokens`` and
     ``cache_buf_idx`` (any element stride) are addressed by ``replay_indices``,
     which default to ``state_indices``.
-
-    ``replay_value_tile=32`` selects a 32-wide value tile for few-request 128x128
-    shapes outside the tuned bf16 mapping; it computes the same values.
     """
     del old_beta  # Signature-compatible placeholder; cached updates embed beta.
     N, T, H, K = k.shape
@@ -940,14 +936,6 @@ def fused_recurrent_gated_delta_rule_cached_replay_update(
     use_small_grid_mapping = use_fine_grained_mapping and head_tiles <= _SMALL_GRID_HEAD_TILES
     if block_v is None:
         block_v = _default_cached_replay_block_v(use_fine_grained_mapping, head_tiles, V)
-        if (
-            replay_value_tile == 32
-            and not use_fine_grained_mapping
-            and K == 128
-            and V == 128
-            and head_tiles <= _BV16_MAX_HEAD_TILES
-        ):
-            block_v = 32
     if num_warps is None:
         num_warps = (
             2 if use_fine_grained_mapping and (use_small_grid_mapping or launch_with_pdl) else 4

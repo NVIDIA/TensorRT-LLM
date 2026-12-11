@@ -14,12 +14,6 @@ from _torch.modeling_v2.models.qwen3_5._qwen38_configs import _qwen38_config
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.options import (
-    OPTIONS_KEY,
-    Sm120Tp4Options,
-    options_of,
-    parse_options,
-)
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -181,56 +175,3 @@ def test_fp8_tp1_still_falls_back():
     """The new target claims tp4 only: FP8 on one GPU keeps the built-in implementation."""
     config = _config(mapping_kwargs=dict(world_size=1))
     assert modeling_v2_resolve(config, _args("auto")) is None
-
-
-# --- option channel: model_kwargs -> pretrained_config.sm120_tp4_options --------------------
-
-
-def test_options_reach_route_through_the_checkpoint_config():
-    options = dict(ba_kernel=True, replay_value_tile=32, host_allreduce=True)
-    config = _config(**{OPTIONS_KEY: options})
-    assert _qualified(modeling_v2_resolve(config, _args("auto"))) == _TARGET
-    assert options_of(config.pretrained_config) == Sm120Tp4Options(**options)
-
-
-def test_no_options_means_every_optimization_off():
-    assert options_of(_fp8_config()) is None
-    assert not Sm120Tp4Options().any_enabled
-
-
-@pytest.mark.parametrize(
-    "raw, why",
-    [
-        (dict(ba_kernal=True), "unknown"),
-        (dict(replay_value_tile=64), "replay_value_tile"),
-        (dict(ba_kernel="yes"), "ba_kernel must be a bool"),
-        (dict(host_allreduce_max_tokens=0), "host_allreduce_max_tokens"),
-        (dict(draft_vocab_file="/nonexistent/ids.json"), "does not exist"),
-        ([("ba_kernel", True)], "mapping"),
-    ],
-)
-def test_bad_options_fail_loudly(raw, why):
-    with pytest.raises(ValueError, match=why):
-        parse_options(raw)
-    with pytest.raises(ValueError, match=why):
-        modeling_v2_resolve(_config(**{OPTIONS_KEY: raw}), _args("auto"))
-
-
-def test_options_with_a_declined_deployment_raise_instead_of_falling_back():
-    config = _config(mapping_kwargs=dict(world_size=1), **{OPTIONS_KEY: dict(ba_kernel=True)})
-    with pytest.raises(ValueError, match="does not claim this deployment"):
-        modeling_v2_resolve(config, _args("auto"))
-
-
-def test_options_need_modeling_v2_set_explicitly():
-    config = _config(**{OPTIONS_KEY: dict(ba_kernel=True)})
-    with pytest.raises(ValueError, match="set explicitly"):
-        modeling_v2_resolve(config, _args(mode=None))
-
-
-def test_draft_vocab_without_mtp_is_an_error(tmp_path):
-    ids = tmp_path / "ids.json"
-    ids.write_text("[0, 1, 2]")
-    config = _config(**{OPTIONS_KEY: dict(draft_vocab_file=str(ids))})
-    with pytest.raises(ValueError, match="needs MTP"):
-        modeling_v2_resolve(config, _args("auto"))
