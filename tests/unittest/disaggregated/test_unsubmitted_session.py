@@ -772,7 +772,9 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
                 b"gen", _digest_request_data(gen_digest, bounce=bounce, context_first=context_first)
             )
         sent = [message for _endpoint, message in _drain(sender._send_task_queues[0])]
-        sent += [call.args[0] for call in dealer.send.call_args_list]
+        # dispatch_task runs on the executor thread, so reports go through the
+        # worker queue and never touch the listener's dealers.
+        dealer.send.assert_not_called()
         if ctx_digest == gen_digest:
             sender._enqueue.assert_called_once_with("write")
             assert not sent
