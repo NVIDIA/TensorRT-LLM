@@ -1677,14 +1677,16 @@ def _make_legacy_sender(*, instance_rank: int = 0) -> transfer_mod.Sender:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "diagnostics_enabled, perf_enabled, pending_piece",
+    "diagnostics_enabled, perf_enabled, pending_piece, last_registered",
     [
-        (False, False, False),
-        (False, True, False),
-        (True, False, False),
-        (True, True, False),
-        # The ring's other branch, once: another piece of the session is still pending.
-        (False, False, True),
+        (False, False, False, True),
+        (False, True, False, True),
+        (True, False, False, True),
+        (True, True, False, True),
+        # The ring's other branches, once each: another piece of the session is still pending,
+        # or the session's last piece is still to come.
+        (False, False, True, True),
+        (False, False, False, False),
     ],
 )
 def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
@@ -1692,14 +1694,16 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
     diagnostics_enabled: bool,
     perf_enabled: bool,
     pending_piece: bool,
+    last_registered: bool,
 ) -> None:
     """A write reports its bytes, and the worker rings once a write settles its session.
 
     The write reports the bytes of the descriptor it completed, and its payload sizes are taken
     once and shared with a later write of the same peer. The worker rings the executor's
     doorbell once a write settles its session, which the send status poll then reads, and not
-    after a write that leaves another piece of the session pending. Fail-before (rings): no
-    test saw the worker's ring.
+    after a write that leaves another piece of the session pending, or that a later piece of
+    the session is still to follow. Fail-before (rings): no test saw the worker's ring; then a
+    piece decided before its session's last piece was registered rang too.
     """
     rid = 108
     peer_rank = 2
@@ -1808,6 +1812,8 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
 
     if pending_piece:
         task._logical_outcomes.add_task()  # another piece of the session, still pending
+    if last_registered:
+        task._logical_outcomes.mark_registered()  # no other piece of the session is to come
     rings = []
     monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
 
@@ -1815,7 +1821,7 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
     sender._send_task_queues[0].put(None)
     sender._process_task_queue(0)
 
-    assert rings == ([] if pending_piece else [1])
+    assert rings == ([1] if last_registered and not pending_piece else [])
     result = transfer_mod._KV_RESULT_FRAME.unpack(dealer.send.call_args.args[0][1])
     # Successful wire reports attest the completed descriptor's bytes even
     # when neither diagnostics nor performance logging is enabled.
@@ -5263,6 +5269,41 @@ def test_bounce_pieces_after_a_session_error_settle_once_and_admit_nothing():
     sent = [call.args[0] for call in dealer.send.call_args_list]
     assert [_kv_result_code(message) for message in sent] == [AgentResult.NOT_SUBMITTED]
     assert ctx._kv_settled_peer_ranks == {0}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("aux", [False, True], ids=["context_first", "generation_first"])
+def test_a_send_settles_only_once_every_piece_it_expects_is_registered(aux):
+    """A send settles only once every piece it expects is registered.
+
+    A chunked send registers its pieces one at a time. A first piece decided before the last
+    one is registered leaves the session unsettled, so the worker does not ring for it: the send
+    status poll reads nothing new until the last piece. Once every piece the session expects is
+    registered (generation-first, its auxiliary piece too), deciding the last one settles it; a
+    piece that fails settles it at once. Fail-before: the first piece's decision settled the
+    session, and the worker rang for a piece the poll could not see.
+    """
+    rid = 160
+    _, ctx = _make_bounce_ctx(rid, aux=aux)
+    ctx.send(_sole_piece(is_last=False))
+    first = ctx.kv_tasks[0]
+    first.complete()
+    assert not first.session_settled, "a first piece settled the session before its last"
+    ctx.send(_sole_piece())
+    last = ctx.kv_tasks[1]
+    last.complete()
+    if aux:
+        assert not last.session_settled, "the session settled before its auxiliary piece"
+        aux_task = ctx.send_aux()
+        assert not aux_task.session_settled
+        aux_task.complete()
+        assert aux_task.session_settled
+    assert first.session_settled and last.session_settled
+
+    _, failing = _make_bounce_ctx(rid + 1, aux=aux)
+    failing.send(_sole_piece(is_last=False))
+    failing.kv_tasks[0].fail(RuntimeError("a piece's write failed"))
+    assert failing.kv_tasks[0].session_settled
 
 
 @pytest.mark.cpu_only
