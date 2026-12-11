@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 import torch
 
-__extra_import_path__ = ["../../.."]  # the family test directory (_v41_launch)
+__extra_import_path__ = ["../.."]  # the family test directory (_v41_launch)
 from _v41_launch import run_launcher  # noqa: E402
 
 pytestmark = pytest.mark.skipif(

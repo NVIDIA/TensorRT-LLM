@@ -20,7 +20,7 @@ import torch
 from mpi4py import MPI
 
 import tensorrt_llm
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.engram.engram_adp_exchange import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_adp_exchange import (  # noqa: E501
     engram_adp_exchange_create,
     engram_adp_exchange_hashes,
     engram_adp_push,

@@ -309,7 +309,7 @@ def pytest_ignore_collect(collection_path, config):
         return None
 
     try:
-        return "pytest.mark.cpu_only" not in path.read_text()
+        return True if "pytest.mark.cpu_only" not in path.read_text() else None
     except OSError:
         return None
 
