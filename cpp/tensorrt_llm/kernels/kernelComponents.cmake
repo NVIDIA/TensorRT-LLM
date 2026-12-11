@@ -74,6 +74,10 @@ endif()
 add_tllm_kernel_library(tllm_kernel_rms_norm SOURCES rmsnormKernels.cu)
 
 add_tllm_kernel_library(
+  tllm_kernel_fused_qk_norm_rope SOURCES fusedQKNormRopeKernel.cu
+  LINK_LIBRARIES tllm::common_environment)
+
+add_tllm_kernel_library(
   tllm_kernel_all_reduce_fusion
   SOURCES
   communicationKernels/allReduceFusionKernels.cu

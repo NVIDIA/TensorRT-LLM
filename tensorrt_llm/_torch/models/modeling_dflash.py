@@ -1345,7 +1345,7 @@ class DFlashForCausalLM(nn.Module):
             # Fuse L per-layer RMSNorms into one. k is [N, L, nkv, hd];
             # each layer has its own weight ([L, hd]) but shares eps.
             k = F.rms_norm(k, (hd,), eps=self._k_norm_eps)
-            k = k * self._k_norm_stacked.view(1, L, 1, hd)
+            k = (k * self._k_norm_stacked.view(1, L, 1, hd)).to(kv.dtype)
 
         self._fused_rope_inplace(k.view(N * L, nkv * hd), positions, N, L)
         return k, v
@@ -1839,7 +1839,15 @@ class DFlashForCausalLM(nn.Module):
 
         has_qk_norm = self._has_qk_norm
         is_bf16 = noise_embedding.dtype == torch.bfloat16
-        use_fused_qk_norm_rope = self._use_fused_qk_norm_rope and is_bf16
+        is_supported_dtype = noise_embedding.dtype in (torch.float16, torch.bfloat16)
+        has_matching_norm_dtypes = has_qk_norm and all(
+            layer.self_attn.q_norm.weight.dtype == noise_embedding.dtype
+            and layer.self_attn.k_norm.weight.dtype == noise_embedding.dtype
+            for layer in self.model.layers
+        )
+        use_fused_qk_norm_rope = (
+            self._use_fused_qk_norm_rope and is_supported_dtype and has_matching_norm_dtypes
+        )
         use_fused_rope = (
             _flashinfer_rope is not None and has_qk_norm and is_bf16 and not use_fused_qk_norm_rope
         )
@@ -1959,10 +1967,22 @@ class DFlashForCausalLM(nn.Module):
                 # Per-head RMSNorm on q/k (returns new contiguous tensors),
                 # then flashinfer in-place RoPE sharing the same cos/sin cache
                 # as precompute_context_kv.
-                q = attn_mod.q_norm(qkv_query[:, :q_size].reshape(-1, head_dim)).view(-1, q_size)
-                k = attn_mod.k_norm(
-                    qkv_query[:, q_size : q_size + kv_size].reshape(-1, head_dim)
-                ).view(-1, kv_size)
+                q = (
+                    attn_mod.q_norm(
+                        qkv_query[:, :q_size].reshape(-1, head_dim).to(attn_mod.q_norm.weight.dtype)
+                    )
+                    .to(qkv_query.dtype)
+                    .view(-1, q_size)
+                )
+                k = (
+                    attn_mod.k_norm(
+                        qkv_query[:, q_size : q_size + kv_size]
+                        .reshape(-1, head_dim)
+                        .to(attn_mod.k_norm.weight.dtype)
+                    )
+                    .to(qkv_query.dtype)
+                    .view(-1, kv_size)
+                )
                 _flashinfer_rope(
                     query_positions_flat_i32,
                     q,
@@ -1982,11 +2002,19 @@ class DFlashForCausalLM(nn.Module):
                 k_noise_all = qkv_query_3d[..., q_size : q_size + kv_size]
                 v_noise_all = qkv_query_3d[..., q_size + kv_size :]
                 if has_qk_norm:
-                    q_for_rope = attn_mod.q_norm(q_all.reshape(-1, head_dim)).reshape(
-                        B, block_size, q_size
+                    q_for_rope = (
+                        attn_mod.q_norm(
+                            q_all.reshape(-1, head_dim).to(attn_mod.q_norm.weight.dtype)
+                        )
+                        .to(qkv_query.dtype)
+                        .reshape(B, block_size, q_size)
                     )
-                    k_noise_for_rope = attn_mod.k_norm(k_noise_all.reshape(-1, head_dim)).reshape(
-                        B, block_size, kv_size
+                    k_noise_for_rope = (
+                        attn_mod.k_norm(
+                            k_noise_all.reshape(-1, head_dim).to(attn_mod.k_norm.weight.dtype)
+                        )
+                        .to(qkv_query.dtype)
+                        .reshape(B, block_size, kv_size)
                     )
                 else:
                     q_for_rope = q_all

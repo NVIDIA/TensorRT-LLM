@@ -1473,8 +1473,10 @@ class MiniMaxM3Attention(Attention):
         qkv untouched.
 
         Returns None with qkv unmodified when the kernel does not apply, so the
-        caller runs norm and RoPE separately: non-bf16 activations (the kernel
-        is bf16-only), missing position_ids, or no rotary embedding.
+        caller runs norm and RoPE separately: non-bf16 activations, missing
+        position_ids, or no rotary embedding. M3 intentionally restricts this
+        path to BF16, including the BF16-only FP8-output variant; the general
+        in-place kernel also supports FP16.
         """
         if position_ids is None or qkv.dtype != torch.bfloat16:
             return None
